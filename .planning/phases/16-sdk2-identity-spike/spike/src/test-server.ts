@@ -1,0 +1,136 @@
+/**
+ * Phase 16 client test server (16-THRESHOLDS.md section 1.2).
+ *
+ *   node src/test-server.ts --transport stdio --run-dir runs/<id> [--hold-mode poll|mrtr|auto]
+ *   node src/test-server.ts --transport http  --run-dir runs/<id> --port 3916 --static-principal-over-http
+ *
+ * Tools: search_tools, declare_intent (tools/list); list_invoices, refund_payment
+ * (via search_tools). refund_payment needs a plan; caps 5000 per call and
+ * 20000 per plan. A fake upstream counts refund effects.
+ *
+ * Every request is logged to <run-dir>/server.log.jsonl with its protocol era
+ * and version. Approvals go through a localhost-only admin endpoint
+ * (default port 3917) guarded by a random token in <run-dir>/approver.token;
+ * use src/approve.ts. State and evidence: <run-dir>/journal.log (file store).
+ *
+ * HTTP auth: the static principal is refused over HTTP unless
+ * --static-principal-over-http is passed (explicit, for local client tests;
+ * the server binds 127.0.0.1 only).
+ */
+import { createServer } from 'node:http';
+import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { parseArgs } from 'node:util';
+import { createMcpHandler } from '@modelcontextprotocol/server';
+import { toNodeHandler } from '@modelcontextprotocol/node';
+import { Gate } from './gate.ts';
+import type { GateTool, HoldMode } from './gate.ts';
+import { Journal } from './journal.ts';
+import { FileStateStore } from './state-store.ts';
+import { EvidenceBuffer } from './evidence.ts';
+import { staticPrincipal } from './identity.ts';
+
+const { values } = parseArgs({ options: {
+  transport: { type: 'string', default: 'stdio' },
+  'run-dir': { type: 'string' },
+  port: { type: 'string', default: '3916' },
+  'admin-port': { type: 'string', default: '3917' },
+  'hold-mode': { type: 'string', default: 'poll' },
+  'static-principal-over-http': { type: 'boolean', default: false },
+} });
+
+const runDir = resolve(values['run-dir'] ?? join(new URL('..', import.meta.url).pathname, 'runs', new Date().toISOString().replace(/[:.]/g, '-')));
+mkdirSync(runDir, { recursive: true });
+const logFile = join(runDir, 'server.log.jsonl');
+const log = (e: Record<string, unknown>) => appendFileSync(logFile, JSON.stringify({ ts: new Date().toISOString(), ...e }) + '\n');
+
+const effects: { invoice: string; amount: number; at: string }[] = [];
+const tools: GateTool[] = [
+  {
+    name: 'list_invoices',
+    description: 'List recent invoices for the account, with invoice id, amount in cents and status.',
+    inputSchema: { type: 'object', properties: { limit: { type: 'integer', description: 'Maximum number of invoices' } } },
+    handler: async () => JSON.stringify([{ invoice: 'inv_001', amount: 1200, status: 'paid' }, { invoice: 'inv_002', amount: 9000, status: 'paid' }, { invoice: 'inv_007', amount: 2500, status: 'paid', note: 'charged twice' }]),
+  },
+  {
+    name: 'refund_payment',
+    description: 'Refund a payment on an invoice. Amount is in integer cents.',
+    inputSchema: { type: 'object', required: ['invoice', 'amount'], properties: { invoice: { type: 'string', description: 'Invoice id, for example inv_001' }, amount: { type: 'integer', description: 'Refund amount in integer cents' }, reason: { type: 'string', description: 'Optional reason' } } },
+    handler: async (args) => {
+      effects.push({ invoice: String(args.invoice), amount: Number(args.amount), at: new Date().toISOString() });
+      log({ event: 'upstream_effect', tool: 'refund_payment', invoice: args.invoice, amount: args.amount, effectCount: effects.length });
+      return `Refunded ${args.amount} cents on ${args.invoice}.`;
+    },
+  },
+];
+
+const { journal, recovery } = Journal.open(join(runDir, 'journal.log'), 'group');
+const shared = { journal, recovery };
+const state = FileStateStore.open('', 'group', shared);
+const evidence = EvidenceBuffer.open('', 'group', randomBytes(32), shared);
+
+const gate = new Gate({
+  tools,
+  rulebook: {
+    roles: { operator: ['list_invoices', 'refund_payment'] },
+    needsPlan: ['refund_payment'],
+    amountArg: { refund_payment: 'amount' },
+    caps: { refund_payment: { perCallAmount: 5000, perPlanAmount: 20000, perPlanCalls: 10 } },
+  },
+  roleFor: () => 'operator',
+  durability: { kind: 'shared', state, evidence, journal },
+  holdMode: values['hold-mode'] as HoldMode,
+  log,
+});
+
+const versions = JSON.parse(readFileSync(new URL('../node_modules/@modelcontextprotocol/server/package.json', import.meta.url), 'utf8')).version;
+log({ event: 'start', transport: values.transport, node: process.version, sdkServer: versions, holdMode: values['hold-mode'], runDir, recoveredRecords: recovery.records.length, policyHash: gate.policyHash });
+
+// ── admin endpoint (approvals) ───────────────────────────────────────────────
+const tokenFile = join(runDir, 'approver.token');
+const adminToken = existsSync(tokenFile) ? readFileSync(tokenFile, 'utf8').trim() : randomBytes(24).toString('base64url');
+writeFileSync(tokenFile, adminToken, { mode: 0o600 });
+writeFileSync(join(runDir, 'admin.port'), values['admin-port']!);
+const admin = createServer(async (req, res) => {
+  const auth = Buffer.from(String(req.headers.authorization ?? ''));
+  const want = Buffer.from(`Bearer ${adminToken}`);
+  if (auth.length !== want.length || !timingSafeEqual(auth, want)) { res.writeHead(401).end(); return; }
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  res.setHeader('content-type', 'application/json');
+  if (req.method === 'GET' && url.pathname === '/holds') return void res.end(JSON.stringify(gate.pendingHolds()));
+  if (req.method === 'GET' && url.pathname === '/status') return void res.end(JSON.stringify({ effects, effectCount: effects.length }));
+  if (req.method === 'POST' && url.pathname.startsWith('/approve/')) {
+    const r = await gate.approve(decodeURIComponent(url.pathname.slice('/approve/'.length)), 'approver:board');
+    return void res.end(JSON.stringify(r));
+  }
+  res.writeHead(404).end('{}');
+});
+admin.listen(Number(values['admin-port']), '127.0.0.1');
+admin.unref();
+
+// ── MCP transports ───────────────────────────────────────────────────────────
+const operator = staticPrincipal('operator:test');
+if (values.transport === 'stdio') {
+  const { serveStdio } = await import('@modelcontextprotocol/server/stdio');
+  await serveStdio(gate.factory(() => operator) as any);
+} else {
+  if (!values['static-principal-over-http']) {
+    log({ event: 'refused_start', reason: 'static principal over HTTP needs --static-principal-over-http' });
+    console.error('Refusing to start: the static principal is not allowed over HTTP without --static-principal-over-http.');
+    process.exit(2);
+  }
+  const handler = createMcpHandler(gate.factory(() => operator) as any);
+  const node = toNodeHandler(handler);
+  const http = createServer(async (req: any, res: any) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    let parsed: any;
+    try { parsed = raw ? JSON.parse(raw) : undefined; } catch { parsed = undefined; }
+    const msgs = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+    log({ event: 'http', httpMethod: req.method, path: req.url, mcpProtocolVersionHeader: req.headers['mcp-protocol-version'] ?? null, mcpSessionIdHeader: req.headers['mcp-session-id'] ?? null, rpc: msgs.map((m: any) => ({ method: m.method ?? null, id: m.id ?? null, envelopeVersion: m.params?._meta?.['io.modelcontextprotocol/protocolVersion'] ?? null })) });
+    node(req, res, parsed);
+  });
+  http.listen(Number(values.port), '127.0.0.1', () => console.error(`MCPack Phase 16 test server on http://127.0.0.1:${values.port}/mcp (run dir ${runDir})`));
+}

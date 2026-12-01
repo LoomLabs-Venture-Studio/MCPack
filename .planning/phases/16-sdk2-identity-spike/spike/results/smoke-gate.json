@@ -1,0 +1,114 @@
+{
+  "generated_at": "2026-12-01T05:41:22.284Z",
+  "node": "v22.23.3",
+  "results": [
+    {
+      "transport": "stdio",
+      "client": "sdk2.4.0 pinned 2026-07-28",
+      "S1": true,
+      "S3": true,
+      "S4": true,
+      "log": {
+        "requests": 9,
+        "eras": [
+          "modern"
+        ],
+        "versions": [
+          "2026-07-28"
+        ],
+        "initializeSeen": false,
+        "upstreamEffects": 2
+      }
+    },
+    {
+      "transport": "stdio",
+      "client": "sdk2.4.0 default (legacy)",
+      "S1": true,
+      "S3": true,
+      "S4": true,
+      "log": {
+        "requests": 9,
+        "eras": [
+          "legacy"
+        ],
+        "versions": [
+          null
+        ],
+        "initializeSeen": true,
+        "upstreamEffects": 2
+      }
+    },
+    {
+      "transport": "stdio",
+      "client": "sdk1.27.1",
+      "S1": true,
+      "S3": true,
+      "S4": true,
+      "log": {
+        "requests": 9,
+        "eras": [
+          "legacy"
+        ],
+        "versions": [
+          null
+        ],
+        "initializeSeen": true,
+        "upstreamEffects": 2
+      }
+    },
+    {
+      "transport": "http",
+      "client": "sdk2.4.0 pinned 2026-07-28",
+      "S1": true,
+      "S3": true,
+      "S4": true,
+      "log": {
+        "requests": 9,
+        "eras": [
+          "modern"
+        ],
+        "versions": [
+          "2026-07-28"
+        ],
+        "initializeSeen": false,
+        "upstreamEffects": 2
+      }
+    },
+    {
+      "transport": "http",
+      "client": "sdk2.4.0 default (legacy)",
+      "S1": true,
+      "S3": true,
+      "S4": true,
+      "log": {
+        "requests": 9,
+        "eras": [
+          "legacy"
+        ],
+        "versions": [
+          null
+        ],
+        "initializeSeen": true,
+        "upstreamEffects": 2
+      }
+    },
+    {
+      "transport": "http",
+      "client": "sdk1.27.1",
+      "S1": true,
+      "S3": true,
+      "S4": true,
+      "log": {
+        "requests": 9,
+        "eras": [
+          "legacy"
+        ],
+        "versions": [
+          null
+        ],
+        "initializeSeen": true,
+        "upstreamEffects": 2
+      }
+    }
+  ]
+}
