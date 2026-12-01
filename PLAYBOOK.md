@@ -51,7 +51,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 **Priority:** P0
 **Plan:** `.planning/ROADMAP-v2-DRAFT.md`
 **Harness:** GSD v2
-**Status:** Board gate passed 2026-11-30 except the PR #2 merge. A1 (planning PR) open; A3 (v1.1.1) and A4 (Phase 16 spike) started 2026-11-30. A2 waits on the board to merge PR #2.
+**Status:** Board gate passed 2026-11-30 except the PR #2 merge. A1 open as PR #3. A3 open as draft PR #4: done apart from the audit decision, the harness rerun and the publish checkpoint. A4 (Phase 16 spike) started 2026-11-30. A2 waits on the board to merge PR #2.
 **Timebox:** 10 working days from the board gate (2026-11-30) to accepted ADRs, so by 2026-12-14. A2 and the 1.1.1 npm publish run on their own schedule and don't count toward it.
 **Public repo rule:** MCPack is public, including `.planning/`. Only MCPack's own code, interfaces and releases go in this repo. Before any push, the CTO runs the private-content check against a term list kept outside this repo.
 
@@ -90,7 +90,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - **`@llvs/mcpack@1.1.0`** live on npm: https://www.npmjs.com/package/@llvs/mcpack/v/1.1.0
 - **`@llvs/mcpack-embeddings@1.1.0`** live on npm: https://www.npmjs.com/package/@llvs/mcpack-embeddings/v/1.1.0
 - **Tag:** v1.1.0 pushed to origin
-- **Stripe harness:** 89.8% token reduction (vs 80.7% v1.0 baseline; +9.1pp)
+- **Stripe harness:** ~~89.8% token reduction~~ *withdrawn 2026-11-30: it was measured with one shared session, so later queries were under-counted. The cold-session rerun is part of v1.1.1 (PR #4).*
 - **Intent benchmark:** +37.5pp recall@5 over v1.0 keyword (+22.5pp over the ≥15pp PRD threshold)
 - **Perf:** search p99 delta 3.057ms (vs 50ms budget, 16× headroom); index build 216.6ms (vs 5s budget, 23× headroom)
 - **Tests:** 234/234 passing | **Coverage:** 99.78% statement
