@@ -28,8 +28,8 @@ export interface RecoveryReport {
   lockTakenOverFromStalePid?: number;
 }
 
-export class LockHeldError extends Error {}
-export class JournalFailedError extends Error {}
+export class LockHeldError extends Error { override name = 'LockHeldError'; }
+export class JournalFailedError extends Error { override name = 'JournalFailedError'; }
 
 function encode(rec: unknown): Buffer {
   const json = JSON.stringify(rec);
@@ -127,9 +127,29 @@ export class Journal {
     return new Promise<void>((resolve, reject) => { this.queue.push({ resolve, reject, bufs }); this.schedule(); });
   }
 
-  /** Append without waiting for durability. Rides along with the next flush. Errors surface on later appends. */
+  /** Append without waiting for durability. Starts a flush of its own. Errors surface on later appends. */
   appendNoWait(records: unknown[]): void {
     this.append(records).catch(() => {});
+  }
+
+  private deferred: Buffer[] = [];
+  private idleTimer: NodeJS.Timeout | undefined;
+  /**
+   * Deferred append (supplementary design, not a pre-registered variant):
+   * records ride with the next durable batch instead of starting their own
+   * fsync. An idle timer (20 ms) flushes them if no durable append follows.
+   */
+  appendDeferred(records: unknown[]): void {
+    if (this.failed || this.closed) return;
+    this.deferred.push(...records.map(encode));
+    this.recordCount += records.length;
+    if (!this.idleTimer) {
+      this.idleTimer = setTimeout(() => {
+        this.idleTimer = undefined;
+        if (this.deferred.length) { this.queue.push({ resolve: () => {}, reject: () => {}, bufs: [] }); this.schedule(); }
+      }, 20);
+      this.idleTimer.unref();
+    }
   }
 
   private schedule(): void {
@@ -142,7 +162,7 @@ export class Journal {
     if (this.flushing || this.queue.length === 0) return;
     this.flushing = true;
     const batch = this.mode === 'per-record' ? this.queue.splice(0, 1) : this.queue.splice(0);
-    const bufs = batch.flatMap((w) => w.bufs);
+    const bufs = [...this.deferred.splice(0), ...batch.flatMap((w) => w.bufs)];
     const pos = (this as any).pos as number;
     writev(this.fd, bufs, pos, (err, written) => {
       if (err) return this.fail(batch, err);
@@ -172,7 +192,9 @@ export class Journal {
   injectFailure(message = 'EIO (injected)'): void { this.failed = new JournalFailedError(message); }
 
   async close(): Promise<void> {
-    while (this.flushing || this.queue.length) await new Promise((r) => setTimeout(r, 1));
+    if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = undefined; }
+    if (this.deferred.length && !this.failed) { this.queue.push({ resolve: () => {}, reject: () => {}, bufs: [] }); this.schedule(); }
+    while (this.flushing || this.queue.length || this.scheduled) await new Promise((r) => setTimeout(r, 1));
     this.closed = true;
     closeSync(this.fd);
     try { unlinkSync(`${this.path}.lock`); } catch { /* already gone */ }

@@ -59,9 +59,11 @@ export interface GateOptions {
   argKey?: Buffer;
   log?: (event: Record<string, unknown>) => void;
   /** 'v1': tools/list = search_tools, declare_intent (pre-registered). 'call-tool': adds the call_tool meta-tool. */
-  surface?: 'v1' | 'call-tool';
+  surface?: 'v1' | 'call-tool' | 'list';
   /** Whether search_tools schemas advertise plan_handle/hold_id on needs-plan tools (default true). Off = the refusal is the only signal. */
   advertisePlanArgs?: boolean;
+  /** Supplementary design (shared journal only): post-dispatch records ride with the next durable batch instead of starting their own fsync. */
+  lazyCompletion?: boolean;
 }
 
 export const PLAN_REQUIRED_TEXT = (decisionId: string) =>
@@ -129,7 +131,28 @@ export class Gate {
   private log(e: Record<string, unknown>) { this.opts.log?.({ ts: new Date().toISOString(), ...e }); }
   private get state(): StateStore { return this.opts.durability.state; }
 
-  listTools() { return { tools: (this.opts.surface === 'call-tool' ? [SEARCH_TOOL, DECLARE_TOOL, CALL_TOOL] : [SEARCH_TOOL, DECLARE_TOOL]) as any[] }; }
+  /**
+   * 'list' surface (exploratory): tools/list carries the caller's role-visible
+   * tools as well. SEP-2567 allows lists to vary by the authorization on the
+   * request, not by connection. Token savings then rely on the client's own
+   * deferred tool loading.
+   */
+  listTools(p?: Principal) {
+    if (this.opts.surface === 'list') {
+      const role = p ? this.opts.roleFor(p) : undefined;
+      const visible = resolveRoleAccess(role, this.opts.rulebook.roles, this.index).map((e: any) => this.withPlanArgs(e.name, structuredClone(e.schema)));
+      return { tools: [SEARCH_TOOL, DECLARE_TOOL, ...visible] as any[] };
+    }
+    return { tools: (this.opts.surface === 'call-tool' ? [SEARCH_TOOL, DECLARE_TOOL, CALL_TOOL] : [SEARCH_TOOL, DECLARE_TOOL]) as any[] };
+  }
+
+  private withPlanArgs(name: string, schema: any) {
+    if (this.opts.advertisePlanArgs !== false && this.opts.rulebook.needsPlan.includes(name)) {
+      schema.inputSchema.properties.plan_handle = { type: 'string', description: 'plan_handle returned by declare_intent. This tool needs an approved plan.' };
+      schema.inputSchema.properties.hold_id = { type: 'string', description: 'hold_id from a held result, when retrying a call that was held for approval' };
+    }
+    return schema;
+  }
 
   // ── durable write before dispatch ──────────────────────────────────────────
   private evidenceSeq = 0;
@@ -148,7 +171,9 @@ export class Gate {
     const staged = batch ? d.state.stage(batch) : { result: { ok: true as const }, record: undefined };
     if (!staged.result.ok) return false;
     const recs = [...(staged.record ? [staged.record] : []), d.evidence.build(ev)];
-    if (wait) await d.journal.append(recs); else d.journal.appendNoWait(recs);
+    if (wait) await d.journal.append(recs);
+    else if (this.opts.lazyCompletion) d.journal.appendDeferred(recs);
+    else d.journal.appendNoWait(recs);
     return true;
   }
 
@@ -158,14 +183,7 @@ export class Gate {
     const limit = Math.min(typeof args.limit === 'number' ? args.limit : 5, 10);
     const allowed = new Set(resolveRoleAccess(role, this.opts.rulebook.roles, this.index).map((e: any) => e.name));
     const ranked = scoreAndRank(args.query, this.index, Infinity).filter((e: any) => allowed.has(e.name)).slice(0, limit);
-    const tools = ranked.map((e: any) => {
-      const schema = structuredClone(e.schema);
-      if (this.opts.advertisePlanArgs !== false && this.opts.rulebook.needsPlan.includes(e.name)) {
-        schema.inputSchema.properties.plan_handle = { type: 'string', description: 'plan_handle returned by declare_intent. This tool needs an approved plan.' };
-        schema.inputSchema.properties.hold_id = { type: 'string', description: 'hold_id from a held result, when retrying a call that was held for approval' };
-      }
-      return { name: e.name, loaded: false, schema };
-    });
+    const tools = ranked.map((e: any) => ({ name: e.name, loaded: false, schema: this.withPlanArgs(e.name, structuredClone(e.schema)) }));
     return text(JSON.stringify({ tools, total_available: allowed.size, showing: tools.length }));
   }
 
@@ -387,7 +405,7 @@ export class Gate {
         const env = ctx.mcpReq.envelope as any;
         return { era: env ? 'modern' : 'legacy', protocolVersion: env?.['io.modelcontextprotocol/protocolVersion'] ?? null, mcpProtocolVersionHeader: ctx.http?.req?.headers.get('mcp-protocol-version') ?? null, clientInfo: env?.['io.modelcontextprotocol/clientInfo'] ?? s.getClientVersion?.() ?? null };
       };
-      s.setRequestHandler('tools/list', async (_r: any, ctx: ServerContext) => { this.log({ event: 'request', method: 'tools/list', factoryEra: fctx?.era, ...meta(ctx) }); return this.listTools(); });
+      s.setRequestHandler('tools/list', async (_r: any, ctx: ServerContext) => { this.log({ event: 'request', method: 'tools/list', factoryEra: fctx?.era, ...meta(ctx) }); return this.listTools(resolvePrincipal(ctx) ?? undefined); });
       s.setRequestHandler('tools/call', async (req: any, ctx: ServerContext) => {
         const p = resolvePrincipal(ctx);
         this.log({ event: 'request', method: 'tools/call', tool: req.params.name, factoryEra: fctx?.era, ...meta(ctx), principal: p?.subject ?? null });

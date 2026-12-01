@@ -96,13 +96,13 @@ async function makeB1(): Promise<Harness> {
   return { era, call: (i) => client.callTool({ name: 'bench_noop', arguments: w1Args(i) }), search: (i) => client.callTool({ name: 'bench_noop', arguments: w1Args(i) }), close: () => client.close() };
 }
 
-async function makeGate(kind: 'G0' | 'G1' | 'G2' | 'G2s'): Promise<Harness> {
+async function makeGate(kind: 'G0' | 'G1' | 'G2' | 'G2s' | 'G2s-lazy'): Promise<Harness> {
   const dir = mkdtempSync(join(SCRATCH, `mcpack-bench-${kind}-`));
   let durability: Durability;
   const argKey = randomBytes(32);
   let journals: Journal[] = [];
   if (kind === 'G0') durability = { kind: 'none', state: new MemoryStateStore() };
-  else if (kind === 'G2s') {
+  else if (kind === 'G2s' || kind === 'G2s-lazy') {
     const { journal, recovery } = Journal.open(join(dir, 'journal.log'), 'group');
     const shared = { journal, recovery };
     durability = { kind: 'shared', state: FileStateStore.open('', 'group', shared), evidence: EvidenceBuffer.open('', 'group', argKey, shared), journal };
@@ -121,6 +121,7 @@ async function makeGate(kind: 'G0' | 'G1' | 'G2' | 'G2s'): Promise<Harness> {
     roleFor: () => 'bench',
     durability,
     buildEvidenceInMemory: kind === 'G0',
+    lazyCompletion: kind === 'G2s-lazy',
     argKey,
   });
   // Seed one approved plan with a budget that never runs out during the benchmark.
@@ -139,8 +140,10 @@ async function makeGate(kind: 'G0' | 'G1' | 'G2' | 'G2s'): Promise<Harness> {
   };
 }
 
-const builders: Record<string, () => Promise<Harness>> = { B0: makeB0, B1: makeB1, G0: () => makeGate('G0'), G1: () => makeGate('G1'), G2: () => makeGate('G2'), G2s: () => makeGate('G2s') };
-const FSYNC_VARIANTS = new Set(['G1', 'G2', 'G2s']);
+const builders: Record<string, () => Promise<Harness>> = { B0: makeB0, B1: makeB1, G0: () => makeGate('G0'), G1: () => makeGate('G1'), G2: () => makeGate('G2'), G2s: () => makeGate('G2s'), 'G2s-lazy': () => makeGate('G2s-lazy') };
+const FSYNC_VARIANTS = new Set(['G1', 'G2', 'G2s', 'G2s-lazy']);
+// 'G2s-lazy' is a supplementary design measured alongside the pre-registered variants; it is not used in the acceptance lines.
+const VARIANTS = ['B0', 'B1', 'G0', 'G1', 'G2', 'G2s', 'G2s-lazy'];
 
 // ── closed-loop runner ───────────────────────────────────────────────────────
 async function closedLoop(fn: CallFn, conc: number, warm: number, measured: number) {
@@ -206,7 +209,7 @@ console.error('ES256 verify ms', jwtVerify);
 const runs: any[] = [];
 for (let rep = 0; rep < REPS; rep++) {
   for (const conc of CONC) {
-    for (const v of ['B0', 'B1', 'G0', 'G1', 'G2', 'G2s']) {
+    for (const v of VARIANTS) {
       const h = await builders[v]!();
       const measured = FSYNC_VARIANTS.has(v) ? MEASURED_FSYNC : MEASURED;
       const r = await closedLoop(h.call, conc, WARM, measured);
@@ -230,7 +233,7 @@ const fsyncP99 = median([...fsyncRefStart, ...fsyncRefEnd]);
 
 // ── cell summary and acceptance (section 4.6) ────────────────────────────────
 const cells: Record<string, any> = {};
-for (const v of ['B0', 'B1', 'G0', 'G1', 'G2', 'G2s']) for (const conc of CONC) {
+for (const v of VARIANTS) for (const conc of CONC) {
   const rs = runs.filter((r) => r.workload === 'W1' && r.variant === v && r.conc === conc);
   const p99s = rs.map((r) => r.p99);
   cells[`${v}@${conc}`] = { variant: v, conc, p99Median: median(p99s), p99Min: Math.min(...p99s), p99Max: Math.max(...p99s), p50Median: median(rs.map((r) => r.p50)), throughputMedian: median(rs.map((r) => r.throughputPerSec)), recordsPerFsyncMedian: rs[0]?.recordsPerFsync !== undefined ? median(rs.map((r) => r.recordsPerFsync ?? 0)) : undefined };
@@ -242,7 +245,7 @@ const acceptance = CONC.includes(32) ? {
   fsyncP99Ms: fsyncP99,
   line1_nonDurable: { addedP99AtN1: added('G0', 1), limitN1: 1, addedP99AtN32: added('G0', 32), limitN32: 2, pass: added('G0', 1) <= 1 && added('G0', 32) <= 2 },
   line2_durable: { best: bestDurable(32), addedP99AtN32: added(bestDurable(32), 32), limit: r3(2 * fsyncP99 + 2), pass: added(bestDurable(32), 32) <= 2 * fsyncP99 + 2 },
-  addedP99VsB1: Object.fromEntries(['B0', 'G0', 'G1', 'G2', 'G2s'].map((v) => [v, Object.fromEntries(CONC.map((c) => [c, added(v, c)]))])),
+  addedP99VsB1: Object.fromEntries(['B0', 'G0', 'G1', 'G2', 'G2s', 'G2s-lazy'].map((v) => [v, Object.fromEntries(CONC.map((c) => [c, added(v, c)]))])),
 } : null;
 
 const out = { session: { ...session, finishedAt: new Date().toISOString() }, fsyncReference: { p99StartMs: fsyncRefStart, p99EndMs: fsyncRefEnd, medianP99Ms: fsyncP99 }, es256VerifyMs: jwtVerify, cells, acceptance, runs };
