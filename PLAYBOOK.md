@@ -51,7 +51,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 **Priority:** P0
 **Plan:** `.planning/ROADMAP-v2-DRAFT.md`
 **Harness:** GSD v2
-**Status:** Board gate passed 2026-11-30 except the PR #2 merge. A1 open as PR #3. A3 open as draft PR #4: done apart from the audit decision, the harness rerun and the publish checkpoint. A4 (Phase 16 spike) started 2026-11-30. A2 waits on the board to merge PR #2.
+**Status:** Board gate passed 2026-11-30 except the PR #2 merge. A1 open as PR #3. A3 open as draft PR #4: done apart from the audit decision, the harness rerun and the publish checkpoint. A4 open as draft PR #5 (2026-12-01): spike report, threat model and ADR-001 to ADR-004 (Proposed). It waits on the board's Claude Desktop and Cursor runs, then ADR acceptance; QA verification is running. A2 waits on the board to merge PR #2.
 **Timebox:** 10 working days from the board gate (2026-11-30) to accepted ADRs, so by 2026-12-14. A2 and the 1.1.1 npm publish run on their own schedule and don't count toward it.
 **Public repo rule:** MCPack is public, including `.planning/`. Only MCPack's own code, interfaces and releases go in this repo. Before any push, the CTO runs the private-content check against a term list kept outside this repo.
 
