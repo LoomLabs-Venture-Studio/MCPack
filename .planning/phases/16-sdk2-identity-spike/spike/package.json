@@ -9,6 +9,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p .",
+    "check-contracts": "node check-contracts.ts",
+    "smoke": "node smoke-gate.ts",
     "q01": "node q01-session-id.ts",
     "q02": "node q02-auth-flow.ts",
     "q03": "node q03-engine-hoist.ts",
