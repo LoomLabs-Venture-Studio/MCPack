@@ -1,6 +1,6 @@
 # Phase 16 spike report: SDK 2.x and identity
 
-**Status:** Complete except the runs that need the board's machine: Claude Desktop and Cursor for Q5 and Q8, and OAuth renewal on real clients. The status of each item is in §4.
+**Status:** Complete except the runs that need the board's machine: Claude Desktop and Cursor for Q5 and Q8, and OAuth renewal on real clients. The status of each item is in §4. Revised 2026-12-01 after the QA review; §5 maps every finding to where it is addressed.
 **Dates:** 2026-11-30 to 2026-12-01
 **Branch:** `spike/phase-16`, from `planning/v2-roadmap`
 **Harness:** GSD `/gsd-spike`. Per the CTO brief, the outputs live in this phase folder instead of `.planning/spikes/`, and commits use `docs(16)` and `spike(16)`. The roadmap's 11 questions served as the spike decomposition. No milestone was regenerated.
@@ -18,21 +18,21 @@
 | 2 | How does a verified token reach the handler? | `verifyBearerToken` / `requireBearerAuth` → `req.auth` → `toNodeHandler(createMcpHandler(f))` → `ctx.http.authInfo` (and the factory's `authInfo`). The SDK passes it through and never verifies it. Works for both eras. | High (runtime test, 14 cases) | `q02-auth-flow.ts` |
 | 3 | Engine once vs a factory per request | Build the engine once and have the factory close over it. The factory costs about 1 µs per request. An engine inside the factory either silently never gets its semantic index, or costs about 2.4 s per request. | High (runtime test) | `q03-engine-hoist.ts` |
 | 4 | Can holds use MRTR? | **Not as the baseline.** State-only MRTR gives up after about 2.5 s in the reference client, and 2025-era clients can't elicit. Use **handle-and-poll** (`hold_id`) as the baseline, with MRTR plus elicitation optional for 2026-07-28 clients. | High (runtime test, reference client). MRTR on real clients: untested | `q04-mrtr-hold.ts` |
-| 5 | Which clients support 2026-07-28, and does D4 hold? | **Claude Code 2.1.333 speaks 2026-07-28 on stdio and HTTP, but on the pre-registered surface it fails the gated-call step,** because it only lets the model call tools listed in `tools/list`. With a listed `call_tool` meta-tool it passes 6 of 6 runs. Claude Desktop and Cursor: **awaiting board run.** OAuth renewal: harness built and passes with the SDK client; real clients awaiting the board. | High for Claude Code; Desktop and Cursor not observed | `clients/claude-code-driver.ts`, `results/claude-code-d4.jsonl` |
+| 5 | Which clients support 2026-07-28, and does D4 hold? | **Claude Code 2.1.333 speaks 2026-07-28 on stdio and HTTP, but on the pre-registered surface it fails the gated-call step,** because it only lets the model call tools listed in `tools/list`. With a listed `call_tool` meta-tool it passes 6 of 6 runs (labelled variant; S1 scored more loosely than pre-registered; 2 harness-invalid runs excluded; see §3). Claude Desktop and Cursor: **awaiting board run.** OAuth renewal: harness built and passes with the SDK client; real clients awaiting the board. | High for Claude Code; Desktop and Cursor not observed | `clients/claude-code-driver.ts`, `results/claude-code-d4.jsonl` |
 | 6 | Cost of wrap mode on v2 | Latency is negligible: wrap through the private map and an in-process proxy using public APIs both measure p99 ≈ 0.03 ms, against 0.036 ms direct. The cost is depending on a private API (`_requestHandlers` in the unpublished `core-internal`). Recommendation: implement "wrap" as an in-process proxy. | High | `q06-wrap-cost.ts` |
 | 7 | Does the gate still see every call in the code-execution pattern? | **Yes:** 18 of 18 code-issued calls were decided by the gate, and 15 parallel refunds against a 10-call plan produced 10 effects. It doesn't see transformations inside the sandbox, or direct network access from the sandbox. | High (emulated pattern) | `q07-code-exec.ts` |
-| 8 | Do agents call `declare_intent` and retry? | **Claude Code: 10 of 10** (refusal → declare → retry, 2 calls, 1 effect each) on the `call_tool` surface with no plan hint. With the hint, it declared up front in 10 of 10. **Second client: awaiting board run.** | High for Claude Code; threshold needs 2 clients | `results/claude-code-q8*.jsonl` |
+| 8 | Do agents call `declare_intent` and retry? | **As pre-registered, Claude Code fails:** 0 of 1 on the pre-registered surface (it can't call unlisted tools), and 0 of 10 by definition with the plan hint, because it declared up front every time. **Labelled re-run** (`call_tool` surface, no hint): 10 of 10 (refusal → declare → retry, 2 calls, 1 effect each). **Second client: awaiting board run.** | High for Claude Code; Q8 needs 2 clients | `results/claude-code-q8*.jsonl` |
 | 9 | Plan binding with concurrent plans | **An explicit `plan_handle` argument on each gated call, bound to the principal.** One active plan per principal misattributes calls or widens the plan. | High (runtime test) | `q09-plan-binding.ts` |
-| 10 | Latency budget | v1.1 baseline W1 p99: 0.047 ms at N=1, 2.13 ms at N=32. The gate CPU path adds +0.016 / +0.23 ms (**passes**). The durable path (one shared journal, `F_FULLFSYNC` p99 5.94 ms) adds +27.8 ms at N=32, **missing** the pre-registered 13.9 ms line; deferring completion records gets +17.4 ms. **Proposed budget: 1 ms + 2 × fsync_p99** (12.9 ms here), and Phases 18 and 19 must make design changes to meet it. | High for this machine; Linux not measured | `bench/latency-bench.ts`, `results/q10-latency*.json`, `q10-durability.json` |
-| 11 | Threat model | Written before ADR-003 and ADR-004: 42 threats (30 backed by a spike test, 4 partially), 11 requirements, and residual risks. | Medium (design review; tested where marked) | `16-THREAT-MODEL.md` |
+| 10 | Latency budget | v1.1 baseline W1 p99: 0.047 ms at N=1, 2.13 ms at N=32. The gate CPU path adds +0.016 / +0.23 ms (**passes**). The durable path (one shared journal, `F_FULLFSYNC` p99 5.94 ms) adds +27.8 ms at N=32, **missing** the pre-registered 13.9 ms line; deferring completion records gets +17.4 ms. **Proposed budget: 1 ms + 2 × fsync_p99** (12.9 ms here), and Phases 18 and 19 must make design changes to meet it. | High for this machine. The SDK 2.x variants ran on the 2025-era path (F-7). Deferred completion as prototyped breaks the chain (F-4). Linux not measured. | `bench/latency-bench.ts`, `results/q10-latency*.json`, `q10-durability.json` |
+| 11 | Threat model | Written before ADR-003 and ADR-004. After the QA review: 44 threats, of which **17 are tested**, 6 partial, 9 contradicted by QA repros, 4 code references only and 8 design. 18 requirements. | Medium (design review; labels corrected after QA) | `16-THREAT-MODEL.md` |
 
 ### Headline findings
 
 1. **Clients may not let the model call tools that `search_tools` discovers.** Claude Code 2.1.333 exposes only the tools in `tools/list`. Its own `ToolSearch` found nothing for `refund_payment`, so the agent stopped. This affects v1.1's discovery model as well as v2 (§2.5). Two fixes are compatible with 2026-07-28:
-   - (a) a listed `call_tool` meta-tool. Tested; passes 6 of 6 D4 runs and 10 of 10 Q8 trials.
-   - (b) listing each principal's role-visible tools in `tools/list`. SEP-2567 allows lists to vary "by the authorization presented on the request". This leans on the client's own deferred loading for token savings. Exploratory check: 1 of 1 D4 run and 3 of 3 no-hint Q8 trials pass on Claude Code.
+   - (a) a listed `call_tool` meta-tool. Tested on one client and one model: 6 of 6 D4 runs, and 10 of 10 Q8 trials as a labelled no-hint re-run.
+   - (b) listing each principal's role-visible tools in `tools/list`. SEP-2567 allows lists to vary "by the authorization presented on the request". This leans on the client's own deferred loading for token savings. Exploratory check on Claude Code: 1 of 1 D4 run, and 3 of 3 no-hint Q8 trials (2 of 3 under a strict reading, because trial 32 declared before the refusal).
 2. **SDK 2.x serves 2025-era clients through its stateless fallback, and every gate mechanism works there.** Handles are tool arguments, holds use poll, and tokens are bearer tokens. The scripted D4 scenario passes S1, S3 and S4 with SDK 2.x in legacy mode and with SDK 1.27.1, on stdio and HTTP (`smoke-gate.json`). D4's fallback choice (a), "ship on SDK 2.x anyway", therefore doesn't strand 2025-era clients (ADR-002).
-3. **The durable write path dominates gate latency on this machine.** Node's `fsync` is `F_FULLFSYNC` on macOS: 3.0 ms p50 and 5.9–7.5 ms p99, against 0.04 ms for plain `fsync(2)`. One shared journal for state and evidence, plus group commit, is the design to build (§2.10).
+3. **The durable write path dominates gate latency on this machine.** Node's `fsync` is `F_FULLFSYNC` on macOS. The committed raw probe shows p50 3.9 ms and p99 6.4 ms; the benchmark's reference p99 was 5.94 ms. Plain `fsync(2)` measured 0.019 ms p50 and 0.040 ms p99, but doesn't flush the drive cache (`results/fsync-*.txt`). One shared journal for state and evidence, plus group commit, is the design to build (§2.10).
 4. **The v1.1 session bug reproduces on SDK 2:** two 2026-07-28 clients share `'__stdio__'`, and client B is told `{loaded:true}` for a schema it never received (`q03`).
 
 ---
@@ -201,7 +201,10 @@ The threshold of "2 of 3" is therefore unlikely to be met as written. ADR-002 tr
 | Per-principal list surface, no plan hint (exploratory) | 3 | 3 of 3 | 3 of 3 | 2, 1, 2 |
 
 - The first scorer looked for the outer tool name (`call_tool`) and mislabelled the hint trials as "never called refund_payment". `clients/score-q8.ts` replaces it and reads the gate's per-inner-tool decisions. Both the original and the re-scored lines are kept (`claude-code-q8.jsonl`, `claude-code-q8.rescored.jsonl`).
-- **Q8 status:** Claude Code passes on the `call_tool` surface. A second client is required, and Claude Desktop and Cursor are **awaiting the board's run.**
+- **Q8 status:**
+  - **As pre-registered, Claude Code fails Q8:** 0 of 1 on the pre-registered surface, and 0 of 10 by definition with the hint.
+  - The no-hint 10 of 10 is a labelled re-run on a changed surface, under the thresholds' change rule.
+  - Q8 needs two clients; Claude Desktop and Cursor are **awaiting the board's run.**
 
 **Confidence:** high for Claude Code with this model. Other models and clients are unknown.
 
@@ -291,15 +294,30 @@ Line 1 overall: PASS. Line 2: MISS.
 
 Supplementary (not pre-registered): G2s-lazy added p99: N=1 8.382 ms, N=8 11.198 ms, N=32 17.359 ms, N=128 10.112 ms.
 
-**Answer.** The decision logic costs almost nothing: +0.016 ms p99 at N=1 and +0.23 ms at N=32 against bare SDK 2.4.0, which is cheaper than v1.1 on SDK 1.27.1. The durable write dominates, because macOS `F_FULLFSYNC` p99 is 5.94 ms. The shared journal beats two files by about 2×. The prototype **misses** pre-registered line 2 at N=32 (+27.8 ms against a 13.9 ms limit). Deferring completion records (supplementary) gives +17.4 ms at N=32 and meets the limit at N=1, 8 and 128.
+**Limits of this result** (QA review; details in ADR-002 §3):
+- **F-7:** every SDK 2.x variant ran on the **2025-era path**. The bench's pin to 2026-07-28 silently fell back, because a directly connected `Server` over `InMemoryTransport` doesn't offer 2026-07-28. Line 1 and the CPU term must be re-measured on 2026-07-28 with `createMcpHandler`; line 2 is fsync-dominated and unaffected.
+- **F-15:** quick runs are unstable on line 2. QA's four quick reruns split 2 pass and 2 miss; the full run misses in all 5 reps.
+- **F-4:** the G2s-lazy implementation writes deferred records out of order and breaks the evidence chain, so its numbers are indicative only.
+- **L-7:** adding ES256 to the CPU term, and the rounding steps, were chosen when the summarizer was written (verdict-neutral; the cap binds).
+- **L-8:** the quick run that first motivated G2s-lazy wasn't kept.
+- **L-9:** the scratch path in both committed latency JSONs was redacted by hand after generation; the bench now never writes absolute paths.
+
+**Answer.** The decision logic costs almost nothing: +0.016 ms p99 at N=1 and +0.23 ms at N=32 against bare SDK 2.4.0, which is cheaper than v1.1 on SDK 1.27.1. The durable write dominates, because macOS `F_FULLFSYNC` p99 is 5.94 ms. The shared journal beats two files by about 2×. The prototype **misses** pre-registered line 2 at N=32 (+27.8 ms against a 13.9 ms limit). Deferring completion records (supplementary) gave +17.4 ms at N=32, but its implementation broke the chain (F-4), so the ordered form has to be re-measured.
 
 The proposed budget, by the pre-registered rule, is **1 ms + 2 × fsync_p99** (12.9 ms on this machine), with the design changes in ADR-002 §3 required to meet it. Linux CI re-baselines in fsync units. **Confidence:** high for this machine; Linux storage has not been measured.
 
 ### 2.11 Q11: threat model
 
-`16-THREAT-MODEL.md` covers assets, actors, trust boundaries, 42 threats (identity, plans, approvals, evidence, protocol) with mitigations, requirements R-1 to R-11 for the ADRs, and the residual risks. A spike test backs 30 of the threats and partially backs 4 more; 8 are design-only or out of scope. The two gaps the threat model found in the prototype are now Phase 18 and 19 requirements:
-- mid-file journal corruption is truncated when it should stop startup (TM-41)
-- duplicate JSON keys can't be detected after parsing (TM-17)
+`16-THREAT-MODEL.md` covers assets, actors, trust boundaries, 44 threats with mitigations, requirements R-1 to R-18 for the ADRs, and the residual risks.
+
+**The QA review found the original "30 tested" overstated (F-9).** After relabelling:
+- 17 tested
+- 6 partial
+- 9 contradicted by QA repros: the lock, short writes, mid-file corruption, used approvals, hold release, journal size, and unkeyed hashes
+- 4 code references only
+- 8 design or out of scope
+
+The ADRs now state the correct design and the test Phases 17–19 must pass for each contradicted entry.
 
 **Confidence:** medium. It is a design review, and Phase 22 audits it.
 
@@ -318,7 +336,14 @@ The proposed budget, by the pre-registered rule, is **1 ms + 2 × fsync_p99** (1
 | zsh loop didn't split arguments | 5 runs never started (no results written) | Rerun with explicit arguments |
 | Q8 scorer used the outer tool name | Hint trials mislabelled | `score-q8.ts`; re-scored lines kept next to the originals |
 | Exploratory per-principal `tools/list` runs (1 D4 run, 3 Q8 trials) added after the benchmark | Not pre-registered as a surface | Labelled `-list` in the results; reported separately |
-| Supplementary latency variant `G2s-lazy` added after a quick run showed about two fsync waits at N = 1 | Not pre-registered | Reported separately; not used in the acceptance lines |
+| Supplementary latency variant `G2s-lazy` added after a quick run showed about two fsync waits at N = 1 | Not pre-registered. Its implementation breaks the evidence chain (QA F-4). The quick run that motivated it wasn't kept (L-8) | Reported separately; not used in the acceptance lines; indicative only |
+| **D4 S1 scored more loosely than pre-registered** (QA L-1) | `claude-code-driver.ts` and `score-d4.ts` check only that `tools/list` and `search_tools` were called. Thresholds §2.2 requires the list to be **exactly** `search_tools` and `declare_intent`, and the full `refund_payment` schema to be returned. By the literal definition, S1 can never pass on the `call_tool` variant (3 tools listed). `smoke-gate.ts` scores S1 strictly | The pre-registered-surface verdict is unaffected (S3 and S4 fail regardless). The variant's S1 pass is under the looser reading |
+| **Early-stop rule applied to a capability failure** (QA L-2) | The pre-registered surface got 1 D4 run per transport (3 required) and 1 Q8 trial (10 required). The early-stop rule (thresholds §2.2) covers only protocol failures (can't connect, no 2026-07-28 envelope); this was a client-capability failure | Deterministic outcome, so the verdict doesn't change, but the rule was stretched |
+| **Exploratory Q8 trial 32 counted as a pass** (QA L-4) | `score-q8.ts` doesn't require `declare_intent` to come after the refusal. List-surface trial 32 has `declare_intent` **before** the refusal (`proactivePlan: true`, 1 call) | Exploratory data only. Under a strict reading the list surface's Q8 is 2 of 3 |
+| **Invalid-run exclusions had no pre-registered rule** (QA L-3) | The two excluded `call_tool` stdio runs favour the variant: counting the first three stdio runs as they were would give 1 of 3, a fail. Raw run directories aren't committed | The pre-registered verdict is unaffected; the variant's stdio pass depends on the exclusions |
+| **Latency SDK 2.x variants on the 2025-era path** (QA F-7) | The bench's 2026-07-28 pin silently fell back | Disclosed in §2.10 and ADR-002 §3; re-measure in Phase 17 |
+| **Per-run result lines lack the server SDK version and OS** (QA L-15) | Thresholds §1.1 asks for them per run. They are in each run's server log `start` event (`sdkServer`) under `runs/`, which is not committed | Stated here: server SDK 2.4.0, `@modelcontextprotocol/node` 2.1.2, macOS 26.2 (25C56) for every run |
+| **Latency JSON scratch path redacted by hand** (QA L-9) | `bench/latency-bench.ts` wrote the absolute path; the two committed JSONs were edited after generation | The bench now never writes absolute paths (`acca5fd`) |
 
 ## 4. What is not done, and exactly what remains
 
@@ -330,4 +355,40 @@ The proposed budget, by the pre-registered rule, is **1 ms + 2 × fsync_p99** (1
 | Q5 OAuth token renewal | **Harness built and checked with the SDK 2.4.0 client** (`results/q05-oauth-renewal-sdk.json`: register → authorize (PKCE S256, `iss` returned) → token → expired → refresh → call succeeds, one authorize). **Real clients: awaiting board run.** | Runbook §3: one run per client. Claude Code was not run, because its sign-in opens a browser on the host. |
 | MRTR (M-A) on real clients | Optional, not run | Runbook §1 optional step (`--hold-mode mrtr`) |
 | Per-principal `tools/list` (alternative to `call_tool`) | **Exploratory check done**: Claude Code D4 1 of 1 (stdio), Q8 no-hint 3 of 3 (`results/claude-code-*.jsonl`, labels `-list`) | Decide the default surface in Phase 17. The open question is token cost for clients without their own deferred tool loading. |
-| Compaction, mid-file corruption stopping startup, duplicate-key detection | Design only | Phase 18 and 19 requirements |
+| Prototype defects found by QA (F-1 to F-6, F-10, F-12, F-13, L-5, L-12, L-13) | **Not fixed** in the prototype, by design: the prototype is throwaway, and the ADRs specify the correct design | Phases 17–19 build to the ADRs and must pass ADR-001 §7, ADR-002 §3 and ADR-003 §5 and §5a tests |
+| Compaction, torn-tail definition, duplicate-key detection, field-size caps | Design (ADR-001 §4.5–§4.6) | Before the first gated release |
+
+## 5. QA review (2026-12-01) and where each finding is addressed
+
+QA's verdict: **pass with issues.** The data is honest and reproduces, but several ADR and threat-model statements claimed more than the spike tested, and ADR-001 did not meet D8. The revision changes documents, not results. No real client was rerun. The prototype is not fixed, by design; the ADRs specify the correct design and the tests Phases 17–19 must pass. The one code change is the latency bench's path handling (L-9).
+
+| Finding | Where it is addressed |
+|---|---|
+| F-1 Lock admits two writers; wrong across pid namespaces | ADR-001 §4.3 (OS advisory lock plus fencing epoch), §6, §7 T-L1–T-L4; `spike/q10-lock-probe.ts`; TM-46 |
+| F-2 Short write acknowledged as durable; the fail-closed test only sets a flag | ADR-001 §4.4, §7 T-D1/T-D2; ADR-002 §3 (D9 link); TM-40, TM-45 |
+| F-3 Mid-file corruption truncated: double spend, approval reuse | ADR-001 §4.5 (torn-tail definition, refusal, quarantine, `gap` record, checkpoint check), §7 T-C1–T-C4; TM-41 |
+| F-4 Deferred completion breaks the evidence chain | ADR-002 §3 step 1 (ordered queue, chain test); ADR-001 §4.4 |
+| F-5 Hold path bypasses plan expiry, handle and isolation | ADR-003 §5 (R-15, tests H-1–H-7); ADR-004 `Hold.planId`; TM-38 |
+| F-6 2 GiB ceiling; unbounded caller strings | ADR-001 §4.5–§4.6, §7 T-S1/T-S2; ADR-004 `PERSISTED_LIMITS`; TM-49 |
+| F-7 Latency SDK 2.x variants on the 2025-era path | ADR-002 §3 limits; report §2.10, §3 |
+| F-8 Used approvals across a restart untested | ADR-001 §7 T-R1; ADR-003 §5 H-6 and Consequences; TM-15, TM-31, TM-32 |
+| F-9 "30 tested" overstated | Threat model §2 labels and §2.6 (now 17); report §1 row 11, §2.11 |
+| F-10 Prototype keys bypass the unknown-key check | ADR-003 §5a; ADR-004 `FORBIDDEN_ARG_KEYS`; TM-17 |
+| F-11 Q8 and D4 framing leans toward the variant | ADR-002 §1 board-decision box; ADR-003 Q8 status; report §1 row 8, §2.8 |
+| F-12 State records outside the chain | ADR-001 §4.4 (one chain over all records), §7 T-I1; TM-42 |
+| F-13 Unkeyed content hashes in the shared journal | ADR-001 §4.4; ADR-004 `Hold.contentHash`; TM-43 |
+| F-14 Open board decisions embedded in the ADRs | ADR-001 §8, ADR-002 §4, ADR-003 and ADR-004 "Open decisions" |
+| F-15 Line 2 can't be checked with a short run | ADR-002 §3 (CI uses full-length cells and a 1,000-sample fsync reference); report §2.10 |
+| F-16 Duplicate JSON keys | ADR-001 §4.5 (journal records), ADR-003 §5a (requests), ADR-001 §7 T-K1; TM-17 |
+| L-1, L-2, L-3, L-4 Scoring deviations | Report §3 |
+| L-5 Hold IDs about 44 bits | ADR-001 §2, §6; TM-07 |
+| L-6 fsync figures | ADR-001 §4.2; report headline 3 |
+| L-7 Budget-rule details not pre-registered | ADR-002 §3; report §2.10 |
+| L-8 Quick run behind G2s-lazy not kept | ADR-002 §3; report §2.10, §3 |
+| L-9 Absolute path written by the bench | `bench/latency-bench.ts` (commit `acca5fd`); ADR-002 §3; report §3 |
+| L-10 Contracts type-checked, not exercised | ADR-004 header |
+| L-11 Durability wording inconsistent between ADR-001 and ADR-004 | ADR-001 §4.1; ADR-004 decision 8 |
+| L-12 Malformed approve URL kills the test server | Test-harness defect, not fixed (§4); not part of the design |
+| L-13 Plan hold approved after plan expiry; no reconcile path or handler timeout | ADR-003 §5; TM-14 |
+| L-14 Personal data in logs and evidence | ADR-001 §4.4; ADR-004 `EvidenceRecord.principalKey`; TM-43. The test server's fixture log stays local and uncommitted |
+| L-15 Per-run lines lack the server SDK version and OS | Report §3 |

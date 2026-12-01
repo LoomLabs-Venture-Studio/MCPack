@@ -18,7 +18,8 @@ npm ci --ignore-scripts
 | `q06-wrap-cost.ts` | Q6 | Wrap through the private handler map compared with an in-process proxy | `results/q06-wrap-cost.json` |
 | `q07-code-exec.ts` | Q7 | Code-execution pattern: sandboxed code calls tools through the gate | `results/q07-code-exec.json` |
 | `q09-plan-binding.ts` | Q9 | Explicit and implicit plan binding; 100 concurrent calls against a budget of 10 | `results/q09-plan-binding.json` |
-| `q10-durability.ts` | Q10/D8 | `kill -9`, lock, torn tail, corruption, disk failure | `results/q10-durability.json` |
+| `q10-durability.ts` | Q10/D8 | `kill -9`, lock, torn tail, corruption, disk failure (a simulated failure flag only; real short writes are QA finding F-2) | `results/q10-durability.json` |
+| `q10-lock-probe.ts` | D8 | Single-writer race: prototype pid lock file vs an OS advisory lock through `node:sqlite` (added after QA F-1) | `results/q10-lock-probe.json` |
 | `bench/latency-bench.ts` | Q10 | Pre-registered latency benchmark (16-THRESHOLDS.md §4) | `results/q10-latency.json` |
 | `bench/fsync-raw.c`, `bench/fsync-node.ts` | Q10 | Raw `fsync` / `F_FULLFSYNC` / `F_BARRIERFSYNC` compared with Node | `results/fsync-*.txt` |
 | `smoke-gate.ts` | Q5 | Scripted D4 scenario with SDK clients (2026-07-28 and 2025-era) | `results/smoke-gate.json` |
