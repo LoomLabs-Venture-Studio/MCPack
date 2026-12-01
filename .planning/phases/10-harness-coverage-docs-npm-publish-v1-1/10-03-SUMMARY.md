@@ -68,14 +68,22 @@ Both packages published to npm registry, `latest` tag, board-approved. Phase 10 
 | 3 adapter-isolation (REVISED `--exclude-dir=harness`) | ✅ PASS | Zero matches in `src/ test/ --exclude-dir=harness` |
 | 4 baseline tests byte-identical | ✅ PASS | All 11 protected test files byte-identical |
 | 5 wire-protocol exposure ban | ✅ PASS | Zero `setRequestHandler.*[Aa]nalytics` matches in src/ |
-| 6 PRD numerical targets | ✅ PASS | All 4 sub-checks below |
+| 6 PRD numerical targets | ⚠ 6a PENDING RERUN | 6b–6d PASS; 6a withdrawn 2026-11-30 (see erratum below) |
 | 7 registry resolution proof | ✅ PASS | Gate 7 smoke test exit 0 for both paths |
 
-### Gate 6 sub-check details (FINAL — no longer DEFERRED)
+### Gate 6 sub-check details
+
+> **ERRATUM — 2026-11-30 (v1.1.1 H1).** The 6a figure of 89.8% is withdrawn.
+> The harness reused one session for all five hybrid queries, so later queries
+> got `{loaded: true}` with no schema for tools an earlier query had returned,
+> and those tools added no characters. Only query 1 ran cold (86.8%, query 1
+> alone, not the aggregate). v1.1.1 runs each query in a fresh session; the
+> measured five-query cold-session aggregate is **pending a harness rerun**.
+> Rerun command: `v1.1-release-report.md` § Gate 6a.
 
 | Sub-check | Threshold | Measured | Margin |
 |-----------|-----------|----------|--------|
-| 6a Stripe token reduction (hybrid) | ≥80.7% | **89.8%** | +9.1pp |
+| 6a Stripe token reduction (hybrid) | ≥80.7% | **Pending harness rerun** (89.8% withdrawn) | — |
 | 6b Intent benchmark recall@5 improvement | ≥15pp | **+37.5pp** | +22.5pp |
 | 6c search_tools p99 delta | ≤50ms | **3.057ms** | 16× headroom |
 | 6d Index build (50-tool MiniLM) | ≤5s | **216.6ms** | 23× headroom |
