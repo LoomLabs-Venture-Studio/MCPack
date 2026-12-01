@@ -22,14 +22,15 @@ import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync } fr
 import { join, resolve } from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { parseArgs } from 'node:util';
-import { createMcpHandler } from '@modelcontextprotocol/server';
+import { createMcpHandler, verifyBearerToken, bearerAuthChallengeResponse } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { Gate } from './gate.ts';
 import type { GateTool, HoldMode } from './gate.ts';
 import { Journal } from './journal.ts';
 import { FileStateStore } from './state-store.ts';
 import { EvidenceBuffer } from './evidence.ts';
-import { staticPrincipal } from './identity.ts';
+import { staticPrincipal, principalFromAuthInfo } from './identity.ts';
+import { createLocalAuth } from './local-as.ts';
 
 const { values } = parseArgs({ options: {
   transport: { type: 'string', default: 'stdio' },
@@ -40,6 +41,8 @@ const { values } = parseArgs({ options: {
   'static-principal-over-http': { type: 'boolean', default: false },
   surface: { type: 'string', default: 'v1' },
   'plan-hint': { type: 'string', default: 'on' },
+  auth: { type: 'string', default: 'static' },
+  'access-ttl': { type: 'string', default: '120' },
 } });
 
 const runDir = resolve(values['run-dir'] ?? join(new URL('..', import.meta.url).pathname, 'runs', new Date().toISOString().replace(/[:.]/g, '-')));
@@ -67,7 +70,15 @@ const tools: GateTool[] = [
   },
 ];
 
-const { journal, recovery } = Journal.open(join(runDir, 'journal.log'), 'group');
+let opened: ReturnType<typeof Journal.open>;
+try {
+  opened = Journal.open(join(runDir, 'journal.log'), 'group');
+} catch (err) {
+  log({ event: 'refused_start', reason: (err as Error).name, message: (err as Error).message });
+  console.error(`Refusing to start: ${(err as Error).message}`);
+  process.exit(3);
+}
+const { journal, recovery } = opened;
 const shared = { journal, recovery };
 const state = FileStateStore.open('', 'group', shared);
 const evidence = EvidenceBuffer.open('', 'group', randomBytes(32), shared);
@@ -119,21 +130,37 @@ if (values.transport === 'stdio') {
   const { serveStdio } = await import('@modelcontextprotocol/server/stdio');
   await serveStdio(gate.factory(() => operator) as any);
 } else {
-  if (!values['static-principal-over-http']) {
+  const useLocalAuth = values.auth === 'local';
+  if (!useLocalAuth && !values['static-principal-over-http']) {
     log({ event: 'refused_start', reason: 'static principal over HTTP needs --static-principal-over-http' });
-    console.error('Refusing to start: the static principal is not allowed over HTTP without --static-principal-over-http.');
+    console.error('Refusing to start: the static principal is not allowed over HTTP without --static-principal-over-http (or use --auth local).');
     process.exit(2);
   }
-  const handler = createMcpHandler(gate.factory(() => operator) as any);
+  const origin = `http://127.0.0.1:${values.port}`;
+  const resource = `${origin}/mcp`;
+  const auth = useLocalAuth ? createLocalAuth({ origin, resource, accessTtlSeconds: Number(values['access-ttl']), log }) : undefined;
+  const handler = createMcpHandler(gate.factory((ctx) => (useLocalAuth ? (ctx.http?.authInfo ? principalFromAuthInfo(ctx.http.authInfo) : null) : operator)) as any);
   const node = toNodeHandler(handler);
   const http = createServer(async (req: any, res: any) => {
+    if (auth && (await auth.handle(req, res))) return;
+    if (auth) {
+      try {
+        req.auth = await verifyBearerToken(req.headers.authorization, { verifier: auth.verifier, expectedResource: new URL(resource), resourceMetadataUrl: auth.metadataUrl });
+      } catch (err) {
+        log({ event: 'auth_refused', path: req.url, reason: (err as Error).message, hadToken: !!req.headers.authorization });
+        const r = bearerAuthChallengeResponse(err, { resourceMetadataUrl: auth.metadataUrl });
+        res.writeHead(r.status, Object.fromEntries(r.headers.entries()));
+        res.end(await r.text());
+        return;
+      }
+    }
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const raw = Buffer.concat(chunks).toString('utf8');
     let parsed: any;
     try { parsed = raw ? JSON.parse(raw) : undefined; } catch { parsed = undefined; }
     const msgs = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
-    log({ event: 'http', httpMethod: req.method, path: req.url, mcpProtocolVersionHeader: req.headers['mcp-protocol-version'] ?? null, mcpSessionIdHeader: req.headers['mcp-session-id'] ?? null, rpc: msgs.map((m: any) => ({ method: m.method ?? null, id: m.id ?? null, envelopeVersion: m.params?._meta?.['io.modelcontextprotocol/protocolVersion'] ?? null })) });
+    log({ event: 'http', httpMethod: req.method, path: req.url, tokenExp: req.auth?.expiresAt ?? null, mcpProtocolVersionHeader: req.headers['mcp-protocol-version'] ?? null, mcpSessionIdHeader: req.headers['mcp-session-id'] ?? null, rpc: msgs.map((m: any) => ({ method: m.method ?? null, id: m.id ?? null, envelopeVersion: m.params?._meta?.['io.modelcontextprotocol/protocolVersion'] ?? null })) });
     node(req, res, parsed);
   });
   http.listen(Number(values.port), '127.0.0.1', () => console.error(`MCPack Phase 16 test server on http://127.0.0.1:${values.port}/mcp (run dir ${runDir})`));
