@@ -141,7 +141,7 @@ Columns: **ID**, threat (STRIDE category), mitigation, evidence, and the phase t
 | R-6 | Holds use durable handles (`hold_id`) as the baseline. Approvals are single-use grants bound to the approver's identity, principal, tool, canonical argument hash, plan, policy hash and expiry. | TM-30–TM-37 | ADR-003, ADR-004 |
 | R-7 | Reserved gate arguments are namespaced, stripped before forwarding, and checked against tool schemas at startup. | TM-20 | ADR-004 |
 | R-8 | `Principal` carries issuer, subject, client ID, tenant, delegation chain and a stable budget key. Rolling caps can be keyed at user level. | TM-04, TM-06 | ADR-004 |
-| R-9 | Wire refusals are generic plus a `decisionId`. The only instructive refusal is `PLAN_REQUIRED`, and only for visible tools. | TM-19 | ADR-004 |
+| R-9 | Wire refusals are generic plus a `decisionId`. The only instructive refusal is `PLAN_REQUIRED`, and only for visible tools. (Amended after the spike: ADR-003 proposes, for board decision, a small fixed set of recovery hints for plan-check failures on the caller's own plan. Rule and score details stay off the wire.) | TM-19 | ADR-003, ADR-004 |
 | R-10 | An evidence record is durable before its decision takes effect. Arguments are keyed hashes. The chain plus checkpoints sit behind the `EvidenceSink` interface. | TM-40–TM-45 | ADR-004 |
 | R-11 | A listed `call_tool` meta-tool runs through the same pipeline as a direct call. | TM-21, TM-51 | ADR-002, ADR-004 |
 
