@@ -5,6 +5,23 @@ All notable changes to `@llvs/mcpack` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - Unreleased
+
+Hygiene patch. No runtime behavior changes: `src/` is unchanged, the peer range stays `@modelcontextprotocol/sdk ^1.0.0`, and no dependencies were added or changed. `@llvs/mcpack-embeddings` has no changes and stays at 1.1.0.
+
+### Fixed
+
+- **Stripe harness methodology (test tooling only).** The hybrid measurement in `test/harness/stripe-harness.ts` reused one session for all five queries, so schemas an earlier query had delivered came back as `{ loaded: true }` and were not counted in later queries. Each query now runs in its own fresh session (`test/harness/session-measure.ts`, covered by `test/harness-session.test.ts`). The 89.8% Stripe hybrid aggregate in the v1.1 release report came from the shared-session run and is withdrawn until the harness is rerun; 86.8% is query 1 alone, not the aggregate.
+
+### Added
+
+- **CI** (`.github/workflows/ci.yml`) on pull requests and pushes to `main`, Node 22, no secrets: `npm ci`, typecheck, tests with coverage, and `npm audit --audit-level=high`. Separate jobs run the suite against the SDK floor (1.0.0) and the latest 1.x, and cover `packages/mcpack-embeddings`.
+- **Coverage floor:** `npm run test:coverage` fails below 99% statement coverage (`vitest.config.ts` thresholds).
+
+### Documentation
+
+- **SDK compatibility note** in the README: tested floor 1.0.0; typecheck and all 239 tests pass against every stable `@modelcontextprotocol/sdk` 1.x release from 1.0.0 to 1.32.2 (78 versions).
+
 ## [1.1.0] - 2026-04-27
 
 ### Added
