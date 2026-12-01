@@ -1,0 +1,333 @@
+# Phase 16 spike report: SDK 2.x and identity
+
+**Status:** Complete except the runs that need the board's machine: Claude Desktop and Cursor for Q5 and Q8, and OAuth renewal on real clients. The status of each item is in §4.
+**Dates:** 2026-11-30 to 2026-12-01
+**Branch:** `spike/phase-16`, from `planning/v2-roadmap`
+**Harness:** GSD `/gsd-spike`. Per the CTO brief, the outputs live in this phase folder instead of `.planning/spikes/`, and commits use `docs(16)` and `spike(16)`. The roadmap's 11 questions served as the spike decomposition. No milestone was regenerated.
+**Pre-registration:** `16-THRESHOLDS.md` was committed first (`f4fd371`), before any client, agent or latency run.
+**Machine:** Apple M4 Pro, 12 cores, 24 GiB RAM, macOS 26.2 (25C56), internal APFS SSD, Node 22.23.3 (libuv 1.51.0)
+**SDK:** `@modelcontextprotocol/server` 2.4.0, `/client` 2.4.0, `/node` 2.1.2, `/core` 2.4.0 (spike lockfile). v1.1 baseline on `@modelcontextprotocol/sdk` 1.27.1.
+
+---
+
+## 1. Answers at a glance
+
+| # | Question | Answer | Confidence | Evidence |
+|---|---|---|---|---|
+| 1 | Does `ServerContext` keep a per-connection ID? | **No.** `ctx.sessionId` is `undefined` on 2026-07-28 over both HTTP and stdio. Only the 2025 sessionful transport has one. `{loaded:true}` survives only behind a principal-bound handle (ADR-001). | High (runtime test) | `spike/q01-session-id.ts` |
+| 2 | How does a verified token reach the handler? | `verifyBearerToken` / `requireBearerAuth` → `req.auth` → `toNodeHandler(createMcpHandler(f))` → `ctx.http.authInfo` (and the factory's `authInfo`). The SDK passes it through and never verifies it. Works for both eras. | High (runtime test, 14 cases) | `q02-auth-flow.ts` |
+| 3 | Engine once vs a factory per request | Build the engine once and have the factory close over it. The factory costs about 1 µs per request. An engine inside the factory either silently never gets its semantic index, or costs about 2.4 s per request. | High (runtime test) | `q03-engine-hoist.ts` |
+| 4 | Can holds use MRTR? | **Not as the baseline.** State-only MRTR gives up after about 2.5 s in the reference client, and 2025-era clients can't elicit. Use **handle-and-poll** (`hold_id`) as the baseline, with MRTR plus elicitation optional for 2026-07-28 clients. | High (runtime test, reference client). MRTR on real clients: untested | `q04-mrtr-hold.ts` |
+| 5 | Which clients support 2026-07-28, and does D4 hold? | **Claude Code 2.1.333 speaks 2026-07-28 on stdio and HTTP, but on the pre-registered surface it fails the gated-call step,** because it only lets the model call tools listed in `tools/list`. With a listed `call_tool` meta-tool it passes 6 of 6 runs. Claude Desktop and Cursor: **awaiting board run.** OAuth renewal: harness built and passes with the SDK client; real clients awaiting the board. | High for Claude Code; Desktop and Cursor not observed | `clients/claude-code-driver.ts`, `results/claude-code-d4.jsonl` |
+| 6 | Cost of wrap mode on v2 | Latency is negligible: wrap through the private map and an in-process proxy using public APIs both measure p99 ≈ 0.03 ms, against 0.036 ms direct. The cost is depending on a private API (`_requestHandlers` in the unpublished `core-internal`). Recommendation: implement "wrap" as an in-process proxy. | High | `q06-wrap-cost.ts` |
+| 7 | Does the gate still see every call in the code-execution pattern? | **Yes:** 18 of 18 code-issued calls were decided by the gate, and 15 parallel refunds against a 10-call plan produced 10 effects. It doesn't see transformations inside the sandbox, or direct network access from the sandbox. | High (emulated pattern) | `q07-code-exec.ts` |
+| 8 | Do agents call `declare_intent` and retry? | **Claude Code: 10 of 10** (refusal → declare → retry, 2 calls, 1 effect each) on the `call_tool` surface with no plan hint. With the hint, it declared up front in 10 of 10. **Second client: awaiting board run.** | High for Claude Code; threshold needs 2 clients | `results/claude-code-q8*.jsonl` |
+| 9 | Plan binding with concurrent plans | **An explicit `plan_handle` argument on each gated call, bound to the principal.** One active plan per principal misattributes calls or widens the plan. | High (runtime test) | `q09-plan-binding.ts` |
+| 10 | Latency budget | v1.1 baseline W1 p99: 0.047 ms at N=1, 2.13 ms at N=32. The gate CPU path adds +0.016 / +0.23 ms (**passes**). The durable path (one shared journal, `F_FULLFSYNC` p99 5.94 ms) adds +27.8 ms at N=32, **missing** the pre-registered 13.9 ms line; deferring completion records gets +17.4 ms. **Proposed budget: 1 ms + 2 × fsync_p99** (12.9 ms here), and Phases 18 and 19 must make design changes to meet it. | High for this machine; Linux not measured | `bench/latency-bench.ts`, `results/q10-latency*.json`, `q10-durability.json` |
+| 11 | Threat model | Written before ADR-003 and ADR-004: 42 threats (30 backed by a spike test, 4 partially), 11 requirements, and residual risks. | Medium (design review; tested where marked) | `16-THREAT-MODEL.md` |
+
+### Headline findings
+
+1. **Clients may not let the model call tools that `search_tools` discovers.** Claude Code 2.1.333 exposes only the tools in `tools/list`. Its own `ToolSearch` found nothing for `refund_payment`, so the agent stopped. This affects v1.1's discovery model as well as v2 (§2.5). Two fixes are compatible with 2026-07-28:
+   - (a) a listed `call_tool` meta-tool. Tested; passes 6 of 6 D4 runs and 10 of 10 Q8 trials.
+   - (b) listing each principal's role-visible tools in `tools/list`. SEP-2567 allows lists to vary "by the authorization presented on the request". This leans on the client's own deferred loading for token savings. Exploratory check: 1 of 1 D4 run and 3 of 3 no-hint Q8 trials pass on Claude Code.
+2. **SDK 2.x serves 2025-era clients through its stateless fallback, and every gate mechanism works there.** Handles are tool arguments, holds use poll, and tokens are bearer tokens. The scripted D4 scenario passes S1, S3 and S4 with SDK 2.x in legacy mode and with SDK 1.27.1, on stdio and HTTP (`smoke-gate.json`). D4's fallback choice (a), "ship on SDK 2.x anyway", therefore doesn't strand 2025-era clients (ADR-002).
+3. **The durable write path dominates gate latency on this machine.** Node's `fsync` is `F_FULLFSYNC` on macOS: 3.0 ms p50 and 5.9–7.5 ms p99, against 0.04 ms for plain `fsync(2)`. One shared journal for state and evidence, plus group commit, is the design to build (§2.10).
+4. **The v1.1 session bug reproduces on SDK 2:** two 2026-07-28 clients share `'__stdio__'`, and client B is told `{loaded:true}` for a schema it never received (`q03`).
+
+---
+
+## 2. Answers in detail
+
+### 2.1 Q1: per-connection identifier
+
+**Method.** A low-level SDK 2.4.0 `Server` records `ctx.sessionId`, the per-request envelope, HTTP header names and `authInfo` in its `tools/call` handler. It runs behind `createMcpHandler` (default `legacy: 'stateless'`), behind a 2025-style sessionful `NodeStreamableHTTPServerTransport`, and behind `serveStdio`. It is called by SDK 2.4.0 clients (pinned to 2026-07-28, auto-negotiating, and in the default legacy mode) and by an SDK 1.27.1 client.
+
+**Result** (`results/q01-session-id.json`):
+
+| Scenario | Era | Version | `ctx.sessionId` | `Mcp-Session-Id` |
+|---|---|---|---|---|
+| HTTP `createMcpHandler`, client A, 2026-07-28 | modern | 2026-07-28 | `null` | none |
+| HTTP `createMcpHandler`, client B, 2026-07-28 | modern | 2026-07-28 | `null` | none |
+| HTTP `createMcpHandler`, auto negotiation | modern | 2026-07-28 | `null` | none |
+| HTTP `createMcpHandler`, SDK 2.x default (legacy) | legacy | 2025-11-25 | `null` | none |
+| HTTP `createMcpHandler`, SDK 1.27.1 | legacy | 2025-11-25 | `null` | none |
+| HTTP legacy sessionful transport, SDK 2.x legacy | legacy | 2025-11-25 | UUID | same UUID |
+| HTTP legacy sessionful transport, 2026-07-28 client | rejected: "server did not offer pinned protocol version 2026-07-28 via server/discover" | | | |
+| stdio `serveStdio`, 2026-07-28 | modern | 2026-07-28 | `null` | n/a |
+| stdio `serveStdio`, legacy | legacy | n/a | `null` | n/a |
+
+The only caller-specific data on a 2026-07-28 request is the self-reported `io.modelcontextprotocol/clientInfo` and, when auth is on, `authInfo`. This matches the spec's Streamable HTTP rule for an `Mcp-Session-Id` on a request: "ignore it, and do not mint or echo session IDs".
+
+**Source.** SDK 2.4.0 `Protocol` builds the handler context with `sessionId: capturedTransport?.sessionId` (`@modelcontextprotocol/server` 2.4.0, bundled `src-*.mjs`). The per-request transport used for 2026-07-28 traffic carries no session ID.
+
+**Implication.** `{loaded:true}` elision can only be kept behind a server-minted session handle bound to the principal (SEP-2567), passed as a `search_tools` argument. ADR-001 makes it opt-in, with full schemas by default. **Confidence:** high.
+
+### 2.2 Q2: how a verified OAuth token reaches the handler
+
+**Method.** A local test issuer (`src/local-oauth.ts`) issues ES256 tokens; the keys are generated in memory and published as a local JWKS. A strict `OAuthTokenVerifier` (`JwksVerifier`) does `kid` lookup, the algorithm allowlist, issuer, expiry and not-before checks, and puts `aud` into `AuthInfo.resource`. The `node:http` edge calls `verifyBearerToken(header, {verifier, expectedResource, resourceMetadataUrl})` and sets `req.auth`. `toNodeHandler` forwards `req.auth` as the pass-through `authInfo`.
+
+**Result** (`results/q02-auth-flow.json`):
+
+| Case | Outcome |
+|---|---|
+| Two principals at once on one endpoint (alice via agent-A, bob via agent-B) | Distinct principals, distinct `budgetKey`s |
+| `act` delegation chain | Surfaces as `["svc:orchestrator", "svc:planner"]` |
+| Refreshed token for the same principal | Same `budgetKey` |
+| 2025-era client (SDK 2.x legacy mode, SDK 1.27.1) with a token | `authInfo` present; principal resolved |
+| No token, wrong audience, expired, `alg: none`, HS256 confusion, other issuer, retired key | 401 with `WWW-Authenticate: Bearer error="invalid_token" … resource_metadata="…"` |
+| Key rotation (new `kid`) | Fetched on demand, then accepted |
+
+The factory ran 16 times for about 10 client sessions, because each request builds a fresh server instance (Q3). The SDK docs state the pass-through explicitly: the "entry performs no token verification: `authInfo` given to `fetch` is passed through to handlers and the factory as-is". The `ctx.http.authInfo` usage is documented at <https://ts.sdk.modelcontextprotocol.io/v2/serving/authorization.html> (SDK v2 docs; quote via the research pass).
+
+**Implication.** D6 fits the SDK's own seams. Core maps `AuthInfo` to `Principal`, and the OIDC adapter supplies the `OAuthTokenVerifier`. The spec's rule against token passthrough ("MCP servers MUST NOT accept or transit any other tokens", <https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization>, via the research pass) becomes TM-02. **Confidence:** high.
+
+### 2.3 Q3: building the engine once under a per-request factory
+
+**Method.** The unmodified v1.1 engine (`dist/core.js`) runs inside SDK 2.4.0 servers behind `createMcpHandler`. A simulated semantic build of 1,210 ms stands in for the measured MiniLM figure.
+
+**Result** (`results/q03-engine-hoist.json`):
+
+| Measure | Value |
+|---|---|
+| v1.1 keyword engine build, 50 tools | p50 0.108 ms, p99 0.74 ms |
+| Per-request factory with the engine hoisted (new `Server` plus 2 handlers) | p50 0.001 ms, p99 0.007 ms |
+| Engine hoisted, 20 searches | p50 0.82 ms. The semantic build runs once, in the background. |
+| Engine inside the factory | Every request builds an engine. The semantic index is never ready, so ranking stays keyword-only, and analytics and session state reset on every request. |
+| Engine inside the factory, awaiting the build | p50 **2,434 ms per call**: a 2026-07-28 call makes 2 requests (`server/discover`, then `tools/call`), each paying 1.2 s |
+
+**Answer.** Build the engine, index, `StateStore` and evidence buffer once at module scope, and have the factory close over them. The SDK docs give the same advice ("create connection pools and caches once at module scope and close over them", <https://ts.sdk.modelcontextprotocol.io/v2/serving/http.html>, via the research pass). **Confidence:** high.
+
+### 2.4 Q4: approval holds and MRTR
+
+**Method.** A held refund is approved out of band 1.5 s after the hold, by a simulated approver. The client is the SDK 2.4.0 reference client.
+
+| Scenario | Outcome | Upstream effects | Server rounds |
+|---|---|---|---|
+| M-A1: MRTR, `requestState` only | Completed, but only because the approval arrived within about 1.5 s | 1 | 7 (paced about 260 ms apart) |
+| M-A2: MRTR plus elicitation; the client's user waits | Completed | 1 | 2 |
+| M-A3: MRTR plus elicitation; the client's user continues at once | `InputRequiredRoundsExceeded` after 10 rounds in 38 ms | 0 | 11 |
+| M-A4: forged `inputResponses` claiming approval | Ignored; rounds exhausted | 0 | 11 |
+| M-A5: tampered `requestState` | `Invalid or expired requestState` | 0 | 1 |
+| M-A6: alice's `requestState` replayed by bob | `Invalid or expired requestState` (principal binding) | 0 | 1 |
+| M-A7: 2025-era client on the stateless fallback | The legacy shim can't send `elicitation/create` ("per-request legacy serving cannot receive server-to-client requests") | 0 | 1 |
+| M-B: handle-and-poll, modern era | Held → early retry still held → retry after approval → refunded → replay refused → bob refused | 1 | 6 |
+| M-B: handle-and-poll, legacy era | Same as the modern era | 1 | 6 |
+
+**Sources.**
+- The reference client paces state-only rounds with `REQUEST_STATE_ONLY_LEG_PACING_MS = 250` (`@modelcontextprotocol/client` 2.4.0), with `maxRounds` defaulting to 10.
+- The spec gives no retry-after guidance: "If the `InputRequiredResult` does *not* contain the `inputRequests` field, the client **MAY** retry the original request immediately." It also warns that the anti-replay measures "do not by themselves guarantee single-use. Servers … **MUST** enforce that invariant server-side." (<https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr>, fetched 2026-12-01.)
+- Tasks have moved out of core into an extension (`io.modelcontextprotocol/tasks`). SDK 2.4.0's 2026-07-28 codec treats `tasks/get` as not present on that era, and has no Tasks runtime.
+
+**Answer.** Holds need their own handle-and-poll pattern. The durable `hold_id` is the source of truth, and approvals are single-use grants in the `StateStore`. MRTR plus elicitation is an optional enhancement for 2026-07-28 clients that declare elicitation, and its `requestState` carries only the `hold_id`. ADR-003 §5 has the details. **Confidence:** high for the protocol mechanics; real-client MRTR handling is untested (optional board step).
+
+### 2.5 Q5: client support and the D4 threshold
+
+**What the public record says** (fetched or verified 2026-12-01):
+- **Claude Code.** v2.1.292 (06 Oct): "Changed local (stdio) MCP server connections to negotiate protocol version 2026-07-28 by default on every install … `MCP_PROTOCOL_NEGOTIATION=legacy` opts out" (<https://github.com/anthropics/claude-code/releases/tag/v2.1.292>, verified). The docs describe OAuth with automatic token refresh and declare `elicitation: {form: {}, url: {}}` on 2026-07-28 connections (<https://code.claude.com/docs/en/mcp>, via the research pass).
+- **Claude Desktop.** Custom connectors connect "from Anthropic's cloud infrastructure, rather than from your local device … This is true across every Claude client, including claude.ai, Claude Desktop". They also need the "standard HTTPS port (443)". Local servers in `claude_desktop_config.json` "are a separate mechanism and do use your local network" (<https://support.claude.com/en/articles/11175166>, verified). The Desktop changelog shows no entry for 2026-07-28 (research pass, v4.4212.0–v7.37095.0).
+- **Cursor.** The changelog banner reads "Cursor is now Grok Build", latest entry Nov 6, 2026, with no mention of 2026-07-28 (<https://cursor.com/changelog>, verified). A forum thread (Sep 21, 2026, Cursor 3.21.16) says "Cursor's MCP client still performs the 2025-era handshake", and a reply says "No timeline at the moment!" (via the research pass, not re-verified).
+- **The SDK client defaults to the 2025 era.** `versionNegotiation` "default is `'legacy'` … Opt into `'auto'` or pin to talk to a 2026-07-28 server" (`@modelcontextprotocol/client` 2.4.0 type docs). So a client built on SDK 2.x speaks 2026-07-28 only if it opts in.
+
+**Observed: Claude Code 2.1.333** (`results/claude-code-d4.jsonl`; model `claude-opus-5-5` pinned from the third run on):
+
+| Surface | Transport | Runs | S1 | S2 (2026-07-28) | S3 gated call | S4 held-call retry | Result |
+|---|---|---|---|---|---|---|---|
+| Pre-registered (`search_tools`, `declare_intent`) | stdio | 1 | ✓ | ✓ | ✗ | ✗ | Fail (deterministic: the client won't call unlisted tools) |
+| Pre-registered | HTTP | 1 | ✓ | ✓ | ✗ | ✗ | Fail (same) |
+| `call_tool` variant | stdio | 3 | ✓✓✓ | ✓✓✓ | ✓✓✓ | ✓✓✓ | Pass 3 of 3 |
+| `call_tool` variant | HTTP | 3 | ✓✓✓ | ✓✓✓ | ✓✓✓ | ✓✓✓ | Pass 3 of 3 |
+| Per-principal list (exploratory, added after the main runs) | stdio | 1 | ✓ | ✓ | ✓ | ✓ | Pass 1 of 1 |
+
+- Over HTTP, Claude Code sent `server/discover`, `tools/list` and `tools/call` with `MCP-Protocol-Version: 2026-07-28` and no session header. No `initialize` was ever seen.
+- Holds used M-B (handle and poll). Every passing run had exactly two upstream effects.
+- The first two runs used the client's default model, which changed between them (`claude-opus-5-5`, then `claude-fable-5-2`). Every later run pinned `claude-opus-5-5`.
+- Two runs were **invalid because of harness defects** and are marked in the results file without being counted:
+  - (1) The driver approved the hold after the first `claude -p` process, and the stdio server it spawned, had exited.
+  - (2) A non-numeric run ID made the admin port `NaN`, so the server crashed at start.
+- **OAuth token renewal** (reported, not part of D4). There is now a local authorization server (`spike/src/local-as.ts`):
+  - DCR; CIMD-style URL client IDs accepted only with loopback redirects, never fetched
+  - PKCE S256, `iss` in the response, 120 s ES256 tokens, rotating refresh tokens with reuse detection
+  - The SDK 2.4.0 client renews without a second sign-in (`results/q05-oauth-renewal-sdk.json`, with a 5 s token for speed).
+  - Real clients: awaiting the board's run (runbook §3).
+
+**D4 so far.** On the pre-registered surface, **0 of 1 observed clients pass**. Claude Code fails S3 and S4 for a client-capability reason, not a protocol one. On the `call_tool` variant, **1 of 1 observed** passes. Desktop and Cursor are awaiting the board, and the public evidence suggests:
+- Desktop's HTTP transport can't reach a localhost server.
+- Cursor still speaks the 2025 era.
+
+The threshold of "2 of 3" is therefore unlikely to be met as written. ADR-002 treats this.
+
+**Confidence:** high for Claude Code; Desktop and Cursor not observed.
+
+### 2.6 Q6: cost of wrap mode on v2
+
+**Method.** The user's server is an SDK 2.4.0 `McpServer` with three registered tools. It is compared directly, wrapped through the private `_requestHandlers` Map (a port of v1.1 `wrap.ts`), and wrapped as an in-process proxy using only public APIs (MCPack `Server` → SDK `Client` → `InMemoryTransport` → the user's server). 5,000 calls at N = 1.
+
+| Variant | p50 | p99 | p99.9 |
+|---|---|---|---|
+| Direct | 0.014 ms | 0.036 ms | 0.843 ms |
+| Private map | 0.011 ms | 0.029 ms | 0.807 ms |
+| In-process proxy | 0.014 ms | 0.022 ms | 0.697 ms |
+
+- **Wrapping cost per instance** (it matters because `createMcpHandler` builds an instance per request): user factory 0.021 ms, private wrap 0.029 ms, proxy wrap 0.069 ms (p50).
+- **Private-map probe.** `_requestHandlers` is still a `Map` on SDK 2.4.0 and `setRequestHandler` replaces handlers without throwing. However, the class now lives in `@modelcontextprotocol/core-internal`, which is unpublished ("private: true … do not import from it directly", per the SDK upgrade guide via the research pass).
+- **A tool registered after wrapping is invisible** to the wrapped surface (`Unknown tool: late_tool`). That fails closed, but it changes behavior.
+
+**Answer.** Latency cost is negligible either way. Keep wrap mode, but implement it as an in-process proxy with public APIs only. That is the same mechanism as proxy mode with an in-memory upstream, so it doesn't depend on SDK internals. This feeds D5. **Confidence:** high.
+
+### 2.7 Q7: code-execution pattern
+
+**Method.** The pattern from Anthropic, "Code execution with MCP" (<https://www.anthropic.com/engineering/code-execution-with-mcp>, 2025-11-04: tool wrappers like `callMCPTool<…>(…)` go through the MCP client; "intermediate results stay in the execution environment by default"). The harness generates wrappers from the gate's surface. The agent's code runs in a `node:vm` sandbox whose only capability is a bridge to the MCP client.
+
+**Result** (`results/q07-code-exec.json`): 18 calls through the bridge, 18 `tools/call` requests at the gate. 15 parallel refunds against a 10-call plan gave 10 allowed and 5 refused, with 10 upstream effects. The sandbox had no `fetch`, `require` or `process`.
+
+**Answer.** Yes, every tool call the code makes is still a `tools/call` the gate decides, including bursts of parallel calls, and budgets hold. Two things are outside the gate:
+- data transformations inside the sandbox, which the gate sees only as arguments and results at the call boundary
+- any network access or upstream credentials the sandbox itself has (TM-52, roadmap §2)
+
+**Confidence:** high for the mechanism; this is an emulation, not a specific vendor's sandbox.
+
+### 2.8 Q8: agents and `declare_intent`
+
+**Threshold** (pre-registered): at least 8 of 10 per client, on at least 2 real clients. The refusal text is fixed.
+
+**Observed: Claude Code 2.1.333, `claude-opus-5-5`, stdio:**
+
+| Condition | Trials | Pass (pre-registered definition) | Completed with exactly 1 effect | Tool calls from refusal to allowed |
+|---|---|---|---|---|
+| Pre-registered surface | 1 | 0 | 0 (the agent can't call `refund_payment`) | n/a |
+| `call_tool` surface, plan hint in the schema | 10 | 0 (the agent declared first in 10 of 10, so the refusal path never ran) | 10 of 10 | n/a |
+| `call_tool` surface, **no plan hint** | 10 | **10 of 10** (Wilson 95%: 0.72–1.00) | 10 of 10 | 2 in every trial |
+| Per-principal list surface, no plan hint (exploratory) | 3 | 3 of 3 | 3 of 3 | 2, 1, 2 |
+
+- The first scorer looked for the outer tool name (`call_tool`) and mislabelled the hint trials as "never called refund_payment". `clients/score-q8.ts` replaces it and reads the gate's per-inner-tool decisions. Both the original and the re-scored lines are kept (`claude-code-q8.jsonl`, `claude-code-q8.rescored.jsonl`).
+- **Q8 status:** Claude Code passes on the `call_tool` surface. A second client is required, and Claude Desktop and Cursor are **awaiting the board's run.**
+
+**Confidence:** high for Claude Code with this model. Other models and clients are unknown.
+
+### 2.9 Q9: plan binding
+
+**Result** (`results/q09-plan-binding.json`):
+- **Explicit `plan_handle`, two concurrent jobs for one principal.** Each call is charged to its own plan. Job A's third call is refused against A's limit, a tool outside job B's plan is refused, and there are 4 correct effects.
+- **Cross-principal replay** of a handle is refused with the same message as an unknown handle.
+- **One active plan per principal.** Under "replace", job A is refused once job B declares. Under "merge", job B spends job A's refund budget, so the plan widens.
+- **Policy change and expiry** both end the plan.
+- **100 concurrent calls against `max_calls: 10`** on the durable file store: exactly 10 allowed and 10 effects. 132 records were written in 4 fsyncs (group commit). After a restart the plan still shows `usedCalls: 10`, and the evidence chain verifies (111 records).
+
+**Answer.** An explicit per-call `plan_handle`, bound to the principal, as a reserved argument stripped before forwarding (ADR-003). **Confidence:** high.
+
+### 2.10 Q10: latency budget
+
+**Method.** As pre-registered in `16-THRESHOLDS.md` §4: 50-tool corpus plus one no-op benchmark tool; W1 is a gated `tools/call` with a 161-byte argument object, in-process over the in-memory transport (L1); closed loop at N = 1, 8, 32 and 128; 2,000 warm-up calls, then 20,000 measured (5,000 for fsync cells); 5 repetitions interleaved across variants. Variants: B0 is v1.1 `createMCPackServer` on SDK 1.27.1. B1 is a bare SDK 2.4.0 server. G0 is the gate with durable writes off. G1 is one fsync per record. G2 is group commit with two files. G2s is group commit with one shared journal. G2s-lazy (supplementary) defers completion records. The tables below are generated by `spike/bench/summarize-latency.ts` from `spike/results/q10-latency.json`.
+
+Session: 2026-12-01T05:57:59.913Z → 2026-12-01T07:00:56.761Z, Node v22.23.3, libuv 1.51.0, 5 reps, N ∈ {1, 8, 32, 128}, warm-up 2000, measured 20000 (fsync cells 5000), W1 argument size 161 bytes, free space at start 27.1 GiB.
+
+Reference fsync (Node async `fs.fsync`, single writer, 1,000 iterations per rep): p99 per rep at start 5.953, 5.938, 7.240, 6.006, 5.939 ms; at end 5.071, 5.211, 5.007, 6.279, 4.958 ms; **median 5.939 ms**.
+
+ES256 token verification (identity at the HTTP edge): p50 0.035 ms, p99 0.159 ms.
+
+**W1 p99 in ms (median of the per-run p99s, [min–max] across reps)**
+
+| Variant | N=1 | N=8 | N=32 | N=128 |
+|---|---|---|---|---|
+| B0 | 0.047 [0.041–0.049] | 0.860 [0.840–1.091] | 2.128 [1.622–2.214] | 6.440 [6.186–7.371] |
+| B1 | 0.015 [0.014–0.017] | 0.600 [0.540–0.647] | 1.058 [0.679–1.095] | 2.955 [2.907–3.289] |
+| G0 | 0.031 [0.029–0.033] | 0.646 [0.631–0.704] | 1.289 [1.140–1.697] | 5.426 [4.927–6.226] |
+| G1 | 24.284 [22.078–31.688] | 237.988 [139.762–249.984] | 909.950 [597.303–933.734] | 2337.994 [2293.876–5207.873] |
+| G2 | 31.626 [22.682–36.151] | 31.767 [26.407–40.559] | 33.272 [31.971–34.697] | 36.028 [30.808–75.428] |
+| G2s | 14.251 [13.672–20.170] | 17.598 [16.555–24.921] | 28.822 [27.003–37.799] | 19.916 [16.894–21.167] |
+| G2s-lazy | 8.397 [7.433–9.754] | 11.798 [10.919–14.474] | 18.417 [14.997–20.443] | 13.067 [12.198–14.991] |
+
+**W1 p50 in ms and throughput (calls/s), medians**
+
+| Variant | N=1 p50 / thr | N=8 p50 / thr | N=32 p50 / thr | N=128 p50 / thr |
+|---|---|---|---|---|
+| B0 | 0.016 / 50077 | 0.119 / 54759 | 0.476 / 55179 | 1.973 / 54757 |
+| B1 | 0.007 / 111268 | 0.049 / 124539 | 0.189 / 125205 | 0.770 / 122538 |
+| G0 | 0.017 / 49279 | 0.116 / 57583 | 0.447 / 59001 | 2.191 / 55207 |
+| G1 | 16.106 / 62 | 141.011 / 55 | 583.009 / 54 | 2210.170 / 57 |
+| G2 | 17.037 / 56 | 18.104 / 424 | 20.755 / 1519 | 24.730 / 5005 |
+| G2s | 8.077 / 120 | 9.970 / 772 | 12.942 / 2330 | 14.165 / 8668 |
+| G2s-lazy | 4.740 / 219 | 5.869 / 1358 | 6.943 / 4320 | 9.025 / 13422 |
+
+**Added p99 against B1 (bare SDK 2.4.0), ms**
+
+| Variant | N=1 | N=8 | N=32 | N=128 |
+|---|---|---|---|---|
+| B0 | 0.032 | 0.260 | 1.070 | 3.485 |
+| G0 | 0.016 | 0.046 | 0.231 | 2.471 |
+| G1 | 24.269 | 237.388 | 908.892 | 2335.039 |
+| G2 | 31.611 | 31.167 | 32.214 | 33.073 |
+| G2s | 14.236 | 16.998 | 27.764 | 16.961 |
+| G2s-lazy | 8.382 | 11.198 | 17.359 | 10.112 |
+
+**Records per fsync (group-commit batch size), median**
+
+| Variant | N=1 | N=8 | N=32 | N=128 |
+|---|---|---|---|---|
+| G0 | 0 | 0 | 0 | 0 |
+| G1 | 1 | 1 | 1 | 1 |
+| G2 | 1 | 8 | 32 | 127.9 |
+| G2s | 2 | 16 | 63.9 | 254.6 |
+| G2s-lazy | 4 | 32 | 127.3 | 500 |
+
+W2 (search_tools, N=1, context only): B0 p50 0.060 / p99 0.106 ms; G0 p50 0.059 / p99 0.084 ms.
+
+**Pre-registered acceptance (§4.6)**
+
+| Line | Measured | Limit | Result |
+|---|---|---|---|
+| 1. Non-durable path (G0 vs B1), N=1 | 0.016 ms | ≤ 1 ms | PASS |
+| 1. Non-durable path (G0 vs B1), N=32 | 0.231 ms | ≤ 2 ms | PASS |
+| 2. Durable path (best of G2/G2s = G2s), N=32 | 27.764 ms | ≤ 2 × 5.939 + 2 = 13.878 ms | MISS |
+
+Line 1 overall: PASS. Line 2: MISS.
+
+**Budget derived by the pre-registered rule**
+
+- CPU term: (G0 added p99 at N=32 = 0.231 ms + ES256 p99 0.159 ms) × 1.5, rounded up to 0.5 ms, capped at 2 ms → **1 ms**
+- Durable term: (G2s added p99 at N=32 − G0 added p99 at N=32 = 27.533 ms) / fsync_p99 5.939 ms × 1.5, rounded up to 0.25, capped at 2.0 → **2 × fsync_p99**
+- **Budget: added p99 ≤ 1 ms + 2 × fsync_p99** (on this machine: 12.878 ms)
+
+Supplementary (not pre-registered): G2s-lazy added p99: N=1 8.382 ms, N=8 11.198 ms, N=32 17.359 ms, N=128 10.112 ms.
+
+**Answer.** The decision logic costs almost nothing: +0.016 ms p99 at N=1 and +0.23 ms at N=32 against bare SDK 2.4.0, which is cheaper than v1.1 on SDK 1.27.1. The durable write dominates, because macOS `F_FULLFSYNC` p99 is 5.94 ms. The shared journal beats two files by about 2×. The prototype **misses** pre-registered line 2 at N=32 (+27.8 ms against a 13.9 ms limit). Deferring completion records (supplementary) gives +17.4 ms at N=32 and meets the limit at N=1, 8 and 128.
+
+The proposed budget, by the pre-registered rule, is **1 ms + 2 × fsync_p99** (12.9 ms on this machine), with the design changes in ADR-002 §3 required to meet it. Linux CI re-baselines in fsync units. **Confidence:** high for this machine; Linux storage has not been measured.
+
+### 2.11 Q11: threat model
+
+`16-THREAT-MODEL.md` covers assets, actors, trust boundaries, 42 threats (identity, plans, approvals, evidence, protocol) with mitigations, requirements R-1 to R-11 for the ADRs, and the residual risks. A spike test backs 30 of the threats and partially backs 4 more; 8 are design-only or out of scope. The two gaps the threat model found in the prototype are now Phase 18 and 19 requirements:
+- mid-file journal corruption is truncated when it should stop startup (TM-41)
+- duplicate JSON keys can't be detected after parsing (TM-17)
+
+**Confidence:** medium. It is a design review, and Phase 22 audits it.
+
+---
+
+## 3. Deviations and defects (full list)
+
+| What | Effect | Handling |
+|---|---|---|
+| GSD spike defaults (`.planning/spikes/`, `docs(spike-NNN)` commits) | Overridden by the CTO brief | Outputs in this folder; `docs(16)` and `spike(16)` commits |
+| Pre-registered tool surface not usable by Claude Code | S3, S4 and Q8 fail by construction | Recorded as the result. A `call_tool` variant runs as a labelled extra (thresholds change rule). |
+| Plan hint in the schemas made agents skip the refusal path | Q8 definition not exercised | Recorded. A no-hint variant runs as a labelled extra. |
+| Client default model changed between the first two Claude Code runs | Model not constant | Recorded per run; later runs pinned `claude-opus-5-5` |
+| Driver approved after a stdio server exited (run 1) | Invalid run | Marked invalid; driver changed to a single streaming session |
+| Non-numeric run ID crashed the server (run 1b) | Invalid run | Marked invalid; repeated as runs 11–13 |
+| zsh loop didn't split arguments | 5 runs never started (no results written) | Rerun with explicit arguments |
+| Q8 scorer used the outer tool name | Hint trials mislabelled | `score-q8.ts`; re-scored lines kept next to the originals |
+| Exploratory per-principal `tools/list` runs (1 D4 run, 3 Q8 trials) added after the benchmark | Not pre-registered as a surface | Labelled `-list` in the results; reported separately |
+| Supplementary latency variant `G2s-lazy` added after a quick run showed about two fsync waits at N = 1 | Not pre-registered | Reported separately; not used in the acceptance lines |
+
+## 4. What is not done, and exactly what remains
+
+| Item | Status | What remains |
+|---|---|---|
+| Q5 Claude Desktop (D4 matrix) | **Awaiting board run** | `spike/clients/BOARD-RUNBOOK.md` §1. HTTP will likely be "not testable locally" unless the board approves a public tunnel. |
+| Q5 Cursor / Grok Build (D4 matrix) | **Awaiting board run** | Runbook §1 |
+| Q8 second client | **Awaiting board run** | Runbook §2: 10 trials per client |
+| Q5 OAuth token renewal | **Harness built and checked with the SDK 2.4.0 client** (`results/q05-oauth-renewal-sdk.json`: register → authorize (PKCE S256, `iss` returned) → token → expired → refresh → call succeeds, one authorize). **Real clients: awaiting board run.** | Runbook §3: one run per client. Claude Code was not run, because its sign-in opens a browser on the host. |
+| MRTR (M-A) on real clients | Optional, not run | Runbook §1 optional step (`--hold-mode mrtr`) |
+| Per-principal `tools/list` (alternative to `call_tool`) | **Exploratory check done**: Claude Code D4 1 of 1 (stdio), Q8 no-hint 3 of 3 (`results/claude-code-*.jsonl`, labels `-list`) | Decide the default surface in Phase 17. The open question is token cost for clients without their own deferred tool loading. |
+| Compaction, mid-file corruption stopping startup, duplicate-key detection | Design only | Phase 18 and 19 requirements |
