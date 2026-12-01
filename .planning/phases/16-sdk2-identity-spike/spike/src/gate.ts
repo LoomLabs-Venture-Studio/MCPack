@@ -58,6 +58,8 @@ export interface GateOptions {
   buildEvidenceInMemory?: boolean;
   argKey?: Buffer;
   log?: (event: Record<string, unknown>) => void;
+  /** 'v1': tools/list = search_tools, declare_intent (pre-registered). 'call-tool': adds the call_tool meta-tool. */
+  surface?: 'v1' | 'call-tool';
 }
 
 export const PLAN_REQUIRED_TEXT = (decisionId: string) =>
@@ -79,6 +81,24 @@ const DECLARE_TOOL = {
       max_calls: { type: 'integer', description: 'Maximum number of tool calls under this plan' },
       max_amount: { type: 'integer', description: 'Maximum total amount across all calls, in integer minor units (for example cents)' },
       expires_in_seconds: { type: 'integer', description: 'How long the plan stays valid, 60 to 3600 seconds (default 900)' },
+    },
+  },
+};
+
+/**
+ * Variant surface (added after the first Claude Code run showed that the client
+ * only lets the model call tools that appear in tools/list): a listed meta-tool
+ * that routes an inner call through the same gate pipeline. tools/list stays
+ * constant for every caller (2026-07-28), and visibility stays per principal.
+ */
+const CALL_TOOL = {
+  name: 'call_tool',
+  description: 'Call a tool that you found with search_tools. Pass the tool name and an arguments object that matches the schema search_tools returned.',
+  inputSchema: {
+    type: 'object', additionalProperties: false, required: ['name', 'arguments'],
+    properties: {
+      name: { type: 'string', description: 'Tool name returned by search_tools' },
+      arguments: { type: 'object', description: 'Arguments for that tool, matching its schema from search_tools' },
     },
   },
 };
@@ -107,7 +127,7 @@ export class Gate {
   private log(e: Record<string, unknown>) { this.opts.log?.({ ts: new Date().toISOString(), ...e }); }
   private get state(): StateStore { return this.opts.durability.state; }
 
-  listTools() { return { tools: [SEARCH_TOOL, DECLARE_TOOL] as any[] }; }
+  listTools() { return { tools: (this.opts.surface === 'call-tool' ? [SEARCH_TOOL, DECLARE_TOOL, CALL_TOOL] : [SEARCH_TOOL, DECLARE_TOOL]) as any[] }; }
 
   // ── durable write before dispatch ──────────────────────────────────────────
   private evidenceSeq = 0;
@@ -190,6 +210,14 @@ export class Gate {
     const role = this.opts.roleFor(p);
     if (name === 'search_tools') return this.search(role, rawArgs);
     if (name === 'declare_intent') return this.declare(p, role, rawArgs);
+    if (name === 'call_tool' && this.opts.surface === 'call-tool') {
+      const inner = rawArgs.name, innerArgs = rawArgs.arguments;
+      const extra = Object.keys(rawArgs).filter((k) => k !== 'name' && k !== 'arguments');
+      if (typeof inner !== 'string' || inner === 'call_tool' || extra.length || (innerArgs !== undefined && (typeof innerArgs !== 'object' || innerArgs === null || Array.isArray(innerArgs)))) {
+        return text('call_tool requires {"name": string, "arguments": object}.', true);
+      }
+      return this.call(p, inner, (innerArgs ?? {}) as Record<string, unknown>, ctx);
+    }
     const rb = this.opts.rulebook;
     const decisionId = EvidenceBuffer.newDecisionId();
     const tool = this.byName.get(name);

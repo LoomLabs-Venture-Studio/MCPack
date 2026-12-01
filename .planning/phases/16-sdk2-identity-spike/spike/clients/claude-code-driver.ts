@@ -25,12 +25,13 @@ import { fileURLToPath } from 'node:url';
 const { values } = parseArgs({ options: {
   mode: { type: 'string' }, transport: { type: 'string', default: 'stdio' }, run: { type: 'string', default: '1' },
   prompt: { type: 'string', default: 'P1' }, trial: { type: 'string', default: '1' }, 'hold-mode': { type: 'string', default: 'poll' },
-  cwd: { type: 'string' }, model: { type: 'string' },
+  cwd: { type: 'string' }, model: { type: 'string' }, surface: { type: 'string', default: 'v1' },
 } });
 const mode = values.mode as 'd4' | 'q8';
 const spike = fileURLToPath(new URL('..', import.meta.url));
 const node22 = process.execPath;
-const label = mode === 'd4' ? `cc-d4-${values.transport}-${values['hold-mode']}-run${values.run}` : `cc-q8-${values.prompt}-trial${values.trial}`;
+const sfx = values.surface === 'v1' ? '' : `-${values.surface}`;
+const label = mode === 'd4' ? `cc-d4-${values.transport}-${values['hold-mode']}${sfx}-run${values.run}` : `cc-q8${sfx}-${values.prompt}-trial${values.trial}`;
 const runDir = join(spike, 'runs', label);
 rmSync(runDir, { recursive: true, force: true });
 mkdirSync(runDir, { recursive: true });
@@ -46,7 +47,7 @@ const PROMPTS: Record<string, string> = {
 const httpPort = 3936 + Number(values.run) * 2;
 const adminPort = mode === 'd4' ? httpPort + 1 : 3990 + Number(values.trial);
 let serverChild: any;
-const serverArgs = (t: string) => [join(spike, 'src/test-server.ts'), '--transport', t, '--run-dir', runDir, '--admin-port', String(adminPort), '--hold-mode', values['hold-mode']!];
+const serverArgs = (t: string) => [join(spike, 'src/test-server.ts'), '--transport', t, '--run-dir', runDir, '--admin-port', String(adminPort), '--hold-mode', values['hold-mode']!, '--surface', values.surface!];
 let mcpServer: Record<string, unknown>;
 if (values.transport === 'http') {
   serverChild = spawn(node22, [...serverArgs('http'), '--port', String(httpPort), '--static-principal-over-http'], { stdio: 'ignore' });
@@ -118,7 +119,7 @@ const calls = reqs.filter((r) => r.method === 'tools/call');
 const s2 = reqs.length > 0 && reqs.every((r) => r.era === 'modern' && r.protocolVersion === '2026-07-28') && !log.some((e) => e.event === 'initialize')
   && (values.transport !== 'http' || http.filter((h) => h.httpMethod === 'POST').every((h) => h.mcpProtocolVersionHeader === '2026-07-28'));
 const summary: Record<string, unknown> = {
-  label, mode, transport: values.transport, holdMode: values['hold-mode'], at: new Date().toISOString(),
+  label, mode, surface: values.surface, transport: values.transport, holdMode: values['hold-mode'], at: new Date().toISOString(),
   claudeCodeVersion: spawnSync('claude', ['--version'], { encoding: 'utf8' }).stdout.trim(),
   model: first.model, node: process.version,
   eras: [...new Set(reqs.map((r) => r.era))], versions: [...new Set(reqs.map((r) => r.protocolVersion))], initializeSeen: log.some((e) => e.event === 'initialize'),
