@@ -12,6 +12,14 @@ npm install @llvs/mcpack
 
 Peer dependency: `@modelcontextprotocol/sdk ^1.0.0`
 
+### SDK compatibility
+
+The peer range is `^1.0.0` and the tested floor is **1.0.0**. For v1.1.1, typecheck and the full test suite (239 tests) passed against every stable `@modelcontextprotocol/sdk` 1.x release on npm: 78 versions, 1.0.0 through 1.32.2. The 1.23.0-beta.0 prerelease was not tested.
+
+Method, on Node 22: from a clean checkout, `npm ci`, then for each version `npm install --no-save @modelcontextprotocol/sdk@<version>`, `npm run typecheck` and `npm test`. CI repeats this on every pull request for the floor (1.0.0) and the latest 1.x.
+
+The matrix checks MCPack's own use of the SDK. It says nothing about the SDK's security: npm lists high-severity advisories for SDK releases up to 1.31.0, so run the latest 1.x.
+
 ## Quick Start
 
 ```typescript
