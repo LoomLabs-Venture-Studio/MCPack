@@ -46,7 +46,40 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 ## Current Sprint (CTO Updates This Section)
 
-### Sprint: v1.2 Partner Hub — UNPLANNED (v1.1 SHIPPED 2026-04-27)
+### Sprint 0: v2 kickoff — IN PROGRESS (board gate passed 2026-11-30)
+**Type:** Planning + hygiene patch + spike
+**Priority:** P0
+**Plan:** `.planning/ROADMAP-v2-DRAFT.md`
+**Harness:** GSD v2
+**Status:** Board gate passed 2026-11-30 except the PR #2 merge. A1 (planning PR) open; A3 (v1.1.1) and A4 (Phase 16 spike) started 2026-11-30. A2 waits on the board to merge PR #2.
+**Timebox:** 10 working days from the board gate (2026-11-30) to accepted ADRs, so by 2026-12-14. A2 and the 1.1.1 npm publish run on their own schedule and don't count toward it.
+**Public repo rule:** MCPack is public, including `.planning/`. Only MCPack's own code, interfaces and releases go in this repo. Before any push, the CTO runs the private-content check against a term list kept outside this repo.
+
+#### Board gate (blocks the items marked ⛔)
+- [x] OK to fold the second external review into the roadmap (2026-11-29)
+- [x] OK to drop `verify-deploy.mjs` from PR #2 and fix its lockfile (2026-11-29)
+- [ ] Merge or close PR #2 (A2)
+- [x] OK to open the docs-only planning PR (A1) (2026-11-30)
+- [x] OK to start v1.1.1 (A3) (2026-11-30)
+- [x] D1–D4 and D8 approved as recommended, D4 provisional (2026-11-30; recorded in `PROJECT.md`)
+- [x] D6 approved as recommended (2026-11-30)
+
+#### Tasks
+| # | Task | Owner | Acceptance criteria | Timebox | Blocked by |
+|---|---|---|---|---|---|
+| A1 | Planning PR | CTO | Branch `planning/v2-roadmap` holds `ROADMAP-v2-DRAFT.md`, `MCP-2026-07-28-STATELESS-ASSESSMENT.md` and this sprint section. Draft PR, docs only. The private-content check finds nothing. | 0.5 day | — (in progress) |
+| A2 | Resolve PR #2 (Loom kit 1.7.12 sync) | QA → engineer → board | Done so far: QA report (deps, `scripts/verify-deploy.mjs`, `.gitignore`); fix pushed (`verify-deploy.mjs` and its `yaml` devDependency dropped, lockfile restored so `npm ci` passes; 234 tests pass, coverage unchanged; merging changes only `.gitignore`, `.loom/*` and the lockfile's version field). Remaining: the board merges or closes it, then the local leftovers from the sync are cleaned up so `main` is clean apart from Sprint 0 docs. | 1 day | ⛔ Board merge |
+| A3 | v1.1.1 hygiene patch | Engineer (GSD quick task) | Branch `fix/v1.1.1-hygiene`. H1: the harness uses a fresh session per query, and the reports show the **measured five-query cold-session aggregate** (86.8% is query 1 only). H2: keep the peer range `^1.0.0`; a test matrix finds the lowest SDK 1.x version that works, and it is documented. H3: GitHub Actions on PRs runs typecheck, tests, a 99% statement coverage floor and `npm audit --audit-level=high` on Node 22 (the test tooling doesn't run on Node 20), with no new secrets and no dependency on the Stripe harness. Publish 1.1.1 only after a board checkpoint. | 2 days | — (in progress) |
+| A4 | Phase 16 spike | Engineer (GSD spike; no milestone regeneration yet) | Each of the 11 roadmap questions is answered with evidence: a code spike, a test or a cited source. The client and plan-declaration tests run on at least 2 real clients against pass thresholds set before testing. The latency budget, including the durable writes, is measured and set. A threat model is written before ADR-003 and ADR-004. Outputs: spike report; threat model; ADR-001 session identity and state; ADR-002 SDK target, modes and latency budget; ADR-003 plan binding; ADR-004 interface contracts v0. Board accepts the ADRs. | 5 days | — (in progress; client tests need the board's machine for Claude Desktop and Cursor) |
+| A5 | Phase 17 kickoff | Engineer | `/gsd-new-milestone` v2.0 regenerates `PROJECT.md`, `REQUIREMENTS.md` and `ROADMAP.md` from the accepted draft and ADRs, then Phase 17 planning starts. | — | A4 accepted |
+
+#### Order
+1. Board gate → A1 and A3 start immediately (A2 is already under way).
+2. D1–D4 and D8 → A4. D6 → ADR-004.
+3. ADRs accepted → A5.
+
+### Sprint: v1.2 Partner Hub — SUPERSEDED by v2.0 (D1 approved 2026-11-30)
+**Note (2026-11-29):** if the board approves D1, v2.0 replaces v1.2. See `ROADMAP-v2-DRAFT.md` §8 for what happens to each v1.2 phase.
 **Type:** v1.2 milestone — opens for planning now that v1.1 is GA
 **Priority:** P1 (no immediate gate; coordinate with board on cadence)
 **PRD Status:** `.planning/inbox/processed/mcpack-prd-v1.1-final.md` (version-overridden 1.1.0 → 1.2.0 by board)
