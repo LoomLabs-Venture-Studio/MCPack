@@ -18,7 +18,8 @@
  * Writes results/q10-latency.json.
  */
 import { mkdtempSync, rmSync, openSync, writeSync, closeSync, fsync, unlinkSync, statfsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative, resolve, isAbsolute } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { randomBytes, createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -189,7 +190,18 @@ const median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); retu
 
 // ── session ──────────────────────────────────────────────────────────────────
 const fs0 = statfsSync(SCRATCH);
-const session = { startedAt: new Date().toISOString(), node: process.version, libuv: process.versions.uv, scratch: SCRATCH, freeBytesAtStart: fs0.bavail * fs0.bsize, w1ArgBytes: argBytes, reps: REPS, conc: CONC, warm: WARM, measured: MEASURED, measuredFsync: MEASURED_FSYNC, quick: QUICK };
+/**
+ * Never write an absolute local path into the results (QA L-9). Inside the
+ * repo, record the path relative to the repo root. Outside it (temp dirs often
+ * embed the user name), record only where the path came from.
+ */
+function describeScratch(dir: string): string {
+  const repoRoot = fileURLToPath(new URL('../../../../../', import.meta.url));
+  const rel = relative(repoRoot, resolve(dir));
+  if (rel && !rel.startsWith('..') && !isAbsolute(rel)) return rel;
+  return `${process.env.MCPACK_BENCH_DIR ? 'MCPACK_BENCH_DIR' : 'os.tmpdir()'} (outside the repo; path not recorded)`;
+}
+const session = { startedAt: new Date().toISOString(), node: process.version, libuv: process.versions.uv, scratch: describeScratch(SCRATCH), freeBytesAtStart: fs0.bavail * fs0.bsize, w1ArgBytes: argBytes, reps: REPS, conc: CONC, warm: WARM, measured: MEASURED, measuredFsync: MEASURED_FSYNC, quick: QUICK };
 console.error('session', session);
 
 const fsyncRefStart: number[] = [];
