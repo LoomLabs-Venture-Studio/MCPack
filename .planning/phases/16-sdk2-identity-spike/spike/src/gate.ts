@@ -206,7 +206,17 @@ export class Gate {
   }
 
   // ── tools/call ─────────────────────────────────────────────────────────────
+  /** Fail closed (D9, enforce mode): if a decision can't be recorded, refuse without dispatching and without internal detail on the wire. */
   async call(p: Principal, name: string, rawArgs: Record<string, unknown>, ctx?: ServerContext): Promise<any> {
+    try {
+      return await this.callInner(p, name, rawArgs, ctx);
+    } catch (err) {
+      this.log({ event: 'fail_closed', tool: name, error: (err as Error).name });
+      return text('Refused: the gate cannot record decisions right now. Try again later.', true);
+    }
+  }
+
+  private async callInner(p: Principal, name: string, rawArgs: Record<string, unknown>, ctx?: ServerContext): Promise<any> {
     const role = this.opts.roleFor(p);
     if (name === 'search_tools') return this.search(role, rawArgs);
     if (name === 'declare_intent') return this.declare(p, role, rawArgs);

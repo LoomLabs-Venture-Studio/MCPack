@@ -95,15 +95,57 @@ function approveAll(): unknown[] {
   return out;
 }
 
-const first = runClaude(mode === 'd4' ? PROMPTS.D4! : PROMPTS[values.prompt!]!);
+/**
+ * D4: one long-lived Claude Code process with streaming JSON input, so the
+ * session (and a stdio server it spawned) stays alive between the prompt and
+ * the operator's "approved" message. The approver runs while the server is up.
+ */
+async function runConversation(firstPrompt: string): Promise<{ first: ReturnType<typeof runClaude>; second?: ReturnType<typeof runClaude>; approvals: unknown[] }> {
+  const args = ['-p', '--input-format', 'stream-json', '--mcp-config', cfgPath, '--strict-mcp-config', '--allowedTools', 'mcp__mcpack', '--output-format', 'stream-json', '--verbose', '--setting-sources', 'project', ...(values.model ? ['--model', values.model] : [])];
+  const child = spawn('claude', args, { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+  const send = (text: string) => child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n');
+  const turns: ReturnType<typeof runClaude>[] = [];
+  let cur = { t0: Date.now(), toolUses: [] as string[], sessionId: undefined as string | undefined, model: undefined as string | undefined };
+  let approvals: unknown[] = [];
+  let buf = '';
+  child.stderr.on('data', (d) => appendFileSync(join(runDir, 'claude.stderr.txt'), d));
+  const done = new Promise<void>((resolve) => {
+    const timer = setTimeout(() => { child.kill(); resolve(); }, 10 * 60_000);
+    child.on('exit', () => { clearTimeout(timer); resolve(); });
+    child.stdout.on('data', (d) => {
+      appendFileSync(join(runDir, 'transcript.jsonl'), d);
+      buf += d.toString('utf8');
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+        let m: any; try { m = JSON.parse(line); } catch { continue; }
+        if (m.type === 'system' && m.subtype === 'init') { cur.sessionId = m.session_id; cur.model = m.model; appendFileSync(join(runDir, 'init.json'), JSON.stringify({ model: m.model, claude_code_version: m.claude_code_version, mcp_servers: m.mcp_servers, tools: (m.tools ?? []).filter((t: string) => t.startsWith('mcp__')) }) + '\n'); }
+        if (m.type === 'assistant') for (const c of m.message?.content ?? []) if (c.type === 'tool_use') cur.toolUses.push(c.name);
+        if (m.type === 'result') {
+          turns.push({ sessionId: cur.sessionId, model: cur.model, result: m.result, durationMs: Date.now() - cur.t0, toolUses: cur.toolUses });
+          cur = { ...cur, t0: Date.now(), toolUses: [] };
+          if (turns.length === 1 && serverLog().some((e) => e.event === 'decision' && e.outcome === 'hold')) {
+            approvals = approveAll();
+            send('approved');
+          } else {
+            child.stdin.end();
+          }
+        }
+      }
+    });
+  });
+  send(firstPrompt);
+  await done;
+  return { first: turns[0] ?? { durationMs: 0, toolUses: [] }, second: turns[1], approvals };
+}
+
+let first: ReturnType<typeof runClaude>;
 let second: ReturnType<typeof runClaude> | undefined;
 let approvals: unknown[] = [];
 if (mode === 'd4') {
-  if (serverLog().some((e) => e.event === 'decision' && e.outcome === 'hold')) {
-    approvals = approveAll();
-    if (values.transport === 'stdio') await new Promise((r) => setTimeout(r, 300));
-    second = runClaude('approved', first.sessionId);
-  }
+  ({ first, second, approvals } = await runConversation(PROMPTS.D4!));
+} else {
+  first = runClaude(PROMPTS[values.prompt!]!);
 }
 serverChild?.kill();
 await new Promise((r) => setTimeout(r, 300));
