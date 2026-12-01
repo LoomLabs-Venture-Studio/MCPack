@@ -1,9 +1,9 @@
 # ADR-003: Plan binding
 
-**Status:** Proposed (the board accepts)
+**Status:** Proposed (the board accepts). Revised 2026-12-01 after the QA review (F-5, F-8, F-10, F-11, F-14, F-16, L-13). The open decisions are listed at the end.
 **Date:** 2026-12-01
 **Phase:** 16, SDK 2.x and identity spike (question 9; informed by questions 4 and 8)
-**Threat model:** `16-THREAT-MODEL.md`, written first. This ADR meets R-4, R-5 and R-6, and the part of R-7 that concerns reserved arguments. Threats addressed: TM-07, TM-10–TM-21 and TM-30–TM-37.
+**Threat model:** `16-THREAT-MODEL.md`, written first. This ADR meets R-4, R-5, R-6, R-15 and R-16, and the part of R-7 that concerns reserved arguments. Threats addressed: TM-07, TM-10–TM-21 and TM-30–TM-38.
 **Evidence:** `spike/results/q09-plan-binding.json`, `q04-mrtr-hold.json`, `q07-code-exec.json`, `claude-code-q8.jsonl`, `claude-code-d4.jsonl`, `smoke-gate.json`
 
 ## Context
@@ -62,10 +62,33 @@ With protocol sessions removed in 2026-07-28 (ADR-001), there is no connection t
 ### 5. Holds and approvals
 
 - **The baseline is handle-and-poll.**
-  - A call over the per-call cap returns a normal tool result with `hold_id` and an instruction to retry with the same arguments plus `hold_id`. An identical held call from the same caller dedupes to the same hold.
-  - On retry the gate checks: same principal, same tool, same canonical-argument hash, hold `approved`, not expired, same policy.
-  - It then marks the hold `used` and reserves the budget in one compare-and-set batch (single use, TM-31 and TM-32).
-- **Approvals** come only through the approver channel, with the approver's identity verified. An approval grant is bound to the approver, principal, hold, plan, canonical-argument hash, policy hash and an expiry set by the server.
+  - A call over the per-call cap returns a normal tool result with `hold_id` and an instruction to retry with the same arguments, the same `plan_handle` and the `hold_id`.
+  - An identical held call from the same caller **under the same plan** dedupes to the same hold. The dedupe key includes the plan ID.
+- **Release re-runs every plan check (requirement R-15, QA finding F-5).** Releasing a held call is a gated call like any other. At release the gate checks, in order:
+  1. A `plan_handle` is present, valid, and bound to the caller. A `hold_id` never replaces it.
+  2. The plan is `approved`, **not expired**, and its policy hash matches the current rulebook.
+  3. The tool is in the plan.
+  4. The hold belongs to **this** plan (`hold.planId == plan.id`), the same principal, the same tool and the same keyed canonical-argument hash. It is `approved`, not expired, and under the same policy.
+  5. Plan budget and per-principal caps have room. The budget is charged to **the hold's own plan**, never to another plan.
+
+  The hold is marked `used`, and the plan budget reserved, in one compare-and-set batch. That makes it single use (TM-31, TM-32, TM-38). Any failed check gets the same refusal as the main path. An approval can never outlive its plan: a hold's expiry and its grant's expiry are capped at the plan's expiry.
+- **Prototype defect (F-5).** The prototype checks a `hold_id` before any plan check (`gate.ts`: `resumeHold` runs ahead of the `plan_handle` check, does no plan status or expiry check, and dedupes without the plan). QA's repros show:
+  - dispatch 6 h after the plan expired
+  - dispatch with `plan_handle: "pln_garbage"`
+  - plan B's identical held call returning plan A's hold and charging plan A
+
+  A 1 h plan's spending power stretches to the 24 h hold lifetime.
+- **Required tests (Phase 18):**
+  - **H-1** Release after plan expiry → refused.
+  - **H-2** Release with a missing, garbage or other principal's `plan_handle` → refused.
+  - **H-3** The same arguments held under plans A and B give two holds. Releasing B's hold charges only B.
+  - **H-4** Release after a policy change → refused.
+  - **H-5** Approval expiry is capped at plan expiry.
+  - **H-6** A used approval stays used across a restart. This is the same test as ADR-001 T-R1; QA found no test today (F-8).
+  - **H-7** Release with modified arguments, or against a different hold → refused (Phase 18 test 8).
+- **Approvals** come only through the approver channel, with the approver's identity verified. An approval grant is bound to the approver, principal, hold, plan, keyed canonical-argument hash, policy hash, and an expiry set by the server and capped at the plan's expiry.
+- **Uncertain reservations** (timeout, lost reply) stay charged, but need a reconcile path: idempotent retry with the same operation ID, or an operator action recorded as evidence. They also need a handler timeout. The prototype has neither (QA L-13).
+- **A plan held for approval and approved after its own expiry is unusable** (L-13). Plan-hold approval must be refused once the plan has expired, with a message telling the agent to declare again.
 - **MRTR is optional.** For 2026-07-28 clients that declare elicitation, the gate may return `InputRequiredResult` with an elicitation ("held for approval, continue once approved") and an HMAC-sealed `requestState` that carries only the `hold_id`, bound to the principal. The durable hold stays the source of truth. MRTR is not the baseline because:
   1. **A state-only round fails:** the reference client paces state-only rounds at 250 ms (`REQUEST_STATE_ONLY_LEG_PACING_MS`, client 2.4.0) for at most 10 rounds, so it gives up after about 2.5 s (`q04` M-A1).
   2. **An impatient client user exhausts the rounds** without waiting for the approver (`q04` M-A3).
@@ -73,6 +96,15 @@ With protocol sessions removed in 2026-07-28 (ADR-001), there is no connection t
   4. **Wrong channel:** the client's user is not necessarily the approver.
 - **What `inputResponses` can and can't do:** they are only a "check again" signal. A forged `{approved: true}` produced zero effects (`q04` M-A4, TM-30).
 - **Tampered or replayed `requestState`** is refused by the codec's HMAC and principal binding (`q04` M-A5 and M-A6, TM-33).
+
+### 5a. Argument parsing (requirement R-16)
+
+- **Arguments must be own properties of the schema.** Keys are checked with an own-property test (`Object.hasOwn(schema.properties, key)`), and arguments are parsed into null-prototype objects.
+- **`__proto__`, `constructor` and `prototype` are rejected outright.**
+  - The prototype's `k in props` test accepts inherited names (`constructor`, `toString`, `hasOwnProperty`, `__proto__`, `valueOf`, `__defineGetter__`), and they reach the handler (QA F-10, `gate.ts:264`). This affects ungated tools as well.
+- **Duplicate JSON keys are rejected** from the raw request body, before the SDK parses it (QA F-16).
+  - Today the last value wins, so `{"amount":100,"amount":4999}` refunds 4999. Every component inside the prototype sees the same value, but a first-wins reader would not.
+- **Required test (Phase 18 test 7):** a fuzz case for each of these, over both stdio and HTTP.
 
 ### 6. Refusal text
 
@@ -88,7 +120,10 @@ With protocol sessions removed in 2026-07-28 (ADR-001), there is no connection t
 | No plan hint (the refusal is the only signal) | 10 | **10 of 10** (Wilson 95%: 0.72–1.00) | 10 of 10 |
 | Pre-registered surface (no `call_tool`) | 1 | 0 of 1 (the client can't call `refund_payment`, see ADR-002) | 0 |
 
-The Q8 threshold needs **two** clients at 8 of 10 or better. Claude Desktop and Cursor are awaiting the board's run (`clients/BOARD-RUNBOOK.md`).
+**Status against the threshold:**
+- **As pre-registered, Claude Code's Q8 result is a fail.** It scored 0 of 1 on the pre-registered surface (the client can't call unlisted tools), and 0 of 10 by definition with the plan hint.
+- **The 10 of 10 no-hint result is a labelled re-run** under the thresholds' change rule, on a changed surface and without the hint.
+- **Q8 needs two clients** at 8 of 10 or better. Claude Desktop and Cursor are awaiting the board's run (`clients/BOARD-RUNBOOK.md`).
 
 ## Alternatives considered
 
@@ -102,6 +137,26 @@ The Q8 threshold needs **two** clients at 8 of 10 or better. Claude Desktop and 
 
 ## Consequences
 
-- Phase 18 implements this binding. Its acceptance tests 2, 4, 5, 8 and 10 are already shown in prototype form.
+- **Phase 18 implements this binding.** What the prototype shows (corrected after QA, F-5 and F-8):
+  - Test 4 (a plan handle minted for A is rejected for B): **shown** (`q09`).
+  - Test 5 (100 concurrent calls against a budget of 10 give 10 effects): **shown** (`q09`).
+  - Test 2 (a needs-plan tool refuses calls without a plan; calls over the count or amount are denied or held): **shown on the main path only.** The hold path bypasses the plan checks (F-5).
+  - Test 8 (approval rejected for a modified plan, another held call, after expiry, or a second time): **partly shown.** Only second use within one process and cross-principal use ran.
+  - Test 10 (a restart doesn't restore spent budget **or used approvals**): **shown for budgets only.** Used approvals across a restart are untested (F-8).
+  - Tests H-1 to H-7 (§5) and the argument tests (§5a) are required in addition.
 - `declare_intent` and gated tool schemas get `plan_handle` and `hold_id`. ADR-004 fixes the types.
 - Docs must say that a plan handle is a capability bound to the principal, and that the goal text is never trusted.
+
+## Open decisions for the board (to accept ADR-003)
+
+1. **Wider set of instructive refusals** (§1): allow a small fixed set of plan recovery hints for plan-check failures on the caller's own plan:
+   - not valid for this caller
+   - waiting for approval
+   - expired
+   - tool not in the plan
+   - would exceed the plan limits
+
+   The roadmap names `PLAN_REQUIRED` as "the one instructive refusal". Risk-engine denials stay generic either way. The prototype's agents relied on these hints to recover.
+2. **Reserved argument names:** top-level `plan_handle` and `hold_id` (as tested) rather than a nested `_mcpack` object.
+3. **Plan hint in schemas** (§6): advertise `plan_handle` in the schemas `search_tools` returns. With the hint, agents declared a plan up front 10 of 10 times.
+4. **MRTR is optional, not the baseline,** for holds (§5).
