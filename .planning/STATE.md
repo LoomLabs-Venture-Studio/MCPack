@@ -121,6 +121,12 @@ None for v1.1. Retrospective lessons from v1.0 (`.planning/RETROSPECTIVE.md`) ca
 - Verify MCP SDK env var conventions up front before harness work
 - Audit peer deps against actual imports before publishing
 
+### Quick Tasks Completed
+
+| # | Description | Date | Commit | Directory |
+|---|-------------|------|--------|-----------|
+| 261130-wcu | v1.1.1 hygiene patch (H1 harness cold sessions, H2 SDK floor 1.0.0, H3 CI, version 1.1.1; unpublished) | 2026-11-30 | cf1fb07..8f99ae0 | [261130-wcu-v1-1-1-hygiene-patch](./quick/261130-wcu-v1-1-1-hygiene-patch/) |
+
 ### Backlog & Roadmap
 
 - **Phase 999.1 (backlog):** GitHub Actions CI/CD pipeline — lint/typecheck/vitest on PRs. Requirements TBD. Promote via `/gsd-review-backlog`.
