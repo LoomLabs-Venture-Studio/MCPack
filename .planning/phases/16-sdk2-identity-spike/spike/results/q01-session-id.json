@@ -1,0 +1,266 @@
+{
+  "generated_at": "2026-12-01T05:26:24.092Z",
+  "node": "v22.23.3",
+  "sdk": "2.4.0",
+  "summary": [
+    {
+      "scenario": "http/createMcpHandler/modern-pinned (client A)",
+      "era": "modern",
+      "protocolVersion": "2026-07-28",
+      "sessionId": null,
+      "mcpSessionIdHeader": null
+    },
+    {
+      "scenario": "http/createMcpHandler/modern-pinned (client B)",
+      "era": "modern",
+      "protocolVersion": "2026-07-28",
+      "sessionId": null,
+      "mcpSessionIdHeader": null
+    },
+    {
+      "scenario": "http/createMcpHandler/auto-negotiation",
+      "era": "modern",
+      "protocolVersion": "2026-07-28",
+      "sessionId": null,
+      "mcpSessionIdHeader": null
+    },
+    {
+      "scenario": "http/createMcpHandler/sdk2-client-default (legacy era)",
+      "era": "legacy",
+      "protocolVersion": "2025-11-25",
+      "sessionId": null,
+      "mcpSessionIdHeader": null
+    },
+    {
+      "scenario": "http/createMcpHandler/sdk1.27.1-client (legacy era)",
+      "era": "legacy",
+      "protocolVersion": "2025-11-25",
+      "sessionId": null,
+      "mcpSessionIdHeader": null
+    },
+    {
+      "scenario": "http/legacy-sessionful/sdk2-client-default (legacy era)",
+      "era": "legacy",
+      "protocolVersion": "2025-11-25",
+      "sessionId": "4d20ffdd-cc67-4ad8-921b-3ae1b480e047",
+      "mcpSessionIdHeader": "4d20ffdd-cc67-4ad8-921b-3ae1b480e047"
+    },
+    {
+      "scenario": "stdio/serveStdio/modern-pinned",
+      "era": "modern",
+      "protocolVersion": "2026-07-28",
+      "sessionId": null,
+      "mcpSessionIdHeader": null
+    },
+    {
+      "scenario": "stdio/serveStdio/sdk2-client-default (legacy era)",
+      "era": "legacy",
+      "protocolVersion": null,
+      "sessionId": null,
+      "mcpSessionIdHeader": null
+    }
+  ],
+  "raw": [
+    {
+      "scenario": "http/createMcpHandler/modern-pinned (client A)",
+      "clientNegotiatedVersion": "2026-07-28",
+      "label": "createMcpHandler",
+      "sessionId": null,
+      "envelope": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {
+          "name": "client-A",
+          "version": "1"
+        },
+        "io.modelcontextprotocol/clientCapabilities": {}
+      },
+      "metaKeys": [],
+      "httpAuthInfo": null,
+      "httpHeaderNames": [
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "mcp-method",
+        "mcp-name",
+        "mcp-protocol-version",
+        "sec-fetch-mode",
+        "user-agent"
+      ],
+      "mcpSessionIdHeader": null,
+      "mcpProtocolVersionHeader": "2026-07-28"
+    },
+    {
+      "scenario": "http/createMcpHandler/modern-pinned (client B)",
+      "clientNegotiatedVersion": "2026-07-28",
+      "label": "createMcpHandler",
+      "sessionId": null,
+      "envelope": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {
+          "name": "client-B",
+          "version": "1"
+        },
+        "io.modelcontextprotocol/clientCapabilities": {}
+      },
+      "metaKeys": [],
+      "httpAuthInfo": null,
+      "httpHeaderNames": [
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "mcp-method",
+        "mcp-name",
+        "mcp-protocol-version",
+        "sec-fetch-mode",
+        "user-agent"
+      ],
+      "mcpSessionIdHeader": null,
+      "mcpProtocolVersionHeader": "2026-07-28"
+    },
+    {
+      "scenario": "http/createMcpHandler/auto-negotiation",
+      "clientNegotiatedVersion": "2026-07-28",
+      "label": "createMcpHandler",
+      "sessionId": null,
+      "envelope": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {
+          "name": "client-auto",
+          "version": "1"
+        },
+        "io.modelcontextprotocol/clientCapabilities": {}
+      },
+      "metaKeys": [],
+      "httpAuthInfo": null,
+      "httpHeaderNames": [
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "mcp-method",
+        "mcp-name",
+        "mcp-protocol-version",
+        "sec-fetch-mode",
+        "user-agent"
+      ],
+      "mcpSessionIdHeader": null,
+      "mcpProtocolVersionHeader": "2026-07-28"
+    },
+    {
+      "scenario": "http/createMcpHandler/sdk2-client-default (legacy era)",
+      "clientNegotiatedVersion": "2025-11-25",
+      "label": "createMcpHandler",
+      "sessionId": null,
+      "envelope": null,
+      "metaKeys": [],
+      "httpAuthInfo": null,
+      "httpHeaderNames": [
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "mcp-protocol-version",
+        "sec-fetch-mode",
+        "user-agent"
+      ],
+      "mcpSessionIdHeader": null,
+      "mcpProtocolVersionHeader": "2025-11-25"
+    },
+    {
+      "scenario": "http/createMcpHandler/sdk1.27.1-client (legacy era)",
+      "clientNegotiatedVersion": null,
+      "label": "createMcpHandler",
+      "sessionId": null,
+      "envelope": null,
+      "metaKeys": [],
+      "httpAuthInfo": null,
+      "httpHeaderNames": [
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "mcp-protocol-version",
+        "sec-fetch-mode",
+        "user-agent"
+      ],
+      "mcpSessionIdHeader": null,
+      "mcpProtocolVersionHeader": "2025-11-25"
+    },
+    {
+      "scenario": "http/legacy-sessionful/sdk2-client-default (legacy era)",
+      "clientNegotiatedVersion": "2025-11-25",
+      "label": "legacy-sessionful",
+      "sessionId": "4d20ffdd-cc67-4ad8-921b-3ae1b480e047",
+      "envelope": null,
+      "metaKeys": [],
+      "httpAuthInfo": null,
+      "httpHeaderNames": [
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "mcp-protocol-version",
+        "mcp-session-id",
+        "sec-fetch-mode",
+        "user-agent"
+      ],
+      "mcpSessionIdHeader": "4d20ffdd-cc67-4ad8-921b-3ae1b480e047",
+      "mcpProtocolVersionHeader": "2025-11-25"
+    },
+    {
+      "scenario": "http/legacy-sessionful/modern-pinned outcome",
+      "outcome": "rejected: Version negotiation failed: the server did not offer pinned protocol version 2026-07-28 via server/discover (no fallback in pin mode)"
+    },
+    {
+      "scenario": "stdio/serveStdio/modern-pinned",
+      "clientNegotiatedVersion": "2026-07-28",
+      "label": "stdio-child",
+      "sessionId": null,
+      "envelope": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {
+          "name": "client-stdio-modern",
+          "version": "1"
+        },
+        "io.modelcontextprotocol/clientCapabilities": {}
+      },
+      "metaKeys": [],
+      "httpAuthInfo": null,
+      "httpHeaderNames": [],
+      "mcpSessionIdHeader": null,
+      "mcpProtocolVersionHeader": null
+    },
+    {
+      "scenario": "stdio/serveStdio/sdk2-client-default (legacy era)",
+      "clientNegotiatedVersion": "2025-11-25",
+      "label": "stdio-child",
+      "sessionId": null,
+      "envelope": null,
+      "metaKeys": [],
+      "httpAuthInfo": null,
+      "httpHeaderNames": [],
+      "mcpSessionIdHeader": null,
+      "mcpProtocolVersionHeader": null
+    }
+  ]
+}

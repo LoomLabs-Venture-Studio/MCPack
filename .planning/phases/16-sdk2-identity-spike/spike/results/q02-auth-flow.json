@@ -1,0 +1,243 @@
+{
+  "generated_at": "2026-12-01T05:28:07.206Z",
+  "node": "v22.23.3",
+  "sdk": "2.4.0",
+  "jwksFetches": 4,
+  "results": [
+    {
+      "case": "alice via agent-A (modern)",
+      "outcome": "allowed",
+      "principal": {
+        "kind": "verified",
+        "issuer": "https://issuer.test.invalid",
+        "subject": "user:alice",
+        "clientId": "agent-A",
+        "tenant": "t1",
+        "delegation": [],
+        "scopes": [
+          "mcp",
+          "tools"
+        ],
+        "budgetKey": "[\"https://issuer.test.invalid\",\"t1\",\"user:alice\",\"agent-A\"]",
+        "tokenExpiresAt": 1796103187
+      },
+      "era": "modern"
+    },
+    {
+      "case": "bob via agent-B (modern)",
+      "outcome": "allowed",
+      "principal": {
+        "kind": "verified",
+        "issuer": "https://issuer.test.invalid",
+        "subject": "user:bob",
+        "clientId": "agent-B",
+        "tenant": "t1",
+        "delegation": [],
+        "scopes": [
+          "mcp"
+        ],
+        "budgetKey": "[\"https://issuer.test.invalid\",\"t1\",\"user:bob\",\"agent-B\"]",
+        "tokenExpiresAt": 1796103187
+      },
+      "era": "modern"
+    },
+    {
+      "case": "delegated: orchestrator acts for alice",
+      "outcome": "allowed",
+      "principal": {
+        "kind": "verified",
+        "issuer": "https://issuer.test.invalid",
+        "subject": "user:alice",
+        "clientId": "agent-A",
+        "delegation": [
+          {
+            "subject": "svc:orchestrator"
+          },
+          {
+            "subject": "svc:planner"
+          }
+        ],
+        "scopes": [
+          "mcp"
+        ],
+        "budgetKey": "[\"https://issuer.test.invalid\",\"\",\"user:alice\",\"agent-A\"]",
+        "tokenExpiresAt": 1796103187
+      },
+      "era": "modern"
+    },
+    {
+      "case": "alice refreshed token",
+      "outcome": "allowed",
+      "principal": {
+        "kind": "verified",
+        "issuer": "https://issuer.test.invalid",
+        "subject": "user:alice",
+        "clientId": "agent-A",
+        "tenant": "t1",
+        "delegation": [],
+        "scopes": [
+          "mcp",
+          "tools"
+        ],
+        "budgetKey": "[\"https://issuer.test.invalid\",\"t1\",\"user:alice\",\"agent-A\"]",
+        "tokenExpiresAt": 1796103187
+      },
+      "era": "modern"
+    },
+    {
+      "case": "alice via legacy-era client",
+      "outcome": "allowed",
+      "principal": {
+        "kind": "verified",
+        "issuer": "https://issuer.test.invalid",
+        "subject": "user:alice",
+        "clientId": "agent-A",
+        "tenant": "t1",
+        "delegation": [],
+        "scopes": [
+          "mcp",
+          "tools"
+        ],
+        "budgetKey": "[\"https://issuer.test.invalid\",\"t1\",\"user:alice\",\"agent-A\"]",
+        "tokenExpiresAt": 1796103187
+      },
+      "era": "legacy"
+    },
+    {
+      "case": "bob via SDK 1.27.1 client",
+      "outcome": "allowed",
+      "principal": {
+        "kind": "verified",
+        "issuer": "https://issuer.test.invalid",
+        "subject": "user:bob",
+        "clientId": "agent-B",
+        "tenant": "t1",
+        "delegation": [],
+        "scopes": [
+          "mcp"
+        ],
+        "budgetKey": "[\"https://issuer.test.invalid\",\"t1\",\"user:bob\",\"agent-B\"]",
+        "tokenExpiresAt": 1796103187
+      },
+      "era": "legacy"
+    },
+    {
+      "case": "no token",
+      "httpStatus": 401,
+      "wwwAuthenticate": "Bearer error=\"invalid_token\", error_description=\"Missing Authorization header\", resource_metadata=\"http://127.0.0.1:55801/.well-known/oauth-protected-resource/mcp\""
+    },
+    {
+      "case": "wrong audience",
+      "httpStatus": 401,
+      "wwwAuthenticate": "Bearer error=\"invalid_token\", error_description=\"Token was not issued for this resource\", resource_metadata=\"http://127.0.0.1:55801/.well-known/oauth-protected-resource/mcp\""
+    },
+    {
+      "case": "expired",
+      "httpStatus": 401,
+      "wwwAuthenticate": "Bearer error=\"invalid_token\", error_description=\"expired\", resource_metadata=\"http://127.0.0.1:55801/.well-known/oauth-protected-resource/mcp\""
+    },
+    {
+      "case": "alg none",
+      "httpStatus": 401,
+      "wwwAuthenticate": "Bearer error=\"invalid_token\", error_description=\"unsupported alg\", resource_metadata=\"http://127.0.0.1:55801/.well-known/oauth-protected-resource/mcp\""
+    },
+    {
+      "case": "alg HS256 confusion",
+      "httpStatus": 401,
+      "wwwAuthenticate": "Bearer error=\"invalid_token\", error_description=\"unsupported alg\", resource_metadata=\"http://127.0.0.1:55801/.well-known/oauth-protected-resource/mcp\""
+    },
+    {
+      "case": "token from another issuer",
+      "httpStatus": 401,
+      "wwwAuthenticate": "Bearer error=\"invalid_token\", error_description=\"unknown signing key\", resource_metadata=\"http://127.0.0.1:55801/.well-known/oauth-protected-resource/mcp\""
+    },
+    {
+      "case": "after rotation: token signed with new key",
+      "outcome": "allowed",
+      "principal": {
+        "kind": "verified",
+        "issuer": "https://issuer.test.invalid",
+        "subject": "user:alice",
+        "clientId": "agent-A",
+        "delegation": [],
+        "scopes": [
+          "mcp"
+        ],
+        "budgetKey": "[\"https://issuer.test.invalid\",\"\",\"user:alice\",\"agent-A\"]",
+        "tokenExpiresAt": 1796103187
+      },
+      "era": "modern"
+    },
+    {
+      "case": "after retirement: token signed with retired key",
+      "httpStatus": 401,
+      "wwwAuthenticate": "Bearer error=\"invalid_token\", error_description=\"unknown signing key\", resource_metadata=\"http://127.0.0.1:55801/.well-known/oauth-protected-resource/mcp\""
+    }
+  ],
+  "factoryCalls": [
+    {
+      "era": "modern",
+      "authInfoClientId": "agent-A"
+    },
+    {
+      "era": "modern",
+      "authInfoClientId": "agent-B"
+    },
+    {
+      "era": "modern",
+      "authInfoClientId": "agent-A"
+    },
+    {
+      "era": "modern",
+      "authInfoClientId": "agent-B"
+    },
+    {
+      "era": "modern",
+      "authInfoClientId": "agent-A"
+    },
+    {
+      "era": "modern",
+      "authInfoClientId": "agent-A"
+    },
+    {
+      "era": "modern",
+      "authInfoClientId": "agent-A"
+    },
+    {
+      "era": "modern",
+      "authInfoClientId": "agent-A"
+    },
+    {
+      "era": "legacy",
+      "authInfoClientId": "agent-A"
+    },
+    {
+      "era": "legacy",
+      "authInfoClientId": "agent-A"
+    },
+    {
+      "era": "legacy",
+      "authInfoClientId": "agent-A"
+    },
+    {
+      "era": "legacy",
+      "authInfoClientId": "agent-B"
+    },
+    {
+      "era": "legacy",
+      "authInfoClientId": "agent-B"
+    },
+    {
+      "era": "legacy",
+      "authInfoClientId": "agent-B"
+    },
+    {
+      "era": "modern",
+      "authInfoClientId": "agent-A"
+    },
+    {
+      "era": "modern",
+      "authInfoClientId": "agent-A"
+    }
+  ]
+}
