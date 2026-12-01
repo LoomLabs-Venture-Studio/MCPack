@@ -1,5 +1,5 @@
 /**
- * MCPack v2 interface contracts, v0 (ADR-004). Types plus two reserved-name constants; no other runtime code.
+ * MCPack v2 interface contracts, v0 (ADR-004). Types plus a few constants (reserved names and limits); no other runtime code.
  * Expected to change once in Phase 20, frozen after Phase 21.
  * Threat model requirements: R-2, R-5, R-6, R-7, R-8, R-9, R-10 (16-THREAT-MODEL.md).
  */
@@ -91,7 +91,7 @@ export interface PlanView {
   readonly expiresAt: number;
 }
 
-/** Everything an engine may look at for one tools/call. Arguments are already strictly validated and canonical. */
+/** Everything an engine may look at for one tools/call. Arguments are already strictly validated and canonical: own schema keys only, null-prototype objects, no forbidden or duplicate keys. */
 export interface CallContext {
   readonly decisionId: string;
   readonly principal: Principal;
@@ -175,18 +175,20 @@ export interface Hold {
   readonly kind: 'call' | 'plan';
   readonly principalKey: string;
   readonly tool: string;
-  /** SHA-256 of the canonical {tool, args} (reserved arguments stripped). */
+  /** HMAC-SHA-256, with the deployment key, of the canonical {tool, args} (reserved arguments stripped). Keyed, so low-entropy arguments can't be recovered from the journal (QA F-13). */
   readonly contentHash: string;
+  /** The plan this hold belongs to. Release requires the caller's valid plan_handle for this plan and charges this plan only (ADR-003 §5, QA F-5). */
   readonly planId: string;
   readonly status: HoldStatus;
   readonly policyHash: string;
   readonly createdAt: number;
+  /** Set by the server and never later than the plan's expiry. */
   readonly expiresAt: number;
   /** Facts the gate computed for the approver (amount, target, limits). Never the agent's description. */
   readonly facts: Readonly<Record<string, string | number | boolean>>;
 }
 
-/** Single-use grant. Bound to approver, principal, hold, content, plan, policy and a server-set expiry. */
+/** Single-use grant. Bound to approver, principal, hold, keyed content hash, plan, policy and a server-set expiry capped at the plan's expiry. Stays used across restarts. */
 export interface ApprovalGrant {
   readonly holdId: string;
   readonly decision: 'approve' | 'deny';
@@ -217,6 +219,10 @@ export interface ApprovalQueue {
 /** Reserved names. A tool schema that declares a reserved argument name stops startup. */
 export const RESERVED_TOOLS = ['search_tools', 'declare_intent', 'call_tool'] as const;
 export const RESERVED_ARGS = ['plan_handle', 'hold_id'] as const;
+/** Argument keys rejected outright, on top of the own-property schema check and null-prototype parsing (QA F-10). */
+export const FORBIDDEN_ARG_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
+/** Caps on caller-controlled data the gate persists (ADR-001 §4.6, QA F-6). */
+export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024 } as const;
 
 // ── Evidence (Phase 19) ──────────────────────────────────────────────────────
 
@@ -228,6 +234,7 @@ export interface EvidenceRecord {
   readonly ts: number;
   readonly phase: EvidencePhase;
   readonly decisionId: string;
+  /** Pseudonymous: a keyed hash of the principal's budget key, not the raw subject (QA L-14). */
   readonly principalKey: string;
   readonly delegation?: readonly string[];
   readonly tool: string;
@@ -282,17 +289,24 @@ export type CommitResult = { readonly ok: true } | { readonly ok: false; readonl
 
 export interface RecoveryReport {
   readonly records: number;
+  /** Fencing epoch taken with the single-writer lock (ADR-001 §4.3). Every batch written afterwards carries it. */
+  readonly epoch: number;
+  /** Bytes of a defined torn tail that were quarantined and truncated; 0 if none. A gap record is written when this is non-zero. */
   readonly tornTailBytes: number;
-  readonly lockTakenOverFromStalePid?: number;
+  /** Where the quarantined bytes were copied, relative to the journal directory. */
+  readonly quarantineFile?: string;
 }
 
 /**
  * Plans, holds, approvals, reservations and rolling-cap counters. `commit`
  * is an atomic compare-and-set batch that resolves only once the batch is
- * durable (unless `durable: false`, used for post-dispatch records). `open`
- * takes the single-writer lock and recovers before the gate accepts calls,
- * and must fail on mid-file corruption. Enforce mode over HTTP refuses a
- * store whose durability is 'memory'.
+ * durable (unless `durable: false`, used for post-dispatch records, which are
+ * queued in order and become durable with the next batch). `open` takes the
+ * single-writer OS advisory lock, bumps the fencing epoch, and recovers
+ * before the gate accepts calls. It repairs only a defined torn tail and
+ * rejects every other kind of damage (ADR-001 §4.5). A short write or an
+ * fsync error puts the store in a failed state in which every commit rejects.
+ * Enforce mode over HTTP refuses a store whose durability is 'memory'.
  */
 export interface StateStore {
   readonly durability: 'memory' | 'durable';
