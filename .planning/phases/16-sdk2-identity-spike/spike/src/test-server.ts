@@ -39,6 +39,7 @@ const { values } = parseArgs({ options: {
   'hold-mode': { type: 'string', default: 'poll' },
   'static-principal-over-http': { type: 'boolean', default: false },
   surface: { type: 'string', default: 'v1' },
+  'plan-hint': { type: 'string', default: 'on' },
 } });
 
 const runDir = resolve(values['run-dir'] ?? join(new URL('..', import.meta.url).pathname, 'runs', new Date().toISOString().replace(/[:.]/g, '-')));
@@ -83,11 +84,12 @@ const gate = new Gate({
   durability: { kind: 'shared', state, evidence, journal },
   holdMode: values['hold-mode'] as HoldMode,
   surface: values.surface as 'v1' | 'call-tool',
+  advertisePlanArgs: values['plan-hint'] !== 'off',
   log,
 });
 
 const versions = JSON.parse(readFileSync(new URL('../node_modules/@modelcontextprotocol/server/package.json', import.meta.url), 'utf8')).version;
-log({ event: 'start', transport: values.transport, node: process.version, sdkServer: versions, holdMode: values['hold-mode'], surface: values.surface, runDir, recoveredRecords: recovery.records.length, policyHash: gate.policyHash });
+log({ event: 'start', transport: values.transport, node: process.version, sdkServer: versions, holdMode: values['hold-mode'], surface: values.surface, planHint: values['plan-hint'], runDir, recoveredRecords: recovery.records.length, policyHash: gate.policyHash });
 
 // ── admin endpoint (approvals) ───────────────────────────────────────────────
 const tokenFile = join(runDir, 'approver.token');

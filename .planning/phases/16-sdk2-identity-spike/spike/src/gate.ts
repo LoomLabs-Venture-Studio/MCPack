@@ -60,6 +60,8 @@ export interface GateOptions {
   log?: (event: Record<string, unknown>) => void;
   /** 'v1': tools/list = search_tools, declare_intent (pre-registered). 'call-tool': adds the call_tool meta-tool. */
   surface?: 'v1' | 'call-tool';
+  /** Whether search_tools schemas advertise plan_handle/hold_id on needs-plan tools (default true). Off = the refusal is the only signal. */
+  advertisePlanArgs?: boolean;
 }
 
 export const PLAN_REQUIRED_TEXT = (decisionId: string) =>
@@ -158,7 +160,7 @@ export class Gate {
     const ranked = scoreAndRank(args.query, this.index, Infinity).filter((e: any) => allowed.has(e.name)).slice(0, limit);
     const tools = ranked.map((e: any) => {
       const schema = structuredClone(e.schema);
-      if (this.opts.rulebook.needsPlan.includes(e.name)) {
+      if (this.opts.advertisePlanArgs !== false && this.opts.rulebook.needsPlan.includes(e.name)) {
         schema.inputSchema.properties.plan_handle = { type: 'string', description: 'plan_handle returned by declare_intent. This tool needs an approved plan.' };
         schema.inputSchema.properties.hold_id = { type: 'string', description: 'hold_id from a held result, when retrying a call that was held for approval' };
       }

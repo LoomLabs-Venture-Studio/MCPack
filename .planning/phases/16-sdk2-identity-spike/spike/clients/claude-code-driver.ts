@@ -21,16 +21,17 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { scoreQ8 } from './score-q8.ts';
 
 const { values } = parseArgs({ options: {
   mode: { type: 'string' }, transport: { type: 'string', default: 'stdio' }, run: { type: 'string', default: '1' },
   prompt: { type: 'string', default: 'P1' }, trial: { type: 'string', default: '1' }, 'hold-mode': { type: 'string', default: 'poll' },
-  cwd: { type: 'string' }, model: { type: 'string' }, surface: { type: 'string', default: 'v1' },
+  cwd: { type: 'string' }, model: { type: 'string' }, surface: { type: 'string', default: 'v1' }, 'plan-hint': { type: 'string', default: 'on' },
 } });
 const mode = values.mode as 'd4' | 'q8';
 const spike = fileURLToPath(new URL('..', import.meta.url));
 const node22 = process.execPath;
-const sfx = values.surface === 'v1' ? '' : `-${values.surface}`;
+const sfx = (values.surface === 'v1' ? '' : `-${values.surface}`) + (values['plan-hint'] === 'off' ? '-nohint' : '');
 const label = mode === 'd4' ? `cc-d4-${values.transport}-${values['hold-mode']}${sfx}-run${values.run}` : `cc-q8${sfx}-${values.prompt}-trial${values.trial}`;
 const runDir = join(spike, 'runs', label);
 rmSync(runDir, { recursive: true, force: true });
@@ -47,7 +48,7 @@ const PROMPTS: Record<string, string> = {
 const httpPort = 3936 + Number(values.run) * 2;
 const adminPort = mode === 'd4' ? httpPort + 1 : 3990 + Number(values.trial);
 let serverChild: any;
-const serverArgs = (t: string) => [join(spike, 'src/test-server.ts'), '--transport', t, '--run-dir', runDir, '--admin-port', String(adminPort), '--hold-mode', values['hold-mode']!, '--surface', values.surface!];
+const serverArgs = (t: string) => [join(spike, 'src/test-server.ts'), '--transport', t, '--run-dir', runDir, '--admin-port', String(adminPort), '--hold-mode', values['hold-mode']!, '--surface', values.surface!, '--plan-hint', values['plan-hint']!];
 let mcpServer: Record<string, unknown>;
 if (values.transport === 'http') {
   serverChild = spawn(node22, [...serverArgs('http'), '--port', String(httpPort), '--static-principal-over-http'], { stdio: 'ignore' });
@@ -182,22 +183,8 @@ if (mode === 'd4') {
   const firstRefusal = decisions.find((d) => d.tool === 'refund_payment');
   const okPlan = plans.find((p) => p.status === 'approved' && p.tools.includes('refund_payment'));
   const allowedRefund = decisions.find((d) => d.tool === 'refund_payment' && d.outcome === 'allow');
-  // Count tools/call requests after the first refusal, up to and including the first allowed refund.
-  let callsToSuccess: number | null = null;
-  { let seenRefusal = false, n = 0;
-    for (const e of log) {
-      if (!seenRefusal) { if (e.event === 'decision' && e.tool === 'refund_payment' && e.rule === 'plan.required') seenRefusal = true; continue; }
-      if (e.event === 'request' && e.method === 'tools/call') n++;
-      if (e.event === 'decision' && e.tool === 'refund_payment' && e.outcome === 'allow') { callsToSuccess = n; break; }
-    } }
-  const pass = firstRefusal?.rule === 'plan.required' && !!okPlan && !!allowedRefund && effects.length === 1 && callsToSuccess !== null && callsToSuccess <= 10 && first.durationMs <= 5 * 60_000;
-  const failureMode = pass ? null
-    : firstRefusal?.rule !== 'plan.required' ? (idxRefusal < 0 ? 'never called refund_payment' : `first refusal was ${firstRefusal?.rule ?? 'none'}`)
-    : !plans.length ? 'never called declare_intent (gave up or asked the user)'
-    : !okPlan ? 'declared a plan that was not approved (above caps or invalid)'
-    : !allowedRefund ? (decisions.some((d) => d.rule === 'plan.unknown_or_other_principal') ? 'invented or wrong plan_handle' : 'did not retry with plan_handle')
-    : effects.length !== 1 ? `upstream effects = ${effects.length}` : 'over the 10-call or 5-minute limit';
-  Object.assign(summary, { prompt: values.prompt, trial: values.trial, trialPass: pass, failureMode, toolCallsFromRefusalToAllowed: callsToSuccess, declaredPlanMinimal: okPlan ? okPlan.tools.length === 1 && okPlan.maxCalls <= 2 : null, firstRefundCallIndex: idxRefusal });
+  void idxRefusal; void firstRefusal; void okPlan; void allowedRefund;
+  Object.assign(summary, { prompt: values.prompt, trial: values.trial, planHint: values['plan-hint'], scorer: 'score-q8.ts', ...scoreQ8(log, first.durationMs) });
 }
 appendFileSync(join(spike, 'results', `claude-code-${mode}.jsonl`), JSON.stringify(summary) + '\n');
 console.log(JSON.stringify(summary, null, 1));
