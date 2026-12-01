@@ -1,0 +1,104 @@
+name: CI
+
+# Typecheck, tests, a 99% statement coverage floor and a dependency audit on
+# every pull request and every push to main. Uses no secrets. The Stripe
+# harness is not run here (it needs STRIPE_SECRET_KEY).
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: core (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Tests with coverage (fails below 99% statements, see vitest.config.ts)
+        run: npm run test:coverage
+
+      - name: Audit
+        run: npm audit --audit-level=high
+
+  sdk-compat:
+    name: core vs SDK ${{ matrix.label }} (Node 22)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: floor 1.0.0
+            sdk: '1.0.0'
+          - label: latest 1.x
+            sdk: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Swap in @modelcontextprotocol/sdk@${{ matrix.sdk }} (no package.json or lockfile change)
+        run: npm install --no-save --no-audit --no-fund @modelcontextprotocol/sdk@${{ matrix.sdk }}
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Tests
+        run: npm test
+
+  embeddings:
+    name: mcpack-embeddings (Node 22)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/mcpack-embeddings
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The adapter package has no committed lockfile, so npm ci is not available.
+      # --legacy-peer-deps: npm 10.9 (bundled with Node 22) crashes resolving the
+      # peer chain @llvs/mcpack -> @modelcontextprotocol/sdk -> zod
+      # ("Cannot read properties of null (reading 'edgesOut')"). The adapter only
+      # imports types from @llvs/mcpack; the SDK and zod are audited by the core job.
+      - name: Install
+        run: npm install --no-audit --no-fund --legacy-peer-deps
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # Model download tests stay off (RUN_MODEL_TESTS unset).
+      - name: Tests
+        run: npm test
+
+      - name: Audit
+        run: npm audit --audit-level=high
