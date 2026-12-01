@@ -1,6 +1,6 @@
 # ADR-002: SDK target, deployment modes and latency budget
 
-**Status:** Proposed (the board accepts). The D4 section is **provisional until the board's Claude Desktop and Cursor runs are in**. See "What would change this ADR".
+**Status:** Proposed (the board accepts). Revised 2026-12-01 after the QA review (F-2, F-4, F-7, F-11, F-15, L-7, L-8, L-9). Accepting §1 is a **board decision to change D4's pass basis**. The open decisions are listed in §4.
 **Date:** 2026-12-01
 **Phase:** 16, SDK 2.x and identity spike (questions 3, 5, 6, 7 and 10)
 **Confirms or changes:** D4 (approved 2026-11-30, provisional) and D5 (open). Records the latency budget.
@@ -15,7 +15,7 @@ The threshold, pre-registered in `16-THRESHOLDS.md` §2: at least 2 of Claude De
 
 | Client | Pre-registered surface | `call_tool` variant | Source |
 |---|---|---|---|
-| Claude Code 2.1.333 | **Fail.** S1 and S2 pass on both transports (2026-07-28 on every request), but S3 and S4 fail: the client only lets the model call tools listed in `tools/list`. | **Pass**: 3 of 3 stdio, 3 of 3 HTTP | observed |
+| Claude Code 2.1.333 | **Fail.** S1 and S2 pass on both transports (2026-07-28 on every request), but S3 and S4 fail: the client only lets the model call tools listed in `tools/list`. | **Pass**: 3 of 3 stdio, 3 of 3 HTTP, with S1 scored more loosely than pre-registered and 2 harness-invalid runs excluded (report §3) | observed |
 | Claude Desktop 7.37095.0 | awaiting board run | awaiting board run | Public: custom connectors are brokered from Anthropic's cloud and need public HTTPS on port 443, so a localhost HTTP server isn't reachable |
 | Cursor 3.31.15 (now "Grok Build") | awaiting board run | awaiting board run | Public: forum, Sep 2026, "still performs the 2025-era handshake", "No timeline" |
 
@@ -32,7 +32,22 @@ The threshold, pre-registered in `16-THRESHOLDS.md` §2: at least 2 of Claude De
 3. **SDK 1.x has no 2026-07-28 support,** and v1.1's HTTP session bug is in v1.1's own code (ADR-001), not in the SDK. Building the gate on SDK 1.x means porting it again later, with the same transport rework done twice.
 4. **SDK 2.x needs Node 20 or later** (`engines.node >= 20` on `@modelcontextprotocol/server` 2.4.0). MCPack 1.1 declares Node 18 or later.
 
-### Decision (proposed)
+### Board decision required: D4's pass basis
+
+> **Accepting this ADR changes D4's pass basis, and that is the board's decision.**
+> - **Approved D4 basis:** "at least 2 of Claude Desktop, Claude Code and Cursor complete discovery, a gated call and a held-call retry *on protocol revision 2026-07-28*, over stdio and Streamable HTTP."
+> - **Proposed basis:** "the clients can *call gated tools* through the `call_tool` surface or a per-principal `tools/list`, in either protocol era, over stdio and Streamable HTTP."
+>
+> The spike's evidence for the proposed basis rests on one client and one model: Claude Code 2.1.333 with `claude-opus-5-5`.
+> - D4 on the `call_tool` surface: 3 of 3 runs on stdio, 3 of 3 on HTTP. Two harness-invalid runs were excluded, and no exclusion rule was pre-registered.
+> - Q8 on stdio only, as a labelled re-run. Under the thresholds' change rule, Claude Code's Q8 result **as pre-registered is a fail**: 0 of 1 on the pre-registered surface, and 0 of 10 by definition with the plan hint.
+>
+> The board can:
+> 1. accept the proposed basis now
+> 2. accept it once the Desktop and Cursor runs (`spike/clients/BOARD-RUNBOOK.md`) are in
+> 3. keep the approved basis and wait for clients to ship 2026-07-28 support
+
+### Decision (proposed, conditional on the board decision above)
 
 **Option (a): ship v2 on SDK 2.x.** Specifically:
 - `@modelcontextprotocol/server` 2.x as the peer dependency (2.4.0 at the time of the spike).
@@ -40,11 +55,17 @@ The threshold, pre-registered in `16-THRESHOLDS.md` §2: at least 2 of Claude De
   - HTTP: `createMcpHandler(factory)` with the default `legacy: 'stateless'`.
   - stdio: `serveStdio(factory)`, which negotiates per connection.
 - 2026-07-28-only features (MRTR holds) are optional enhancements, used only when the client declares support.
-- **Tool surface:** `search_tools`, `declare_intent` and `call_tool`, the same for every caller. This is fully tested on Claude Code (D4 6 of 6, Q8 10 of 10). Listing each principal's role-visible tools in `tools/list` as well, which SEP-2567 allows because it varies by authorization and not by connection, is a supported option: exploratory Claude Code runs passed D4 1 of 1 and Q8 3 of 3. Phase 17 picks the default. The trade-off is that a listed surface relies on the client's own deferred tool loading for token savings.
-- **MCPack 2.0 requires Node 20 or later.**
+- **Tool surface:** `search_tools`, `declare_intent` and `call_tool`, the same for every caller.
+  - **Evidence:** tested on one client and one model. Claude Code 2.1.333 with `claude-opus-5-5`: D4 3 of 3 runs per transport, and Q8 10 of 10 on stdio as a labelled re-run without the plan hint.
+  - **Scoring note:** the D4 runs were scored with a looser S1 than pre-registered. S1 required `tools/list` to show exactly `search_tools` and `declare_intent`, which the `call_tool` surface can't satisfy by construction (report §3).
+  - **Alternative surface:** also listing each principal's role-visible tools in `tools/list` is a supported option. SEP-2567 allows a list to vary by authorization, though not by connection. In exploratory runs it passed D4 1 of 1 and Q8 3 of 3; one of those Q8 passes had `declare_intent` before the refusal (report §3).
+  - **Phase 17 picks the default.** The trade-off is that a listed surface relies on the client's own deferred tool loading for token savings.
+- **MCPack 2.0 requires Node 20 or later** for SDK 2.x. ADR-001 decision 1 would raise the floor for the durable file store to Node 22.13. Node 20 reached end of life on 2026-04-30.
 - **v1.1.x goes into maintenance (security fixes only)** for users on Node 18, and for users who wrap SDK 1.x servers. The board sets how long.
 
-This changes D4's basis. The decision no longer depends on clients speaking 2026-07-28, because the SDK 2.x server doesn't need them to. What it does depend on is clients being able to call gated tools, and that is solved at the tool surface.
+**Why the proposed basis is reasonable** (the board decides):
+- The SDK 2.x server doesn't need clients to speak 2026-07-28, because 2025-era clients are served through its fallback with every gate mechanism working.
+- What deployments depend on is clients being able to call gated tools. The tool surface solves that.
 
 ### What would change this ADR
 
@@ -67,6 +88,19 @@ Every mode has the same coverage limit (roadmap §2). In the code-execution patt
 
 The benchmark was pre-registered in `16-THRESHOLDS.md` §4 and committed before any measurement. It ran with 5 interleaved repetitions on 2026-12-01, 05:58–07:01 UTC. Full tables are in `spike/results/q10-latency-summary.md`, raw data in `spike/results/q10-latency.json`.
 
+**Read these limits first** (from the QA review):
+- **Protocol era (F-7).** Every SDK 2.4.0 variant (B1, G0, G1, G2, G2s, G2s-lazy) ran on SDK 2.x's **2025-era path**, not on 2026-07-28 (`runs[].era = "legacy"` in the JSON).
+  - The benchmark tries to pin 2026-07-28 and silently falls back, because a `Server` connected directly over `InMemoryTransport` doesn't offer 2026-07-28 through `server/discover`.
+  - The fsync-dominated line-2 result is unaffected.
+  - Line 1 and the 1 ms CPU term were **not** measured on the target protocol or on `createMcpHandler`'s factory-per-request path. Phase 17 must re-measure both there.
+- **Quick runs (F-15).** The quick variant (`--quick`, 300 calls per fsync cell, 200-sample fsync reference) is unstable on line 2:
+  - QA's four quick reruns split 2 pass and 2 miss
+  - the committed quick run missed
+
+  The full run's miss holds in all 5 reps (cell minimum +27.0 ms). CI checks must use full-length cells and a 1,000-sample fsync reference.
+- **Budget-rule details not pre-registered (L-7).** Adding ES256 verification to the CPU term, and rounding to 0.5 ms and 0.25 fsync units, were chosen when the summarizer was written. They don't change the outcome, because the acceptance-line cap binds.
+- **Path redaction (L-9).** The scratch path in both committed latency JSONs was redacted by hand after generation. The bench now never writes absolute paths (`acca5fd`).
+
 **Baseline (W1, gated `tools/call` to a no-op handler, in-process, p99 = median of 5 runs):**
 
 | | N=1 | N=8 | N=32 | N=128 |
@@ -77,7 +111,7 @@ The benchmark was pre-registered in `16-THRESHOLDS.md` §4 and committed before 
 | G2: gate, group commit, state and evidence in two files | 31.626 ms | 31.767 ms | 33.272 ms | 36.028 ms |
 | G2s: gate, group commit, one shared journal | 14.251 ms | 17.598 ms | 28.822 ms | 19.916 ms |
 | G1: gate, one fsync per record (naive) | 24.3 ms | 238 ms | 910 ms | 2,338 ms |
-| *G2s-lazy (supplementary, not pre-registered): completion records ride with the next durable batch* | *8.397 ms* | *11.798 ms* | *18.417 ms* | *13.067 ms* |
+| *G2s-lazy (supplementary, not pre-registered; **implementation breaks the evidence chain**, F-4): completion records ride with the next durable batch* | *8.397 ms* | *11.798 ms* | *18.417 ms* | *13.067 ms* |
 
 **Storage reference.** Node's `fs.fsync` is `F_FULLFSYNC` on macOS (`results/fsync-raw.txt`, `fsync-node.txt`): p50 about 3–4 ms. The single-writer p99 is **5.94 ms**, the median of 10 measurements taken before and after the session. Plain `fsync(2)`, which doesn't flush the drive cache, takes 0.02–0.04 ms. ES256 token verification at the HTTP edge: p99 0.159 ms.
 
@@ -94,8 +128,11 @@ The benchmark was pre-registered in `16-THRESHOLDS.md` §4 and committed before 
 - **The durable write dominates, as expected.** One shared journal beats two files by about 2× at low concurrency, because two concurrent `F_FULLFSYNC` calls serialize on the device: 14.3 against 31.6 ms at N=1. That confirms ADR-001's single-journal choice.
 - **Naive per-record fsync is unusable:** 910 ms p99 at N=32, and about 55 calls/s whatever the concurrency.
 - **G2s waits for about 2.4 fsync durations at N=1, rising to about 4.7 at N=32.** At N=1 the cause is visible. The previous call's "completed" records start a flush of their own, and the next call's pre-dispatch record queues behind it. At N=32, flush cycles that alternate between completion records and pre-dispatch records make that worse.
-  - Holding completion records back until the next durable batch (supplementary G2s-lazy) removes the extra flush. That measured 8.4 / 11.8 / 18.4 / 13.1 ms, which **meets** line 2's limit at N=1, 8 and 128 and **still misses at N=32** (2.9 fsync units).
+  - Holding completion records back until the next durable batch (supplementary G2s-lazy) removes the extra flush. It measured 8.4 / 11.8 / 18.4 / 13.1 ms, which would meet line 2's limit at N=1, 8 and 128 and still misses at N=32 (2.9 fsync units).
+  - **The G2s-lazy implementation is wrong (F-4).** It wrote deferred records ahead of records already queued. QA's repro shows 8 sequence inversions on disk and a broken evidence chain (`verifyChain ok:false`). Its numbers are indicative only.
+  - The correct form keeps one ordered queue where deferred records don't start a flush (ADR-001 §4.4). It needs the same number of fsyncs, so similar latency is expected, but that hasn't been measured.
   - The extra wait at N=32 isn't explained yet.
+- **Where these results came from (L-8).** The quick run that first showed the two-fsync wait at N=1 wasn't kept. The committed `q10-latency-quick.json` is a later quick run that already included G2s-lazy.
 
 ### Budget (proposed)
 
@@ -105,16 +142,33 @@ The pre-registered rule takes each term as the measured value × 1.5, rounded up
 
 The durable term hits its ceiling (2 fsync units) because the prototype measured above it. **The prototype doesn't meet this budget yet.** Under the pre-registered rule, the response is a design change, not a looser budget. Phases 18 and 19 must:
 
-1. **Defer completion records.** Post-dispatch "completed" evidence and commit records ride with the next durable batch, or an idle timer (20 ms) flushes them. This is measured as G2s-lazy (−37% at N=32) and costs nothing in safety: those records were never required before the effect, and a loss only reads as "authorized, outcome unknown" (TM-40).
+1. **Defer completion records, keeping the chain intact.**
+   - Post-dispatch "completed" evidence and commit records are queued **in sequence order** in the single journal queue. They don't start a flush of their own; the next durable batch or an idle timer (20 ms) carries them. Sequence numbers and chain hashes are assigned in queue order (ADR-001 §4.4).
+   - Durability is unaffected: those records were never required before the effect, and a loss reads as "authorized, outcome unknown" (TM-40).
+   - The prototype's G2s-lazy measured −37% at N=32, but its implementation broke the chain (F-4). The ordered version must be re-measured before this step counts toward the budget.
+   - **Required test:** the evidence chain verifies, and sequence numbers are monotonic on disk, under concurrent load with deferral enabled and upstream latency jitter (QA repro `n2-lazy-chain`).
 2. **Remove the remaining extra wait at N=32.** Instrument flush start times against arrivals. Candidates: start the next flush as soon as the previous fsync returns, even for a single waiter; move journal writes off the libuv threadpool (`writeSync` for small batches); keep one flush in flight at any time.
-3. **Re-baseline on Linux CI storage,** where `fsync` is a full flush and much cheaper on enterprise NVMe. The budget is expressed in fsync units so the Phase 18 and 19 CI checks carry over. CI measures `fsync_p99` on its own runner first, and the check is `added_p99 ≤ 1 ms + 2 × fsync_p99`.
+3. **Re-baseline on Linux CI storage,** on 2026-07-28 through `createMcpHandler` (F-7). On Linux, `fsync` is a full flush and much cheaper on enterprise NVMe.
+   - The budget is expressed in fsync units so the Phase 18 and 19 CI checks carry over.
+   - CI first measures `fsync_p99` on its own runner, with at least 1,000 samples.
+   - The check is `added_p99 ≤ 1 ms + 2 × fsync_p99`, on **full-length cells** (F-15). Short runs pass or fail at random.
 4. **Keep durability honest.** Don't swap `F_FULLFSYNC` for `F_BARRIERFSYNC` (0.26 ms p50, but ordering only, not durability across power loss) without a board decision. A lower durability level for development may be offered, but enforce mode in production keeps the full flush (TM-47).
 
 **If step 2 can't close the gap,** the fallback is a board decision to accept a measured budget, for example 1 ms + 3 × fsync_p99. This ADR doesn't take that step on its own.
 
-**Throughput note:** with one shared journal and group commit, the gate sustained 2,330 gated calls/s at N=32 and 8,668 calls/s at N=128 on `F_FULLFSYNC`, and 13,422 calls/s at N=128 with deferred completion records.
+**Throughput note:** with one shared journal and group commit, the gate sustained 2,330 gated calls/s at N=32 and 8,668 calls/s at N=128 on `F_FULLFSYNC`. The broken-order G2s-lazy reached 13,422 calls/s at N=128 (indicative only, F-4).
 
-**D9 link.** With fail-closed behavior on disk errors (tested in `q10-durability`), a slow or stalled device becomes a latency problem before it becomes a refusal. Phase 19 should add a configurable timeout on the durable wait that answers with the D9 generic refusal.
+**D9 link.** Disk errors must fail closed (ADR-001 §4.4).
+- The prototype does **not** do this for short writes. A disk-full short write is acknowledged and the gate dispatches (F-2). The committed "disk failure" test only sets a failure flag.
+- With the corrected write path, a slow or stalled device becomes a latency problem before it becomes a refusal. Phase 19 should add a configurable timeout on the durable wait that answers with the D9 generic refusal.
+
+## 4. Open decisions for the board (to accept ADR-002)
+
+1. **D4's pass basis** (§1): accept "clients can call gated tools" (through `call_tool` or a per-principal list, in either era) in place of "clients speak 2026-07-28". Accept it now, after the Desktop and Cursor runs, or not at all.
+2. **Option (a):** ship v2 on SDK 2.x, serving both eras, with v1.1.x in maintenance for a period the board sets.
+3. **Node floor:** Node 20 or later for SDK 2.x, or Node 22.13 or later if ADR-001's lock decision is taken.
+4. **Latency budget:** accept 1 ms + 2 × fsync_p99 as the Phase 18 and 19 CI target, knowing the prototype misses it at N=32. Only if the design changes in §3 can't close the gap does a looser budget become a separate board decision.
+5. **D5:** build mode first, wrap mode re-implemented as an in-process proxy.
 
 ## Consequences
 
