@@ -46,12 +46,53 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 ## Current Sprint (CTO Updates This Section)
 
-### Sprint: Phase 10 — Harness, Coverage, Docs, npm Publish (v1.1 GA)
-**Type:** v1.1 milestone phase 5 of 5 — **THE V1.1 GA GATE**
-**Priority:** P0
-**PRD Status:** `.planning/inbox/processed/mcpack-prd-v1.1-gsd.md` — board-approved 2026-04-25
+### Sprint: v1.2 Partner Hub — UNPLANNED (v1.1 SHIPPED 2026-04-27)
+**Type:** v1.2 milestone — opens for planning now that v1.1 is GA
+**Priority:** P1 (no immediate gate; coordinate with board on cadence)
+**PRD Status:** `.planning/inbox/processed/mcpack-prd-v1.1-final.md` (version-overridden 1.1.0 → 1.2.0 by board)
 **Harness:** GSD v2
-**Status:** PLANNED + VERIFIED (plan-checker iter 1 PASSED — first-pass clean), ready for `/gsd-execute-phase 10`. **Plan 10-03 has BOARD APPROVAL CHECKPOINT before npm publish.**
+**Status:** **DEFERRED until v1.2 ADR (REQ-v12-search-engine-direction) is authored and accepted.** Phase plans cannot start until the ADR locks the keyword-leg direction (swap to inverted index / run side-by-side / keep 5-tier scorer untouched).
+
+### 🎉 v1.1 SHIPPED — 2026-04-27
+- **`@llvs/mcpack@1.1.0`** live on npm: https://www.npmjs.com/package/@llvs/mcpack/v/1.1.0
+- **`@llvs/mcpack-embeddings@1.1.0`** live on npm: https://www.npmjs.com/package/@llvs/mcpack-embeddings/v/1.1.0
+- **Tag:** v1.1.0 pushed to origin
+- **Stripe harness:** 89.8% token reduction (vs 80.7% v1.0 baseline; +9.1pp)
+- **Intent benchmark:** +37.5pp recall@5 over v1.0 keyword (+22.5pp over the ≥15pp PRD threshold)
+- **Perf:** search p99 delta 3.057ms (vs 50ms budget, 16× headroom); index build 216.6ms (vs 5s budget, 23× headroom)
+- **Tests:** 234/234 passing | **Coverage:** 99.78% statement
+- All 7 BLOCKING gates PASS; all 11/11 verification dimensions PASS across all 5 v1.1 phases (6/7/8/9/10)
+- Backward compat invariant proven byte-identical when embeddings unset
+
+### v1.1 milestone summary (5 phases, 2026-04-26 → 2026-04-27)
+| Phase | Outcome | Tests | Coverage |
+|---|---|---|---|
+| 6 — EmbeddingProvider Interface | type plumbing + adapter scaffold | 107→107 (Phase 6 added 5 adapter tests) | 99.56% |
+| 7 — Semantic Index Build Pipeline | non-blocking startup index | 124 (+17) | 99.61% |
+| 8 — Hybrid Ranking Query Path | per-query embedding + cosine + role-filter-after-rank | 187 (+63) | 99.73% |
+| 9 — Tool Usage Analytics | AnalyticsStore + getAnalytics handle API | 234 (+47) | 99.78% |
+| 10 — Harness, Coverage, Docs, npm Publish | v1.1 GA: harness rerun + 50-query benchmark + perf + docs + dual publish | 234 | 99.78% |
+
+### v1.1 lessons logged (for v1.2 retro reference)
+- **Plan-checker can verify literal patterns but can't catch semantic bugs at the role-filter intersection.** Phase 9 WR-01 (denialCount always 0 for non-wildcard roles) surfaced because existing summary tests only used wildcard admin.
+- **Plan-checker can verify async signatures are "callable" (callers await) but can't catch BREAK on sync test assertions.** Phase 8 caught at Wave 0 empirical check.
+- **First-time scoped npm publishes have ~5-15min CDN propagation lag** for unauthenticated `npm view`. Authenticated `npm install` works immediately. Skip `npm view` smoke; go straight to authenticated install.
+- **2FA passkey vs TOTP friction.** macOS pushes operators toward passkey-only; npm CLI prefers TOTP for orchestrator-driven publishes. v1.2 pre-stage TOTP OR generate granular automation token.
+- **Researcher's pre-flight catches** of Pitfall A (packaging gap — missing LICENSE/README from `files:` arrays) and DEC-v11-10-05 (Gate 3 needs `--exclude-dir=harness`) saved a full plan-checker iteration.
+
+### Backlog promotion candidates (post-v1.1)
+- **Phase 999.1** — CI/CD Pipeline (GitHub Actions: lint/typecheck/vitest/coverage on PRs; `npm audit` as PR gate)
+- **Phase 999.2** — MCP Inspector Integration / Demo Asset (tangible value-prop demo for onboarding; 4 sub-scopes)
+- **Phase 8 INFOs (3) + Phase 9 INFOs (4)** — code-quality polish from review loops; promote individually if accumulating
+
+### Implementation Plan (v1.2 prep)
+1. Author v1.2 ADR (REQ-v12-search-engine-direction) — keyword leg direction must be locked before phase planning
+2. Re-evaluate v1.2 PRD §9 non-goals (WorkOS, Auth0, audit log, rate limiting, per-project scoping, token expiry/refresh) — board decides in vs slip-to-v1.3
+3. `/gsd-review-backlog` to triage Phase 999.x candidates against v1.2 sprint capacity
+4. `/gsd-discuss-phase 11` once ADR + non-goals decisions land
+5. v1.2 phases 11-15 follow same pattern as v1.1: discuss → plan → execute → verify
+
+### Old Phase 10 sprint notes (preserved below for retro reference) ↓
 
 ### Board Locks (still active across all v1.1 phases)
 - **v1.1 = Search & Observability** (PRD B): semantic search via `EmbeddingProvider` hook + `getAnalytics()` API. Adapter package `@llvs/mcpack-embeddings`.

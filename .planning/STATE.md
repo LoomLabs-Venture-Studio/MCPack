@@ -7,10 +7,10 @@ stopped_at: Phase 10 plans authored + verified (3/3 plans, plan-checker iter 1 P
 last_updated: "2026-04-27T16:03:53.093Z"
 progress:
   total_phases: 12
-  completed_phases: 9
+  completed_phases: 10
   total_plans: 21
   completed_plans: 18
-  percent: 86
+  percent: 83
 ---
 
 # Project State
@@ -24,8 +24,8 @@ See: .planning/PROJECT.md (updated 2026-04-25)
 
 ## Current Position
 
-Phase: 10 (harness-coverage-docs-npm-publish-v1-1) — EXECUTING
-Plan: 1 of 3
+Phase: 999.1
+Plan: Not started
 Active milestone: v1.1.0 Search & Observability (PRD ingested 2026-04-25 from `.planning/inbox/mcpack-prd-v1.1-gsd.md`)
 Phase 06: SHIPPED 2026-04-26 — 11/11 verification dimensions PASS
 
@@ -58,6 +58,7 @@ Phase 06: SHIPPED 2026-04-26 — 11/11 verification dimensions PASS
 | 07 | 2 | - | - |
 | 08 | 2 | - | - |
 | 09 | 2 | - | - |
+| 10 | 3 | - | - |
 
 ## Accumulated Context
 
@@ -119,6 +120,12 @@ None for v1.1. Retrospective lessons from v1.0 (`.planning/RETROSPECTIVE.md`) ca
 
 - Verify MCP SDK env var conventions up front before harness work
 - Audit peer deps against actual imports before publishing
+
+### Quick Tasks Completed
+
+| # | Description | Date | Commit | Directory |
+|---|-------------|------|--------|-----------|
+| 261130-wcu | v1.1.1 hygiene patch (H1 harness cold sessions, H2 SDK floor 1.0.0, H3 CI, version 1.1.1; unpublished) | 2026-11-30 | cf1fb07..8f99ae0 | [261130-wcu-v1-1-1-hygiene-patch](./quick/261130-wcu-v1-1-1-hygiene-patch/) |
 
 ### Backlog & Roadmap
 

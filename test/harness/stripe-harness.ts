@@ -14,6 +14,7 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { buildIndex } from '../../src/index-builder.js';
 import { scoreAndRank } from '../../src/search.js';
 import { MCPackEngine } from '../../src/core.js';
+import { measureColdQueries } from './session-measure.js';
 // Phase 10 (additive — Plan 10-01): hybrid measurement uses the adapter via
 // dynamic import inside measureHybrid() to keep the v1.0 keyword-only path
 // runnable when the adapter or @huggingface/transformers is not installed
@@ -139,40 +140,25 @@ async function measureHybrid(
   const indexBuildMs = Date.now() - buildStart;
   console.log(`Hybrid index built in ${indexBuildMs}ms`);
 
-  const sessionId = 'harness-hybrid-session';
+  // Each query runs in its own fresh session so it is measured cold. A shared
+  // session would return {loaded: true} without a schema for any tool an
+  // earlier query already delivered, under-counting later queries. This keeps
+  // the hybrid block consistent with the keyword block above, where
+  // scoreAndRank is stateless and always serialises full schemas.
+  const measurements = await measureColdQueries(engine, queries, {
+    limit: 5,
+    sessionPrefix: 'harness-hybrid',
+  });
   const hybridResults: QueryResult[] = [];
 
-  for (const query of queries) {
-    const callResult = await Promise.resolve(
-      engine.handleSearchTools({ query, limit: 5 }, sessionId),
-    );
-    if (callResult.isError) {
-      throw new Error(
-        `hybrid search_tools failed: ${callResult.content[0]?.text ?? '(no content)'}`,
-      );
-    }
-    const text = callResult.content[0]?.text ?? '{}';
-    const parsed = JSON.parse(text) as {
-      tools: Array<{ name: string; loaded: boolean; schema?: object }>;
-    };
-    // Compute char-count of returned schemas (matches v1.0 keyword block
-    // semantics — only schemas-on-first-load contribute, and a single
-    // sessionId means subsequent calls return {loaded: true} without schema).
-    // To keep the measurement consistent with the v1.0 block (which always
-    // serialises full schemas across the 5 queries), we emit a fresh session
-    // per query — same as scoreAndRank's stateless behaviour above.
-    const schemas = parsed.tools
-      .map((r) => r.schema)
-      .filter((s): s is object => s !== undefined);
-    const mcpackChars = JSON.stringify(schemas).length;
-
+  for (const { query, toolCount, schemaChars: mcpackChars } of measurements) {
     const estimatedTokensVanilla = Math.ceil(vanillaChars / 4);
     const estimatedTokensMcpack = Math.ceil(mcpackChars / 4);
 
     const result: QueryResult = {
       query,
       vanilla_tool_count: tools.length,
-      mcpack_tool_count: parsed.tools.length,
+      mcpack_tool_count: toolCount,
       vanilla_chars: vanillaChars,
       mcpack_chars: mcpackChars,
       char_reduction_pct: parseFloat(((1 - mcpackChars / vanillaChars) * 100).toFixed(1)),
