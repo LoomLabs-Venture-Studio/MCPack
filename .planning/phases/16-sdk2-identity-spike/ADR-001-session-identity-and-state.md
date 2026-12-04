@@ -4,7 +4,7 @@
 **Date:** 2026-12-01
 **Phase:** 16, SDK 2.x and identity spike
 **Depends on:** D6 (MCPack verifies callers, never issues identity) and D8 (one process, a `StateStore` interface, a durable file store, a single-writer lock, recovery before accepting calls), both approved 2026-11-30.
-**Threat model:** `16-THREAT-MODEL.md`, requirements R-1, R-2, R-3, R-8, R-12, R-13, R-14, R-17, R-18.
+**Threat model:** `16-THREAT-MODEL.md`, requirements R-1, R-2, R-3, R-8, R-12, R-13, R-14, R-17, R-18, R-19.
 **Evidence:**
 - `16-SPIKE-REPORT.md`, questions 1, 2, 3, 9 and 10
 - `spike/results/q01-*`, `q02-*`, `q03-*` and `q09-*`
@@ -142,6 +142,7 @@ Rules for every handle:
 - **Keyed hashes at rest (F-13).**
   - Every content hash written to the journal (hold content, arguments) is an HMAC with the deployment key.
   - Principal keys in evidence records are pseudonymous (keyed). Raw subjects and the agent's goal text are stored only where an approver needs them, and they fall under the raw-data retention setting (L-14).
+- **Hashes name their method (R-19).** Chain hashes and keyed hashes use the self-describing format in ADR-004 decision 9 (`<alg>:<hex>` and `hmac-<alg>:<keyId>:<hex>`), with SHA-384 as the default.
 
 #### 4.5 Recovery before accepting calls
 

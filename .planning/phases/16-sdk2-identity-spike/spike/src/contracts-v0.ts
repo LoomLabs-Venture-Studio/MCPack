@@ -1,8 +1,27 @@
 /**
- * MCPack v2 interface contracts, v0 (ADR-004). Types plus a few constants (reserved names and limits); no other runtime code.
+ * MCPack v2 interface contracts, v0 (ADR-004). Types plus a few constants (hash methods, reserved names and limits); no other runtime code.
  * Expected to change once in Phase 20, frozen after Phase 21.
  * Threat model requirements: R-2, R-5, R-6, R-7, R-8, R-9, R-10 (16-THREAT-MODEL.md).
  */
+
+// ── Hashes (R-19: every persisted hash names its method) ─────────────────────
+
+/** Hash methods a deployment may put on its allowlist. Default sha384; sha256 stays accepted (ADR-004 decision 9). */
+export const HASH_ALGS = ['sha256', 'sha384', 'sha512'] as const;
+export type HashAlg = typeof HASH_ALGS[number];
+
+/**
+ * Unkeyed hash that names its method: `<alg>:<lowercase hex>`, for example `sha384:9f2c…`.
+ * Used for chain links, checkpoint heads and policy hashes. The type checks only the method prefix.
+ */
+export type Digest = `${HashAlg}:${string}`;
+
+/**
+ * Keyed hash (HMAC with a deployment key) that names its method and key: `hmac-<alg>:<keyId>:<lowercase hex>`,
+ * for example `hmac-sha384:k2:51ab…`. `keyId` matches [A-Za-z0-9_-]{1,32} and names the key; it is never the key
+ * or derived from it. The type checks only the method prefix.
+ */
+export type KeyedDigest = `hmac-${HashAlg}:${string}:${string}`;
 
 // ── Identity (D6: MCPack verifies callers, never issues identity) ────────────
 
@@ -74,7 +93,7 @@ export interface Limits {
 export interface Decision {
   readonly outcome: Outcome;
   readonly decisionId: string;
-  readonly policyHash: string;
+  readonly policyHash: Digest;
   readonly engine: { readonly name: string; readonly version: string };
   readonly scores: Readonly<Record<string, number>>;
   readonly rulesFired: readonly RuleHit[];
@@ -101,7 +120,7 @@ export interface CallContext {
   readonly canonicalArgs: string;
   readonly plan?: PlanView;
   readonly remaining?: { readonly plan?: Limits; readonly principal?: Limits };
-  readonly policyHash: string;
+  readonly policyHash: Digest;
   readonly mode: GateMode;
   readonly now: number;
 }
@@ -113,7 +132,7 @@ export interface PlanContext {
   readonly request: PlanRequest;
   /** Automatic-approval caps from the rulebook for the requested tools. */
   readonly caps: Required<Limits>;
-  readonly policyHash: string;
+  readonly policyHash: Digest;
   readonly mode: GateMode;
   readonly now: number;
 }
@@ -154,7 +173,7 @@ export interface Plan {
   readonly limits: Required<Limits>;
   readonly used: Required<Limits>;
   readonly status: PlanStatus;
-  readonly policyHash: string;
+  readonly policyHash: Digest;
   readonly createdAt: number;
   readonly expiresAt: number;
   /** Untrusted. Shown to approvers labelled as the agent's own words. Never used in a decision. */
@@ -175,12 +194,12 @@ export interface Hold {
   readonly kind: 'call' | 'plan';
   readonly principalKey: string;
   readonly tool: string;
-  /** HMAC-SHA-256, with the deployment key, of the canonical {tool, args} (reserved arguments stripped). Keyed, so low-entropy arguments can't be recovered from the journal (QA F-13). */
-  readonly contentHash: string;
+  /** Keyed hash, with the deployment key, of the canonical {tool, args} (reserved arguments stripped). Keyed, so low-entropy arguments can't be recovered from the journal (QA F-13). */
+  readonly contentHash: KeyedDigest;
   /** The plan this hold belongs to. Release requires the caller's valid plan_handle for this plan and charges this plan only (ADR-003 §5, QA F-5). */
   readonly planId: string;
   readonly status: HoldStatus;
-  readonly policyHash: string;
+  readonly policyHash: Digest;
   readonly createdAt: number;
   /** Set by the server and never later than the plan's expiry. */
   readonly expiresAt: number;
@@ -194,9 +213,9 @@ export interface ApprovalGrant {
   readonly decision: 'approve' | 'deny';
   readonly approver: Principal;
   readonly principalKey: string;
-  readonly contentHash: string;
+  readonly contentHash: KeyedDigest;
   readonly planId: string;
-  readonly policyHash: string;
+  readonly policyHash: Digest;
   readonly grantedAt: number;
   readonly expiresAt: number;
 }
@@ -235,11 +254,11 @@ export interface EvidenceRecord {
   readonly phase: EvidencePhase;
   readonly decisionId: string;
   /** Pseudonymous: a keyed hash of the principal's budget key, not the raw subject (QA L-14). */
-  readonly principalKey: string;
+  readonly principalKey: KeyedDigest;
   readonly delegation?: readonly string[];
   readonly tool: string;
-  /** HMAC-SHA-256 of the canonical arguments with the deployment key. Null when there are no arguments. */
-  readonly argHash: string | null;
+  /** Keyed hash of the canonical arguments with the deployment key. Null when there are no arguments. */
+  readonly argHash: KeyedDigest | null;
   /** Raw arguments, only when the deployment opted in. */
   readonly args?: unknown;
   readonly outcome: Outcome;
@@ -247,14 +266,16 @@ export interface EvidenceRecord {
   readonly scores?: Readonly<Record<string, number>>;
   readonly planId: string | null;
   readonly holdId: string | null;
-  readonly policyHash: string;
+  readonly policyHash: Digest;
   readonly engine?: { readonly name: string; readonly version: string };
   /** Configured minimal facts (for example amount and the limit it was checked against). */
   readonly facts: Readonly<Record<string, string | number | boolean>> | null;
   /** For 'gap' records: a lower bound on unrecorded decisions (D9). */
   readonly gapCount?: number;
-  readonly prev: string;
-  readonly hash: string;
+  /** The previous record's `hash`, method name included. */
+  readonly prev: Digest;
+  /** Covers every field above, method names included, so a method name can't be swapped without breaking the chain. */
+  readonly hash: Digest;
 }
 
 /**
@@ -267,7 +288,7 @@ export interface EvidenceSink {
   readonly name: string;
   write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
   /** Checkpoints are where tamper evidence comes from: the store must be one the operator can't rewrite. */
-  checkpoint?(cp: { readonly seq: number; readonly head: string; readonly policyHash: string; readonly ts: number }, signal: AbortSignal): Promise<void>;
+  checkpoint?(cp: { readonly seq: number; readonly head: Digest; readonly policyHash: Digest; readonly ts: number }, signal: AbortSignal): Promise<void>;
   close(): Promise<void>;
 }
 
