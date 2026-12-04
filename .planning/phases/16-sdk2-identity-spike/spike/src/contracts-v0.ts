@@ -1,7 +1,7 @@
 /**
  * MCPack v2 interface contracts, v0 (ADR-004). Types plus a few constants (hash methods, reserved names and limits); no other runtime code.
  * Expected to change once in Phase 20, frozen after Phase 21.
- * Threat model requirements: R-2, R-5, R-6, R-7, R-8, R-9, R-10 (16-THREAT-MODEL.md).
+ * Threat model requirements: R-2, R-5, R-6, R-7, R-8, R-9, R-10, R-12, R-16, R-17, R-19 (16-THREAT-MODEL.md).
  */
 
 // ── Hashes (R-19: every persisted hash names its method) ─────────────────────
@@ -257,6 +257,8 @@ export interface EvidenceRecord {
   readonly principalKey: KeyedDigest;
   readonly delegation?: readonly string[];
   readonly tool: string;
+  /** Byte length of the original name. Present only when `tool` holds a keyed hash of an over-long or unknown name instead of the name (ADR-001 §4.6). A reader tells a hashed tool name from a real one only by the presence of `toolBytes`, never by the name's text, because tool names may contain colons. */
+  readonly toolBytes?: number;
   /** Keyed hash of the canonical arguments with the deployment key. Null when there are no arguments. */
   readonly argHash: KeyedDigest | null;
   /** Raw arguments, only when the deployment opted in. */
@@ -272,7 +274,9 @@ export interface EvidenceRecord {
   readonly facts: Readonly<Record<string, string | number | boolean>> | null;
   /** For 'gap' records: a lower bound on unrecorded decisions (D9). */
   readonly gapCount?: number;
-  /** The previous record's `hash`, method name included. */
+  /** Only on a 'checkpoint' record that announces a hash switch. Records after it use this method and key (ADR-004 decision 9). */
+  readonly nextHash?: { readonly alg: HashAlg; readonly keyId: string };
+  /** The previous record's `hash`, method name included. The first record uses the all-zero hash for the chain's method: the method name, a colon, then zeros as long as its hex output (96 for sha384). */
   readonly prev: Digest;
   /** Covers every field above, method names included, so a method name can't be swapped without breaking the chain. */
   readonly hash: Digest;
@@ -288,7 +292,7 @@ export interface EvidenceSink {
   readonly name: string;
   write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
   /** Checkpoints are where tamper evidence comes from: the store must be one the operator can't rewrite. */
-  checkpoint?(cp: { readonly seq: number; readonly head: Digest; readonly policyHash: Digest; readonly ts: number }, signal: AbortSignal): Promise<void>;
+  checkpoint?(cp: { readonly seq: number; readonly head: Digest; readonly policyHash: Digest; readonly ts: number; readonly nextHash?: { readonly alg: HashAlg; readonly keyId: string } }, signal: AbortSignal): Promise<void>;
   close(): Promise<void>;
 }
 

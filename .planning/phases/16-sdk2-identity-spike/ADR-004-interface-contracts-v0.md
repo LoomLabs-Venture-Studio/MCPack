@@ -71,12 +71,15 @@
      - Unkeyed (`Digest`): `<alg>:<hex>`, for example `sha384:9f2c…`. The chain's `prev` and `hash`, the checkpoint `head` and every `policyHash` use it.
      - Keyed (`KeyedDigest`, an HMAC with a deployment key): `hmac-<alg>:<keyId>:<hex>`, for example `hmac-sha384:k2:51ab…`. `argHash`, the evidence `principalKey`, both `contentHash` fields and stored plan-handle hashes (ADR-001 §2) use it.
      - `alg` is one of `sha256`, `sha384` or `sha512` (`HASH_ALGS`). Hex is lowercase. `keyId` matches `[A-Za-z0-9_-]{1,32}` and names the key. It is never the key, and it is never derived from the key.
+     - An over-long or unknown tool name is stored in `EvidenceRecord.tool` as a keyed hash, with the name's byte length in `toolBytes` (ADR-001 §4.6). A reader tells a hashed tool name from a real one only by the presence of `toolBytes`, never by the name's text, because tool names may contain colons.
    - **The method name is part of the hashed bytes.** A record's own `hash` covers every tagged string in the record, and `prev` carries its own tag. So a label can't be swapped without breaking the chain.
+   - **Start of the chain.** The first record's `prev` is the all-zero hash for the chain's method: the method name, a colon, then zeros as long as that method's hex output (96 zeros for `sha384`, 64 for `sha256`, 128 for `sha512`).
    - **Fail closed.** The gate and any verifier reject a hash whose method isn't on the deployment's allowlist. They never fall back to another method, and they never treat two hashes with different methods as equal.
-   - **Switching method is a configuration change.** New records use the new method from a `checkpoint` record that announces the switch. Old records keep their own tags. They are verified with the method they name, as long as that method stays on the allowlist.
+   - **Switching method is a configuration change.** A `checkpoint` record announces the switch in its `nextHash` field (method and key), and the sink's `checkpoint` call carries the same field, so the outside store records the switch too. Records after that checkpoint use the new method and key. Old records keep their own tags. They are verified with the method they name, as long as that method stays on the allowlist.
    - **Live holds, grants and plans created before a switch** are matched by recomputing with the method and key they name. If that method or key is no longer allowed, the hold, grant or plan is refused and must be redone. It is never silently re-hashed.
+   - **Plan-handle lookup after a switch.** A plan is found by the hash of its handle, so there is no stored tag to read first. The gate looks the handle up under the current method and key. If that misses, it tries each other method and key still on the allowlist, newest first. The allowlist is small (at most 3 methods times the retained keys), so the cost is bounded. A handle that would match only under a method or key that has been removed is refused, and the caller must declare a new plan.
    - **Key rotation works the same way.** `keyId` names the key. Retired keys are kept for verification only.
-   - **Default method: SHA-384** (HMAC-SHA-384 for keyed hashes). SHA-384 meets the US government's post-quantum guidance for hashes (CNSA 2.0), costs about the same as SHA-256 on 64-bit machines, and nothing is built yet, so changing the default now is free. SHA-256 stays on the allowlist.
+   - **Default method: SHA-384** (HMAC-SHA-384 for keyed hashes). SHA-384 meets the US government's post-quantum guidance for hashes (CNSA 2.0). The difference from SHA-256 is negligible at these record sizes (16 KiB or less), whether or not the CPU has SHA-256 instructions. Nothing is built yet, so changing the default now is free. SHA-256 stays on the allowlist.
    - `EvidenceRecord.v` stays `0`, because the format changes before anyone has built against it.
 
 ## Contracts (v0)
@@ -85,7 +88,7 @@
 /**
  * MCPack v2 interface contracts, v0 (ADR-004). Types plus a few constants (hash methods, reserved names and limits); no other runtime code.
  * Expected to change once in Phase 20, frozen after Phase 21.
- * Threat model requirements: R-2, R-5, R-6, R-7, R-8, R-9, R-10 (16-THREAT-MODEL.md).
+ * Threat model requirements: R-2, R-5, R-6, R-7, R-8, R-9, R-10, R-12, R-16, R-17, R-19 (16-THREAT-MODEL.md).
  */
 
 // ── Hashes (R-19: every persisted hash names its method) ─────────────────────
@@ -341,6 +344,8 @@ export interface EvidenceRecord {
   readonly principalKey: KeyedDigest;
   readonly delegation?: readonly string[];
   readonly tool: string;
+  /** Byte length of the original name. Present only when `tool` holds a keyed hash of an over-long or unknown name instead of the name (ADR-001 §4.6). A reader tells a hashed tool name from a real one only by the presence of `toolBytes`, never by the name's text, because tool names may contain colons. */
+  readonly toolBytes?: number;
   /** Keyed hash of the canonical arguments with the deployment key. Null when there are no arguments. */
   readonly argHash: KeyedDigest | null;
   /** Raw arguments, only when the deployment opted in. */
@@ -356,7 +361,9 @@ export interface EvidenceRecord {
   readonly facts: Readonly<Record<string, string | number | boolean>> | null;
   /** For 'gap' records: a lower bound on unrecorded decisions (D9). */
   readonly gapCount?: number;
-  /** The previous record's `hash`, method name included. */
+  /** Only on a 'checkpoint' record that announces a hash switch. Records after it use this method and key (ADR-004 decision 9). */
+  readonly nextHash?: { readonly alg: HashAlg; readonly keyId: string };
+  /** The previous record's `hash`, method name included. The first record uses the all-zero hash for the chain's method: the method name, a colon, then zeros as long as its hex output (96 for sha384). */
   readonly prev: Digest;
   /** Covers every field above, method names included, so a method name can't be swapped without breaking the chain. */
   readonly hash: Digest;
@@ -372,7 +379,7 @@ export interface EvidenceSink {
   readonly name: string;
   write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
   /** Checkpoints are where tamper evidence comes from: the store must be one the operator can't rewrite. */
-  checkpoint?(cp: { readonly seq: number; readonly head: Digest; readonly policyHash: Digest; readonly ts: number }, signal: AbortSignal): Promise<void>;
+  checkpoint?(cp: { readonly seq: number; readonly head: Digest; readonly policyHash: Digest; readonly ts: number; readonly nextHash?: { readonly alg: HashAlg; readonly keyId: string } }, signal: AbortSignal): Promise<void>;
   close(): Promise<void>;
 }
 
