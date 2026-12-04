@@ -1,6 +1,6 @@
 # ADR-004: Interface contracts, v0
 
-**Status:** Proposed. D6 requires the board's **explicit sign-off** on this ADR. Revised 2026-12-01 after the QA review (F-1, F-3, F-5, F-6, F-10, F-13, F-14, L-10, L-14). Revised 2026-12-04: hashes name their method (board-approved). The open decisions are listed at the end.
+**Status:** Proposed. D6 requires the board's **explicit sign-off** on this ADR. Revised 2026-12-01 after the QA review (F-1, F-3, F-5, F-6, F-10, F-13, F-14, L-10, L-14). Revised 2026-12-04: hashes name their method (board-approved); switches made one-way and pinned to seq after QA review. The open decisions are listed at the end.
 **Date:** 2026-12-01
 **Phase:** 16, SDK 2.x and identity spike
 **Depends on:** D6 (approved 2026-11-30), which fixes the public `Principal` type; ADR-001 (state); ADR-003 (plan binding)
@@ -69,17 +69,40 @@
 9. **Hashes name their method** (R-19, board-approved 2026-12-04).
    - **Format.** Every persisted hash is a string that names the method that produced it. A later switch to a stronger hash then needs no record-format change and no migration.
      - Unkeyed (`Digest`): `<alg>:<hex>`, for example `sha384:9f2c…`. The chain's `prev` and `hash`, the checkpoint `head` and every `policyHash` use it.
-     - Keyed (`KeyedDigest`, an HMAC with a deployment key): `hmac-<alg>:<keyId>:<hex>`, for example `hmac-sha384:k2:51ab…`. `argHash`, the evidence `principalKey`, both `contentHash` fields and stored plan-handle hashes (ADR-001 §2) use it.
-     - `alg` is one of `sha256`, `sha384` or `sha512` (`HASH_ALGS`). Hex is lowercase. `keyId` matches `[A-Za-z0-9_-]{1,32}` and names the key. It is never the key, and it is never derived from the key.
-     - An over-long or unknown tool name is stored in `EvidenceRecord.tool` as a keyed hash, with the name's byte length in `toolBytes` (ADR-001 §4.6). A reader tells a hashed tool name from a real one only by the presence of `toolBytes`, never by the name's text, because tool names may contain colons.
+     - Keyed (`KeyedDigest`, an HMAC with a deployment key): `hmac-<alg>:<keyId>:<hex>`, for example `hmac-sha384:k2:51ab…`. The evidence `principalKey` uses the principal key. `argHash`, both `contentHash` fields, plan-handle hashes and hashed tool names use the content key (ADR-001 §5).
+     - `alg` is one of `sha256`, `sha384` or `sha512` (`HASH_ALGS`). Hex is lowercase. `keyId` names the key and must match `[A-Za-z0-9_-]{1,32}`, checked at runtime. It is never the key, and it is never derived from the key.
+     - A plan is stored under the state key `plan:${KeyedDigest}`, the keyed hash of its handle (ADR-001 §2).
+     - An over-long or unknown tool name is stored in `EvidenceRecord.tool` as a keyed hash under the content key, with the name's byte length in `toolBytes` (ADR-001 §4.6). A reader tells a hashed tool name from a real one only by the presence of `toolBytes`, never by the name's text, because tool names may contain colons.
    - **The method name is part of the hashed bytes.** A record's own `hash` covers every tagged string in the record, and `prev` carries its own tag. So a label can't be swapped without breaking the chain.
-   - **Start of the chain.** The first record's `prev` is the all-zero hash for the chain's method: the method name, a colon, then zeros as long as that method's hex output (96 zeros for `sha384`, 64 for `sha256`, 128 for `sha512`).
-   - **Fail closed.** The gate and any verifier reject a hash whose method isn't on the deployment's allowlist. They never fall back to another method, and they never treat two hashes with different methods as equal.
-   - **Switching method is a configuration change.** A `checkpoint` record announces the switch in its `nextHash` field (method and key), and the sink's `checkpoint` call carries the same field, so the outside store records the switch too. Records after that checkpoint use the new method and key. Old records keep their own tags. They are verified with the method they name, as long as that method stays on the allowlist.
-   - **Live holds, grants and plans created before a switch** are matched by recomputing with the method and key they name. If that method or key is no longer allowed, the hold, grant or plan is refused and must be redone. It is never silently re-hashed.
-   - **Plan-handle lookup after a switch.** A plan is found by the hash of its handle, so there is no stored tag to read first. The gate looks the handle up under the current method and key. If that misses, it tries each other method and key still on the allowlist, newest first. The allowlist is small (at most 3 methods times the retained keys), so the cost is bounded. A handle that would match only under a method or key that has been removed is refused, and the caller must declare a new plan.
-   - **Key rotation works the same way.** `keyId` names the key. Retired keys are kept for verification only.
-   - **Default method: SHA-384** (HMAC-SHA-384 for keyed hashes). SHA-384 meets the US government's post-quantum guidance for hashes (CNSA 2.0). The difference from SHA-256 is negligible at these record sizes (16 KiB or less), whether or not the CPU has SHA-256 instructions. Nothing is built yet, so changing the default now is free. SHA-256 stays on the allowlist.
+   - **One active setting at a time.** The deployment has exactly one *active* method, with one content key and one principal key, used for every new hash. Older methods and keys are *verify-only*. They are accepted only to verify records up to and including the checkpoint that switched away from them, and in the `prev` of the record right after that checkpoint. A verify-only tag on any later record is rejected.
+   - **The method for each seq is computed, not read from the tag.** It comes from the `nextHash` of the deployment's first record, or of the restatement that opens a compaction snapshot, plus each later `nextHash` checkpoint. A verifier rejects any record whose tags don't match the method computed for its seq. The only exception is `prev`, which carries the previous record's tag.
+   - **How a switch is recorded.** A `checkpoint` record announces the switch in its `nextHash` field (method, content key ID and principal key ID), and the sink's `checkpoint` call carries the same field, so the outside store records the switch too. The announcing checkpoint is hashed under the **old** method. The next record's `prev` is that hash, still carrying the old tag, and that record's own `hash` uses the new method.
+   - **Switches happen only at startup, and count only once the sink has acknowledged them.**
+     - The gate starts with the new configuration and runs the startup switch batch in this order:
+       1. Write the closing records, if any (see below), hashed under the old method.
+       2. Write the announcing checkpoint, also under the old method.
+       3. Send the checkpoint to the sink and wait for the acknowledgement.
+       4. Serve calls.
+     - Nothing is written between the checkpoint and the acknowledgement. The acknowledgement puts the switch in the store the operator can't rewrite.
+     - If the acknowledgement never comes, the gate doesn't start. It fails closed, as it does when the local head is behind the sink's last checkpoint (ADR-001 §4.5).
+     - An announcement the sink hasn't acknowledged is re-sent at every start. Until it is acknowledged, the configuration can't name any other target, because that would be a downgrade or a different switch. The operator has to fix the sink.
+     - A verifier given the sink's checkpoints trusts their `nextHash` history over the local journal's.
+   - **A sink without `checkpoint` can still switch.** The switch takes effect locally at startup, and the gate logs a startup warning that the switch isn't anchored outside. Without checkpoints there is no tamper evidence anyway (decision 7). The one-way rule still applies.
+   - **Switches are one-way.** `nextHash` may name only the same or a stronger method (`sha256` → `sha384` → `sha512`), with any key change allowed. A retired key ID is never reused or made active again. The gate refuses to start with a configuration that would move to a weaker method.
+   - **Key rotation follows the same rules.** A key change is a switch, and retired keys are verify-only.
+   - **Items made under the old method or content key are closed at the switch, so no old tag appears after it.**
+     - Only when the method or the content key changes: in step 1 of the startup switch batch, the gate closes every live hold, grant and plan made under the old method or content key. A change to the principal key alone closes nothing. The closing records refer to the closed items **by ID only** and carry no old hashes.
+     - The closing record for a plan is filed under the plan's ID, not under its `plan:` key. The old `plan:${KeyedDigest}` entry is left in place but can't be reached, because lookups use only the active method and key. The next compaction drops it.
+     - Closed items must be redone. A plan closed this way gets the normal "declare a new plan" refusal. Plan handles are looked up only under the active method and key. Nothing is re-hashed.
+     - The next compaction drops the closed items and never rewrites them (ADR-001 §4.6). Used approvals tied to those holds are dropped too: a closed hold can't be released, so there is nothing to replay.
+   - **Fail closed.** The gate and any verifier reject a hash whose method or key is neither active nor verify-only for its seq. They never fall back to another method or key, and they never treat two hashes with different methods as equal.
+   - **Start of the chain.** An all-zero `prev` is allowed only on the deployment's very first record: the method name, a colon, then zeros as long as that method's hex output (96 zeros for `sha384`, 64 for `sha256`, 128 for `sha512`). That first record is a `checkpoint` whose `nextHash` states the starting setting. After compaction (ADR-001 §4.6), the snapshot's first record links to the head of the journal it replaces, not to zero.
+   - **Compaction restates the active setting.** The first record of every compaction snapshot is a `checkpoint` record whose `nextHash` restates the active setting (method, content key ID and principal key ID). It is a restatement, not a switch, and the one-way rule allows it because nothing changes. The method for every record after it is computed from that restatement.
+   - **Every setting goes to the sink, and startup compares them.**
+     - The first checkpoint, every switch announcement and every compaction restatement are all sent to the sink as checkpoints. With a checkpoint-capable sink, the sink therefore always holds at least one setting.
+     - At startup, the gate first re-sends any checkpoint carrying `nextHash` that the sink hasn't acknowledged (a first checkpoint, an announcement or a restatement) and waits for the acknowledgement. Only then does it compare the latest `nextHash` in the local journal with the latest `nextHash` the sink has acknowledged. If the re-send fails or the two differ, the gate refuses to start.
+     - This applies only when the sink keeps checkpoints. Without one, decision 7's limit applies.
+   - **Default method: SHA-384** (HMAC-SHA-384 for keyed hashes). SHA-384 meets the US government's post-quantum guidance for hashes (CNSA 2.0). The difference from SHA-256 is negligible at these record sizes (16 KiB or less), whether or not the CPU has SHA-256 instructions. Nothing is built yet, so changing the default now is free. A deployment may still choose SHA-256 and switch up later.
    - `EvidenceRecord.v` stays `0`, because the format changes before anyone has built against it.
 
 ## Contracts (v0)
@@ -93,7 +116,7 @@
 
 // ── Hashes (R-19: every persisted hash names its method) ─────────────────────
 
-/** Hash methods a deployment may put on its allowlist. Default sha384; sha256 stays accepted (ADR-004 decision 9). */
+/** Hash methods, weakest first. A switch may only stay on the same method or move to a stronger one (ADR-004 decision 9). Default sha384; sha256 can still be chosen. */
 export const HASH_ALGS = ['sha256', 'sha384', 'sha512'] as const;
 export type HashAlg = typeof HASH_ALGS[number];
 
@@ -344,7 +367,7 @@ export interface EvidenceRecord {
   readonly principalKey: KeyedDigest;
   readonly delegation?: readonly string[];
   readonly tool: string;
-  /** Byte length of the original name. Present only when `tool` holds a keyed hash of an over-long or unknown name instead of the name (ADR-001 §4.6). A reader tells a hashed tool name from a real one only by the presence of `toolBytes`, never by the name's text, because tool names may contain colons. */
+  /** Byte length of the original name. Present only when `tool` holds a keyed hash (content key) of an over-long or unknown name instead of the name (ADR-001 §4.6). A reader tells a hashed tool name from a real one only by the presence of `toolBytes`, never by the name's text, because tool names may contain colons. Phase 19 turns this into a discriminated union. */
   readonly toolBytes?: number;
   /** Keyed hash of the canonical arguments with the deployment key. Null when there are no arguments. */
   readonly argHash: KeyedDigest | null;
@@ -361,9 +384,9 @@ export interface EvidenceRecord {
   readonly facts: Readonly<Record<string, string | number | boolean>> | null;
   /** For 'gap' records: a lower bound on unrecorded decisions (D9). */
   readonly gapCount?: number;
-  /** Only on a 'checkpoint' record that announces a hash switch. Records after it use this method and key (ADR-004 decision 9). */
-  readonly nextHash?: { readonly alg: HashAlg; readonly keyId: string };
-  /** The previous record's `hash`, method name included. The first record uses the all-zero hash for the chain's method: the method name, a colon, then zeros as long as its hex output (96 for sha384). */
+  /** Only on a 'checkpoint' record: the deployment's first record (the starting setting), a switch announcement, or the first record of a compaction snapshot (a restatement of the active setting). All three are sent to the sink; at startup the latest local `nextHash` must equal the latest one the sink acknowledged, when the sink keeps checkpoints (ADR-004 decision 9). Switches happen only at startup: the gate serves no call until the sink acknowledges this checkpoint, or, if the sink has no `checkpoint`, logs that the switch isn't anchored outside. `alg` may only stay the same or get stronger. Each key ID must match [A-Za-z0-9_-]{1,32}, checked at runtime. Phase 19 turns this into a discriminated union. */
+  readonly nextHash?: { readonly alg: HashAlg; readonly contentKeyId: string; readonly principalKeyId: string };
+  /** The previous record's `hash`, method name included; after a switch it still carries the old tag. Only the deployment's very first record has an all-zero `prev`: the method name, a colon, then zeros as long as its hex output (96 for sha384). A snapshot's first record links to the head of the journal it replaces. */
   readonly prev: Digest;
   /** Covers every field above, method names included, so a method name can't be swapped without breaking the chain. */
   readonly hash: Digest;
@@ -378,8 +401,8 @@ export interface EvidenceRecord {
 export interface EvidenceSink {
   readonly name: string;
   write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
-  /** Checkpoints are where tamper evidence comes from: the store must be one the operator can't rewrite. */
-  checkpoint?(cp: { readonly seq: number; readonly head: Digest; readonly policyHash: Digest; readonly ts: number; readonly nextHash?: { readonly alg: HashAlg; readonly keyId: string } }, signal: AbortSignal): Promise<void>;
+  /** Checkpoints are where tamper evidence comes from: the store must be one the operator can't rewrite. `nextHash` is as on `EvidenceRecord`; at startup the gate serves no call until this call resolves for a switch announcement. Each key ID must match [A-Za-z0-9_-]{1,32}, checked at runtime. */
+  checkpoint?(cp: { readonly seq: number; readonly head: Digest; readonly policyHash: Digest; readonly ts: number; readonly nextHash?: { readonly alg: HashAlg; readonly contentKeyId: string; readonly principalKeyId: string } }, signal: AbortSignal): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -444,6 +467,7 @@ export interface StateStore {
 - Phase 17 implements `Principal`, `IdentityResolver` and `RoleMapping`, and the OIDC adapter targets `VerifiedToken`.
 - Phase 18 implements the decision pipeline against `RiskEngine` and the plan and hold types.
 - Phase 19 implements `EvidenceRecord`, the buffer and `EvidenceSink`, and changes the file store's handling of mid-file corruption to match `StateStore.open`.
+- Phase 19 turns `toolBytes` (present only with a hashed `tool`) and `nextHash` (only on `checkpoint` records) into discriminated unions.
 - Phase 20 revises this ADR once (to v1). Phase 21 freezes it.
 
 ## Open decisions for the board (to accept ADR-004)
@@ -453,4 +477,4 @@ export interface StateStore {
 3. **Reserved and forbidden names:** tools `search_tools`, `declare_intent` and `call_tool`; arguments `plan_handle` and `hold_id`; forbidden keys `__proto__`, `constructor` and `prototype`.
 4. **Durable-state contract:** `StateStore.open` with an OS-lock fencing epoch and refusal on non-tail damage (`RecoveryReport.epoch`). This ties ADR-004 to ADR-001's lock decision.
 5. **Keyed content hashes and pseudonymous principal keys at rest,** in place of unkeyed hashes and raw subjects.
-6. **Default hash method SHA-384, with SHA-256 still accepted** (decision 9).
+6. **Default hash method SHA-384; SHA-256 may be chosen as the starting method** (decision 9).

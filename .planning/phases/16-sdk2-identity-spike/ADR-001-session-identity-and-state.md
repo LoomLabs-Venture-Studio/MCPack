@@ -173,14 +173,14 @@ Rules for every handle:
 #### 4.6 Size limits and compaction (F-6)
 
 - **Caps on caller-controlled fields.** No persisted field is unbounded.
-  - Tool names: 128 bytes. A longer or unknown name is recorded as a keyed hash plus its length, never raw.
+  - Tool names: 128 bytes. A longer or unknown name is recorded as a keyed hash under the content key (§5) plus its length, never raw.
   - Goal text: 500 characters.
   - Facts fields: bounded.
   - Records over 16 KiB are rejected before they are queued.
 - **Compaction is required before the first gated release** (previously "before GA"). Periodically:
-  1. Write a snapshot of the state view to a new file, with its own chain head: plans, holds, approvals (including used ones until their expiry), open and uncertain reservations, and rolling-cap windows.
+  1. Write a snapshot of the state view to a new file, with its own chain head: plans, holds, approvals (including used ones until their expiry), open and uncertain reservations, and rolling-cap windows. Holds, grants and plans closed at a switch of method or content key, and the used approvals tied to those holds, are dropped, never rewritten (ADR-004 decision 9).
   2. `fsync` it, `rename` it atomically, `fsync` the directory.
-  3. Restart the journal from the snapshot.
+  3. Restart the journal from the snapshot. The snapshot's first record is a `checkpoint` whose `nextHash` restates the active method and key IDs: a restatement, not a switch. It links to the head of the journal it replaces, not to zero, and the method for every record after it is computed from it. The restatement is sent to the sink as a checkpoint. At startup, when the sink keeps checkpoints, the gate compares the latest `nextHash` in the local journal with the latest one the sink has acknowledged, and refuses to start if they differ (ADR-004 decision 9).
 
   Evidence the sink has acknowledged can be dropped from the local buffer. Committed and reconciled `op:` records are pruned.
 - **Space reserved for refusals.** Disk space is reserved for refusal and gap records (D9).
@@ -188,7 +188,7 @@ Rules for every handle:
 ### 5. Keys
 
 - **`requestState` HMAC key:** may be per-process, because v2.0 runs one process (D8) and holds are durable through `hold_id`.
-- **Argument and content hashing key, and the pseudonymous-principal key:** these come from deployment configuration and are never written to the journal (TM-48).
+- **Argument and content hashing key, and the pseudonymous-principal key:** these come from deployment configuration and are never written to the journal (TM-48). Plan-handle hashes (§2) and hashed tool names (§4.6) use the content key.
 
 ### 6. Prototype defects (Phase 16 code is not the design)
 
@@ -201,6 +201,7 @@ Rules for every handle:
 | F-6 | `journal.ts` reads the whole file (2 GiB limit); `gate.ts` persists caller-supplied tool names without a bound | §4.5, §4.6 |
 | F-12 | `evidence.ts` chains evidence records only; state records are outside the chain | §4.4 |
 | F-13 | `gate.ts` hold content hashes are unkeyed SHA-256; goal text is stored raw | §4.4 |
+| TM-13 | `gate.ts:215,288` stores and looks up plans under an unkeyed, untagged hash of the handle | §2, §5 (ADR-004 decision 9) |
 | L-5 | Hold IDs carry about 44 bits | §2 |
 | L-11 | ADR-001 said every commit is durable before it resolves; ADR-004 has `durable: false`. Now consistent (§4.1) | §4.1 |
 

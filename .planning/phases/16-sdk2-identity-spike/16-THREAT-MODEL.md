@@ -100,7 +100,7 @@
 | TM-10 | Prompt-injected plan (T, E) | A plan only narrows the rulebook; automatic approval only within caps, a person above them; trusted targets; goal text never used in decisions. **Res.:** an injection within the caps still runs | **code reference only**: `gate.ts` `plan.above_auto_caps`; no test declared an above-cap plan | 18 |
 | TM-11 | Plan splitting: many small plans under the cap (E) | Per-principal rolling caps across plans | design | 18 |
 | TM-12 | Plan widening through implicit binding (E) | Explicit `plan_handle` on every gated call; no merging (ADR-003) | **tested**: `q09` | 18 |
-| TM-13 | Plan handle leaks through context, logs or evidence (I) | Useless without the right principal; stored as a keyed hash that names its method (ADR-001 §2, ADR-004); never written raw to evidence or logs; short expiry | **partial**: principal binding tested (`q09`); hashing and expiry are code references | 18 |
+| TM-13 | Plan handle leaks through context, logs or evidence (I) | Useless without the right principal; stored as a keyed hash that names its method (ADR-001 §2, ADR-004); never written raw to evidence or logs; short expiry | **partial**: principal binding tested (`q09`); expiry is a code reference; keyed handle hash: design only; prototype stores an unkeyed, untagged hash (`gate.ts:215,288`) | 18 |
 | TM-14 | Budget race: parallel calls each pass the check (T) | Atomic CAS reservation before dispatch, then commit (or reconcile) | **tested** (reservation): `q09` 100 calls against a budget of 10 give exactly 10 effects; `q07`. The reconcile/release path is not built (QA L-13) | 18 |
 | TM-15 | A restart refills budgets or forgets used approvals (T) | Durable `StateStore`; reservation journaled and fsynced before dispatch; recovery before accepting calls (D8) | **contradicted**: holds for a `kill -9` (`q10-durability`), but QA repros show refills after a short write (F-2) and after mid-file corruption (F-3); used approvals across a restart are untested (F-8) | 18, 19 |
 | TM-16 | An uncertain outcome refunds a budget the upstream may have spent (T) | Reservation stays charged until reconciled; operation ID journaled | **tested**: `q10` in-flight reservations at `kill -9` stay charged. Reconciliation: design | 18 |
@@ -138,6 +138,7 @@
 | TM-47 | Platform flush semantics give false durability (R) | Use `fs.fsync` (`F_FULLFSYNC` on macOS); document Linux and virtual-disk requirements | **tested** (macOS): `fsync-raw.c` against `fsync-node.ts` | 19 |
 | TM-48 | Deployment secrets stored next to the data they protect (I) | Keys from deployment configuration, never in the journal | design | 19 |
 | TM-49 | **New (F-6):** callers push the journal to a size it can't be reopened at (2 GiB `readFileSync` limit), e.g. with megabyte tool names on denied calls (D) | Cap every caller-controlled persisted field (tool name 128 bytes, goal 500 chars, per-record and per-batch limits); streaming recovery; compaction before the first gated release | **contradicted**: QA showed unbounded tool names persisted (10 MB from 10 calls) and the 2 GiB ceiling | 19 |
+| TM-54 | Hash downgrade or relabel: a later record, hold or grant tagged with a weaker or retired method or key, or a forged switch-back checkpoint (T) | One-way switches, and a retired key ID is never reused or made active again; method computed per seq from `nextHash` checkpoints; a switch takes effect only after the sink acknowledges it, at startup; old-method holds, grants and plans closed at the switch (ADR-004 decision 9). Without a checkpoint-capable sink, a switch-back is still invalid under the one-way rule and a verifier rejects it, but the whole journal could be rewritten consistently. That is the same limit decision 7 states for any deployment without checkpoints. | design | 19 |
 
 ### 2.5 Protocol and client behavior
 
@@ -156,8 +157,8 @@
 | partial | 6 | TM-13, 17, 20, 32, 36, 42 |
 | contradicted (QA repro) | 9 | TM-15, 31, 38, 40, 41, 43*, 45, 46, 49 |
 | code reference only | 4 | TM-03, 05, 10, 19 |
-| design or out of scope | 8 | TM-02, 09, 11, 34, 35, 44, 48, 53 |
-| **Total** | **44** | |
+| design or out of scope | 9 | TM-02, 09, 11, 34, 35, 44, 48, 53, 54 |
+| **Total** | **45** | |
 
 \* TM-43 is a code reference for the keyed argument hash and is contradicted for the shared journal; it is counted once, as contradicted.
 
@@ -187,7 +188,7 @@ Before the QA review, 30 entries were labelled "tested". 13 of them have been re
 | R-16 | **Argument parsing:** own-property schema keys only, null-prototype objects, prototype names rejected, duplicate keys rejected from the raw body | TM-17 | ADR-003, ADR-004 |
 | R-17 | **Hashes and identifiers at rest:** every persisted content hash keyed; principal keys in evidence pseudonymous | TM-43, TM-44 | ADR-001, ADR-004 |
 | R-18 | **State integrity:** the hash chain covers state records as well as evidence records | TM-42 | ADR-001 |
-| R-19 | **Hash agility:** every persisted hash names its method (and key, if keyed); unknown methods are rejected; switching needs no record-format change | TM-42, TM-43, TM-44 | ADR-001, ADR-004 |
+| R-19 | **Hash agility:** every persisted hash names its method (and key, if keyed); unknown methods are rejected; switching needs no record-format change; switches are one-way and pinned to seq | TM-42, TM-43, TM-44, TM-54 | ADR-001, ADR-004 |
 
 ## 4. Residual risks carried forward
 
