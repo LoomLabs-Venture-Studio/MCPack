@@ -33,12 +33,14 @@ With protocol sessions removed in 2026-07-28 (ADR-001), there is no connection t
   6. the per-principal rolling caps have room (Phase 18)
 - **Wire text when a check fails:** one of a **small fixed set of recovery hints** about the caller's own plan, plus a `decisionId`. The set is "not valid for this caller, declare a new plan", "waiting for approval", "expired, declare a new plan", "tool not in the plan" and "would exceed the plan limits". The rules, scores and limit values behind the decision go only into evidence (R-9). These hints concern a plan the caller owns and tools the caller can already see, so they reveal nothing hidden, and the prototype's agents needed them to recover.
   - **Board decision needed:** the roadmap calls `PLAN_REQUIRED` "the one instructive refusal". This ADR proposes widening that to the fixed set above for plan-check failures. Risk-engine denials stay generic.
+  - **Hold texts** (§5.1, §5.5) are a separate fixed set, about the caller's own hold: held, approved and running, outcome unknown, not approved, expired. A `refused` hold reuses the plan hints above.
 - A plan handle presented by another principal is refused exactly like an unknown handle (TM-07). Tested in `q09`.
 - One principal can hold any number of open plans at the same time.
 
 ### 2. Reserved arguments
 
 - The gate reserves two argument names on gated tools: `plan_handle` and `hold_id`. It strips them before forwarding, and the upstream sees exactly the validated canonical payload (TM-20).
+- A call that carries `hold_id` is a check-back: it returns the hold's status or stored result and never runs anything (§5.5).
 - At startup, the gate **refuses to start** if a tool schema already declares a reserved name. The names can be configured for deployments that need different ones.
 - Top-level names were chosen over a nested `_mcpack` object because real agents handled top-level `plan_handle` reliably (see "Evidence on agent behavior" below). A nested object adds a shape the agent has to get right.
 
@@ -59,37 +61,128 @@ With protocol sessions removed in 2026-07-28 (ADR-001), there is no connection t
 - **After the result:** a commit record is written without waiting for `fsync`.
 - **Uncertain outcomes stay charged** (TM-16; `q10-durability`: 16 in-flight reservations at `kill -9` stayed charged).
 
-### 5. Holds and approvals
+### 5. Holds and approvals (revised 2026-12-05: the gate runs an approved call itself)
 
-- **The baseline is handle-and-poll.**
-  - A call over the per-call cap returns a normal tool result with `hold_id` and an instruction to retry with the same arguments, the same `plan_handle` and the `hold_id`.
-  - An identical held call from the same caller **under the same plan** dedupes to the same hold. The dedupe key includes the plan ID.
-- **Release re-runs every plan check (requirement R-15, QA finding F-5).** Releasing a held call is a gated call like any other. At release the gate checks, in order:
-  1. A `plan_handle` is present, valid, and bound to the caller. A `hold_id` never replaces it.
-  2. The plan is `approved`, **not expired**, and its policy hash matches the current rulebook.
-  3. The tool is in the plan.
-  4. The hold belongs to **this** plan (`hold.planId == plan.id`), the same principal, the same tool and the same keyed canonical-argument hash. It is `approved`, not expired, and under the same policy.
-  5. Plan budget and per-principal caps have room. The budget is charged to **the hold's own plan**, never to another plan.
+On 2026-12-05 the board decided that an approved hold runs on approval, and that the agent checks back for the result. This replaces the earlier design, in which the agent retried with the same arguments, `plan_handle` and `hold_id` after being told of the approval, and that retry executed the call. Now **nothing the agent sends can execute a held call.** The approval screen is built outside MCPack. MCPack ships the mechanism: the approver API, hold events and a developer command-line approver (ADR-004 decisions 10–12).
 
-  The hold is marked `used`, and the plan budget reserved, in one compare-and-set batch. That makes it single use (TM-31, TM-32, TM-38). Any failed check gets the same refusal as the main path. An approval can never outlive its plan: a hold's expiry and its grant's expiry are capped at the plan's expiry.
-- **Prototype defect (F-5).** The prototype checks a `hold_id` before any plan check (`gate.ts`: `resumeHold` runs ahead of the `plan_handle` check, does no plan status or expiry check, and dedupes without the plan). QA's repros show:
-  - dispatch 6 h after the plan expired
-  - dispatch with `plan_handle: "pln_garbage"`
-  - plan B's identical held call returning plan A's hold and charging plan A
+#### 5.1 Holding a call
 
-  A 1 h plan's spending power stretches to the 24 h hold lifetime.
-- **Required tests (Phase 18):**
-  - **H-1** Release after plan expiry → refused.
-  - **H-2** Release with a missing, garbage or other principal's `plan_handle` → refused.
-  - **H-3** The same arguments held under plans A and B give two holds. Releasing B's hold charges only B.
-  - **H-4** Release after a policy change → refused.
-  - **H-5** Approval expiry is capped at plan expiry.
-  - **H-6** A used approval stays used across a restart. This is the same test as ADR-001 T-R1; QA found no test today (F-8).
-  - **H-7** Release with modified arguments, or against a different hold → refused (Phase 18 test 8).
-- **Approvals** come only through the approver channel, with the approver's identity verified. An approval grant is bound to the approver, principal, hold, plan, keyed canonical-argument hash, policy hash, and an expiry set by the server and capped at the plan's expiry.
-- **Uncertain reservations** (timeout, lost reply) stay charged, but need a reconcile path: idempotent retry with the same operation ID, or an operator action recorded as evidence. They also need a handler timeout. The prototype has neither (QA L-13).
-- **A plan held for approval and approved after its own expiry is unusable** (L-13). Plan-hold approval must be refused once the plan has expired, with a message telling the agent to declare again.
-- **MRTR is optional.** For 2026-07-28 clients that declare elicitation, the gate may return `InputRequiredResult` with an elicitation ("held for approval, continue once approved") and an HMAC-sealed `requestState` that carries only the `hold_id`, bound to the principal. The durable hold stays the source of truth. MRTR is not the baseline because:
+- A call the gate holds (over the per-call cap, or an engine `hold`) returns `HeldResult`: a normal tool result with `hold_id`, `decision`, `expires_at` and this fixed text:
+
+  > `HELD: This call needs a person's approval before it runs. Do not call it again to retry. If it is approved, MCPack runs it once by itself. To get the outcome, call the same tool again with only the hold_id argument set to <hold_id>. That returns the stored result and never runs the call a second time. (decision <decisionId>)`
+
+- Before it answers, the gate commits one durable batch: the hold (`pending`), its sealed request (§5.3), the `held` evidence record and a `hold.created` event (ADR-004 decision 11).
+- **Approver role.** Each hold records the role that may approve it: the engine's `Decision.hold.approverRole`, or else the rulebook's default. If there is neither, nobody could approve the hold, so the call is denied with the generic refusal instead of being held (fail closed).
+- **Dedupe.** An identical call (same principal, same plan, same keyed content hash) while a hold is pending returns the same hold. The dedupe key includes the plan ID.
+- **Limits.** A cap on pending holds per principal (TM-36). A call whose canonical request is larger than `PERSISTED_LIMITS.heldRequestBytes` is denied, not held, because it can't be stored.
+- **Expiry.** Set by the server, and never later than the plan's expiry.
+
+#### 5.2 Who may approve
+
+- Approvals and denials come only through the approver API (ADR-004 decision 10), never from the agent's channel, with the approver's own identity verified.
+- An approval grant is bound to the approver, the principal, the hold, the plan, the keyed canonical-argument hash and the policy hash. It is recorded and used up in the same batch that starts the run or refuses it (§5.4), so it can't be used again, across restarts and copies.
+
+#### 5.3 The stored request
+
+To run the call later, the gate must keep the exact canonical request. Until 2026-12-05 it kept only a keyed hash.
+
+- **What is stored:** the canonical `{tool, args}` with reserved arguments removed, the caller's `Principal` as verified when the hold was created, the caller's role, the plan ID and the policy hash. Never the caller's token. A plan hold stores only the caller's principal and role.
+- **Protected at rest.** Sealed with AES-256-GCM (Node's built-in `crypto`, no new dependency) under the deployment's **request key**, which comes from deployment configuration and is never written to the journal (ADR-001 §5, TM-48). The sealed form names its method and key (`SealedBlob`: `aes256gcm:<keyId>:…`), as hashes do (R-19). The associated data is the hold ID and the hold's keyed content hash, so a sealed request can't be moved to another hold.
+- **Checked before use.** The gate opens the seal, recomputes the keyed content hash from the canonical request, and runs the call only if it equals `Hold.contentHash`. A request that can't be opened or doesn't match is refused (`request_unreadable`) and never run.
+- **Where.** In the `StateStore`, under its own key per hold, so every copy of the deployment can run it (ADR-001 §4.7). Like every state record, it is covered by the chain.
+- **Deleted** in the batch that moves the hold to a final state: after the call ran (completed, failed or uncertain), or when the hold is denied, refused, expires or is closed. Deleting removes it from the state view at once. Its bytes leave the disk at the next compaction, which must run at least daily while the journal holds deleted sealed data. Sealed requests count as raw data under the raw-data retention setting (L-14).
+- **Key rotation.** A new request key seals new holds. The old key stays available for opening only, until every hold sealed under it is final; then it can be destroyed, which also makes any copy left in old journal bytes or backups unreadable.
+- **Size.** At most `heldRequestBytes` (8 KiB) before sealing, so the record stays under the 16 KiB record limit.
+
+#### 5.4 Running on approval
+
+When an approver approves a pending call hold (ADR-004 decision 10), the gate checks and starts the call in **one CAS batch**. It checks, in order:
+
+1. The hold is `pending` and not expired. A hold leaves `pending` only once, so this CAS makes the run happen at most once, across copies too.
+2. The plan the hold belongs to (`hold.planId`) exists, is `approved` and isn't expired, and its policy hash equals both the hold's and the current rulebook's.
+3. The tool is still visible to the role that `RoleMapping` gives the stored principal under the current configuration, and it is in the plan.
+4. The stored request opens and matches the content hash (§5.3).
+5. The plan budget and the per-principal rolling caps have room. The charge goes to **the hold's own plan**, never to another plan, and is reserved in this batch, so it happens once.
+
+**If every check passes,** the batch records the approval grant, moves the hold to `executing` with an execution ID and a deadline (the handler timeout plus a margin), reserves the budget, and writes the `approval` and `authorized` evidence records and a `hold.decided` event. **The evidence is durable before the upstream sees the call.** The gate then dispatches the call with its own upstream credentials.
+
+**If a check fails,** the batch records the approval, moves the hold to `refused` with a fixed reason (`plan_expired`, `policy_changed`, `tool_not_available`, `over_limits` or `request_unreadable`), deletes the stored request, and writes the evidence and a `hold.completed` event. Nothing runs. The approver API answers with the reason.
+
+**After the call:**
+- **A result came back,** whether a success or a tool error result. One batch stores it, sealed like the request and capped at `heldResultBytes` (8 KiB; a longer result is stored cut short, marked `truncated`, with its full length). The same batch moves the hold to `completed`, or `failed` for a tool error result; commits the reservation as for a direct call (§4); deletes the stored request; and writes the `completed` evidence and a `hold.completed` event.
+- **Timeout, lost reply, or the executing copy died:** the hold becomes `uncertain`. The executing copy marks it at its handler timeout; if that copy died, the expiry sweep (ADR-001 §4.7) marks it once the deadline has passed. The budget stays charged (TM-16). **The gate never runs it again by itself.** Settling it is an operator action recorded as evidence. A late result from the same execution ID still settles the hold.
+
+**The cases the board asked to define:**
+
+| Case | What happens |
+|---|---|
+| Approval after the hold expired | Refused with `expired`. Nothing runs, and the hold moves to `expired` |
+| Approval after the plan expired | The hold becomes `refused` with `plan_expired`. Nothing runs. A plan held for approval and approved after its own expiry is refused the same way (L-13) |
+| The policy changed between the hold and the approval | `refused` with `policy_changed`. Nothing runs. The agent's check-back tells it to declare a new plan |
+| The upstream fails or times out during the run | A tool error result: `failed`, with the result stored. A timeout or lost reply: `uncertain`, still charged, never re-run automatically |
+| Budgets | Reserved once, in the batch that starts the run. The reservation then follows the direct-call rules (§4) |
+| Whose authority the call runs under | The original caller's: their principal, role, plan and budgets, as verified when the hold was created. The approver is recorded next to them in evidence and never becomes the caller |
+| Whether the caller's credentials are needed at approval time | No. MCPack never forwards a caller's token upstream (TM-02), so the run uses the gate's own upstream credentials, like every call. The caller's token may have expired by then. Residual risk: a caller whose access was revoked after the hold was created can still have the call run if it is approved before the hold expires (threat model §4) |
+| Several copies | Any copy can run the call; the CAS on the hold lets exactly one start it (ADR-001 §4.7) |
+
+#### 5.5 The agent's check-back
+
+- **A call that carries `hold_id` is a status check. It never runs anything and never charges anything.** This replaces "retry with the same arguments plus `hold_id` executes".
+- The agent calls the same tool again, directly or through `call_tool`, with `hold_id`. Other arguments are optional; if present, their keyed content hash must equal the hold's, so a check-back can't be mistaken for a different call. A `plan_handle`, if present, is ignored: the run uses the hold's own plan.
+- The hold must belong to the caller's principal and be for this tool. Otherwise the answer is the same as for an unknown hold.
+- What it returns:
+
+  | Hold | Check-back returns |
+  |---|---|
+  | `pending` | `HeldResult` again |
+  | `executing` | `HeldResult`, with the fixed text "approved and running; check back shortly" |
+  | `completed`, `failed` | The stored upstream result, exactly as stored. Repeated check-backs return the same result |
+  | `uncertain` | `HoldStatusResult`: the outcome is unknown, and MCPack won't run the call again by itself |
+  | `denied` | `HoldStatusResult`: not approved |
+  | `expired`, `closed` | `HoldStatusResult`: expired; call the tool again to ask for a new approval |
+  | `refused` | `HoldStatusResult` with the plan recovery hint for its reason (§1), or the generic refusal for `tool_not_available` and `request_unreadable` |
+
+- **Safe against replay.** A check-back only reads state. Repeating it, replaying it, or sending it through another copy changes nothing.
+- **Result retention.** A stored result is kept for a retention period (default 24 h, under the raw-data retention setting), then deleted. After that, a check-back returns only the status (`HoldStatusResult` with `completed` or `failed`).
+
+#### 5.6 Plan holds
+
+- A plan above the automatic caps is held (§3). Approving it marks the plan `approved`; nothing runs. The approver rules of §5.2 apply.
+- An approval that arrives after the plan's own expiry is refused (L-13).
+- The agent learns the outcome by using its `plan_handle`: until the approval, a gated call gets "waiting for approval" (§1).
+
+#### 5.7 Prototype differences
+
+- **The prototype executes on the agent's retry.** `gate.ts` `resumeHold` runs the held call when the agent retries with `hold_id` after approval. That is the design §5.4 and §5.5 replace.
+- **Defect F-5 in that path.** `resumeHold` also runs ahead of every plan check: no plan status or expiry check, and dedupe without the plan. QA's repros show dispatch 6 h after the plan expired, dispatch with `plan_handle: "pln_garbage"`, and plan B's identical held call returning plan A's hold and charging plan A. Under §5.4 the agent supplies nothing that picks the plan or triggers the run, so this class of defect can't occur; tests H-1 to H-7 keep it covered.
+- **No stored request.** The prototype keeps only an unkeyed hash of the arguments, so it can't run a call on approval.
+
+#### 5.8 Required tests (Phase 18)
+
+- **H-1** Approval after the plan expired → `refused` (`plan_expired`); nothing runs.
+- **H-2** A call carrying `hold_id` with a missing, garbage or other plan's `plan_handle` → never runs and never charges. A run on approval charges only `hold.planId`.
+- **H-3** The same arguments held under plans A and B give two holds. Approving B's hold charges only B.
+- **H-4** Approval after a policy change → `refused` (`policy_changed`); nothing runs.
+- **H-5** A hold's expiry is capped at its plan's expiry. Approval after the hold expired → `expired`; nothing runs.
+- **H-6** After a run, restart (cleanly and after `kill -9`), then approve again and check back: nothing runs a second time, and the check-back returns the stored result. This is ADR-001 T-R1; QA found no test today (F-8).
+- **H-7** A check-back with modified arguments, or with another hold's ID → refused like an unknown hold; nothing runs.
+- **RA-1** Exactly once: two approvers approving the same hold through two copies, with 100 concurrent check-backs → one upstream effect, one `executing` transition.
+- **RA-2** Upstream timeout during the run → `uncertain`, still charged, never re-run; the check-back says so.
+- **RA-3** Upstream tool error → `failed`; the check-back returns the stored error result.
+- **RA-4** The executing copy is killed after the starting batch → `uncertain` once the deadline passes; never re-run.
+- **RA-5** Evidence order: the `approval` and `authorized` records are durable before the upstream stub sees the call.
+- **RA-6** The stored request is gone from the state view when the hold is final, and its bytes are gone from the journal directory after the next compaction (byte scan).
+- **RA-7** A sealed request copied onto another hold fails to open (associated data) → `refused` (`request_unreadable`); nothing runs.
+- **RA-8** The caller's token expired before the approval → the call still runs; evidence names the original principal and the approver.
+- **CB-1** Check-back while pending returns `HeldResult`; after completion it returns the stored result, the same on 10 repeats, with one upstream effect in total.
+- **CB-2** Check-back from another principal → the same answer as an unknown hold.
+- **CB-3** A 2026-07-28 MRTR retry carrying the sealed `requestState` behaves exactly as a check-back.
+- **CB-4** After the result retention period, the check-back returns only the status.
+
+#### 5.9 MRTR and `inputResponses`
+
+- **Uncertain reservations** (timeout, lost reply) stay charged and need a reconcile path: an idempotent retry with the same operation ID, or an operator action recorded as evidence. They also need a handler timeout. The prototype has neither (QA L-13).
+- **MRTR is optional.** For 2026-07-28 clients that declare elicitation, the gate may return `InputRequiredResult` with an elicitation ("held for approval; an approver will act; continue later") and an HMAC-sealed `requestState` that carries only the `hold_id`, bound to the principal. A retry with that `requestState` is a check-back (§5.5) and never runs anything. The durable hold stays the source of truth. MRTR is not the baseline because:
   1. **A state-only round fails:** the reference client paces state-only rounds at 250 ms (`REQUEST_STATE_ONLY_LEG_PACING_MS`, client 2.4.0) for at most 10 rounds, so it gives up after about 2.5 s (`q04` M-A1).
   2. **An impatient client user exhausts the rounds** without waiting for the approver (`q04` M-A3).
   3. **2025-era clients can't do it.** On the stateless fallback the server can't send requests to the client (`q04` M-A7).
@@ -133,6 +226,7 @@ With protocol sessions removed in 2026-07-28 (ADR-001), there is no connection t
 | Plan carried in `_meta` | The model can't set `_meta`; the client controls it. It also differs by client. |
 | Plan bound to a session handle | Same as explicit binding, plus another handle. ADR-001 keeps session handles optional and separate. |
 | MRTR as the only way to hold a call | See §5. Kept as an optional enhancement. |
+| The agent's retry with `hold_id` executes the approved call (this ADR until 2026-12-05) | Replaced by run on approval (§5.4). The retry path let agent input trigger execution, which is how F-5 happened, and depended on the agent coming back at all. |
 | Signed self-contained plan tokens (no server state) | Can't enforce a budget, a single-use approval or atomic reservations without server state, and can't be revoked when the policy changes. |
 
 ## Consequences
@@ -143,7 +237,8 @@ With protocol sessions removed in 2026-07-28 (ADR-001), there is no connection t
   - Test 2 (a needs-plan tool refuses calls without a plan; calls over the count or amount are denied or held): **shown on the main path only.** The hold path bypasses the plan checks (F-5).
   - Test 8 (approval rejected for a modified plan, another held call, after expiry, or a second time): **partly shown.** Only second use within one process and cross-principal use ran.
   - Test 10 (a restart doesn't restore spent budget **or used approvals**): **shown for budgets only.** Used approvals across a restart are untested (F-8).
-  - Tests H-1 to H-7 (§5) and the argument tests (§5a) are required in addition.
+  - Tests H-1 to H-7, RA-1 to RA-8 and CB-1 to CB-4 (§5.8) and the argument tests (§5a) are required in addition.
+- **Phase 18 builds run-on-approval** (§5.4), the sealed stored request (§5.3) and the check-back (§5.5), none of which the prototype has.
 - `declare_intent` and gated tool schemas get `plan_handle` and `hold_id`. ADR-004 fixes the types.
 - Docs must say that a plan handle is a capability bound to the principal, and that the goal text is never trusted.
 
@@ -160,3 +255,5 @@ With protocol sessions removed in 2026-07-28 (ADR-001), there is no connection t
 2. **Reserved argument names:** top-level `plan_handle` and `hold_id` (as tested) rather than a nested `_mcpack` object.
 3. **Plan hint in schemas** (§6): advertise `plan_handle` in the schemas `search_tools` returns. With the hint, agents declared a plan up front 10 of 10 times.
 4. **MRTR is optional, not the baseline,** for holds (§5).
+5. **Defaults for stored data** (§5.3, §5.5): held requests and results capped at 8 KiB each; results kept 24 h; compaction at least daily while deleted sealed data remains.
+6. **Revoked callers** (§5.4): a held call runs on approval without a fresh caller token, so a caller revoked after the hold was created isn't detected. Accept this, bounded by the hold's expiry and by approvers' ability to deny, or require a revocation-check hook in Phase 18.

@@ -68,7 +68,7 @@ So the gate's identity guarantees are the same for 2025-era clients; the gaps ar
 |---|---|---|---|---|
 | Session handle | `ses_` | Optional schema-delivery state for `search_tools` | in memory, with a TTL; losing it only means schemas are sent again | sliding TTL, default 2 h |
 | Plan handle | `pln_` | Binds a call to an approved plan (ADR-003) | `StateStore`, durable | plan expiry, at most 1 h by default |
-| Hold ID | `hold_` | Identifies a held call or plan (ADR-003) | `StateStore`, durable | set by the server; never later than the plan's expiry |
+| Hold ID | `hold_` | Identifies a held call or plan (ADR-003), and the agent's check-back (ADR-003 §5.5) | `StateStore`, durable | pending: set by the server, never later than the plan's expiry. Once final, kept for the result retention period |
 
 Rules for every handle:
 - **At least 128 bits from a CSPRNG.** The prototype's plan handles use 192 bits. Its hold IDs use only about 44 bits (`hold_` plus 11 hex characters of a UUID, QA L-5); that is a prototype defect (§6).
@@ -169,6 +169,7 @@ Rules for every handle:
 - **Keyed hashes at rest (F-13).**
   - Every content hash written to the journal (hold content, arguments) is an HMAC with the deployment key.
   - Principal keys in evidence records are pseudonymous (keyed). Raw subjects and the agent's goal text are stored only where an approver needs them, and they fall under the raw-data retention setting (L-14).
+  - **Raw arguments at rest, sealed (2026-12-05).** To run a held call on approval, the gate stores its canonical request, and later its result, sealed with AES-256-GCM under the request key (§5), and deletes them when they are no longer needed (ADR-003 §5.3). They are the only raw arguments in the journal unless the deployment opts in to raw arguments in evidence.
 - **Hashes name their method (R-19).** Chain hashes and keyed hashes use the self-describing format in ADR-004 decision 9 (`<alg>:<hex>` and `hmac-<alg>:<keyId>:<hex>`), with SHA-384 as the default.
 
 #### 4.5 Recovery before accepting calls
@@ -206,7 +207,7 @@ Rules for every handle:
   - Facts fields: bounded.
   - Records over 16 KiB are rejected before they are queued.
 - **Compaction is required before the first gated release** (previously "before GA"). Periodically, under the write lock, by the copy that holds the compaction duty (§4.7); the other copies notice the replaced file and reload it (§4.7 item 9):
-  1. Write a snapshot of the state view to a new file, with its own chain head: plans, holds, approvals (including used ones until their expiry), open and uncertain reservations, and rolling-cap windows. Holds, grants and plans closed at a switch of method or content key, and the used approvals tied to those holds, are dropped, never rewritten (ADR-004 decision 9).
+  1. Write a snapshot of the state view to a new file, with its own chain head: plans; holds that aren't final, and final holds until their result retention ends (so a decided hold stays decided, T-R1); sealed requests of holds that aren't final; sealed results within their retention; open and uncertain reservations; and rolling-cap windows. Deleted sealed requests and results are not carried over, which is what removes their bytes from the disk (ADR-003 §5.3). Holds and plans closed at a switch of method or content key, and the grants tied to those holds, are dropped, never rewritten (ADR-004 decision 9).
   2. `fsync` it, `rename` it atomically, `fsync` the directory.
   3. Restart the journal from the snapshot. The snapshot's first record is a `checkpoint` whose `nextHash` restates the active method and key IDs: a restatement, not a switch. It links to the head of the journal it replaces, not to zero, and the method for every record after it is computed from it. The restatement is sent to the sink as a checkpoint. At startup, when the sink keeps checkpoints, the gate compares the latest `nextHash` in the local journal with the latest one the sink has acknowledged, and refuses to start if they differ (ADR-004 decision 9).
 
@@ -301,6 +302,7 @@ On 2026-12-05 the board decided that a deployment must work when the client star
 
 - **`requestState` HMAC key** (revised 2026-12-05): comes from deployment configuration, with a key ID, and is shared by every copy. It was per-process while v2.0 ran one process. On stdio a retried MRTR request comes back over the same pipe to the same copy, but over HTTP with several instances it may reach another. A per-process key fails closed, not open: the retry is refused and the agent checks back with `hold_id`, which is durable. So sharing the key is a convenience, not a safety property.
 - **Argument and content hashing key, and the pseudonymous-principal key:** these come from deployment configuration and are never written to the journal (TM-48). Plan-handle hashes (§2) and hashed tool names (§4.6) use the content key.
+- **Request key** (2026-12-05): an AES-256-GCM key from deployment configuration, with a key ID, never written to the journal (TM-48). It seals held calls' stored requests and results (ADR-003 §5.3). After rotation the old key opens only, until every hold sealed under it is final; then it can be destroyed.
 
 ### 6. Prototype defects (Phase 16 code is not the design)
 
@@ -332,7 +334,7 @@ On 2026-12-05 the board decided that a deployment must work when the client star
 | T-C2 **Mid-file corruption** | One byte flipped in batch k of n (k < n): startup refused. The QA repro (36,000 over 20,000; one approval used twice) is impossible | Fails today (F-3) |
 | T-C3 Whole-file damage | CRLF conversion, or a NUL region followed by valid batches: startup refused | Fails today |
 | T-C4 Lost acknowledged tail | Recovered head behind the sink's last checkpoint: startup refused | Not built |
-| T-R1 **Used approvals survive a restart** | Approve, use, restart (clean and after `kill -9`), replay: refused. QA found no test today (F-8) | No test today |
+| T-R1 **Decided holds survive a restart** | Approve (the call runs), restart (cleanly and after `kill -9`), then approve again and check back: nothing runs a second time, and the check-back returns the stored result (ADR-003 H-6). QA found no test of used approvals across a restart (F-8) | No test today |
 | T-R2 Budgets survive a restart | Including open and uncertain reservations | Shown (`q09`, `q10-durability`) |
 | T-S1 Size | A journal above 2 GiB reopens; with compaction, a 10M-call soak stays bounded | Fails today (F-6) |
 | T-S2 Caller-controlled sizes | Oversized tool names and fields are bounded or rejected before persisting | Fails today (F-6) |

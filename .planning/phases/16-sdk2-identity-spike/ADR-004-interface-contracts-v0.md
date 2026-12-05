@@ -9,7 +9,7 @@
 **Compile check:** the code block below is identical to `spike/src/contracts-v0.ts`. That file passes `tsc --strict` in the spike package (`npm run typecheck`), and `spike/check-contracts.ts` verifies the two match.
 **What the compile check does not show (QA L-10):**
 - `npm run typecheck` covers only the contracts file.
-- The contracts are type-checked but **not exercised.** The prototype uses other shapes: a synchronous `get`, `Hold.argsHash`, an approver string, and no grant expiry.
+- The contracts are type-checked but **not exercised.** The prototype uses other shapes: a synchronous `get`, `Hold.argsHash`, an approver string, no stored request, and execution on the agent's retry instead of on approval.
 - The prototype still writes untagged hashes: bare base64url values with no method or key name, and a literal `genesis` as the first `prev`. Nothing exercises the format in decision 9.
 - The rest of the prototype has strict-mode type errors.
 - Phase 17 is the first code written against these contracts.
@@ -21,10 +21,10 @@
 | `Principal`, `VerifiedToken`, `IdentityResolver`, `RoleMapping` | The verified caller, and the authorization contract from token to role (D6) | Core maps the token; adapters verify it (OIDC/JWKS) |
 | `RiskEngine`, `Decision`, `CallContext`, `PlanContext`, `RuleHit` | Scoring adapter interface and the decision type | Core ships a rule-only reference engine; adapters ship real engines |
 | `CallToolArguments` | Arguments of `call_tool`, part of the standard surface (ADR-002 §1) | Core |
-| `PlanRequest`, `Plan`, `PlanResult`, `Hold`, `ApprovalGrant`, `HeldResult`, `ApprovalQueue` | Plans, holds and single-use approvals (ADR-003) | Core |
+| `PlanRequest`, `Plan`, `PlanResult`, `Hold`, `HoldStatus`, `HoldRefusal`, `ApprovalGrant`, `HeldResult`, `HoldStatusResult`, `ApprovalQueue` | Plans, holds, single-use approvals, run on approval and the agent's check-back (ADR-003 §5) | Core |
 | `EvidenceRecord`, `EvidenceSink` | Evidence record format and sink interface (Phase 19) | Core ships the durable buffer and a reference file sink; adapters ship real sinks |
 | `StateStore`, `CommitBatch`, `Versioned`, `RecoveryReport` | Durable state with atomic compare-and-set batches, shared by every copy of a deployment (D8 as revised 2026-12-05, ADR-001 §4.7) | Core ships memory and file stores; an adapter for copies on several machines comes later |
-| `HASH_ALGS`, `HashAlg`, `Digest`, `KeyedDigest` | Persisted hashes that name their method, and their key if keyed (R-19) | Core |
+| `HASH_ALGS`, `HashAlg`, `Digest`, `KeyedDigest`, `SealedBlob` | Persisted hashes and sealed data that name their method, and their key if keyed (R-19) | Core |
 
 ## Decisions in the contracts
 
@@ -40,27 +40,31 @@
    - `evaluateResponse` can only raise scores.
    - `RuleHit.detail` goes to evidence only (R-9).
 4. **The wire stays narrow** (R-9).
-   - The wire types are `PlanResult`, `HeldResult`, the fixed `PLAN_REQUIRED` text, the fixed plan-check recovery hints proposed in ADR-003 §1 (pending board decision), and generic refusals carrying a `decisionId`.
+   - The wire types are `PlanResult`, `HeldResult`, `HoldStatusResult`, the fixed `PLAN_REQUIRED` text, the fixed plan-check recovery hints proposed in ADR-003 §1 (pending board decision), the fixed hold texts (ADR-003 §5.1, §5.5), and generic refusals carrying a `decisionId`.
    - Role denials stay `Unknown tool: X`, including for the inner name of `call_tool`.
    - Nothing else about rules or scores reaches the caller.
 5. **Reserved names** (R-7).
    - Tools: `search_tools`, `declare_intent`, `call_tool`. These three are the standard surface that `tools/list` returns to every caller (board decision 2026-12-05; ADR-002 §1).
    - `call_tool`'s arguments are `CallToolArguments`. Its inner name gets the same role check as a direct call; a hidden, unknown or reserved inner name gets `Unknown tool: <name>`, the same text and result shape as a direct call (R-11).
-   - Arguments: `plan_handle`, `hold_id`.
+   - Arguments: `plan_handle`, `hold_id`. A call that carries `hold_id` is a check-back and never runs anything (ADR-003 §5.5).
    - A tool schema that declares a reserved argument stops startup. The gate strips reserved arguments before forwarding.
    - **Forbidden argument keys** (`FORBIDDEN_ARG_KEYS`: `__proto__`, `constructor`, `prototype`) are rejected outright, on top of the own-property schema check and null-prototype parsing (R-16). The prototype's `k in props` check (`gate.ts:264`) accepted inherited names (QA F-10).
-   - **Persisted limits** (`PERSISTED_LIMITS`): tool names 128 bytes, goal 500 characters, 16 KiB per record, 4 MiB per batch (ADR-001 §4.6, QA F-6).
-6. **Holds and approvals bind to content** (R-6).
+   - **Persisted limits** (`PERSISTED_LIMITS`): tool names 128 bytes, goal 500 characters, 16 KiB per record, 4 MiB per batch (ADR-001 §4.6, QA F-6); a held call's request and result 8 KiB each before sealing (ADR-003 §5.3, §5.4).
+6. **Holds and approvals bind to content** (R-6), **and an approved call runs once, started by the gate** (board decision 2026-12-05; ADR-003 §5).
    - `Hold.contentHash` is a **keyed hash (HMAC with the deployment key)** of the canonical `{tool, args}` with reserved arguments removed, written as a `KeyedDigest` (decision 9). v0 originally said plain SHA-256; QA brute-forced an unkeyed hold hash back to invoice and amount in about 52 ms (F-13).
-   - `Hold.planId` is the plan the hold belongs to. Release requires the caller's valid `plan_handle` for that plan and charges only that plan (ADR-003 §5, F-5).
-   - Hold and grant expiry are capped at the plan's expiry.
-   - `ApprovalGrant` is bound to approver, principal, hold, keyed content hash, plan, policy and expiry, and stays used across restarts.
+   - `Hold.planId` is the plan the hold belongs to. The run on approval re-checks that plan and charges only it; nothing the agent sends picks the plan or starts the run (ADR-003 §5.4, F-5).
+   - `Hold.approverRole` is set when the hold is created. A call that would have no approver role is denied, not held.
+   - **The stored request.** The canonical request a hold will run is stored as a `SealedBlob` (AES-256-GCM under the deployment request key, `aes256gcm:<keyId>:…`), bound to the hold by its associated data, checked against `contentHash` before use, and deleted when the hold is final. A stored result is sealed the same way and kept for the result retention period (ADR-003 §5.3–§5.5). Where they live in the `StateStore` is internal to core.
+   - **`HoldStatus`** follows ADR-003 §5: a hold leaves `pending` exactly once, by CAS, which is what makes the run happen at most once across copies. `HoldRefusal` names why an approved call didn't run.
+   - Hold expiry is capped at the plan's expiry.
+   - **`ApprovalGrant`** is bound to approver, principal, hold, keyed content hash, plan and policy. It is recorded and used up in the same batch that starts the run or refuses it, so it has no separate expiry and can't be used again, across restarts and copies.
+   - **`HeldResult` and `HoldStatusResult`** are what the agent sees: held, or approved and running, with `expires_at`; then the stored result, or a fixed status text. A check-back never runs anything.
    - `ApprovalQueue` is an operator-side API on the MCPack handle and is never exposed over MCP, like `getAnalytics` in v1.1.
 7. **Evidence** (R-10).
    - Records carry keyed argument hashes, and raw arguments only by opt-in.
    - `principalKey` is pseudonymous: a keyed hash, not the raw subject (QA L-14).
    - The chain links each record to the previous one (`prev` and `hash`).
-   - Records distinguish `authorized` from `completed` and `uncertain`, and `gap` records carry a lower-bound count (D9).
+   - Records distinguish `authorized` from `completed` and `uncertain`, and `gap` records carry a lower-bound count (D9). An `expired` record notes a hold that nobody decided in time.
    - Sinks acknowledge by sequence number and must be idempotent, because a replay after a crash can resend acknowledged records.
    - `checkpoint` is optional on the sink, and the docs must say that tamper evidence exists only if the checkpoint store is one the operator can't rewrite.
 8. **`StateStore` is asynchronous**, unlike the spike's synchronous `get`, so a shared-store adapter fits the same contract.
@@ -95,10 +99,10 @@
    - **Switches are one-way.** `nextHash` may name only the same or a stronger method (`sha256` → `sha384` → `sha512`), with any key change allowed. A retired key ID is never reused or made active again. The gate refuses to start with a configuration that would move to a weaker method.
    - **Key rotation follows the same rules.** A key change is a switch, and retired keys are verify-only.
    - **Items made under the old method or content key are closed at the switch, so no old tag appears after it.**
-     - Only when the method or the content key changes: in step 1 of the startup switch batch, the gate closes every live hold, grant and plan made under the old method or content key. A change to the principal key alone closes nothing. The closing records refer to the closed items **by ID only** and carry no old hashes.
+     - Only when the method or the content key changes: in step 1 of the startup switch batch, the gate closes every live hold and plan made under the old method or content key. A pending hold becomes `closed` and its stored request is deleted. A hold found `executing` becomes `uncertain`, not `closed`, because its call may have run (ADR-003 §5.4). A change to the principal key alone closes nothing. The closing records refer to the closed items **by ID only** and carry no old hashes.
      - The closing record for a plan is filed under the plan's ID, not under its `plan:` key. The old `plan:${KeyedDigest}` entry is left in place but can't be reached, because lookups use only the active method and key. The next compaction drops it.
      - Closed items must be redone. A plan closed this way gets the normal "declare a new plan" refusal. Plan handles are looked up only under the active method and key. Nothing is re-hashed.
-     - The next compaction drops the closed items and never rewrites them (ADR-001 §4.6). Used approvals tied to those holds are dropped too: a closed hold can't be released, so there is nothing to replay.
+     - The next compaction drops the closed items and never rewrites them (ADR-001 §4.6). Grants tied to those holds are dropped too: a closed hold can't run, so there is nothing to replay.
    - **Fail closed.** The gate and any verifier reject a hash whose method or key is neither active nor verify-only for its seq. They never fall back to another method or key, and they never treat two hashes with different methods as equal.
    - **Start of the chain.** An all-zero `prev` is allowed only on the deployment's very first record: the method name, a colon, then zeros as long as that method's hex output (96 zeros for `sha384`, 64 for `sha256`, 128 for `sha512`). That first record is a `checkpoint` whose `nextHash` states the starting setting. After compaction (ADR-001 §4.6), the snapshot's first record links to the head of the journal it replaces, not to zero.
    - **Compaction restates the active setting.** The first record of every compaction snapshot is a `checkpoint` record whose `nextHash` restates the active setting (method, content key ID and principal key ID). It is a restatement, not a switch, and the one-way rule allows it because nothing changes. The method for every record after it is computed from that restatement.
@@ -118,7 +122,7 @@
  * Threat model requirements: R-2, R-5, R-6, R-7, R-8, R-9, R-10, R-12, R-16, R-17, R-19 (16-THREAT-MODEL.md).
  */
 
-// ── Hashes (R-19: every persisted hash names its method) ─────────────────────
+// ── Hashes and sealed data (R-19: every persisted hash names its method) ─────
 
 /** Hash methods, weakest first. A switch may only stay on the same method or move to a stronger one (ADR-004 decision 9). Default sha384; sha256 can still be chosen. */
 export const HASH_ALGS = ['sha256', 'sha384', 'sha512'] as const;
@@ -136,6 +140,13 @@ export type Digest = `${HashAlg}:${string}`;
  * or derived from it. The type checks only the method prefix.
  */
 export type KeyedDigest = `hmac-${HashAlg}:${string}:${string}`;
+
+/**
+ * Data sealed at rest that names its method and key: `aes256gcm:<keyId>:<base64url of nonce, ciphertext and tag>`.
+ * Used for a held call's stored request and its stored result (ADR-003 §5.3), under the deployment request key,
+ * with the hold ID and content hash as associated data. `keyId` follows the KeyedDigest rule. The type checks only the method prefix.
+ */
+export type SealedBlob = `aes256gcm:${string}:${string}`;
 
 // ── Identity (D6: MCPack verifies callers, never issues identity) ────────────
 
@@ -301,7 +312,15 @@ export type PlanResult =
   | { readonly status: 'held'; readonly plan_handle: string; readonly hold_id: string; readonly message: string }
   | { readonly status: 'denied'; readonly decision: string };
 
-export type HoldStatus = 'pending' | 'approved' | 'used' | 'denied' | 'expired';
+/**
+ * A hold leaves 'pending' exactly once, by CAS (ADR-003 §5). 'approved' is used by plan holds only. A call hold
+ * runs on approval: pending -> executing -> completed | failed | uncertain, or pending -> refused | denied |
+ * expired | closed. 'uncertain' changes only through a late result from the same execution or an operator action.
+ */
+export type HoldStatus = 'pending' | 'approved' | 'executing' | 'completed' | 'failed' | 'uncertain' | 'refused' | 'denied' | 'expired' | 'closed';
+
+/** Why an approved call did not run (ADR-003 §5.4). */
+export type HoldRefusal = 'plan_expired' | 'policy_changed' | 'tool_not_available' | 'over_limits' | 'request_unreadable';
 
 export interface Hold {
   readonly id: string;
@@ -310,18 +329,26 @@ export interface Hold {
   readonly tool: string;
   /** Keyed hash, with the deployment key, of the canonical {tool, args} (reserved arguments stripped). Keyed, so low-entropy arguments can't be recovered from the journal (QA F-13). */
   readonly contentHash: KeyedDigest;
-  /** The plan this hold belongs to. Release requires the caller's valid plan_handle for this plan and charges this plan only (ADR-003 §5, QA F-5). */
+  /** The plan this hold belongs to. The run on approval re-checks this plan and charges it only; nothing the agent sends picks the plan (ADR-003 §5.4, QA F-5). */
   readonly planId: string;
   readonly status: HoldStatus;
   readonly policyHash: Digest;
+  /** Role whose members may approve (ADR-003 §5.2): Decision.hold.approverRole, else the rulebook default. With neither, the call is denied instead of held. */
+  readonly approverRole: string;
   readonly createdAt: number;
   /** Set by the server and never later than the plan's expiry. */
   readonly expiresAt: number;
   /** Facts the gate computed for the approver (amount, target, limits). Never the agent's description. */
   readonly facts: Readonly<Record<string, string | number | boolean>>;
+  /** Set when a call hold starts running on approval. Past `deadline` with no outcome recorded, the hold becomes 'uncertain'. */
+  readonly execution?: { readonly id: string; readonly startedAt: number; readonly deadline: number };
+  /** Present when status is 'refused'. */
+  readonly refusal?: HoldRefusal;
+  /** When the hold reached a final status. A stored result is kept for the result retention period after this. */
+  readonly finishedAt?: number;
 }
 
-/** Single-use grant. Bound to approver, principal, hold, keyed content hash, plan, policy and a server-set expiry capped at the plan's expiry. Stays used across restarts. */
+/** Single-use grant, recorded and used up in the one batch that starts the held call or refuses it (ADR-003 §5.4); for a plan hold, it approves the plan. Bound to approver, principal, hold, keyed content hash, plan and policy. Can't be used again, across restarts and copies. */
 export interface ApprovalGrant {
   readonly holdId: string;
   readonly decision: 'approve' | 'deny';
@@ -331,12 +358,25 @@ export interface ApprovalGrant {
   readonly planId: string;
   readonly policyHash: Digest;
   readonly grantedAt: number;
-  readonly expiresAt: number;
 }
 
-/** What a held call returns on the wire (handle-and-poll baseline). */
+/** What a held call returns on the wire, and what a check-back returns while the hold is pending or running (ADR-003 §5.1, §5.5). `message` is a fixed text: held, or approved and running. */
 export interface HeldResult {
   readonly status: 'held';
+  readonly hold_id: string;
+  readonly decision: string;
+  readonly message: string;
+  /** ISO 8601: when the hold expires if nobody decides it. */
+  readonly expires_at: string;
+}
+
+/**
+ * What a check-back returns when there is no stored result to return (ADR-003 §5.5). A completed or failed hold
+ * returns the stored upstream result itself until the result retention period ends; after that, this with
+ * 'completed' or 'failed'. `message` is a fixed text per status. A check-back never runs anything.
+ */
+export interface HoldStatusResult {
+  readonly status: 'completed' | 'failed' | 'uncertain' | 'refused' | 'denied' | 'expired' | 'closed';
   readonly hold_id: string;
   readonly decision: string;
   readonly message: string;
@@ -365,12 +405,12 @@ export const RESERVED_TOOLS = ['search_tools', 'declare_intent', 'call_tool'] as
 export const RESERVED_ARGS = ['plan_handle', 'hold_id'] as const;
 /** Argument keys rejected outright, on top of the own-property schema check and null-prototype parsing (QA F-10). */
 export const FORBIDDEN_ARG_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
-/** Caps on caller-controlled data the gate persists (ADR-001 §4.6, QA F-6). */
-export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024 } as const;
+/** Caps on what the gate persists (ADR-001 §4.6, QA F-6). A held call's request and result are capped before sealing (ADR-003 §5.3, §5.4): a larger request is denied, not held; a larger result is stored cut short and marked truncated. */
+export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024 } as const;
 
 // ── Evidence (Phase 19) ──────────────────────────────────────────────────────
 
-export type EvidencePhase = 'authorized' | 'completed' | 'denied' | 'held' | 'uncertain' | 'plan' | 'approval' | 'gap' | 'checkpoint';
+export type EvidencePhase = 'authorized' | 'completed' | 'denied' | 'held' | 'uncertain' | 'expired' | 'plan' | 'approval' | 'gap' | 'checkpoint';
 
 export interface EvidenceRecord {
   readonly v: 0;

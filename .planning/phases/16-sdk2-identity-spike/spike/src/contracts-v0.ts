@@ -4,7 +4,7 @@
  * Threat model requirements: R-2, R-5, R-6, R-7, R-8, R-9, R-10, R-12, R-16, R-17, R-19 (16-THREAT-MODEL.md).
  */
 
-// ── Hashes (R-19: every persisted hash names its method) ─────────────────────
+// ── Hashes and sealed data (R-19: every persisted hash names its method) ─────
 
 /** Hash methods, weakest first. A switch may only stay on the same method or move to a stronger one (ADR-004 decision 9). Default sha384; sha256 can still be chosen. */
 export const HASH_ALGS = ['sha256', 'sha384', 'sha512'] as const;
@@ -22,6 +22,13 @@ export type Digest = `${HashAlg}:${string}`;
  * or derived from it. The type checks only the method prefix.
  */
 export type KeyedDigest = `hmac-${HashAlg}:${string}:${string}`;
+
+/**
+ * Data sealed at rest that names its method and key: `aes256gcm:<keyId>:<base64url of nonce, ciphertext and tag>`.
+ * Used for a held call's stored request and its stored result (ADR-003 §5.3), under the deployment request key,
+ * with the hold ID and content hash as associated data. `keyId` follows the KeyedDigest rule. The type checks only the method prefix.
+ */
+export type SealedBlob = `aes256gcm:${string}:${string}`;
 
 // ── Identity (D6: MCPack verifies callers, never issues identity) ────────────
 
@@ -187,7 +194,15 @@ export type PlanResult =
   | { readonly status: 'held'; readonly plan_handle: string; readonly hold_id: string; readonly message: string }
   | { readonly status: 'denied'; readonly decision: string };
 
-export type HoldStatus = 'pending' | 'approved' | 'used' | 'denied' | 'expired';
+/**
+ * A hold leaves 'pending' exactly once, by CAS (ADR-003 §5). 'approved' is used by plan holds only. A call hold
+ * runs on approval: pending -> executing -> completed | failed | uncertain, or pending -> refused | denied |
+ * expired | closed. 'uncertain' changes only through a late result from the same execution or an operator action.
+ */
+export type HoldStatus = 'pending' | 'approved' | 'executing' | 'completed' | 'failed' | 'uncertain' | 'refused' | 'denied' | 'expired' | 'closed';
+
+/** Why an approved call did not run (ADR-003 §5.4). */
+export type HoldRefusal = 'plan_expired' | 'policy_changed' | 'tool_not_available' | 'over_limits' | 'request_unreadable';
 
 export interface Hold {
   readonly id: string;
@@ -196,18 +211,26 @@ export interface Hold {
   readonly tool: string;
   /** Keyed hash, with the deployment key, of the canonical {tool, args} (reserved arguments stripped). Keyed, so low-entropy arguments can't be recovered from the journal (QA F-13). */
   readonly contentHash: KeyedDigest;
-  /** The plan this hold belongs to. Release requires the caller's valid plan_handle for this plan and charges this plan only (ADR-003 §5, QA F-5). */
+  /** The plan this hold belongs to. The run on approval re-checks this plan and charges it only; nothing the agent sends picks the plan (ADR-003 §5.4, QA F-5). */
   readonly planId: string;
   readonly status: HoldStatus;
   readonly policyHash: Digest;
+  /** Role whose members may approve (ADR-003 §5.2): Decision.hold.approverRole, else the rulebook default. With neither, the call is denied instead of held. */
+  readonly approverRole: string;
   readonly createdAt: number;
   /** Set by the server and never later than the plan's expiry. */
   readonly expiresAt: number;
   /** Facts the gate computed for the approver (amount, target, limits). Never the agent's description. */
   readonly facts: Readonly<Record<string, string | number | boolean>>;
+  /** Set when a call hold starts running on approval. Past `deadline` with no outcome recorded, the hold becomes 'uncertain'. */
+  readonly execution?: { readonly id: string; readonly startedAt: number; readonly deadline: number };
+  /** Present when status is 'refused'. */
+  readonly refusal?: HoldRefusal;
+  /** When the hold reached a final status. A stored result is kept for the result retention period after this. */
+  readonly finishedAt?: number;
 }
 
-/** Single-use grant. Bound to approver, principal, hold, keyed content hash, plan, policy and a server-set expiry capped at the plan's expiry. Stays used across restarts. */
+/** Single-use grant, recorded and used up in the one batch that starts the held call or refuses it (ADR-003 §5.4); for a plan hold, it approves the plan. Bound to approver, principal, hold, keyed content hash, plan and policy. Can't be used again, across restarts and copies. */
 export interface ApprovalGrant {
   readonly holdId: string;
   readonly decision: 'approve' | 'deny';
@@ -217,12 +240,25 @@ export interface ApprovalGrant {
   readonly planId: string;
   readonly policyHash: Digest;
   readonly grantedAt: number;
-  readonly expiresAt: number;
 }
 
-/** What a held call returns on the wire (handle-and-poll baseline). */
+/** What a held call returns on the wire, and what a check-back returns while the hold is pending or running (ADR-003 §5.1, §5.5). `message` is a fixed text: held, or approved and running. */
 export interface HeldResult {
   readonly status: 'held';
+  readonly hold_id: string;
+  readonly decision: string;
+  readonly message: string;
+  /** ISO 8601: when the hold expires if nobody decides it. */
+  readonly expires_at: string;
+}
+
+/**
+ * What a check-back returns when there is no stored result to return (ADR-003 §5.5). A completed or failed hold
+ * returns the stored upstream result itself until the result retention period ends; after that, this with
+ * 'completed' or 'failed'. `message` is a fixed text per status. A check-back never runs anything.
+ */
+export interface HoldStatusResult {
+  readonly status: 'completed' | 'failed' | 'uncertain' | 'refused' | 'denied' | 'expired' | 'closed';
   readonly hold_id: string;
   readonly decision: string;
   readonly message: string;
@@ -251,12 +287,12 @@ export const RESERVED_TOOLS = ['search_tools', 'declare_intent', 'call_tool'] as
 export const RESERVED_ARGS = ['plan_handle', 'hold_id'] as const;
 /** Argument keys rejected outright, on top of the own-property schema check and null-prototype parsing (QA F-10). */
 export const FORBIDDEN_ARG_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
-/** Caps on caller-controlled data the gate persists (ADR-001 §4.6, QA F-6). */
-export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024 } as const;
+/** Caps on what the gate persists (ADR-001 §4.6, QA F-6). A held call's request and result are capped before sealing (ADR-003 §5.3, §5.4): a larger request is denied, not held; a larger result is stored cut short and marked truncated. */
+export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024 } as const;
 
 // ── Evidence (Phase 19) ──────────────────────────────────────────────────────
 
-export type EvidencePhase = 'authorized' | 'completed' | 'denied' | 'held' | 'uncertain' | 'plan' | 'approval' | 'gap' | 'checkpoint';
+export type EvidencePhase = 'authorized' | 'completed' | 'denied' | 'held' | 'uncertain' | 'expired' | 'plan' | 'approval' | 'gap' | 'checkpoint';
 
 export interface EvidenceRecord {
   readonly v: 0;

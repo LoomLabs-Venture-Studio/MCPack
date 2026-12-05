@@ -28,10 +28,11 @@
 | Budgets and caps | Plan budgets, per-principal rolling caps and reservations. Refilling them is the same as removing them |
 | Plans and plan handles | A plan handle is a capability: whoever presents it as the right principal can spend the plan |
 | Holds and approvals | An approval turns a held call into an effect; reusing or tampering with one is a direct path to harm |
+| Stored requests and results | Since 2026-12-05 the gate keeps the exact request a hold will run, and what it returned, sealed. They hold raw arguments and results |
 | Evidence records | They prove what was decided and why; their integrity and completeness are the audit product |
 | Durable state | The journal records that hold budgets, holds and approvals, shared by every copy of a deployment. Corrupting or rolling them back refills budgets and revives approvals |
 | Rulebook and policy hash | They define what is allowed; swapping the rulebook changes every decision |
-| Deployment secrets | The argument-hash key, the `requestState` HMAC key, the admin or approver credentials, and upstream credentials |
+| Deployment secrets | The argument-hash key, the `requestState` HMAC key, the request key that seals stored requests and results, the admin or approver credentials, and upstream credentials |
 | Principal mapping | Token claims mapped to a role and a budget identity. A wrong mapping gives a caller someone else's power |
 
 ### 1.2 Actors
@@ -116,14 +117,17 @@
 | ID | Threat | Mitigation | Evidence | Owner |
 |---|---|---|---|---|
 | TM-30 | Self-approval through forged MRTR `inputResponses` (S, E) | Approval only through the approver channel with verified identity | **tested**: `q04` M-A4 | 18 |
-| TM-31 | Approval replayed or used twice (E) | Single use: CAS from `approved` to `used` in the durable store, **surviving restarts** | **contradicted**: replay refused within one process (`q04` M-B, smoke S4). Across a restart it is untested (F-8), and QA repros revive used approvals after mid-file corruption (F-3) and after a short write (F-2) | 18, 19 |
-| TM-32 | Bait and switch: approve one call, run another (T) | Hold bound to principal, tool, keyed canonical-argument hash, **plan**, policy hash and expiry | **partial**: only the different-principal case ran (`q04` M-B); modified content, another hold and expiry never exercised (F-8). Binding to the plan **contradicted** by QA repro F-5 | 18 |
+| TM-31 | Approval replayed or used twice, so a held call runs twice (E) | Single use: the hold leaves `pending` once, by CAS, in the batch that starts the run; a check-back never runs anything; decided holds survive restarts (ADR-003 §5.4, §5.5; revised 2026-12-05) | **contradicted**: replay refused within one process (`q04` M-B, smoke S4). Across a restart it is untested (F-8), and QA repros revive used approvals after mid-file corruption (F-3) and after a short write (F-2) | 18, 19 |
+| TM-32 | Bait and switch: approve one call, run another (T) | Hold bound to principal, tool, keyed canonical-argument hash, **plan**, policy hash and expiry; at run time the stored request must open and match the content hash (ADR-003 §5.3) | **partial**: only the different-principal case ran (`q04` M-B); modified content, another hold and expiry never exercised (F-8). Binding to the plan **contradicted** by QA repro F-5 | 18 |
 | TM-33 | Tampered or cross-principal `requestState` (T, S) | HMAC codec with principal binding; durable `hold_id` is the source of truth | **tested**: `q04` M-A5, M-A6 | 18 |
 | TM-34 | Approver impersonation or weak approver channel (S) | Approver authenticates with their own verified token; optional separation of duties | design | 18 |
 | TM-35 | Approvers misled by the agent's description (T) | Approval shows gate-computed facts; goal text labelled untrusted | design | 18, 20 |
 | TM-36 | Flooding the hold queue (D) | Identical held calls dedupe **per plan**; cap on pending holds per principal; holds expire | **partial**: dedupe exists, but its key omits the plan (F-5) | 18 |
 | TM-37 | State-only MRTR gives up before a person can approve (D) | Handle-and-poll baseline; MRTR optional | **tested**: `q04` M-A1, M-A3, M-A7 | 18 |
-| TM-38 | **New (F-5):** a held call released outside its plan: after the plan expired, with a garbage or missing `plan_handle`, or charged to another plan's budget (E) | At release, re-run every plan check: valid `plan_handle` bound to the caller, plan approved and unexpired, policy unchanged, tool in plan, budget charged to the plan the hold belongs to; approval expiry no later than plan expiry (ADR-003 §5) | **contradicted**: QA repros `n6-misc` item 3 and `n8-hold-plan` dispatch 6 h after plan expiry, with `pln_garbage`, and charge plan A for plan B's call | 18 |
+| TM-38 | **New (F-5):** a held call run outside its plan: after the plan expired, with a garbage or missing `plan_handle`, or charged to another plan's budget (E) | When the gate runs an approved call, it re-runs every plan check against the hold's own plan: plan approved and unexpired, policy unchanged, tool visible and in the plan, budget charged to the hold's plan. Nothing the agent sends picks the plan or starts the run (ADR-003 §5.4, revised 2026-12-05) | **contradicted**: QA repros `n6-misc` item 3 and `n8-hold-plan` dispatch 6 h after plan expiry, with `pln_garbage`, and charge plan A for plan B's call | 18 |
+| TM-59 | **New (2026-12-05):** a stored request or result is read from the journal or a backup, moved to another hold, or kept too long (I, T) | Sealed with AES-256-GCM under a request key from deployment configuration, never in the journal; associated data binds it to the hold ID and content hash; the content hash is recomputed before the run; deleted when the hold is final and removed from disk at the next compaction; size-capped; the old key destroyed after rotation (ADR-003 §5.3) | design | 18, 19 |
+| TM-60 | **New (2026-12-05):** a call run on approval, outside the agent's turn, runs twice, runs after the hold or plan expired or the policy changed, or runs with the approver's authority (E, T) | One CAS batch moves the hold from `pending` to `executing`, reserves the budget and writes the `approval` and `authorized` evidence before dispatch; every plan check re-runs; the call runs as the original caller with the gate's own upstream credentials, and the approver is recorded beside them; an `uncertain` outcome is never re-run automatically. **Residual:** a caller revoked after the hold was created isn't detected (ADR-003 §5.4) | design | 18 |
+| TM-61 | **New (2026-12-05):** the agent's check-back re-runs a held call, or reads another principal's outcome (E, I) | A call with `hold_id` only reads: it never dispatches and never charges; the hold must belong to the caller and the tool; any other arguments must match the content hash; another principal's hold gets the unknown-hold answer (ADR-003 §5.5) | design | 18 |
 
 ### 2.4 Evidence path and durable state
 
@@ -161,8 +165,8 @@
 | partial | 8 | TM-13, 17, 20, 21, 32, 36, 42, 58 |
 | contradicted (QA repro) | 9 | TM-15, 31, 38, 40, 41, 43*, 45, 46, 49 |
 | code reference only | 4 | TM-03, 05, 10, 19 |
-| design or out of scope | 12 | TM-02, 09, 11, 34, 35, 44, 48, 53, 54, 55, 56, 57 |
-| **Total** | **49** | |
+| design or out of scope | 15 | TM-02, 09, 11, 34, 35, 44, 48, 53, 54, 55, 56, 57, 59, 60, 61 |
+| **Total** | **52** | |
 
 \* TM-43 is a code reference for the keyed argument hash and is contradicted for the shared journal; it is counted once, as contradicted.
 
@@ -179,7 +183,7 @@ Before the QA review, 30 entries were labelled "tested". 13 of them have been re
 | R-3 | Recovery runs before calls are accepted. Only a **defined torn tail** is repaired (quarantined, then truncated); every other kind of damage stops startup | TM-41 | ADR-001 |
 | R-4 | Plan binding is explicit per call; no implicit active plan, no merging | TM-12 | ADR-003 |
 | R-5 | A plan records principal, tools, limits, policy hash and expiry, and only narrows the rulebook | TM-10, TM-18 | ADR-003, ADR-004 |
-| R-6 | Holds use durable handles; approvals are single-use grants bound to approver, principal, tool, keyed content hash, plan, policy hash and an expiry no later than the plan's | TM-30–TM-38 | ADR-003, ADR-004 |
+| R-6 | Holds use durable handles; approvals are single-use grants bound to approver, principal, tool, keyed content hash, plan and policy hash, recorded and used up in the batch that starts the run or refuses it; hold expiry no later than the plan's | TM-30–TM-38 | ADR-003, ADR-004 |
 | R-7 | Reserved gate arguments are namespaced, stripped before forwarding, and checked against tool schemas at startup | TM-20 | ADR-004 |
 | R-8 | `Principal` carries issuer, subject, client ID, tenant, delegation chain and a stable budget key; caps can be keyed at user level | TM-04, TM-06 | ADR-004 |
 | R-9 | Wire refusals are generic plus a `decisionId`. The only instructive refusal is `PLAN_REQUIRED`, for visible tools. *ADR-003 asks the board to widen this to a fixed set of plan recovery hints*; rule and score details stay off the wire | TM-19 | ADR-003, ADR-004 |
@@ -188,13 +192,16 @@ Before the QA review, 30 entries were labelled "tested". 13 of them have been re
 | R-12 | **Serialised writers** (revised 2026-12-05): an OS advisory lock on the journal, taken for each write batch and released by the kernel on death; every copy catches up and validates before it writes; sequence continuity and the chain detect a writer that bypassed the lock; network filesystems refused | TM-46, TM-55, TM-57 | ADR-001 |
 | R-13 | **Short writes:** every append writes all bytes (retrying partial writes) or the journal fails closed; no acknowledgement before all bytes are written and fsynced | TM-40, TM-45 | ADR-001 |
 | R-14 | **Size:** caps on every caller-controlled persisted field, per-record and per-batch limits, streaming recovery with no whole-file read, compaction before the first gated release | TM-49 | ADR-001 |
-| R-15 | **Hold release** re-runs every plan check and charges the hold's own plan; dedupe per plan | TM-38, TM-36 | ADR-003 |
+| R-15 | **Running a held call** (on approval, since 2026-12-05) re-runs every plan check and charges the hold's own plan; dedupe per plan | TM-38, TM-36 | ADR-003 |
 | R-16 | **Argument parsing:** own-property schema keys only, null-prototype objects, prototype names rejected, duplicate keys rejected from the raw body | TM-17 | ADR-003, ADR-004 |
 | R-17 | **Hashes and identifiers at rest:** every persisted content hash keyed; principal keys in evidence pseudonymous | TM-43, TM-44 | ADR-001, ADR-004 |
 | R-18 | **State integrity:** the hash chain covers state records as well as evidence records | TM-42 | ADR-001 |
 | R-19 | **Hash agility:** every persisted hash names its method (and key, if keyed); unknown methods are rejected; switching needs no record-format change; switches are one-way and pinned to seq | TM-42, TM-43, TM-44, TM-54 | ADR-001, ADR-004 |
 | R-20 | **Several copies** (2026-12-05): plans, holds, approvals, budgets, single-use grants, rolling caps and the evidence chain are shared by every copy of a deployment; single duties are held by one copy at a time; a hash-method switch runs only when a copy is alone; the memory store is tests-only in enforce mode | TM-55, TM-56, TM-57 | ADR-001, ADR-004 |
 | R-21 | **Identity in both eras** (2026-12-05): identity comes only from a verified token (HTTP, every request) or the configured static principal (stdio); never from `initialize`, `clientInfo` or a session ID | TM-58 | ADR-001 |
+| R-22 | **Run on approval** (2026-12-05): an approved call hold runs exactly once, started by the gate in one CAS batch that re-runs every plan check, reserves the budget and makes the evidence durable before dispatch; it runs as the original caller; an uncertain outcome is never re-run automatically | TM-31, TM-38, TM-60 | ADR-003, ADR-004 |
+| R-23 | **Stored requests and results** are sealed under a deployment request key kept out of the journal, bound to their hold, size-capped, and deleted when no longer needed | TM-59 | ADR-001, ADR-003 |
+| R-24 | **Check-back:** a call that carries `hold_id` never runs anything and never charges anything; it returns the caller's own hold status or stored result | TM-61 | ADR-003, ADR-004 |
 
 ## 4. Residual risks carried forward
 
@@ -205,3 +212,4 @@ Before the QA review, 30 entries were labelled "tested". 13 of them have been re
 5. Durability depends on honest device flushes (A4, TM-47).
 6. Lock liveness: with many processes starting at the same instant, the OS lock can leave none of them holding it on the first try. Acquisition retries with jitter until a deadline (ADR-001 §4.3); a supervisor restart covers the rest.
 7. With several copies, one copy paused while it holds the write lock stalls every copy's writes until the durable-wait timeout refuses calls (TM-57).
+8. A held call runs on approval without a fresh caller token. A caller whose access was revoked after the hold was created can still have the call run if it is approved before the hold expires (TM-60; ADR-003 open decision 6).
