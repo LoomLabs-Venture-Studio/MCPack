@@ -32,7 +32,7 @@ What the board runs showed, beyond the table:
 
 ### What the spike found that bears on the choice
 
-1. **The obstacle on the observed clients has nothing to do with the SDK.** Claude Code and Claude Desktop can't call a tool that isn't in `tools/list`, whichever SDK the server uses. That breaks v1.1's discovery model on these clients today, on SDK 1.x as well. The fix is a tool-surface change: a listed `call_tool` meta-tool, or listing each principal's role-visible tools, which SEP-2567 allows. Option (b), building on SDK 1.x first, doesn't avoid it.
+1. **The obstacle on the observed clients has nothing to do with the SDK.** Claude Code and Claude Desktop can't call a tool that isn't in `tools/list`, whichever SDK the server uses. That breaks v1.1's discovery model on these clients today, on SDK 1.x as well. The fix is a tool-surface change: a listed `call_tool` meta-tool, standard since 2026-12-05 (below), or listing each principal's role-visible tools, which SEP-2567 allows. Option (b), building on SDK 1.x first, doesn't avoid it.
 2. **SDK 2.x serves 2025-era clients through its stateless fallback, with every gate mechanism working.**
    - SDK 2.4.0 clients in legacy mode, and SDK 1.27.1 clients, pass discovery, the gated call and the held-call retry on stdio and HTTP (`smoke-gate.json`).
    - **Real clients confirm it:** Claude Desktop (stdio) and Cursor (HTTP) completed the scenario's gated call and held call on SDK 2.4.0's fallback, with exactly one upstream effect per refund.
@@ -56,11 +56,22 @@ What the board runs showed, beyond the table:
   - HTTP: `createMcpHandler(factory)` with the default `legacy: 'stateless'`.
   - stdio: `serveStdio(factory)`, which negotiates per connection.
 - 2026-07-28-only features (MRTR holds) are optional enhancements, used only when the client declares support.
-- **Tool surface:** `search_tools`, `declare_intent` and `call_tool`, the same for every caller.
-  - **Evidence:** tested on one client and one model. Claude Code 2.1.333 with `claude-opus-5-5`: D4 3 of 3 runs per transport, and Q8 10 of 10 on stdio as a labelled re-run without the plan hint.
+- **Standard tool surface (board decision, 2026-12-05): `search_tools`, `declare_intent` and `call_tool`.** `tools/list` returns these three for every caller.
+  - **Why `call_tool` is standard, not an option.** Clients let the model call only tools that are listed in `tools/list`. That was measured on Claude Code 2.1.333 and Claude Desktop 18.35363.2: both failed the gated call on the pre-registered surface for exactly this reason. Cursor's run on that surface was connect-only, so it wasn't observed there, but Cursor called the listed `call_tool` without trouble. Without a listed way to call a discovered tool, `search_tools` finds tools the agent can't use, on any SDK.
+  - **Gated exactly like a direct call** (R-11, TM-21). `call_tool` takes `{name, arguments}` (`CallToolArguments`, ADR-004). The inner call goes through the same pipeline as a `tools/call` for `name`: identity, the role check, strict arguments, plan checks, the engine, then allow, deny or hold, with evidence. Evidence records the inner tool name. The same call gets the same decision either way.
+  - **The inner name is checked against the caller's role, and the opaque denial is kept.** An inner name the caller's role can't see, an unknown name, or a reserved tool name (`search_tools`, `declare_intent`, `call_tool`) gets `Unknown tool: <name>`, with the same text and the same result shape as a direct call. So `call_tool` tells a caller nothing a direct call wouldn't, and hidden tools stay invisible, not merely blocked.
+  - **Reserved arguments** (`plan_handle`, `hold_id`) go inside `arguments`, as on a direct call.
+  - **Malformed `call_tool` arguments** (no `name`, `arguments` not an object, extra keys) get one fixed error about `call_tool`'s own shape. It says nothing about other tools.
+  - **Direct `tools/call`** of a role-visible tool keeps working for clients that allow it, through the same pipeline.
+  - **Evidence.** D4 on this surface: Claude Code 3 of 3 runs per transport on 2026-07-28; Claude Desktop (stdio) and Cursor (HTTP) 1 run each on the 2025-era fallback, with S1, S3 and S4 passing. Q8: 10 of 10 on Claude Code over stdio, a labelled re-run without the plan hint. The results stay labelled re-runs against the thresholds, because the pre-registered surface didn't include `call_tool`.
   - **Scoring note:** the D4 runs were scored with a looser S1 than pre-registered. S1 required `tools/list` to show exactly `search_tools` and `declare_intent`, which the `call_tool` surface can't satisfy by construction (report §3).
-  - **Alternative surface:** also listing each principal's role-visible tools in `tools/list` is a supported option. SEP-2567 allows a list to vary by authorization, though not by connection. In exploratory runs it passed D4 1 of 1 and Q8 3 of 3; one of those Q8 passes had `declare_intent` before the refusal (report §3).
-  - **Phase 17 picks the default.** The trade-off is that a listed surface relies on the client's own deferred tool loading for token savings.
+  - **Listing role-visible tools as well** is an option Phase 17 may offer: SEP-2567 allows a list to vary by authorization, though not by connection. It never replaces `call_tool`, and it relies on the client's own deferred tool loading for token savings. In exploratory runs on Claude Code it passed D4 1 of 1 and Q8 3 of 3; one of those Q8 passes had `declare_intent` before the refusal (report §3).
+  - **Prototype difference.** The spike's `call_tool` refuses only `call_tool` as an inner name; it routes `search_tools` and `declare_intent` (`gate.ts` `callInner`). No spike test sent an out-of-role inner name through `call_tool`; that check is a code reference only.
+  - **Required tests (Phase 17):**
+    - **CT-1** An inner name outside the caller's role gets `Unknown tool: <name>`, identical in text and shape to a direct call, and the same `denied` evidence.
+    - **CT-2** An unknown inner name gets exactly the same answer as CT-1, so hidden and absent tools can't be told apart.
+    - **CT-3** A reserved tool name as the inner name gets `Unknown tool: <name>`.
+    - **CT-4** Property test: for generated calls, the decision, refusal text, evidence and upstream payload are the same direct and through `call_tool`.
 - **MCPack 2.0 requires Node 20 or later** for SDK 2.x. ADR-001 decision 1 would raise the floor for the durable file store to Node 22.13. Node 20 reached end of life on 2026-04-30.
 - **v1.1.x stays available as a fallback,** in maintenance (security fixes only): for users on Node 18, for users who wrap SDK 1.x servers, and for anyone who needs to step back from v2. The board sets how long (§4).
 
@@ -180,6 +191,6 @@ The durable term hits its ceiling (2 fsync units) because the prototype measured
 
 ## Consequences
 
-- Phase 17: port to SDK 2.x for both eras, add `call_tool`, require Node 20 or later, and re-implement wrap mode as a proxy. Update `engines` and the peer range (a breaking change, which belongs in the 2.0.0 major).
+- Phase 17: port to SDK 2.x for both eras, make `call_tool` part of the standard surface (tests CT-1 to CT-4), require Node 20 or later, and re-implement wrap mode as a proxy. Update `engines` and the peer range (a breaking change, which belongs in the 2.0.0 major).
 - Phase 18 and 19: the latency budget below becomes a CI check (Phase 18 done-when 12, Phase 19 done-when 7), expressed in fsync units so it carries over to CI storage.
 - The board ran Claude Desktop and Cursor on 2026-12-05 (`spike/clients/BOARD-RUNBOOK.md`); §1 holds the results and the board's decision.

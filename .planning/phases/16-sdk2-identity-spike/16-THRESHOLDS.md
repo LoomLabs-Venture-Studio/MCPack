@@ -179,3 +179,4 @@ These notes change no threshold, definition or prompt above. Under the change ru
 
 1. **Client versions at the board run (2026-12-05):** Claude Desktop 18.35363.2 and Cursor 3.33.23. Both clients updated themselves after §1.1 was written and before the session. Each run records its version, as §1.1 requires.
 2. **D4 result:** not met. Only Claude Code speaks 2026-07-28. The board applied the fallback in §2.2 and chose option (a) (ADR-002 §1; report §2.5).
+3. **`call_tool`:** since 2026-12-05 it is part of MCPack's standard tool surface (ADR-002 §1). That changes the design, not these thresholds: results on the `call_tool` surface stay labelled re-runs against §2 and §3, and S1 as written can't pass on it (report §3).

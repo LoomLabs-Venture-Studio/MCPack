@@ -235,7 +235,18 @@ export interface ApprovalQueue {
   decide(grant: ApprovalGrant): Promise<{ readonly ok: boolean; readonly reason?: string }>;
 }
 
-/** Reserved names. A tool schema that declares a reserved argument name stops startup. */
+/**
+ * Arguments of the `call_tool` tool (standard surface, ADR-002 §1). Unknown keys are rejected.
+ * The inner call runs through the same pipeline as a direct tools/call of `name`. A `name` the
+ * caller's role can't see, an unknown name, or a reserved tool name gets `Unknown tool: <name>`,
+ * the same text and result shape as a direct call. Reserved arguments go inside `arguments`.
+ */
+export interface CallToolArguments {
+  readonly name: string;
+  readonly arguments: Readonly<Record<string, unknown>>;
+}
+
+/** Reserved names. `RESERVED_TOOLS` is the standard surface every caller sees in tools/list. A tool schema that declares a reserved argument name stops startup. */
 export const RESERVED_TOOLS = ['search_tools', 'declare_intent', 'call_tool'] as const;
 export const RESERVED_ARGS = ['plan_handle', 'hold_id'] as const;
 /** Argument keys rejected outright, on top of the own-property schema check and null-prototype parsing (QA F-10). */

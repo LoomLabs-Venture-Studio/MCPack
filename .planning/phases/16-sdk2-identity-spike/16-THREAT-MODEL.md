@@ -108,7 +108,7 @@
 | TM-18 | Policy changes while a plan is open (T) | Plan records its policy hash; mismatch ends the plan | **tested**: `q09` | 18 |
 | TM-19 | Instructive refusals or plan errors reveal hidden tools (I) | `PLAN_REQUIRED` only for visible tools; a plan naming a hidden tool gets "Plan denied"; role denials stay `Unknown tool` | **code reference only**: `gate.ts` `plan.tool_not_visible`; no test declared a hidden tool | 18 |
 | TM-20 | Reserved arguments collide with upstream parameters, or reach the upstream (T, I) | Strip before forwarding; refuse to start on a collision | **partial**: stripping confirmed by QA; collision check is design | 18 |
-| TM-21 | `call_tool` used as a bypass (E) | The inner call runs through the same pipeline; no nesting | **tested**: Claude Code variant runs, decisions logged per inner tool | 17 |
+| TM-21 | `call_tool` used as a bypass, or to tell hidden tools from absent ones (E, I) | `call_tool` is part of the standard surface (2026-12-05). The inner call runs through the same pipeline as a direct call; the inner name gets the same role check and the same `Unknown tool: <name>` text and result shape; reserved tools can't be inner calls, so no nesting (ADR-002 §1, tests CT-1–CT-4) | **partial**: inner calls are decided per inner tool on Claude Code, Claude Desktop and Cursor (decision lines name `refund_payment`). The role check on the inner name is a code reference only (`gate.ts` `callInner`), and the prototype still routes `search_tools` and `declare_intent` as inner names | 17 |
 
 ### 2.3 Holds and approvals
 
@@ -145,7 +145,7 @@
 | ID | Threat | Mitigation | Evidence | Owner |
 |---|---|---|---|---|
 | TM-50 | 2025-era clients bypass protections that depend on 2026-07-28 features (E) | Every gate mechanism uses ordinary tool arguments and bearer tokens; MRTR optional | **tested**: `smoke-gate.json`; `q02` legacy clients. Real clients: Claude Desktop (stdio) and Cursor (HTTP), both on the 2025 era, were refused without a plan, allowed with one, and held over the cap, with one upstream effect per refund (`board-*-d4.jsonl`) | 17 |
-| TM-51 | A client that only calls listed tools pushes deployments to list every tool (I) | `call_tool` meta-tool, or a per-principal list (SEP-2567 allows variation by authorization) | **tested**: Claude Code (one client, one model) | 17 |
+| TM-51 | A client that only calls listed tools pushes deployments to list every tool (I) | `call_tool` in the standard surface (board decision 2026-12-05); listing role-visible tools as well is optional (SEP-2567 allows variation by authorization) | **tested**: Claude Code and Claude Desktop can't call unlisted tools; with `call_tool`, the D4 scenario passed on Claude Code (2026-07-28), Claude Desktop (stdio) and Cursor (HTTP) (2025 era) | 17 |
 | TM-52 | Code-execution sandboxes with network or upstream credentials bypass the gate (E) | Out of scope (A3); documented | **tested** (all code-issued calls seen): `q07` | docs |
 | TM-53 | Injection through tool responses (T) | Phase 21 response hook; detectors only raise a score | out of scope here | 21 |
 
@@ -153,8 +153,8 @@
 
 | Label | Count | IDs |
 |---|---|---|
-| tested | 17 | TM-01, 04, 06, 07, 08, 12, 14, 16, 18, 21, 30, 33, 37, 47, 50, 51, 52 |
-| partial | 6 | TM-13, 17, 20, 32, 36, 42 |
+| tested | 16 | TM-01, 04, 06, 07, 08, 12, 14, 16, 18, 30, 33, 37, 47, 50, 51, 52 |
+| partial | 7 | TM-13, 17, 20, 21, 32, 36, 42 |
 | contradicted (QA repro) | 9 | TM-15, 31, 38, 40, 41, 43*, 45, 46, 49 |
 | code reference only | 4 | TM-03, 05, 10, 19 |
 | design or out of scope | 9 | TM-02, 09, 11, 34, 35, 44, 48, 53, 54 |
@@ -162,7 +162,7 @@
 
 \* TM-43 is a code reference for the keyed argument hash and is contradicted for the shared journal; it is counted once, as contradicted.
 
-Before the QA review, 30 entries were labelled "tested". 13 of them have been relabelled: TM-03, 10, 13, 15, 19, 31, 32, 40, 41, 42, 43, 45 and 46.
+Before the QA review, 30 entries were labelled "tested". 13 of them have been relabelled: TM-03, 10, 13, 15, 19, 31, 32, 40, 41, 42, 43, 45 and 46. On 2026-12-05 TM-21 moved from tested to partial, because its mitigation now includes the role check on `call_tool`'s inner name, which no test has exercised.
 
 ---
 
@@ -180,7 +180,7 @@ Before the QA review, 30 entries were labelled "tested". 13 of them have been re
 | R-8 | `Principal` carries issuer, subject, client ID, tenant, delegation chain and a stable budget key; caps can be keyed at user level | TM-04, TM-06 | ADR-004 |
 | R-9 | Wire refusals are generic plus a `decisionId`. The only instructive refusal is `PLAN_REQUIRED`, for visible tools. *ADR-003 asks the board to widen this to a fixed set of plan recovery hints*; rule and score details stay off the wire | TM-19 | ADR-003, ADR-004 |
 | R-10 | An evidence record is durable before its decision takes effect; arguments are keyed hashes; chain and checkpoints sit behind `EvidenceSink` | TM-40–TM-45 | ADR-004 |
-| R-11 | A listed `call_tool` meta-tool runs through the same pipeline as a direct call | TM-21, TM-51 | ADR-002, ADR-004 |
+| R-11 | `call_tool` is part of the standard surface and runs through the same pipeline as a direct call; its inner name gets the same role check and the same `Unknown tool` denial; reserved tools can't be inner calls | TM-21, TM-51 | ADR-002, ADR-004 |
 | R-12 | **Single writer:** an OS advisory lock on the journal, held for the process lifetime and released by the kernel, plus a fencing epoch recorded in the journal; network filesystems refused | TM-46 | ADR-001 |
 | R-13 | **Short writes:** every append writes all bytes (retrying partial writes) or the journal fails closed; no acknowledgement before all bytes are written and fsynced | TM-40, TM-45 | ADR-001 |
 | R-14 | **Size:** caps on every caller-controlled persisted field, per-record and per-batch limits, streaming recovery with no whole-file read, compaction before the first gated release | TM-49 | ADR-001 |

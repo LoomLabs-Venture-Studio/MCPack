@@ -20,6 +20,7 @@
 |---|---|---|
 | `Principal`, `VerifiedToken`, `IdentityResolver`, `RoleMapping` | The verified caller, and the authorization contract from token to role (D6) | Core maps the token; adapters verify it (OIDC/JWKS) |
 | `RiskEngine`, `Decision`, `CallContext`, `PlanContext`, `RuleHit` | Scoring adapter interface and the decision type | Core ships a rule-only reference engine; adapters ship real engines |
+| `CallToolArguments` | Arguments of `call_tool`, part of the standard surface (ADR-002 §1) | Core |
 | `PlanRequest`, `Plan`, `PlanResult`, `Hold`, `ApprovalGrant`, `HeldResult`, `ApprovalQueue` | Plans, holds and single-use approvals (ADR-003) | Core |
 | `EvidenceRecord`, `EvidenceSink` | Evidence record format and sink interface (Phase 19) | Core ships the durable buffer and a reference file sink; adapters ship real sinks |
 | `StateStore`, `CommitBatch`, `Versioned`, `RecoveryReport` | Durable state with atomic compare-and-set batches (D8, ADR-001) | Core ships memory and file stores; a shared-store adapter comes later |
@@ -40,10 +41,11 @@
    - `RuleHit.detail` goes to evidence only (R-9).
 4. **The wire stays narrow** (R-9).
    - The wire types are `PlanResult`, `HeldResult`, the fixed `PLAN_REQUIRED` text, the fixed plan-check recovery hints proposed in ADR-003 §1 (pending board decision), and generic refusals carrying a `decisionId`.
-   - Role denials stay `Unknown tool: X`.
+   - Role denials stay `Unknown tool: X`, including for the inner name of `call_tool`.
    - Nothing else about rules or scores reaches the caller.
 5. **Reserved names** (R-7).
-   - Tools: `search_tools`, `declare_intent`, `call_tool`. `call_tool` was added after the spike found that Claude Code can only call tools listed in `tools/list`; see ADR-002.
+   - Tools: `search_tools`, `declare_intent`, `call_tool`. These three are the standard surface that `tools/list` returns to every caller (board decision 2026-12-05; ADR-002 §1).
+   - `call_tool`'s arguments are `CallToolArguments`. Its inner name gets the same role check as a direct call; a hidden, unknown or reserved inner name gets `Unknown tool: <name>`, the same text and result shape as a direct call (R-11).
    - Arguments: `plan_handle`, `hold_id`.
    - A tool schema that declares a reserved argument stops startup. The gate strips reserved arguments before forwarding.
    - **Forbidden argument keys** (`FORBIDDEN_ARG_KEYS`: `__proto__`, `constructor`, `prototype`) are rejected outright, on top of the own-property schema check and null-prototype parsing (R-16). The prototype's `k in props` check (`gate.ts:264`) accepted inherited names (QA F-10).
@@ -345,7 +347,18 @@ export interface ApprovalQueue {
   decide(grant: ApprovalGrant): Promise<{ readonly ok: boolean; readonly reason?: string }>;
 }
 
-/** Reserved names. A tool schema that declares a reserved argument name stops startup. */
+/**
+ * Arguments of the `call_tool` tool (standard surface, ADR-002 §1). Unknown keys are rejected.
+ * The inner call runs through the same pipeline as a direct tools/call of `name`. A `name` the
+ * caller's role can't see, an unknown name, or a reserved tool name gets `Unknown tool: <name>`,
+ * the same text and result shape as a direct call. Reserved arguments go inside `arguments`.
+ */
+export interface CallToolArguments {
+  readonly name: string;
+  readonly arguments: Readonly<Record<string, unknown>>;
+}
+
+/** Reserved names. `RESERVED_TOOLS` is the standard surface every caller sees in tools/list. A tool schema that declares a reserved argument name stops startup. */
 export const RESERVED_TOOLS = ['search_tools', 'declare_intent', 'call_tool'] as const;
 export const RESERVED_ARGS = ['plan_handle', 'hold_id'] as const;
 /** Argument keys rejected outright, on top of the own-property schema check and null-prototype parsing (QA F-10). */
@@ -474,7 +487,7 @@ export interface StateStore {
 
 1. **Explicit sign-off on `Principal` and `VerifiedToken`**, as D6 requires: MCPack maps a verified token to a principal and never issues identity.
 2. **Wire refusal set** (decision 4): include the fixed plan-check recovery hints proposed in ADR-003, which the board decides there. If the board keeps `PLAN_REQUIRED` as the only instructive refusal, those hints are removed from the wire types.
-3. **Reserved and forbidden names:** tools `search_tools`, `declare_intent` and `call_tool`; arguments `plan_handle` and `hold_id`; forbidden keys `__proto__`, `constructor` and `prototype`.
+3. **Reserved and forbidden names:** arguments `plan_handle` and `hold_id`; forbidden keys `__proto__`, `constructor` and `prototype`. The reserved tools `search_tools`, `declare_intent` and `call_tool` were decided on 2026-12-05 as the standard surface.
 4. **Durable-state contract:** `StateStore.open` with an OS-lock fencing epoch and refusal on non-tail damage (`RecoveryReport.epoch`). This ties ADR-004 to ADR-001's lock decision.
 5. **Keyed content hashes and pseudonymous principal keys at rest,** in place of unkeyed hashes and raw subjects.
 6. **Default hash method SHA-384; SHA-256 may be chosen as the starting method** (decision 9).

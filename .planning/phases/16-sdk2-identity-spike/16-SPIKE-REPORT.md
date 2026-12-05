@@ -29,7 +29,7 @@
 ### Headline findings
 
 1. **Clients may not let the model call tools that `search_tools` discovers.** Claude Code 2.1.333 exposes only the tools in `tools/list`. Its own `ToolSearch` found nothing for `refund_payment`, so the agent stopped. Claude Desktop 18.35363.2 did the same on 2026-12-05: the agent got the schema from `search_tools` and could not call the tool. This affects v1.1's discovery model as well as v2 (§2.5). Two fixes are compatible with 2026-07-28:
-   - (a) a listed `call_tool` meta-tool. On Claude Code: 6 of 6 D4 runs, and 10 of 10 Q8 trials as a labelled no-hint re-run. On Claude Desktop (stdio) and Cursor (HTTP): the D4 scenario passed S1, S3 and S4, 1 run each.
+   - (a) a listed `call_tool` meta-tool, **part of the standard surface since the board's decision of 2026-12-05** (ADR-002 §1). On Claude Code: 6 of 6 D4 runs, and 10 of 10 Q8 trials as a labelled no-hint re-run. On Claude Desktop (stdio) and Cursor (HTTP): the D4 scenario passed S1, S3 and S4, 1 run each.
    - (b) listing each principal's role-visible tools in `tools/list`. SEP-2567 allows lists to vary "by the authorization presented on the request". This leans on the client's own deferred loading for token savings. Exploratory check on Claude Code: 1 of 1 D4 run, and 3 of 3 no-hint Q8 trials (2 of 3 under a strict reading, because trial 32 declared before the refusal).
 2. **SDK 2.x serves 2025-era clients through its stateless fallback, and every gate mechanism works there.** Handles are tool arguments, holds use poll, and tokens are bearer tokens. The scripted D4 scenario passes S1, S3 and S4 with SDK 2.x in legacy mode and with SDK 1.27.1, on stdio and HTTP (`smoke-gate.json`). Claude Desktop and Cursor, both still on the 2025 era, passed the same steps through the fallback. D4's fallback choice (a), "ship on SDK 2.x anyway", therefore doesn't strand 2025-era clients, and the board chose it on 2026-12-05 (ADR-002).
 3. **The durable write path dominates gate latency on this machine.** Node's `fsync` is `F_FULLFSYNC` on macOS. The committed raw probe shows p50 3.9 ms and p99 6.4 ms; the benchmark's reference p99 was 5.94 ms. Plain `fsync(2)` measured 0.019 ms p50 and 0.040 ms p99, but doesn't flush the drive cache (`results/fsync-*.txt`). One shared journal for state and evidence, plus group commit, is the design to build (§2.10).
@@ -136,8 +136,8 @@ The factory ran 16 times for about 10 client sessions, because each request buil
 |---|---|---|---|---|---|---|---|
 | Pre-registered (`search_tools`, `declare_intent`) | stdio | 1 | ✓ | ✓ | ✗ | ✗ | Fail (deterministic: the client won't call unlisted tools) |
 | Pre-registered | HTTP | 1 | ✓ | ✓ | ✗ | ✗ | Fail (same) |
-| `call_tool` variant | stdio | 3 | ✓✓✓ | ✓✓✓ | ✓✓✓ | ✓✓✓ | Pass 3 of 3 |
-| `call_tool` variant | HTTP | 3 | ✓✓✓ | ✓✓✓ | ✓✓✓ | ✓✓✓ | Pass 3 of 3 |
+| `call_tool` surface | stdio | 3 | ✓✓✓ | ✓✓✓ | ✓✓✓ | ✓✓✓ | Pass 3 of 3 |
+| `call_tool` surface | HTTP | 3 | ✓✓✓ | ✓✓✓ | ✓✓✓ | ✓✓✓ | Pass 3 of 3 |
 | Per-principal list (exploratory, added after the main runs) | stdio | 1 | ✓ | ✓ | ✓ | ✓ | Pass 1 of 1 |
 
 - Over HTTP, Claude Code sent `server/discover`, `tools/list` and `tools/call` with `MCP-Protocol-Version: 2026-07-28` and no session header. No `initialize` was ever seen.
@@ -341,7 +341,7 @@ The ADRs now state the correct design and the test Phases 17–19 must pass for 
 | What | Effect | Handling |
 |---|---|---|
 | GSD spike defaults (`.planning/spikes/`, `docs(spike-NNN)` commits) | Overridden by the CTO brief | Outputs in this folder; `docs(16)` and `spike(16)` commits |
-| Pre-registered tool surface not usable by Claude Code | S3, S4 and Q8 fail by construction | Recorded as the result. A `call_tool` variant runs as a labelled extra (thresholds change rule). |
+| Pre-registered tool surface not usable by Claude Code | S3, S4 and Q8 fail by construction | Recorded as the result. A `call_tool` surface runs as a labelled extra (thresholds change rule). Since 2026-12-05 `call_tool` is the standard surface (ADR-002 §1); results on it stay labelled re-runs against the thresholds. |
 | Plan hint in the schemas made agents skip the refusal path | Q8 definition not exercised | Recorded. A no-hint variant runs as a labelled extra. |
 | Client default model changed between the first two Claude Code runs | Model not constant | Recorded per run; later runs pinned `claude-opus-5-5` |
 | Driver approved after a stdio server exited (run 1) | Invalid run | Marked invalid; driver changed to a single streaming session |
@@ -350,10 +350,10 @@ The ADRs now state the correct design and the test Phases 17–19 must pass for 
 | Q8 scorer used the outer tool name | Hint trials mislabelled | `score-q8.ts`; re-scored lines kept next to the originals |
 | Exploratory per-principal `tools/list` runs (1 D4 run, 3 Q8 trials) added after the benchmark | Not pre-registered as a surface | Labelled `-list` in the results; reported separately |
 | Supplementary latency variant `G2s-lazy` added after a quick run showed about two fsync waits at N = 1 | Not pre-registered. Its implementation breaks the evidence chain (QA F-4). The quick run that motivated it wasn't kept (L-8) | Reported separately; not used in the acceptance lines; indicative only |
-| **D4 S1 scored more loosely than pre-registered** (QA L-1) | `claude-code-driver.ts` and `score-d4.ts` check only that `tools/list` and `search_tools` were called. Thresholds §2.2 requires the list to be **exactly** `search_tools` and `declare_intent`, and the full `refund_payment` schema to be returned. By the literal definition, S1 can never pass on the `call_tool` variant (3 tools listed). `smoke-gate.ts` scores S1 strictly | The pre-registered-surface verdict is unaffected (S3 and S4 fail regardless). The variant's S1 pass is under the looser reading |
+| **D4 S1 scored more loosely than pre-registered** (QA L-1) | `claude-code-driver.ts` and `score-d4.ts` check only that `tools/list` and `search_tools` were called. Thresholds §2.2 requires the list to be **exactly** `search_tools` and `declare_intent`, and the full `refund_payment` schema to be returned. By the literal definition, S1 can never pass on the `call_tool` surface (3 tools listed). `smoke-gate.ts` scores S1 strictly | The pre-registered-surface verdict is unaffected (S3 and S4 fail regardless). The `call_tool` surface's S1 pass is under the looser reading |
 | **Early-stop rule applied to a capability failure** (QA L-2) | The pre-registered surface got 1 D4 run per transport (3 required) and 1 Q8 trial (10 required). The early-stop rule (thresholds §2.2) covers only protocol failures (can't connect, no 2026-07-28 envelope); this was a client-capability failure | Deterministic outcome, so the verdict doesn't change, but the rule was stretched |
 | **Exploratory Q8 trial 32 counted as a pass** (QA L-4) | `score-q8.ts` doesn't require `declare_intent` to come after the refusal. List-surface trial 32 has `declare_intent` **before** the refusal (`proactivePlan: true`, 1 call) | Exploratory data only. Under a strict reading the list surface's Q8 is 2 of 3 |
-| **Invalid-run exclusions had no pre-registered rule** (QA L-3) | The two excluded `call_tool` stdio runs favour the variant: counting the first three stdio runs as they were would give 1 of 3, a fail. Raw run directories aren't committed | The pre-registered verdict is unaffected; the variant's stdio pass depends on the exclusions |
+| **Invalid-run exclusions had no pre-registered rule** (QA L-3) | The two excluded `call_tool` stdio runs favour the `call_tool` surface: counting the first three stdio runs as they were would give 1 of 3, a fail. Raw run directories aren't committed | The pre-registered verdict is unaffected; the `call_tool` surface's stdio pass on Claude Code depends on the exclusions |
 | **Latency SDK 2.x variants on the 2025-era path** (QA F-7) | The bench's 2026-07-28 pin silently fell back | Disclosed in §2.10 and ADR-002 §3; re-measure in Phase 17 |
 | **Per-run result lines lack the server SDK version and OS** (QA L-15) | Thresholds §1.1 asks for them per run. They are in each run's server log `start` event (`sdkServer`) under `runs/`, which is not committed | Stated here: server SDK 2.4.0, `@modelcontextprotocol/node` 2.1.2, macOS 26.2 (25C56) for every run |
 | **Latency JSON scratch path redacted by hand** (QA L-9) | `bench/latency-bench.ts` wrote the absolute path; the two committed JSONs were edited after generation | The bench now never writes absolute paths (`acca5fd`) |
@@ -394,7 +394,7 @@ QA's verdict: **pass with issues.** The data is honest and reproduces, but sever
 | F-8 Used approvals across a restart untested | ADR-001 §7 T-R1; ADR-003 §5 H-6 and Consequences; TM-15, TM-31, TM-32 |
 | F-9 "30 tested" overstated | Threat model §2 labels and §2.6 (now 17); report §1 row 11, §2.11 |
 | F-10 Prototype keys bypass the unknown-key check | ADR-003 §5a; ADR-004 `FORBIDDEN_ARG_KEYS`; TM-17 |
-| F-11 Q8 and D4 framing leans toward the variant | ADR-002 §1 board-decision box; ADR-003 Q8 status; report §1 row 8, §2.8 |
+| F-11 Q8 and D4 framing leans toward the variant | ADR-002 §1 (the board decided D4 on 2026-12-05 without changing its basis); ADR-003 Q8 status; report §1 row 8, §2.8 |
 | F-12 State records outside the chain | ADR-001 §4.4 (one chain over all records), §7 T-I1; TM-42 |
 | F-13 Unkeyed content hashes in the shared journal | ADR-001 §4.4; ADR-004 `Hold.contentHash`; TM-43 |
 | F-14 Open board decisions embedded in the ADRs | ADR-001 §8, ADR-002 §4, ADR-003 and ADR-004 "Open decisions" |
