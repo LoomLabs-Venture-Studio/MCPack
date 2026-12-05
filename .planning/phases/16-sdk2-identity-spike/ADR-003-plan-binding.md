@@ -116,7 +116,7 @@ The approval grant is bound to the approver, the principal, the hold, the plan, 
 
 To run the call later, the gate must keep the exact canonical request. Until 2026-12-05 it kept only a keyed hash.
 
-- **What is stored:** the canonical `{tool, args}` with reserved arguments removed, the caller's `Principal` as verified when the hold was created, the caller's role, the plan ID and the policy hash. Never the caller's token. A plan hold stores only the caller's principal and role.
+- **What is stored:** the canonical `{tool, args}` with reserved arguments removed, the caller's `Principal` as verified when the hold was created, the caller's role, the plan ID, the policy hash, and the per-hold salt of `requestDigest` (QA NEW-M1; ADR-004 decision 10). Never the caller's token. A plan hold stores only the caller's principal and role.
 - **Protected at rest.** Sealed with AES-256-GCM (Node's built-in `crypto`, no new dependency) under the deployment's **request key**, which comes from deployment configuration and is never written to the journal (ADR-001 §5, TM-48). The sealed form names its method and key (`SealedBlob`: `aes256gcm:<keyId>:…`), as hashes do (R-19).
   - **Associated data** (QA L3): a purpose label (`request` or `result`), the hold ID and the hold's keyed content hash. So a sealed request can't be moved to another hold, and a sealed result can't be passed off as a request.
   - **Nonces** (QA L3). Every seal uses a fresh random 96-bit nonce from Node's CSPRNG. Counter or derived nonces are never used, because copies seal independently and would repeat each other's counters.
@@ -227,6 +227,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 - **RA-6** The stored request is gone from the state view when the hold is final, and its bytes are gone from the journal directory after the next compaction (byte scan).
 - **RA-7** A sealed request copied onto another hold fails to open (associated data) → `refused` (`request_unreadable`); nothing runs. A sealed result copied into the request's place fails to open (purpose label) the same way. Two copies sealing at once never reuse a nonce (random nonces; a statistical check over 10^6 seals finds no repeat).
 - **RA-8** The caller's token expired before the approval → the call still runs; evidence names the original principal and the approver.
+- **RA-9** **Byte scan for argument-derived data** (QA NEW-M1, F-13). After held calls with low-entropy arguments (amounts 0 to 20,000, a few invoice IDs) are approved, denied and expired, and after compaction, the journal directory holds nothing unkeyed derived from the arguments: no raw argument value, no unkeyed digest (`sha256`, `sha384` or `sha512`) of any argument or of the canonical request, and no salt. A brute force over the argument space, using everything in the journal, reproduces no persisted `statementDigest`.
 - **CB-1** Check-back while pending returns `HeldResult`; after completion it returns the stored result, the same on 10 repeats, with one upstream effect in total.
 - **CB-2** Check-back from another principal → the same answer as an unknown hold.
 - **CB-3** A 2026-07-28 MRTR retry carrying the sealed `requestState` behaves exactly as a check-back.
@@ -290,7 +291,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
   - Test 2 (a needs-plan tool refuses calls without a plan; calls over the count or amount are denied or held): **shown on the main path only.** The hold path bypasses the plan checks (F-5).
   - Test 8 (approval rejected for a modified plan, another held call, after expiry, or a second time): **partly shown.** Only second use within one process and cross-principal use ran.
   - Test 10 (a restart doesn't restore spent budget **or used approvals**): **shown for budgets only.** Used approvals across a restart are untested (F-8).
-  - Tests H-1 to H-11, RA-1 to RA-8 and CB-1 to CB-4 (§5.8), AP-1 to AP-15 (§5.2) and the argument tests (§5a) are required in addition.
+  - Tests H-1 to H-11, RA-1 to RA-9 and CB-1 to CB-4 (§5.8), AP-1 to AP-15 (§5.2) and the argument tests (§5a) are required in addition.
 - **Phase 18 builds run-on-approval** (§5.4), the sealed stored request (§5.3), the check-back (§5.5) and the approver rule (§5.2), with the approver API and hold events (ADR-004 decisions 10–12). The prototype has none of these; its approver is a local command with a shared token and no role or self-approval check.
 - `declare_intent` and gated tool schemas get `plan_handle` and `hold_id`. ADR-004 fixes the types.
 - Docs must say that a plan handle is a capability bound to the principal, and that the goal text is never trusted.

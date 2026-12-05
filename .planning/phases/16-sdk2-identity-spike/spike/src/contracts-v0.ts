@@ -261,7 +261,7 @@ export interface ApprovalEvidence {
   readonly approverKind: 'verified' | 'static';
   /** True only when the rulebook allowed self-approval for this approver role and approver and caller overlapped. */
   readonly selfApproval: boolean;
-  /** Digest of the HoldStatement the approver reviewed and may have signed. */
+  /** Digest of the HoldStatement the approver reviewed and may have signed. Safe to persist: its only argument-derived input is the salted requestDigest (QA F-13). */
   readonly statementDigest: Digest;
   /** Opaque, copied unchanged from the decision; never parsed or verified by MCPack; base64url only, at most PERSISTED_LIMITS.attestationBytes UTF-8 bytes (ADR-004 decision 12). */
   readonly attestation?: string;
@@ -321,7 +321,12 @@ export interface HoldStatement {
   readonly tenant: string | null;
   /** Computed by the gate (amount, target, limits). Never the agent's description. */
   readonly facts: Readonly<Record<string, string | number | boolean>>;
-  /** Digest of the RFC 8785 canonical JSON of HoldView.request; present exactly when the request is shown, so the statement digest covers the request the approver saw. */
+  /**
+   * Present exactly when the request is shown, so the statement digest covers the request the approver saw. The Digest,
+   * in the active method, of the RFC 8785 canonical JSON of `{ salt: HoldView.requestSalt, request: HoldView.request }`.
+   * The salt is random per hold and kept only inside the sealed request, so once that is deleted, nothing in the journal
+   * lets low-entropy arguments be guessed from this digest or from the persisted statementDigest (QA F-13).
+   */
   readonly requestDigest?: Digest;
   readonly createdAt: number;
   readonly expiresAt: number;
@@ -336,6 +341,8 @@ export interface HoldView {
   readonly requester?: { readonly kind: 'verified' | 'static'; readonly issuer: string; readonly subject: string; readonly clientId?: string; readonly delegation: readonly DelegationHop[] };
   /** Exactly what will run: canonical arguments, reserved arguments removed. Absent when the deployment shows facts only, or once the stored request is deleted. */
   readonly request?: { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
+  /** Base64url of at least 128 random bits from a CSPRNG, made when the hold is created. Present with `request`, so approvers and verifiers can recompute `statement.requestDigest`. Persisted only inside the sealed request, and deleted with it. */
+  readonly requestSalt?: string;
   readonly plan: PlanView;
   /** The agent's own words (the plan goal). Untrusted: shown labelled as the agent's, never as a fact, never used in a decision. */
   readonly agentStatement?: string;

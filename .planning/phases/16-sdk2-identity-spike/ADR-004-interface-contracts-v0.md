@@ -134,7 +134,8 @@
 
       HTTP status: 401 for a missing or bad token; 404 `not_found`; 403 `self_approval`; 409 `already_decided` or `stale_statement`; 410 `expired`; 413 `attestation_too_large`; 503 `request_key_unavailable` or `caller_check_unavailable` (retry later; the hold stays pending); 400 `attestation_invalid`; otherwise 200, including an approval whose run was refused at the checks (`status: 'refused'` with the reason). The `decision` answer comes once the decision is durable and the run has started or been refused; the run's outcome arrives through `GET` and events.
     - **What an approver sees (`HoldView`).** The gate-computed facts; the exact canonical request that will run, unless the deployment chooses to show facts only; the plan's limits and usage; who asked, as verified when the hold was created; and the `HoldStatement` with its digest, which is what an approver may sign. The agent's own words (the plan goal) appear only in a separate field labelled as the agent's, never as a fact (TM-35).
-    - **What the statement digest covers** (QA L7). Everything shown that can't change while the hold is pending: tool, content hash, plan, policy, tenant, approver role, facts and expiry, and, when the request is displayed, `requestDigest`, the digest of the displayed canonical request. So an approval is bound to the request the approver actually saw. The plan's current usage and the agent's own words are shown but not covered: usage changes as the plan is used, and the agent's words are untrusted context, not part of what is approved.
+    - **What the statement digest covers** (QA L7). Everything shown that can't change while the hold is pending: tool, content hash, plan, policy, tenant, approver role, facts and expiry, and, when the request is displayed, `requestDigest`, the digest of the displayed canonical request. So an approval is bound to the request the approver actually saw.
+    - **`requestDigest` is salted** (QA NEW-M1, F-13). An unkeyed digest of the request inside the persisted `statementDigest` would let low-entropy arguments be guessed from the journal, as F-13 showed for unkeyed hold hashes. So its input is `{salt, request}`, where the salt is at least 128 random bits from a CSPRNG, made per hold. `HoldView.requestSalt` shows the salt, so approvers and verifiers can recompute the digest. The salt is persisted only inside the sealed request, so it is deleted with it; after that the journal holds nothing that a guess at the arguments can be checked against. ADR-003 test RA-9 scans the journal bytes for this. The plan's current usage and the agent's own words are shown but not covered: usage changes as the plan is used, and the agent's words are untrusted context, not part of what is approved.
     - **Several copies.** The listener is a single duty: the copy holding its duty lock binds the socket or port, and the others retry (ADR-001 §4.7). On a Unix socket, the copy taking the duty removes a leftover socket file only after a connection to it fails, and only inside the 0700 directory. Every copy shares the holds, so the copy serving the API sees all of them, and the run can start in any copy. In a stdio deployment the API is up only while the client runs a copy (threat model §4).
     - **Developer command-line approver.** It ships with MCPack and calls this API like any external service. With a verified token it is an ordinary approver. For local development it can use a static approver principal with a local token file (mode 0600). That is accepted only over the local socket (or opt-in loopback TCP) and only when the deployment explicitly enables it; never for an HTTP deployment in enforce mode. Approvals made that way are marked `approverKind: 'static'` in evidence. An agent that can run commands as the same OS user can read that token file, and the same holds for any approver credential kept on that machine (TM-64).
 11. **Hold events** (board decision 2026-12-05).
@@ -148,7 +149,7 @@
     - `ApprovalDecisionRequest.attestation` is optional and opaque: for example, the approver's own signature over the `HoldStatement`.
     - **Format and size** (QA L4). Base64url only (`[A-Za-z0-9_-]`, no padding), so its JSON form needs no escaping and can't carry control characters into logs. At most `PERSISTED_LIMITS.attestationBytes` (4 KiB), measured as the UTF-8 bytes of the serialized value. Other characters are refused (`attestation_invalid`), and a larger one is refused (`attestation_too_large`). It is never cut.
     - **It fits every record that carries it.** The attestation sits in three records: the `ApprovalGrant` (state), the `approval` evidence record, and the `authorized` evidence record of the run. The largest is the `authorized` record of a deployment that opted in to raw arguments in evidence: attestation 4 KiB, raw arguments at most 8 KiB (`heldRequestBytes`), facts at most 1 KiB (`factsBytes`), and the remaining fields (hashes, IDs, a tool name of at most 128 bytes, a depth-limited delegation chain) under 2 KiB, so under 15 KiB against the 16 KiB record limit. The gate still measures each record before queuing it; one that would exceed the limit refuses the decision (`attestation_too_large`), never truncates.
-    - MCPack never parses or verifies it. It copies it unchanged into the `ApprovalGrant` and into `EvidenceRecord.approval` (`ApprovalEvidence`), next to the `statementDigest` the approver reviewed, so a verifier outside MCPack can check it later. The evidence chain covers it.
+    - MCPack never parses or verifies it. It copies it unchanged into the `ApprovalGrant` and into `EvidenceRecord.approval` (`ApprovalEvidence`), next to the `statementDigest` the approver reviewed, so a verifier outside MCPack can check it later. The evidence chain covers it. Persisting `statementDigest` reveals nothing about the arguments, because its only argument-derived input is the salted `requestDigest`.
     - It is never sent to the agent, and it plays no part in the gate's decision.
     - The docs say that MCPack doesn't vouch for it, and that whatever the approval service puts in it lands in evidence as it is, without pseudonymisation (TM-67).
 
@@ -418,7 +419,7 @@ export interface ApprovalEvidence {
   readonly approverKind: 'verified' | 'static';
   /** True only when the rulebook allowed self-approval for this approver role and approver and caller overlapped. */
   readonly selfApproval: boolean;
-  /** Digest of the HoldStatement the approver reviewed and may have signed. */
+  /** Digest of the HoldStatement the approver reviewed and may have signed. Safe to persist: its only argument-derived input is the salted requestDigest (QA F-13). */
   readonly statementDigest: Digest;
   /** Opaque, copied unchanged from the decision; never parsed or verified by MCPack; base64url only, at most PERSISTED_LIMITS.attestationBytes UTF-8 bytes (ADR-004 decision 12). */
   readonly attestation?: string;
@@ -478,7 +479,12 @@ export interface HoldStatement {
   readonly tenant: string | null;
   /** Computed by the gate (amount, target, limits). Never the agent's description. */
   readonly facts: Readonly<Record<string, string | number | boolean>>;
-  /** Digest of the RFC 8785 canonical JSON of HoldView.request; present exactly when the request is shown, so the statement digest covers the request the approver saw. */
+  /**
+   * Present exactly when the request is shown, so the statement digest covers the request the approver saw. The Digest,
+   * in the active method, of the RFC 8785 canonical JSON of `{ salt: HoldView.requestSalt, request: HoldView.request }`.
+   * The salt is random per hold and kept only inside the sealed request, so once that is deleted, nothing in the journal
+   * lets low-entropy arguments be guessed from this digest or from the persisted statementDigest (QA F-13).
+   */
   readonly requestDigest?: Digest;
   readonly createdAt: number;
   readonly expiresAt: number;
@@ -493,6 +499,8 @@ export interface HoldView {
   readonly requester?: { readonly kind: 'verified' | 'static'; readonly issuer: string; readonly subject: string; readonly clientId?: string; readonly delegation: readonly DelegationHop[] };
   /** Exactly what will run: canonical arguments, reserved arguments removed. Absent when the deployment shows facts only, or once the stored request is deleted. */
   readonly request?: { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
+  /** Base64url of at least 128 random bits from a CSPRNG, made when the hold is created. Present with `request`, so approvers and verifiers can recompute `statement.requestDigest`. Persisted only inside the sealed request, and deleted with it. */
+  readonly requestSalt?: string;
   readonly plan: PlanView;
   /** The agent's own words (the plan goal). Untrusted: shown labelled as the agent's, never as a fact, never used in a decision. */
   readonly agentStatement?: string;
