@@ -130,6 +130,7 @@
 
       HTTP status: 401 for a missing or bad token; 404 `not_found`; 403 `self_approval`; 409 `already_decided` or `stale_statement`; 410 `expired`; 413 `attestation_too_large`; otherwise 200, including an approval whose run was refused at the checks (`status: 'refused'` with the reason). The `decision` answer comes once the decision is durable and the run has started or been refused; the run's outcome arrives through `GET` and events.
     - **What an approver sees (`HoldView`).** The gate-computed facts; the exact canonical request that will run, unless the deployment chooses to show facts only; the plan's limits and usage; who asked, as verified when the hold was created; and the `HoldStatement` with its digest, which is what an approver may sign. The agent's own words (the plan goal) appear only in a separate field labelled as the agent's, never as a fact (TM-35).
+    - **What the statement digest covers** (QA L7). Everything shown that can't change while the hold is pending: tool, content hash, plan, policy, tenant, approver role, facts and expiry, and, when the request is displayed, `requestDigest`, the digest of the displayed canonical request. So an approval is bound to the request the approver actually saw. The plan's current usage and the agent's own words are shown but not covered: usage changes as the plan is used, and the agent's words are untrusted context, not part of what is approved.
     - **Several copies.** The listener is a single duty: one copy binds the port and the others retry (ADR-001 §4.7). Every copy shares the holds, so the copy serving the API sees all of them, and the run can start in any copy. In a stdio deployment the API is up only while the client runs a copy (threat model §4).
     - **Developer command-line approver.** It ships with MCPack and calls this API like any external service. With a verified token it is an ordinary approver. For local development it can use a static approver principal with a local token file. That is accepted only on loopback and only when the deployment explicitly enables it; never for an HTTP deployment in enforce mode. Approvals made that way are marked `approverKind: 'static'` in evidence. An agent that can run commands as the same OS user can read that token file (TM-64).
 11. **Hold events** (board decision 2026-12-05).
@@ -450,7 +451,8 @@ export interface HoldStatusResult {
 
 /**
  * What an approver reviews and may sign. `statementDigest` is the Digest, in the active method, of its RFC 8785
- * canonical JSON. Only gate-computed values; the agent's own words are never part of it.
+ * canonical JSON. It covers everything shown that can't change while the hold is pending. Only gate-computed values;
+ * the agent's own words and the plan's changing usage are shown in HoldView but not covered.
  */
 export interface HoldStatement {
   readonly v: 0;
@@ -467,6 +469,8 @@ export interface HoldStatement {
   readonly tenant: string | null;
   /** Computed by the gate (amount, target, limits). Never the agent's description. */
   readonly facts: Readonly<Record<string, string | number | boolean>>;
+  /** Digest of the RFC 8785 canonical JSON of HoldView.request; present exactly when the request is shown, so the statement digest covers the request the approver saw. */
+  readonly requestDigest?: Digest;
   readonly createdAt: number;
   readonly expiresAt: number;
 }

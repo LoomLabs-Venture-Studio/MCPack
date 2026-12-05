@@ -299,7 +299,8 @@ export interface HoldStatusResult {
 
 /**
  * What an approver reviews and may sign. `statementDigest` is the Digest, in the active method, of its RFC 8785
- * canonical JSON. Only gate-computed values; the agent's own words are never part of it.
+ * canonical JSON. It covers everything shown that can't change while the hold is pending. Only gate-computed values;
+ * the agent's own words and the plan's changing usage are shown in HoldView but not covered.
  */
 export interface HoldStatement {
   readonly v: 0;
@@ -316,6 +317,8 @@ export interface HoldStatement {
   readonly tenant: string | null;
   /** Computed by the gate (amount, target, limits). Never the agent's description. */
   readonly facts: Readonly<Record<string, string | number | boolean>>;
+  /** Digest of the RFC 8785 canonical JSON of HoldView.request; present exactly when the request is shown, so the statement digest covers the request the approver saw. */
+  readonly requestDigest?: Digest;
   readonly createdAt: number;
   readonly expiresAt: number;
 }
