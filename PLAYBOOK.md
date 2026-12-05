@@ -51,7 +51,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 **Priority:** P0
 **Plan:** `.planning/ROADMAP-v2-DRAFT.md`
 **Harness:** GSD v2
-**Status:** Board gate passed 2026-11-30 except the PR #2 merge. A1 open as PR #3. A3 open as draft PR #4: done apart from the audit decision, the harness rerun and the publish checkpoint. A4 open as draft PR #5 (2026-12-01): spike report, threat model and ADR-001 to ADR-004 (Proposed). QA passed it with issues. The ADRs were revised 2026-12-01 to fix every finding and now list their open decisions. On 2026-12-04 the board approved making every stored hash name its method (ADR-004 decision 9, default SHA-384, one-way switches); QA passed it after two rounds and it is pushed to PR #5. On 2026-12-05 the Claude Desktop and Cursor runs finished: both still open with the 2025-11-25 handshake (captured first message), so the D4 bar is not met; with `call_tool` the full scenario passed in both through SDK 2.x's 2025-era fallback. Board decisions the same day are listed below. A4.1 wrote them into the ADRs. QA passed it after two fix rounds, with 3 non-blocking follow-ups for Phase 17, and it is pushed to PR #5 (4508ae1). The ADRs now wait on board acceptance of their open-decision lists. A2 waits on the board to merge PR #2.
+**Status:** Board gate passed 2026-11-30 except the PR #2 merge. A1 open as PR #3. A3 open as draft PR #4: done apart from the audit decision, the harness rerun and the publish checkpoint. A4 open as draft PR #5 (2026-12-01): spike report, threat model and ADR-001 to ADR-004 (Proposed). QA passed it with issues. The ADRs were revised 2026-12-01 to fix every finding and now list their open decisions. On 2026-12-04 the board approved making every stored hash name its method (ADR-004 decision 9, default SHA-384, one-way switches); QA passed it after two rounds and it is pushed to PR #5. On 2026-12-05 the Claude Desktop and Cursor runs finished: both still open with the 2025-11-25 handshake (captured first message), so the D4 bar is not met; with `call_tool` the full scenario passed in both through SDK 2.x's 2025-era fallback. Board decisions the same day are listed below. A4.1 wrote them into the ADRs. QA passed it after two fix rounds, with 3 non-blocking follow-ups for Phase 17, and it is pushed to PR #5 (4508ae1). Later the same day the board decided every ADR open decision (listed below). The dead-letter design and the recorded decisions passed QA and are pushed (140c420). Ten Phase 17 follow-ups are logged in the QA reports; none block. Still open before ADR acceptance: the latency budget and Q8 on a second client (Cursor, in progress). A2 waits on the board to merge PR #2.
 **Timebox:** 10 working days from the board gate (2026-11-30) to accepted ADRs, so by 2026-12-14. A2 and the 1.1.1 npm publish run on their own schedule and don't count toward it.
 **Public repo rule:** MCPack is public, including `.planning/`. Only MCPack's own code, interfaces and releases go in this repo. Before any push, the CTO runs the private-content check against a term list kept outside this repo.
 
@@ -66,6 +66,17 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] D4 outcome (2026-12-05): bar not met (only Claude Code speaks 2026-07-28). Board chose option (a): ship v2 on SDK 2.x and keep v1.1.x available as a fallback
 - [x] `call_tool` becomes part of the standard surface (2026-12-05)
 - [x] D8 revisited (2026-12-05): v2 must work when a client starts several server copies (Claude Desktop starts at least two)
+- [x] ADR open decisions, reviewed one by one (2026-12-05):
+  - All 26 technical defaults accepted.
+  - Node 22.13+ is the single minimum.
+  - Run on approval is at most once. An `uncertain` run becomes a dead letter kept 7 days for any tool, with operator settle or re-dispatch and a stable idempotency key.
+  - One company per deployment for now; multi-company is a future feature. Approvers are tenant-scoped.
+  - Build mode first (D5).
+  - v1.1.x gets 6 months of security fixes, extendable.
+  - Desktop HTTP will be tested through a public deployment in the Railway project the board named.
+  - The damaged-journal refusal must present both recovery options.
+  - Plan-fixing hints are accepted under 4 rules: visible tools only; own plan only, with a foreign handle answered the same as an unknown one; rulebook and risk refusals stay generic; fixed text only.
+  - Still open: the latency budget (per-machine framing, after the Railway and cloud research) and Q8 on a second client.
 - [x] Approvals (2026-12-05): an approved hold runs on approval and the agent checks back for the result; the approval screen is built outside MCPack, which ships the approver API, hold events and a developer command-line approver
 
 #### Tasks
@@ -77,6 +88,14 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 | A4 | Phase 16 spike | Engineer (GSD spike; no milestone regeneration yet) | Each of the 11 roadmap questions is answered with evidence: a code spike, a test or a cited source. The client and plan-declaration tests run on at least 2 real clients against pass thresholds set before testing. The latency budget, including the durable writes, is measured and set. A threat model is written before ADR-003 and ADR-004. Outputs: spike report; threat model; ADR-001 session identity and state; ADR-002 SDK target, modes and latency budget; ADR-003 plan binding; ADR-004 interface contracts v0. Board accepts the ADRs. | 5 days | — (in progress; client tests need the board's machine for Claude Desktop and Cursor) |
 | A4.1 | Write the 2026-12-05 board decisions into the ADRs | Engineer → CTO review → QA | On `spike/phase-16`, design docs only (contracts file excepted): (1) `call_tool` standard; (2) several server copies of one deployment share plans, holds, approvals, budgets and the evidence chain safely (revises the D8 single-process lock); (3) identity guarantees for 2025-era clients documented; (4) approvals: an approver API an external service can call with its own verified identity, hold events (notification only), an opaque approver attestation carried into evidence, required approver role and no self-approval by default, run-on-approval at most once with the stored request (an `uncertain` outcome is settled by an operator) and a status check for the agent; (5) threat model rows for every new surface; (6) board-run results in the spike report and ADR-002; (7) `npm run check-contracts` passes; (8) no private names. | 2 days | — |
 | A5 | Phase 17 kickoff | Engineer | `/gsd-new-milestone` v2.0 regenerates `PROJECT.md`, `REQUIREMENTS.md` and `ROADMAP.md` from the accepted draft and ADRs, then Phase 17 planning starts. | — | A4 accepted |
+
+#### Future features and reviews logged by the board (2026-12-05)
+- Slack approval connector (after v2.0 core).
+- Secure journal storage options beyond local and attached disks.
+- Multi-company (cross-tenant) deployments.
+- Usage review and exploit testing of the plan-fixing hints.
+- Monitoring of record sizes, shortened facts and `record_too_large` refusals.
+- Optional background recording for low-risk calls (only if the latency budget needs it).
 
 #### Order
 1. Board gate → A1 and A3 start immediately (A2 is already under way).
