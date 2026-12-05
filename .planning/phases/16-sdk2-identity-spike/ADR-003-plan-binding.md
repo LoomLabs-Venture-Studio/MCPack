@@ -1,6 +1,6 @@
 # ADR-003: Plan binding
 
-**Status:** Proposed (the board accepts). Revised 2026-12-01 after the QA review (F-5, F-8, F-10, F-11, F-14, F-16, L-13). Revised 2026-12-05 for the board's decisions that day: an approved hold runs on approval and the agent checks back for the result (§5), with the approver rule (§5.2); the approver API, hold events and attestation are in ADR-004. The same day's CTO review and QA fix round added the caller-status hook, tenant scoping, cross-copy dedupe, the CAS scope of a run, tombstones, and at-most-once as the stated guarantee. A later board decision the same day keeps uncertain runs as a dead-letter queue, with operator settlement and re-dispatch and a stable idempotency key (§5.10). The open decisions are listed at the end.
+**Status:** Proposed (the board accepts). All open decisions except Q8 on a second client were decided by the board on 2026-12-05 (see Decisions). Revised 2026-12-01 after the QA review (F-5, F-8, F-10, F-11, F-14, F-16, L-13). Revised 2026-12-05 for the board's decisions that day: an approved hold runs on approval and the agent checks back for the result (§5), with the approver rule (§5.2); the approver API, hold events and attestation are in ADR-004. The same day's CTO review and QA fix round added the caller-status hook, tenant scoping, cross-copy dedupe, the CAS scope of a run, tombstones, and at-most-once as the stated guarantee. A later board decision the same day keeps uncertain runs as a dead-letter queue, with operator settlement and re-dispatch and a stable idempotency key (§5.10). The open decisions are listed at the end.
 **Date:** 2026-12-01, revised 2026-12-05
 **Phase:** 16, SDK 2.x and identity spike (question 9; informed by questions 4 and 8)
 **Threat model:** `16-THREAT-MODEL.md`, written first. This ADR meets R-4, R-5, R-6, R-9 (it proposes the plan recovery hints), R-15, R-16, R-22, R-23, R-24, R-25 and R-28, and the part of R-7 that concerns reserved arguments. Threats addressed: TM-07, TM-10–TM-21, TM-30–TM-38, TM-59–TM-61, TM-63 and TM-68–TM-70.
@@ -142,7 +142,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 3. **The caller is still active,** if the deployment configured a caller-status hook (`CallerStatusCheck`, ADR-004 decision 1; added 2026-12-05). The gate asks it about the principal from check 2, never about the approver.
    - `true`: continue.
    - `false`: final. The hold becomes `refused` with `caller_inactive`; evidence records `caller.inactive`.
-   - The hook throws, or doesn't answer within its timeout (default 5 s): **fail closed for that decision** (QA L5; CTO default, board confirms, open decision 6). The decision is refused (`caller_check_unavailable`) and no grant is recorded; evidence records the refused attempt with `caller.check_failed`. The hold stays `pending` until it expires, so the approver can try again.
+   - The hook throws, or doesn't answer within its timeout (default 5 s): **fail closed for that decision** (QA L5; CTO default accepted by the board on 2026-12-05, decision 6). The decision is refused (`caller_check_unavailable`) and no grant is recorded; evidence records the refused attempt with `caller.check_failed`. The hold stays `pending` until it expires, so the approver can try again.
    - **Bounded re-calls.** When the batch conflicts and the gate starts again from check 1 (below), it reuses the hook's answer for the same hold and the same decision for up to 30 s instead of asking again. After that, or for a new decision, it asks again.
    - No hook configured: this check is skipped, and the residual risk in the case table applies.
 4. The plan the hold belongs to (`hold.planId`) exists, is `approved` and isn't expired, and its policy hash equals both the hold's and the current rulebook's.
@@ -329,7 +329,7 @@ The board accepted that MCPack never re-runs an `uncertain` run by itself, and d
 **Status against the threshold:**
 - **As pre-registered, Claude Code's Q8 result is a fail.** It scored 0 of 1 on the pre-registered surface (the client can't call unlisted tools), and 0 of 10 by definition with the plan hint.
 - **The 10 of 10 no-hint result is a labelled re-run** under the thresholds' change rule, on a changed surface and without the hint.
-- **Q8 needs two clients** at 8 of 10 or better, and has one. The board's 2026-12-05 session ran D4 only, so Q8 on Claude Desktop or Cursor was not run (`clients/BOARD-RUNBOOK.md` §2; report §4).
+- **Q8 needs two clients** at 8 of 10 or better, and has one. The board's first 2026-12-05 session ran D4 only. The board is now running Q8 in Cursor (`clients/BOARD-RUNBOOK.md` §2; report §4); the result is pending, and this item is still open (Decisions, item 8).
 
 ## Alternatives considered
 
@@ -356,30 +356,30 @@ The board accepted that MCPack never re-runs an `uncertain` run by itself, and d
 - `declare_intent` and gated tool schemas get `plan_handle` and `hold_id`. ADR-004 fixes the types.
 - Docs must say that a plan handle is a capability bound to the principal, and that the goal text is never trusted.
 
-## Open decisions for the board (to accept ADR-003)
+## Decisions (board, 2026-12-05)
 
-**Decided by the board on 2026-12-05, and written into this ADR:**
+The board went through every open decision of this ADR on 2026-12-05. "Board" means the board decided; "CTO default accepted" means the board accepted the CTO's default. **One item is still open: Q8 on a second client**, which the board is running in Cursor.
+
+**Decided earlier the same day, and written into this ADR:**
 - **Run on approval** (§5.4): when a valid approval arrives, the gate runs the held call itself, at most once. The agent checks back with `hold_id` (§5.5); nothing the agent sends executes a held call.
-- **At most once automatically; uncertain runs are kept as a dead-letter queue; re-runs only by explicit operator action** (§5.10). This decides the previous open decision 10 (at most once): MCPack never re-runs an `uncertain` run by itself, keeps it with what an external queue needs, and runs it again only on an operator's explicit re-dispatch.
+- **At most once automatically; uncertain runs are kept as a dead-letter queue; re-runs only by explicit operator action** (§5.10). MCPack never re-runs an `uncertain` run by itself, keeps it with what an external queue needs, and runs it again only on an operator's explicit re-dispatch.
 - **Who may approve** (§5.2): the hold's `approverRole` is enforced, and self-approval is refused unless the rulebook allows it.
 - **The approval screen is built outside MCPack;** MCPack ships the approver API, hold events and a developer command-line approver (ADR-004 decisions 10–12).
 
-**Still open:**
+**The former open decisions:**
 
-1. **Wider set of instructive refusals** (§1): allow a small fixed set of plan recovery hints for plan-check failures on the caller's own plan:
+1. **Plan recovery hints. Decided 2026-12-05 (board): accepted under four security rules** (§1): hints only for tools visible to the caller's role; only about the caller's own plan, with another principal's handle indistinguishable from a nonexistent one (same text, same timing class, nothing different returned to the caller); rulebook and risk-engine refusals stay generic; fixed text only, with no numbers or identifiers. Each rule has a test (PH-1 to PH-4). A usage review and exploit testing of the hints come before v2.1. The fixed set:
    - not valid for this caller
    - waiting for approval
    - expired
    - tool not in the plan
    - would exceed the plan limits
-
-   The roadmap names `PLAN_REQUIRED` as "the one instructive refusal". Risk-engine denials stay generic either way. The prototype's agents relied on these hints to recover.
-2. **Reserved argument names:** top-level `plan_handle` and `hold_id` (as tested) rather than a nested `_mcpack` object.
-3. **Plan hint in schemas** (§6): advertise `plan_handle` in the schemas `search_tools` returns. With the hint, agents declared a plan up front 10 of 10 times.
-4. **MRTR is optional, not the baseline,** for holds (§5).
-5. **Defaults for stored data** (§5.3, §5.5): held requests and results capped at 8 KiB each; results kept 24 h; tombstones kept until the plan's expiry plus 24 h; at most 2^32 seals per request key; compaction at least daily while deleted sealed data remains.
-6. **Revoked callers** (§5.4): accept an **optional caller-status hook** (`CallerStatusCheck`, ADR-004 decision 1). When a deployment configures it, the run on approval checks it first and fails closed. **Hook semantics (CTO default after QA L5):** `false` is final and refuses the run (`caller_inactive`); an error or a timeout (default 5 s) refuses that decision (`caller_check_unavailable`) without recording a grant, and the hold stays `pending` until it expires so the approver can retry; one hook answer is reused for up to 30 s across conflict retries of the same decision. When a deployment doesn't configure it, a residual risk remains and is documented: a caller revoked after the hold was created can still have the call run if it is approved before the hold expires, bounded by the hold's expiry (never later than the plan's) and by approvers' ability to deny.
-7. **Approver rule details** (§5.2): no role inheritance for approval (an explicit list instead), and a caller with the approver role may deny their own held call.
-8. **Q8 has one client** (Evidence on agent behavior). The A4 acceptance criteria ask for the plan-declaration test on at least 2 real clients. Run Q8 on Claude Desktop or Cursor before accepting this ADR, or accept it with Q8 on Claude Code only.
-9. **Tenant scoping for approvers** (§5.2 rule 2): an approver may decide only holds whose caller is in the approver's own tenant, unless the rulebook explicitly names the approver's role as a cross-tenant approver role. This is the CTO's default after QA's review of 2026-12-05; the board confirms it.
-10. **Dead-letter defaults** (§5.10): dead-letter retention 7 days under the raw-data setting; `failed` runs are not dead letters; re-dispatch only while the plan is approved and unexpired; no dead-letter role unless the rulebook names one (nobody can act on dead letters until then).
+2. **Reserved argument names. Decided 2026-12-05 (board): accepted as written.** Top-level `plan_handle` and `hold_id`, as tested, rather than a nested `_mcpack` object.
+3. **Plan hint in schemas. Decided 2026-12-05 (board): accepted as written** (§6). `search_tools` advertises `plan_handle` in the schemas it returns.
+4. **MRTR optional. Decided 2026-12-05 (board): accepted as written** (§5). The check-back with `hold_id` is the standard; the in-chat MRTR form is optional.
+5. **Defaults for stored data. Decided 2026-12-05 (board): accepted as written** (§5.3, §5.5): held requests and results capped at 8 KiB each; results kept 24 h; tombstones kept until the plan's expiry plus 24 h; at most 2^32 seals per request key; compaction at least daily while deleted sealed data remains.
+6. **Revoked callers and the caller-status hook. Decided 2026-12-05 (CTO default accepted)** (§5.4). The hook is optional. When configured, it fails closed: `false` is final and refuses the run (`caller_inactive`); an error or a timeout (default 5 s) refuses that decision (`caller_check_unavailable`) without recording a grant, and the hold stays `pending` until it expires so the approver can retry; one hook answer is reused for up to 30 s across conflict retries of the same decision. When it isn't configured, the documented residual risk remains: a caller revoked after the hold was created can still have the call run if it is approved before the hold expires, bounded by the hold's expiry (never later than the plan's) and by approvers' ability to deny.
+7. **Approver rule details. Decided 2026-12-05 (board): accepted as written** (§5.2): no role inheritance for approval (an explicit list instead), and a caller with the approver role may deny their own held call.
+8. **Q8 on a second client. Still open.** The A4 acceptance criteria ask for the plan-declaration test on at least 2 real clients; Q8 has run only on Claude Code. The board is running it in Cursor (2026-12-05).
+9. **Tenancy. Decided 2026-12-05 (board), changed** (§5.2 rule 2). v2.0 supports one company per deployment; multi-company is a future feature. Tenant-scoped approvers stay as the safety default (the CTO's default), and cross-tenant approver roles are out of scope for v2.0.
+10. **Dead letters. Decided 2026-12-05 (board): accepted,** with a 7-day retention for **any** held tool (§5.10). The other defaults stand as written: `failed` runs are not dead letters; re-dispatch only while the plan is approved and unexpired; no dead-letter role unless the rulebook names one.

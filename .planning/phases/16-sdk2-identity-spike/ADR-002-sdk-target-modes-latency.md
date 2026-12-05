@@ -1,6 +1,6 @@
 # ADR-002: SDK target, deployment modes and latency budget
 
-**Status:** Proposed (the board accepts). Revised 2026-12-01 after the QA review (F-2, F-4, F-7, F-11, F-15, L-7, L-8, L-9). Revised 2026-12-05 with the board's Claude Desktop and Cursor runs and the board's decisions that day: D4's outcome (bar not met, option (a)), `call_tool` in the standard surface, and several server copies (§2, §3). D4's pass basis was not changed. The open decisions are listed in §4.
+**Status:** Proposed (the board accepts). All open decisions except the latency budget were decided by the board on 2026-12-05 (§4). Revised 2026-12-01 after the QA review (F-2, F-4, F-7, F-11, F-15, L-7, L-8, L-9). Revised 2026-12-05 with the board's Claude Desktop and Cursor runs and the board's decisions that day: D4's outcome (bar not met, option (a)), `call_tool` in the standard surface, and several server copies (§2, §3). D4's pass basis was not changed. The open decisions are listed in §4.
 **Date:** 2026-12-01, revised 2026-12-05
 **Phase:** 16, SDK 2.x and identity spike (questions 3, 5, 6, 7 and 10)
 **Confirms or changes:** D4 (approved 2026-11-30, provisional; outcome decided 2026-12-05: bar not met, option (a)) and D5 (open). Records the latency budget.
@@ -194,7 +194,7 @@ The durable term hits its ceiling (2 fsync units) because the prototype measured
 - **The budget formula holds; the storage is the difference.** With 1 ms + 2 × fsync_p99, the volume gives about **39–146 ms** per gated call at p99, depending on the round and the call, against 12.9 ms on the reference machine. Node's async `fs.fsync`, which the gate uses, measured 27.8–37.4 ms p99 there, so about 57–76 ms.
 - **The container's own filesystem is fast but can't hold the journal:** it is wiped on every redeploy, which would refill budgets and forget approvals (D8).
 - **Shared, virtualised volumes have long tails** (a maximum of up to 0.77 s), which a p99 budget doesn't show. The D9 durable-wait timeout has to allow for them.
-- The latency budget itself stays an open board decision (§4).
+- The latency budget itself stays an open board decision (§4 decision 4).
 
 **Startup measurement and storage guidance** (board decision 2026-12-05; R-29).
 - **At startup** the gate measures `fsync` latency in the journal's own directory, with a short probe on a scratch file next to the journal. It logs p50, p99 and max, reports them as metrics, and computes the formula's budget from the measured p99.
@@ -207,21 +207,23 @@ The durable term hits its ceiling (2 fsync units) because the prototype measured
 - The prototype does **not** do this for short writes. A disk-full short write is acknowledged and the gate dispatches (F-2). The committed "disk failure" test only sets a failure flag.
 - With the corrected write path, a slow or stalled device becomes a latency problem before it becomes a refusal. Phase 19 should add a configurable timeout on the durable wait that answers with the D9 generic refusal.
 
-## 4. Open decisions for the board (to accept ADR-002)
+## 4. Decisions (board, 2026-12-05)
 
-**Decided by the board on 2026-12-05, and written into this ADR:**
+The board went through every open decision of this ADR on 2026-12-05. "Board" means the board decided; "CTO default accepted" means the board accepted the CTO's default. **One decision is still open: the latency budget.**
+
+**Decided earlier the same day, and written into this ADR:**
 - **D4's outcome** (§1): the bar is not met, and D4's pass basis stays as approved. The proposal to change the basis is withdrawn.
 - **Option (a)** (§1): ship v2 on SDK 2.x, serving both eras, with v1.1.x available as a fallback.
 - **`call_tool` is part of the standard surface** (§1): `search_tools`, `declare_intent` and `call_tool` for every caller.
 - **Several server copies** must work (§2; ADR-001 §4.7).
 
-**Still open:**
+**The former open decisions:**
 
-1. **How long v1.1.x stays in maintenance** (security fixes only).
-2. **Claude Desktop over HTTP:** whether to test a custom connector through a public HTTPS test deployment. The test server runs with a static principal, so exposing it needs the board's decision.
-3. **Node floor:** Node 20 or later for SDK 2.x, or Node 22.13 or later if ADR-001's lock decision is taken.
-4. **Latency budget:** accept 1 ms + 2 × fsync_p99 as the Phase 18 and 19 CI target, knowing the prototype misses it at N=32. Only if the design changes in §3 can't close the gap does a looser budget become a separate board decision. With several copies, the budget applies with at most one other busy copy (§3, ADR-001 T-M9).
-5. **D5:** build mode first, wrap mode re-implemented as an in-process proxy.
+1. **v1.1.x maintenance. Decided 2026-12-05 (board):** 6 months of security fixes, which the board can extend (§1).
+2. **Claude Desktop over HTTP. Decided 2026-12-05 (board):** tested through a short-lived public deployment in the board's Railway project, with the static principal, torn down afterwards. **Result pending** (§1 client support table).
+3. **Node floor. Decided 2026-12-05 (board), changed:** Node 22.13 or later is the single minimum for every use, including test-only use; the Node 20 option is dropped (§1).
+4. **Latency budget. Still open.** Accept 1 ms + 2 × fsync_p99 as the Phase 18 and 19 CI target, knowing the prototype misses it at N=32. Only if the design changes in §3 can't close the gap does a looser budget become a separate board decision. With several copies, the budget applies with at most one other busy copy (§3, ADR-001 T-M9). The Railway measurements (§3) are a deployment note: they don't change the formula, but show it reaching about 39–146 ms on shared volumes.
+5. **D5. Decided 2026-12-05 (board): accepted as written.** Build mode first; wrap mode re-implemented as an in-process proxy (§2).
 
 ## Consequences
 

@@ -1,6 +1,6 @@
 # ADR-004: Interface contracts, v0
 
-**Status:** Proposed. D6 requires the board's **explicit sign-off** on this ADR. Revised 2026-12-01 after the QA review (F-1, F-3, F-5, F-6, F-10, F-13, F-14, L-10, L-14). Revised 2026-12-04: hashes name their method (board-approved); switches made one-way and pinned to seq after QA review. Revised 2026-12-05 for the board's decisions that day: `call_tool` in the standard surface (decision 5), several server copies (decisions 8 and 9), run on approval and the agent's check-back (decision 6), and the approver API, hold events and approver attestation (decisions 10–12). The same day's CTO review and QA fix round added the caller-status hook, tenant-scoped approvers, the configuration generation and fingerprint, `CommitBatch.notAfter`, the local Unix-socket channel and the attestation format. The open decisions are listed at the end.
+**Status:** Proposed. D6 requires the board's **explicit sign-off** on this ADR; the board gave it for `Principal` and `VerifiedToken` on 2026-12-05, and decided every open decision the same day (see Decisions). Revised 2026-12-01 after the QA review (F-1, F-3, F-5, F-6, F-10, F-13, F-14, L-10, L-14). Revised 2026-12-04: hashes name their method (board-approved); switches made one-way and pinned to seq after QA review. Revised 2026-12-05 for the board's decisions that day: `call_tool` in the standard surface (decision 5), several server copies (decisions 8 and 9), run on approval and the agent's check-back (decision 6), and the approver API, hold events and approver attestation (decisions 10–12). The same day's CTO review and QA fix round added the caller-status hook, tenant-scoped approvers, the configuration generation and fingerprint, `CommitBatch.notAfter`, the local Unix-socket channel and the attestation format. The open decisions are listed at the end.
 **Date:** 2026-12-01, revised 2026-12-05
 **Phase:** 16, SDK 2.x and identity spike
 **Depends on:** D6 (approved 2026-11-30), which fixes the public `Principal` type; ADR-001 (state, including several copies); ADR-002 (the standard surface); ADR-003 (plan binding, holds and approvals)
@@ -55,7 +55,7 @@
    - A tool schema that declares a reserved argument stops startup. The gate strips reserved arguments before forwarding.
    - **Forbidden argument keys** (`FORBIDDEN_ARG_KEYS`: `__proto__`, `constructor`, `prototype`) are rejected outright, on top of the own-property schema check and null-prototype parsing (R-16). The prototype's `k in props` check (`gate.ts:264`) accepted inherited names (QA F-10).
    - **Persisted limits** (`PERSISTED_LIMITS`): tool names 128 bytes, goal 500 characters, 16 KiB per record, 4 MiB per batch (ADR-001 §4.6, QA F-6); a held call's request and result 8 KiB each before sealing (ADR-003 §5.3, §5.4); facts 1 KiB serialized, with an over-long value stored as a keyed hash plus its length (`TruncatedFact`), as for tool names, and bound by its keyed hash in a hold statement; an approver attestation 4 KiB (decision 12); fired rules and scores 16 each, IDs and keys 64 bytes; delegation chains 8 hops with subjects of 256 bytes; role names 64 bytes (ADR-001 §4.6). The gate reports metrics for the caps, with counts of shortened facts and `record_too_large` refusals, the record-size distribution, and a warning as sizes approach the caps (board decision 2026-12-05; ADR-001 §4.6).
-6. **Holds and approvals bind to content** (R-6), **and an approved call runs at most once, started by the gate; an `uncertain` run is settled by an operator** (board decision 2026-12-05; ADR-003 §5, open decision 10).
+6. **Holds and approvals bind to content** (R-6), **and an approved call runs at most once, started by the gate; an `uncertain` run is settled by an operator** (board decision 2026-12-05; ADR-003 §5 and decision 10).
    - `Hold.contentHash` is a **keyed hash (HMAC with the deployment key)** of the canonical `{tool, args}` with reserved arguments removed, written as a `KeyedDigest` (decision 9). v0 originally said plain SHA-256; QA brute-forced an unkeyed hold hash back to invoice and amount in about 52 ms (F-13).
    - `Hold.planId` is the plan the hold belongs to. The run on approval re-checks that plan and charges only it; nothing the agent sends picks the plan or starts the run (ADR-003 §5.4, F-5).
    - `Hold.approverRole` is set when the hold is created. A call that would have no approver role is denied, not held.
@@ -821,28 +821,30 @@ export interface StateStore {
 - Phase 19 turns `toolBytes` (present only with a hashed `tool`) and `nextHash` (only on `checkpoint` records) into discriminated unions.
 - Phase 20 revises this ADR once (to v1). Phase 21 freezes it.
 
-## Open decisions for the board (to accept ADR-004)
+## Decisions (board, 2026-12-05)
 
-**Decided by the board on 2026-12-05, and written into this ADR:**
+The board went through every open decision of this ADR on 2026-12-05. "Board" means the board decided; "CTO default accepted" means the board accepted the CTO's default. **No decision in this ADR is still open.** D6's explicit sign-off on `Principal` and `VerifiedToken` is decision 1 below; accepting the ADR as a whole is a separate step (A4).
+
+**Decided earlier the same day, and written into this ADR:**
 - `call_tool` is part of the standard surface (decision 5).
-- Several copies of a deployment share one store (decision 8; design in ADR-001 §4.7, still to be confirmed there).
+- Several copies of a deployment share one store (decision 8; the design in ADR-001 §4.7 was confirmed the same day).
 - An approved hold runs on approval, at most once; the agent checks back (decision 6; ADR-003 §5).
 - At most once automatically; uncertain runs are kept as a dead-letter queue; re-runs only by explicit operator action (decision 6 and decision 10; ADR-003 §5.10).
 - MCPack ships an approver API, hold events that are notification only, and an optional opaque approver attestation; the approval screen is built outside MCPack (decisions 10–12).
 - The hold's approver role is enforced, with no self-approval by default (ADR-003 §5.2).
 
-**Still open:**
+**The former open decisions:**
 
-1. **Explicit sign-off on `Principal` and `VerifiedToken`**, as D6 requires: MCPack maps a verified token to a principal and never issues identity.
-2. **Wire refusal set** (decision 4): include the fixed plan-check recovery hints proposed in ADR-003, which the board decides there. If the board keeps `PLAN_REQUIRED` as the only instructive refusal, those hints are removed from the wire types.
-3. **Reserved and forbidden names:** arguments `plan_handle` and `hold_id`; forbidden keys `__proto__`, `constructor` and `prototype`. The reserved tools `search_tools`, `declare_intent` and `call_tool` were decided on 2026-12-05 as the standard surface.
-4. **Durable-state contract:** `StateStore` shared by every copy of a deployment (`sharing`, `get(…, {fresh})`), `open` with the presence and write locks and refusal on non-tail damage (decision 8). This ties ADR-004 to ADR-001's lock decision and its several-copies design (ADR-001 §8 decisions 1 and 5).
-5. **Keyed content hashes and pseudonymous principal keys at rest,** in place of unkeyed hashes and raw subjects.
-6. **Default hash method SHA-384; SHA-256 may be chosen as the starting method** (decision 9).
-7. **Approver API wire v0** (decision 10): its own listener and token audience, a local Unix socket by default (open decision 12 below), the three requests above, and lists and lookups scoped to the approver's tenant (ADR-003 open decision 9). The mechanism itself (an API, events and an attestation field, with the screen built outside MCPack) was decided on 2026-12-05.
-8. **Developer approver with a static principal** (decision 10): allowed over the local channel only, only when explicitly enabled, never for an HTTP deployment in enforce mode. On a machine where the agent runs commands as the same user, it gives no protection against the agent approving its own holds, and neither does any other approver credential kept there (TM-64).
-9. **Size caps and retention:** attestation 4 KiB; held request and result 8 KiB each; facts 1 KiB, with over-long values stored as keyed hashes (CTO default); fired rules and scores 16 each, IDs and keys 64 bytes; delegation 8 hops, subjects 256 bytes; role names 64 bytes; a call whose worst-case record wouldn't fit denied at hold time; results kept 24 h (ADR-003 open decision 5).
-10. **`StateStore.sharing` replaces `shared`** (decision 8).
-11. **Optional `CallerStatusCheck`** (decision 1): fail closed when configured: `false` is final (`caller_inactive`); an error or timeout (default 5 s) refuses that decision (`caller_check_unavailable`) and leaves the hold pending; an answer is reused for up to 30 s across conflict retries. When not configured, the residual risk is documented (ADR-003 open decision 6).
-12. **Local approver channel: a Unix socket by default** (decision 10; QA M5): a socket in a 0700 directory (a named pipe on Windows), checked by the command-line approver before it sends a token; TCP on loopback only on opt-in.
-13. **Dead-letter wire v0** (decision 10; ADR-003 §5.10): the three dead-letter requests, served only to a dead-letter role named in the rulebook, tenant-scoped; operator actions under the approver rules; `hold.uncertain` events with no request body.
+1. **D6 sign-off on `Principal` and `VerifiedToken`. Decided 2026-12-05 (board): signed off as written.** MCPack maps a verified token to a principal and never issues identity.
+2. **Wire refusal set. Decided 2026-12-05 (board): accepted as written** (decision 4), with the plan recovery hints under ADR-003 §1's four rules (that ADR's decision 1).
+3. **Reserved and forbidden names. Decided 2026-12-05 (board): accepted as written.** Arguments `plan_handle` and `hold_id`; forbidden keys `__proto__`, `constructor` and `prototype`; reserved tools `search_tools`, `declare_intent` and `call_tool` as the standard surface.
+4. **Durable-state contract. Decided 2026-12-05 (board): accepted as written** (decision 8): `StateStore` shared by every copy of a deployment (`sharing`, `get(…, {fresh})`), `open` with the presence and write locks and refusal on non-tail damage, tied to ADR-001's decisions 1 and 5.
+5. **Keyed content hashes and pseudonymous principal keys at rest. Decided 2026-12-05 (board): accepted as written.**
+6. **Default hash method SHA-384. Decided 2026-12-05 (board): accepted as written** (decision 9); SHA-256 may still be chosen as the starting method.
+7. **Approver API wire v0, including the dead-letter endpoints. Decided 2026-12-05 (board): accepted as written** (decision 10): its own listener and token audience, the hold and dead-letter requests, lists and lookups scoped to the approver's tenant, dead-letter actions under the approver rules, and `hold.uncertain` events with no request body.
+8. **Developer approver with a static principal. Decided 2026-12-05 (board): accepted as written** (decision 10): over the local channel only, only when explicitly enabled, never for an HTTP deployment in enforce mode. On a machine where the agent runs commands as the same user it gives no protection against the agent approving its own holds, and neither does any other approver credential kept there (TM-64).
+9. **Size caps. Decided 2026-12-05 (board): accepted with a change** (decisions 5 and 12): attestation 4 KiB; held request and result 8 KiB each; facts 1 KiB, with over-long values stored as keyed hashes (CTO default accepted); fired rules and scores 16 each, IDs and keys 64 bytes; delegation 8 hops, subjects 256 bytes; role names 64 bytes; a call whose worst-case record wouldn't fit denied at hold time; results kept 24 h. **Added:** operational metrics, with counts of shortened facts and `record_too_large` refusals, the record-size distribution, and a warning as sizes approach the caps (ADR-001 §4.6).
+10. **`StateStore.sharing` replaces `shared`. Decided 2026-12-05 (board): accepted as written** (decision 8).
+11. **Optional `CallerStatusCheck`. Decided 2026-12-05 (CTO default accepted)** (decision 1): fail closed when configured: `false` is final (`caller_inactive`); an error or timeout (default 5 s) refuses that decision (`caller_check_unavailable`) and leaves the hold pending; an answer is reused for up to 30 s across conflict retries. When not configured, the documented residual risk remains (ADR-003 decision 6).
+12. **Local approver channel: a Unix socket by default. Decided 2026-12-05 (board): accepted as written** (decision 10): a socket in a 0700 directory (a named pipe on Windows), checked by the command-line approver before it sends a token; TCP on loopback only on opt-in.
+13. **Dead-letter wire v0. Decided 2026-12-05 (board): accepted as written,** as part of item 7.

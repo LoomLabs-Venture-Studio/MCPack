@@ -1,6 +1,6 @@
 # ADR-001: Session identity and state
 
-**Status:** Proposed. The board accepts. Revised 2026-12-01 after the QA review, and 2026-12-05 to write in the board's decisions of that day: several server copies of one deployment (which revises D8), identity for 2025-era clients, and the sealed stored requests that run on approval needs. See "Revision" at the end; the open decisions are in §8.
+**Status:** Proposed. The board accepts. Every open decision was decided by the board on 2026-12-05 (§8). Revised 2026-12-01 after the QA review, and 2026-12-05 to write in the board's decisions of that day: several server copies of one deployment (which revises D8), identity for 2025-era clients, and the sealed stored requests that run on approval needs. See "Revision" at the end; the open decisions are in §8.
 **Date:** 2026-12-01, revised 2026-12-05
 **Phase:** 16, SDK 2.x and identity spike
 **Depends on:** D6 (MCPack verifies callers, never issues identity) and D8 (one process, a `StateStore` interface, a durable file store, a single-writer lock, recovery before accepting calls), both approved 2026-11-30. The board revised D8 on 2026-12-05: a deployment must work when the client starts several copies of the server (§4.7).
@@ -95,7 +95,7 @@ Rules for every handle:
 
 #### 4.2 Stores
 
-- **In-memory store:** tests, and watch mode. **Enforce mode refuses it on every transport** (revised 2026-12-05; previously "tests and stdio only"). A client that starts several stdio copies would give each copy its own budgets and holds, which is option (iii) in §4.7. The board confirms this (§8 decision 6).
+- **In-memory store:** tests, and watch mode. **Enforce mode refuses it on every transport** (revised 2026-12-05; previously "tests and stdio only"). A client that starts several stdio copies would give each copy its own budgets and holds, which is option (iii) in §4.7. Decided by the board on 2026-12-05 (§8 decision 6).
 - **File store:** an append-only, batch-framed journal holding state and evidence together, shared by every copy of the deployment on one machine (§4.7). One `fsync` per group commit covers the reservation and the "authorized" evidence record for every call in that copy's batch. The journal belongs on local, low-latency storage; the gate measures `fsync` latency at startup and warns above a configured ceiling (ADR-002 §3; board decision 2026-12-05).
   - Node's `fs.fsync` issues `F_FULLFSYNC` on macOS. Raw measurements (`results/fsync-raw.txt`): `F_FULLFSYNC` p50 3.9 ms and p99 6.4 ms, against plain `fsync(2)` at 0.019 ms p50 and 0.040 ms p99, which doesn't flush the drive cache.
   - ADR-002 records why the journal is shared.
@@ -258,7 +258,7 @@ On 2026-12-05 the board decided that a deployment must work when the client star
 - (ii) keeps ADR-001's single-process design intact, but adds a process the client doesn't manage and a new local IPC surface. It is the fallback if T-M9 fails.
 - (iii) is rejected: it splits budgets, holds and approvals, and forks the evidence chain.
 
-**Open decision for board confirmation** (§8 decision 5). The board's requirement is a decision; choosing (i) over (ii) is a recommendation, because (i)'s lock-handoff latency through `node:sqlite` hasn't been measured (T-M9).
+**Decided by the board on 2026-12-05** (§8 decision 5): (i), with (ii) as the fallback, and T-M9 decides between them, because (i)'s lock-handoff latency through `node:sqlite` hasn't been measured yet.
 
 **How (i) works**
 
@@ -293,7 +293,7 @@ On 2026-12-05 the board decided that a deployment must work when the client star
     - A running copy that finds, while catching up, a `nextHash` different from its own configured setting stops writing (failed state), refuses gated calls and exits. A copy started later with the old configuration refuses to start, because the one-way rule forbids switching back.
     - When a client starts several copies at once after a configuration change, they race for the exclusive presence lock. One switches; the others then find the journal already on their configured setting and start normally.
     - **Configuration generation and fingerprint** (QA M4, NEW-M2). The operator sets a **configuration generation**, an integer that only goes up: it is raised with every configuration change. Each copy's `writer` record carries the generation and a fingerprint of the configuration: a digest over the generation, the policy hash, the active hash method and key IDs, the request-key IDs, the `requestState` and webhook key IDs, and the approver rules (approver and dead-letter roles, self-approval allowances, the caller-status hook and its timeout). `RecoveryReport.configGeneration` and `configFingerprint` report them. The deployment's current configuration is the one with the **highest generation** in the journal, not the one started last. (The earlier rule, "the copy started last wins", let a stale start roll the configuration back and let copies with different configurations evict each other in turn.)
-    - **At startup,** under the write lock, a copy compares its generation with the highest in the journal (CTO default; board confirms, §8 decision 7):
+    - **At startup,** under the write lock, a copy compares its generation with the highest in the journal (CTO default accepted by the board on 2026-12-05, §8 decision 7):
       - **Lower:** it refuses to start, so a stale start can't roll the configuration back. Running copies are untouched.
       - **The same, with the same fingerprint:** it starts normally.
       - **The same, with a different fingerprint:** it refuses to start and evicts no one. Two configurations claiming one generation is an operator error; refusing it is what stops copies from flapping. The message tells the operator to raise the generation.
@@ -375,23 +375,25 @@ On 2026-12-05 the board decided that a deployment must work when the client star
 | T-M8 Real clients | Claude Desktop and Cursor with no per-copy launcher: the tools are present in chats, and one budget covers every copy (the board's D4 scenario again) | Not built |
 | T-M9 **Lock-handoff latency** | Two and four busy copies on ADR-002's W1 workload: added p99 against one copy. Passes if the lock wait adds no more than half of fsync_p99 at p99; otherwise §4.7 item 11 applies | Not built |
 
-### 8. Open decisions for the board (to accept ADR-001)
+### 8. Decisions (board, 2026-12-05)
 
-**Decided by the board on 2026-12-05, and written into this ADR:**
+The board went through every open decision of this ADR on 2026-12-05. "Board" means the board decided; "CTO default accepted" means the board accepted the CTO's default. **No decision in this ADR is still open.** Accepting the ADR as a whole is a separate step (A4).
+
+**Decided earlier the same day, and written into this ADR:**
 - A deployment must work when the client starts several copies of the server, with plans, holds, approvals, budgets, single-use grants, rolling caps and the evidence chain shared and correct across copies. This revises D8 (§4.7).
 - An approved hold runs on approval, which needs the sealed stored request and the request key (§4.4, §5; ADR-003 §5.3).
 
-**Still open:**
+**The former open decisions:**
 
-1. **Lock mechanism.** Accept Node's built-in `node:sqlite` as the OS-lock provider for the write, presence and duty locks (§4.3, §4.7). That sets the durable store's floor at **Node 22.13**; Node 20 reached end of life on 2026-04-30, and ADR-002 proposed Node 20 or later.
-   - The alternative is a small native addon in an optional package. That keeps core at zero npm dependencies only if the file store moves to that package. It becomes necessary if T-M9 shows that `node:sqlite`'s sleep-and-retry wait is too slow for a lock taken per batch.
-2. **Network filesystems unsupported** for the journal, refused where detectable.
-3. **Startup refuses on any damage that isn't a defined torn tail.**
-   - Safety over availability: the operator must restore or explicitly accept a truncation.
-4. **Compaction and field-size caps move ahead of the first gated release** (the roadmap said "before GA").
-5. **Several copies: confirm the design** (§4.7). The board decided on 2026-12-05 that a deployment must work with several copies. This ADR recommends (i), a shared journal with the OS write lock taken per batch, over (ii), thin relays to one local gate process, and rejects (iii), state per copy. The trade-off that remains: (i) has no daemon and isolates failures, but its lock-handoff latency through `node:sqlite` is unmeasured (T-M9); (ii) keeps the single-process design but adds a process the client doesn't manage and a local socket.
-6. **In-memory store in enforce mode: tests only** (§4.2). D8 allowed it for stdio. With clients starting several copies, it would give each copy its own budgets.
-7. **Configuration generation and fingerprint** (§4.7 item 10; QA M4, NEW-M2). CTO default: the operator sets a configuration generation that only goes up, and the highest generation in the journal is current. A copy with a lower generation refuses to start (no rollback); the same generation with a different fingerprint refuses to start and evicts no one (no flapping); a higher generation makes older copies stop deciding approvals and taking new gated calls, drain their in-flight runs on approval, and exit. An unknown request-key ID refuses the decision and leaves the hold pending.
+1. **Lock mechanism. Decided 2026-12-05 (board): accepted as written.** Node's built-in `node:sqlite` is the OS-lock provider for the write, presence and duty locks (§4.3, §4.7). Node 22.13 or later is MCPack 2.0's single minimum for every use (ADR-002 §1); there is no Node 20 option.
+   - A small native addon in an optional package remains the fallback if T-M9 shows that `node:sqlite`'s sleep-and-retry wait is too slow for a lock taken per batch.
+2. **Network filesystems refused. Decided 2026-12-05 (board): accepted as written.** Unsupported for the journal, and refused where detectable.
+3. **Damaged journal. Decided 2026-12-05 (board): accepted with a change.** Startup still refuses on any damage that isn't a defined torn tail: safety over availability. The refusal message must present **both** recovery options, restore from backup or accept the listed truncation, with the discard list and the exact command for each (§4.5, test T-C5).
+4. **Compaction and field-size caps before the first gated release. Decided 2026-12-05 (board): accepted as written** (the roadmap said "before GA").
+5. **Several copies. Decided 2026-12-05 (board): accepted as written.** Option (i), a shared journal with the OS write lock taken per batch, with (ii), thin relays to one local gate process, as the fallback; T-M9 decides between them. Option (iii), state per copy, is rejected (§4.7).
+6. **In-memory store in enforce mode: tests only. Decided 2026-12-05 (board): accepted as written** (§4.2).
+7. **Configuration generation and fingerprint. Decided 2026-12-05 (CTO default accepted)** (§4.7 item 10). The operator sets a generation that only goes up; the highest in the journal is current. A lower generation refuses to start (no rollback); the same generation with a different fingerprint refuses to start and evicts no one (no flapping); a higher generation makes older copies stop deciding approvals and taking new gated calls, drain their in-flight runs on approval, and exit. An unknown request-key ID refuses the decision and leaves the hold pending.
+8. **Journal storage. Decided 2026-12-05 (board): accepted,** with a startup `fsync` measurement, a warning above a configured ceiling, and storage guidance (§4.2; ADR-002 §3, R-29). The measured Railway numbers are a deployment note in ADR-002 §3; the latency budget itself is still open there.
 
 ## Alternatives considered
 
@@ -437,4 +439,4 @@ On 2026-12-05 the board decided that a deployment must work when the client star
 - **§1a (new)** records what identity holds for 2025-era clients.
 - **§4.4, §5** add the sealed stored requests and results that run on approval needs, the request key and the webhook key, and make the `requestState` key deployment-wide.
 - **§6, §7** add the lifetime-lock defect seen in the board runs and tests T-M1 to T-M9; T-L1, T-L4 and T-R1 are rewritten.
-- **QA fix round (same day):** a copy whose `fsync` fails keeps the write lock and stays in the failed state (§4.4, T-D2); a configuration generation and fingerprint in each `writer` record, with the highest generation current, so a stale start can't roll back and copies can't flap (second QA round), and an unknown request-key ID leaves a hold pending (§4.7 item 10, open decision 7); the presence lock is never upgraded from shared (§4.7 item 10); tombstones, seal limits and key retention for sealed data (§4.4–§4.6, §5); the approver listener duty works on a Unix socket (§4.7 item 8).
+- **QA fix round (same day):** a copy whose `fsync` fails keeps the write lock and stays in the failed state (§4.4, T-D2); a configuration generation and fingerprint in each `writer` record, with the highest generation current, so a stale start can't roll back and copies can't flap (second QA round), and an unknown request-key ID leaves a hold pending (§4.7 item 10, §8 decision 7); the presence lock is never upgraded from shared (§4.7 item 10); tombstones, seal limits and key retention for sealed data (§4.4–§4.6, §5); the approver listener duty works on a Unix socket (§4.7 item 8).

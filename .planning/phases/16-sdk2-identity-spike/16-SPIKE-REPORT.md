@@ -1,6 +1,6 @@
 # Phase 16 spike report: SDK 2.x and identity
 
-**Status:** Complete except three runs that need real clients and weren't done: Q8 on a second client, OAuth renewal, and MRTR. The board ran Claude Desktop and Cursor for D4 on 2026-12-05 (§2.5). The status of each item is in §4. Revised 2026-12-01 after the QA review; §5 maps every finding to where it is addressed. Revised 2026-12-05 with the board's runs; §6 maps the board's decisions of that day to where they are written.
+**Status:** Complete except runs that need real clients: Q8 on a second client (the board is running it in Cursor), the Claude Desktop HTTP test (decided, result pending), OAuth renewal, and MRTR. The board decided every open decision in the ADRs on 2026-12-05 except the latency budget and Q8 (§6). The board ran Claude Desktop and Cursor for D4 on 2026-12-05 (§2.5). The status of each item is in §4. Revised 2026-12-01 after the QA review; §5 maps every finding to where it is addressed. Revised 2026-12-05 with the board's runs; §6 maps the board's decisions of that day to where they are written.
 **Dates:** 2026-11-30 to 2026-12-01; board runs 2026-12-05
 **Branch:** `spike/phase-16`, from `planning/v2-roadmap`
 **Harness:** GSD `/gsd-spike`. Per the CTO brief, the outputs live in this phase folder instead of `.planning/spikes/`, and commits use `docs(16)` and `spike(16)`. The roadmap's 11 questions served as the spike decomposition. No milestone was regenerated.
@@ -21,10 +21,10 @@
 | 5 | Which clients support 2026-07-28, and does D4 hold? | **Only Claude Code speaks 2026-07-28. D4 is not met; the board chose option (a).** Claude Code 2.1.333 speaks it on stdio and HTTP, but on the pre-registered surface fails the gated-call step, because it only lets the model call tools listed in `tools/list`. Claude Desktop 18.35363.2 and Cursor 3.33.23 open with a 2025-11-25 `initialize` (first message captured, `results/client-first-message.jsonl`). Desktop fails the gated-call step on the pre-registered surface for the same reason as Claude Code. On the `call_tool` surface (a labelled re-run; S1 scored more loosely than pre-registered; see §3) the scenario passes on Claude Code (6 of 6, on 2026-07-28), on Desktop over stdio and on Cursor over HTTP (1 run each, through SDK 2.x's 2025-era fallback). Desktop doesn't accept local HTTP servers. OAuth renewal on real clients: not run. | High for the protocol era (captured first message); one run per transport for Desktop and Cursor | `clients/claude-code-driver.ts`, `results/claude-code-d4.jsonl`, `results/board-desktop-d4.jsonl`, `results/board-cursor-d4.jsonl`, `results/client-first-message.jsonl` |
 | 6 | Cost of wrap mode on v2 | Latency is negligible: wrap through the private map and an in-process proxy using public APIs both measure p99 ≈ 0.03 ms, against 0.036 ms direct. The cost is depending on a private API (`_requestHandlers` in the unpublished `core-internal`). Recommendation: implement "wrap" as an in-process proxy. | High | `q06-wrap-cost.ts` |
 | 7 | Does the gate still see every call in the code-execution pattern? | **Yes:** 18 of 18 code-issued calls were decided by the gate, and 15 parallel refunds against a 10-call plan produced 10 effects. It doesn't see transformations inside the sandbox, or direct network access from the sandbox. | High (emulated pattern) | `q07-code-exec.ts` |
-| 8 | Do agents call `declare_intent` and retry? | **As pre-registered, Claude Code fails:** 0 of 1 on the pre-registered surface (it can't call unlisted tools), and 0 of 10 by definition with the plan hint, because it declared up front every time. **Labelled re-run** (`call_tool` surface, no hint): 10 of 10 (refusal → declare → retry, 2 calls, 1 effect each). **Second client: not run** (the board's 2026-12-05 session covered D4 only). | High for Claude Code; Q8 needs 2 clients and has 1 | `results/claude-code-q8*.jsonl` |
+| 8 | Do agents call `declare_intent` and retry? | **As pre-registered, Claude Code fails:** 0 of 1 on the pre-registered surface (it can't call unlisted tools), and 0 of 10 by definition with the plan hint, because it declared up front every time. **Labelled re-run** (`call_tool` surface, no hint): 10 of 10 (refusal → declare → retry, 2 calls, 1 effect each). **Second client: in progress:** the board is running Q8 in Cursor (2026-12-05); result pending. | High for Claude Code; Q8 needs 2 clients and has 1 | `results/claude-code-q8*.jsonl` |
 | 9 | Plan binding with concurrent plans | **An explicit `plan_handle` argument on each gated call, bound to the principal.** One active plan per principal misattributes calls or widens the plan. | High (runtime test) | `q09-plan-binding.ts` |
 | 10 | Latency budget | v1.1 baseline W1 p99: 0.047 ms at N=1, 2.13 ms at N=32. The gate CPU path adds +0.016 / +0.23 ms (**passes**). The durable path (one shared journal, `F_FULLFSYNC` p99 5.94 ms) adds +27.8 ms at N=32, **missing** the pre-registered 13.9 ms line; deferring completion records gets +17.4 ms. **Proposed budget: 1 ms + 2 × fsync_p99** (12.9 ms here), and Phases 18 and 19 must make design changes to meet it. | High for this machine. The SDK 2.x variants ran on the 2025-era path (F-7). Deferred completion as prototyped breaks the chain (F-4). Linux not measured. | `bench/latency-bench.ts`, `results/q10-latency*.json`, `q10-durability.json` |
-| 11 | Threat model | Written before ADR-003 and ADR-004. After the QA review and the 2026-12-05 revision: 61 threats, of which **16 are tested**, 8 partial, 9 contradicted by QA repros, 4 code references only and 24 design or out of scope. 28 requirements. | Medium (design review; labels corrected after QA) | `16-THREAT-MODEL.md` |
+| 11 | Threat model | Written before ADR-003 and ADR-004. After the QA review and the 2026-12-05 revision: 61 threats, of which **16 are tested**, 8 partial, 9 contradicted by QA repros, 4 code references only and 24 design or out of scope. 29 requirements. | Medium (design review; labels corrected after QA) | `16-THREAT-MODEL.md` |
 
 ### Headline findings
 
@@ -217,7 +217,7 @@ The factory ran 16 times for about 10 client sessions, because each request buil
 - **Q8 status:**
   - **As pre-registered, Claude Code fails Q8:** 0 of 1 on the pre-registered surface, and 0 of 10 by definition with the hint.
   - The no-hint 10 of 10 is a labelled re-run on a changed surface, under the thresholds' change rule.
-  - Q8 needs two clients and has one. The board's 2026-12-05 session ran D4 only; **Q8 on Claude Desktop or Cursor was not run.**
+  - Q8 needs two clients and has one. The board's first 2026-12-05 session ran D4 only; **the board is now running Q8 in Cursor**, and the result is pending.
 
 **Confidence:** high for Claude Code with this model. Other models and clients are unknown.
 
@@ -321,7 +321,7 @@ The proposed budget, by the pre-registered rule, is **1 ms + 2 × fsync_p99** (1
 
 ### 2.11 Q11: threat model
 
-`16-THREAT-MODEL.md` covers assets, actors, trust boundaries, 61 threats with mitigations, requirements R-1 to R-28 for the ADRs, and the residual risks.
+`16-THREAT-MODEL.md` covers assets, actors, trust boundaries, 61 threats with mitigations, requirements R-1 to R-29 for the ADRs, and the residual risks.
 
 **The QA review found the original "30 tested" overstated (F-9).** After relabelling, the hash-agility row (2026-12-04) and the 2026-12-05 revision:
 - 16 tested (TM-21 moved to partial when its mitigation grew to cover the role check on `call_tool`'s inner name)
@@ -370,7 +370,7 @@ The ADRs now state the correct design and the test Phases 17–19 must pass for 
 |---|---|---|
 | Q5 Claude Desktop (D4 matrix) | **Done 2026-12-05** (§2.5): 2025 era; pre-registered surface fails; `call_tool` passes S1, S3, S4 on stdio; HTTP not testable locally | HTTP only through a custom connector with public HTTPS. **Decided 2026-12-05:** the board tests it through a short-lived public deployment in its Railway project, with the static principal, torn down afterwards; result pending |
 | Q5 Cursor / Grok Build (D4 matrix) | **Done 2026-12-05** (§2.5): 2025 era on stdio and HTTP; `call_tool` passes S1, S3, S4 on HTTP | Optional: a `call_tool` chat run over stdio |
-| Q8 second client | **Not run.** The board's session covered D4 only | Runbook §2: 10 trials on Desktop or Cursor. Without it Q8 has one client of the two it needs |
+| Q8 second client | **In progress:** the board is running it in Cursor (2026-12-05); result pending | Runbook §2: 10 trials. Until it is in, Q8 has one client of the two it needs; it is the open item of ADR-003 |
 | Q5 OAuth token renewal | **Harness built and checked with the SDK 2.4.0 client** (`results/q05-oauth-renewal-sdk.json`: register → authorize (PKCE S256, `iss` returned) → token → expired → refresh → call succeeds, one authorize). **Real clients: not run.** | Runbook §3: one run per client. Claude Code was not run, because its sign-in opens a browser on the host. Desktop needs a public HTTPS deployment for HTTP (planned, see the row above) |
 | Several server copies on real clients | **Observed** (§2.5); the design is ADR-001 §4.7 | ADR-001 T-M8: re-run the D4 scenario on Desktop and Cursor without the per-copy launcher once Phase 19 builds the shared store |
 | MRTR (M-A) on real clients | Optional, not run | Runbook §1 optional step (`--hold-mode mrtr`) |
@@ -421,15 +421,34 @@ The board ran Claude Desktop and Cursor on 2026-12-05 (§2.5) and decided the fo
 |---|---|
 | **D4 outcome:** the bar is not met, because only Claude Code speaks 2026-07-28. Option (a): ship v2 on SDK 2.x, keep v1.1.x available as a fallback | ADR-002 §1 and §4; §2.5 above; thresholds notes 1–2 |
 | **`call_tool` is part of the standard surface,** because the clients only call listed tools. Gated exactly like a direct call; the inner name gets the role check and the opaque `Unknown tool` denial | ADR-002 §1 (tests CT-1 to CT-4); ADR-004 decisions 4–5 and `CallToolArguments`; TM-21, TM-51, R-11; thresholds note 3 |
-| **Several server copies** of one deployment must work, sharing plans, holds, approvals, budgets, grants, rolling caps and the evidence chain. Revises D8 | ADR-001 §4.7 (options, recommendation, open for confirmation), §4.2–§4.6, §5, T-M1 to T-M9; ADR-002 §2–§3; ADR-004 decisions 8–9 and `StateStore`; TM-46, TM-55 to TM-57, R-12, R-20 |
+| **Several server copies** of one deployment must work, sharing plans, holds, approvals, budgets, grants, rolling caps and the evidence chain. Revises D8 | ADR-001 §4.7 (options and recommendation, confirmed by the board on 2026-12-05), §4.2–§4.6, §5, T-M1 to T-M9; ADR-002 §2–§3; ADR-004 decisions 8–9 and `StateStore`; TM-46, TM-55 to TM-57, R-12, R-20 |
 | **Identity for 2025-era clients** documented | ADR-001 §1a; TM-58, R-21 |
 | **Approvals: run on approval,** with a sealed stored request, at most once (an `uncertain` run is settled by an operator), evidence before the run; the agent checks back with `hold_id`, which never executes. An optional caller-status hook refuses the run for a revoked caller (CTO review, 2026-12-05) | ADR-003 §5.1, §5.3–§5.8; ADR-004 `CallerStatusCheck`; ADR-004 decision 6, `HeldResult`, `HoldStatusResult`, `HoldStatus`, `SealedBlob`; ADR-001 §4.4–§4.6, §5, T-R1; TM-31, TM-32, TM-38, TM-59 to TM-61, R-22 to R-24; thresholds note 4 |
 | **Dead letters:** at most once automatically; uncertain runs are kept as a dead-letter queue; re-runs only by explicit operator action. A stable idempotency key on every run of a hold | ADR-003 §5.10 (tests RD-1 to RD-11) and §5.4; ADR-004 decisions 6, 10 and 11, `DeadLetterView`, `DeadLetterAction`, `ExecutionRecord`; ADR-001 §4.4–§4.6, §5; TM-16, TM-44, TM-59, TM-60, TM-68 to TM-70, R-28 |
 | **Approvals: who may approve.** The hold's approver role enforced; no self-approval by default | ADR-003 §5.2 (rule AR, tests AP-1 to AP-15, including tenant scoping); TM-34, TM-63, R-25 |
 | **Approvals: approver API, hold events, attestation.** The approval screen is built outside MCPack; MCPack ships the API, events, an opaque attestation field and a developer command-line approver | ADR-004 decisions 10–12 and their contracts; TM-35, TM-62, TM-64 to TM-67, R-25 to R-27 |
 
-**Not settled by this revision:**
-- Q8 still has one client (§4); the A4 acceptance criteria ask for two.
-- OAuth renewal and MRTR on real clients were not run.
-- The several-copies design waits on a latency measurement (ADR-001 T-M9) and the board's confirmation (ADR-001 §8 decision 5).
-- After the CTO review and the QA fix round of the same day, the board also confirms: tenant-scoped approvers (ADR-003 open decision 9), the caller-status hook's semantics (ADR-003 open decision 6), the configuration generation and fingerprint (ADR-001 open decision 7), the Unix-socket default for the local approver channel (ADR-004 open decision 12), and the dead-letter defaults (ADR-003 open decision 10: 7-day retention, `failed` runs not kept, re-dispatch only within the plan's life, no dead-letter role by default).
+**The board's decisions on every open decision (2026-12-05).** Later the same day the board went through every open decision in the four ADRs; each ADR's Decisions section records the outcome, marked "board" or "CTO default accepted".
+
+| Decision | Outcome |
+|---|---|
+| ADR-001: `node:sqlite` locks; network filesystems refused; compaction and caps before the first gated release; several copies, (i) with (ii) as the fallback, decided by T-M9; in-memory store test-only in enforce mode | Accepted as written |
+| ADR-001: configuration generation and fingerprint | CTO default accepted |
+| ADR-001: damaged journal | Accepted with a change: the refusal presents both recovery options, with the discard list and a command for each (ADR-001 §4.5, T-C5) |
+| ADR-001: journal storage | Accepted, with a startup `fsync` measurement and storage guidance; the Railway numbers are a deployment note (`results/fsync-railway.txt`, ADR-002 §3) |
+| ADR-002: D5 (build mode first) | Accepted as written |
+| ADR-002: v1.1.x maintenance | 6 months of security fixes, extendable by the board |
+| ADR-002: Claude Desktop over HTTP | Tested through a short-lived public deployment in the board's Railway project; result pending |
+| ADR-002: Node floor | Changed: Node 22.13 or later is the single minimum, including test-only use |
+| ADR-003: plan hint in schemas; reserved top-level `plan_handle` and `hold_id`; MRTR optional; stored-data defaults; approver rule details | Accepted as written |
+| ADR-003: caller-status hook semantics | CTO default accepted |
+| ADR-003: plan recovery hints | Accepted under four security rules, each with a test (PH-1 to PH-4); review before v2.1 |
+| ADR-003: tenancy | Changed: one company per deployment in v2.0; tenant-scoped approvers kept; no cross-tenant approver roles |
+| ADR-003: dead letters | Accepted: 7-day retention for any held tool |
+| ADR-004: all thirteen items | Accepted as written, except size caps, accepted with operational metrics; the caller-status hook and the facts rule are CTO defaults accepted |
+
+**Still open:**
+- **The latency budget** (ADR-002 §4 decision 4).
+- **Q8 on a second client** (ADR-003, Decisions item 8): the board is running it in Cursor.
+- Not run on real clients: OAuth renewal and MRTR. The Claude Desktop HTTP test is decided, with its result pending.
+- The several-copies design is confirmed ((i), with (ii) as the fallback); the latency measurement ADR-001 T-M9 decides between them.
