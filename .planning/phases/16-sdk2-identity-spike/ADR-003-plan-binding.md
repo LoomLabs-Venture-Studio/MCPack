@@ -1,9 +1,9 @@
 # ADR-003: Plan binding
 
-**Status:** Proposed (the board accepts). Revised 2026-12-01 after the QA review (F-5, F-8, F-10, F-11, F-14, F-16, L-13). Revised 2026-12-05 for the board's decisions that day: an approved hold runs on approval and the agent checks back for the result (§5), with the approver rule (§5.2); the approver API, hold events and attestation are in ADR-004. The same day's CTO review and QA fix round added the caller-status hook, tenant scoping, cross-copy dedupe, the CAS scope of a run, tombstones, and at-most-once as the stated guarantee. The open decisions are listed at the end.
+**Status:** Proposed (the board accepts). Revised 2026-12-01 after the QA review (F-5, F-8, F-10, F-11, F-14, F-16, L-13). Revised 2026-12-05 for the board's decisions that day: an approved hold runs on approval and the agent checks back for the result (§5), with the approver rule (§5.2); the approver API, hold events and attestation are in ADR-004. The same day's CTO review and QA fix round added the caller-status hook, tenant scoping, cross-copy dedupe, the CAS scope of a run, tombstones, and at-most-once as the stated guarantee. A later board decision the same day keeps uncertain runs as a dead-letter queue, with operator settlement and re-dispatch and a stable idempotency key (§5.10). The open decisions are listed at the end.
 **Date:** 2026-12-01, revised 2026-12-05
 **Phase:** 16, SDK 2.x and identity spike (question 9; informed by questions 4 and 8)
-**Threat model:** `16-THREAT-MODEL.md`, written first. This ADR meets R-4, R-5, R-6, R-9 (it proposes the plan recovery hints), R-15, R-16, R-22, R-23, R-24 and R-25, and the part of R-7 that concerns reserved arguments. Threats addressed: TM-07, TM-10–TM-21, TM-30–TM-38, TM-59–TM-61 and TM-63.
+**Threat model:** `16-THREAT-MODEL.md`, written first. This ADR meets R-4, R-5, R-6, R-9 (it proposes the plan recovery hints), R-15, R-16, R-22, R-23, R-24, R-25 and R-28, and the part of R-7 that concerns reserved arguments. Threats addressed: TM-07, TM-10–TM-21, TM-30–TM-38, TM-59–TM-61, TM-63 and TM-68–TM-70.
 **Evidence:** `spike/results/q09-plan-binding.json`, `q04-mrtr-hold.json`, `q07-code-exec.json`, `claude-code-q8.jsonl`, `claude-code-d4.jsonl`, `board-desktop-d4.jsonl`, `board-cursor-d4.jsonl`, `smoke-gate.json`
 
 ## Context

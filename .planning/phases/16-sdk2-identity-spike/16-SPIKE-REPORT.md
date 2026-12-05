@@ -24,7 +24,7 @@
 | 8 | Do agents call `declare_intent` and retry? | **As pre-registered, Claude Code fails:** 0 of 1 on the pre-registered surface (it can't call unlisted tools), and 0 of 10 by definition with the plan hint, because it declared up front every time. **Labelled re-run** (`call_tool` surface, no hint): 10 of 10 (refusal → declare → retry, 2 calls, 1 effect each). **Second client: not run** (the board's 2026-12-05 session covered D4 only). | High for Claude Code; Q8 needs 2 clients and has 1 | `results/claude-code-q8*.jsonl` |
 | 9 | Plan binding with concurrent plans | **An explicit `plan_handle` argument on each gated call, bound to the principal.** One active plan per principal misattributes calls or widens the plan. | High (runtime test) | `q09-plan-binding.ts` |
 | 10 | Latency budget | v1.1 baseline W1 p99: 0.047 ms at N=1, 2.13 ms at N=32. The gate CPU path adds +0.016 / +0.23 ms (**passes**). The durable path (one shared journal, `F_FULLFSYNC` p99 5.94 ms) adds +27.8 ms at N=32, **missing** the pre-registered 13.9 ms line; deferring completion records gets +17.4 ms. **Proposed budget: 1 ms + 2 × fsync_p99** (12.9 ms here), and Phases 18 and 19 must make design changes to meet it. | High for this machine. The SDK 2.x variants ran on the 2025-era path (F-7). Deferred completion as prototyped breaks the chain (F-4). Linux not measured. | `bench/latency-bench.ts`, `results/q10-latency*.json`, `q10-durability.json` |
-| 11 | Threat model | Written before ADR-003 and ADR-004. After the QA review and the 2026-12-05 revision: 58 threats, of which **16 are tested**, 8 partial, 9 contradicted by QA repros, 4 code references only and 21 design or out of scope. 27 requirements. | Medium (design review; labels corrected after QA) | `16-THREAT-MODEL.md` |
+| 11 | Threat model | Written before ADR-003 and ADR-004. After the QA review and the 2026-12-05 revision: 61 threats, of which **16 are tested**, 8 partial, 9 contradicted by QA repros, 4 code references only and 24 design or out of scope. 28 requirements. | Medium (design review; labels corrected after QA) | `16-THREAT-MODEL.md` |
 
 ### Headline findings
 
@@ -321,14 +321,14 @@ The proposed budget, by the pre-registered rule, is **1 ms + 2 × fsync_p99** (1
 
 ### 2.11 Q11: threat model
 
-`16-THREAT-MODEL.md` covers assets, actors, trust boundaries, 58 threats with mitigations, requirements R-1 to R-27 for the ADRs, and the residual risks.
+`16-THREAT-MODEL.md` covers assets, actors, trust boundaries, 61 threats with mitigations, requirements R-1 to R-28 for the ADRs, and the residual risks.
 
 **The QA review found the original "30 tested" overstated (F-9).** After relabelling, the hash-agility row (2026-12-04) and the 2026-12-05 revision:
 - 16 tested (TM-21 moved to partial when its mitigation grew to cover the role check on `call_tool`'s inner name)
 - 8 partial
 - 9 contradicted by QA repros: the lock, short writes, mid-file corruption, used approvals, hold release, journal size, and unkeyed hashes
 - 4 code references only
-- 21 design or out of scope, including the 12 rows added on 2026-12-05 for several copies, run on approval, the approver API, events and attestation
+- 24 design or out of scope, including the 15 rows added on 2026-12-05 for several copies, run on approval, the approver API, events, attestation and dead letters
 
 The ADRs now state the correct design and the test Phases 17–19 must pass for each contradicted entry.
 
@@ -424,6 +424,7 @@ The board ran Claude Desktop and Cursor on 2026-12-05 (§2.5) and decided the fo
 | **Several server copies** of one deployment must work, sharing plans, holds, approvals, budgets, grants, rolling caps and the evidence chain. Revises D8 | ADR-001 §4.7 (options, recommendation, open for confirmation), §4.2–§4.6, §5, T-M1 to T-M9; ADR-002 §2–§3; ADR-004 decisions 8–9 and `StateStore`; TM-46, TM-55 to TM-57, R-12, R-20 |
 | **Identity for 2025-era clients** documented | ADR-001 §1a; TM-58, R-21 |
 | **Approvals: run on approval,** with a sealed stored request, at most once (an `uncertain` run is settled by an operator), evidence before the run; the agent checks back with `hold_id`, which never executes. An optional caller-status hook refuses the run for a revoked caller (CTO review, 2026-12-05) | ADR-003 §5.1, §5.3–§5.8; ADR-004 `CallerStatusCheck`; ADR-004 decision 6, `HeldResult`, `HoldStatusResult`, `HoldStatus`, `SealedBlob`; ADR-001 §4.4–§4.6, §5, T-R1; TM-31, TM-32, TM-38, TM-59 to TM-61, R-22 to R-24; thresholds note 4 |
+| **Dead letters:** at most once automatically; uncertain runs are kept as a dead-letter queue; re-runs only by explicit operator action. A stable idempotency key on every run of a hold | ADR-003 §5.10 (tests RD-1 to RD-11) and §5.4; ADR-004 decisions 6, 10 and 11, `DeadLetterView`, `DeadLetterAction`, `ExecutionRecord`; ADR-001 §4.4–§4.6, §5; TM-16, TM-44, TM-59, TM-60, TM-68 to TM-70, R-28 |
 | **Approvals: who may approve.** The hold's approver role enforced; no self-approval by default | ADR-003 §5.2 (rule AR, tests AP-1 to AP-15, including tenant scoping); TM-34, TM-63, R-25 |
 | **Approvals: approver API, hold events, attestation.** The approval screen is built outside MCPack; MCPack ships the API, events, an opaque attestation field and a developer command-line approver | ADR-004 decisions 10–12 and their contracts; TM-35, TM-62, TM-64 to TM-67, R-25 to R-27 |
 
@@ -431,4 +432,4 @@ The board ran Claude Desktop and Cursor on 2026-12-05 (§2.5) and decided the fo
 - Q8 still has one client (§4); the A4 acceptance criteria ask for two.
 - OAuth renewal and MRTR on real clients were not run.
 - The several-copies design waits on a latency measurement (ADR-001 T-M9) and the board's confirmation (ADR-001 §8 decision 5).
-- After the CTO review and the QA fix round of the same day, the board also confirms: tenant-scoped approvers (ADR-003 open decision 9), the caller-status hook's semantics (ADR-003 open decision 6), the configuration generation and fingerprint (ADR-001 open decision 7), the Unix-socket default for the local approver channel (ADR-004 open decision 12), and at most once as the guarantee for a run on approval (ADR-003 open decision 10).
+- After the CTO review and the QA fix round of the same day, the board also confirms: tenant-scoped approvers (ADR-003 open decision 9), the caller-status hook's semantics (ADR-003 open decision 6), the configuration generation and fingerprint (ADR-001 open decision 7), the Unix-socket default for the local approver channel (ADR-004 open decision 12), and the dead-letter defaults (ADR-003 open decision 10: 7-day retention, `failed` runs not kept, re-dispatch only within the plan's life, no dead-letter role by default).

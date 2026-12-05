@@ -1,7 +1,7 @@
 /**
  * MCPack v2 interface contracts, v0 (ADR-004). Types plus a few constants (hash methods, reserved names and limits); no other runtime code.
  * Expected to change once in Phase 20, frozen after Phase 21.
- * Threat model requirements: R-2, R-5, R-6, R-7, R-8, R-9, R-10, R-11, R-12, R-16, R-17, R-19, R-20, R-22, R-24, R-25, R-26, R-27 (16-THREAT-MODEL.md).
+ * Threat model requirements: R-2, R-5, R-6, R-7, R-8, R-9, R-10, R-11, R-12, R-16, R-17, R-19, R-20, R-22, R-24, R-25, R-26, R-27, R-28 (16-THREAT-MODEL.md).
  */
 
 // ── Hashes and sealed data (R-19: every persisted hash names its method) ─────
