@@ -124,8 +124,8 @@
 
       | Request | Answer |
       |---|---|
-      | `GET /v0/holds?status=pending&cursor=…&limit=…` | `{ holds: HoldView[], next?: string }`, with only the holds the approver's roles may decide |
-      | `GET /v0/holds/{holdId}` | `HoldView`, or 404 |
+      | `GET /v0/holds?status=pending&cursor=…&limit=…` | `{ holds: HoldView[], next?: string }`, with only the holds in the approver's tenant that the approver's roles may decide (ADR-003 §5.2 rules 2–3) |
+      | `GET /v0/holds/{holdId}` | `HoldView`, or 404, also for a hold in another tenant or outside the approver's roles |
       | `POST /v0/holds/{holdId}/decision`, body `ApprovalDecisionRequest` | `ApprovalDecisionResponse` |
 
       HTTP status: 401 for a missing or bad token; 404 `not_found`; 403 `self_approval`; 409 `already_decided` or `stale_statement`; 410 `expired`; 413 `attestation_too_large`; otherwise 200, including an approval whose run was refused at the checks (`status: 'refused'` with the reason). The `decision` answer comes once the decision is durable and the run has started or been refused; the run's outcome arrives through `GET` and events.
@@ -383,6 +383,8 @@ export interface Hold {
   readonly policyHash: Digest;
   /** Role whose members may approve (ADR-003 §5.2): Decision.hold.approverRole, else the rulebook default. With neither, the call is denied instead of held. */
   readonly approverRole: string;
+  /** The caller's tenant, as verified when the hold was created. An approver must be in the same tenant unless the rulebook names their role as a cross-tenant approver role (ADR-003 §5.2 rule 2). */
+  readonly tenant?: string;
   readonly createdAt: number;
   /** Set by the server and never later than the plan's expiry. */
   readonly expiresAt: number;
@@ -461,13 +463,15 @@ export interface HoldStatement {
   readonly planId: string;
   readonly policyHash: Digest;
   readonly approverRole: string;
+  /** The caller's tenant; null when the caller has none. */
+  readonly tenant: string | null;
   /** Computed by the gate (amount, target, limits). Never the agent's description. */
   readonly facts: Readonly<Record<string, string | number | boolean>>;
   readonly createdAt: number;
   readonly expiresAt: number;
 }
 
-/** One hold as an approver sees it. Lists show only holds the approver's roles may decide. */
+/** One hold as an approver sees it. Lists show only holds in the approver's tenant that the approver's roles may decide (ADR-003 §5.2 rules 2–3). */
 export interface HoldView {
   readonly statement: HoldStatement;
   readonly statementDigest: Digest;
@@ -493,7 +497,7 @@ export interface ApprovalDecisionRequest {
   readonly attestation?: string;
 }
 
-/** Why a decision was not recorded. A hold outside the approver's roles reads as 'not_found'. */
+/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. */
 export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_too_large';
 
 /** `ok: true` means the decision was recorded. After an approval, `status` is 'executing', or 'refused' with `refusal` if a check at run time failed (ADR-003 §5.4), or 'approved' for a plan hold. */
