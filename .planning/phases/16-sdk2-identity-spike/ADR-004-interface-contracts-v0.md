@@ -45,7 +45,7 @@
    - `evaluateResponse` can only raise scores.
    - `RuleHit.detail` goes to evidence only (R-9).
 4. **The wire stays narrow** (R-9).
-   - The wire types are `PlanResult`, `HeldResult`, `HoldStatusResult`, the fixed `PLAN_REQUIRED` text, the fixed plan-check recovery hints proposed in ADR-003 §1 (pending board decision), the fixed hold texts (ADR-003 §5.1, §5.5), and generic refusals carrying a `decisionId`.
+   - The wire types are `PlanResult`, `HeldResult`, `HoldStatusResult`, the fixed `PLAN_REQUIRED` text, the fixed plan-check recovery hints of ADR-003 §1 (board decision 2026-12-05, under that section's four rules: visible tools only, the caller's own plan only, generic rulebook and engine refusals, fixed text without numbers or identifiers), the fixed hold texts (ADR-003 §5.1, §5.5), and generic refusals carrying a `decisionId`.
    - Role denials stay `Unknown tool: X`, including for the inner name of `call_tool`.
    - Nothing else about rules or scores reaches the caller.
 5. **Reserved names** (R-7).
