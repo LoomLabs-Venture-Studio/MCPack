@@ -92,6 +92,7 @@
 | TM-07 | Cross-principal replay of a plan, hold or session handle (S, E) | Every handle validated against the caller's principal on every call (SEP-2567); at least 128 bits of entropy; stored hashed | **tested** (principal binding): `q09` replay, `q04` M-B and M-A6. Note: prototype hold IDs carry about 44 bits (QA L-5); ADR-001 requires 128 | 17, 18 |
 | TM-08 | Shared session state on stateless HTTP leaks schema-delivery state (I) | No state keyed by transport session; principal-bound handles (ADR-001) | **tested** (bug reproduced on SDK 2): `q03`. Fix: design | 17 |
 | TM-09 | DNS rebinding or a cross-origin page reaches a localhost listener (S) | Host and Origin validation in front of the handler (SDK helpers) | design | 17 |
+| TM-58 | **New (2026-12-05):** a 2025-era client is identified more weakly than a 2026-07-28 client, or MCPack takes identity from handshake data (`initialize`, `clientInfo`, `Mcp-Session-Id`) (S) | Identity comes only from the bearer token on every HTTP request or from the configured static principal on stdio, in both eras; the stateless fallback mints no session ID; handshake data is never used for identity (ADR-001 §1a) | **partial**: tokens on the 2025-era path shown with SDK clients (`q02`); no session ID on the stateless fallback (`q01`). Real 2025-era clients ran with a static principal only (board runs); real clients with tokens not run | 17 |
 
 ### 2.2 `declare_intent` and plans
 
@@ -157,11 +158,11 @@
 | Label | Count | IDs |
 |---|---|---|
 | tested | 16 | TM-01, 04, 06, 07, 08, 12, 14, 16, 18, 30, 33, 37, 47, 50, 51, 52 |
-| partial | 7 | TM-13, 17, 20, 21, 32, 36, 42 |
+| partial | 8 | TM-13, 17, 20, 21, 32, 36, 42, 58 |
 | contradicted (QA repro) | 9 | TM-15, 31, 38, 40, 41, 43*, 45, 46, 49 |
 | code reference only | 4 | TM-03, 05, 10, 19 |
 | design or out of scope | 12 | TM-02, 09, 11, 34, 35, 44, 48, 53, 54, 55, 56, 57 |
-| **Total** | **48** | |
+| **Total** | **49** | |
 
 \* TM-43 is a code reference for the keyed argument hash and is contradicted for the shared journal; it is counted once, as contradicted.
 
@@ -193,6 +194,7 @@ Before the QA review, 30 entries were labelled "tested". 13 of them have been re
 | R-18 | **State integrity:** the hash chain covers state records as well as evidence records | TM-42 | ADR-001 |
 | R-19 | **Hash agility:** every persisted hash names its method (and key, if keyed); unknown methods are rejected; switching needs no record-format change; switches are one-way and pinned to seq | TM-42, TM-43, TM-44, TM-54 | ADR-001, ADR-004 |
 | R-20 | **Several copies** (2026-12-05): plans, holds, approvals, budgets, single-use grants, rolling caps and the evidence chain are shared by every copy of a deployment; single duties are held by one copy at a time; a hash-method switch runs only when a copy is alone; the memory store is tests-only in enforce mode | TM-55, TM-56, TM-57 | ADR-001, ADR-004 |
+| R-21 | **Identity in both eras** (2026-12-05): identity comes only from a verified token (HTTP, every request) or the configured static principal (stdio); never from `initialize`, `clientInfo` or a session ID | TM-58 | ADR-001 |
 
 ## 4. Residual risks carried forward
 

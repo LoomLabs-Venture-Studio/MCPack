@@ -42,6 +42,26 @@
 - **`budgetKey`** is built from issuer, tenant, subject and client ID, never `jti` or `exp`, so a token refresh keeps the same budgets (`q02`). Per-principal rolling caps can also be keyed at user level (TM-04).
 - **No identity issuance.** MCPack never issues tokens, stores credentials or keeps an agent registry (D6).
 
+### 1a. What identity holds for 2025-era clients (2026-12-05)
+
+Claude Desktop and Cursor reach MCPack only through SDK 2.x's 2025-era fallback (ADR-002 §1). Identity is the same in both eras, because it never comes from the protocol handshake:
+
+| | stdio | Streamable HTTP |
+|---|---|---|
+| Where identity comes from | The configured static principal, as on 2026-07-28 | The bearer token on every HTTP request, verified by the same `OAuthTokenVerifier` and mapped to the same `Principal`. Shown for SDK 2.x clients in legacy mode and SDK 1.27.1 clients (`q02`) |
+| Session identifier | None is used. Each copy has its own connection, and copies share state through the journal (§4.7) | None exists: the stateless fallback mints no `Mcp-Session-Id` (`q01`). MCPack never keys identity or state on one |
+| `clientInfo` and `initialize` capabilities | Self-reported. Never used for identity | Same |
+| Plans, holds, budgets | Ordinary tool arguments bound to the principal, the same in both eras (`smoke-gate.json`; board runs) | Same |
+
+**What is weaker on the 2025-era path, and why it is acceptable:**
+1. **No MRTR or elicitation over HTTP.** The stateless fallback can't send requests to the client (`q04` M-A7). Holds use the check-back with `hold_id`, which is the baseline anyway (ADR-003 §5). This is a feature limit, not an identity one.
+2. **On stdio, one static principal covers every agent in the client.** Claude Desktop's app-level and agent-pool copies run as the same configured principal, so they share one budget, and MCPack can't tell which of the client's agents made a call. That is equally true on 2026-07-28 stdio. `clientInfo.name` differs per copy, but it is self-reported and never used.
+3. **2025-era clients that don't send an RFC 8707 resource indicator** get tokens without MCPack's audience, and the strict verifier refuses them. That is a compatibility limit that fails closed, not a weaker guarantee.
+4. **Real clients with tokens are untested on either era.** The board's Desktop run used stdio (static principal), and its Cursor HTTP run used the test server's static principal over HTTP (`--static-principal-over-http`). Token handling on the 2025-era path is shown only with SDK clients (`q02`), and OAuth renewal on real clients wasn't run (report §4).
+5. **The sessionful 2025 transport isn't used.** MCPack serves the 2025 era only through the stateless fallback. If a deployment turns on the sessionful transport, its session ID is still never used for identity or state.
+
+So the gate's identity guarantees are the same for 2025-era clients; the gaps are a feature limit (item 1), a stdio property shared with 2026-07-28 (item 2) and a testing gap (item 4). TM-58 records this.
+
 ### 2. No protocol sessions. Per-caller state uses server-minted handles bound to the principal (SEP-2567)
 
 | Handle | Prefix | Purpose | Store | Lifetime |

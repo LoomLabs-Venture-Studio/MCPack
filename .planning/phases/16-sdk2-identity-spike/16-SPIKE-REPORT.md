@@ -81,7 +81,7 @@ The only caller-specific data on a 2026-07-28 request is the self-reported `io.m
 
 The factory ran 16 times for about 10 client sessions, because each request builds a fresh server instance (Q3). The SDK docs state the pass-through explicitly: the "entry performs no token verification: `authInfo` given to `fetch` is passed through to handlers and the factory as-is". The `ctx.http.authInfo` usage is documented at <https://ts.sdk.modelcontextprotocol.io/v2/serving/authorization.html> (SDK v2 docs; quote via the research pass).
 
-**Implication.** D6 fits the SDK's own seams. Core maps `AuthInfo` to `Principal`, and the OIDC adapter supplies the `OAuthTokenVerifier`. The spec's rule against token passthrough ("MCP servers MUST NOT accept or transit any other tokens", <https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization>, via the research pass) becomes TM-02. **Confidence:** high.
+**Implication.** D6 fits the SDK's own seams. Identity is the same for 2025-era clients, which is how Claude Desktop and Cursor connect today; ADR-001 §1a lists what is weaker on that path and why. Core maps `AuthInfo` to `Principal`, and the OIDC adapter supplies the `OAuthTokenVerifier`. The spec's rule against token passthrough ("MCP servers MUST NOT accept or transit any other tokens", <https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization>, via the research pass) becomes TM-02. **Confidence:** high.
 
 ### 2.3 Q3: building the engine once under a per-request factory
 
