@@ -505,7 +505,9 @@ export interface RecoveryReport {
   readonly records: number;
   /** This copy's writer number, one more than the highest `writer` record in the journal, recorded when it opened (ADR-001 §4.3). Every batch it writes carries it. Diagnostic only: with several copies writer numbers interleave; sequence continuity and the chain detect an unserialised writer. */
   readonly epoch: number;
-  /** Fingerprint of this copy's configuration (policy hash, hash method and key IDs, request-key IDs, requestState and webhook key IDs, approver rules), recorded in its `writer` record. A copy whose fingerprint is no longer the latest stops deciding approvals, gives up its duties and exits (ADR-001 §4.7 item 10). */
+  /** Operator-set configuration generation, which only goes up, recorded in this copy's `writer` record. Lower than the journal's highest: `open` refuses. Higher: older copies drain their in-flight runs on approval and exit (ADR-001 §4.7 item 10). */
+  readonly configGeneration: number;
+  /** Fingerprint of this copy's configuration (generation, policy hash, hash method and key IDs, request-key IDs, requestState and webhook key IDs, approver rules), recorded in its `writer` record. The same generation with a different fingerprint: `open` refuses and evicts no one. */
   readonly configFingerprint: Digest;
   /** Bytes of a defined torn tail that were quarantined and truncated; 0 if none. A gap record is written when this is non-zero. */
   readonly tornTailBytes: number;
