@@ -23,6 +23,7 @@
 | `CallToolArguments` | Arguments of `call_tool`, part of the standard surface (ADR-002 §1) | Core |
 | `PlanRequest`, `Plan`, `PlanResult`, `Hold`, `HoldStatus`, `HoldRefusal`, `ApprovalGrant`, `HeldResult`, `HoldStatusResult`, `ApprovalQueue` | Plans, holds, single-use approvals, run on approval and the agent's check-back (ADR-003 §5) | Core |
 | `HoldStatement`, `HoldView`, `ApprovalDecisionRequest`, `ApprovalDecisionResponse`, `ApprovalRefusal`, `ApprovalEvidence` | The approver API's wire shape and what an approval records (decisions 10 and 12; ADR-003 §5.2) | Core ships the API and a developer command-line approver; the approval screen is built outside MCPack |
+| `DeadLetterView`, `DeadLetterAction`, `DeadLetterActionResponse`, `DeadLetterRefusal`, `ExecutionRecord`, `ExecutionErrorClass` | Uncertain runs kept as a dead-letter queue, and the operator actions on them (decision 10; ADR-003 §5.10) | Core ships the API; any re-run queue is built outside MCPack |
 | `HoldEvent`, `HoldEventType`, `HoldEventSubscriber` | Hold notifications (decision 11) | Core ships an in-process callback and a signed webhook; subscribers live outside MCPack |
 | `EvidenceRecord`, `EvidenceSink` | Evidence record format and sink interface (Phase 19) | Core ships the durable buffer and a reference file sink; adapters ship real sinks |
 | `StateStore`, `CommitBatch`, `Versioned`, `RecoveryReport` | Durable state with atomic compare-and-set batches, shared by every copy of a deployment (D8 as revised 2026-12-05, ADR-001 §4.7) | Core ships memory and file stores; an adapter for copies on several machines comes later |
@@ -63,6 +64,7 @@
    - Hold expiry is capped at the plan's expiry.
    - **`ApprovalGrant`** is bound to approver, principal, hold, keyed content hash, plan and policy. It is recorded and used up in the same batch that starts the run or refuses it, so it has no separate expiry and can't be used again, across restarts and copies.
    - **`HeldResult` and `HoldStatusResult`** are what the agent sees: held, or approved and running, with `expires_at`; then the stored result, or a fixed status text. A check-back never runs anything.
+   - **Dead letters** (board decision 2026-12-05; ADR-003 §5.10). An `uncertain` hold is kept as a dead letter: its sealed request stays until an operator settles it or the dead-letter retention ends (default 7 days). Every run is an `ExecutionRecord` in `Hold.executions`, with its own reservation. Operators settle a dead letter as done or not done, or re-dispatch it, each an explicit, single decision; nothing re-runs it automatically. `HoldStatus` gains `not_done`. `ApprovalEvidence` also records these actions.
    - `ApprovalQueue` stays the in-process approval contract, on the MCPack handle and never exposed over MCP, like `getAnalytics` in v1.1. It now takes the verified approver `Principal`, and the gate checks the approver rule (ADR-003 §5.2) and builds the `ApprovalGrant` itself. The approver API (decision 10) is a thin HTTP adapter over it.
 7. **Evidence** (R-10).
    - Records carry keyed argument hashes, and raw arguments only by opt-in.
@@ -105,7 +107,7 @@
    - **Switches are one-way.** `nextHash` may name only the same or a stronger method (`sha256` → `sha384` → `sha512`), with any key change allowed. A retired key ID is never reused or made active again. The gate refuses to start with a configuration that would move to a weaker method.
    - **Key rotation follows the same rules.** A key change is a switch, and retired keys are verify-only.
    - **Items made under the old method or content key are closed at the switch, so no old tag appears after it.**
-     - Only when the method or the content key changes: in step 1 of the startup switch batch, the gate closes every live hold and plan made under the old method or content key. A pending hold becomes `closed` and its stored request is deleted. A hold found `executing` becomes `uncertain`, not `closed`, because its call may have run (ADR-003 §5.4). A change to the principal key alone closes nothing. The closing records refer to the closed items **by ID only** and carry no old hashes.
+     - Only when the method or the content key changes: in step 1 of the startup switch batch, the gate closes every live hold and plan made under the old method or content key. A pending hold becomes `closed` and its stored request is deleted. A hold found `executing` becomes `uncertain`, not `closed`, because its call may have run (ADR-003 §5.4). Such a hold, and any earlier dead letter, can still be read and settled after the switch but not re-dispatched, because re-dispatch re-checks the content hash under the old key (ADR-003 §5.10). A change to the principal key alone closes nothing. The closing records refer to the closed items **by ID only** and carry no old hashes.
      - The closing record for a plan is filed under the plan's ID, not under its `plan:` key. The old `plan:${KeyedDigest}` entry is left in place but can't be reached, because lookups use only the active method and key. The next compaction drops it.
      - Closed items must be redone. A plan closed this way gets the normal "declare a new plan" refusal. Plan handles are looked up only under the active method and key. Nothing is re-hashed.
      - The next compaction drops the closed items and never rewrites them (ADR-001 §4.6). Grants tied to those holds are dropped too: a closed hold can't run, so there is nothing to replay.
@@ -131,15 +133,18 @@
       | `GET /v0/holds?status=pending&cursor=…&limit=…` | `{ holds: HoldView[], next?: string }`, with only the holds in the approver's tenant that the approver's roles may decide (ADR-003 §5.2 rules 2–3) |
       | `GET /v0/holds/{holdId}` | `HoldView`, or 404, also for a hold in another tenant or outside the approver's roles |
       | `POST /v0/holds/{holdId}/decision`, body `ApprovalDecisionRequest` | `ApprovalDecisionResponse` |
+      | `GET /v0/dead-letters?cursor=…&limit=…` | `{ items: DeadLetterView[], next?: string }`: uncertain holds in the operator's tenant that the operator's dead-letter role may act on (ADR-003 §5.10) |
+      | `GET /v0/dead-letters/{holdId}` | `DeadLetterView`, or 404 |
+      | `POST /v0/dead-letters/{holdId}/action`, body `DeadLetterAction` | `DeadLetterActionResponse` |
 
-      HTTP status: 401 for a missing or bad token; 404 `not_found`; 403 `self_approval`; 409 `already_decided` or `stale_statement`; 410 `expired`; 413 `attestation_too_large` or `record_too_large`; 503 `request_key_unavailable` or `caller_check_unavailable` (retry later; the hold stays pending); 400 `attestation_invalid`; otherwise 200, including an approval whose run was refused at the checks (`status: 'refused'` with the reason). The `decision` answer comes once the decision is durable and the run has started or been refused; the run's outcome arrives through `GET` and events.
+      HTTP status: 401 for a missing or bad token; 404 `not_found`; 403 `self_approval`; 409 `already_decided`, `stale_statement` or `stale_execution`; 410 `expired` or `request_deleted`; 413 `attestation_too_large` or `record_too_large`; 503 `request_key_unavailable` or `caller_check_unavailable` (retry later; the hold stays pending); 400 `attestation_invalid`; otherwise 200, including an approval whose run was refused at the checks (`status: 'refused'` with the reason). The `decision` answer comes once the decision is durable and the run has started or been refused; the run's outcome arrives through `GET` and events. The same holds for a dead-letter `action`. The dead-letter view, with the canonical request, the caller's principal and the execution history, is served only to the dead-letter role, and only in the operator's tenant.
     - **What an approver sees (`HoldView`).** The gate-computed facts; the exact canonical request that will run, unless the deployment chooses to show facts only; the plan's limits and usage; who asked, as verified when the hold was created; and the `HoldStatement` with its digest, which is what an approver may sign. The agent's own words (the plan goal) appear only in a separate field labelled as the agent's, never as a fact (TM-35).
     - **What the statement digest covers** (QA L7). Everything shown that can't change while the hold is pending: tool, content hash, plan, policy, tenant, approver role, facts (a truncated fact by its keyed hash) and expiry, and, when the request is displayed, `requestDigest`, the digest of the displayed canonical request. So an approval is bound to the request the approver actually saw.
     - **`requestDigest` is salted** (QA NEW-M1, F-13). An unkeyed digest of the request inside the persisted `statementDigest` would let low-entropy arguments be guessed from the journal, as F-13 showed for unkeyed hold hashes. So its input is `{salt, request}`, where the salt is at least 128 random bits from a CSPRNG, made per hold. `HoldView.requestSalt` shows the salt, so approvers and verifiers can recompute the digest. The salt is persisted only inside the sealed request, so it is deleted with it; after that the journal holds nothing that a guess at the arguments can be checked against. ADR-003 test RA-9 scans the journal bytes for this. The plan's current usage and the agent's own words are shown but not covered: usage changes as the plan is used, and the agent's words are untrusted context, not part of what is approved.
     - **Several copies.** The listener is a single duty: the copy holding its duty lock binds the socket or port, and the others retry (ADR-001 §4.7). On a Unix socket, the copy taking the duty removes a leftover socket file only after a connection to it fails, and only inside the 0700 directory. Every copy shares the holds, so the copy serving the API sees all of them, and the run can start in any copy. In a stdio deployment the API is up only while the client runs a copy (threat model §4).
     - **Developer command-line approver.** It ships with MCPack and calls this API like any external service. With a verified token it is an ordinary approver. For local development it can use a static approver principal with a local token file (mode 0600). That is accepted only over the local socket (or opt-in loopback TCP) and only when the deployment explicitly enables it; never for an HTTP deployment in enforce mode. Approvals made that way are marked `approverKind: 'static'` in evidence. An agent that can run commands as the same OS user can read that token file, and the same holds for any approver credential kept on that machine (TM-64).
 11. **Hold events** (board decision 2026-12-05).
-    - **Types:** `hold.created`, `hold.decided` (approved or denied), `hold.completed` (completed, failed, uncertain or refused), `hold.expired` (expired or closed).
+    - **Types:** `hold.created`; `hold.decided` (approved or denied, or a dead letter re-dispatched, status `executing`); `hold.completed` (completed, failed or refused, or a dead letter settled as done or not done); `hold.uncertain` (the latest run's outcome is unknown and the hold is now a dead letter; board decision 2026-12-05); `hold.expired` (expired or closed). `hold.uncertain`, like every event, carries no request body.
     - **Notification only.** An event carries no authority. No MCPack endpoint accepts an event, and nothing in MCPack changes state because of one. Approving still takes an authenticated decision through the approver API (TM-65).
     - **Minimal payload (`HoldEvent`):** event ID, type, hold ID, kind, status, approver role, journal sequence number, time, and a `missed` count after an overflow. No arguments, facts, identities or results; a subscriber that needs them asks the approver API with its own token.
     - **At-least-once delivery.** Each event is written to an outbox in the same batch as the state change it reports, so an event exists exactly when the change is durable. The single delivery duty (ADR-001 §4.7) sends events to each configured `HoldEventSubscriber` in `seq` order, retries with backoff, and records each subscriber's acknowledged position. A retry or a takeover by another copy can deliver an event again with the same `eventId`; subscribers deduplicate by it.
@@ -148,7 +153,7 @@
 12. **Approver attestation** (board decision 2026-12-05).
     - `ApprovalDecisionRequest.attestation` is optional and opaque: for example, the approver's own signature over the `HoldStatement`.
     - **Format and size** (QA L4). Base64url only (`[A-Za-z0-9_-]`, no padding), so its JSON form needs no escaping and can't carry control characters into logs. At most `PERSISTED_LIMITS.attestationBytes` (4 KiB), measured as the UTF-8 bytes of the serialized value. Other characters are refused (`attestation_invalid`), and a larger one is refused (`attestation_too_large`). It is never cut.
-    - **It fits every record that carries it** (revised in the second QA round, LOW-4). The attestation sits in three records: the `ApprovalGrant` (state), the `approval` evidence record, and the `authorized` evidence record of the run. Every other field of those records is capped (ADR-001 §4.6): facts 1 KiB, fired rules and scores 16 each with 64-byte IDs and keys, delegation chains of 8 hops with 256-byte subjects, role names 64 bytes, tool names 128 bytes. Without raw arguments in evidence (the default), the largest record therefore stays under about 11 KiB. With raw arguments opted in (up to 8 KiB), it can exceed 16 KiB, so the guarantee comes from a check **when the hold is created**: the gate computes the size of the `authorized` record the run would write, with a maximum-size attestation and approver fields, and denies the call instead of holding it if that wouldn't fit (`record_too_large`). At decision time every record is still measured before queuing; one that would exceed the limit refuses the decision with `record_too_large`, never `attestation_too_large`, and is never truncated.
+    - **It fits every record that carries it** (revised in the second QA round, LOW-4). The attestation sits in three records: the `ApprovalGrant` (state), the `approval` evidence record, and the `authorized` evidence record of the run. A dead-letter action carries it the same way, in its `dead_letter` record and, for a re-dispatch, in the `authorized` record of the new run; the 256-byte result reference fits the same budget. Every other field of those records is capped (ADR-001 §4.6): facts 1 KiB, fired rules and scores 16 each with 64-byte IDs and keys, delegation chains of 8 hops with 256-byte subjects, role names 64 bytes, tool names 128 bytes. Without raw arguments in evidence (the default), the largest record therefore stays under about 11 KiB. With raw arguments opted in (up to 8 KiB), it can exceed 16 KiB, so the guarantee comes from a check **when the hold is created**: the gate computes the size of the `authorized` record the run would write, with a maximum-size attestation and approver fields, and denies the call instead of holding it if that wouldn't fit (`record_too_large`). At decision time every record is still measured before queuing; one that would exceed the limit refuses the decision with `record_too_large`, never `attestation_too_large`, and is never truncated.
     - MCPack never parses or verifies it. It copies it unchanged into the `ApprovalGrant` and into `EvidenceRecord.approval` (`ApprovalEvidence`), next to the `statementDigest` the approver reviewed, so a verifier outside MCPack can check it later. The evidence chain covers it. Persisting `statementDigest` reveals nothing about the arguments, because its only argument-derived input is the salted `requestDigest`.
     - It is never sent to the agent, and it plays no part in the gate's decision.
     - The docs say that MCPack doesn't vouch for it, and that whatever the approval service puts in it lands in evidence as it is, without pseudonymisation (TM-67).
@@ -382,11 +387,29 @@ export type PlanResult =
   | { readonly status: 'denied'; readonly decision: string };
 
 /**
- * A hold leaves 'pending' only once, by CAS (ADR-003 §5), so a call hold runs at most once. 'approved' is used by plan holds only. A call hold
- * runs on approval: pending -> executing -> completed | failed | uncertain, or pending -> refused | denied |
- * expired | closed. 'uncertain' changes only through a late result from the same execution (CAS on status and execution ID) or an operator action; after an operator settled it, a late result goes to evidence only.
+ * A hold leaves 'pending' only once, by CAS (ADR-003 §5), so a call hold runs at most once automatically. 'approved' is
+ * used by plan holds only. A call hold runs on approval: pending -> executing -> completed | failed | uncertain, or
+ * pending -> refused | denied | expired | closed. An 'uncertain' hold is a dead letter (ADR-003 §5.10): it changes only
+ * through a late result of its latest execution, or an explicit operator action: settle as done (-> completed), settle
+ * as not done (-> not_done), or re-dispatch (-> executing, under a new execution). Nothing re-runs it automatically.
  */
-export type HoldStatus = 'pending' | 'approved' | 'executing' | 'completed' | 'failed' | 'uncertain' | 'refused' | 'denied' | 'expired' | 'closed';
+export type HoldStatus = 'pending' | 'approved' | 'executing' | 'completed' | 'failed' | 'uncertain' | 'not_done' | 'refused' | 'denied' | 'expired' | 'closed';
+
+/** Why a run's outcome is unknown. Coarse on purpose, never upstream text: the handler timed out, the reply was lost, the executing copy died, or a hash-method switch found it running. */
+export type ExecutionErrorClass = 'handler_timeout' | 'lost_reply' | 'copy_died' | 'switch';
+
+/** One run of a call hold: the first run on approval (attempt 1) or an operator's re-dispatch (ADR-003 §5.4, §5.10). Each has its own budget reservation. */
+export interface ExecutionRecord {
+  readonly id: string;
+  readonly attempt: number;
+  readonly startedAt: number;
+  /** Past this with no outcome recorded, the execution becomes 'uncertain'. */
+  readonly deadline: number;
+  readonly outcome: 'running' | 'completed' | 'failed' | 'uncertain' | 'settled_done' | 'settled_not_done';
+  /** Present when the outcome is or was 'uncertain'. */
+  readonly errorClass?: ExecutionErrorClass;
+  readonly finishedAt?: number;
+}
 
 /** Why an approved call did not run (ADR-003 §5.4). */
 export type HoldRefusal = 'request_unreadable' | 'caller_inactive' | 'plan_expired' | 'policy_changed' | 'tool_not_available' | 'over_limits';
@@ -411,17 +434,28 @@ export interface Hold {
   readonly expiresAt: number;
   /** Facts the gate computed for the approver (amount, target, limits). Never the agent's description. */
   readonly facts: Facts;
-  /** Set when a call hold starts running on approval. Past `deadline` with no outcome recorded, the hold becomes 'uncertain'. */
-  readonly execution?: { readonly id: string; readonly startedAt: number; readonly deadline: number };
+  /** Every run of a call hold, oldest first; the hold's status follows the last one (ADR-003 §5.10). */
+  readonly executions?: readonly ExecutionRecord[];
+  /** While the hold is a dead letter: when its sealed request is deleted if no operator settles it (dead-letter retention, default 7 days). */
+  readonly deadLetterUntil?: number;
   /** Present when status is 'refused'. */
   readonly refusal?: HoldRefusal;
   /** When the hold reached a final status. A stored result is kept for the result retention period after this; the hold then stays as a minimal tombstone until the later of that and its plan's expiry plus a margin (ADR-003 §5.5). */
   readonly finishedAt?: number;
 }
 
-/** What the gate records about an approver's decision (ADR-003 §5.2). Carried into the 'approval' evidence record and the 'authorized' record of the run. */
+/**
+ * What the gate records about an approver's decision (ADR-003 §5.2), or an operator's dead-letter action (ADR-003 §5.10;
+ * the approver fields then name the operator and the dead-letter role). Carried into the 'approval' or 'dead_letter'
+ * evidence record and the 'authorized' record of the run it starts.
+ */
 export interface ApprovalEvidence {
-  readonly decision: 'approve' | 'deny';
+  readonly decision: 'approve' | 'deny' | 'settle_done' | 'settle_not_done' | 'redispatch';
+  /** Dead-letter actions only: the execution acted on, and for a re-dispatch the new execution it started. */
+  readonly executionId?: string;
+  readonly newExecutionId?: string;
+  /** 'settle_done' only: an opaque reference from the operator, for example an upstream transaction ID; [A-Za-z0-9._:/-], at most PERSISTED_LIMITS.resultRefBytes. Never verified. */
+  readonly resultRef?: string;
   /** Pseudonymous: keyed hash (principal key) of the approver's user key, never the raw subject. */
   readonly approverKey: KeyedDigest;
   readonly approverRole: string;
@@ -461,7 +495,7 @@ export interface HeldResult {
  * 'completed' or 'failed', from the hold's tombstone. `message` is a fixed text per status. A check-back never runs anything.
  */
 export interface HoldStatusResult {
-  readonly status: 'completed' | 'failed' | 'uncertain' | 'refused' | 'denied' | 'expired' | 'closed';
+  readonly status: 'completed' | 'failed' | 'uncertain' | 'not_done' | 'refused' | 'denied' | 'expired' | 'closed';
   readonly hold_id: string;
   readonly decision: string;
   readonly message: string;
@@ -507,7 +541,7 @@ export interface HoldView {
   readonly status: HoldStatus;
   /** Who asked, as verified when the hold was created. Present while the hold is pending. Raw identity; the raw-data retention setting applies. */
   readonly requester?: { readonly kind: 'verified' | 'static'; readonly issuer: string; readonly subject: string; readonly clientId?: string; readonly delegation: readonly DelegationHop[] };
-  /** Exactly what will run: canonical arguments, reserved arguments removed. Absent when the deployment shows facts only, or once the stored request is deleted. */
+  /** Exactly what will run: canonical arguments, reserved arguments removed. Present only while the hold is pending, and absent when the deployment shows facts only. For a dead letter, only DeadLetterView shows it, to the dead-letter role. */
   readonly request?: { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
   /** Base64url of at least 128 random bits from a CSPRNG, made when the hold is created. Present with `request`, so approvers and verifiers can recompute `statement.requestDigest`. Persisted only inside the sealed request, and deleted with it. */
   readonly requestSalt?: string;
@@ -536,20 +570,69 @@ export type ApprovalDecisionResponse =
   | { readonly ok: true; readonly status: HoldStatus; readonly refusal?: HoldRefusal }
   | { readonly ok: false; readonly reason: ApprovalRefusal };
 
+// ── Dead letters (uncertain runs, ADR-003 §5.10; wire v0, ADR-004 decision 10) ──
+
 /**
- * In-process approval contract on the MCPack handle, never exposed over MCP. The approver API (decision 10) and
- * any embedding application are thin adapters over it. `approver` is a verified Principal from the IdentityResolver
- * with endpoint 'approver'; the gate checks rule AR (ADR-003 §5.2) and builds the ApprovalGrant itself.
+ * One dead letter as an operator with the dead-letter role sees it: everything an external queue needs to re-run it.
+ * Served only to that role, in the operator's tenant. Never in events.
+ */
+export interface DeadLetterView {
+  readonly statement: HoldStatement;
+  readonly statementDigest: Digest;
+  readonly status: HoldStatus;
+  /** The caller's principal and role as verified when the hold was created. Never a token. */
+  readonly caller: Principal;
+  readonly role: string | undefined;
+  readonly plan: PlanView;
+  /** The canonical request the hold runs and its digest salt. Absent once the dead-letter retention has ended. */
+  readonly request?: { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
+  readonly requestSalt?: string;
+  readonly executions: readonly ExecutionRecord[];
+  readonly deadLetterUntil: number;
+}
+
+/**
+ * An operator's action on a dead letter (ADR-003 §5.10). Unknown keys are rejected: an action never carries a
+ * request or arguments; a re-dispatch runs only the stored, sealed request. `executionId` names the execution acted
+ * on; a re-dispatch must name the latest one, which must be 'uncertain'.
+ */
+export interface DeadLetterAction {
+  readonly action: 'settle_done' | 'settle_not_done' | 'redispatch';
+  readonly executionId: string;
+  /** Must equal the hold's current statementDigest. */
+  readonly statementDigest: Digest;
+  /** 'settle_done' only. See ApprovalEvidence.resultRef. */
+  readonly resultRef?: string;
+  /** As in ApprovalDecisionRequest. */
+  readonly attestation?: string;
+}
+
+/** Why a dead-letter action was not recorded. 'stale_execution': it names an execution that is not the one it may act on. 'request_deleted': a re-dispatch after the dead-letter retention ended. */
+export type DeadLetterRefusal = ApprovalRefusal | 'stale_execution' | 'request_deleted';
+
+/** `ok: true` means the action was recorded. A re-dispatch reports the new execution, or `refusal` if a check failed; the hold then stays 'uncertain'. */
+export type DeadLetterActionResponse =
+  | { readonly ok: true; readonly status: HoldStatus; readonly newExecutionId?: string; readonly refusal?: HoldRefusal }
+  | { readonly ok: false; readonly reason: DeadLetterRefusal };
+
+/**
+ * In-process approval and dead-letter contract on the MCPack handle, never exposed over MCP. The approver API
+ * (decision 10) and any embedding application are thin adapters over it. `approver` and `operator` are verified
+ * Principals from the IdentityResolver with endpoint 'approver'; the gate checks rule AR (ADR-003 §5.2), with the
+ * dead-letter role for dead-letter calls, and builds the grant or action record itself.
  */
 export interface ApprovalQueue {
   list(approver: Principal, filter?: { readonly status?: HoldStatus; readonly cursor?: string; readonly limit?: number }): Promise<{ readonly holds: readonly HoldView[]; readonly next?: string }>;
   get(approver: Principal, holdId: string): Promise<HoldView | undefined>;
   decide(approver: Principal, holdId: string, request: ApprovalDecisionRequest): Promise<ApprovalDecisionResponse>;
+  deadLetters(operator: Principal, filter?: { readonly cursor?: string; readonly limit?: number }): Promise<{ readonly items: readonly DeadLetterView[]; readonly next?: string }>;
+  deadLetter(operator: Principal, holdId: string): Promise<DeadLetterView | undefined>;
+  act(operator: Principal, holdId: string, action: DeadLetterAction): Promise<DeadLetterActionResponse>;
 }
 
 // ── Hold events (notification only, ADR-004 decision 11) ────────────────────
 
-export type HoldEventType = 'hold.created' | 'hold.decided' | 'hold.completed' | 'hold.expired';
+export type HoldEventType = 'hold.created' | 'hold.decided' | 'hold.completed' | 'hold.uncertain' | 'hold.expired';
 
 /**
  * A notification. It carries no authority: nothing in MCPack accepts an event or changes state because of one.
@@ -600,11 +683,11 @@ export const FORBIDDEN_ARG_KEYS = ['__proto__', 'constructor', 'prototype'] as c
  * a deeper delegation chain or a longer subject refuses the token; a longer role name is a configuration error.
  * A call whose worst-case 'authorized' record wouldn't fit recordBytes is denied at hold time (ADR-004 decision 12).
  */
-export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, factsBytes: 1024, rulesFired: 16, ruleIdBytes: 64, scores: 16, delegationHops: 8, subjectBytes: 256, roleBytes: 64 } as const;
+export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, resultRefBytes: 256, factsBytes: 1024, rulesFired: 16, ruleIdBytes: 64, scores: 16, delegationHops: 8, subjectBytes: 256, roleBytes: 64 } as const;
 
 // ── Evidence (Phase 19) ──────────────────────────────────────────────────────
 
-export type EvidencePhase = 'authorized' | 'completed' | 'denied' | 'held' | 'uncertain' | 'expired' | 'plan' | 'approval' | 'gap' | 'checkpoint';
+export type EvidencePhase = 'authorized' | 'completed' | 'denied' | 'held' | 'uncertain' | 'expired' | 'plan' | 'approval' | 'dead_letter' | 'gap' | 'checkpoint';
 
 export interface EvidenceRecord {
   readonly v: 0;
@@ -633,7 +716,7 @@ export interface EvidenceRecord {
   readonly facts: Facts | null;
   /** For 'gap' records: a lower bound on unrecorded decisions (D9). */
   readonly gapCount?: number;
-  /** On 'approval' records, and on the 'authorized' record of a call run on approval: who decided, and the opaque attestation unchanged (ADR-004 decisions 10 and 12). */
+  /** On 'approval' and 'dead_letter' records, and on the 'authorized' record of a call run on approval or re-dispatched: who decided, and the opaque attestation unchanged (ADR-004 decisions 10 and 12). */
   readonly approval?: ApprovalEvidence;
   /** Only on a 'checkpoint' record: the deployment's first record (the starting setting), a switch announcement, or the first record of a compaction snapshot (a restatement of the active setting). All three are sent to the sink; at startup the latest local `nextHash` must equal the latest one the sink acknowledged, when the sink keeps checkpoints (ADR-004 decision 9). Switches happen only at startup: the gate serves no call until the sink acknowledges this checkpoint, or, if the sink has no `checkpoint`, logs that the switch isn't anchored outside. `alg` may only stay the same or get stronger. Each key ID must match [A-Za-z0-9_-]{1,32}, checked at runtime. Phase 19 turns this into a discriminated union. */
   readonly nextHash?: { readonly alg: HashAlg; readonly contentKeyId: string; readonly principalKeyId: string };
@@ -740,7 +823,8 @@ export interface StateStore {
 **Decided by the board on 2026-12-05, and written into this ADR:**
 - `call_tool` is part of the standard surface (decision 5).
 - Several copies of a deployment share one store (decision 8; design in ADR-001 §4.7, still to be confirmed there).
-- An approved hold runs on approval, at most once; the agent checks back (decision 6; ADR-003 §5; at-most-once is for the board to accept, ADR-003 open decision 10).
+- An approved hold runs on approval, at most once; the agent checks back (decision 6; ADR-003 §5).
+- At most once automatically; uncertain runs are kept as a dead-letter queue; re-runs only by explicit operator action (decision 6 and decision 10; ADR-003 §5.10).
 - MCPack ships an approver API, hold events that are notification only, and an optional opaque approver attestation; the approval screen is built outside MCPack (decisions 10–12).
 - The hold's approver role is enforced, with no self-approval by default (ADR-003 §5.2).
 
@@ -758,3 +842,4 @@ export interface StateStore {
 10. **`StateStore.sharing` replaces `shared`** (decision 8).
 11. **Optional `CallerStatusCheck`** (decision 1): fail closed when configured: `false` is final (`caller_inactive`); an error or timeout (default 5 s) refuses that decision (`caller_check_unavailable`) and leaves the hold pending; an answer is reused for up to 30 s across conflict retries. When not configured, the residual risk is documented (ADR-003 open decision 6).
 12. **Local approver channel: a Unix socket by default** (decision 10; QA M5): a socket in a 0700 directory (a named pipe on Windows), checked by the command-line approver before it sends a token; TCP on loopback only on opt-in.
+13. **Dead-letter wire v0** (decision 10; ADR-003 §5.10): the three dead-letter requests, served only to a dead-letter role named in the rulebook, tenant-scoped; operator actions under the approver rules; `hold.uncertain` events with no request body.

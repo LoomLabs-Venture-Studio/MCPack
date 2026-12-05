@@ -59,7 +59,7 @@ With protocol sessions removed in 2026-07-28 (ADR-001), there is no connection t
 
 - **Reservation before dispatch:** one compare-and-set batch increments the plan's usage and records an operation ID. The "authorized" evidence record for that call is durable before dispatch (`q09`: 100 concurrent calls against a budget of 10 gave exactly 10 effects).
 - **After the result:** a commit record is written without waiting for `fsync`.
-- **Uncertain outcomes stay charged** (TM-16; `q10-durability`: 16 in-flight reservations at `kill -9` stayed charged).
+- **Uncertain outcomes stay charged** (TM-16; `q10-durability`: 16 in-flight reservations at `kill -9` stayed charged) until reconciled. For a held call, an operator's settlement releases or commits each execution's reservation (§5.10).
 
 ### 5. Holds and approvals (revised 2026-12-05: the gate runs an approved call itself)
 
@@ -124,8 +124,8 @@ To run the call later, the gate must keep the exact canonical request. Until 202
   - **Seal limit per key** (QA L3). At most 2^32 seals per key, the NIST SP 800-38D bound for random 96-bit nonces. Each copy counts its seals per key in the `StateStore`, in the same batch as the seal, and the gate sums the counts. From half the limit it warns; at the limit it denies new holds (generic refusal) until the request key is rotated.
 - **Checked before use.** The gate opens the seal, recomputes the keyed content hash from the canonical request, and runs the call only if it equals `Hold.contentHash`. A request that can't be opened or doesn't match is refused (`request_unreadable`) and never run.
 - **Where.** In the `StateStore`, under its own key per hold, so every copy of the deployment can run it (ADR-001 §4.7). Like every state record, it is covered by the chain.
-- **Deleted** in the batch that moves the hold to a final state: after the call ran (completed, failed or uncertain), or when the hold is denied, refused, expires or is closed. Deleting removes it from the state view at once. Its bytes leave the disk at the next compaction, which must run at least daily while the journal holds deleted sealed data. Sealed requests count as raw data under the raw-data retention setting (L-14).
-- **Key rotation.** A new request key seals new requests and results. The old key stays available for opening only until nothing sealed under it remains (QA L2): every hold sealed under it is final, **and** every result sealed under it has passed its retention. A result is sealed under the key active when it is stored, so it can outlive its request's key. Then the old key can be destroyed, which also makes any copy left in old journal bytes or backups unreadable.
+- **Deleted** in the batch that moves the hold to a final state: after the call ran (completed or failed), or when the hold is denied, refused, expires or is closed. **An uncertain hold keeps it as a dead letter** (§5.10, board decision 2026-12-05) until an operator settles the hold or the dead-letter retention ends. Deleting removes it from the state view at once. Its bytes leave the disk at the next compaction, which must run at least daily while the journal holds deleted sealed data. Sealed requests count as raw data under the raw-data retention setting (L-14).
+- **Key rotation.** A new request key seals new requests and results. The old key stays available for opening only until nothing sealed under it remains (QA L2): every hold sealed under it is final, **and** every result sealed under it has passed its retention, **and** every dead letter sealed under it is settled or past its dead-letter retention (§5.10). A result is sealed under the key active when it is stored, so it can outlive its request's key. Then the old key can be destroyed, which also makes any copy left in old journal bytes or backups unreadable.
 - **Size.** At most `heldRequestBytes` (8 KiB) before sealing, so the record stays under the 16 KiB record limit.
 
 #### 5.4 Running on approval
@@ -156,8 +156,8 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 
 **After the call:**
 - **A result came back,** whether a success or a tool error result. One batch, with a CAS that expects the hold in `executing` or `uncertain` with this execution ID (QA L6), stores the result sealed like the request and capped at `heldResultBytes` (8 KiB; a longer result is stored cut short, marked `truncated`, with its full length). The same batch moves the hold to `completed`, or `failed` for a tool error result; commits the reservation as for a direct call (§4); deletes the stored request; and writes the `completed` evidence and a `hold.completed` event.
-- **Timeout, lost reply, or the executing copy died:** the hold becomes `uncertain`. The executing copy marks it at its handler timeout; if that copy died, the expiry sweep (ADR-001 §4.7) marks it once the deadline has passed. The budget stays charged (TM-16). **The gate never runs it again by itself.** Settling it is an operator action recorded as evidence.
-- **A late result** (QA L6), one that arrives after the hold was marked `uncertain`, settles the hold only through that same CAS: status `executing` or `uncertain`, same execution ID. If an operator has already settled the hold, the late result goes to evidence only, as a `completed` record marked late, and the hold is unchanged.
+- **Timeout, lost reply, or the executing copy died:** the hold becomes `uncertain`. The executing copy marks it at its handler timeout; if that copy died, the expiry sweep (ADR-001 §4.7) marks it once the deadline has passed. The budget stays charged (TM-16). **The gate never runs it again by itself.** The hold becomes a dead letter, kept for an operator to settle or re-dispatch (§5.10).
+- **A late result** (QA L6), one that arrives after its execution was marked `uncertain`, settles that execution only through that same CAS: outcome `running` or `uncertain`, same execution ID. It changes the hold's status only if that execution is the latest (§5.10). If an operator has already settled the execution, the late result goes to evidence only, as a `completed` record marked late, and nothing else changes.
 
 **The cases the board asked to define:**
 
@@ -187,7 +187,8 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
   | `pending` | `HeldResult` again |
   | `executing` | `HeldResult`, with the fixed text "approved and running; check back shortly" |
   | `completed`, `failed` | The stored upstream result, exactly as stored. Repeated check-backs return the same result |
-  | `uncertain` | `HoldStatusResult`: the outcome is unknown, and MCPack won't run the call again by itself |
+  | `uncertain` | `HoldStatusResult`: the outcome is unknown; MCPack won't run the call again by itself, but an operator may settle it or run it again (§5.10) |
+  | `not_done` | `HoldStatusResult`: an operator found that the call didn't take effect; call the tool again to ask for a new approval |
   | `denied` | `HoldStatusResult`: not approved |
   | `expired`, `closed` | `HoldStatusResult`: expired; call the tool again to ask for a new approval |
   | `refused` | `HoldStatusResult` with the plan recovery hint for its reason (§1), or the generic refusal for `tool_not_available`, `request_unreadable` and `caller_inactive` |
@@ -237,7 +238,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 
 #### 5.9 Reconciling, MRTR and `inputResponses`
 
-- **Uncertain reservations** (timeout, lost reply) stay charged and need a reconcile path: an idempotent retry with the same operation ID, or an operator action recorded as evidence. They also need a handler timeout. The prototype has neither (QA L-13).
+- **Uncertain reservations** (timeout, lost reply) stay charged and need a reconcile path. For a held call it is the dead-letter actions of §5.10. For a direct call it is an idempotent retry with the same operation ID, or an operator action recorded as evidence. They also need a handler timeout. The prototype has neither (QA L-13).
 - **MRTR is optional.** For 2026-07-28 clients that declare elicitation, the gate may return `InputRequiredResult` with an elicitation ("held for approval; an approver will act; continue later") and an HMAC-sealed `requestState` that carries only the `hold_id`, bound to the principal. A retry with that `requestState` is a check-back (§5.5) and never runs anything. The durable hold stays the source of truth. MRTR is not the baseline because:
   1. **A state-only round fails:** the reference client paces state-only rounds at 250 ms (`REQUEST_STATE_ONLY_LEG_PACING_MS`, client 2.4.0) for at most 10 rounds, so it gives up after about 2.5 s (`q04` M-A1).
   2. **An impatient client user exhausts the rounds** without waiting for the approver (`q04` M-A3).
@@ -245,6 +246,50 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
   4. **Wrong channel:** the client's user is not necessarily the approver.
 - **What `inputResponses` can and can't do:** they are only a "check again" signal. A forged `{approved: true}` produced zero effects (`q04` M-A4, TM-30).
 - **Tampered or replayed `requestState`** is refused by the codec's HMAC and principal binding (`q04` M-A5 and M-A6, TM-33).
+
+#### 5.10 Uncertain runs: a dead-letter queue (board decision 2026-12-05)
+
+The board accepted that MCPack never re-runs an `uncertain` run by itself, and decided that uncertain runs are kept as a **dead-letter queue**. MCPack keeps enough that a deployment can re-run one, by explicit operator action, if it chooses to build a queue for that. The guarantee is: **at most once automatically; uncertain runs are kept as a dead-letter queue; re-runs only by explicit operator action.**
+
+**What counts as a dead letter.** A call hold whose latest run is `uncertain`: a handler timeout, a lost reply, a dead executing copy, or a run found by a hash-method switch. A **`failed` run is not a dead letter.** The upstream answered with an error, so the outcome is known and stored, and running the call again is a new business decision, which goes through a new call and a new approval. Its sealed request is deleted as before (§5.3).
+
+**Executions.** Every run of a hold is an execution, recorded in `Hold.executions`: an execution ID, an attempt number (1 for the first run), start time, deadline, outcome, and for an unknown outcome a coarse error class (`handler_timeout`, `lost_reply`, `copy_died` or `switch`; never upstream text). Each execution has its own budget reservation. The hold's status follows its latest execution. A late result (§5.4) settles its own execution, and changes the hold's status only if that execution is the latest.
+
+**What is kept, and for how long**
+- **The sealed request is kept while the hold is a dead letter**, together with the caller's principal and role as verified at hold time and the `requestDigest` salt, instead of being deleted when the run becomes uncertain (§5.3).
+- **For at most the dead-letter retention:** 7 days by default from when the latest execution became uncertain (`Hold.deadLetterUntil`), under the raw-data retention setting, which it can't exceed.
+- **It may outlive the plan, on purpose:** reading and settling stay possible for the whole retention. **Re-dispatch** re-checks the plan as §5.4 does, so it works only while the plan is approved and unexpired. A plan's spending power never outlives the plan, which is the lesson of F-5. After the plan expires, a dead letter can still be read and settled; running it again then means a new call, a new plan and a new approval.
+- **When the retention ends unsettled,** one batch deletes the sealed request and its salt and writes a `dead_letter` evidence record (`dead_letter.expired`). The hold stays `uncertain` as a tombstone, which can still be settled but not re-dispatched, until the later of the retention end and its plan's expiry plus the margin (§5.5). Its reservations stay charged (TM-16).
+- **Key rotation:** an old request key stays available until no dead letter sealed under it remains, settled or past its retention (§5.3). So a retired key may live up to the dead-letter retention after rotation.
+- **Hash-method or content-key switch:** dead letters survive it. They can still be read and settled, but not re-dispatched, because re-dispatch re-checks the content hash, which would need a retired key (ADR-004 decision 9). The idempotency key doesn't change (§5.4).
+- Dead letters are live state, carried in compaction snapshots with their execution history (ADR-001 §4.6).
+
+**The dead-letter view** (ADR-004 decision 10). The operator API lists and gets dead letters (`DeadLetterView`) with everything an external queue needs to re-run one: the canonical request and its digest salt, the caller's principal and role as verified at hold time, the plan, policy hash and tenant (in the hold statement, with its digest), the execution history, and the idempotency key (§5.4). The view is served only to the **dead-letter role**. The canonical request never appears in events: `hold.uncertain` is a notification with no request body (ADR-004 decision 11).
+
+**Operator actions** (`DeadLetterAction`). Each is a single explicit decision:
+- **(a) Settle as done,** with an optional opaque result reference, for example an upstream transaction ID. The execution becomes `settled_done` and its reservation is committed; if it is the latest, the hold becomes `completed`.
+- **(b) Settle as not done.** The execution becomes `settled_not_done` and its reservation is released (§4). Use it when the attempt had no effect of its own: it didn't happen, or a later attempt with the same idempotency key was deduplicated upstream onto it. If it is the latest, the hold becomes `not_done`.
+- **(c) Re-dispatch.** The gate runs the stored request once more, under a new execution ID and with the same idempotency key. It re-runs §5.4's checks 2 to 6: the stored request opens and matches; the caller-status hook, if configured; the plan approved and unexpired, under the same policy; the tool visible and in the plan; and room in the plan budget and rolling caps **for a new reservation**. The earlier uncertain execution keeps its own reservation until it is settled, so the budget never assumes the first attempt had no effect. A failed check refuses the action with its reason and leaves the hold `uncertain`; nothing runs. A hook error or timeout, or an unknown request-key ID, refuses the action the same way (`caller_check_unavailable`, `request_key_unavailable`). The batch that starts the run carries the same CAS and `notAfter` as §5.4 and writes the `dead_letter` and `authorized` evidence before dispatch. **It is never automatic:** no sweep, restart or retention end re-dispatches anything.
+
+**Rules for every action**
+- **The same rules as approvers** (§5.2), with the dead-letter role in place of the approver role: a verified operator, the caller's tenant, the dead-letter role, no self-action by default (the operator must not overlap the caller), and the current statement digest.
+- **One CAS on the hold and the named execution decides it.** The first action wins. A repeat of the same action by the same operator returns the current status. Any other later action gets `already_decided`, or `stale_execution` if it names an execution it may not act on.
+- **A re-dispatch must name the latest execution, and it must be `uncertain`.** A settle may also name an earlier uncertain execution; that settles that execution's reservation without changing the hold's status. A second re-dispatch needs the new execution to become uncertain and a new decision naming it: each re-dispatch is a separate, explicit operator decision.
+- **The action carries no request.** It names the hold (in the path), the execution and the statement digest; any other key, including arguments, is rejected. The run uses only the stored, sealed request, checked against the content hash (§5.3).
+- **Evidence.** Every action, accepted or refused, is a `dead_letter` record carrying the operator's pseudonymous key, the role and kind, the action, the execution IDs, the statement digest, and the optional result reference and attestation (`ApprovalEvidence`).
+- **The dead-letter role** is set in the rulebook, per tool or as a default, and may be the same as an approver role. With none, nobody can act on dead letters: they can only expire, and their history stays in evidence (fail closed).
+
+**Required tests (Phase 18)**
+- **RD-1** A run that times out → `uncertain`; the sealed request stays; the dead-letter view (dead-letter role) shows the request, the salt, the caller's principal and role, plan, policy hash, tenant and the execution history with its error class; the `hold.uncertain` event carries no request body.
+- **RD-2** Who can see and act: an approver without the dead-letter role, an operator from another tenant, and a caller's MCP token → `not_found` or 401. The caller acting as operator on their own dead letter → `self_approval`, unless the rulebook allows it.
+- **RD-3** Settle as done → the hold is `completed`, the reservation committed, the sealed request deleted; evidence names the operator and the result reference; the check-back returns the status.
+- **RD-4** Settle as not done → the reservation is released (plan usage and caps drop by the call's charge), the hold is `not_done`, and the check-back says so.
+- **RD-5** Re-dispatch → a new execution ID; the arguments the upstream sees are byte-identical to the stored canonical request; each of §5.4's checks 2 to 6 refuses it with its reason (plan expired, policy changed, tool not visible, hook false or failing, over limits), and then the hold stays `uncertain` and nothing runs.
+- **RD-6** **Budget across attempts:** a plan with room for one more call; the first run becomes uncertain (charged); a re-dispatch is refused with `over_limits` until the operator settles the first as not done; after any sequence of re-dispatches and settlements, total charges equal the executions not settled as not done, and never exceed the budget.
+- **RD-7** **No other request, no replay:** an action body with arguments or a request → rejected; a re-dispatch naming an earlier execution, or with a stale statement digest → `stale_execution` or `stale_statement`; two operators re-dispatching at once, through two copies → one new execution; the same operator repeating the action → the same status, no second run.
+- **RD-8** **Never automatic:** restarts, `kill -9`, sweeps, a switch and the end of retention never start a run; the upstream stub sees no call without an operator action.
+- **RD-9** **Retention:** after 7 days unsettled, the sealed request and salt are deleted (byte scan, as RA-9), the hold stays an `uncertain` tombstone that can still be settled, and a re-dispatch gets `request_deleted`; a rotated request key stays available until then.
+- **RD-10** **Switch:** after a content-key switch, an old dead letter can be read and settled, a re-dispatch is refused, and its idempotency key is unchanged.
 
 ### 5a. Argument parsing (requirement R-16)
 
@@ -293,7 +338,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
   - Test 2 (a needs-plan tool refuses calls without a plan; calls over the count or amount are denied or held): **shown on the main path only.** The hold path bypasses the plan checks (F-5).
   - Test 8 (approval rejected for a modified plan, another held call, after expiry, or a second time): **partly shown.** Only second use within one process and cross-principal use ran.
   - Test 10 (a restart doesn't restore spent budget **or used approvals**): **shown for budgets only.** Used approvals across a restart are untested (F-8).
-  - Tests H-1 to H-11, RA-1 to RA-10 and CB-1 to CB-4 (§5.8), AP-1 to AP-15 (§5.2) and the argument tests (§5a) are required in addition.
+  - Tests H-1 to H-11, RA-1 to RA-10 and CB-1 to CB-4 (§5.8), AP-1 to AP-15 (§5.2), RD-1 to RD-10 (§5.10) and the argument tests (§5a) are required in addition.
 - **Phase 18 builds run-on-approval** (§5.4), the sealed stored request (§5.3), the check-back (§5.5) and the approver rule (§5.2), with the approver API and hold events (ADR-004 decisions 10–12). The prototype has none of these; its approver is a local command with a shared token and no role or self-approval check.
 - `declare_intent` and gated tool schemas get `plan_handle` and `hold_id`. ADR-004 fixes the types.
 - Docs must say that a plan handle is a capability bound to the principal, and that the goal text is never trusted.
@@ -301,7 +346,8 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 ## Open decisions for the board (to accept ADR-003)
 
 **Decided by the board on 2026-12-05, and written into this ADR:**
-- **Run on approval** (§5.4): when a valid approval arrives, the gate runs the held call itself, at most once; an `uncertain` run is settled by an operator (open decision 10). The agent checks back with `hold_id` (§5.5); nothing the agent sends executes a held call.
+- **Run on approval** (§5.4): when a valid approval arrives, the gate runs the held call itself, at most once. The agent checks back with `hold_id` (§5.5); nothing the agent sends executes a held call.
+- **At most once automatically; uncertain runs are kept as a dead-letter queue; re-runs only by explicit operator action** (§5.10). This decides the previous open decision 10 (at most once): MCPack never re-runs an `uncertain` run by itself, keeps it with what an external queue needs, and runs it again only on an operator's explicit re-dispatch.
 - **Who may approve** (§5.2): the hold's `approverRole` is enforced, and self-approval is refused unless the rulebook allows it.
 - **The approval screen is built outside MCPack;** MCPack ships the approver API, hold events and a developer command-line approver (ADR-004 decisions 10–12).
 
@@ -323,4 +369,4 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 7. **Approver rule details** (§5.2): no role inheritance for approval (an explicit list instead), and a caller with the approver role may deny their own held call.
 8. **Q8 has one client** (Evidence on agent behavior). The A4 acceptance criteria ask for the plan-declaration test on at least 2 real clients. Run Q8 on Claude Desktop or Cursor before accepting this ADR, or accept it with Q8 on Claude Code only.
 9. **Tenant scoping for approvers** (§5.2 rule 2): an approver may decide only holds whose caller is in the approver's own tenant, unless the rulebook explicitly names the approver's role as a cross-tenant approver role. This is the CTO's default after QA's review of 2026-12-05; the board confirms it.
-10. **At most once** (§5.4; QA L10): the guarantee for a run on approval is **at most once**, not exactly once. An approved call starts at most one time; a run whose outcome is unknown (`uncertain`) stays charged and is settled by an operator, never re-run automatically. The board accepts this as the guarantee.
+10. **Dead-letter defaults** (§5.10): dead-letter retention 7 days under the raw-data setting; `failed` runs are not dead letters; re-dispatch only while the plan is approved and unexpired; no dead-letter role unless the rulebook names one (nobody can act on dead letters until then).
