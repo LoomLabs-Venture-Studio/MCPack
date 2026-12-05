@@ -84,6 +84,15 @@ export type IdentityResolver = (input: {
 /** Authorization contract: verified principal -> role. Configured, not coded, in the default implementation. */
 export type RoleMapping = (principal: Principal) => string | undefined;
 
+/**
+ * Optional caller-status hook (ADR-003 §5.4 check 3). A held call runs on approval without a fresh caller token, so a
+ * deployment can configure this to ask its identity system whether the caller is still active. The gate calls it before
+ * running a held call, with the principal as verified when the hold was created (never the approver), outside the write
+ * lock. `false`, a throw, or no answer before `signal` aborts at the configured timeout (default 5 s) refuses the run
+ * with 'caller_inactive' (fail closed), recorded as evidence. Not called on the direct call path, where the token is verified.
+ */
+export type CallerStatusCheck = (principal: Principal, signal: AbortSignal) => Promise<boolean>;
+
 // ── Decisions ────────────────────────────────────────────────────────────────
 
 export type Outcome = 'allow' | 'deny' | 'hold';
@@ -208,7 +217,7 @@ export type PlanResult =
 export type HoldStatus = 'pending' | 'approved' | 'executing' | 'completed' | 'failed' | 'uncertain' | 'refused' | 'denied' | 'expired' | 'closed';
 
 /** Why an approved call did not run (ADR-003 §5.4). */
-export type HoldRefusal = 'plan_expired' | 'policy_changed' | 'tool_not_available' | 'over_limits' | 'request_unreadable';
+export type HoldRefusal = 'request_unreadable' | 'caller_inactive' | 'plan_expired' | 'policy_changed' | 'tool_not_available' | 'over_limits';
 
 export interface Hold {
   readonly id: string;

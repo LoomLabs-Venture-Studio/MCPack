@@ -18,7 +18,7 @@
 
 | Contract | Purpose | Implemented by |
 |---|---|---|
-| `Principal`, `VerifiedToken`, `IdentityResolver`, `RoleMapping` | The verified caller, and the authorization contract from token to role (D6) | Core maps the token; adapters verify it (OIDC/JWKS) |
+| `Principal`, `VerifiedToken`, `IdentityResolver`, `RoleMapping`, `CallerStatusCheck` | The verified caller, the authorization contract from token to role (D6), and an optional check that a held call's caller is still active | Core maps the token; adapters verify it (OIDC/JWKS) and may supply the status check |
 | `RiskEngine`, `Decision`, `CallContext`, `PlanContext`, `RuleHit` | Scoring adapter interface and the decision type | Core ships a rule-only reference engine; adapters ship real engines |
 | `CallToolArguments` | Arguments of `call_tool`, part of the standard surface (ADR-002 §1) | Core |
 | `PlanRequest`, `Plan`, `PlanResult`, `Hold`, `HoldStatus`, `HoldRefusal`, `ApprovalGrant`, `HeldResult`, `HoldStatusResult`, `ApprovalQueue` | Plans, holds, single-use approvals, run on approval and the agent's check-back (ADR-003 §5) | Core |
@@ -35,6 +35,7 @@
    - It never carries the raw token. Extra claims appear only when the deployment allowlists them.
    - MCPack only maps a `VerifiedToken` to a `Principal`. Verification is the adapter's job, and issuing identity is nobody's job inside MCPack.
    - The same `IdentityResolver` verifies callers and approvers. Its `endpoint` input names the listener (the MCP endpoint or the approver API, decision 10), so the resolver checks the audience that belongs to it.
+   - **`CallerStatusCheck`** (2026-12-05) is an optional third identity hook. A held call runs on approval without a fresh caller token, so a deployment can supply this check against its identity system. When configured, the run on approval calls it first, with the caller's principal as verified when the hold was created, and fails closed: `false`, a throw or a timeout refuses the run with `caller_inactive`, recorded as evidence (ADR-003 §5.4 check 3). When it isn't configured, the residual risk in ADR-003 §5.4 stays, bounded by the hold's expiry.
 2. **`VerifiedToken` mirrors the SDK's `AuthInfo`.** An `OAuthTokenVerifier` written for SDK 2.x plugs in unchanged. The issuer, subject, `act` and tenant claims travel in `extra`, as in the spike's `JwksVerifier` (`q02`).
 3. **The engine never has the last word on safety.**
    - Core runs hard rules and plan checks before the engine.
@@ -58,7 +59,7 @@
    - `Hold.planId` is the plan the hold belongs to. The run on approval re-checks that plan and charges only it; nothing the agent sends picks the plan or starts the run (ADR-003 §5.4, F-5).
    - `Hold.approverRole` is set when the hold is created. A call that would have no approver role is denied, not held.
    - **The stored request.** The canonical request a hold will run is stored as a `SealedBlob` (AES-256-GCM under the deployment request key, `aes256gcm:<keyId>:…`), bound to the hold by its associated data, checked against `contentHash` before use, and deleted when the hold is final. A stored result is sealed the same way and kept for the result retention period (ADR-003 §5.3–§5.5). Where they live in the `StateStore` is internal to core.
-   - **`HoldStatus`** follows ADR-003 §5: a hold leaves `pending` exactly once, by CAS, which is what makes the run happen at most once across copies. `HoldRefusal` names why an approved call didn't run.
+   - **`HoldStatus`** follows ADR-003 §5: a hold leaves `pending` exactly once, by CAS, which is what makes the run happen at most once across copies. `HoldRefusal` names why an approved call didn't run, including `caller_inactive` from the optional caller-status hook (decision 1).
    - Hold expiry is capped at the plan's expiry.
    - **`ApprovalGrant`** is bound to approver, principal, hold, keyed content hash, plan and policy. It is recorded and used up in the same batch that starts the run or refuses it, so it has no separate expiry and can't be used again, across restarts and copies.
    - **`HeldResult` and `HoldStatusResult`** are what the agent sees: held, or approved and running, with `expires_at`; then the stored result, or a fixed status text. A check-back never runs anything.
@@ -234,6 +235,15 @@ export type IdentityResolver = (input: {
 /** Authorization contract: verified principal -> role. Configured, not coded, in the default implementation. */
 export type RoleMapping = (principal: Principal) => string | undefined;
 
+/**
+ * Optional caller-status hook (ADR-003 §5.4 check 3). A held call runs on approval without a fresh caller token, so a
+ * deployment can configure this to ask its identity system whether the caller is still active. The gate calls it before
+ * running a held call, with the principal as verified when the hold was created (never the approver), outside the write
+ * lock. `false`, a throw, or no answer before `signal` aborts at the configured timeout (default 5 s) refuses the run
+ * with 'caller_inactive' (fail closed), recorded as evidence. Not called on the direct call path, where the token is verified.
+ */
+export type CallerStatusCheck = (principal: Principal, signal: AbortSignal) => Promise<boolean>;
+
 // ── Decisions ────────────────────────────────────────────────────────────────
 
 export type Outcome = 'allow' | 'deny' | 'hold';
@@ -358,7 +368,7 @@ export type PlanResult =
 export type HoldStatus = 'pending' | 'approved' | 'executing' | 'completed' | 'failed' | 'uncertain' | 'refused' | 'denied' | 'expired' | 'closed';
 
 /** Why an approved call did not run (ADR-003 §5.4). */
-export type HoldRefusal = 'plan_expired' | 'policy_changed' | 'tool_not_available' | 'over_limits' | 'request_unreadable';
+export type HoldRefusal = 'request_unreadable' | 'caller_inactive' | 'plan_expired' | 'policy_changed' | 'tool_not_available' | 'over_limits';
 
 export interface Hold {
   readonly id: string;
@@ -698,3 +708,4 @@ export interface StateStore {
 8. **Developer approver with a static principal** (decision 10): allowed on loopback, only when explicitly enabled, never for an HTTP deployment in enforce mode. On a machine where the agent runs commands as the same user, it gives no protection against the agent approving its own holds (TM-64).
 9. **Size caps and retention:** attestation 4 KiB; held request and result 8 KiB each; results kept 24 h (ADR-003 open decision 5).
 10. **`StateStore.sharing` replaces `shared`** (decision 8).
+11. **Optional `CallerStatusCheck`** (decision 1): fail closed when configured, default timeout 5 s; when not configured, the residual risk is documented (ADR-003 open decision 6).

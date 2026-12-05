@@ -105,6 +105,7 @@ The approval grant is bound to the approver, the principal, the hold, the plan, 
 - **AP-11** Approval after the hold expired → `expired`; nothing runs.
 - **AP-12** A static approver principal is refused unless the developer approver is explicitly enabled, and always for an HTTP deployment in enforce mode.
 - **AP-13** A caller with the approver role denies their own held call → accepted.
+- **AP-14** An approval of a hold whose caller the hook reports inactive → the approver API answers `ok: true`, `status: 'refused'`, `refusal: 'caller_inactive'`; a `hold.completed` event follows.
 
 #### 5.3 The stored request
 
@@ -123,14 +124,21 @@ To run the call later, the gate must keep the exact canonical request. Until 202
 When an approver approves a pending call hold (ADR-004 decision 10), the gate checks and starts the call in **one CAS batch**. It checks, in order:
 
 1. The hold is `pending` and not expired. A hold leaves `pending` only once, so this CAS makes the run happen at most once, across copies too.
-2. The plan the hold belongs to (`hold.planId`) exists, is `approved` and isn't expired, and its policy hash equals both the hold's and the current rulebook's.
-3. The tool is still visible to the role that `RoleMapping` gives the stored principal under the current configuration, and it is in the plan.
-4. The stored request opens and matches the content hash (§5.3).
-5. The plan budget and the per-principal rolling caps have room. The charge goes to **the hold's own plan**, never to another plan, and is reserved in this batch, so it happens once.
+2. The stored request opens and matches the content hash (§5.3). It gives the caller's principal and role as verified when the hold was created.
+3. **The caller is still active,** if the deployment configured a caller-status hook (`CallerStatusCheck`, ADR-004 decision 1; added 2026-12-05). The gate asks it about the principal from check 2, never about the approver.
+   - `true`: continue.
+   - `false`: refused with `caller_inactive`; evidence records `caller.inactive`.
+   - The hook throws, or doesn't answer within its timeout (default 5 s): **fail closed**, refused with `caller_inactive`; evidence records `caller.check_failed`, so the record shows the check failed rather than answered no.
+   - No hook configured: this check is skipped, and the residual risk in the case table applies.
+4. The plan the hold belongs to (`hold.planId`) exists, is `approved` and isn't expired, and its policy hash equals both the hold's and the current rulebook's.
+5. The tool is still visible to the role that `RoleMapping` gives the stored principal under the current configuration, and it is in the plan.
+6. The plan budget and the per-principal rolling caps have room. The charge goes to **the hold's own plan**, never to another plan, and is reserved in this batch, so it happens once.
+
+**Where checks 2 and 3 run.** The gate opens the stored request and calls the hook just before the batch, outside the write lock, because the hook may wait on the network and the lock is never held across a network wait (ADR-001 §4.7). The batch's CAS on the hold's version then makes sure nothing changed while the hook ran; on a conflict the gate starts again from check 1. Plan holds don't call the hook: approving a plan runs nothing, and every later call under the plan is verified as usual.
 
 **If every check passes,** the batch records the approval grant, moves the hold to `executing` with an execution ID and a deadline (the handler timeout plus a margin), reserves the budget, and writes the `approval` and `authorized` evidence records and a `hold.decided` event. **The evidence is durable before the upstream sees the call.** The gate then dispatches the call with its own upstream credentials.
 
-**If check 1 fails,** the decision itself is refused (`expired` or `already_decided`, §5.2) and nothing is recorded as a grant; an expired hold moves to `expired`. **If any of checks 2 to 5 fails,** the batch records the approval, moves the hold to `refused` with a fixed reason (`plan_expired`, `policy_changed`, `tool_not_available`, `over_limits` or `request_unreadable`), deletes the stored request, and writes the evidence and a `hold.completed` event. Nothing runs. The approver API answers with the reason.
+**If check 1 fails,** the decision itself is refused (`expired` or `already_decided`, §5.2) and nothing is recorded as a grant; an expired hold moves to `expired`. **If any of checks 2 to 6 fails,** the batch records the approval, moves the hold to `refused` with a fixed reason (`request_unreadable`, `caller_inactive`, `plan_expired`, `policy_changed`, `tool_not_available` or `over_limits`), deletes the stored request, and writes the evidence and a `hold.completed` event. Nothing runs. The approver API answers with the reason.
 
 **After the call:**
 - **A result came back,** whether a success or a tool error result. One batch stores it, sealed like the request and capped at `heldResultBytes` (8 KiB; a longer result is stored cut short, marked `truncated`, with its full length). The same batch moves the hold to `completed`, or `failed` for a tool error result; commits the reservation as for a direct call (§4); deletes the stored request; and writes the `completed` evidence and a `hold.completed` event.
@@ -146,7 +154,8 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 | The upstream fails or times out during the run | A tool error result: `failed`, with the result stored. A timeout or lost reply: `uncertain`, still charged, never re-run automatically |
 | Budgets | Reserved once, in the batch that starts the run. The reservation then follows the direct-call rules (§4) |
 | Whose authority the call runs under | The original caller's: their principal, role, plan and budgets, as verified when the hold was created. The approver is recorded next to them in evidence and never becomes the caller |
-| Whether the caller's credentials are needed at approval time | No. MCPack never forwards a caller's token upstream (TM-02), so the run uses the gate's own upstream credentials, like every call. The caller's token may have expired by then. Residual risk: a caller whose access was revoked after the hold was created can still have the call run if it is approved before the hold expires (threat model §4) |
+| Whether the caller's credentials are needed at approval time | No. MCPack never forwards a caller's token upstream (TM-02), so the run uses the gate's own upstream credentials, like every call. The caller's token may have expired by then. Whether the caller is still active is the caller-status hook's job (check 3), not the token's |
+| The caller's access was revoked between the hold and the approval | **With a caller-status hook:** `refused` with `caller_inactive`; nothing runs and nothing is charged. If the hook errors or times out, the same refusal (fail closed), with the failure recorded. **Without one:** the call runs if it is approved before the hold expires. That residual risk is bounded by the hold's expiry, never later than the plan's, and approvers can deny (threat model §4) |
 | Several copies | Any copy can run the call; the CAS on the hold lets exactly one start it (ADR-001 §4.7) |
 
 #### 5.5 The agent's check-back
@@ -164,7 +173,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
   | `uncertain` | `HoldStatusResult`: the outcome is unknown, and MCPack won't run the call again by itself |
   | `denied` | `HoldStatusResult`: not approved |
   | `expired`, `closed` | `HoldStatusResult`: expired; call the tool again to ask for a new approval |
-  | `refused` | `HoldStatusResult` with the plan recovery hint for its reason (§1), or the generic refusal for `tool_not_available` and `request_unreadable` |
+  | `refused` | `HoldStatusResult` with the plan recovery hint for its reason (§1), or the generic refusal for `tool_not_available`, `request_unreadable` and `caller_inactive` |
 
 - **Safe against replay.** A check-back only reads state. Repeating it, replaying it, or sending it through another copy changes nothing.
 - **Result retention.** A stored result is kept for a retention period (default 24 h, under the raw-data retention setting), then deleted. After that, a check-back returns only the status (`HoldStatusResult` with `completed` or `failed`).
@@ -190,6 +199,10 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 - **H-5** A hold's expiry is capped at its plan's expiry. Approval after the hold expired → `expired`; nothing runs.
 - **H-6** After a run, restart (cleanly and after `kill -9`), then approve again and check back: nothing runs a second time, and the check-back returns the stored result. This is ADR-001 T-R1; QA found no test today (F-8).
 - **H-7** A check-back with modified arguments, or with another hold's ID → refused like an unknown hold; nothing runs.
+- **H-8** Caller-status hook returns `false` → `refused` (`caller_inactive`); nothing runs and nothing is charged; evidence has `caller.inactive`; the check-back returns the generic refusal.
+- **H-9** The hook throws, or doesn't answer within its timeout → `refused` (`caller_inactive`), fail closed; evidence has `caller.check_failed`; nothing runs.
+- **H-10** The hook is called with the caller's principal from the stored request, never the approver's, and never while the write lock is held. A hold changed by another copy while the hook ran → the batch conflicts and the gate starts again from check 1 (one run at most).
+- **H-11** No hook configured → the call runs on approval with the caller's token long expired (as RA-8); the residual risk is documented, not tested away.
 - **RA-1** Exactly once: two approvers approving the same hold through two copies, with 100 concurrent check-backs → one upstream effect, one `executing` transition.
 - **RA-2** Upstream timeout during the run → `uncertain`, still charged, never re-run; the check-back says so.
 - **RA-3** Upstream tool error → `failed`; the check-back returns the stored error result.
@@ -287,6 +300,6 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 3. **Plan hint in schemas** (§6): advertise `plan_handle` in the schemas `search_tools` returns. With the hint, agents declared a plan up front 10 of 10 times.
 4. **MRTR is optional, not the baseline,** for holds (§5).
 5. **Defaults for stored data** (§5.3, §5.5): held requests and results capped at 8 KiB each; results kept 24 h; compaction at least daily while deleted sealed data remains.
-6. **Revoked callers** (§5.4): a held call runs on approval without a fresh caller token, so a caller revoked after the hold was created isn't detected. Accept this, bounded by the hold's expiry and by approvers' ability to deny, or require a revocation-check hook in Phase 18.
+6. **Revoked callers** (§5.4): accept an **optional caller-status hook** (`CallerStatusCheck`, ADR-004 decision 1). When a deployment configures it, the run on approval checks it first and fails closed: an inactive caller, an error or a timeout (default 5 s) refuses the run with `caller_inactive`, recorded as evidence. When a deployment doesn't configure it, a residual risk remains and is documented: a caller revoked after the hold was created can still have the call run if it is approved before the hold expires, bounded by the hold's expiry (never later than the plan's) and by approvers' ability to deny.
 7. **Approver rule details** (§5.2): no role inheritance for approval (an explicit list instead), and a caller with the approver role may deny their own held call.
 8. **Q8 has one client** (Evidence on agent behavior). The A4 acceptance criteria ask for the plan-declaration test on at least 2 real clients. Run Q8 on Claude Desktop or Cursor before accepting this ADR, or accept it with Q8 on Claude Code only.
