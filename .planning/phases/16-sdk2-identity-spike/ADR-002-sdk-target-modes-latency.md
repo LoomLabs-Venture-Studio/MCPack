@@ -1,10 +1,10 @@
 # ADR-002: SDK target, deployment modes and latency budget
 
-**Status:** Proposed (the board accepts). Revised 2026-12-01 after the QA review (F-2, F-4, F-7, F-11, F-15, L-7, L-8, L-9). Accepting §1 is a **board decision to change D4's pass basis**. The open decisions are listed in §4.
-**Date:** 2026-12-01
+**Status:** Proposed (the board accepts). Revised 2026-12-01 after the QA review (F-2, F-4, F-7, F-11, F-15, L-7, L-8, L-9). Revised 2026-12-05 with the board's Claude Desktop and Cursor runs and the board's decisions that day: D4's outcome (bar not met, option (a)), `call_tool` in the standard surface, and several server copies (§2, §3). D4's pass basis was not changed. The open decisions are listed in §4.
+**Date:** 2026-12-01, revised 2026-12-05
 **Phase:** 16, SDK 2.x and identity spike (questions 3, 5, 6, 7 and 10)
-**Confirms or changes:** D4 (approved 2026-11-30, provisional) and D5 (open). Records the latency budget.
-**Threat model:** `16-THREAT-MODEL.md`, R-11 (`call_tool`), TM-47 (flush semantics), TM-50 and TM-51 (client behavior)
+**Confirms or changes:** D4 (approved 2026-11-30, provisional; outcome decided 2026-12-05: bar not met, option (a)) and D5 (open). Records the latency budget.
+**Threat model:** `16-THREAT-MODEL.md`, R-11 and TM-21 (`call_tool`), TM-47 (flush semantics), TM-50 and TM-51 (client behavior), TM-57 (several copies and latency)
 **Evidence:** `16-SPIKE-REPORT.md` §2.3, §2.5–§2.7 and §2.10; `spike/results/claude-code-d4.jsonl`, `board-desktop-d4.jsonl`, `board-cursor-d4.jsonl`, `smoke-gate.json`, `q03-*`, `q06-*`, `q07-*`, `q10-latency.json`
 
 ## 1. D4: which SDK and protocol to target
@@ -191,8 +191,16 @@ The durable term hits its ceiling (2 fsync units) because the prototype measured
 
 ## 4. Open decisions for the board (to accept ADR-002)
 
-1. ~~**D4's pass basis**~~ **Decided 2026-12-05** (§1): the basis stays as approved; the bar is not met. The proposal to change the basis is withdrawn.
-2. ~~**Option (a)**~~ **Decided 2026-12-05** (§1): ship v2 on SDK 2.x, serving both eras, with v1.1.x available as a fallback. **Still open:** how long v1.1.x stays in maintenance.
+**Decided by the board on 2026-12-05, and written into this ADR:**
+- **D4's outcome** (§1): the bar is not met, and D4's pass basis stays as approved. The proposal to change the basis is withdrawn.
+- **Option (a)** (§1): ship v2 on SDK 2.x, serving both eras, with v1.1.x available as a fallback.
+- **`call_tool` is part of the standard surface** (§1): `search_tools`, `declare_intent` and `call_tool` for every caller.
+- **Several server copies** must work (§2; ADR-001 §4.7).
+
+**Still open:**
+
+1. **How long v1.1.x stays in maintenance** (security fixes only).
+2. **Claude Desktop over HTTP:** whether to test a custom connector through a public HTTPS test deployment. The test server runs with a static principal, so exposing it needs the board's decision.
 3. **Node floor:** Node 20 or later for SDK 2.x, or Node 22.13 or later if ADR-001's lock decision is taken.
 4. **Latency budget:** accept 1 ms + 2 × fsync_p99 as the Phase 18 and 19 CI target, knowing the prototype misses it at N=32. Only if the design changes in §3 can't close the gap does a looser budget become a separate board decision. With several copies, the budget applies with at most one other busy copy (§3, ADR-001 T-M9).
 5. **D5:** build mode first, wrap mode re-implemented as an in-process proxy.

@@ -1,6 +1,6 @@
 # Phase 16 spike report: SDK 2.x and identity
 
-**Status:** Complete except three runs that need real clients and weren't done: Q8 on a second client, OAuth renewal, and MRTR. The board ran Claude Desktop and Cursor for D4 on 2026-12-05 (§2.5). The status of each item is in §4. Revised 2026-12-01 after the QA review; §5 maps every finding to where it is addressed.
+**Status:** Complete except three runs that need real clients and weren't done: Q8 on a second client, OAuth renewal, and MRTR. The board ran Claude Desktop and Cursor for D4 on 2026-12-05 (§2.5). The status of each item is in §4. Revised 2026-12-01 after the QA review; §5 maps every finding to where it is addressed. Revised 2026-12-05 with the board's runs; §6 maps the board's decisions of that day to where they are written.
 **Dates:** 2026-11-30 to 2026-12-01; board runs 2026-12-05
 **Branch:** `spike/phase-16`, from `planning/v2-roadmap`
 **Harness:** GSD `/gsd-spike`. Per the CTO brief, the outputs live in this phase folder instead of `.planning/spikes/`, and commits use `docs(16)` and `spike(16)`. The roadmap's 11 questions served as the spike decomposition. No milestone was regenerated.
@@ -24,7 +24,7 @@
 | 8 | Do agents call `declare_intent` and retry? | **As pre-registered, Claude Code fails:** 0 of 1 on the pre-registered surface (it can't call unlisted tools), and 0 of 10 by definition with the plan hint, because it declared up front every time. **Labelled re-run** (`call_tool` surface, no hint): 10 of 10 (refusal → declare → retry, 2 calls, 1 effect each). **Second client: not run** (the board's 2026-12-05 session covered D4 only). | High for Claude Code; Q8 needs 2 clients and has 1 | `results/claude-code-q8*.jsonl` |
 | 9 | Plan binding with concurrent plans | **An explicit `plan_handle` argument on each gated call, bound to the principal.** One active plan per principal misattributes calls or widens the plan. | High (runtime test) | `q09-plan-binding.ts` |
 | 10 | Latency budget | v1.1 baseline W1 p99: 0.047 ms at N=1, 2.13 ms at N=32. The gate CPU path adds +0.016 / +0.23 ms (**passes**). The durable path (one shared journal, `F_FULLFSYNC` p99 5.94 ms) adds +27.8 ms at N=32, **missing** the pre-registered 13.9 ms line; deferring completion records gets +17.4 ms. **Proposed budget: 1 ms + 2 × fsync_p99** (12.9 ms here), and Phases 18 and 19 must make design changes to meet it. | High for this machine. The SDK 2.x variants ran on the 2025-era path (F-7). Deferred completion as prototyped breaks the chain (F-4). Linux not measured. | `bench/latency-bench.ts`, `results/q10-latency*.json`, `q10-durability.json` |
-| 11 | Threat model | Written before ADR-003 and ADR-004. After the QA review: 44 threats, of which **17 are tested**, 6 partial, 9 contradicted by QA repros, 4 code references only and 8 design. 18 requirements. | Medium (design review; labels corrected after QA) | `16-THREAT-MODEL.md` |
+| 11 | Threat model | Written before ADR-003 and ADR-004. After the QA review and the 2026-12-05 revision: 58 threats, of which **16 are tested**, 8 partial, 9 contradicted by QA repros, 4 code references only and 21 design or out of scope. 27 requirements. | Medium (design review; labels corrected after QA) | `16-THREAT-MODEL.md` |
 
 ### Headline findings
 
@@ -150,7 +150,7 @@ The factory ran 16 times for about 10 client sessions, because each request buil
   - DCR; CIMD-style URL client IDs accepted only with loopback redirects, never fetched
   - PKCE S256, `iss` in the response, 120 s ES256 tokens, rotating refresh tokens with reuse detection
   - The SDK 2.4.0 client renews without a second sign-in (`results/q05-oauth-renewal-sdk.json`, with a 5 s token for speed).
-  - Real clients: awaiting the board's run (runbook §3).
+  - Real clients: not run. The board's 2026-12-05 session covered D4 only (§4).
 
 **Observed: Claude Desktop 18.35363.2 and Cursor 3.33.23, run by the board on 2026-12-05** (`results/board-desktop-d4.jsonl`, `results/board-cursor-d4.jsonl`; scored from the server log by `clients/board-helper.ts`; model Sonnet in both, picked in the client's menu, exact version not logged):
 
@@ -321,14 +321,14 @@ The proposed budget, by the pre-registered rule, is **1 ms + 2 × fsync_p99** (1
 
 ### 2.11 Q11: threat model
 
-`16-THREAT-MODEL.md` covers assets, actors, trust boundaries, 44 threats with mitigations, requirements R-1 to R-18 for the ADRs, and the residual risks.
+`16-THREAT-MODEL.md` covers assets, actors, trust boundaries, 58 threats with mitigations, requirements R-1 to R-27 for the ADRs, and the residual risks.
 
-**The QA review found the original "30 tested" overstated (F-9).** After relabelling:
-- 17 tested
-- 6 partial
+**The QA review found the original "30 tested" overstated (F-9).** After relabelling, the hash-agility row (2026-12-04) and the 2026-12-05 revision:
+- 16 tested (TM-21 moved to partial when its mitigation grew to cover the role check on `call_tool`'s inner name)
+- 8 partial
 - 9 contradicted by QA repros: the lock, short writes, mid-file corruption, used approvals, hold release, journal size, and unkeyed hashes
 - 4 code references only
-- 8 design or out of scope
+- 21 design or out of scope, including the 12 rows added on 2026-12-05 for several copies, run on approval, the approver API, events and attestation
 
 The ADRs now state the correct design and the test Phases 17–19 must pass for each contradicted entry.
 
@@ -412,3 +412,22 @@ QA's verdict: **pass with issues.** The data is honest and reproduces, but sever
 | L-13 Plan hold approved after plan expiry; no reconcile path or handler timeout | ADR-003 §5; TM-14 |
 | L-14 Personal data in logs and evidence | ADR-001 §4.4; ADR-004 `EvidenceRecord.principalKey`; TM-43. The test server's fixture log stays local and uncommitted |
 | L-15 Per-run lines lack the server SDK version and OS | Report §3 |
+
+## 6. Board decisions (2026-12-05) and where they are written
+
+The board ran Claude Desktop and Cursor on 2026-12-05 (§2.5) and decided the following the same day. This revision writes them into the ADRs; it changes documents and the contracts file, not results.
+
+| Decision | Where it is written |
+|---|---|
+| **D4 outcome:** the bar is not met, because only Claude Code speaks 2026-07-28. Option (a): ship v2 on SDK 2.x, keep v1.1.x available as a fallback | ADR-002 §1 and §4; §2.5 above; thresholds notes 1–2 |
+| **`call_tool` is part of the standard surface,** because the clients only call listed tools. Gated exactly like a direct call; the inner name gets the role check and the opaque `Unknown tool` denial | ADR-002 §1 (tests CT-1 to CT-4); ADR-004 decisions 4–5 and `CallToolArguments`; TM-21, TM-51, R-11; thresholds note 3 |
+| **Several server copies** of one deployment must work, sharing plans, holds, approvals, budgets, grants, rolling caps and the evidence chain. Revises D8 | ADR-001 §4.7 (options, recommendation, open for confirmation), §4.2–§4.6, §5, T-M1 to T-M9; ADR-002 §2–§3; ADR-004 decisions 8–9 and `StateStore`; TM-46, TM-55 to TM-57, R-12, R-20 |
+| **Identity for 2025-era clients** documented | ADR-001 §1a; TM-58, R-21 |
+| **Approvals: run on approval,** with a sealed stored request, exactly once, evidence before the run; the agent checks back with `hold_id`, which never executes | ADR-003 §5.1, §5.3–§5.8; ADR-004 decision 6, `HeldResult`, `HoldStatusResult`, `HoldStatus`, `SealedBlob`; ADR-001 §4.4–§4.6, §5, T-R1; TM-31, TM-32, TM-38, TM-59 to TM-61, R-22 to R-24; thresholds note 4 |
+| **Approvals: who may approve.** The hold's approver role enforced; no self-approval by default | ADR-003 §5.2 (rule AR, tests AP-1 to AP-13); TM-34, TM-63, R-25 |
+| **Approvals: approver API, hold events, attestation.** The approval screen is built outside MCPack; MCPack ships the API, events, an opaque attestation field and a developer command-line approver | ADR-004 decisions 10–12 and their contracts; TM-35, TM-62, TM-64 to TM-67, R-25 to R-27 |
+
+**Not settled by this revision:**
+- Q8 still has one client (§4); the A4 acceptance criteria ask for two.
+- OAuth renewal and MRTR on real clients were not run.
+- The several-copies design waits on a latency measurement (ADR-001 T-M9) and the board's confirmation (ADR-001 §8 decision 5).

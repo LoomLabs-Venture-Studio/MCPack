@@ -1,10 +1,10 @@
 # ADR-001: Session identity and state
 
-**Status:** Proposed. The board accepts. Revised 2026-12-01 after the QA review; see "Revision" at the end.
-**Date:** 2026-12-01
+**Status:** Proposed. The board accepts. Revised 2026-12-01 after the QA review, and 2026-12-05 to write in the board's decisions of that day: several server copies of one deployment (which revises D8), identity for 2025-era clients, and the sealed stored requests that run on approval needs. See "Revision" at the end; the open decisions are in §8.
+**Date:** 2026-12-01, revised 2026-12-05
 **Phase:** 16, SDK 2.x and identity spike
 **Depends on:** D6 (MCPack verifies callers, never issues identity) and D8 (one process, a `StateStore` interface, a durable file store, a single-writer lock, recovery before accepting calls), both approved 2026-11-30. The board revised D8 on 2026-12-05: a deployment must work when the client starts several copies of the server (§4.7).
-**Threat model:** `16-THREAT-MODEL.md`, requirements R-1, R-2, R-3, R-8, R-12, R-13, R-14, R-17, R-18, R-19.
+**Threat model:** `16-THREAT-MODEL.md`, requirements R-1, R-2, R-3, R-8, R-12, R-13, R-14, R-17, R-18, R-19, R-20, R-21, R-23.
 **Evidence:**
 - `16-SPIKE-REPORT.md`, questions 1, 2, 3, 9 and 10
 - `spike/results/q01-*`, `q02-*`, `q03-*` and `q09-*`
@@ -151,7 +151,7 @@ Rules for every handle:
 
 #### 4.4 Journal write path
 
-- **Framing.** Each group commit writes one **batch** = a header (magic, format version, epoch, first sequence number, record count, payload length, CRC32C of the payload) followed by the records.
+- **Framing.** Each group commit writes one **batch** = a header (magic, format version, writer number, first sequence number, record count, payload length, CRC32C of the payload) followed by the records. The writer number is the `epoch` field of `RecoveryReport` (§4.3).
   - Records carry a sequence number.
   - Limits: 16 KiB per record and 4 MiB per batch.
   - A batch is valid only as a whole.
@@ -175,7 +175,7 @@ Rules for every handle:
 #### 4.5 Recovery before accepting calls
 
 - **Streaming read.** The journal is read batch by batch, never with a whole-file read, so files above 2 GiB reopen (F-6).
-- **Validation.** Every batch is checked for CRC, sequence continuity, epoch order and duplicate JSON keys in records. A record with duplicate keys can only come from tampering, and it stops startup.
+- **Validation.** Every batch is checked for CRC, sequence continuity, chain continuity and duplicate JSON keys in records. A record with duplicate keys can only come from tampering, and it stops startup.
 - **Definition of a torn tail** (F-3). Group commits are serialized: batch N+1 is written only after batch N's `fsync` returned. That holds across copies too, because the write lock is held through `fsync`. So a crash or power loss can leave at most **one** incomplete or damaged batch, at the end. The bytes from the first invalid batch to the end of the file are a torn tail only if both of these hold:
   1. no valid batch with a higher sequence number appears anywhere after it, and
   2. their length is at most one maximum batch (4 MiB).
@@ -193,7 +193,7 @@ Rules for every handle:
   - a tail longer than one batch
   - a non-empty file whose first batch is invalid (for example after a CRLF conversion)
   - a sequence gap
-  - an epoch regression
+  - a repeated sequence number or a chain fork, which means two writers that weren't serialised (§4.3)
   - a recovered head behind the last checkpoint the sink acknowledged
 
   Startup stops with a specific error, and the file is left untouched. The operator restores from backup, or uses an offline tool to accept the truncation, and that tool records the decision as a `gap` record. The QA repro of mid-file corruption must be impossible: it refunded 36,000 against a 20,000 cap and used one approval twice.
@@ -353,6 +353,12 @@ On 2026-12-05 the board decided that a deployment must work when the client star
 
 ### 8. Open decisions for the board (to accept ADR-001)
 
+**Decided by the board on 2026-12-05, and written into this ADR:**
+- A deployment must work when the client starts several copies of the server, with plans, holds, approvals, budgets, single-use grants, rolling caps and the evidence chain shared and correct across copies. This revises D8 (§4.7).
+- An approved hold runs on approval, which needs the sealed stored request and the request key (§4.4, §5; ADR-003 §5.3).
+
+**Still open:**
+
 1. **Lock mechanism.** Accept Node's built-in `node:sqlite` as the OS-lock provider for the write, presence and duty locks (§4.3, §4.7). That sets the durable store's floor at **Node 22.13**; Node 20 reached end of life on 2026-04-30, and ADR-002 proposed Node 20 or later.
    - The alternative is a small native addon in an optional package. That keeps core at zero npm dependencies only if the file store moves to that package. It becomes necessary if T-M9 shows that `node:sqlite`'s sleep-and-retry wait is too slow for a lock taken per batch.
 2. **Network filesystems unsupported** for the journal, refused where detectable.
@@ -398,3 +404,11 @@ On 2026-12-05 the board decided that a deployment must work when the client star
 - **§6 and §7** name the prototype defects and the required tests, including used approvals across a restart (F-8).
 - **Corrections:** handle entropy (L-5), fsync figures (L-6), durability wording (L-11).
 - **§8** lists the open decisions for the board.
+
+## Revision (2026-12-05, the board's decisions)
+
+- **§4.7 (new)** designs several copies of one deployment, which the board required on 2026-12-05 after Claude Desktop was seen starting at least two copies. It recommends a shared journal with the OS write lock taken per batch, keeps thin relays to one local gate as the fallback, and rejects state per copy. Open for board confirmation (§8 decision 5).
+- **§4.2–§4.6** follow from it: the memory store is tests-only in enforce mode; the lock is taken per batch and held through `fsync`; sequence continuity and the chain replace the epoch as the fence; recovery also runs at each lock acquisition; compaction runs under the write lock and copies reload.
+- **§1a (new)** records what identity holds for 2025-era clients.
+- **§4.4, §5** add the sealed stored requests and results that run on approval needs, the request key and the webhook key, and make the `requestState` key deployment-wide.
+- **§6, §7** add the lifetime-lock defect seen in the board runs and tests T-M1 to T-M9; T-L1, T-L4 and T-R1 are rewritten.

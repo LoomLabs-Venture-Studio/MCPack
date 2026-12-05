@@ -1,10 +1,10 @@
 # ADR-003: Plan binding
 
-**Status:** Proposed (the board accepts). Revised 2026-12-01 after the QA review (F-5, F-8, F-10, F-11, F-14, F-16, L-13). The open decisions are listed at the end.
-**Date:** 2026-12-01
+**Status:** Proposed (the board accepts). Revised 2026-12-01 after the QA review (F-5, F-8, F-10, F-11, F-14, F-16, L-13). Revised 2026-12-05 for the board's decisions that day: an approved hold runs on approval and the agent checks back for the result (§5), with the approver rule (§5.2); the approver API, hold events and attestation are in ADR-004. The open decisions are listed at the end.
+**Date:** 2026-12-01, revised 2026-12-05
 **Phase:** 16, SDK 2.x and identity spike (question 9; informed by questions 4 and 8)
-**Threat model:** `16-THREAT-MODEL.md`, written first. This ADR meets R-4, R-5, R-6, R-15 and R-16, and the part of R-7 that concerns reserved arguments. Threats addressed: TM-07, TM-10–TM-21 and TM-30–TM-38.
-**Evidence:** `spike/results/q09-plan-binding.json`, `q04-mrtr-hold.json`, `q07-code-exec.json`, `claude-code-q8.jsonl`, `claude-code-d4.jsonl`, `smoke-gate.json`
+**Threat model:** `16-THREAT-MODEL.md`, written first. This ADR meets R-4, R-5, R-6, R-15, R-16, R-22, R-23, R-24 and R-25, and the part of R-7 that concerns reserved arguments. Threats addressed: TM-07, TM-10–TM-21, TM-30–TM-38, TM-59–TM-61 and TM-63.
+**Evidence:** `spike/results/q09-plan-binding.json`, `q04-mrtr-hold.json`, `q07-code-exec.json`, `claude-code-q8.jsonl`, `claude-code-d4.jsonl`, `board-desktop-d4.jsonl`, `board-cursor-d4.jsonl`, `smoke-gate.json`
 
 ## Context
 
@@ -203,7 +203,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 - **CB-3** A 2026-07-28 MRTR retry carrying the sealed `requestState` behaves exactly as a check-back.
 - **CB-4** After the result retention period, the check-back returns only the status.
 
-#### 5.9 MRTR and `inputResponses`
+#### 5.9 Reconciling, MRTR and `inputResponses`
 
 - **Uncertain reservations** (timeout, lost reply) stay charged and need a reconcile path: an idempotent retry with the same operation ID, or an operator action recorded as evidence. They also need a handler timeout. The prototype has neither (QA L-13).
 - **MRTR is optional.** For 2026-07-28 clients that declare elicitation, the gate may return `InputRequiredResult` with an elicitation ("held for approval; an approver will act; continue later") and an HMAC-sealed `requestState` that carries only the `hold_id`, bound to the principal. A retry with that `requestState` is a check-back (§5.5) and never runs anything. The durable hold stays the source of truth. MRTR is not the baseline because:
@@ -268,6 +268,13 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 
 ## Open decisions for the board (to accept ADR-003)
 
+**Decided by the board on 2026-12-05, and written into this ADR:**
+- **Run on approval** (§5.4): when a valid approval arrives, the gate runs the held call itself, exactly once. The agent checks back with `hold_id` (§5.5); nothing the agent sends executes a held call.
+- **Who may approve** (§5.2): the hold's `approverRole` is enforced, and self-approval is refused unless the rulebook allows it.
+- **The approval screen is built outside MCPack;** MCPack ships the approver API, hold events and a developer command-line approver (ADR-004 decisions 10–12).
+
+**Still open:**
+
 1. **Wider set of instructive refusals** (§1): allow a small fixed set of plan recovery hints for plan-check failures on the caller's own plan:
    - not valid for this caller
    - waiting for approval
@@ -282,3 +289,4 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 5. **Defaults for stored data** (§5.3, §5.5): held requests and results capped at 8 KiB each; results kept 24 h; compaction at least daily while deleted sealed data remains.
 6. **Revoked callers** (§5.4): a held call runs on approval without a fresh caller token, so a caller revoked after the hold was created isn't detected. Accept this, bounded by the hold's expiry and by approvers' ability to deny, or require a revocation-check hook in Phase 18.
 7. **Approver rule details** (§5.2): no role inheritance for approval (an explicit list instead), and a caller with the approver role may deny their own held call.
+8. **Q8 has one client** (Evidence on agent behavior). The A4 acceptance criteria ask for the plan-declaration test on at least 2 real clients. Run Q8 on Claude Desktop or Cursor before accepting this ADR, or accept it with Q8 on Claude Code only.

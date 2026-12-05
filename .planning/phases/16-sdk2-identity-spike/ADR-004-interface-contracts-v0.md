@@ -1,10 +1,10 @@
 # ADR-004: Interface contracts, v0
 
-**Status:** Proposed. D6 requires the board's **explicit sign-off** on this ADR. Revised 2026-12-01 after the QA review (F-1, F-3, F-5, F-6, F-10, F-13, F-14, L-10, L-14). Revised 2026-12-04: hashes name their method (board-approved); switches made one-way and pinned to seq after QA review. The open decisions are listed at the end.
-**Date:** 2026-12-01
+**Status:** Proposed. D6 requires the board's **explicit sign-off** on this ADR. Revised 2026-12-01 after the QA review (F-1, F-3, F-5, F-6, F-10, F-13, F-14, L-10, L-14). Revised 2026-12-04: hashes name their method (board-approved); switches made one-way and pinned to seq after QA review. Revised 2026-12-05 for the board's decisions that day: `call_tool` in the standard surface (decision 5), several server copies (decisions 8 and 9), run on approval and the agent's check-back (decision 6), and the approver API, hold events and approver attestation (decisions 10–12). The open decisions are listed at the end.
+**Date:** 2026-12-01, revised 2026-12-05
 **Phase:** 16, SDK 2.x and identity spike
-**Depends on:** D6 (approved 2026-11-30), which fixes the public `Principal` type; ADR-001 (state); ADR-003 (plan binding)
-**Threat model:** `16-THREAT-MODEL.md`, written first. This ADR carries R-2, R-5, R-6, R-7, R-8, R-9, R-10, R-12, R-16, R-17 and R-19 into types.
+**Depends on:** D6 (approved 2026-11-30), which fixes the public `Principal` type; ADR-001 (state, including several copies); ADR-002 (the standard surface); ADR-003 (plan binding, holds and approvals)
+**Threat model:** `16-THREAT-MODEL.md`, written first. This ADR carries R-2, R-5, R-6, R-7, R-8, R-9, R-10, R-11, R-12, R-16, R-17, R-19, R-20, R-22, R-24, R-25, R-26 and R-27 into types.
 **Change policy:** v0 is expected to change **once**, in Phase 20, based on Phases 17–19. It is frozen after Phase 21, once the last hook (responses) is in. Adapter authors can build against v0 now.
 **Compile check:** the code block below is identical to `spike/src/contracts-v0.ts`. That file passes `tsc --strict` in the spike package (`npm run typecheck`), and `spike/check-contracts.ts` verifies the two match.
 **What the compile check does not show (QA L-10):**
@@ -678,6 +678,15 @@ export interface StateStore {
 - Phase 20 revises this ADR once (to v1). Phase 21 freezes it.
 
 ## Open decisions for the board (to accept ADR-004)
+
+**Decided by the board on 2026-12-05, and written into this ADR:**
+- `call_tool` is part of the standard surface (decision 5).
+- Several copies of a deployment share one store (decision 8; design in ADR-001 §4.7, still to be confirmed there).
+- An approved hold runs on approval; the agent checks back (decision 6; ADR-003 §5).
+- MCPack ships an approver API, hold events that are notification only, and an optional opaque approver attestation; the approval screen is built outside MCPack (decisions 10–12).
+- The hold's approver role is enforced, with no self-approval by default (ADR-003 §5.2).
+
+**Still open:**
 
 1. **Explicit sign-off on `Principal` and `VerifiedToken`**, as D6 requires: MCPack maps a verified token to a principal and never issues identity.
 2. **Wire refusal set** (decision 4): include the fixed plan-check recovery hints proposed in ADR-003, which the board decides there. If the board keeps `PLAN_REQUIRED` as the only instructive refusal, those hints are removed from the wire types.

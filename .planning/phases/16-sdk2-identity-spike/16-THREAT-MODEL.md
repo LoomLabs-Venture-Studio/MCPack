@@ -6,8 +6,9 @@
   - evidence labels corrected to match what was actually executed
   - two threats added (TM-38, TM-49)
   - requirements R-12 to R-18 added
-**Date:** 2026-11-30, revised 2026-12-01
-**Scope:** MCPack v2 as described in `.planning/ROADMAP-v2-DRAFT.md` §2–§4 and Phases 17–21, with the decisions approved on 2026-11-30 (D1–D4, D6, D8). Phase 22 revisits this document and audits it with `/gsd-secure-phase`, starting from the evidence labels below.
+- **Revised 2026-12-05 for the board's decisions that day:** several server copies (TM-55 to TM-57, R-20), `call_tool` in the standard surface (TM-21, TM-51, R-11), identity for 2025-era clients (TM-58, R-21), run on approval with stored requests and the agent's check-back (TM-59 to TM-61, R-22 to R-24), and the approver API, the approver rule, hold events and approver attestation (TM-62 to TM-67, R-25 to R-27). Every new row is labelled design unless a spike run exercised it.
+**Date:** 2026-11-30, revised 2026-12-01 and 2026-12-05
+**Scope:** MCPack v2 as described in `.planning/ROADMAP-v2-DRAFT.md` §2–§4 and Phases 17–21, with the decisions approved on 2026-11-30 (D1–D4, D6, D8) and on 2026-12-05 (D4's outcome, `call_tool`, several server copies, approvals). Phase 22 revisits this document and audits it with `/gsd-secure-phase`, starting from the evidence labels below.
 
 **Evidence labels** (the Evidence column):
 - **tested**: a spike script exercised the mitigation, and QA's reruns agree.
@@ -108,7 +109,7 @@
 | TM-12 | Plan widening through implicit binding (E) | Explicit `plan_handle` on every gated call; no merging (ADR-003) | **tested**: `q09` | 18 |
 | TM-13 | Plan handle leaks through context, logs or evidence (I) | Useless without the right principal; stored as a keyed hash that names its method (ADR-001 §2, ADR-004); never written raw to evidence or logs; short expiry | **partial**: principal binding tested (`q09`); expiry is a code reference; keyed handle hash: design only; prototype stores an unkeyed, untagged hash (`gate.ts:215,288`) | 18 |
 | TM-14 | Budget race: parallel calls each pass the check (T) | Atomic CAS reservation before dispatch, then commit (or reconcile) | **tested** (reservation): `q09` 100 calls against a budget of 10 give exactly 10 effects; `q07`. The reconcile/release path is not built (QA L-13) | 18 |
-| TM-15 | A restart refills budgets or forgets used approvals (T) | Durable `StateStore`; reservation journaled and fsynced before dispatch; recovery before accepting calls (D8) | **contradicted**: holds for a `kill -9` (`q10-durability`), but QA repros show refills after a short write (F-2) and after mid-file corruption (F-3); used approvals across a restart are untested (F-8) | 18, 19 |
+| TM-15 | A restart refills budgets or forgets used approvals or decided holds (T) | Durable `StateStore`; reservation journaled and fsynced before dispatch; recovery before accepting calls (D8) | **contradicted**: holds for a `kill -9` (`q10-durability`), but QA repros show refills after a short write (F-2) and after mid-file corruption (F-3); used approvals across a restart are untested (F-8) | 18, 19 |
 | TM-16 | An uncertain outcome refunds a budget the upstream may have spent (T) | Reservation stays charged until reconciled; operation ID journaled | **tested**: `q10` in-flight reservations at `kill -9` stay charged. Reconciliation: design | 18 |
 | TM-17 | Argument smuggling: `"1000"` vs 1000, NaN, negatives, unsafe integers, unknown keys, **prototype keys** (`__proto__`, `constructor`), **duplicate JSON keys**, path traversal (T) | Strict validation on **own** schema properties only, into null-prototype objects; reject reserved prototype names; reject duplicate keys from the raw body; forward exactly the validated canonical payload | **partial**: type, safe-integer and sign checks tested (QA confirmed); unknown-key check **contradicted** by QA repro F-10 (inherited names pass `k in props`); duplicate keys undetected (F-16) | 18 |
 | TM-18 | Policy changes while a plan is open (T) | Plan records its policy hash; mismatch ends the plan | **tested**: `q09` | 18 |
@@ -120,7 +121,7 @@
 
 | ID | Threat | Mitigation | Evidence | Owner |
 |---|---|---|---|---|
-| TM-30 | Self-approval through forged MRTR `inputResponses` (S, E) | Approval only through the approver channel with verified identity | **tested**: `q04` M-A4 | 18 |
+| TM-30 | Self-approval through forged MRTR `inputResponses` (S, E) | Approval only through the approver API, with the approver's own verified identity (ADR-004 decision 10) | **tested**: `q04` M-A4 | 18 |
 | TM-31 | Approval replayed or used twice, so a held call runs twice (E) | Single use: the hold leaves `pending` once, by CAS, in the batch that starts the run; a check-back never runs anything; decided holds survive restarts (ADR-003 §5.4, §5.5; revised 2026-12-05) | **contradicted**: replay refused within one process (`q04` M-B, smoke S4). Across a restart it is untested (F-8), and QA repros revive used approvals after mid-file corruption (F-3) and after a short write (F-2) | 18, 19 |
 | TM-32 | Bait and switch: approve one call, run another (T) | Hold bound to principal, tool, keyed canonical-argument hash, **plan**, policy hash and expiry; at run time the stored request must open and match the content hash (ADR-003 §5.3) | **partial**: only the different-principal case ran (`q04` M-B); modified content, another hold and expiry never exercised (F-8). Binding to the plan **contradicted** by QA repro F-5 | 18 |
 | TM-33 | Tampered or cross-principal `requestState` (T, S) | HMAC codec with principal binding; durable `hold_id` is the source of truth | **tested**: `q04` M-A5, M-A6 | 18 |
