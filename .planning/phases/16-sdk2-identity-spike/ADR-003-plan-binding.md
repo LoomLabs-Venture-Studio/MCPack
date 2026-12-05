@@ -117,11 +117,14 @@ The approval grant is bound to the approver, the principal, the hold, the plan, 
 To run the call later, the gate must keep the exact canonical request. Until 2026-12-05 it kept only a keyed hash.
 
 - **What is stored:** the canonical `{tool, args}` with reserved arguments removed, the caller's `Principal` as verified when the hold was created, the caller's role, the plan ID and the policy hash. Never the caller's token. A plan hold stores only the caller's principal and role.
-- **Protected at rest.** Sealed with AES-256-GCM (Node's built-in `crypto`, no new dependency) under the deployment's **request key**, which comes from deployment configuration and is never written to the journal (ADR-001 §5, TM-48). The sealed form names its method and key (`SealedBlob`: `aes256gcm:<keyId>:…`), as hashes do (R-19). The associated data is the hold ID and the hold's keyed content hash, so a sealed request can't be moved to another hold.
+- **Protected at rest.** Sealed with AES-256-GCM (Node's built-in `crypto`, no new dependency) under the deployment's **request key**, which comes from deployment configuration and is never written to the journal (ADR-001 §5, TM-48). The sealed form names its method and key (`SealedBlob`: `aes256gcm:<keyId>:…`), as hashes do (R-19).
+  - **Associated data** (QA L3): a purpose label (`request` or `result`), the hold ID and the hold's keyed content hash. So a sealed request can't be moved to another hold, and a sealed result can't be passed off as a request.
+  - **Nonces** (QA L3). Every seal uses a fresh random 96-bit nonce from Node's CSPRNG. Counter or derived nonces are never used, because copies seal independently and would repeat each other's counters.
+  - **Seal limit per key** (QA L3). At most 2^32 seals per key, the NIST SP 800-38D bound for random 96-bit nonces. Each copy counts its seals per key in the `StateStore`, in the same batch as the seal, and the gate sums the counts. From half the limit it warns; at the limit it denies new holds (generic refusal) until the request key is rotated.
 - **Checked before use.** The gate opens the seal, recomputes the keyed content hash from the canonical request, and runs the call only if it equals `Hold.contentHash`. A request that can't be opened or doesn't match is refused (`request_unreadable`) and never run.
 - **Where.** In the `StateStore`, under its own key per hold, so every copy of the deployment can run it (ADR-001 §4.7). Like every state record, it is covered by the chain.
 - **Deleted** in the batch that moves the hold to a final state: after the call ran (completed, failed or uncertain), or when the hold is denied, refused, expires or is closed. Deleting removes it from the state view at once. Its bytes leave the disk at the next compaction, which must run at least daily while the journal holds deleted sealed data. Sealed requests count as raw data under the raw-data retention setting (L-14).
-- **Key rotation.** A new request key seals new holds. The old key stays available for opening only, until every hold sealed under it is final; then it can be destroyed, which also makes any copy left in old journal bytes or backups unreadable.
+- **Key rotation.** A new request key seals new requests and results. The old key stays available for opening only until nothing sealed under it remains (QA L2): every hold sealed under it is final, **and** every result sealed under it has passed its retention. A result is sealed under the key active when it is stored, so it can outlive its request's key. Then the old key can be destroyed, which also makes any copy left in old journal bytes or backups unreadable.
 - **Size.** At most `heldRequestBytes` (8 KiB) before sealing, so the record stays under the 16 KiB record limit.
 
 #### 5.4 Running on approval
@@ -185,7 +188,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
   | `refused` | `HoldStatusResult` with the plan recovery hint for its reason (§1), or the generic refusal for `tool_not_available`, `request_unreadable` and `caller_inactive` |
 
 - **Safe against replay.** A check-back only reads state. Repeating it, replaying it, or sending it through another copy changes nothing.
-- **Result retention.** A stored result is kept for a retention period (default 24 h, under the raw-data retention setting), then deleted. After that, a check-back returns only the status (`HoldStatusResult` with `completed` or `failed`).
+- **Result retention and the tombstone** (QA L1). A stored result is kept for the result retention period (default 24 h, under the raw-data retention setting), then deleted. The hold stays as a minimal final-status tombstone (hold ID, principal key, tool, final status, refusal reason, `finishedAt`) until the later of the end of result retention and its plan's expiry plus a margin (default 24 h). While the tombstone exists, a check-back returns the status (`HoldStatusResult`, with `completed` or `failed` once the result is gone), and another approval gets `already_decided`. After the tombstone is gone, the hold ID is unknown. By then the plan has expired, so an identical call needs a new plan and a new approval anyway.
 
 #### 5.6 Plan holds
 
@@ -218,12 +221,12 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 - **RA-4** The executing copy is killed after the starting batch → `uncertain` once the deadline passes; never re-run.
 - **RA-5** Evidence order: the `approval` and `authorized` records are durable before the upstream stub sees the call.
 - **RA-6** The stored request is gone from the state view when the hold is final, and its bytes are gone from the journal directory after the next compaction (byte scan).
-- **RA-7** A sealed request copied onto another hold fails to open (associated data) → `refused` (`request_unreadable`); nothing runs.
+- **RA-7** A sealed request copied onto another hold fails to open (associated data) → `refused` (`request_unreadable`); nothing runs. A sealed result copied into the request's place fails to open (purpose label) the same way. Two copies sealing at once never reuse a nonce (random nonces; a statistical check over 10^6 seals finds no repeat).
 - **RA-8** The caller's token expired before the approval → the call still runs; evidence names the original principal and the approver.
 - **CB-1** Check-back while pending returns `HeldResult`; after completion it returns the stored result, the same on 10 repeats, with one upstream effect in total.
 - **CB-2** Check-back from another principal → the same answer as an unknown hold.
 - **CB-3** A 2026-07-28 MRTR retry carrying the sealed `requestState` behaves exactly as a check-back.
-- **CB-4** After the result retention period, the check-back returns only the status.
+- **CB-4** After the result retention period, the check-back returns only the status, from the tombstone; another approval gets `already_decided`. After the tombstone's end (plan expiry plus the margin), the check-back gets the unknown-hold answer.
 
 #### 5.9 Reconciling, MRTR and `inputResponses`
 
@@ -308,7 +311,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 2. **Reserved argument names:** top-level `plan_handle` and `hold_id` (as tested) rather than a nested `_mcpack` object.
 3. **Plan hint in schemas** (§6): advertise `plan_handle` in the schemas `search_tools` returns. With the hint, agents declared a plan up front 10 of 10 times.
 4. **MRTR is optional, not the baseline,** for holds (§5).
-5. **Defaults for stored data** (§5.3, §5.5): held requests and results capped at 8 KiB each; results kept 24 h; compaction at least daily while deleted sealed data remains.
+5. **Defaults for stored data** (§5.3, §5.5): held requests and results capped at 8 KiB each; results kept 24 h; tombstones kept until the plan's expiry plus 24 h; at most 2^32 seals per request key; compaction at least daily while deleted sealed data remains.
 6. **Revoked callers** (§5.4): accept an **optional caller-status hook** (`CallerStatusCheck`, ADR-004 decision 1). When a deployment configures it, the run on approval checks it first and fails closed: an inactive caller, an error or a timeout (default 5 s) refuses the run with `caller_inactive`, recorded as evidence. When a deployment doesn't configure it, a residual risk remains and is documented: a caller revoked after the hold was created can still have the call run if it is approved before the hold expires, bounded by the hold's expiry (never later than the plan's) and by approvers' ability to deny.
 7. **Approver rule details** (§5.2): no role inheritance for approval (an explicit list instead), and a caller with the approver role may deny their own held call.
 8. **Q8 has one client** (Evidence on agent behavior). The A4 acceptance criteria ask for the plan-declaration test on at least 2 real clients. Run Q8 on Claude Desktop or Cursor before accepting this ADR, or accept it with Q8 on Claude Code only.

@@ -178,8 +178,10 @@ export type KeyedDigest = `hmac-${HashAlg}:${string}:${string}`;
 
 /**
  * Data sealed at rest that names its method and key: `aes256gcm:<keyId>:<base64url of nonce, ciphertext and tag>`.
- * Used for a held call's stored request and its stored result (ADR-003 §5.3), under the deployment request key,
- * with the hold ID and content hash as associated data. `keyId` follows the KeyedDigest rule. The type checks only the method prefix.
+ * Used for a held call's stored request and its stored result (ADR-003 §5.3), under the deployment request key.
+ * The nonce is a fresh random 96 bits from a CSPRNG, never a counter; at most 2^32 seals per key. The associated data
+ * is a purpose label ('request' | 'result'), the hold ID and the content hash. `keyId` follows the KeyedDigest rule.
+ * The type checks only the method prefix.
  */
 export type SealedBlob = `aes256gcm:${string}:${string}`;
 
@@ -396,7 +398,7 @@ export interface Hold {
   readonly execution?: { readonly id: string; readonly startedAt: number; readonly deadline: number };
   /** Present when status is 'refused'. */
   readonly refusal?: HoldRefusal;
-  /** When the hold reached a final status. A stored result is kept for the result retention period after this. */
+  /** When the hold reached a final status. A stored result is kept for the result retention period after this; the hold then stays as a minimal tombstone until the later of that and its plan's expiry plus a margin (ADR-003 §5.5). */
   readonly finishedAt?: number;
 }
 
@@ -439,7 +441,7 @@ export interface HeldResult {
 /**
  * What a check-back returns when there is no stored result to return (ADR-003 §5.5). A completed or failed hold
  * returns the stored upstream result itself until the result retention period ends; after that, this with
- * 'completed' or 'failed'. `message` is a fixed text per status. A check-back never runs anything.
+ * 'completed' or 'failed', from the hold's tombstone. `message` is a fixed text per status. A check-back never runs anything.
  */
 export interface HoldStatusResult {
   readonly status: 'completed' | 'failed' | 'uncertain' | 'refused' | 'denied' | 'expired' | 'closed';
