@@ -103,6 +103,8 @@ The docs list what was observed, per client and transport:
 
 Every mode has the same coverage limit (roadmap §2). In the code-execution pattern, every call the code makes is still decided by the gate (`q07`: 18 of 18). Direct upstream or network access from a sandbox is outside the gate.
 
+**Several copies (board decision 2026-12-05).** Clients start several stdio copies of a server; Claude Desktop starts at least two per launch (§1). Every mode must work with that. MCPack's own state (plans, holds, approvals, budgets, caps, evidence) is shared across copies through the journal (ADR-001 §4.7). In wrap and build mode, the user's own server state, if it keeps any in memory, is still per copy, and the docs say so.
+
 ## 3. Latency budget (question 10)
 
 The benchmark was pre-registered in `16-THRESHOLDS.md` §4 and committed before any measurement. It ran with 5 interleaved repetitions on 2026-12-01, 05:58–07:01 UTC. Full tables are in `spike/results/q10-latency-summary.md`, raw data in `spike/results/q10-latency.json`.
@@ -175,6 +177,12 @@ The durable term hits its ceiling (2 fsync units) because the prototype measured
 
 **If step 2 can't close the gap,** the fallback is a board decision to accept a measured budget, for example 1 ms + 3 × fsync_p99. This ADR doesn't take that step on its own.
 
+**Several copies (2026-12-05).** Everything above was measured with one process. With several copies of a deployment sharing the journal (ADR-001 §4.7), each write batch also takes the OS write lock and checks for other copies' batches.
+- Uncontended, that adds a lock round-trip and a `stat`: microseconds, well inside the CPU term.
+- With two busy copies, a batch can wait for the other copy's in-flight `fsync`. The budget's "2 × fsync_p99" already allows one such wait. Each further busy copy can add one more; the budget applies with at most one other busy copy, which is what the observed clients produce.
+- `node:sqlite` has no blocking lock wait, so a waiting copy sleeps and retries. ADR-001 T-M9 measures this before Phase 19 commits to the design. If the wait adds more than half of fsync_p99 at p99, the lock needs a blocking wait or the board falls back to ADR-001 §4.7 option (ii).
+- Phases 18 and 19 add a two-copy cell to the CI latency check.
+
 **Throughput note:** with one shared journal and group commit, the gate sustained 2,330 gated calls/s at N=32 and 8,668 calls/s at N=128 on `F_FULLFSYNC`. The broken-order G2s-lazy reached 13,422 calls/s at N=128 (indicative only, F-4).
 
 **D9 link.** Disk errors must fail closed (ADR-001 §4.4).
@@ -186,7 +194,7 @@ The durable term hits its ceiling (2 fsync units) because the prototype measured
 1. ~~**D4's pass basis**~~ **Decided 2026-12-05** (§1): the basis stays as approved; the bar is not met. The proposal to change the basis is withdrawn.
 2. ~~**Option (a)**~~ **Decided 2026-12-05** (§1): ship v2 on SDK 2.x, serving both eras, with v1.1.x available as a fallback. **Still open:** how long v1.1.x stays in maintenance.
 3. **Node floor:** Node 20 or later for SDK 2.x, or Node 22.13 or later if ADR-001's lock decision is taken.
-4. **Latency budget:** accept 1 ms + 2 × fsync_p99 as the Phase 18 and 19 CI target, knowing the prototype misses it at N=32. Only if the design changes in §3 can't close the gap does a looser budget become a separate board decision.
+4. **Latency budget:** accept 1 ms + 2 × fsync_p99 as the Phase 18 and 19 CI target, knowing the prototype misses it at N=32. Only if the design changes in §3 can't close the gap does a looser budget become a separate board decision. With several copies, the budget applies with at most one other busy copy (§3, ADR-001 T-M9).
 5. **D5:** build mode first, wrap mode re-implemented as an in-process proxy.
 
 ## Consequences

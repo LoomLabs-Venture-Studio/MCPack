@@ -3,7 +3,7 @@
 **Status:** Proposed. The board accepts. Revised 2026-12-01 after the QA review; see "Revision" at the end.
 **Date:** 2026-12-01
 **Phase:** 16, SDK 2.x and identity spike
-**Depends on:** D6 (MCPack verifies callers, never issues identity) and D8 (one process, a `StateStore` interface, a durable file store, a single-writer lock, recovery before accepting calls), both approved 2026-11-30.
+**Depends on:** D6 (MCPack verifies callers, never issues identity) and D8 (one process, a `StateStore` interface, a durable file store, a single-writer lock, recovery before accepting calls), both approved 2026-11-30. The board revised D8 on 2026-12-05: a deployment must work when the client starts several copies of the server (§4.7).
 **Threat model:** `16-THREAT-MODEL.md`, requirements R-1, R-2, R-3, R-8, R-12, R-13, R-14, R-17, R-18, R-19.
 **Evidence:**
 - `16-SPIKE-REPORT.md`, questions 1, 2, 3, 9 and 10
@@ -11,6 +11,7 @@
 - `q10-durability.json`
 - `q10-lock-probe.json`
 - the QA repros (F-1, F-2, F-3, F-6, F-12, F-13)
+- the board's client runs, `board-desktop-d4.jsonl` and `board-cursor-d4.jsonl` (several server copies; 2025-era clients)
 
 **How to read this ADR.** It is a design document. Where the Phase 16 prototype differs from the design, §6 names the defect and §7 lists the test Phases 17–19 must pass. The prototype is not the design.
 
@@ -30,6 +31,7 @@
    - the file can't be reopened above 2 GiB (F-6)
 
    This revision specifies the design that does meet D8.
+6. **Clients start several copies of a stdio server** (board runs, 2026-12-05). Claude Desktop starts at least two per launch, and with D8's single-writer lock the copy serving chats can be the one refused. The board revised D8 the same day: plans, holds, approvals, budgets, single-use grants, rolling caps and the evidence chain must stay correct and shared across copies of one deployment (§4.7).
 
 ## Decision
 
@@ -68,20 +70,21 @@ Rules for every handle:
 - `get`, plus an atomic **compare-and-set batch** (`commit`). ADR-004 gives the contract.
 - `commit` resolves once the batch is durable, **unless the caller passes `durable: false`**. That option is used only for post-dispatch records (commit and "completed" evidence). Such records are queued in order and become durable with the next durable batch (§4.4).
 - Budgets, reservations, holds, approvals and rolling-cap counters are all written through CAS batches.
+- **Several copies of a deployment share one store** (§4.7). `commit` checks its `expect` versions against the journal's head under the write lock, after catching up on other copies' batches. `get` may be one catch-up behind; `get(key, {fresh: true})` catches up first.
 
 #### 4.2 Stores
 
-- **In-memory store:** tests and stdio only. Enforce mode over HTTP refuses to start with it.
-- **File store:** an append-only, batch-framed journal holding state and evidence together. One `fsync` per group commit covers the reservation and the "authorized" evidence record for every call in the batch.
+- **In-memory store:** tests, and watch mode. **Enforce mode refuses it on every transport** (revised 2026-12-05; previously "tests and stdio only"). A client that starts several stdio copies would give each copy its own budgets and holds, which is option (iii) in §4.7. The board confirms this (§8 decision 6).
+- **File store:** an append-only, batch-framed journal holding state and evidence together, shared by every copy of the deployment on one machine (§4.7). One `fsync` per group commit covers the reservation and the "authorized" evidence record for every call in that copy's batch.
   - Node's `fs.fsync` issues `F_FULLFSYNC` on macOS. Raw measurements (`results/fsync-raw.txt`): `F_FULLFSYNC` p50 3.9 ms and p99 6.4 ms, against plain `fsync(2)` at 0.019 ms p50 and 0.040 ms p99, which doesn't flush the drive cache.
   - ADR-002 records why the journal is shared.
 
-#### 4.3 Single-writer lock: an OS advisory lock held for the process lifetime, plus a fencing epoch
+#### 4.3 Write lock: an OS advisory lock taken for each write batch (revised 2026-12-05)
 
 **Decision.**
-- The file store takes an **OS advisory lock** (POSIX `fcntl` record lock) on a dedicated lock file next to the journal, before recovery.
-- It holds the lock for the whole process lifetime.
+- The file store takes an **OS advisory lock** (POSIX `fcntl` record lock) on a dedicated lock file next to the journal, before recovery and **for each write batch**: catch up, validate, append, `fsync`, release (§4.7).
 - The kernel releases it when the process exits for any reason.
+- **Until 2026-12-05** this design held the lock for the whole process lifetime, so only one process could write. The board runs showed that clients start several copies of a stdio server, and the board decided that a deployment must work with that (§4.7). The reasons below for an OS lock over a pid file or a lease still hold; only how long the lock is held changed.
 
 **Justification, compared with a lease plus fencing epoch:**
 - **Atomic.** The kernel grants the lock in one step. There is no "create the file, then write the pid" window, and no "read, unlink, create" takeover race (F-1: 24 of 40 trials with two writers when a stale lock file existed).
@@ -91,19 +94,21 @@ Rules for every handle:
 - **The same lock for every path.** The lock belongs to the file's inode, so every path that reaches the journal contends for one lock, whether through a symlink or a bind mount.
 - **No write-after-expiry window.** A lease can be lost while its holder is paused (a GC pause, `SIGSTOP`, a VM freeze), and the holder can then resume and write; a plain file can't reject a stale epoch at write time. An OS lock can't be lost while the process is alive.
 
-**Fencing epoch, as defense in depth:**
-- Each acquisition increments an epoch kept with the lock.
-- The new writer appends a `lease` record (epoch, writer ID, start time) before it accepts calls, and every batch header carries the epoch.
-- Recovery **refuses to start** if epochs go backwards or interleave. That detects any two-writer history the lock didn't prevent, for example on an unsupported network filesystem.
+**Fencing, as defense in depth (revised 2026-12-05):**
+- Each copy, when it opens, appends a `writer` record (writer number, random writer ID, start time) under the write lock. Every batch header carries the writer number.
+- With several copies, writer numbers interleave in normal operation, so they no longer fence; they are for diagnosis. What detects a writer that bypassed the lock (an unsupported network filesystem, a bug) is **sequence continuity and the chain**: every batch is appended after its writer read the head under the lock, so two unserialised writers produce a repeated sequence number or a chain fork, and recovery **refuses to start** (T-L4).
+- The earlier rule, "refuse to start if epochs go backwards or interleave", applied to one writer per process lifetime and is withdrawn.
 
 **Mechanism without an npm dependency:**
-- Node core exposes no `flock` or `fcntl`. Node's built-in `node:sqlite` does: SQLite's unix VFS takes POSIX `fcntl` locks, and `PRAGMA locking_mode = EXCLUSIVE` keeps them until the connection closes.
+- Node core exposes no `flock` or `fcntl`. Node's built-in `node:sqlite` does: SQLite's unix VFS takes POSIX `fcntl` locks. An exclusive transaction on the lock database holds an exclusive lock until it ends; an open read transaction holds a shared one. Phase 19 settles the exact SQLite calls for the write lock (exclusive, per batch), the presence lock (shared, for the copy's lifetime) and the duty locks (§4.7).
 - It is available without a flag from Node 22.13. On Node 22 it prints an ExperimentalWarning; the newer Node on the test machine loads it without one.
-- The lock file is used only for the lock and the epoch. Nothing else in the process opens it, because POSIX locks are released when the process closes *any* descriptor of the locked file.
+- Each lock file is used only for its lock. Nothing else in the process opens it, because POSIX locks are released when the process closes *any* descriptor of the locked file.
+- **No blocking wait.** `node:sqlite` can't block until a lock is free: a busy lock is retried after a sleep, by SQLite's busy handler (steps of 1, 2, 5, 10 ms and up) or by a retry loop as in `q10-lock-probe`. For a lock taken per batch, that sleep is added latency; T-M9 measures it (§4.7).
 
 **Acquisition:**
-- Retry with jitter until a deadline, closing the connection between attempts, so a failed attempt doesn't keep a shared lock that blocks the winner. Then refuse to start.
-- During a rolling deploy, the new process waits up to the deadline for the old one to exit.
+- Retry with jitter until a deadline, closing the connection between attempts, so a failed attempt doesn't keep a shared lock that blocks the winner.
+- At startup, past the deadline, refuse to start. For a write batch, the deadline is the durable-wait timeout (ADR-002 §3, D9): past it, the gated call gets the generic refusal.
+- Rolling deploys no longer wait for the old process to exit: old and new copies run side by side, one batch at a time.
 
 **Evidence** (`spike/q10-lock-probe.ts`, `results/q10-lock-probe.json`; 6 processes starting at the same instant, 40 trials each):
 
@@ -116,6 +121,7 @@ Rules for every handle:
 - An earlier version of the probe made a single attempt with no retry. It never admitted two writers, but left **no** writer in 22 of 40 trials with no lock file and 37–39 of 40 with a stale one. That run is not committed. It is why the acquisition loop with jitter is part of the design.
 - A second opener through a symlink, while the lock was held, was refused.
 - After `kill -9` of the holder, the next opener acquired the lock at once, with epoch 2.
+- These trials measured **exclusive acquisition** with the lock held for the process lifetime. Per-batch use relies on the same exclusion, but how long a waiting copy takes to get the lock, and whether waiting copies are served fairly under load, is **not measured** (T-M9).
 - **Not tested:** separate pid namespaces. That needs Linux containers sharing a volume. The lock lives in the shared kernel's inode, so the pid namespace is irrelevant by construction, but Phase 19 must test it (T-L1).
 
 **Network filesystems.**
@@ -135,9 +141,10 @@ Rules for every handle:
   - `fsync` is never retried after it fails.
   - Nothing is acknowledged before all bytes are written **and** `fsync` has returned success.
   - Leaving the failed state means a restart with recovery.
-- **One ordered queue.**
-  - Sequence numbers and chain hashes are assigned in queue order, and records reach the disk in that order.
-  - A post-dispatch record (`durable: false`) is queued in order but doesn't start a flush of its own; the next durable batch or an idle timer flushes it. This is the correct form of the "deferred completion" design in ADR-002. The prototype wrote such records ahead of records already queued, which broke the chain (F-4).
+- **One ordered queue per copy.**
+  - Records reach the disk in queue order. Sequence numbers and chain hashes are assigned when the batch is written under the write lock, after catch-up: in queue order within a copy, and in lock order across copies (§4.7).
+  - A post-dispatch record (`durable: false`) is queued in order but doesn't start a flush of its own; the copy's next durable batch or an idle timer flushes it. This is the correct form of the "deferred completion" design in ADR-002. The prototype wrote such records ahead of records already queued, which broke the chain (F-4).
+- **The write lock is held through `fsync`.** A copy releases it only after `fsync` returned success, so no copy appends behind bytes whose writer hasn't confirmed them. A copy whose `fsync` fails enters the failed state and exits.
 - **One hash chain over every record (F-12).** State records and evidence records are both chained, so editing a state record, for example marking a hold approved, breaks verification. Checkpoints (chain head, sequence number, policy hash) go to the evidence sink.
 - **Keyed hashes at rest (F-13).**
   - Every content hash written to the journal (hold content, arguments) is an HMAC with the deployment key.
@@ -148,7 +155,7 @@ Rules for every handle:
 
 - **Streaming read.** The journal is read batch by batch, never with a whole-file read, so files above 2 GiB reopen (F-6).
 - **Validation.** Every batch is checked for CRC, sequence continuity, epoch order and duplicate JSON keys in records. A record with duplicate keys can only come from tampering, and it stops startup.
-- **Definition of a torn tail** (F-3). Group commits are serialized: batch N+1 is written only after batch N's `fsync` returned. So a crash or power loss can leave at most **one** incomplete or damaged batch, at the end. The bytes from the first invalid batch to the end of the file are a torn tail only if both of these hold:
+- **Definition of a torn tail** (F-3). Group commits are serialized: batch N+1 is written only after batch N's `fsync` returned. That holds across copies too, because the write lock is held through `fsync`. So a crash or power loss can leave at most **one** incomplete or damaged batch, at the end. The bytes from the first invalid batch to the end of the file are a torn tail only if both of these hold:
   1. no valid batch with a higher sequence number appears anywhere after it, and
   2. their length is at most one maximum batch (4 MiB).
 
@@ -159,6 +166,7 @@ Rules for every handle:
   3. Append a `gap` evidence record (bytes discarded, last good sequence number) before accepting calls.
 
   Verifying the chain therefore shows the discontinuity. A truncated file never verifies as clean.
+- **With several copies** (§4.7), a copy can die mid-batch while others keep running. The next copy to take the write lock finds the torn batch while catching up and repairs it exactly as above, under the lock. Recovery's other checks also run at that point for the bytes it reads; any damage that isn't a defined torn tail puts that copy in the failed state.
 - **Every other kind of damage stops startup.** This includes:
   - an invalid batch followed by a valid later one
   - a tail longer than one batch
@@ -177,7 +185,7 @@ Rules for every handle:
   - Goal text: 500 characters.
   - Facts fields: bounded.
   - Records over 16 KiB are rejected before they are queued.
-- **Compaction is required before the first gated release** (previously "before GA"). Periodically:
+- **Compaction is required before the first gated release** (previously "before GA"). Periodically, under the write lock, by the copy that holds the compaction duty (§4.7); the other copies notice the replaced file and reload it (§4.7 item 9):
   1. Write a snapshot of the state view to a new file, with its own chain head: plans, holds, approvals (including used ones until their expiry), open and uncertain reservations, and rolling-cap windows. Holds, grants and plans closed at a switch of method or content key, and the used approvals tied to those holds, are dropped, never rewritten (ADR-004 decision 9).
   2. `fsync` it, `rename` it atomically, `fsync` the directory.
   3. Restart the journal from the snapshot. The snapshot's first record is a `checkpoint` whose `nextHash` restates the active method and key IDs: a restatement, not a switch. It links to the head of the journal it replaces, not to zero, and the method for every record after it is computed from it. The restatement is sent to the sink as a checkpoint. At startup, when the sink keeps checkpoints, the gate compares the latest `nextHash` in the local journal with the latest one the sink has acknowledged, and refuses to start if they differ (ADR-004 decision 9).
@@ -185,9 +193,93 @@ Rules for every handle:
   Evidence the sink has acknowledged can be dropped from the local buffer. Committed and reconciled `op:` records are pruned.
 - **Space reserved for refusals.** Disk space is reserved for refusal and gap records (D9).
 
+#### 4.7 Several copies of one deployment (2026-12-05; revises D8)
+
+**What changed.** D8 (2026-11-30) said v2.0 runs as one process per deployment, and §4.3 held the journal lock for the process lifetime. The board runs showed that clients start several copies of a stdio server:
+- **Claude Desktop 18.35363.2 starts at least two per launch:** an app-level copy (`clientInfo.name` `claude-ai`) and a shared agent-pool copy (`local-agent-mode-<server>`). Regular chats use the pool copy. With the lifetime lock, the copy that started second got `LockHeldError`; when that was the pool copy, the tools were missing from chats (`board-desktop-d4.jsonl`, v1 run 1).
+- **Cursor 3.33.23 did the same** in raw logs that aren't committed (run folders hold local approver tokens): the protocol probe saw two copies at once (`cursor-vscode` and `Cursor`), and an unscored attempt at the connect-only check had a second copy refused with `LockHeldError`.
+
+On 2026-12-05 the board decided that a deployment must work when the client starts several copies, and that plans, holds, approvals, budgets, single-use grants, rolling caps and the evidence hash chain stay correct and shared across copies of the same deployment.
+
+**Terms.** A *deployment* is one journal directory, with one rulebook and one set of deployment keys. *Copies* are processes started from the same configuration that open the same journal directory on one machine. Copies on several machines are not covered; they still need a shared-store adapter (v2.x).
+
+**Options evaluated**
+
+| | (i) Shared journal, OS write lock per batch | (ii) Thin relays to one local gate process | (iii) State per copy |
+|---|---|---|---|
+| How it works | Every copy opens the same journal. Each write batch takes the write lock, catches up on batches other copies wrote, checks its CAS expectations against that head, appends, `fsync`s and releases | The first copy, or a separately started daemon, is the gate and holds the lifetime lock. Later copies pass their stdio traffic to it over a local socket | Each copy has its own journal (the workaround used in the board runs) |
+| Budgets, caps, single-use grants | Correct: every CAS is checked under the lock against the latest head | Correct: one process | **Wrong:** each copy has its own allowance, so N copies give N budgets |
+| Plans, holds, approvals | Shared | Shared | **Split:** a handle or hold made in one copy is unknown in another, and the approver has to reach the right copy |
+| Evidence chain | One chain, in lock order | One chain | N chains with no common order |
+| Restart | Unchanged | Unchanged | A copy finds its journal again only if its folder name is stable; client-assigned process IDs aren't, so a restart refills budgets |
+| New moving parts | Per-batch locking, catch-up reads, elections for single duties (item 8) | A long-lived process the client doesn't manage: it outlives the client, holds upstream credentials, and needs failover and relay–gate version checks | None |
+| When one process dies | Only that copy's in-flight calls are affected | Every client loses its tools until a relay restarts the gate; every in-flight call becomes uncertain | Only that copy |
+| Latency | A lock round-trip and a catch-up check per batch (microseconds when uncontended). Under load from two busy copies, a batch may wait for the other copy's `fsync` (item 11) | One socket hop (tens of microseconds); one group-commit queue for every client | Unchanged |
+| Security surface | Unchanged: local files | A new local socket. Node core can't check the connecting process's user, so it depends on directory permissions | Unchanged |
+
+**Recommendation: (i).**
+- Every copy stays independent and correct on its own, and correctness rests on the CAS contract `StateStore` already has.
+- (ii) keeps ADR-001's single-process design intact, but adds a process the client doesn't manage and a new local IPC surface. It is the fallback if T-M9 fails.
+- (iii) is rejected: it splits budgets, holds and approvals, and forks the evidence chain.
+
+**Open decision for board confirmation** (§8 decision 5). The board's requirement is a decision; choosing (i) over (ii) is a recommendation, because (i)'s lock-handoff latency through `node:sqlite` hasn't been measured (T-M9).
+
+**How (i) works**
+
+1. **Locks.** All are OS advisory locks through `node:sqlite` (§4.3), each on its own lock file next to the journal.
+   - **Write lock:** exclusive, held for one batch: catch up, validate, append, `fsync`, release. Never held across an upstream call, a network wait or a sink acknowledgement.
+   - **Presence lock:** shared, held by every copy for its lifetime. Taken exclusively only for a hash-method switch (item 10), so a copy can tell whether it is alone.
+   - **Duty locks:** exclusive try-locks, one per single duty (item 8).
+2. **Catch-up and stale reads.**
+   - Each copy keeps its own in-memory view of state and remembers how far into the journal it has read.
+   - Under the write lock it reads any batches other copies appended, validates them as recovery does (CRC, sequence continuity, chain), and applies them before checking its own batch's `expect` versions.
+   - `get` may be one catch-up behind other copies. That is safe: every decision that spends or consumes something (reservations, caps, hold transitions, grants) is a CAS batch, so a stale read can only make `commit` fail with a conflict and retry, never lose an update. `get(key, {fresh: true})` catches up first without the write lock; it reads only complete, valid batches and never repairs.
+3. **Sequence numbers and the chain** are assigned when a batch is written under the lock (§4.4), so one chain runs through every copy's records in lock order.
+4. **Fencing.** Sequence continuity and the chain detect an unserialised writer; the writer number in each batch is for diagnosis (§4.3).
+5. **Recovery.**
+   - At startup a copy takes the write lock, validates the whole journal (§4.5), repairs a defined torn tail, writes its `writer` record and releases the lock. Other copies may be running; they wait only for that batch.
+   - At most one batch can be torn: the one being written when its writer died. The next copy to take the write lock repairs it during catch-up (§4.5).
+   - The startup check against the sink's last checkpoint (§4.5) runs in every copy.
+6. **Crash of the lock holder.** The kernel releases the write lock when the process dies. The batch it was writing is either complete and valid, or torn and repaired by the next writer. Its callers were never answered, so nothing was dispatched for it; reservations in a complete batch stay charged as uncertain (TM-16). A copy whose `fsync` fails exits (§4.4). If a batch's durability is in doubt after such a failure, the next startup's validation finds a sequence gap or a damaged batch and refuses to start (§4.5).
+7. **A stalled lock holder** (a GC pause, `SIGSTOP`, a VM freeze) blocks every copy's writes, not only its own. The lock is held only for append and `fsync`, and the durable-wait timeout (ADR-002 §3, D9) turns a long wait into the generic refusal. This is a liveness risk, not a safety one: no copy can write without the lock (TM-57).
+8. **Single duties.** Some work must happen once per deployment, not once per copy. Each duty belongs to the copy that holds its duty lock; when that copy exits, another takes the lock and the duty:
+   - draining evidence to the sink and recording its acknowledgements
+   - delivering hold events (ADR-004 decision 11)
+   - the expiry sweep: holds, plans, and held calls whose run passed its deadline (ADR-003 §5)
+   - compaction
+   - the approver API listener (ADR-004 decision 10). For this duty the port binding itself is the lock; other copies retry the bind every few seconds.
+
+   A duty run twice by accident does no harm: sink writes and event deliveries are idempotent, and the sweep's changes are CAS batches.
+9. **Compaction** (§4.6) runs under the write lock. It writes the snapshot and renames it over the journal path. Every copy, after taking the write lock, compares the journal path's file identity (device and inode) with its open descriptor; if compaction replaced the file, it reopens it and rebuilds its view from the snapshot before writing. Lock files are never replaced, so the locks are unaffected.
+10. **Hash-method or key switch** (ADR-004 decision 9). A switch happens only at startup and only when the switching copy is alone:
+    - A copy whose configured setting differs from the journal's active setting takes the presence lock **exclusively**, retrying with jitter until a deadline. If other copies are running it can't, and it refuses to start with a message telling the operator to stop them (for a desktop client, restart the client).
+    - Holding it, the copy runs the startup switch batch exactly as decision 9 says (closing records, announcing checkpoint, sink acknowledgement, then serving), then downgrades to a shared presence lock. No other copy can write between the checkpoint and the acknowledgement, because no other copy is running.
+    - A running copy that finds, while catching up, a `nextHash` different from its own configured setting stops writing (failed state), refuses gated calls and exits. A copy started later with the old configuration refuses to start, because the one-way rule forbids switching back.
+    - When a client starts several copies at once after a configuration change, they race for the exclusive presence lock. One switches; the others then find the journal already on their configured setting and start normally.
+11. **Latency.**
+    - Uncontended, a batch adds one lock round-trip and a catch-up check: a `stat`, and a short read if another copy wrote.
+    - Under load from two busy copies, a batch can wait for the other copy's in-flight `fsync`. ADR-002's budget (1 ms + 2 × fsync_p99) already allows one such wait. Each further busy copy can add one more. In the observed clients one copy serves the chat and the other is mostly idle.
+    - The risk is the wait itself. `node:sqlite` has no blocking lock wait (§4.3), so a waiting copy sleeps and retries, and the sleep can add most of an `fsync` on top. T-M9 measures it. If the wait adds more than half of fsync_p99 at p99, the write lock needs a blocking wait (a native addon, §8 decision 1's alternative), or the board falls back to (ii).
+12. **What this changes in ADR-001's single-process assumptions**
+
+| Assumption until 2026-12-05 | Under (i) |
+|---|---|
+| One writer for the process lifetime (§4.3) | One writer per batch; copies take turns |
+| The in-memory view is the truth | Each copy's view is a cache. The journal is the truth, and CAS checks against its head under the lock |
+| Recovery runs once, at startup | Also at every lock acquisition, for the bytes other copies added |
+| One ordered queue assigns sequence numbers | Each copy queues in order; sequence numbers and chain links are assigned under the lock (§4.4) |
+| The fencing epoch detects a second writer | Sequence continuity and the chain do; the writer number is diagnostic (§4.3) |
+| Background work runs in the one process | Single duties, held by duty locks (item 8) |
+| A per-process `requestState` key is enough (§5) | The key comes from deployment configuration, shared by every copy (§5) |
+| Session handles (`ses_`) live in memory | Unchanged, per copy. A copy that doesn't know a handle sends full schemas, the documented fallback (§2) |
+| Compaction rewrites the only open file | Copies detect a replaced file and reload (item 9) |
+| The in-memory store serves stdio | Not in enforce mode: with several copies it would be option (iii) (§4.2) |
+
+**Wrap and build mode.** MCPack's own state is shared across copies. The wrapped or built server's own in-memory state, if it keeps any, is still per copy; MCPack can't share it, and the docs say so.
+
 ### 5. Keys
 
-- **`requestState` HMAC key:** may be per-process, because v2.0 runs one process (D8) and holds are durable through `hold_id`.
+- **`requestState` HMAC key** (revised 2026-12-05): comes from deployment configuration, with a key ID, and is shared by every copy. It was per-process while v2.0 ran one process. On stdio a retried MRTR request comes back over the same pipe to the same copy, but over HTTP with several instances it may reach another. A per-process key fails closed, not open: the retry is refused and the agent checks back with `hold_id`, which is durable. So sharing the key is a convenience, not a safety property.
 - **Argument and content hashing key, and the pseudonymous-principal key:** these come from deployment configuration and are never written to the journal (TM-48). Plan-handle hashes (§2) and hashed tool names (§4.6) use the content key.
 
 ### 6. Prototype defects (Phase 16 code is not the design)
@@ -204,15 +296,16 @@ Rules for every handle:
 | TM-13 | `gate.ts:215,288` stores and looks up plans under an unkeyed, untagged hash of the handle | §2, §5 (ADR-004 decision 9) |
 | L-5 | Hold IDs carry about 44 bits | §2 |
 | L-11 | ADR-001 said every commit is durable before it resolves; ADR-004 has `durable: false`. Now consistent (§4.1) | §4.1 |
+| Board run | `journal.ts` holds its lock for the process lifetime, so a client's second server copy is refused (`LockHeldError`) and its tools go missing. The §4.3 design as of 2026-12-04 had the same effect | §4.3, §4.7 |
 
 ### 7. Tests Phases 17–19 must pass
 
 | Test | What it shows | Status today |
 |---|---|---|
-| T-L1 **Stale-lock race** | N ≥ 6 processes starting at the same instant: with no lock, with a previous holder killed by `SIGKILL`, and in two containers with separate pid namespaces sharing a volume. Never more than one writer, over at least 200 trials each | Same-namespace race shown for the OS lock in `q10-lock-probe`; containers not tested |
+| T-L1 **Write-lock exclusion** | N ≥ 6 copies writing batches at the same time: from a clean start, with a previous holder killed by `SIGKILL`, and in two containers with separate pid namespaces sharing a volume. Batches never interleave, sequence numbers stay continuous and the chain verifies, over at least 200 trials each | Exclusive acquisition shown for the OS lock in `q10-lock-probe` (lifetime mode, one pid namespace); per-batch use and containers not tested |
 | T-L2 Same file, different path | Opener through a symlink or bind mount is refused while the lock is held | Shown in `q10-lock-probe` |
 | T-L3 No residue | After `kill -9`, or after a failed open, the next process acquires the lock | Shown for `kill -9` in `q10-lock-probe` |
-| T-L4 Epoch fencing | A journal with interleaved or regressing epochs stops startup | Not built |
+| T-L4 Unserialised writer | A journal with a repeated sequence number or a chain fork stops startup (replaces the epoch-order check, §4.3) | Not built |
 | T-D1 **Short write** | Under `RLIMIT_FSIZE` or a full volume: zero effects after the failing write, gated calls refused, and a restart doesn't count unwritten records (QA repro `n5b-shortwrite-gate`) | Fails today (F-2) |
 | T-D2 `fsync` failure | Injected at the system-call level, not as a flag: fail closed, no `fsync` retry | Not built |
 | T-C1 Torn tail | Partial last batch, and a NUL-filled last block: quarantined, a `gap` record written, then startup | Not built |
@@ -225,15 +318,26 @@ Rules for every handle:
 | T-S2 Caller-controlled sizes | Oversized tool names and fields are bounded or rejected before persisting | Fails today (F-6) |
 | T-K1 Duplicate keys | Duplicate keys in a journal record stop startup; duplicate keys in a request are refused at the edge (ADR-003) | Not built (F-16) |
 | T-I1 State tamper | A state record with a valid CRC but altered content fails chain verification | Fails today (F-12) |
+| T-M1 **Shared budgets** | 2 and 6 copies of one deployment send concurrent gated calls against one plan with a budget of 10, and against one rolling cap: exactly 10 effects, cap respected, the journal verifies | Not built |
+| T-M2 **Shared holds** | A hold created through copy A is approved through the approver API served by copy B and runs once; a check-back through copy A returns the stored result | Not built |
+| T-M3 Torn batch from a dead copy | `kill -9` a copy in the middle of a batch while others keep writing: the next writer quarantines the tail and writes a `gap` record; no other record is lost | Not built |
+| T-M4 Compaction with copies | Copy A compacts while B and C write: no record lost or duplicated; the chain verifies across the snapshot; B and C reload | Not built |
+| T-M5 Switch with copies | A hash-method switch with another copy running is refused; with every copy stopped it runs; a running copy that sees the switch stops writing; a copy started afterwards with the old setting refuses to start | Not built |
+| T-M6 Single duties | Kill each duty holder: another copy takes the duty over within its retry interval; duplicate sink writes and event deliveries are absorbed | Not built |
+| T-M7 Stalled holder | `SIGSTOP` the write-lock holder: the other copies refuse gated calls once the durable-wait timeout passes; `SIGCONT` recovers | Not built |
+| T-M8 Real clients | Claude Desktop and Cursor with no per-copy launcher: the tools are present in chats, and one budget covers every copy (the board's D4 scenario again) | Not built |
+| T-M9 **Lock-handoff latency** | Two and four busy copies on ADR-002's W1 workload: added p99 against one copy. Passes if the lock wait adds no more than half of fsync_p99 at p99; otherwise §4.7 item 11 applies | Not built |
 
 ### 8. Open decisions for the board (to accept ADR-001)
 
-1. **Lock mechanism.** Accept Node's built-in `node:sqlite` as the OS-lock provider. That sets the durable store's floor at **Node 22.13**; Node 20 reached end of life on 2026-04-30, and ADR-002 proposed Node 20 or later.
-   - The alternative is a small native addon in an optional package. That keeps core at zero npm dependencies only if the file store moves to that package.
+1. **Lock mechanism.** Accept Node's built-in `node:sqlite` as the OS-lock provider for the write, presence and duty locks (§4.3, §4.7). That sets the durable store's floor at **Node 22.13**; Node 20 reached end of life on 2026-04-30, and ADR-002 proposed Node 20 or later.
+   - The alternative is a small native addon in an optional package. That keeps core at zero npm dependencies only if the file store moves to that package. It becomes necessary if T-M9 shows that `node:sqlite`'s sleep-and-retry wait is too slow for a lock taken per batch.
 2. **Network filesystems unsupported** for the journal, refused where detectable.
 3. **Startup refuses on any damage that isn't a defined torn tail.**
    - Safety over availability: the operator must restore or explicitly accept a truncation.
 4. **Compaction and field-size caps move ahead of the first gated release** (the roadmap said "before GA").
+5. **Several copies: confirm the design** (§4.7). The board decided on 2026-12-05 that a deployment must work with several copies. This ADR recommends (i), a shared journal with the OS write lock taken per batch, over (ii), thin relays to one local gate process, and rejects (iii), state per copy. The trade-off that remains: (i) has no daemon and isolates failures, but its lock-handoff latency through `node:sqlite` is unmeasured (T-M9); (ii) keeps the single-process design but adds a process the client doesn't manage and a local socket.
+6. **In-memory store in enforce mode: tests only** (§4.2). D8 allowed it for stdio. With clients starting several copies, it would give each copy its own budgets.
 
 ## Alternatives considered
 
@@ -245,13 +349,16 @@ Rules for every handle:
 | One implicit plan or session per principal | Breaks with concurrent jobs (`q09`; ADR-003) |
 | Reservations in memory only | A restart refills every allowance (D8) |
 | Pid lock file (the prototype) | Not atomic, wrong across pid namespaces, path-dependent (F-1; `q10-lock-probe`) |
-| Lease file with heartbeat and fencing epoch only | Needs clocks and a holder that reliably stops before expiry; a paused process can write after its lease is gone, and the file can't reject it at write time. Kept as defense in depth (the epoch), not as the lock |
+| Lease file with heartbeat and fencing epoch only | Needs clocks and a holder that reliably stops before expiry; a paused process can write after its lease is gone, and the file can't reject it at write time. The epoch was kept as defense in depth until 2026-12-05; with several copies, sequence continuity and the chain do that job (§4.3) |
+| OS lock held for the process lifetime (this ADR until 2026-12-05) | A client's second server copy is refused and its tools go missing (board runs; §4.7) |
+| Thin relays to one local gate process (§4.7 option (ii)) | Keeps the single-process design, but adds a process the client doesn't manage, failover, and a local socket Node can't authenticate by peer. Fallback if T-M9 fails |
+| State per copy (§4.7 option (iii)) | Splits budgets, holds and approvals, and forks the evidence chain |
 | SQLite as the whole file store, not only the lock | Would give transactions, `ENOSPC` handling, corruption detection, no 2 GiB read limit, and `VACUUM`. Changes D8's "append-and-fsync" design and needs application-level group commit to keep throughput. Worth evaluating in Phase 19; not decided here |
 
 ## Consequences
 
 - **Phase 17** replaces `session.ts` keying with principal-bound handles and adds the `resolveIdentity` hook. Its acceptance test 2 (a handle minted for A is rejected for B) is shown in the prototype for plan and hold handles (`q09`, `q04`).
-- **Phases 18 and 19** build the file store to §4, not to the prototype, and must pass §7.
+- **Phases 18 and 19** build the file store to §4, not to the prototype, and must pass §7. That includes the several-copies design in §4.7 and tests T-M1 to T-M9; T-M9 comes first, because its result decides between (i) and (ii).
 - **Node floor.** MCPack 2.0 requires Node 20 or later for SDK 2.x. The durable store requires Node 22.13 or later if decision 1 is taken.
 
 ## Revision (2026-12-01, after QA)

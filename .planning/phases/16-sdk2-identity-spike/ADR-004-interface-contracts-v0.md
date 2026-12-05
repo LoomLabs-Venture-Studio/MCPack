@@ -23,7 +23,7 @@
 | `CallToolArguments` | Arguments of `call_tool`, part of the standard surface (ADR-002 §1) | Core |
 | `PlanRequest`, `Plan`, `PlanResult`, `Hold`, `ApprovalGrant`, `HeldResult`, `ApprovalQueue` | Plans, holds and single-use approvals (ADR-003) | Core |
 | `EvidenceRecord`, `EvidenceSink` | Evidence record format and sink interface (Phase 19) | Core ships the durable buffer and a reference file sink; adapters ship real sinks |
-| `StateStore`, `CommitBatch`, `Versioned`, `RecoveryReport` | Durable state with atomic compare-and-set batches (D8, ADR-001) | Core ships memory and file stores; a shared-store adapter comes later |
+| `StateStore`, `CommitBatch`, `Versioned`, `RecoveryReport` | Durable state with atomic compare-and-set batches, shared by every copy of a deployment (D8 as revised 2026-12-05, ADR-001 §4.7) | Core ships memory and file stores; an adapter for copies on several machines comes later |
 | `HASH_ALGS`, `HashAlg`, `Digest`, `KeyedDigest` | Persisted hashes that name their method, and their key if keyed (R-19) | Core |
 
 ## Decisions in the contracts
@@ -65,9 +65,10 @@
    - `checkpoint` is optional on the sink, and the docs must say that tamper evidence exists only if the checkpoint store is one the operator can't rewrite.
 8. **`StateStore` is asynchronous**, unlike the spike's synchronous `get`, so a shared-store adapter fits the same contract.
    - `commit` is an atomic compare-and-set batch that resolves once durable. With `durable: false` (post-dispatch records only), the batch is queued in order and becomes durable with the next batch.
-   - `open` takes the single-writer OS advisory lock, bumps the fencing epoch (`RecoveryReport.epoch`, replacing the pid-based `lockTakenOverFromStalePid`, QA F-1) and recovers. It repairs only a defined torn tail (quarantined, reported in `tornTailBytes` and `quarantineFile`) and rejects every other kind of damage (ADR-001 §4.5, F-3).
-   - A short write or an `fsync` error puts the store in a failed state in which every commit rejects (F-2).
-   - `shared: false` marks every v2.0 store.
+   - **Several copies of a deployment share one store** (board decision 2026-12-05; ADR-001 §4.7). Each `commit` takes the OS write lock for that batch, catches up on other copies' batches, and checks `expect` against that head. `get` may be one catch-up behind; `get(key, {fresh: true})` catches up first. A stale read can only make a later `commit` conflict.
+   - `open` takes the shared presence lock, then the write lock to recover: it validates the journal, repairs only a defined torn tail (quarantined, reported in `tornTailBytes` and `quarantineFile`) and rejects every other kind of damage (ADR-001 §4.5, F-3). It writes this copy's `writer` record (`RecoveryReport.epoch` is the writer number, which replaced the pid-based `lockTakenOverFromStalePid`, QA F-1) and releases the write lock.
+   - A short write or an `fsync` error puts the copy's store in a failed state in which every commit rejects (F-2).
+   - `sharing` says which copies may share a store, replacing `shared: boolean`: `'process'` for the memory store (one copy; enforce mode uses it only in tests), `'host'` for the file store (every copy on one machine with a local filesystem), `'cluster'` for a later shared-store adapter across machines.
 9. **Hashes name their method** (R-19, board-approved 2026-12-04).
    - **Format.** Every persisted hash is a string that names the method that produced it. A later switch to a stronger hash then needs no record-format change and no migration.
      - Unkeyed (`Digest`): `<alg>:<hex>`, for example `sha384:9f2c…`. The chain's `prev` and `hash`, the checkpoint `head` and every `policyHash` use it.
@@ -89,6 +90,7 @@
      - If the acknowledgement never comes, the gate doesn't start. It fails closed, as it does when the local head is behind the sink's last checkpoint (ADR-001 §4.5).
      - An announcement the sink hasn't acknowledged is re-sent at every start. Until it is acknowledged, the configuration can't name any other target, because that would be a downgrade or a different switch. The operator has to fix the sink.
      - A verifier given the sink's checkpoints trusts their `nextHash` history over the local journal's.
+     - **With several copies** (ADR-001 §4.7 item 10), the switching copy must be alone: it takes the presence lock exclusively, or refuses to start while other copies run. So nothing is written between the checkpoint and the acknowledgement. A running copy that finds a `nextHash` different from its own setting stops writing and exits; a copy started later with the old setting refuses to start.
    - **A sink without `checkpoint` can still switch.** The switch takes effect locally at startup, and the gate logs a startup warning that the switch isn't anchored outside. Without checkpoints there is no tamper evidence anyway (decision 7). The one-way rule still applies.
    - **Switches are one-way.** `nextHash` may name only the same or a stronger method (`sha256` → `sha384` → `sha512`), with any key change allowed. A retired key ID is never reused or made active again. The gate refuses to start with a configuration that would move to a weaker method.
    - **Key rotation follows the same rules.** A key change is a switch, and retired keys are verify-only.
@@ -437,7 +439,7 @@ export type CommitResult = { readonly ok: true } | { readonly ok: false; readonl
 
 export interface RecoveryReport {
   readonly records: number;
-  /** Fencing epoch taken with the single-writer lock (ADR-001 §4.3). Every batch written afterwards carries it. */
+  /** This copy's writer number, one more than the highest `writer` record in the journal, recorded when it opened (ADR-001 §4.3). Every batch it writes carries it. Diagnostic only: with several copies writer numbers interleave; sequence continuity and the chain detect an unserialised writer. */
   readonly epoch: number;
   /** Bytes of a defined torn tail that were quarantined and truncated; 0 if none. A gap record is written when this is non-zero. */
   readonly tornTailBytes: number;
@@ -446,22 +448,26 @@ export interface RecoveryReport {
 }
 
 /**
- * Plans, holds, approvals, reservations and rolling-cap counters. `commit`
- * is an atomic compare-and-set batch that resolves only once the batch is
- * durable (unless `durable: false`, used for post-dispatch records, which are
- * queued in order and become durable with the next batch). `open` takes the
- * single-writer OS advisory lock, bumps the fencing epoch, and recovers
- * before the gate accepts calls. It repairs only a defined torn tail and
- * rejects every other kind of damage (ADR-001 §4.5). A short write or an
- * fsync error puts the store in a failed state in which every commit rejects.
- * Enforce mode over HTTP refuses a store whose durability is 'memory'.
+ * Plans, holds, approvals, reservations and rolling-cap counters, shared by
+ * every copy of a deployment (ADR-001 §4.7). `commit` is an atomic
+ * compare-and-set batch: it takes the OS write lock for the batch, catches up
+ * on other copies' batches, checks `expect` against that head, and resolves
+ * only once the batch is durable (unless `durable: false`, used for
+ * post-dispatch records, which are queued in order and become durable with
+ * the copy's next batch). `open` takes the shared presence lock, then the
+ * write lock to recover before the gate accepts calls. It repairs only a
+ * defined torn tail and rejects every other kind of damage (ADR-001 §4.5). A
+ * short write or an fsync error puts the copy's store in a failed state in
+ * which every commit rejects. Enforce mode refuses a store whose sharing is
+ * 'process', except in tests.
  */
 export interface StateStore {
   readonly durability: 'memory' | 'durable';
-  /** False for every v2.0 store; a shared-store adapter (v2.x) is the only way to run several instances. */
-  readonly shared: boolean;
+  /** Which copies of a deployment may share this store. 'process': one copy only (memory store). 'host': every copy on one machine with a local filesystem (file store). 'cluster': copies on several machines (a later shared-store adapter). */
+  readonly sharing: 'process' | 'host' | 'cluster';
   open(): Promise<RecoveryReport>;
-  get<T>(key: string): Promise<Versioned<T> | undefined>;
+  /** May be one catch-up behind other copies; `fresh` catches up first. A stale read can only make a later commit conflict. */
+  get<T>(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<T> | undefined>;
   commit(batch: CommitBatch, opts?: { readonly durable?: boolean }): Promise<CommitResult>;
   scan(prefix: string, opts?: { readonly limit?: number }): AsyncIterable<readonly [string, Versioned<unknown>]>;
   close(): Promise<void>;
@@ -479,7 +485,7 @@ export interface StateStore {
 
 - Phase 17 implements `Principal`, `IdentityResolver` and `RoleMapping`, and the OIDC adapter targets `VerifiedToken`.
 - Phase 18 implements the decision pipeline against `RiskEngine` and the plan and hold types.
-- Phase 19 implements `EvidenceRecord`, the buffer and `EvidenceSink`, and changes the file store's handling of mid-file corruption to match `StateStore.open`.
+- Phase 19 implements `EvidenceRecord`, the buffer and `EvidenceSink`, and changes the file store's handling of mid-file corruption to match `StateStore.open`. It builds the file store for several copies (ADR-001 §4.7).
 - Phase 19 turns `toolBytes` (present only with a hashed `tool`) and `nextHash` (only on `checkpoint` records) into discriminated unions.
 - Phase 20 revises this ADR once (to v1). Phase 21 freezes it.
 
@@ -488,6 +494,6 @@ export interface StateStore {
 1. **Explicit sign-off on `Principal` and `VerifiedToken`**, as D6 requires: MCPack maps a verified token to a principal and never issues identity.
 2. **Wire refusal set** (decision 4): include the fixed plan-check recovery hints proposed in ADR-003, which the board decides there. If the board keeps `PLAN_REQUIRED` as the only instructive refusal, those hints are removed from the wire types.
 3. **Reserved and forbidden names:** arguments `plan_handle` and `hold_id`; forbidden keys `__proto__`, `constructor` and `prototype`. The reserved tools `search_tools`, `declare_intent` and `call_tool` were decided on 2026-12-05 as the standard surface.
-4. **Durable-state contract:** `StateStore.open` with an OS-lock fencing epoch and refusal on non-tail damage (`RecoveryReport.epoch`). This ties ADR-004 to ADR-001's lock decision.
+4. **Durable-state contract:** `StateStore` shared by every copy of a deployment (`sharing`, `get(…, {fresh})`), `open` with the presence and write locks and refusal on non-tail damage (decision 8). This ties ADR-004 to ADR-001's lock decision and its several-copies design (ADR-001 §8 decisions 1 and 5).
 5. **Keyed content hashes and pseudonymous principal keys at rest,** in place of unkeyed hashes and raw subjects.
 6. **Default hash method SHA-384; SHA-256 may be chosen as the starting method** (decision 9).

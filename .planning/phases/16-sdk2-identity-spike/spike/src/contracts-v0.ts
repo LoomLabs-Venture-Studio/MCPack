@@ -325,7 +325,7 @@ export type CommitResult = { readonly ok: true } | { readonly ok: false; readonl
 
 export interface RecoveryReport {
   readonly records: number;
-  /** Fencing epoch taken with the single-writer lock (ADR-001 §4.3). Every batch written afterwards carries it. */
+  /** This copy's writer number, one more than the highest `writer` record in the journal, recorded when it opened (ADR-001 §4.3). Every batch it writes carries it. Diagnostic only: with several copies writer numbers interleave; sequence continuity and the chain detect an unserialised writer. */
   readonly epoch: number;
   /** Bytes of a defined torn tail that were quarantined and truncated; 0 if none. A gap record is written when this is non-zero. */
   readonly tornTailBytes: number;
@@ -334,22 +334,26 @@ export interface RecoveryReport {
 }
 
 /**
- * Plans, holds, approvals, reservations and rolling-cap counters. `commit`
- * is an atomic compare-and-set batch that resolves only once the batch is
- * durable (unless `durable: false`, used for post-dispatch records, which are
- * queued in order and become durable with the next batch). `open` takes the
- * single-writer OS advisory lock, bumps the fencing epoch, and recovers
- * before the gate accepts calls. It repairs only a defined torn tail and
- * rejects every other kind of damage (ADR-001 §4.5). A short write or an
- * fsync error puts the store in a failed state in which every commit rejects.
- * Enforce mode over HTTP refuses a store whose durability is 'memory'.
+ * Plans, holds, approvals, reservations and rolling-cap counters, shared by
+ * every copy of a deployment (ADR-001 §4.7). `commit` is an atomic
+ * compare-and-set batch: it takes the OS write lock for the batch, catches up
+ * on other copies' batches, checks `expect` against that head, and resolves
+ * only once the batch is durable (unless `durable: false`, used for
+ * post-dispatch records, which are queued in order and become durable with
+ * the copy's next batch). `open` takes the shared presence lock, then the
+ * write lock to recover before the gate accepts calls. It repairs only a
+ * defined torn tail and rejects every other kind of damage (ADR-001 §4.5). A
+ * short write or an fsync error puts the copy's store in a failed state in
+ * which every commit rejects. Enforce mode refuses a store whose sharing is
+ * 'process', except in tests.
  */
 export interface StateStore {
   readonly durability: 'memory' | 'durable';
-  /** False for every v2.0 store; a shared-store adapter (v2.x) is the only way to run several instances. */
-  readonly shared: boolean;
+  /** Which copies of a deployment may share this store. 'process': one copy only (memory store). 'host': every copy on one machine with a local filesystem (file store). 'cluster': copies on several machines (a later shared-store adapter). */
+  readonly sharing: 'process' | 'host' | 'cluster';
   open(): Promise<RecoveryReport>;
-  get<T>(key: string): Promise<Versioned<T> | undefined>;
+  /** May be one catch-up behind other copies; `fresh` catches up first. A stale read can only make a later commit conflict. */
+  get<T>(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<T> | undefined>;
   commit(batch: CommitBatch, opts?: { readonly durable?: boolean }): Promise<CommitResult>;
   scan(prefix: string, opts?: { readonly limit?: number }): AsyncIterable<readonly [string, Versioned<unknown>]>;
   close(): Promise<void>;

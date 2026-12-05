@@ -29,7 +29,7 @@
 | Plans and plan handles | A plan handle is a capability: whoever presents it as the right principal can spend the plan |
 | Holds and approvals | An approval turns a held call into an effect; reusing or tampering with one is a direct path to harm |
 | Evidence records | They prove what was decided and why; their integrity and completeness are the audit product |
-| Durable state | The journal records that hold budgets, holds and approvals. Corrupting or rolling them back refills budgets and revives approvals |
+| Durable state | The journal records that hold budgets, holds and approvals, shared by every copy of a deployment. Corrupting or rolling them back refills budgets and revives approvals |
 | Rulebook and policy hash | They define what is allowed; swapping the rulebook changes every decision |
 | Deployment secrets | The argument-hash key, the `requestState` HMAC key, the admin or approver credentials, and upstream credentials |
 | Principal mapping | Token claims mapped to a role and a budget identity. A wrong mapping gives a caller someone else's power |
@@ -46,14 +46,14 @@
 | Network attacker | Hostile: can replay, forge, redirect, or reach a localhost listener through DNS rebinding |
 | Code in a code-execution sandbox | As trusted as the agent that wrote it, which is not at all |
 | Upstream server | Trusted to perform the action; its *responses* are untrusted input to the agent (Phase 21) |
-| A second gate process (overlapping deploy, crash loop, misconfiguration) | Not malicious, but two writers on one journal break every budget and approval guarantee |
+| Another copy of the gate (started by the client, an overlapping deploy, a crash loop) | Legitimate since 2026-12-05: clients start several copies (Claude Desktop at least two). Copies share the journal and must take the write lock for every batch. A copy that writes without it (an unsupported filesystem, a bug) breaks every budget and approval guarantee |
 
 ### 1.3 Trust boundaries
 
 ```
  agent/client ──(1)── HTTP edge: token verification ──(2)── gate pipeline ──(4)── upstream tool handlers
                          │                                     │      │
-                         │                                     │      └──(5)── state store + evidence journal (disk), single writer
+                         │                                     │      └──(5)── state store + evidence journal (disk), shared by copies, one batch at a time
  approver ─────(3)── approver channel (separately verified) ───┘                  │
                                                                                   └──(6)── evidence sink / checkpoint store
 ```
@@ -62,13 +62,13 @@
 2. **Verified `AuthInfo`** handed to the gate.
 3. **The approval path**, separate from the agent's channel.
 4. **What the gate forwards.** The validated canonical payload with the gate's own upstream credentials, never the caller's token.
-5. **The local durable store.** Controlled by the operator, written by exactly one process.
+5. **The local durable store.** Controlled by the operator, written by the deployment's copies one batch at a time, under the write lock (ADR-001 §4.7).
 6. **The sink**, where tamper evidence comes from.
 
 ### 1.4 Assumptions
 
 - **A1.** MCPack verifies callers and never issues identity (D6).
-- **A2.** One gate process per deployment (D8). Running several instances needs a shared-store adapter, which comes later.
+- **A2.** Several copies of one deployment on one machine share one journal, one write batch at a time (D8 as revised 2026-12-05; ADR-001 §4.7). Copies on several machines need a shared-store adapter, which comes later.
 - **A3.** The gate covers only calls that pass through it (roadmap §2).
 - **A4.** **A local filesystem whose flushes are honest, shared by every process that might open the journal on one kernel.**
   - On macOS, Node's `fs.fsync` issues `F_FULLFSYNC` (measured: `spike/results/fsync-*.txt`).
@@ -134,11 +134,14 @@
 | TM-43 | Personal data in evidence and state (I) | Keyed HMAC for every persisted content hash; raw arguments opt-in; pseudonymous principal keys in evidence; minimal facts | **code reference only** (keyed argument hash in `evidence.ts`). **Contradicted** for the shared journal: hold content hashes are unkeyed SHA-256 and were brute-forced in about 52 ms (F-13); evidence embeds the raw subject (L-14) | 19 |
 | TM-44 | Guessing low-entropy arguments from a hash (I) | Keyed hashes; key outside the journal and rotated | design | 19 |
 | TM-45 | Buffer full or disk failure (D, R) | D9: enforce fails closed with a generic refusal and no dispatch; watch-only records a gap | **contradicted**: the committed test only sets a failure flag (`injectFailure`); a real short write under a file-size limit dispatches and is acknowledged (F-2) | 19 |
-| TM-46 | Two writers on one journal: overlapping deploy, crash loop, containers in separate pid namespaces, the same file reached by two paths (T) | OS advisory lock on the journal held for the process lifetime and released by the kernel on death, plus a fencing epoch recorded in the journal (ADR-001 §4.3) | **contradicted** for the prototype: the pid lock file admits two writers (QA repro F-1: 24 of 40 trials with a stale lock; `q10-lock-probe`: 13 of 40 stale, 5 of 40 fresh). The replacement design (an OS lock through `node:sqlite` with a retry loop) gave 0 of 40 trials with two writers and 0 of 40 with none in both scenarios. A symlink opener was refused, and the lock was released on `kill -9` (`q10-lock-probe`, one pid namespace). Separate pid namespaces: design | 19 |
+| TM-46 | Two writers on one journal write at the same time: copies, an overlapping deploy, a crash loop, containers in separate pid namespaces, the same file reached by two paths (T) | OS advisory write lock on the journal, taken for each batch and released by the kernel on death; sequence continuity and the chain detect a writer that bypassed it (ADR-001 §4.3, revised 2026-12-05; until then the lock was held for the process lifetime with a fencing epoch) | **contradicted** for the prototype: the pid lock file admits two writers (QA repro F-1: 24 of 40 trials with a stale lock; `q10-lock-probe`: 13 of 40 stale, 5 of 40 fresh). The replacement design (an OS lock through `node:sqlite` with a retry loop) gave 0 of 40 trials with two writers and 0 of 40 with none in both scenarios. A symlink opener was refused, and the lock was released on `kill -9` (`q10-lock-probe`, one pid namespace). Separate pid namespaces, and the lock taken per batch: design | 19 |
 | TM-47 | Platform flush semantics give false durability (R) | Use `fs.fsync` (`F_FULLFSYNC` on macOS); document Linux and virtual-disk requirements | **tested** (macOS): `fsync-raw.c` against `fsync-node.ts` | 19 |
 | TM-48 | Deployment secrets stored next to the data they protect (I) | Keys from deployment configuration, never in the journal | design | 19 |
 | TM-49 | **New (F-6):** callers push the journal to a size it can't be reopened at (2 GiB `readFileSync` limit), e.g. with megabyte tool names on denied calls (D) | Cap every caller-controlled persisted field (tool name 128 bytes, goal 500 chars, per-record and per-batch limits); streaming recovery; compaction before the first gated release | **contradicted**: QA showed unbounded tool names persisted (10 MB from 10 calls) and the 2 GiB ceiling | 19 |
 | TM-54 | Hash downgrade or relabel: a later record, hold or grant tagged with a weaker or retired method or key, or a forged switch-back checkpoint (T) | One-way switches, and a retired key ID is never reused or made active again; method computed per seq from `nextHash` checkpoints; a switch takes effect only after the sink acknowledges it, at startup; old-method holds, grants and plans closed at the switch (ADR-004 decision 9). Without a checkpoint-capable sink, a switch-back is still invalid under the one-way rule and a verifier rejects it, but the whole journal could be rewritten consistently. That is the same limit decision 7 states for any deployment without checkpoints. | design | 19 |
+| TM-55 | **New (2026-12-05):** copies of one deployment split or lose state: each keeps its own budgets or holds, two copies both pass one budget check, or both run one approved call (T, E) | One shared journal; every batch under the write lock after catching up; CAS checked against the head under the lock; hold transitions and grants are CAS; the memory store is tests-only in enforce mode; state per copy rejected (ADR-001 §4.7) | **design**. The client behaviour is measured: Claude Desktop starts at least two copies, and the lifetime lock refused the one serving chats (`board-desktop-d4.jsonl`). The per-copy workaround used in the board runs is the rejected option (iii) | 19 |
+| TM-56 | **New (2026-12-05):** a copy writes under a stale setting after a hash-method switch, or appends to a journal file that compaction replaced (T) | A switch runs only when the switching copy is alone (exclusive presence lock); a running copy that sees a different `nextHash` stops writing; every copy checks the journal file's identity under the write lock and reloads after compaction (ADR-001 §4.7 items 9 and 10) | design | 19 |
+| TM-57 | **New (2026-12-05):** a copy paused or stuck while holding the write lock blocks every copy's writes (D) | The lock is held only for append and `fsync`, never across upstream, network or sink waits; the durable-wait timeout refuses gated calls instead of hanging (D9); the kernel releases the lock on death (ADR-001 §4.7 item 7) | design | 19 |
 
 ### 2.5 Protocol and client behavior
 
@@ -157,8 +160,8 @@
 | partial | 7 | TM-13, 17, 20, 21, 32, 36, 42 |
 | contradicted (QA repro) | 9 | TM-15, 31, 38, 40, 41, 43*, 45, 46, 49 |
 | code reference only | 4 | TM-03, 05, 10, 19 |
-| design or out of scope | 9 | TM-02, 09, 11, 34, 35, 44, 48, 53, 54 |
-| **Total** | **45** | |
+| design or out of scope | 12 | TM-02, 09, 11, 34, 35, 44, 48, 53, 54, 55, 56, 57 |
+| **Total** | **48** | |
 
 \* TM-43 is a code reference for the keyed argument hash and is contradicted for the shared journal; it is counted once, as contradicted.
 
@@ -181,7 +184,7 @@ Before the QA review, 30 entries were labelled "tested". 13 of them have been re
 | R-9 | Wire refusals are generic plus a `decisionId`. The only instructive refusal is `PLAN_REQUIRED`, for visible tools. *ADR-003 asks the board to widen this to a fixed set of plan recovery hints*; rule and score details stay off the wire | TM-19 | ADR-003, ADR-004 |
 | R-10 | An evidence record is durable before its decision takes effect; arguments are keyed hashes; chain and checkpoints sit behind `EvidenceSink` | TM-40–TM-45 | ADR-004 |
 | R-11 | `call_tool` is part of the standard surface and runs through the same pipeline as a direct call; its inner name gets the same role check and the same `Unknown tool` denial; reserved tools can't be inner calls | TM-21, TM-51 | ADR-002, ADR-004 |
-| R-12 | **Single writer:** an OS advisory lock on the journal, held for the process lifetime and released by the kernel, plus a fencing epoch recorded in the journal; network filesystems refused | TM-46 | ADR-001 |
+| R-12 | **Serialised writers** (revised 2026-12-05): an OS advisory lock on the journal, taken for each write batch and released by the kernel on death; every copy catches up and validates before it writes; sequence continuity and the chain detect a writer that bypassed the lock; network filesystems refused | TM-46, TM-55, TM-57 | ADR-001 |
 | R-13 | **Short writes:** every append writes all bytes (retrying partial writes) or the journal fails closed; no acknowledgement before all bytes are written and fsynced | TM-40, TM-45 | ADR-001 |
 | R-14 | **Size:** caps on every caller-controlled persisted field, per-record and per-batch limits, streaming recovery with no whole-file read, compaction before the first gated release | TM-49 | ADR-001 |
 | R-15 | **Hold release** re-runs every plan check and charges the hold's own plan; dedupe per plan | TM-38, TM-36 | ADR-003 |
@@ -189,6 +192,7 @@ Before the QA review, 30 entries were labelled "tested". 13 of them have been re
 | R-17 | **Hashes and identifiers at rest:** every persisted content hash keyed; principal keys in evidence pseudonymous | TM-43, TM-44 | ADR-001, ADR-004 |
 | R-18 | **State integrity:** the hash chain covers state records as well as evidence records | TM-42 | ADR-001 |
 | R-19 | **Hash agility:** every persisted hash names its method (and key, if keyed); unknown methods are rejected; switching needs no record-format change; switches are one-way and pinned to seq | TM-42, TM-43, TM-44, TM-54 | ADR-001, ADR-004 |
+| R-20 | **Several copies** (2026-12-05): plans, holds, approvals, budgets, single-use grants, rolling caps and the evidence chain are shared by every copy of a deployment; single duties are held by one copy at a time; a hash-method switch runs only when a copy is alone; the memory store is tests-only in enforce mode | TM-55, TM-56, TM-57 | ADR-001, ADR-004 |
 
 ## 4. Residual risks carried forward
 
@@ -198,3 +202,4 @@ Before the QA review, 30 entries were labelled "tested". 13 of them have been re
 4. Approver-channel security depends on the deployment's identity setup (TM-34).
 5. Durability depends on honest device flushes (A4, TM-47).
 6. Lock liveness: with many processes starting at the same instant, the OS lock can leave none of them holding it on the first try. Acquisition retries with jitter until a deadline (ADR-001 §4.3); a supervisor restart covers the rest.
+7. With several copies, one copy paused while it holds the write lock stalls every copy's writes until the durable-wait timeout refuses calls (TM-57).
