@@ -4,7 +4,7 @@
 **Date:** 2026-12-01, revised 2026-12-05
 **Phase:** 16, SDK 2.x and identity spike
 **Depends on:** D6 (MCPack verifies callers, never issues identity) and D8 (one process, a `StateStore` interface, a durable file store, a single-writer lock, recovery before accepting calls), both approved 2026-11-30. The board revised D8 on 2026-12-05: a deployment must work when the client starts several copies of the server (§4.7).
-**Threat model:** `16-THREAT-MODEL.md`, requirements R-1, R-2, R-3, R-8, R-12, R-13, R-14, R-17, R-18, R-19, R-20, R-21, R-23.
+**Threat model:** `16-THREAT-MODEL.md`, requirements R-1, R-2, R-3, R-8, R-12, R-13, R-14, R-17, R-18, R-19, R-20, R-21, R-23, R-29.
 **Evidence:**
 - `16-SPIKE-REPORT.md`, questions 1, 2, 3, 9 and 10
 - `spike/results/q01-*`, `q02-*`, `q03-*` and `q09-*`
@@ -95,7 +95,7 @@ Rules for every handle:
 #### 4.2 Stores
 
 - **In-memory store:** tests, and watch mode. **Enforce mode refuses it on every transport** (revised 2026-12-05; previously "tests and stdio only"). A client that starts several stdio copies would give each copy its own budgets and holds, which is option (iii) in §4.7. The board confirms this (§8 decision 6).
-- **File store:** an append-only, batch-framed journal holding state and evidence together, shared by every copy of the deployment on one machine (§4.7). One `fsync` per group commit covers the reservation and the "authorized" evidence record for every call in that copy's batch.
+- **File store:** an append-only, batch-framed journal holding state and evidence together, shared by every copy of the deployment on one machine (§4.7). One `fsync` per group commit covers the reservation and the "authorized" evidence record for every call in that copy's batch. The journal belongs on local, low-latency storage; the gate measures `fsync` latency at startup and warns above a configured ceiling (ADR-002 §3; board decision 2026-12-05).
   - Node's `fs.fsync` issues `F_FULLFSYNC` on macOS. Raw measurements (`results/fsync-raw.txt`): `F_FULLFSYNC` p50 3.9 ms and p99 6.4 ms, against plain `fsync(2)` at 0.019 ms p50 and 0.040 ms p99, which doesn't flush the drive cache.
   - ADR-002 records why the journal is shared.
 

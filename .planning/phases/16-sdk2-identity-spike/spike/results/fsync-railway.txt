@@ -1,0 +1,16 @@
+# Railway volume fsync probe, run by the board on 2026-12-05 (region us-west2), n=2000 calls per mode, two rounds (r1, r2).
+# "volume": a Railway volume (ZFS zvol on a shared pool), where a journal would live.
+# "container": the container's own filesystem, which is wiped on every redeploy.
+# Modes: fsyncSync = fs.fsyncSync, fdatasyncSync = fs.fdatasyncSync, fsyncAsync = async fs.fsync. Times in microseconds.
+r1 container {"mode":"fsyncSync","n":2000,"p50_us":260.596,"p99_us":1146.733,"max_us":39079.46}
+r1 container {"mode":"fdatasyncSync","n":2000,"p50_us":264.176,"p99_us":1089.824,"max_us":2850.399}
+r1 container {"mode":"fsyncAsync","n":2000,"p50_us":363.124,"p99_us":2147.338,"max_us":24796.888}
+r1 volume {"mode":"fsyncSync","n":2000,"p50_us":5153.104,"p99_us":72731.158,"max_us":710413.403}
+r1 volume {"mode":"fdatasyncSync","n":2000,"p50_us":3391.041,"p99_us":34196.51,"max_us":301875.194}
+r1 volume {"mode":"fsyncAsync","n":2000,"p50_us":3717.006,"p99_us":37373.854,"max_us":158259.431}
+r2 volume {"mode":"fsyncSync","n":2000,"p50_us":3279.632,"p99_us":25431.762,"max_us":121321.155}
+r2 volume {"mode":"fdatasyncSync","n":2000,"p50_us":2958.346,"p99_us":18857.469,"max_us":163779.253}
+r2 volume {"mode":"fsyncAsync","n":2000,"p50_us":3695.726,"p99_us":27820.677,"max_us":765192.375}
+r2 container {"mode":"fsyncSync","n":2000,"p50_us":245.386,"p99_us":1281.7,"max_us":4688.82}
+r2 container {"mode":"fdatasyncSync","n":2000,"p50_us":232.426,"p99_us":690.119,"max_us":2111.229}
+r2 container {"mode":"fsyncAsync","n":2000,"p50_us":398.134,"p99_us":3373.409,"max_us":7474.24}

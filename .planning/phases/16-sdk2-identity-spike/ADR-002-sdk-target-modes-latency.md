@@ -4,7 +4,7 @@
 **Date:** 2026-12-01, revised 2026-12-05
 **Phase:** 16, SDK 2.x and identity spike (questions 3, 5, 6, 7 and 10)
 **Confirms or changes:** D4 (approved 2026-11-30, provisional; outcome decided 2026-12-05: bar not met, option (a)) and D5 (open). Records the latency budget.
-**Threat model:** `16-THREAT-MODEL.md`, R-11 and TM-21 (`call_tool`), TM-47 (flush semantics), TM-50 and TM-51 (client behavior), TM-57 (several copies and latency)
+**Threat model:** `16-THREAT-MODEL.md`, R-11 and TM-21 (`call_tool`), R-29 and TM-47 (flush semantics and storage latency), TM-50 and TM-51 (client behavior), TM-57 (several copies and latency)
 **Evidence:** `16-SPIKE-REPORT.md` §2.3, §2.5–§2.7 and §2.10; `spike/results/claude-code-d4.jsonl`, `board-desktop-d4.jsonl`, `board-cursor-d4.jsonl`, `smoke-gate.json`, `q03-*`, `q06-*`, `q07-*`, `q10-latency.json`
 
 ## 1. D4: which SDK and protocol to target
@@ -182,6 +182,24 @@ The durable term hits its ceiling (2 fsync units) because the prototype measured
 - With two busy copies, a batch can wait for the other copy's in-flight `fsync`. The budget's "2 × fsync_p99" already allows one such wait. Each further busy copy can add one more; the budget applies with at most one other busy copy, which is what the observed clients produce.
 - `node:sqlite` has no blocking lock wait, so a waiting copy sleeps and retries. ADR-001 T-M9 measures this before Phase 19 commits to the design. If the wait adds more than half of fsync_p99 at p99, the lock needs a blocking wait or the board falls back to ADR-001 §4.7 option (ii).
 - Phases 18 and 19 add a two-copy cell to the CI latency check.
+
+**Deployment note: a Railway volume (measured 2026-12-05; no change to the budget formula).** The board measured `fsync` on a Railway volume, a ZFS zvol on a shared pool in region us-west2, with 2,000 calls per mode in two rounds (`spike/results/fsync-railway.txt`):
+
+| Storage | Call | p50 | p99 | max |
+|---|---|---|---|---|
+| Railway volume | `fdatasync` | 3.0–3.4 ms | 18.9–34.2 ms | 0.16–0.30 s |
+| Railway volume | `fsync` (synchronous, and Node's async `fs.fsync`) | 3.3–5.2 ms | 25–73 ms | 0.12–0.77 s |
+| Container's own filesystem | `fsync`, `fdatasync` (synchronous) | 0.23–0.26 ms | 0.7–1.3 ms | up to 39 ms |
+
+- **The budget formula holds; the storage is the difference.** With 1 ms + 2 × fsync_p99, the volume gives about **39–146 ms** per gated call at p99, depending on the round and the call, against 12.9 ms on the reference machine. Node's async `fs.fsync`, which the gate uses, measured 27.8–37.4 ms p99 there, so about 57–76 ms.
+- **The container's own filesystem is fast but can't hold the journal:** it is wiped on every redeploy, which would refill budgets and forget approvals (D8).
+- **Shared, virtualised volumes have long tails** (a maximum of up to 0.77 s), which a p99 budget doesn't show. The D9 durable-wait timeout has to allow for them.
+- The latency budget itself stays an open board decision (§4).
+
+**Startup measurement and storage guidance** (board decision 2026-12-05; R-29).
+- **At startup** the gate measures `fsync` latency in the journal's own directory, with a short probe on a scratch file next to the journal. It logs p50, p99 and max, reports them as metrics, and computes the formula's budget from the measured p99.
+- **If that budget exceeds a configured ceiling,** it logs a warning and raises a metric that can drive an alert. It still starts: this is a warning, not a gate.
+- **The docs give storage guidance:** local NVMe with power-loss protection, or provisioned low-latency disks; a warning against shared or virtualised network volumes; never the container's ephemeral filesystem for the journal.
 
 **Throughput note:** with one shared journal and group commit, the gate sustained 2,330 gated calls/s at N=32 and 8,668 calls/s at N=128 on `F_FULLFSYNC`. The broken-order G2s-lazy reached 13,422 calls/s at N=128 (indicative only, F-4).
 
