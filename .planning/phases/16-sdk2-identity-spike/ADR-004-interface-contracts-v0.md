@@ -65,6 +65,7 @@
    - **`ApprovalGrant`** is bound to approver, principal, hold, keyed content hash, plan and policy. It is recorded and used up in the same batch that starts the run or refuses it, so it has no separate expiry and can't be used again, across restarts and copies.
    - **`HeldResult` and `HoldStatusResult`** are what the agent sees: held, or approved and running, with `expires_at`; then the stored result, or a fixed status text. A check-back never runs anything.
    - **Dead letters** (board decision 2026-12-05; ADR-003 §5.10). An `uncertain` hold is kept as a dead letter: its sealed request stays until an operator settles it or the dead-letter retention ends (default 7 days). Every run is an `ExecutionRecord` in `Hold.executions`, with its own reservation. Operators settle a dead letter as done or not done, or re-dispatch it, each an explicit, single decision; nothing re-runs it automatically. `HoldStatus` gains `not_done`. `ApprovalEvidence` also records these actions.
+   - **Idempotency key** (board decision 2026-12-05; ADR-003 §5.4). Every run of a hold carries the same key, derived from the hold ID (`mcpack-idk1-…`), never stored and the same across switches: in the build-mode handler context, and in the forwarded request's `_meta` (`mcpack/idempotency-key`, `mcpack/execution-id`) in wrap and proxy mode. `DeadLetterView.idempotencyKey` shows it. MCPack never puts it in, or otherwise invents, upstream arguments.
    - `ApprovalQueue` stays the in-process approval contract, on the MCPack handle and never exposed over MCP, like `getAnalytics` in v1.1. It now takes the verified approver `Principal`, and the gate checks the approver rule (ADR-003 §5.2) and builds the `ApprovalGrant` itself. The approver API (decision 10) is a thin HTTP adapter over it.
 7. **Evidence** (R-10).
    - Records carry keyed argument hashes, and raw arguments only by opt-in.
@@ -589,6 +590,8 @@ export interface DeadLetterView {
   readonly requestSalt?: string;
   readonly executions: readonly ExecutionRecord[];
   readonly deadLetterUntil: number;
+  /** The same on every run of the hold (`mcpack-idk1-` + base64url SHA-256 of a fixed label and the hold ID); computed, never stored. Runs carry it in the handler context or the forwarded request's `_meta`, never in arguments (ADR-003 §5.4). */
+  readonly idempotencyKey: string;
 }
 
 /**
@@ -806,7 +809,7 @@ export interface StateStore {
 - **Proxy-mode upstream configuration** (`upstreams: [...]`). It is config, not an adapter interface (Phase 18).
 - **Response detector interfaces** beyond the `evaluateResponse` placeholder (Phase 21).
 - **The approval screen.** Built outside MCPack; it calls the approver API (decision 10).
-- **The build-mode handler context** (`MCPackHandlerContext` in v1.1), including what a run on approval passes and withholds (ADR-003 §5.4). Phase 18 fixes it.
+- **The build-mode handler context** (`MCPackHandlerContext` in v1.1), including what a run on approval passes and withholds, and the `idempotencyKey`, `executionId` and `attempt` it carries on every run of a hold (ADR-003 §5.4). Phase 18 fixes the shape; the `_meta` key names for wrap and proxy mode are fixed with it.
 - **Webhook wire details** (header names, signature encoding, retry schedule). Phase 18 fixes them.
 - **Where stored requests, results and the event outbox live** in the `StateStore`. Internal to core, like the rolling-cap counters.
 

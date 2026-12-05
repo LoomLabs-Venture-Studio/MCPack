@@ -426,6 +426,8 @@ export interface DeadLetterView {
   readonly requestSalt?: string;
   readonly executions: readonly ExecutionRecord[];
   readonly deadLetterUntil: number;
+  /** The same on every run of the hold (`mcpack-idk1-` + base64url SHA-256 of a fixed label and the hold ID); computed, never stored. Runs carry it in the handler context or the forwarded request's `_meta`, never in arguments (ADR-003 §5.4). */
+  readonly idempotencyKey: string;
 }
 
 /**
