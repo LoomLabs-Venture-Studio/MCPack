@@ -270,7 +270,7 @@ On 2026-12-05 the board decided that a deployment must work when the client star
    - delivering hold events (ADR-004 decision 11)
    - the expiry sweep: holds, plans, and held calls whose run passed its deadline (ADR-003 §5)
    - compaction
-   - the approver API listener (ADR-004 decision 10). For this duty the port binding itself is the lock; other copies retry the bind every few seconds.
+   - the approver API listener (ADR-004 decision 10), on its Unix socket by default or on a TCP port. A duty lock decides which copy listens; on TCP the bind also fails for a second binder. Other copies retry every few seconds.
 
    A duty run twice by accident does no harm: sink writes and event deliveries are idempotent, and the sweep's changes are CAS batches.
 9. **Compaction** (§4.6) runs under the write lock. It writes the snapshot and renames it over the journal path. Every copy, after taking the write lock, compares the journal path's file identity (device and inode) with its open descriptor; if compaction replaced the file, it reopens it and rebuilds its view from the snapshot before writing. Lock files are never replaced, so the locks are unaffected.
