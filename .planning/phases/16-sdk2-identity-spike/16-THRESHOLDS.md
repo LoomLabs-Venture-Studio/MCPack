@@ -170,3 +170,12 @@ Acceptance for the prototype (judged at concurrency 1 and 32):
 If the prototype misses either line, ADR-002 records the miss and proposes a design change. It doesn't simply raise the budget to fit.
 
 **Budget rule for ADR-002:** the proposed p99 budget has two terms. A CPU term in ms, and a durable term in multiples of `fsync_p99`, so CI on other storage can check it. Each term is the prototype's measured value at N = 32, times 1.5, rounded up, and never looser than the acceptance lines above.
+
+---
+
+## Notes added after testing
+
+These notes change no threshold, definition or prompt above. Under the change rule, every Phase 16 result stays measured against the text above. The notes only point to where later facts and decisions are recorded.
+
+1. **Client versions at the board run (2026-12-05):** Claude Desktop 18.35363.2 and Cursor 3.33.23. Both clients updated themselves after §1.1 was written and before the session. Each run records its version, as §1.1 requires.
+2. **D4 result:** not met. Only Claude Code speaks 2026-07-28. The board applied the fallback in §2.2 and chose option (a) (ADR-002 §1; report §2.5).

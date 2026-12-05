@@ -123,7 +123,7 @@ With protocol sessions removed in 2026-07-28 (ADR-001), there is no connection t
 **Status against the threshold:**
 - **As pre-registered, Claude Code's Q8 result is a fail.** It scored 0 of 1 on the pre-registered surface (the client can't call unlisted tools), and 0 of 10 by definition with the plan hint.
 - **The 10 of 10 no-hint result is a labelled re-run** under the thresholds' change rule, on a changed surface and without the hint.
-- **Q8 needs two clients** at 8 of 10 or better. Claude Desktop and Cursor are awaiting the board's run (`clients/BOARD-RUNBOOK.md`).
+- **Q8 needs two clients** at 8 of 10 or better, and has one. The board's 2026-12-05 session ran D4 only, so Q8 on Claude Desktop or Cursor was not run (`clients/BOARD-RUNBOOK.md` §2; report §4).
 
 ## Alternatives considered
 

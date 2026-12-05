@@ -144,7 +144,7 @@
 
 | ID | Threat | Mitigation | Evidence | Owner |
 |---|---|---|---|---|
-| TM-50 | 2025-era clients bypass protections that depend on 2026-07-28 features (E) | Every gate mechanism uses ordinary tool arguments and bearer tokens; MRTR optional | **tested**: `smoke-gate.json`; `q02` legacy clients | 17 |
+| TM-50 | 2025-era clients bypass protections that depend on 2026-07-28 features (E) | Every gate mechanism uses ordinary tool arguments and bearer tokens; MRTR optional | **tested**: `smoke-gate.json`; `q02` legacy clients. Real clients: Claude Desktop (stdio) and Cursor (HTTP), both on the 2025 era, were refused without a plan, allowed with one, and held over the cap, with one upstream effect per refund (`board-*-d4.jsonl`) | 17 |
 | TM-51 | A client that only calls listed tools pushes deployments to list every tool (I) | `call_tool` meta-tool, or a per-principal list (SEP-2567 allows variation by authorization) | **tested**: Claude Code (one client, one model) | 17 |
 | TM-52 | Code-execution sandboxes with network or upstream credentials bypass the gate (E) | Out of scope (A3); documented | **tested** (all code-issued calls seen): `q07` | docs |
 | TM-53 | Injection through tool responses (T) | Phase 21 response hook; detectors only raise a score | out of scope here | 21 |

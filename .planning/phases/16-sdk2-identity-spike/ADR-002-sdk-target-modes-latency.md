@@ -5,7 +5,7 @@
 **Phase:** 16, SDK 2.x and identity spike (questions 3, 5, 6, 7 and 10)
 **Confirms or changes:** D4 (approved 2026-11-30, provisional) and D5 (open). Records the latency budget.
 **Threat model:** `16-THREAT-MODEL.md`, R-11 (`call_tool`), TM-47 (flush semantics), TM-50 and TM-51 (client behavior)
-**Evidence:** `16-SPIKE-REPORT.md` §2.3, §2.5–§2.7 and §2.10; `spike/results/claude-code-d4.jsonl`, `smoke-gate.json`, `q03-*`, `q06-*`, `q07-*`, `q10-latency.json`
+**Evidence:** `16-SPIKE-REPORT.md` §2.3, §2.5–§2.7 and §2.10; `spike/results/claude-code-d4.jsonl`, `board-desktop-d4.jsonl`, `board-cursor-d4.jsonl`, `smoke-gate.json`, `q03-*`, `q06-*`, `q07-*`, `q10-latency.json`
 
 ## 1. D4: which SDK and protocol to target
 
@@ -13,41 +13,42 @@
 
 The threshold, pre-registered in `16-THRESHOLDS.md` §2: at least 2 of Claude Desktop, Claude Code and Cursor complete discovery, a gated call and a held-call retry on 2026-07-28, over both stdio and Streamable HTTP.
 
-| Client | Pre-registered surface | `call_tool` variant | Source |
-|---|---|---|---|
-| Claude Code 2.1.333 | **Fail.** S1 and S2 pass on both transports (2026-07-28 on every request), but S3 and S4 fail: the client only lets the model call tools listed in `tools/list`. | **Pass**: 3 of 3 stdio, 3 of 3 HTTP, with S1 scored more loosely than pre-registered and 2 harness-invalid runs excluded (report §3) | observed |
-| Claude Desktop 7.37095.0 | awaiting board run | awaiting board run | Public: custom connectors are brokered from Anthropic's cloud and need public HTTPS on port 443, so a localhost HTTP server isn't reachable |
-| Cursor 3.31.15 (now "Grok Build") | awaiting board run | awaiting board run | Public: forum, Sep 2026, "still performs the 2025-era handshake", "No timeline" |
+Claude Code was run by the engineer on 2026-12-01. Claude Desktop and Cursor were run by the board on its own machine on 2026-12-05 (`spike/results/board-desktop-d4.jsonl`, `board-cursor-d4.jsonl`). Both had updated themselves since `16-THRESHOLDS.md` §1.1 was written; the version in the table is the one recorded with each run, as §1.1 requires.
 
-**Status against the threshold: not met so far** (0 of 1 observed on the pre-registered surface), and **unlikely to be met** as written once Desktop and Cursor are run. Under D4 that means this ADR chooses between (a) and (b).
+| Client (version at the run) | Speaks 2026-07-28 (S2) | Pre-registered surface | `call_tool` surface (labelled re-run, not counted toward D4) |
+|---|---|---|---|
+| Claude Code 2.1.333 | **Yes,** on stdio and HTTP | **Fail.** S1 and S2 pass on both transports, but S3 and S4 fail: the client only lets the model call tools listed in `tools/list` | **Pass** on 2026-07-28: 3 of 3 stdio, 3 of 3 HTTP. S1 scored more loosely than pre-registered; 2 harness-invalid runs excluded (report §3) |
+| Claude Desktop 18.35363.2 | **No.** Opens with `initialize` requesting 2025-11-25 | **Fail** on stdio: S1 passes, then the agent can't call `refund_payment` because it isn't in `tools/list`, the same failure as Claude Code. HTTP: **not testable locally** | stdio, as a legacy-era run: S1, S3 and S4 pass, one upstream effect per refund (1 run). HTTP: not testable locally |
+| Cursor 3.33.23 (the app now calls itself Grok Build) | **No.** Opens with `initialize` requesting 2025-11-25, on stdio and on local Streamable HTTP | **Fail:** a deterministic protocol failure, which decides the pair after 1 run (thresholds §2.2). That run was connect-only, so S3 on this surface wasn't observed | HTTP, as a legacy-era run: S1, S3 and S4 pass, one upstream effect per refund (1 run). stdio with a chat: not run |
+
+What the board runs showed, beyond the table:
+- **Protocol era, from the first message.** Each client's first stdio message was captured: an `initialize` request with `protocolVersion: "2025-11-25"`. Neither client sent `server/discover` or any 2026-07-28 envelope. Cursor over local Streamable HTTP did the same (`MCP-Protocol-Version: 2025-11-25`).
+- **Claude Desktop rejects local `url` entries** in `claude_desktop_config.json` ("Skipped invalid MCP server config entries"). Remote servers are custom connectors, which connect from Anthropic's cloud and need public HTTPS. A public tunnel was not used, because the test server runs with a static principal and that needs a board decision. Under thresholds §2.2, Desktop HTTP counts as not passed.
+- **Claude Desktop starts at least two stdio copies of the server per launch:** an app-level copy (`clientInfo.name` `claude-ai`) and a shared agent-pool copy (`local-agent-mode-<server>`). Regular chats use the pool copy. With D8's single-writer journal lock, the second copy got `LockHeldError` and its tools were missing from chats (Desktop v1 run 1). The later Desktop stdio runs used a test-only launcher that gave each copy its own run folder. ADR-001 §4.7 is the design response.
+- **Models.** Both clients ran Sonnet, picked in the client's model menu; the exact version wasn't logged.
+- **Public context** (from the board's notes, not re-verified here). A Cursor staff forum post (2026-09-21) says the client speaks 2025-11-25, with no timeline. Cursor's 3.30 release notes say servers that only support the new handshake "now connect", which suggests Cursor falls back to 2026-07-28 only when `initialize` is rejected; MCPack accepts `initialize`, so Cursor will stay on the 2025 era with it. Anthropic's 2026-07-28 post says support "is being rolled out across Claude products", with nothing specific to Desktop. Claude Code 2.1.292 made 2026-07-28 the default for stdio.
+
+**Status against the threshold: not met.** 0 of 3 clients pass as written. Only Claude Code speaks 2026-07-28, and it fails S3 and S4 on the pre-registered surface. Claude Desktop and Cursor fail S2.
 
 ### What the spike found that bears on the choice
 
-1. **The obstacle on the observed client has nothing to do with the SDK.** Claude Code can't call a tool that isn't in `tools/list`, whichever SDK the server uses. That breaks v1.1's discovery model on this client today, on SDK 1.x as well. The fix is a tool-surface change: a listed `call_tool` meta-tool, which was tested, or listing each principal's role-visible tools, which SEP-2567 allows. Option (b), building on SDK 1.x first, doesn't avoid it.
-2. **SDK 2.x serves 2025-era clients through its stateless fallback, with every gate mechanism working** (`smoke-gate.json`):
-   - SDK 2.4.0 clients in legacy mode, and SDK 1.27.1 clients, pass discovery, the gated call and the held-call retry on stdio and HTTP.
+1. **The obstacle on the observed clients has nothing to do with the SDK.** Claude Code and Claude Desktop can't call a tool that isn't in `tools/list`, whichever SDK the server uses. That breaks v1.1's discovery model on these clients today, on SDK 1.x as well. The fix is a tool-surface change: a listed `call_tool` meta-tool, or listing each principal's role-visible tools, which SEP-2567 allows. Option (b), building on SDK 1.x first, doesn't avoid it.
+2. **SDK 2.x serves 2025-era clients through its stateless fallback, with every gate mechanism working.**
+   - SDK 2.4.0 clients in legacy mode, and SDK 1.27.1 clients, pass discovery, the gated call and the held-call retry on stdio and HTTP (`smoke-gate.json`).
+   - **Real clients confirm it:** Claude Desktop (stdio) and Cursor (HTTP) completed the scenario's gated call and held call on SDK 2.4.0's fallback, with exactly one upstream effect per refund.
    - Plans and holds are ordinary tool arguments. Holds use poll.
    - Bearer tokens reach the handler in both eras (`q02`).
    - The only feature limited to 2026-07-28 is MRTR, which ADR-003 makes optional.
 3. **SDK 1.x has no 2026-07-28 support,** and v1.1's HTTP session bug is in v1.1's own code (ADR-001), not in the SDK. Building the gate on SDK 1.x means porting it again later, with the same transport rework done twice.
 4. **SDK 2.x needs Node 20 or later** (`engines.node >= 20` on `@modelcontextprotocol/server` 2.4.0). MCPack 1.1 declares Node 18 or later.
 
-### Board decision required: D4's pass basis
+### Board decision (2026-12-05)
 
-> **Accepting this ADR changes D4's pass basis, and that is the board's decision.**
-> - **Approved D4 basis:** "at least 2 of Claude Desktop, Claude Code and Cursor complete discovery, a gated call and a held-call retry *on protocol revision 2026-07-28*, over stdio and Streamable HTTP."
-> - **Proposed basis:** "the clients can *call gated tools* through the `call_tool` surface or a per-principal `tools/list`, in either protocol era, over stdio and Streamable HTTP."
->
-> The spike's evidence for the proposed basis rests on one client and one model: Claude Code 2.1.333 with `claude-opus-5-5`.
-> - D4 on the `call_tool` surface: 3 of 3 runs on stdio, 3 of 3 on HTTP. Two harness-invalid runs were excluded, and no exclusion rule was pre-registered.
-> - Q8 on stdio only, as a labelled re-run. Under the thresholds' change rule, Claude Code's Q8 result **as pre-registered is a fail**: 0 of 1 on the pre-registered surface, and 0 of 10 by definition with the plan hint.
->
-> The board can:
-> 1. accept the proposed basis now
-> 2. accept it once the Desktop and Cursor runs (`spike/clients/BOARD-RUNBOOK.md`) are in
-> 3. keep the approved basis and wait for clients to ship 2026-07-28 support
+> **D4 outcome: the bar is not met. The board chose option (a): ship v2 on SDK 2.x, and keep v1.1.x available as a fallback.**
+> - D4's pass basis was not changed. The board applied D4's own fallback rule ("If fewer pass, ADR-002 applies D4's fallback choice", thresholds §2.2). The earlier proposal in this ADR, to replace the basis with "clients can call gated tools", is withdrawn: it is no longer needed.
+> - The `call_tool` results support (a), though they don't count toward D4: all three clients completed the gated call and the held call on SDK 2.x, Claude Code on 2026-07-28, and Claude Desktop and Cursor through SDK 2.x's 2025-era fallback.
 
-### Decision (proposed, conditional on the board decision above)
+### Decision (board 2026-12-05)
 
 **Option (a): ship v2 on SDK 2.x.** Specifically:
 - `@modelcontextprotocol/server` 2.x as the peer dependency (2.4.0 at the time of the spike).
@@ -61,17 +62,24 @@ The threshold, pre-registered in `16-THRESHOLDS.md` §2: at least 2 of Claude De
   - **Alternative surface:** also listing each principal's role-visible tools in `tools/list` is a supported option. SEP-2567 allows a list to vary by authorization, though not by connection. In exploratory runs it passed D4 1 of 1 and Q8 3 of 3; one of those Q8 passes had `declare_intent` before the refusal (report §3).
   - **Phase 17 picks the default.** The trade-off is that a listed surface relies on the client's own deferred tool loading for token savings.
 - **MCPack 2.0 requires Node 20 or later** for SDK 2.x. ADR-001 decision 1 would raise the floor for the durable file store to Node 22.13. Node 20 reached end of life on 2026-04-30.
-- **v1.1.x goes into maintenance (security fixes only)** for users on Node 18, and for users who wrap SDK 1.x servers. The board sets how long.
+- **v1.1.x stays available as a fallback,** in maintenance (security fixes only): for users on Node 18, for users who wrap SDK 1.x servers, and for anyone who needs to step back from v2. The board sets how long (§4).
 
-**Why the proposed basis is reasonable** (the board decides):
-- The SDK 2.x server doesn't need clients to speak 2026-07-28, because 2025-era clients are served through its fallback with every gate mechanism working.
+**Why (a) holds without clients speaking 2026-07-28:**
+- The SDK 2.x server serves 2025-era clients through its fallback, with every gate mechanism working, on SDK clients and on Claude Desktop and Cursor.
 - What deployments depend on is clients being able to call gated tools. The tool surface solves that.
 
-### What would change this ADR
+### What the board runs mean for client support
 
-- If the board's runs show that Claude Desktop **or** Cursor can't complete the D4 scenario **even on the `call_tool` surface in the 2025 era** (through SDK 2.x's fallback), option (a) still holds, but the docs must list that client as unsupported for gated tools.
-- If a client fails only on 2026-07-28 features, nothing changes, because those are optional.
-- If the board wants the threshold met **as written** before committing to (a), the decision waits for the board's runs, plus a client update from Cursor.
+The docs list what was observed, per client and transport:
+
+| Client | stdio | Streamable HTTP |
+|---|---|---|
+| Claude Code 2.1.333 | Gated tools work, on 2026-07-28 | Gated tools work, on 2026-07-28 |
+| Claude Desktop 18.35363.2 | Gated tools work, on the 2025-era fallback. The client starts several copies of the server, which v2 must support (ADR-001 §4.7) | Local servers not accepted. A custom connector needs a public HTTPS deployment: not tested |
+| Cursor 3.33.23 | Connects on the 2025-era fallback; a chat run wasn't done | Gated tools work, on the 2025-era fallback |
+
+- If a client later fails only on 2026-07-28 features, nothing changes, because those are optional.
+- Not run on real clients: MRTR holds, OAuth token renewal, and Q8 on a second client (report §4).
 
 ## 2. D5: deployment shape
 
@@ -164,8 +172,8 @@ The durable term hits its ceiling (2 fsync units) because the prototype measured
 
 ## 4. Open decisions for the board (to accept ADR-002)
 
-1. **D4's pass basis** (§1): accept "clients can call gated tools" (through `call_tool` or a per-principal list, in either era) in place of "clients speak 2026-07-28". Accept it now, after the Desktop and Cursor runs, or not at all.
-2. **Option (a):** ship v2 on SDK 2.x, serving both eras, with v1.1.x in maintenance for a period the board sets.
+1. ~~**D4's pass basis**~~ **Decided 2026-12-05** (§1): the basis stays as approved; the bar is not met. The proposal to change the basis is withdrawn.
+2. ~~**Option (a)**~~ **Decided 2026-12-05** (§1): ship v2 on SDK 2.x, serving both eras, with v1.1.x available as a fallback. **Still open:** how long v1.1.x stays in maintenance.
 3. **Node floor:** Node 20 or later for SDK 2.x, or Node 22.13 or later if ADR-001's lock decision is taken.
 4. **Latency budget:** accept 1 ms + 2 × fsync_p99 as the Phase 18 and 19 CI target, knowing the prototype misses it at N=32. Only if the design changes in §3 can't close the gap does a looser budget become a separate board decision.
 5. **D5:** build mode first, wrap mode re-implemented as an in-process proxy.
@@ -174,4 +182,4 @@ The durable term hits its ceiling (2 fsync units) because the prototype measured
 
 - Phase 17: port to SDK 2.x for both eras, add `call_tool`, require Node 20 or later, and re-implement wrap mode as a proxy. Update `engines` and the peer range (a breaking change, which belongs in the 2.0.0 major).
 - Phase 18 and 19: the latency budget below becomes a CI check (Phase 18 done-when 12, Phase 19 done-when 7), expressed in fsync units so it carries over to CI storage.
-- The board receives the Desktop and Cursor runs (`spike/clients/BOARD-RUNBOOK.md`) and this ADR is amended with the results.
+- The board ran Claude Desktop and Cursor on 2026-12-05 (`spike/clients/BOARD-RUNBOOK.md`); §1 holds the results and the board's decision.
