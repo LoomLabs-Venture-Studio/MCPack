@@ -35,7 +35,7 @@
    - It never carries the raw token. Extra claims appear only when the deployment allowlists them.
    - MCPack only maps a `VerifiedToken` to a `Principal`. Verification is the adapter's job, and issuing identity is nobody's job inside MCPack.
    - The same `IdentityResolver` verifies callers and approvers. Its `endpoint` input names the listener (the MCP endpoint or the approver API, decision 10), so the resolver checks the audience that belongs to it.
-   - **`CallerStatusCheck`** (2026-12-05) is an optional third identity hook. A held call runs on approval without a fresh caller token, so a deployment can supply this check against its identity system. When configured, the run on approval calls it first, with the caller's principal as verified when the hold was created, and fails closed: `false`, a throw or a timeout refuses the run with `caller_inactive`, recorded as evidence (ADR-003 §5.4 check 3). When it isn't configured, the residual risk in ADR-003 §5.4 stays, bounded by the hold's expiry.
+   - **`CallerStatusCheck`** (2026-12-05) is an optional third identity hook. A held call runs on approval without a fresh caller token, so a deployment can supply this check against its identity system. When configured, the run on approval calls it first, with the caller's principal as verified when the hold was created, and fails closed: `false` refuses the run for good (`caller_inactive`); a throw or a timeout refuses that decision (`caller_check_unavailable`) without a grant and leaves the hold pending for a retry, with the failure recorded (ADR-003 §5.4 check 3). When it isn't configured, the residual risk in ADR-003 §5.4 stays, bounded by the hold's expiry.
 2. **`VerifiedToken` mirrors the SDK's `AuthInfo`.** An `OAuthTokenVerifier` written for SDK 2.x plugs in unchanged. The issuer, subject, `act` and tenant claims travel in `extra`, as in the spike's `JwksVerifier` (`q02`).
 3. **The engine never has the last word on safety.**
    - Core runs hard rules and plan checks before the engine.
@@ -53,7 +53,7 @@
    - Arguments: `plan_handle`, `hold_id`. A call that carries `hold_id` is a check-back and never runs anything (ADR-003 §5.5).
    - A tool schema that declares a reserved argument stops startup. The gate strips reserved arguments before forwarding.
    - **Forbidden argument keys** (`FORBIDDEN_ARG_KEYS`: `__proto__`, `constructor`, `prototype`) are rejected outright, on top of the own-property schema check and null-prototype parsing (R-16). The prototype's `k in props` check (`gate.ts:264`) accepted inherited names (QA F-10).
-   - **Persisted limits** (`PERSISTED_LIMITS`): tool names 128 bytes, goal 500 characters, 16 KiB per record, 4 MiB per batch (ADR-001 §4.6, QA F-6); a held call's request and result 8 KiB each before sealing (ADR-003 §5.3, §5.4).
+   - **Persisted limits** (`PERSISTED_LIMITS`): tool names 128 bytes, goal 500 characters, 16 KiB per record, 4 MiB per batch (ADR-001 §4.6, QA F-6); a held call's request and result 8 KiB each before sealing (ADR-003 §5.3, §5.4); facts 1 KiB serialized; an approver attestation 4 KiB (decision 12).
 6. **Holds and approvals bind to content** (R-6), **and an approved call runs once, started by the gate** (board decision 2026-12-05; ADR-003 §5).
    - `Hold.contentHash` is a **keyed hash (HMAC with the deployment key)** of the canonical `{tool, args}` with reserved arguments removed, written as a `KeyedDigest` (decision 9). v0 originally said plain SHA-256; QA brute-forced an unkeyed hold hash back to invoice and amount in about 52 ms (F-13).
    - `Hold.planId` is the plan the hold belongs to. The run on approval re-checks that plan and charges only it; nothing the agent sends picks the plan or starts the run (ADR-003 §5.4, F-5).
@@ -132,7 +132,7 @@
       | `GET /v0/holds/{holdId}` | `HoldView`, or 404, also for a hold in another tenant or outside the approver's roles |
       | `POST /v0/holds/{holdId}/decision`, body `ApprovalDecisionRequest` | `ApprovalDecisionResponse` |
 
-      HTTP status: 401 for a missing or bad token; 404 `not_found`; 403 `self_approval`; 409 `already_decided` or `stale_statement`; 410 `expired`; 413 `attestation_too_large`; 503 `request_key_unavailable` (retry later, the hold stays pending); otherwise 200, including an approval whose run was refused at the checks (`status: 'refused'` with the reason). The `decision` answer comes once the decision is durable and the run has started or been refused; the run's outcome arrives through `GET` and events.
+      HTTP status: 401 for a missing or bad token; 404 `not_found`; 403 `self_approval`; 409 `already_decided` or `stale_statement`; 410 `expired`; 413 `attestation_too_large`; 503 `request_key_unavailable` or `caller_check_unavailable` (retry later; the hold stays pending); 400 `attestation_invalid`; otherwise 200, including an approval whose run was refused at the checks (`status: 'refused'` with the reason). The `decision` answer comes once the decision is durable and the run has started or been refused; the run's outcome arrives through `GET` and events.
     - **What an approver sees (`HoldView`).** The gate-computed facts; the exact canonical request that will run, unless the deployment chooses to show facts only; the plan's limits and usage; who asked, as verified when the hold was created; and the `HoldStatement` with its digest, which is what an approver may sign. The agent's own words (the plan goal) appear only in a separate field labelled as the agent's, never as a fact (TM-35).
     - **What the statement digest covers** (QA L7). Everything shown that can't change while the hold is pending: tool, content hash, plan, policy, tenant, approver role, facts and expiry, and, when the request is displayed, `requestDigest`, the digest of the displayed canonical request. So an approval is bound to the request the approver actually saw. The plan's current usage and the agent's own words are shown but not covered: usage changes as the plan is used, and the agent's words are untrusted context, not part of what is approved.
     - **Several copies.** The listener is a single duty: the copy holding its duty lock binds the socket or port, and the others retry (ADR-001 §4.7). On a Unix socket, the copy taking the duty removes a leftover socket file only after a connection to it fails, and only inside the 0700 directory. Every copy shares the holds, so the copy serving the API sees all of them, and the run can start in any copy. In a stdio deployment the API is up only while the client runs a copy (threat model §4).
@@ -146,7 +146,8 @@
     - **Bounded outbox.** When it is full, the oldest undelivered events are dropped, and the next delivered event carries `missed`; the subscriber then lists holds to resynchronise (TM-66). The approver API is always the source of truth.
 12. **Approver attestation** (board decision 2026-12-05).
     - `ApprovalDecisionRequest.attestation` is optional and opaque: for example, the approver's own signature over the `HoldStatement`.
-    - At most `PERSISTED_LIMITS.attestationBytes` (4 KiB). A larger one is refused (`attestation_too_large`), never cut.
+    - **Format and size** (QA L4). Base64url only (`[A-Za-z0-9_-]`, no padding), so its JSON form needs no escaping and can't carry control characters into logs. At most `PERSISTED_LIMITS.attestationBytes` (4 KiB), measured as the UTF-8 bytes of the serialized value. Other characters are refused (`attestation_invalid`), and a larger one is refused (`attestation_too_large`). It is never cut.
+    - **It fits every record that carries it.** The attestation sits in three records: the `ApprovalGrant` (state), the `approval` evidence record, and the `authorized` evidence record of the run. The largest is the `authorized` record of a deployment that opted in to raw arguments in evidence: attestation 4 KiB, raw arguments at most 8 KiB (`heldRequestBytes`), facts at most 1 KiB (`factsBytes`), and the remaining fields (hashes, IDs, a tool name of at most 128 bytes, a depth-limited delegation chain) under 2 KiB, so under 15 KiB against the 16 KiB record limit. The gate still measures each record before queuing it; one that would exceed the limit refuses the decision (`attestation_too_large`), never truncates.
     - MCPack never parses or verifies it. It copies it unchanged into the `ApprovalGrant` and into `EvidenceRecord.approval` (`ApprovalEvidence`), next to the `statementDigest` the approver reviewed, so a verifier outside MCPack can check it later. The evidence chain covers it.
     - It is never sent to the agent, and it plays no part in the gate's decision.
     - The docs say that MCPack doesn't vouch for it, and that whatever the approval service puts in it lands in evidence as it is, without pseudonymisation (TM-67).
@@ -246,8 +247,10 @@ export type RoleMapping = (principal: Principal) => string | undefined;
  * Optional caller-status hook (ADR-003 §5.4 check 3). A held call runs on approval without a fresh caller token, so a
  * deployment can configure this to ask its identity system whether the caller is still active. The gate calls it before
  * running a held call, with the principal as verified when the hold was created (never the approver), outside the write
- * lock. `false`, a throw, or no answer before `signal` aborts at the configured timeout (default 5 s) refuses the run
- * with 'caller_inactive' (fail closed), recorded as evidence. Not called on the direct call path, where the token is verified.
+ * lock. `false` refuses the run for good ('caller_inactive'). A throw, or no answer before `signal` aborts at the configured
+ * timeout (default 5 s), refuses that decision ('caller_check_unavailable') with no grant, and the hold stays pending for a
+ * retry (fail closed). One answer is reused for up to 30 s across conflict retries of the same decision. Recorded as
+ * evidence either way. Not called on the direct call path, where the token is verified.
  */
 export type CallerStatusCheck = (principal: Principal, signal: AbortSignal) => Promise<boolean>;
 
@@ -417,7 +420,7 @@ export interface ApprovalEvidence {
   readonly selfApproval: boolean;
   /** Digest of the HoldStatement the approver reviewed and may have signed. */
   readonly statementDigest: Digest;
-  /** Opaque, copied unchanged from the decision; never parsed or verified by MCPack; at most PERSISTED_LIMITS.attestationBytes (ADR-004 decision 12). */
+  /** Opaque, copied unchanged from the decision; never parsed or verified by MCPack; base64url only, at most PERSISTED_LIMITS.attestationBytes UTF-8 bytes (ADR-004 decision 12). */
   readonly attestation?: string;
 }
 
@@ -503,12 +506,12 @@ export interface ApprovalDecisionRequest {
   readonly decision: 'approve' | 'deny';
   /** Must equal the hold's current statementDigest: the approver decides on what they reviewed. */
   readonly statementDigest: Digest;
-  /** Opaque, for example the approver's own signature over the HoldStatement. At most PERSISTED_LIMITS.attestationBytes; larger is refused, never cut. Copied unchanged into evidence; never parsed or verified by MCPack (decision 12). */
+  /** Opaque, for example the approver's own signature over the HoldStatement. Base64url only ([A-Za-z0-9_-], no padding) and at most PERSISTED_LIMITS.attestationBytes UTF-8 bytes; anything else is refused, never cut. Copied unchanged into evidence; never parsed or verified by MCPack (decision 12). */
   readonly attestation?: string;
 }
 
-/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. 'request_key_unavailable': this copy lacks the key the request was sealed under; the hold stays pending (ADR-001 §4.7 item 10). */
-export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_too_large' | 'request_key_unavailable';
+/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. 'request_key_unavailable': this copy lacks the key the request was sealed under. 'caller_check_unavailable': the caller-status hook failed or timed out (ADR-003 §5.4). In both, no grant is recorded and the hold stays pending. */
+export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_invalid' | 'attestation_too_large' | 'request_key_unavailable' | 'caller_check_unavailable';
 
 /** `ok: true` means the decision was recorded. After an approval, `status` is 'executing', or 'refused' with `refusal` if a check at run time failed (ADR-003 §5.4), or 'approved' for a plan hold. */
 export type ApprovalDecisionResponse =
@@ -573,7 +576,7 @@ export const RESERVED_ARGS = ['plan_handle', 'hold_id'] as const;
 /** Argument keys rejected outright, on top of the own-property schema check and null-prototype parsing (QA F-10). */
 export const FORBIDDEN_ARG_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
 /** Caps on what the gate persists (ADR-001 §4.6, QA F-6). A held call's request and result are capped before sealing (ADR-003 §5.3, §5.4): a larger request is denied, not held; a larger result is stored cut short and marked truncated. */
-export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024 } as const;
+export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, factsBytes: 1024 } as const;
 
 // ── Evidence (Phase 19) ──────────────────────────────────────────────────────
 
@@ -727,4 +730,4 @@ export interface StateStore {
 12. **Local approver channel: a Unix socket by default** (decision 10; QA M5): a socket in a 0700 directory (a named pipe on Windows), checked by the command-line approver before it sends a token; TCP on loopback only on opt-in.
 9. **Size caps and retention:** attestation 4 KiB; held request and result 8 KiB each; results kept 24 h (ADR-003 open decision 5).
 10. **`StateStore.sharing` replaces `shared`** (decision 8).
-11. **Optional `CallerStatusCheck`** (decision 1): fail closed when configured, default timeout 5 s; when not configured, the residual risk is documented (ADR-003 open decision 6).
+11. **Optional `CallerStatusCheck`** (decision 1): fail closed when configured: `false` is final (`caller_inactive`); an error or timeout (default 5 s) refuses that decision (`caller_check_unavailable`) and leaves the hold pending; an answer is reused for up to 30 s across conflict retries. When not configured, the residual risk is documented (ADR-003 open decision 6).

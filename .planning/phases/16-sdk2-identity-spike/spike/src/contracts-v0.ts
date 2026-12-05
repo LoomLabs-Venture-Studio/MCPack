@@ -90,8 +90,10 @@ export type RoleMapping = (principal: Principal) => string | undefined;
  * Optional caller-status hook (ADR-003 §5.4 check 3). A held call runs on approval without a fresh caller token, so a
  * deployment can configure this to ask its identity system whether the caller is still active. The gate calls it before
  * running a held call, with the principal as verified when the hold was created (never the approver), outside the write
- * lock. `false`, a throw, or no answer before `signal` aborts at the configured timeout (default 5 s) refuses the run
- * with 'caller_inactive' (fail closed), recorded as evidence. Not called on the direct call path, where the token is verified.
+ * lock. `false` refuses the run for good ('caller_inactive'). A throw, or no answer before `signal` aborts at the configured
+ * timeout (default 5 s), refuses that decision ('caller_check_unavailable') with no grant, and the hold stays pending for a
+ * retry (fail closed). One answer is reused for up to 30 s across conflict retries of the same decision. Recorded as
+ * evidence either way. Not called on the direct call path, where the token is verified.
  */
 export type CallerStatusCheck = (principal: Principal, signal: AbortSignal) => Promise<boolean>;
 
@@ -261,7 +263,7 @@ export interface ApprovalEvidence {
   readonly selfApproval: boolean;
   /** Digest of the HoldStatement the approver reviewed and may have signed. */
   readonly statementDigest: Digest;
-  /** Opaque, copied unchanged from the decision; never parsed or verified by MCPack; at most PERSISTED_LIMITS.attestationBytes (ADR-004 decision 12). */
+  /** Opaque, copied unchanged from the decision; never parsed or verified by MCPack; base64url only, at most PERSISTED_LIMITS.attestationBytes UTF-8 bytes (ADR-004 decision 12). */
   readonly attestation?: string;
 }
 
@@ -347,12 +349,12 @@ export interface ApprovalDecisionRequest {
   readonly decision: 'approve' | 'deny';
   /** Must equal the hold's current statementDigest: the approver decides on what they reviewed. */
   readonly statementDigest: Digest;
-  /** Opaque, for example the approver's own signature over the HoldStatement. At most PERSISTED_LIMITS.attestationBytes; larger is refused, never cut. Copied unchanged into evidence; never parsed or verified by MCPack (decision 12). */
+  /** Opaque, for example the approver's own signature over the HoldStatement. Base64url only ([A-Za-z0-9_-], no padding) and at most PERSISTED_LIMITS.attestationBytes UTF-8 bytes; anything else is refused, never cut. Copied unchanged into evidence; never parsed or verified by MCPack (decision 12). */
   readonly attestation?: string;
 }
 
-/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. 'request_key_unavailable': this copy lacks the key the request was sealed under; the hold stays pending (ADR-001 §4.7 item 10). */
-export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_too_large' | 'request_key_unavailable';
+/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. 'request_key_unavailable': this copy lacks the key the request was sealed under. 'caller_check_unavailable': the caller-status hook failed or timed out (ADR-003 §5.4). In both, no grant is recorded and the hold stays pending. */
+export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_invalid' | 'attestation_too_large' | 'request_key_unavailable' | 'caller_check_unavailable';
 
 /** `ok: true` means the decision was recorded. After an approval, `status` is 'executing', or 'refused' with `refusal` if a check at run time failed (ADR-003 §5.4), or 'approved' for a plan hold. */
 export type ApprovalDecisionResponse =
@@ -417,7 +419,7 @@ export const RESERVED_ARGS = ['plan_handle', 'hold_id'] as const;
 /** Argument keys rejected outright, on top of the own-property schema check and null-prototype parsing (QA F-10). */
 export const FORBIDDEN_ARG_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
 /** Caps on what the gate persists (ADR-001 §4.6, QA F-6). A held call's request and result are capped before sealing (ADR-003 §5.3, §5.4): a larger request is denied, not held; a larger result is stored cut short and marked truncated. */
-export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024 } as const;
+export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, factsBytes: 1024 } as const;
 
 // ── Evidence (Phase 19) ──────────────────────────────────────────────────────
 

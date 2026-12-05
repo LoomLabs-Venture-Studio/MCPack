@@ -206,7 +206,7 @@ Rules for every handle:
 - **Caps on caller-controlled fields.** No persisted field is unbounded.
   - Tool names: 128 bytes. A longer or unknown name is recorded as a keyed hash under the content key (§5) plus its length, never raw.
   - Goal text: 500 characters.
-  - Facts fields: bounded.
+  - Facts: at most 1 KiB serialized (`PERSISTED_LIMITS.factsBytes`).
   - Records over 16 KiB are rejected before they are queued.
 - **Compaction is required before the first gated release** (previously "before GA"). Periodically, under the write lock, by the copy that holds the compaction duty (§4.7); the other copies notice the replaced file and reload it (§4.7 item 9):
   1. Write a snapshot of the state view to a new file, with its own chain head: plans; holds that aren't final; final holds, kept as minimal tombstones once their result is deleted, until the tombstone's end (ADR-003 §5.5), so a decided hold stays decided (T-R1); sealed requests of holds that aren't final; sealed results within their retention; open and uncertain reservations; rolling-cap windows; and undelivered hold events with each subscriber's acknowledged position (ADR-004 decision 11). Deleted sealed requests and results are not carried over, which is what removes their bytes from the disk (ADR-003 §5.3). Holds and plans closed at a switch of method or content key, and the grants tied to those holds, are dropped, never rewritten (ADR-004 decision 9).
