@@ -75,7 +75,7 @@
 8. **`StateStore` is asynchronous**, unlike the spike's synchronous `get`, so a shared-store adapter fits the same contract.
    - `commit` is an atomic compare-and-set batch that resolves once durable. With `durable: false` (post-dispatch records only), the batch is queued in order and becomes durable with the next batch.
    - **Several copies of a deployment share one store** (board decision 2026-12-05; ADR-001 §4.7). Each `commit` takes the OS write lock for that batch, catches up on other copies' batches, and checks `expect` against that head. `get` may be one catch-up behind; `get(key, {fresh: true})` catches up first. A stale read can only make a later `commit` conflict.
-   - `open` takes the shared presence lock, then the write lock to recover: it validates the journal, repairs only a defined torn tail (quarantined, reported in `tornTailBytes` and `quarantineFile`) and rejects every other kind of damage (ADR-001 §4.5, F-3). It writes this copy's `writer` record (`RecoveryReport.epoch` is the writer number, which replaced the pid-based `lockTakenOverFromStalePid`, QA F-1) and releases the write lock.
+   - `open` takes the shared presence lock (or, when a hash-method switch is needed, only the exclusive one, never upgrading from shared; ADR-001 §4.7 item 10), then the write lock to recover: it validates the journal, repairs only a defined torn tail (quarantined, reported in `tornTailBytes` and `quarantineFile`) and rejects every other kind of damage (ADR-001 §4.5, F-3). It writes this copy's `writer` record (`RecoveryReport.epoch` is the writer number, which replaced the pid-based `lockTakenOverFromStalePid`, QA F-1; `RecoveryReport.configFingerprint` is the configuration fingerprint the record carries, QA M4) and releases the write lock.
    - A short write or an `fsync` error puts the copy's store in a failed state in which every commit rejects (F-2).
    - `CommitBatch.notAfter` makes the store refuse a batch whose time has passed when it is appended under the write lock. The run on approval uses it to re-check expiry at commit time (ADR-003 §5.4, QA M2).
    - `sharing` says which copies may share a store, replacing `shared: boolean`: `'process'` for the memory store (one copy; enforce mode uses it only in tests), `'host'` for the file store (every copy on one machine with a local filesystem), `'cluster'` for a later shared-store adapter across machines.
@@ -129,7 +129,7 @@
       | `GET /v0/holds/{holdId}` | `HoldView`, or 404, also for a hold in another tenant or outside the approver's roles |
       | `POST /v0/holds/{holdId}/decision`, body `ApprovalDecisionRequest` | `ApprovalDecisionResponse` |
 
-      HTTP status: 401 for a missing or bad token; 404 `not_found`; 403 `self_approval`; 409 `already_decided` or `stale_statement`; 410 `expired`; 413 `attestation_too_large`; otherwise 200, including an approval whose run was refused at the checks (`status: 'refused'` with the reason). The `decision` answer comes once the decision is durable and the run has started or been refused; the run's outcome arrives through `GET` and events.
+      HTTP status: 401 for a missing or bad token; 404 `not_found`; 403 `self_approval`; 409 `already_decided` or `stale_statement`; 410 `expired`; 413 `attestation_too_large`; 503 `request_key_unavailable` (retry later, the hold stays pending); otherwise 200, including an approval whose run was refused at the checks (`status: 'refused'` with the reason). The `decision` answer comes once the decision is durable and the run has started or been refused; the run's outcome arrives through `GET` and events.
     - **What an approver sees (`HoldView`).** The gate-computed facts; the exact canonical request that will run, unless the deployment chooses to show facts only; the plan's limits and usage; who asked, as verified when the hold was created; and the `HoldStatement` with its digest, which is what an approver may sign. The agent's own words (the plan goal) appear only in a separate field labelled as the agent's, never as a fact (TM-35).
     - **What the statement digest covers** (QA L7). Everything shown that can't change while the hold is pending: tool, content hash, plan, policy, tenant, approver role, facts and expiry, and, when the request is displayed, `requestDigest`, the digest of the displayed canonical request. So an approval is bound to the request the approver actually saw. The plan's current usage and the agent's own words are shown but not covered: usage changes as the plan is used, and the agent's words are untrusted context, not part of what is approved.
     - **Several copies.** The listener is a single duty: one copy binds the port and the others retry (ADR-001 §4.7). Every copy shares the holds, so the copy serving the API sees all of them, and the run can start in any copy. In a stdio deployment the API is up only while the client runs a copy (threat model §4).
@@ -504,8 +504,8 @@ export interface ApprovalDecisionRequest {
   readonly attestation?: string;
 }
 
-/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. */
-export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_too_large';
+/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. 'request_key_unavailable': this copy lacks the key the request was sealed under; the hold stays pending (ADR-001 §4.7 item 10). */
+export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_too_large' | 'request_key_unavailable';
 
 /** `ok: true` means the decision was recorded. After an approval, `status` is 'executing', or 'refused' with `refusal` if a check at run time failed (ADR-003 §5.4), or 'approved' for a plan hold. */
 export type ApprovalDecisionResponse =
@@ -649,6 +649,8 @@ export interface RecoveryReport {
   readonly records: number;
   /** This copy's writer number, one more than the highest `writer` record in the journal, recorded when it opened (ADR-001 §4.3). Every batch it writes carries it. Diagnostic only: with several copies writer numbers interleave; sequence continuity and the chain detect an unserialised writer. */
   readonly epoch: number;
+  /** Fingerprint of this copy's configuration (policy hash, hash method and key IDs, request-key IDs, requestState and webhook key IDs, approver rules), recorded in its `writer` record. A copy whose fingerprint is no longer the latest stops deciding approvals, gives up its duties and exits (ADR-001 §4.7 item 10). */
+  readonly configFingerprint: Digest;
   /** Bytes of a defined torn tail that were quarantined and truncated; 0 if none. A gap record is written when this is non-zero. */
   readonly tornTailBytes: number;
   /** Where the quarantined bytes were copied, relative to the journal directory. */

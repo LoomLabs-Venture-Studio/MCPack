@@ -351,8 +351,8 @@ export interface ApprovalDecisionRequest {
   readonly attestation?: string;
 }
 
-/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. */
-export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_too_large';
+/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. 'request_key_unavailable': this copy lacks the key the request was sealed under; the hold stays pending (ADR-001 §4.7 item 10). */
+export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_too_large' | 'request_key_unavailable';
 
 /** `ok: true` means the decision was recorded. After an approval, `status` is 'executing', or 'refused' with `refusal` if a check at run time failed (ADR-003 §5.4), or 'approved' for a plan hold. */
 export type ApprovalDecisionResponse =
@@ -496,6 +496,8 @@ export interface RecoveryReport {
   readonly records: number;
   /** This copy's writer number, one more than the highest `writer` record in the journal, recorded when it opened (ADR-001 §4.3). Every batch it writes carries it. Diagnostic only: with several copies writer numbers interleave; sequence continuity and the chain detect an unserialised writer. */
   readonly epoch: number;
+  /** Fingerprint of this copy's configuration (policy hash, hash method and key IDs, request-key IDs, requestState and webhook key IDs, approver rules), recorded in its `writer` record. A copy whose fingerprint is no longer the latest stops deciding approvals, gives up its duties and exits (ADR-001 §4.7 item 10). */
+  readonly configFingerprint: Digest;
   /** Bytes of a defined torn tail that were quarantined and truncated; 0 if none. A gap record is written when this is non-zero. */
   readonly tornTailBytes: number;
   /** Where the quarantined bytes were copied, relative to the journal directory. */

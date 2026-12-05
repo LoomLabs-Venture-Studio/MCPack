@@ -132,7 +132,7 @@ To run the call later, the gate must keep the exact canonical request. Until 202
 When an approver approves a pending call hold (ADR-004 decision 10), the gate checks and starts the call in **one CAS batch**. It checks, in order:
 
 1. The hold is `pending` and not expired. A hold leaves `pending` only once, so this CAS makes the run happen at most once, across copies too.
-2. The stored request opens and matches the content hash (§5.3). It gives the caller's principal and role as verified when the hold was created.
+2. The stored request opens and matches the content hash (§5.3). It gives the caller's principal and role as verified when the hold was created. A request sealed under a key ID this copy doesn't have is not a failed check: the decision is refused (`request_key_unavailable`) and the hold stays `pending` for a copy that has the key (ADR-001 §4.7 item 10; QA M4).
 3. **The caller is still active,** if the deployment configured a caller-status hook (`CallerStatusCheck`, ADR-004 decision 1; added 2026-12-05). The gate asks it about the principal from check 2, never about the approver.
    - `true`: continue.
    - `false`: refused with `caller_inactive`; evidence records `caller.inactive`.
@@ -148,7 +148,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 
 **If every check passes,** the batch records the approval grant, moves the hold to `executing` with an execution ID and a deadline (the handler timeout plus a margin), reserves the budget, and writes the `approval` and `authorized` evidence records and a `hold.decided` event. **The evidence is durable before the upstream sees the call.** The gate then dispatches the call with its own upstream credentials.
 
-**If check 1 fails,** the decision itself is refused (`expired` or `already_decided`, §5.2) and nothing is recorded as a grant; an expired hold moves to `expired`. **If any of checks 2 to 6 fails,** the batch records the approval, moves the hold to `refused` with a fixed reason (`request_unreadable`, `caller_inactive`, `plan_expired`, `policy_changed`, `tool_not_available` or `over_limits`), deletes the stored request, and writes the evidence and a `hold.completed` event. Nothing runs. The approver API answers with the reason.
+**If check 1 fails, or check 2 meets an unknown request-key ID,** the decision itself is refused (`expired`, `already_decided` or `request_key_unavailable`) and nothing is recorded as a grant; an expired hold moves to `expired`, any other hold stays `pending`. **If any of checks 2 to 6 fails,** the batch records the approval, moves the hold to `refused` with a fixed reason (`request_unreadable`, `caller_inactive`, `plan_expired`, `policy_changed`, `tool_not_available` or `over_limits`), deletes the stored request, and writes the evidence and a `hold.completed` event. Nothing runs. The approver API answers with the reason.
 
 **After the call:**
 - **A result came back,** whether a success or a tool error result. One batch, with a CAS that expects the hold in `executing` or `uncertain` with this execution ID (QA L6), stores the result sealed like the request and capped at `heldResultBytes` (8 KiB; a longer result is stored cut short, marked `truncated`, with its full length). The same batch moves the hold to `completed`, or `failed` for a tool error result; commits the reservation as for a direct call (§4); deletes the stored request; and writes the `completed` evidence and a `hold.completed` event.
