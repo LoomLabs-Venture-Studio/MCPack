@@ -200,6 +200,14 @@ Rules for every handle:
   - a recovered head behind the last checkpoint the sink acknowledged
 
   Startup stops with a specific error, and the file is left untouched. The operator restores from backup, or uses an offline tool to accept the truncation, and that tool records the decision as a `gap` record. **Before it accepts a truncation, the tool lists every acknowledged batch it would discard** (QA second round, LOW-3): every complete batch after the damage was acknowledged to its callers, so it lists their sequence range and writer, and the calls, holds, approvals and budget changes they recorded. It proceeds only on the operator's explicit confirmation, and the `gap` record names the discarded range. The QA repro of mid-file corruption must be impossible: it refunded 36,000 against a 20,000 cap and used one approval twice.
+
+  **The refusal message presents both recovery options** (board decision 2026-12-05). Startup still refuses, but it doesn't leave the operator guessing. The message, the same in every copy, contains:
+  1. **What is damaged:** the journal file (relative to the journal directory), the byte offset, and the sequence number and writer of the first invalid batch.
+  2. **The discard list:** every acknowledged batch that accepting a truncation would discard, with its sequence range and writer, and the calls, holds, approvals and budget changes it recorded, by ID only (no arguments or identities). It also gives a digest of that list.
+  3. **Option 1, restore from backup,** with the exact command, for example `mcpack journal restore --journal <dir> --from <backup>`, then a restart.
+  4. **Option 2, accept the listed truncation,** with the exact command, for example `mcpack journal accept-truncation --journal <dir> --after-seq <n> --discard-digest <digest>`. The tool quarantines the discarded bytes, truncates, and writes the `gap` record naming the range. If the journal no longer matches the listed digest, it refuses, so the operator can only accept the truncation they were shown.
+
+  Phase 19 fixes the command names. The principle stands: the refusal names the damage, shows what each option costs, and gives a command for each.
 - **Uncertain reservations.** Reservations without a commit record stay charged as uncertain (TM-16; `q10-durability`). A reconcile path settles them (ADR-003).
 
 #### 4.6 Size limits and compaction (F-6)
@@ -348,6 +356,7 @@ On 2026-12-05 the board decided that a deployment must work when the client star
 | T-C2 **Mid-file corruption** | One byte flipped in batch k of n (k < n): startup refused. The QA repro (36,000 over 20,000; one approval used twice) is impossible | Fails today (F-3) |
 | T-C3 Whole-file damage | CRLF conversion, or a NUL region followed by valid batches: startup refused | Fails today |
 | T-C4 Lost acknowledged tail | Recovered head behind the sink's last checkpoint: startup refused | Not built |
+| T-C5 Refusal message | For the damage in T-C2 and T-C3, the startup refusal names the damage, lists the acknowledged batches a truncation would discard (IDs only), and gives the exact command for restoring from backup and for accepting the listed truncation. The accept command refuses if the journal changed since the listing (digest mismatch); after it runs, the `gap` record names the discarded range (board decision 2026-12-05) | Not built |
 | T-R1 **Decided holds survive a restart** | Approve (the call runs), restart (cleanly and after `kill -9`), then approve again and check back: nothing runs a second time, and the check-back returns the stored result (ADR-003 H-6). QA found no test of used approvals across a restart (F-8) | No test today |
 | T-R2 Budgets survive a restart | Including open and uncertain reservations | Shown (`q09`, `q10-durability`) |
 | T-S1 Size | A journal above 2 GiB reopens; with compaction, a 10M-call soak stays bounded | Fails today (F-6) |
