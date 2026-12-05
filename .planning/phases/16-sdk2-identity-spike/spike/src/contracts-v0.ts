@@ -214,7 +214,7 @@ export type PlanResult =
   | { readonly status: 'denied'; readonly decision: string };
 
 /**
- * A hold leaves 'pending' exactly once, by CAS (ADR-003 §5). 'approved' is used by plan holds only. A call hold
+ * A hold leaves 'pending' only once, by CAS (ADR-003 §5), so a call hold runs at most once. 'approved' is used by plan holds only. A call hold
  * runs on approval: pending -> executing -> completed | failed | uncertain, or pending -> refused | denied |
  * expired | closed. 'uncertain' changes only through a late result from the same execution (CAS on status and execution ID) or an operator action; after an operator settled it, a late result goes to evidence only.
  */

@@ -69,7 +69,7 @@ On 2026-12-05 the board decided that an approved hold runs on approval, and that
 
 - A call the gate holds (over the per-call cap, or an engine `hold`) returns `HeldResult`: a normal tool result with `hold_id`, `decision`, `expires_at` and this fixed text:
 
-  > `HELD: This call needs a person's approval before it runs. Do not call it again to retry. If it is approved, MCPack runs it once by itself. To get the outcome, call the same tool again with only the hold_id argument set to <hold_id>. That returns the stored result and never runs the call a second time. (decision <decisionId>)`
+  > `HELD: This call needs a person's approval before it runs. Do not call it again to retry. If it is approved, MCPack runs it by itself, never more than once. To get the outcome, call the same tool again with only the hold_id argument set to <hold_id>. That returns the stored result and never runs the call a second time. (decision <decisionId>)`
 
 - Before it answers, the gate commits one durable batch: the hold (`pending`), its sealed request (§5.3), the `held` evidence record and a `hold.created` event (ADR-004 decision 11).
 - **Approver role.** Each hold records the role that may approve it: the engine's `Decision.hold.approverRole`, or else the rulebook's default. If there is neither, nobody could approve the hold, so the call is denied with the generic refusal instead of being held (fail closed).
@@ -149,6 +149,8 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 
 **If every check passes,** the batch records the approval grant, moves the hold to `executing` with an execution ID and a deadline (the handler timeout plus a margin), reserves the budget, and writes the `approval` and `authorized` evidence records and a `hold.decided` event. **The evidence is durable before the upstream sees the call.** The gate then dispatches the call with its own upstream credentials.
 
+**What the handler receives on a run on approval** (QA L12). The run has no caller connection and no caller token. In build mode, the handler gets its usual handler context (`MCPackHandlerContext` in v1.1) with the stored principal and role, the decision ID, the hold ID and `trigger: 'approval'`. It gets no `authInfo`, no transport session and no way to reach the client: no progress notifications, no sampling or elicitation requests, and no `_meta` from the original request. In wrap mode, the in-process proxy sends the call to the wrapped server over its in-memory client, as for any call, so the wrapped handler sees that in-process session and no caller identity. A tool whose handler needs anything from the original request beyond its arguments must not be holdable; the rulebook can mark it so that it is denied rather than held.
+
 **If check 1 fails, check 2 meets an unknown request-key ID, or check 3's hook errors or times out,** the decision itself is refused (`expired`, `already_decided`, `request_key_unavailable` or `caller_check_unavailable`) and nothing is recorded as a grant; an expired hold moves to `expired`, any other hold stays `pending`. **If any of checks 2 to 6 fails,** the batch records the approval, moves the hold to `refused` with a fixed reason (`request_unreadable`, `caller_inactive`, `plan_expired`, `policy_changed`, `tool_not_available` or `over_limits`), deletes the stored request, and writes the evidence and a `hold.completed` event. Nothing runs. The approver API answers with the reason.
 
 **After the call:**
@@ -175,6 +177,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 - **A call that carries `hold_id` is a status check. It never runs anything and never charges anything.** This replaces "retry with the same arguments plus `hold_id` executes".
 - The agent calls the same tool again, directly or through `call_tool`, with `hold_id`. Other arguments are optional; if present, their keyed content hash must equal the hold's, so a check-back can't be mistaken for a different call. A `plan_handle`, if present, is ignored: the run uses the hold's own plan.
 - The hold must belong to the caller's principal and be for this tool. Otherwise the answer is the same as for an unknown hold.
+- **Where it sits in the pipeline** (QA L12). The gate parses the raw request and rejects duplicate and forbidden keys (§5a), resolves identity, and checks that the caller's role can see the tool (`Unknown tool` otherwise). Then, if `hold_id` is present, it takes the check-back branch, **before** the schema's `required` checks and before every plan check: a check-back may leave out the tool's required arguments, and it never needs a plan. Arguments that are present are validated and compared through the keyed content hash, as above.
 - **Fresh read before "unknown"** (QA M1). Before answering as for an unknown hold, the gate reads the hold again with `get(…, {fresh: true})`, so a hold another copy has just created isn't reported as unknown.
 - What it returns:
 
@@ -295,7 +298,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 ## Open decisions for the board (to accept ADR-003)
 
 **Decided by the board on 2026-12-05, and written into this ADR:**
-- **Run on approval** (§5.4): when a valid approval arrives, the gate runs the held call itself, exactly once. The agent checks back with `hold_id` (§5.5); nothing the agent sends executes a held call.
+- **Run on approval** (§5.4): when a valid approval arrives, the gate runs the held call itself, at most once; an `uncertain` run is settled by an operator (open decision 10). The agent checks back with `hold_id` (§5.5); nothing the agent sends executes a held call.
 - **Who may approve** (§5.2): the hold's `approverRole` is enforced, and self-approval is refused unless the rulebook allows it.
 - **The approval screen is built outside MCPack;** MCPack ships the approver API, hold events and a developer command-line approver (ADR-004 decisions 10–12).
 
@@ -317,3 +320,4 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 7. **Approver rule details** (§5.2): no role inheritance for approval (an explicit list instead), and a caller with the approver role may deny their own held call.
 8. **Q8 has one client** (Evidence on agent behavior). The A4 acceptance criteria ask for the plan-declaration test on at least 2 real clients. Run Q8 on Claude Desktop or Cursor before accepting this ADR, or accept it with Q8 on Claude Code only.
 9. **Tenant scoping for approvers** (§5.2 rule 2): an approver may decide only holds whose caller is in the approver's own tenant, unless the rulebook explicitly names the approver's role as a cross-tenant approver role. This is the CTO's default after QA's review of 2026-12-05; the board confirms it.
+10. **At most once** (§5.4; QA L10): the guarantee for a run on approval is **at most once**, not exactly once. An approved call starts at most one time; a run whose outcome is unknown (`uncertain`) stays charged and is settled by an operator, never re-run automatically. The board accepts this as the guarantee.

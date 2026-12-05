@@ -54,12 +54,12 @@
    - A tool schema that declares a reserved argument stops startup. The gate strips reserved arguments before forwarding.
    - **Forbidden argument keys** (`FORBIDDEN_ARG_KEYS`: `__proto__`, `constructor`, `prototype`) are rejected outright, on top of the own-property schema check and null-prototype parsing (R-16). The prototype's `k in props` check (`gate.ts:264`) accepted inherited names (QA F-10).
    - **Persisted limits** (`PERSISTED_LIMITS`): tool names 128 bytes, goal 500 characters, 16 KiB per record, 4 MiB per batch (ADR-001 §4.6, QA F-6); a held call's request and result 8 KiB each before sealing (ADR-003 §5.3, §5.4); facts 1 KiB serialized; an approver attestation 4 KiB (decision 12).
-6. **Holds and approvals bind to content** (R-6), **and an approved call runs once, started by the gate** (board decision 2026-12-05; ADR-003 §5).
+6. **Holds and approvals bind to content** (R-6), **and an approved call runs at most once, started by the gate; an `uncertain` run is settled by an operator** (board decision 2026-12-05; ADR-003 §5, open decision 10).
    - `Hold.contentHash` is a **keyed hash (HMAC with the deployment key)** of the canonical `{tool, args}` with reserved arguments removed, written as a `KeyedDigest` (decision 9). v0 originally said plain SHA-256; QA brute-forced an unkeyed hold hash back to invoice and amount in about 52 ms (F-13).
    - `Hold.planId` is the plan the hold belongs to. The run on approval re-checks that plan and charges only it; nothing the agent sends picks the plan or starts the run (ADR-003 §5.4, F-5).
    - `Hold.approverRole` is set when the hold is created. A call that would have no approver role is denied, not held.
    - **The stored request.** The canonical request a hold will run is stored as a `SealedBlob` (AES-256-GCM under the deployment request key, `aes256gcm:<keyId>:…`), bound to the hold by its associated data, checked against `contentHash` before use, and deleted when the hold is final. A stored result is sealed the same way and kept for the result retention period (ADR-003 §5.3–§5.5). Where they live in the `StateStore` is internal to core.
-   - **`HoldStatus`** follows ADR-003 §5: a hold leaves `pending` exactly once, by CAS, which is what makes the run happen at most once across copies. `HoldRefusal` names why an approved call didn't run, including `caller_inactive` from the optional caller-status hook (decision 1).
+   - **`HoldStatus`** follows ADR-003 §5: a hold leaves `pending` only once, by CAS, which is what makes the run happen at most once across copies. `HoldRefusal` names why an approved call didn't run, including `caller_inactive` from the optional caller-status hook (decision 1).
    - Hold expiry is capped at the plan's expiry.
    - **`ApprovalGrant`** is bound to approver, principal, hold, keyed content hash, plan and policy. It is recorded and used up in the same batch that starts the run or refuses it, so it has no separate expiry and can't be used again, across restarts and copies.
    - **`HeldResult` and `HoldStatusResult`** are what the agent sees: held, or approved and running, with `expires_at`; then the stored result, or a fixed status text. A check-back never runs anything.
@@ -371,7 +371,7 @@ export type PlanResult =
   | { readonly status: 'denied'; readonly decision: string };
 
 /**
- * A hold leaves 'pending' exactly once, by CAS (ADR-003 §5). 'approved' is used by plan holds only. A call hold
+ * A hold leaves 'pending' only once, by CAS (ADR-003 §5), so a call hold runs at most once. 'approved' is used by plan holds only. A call hold
  * runs on approval: pending -> executing -> completed | failed | uncertain, or pending -> refused | denied |
  * expired | closed. 'uncertain' changes only through a late result from the same execution (CAS on status and execution ID) or an operator action; after an operator settled it, a late result goes to evidence only.
  */
@@ -697,6 +697,7 @@ export interface StateStore {
 - **Proxy-mode upstream configuration** (`upstreams: [...]`). It is config, not an adapter interface (Phase 18).
 - **Response detector interfaces** beyond the `evaluateResponse` placeholder (Phase 21).
 - **The approval screen.** Built outside MCPack; it calls the approver API (decision 10).
+- **The build-mode handler context** (`MCPackHandlerContext` in v1.1), including what a run on approval passes and withholds (ADR-003 §5.4). Phase 18 fixes it.
 - **Webhook wire details** (header names, signature encoding, retry schedule). Phase 18 fixes them.
 - **Where stored requests, results and the event outbox live** in the `StateStore`. Internal to core, like the rolling-cap counters.
 
@@ -713,7 +714,7 @@ export interface StateStore {
 **Decided by the board on 2026-12-05, and written into this ADR:**
 - `call_tool` is part of the standard surface (decision 5).
 - Several copies of a deployment share one store (decision 8; design in ADR-001 §4.7, still to be confirmed there).
-- An approved hold runs on approval; the agent checks back (decision 6; ADR-003 §5).
+- An approved hold runs on approval, at most once; the agent checks back (decision 6; ADR-003 §5; at-most-once is for the board to accept, ADR-003 open decision 10).
 - MCPack ships an approver API, hold events that are notification only, and an optional opaque approver attestation; the approval screen is built outside MCPack (decisions 10–12).
 - The hold's approver role is enforced, with no self-approval by default (ADR-003 §5.2).
 
