@@ -428,7 +428,7 @@ export interface Hold {
   readonly policyHash: Digest;
   /** Role whose members may approve (ADR-003 §5.2): Decision.hold.approverRole, else the rulebook default. With neither, the call is denied instead of held. */
   readonly approverRole: string;
-  /** The caller's tenant, as verified when the hold was created. An approver must be in the same tenant unless the rulebook names their role as a cross-tenant approver role (ADR-003 §5.2 rule 2). */
+  /** The caller's tenant, as verified when the hold was created. An approver must be in the same tenant; v2.0 serves one company per deployment, and cross-tenant approver roles are out of scope (ADR-003 §5.2 rule 2). */
   readonly tenant?: string;
   readonly createdAt: number;
   /** Set by the server and never later than the plan's expiry. */
