@@ -412,7 +412,7 @@ On 2026-12-05 the board decided that a deployment must work when the client star
 
 - **Phase 17** replaces `session.ts` keying with principal-bound handles and adds the `resolveIdentity` hook. Its acceptance test 2 (a handle minted for A is rejected for B) is shown in the prototype for plan and hold handles (`q09`, `q04`).
 - **Phases 18 and 19** build the file store to §4, not to the prototype, and must pass §7. That includes the several-copies design in §4.7 and tests T-M1 to T-M9; T-M9 comes first, because its result decides between (i) and (ii).
-- **Node floor.** MCPack 2.0 requires Node 20 or later for SDK 2.x. The durable store requires Node 22.13 or later if decision 1 is taken.
+- **Node floor.** MCPack 2.0 requires Node 22.13 or later for every use, including test-only use and the in-memory store (board decision 2026-12-05; ADR-002 §1). There is no Node 20 option.
 
 ## Revision (2026-12-01, after QA)
 

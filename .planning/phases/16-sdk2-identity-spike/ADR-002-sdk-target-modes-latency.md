@@ -40,7 +40,7 @@ What the board runs showed, beyond the table:
    - Bearer tokens reach the handler in both eras (`q02`).
    - The only feature limited to 2026-07-28 is MRTR, which ADR-003 makes optional.
 3. **SDK 1.x has no 2026-07-28 support,** and v1.1's HTTP session bug is in v1.1's own code (ADR-001), not in the SDK. Building the gate on SDK 1.x means porting it again later, with the same transport rework done twice.
-4. **SDK 2.x needs Node 20 or later** (`engines.node >= 20` on `@modelcontextprotocol/server` 2.4.0). MCPack 1.1 declares Node 18 or later.
+4. **SDK 2.x needs Node 20 or later** (`engines.node >= 20` on `@modelcontextprotocol/server` 2.4.0). MCPack 1.1 declares Node 18 or later. MCPack 2.0 sets one higher floor, Node 22.13 or later (board decision 2026-12-05; below).
 
 ### Board decision (2026-12-05)
 
@@ -72,8 +72,8 @@ What the board runs showed, beyond the table:
     - **CT-2** An unknown inner name gets exactly the same answer as CT-1, so hidden and absent tools can't be told apart.
     - **CT-3** A reserved tool name as the inner name gets `Unknown tool: <name>`.
     - **CT-4** Property test: for generated calls, the decision, refusal text, evidence and upstream payload are the same direct and through `call_tool`.
-- **MCPack 2.0 requires Node 20 or later** for SDK 2.x. ADR-001 decision 1 would raise the floor for the durable file store to Node 22.13. Node 20 reached end of life on 2026-04-30.
-- **v1.1.x stays available as a fallback,** in maintenance (security fixes only): for users on Node 18, for users who wrap SDK 1.x servers, and for anyone who needs to step back from v2. The board sets how long (§4).
+- **MCPack 2.0 requires Node 22.13 or later** (board decision 2026-12-05). It is the single minimum for every use, including test-only use and the in-memory store. 22.13 is the first Node 22 release with `node:sqlite` available without a flag, which the durable store's locks use (ADR-001 §4.3). There is no Node 20 option; Node 20 reached end of life on 2026-04-30.
+- **v1.1.x stays available as a fallback,** in maintenance (security fixes only): for users on Node 18, for users who wrap SDK 1.x servers, and for anyone who needs to step back from v2. **6 months of security fixes,** which the board can extend (board decision 2026-12-05).
 
 **Why (a) holds without clients speaking 2026-07-28:**
 - The SDK 2.x server serves 2025-era clients through its fallback, with every gate mechanism working, on SDK clients and on Claude Desktop and Cursor.
@@ -86,7 +86,7 @@ The docs list what was observed, per client and transport:
 | Client | stdio | Streamable HTTP |
 |---|---|---|
 | Claude Code 2.1.333 | Gated tools work, on 2026-07-28 | Gated tools work, on 2026-07-28 |
-| Claude Desktop 18.35363.2 | Gated tools work, on the 2025-era fallback. The client starts several copies of the server, which v2 must support (ADR-001 §4.7) | Local servers not accepted. A custom connector needs a public HTTPS deployment: not tested |
+| Claude Desktop 18.35363.2 | Gated tools work, on the 2025-era fallback. The client starts several copies of the server, which v2 must support (ADR-001 §4.7) | Local servers not accepted. A custom connector needs a public HTTPS deployment. **To be tested** through a short-lived public deployment in the board's Railway project, with the static principal, torn down afterwards (board decision 2026-12-05): result pending |
 | Cursor 3.33.23 | Connects on the 2025-era fallback; a chat run wasn't done | Gated tools work, on the 2025-era fallback |
 
 - If a client later fails only on 2026-07-28 features, nothing changes, because those are optional.
@@ -225,6 +225,6 @@ The durable term hits its ceiling (2 fsync units) because the prototype measured
 
 ## Consequences
 
-- Phase 17: port to SDK 2.x for both eras, make `call_tool` part of the standard surface (tests CT-1 to CT-4), require Node 20 or later, and re-implement wrap mode as a proxy. Update `engines` and the peer range (a breaking change, which belongs in the 2.0.0 major).
+- Phase 17: port to SDK 2.x for both eras, make `call_tool` part of the standard surface (tests CT-1 to CT-4), require Node 22.13 or later for every use, and re-implement wrap mode as a proxy. Update `engines` and the peer range (a breaking change, which belongs in the 2.0.0 major).
 - Phase 18 and 19: the latency budget below becomes a CI check (Phase 18 done-when 12, Phase 19 done-when 7), expressed in fsync units so it carries over to CI storage.
 - The board ran Claude Desktop and Cursor on 2026-12-05 (`spike/clients/BOARD-RUNBOOK.md`); §1 holds the results and the board's decision.
