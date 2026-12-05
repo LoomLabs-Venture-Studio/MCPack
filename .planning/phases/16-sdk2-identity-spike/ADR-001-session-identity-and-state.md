@@ -11,7 +11,7 @@
 - `q10-durability.json`
 - `q10-lock-probe.json`
 - the QA repros (F-1, F-2, F-3, F-6, F-12, F-13)
-- the board's client runs, `board-desktop-d4.jsonl` and `board-cursor-d4.jsonl` (several server copies; 2025-era clients)
+- the board's client runs, `board-desktop-d4.jsonl`, `board-cursor-d4.jsonl` and `client-first-message.jsonl` (several server copies; 2025-era clients)
 
 **How to read this ADR.** It is a design document. Where the Phase 16 prototype differs from the design, §6 names the defect and §7 lists the test Phases 17–19 must pass. The prototype is not the design.
 
@@ -219,8 +219,8 @@ Rules for every handle:
 #### 4.7 Several copies of one deployment (2026-12-05; revises D8)
 
 **What changed.** D8 (2026-11-30) said v2.0 runs as one process per deployment, and §4.3 held the journal lock for the process lifetime. The board runs showed that clients start several copies of a stdio server:
-- **Claude Desktop 18.35363.2 starts at least two per launch:** an app-level copy (`clientInfo.name` `claude-ai`) and a shared agent-pool copy (`local-agent-mode-<server>`). Regular chats use the pool copy. With the lifetime lock, the copy that started second got `LockHeldError`; when that was the pool copy, the tools were missing from chats (`board-desktop-d4.jsonl`, v1 run 1).
-- **Cursor 3.33.23 did the same** in raw logs that aren't committed (run folders hold local approver tokens): the protocol probe saw two copies at once (`cursor-vscode` and `Cursor`), and an unscored attempt at the connect-only check had a second copy refused with `LockHeldError`.
+- **Claude Desktop 18.35363.2 starts at least two per launch:** an app-level copy (`clientInfo.name` `claude-ai`) and a shared agent-pool copy (`local-agent-mode-<server>`). Regular chats use the pool copy. With the lifetime lock, one copy got `LockHeldError`; in Desktop v1 run 1 that was the pool copy, so the tools were missing from chats (`board-desktop-d4.jsonl`; the server log shows the `claude-ai` copy held the lock).
+- **Cursor 3.33.23 did the same:** the protocol probe saw two copies at once (`cursor-vscode` and `Cursor`; `client-first-message.jsonl`), and an unscored attempt at the connect-only check had a second copy refused with `LockHeldError` (raw log, not committed, because run folders hold local approver tokens).
 
 On 2026-12-05 the board decided that a deployment must work when the client starts several copies, and that plans, holds, approvals, budgets, single-use grants, rolling caps and the evidence hash chain stay correct and shared across copies of the same deployment.
 
@@ -418,3 +418,4 @@ On 2026-12-05 the board decided that a deployment must work when the client star
 - **§1a (new)** records what identity holds for 2025-era clients.
 - **§4.4, §5** add the sealed stored requests and results that run on approval needs, the request key and the webhook key, and make the `requestState` key deployment-wide.
 - **§6, §7** add the lifetime-lock defect seen in the board runs and tests T-M1 to T-M9; T-L1, T-L4 and T-R1 are rewritten.
+- **QA fix round (same day):** a copy whose `fsync` fails keeps the write lock and stays in the failed state (§4.4, T-D2); a configuration fingerprint in each `writer` record, and an unknown request-key ID leaves a hold pending (§4.7 item 10, open decision 7); the presence lock is never upgraded from shared (§4.7 item 10); tombstones, seal limits and key retention for sealed data (§4.4–§4.6, §5); the approver listener duty works on a Unix socket (§4.7 item 8).

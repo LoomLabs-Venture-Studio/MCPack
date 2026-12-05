@@ -1,0 +1,4 @@
+{"source":"proto-probe-desktop","client":"desktop","copy":1,"method":"initialize","protocolVersion":"2025-11-25","clientInfo":{"name":"claude-ai","version":"0.1.0"},"capabilityKeys":["extensions"]}
+{"source":"proto-probe-desktop","client":"desktop","copy":2,"method":"initialize","protocolVersion":"2025-11-25","clientInfo":{"name":"local-agent-mode-mcpack-phase16","version":"1.0.0"},"capabilityKeys":["extensions","roots"]}
+{"source":"proto-probe-cursor","client":"cursor","copy":1,"method":"initialize","protocolVersion":"2025-11-25","clientInfo":{"name":"cursor-vscode","version":"1.0.0"},"capabilityKeys":["elicitation","extensions","roots"]}
+{"source":"proto-probe-cursor","client":"cursor","copy":2,"method":"initialize","protocolVersion":"2025-11-25","clientInfo":{"name":"Cursor","version":"1.0.0"},"capabilityKeys":["elicitation","extensions"]}
