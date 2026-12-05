@@ -53,7 +53,7 @@
    - Arguments: `plan_handle`, `hold_id`. A call that carries `hold_id` is a check-back and never runs anything (ADR-003 §5.5).
    - A tool schema that declares a reserved argument stops startup. The gate strips reserved arguments before forwarding.
    - **Forbidden argument keys** (`FORBIDDEN_ARG_KEYS`: `__proto__`, `constructor`, `prototype`) are rejected outright, on top of the own-property schema check and null-prototype parsing (R-16). The prototype's `k in props` check (`gate.ts:264`) accepted inherited names (QA F-10).
-   - **Persisted limits** (`PERSISTED_LIMITS`): tool names 128 bytes, goal 500 characters, 16 KiB per record, 4 MiB per batch (ADR-001 §4.6, QA F-6); a held call's request and result 8 KiB each before sealing (ADR-003 §5.3, §5.4); facts 1 KiB serialized; an approver attestation 4 KiB (decision 12).
+   - **Persisted limits** (`PERSISTED_LIMITS`): tool names 128 bytes, goal 500 characters, 16 KiB per record, 4 MiB per batch (ADR-001 §4.6, QA F-6); a held call's request and result 8 KiB each before sealing (ADR-003 §5.3, §5.4); facts 1 KiB serialized, with an over-long value stored as a keyed hash plus its length (`TruncatedFact`), as for tool names, and bound by its keyed hash in a hold statement; an approver attestation 4 KiB (decision 12); fired rules and scores 16 each, IDs and keys 64 bytes; delegation chains 8 hops with subjects of 256 bytes; role names 64 bytes (ADR-001 §4.6).
 6. **Holds and approvals bind to content** (R-6), **and an approved call runs at most once, started by the gate; an `uncertain` run is settled by an operator** (board decision 2026-12-05; ADR-003 §5, open decision 10).
    - `Hold.contentHash` is a **keyed hash (HMAC with the deployment key)** of the canonical `{tool, args}` with reserved arguments removed, written as a `KeyedDigest` (decision 9). v0 originally said plain SHA-256; QA brute-forced an unkeyed hold hash back to invoice and amount in about 52 ms (F-13).
    - `Hold.planId` is the plan the hold belongs to. The run on approval re-checks that plan and charges only it; nothing the agent sends picks the plan or starts the run (ADR-003 §5.4, F-5).
@@ -132,9 +132,9 @@
       | `GET /v0/holds/{holdId}` | `HoldView`, or 404, also for a hold in another tenant or outside the approver's roles |
       | `POST /v0/holds/{holdId}/decision`, body `ApprovalDecisionRequest` | `ApprovalDecisionResponse` |
 
-      HTTP status: 401 for a missing or bad token; 404 `not_found`; 403 `self_approval`; 409 `already_decided` or `stale_statement`; 410 `expired`; 413 `attestation_too_large`; 503 `request_key_unavailable` or `caller_check_unavailable` (retry later; the hold stays pending); 400 `attestation_invalid`; otherwise 200, including an approval whose run was refused at the checks (`status: 'refused'` with the reason). The `decision` answer comes once the decision is durable and the run has started or been refused; the run's outcome arrives through `GET` and events.
+      HTTP status: 401 for a missing or bad token; 404 `not_found`; 403 `self_approval`; 409 `already_decided` or `stale_statement`; 410 `expired`; 413 `attestation_too_large` or `record_too_large`; 503 `request_key_unavailable` or `caller_check_unavailable` (retry later; the hold stays pending); 400 `attestation_invalid`; otherwise 200, including an approval whose run was refused at the checks (`status: 'refused'` with the reason). The `decision` answer comes once the decision is durable and the run has started or been refused; the run's outcome arrives through `GET` and events.
     - **What an approver sees (`HoldView`).** The gate-computed facts; the exact canonical request that will run, unless the deployment chooses to show facts only; the plan's limits and usage; who asked, as verified when the hold was created; and the `HoldStatement` with its digest, which is what an approver may sign. The agent's own words (the plan goal) appear only in a separate field labelled as the agent's, never as a fact (TM-35).
-    - **What the statement digest covers** (QA L7). Everything shown that can't change while the hold is pending: tool, content hash, plan, policy, tenant, approver role, facts and expiry, and, when the request is displayed, `requestDigest`, the digest of the displayed canonical request. So an approval is bound to the request the approver actually saw.
+    - **What the statement digest covers** (QA L7). Everything shown that can't change while the hold is pending: tool, content hash, plan, policy, tenant, approver role, facts (a truncated fact by its keyed hash) and expiry, and, when the request is displayed, `requestDigest`, the digest of the displayed canonical request. So an approval is bound to the request the approver actually saw.
     - **`requestDigest` is salted** (QA NEW-M1, F-13). An unkeyed digest of the request inside the persisted `statementDigest` would let low-entropy arguments be guessed from the journal, as F-13 showed for unkeyed hold hashes. So its input is `{salt, request}`, where the salt is at least 128 random bits from a CSPRNG, made per hold. `HoldView.requestSalt` shows the salt, so approvers and verifiers can recompute the digest. The salt is persisted only inside the sealed request, so it is deleted with it; after that the journal holds nothing that a guess at the arguments can be checked against. ADR-003 test RA-9 scans the journal bytes for this. The plan's current usage and the agent's own words are shown but not covered: usage changes as the plan is used, and the agent's words are untrusted context, not part of what is approved.
     - **Several copies.** The listener is a single duty: the copy holding its duty lock binds the socket or port, and the others retry (ADR-001 §4.7). On a Unix socket, the copy taking the duty removes a leftover socket file only after a connection to it fails, and only inside the 0700 directory. Every copy shares the holds, so the copy serving the API sees all of them, and the run can start in any copy. In a stdio deployment the API is up only while the client runs a copy (threat model §4).
     - **Developer command-line approver.** It ships with MCPack and calls this API like any external service. With a verified token it is an ordinary approver. For local development it can use a static approver principal with a local token file (mode 0600). That is accepted only over the local socket (or opt-in loopback TCP) and only when the deployment explicitly enables it; never for an HTTP deployment in enforce mode. Approvals made that way are marked `approverKind: 'static'` in evidence. An agent that can run commands as the same OS user can read that token file, and the same holds for any approver credential kept on that machine (TM-64).
@@ -148,7 +148,7 @@
 12. **Approver attestation** (board decision 2026-12-05).
     - `ApprovalDecisionRequest.attestation` is optional and opaque: for example, the approver's own signature over the `HoldStatement`.
     - **Format and size** (QA L4). Base64url only (`[A-Za-z0-9_-]`, no padding), so its JSON form needs no escaping and can't carry control characters into logs. At most `PERSISTED_LIMITS.attestationBytes` (4 KiB), measured as the UTF-8 bytes of the serialized value. Other characters are refused (`attestation_invalid`), and a larger one is refused (`attestation_too_large`). It is never cut.
-    - **It fits every record that carries it.** The attestation sits in three records: the `ApprovalGrant` (state), the `approval` evidence record, and the `authorized` evidence record of the run. The largest is the `authorized` record of a deployment that opted in to raw arguments in evidence: attestation 4 KiB, raw arguments at most 8 KiB (`heldRequestBytes`), facts at most 1 KiB (`factsBytes`), and the remaining fields (hashes, IDs, a tool name of at most 128 bytes, a depth-limited delegation chain) under 2 KiB, so under 15 KiB against the 16 KiB record limit. The gate still measures each record before queuing it; one that would exceed the limit refuses the decision (`attestation_too_large`), never truncates.
+    - **It fits every record that carries it** (revised in the second QA round, LOW-4). The attestation sits in three records: the `ApprovalGrant` (state), the `approval` evidence record, and the `authorized` evidence record of the run. Every other field of those records is capped (ADR-001 §4.6): facts 1 KiB, fired rules and scores 16 each with 64-byte IDs and keys, delegation chains of 8 hops with 256-byte subjects, role names 64 bytes, tool names 128 bytes. Without raw arguments in evidence (the default), the largest record therefore stays under about 11 KiB. With raw arguments opted in (up to 8 KiB), it can exceed 16 KiB, so the guarantee comes from a check **when the hold is created**: the gate computes the size of the `authorized` record the run would write, with a maximum-size attestation and approver fields, and denies the call instead of holding it if that wouldn't fit (`record_too_large`). At decision time every record is still measured before queuing; one that would exceed the limit refuses the decision with `record_too_large`, never `attestation_too_large`, and is never truncated.
     - MCPack never parses or verifies it. It copies it unchanged into the `ApprovalGrant` and into `EvidenceRecord.approval` (`ApprovalEvidence`), next to the `statementDigest` the approver reviewed, so a verifier outside MCPack can check it later. The evidence chain covers it. Persisting `statementDigest` reveals nothing about the arguments, because its only argument-derived input is the salted `requestDigest`.
     - It is never sent to the agent, and it plays no part in the gate's decision.
     - The docs say that MCPack doesn't vouch for it, and that whatever the approval service puts in it lands in evidence as it is, without pseudonymisation (TM-67).
@@ -339,6 +339,16 @@ export interface RiskEngine {
 
 // ── Plans, holds and approvals (ADR-003) ─────────────────────────────────────
 
+/** A fact value too long to keep the facts under PERSISTED_LIMITS.factsBytes: stored as a keyed hash (content key) of the value plus its UTF-8 byte length, the same way as an over-long tool name (ADR-001 §4.6). */
+export interface TruncatedFact {
+  readonly truncated: true;
+  readonly hash: KeyedDigest;
+  readonly bytes: number;
+}
+
+/** Facts the gate computed, at most PERSISTED_LIMITS.factsBytes serialized. Values that would exceed it become TruncatedFact, longest first; a HoldStatement then binds the keyed hash. */
+export type Facts = Readonly<Record<string, string | number | boolean | TruncatedFact>>;
+
 /** Arguments of the `declare_intent` tool. Unknown keys are rejected. */
 export interface PlanRequest {
   readonly goal: string;
@@ -400,7 +410,7 @@ export interface Hold {
   /** Set by the server and never later than the plan's expiry. */
   readonly expiresAt: number;
   /** Facts the gate computed for the approver (amount, target, limits). Never the agent's description. */
-  readonly facts: Readonly<Record<string, string | number | boolean>>;
+  readonly facts: Facts;
   /** Set when a call hold starts running on approval. Past `deadline` with no outcome recorded, the hold becomes 'uncertain'. */
   readonly execution?: { readonly id: string; readonly startedAt: number; readonly deadline: number };
   /** Present when status is 'refused'. */
@@ -477,8 +487,8 @@ export interface HoldStatement {
   readonly approverRole: string;
   /** The caller's tenant; null when the caller has none. */
   readonly tenant: string | null;
-  /** Computed by the gate (amount, target, limits). Never the agent's description. */
-  readonly facts: Readonly<Record<string, string | number | boolean>>;
+  /** Computed by the gate (amount, target, limits). Never the agent's description. A truncated fact is bound by its keyed hash. */
+  readonly facts: Facts;
   /**
    * Present exactly when the request is shown, so the statement digest covers the request the approver saw. The Digest,
    * in the active method, of the RFC 8785 canonical JSON of `{ salt: HoldView.requestSalt, request: HoldView.request }`.
@@ -518,8 +528,8 @@ export interface ApprovalDecisionRequest {
   readonly attestation?: string;
 }
 
-/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. 'request_key_unavailable': this copy lacks the key the request was sealed under. 'caller_check_unavailable': the caller-status hook failed or timed out (ADR-003 §5.4). In both, no grant is recorded and the hold stays pending. */
-export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_invalid' | 'attestation_too_large' | 'request_key_unavailable' | 'caller_check_unavailable';
+/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. 'request_key_unavailable': this copy lacks the key the request was sealed under. 'caller_check_unavailable': the caller-status hook failed or timed out (ADR-003 §5.4). In both, no grant is recorded and the hold stays pending. 'record_too_large': a record the decision would write exceeds recordBytes; the hold-time check makes this a defensive refusal only (ADR-004 decision 12). */
+export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_invalid' | 'attestation_too_large' | 'record_too_large' | 'request_key_unavailable' | 'caller_check_unavailable';
 
 /** `ok: true` means the decision was recorded. After an approval, `status` is 'executing', or 'refused' with `refusal` if a check at run time failed (ADR-003 §5.4), or 'approved' for a plan hold. */
 export type ApprovalDecisionResponse =
@@ -583,8 +593,14 @@ export const RESERVED_TOOLS = ['search_tools', 'declare_intent', 'call_tool'] as
 export const RESERVED_ARGS = ['plan_handle', 'hold_id'] as const;
 /** Argument keys rejected outright, on top of the own-property schema check and null-prototype parsing (QA F-10). */
 export const FORBIDDEN_ARG_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
-/** Caps on what the gate persists (ADR-001 §4.6, QA F-6). A held call's request and result are capped before sealing (ADR-003 §5.3, §5.4): a larger request is denied, not held; a larger result is stored cut short and marked truncated. */
-export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, factsBytes: 1024 } as const;
+/**
+ * Caps on what the gate persists (ADR-001 §4.6, QA F-6). A held call's request and result are capped before sealing
+ * (ADR-003 §5.3, §5.4): a larger request is denied, not held; a larger result is stored cut short and marked truncated.
+ * Over-long fact values become TruncatedFact. Engine output over the rule or score caps is an engine error (fail closed);
+ * a deeper delegation chain or a longer subject refuses the token; a longer role name is a configuration error.
+ * A call whose worst-case 'authorized' record wouldn't fit recordBytes is denied at hold time (ADR-004 decision 12).
+ */
+export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, factsBytes: 1024, rulesFired: 16, ruleIdBytes: 64, scores: 16, delegationHops: 8, subjectBytes: 256, roleBytes: 64 } as const;
 
 // ── Evidence (Phase 19) ──────────────────────────────────────────────────────
 
@@ -614,7 +630,7 @@ export interface EvidenceRecord {
   readonly policyHash: Digest;
   readonly engine?: { readonly name: string; readonly version: string };
   /** Configured minimal facts (for example amount and the limit it was checked against). */
-  readonly facts: Readonly<Record<string, string | number | boolean>> | null;
+  readonly facts: Facts | null;
   /** For 'gap' records: a lower bound on unrecorded decisions (D9). */
   readonly gapCount?: number;
   /** On 'approval' records, and on the 'authorized' record of a call run on approval: who decided, and the opaque attestation unchanged (ADR-004 decisions 10 and 12). */
@@ -738,7 +754,7 @@ export interface StateStore {
 6. **Default hash method SHA-384; SHA-256 may be chosen as the starting method** (decision 9).
 7. **Approver API wire v0** (decision 10): its own listener and token audience, a local Unix socket by default (open decision 12 below), the three requests above, and lists and lookups scoped to the approver's tenant (ADR-003 open decision 9). The mechanism itself (an API, events and an attestation field, with the screen built outside MCPack) was decided on 2026-12-05.
 8. **Developer approver with a static principal** (decision 10): allowed over the local channel only, only when explicitly enabled, never for an HTTP deployment in enforce mode. On a machine where the agent runs commands as the same user, it gives no protection against the agent approving its own holds, and neither does any other approver credential kept there (TM-64).
-9. **Size caps and retention:** attestation 4 KiB; held request and result 8 KiB each; results kept 24 h (ADR-003 open decision 5).
+9. **Size caps and retention:** attestation 4 KiB; held request and result 8 KiB each; facts 1 KiB, with over-long values stored as keyed hashes (CTO default); fired rules and scores 16 each, IDs and keys 64 bytes; delegation 8 hops, subjects 256 bytes; role names 64 bytes; a call whose worst-case record wouldn't fit denied at hold time; results kept 24 h (ADR-003 open decision 5).
 10. **`StateStore.sharing` replaces `shared`** (decision 8).
 11. **Optional `CallerStatusCheck`** (decision 1): fail closed when configured: `false` is final (`caller_inactive`); an error or timeout (default 5 s) refuses that decision (`caller_check_unavailable`) and leaves the hold pending; an answer is reused for up to 30 s across conflict retries. When not configured, the residual risk is documented (ADR-003 open decision 6).
 12. **Local approver channel: a Unix socket by default** (decision 10; QA M5): a socket in a 0700 directory (a named pipe on Windows), checked by the command-line approver before it sends a token; TCP on loopback only on opt-in.

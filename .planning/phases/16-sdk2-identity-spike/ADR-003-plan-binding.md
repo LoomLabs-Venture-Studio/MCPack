@@ -75,7 +75,7 @@ On 2026-12-05 the board decided that an approved hold runs on approval, and that
 - **Approver role.** Each hold records the role that may approve it: the engine's `Decision.hold.approverRole`, or else the rulebook's default. If there is neither, nobody could approve the hold, so the call is denied with the generic refusal instead of being held (fail closed).
 - **Dedupe.** An identical call (same principal, same plan, same keyed content hash) while a hold is pending returns the same hold. The dedupe key includes the plan ID.
   - **Across copies** (QA M1). The batch that creates the hold also writes a dedupe index entry, keyed by a keyed hash (content key) of the principal key, plan ID and content hash, with `expect: 0`, so it commits only if no such entry exists. If another copy created the same hold first, the batch conflicts; the gate then reads the entry and returns that copy's hold. The entry is deleted in the batch that moves the hold out of `pending`, and with the hold when it is closed at a switch.
-- **Limits.** A cap on pending holds per principal (TM-36). A call whose canonical request is larger than `PERSISTED_LIMITS.heldRequestBytes` is denied, not held, because it can't be stored.
+- **Limits.** A cap on pending holds per principal (TM-36). A call whose canonical request is larger than `PERSISTED_LIMITS.heldRequestBytes` is denied, not held, because it can't be stored. A call whose worst-case `authorized` record, with a maximum-size attestation and approver fields, wouldn't fit the record limit is also denied, not held (`record_too_large` in evidence; ADR-004 decision 12).
 - **Expiry.** Set by the server, and never later than the plan's expiry.
 
 #### 5.2 Who may approve (rule AR, board decision 2026-12-05)
@@ -228,6 +228,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 - **RA-7** A sealed request copied onto another hold fails to open (associated data) → `refused` (`request_unreadable`); nothing runs. A sealed result copied into the request's place fails to open (purpose label) the same way. Two copies sealing at once never reuse a nonce (random nonces; a statistical check over 10^6 seals finds no repeat).
 - **RA-8** The caller's token expired before the approval → the call still runs; evidence names the original principal and the approver.
 - **RA-9** **Byte scan for argument-derived data** (QA NEW-M1, F-13). After held calls with low-entropy arguments (amounts 0 to 20,000, a few invoice IDs) are approved, denied and expired, and after compaction, the journal directory holds nothing unkeyed derived from the arguments: no raw argument value, no unkeyed digest (`sha256`, `sha384` or `sha512`) of any argument or of the canonical request, and no salt. A brute force over the argument space, using everything in the journal, reproduces no persisted `statementDigest`.
+- **RA-10** **Record size** (QA second round, LOW-4). With raw arguments in evidence and facts near their cap, a call whose worst-case `authorized` record wouldn't fit is denied at hold time (`record_too_large`). For every held call, a decision with a maximum-size attestation fits all three records that carry it. A forced overflow at decision time gives `record_too_large`, never `attestation_too_large`.
 - **CB-1** Check-back while pending returns `HeldResult`; after completion it returns the stored result, the same on 10 repeats, with one upstream effect in total.
 - **CB-2** Check-back from another principal → the same answer as an unknown hold.
 - **CB-3** A 2026-07-28 MRTR retry carrying the sealed `requestState` behaves exactly as a check-back.
@@ -291,7 +292,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
   - Test 2 (a needs-plan tool refuses calls without a plan; calls over the count or amount are denied or held): **shown on the main path only.** The hold path bypasses the plan checks (F-5).
   - Test 8 (approval rejected for a modified plan, another held call, after expiry, or a second time): **partly shown.** Only second use within one process and cross-principal use ran.
   - Test 10 (a restart doesn't restore spent budget **or used approvals**): **shown for budgets only.** Used approvals across a restart are untested (F-8).
-  - Tests H-1 to H-11, RA-1 to RA-9 and CB-1 to CB-4 (§5.8), AP-1 to AP-15 (§5.2) and the argument tests (§5a) are required in addition.
+  - Tests H-1 to H-11, RA-1 to RA-10 and CB-1 to CB-4 (§5.8), AP-1 to AP-15 (§5.2) and the argument tests (§5a) are required in addition.
 - **Phase 18 builds run-on-approval** (§5.4), the sealed stored request (§5.3), the check-back (§5.5) and the approver rule (§5.2), with the approver API and hold events (ADR-004 decisions 10–12). The prototype has none of these; its approver is a local command with a shared token and no role or self-approval check.
 - `declare_intent` and gated tool schemas get `plan_handle` and `hold_id`. ADR-004 fixes the types.
 - Docs must say that a plan handle is a capability bound to the principal, and that the goal text is never trusted.

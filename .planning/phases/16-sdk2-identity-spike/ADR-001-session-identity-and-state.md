@@ -206,8 +206,10 @@ Rules for every handle:
 - **Caps on caller-controlled fields.** No persisted field is unbounded.
   - Tool names: 128 bytes. A longer or unknown name is recorded as a keyed hash under the content key (§5) plus its length, never raw.
   - Goal text: 500 characters.
-  - Facts: at most 1 KiB serialized (`PERSISTED_LIMITS.factsBytes`).
-  - Records over 16 KiB are rejected before they are queued.
+  - Facts: at most 1 KiB serialized (`PERSISTED_LIMITS.factsBytes`). A fact value that would push them over is stored as a keyed hash under the content key plus its byte length, marked truncated (`TruncatedFact`), the same way as an over-long tool name; values are replaced longest first until the facts fit. A hold statement then binds the keyed hash (QA second round, LOW-1; CTO default).
+  - Engine output (QA second round, LOW-4): at most 16 fired rule IDs of at most 64 bytes, and at most 16 scores with keys of at most 64 bytes. More is an engine error, which fails closed like an engine throw.
+  - Identity: a delegation chain of at most 8 hops, each subject at most 256 bytes; a longer one refuses the token (the depth limit of TM-06). Role names, including `approverRole`, at most 64 bytes; a longer one is a configuration error at startup, and a `RoleMapping` that returns one at run time gives no role.
+  - Records over 16 KiB are rejected before they are queued. A call whose worst-case `authorized` record wouldn't fit is denied when the hold would be created (`record_too_large`; ADR-004 decision 12).
 - **Compaction is required before the first gated release** (previously "before GA"). Periodically, under the write lock, by the copy that holds the compaction duty (§4.7); the other copies notice the replaced file and reload it (§4.7 item 9):
   1. Write a snapshot of the state view to a new file, with its own chain head: plans; holds that aren't final; final holds, kept as minimal tombstones once their result is deleted, until the tombstone's end (ADR-003 §5.5), so a decided hold stays decided (T-R1); sealed requests of holds that aren't final; sealed results within their retention; open and uncertain reservations; rolling-cap windows; and undelivered hold events with each subscriber's acknowledged position (ADR-004 decision 11). Deleted sealed requests and results are not carried over, which is what removes their bytes from the disk (ADR-003 §5.3). Holds and plans closed at a switch of method or content key, and the grants tied to those holds, are dropped, never rewritten (ADR-004 decision 9).
   2. `fsync` it, `rename` it atomically, `fsync` the directory.
@@ -348,7 +350,7 @@ On 2026-12-05 the board decided that a deployment must work when the client star
 | T-R1 **Decided holds survive a restart** | Approve (the call runs), restart (cleanly and after `kill -9`), then approve again and check back: nothing runs a second time, and the check-back returns the stored result (ADR-003 H-6). QA found no test of used approvals across a restart (F-8) | No test today |
 | T-R2 Budgets survive a restart | Including open and uncertain reservations | Shown (`q09`, `q10-durability`) |
 | T-S1 Size | A journal above 2 GiB reopens; with compaction, a 10M-call soak stays bounded | Fails today (F-6) |
-| T-S2 Caller-controlled sizes | Oversized tool names and fields are bounded or rejected before persisting | Fails today (F-6) |
+| T-S2 Caller-controlled sizes | Oversized tool names and fields are bounded or rejected before persisting. Facts over 1 KiB keep their shorter values and store the longest as `TruncatedFact`; engine output over the rule or score caps fails closed; an over-deep delegation chain refuses the token (QA second round) | Fails today (F-6) |
 | T-K1 Duplicate keys | Duplicate keys in a journal record stop startup; duplicate keys in a request are refused at the edge (ADR-003) | Not built (F-16) |
 | T-I1 State tamper | A state record with a valid CRC but altered content fails chain verification | Fails today (F-12) |
 | T-M1 **Shared budgets** | 2 and 6 copies of one deployment send concurrent gated calls against one plan with a budget of 10, and against one rolling cap: exactly 10 effects, cap respected, the journal verifies. Includes a run on approval racing a direct call for the plan's last unit on another copy (ADR-003 RA-1) | Not built |

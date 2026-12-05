@@ -181,6 +181,16 @@ export interface RiskEngine {
 
 // ── Plans, holds and approvals (ADR-003) ─────────────────────────────────────
 
+/** A fact value too long to keep the facts under PERSISTED_LIMITS.factsBytes: stored as a keyed hash (content key) of the value plus its UTF-8 byte length, the same way as an over-long tool name (ADR-001 §4.6). */
+export interface TruncatedFact {
+  readonly truncated: true;
+  readonly hash: KeyedDigest;
+  readonly bytes: number;
+}
+
+/** Facts the gate computed, at most PERSISTED_LIMITS.factsBytes serialized. Values that would exceed it become TruncatedFact, longest first; a HoldStatement then binds the keyed hash. */
+export type Facts = Readonly<Record<string, string | number | boolean | TruncatedFact>>;
+
 /** Arguments of the `declare_intent` tool. Unknown keys are rejected. */
 export interface PlanRequest {
   readonly goal: string;
@@ -242,7 +252,7 @@ export interface Hold {
   /** Set by the server and never later than the plan's expiry. */
   readonly expiresAt: number;
   /** Facts the gate computed for the approver (amount, target, limits). Never the agent's description. */
-  readonly facts: Readonly<Record<string, string | number | boolean>>;
+  readonly facts: Facts;
   /** Set when a call hold starts running on approval. Past `deadline` with no outcome recorded, the hold becomes 'uncertain'. */
   readonly execution?: { readonly id: string; readonly startedAt: number; readonly deadline: number };
   /** Present when status is 'refused'. */
@@ -319,8 +329,8 @@ export interface HoldStatement {
   readonly approverRole: string;
   /** The caller's tenant; null when the caller has none. */
   readonly tenant: string | null;
-  /** Computed by the gate (amount, target, limits). Never the agent's description. */
-  readonly facts: Readonly<Record<string, string | number | boolean>>;
+  /** Computed by the gate (amount, target, limits). Never the agent's description. A truncated fact is bound by its keyed hash. */
+  readonly facts: Facts;
   /**
    * Present exactly when the request is shown, so the statement digest covers the request the approver saw. The Digest,
    * in the active method, of the RFC 8785 canonical JSON of `{ salt: HoldView.requestSalt, request: HoldView.request }`.
@@ -360,8 +370,8 @@ export interface ApprovalDecisionRequest {
   readonly attestation?: string;
 }
 
-/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. 'request_key_unavailable': this copy lacks the key the request was sealed under. 'caller_check_unavailable': the caller-status hook failed or timed out (ADR-003 §5.4). In both, no grant is recorded and the hold stays pending. */
-export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_invalid' | 'attestation_too_large' | 'request_key_unavailable' | 'caller_check_unavailable';
+/** Why a decision was not recorded. A hold outside the approver's tenant or roles reads as 'not_found'. 'request_key_unavailable': this copy lacks the key the request was sealed under. 'caller_check_unavailable': the caller-status hook failed or timed out (ADR-003 §5.4). In both, no grant is recorded and the hold stays pending. 'record_too_large': a record the decision would write exceeds recordBytes; the hold-time check makes this a defensive refusal only (ADR-004 decision 12). */
+export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_invalid' | 'attestation_too_large' | 'record_too_large' | 'request_key_unavailable' | 'caller_check_unavailable';
 
 /** `ok: true` means the decision was recorded. After an approval, `status` is 'executing', or 'refused' with `refusal` if a check at run time failed (ADR-003 §5.4), or 'approved' for a plan hold. */
 export type ApprovalDecisionResponse =
@@ -425,8 +435,14 @@ export const RESERVED_TOOLS = ['search_tools', 'declare_intent', 'call_tool'] as
 export const RESERVED_ARGS = ['plan_handle', 'hold_id'] as const;
 /** Argument keys rejected outright, on top of the own-property schema check and null-prototype parsing (QA F-10). */
 export const FORBIDDEN_ARG_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
-/** Caps on what the gate persists (ADR-001 §4.6, QA F-6). A held call's request and result are capped before sealing (ADR-003 §5.3, §5.4): a larger request is denied, not held; a larger result is stored cut short and marked truncated. */
-export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, factsBytes: 1024 } as const;
+/**
+ * Caps on what the gate persists (ADR-001 §4.6, QA F-6). A held call's request and result are capped before sealing
+ * (ADR-003 §5.3, §5.4): a larger request is denied, not held; a larger result is stored cut short and marked truncated.
+ * Over-long fact values become TruncatedFact. Engine output over the rule or score caps is an engine error (fail closed);
+ * a deeper delegation chain or a longer subject refuses the token; a longer role name is a configuration error.
+ * A call whose worst-case 'authorized' record wouldn't fit recordBytes is denied at hold time (ADR-004 decision 12).
+ */
+export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, factsBytes: 1024, rulesFired: 16, ruleIdBytes: 64, scores: 16, delegationHops: 8, subjectBytes: 256, roleBytes: 64 } as const;
 
 // ── Evidence (Phase 19) ──────────────────────────────────────────────────────
 
@@ -456,7 +472,7 @@ export interface EvidenceRecord {
   readonly policyHash: Digest;
   readonly engine?: { readonly name: string; readonly version: string };
   /** Configured minimal facts (for example amount and the limit it was checked against). */
-  readonly facts: Readonly<Record<string, string | number | boolean>> | null;
+  readonly facts: Facts | null;
   /** For 'gap' records: a lower bound on unrecorded decisions (D9). */
   readonly gapCount?: number;
   /** On 'approval' records, and on the 'authorized' record of a call run on approval: who decided, and the opaque attestation unchanged (ADR-004 decisions 10 and 12). */
