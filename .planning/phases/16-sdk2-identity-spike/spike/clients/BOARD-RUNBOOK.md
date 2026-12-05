@@ -40,6 +40,8 @@ There are two tool surfaces:
 - **Pre-registered** (`--surface v1`): `tools/list` shows `search_tools` and `declare_intent` only. This is the surface the threshold was written for.
 - **Variant** (`--surface call-tool`): adds a `call_tool` meta-tool. It exists because Claude Code can only call tools listed in `tools/list`. Its results are reported as a labelled variant.
 
+> **Note (2026-12-05):** `call_tool` is now part of MCPack's standard tool surface (ADR-002 §1); the instructions below are unchanged, and runs on it are still scored as labelled re-runs against the thresholds.
+
 Run matrix for **each** client:
 
 | Surface | Transport | Runs |
