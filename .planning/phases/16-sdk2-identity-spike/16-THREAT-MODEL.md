@@ -32,7 +32,7 @@
 | Evidence records | They prove what was decided and why; their integrity and completeness are the audit product |
 | Durable state | The journal records that hold budgets, holds and approvals, shared by every copy of a deployment. Corrupting or rolling them back refills budgets and revives approvals |
 | Rulebook and policy hash | They define what is allowed; swapping the rulebook changes every decision |
-| Deployment secrets | The argument-hash key, the `requestState` HMAC key, the request key that seals stored requests and results, the admin or approver credentials, and upstream credentials |
+| Deployment secrets | The argument-hash key, the `requestState` HMAC key, the request key that seals stored requests and results, the webhook key, the admin or approver credentials, and upstream credentials |
 | Principal mapping | Token claims mapped to a role and a budget identity. A wrong mapping gives a caller someone else's power |
 
 ### 1.2 Actors
@@ -41,7 +41,9 @@
 |---|---|
 | Agent (model plus client) | **Not trusted.** It can be prompt-injected before or after declaring, and its stated goal is never trusted |
 | User the agent acts for | Trusted to authenticate through the identity provider. Not trusted to approve their own held calls unless the rulebook allows it |
-| Approver | Trusted for the holds they approve, once their own identity is verified |
+| Approver | Trusted for the holds their role may decide, once their own identity is verified. Not trusted to approve their own held calls unless the rulebook allows it (ADR-003 §5.2) |
+| External approval service (built outside MCPack) | Trusted to show holds faithfully and to send each approver's decision with that approver's own token. It has no approval authority of its own |
+| Hold-event receiver | Receives notifications only; trusted with nothing. A forged or replayed event can't approve anything |
 | Operator who runs the gate | Trusted for availability and configuration. **Not** trusted for evidence integrity: tamper evidence depends on checkpoints the operator can't rewrite |
 | Other principal or tenant on the same endpoint | Hostile toward the first principal's state |
 | Network attacker | Hostile: can replay, forge, redirect, or reach a localhost listener through DNS rebinding |
@@ -55,16 +57,18 @@
  agent/client ──(1)── HTTP edge: token verification ──(2)── gate pipeline ──(4)── upstream tool handlers
                          │                                     │      │
                          │                                     │      └──(5)── state store + evidence journal (disk), shared by copies, one batch at a time
- approver ─────(3)── approver channel (separately verified) ───┘                  │
-                                                                                  └──(6)── evidence sink / checkpoint store
+ approver ─────(3)── approver API: own listener and audience ──┘                  │
+   ▲                                                                              └──(6)── evidence sink / checkpoint store
+   └──────────(7)── hold events (notification only) ── from the gate
 ```
 
 1. **The wire.** Untrusted input: `_meta`, arguments, `requestState`, `inputResponses`, raw JSON (duplicate keys, prototype keys).
 2. **Verified `AuthInfo`** handed to the gate.
-3. **The approval path**, separate from the agent's channel.
+3. **The approval path:** the approver API, a separate listener with its own token audience, verified by the same identity hook as callers (ADR-004 decision 10).
 4. **What the gate forwards.** The validated canonical payload with the gate's own upstream credentials, never the caller's token.
 5. **The local durable store.** Controlled by the operator, written by the deployment's copies one batch at a time, under the write lock (ADR-001 §4.7).
 6. **The sink**, where tamper evidence comes from.
+7. **Hold events**, outbound notifications to subscribers. They carry no authority and minimal data (ADR-004 decision 11).
 
 ### 1.4 Assumptions
 
@@ -120,14 +124,20 @@
 | TM-31 | Approval replayed or used twice, so a held call runs twice (E) | Single use: the hold leaves `pending` once, by CAS, in the batch that starts the run; a check-back never runs anything; decided holds survive restarts (ADR-003 §5.4, §5.5; revised 2026-12-05) | **contradicted**: replay refused within one process (`q04` M-B, smoke S4). Across a restart it is untested (F-8), and QA repros revive used approvals after mid-file corruption (F-3) and after a short write (F-2) | 18, 19 |
 | TM-32 | Bait and switch: approve one call, run another (T) | Hold bound to principal, tool, keyed canonical-argument hash, **plan**, policy hash and expiry; at run time the stored request must open and match the content hash (ADR-003 §5.3) | **partial**: only the different-principal case ran (`q04` M-B); modified content, another hold and expiry never exercised (F-8). Binding to the plan **contradicted** by QA repro F-5 | 18 |
 | TM-33 | Tampered or cross-principal `requestState` (T, S) | HMAC codec with principal binding; durable `hold_id` is the source of truth | **tested**: `q04` M-A5, M-A6 | 18 |
-| TM-34 | Approver impersonation or weak approver channel (S) | Approver authenticates with their own verified token; optional separation of duties | design | 18 |
-| TM-35 | Approvers misled by the agent's description (T) | Approval shows gate-computed facts; goal text labelled untrusted | design | 18, 20 |
+| TM-34 | Approver impersonation or weak approver channel (S) | Approver authenticates to the approver API with their own verified token, through the same identity hook as callers; the hold's `approverRole` is enforced; no self-approval by default (ADR-003 §5.2, ADR-004 decision 10) | design | 18 |
+| TM-35 | Approvers misled by the agent's description (T) | `HoldView` shows gate-computed facts and the exact request that will run; the agent's goal text sits in its own field labelled as the agent's; the decision must carry the digest of the statement the approver reviewed (ADR-004 decision 10) | design | 18, 20 |
 | TM-36 | Flooding the hold queue (D) | Identical held calls dedupe **per plan**; cap on pending holds per principal; holds expire | **partial**: dedupe exists, but its key omits the plan (F-5) | 18 |
 | TM-37 | State-only MRTR gives up before a person can approve (D) | Handle-and-poll baseline; MRTR optional | **tested**: `q04` M-A1, M-A3, M-A7 | 18 |
 | TM-38 | **New (F-5):** a held call run outside its plan: after the plan expired, with a garbage or missing `plan_handle`, or charged to another plan's budget (E) | When the gate runs an approved call, it re-runs every plan check against the hold's own plan: plan approved and unexpired, policy unchanged, tool visible and in the plan, budget charged to the hold's plan. Nothing the agent sends picks the plan or starts the run (ADR-003 §5.4, revised 2026-12-05) | **contradicted**: QA repros `n6-misc` item 3 and `n8-hold-plan` dispatch 6 h after plan expiry, with `pln_garbage`, and charge plan A for plan B's call | 18 |
 | TM-59 | **New (2026-12-05):** a stored request or result is read from the journal or a backup, moved to another hold, or kept too long (I, T) | Sealed with AES-256-GCM under a request key from deployment configuration, never in the journal; associated data binds it to the hold ID and content hash; the content hash is recomputed before the run; deleted when the hold is final and removed from disk at the next compaction; size-capped; the old key destroyed after rotation (ADR-003 §5.3) | design | 18, 19 |
 | TM-60 | **New (2026-12-05):** a call run on approval, outside the agent's turn, runs twice, runs after the hold or plan expired or the policy changed, or runs with the approver's authority (E, T) | One CAS batch moves the hold from `pending` to `executing`, reserves the budget and writes the `approval` and `authorized` evidence before dispatch; every plan check re-runs; the call runs as the original caller with the gate's own upstream credentials, and the approver is recorded beside them; an `uncertain` outcome is never re-run automatically. **Residual:** a caller revoked after the hold was created isn't detected (ADR-003 §5.4) | design | 18 |
 | TM-61 | **New (2026-12-05):** the agent's check-back re-runs a held call, or reads another principal's outcome (E, I) | A call with `hold_id` only reads: it never dispatches and never charges; the hold must belong to the caller and the tool; any other arguments must match the content hash; another principal's hold gets the unknown-hold answer (ADR-003 §5.5) | design | 18 |
+| TM-62 | **New (2026-12-05):** the approver API is reached or abused: an agent's MCP token used there, a cross-origin page or DNS rebinding against a loopback listener, or holds enumerated (S, E, I) | Own listener, loopback by default, TLS otherwise; its own token audience, so MCP tokens are refused; bearer tokens only, no cookies; Host and Origin validated; holds outside the approver's roles read as `not_found`; hold IDs carry at least 128 bits (ADR-004 decision 10) | design | 18 |
+| TM-63 | **New (2026-12-05):** self-approval through the approver API: the caller, or the agent acting for them, approves their own held call, including through a second OAuth client or a delegation chain (E) | Rule AR: approver and caller compared by user (issuer and subject) across both delegation chains; refused unless the rulebook allows self-approval for that role, and then recorded (ADR-003 §5.2, tests AP-3 to AP-5) | design | 18 |
+| TM-64 | **New (2026-12-05):** the developer approver's local token is reachable by an agent that can run commands as the same OS user, which then approves its own holds (E) | Static approver only on loopback, only when explicitly enabled, never for an HTTP deployment in enforce mode; approvals marked `static` in evidence; docs say it is for development. **Residual:** on such a machine it doesn't stop a shell-capable agent | design | 18 |
+| TM-65 | **New (2026-12-05):** hold events are spoofed or replayed, taken as approvals, or leak data through the webhook (S, E, I) | Events carry no authority: nothing accepts them or changes state because of them; minimal payload (IDs, type, status, role); webhook deliveries signed; idempotent event IDs (ADR-004 decision 11) | design | 18 |
+| TM-66 | **New (2026-12-05):** hold events are lost or duplicated, so an approval screen shows a stale queue (D, R) | Outbox written in the same batch as the state change; at-least-once delivery with retries; stable event IDs; `missed` count after an overflow; the approver API is the source of truth (ADR-004 decision 11) | design | 18 |
+| TM-67 | **New (2026-12-05):** the approver attestation is oversized, carries personal data or log-injection text into evidence, or is taken as something MCPack verified (D, I, R) | Capped at 4 KiB and refused above it; stored as an opaque JSON string, covered by the chain, never parsed, verified or sent to the agent; the statement digest recorded beside it so others can check it; docs say MCPack doesn't vouch for it (ADR-004 decision 12) | design | 18, 19 |
 
 ### 2.4 Evidence path and durable state
 
@@ -165,8 +175,8 @@
 | partial | 8 | TM-13, 17, 20, 21, 32, 36, 42, 58 |
 | contradicted (QA repro) | 9 | TM-15, 31, 38, 40, 41, 43*, 45, 46, 49 |
 | code reference only | 4 | TM-03, 05, 10, 19 |
-| design or out of scope | 15 | TM-02, 09, 11, 34, 35, 44, 48, 53, 54, 55, 56, 57, 59, 60, 61 |
-| **Total** | **52** | |
+| design or out of scope | 21 | TM-02, 09, 11, 34, 35, 44, 48, 53, 54, 55, 56, 57, 59, 60, 61, 62, 63, 64, 65, 66, 67 |
+| **Total** | **58** | |
 
 \* TM-43 is a code reference for the keyed argument hash and is contradicted for the shared journal; it is counted once, as contradicted.
 
@@ -202,14 +212,19 @@ Before the QA review, 30 entries were labelled "tested". 13 of them have been re
 | R-22 | **Run on approval** (2026-12-05): an approved call hold runs exactly once, started by the gate in one CAS batch that re-runs every plan check, reserves the budget and makes the evidence durable before dispatch; it runs as the original caller; an uncertain outcome is never re-run automatically | TM-31, TM-38, TM-60 | ADR-003, ADR-004 |
 | R-23 | **Stored requests and results** are sealed under a deployment request key kept out of the journal, bound to their hold, size-capped, and deleted when no longer needed | TM-59 | ADR-001, ADR-003 |
 | R-24 | **Check-back:** a call that carries `hold_id` never runs anything and never charges anything; it returns the caller's own hold status or stored result | TM-61 | ADR-003, ADR-004 |
+| R-25 | **Approver API and who may approve:** a separate listener with its own audience, authenticated through the same identity hook as callers; the hold's approver role enforced; no self-approval unless the rulebook allows it; the decision bound to the statement the approver reviewed; one decision per hold | TM-34, TM-35, TM-62, TM-63, TM-64 | ADR-003, ADR-004 |
+| R-26 | **Hold events** are notifications only, with a minimal payload, delivered at least once from an outbox written with the state change, with stable IDs and signed webhooks | TM-65, TM-66 | ADR-004 |
+| R-27 | **Approver attestation** is optional, opaque and capped, carried unchanged into evidence next to the statement digest, and never verified or relied on by MCPack | TM-67 | ADR-004 |
 
 ## 4. Residual risks carried forward
 
 1. An injection within the caps still causes effects up to the caps (TM-10).
 2. Tamper evidence is only as strong as the checkpoint store (TM-42); the reference file sink gives none.
 3. The OS lock assumes one kernel and a local filesystem (TM-46, A4). Deployments that share a journal over a network filesystem are unsupported and must be refused where detectable.
-4. Approver-channel security depends on the deployment's identity setup (TM-34).
+4. Approver-channel security depends on the deployment's identity setup (TM-34). With the developer approver's static principal, an agent that can run commands as the same OS user can approve its own holds (TM-64).
 5. Durability depends on honest device flushes (A4, TM-47).
 6. Lock liveness: with many processes starting at the same instant, the OS lock can leave none of them holding it on the first try. Acquisition retries with jitter until a deadline (ADR-001 §4.3); a supervisor restart covers the rest.
 7. With several copies, one copy paused while it holds the write lock stalls every copy's writes until the durable-wait timeout refuses calls (TM-57).
 8. A held call runs on approval without a fresh caller token. A caller whose access was revoked after the hold was created can still have the call run if it is approved before the hold expires (TM-60; ADR-003 open decision 6).
+9. In a stdio deployment the approver API is up only while the client runs a copy of the server; holds can expire while the client is closed.
+10. MCPack carries the approver attestation but never verifies it; its value depends on whoever checks it later (TM-67).

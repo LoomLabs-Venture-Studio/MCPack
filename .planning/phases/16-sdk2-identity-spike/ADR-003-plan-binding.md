@@ -77,10 +77,34 @@ On 2026-12-05 the board decided that an approved hold runs on approval, and that
 - **Limits.** A cap on pending holds per principal (TM-36). A call whose canonical request is larger than `PERSISTED_LIMITS.heldRequestBytes` is denied, not held, because it can't be stored.
 - **Expiry.** Set by the server, and never later than the plan's expiry.
 
-#### 5.2 Who may approve
+#### 5.2 Who may approve (rule AR, board decision 2026-12-05)
 
-- Approvals and denials come only through the approver API (ADR-004 decision 10), never from the agent's channel, with the approver's own identity verified.
-- An approval grant is bound to the approver, the principal, the hold, the plan, the keyed canonical-argument hash and the policy hash. It is recorded and used up in the same batch that starts the run or refuses it (§5.4), so it can't be used again, across restarts and copies.
+Approvals and denials come only through the approver API (ADR-004 decision 10), never from the agent's channel. A decision counts only if all of these hold. Otherwise it is refused, the hold is unchanged, and an `approval` evidence record notes the refused attempt (the approver's pseudonymous key and the rule that refused it).
+
+1. **A verified approver.** The approver authenticates to the approver API with their own token, verified by the same identity hook as callers (`IdentityResolver` with `endpoint: 'approver'`). The token must be for the approver API's own audience: a token issued for the agent-facing MCP endpoint is refused (TM-62). A static approver principal is accepted only where the deployment explicitly enables the developer approver (ADR-004 decision 10; TM-64).
+2. **The hold's approver role.** The role `RoleMapping` gives the approver must equal the hold's `approverRole`, or be a role the rulebook explicitly lists as able to approve for it. The role inheritance used for tool visibility doesn't apply here. To an approver without the role, the hold looks unknown (`not_found`).
+3. **No self-approval, by default.** The approver and the caller must not overlap. The gate compares, by issuer and subject (the `userKey`), the caller's user and every hop of the caller's delegation chain against the approver's user and every hop of the approver's delegation chain. Any common member makes it a self-approval, which is refused (`self_approval`). The caller's identity comes from the stored request (§5.3). Comparing users rather than `budgetKey` means the same person signed in through a second OAuth client is still the same person.
+   - **Exception:** the rulebook may explicitly allow self-approval for a given `approverRole`. Evidence then records `selfApproval: true`.
+   - The rule covers approvals only. A person with the approver role may deny their own held call.
+4. **Pending, and what the approver saw.** The hold is `pending` and not expired (`expired` otherwise). The decision carries the `statementDigest` of the hold statement the approver reviewed, and it must equal the current one (`stale_statement` otherwise).
+5. **The first decision wins.** Exactly one decision is recorded per hold, by CAS. A repeat of the same decision by the same approver returns the current status; any other later decision gets `already_decided`.
+
+The approval grant is bound to the approver, the principal, the hold, the plan, the keyed canonical-argument hash and the policy hash. It is recorded and used up in the same batch that starts the run or refuses it (§5.4), so it can't be used again, across restarts and copies.
+
+**Required tests (Phase 18):**
+- **AP-1** An approver with the hold's `approverRole` approves → the call runs once; evidence names the approver (pseudonymous) and the original caller.
+- **AP-2** An approver with another role → `not_found`; the hold is unchanged; a refused-attempt record is written.
+- **AP-3** Approver and caller are the same user → `self_approval`. With the rulebook allowing self-approval for that role → approved, and evidence has `selfApproval: true`.
+- **AP-4** The same user through a different OAuth client (different `budgetKey`, same `userKey`) → `self_approval`.
+- **AP-5** The approver appears in the caller's delegation chain, or the caller in the approver's → `self_approval`.
+- **AP-6** A caller's token for the MCP endpoint presented to the approver API → 401.
+- **AP-7** A call whose decision names no approver role, with no rulebook default → denied, not held.
+- **AP-8** An authorized approver denies → `denied`; nothing runs; the agent's check-back says "not approved"; the stored request is deleted.
+- **AP-9** A decision with an out-of-date `statementDigest` → `stale_statement`.
+- **AP-10** Two approvers decide the same hold at once, through two copies → exactly one decision recorded; the other gets `already_decided`.
+- **AP-11** Approval after the hold expired → `expired`; nothing runs.
+- **AP-12** A static approver principal is refused unless the developer approver is explicitly enabled, and always for an HTTP deployment in enforce mode.
+- **AP-13** A caller with the approver role denies their own held call → accepted.
 
 #### 5.3 The stored request
 
@@ -237,8 +261,8 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
   - Test 2 (a needs-plan tool refuses calls without a plan; calls over the count or amount are denied or held): **shown on the main path only.** The hold path bypasses the plan checks (F-5).
   - Test 8 (approval rejected for a modified plan, another held call, after expiry, or a second time): **partly shown.** Only second use within one process and cross-principal use ran.
   - Test 10 (a restart doesn't restore spent budget **or used approvals**): **shown for budgets only.** Used approvals across a restart are untested (F-8).
-  - Tests H-1 to H-7, RA-1 to RA-8 and CB-1 to CB-4 (§5.8) and the argument tests (§5a) are required in addition.
-- **Phase 18 builds run-on-approval** (§5.4), the sealed stored request (§5.3) and the check-back (§5.5), none of which the prototype has.
+  - Tests H-1 to H-7, RA-1 to RA-8 and CB-1 to CB-4 (§5.8), AP-1 to AP-13 (§5.2) and the argument tests (§5a) are required in addition.
+- **Phase 18 builds run-on-approval** (§5.4), the sealed stored request (§5.3), the check-back (§5.5) and the approver rule (§5.2), with the approver API and hold events (ADR-004 decisions 10–12). The prototype has none of these; its approver is a local command with a shared token and no role or self-approval check.
 - `declare_intent` and gated tool schemas get `plan_handle` and `hold_id`. ADR-004 fixes the types.
 - Docs must say that a plan handle is a capability bound to the principal, and that the goal text is never trusted.
 
@@ -257,3 +281,4 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 4. **MRTR is optional, not the baseline,** for holds (§5).
 5. **Defaults for stored data** (§5.3, §5.5): held requests and results capped at 8 KiB each; results kept 24 h; compaction at least daily while deleted sealed data remains.
 6. **Revoked callers** (§5.4): a held call runs on approval without a fresh caller token, so a caller revoked after the hold was created isn't detected. Accept this, bounded by the hold's expiry and by approvers' ability to deny, or require a revocation-check hook in Phase 18.
+7. **Approver rule details** (§5.2): no role inheritance for approval (an explicit list instead), and a caller with the approver role may deny their own held call.

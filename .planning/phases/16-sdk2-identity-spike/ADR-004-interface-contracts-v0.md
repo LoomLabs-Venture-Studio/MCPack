@@ -22,6 +22,8 @@
 | `RiskEngine`, `Decision`, `CallContext`, `PlanContext`, `RuleHit` | Scoring adapter interface and the decision type | Core ships a rule-only reference engine; adapters ship real engines |
 | `CallToolArguments` | Arguments of `call_tool`, part of the standard surface (ADR-002 §1) | Core |
 | `PlanRequest`, `Plan`, `PlanResult`, `Hold`, `HoldStatus`, `HoldRefusal`, `ApprovalGrant`, `HeldResult`, `HoldStatusResult`, `ApprovalQueue` | Plans, holds, single-use approvals, run on approval and the agent's check-back (ADR-003 §5) | Core |
+| `HoldStatement`, `HoldView`, `ApprovalDecisionRequest`, `ApprovalDecisionResponse`, `ApprovalRefusal`, `ApprovalEvidence` | The approver API's wire shape and what an approval records (decisions 10 and 12; ADR-003 §5.2) | Core ships the API and a developer command-line approver; the approval screen is built outside MCPack |
+| `HoldEvent`, `HoldEventType`, `HoldEventSubscriber` | Hold notifications (decision 11) | Core ships an in-process callback and a signed webhook; subscribers live outside MCPack |
 | `EvidenceRecord`, `EvidenceSink` | Evidence record format and sink interface (Phase 19) | Core ships the durable buffer and a reference file sink; adapters ship real sinks |
 | `StateStore`, `CommitBatch`, `Versioned`, `RecoveryReport` | Durable state with atomic compare-and-set batches, shared by every copy of a deployment (D8 as revised 2026-12-05, ADR-001 §4.7) | Core ships memory and file stores; an adapter for copies on several machines comes later |
 | `HASH_ALGS`, `HashAlg`, `Digest`, `KeyedDigest`, `SealedBlob` | Persisted hashes and sealed data that name their method, and their key if keyed (R-19) | Core |
@@ -32,6 +34,7 @@
    - It carries issuer, subject, client ID, tenant, the `act` delegation chain, scopes, a stable `budgetKey` and a user-level `userKey`.
    - It never carries the raw token. Extra claims appear only when the deployment allowlists them.
    - MCPack only maps a `VerifiedToken` to a `Principal`. Verification is the adapter's job, and issuing identity is nobody's job inside MCPack.
+   - The same `IdentityResolver` verifies callers and approvers. Its `endpoint` input names the listener (the MCP endpoint or the approver API, decision 10), so the resolver checks the audience that belongs to it.
 2. **`VerifiedToken` mirrors the SDK's `AuthInfo`.** An `OAuthTokenVerifier` written for SDK 2.x plugs in unchanged. The issuer, subject, `act` and tenant claims travel in `extra`, as in the spike's `JwksVerifier` (`q02`).
 3. **The engine never has the last word on safety.**
    - Core runs hard rules and plan checks before the engine.
@@ -59,12 +62,13 @@
    - Hold expiry is capped at the plan's expiry.
    - **`ApprovalGrant`** is bound to approver, principal, hold, keyed content hash, plan and policy. It is recorded and used up in the same batch that starts the run or refuses it, so it has no separate expiry and can't be used again, across restarts and copies.
    - **`HeldResult` and `HoldStatusResult`** are what the agent sees: held, or approved and running, with `expires_at`; then the stored result, or a fixed status text. A check-back never runs anything.
-   - `ApprovalQueue` is an operator-side API on the MCPack handle and is never exposed over MCP, like `getAnalytics` in v1.1.
+   - `ApprovalQueue` stays the in-process approval contract, on the MCPack handle and never exposed over MCP, like `getAnalytics` in v1.1. It now takes the verified approver `Principal`, and the gate checks the approver rule (ADR-003 §5.2) and builds the `ApprovalGrant` itself. The approver API (decision 10) is a thin HTTP adapter over it.
 7. **Evidence** (R-10).
    - Records carry keyed argument hashes, and raw arguments only by opt-in.
    - `principalKey` is pseudonymous: a keyed hash, not the raw subject (QA L-14).
    - The chain links each record to the previous one (`prev` and `hash`).
    - Records distinguish `authorized` from `completed` and `uncertain`, and `gap` records carry a lower-bound count (D9). An `expired` record notes a hold that nobody decided in time.
+   - `approval` records, and the `authorized` record of a call run on approval, carry `ApprovalEvidence`: the approver's pseudonymous key, role and kind, the statement digest, whether it was a self-approval the rulebook allowed, and the opaque attestation unchanged (decisions 10 and 12). Refused approval attempts are recorded too.
    - Sinks acknowledge by sequence number and must be idempotent, because a replay after a crash can resend acknowledged records.
    - `checkpoint` is optional on the sink, and the docs must say that tamper evidence exists only if the checkpoint store is one the operator can't rewrite.
 8. **`StateStore` is asynchronous**, unlike the spike's synchronous `get`, so a shared-store adapter fits the same contract.
@@ -112,6 +116,34 @@
      - This applies only when the sink keeps checkpoints. Without one, decision 7's limit applies.
    - **Default method: SHA-384** (HMAC-SHA-384 for keyed hashes). SHA-384 meets the US government's post-quantum guidance for hashes (CNSA 2.0). The difference from SHA-256 is negligible at these record sizes (16 KiB or less), whether or not the CPU has SHA-256 instructions. Nothing is built yet, so changing the default now is free. A deployment may still choose SHA-256 and switch up later.
    - `EvidenceRecord.v` stays `0`, because the format changes before anyone has built against it.
+10. **Approver API** (board decision 2026-12-05; ADR-003 §5.2). The approval screen is built outside MCPack. MCPack ships the doorway such a screen calls, hold events (decision 11) and a developer command-line approver.
+    - **Separate from the agent-facing MCP endpoint.** It has its own HTTP listener (its own port or path, and never an MCP tool), bound to loopback by default. Anything else needs TLS, directly or through a proxy, and explicit configuration. Host and Origin are validated (TM-09). It accepts only `Authorization: Bearer` tokens, never cookies.
+    - **Authentication through the same identity hook as callers.** `IdentityResolver` with `endpoint: 'approver'`, and the same `OAuthTokenVerifier` checking the approver API's own resource (RFC 8707 audience). A caller's token for the MCP endpoint is therefore refused here (TM-62). The approver's `Principal` and `RoleMapping` give the role that rule AR checks.
+    - **Wire (v0), JSON:**
+
+      | Request | Answer |
+      |---|---|
+      | `GET /v0/holds?status=pending&cursor=…&limit=…` | `{ holds: HoldView[], next?: string }`, with only the holds the approver's roles may decide |
+      | `GET /v0/holds/{holdId}` | `HoldView`, or 404 |
+      | `POST /v0/holds/{holdId}/decision`, body `ApprovalDecisionRequest` | `ApprovalDecisionResponse` |
+
+      HTTP status: 401 for a missing or bad token; 404 `not_found`; 403 `self_approval`; 409 `already_decided` or `stale_statement`; 410 `expired`; 413 `attestation_too_large`; otherwise 200, including an approval whose run was refused at the checks (`status: 'refused'` with the reason). The `decision` answer comes once the decision is durable and the run has started or been refused; the run's outcome arrives through `GET` and events.
+    - **What an approver sees (`HoldView`).** The gate-computed facts; the exact canonical request that will run, unless the deployment chooses to show facts only; the plan's limits and usage; who asked, as verified when the hold was created; and the `HoldStatement` with its digest, which is what an approver may sign. The agent's own words (the plan goal) appear only in a separate field labelled as the agent's, never as a fact (TM-35).
+    - **Several copies.** The listener is a single duty: one copy binds the port and the others retry (ADR-001 §4.7). Every copy shares the holds, so the copy serving the API sees all of them, and the run can start in any copy. In a stdio deployment the API is up only while the client runs a copy (threat model §4).
+    - **Developer command-line approver.** It ships with MCPack and calls this API like any external service. With a verified token it is an ordinary approver. For local development it can use a static approver principal with a local token file. That is accepted only on loopback and only when the deployment explicitly enables it; never for an HTTP deployment in enforce mode. Approvals made that way are marked `approverKind: 'static'` in evidence. An agent that can run commands as the same OS user can read that token file (TM-64).
+11. **Hold events** (board decision 2026-12-05).
+    - **Types:** `hold.created`, `hold.decided` (approved or denied), `hold.completed` (completed, failed, uncertain or refused), `hold.expired` (expired or closed).
+    - **Notification only.** An event carries no authority. No MCPack endpoint accepts an event, and nothing in MCPack changes state because of one. Approving still takes an authenticated decision through the approver API (TM-65).
+    - **Minimal payload (`HoldEvent`):** event ID, type, hold ID, kind, status, approver role, journal sequence number, time, and a `missed` count after an overflow. No arguments, facts, identities or results; a subscriber that needs them asks the approver API with its own token.
+    - **At-least-once delivery.** Each event is written to an outbox in the same batch as the state change it reports, so an event exists exactly when the change is durable. The single delivery duty (ADR-001 §4.7) sends events to each configured `HoldEventSubscriber` in `seq` order, retries with backoff, and records each subscriber's acknowledged position. A retry or a takeover by another copy can deliver an event again with the same `eventId`; subscribers deduplicate by it.
+    - **Signed webhook deliveries.** The webhook signs each delivery with an HMAC under a deployment webhook key, with a key ID (ADR-001 §5), so a receiver can reject forgeries. Since an event can't approve anything, a forged one could at most prompt a screen to refresh.
+    - **Bounded outbox.** When it is full, the oldest undelivered events are dropped, and the next delivered event carries `missed`; the subscriber then lists holds to resynchronise (TM-66). The approver API is always the source of truth.
+12. **Approver attestation** (board decision 2026-12-05).
+    - `ApprovalDecisionRequest.attestation` is optional and opaque: for example, the approver's own signature over the `HoldStatement`.
+    - At most `PERSISTED_LIMITS.attestationBytes` (4 KiB). A larger one is refused (`attestation_too_large`), never cut.
+    - MCPack never parses or verifies it. It copies it unchanged into the `ApprovalGrant` and into `EvidenceRecord.approval` (`ApprovalEvidence`), next to the `statementDigest` the approver reviewed, so a verifier outside MCPack can check it later. The evidence chain covers it.
+    - It is never sent to the agent, and it plays no part in the gate's decision.
+    - The docs say that MCPack doesn't vouch for it, and that whatever the approval service puts in it lands in evidence as it is, without pseudonymisation (TM-67).
 
 ## Contracts (v0)
 
@@ -119,7 +151,7 @@
 /**
  * MCPack v2 interface contracts, v0 (ADR-004). Types plus a few constants (hash methods, reserved names and limits); no other runtime code.
  * Expected to change once in Phase 20, frozen after Phase 21.
- * Threat model requirements: R-2, R-5, R-6, R-7, R-8, R-9, R-10, R-12, R-16, R-17, R-19 (16-THREAT-MODEL.md).
+ * Threat model requirements: R-2, R-5, R-6, R-7, R-8, R-9, R-10, R-11, R-12, R-16, R-17, R-19, R-20, R-22, R-24, R-25, R-26, R-27 (16-THREAT-MODEL.md).
  */
 
 // ── Hashes and sealed data (R-19: every persisted hash names its method) ─────
@@ -187,9 +219,15 @@ export interface VerifiedToken {
   readonly extra?: Readonly<Record<string, unknown>>;
 }
 
-/** Transport-boundary hook. Return null to refuse the caller. The static resolver refuses HTTP unless explicitly enabled. */
+/**
+ * Transport-boundary hook, for callers and approvers alike. Return null to refuse. `endpoint` names the listener:
+ * the agent-facing MCP endpoint or the approver API (ADR-004 decision 10); the token's audience must be that
+ * endpoint's, so a caller's MCP token is refused at the approver API. The static resolver refuses HTTP unless
+ * explicitly enabled, and refuses the approver API unless the developer approver is explicitly enabled.
+ */
 export type IdentityResolver = (input: {
   readonly transport: 'stdio' | 'http';
+  readonly endpoint: 'mcp' | 'approver';
   readonly token?: VerifiedToken;
 }) => Principal | null | Promise<Principal | null>;
 
@@ -348,11 +386,25 @@ export interface Hold {
   readonly finishedAt?: number;
 }
 
-/** Single-use grant, recorded and used up in the one batch that starts the held call or refuses it (ADR-003 §5.4); for a plan hold, it approves the plan. Bound to approver, principal, hold, keyed content hash, plan and policy. Can't be used again, across restarts and copies. */
-export interface ApprovalGrant {
-  readonly holdId: string;
+/** What the gate records about an approver's decision (ADR-003 §5.2). Carried into the 'approval' evidence record and the 'authorized' record of the run. */
+export interface ApprovalEvidence {
   readonly decision: 'approve' | 'deny';
-  readonly approver: Principal;
+  /** Pseudonymous: keyed hash (principal key) of the approver's user key, never the raw subject. */
+  readonly approverKey: KeyedDigest;
+  readonly approverRole: string;
+  /** 'static' only for the developer approver, where the deployment explicitly enabled it (ADR-004 decision 10). */
+  readonly approverKind: 'verified' | 'static';
+  /** True only when the rulebook allowed self-approval for this approver role and approver and caller overlapped. */
+  readonly selfApproval: boolean;
+  /** Digest of the HoldStatement the approver reviewed and may have signed. */
+  readonly statementDigest: Digest;
+  /** Opaque, copied unchanged from the decision; never parsed or verified by MCPack; at most PERSISTED_LIMITS.attestationBytes (ADR-004 decision 12). */
+  readonly attestation?: string;
+}
+
+/** Single-use grant, recorded and used up in the one batch that starts the held call or refuses it (ADR-003 §5.4); for a plan hold, it approves the plan. Bound to approver, principal, hold, keyed content hash, plan and policy. Can't be used again, across restarts and copies. The gate builds it; callers of ApprovalQueue never do. */
+export interface ApprovalGrant extends ApprovalEvidence {
+  readonly holdId: string;
   readonly principalKey: string;
   readonly contentHash: KeyedDigest;
   readonly planId: string;
@@ -382,11 +434,102 @@ export interface HoldStatusResult {
   readonly message: string;
 }
 
-/** Operator-side approval API (on the MCPack handle, never on the MCP wire). */
+// ── Approver API (wire v0, ADR-004 decision 10; the approval screen is built outside MCPack) ──
+
+/**
+ * What an approver reviews and may sign. `statementDigest` is the Digest, in the active method, of its RFC 8785
+ * canonical JSON. Only gate-computed values; the agent's own words are never part of it.
+ */
+export interface HoldStatement {
+  readonly v: 0;
+  /** The approver API's resource identifier (its token audience), which names the deployment. */
+  readonly resource: string;
+  readonly holdId: string;
+  readonly kind: 'call' | 'plan';
+  readonly tool: string;
+  readonly contentHash: KeyedDigest;
+  readonly planId: string;
+  readonly policyHash: Digest;
+  readonly approverRole: string;
+  /** Computed by the gate (amount, target, limits). Never the agent's description. */
+  readonly facts: Readonly<Record<string, string | number | boolean>>;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+}
+
+/** One hold as an approver sees it. Lists show only holds the approver's roles may decide. */
+export interface HoldView {
+  readonly statement: HoldStatement;
+  readonly statementDigest: Digest;
+  readonly status: HoldStatus;
+  /** Who asked, as verified when the hold was created. Present while the hold is pending. Raw identity; the raw-data retention setting applies. */
+  readonly requester?: { readonly kind: 'verified' | 'static'; readonly issuer: string; readonly subject: string; readonly clientId?: string; readonly delegation: readonly DelegationHop[] };
+  /** Exactly what will run: canonical arguments, reserved arguments removed. Absent when the deployment shows facts only, or once the stored request is deleted. */
+  readonly request?: { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
+  readonly plan: PlanView;
+  /** The agent's own words (the plan goal). Untrusted: shown labelled as the agent's, never as a fact, never used in a decision. */
+  readonly agentStatement?: string;
+  /** True when this approver would be refused as a self-approval (ADR-003 §5.2). */
+  readonly selfApproval: boolean;
+  readonly decided?: { readonly decision: 'approve' | 'deny'; readonly approverRole: string; readonly at: number };
+  readonly refusal?: HoldRefusal;
+}
+
+export interface ApprovalDecisionRequest {
+  readonly decision: 'approve' | 'deny';
+  /** Must equal the hold's current statementDigest: the approver decides on what they reviewed. */
+  readonly statementDigest: Digest;
+  /** Opaque, for example the approver's own signature over the HoldStatement. At most PERSISTED_LIMITS.attestationBytes; larger is refused, never cut. Copied unchanged into evidence; never parsed or verified by MCPack (decision 12). */
+  readonly attestation?: string;
+}
+
+/** Why a decision was not recorded. A hold outside the approver's roles reads as 'not_found'. */
+export type ApprovalRefusal = 'not_found' | 'self_approval' | 'already_decided' | 'stale_statement' | 'expired' | 'attestation_too_large';
+
+/** `ok: true` means the decision was recorded. After an approval, `status` is 'executing', or 'refused' with `refusal` if a check at run time failed (ADR-003 §5.4), or 'approved' for a plan hold. */
+export type ApprovalDecisionResponse =
+  | { readonly ok: true; readonly status: HoldStatus; readonly refusal?: HoldRefusal }
+  | { readonly ok: false; readonly reason: ApprovalRefusal };
+
+/**
+ * In-process approval contract on the MCPack handle, never exposed over MCP. The approver API (decision 10) and
+ * any embedding application are thin adapters over it. `approver` is a verified Principal from the IdentityResolver
+ * with endpoint 'approver'; the gate checks rule AR (ADR-003 §5.2) and builds the ApprovalGrant itself.
+ */
 export interface ApprovalQueue {
-  pending(filter?: { readonly principalKey?: string; readonly tool?: string }): Promise<readonly Hold[]>;
-  /** Resolves false if the hold is not pending, expired, or the content or policy changed. */
-  decide(grant: ApprovalGrant): Promise<{ readonly ok: boolean; readonly reason?: string }>;
+  list(approver: Principal, filter?: { readonly status?: HoldStatus; readonly cursor?: string; readonly limit?: number }): Promise<{ readonly holds: readonly HoldView[]; readonly next?: string }>;
+  get(approver: Principal, holdId: string): Promise<HoldView | undefined>;
+  decide(approver: Principal, holdId: string, request: ApprovalDecisionRequest): Promise<ApprovalDecisionResponse>;
+}
+
+// ── Hold events (notification only, ADR-004 decision 11) ────────────────────
+
+export type HoldEventType = 'hold.created' | 'hold.decided' | 'hold.completed' | 'hold.expired';
+
+/**
+ * A notification. It carries no authority: nothing in MCPack accepts an event or changes state because of one.
+ * Minimal on purpose: no arguments, facts, identities or results; a subscriber that needs them asks the approver API.
+ * Delivered at least once, in `seq` order; `eventId` is stable across redeliveries.
+ */
+export interface HoldEvent {
+  readonly v: 0;
+  readonly eventId: string;
+  readonly type: HoldEventType;
+  readonly holdId: string;
+  readonly kind: 'call' | 'plan';
+  readonly status: HoldStatus;
+  readonly approverRole: string;
+  /** Journal sequence number of the state change the event reports. */
+  readonly seq: number;
+  readonly at: number;
+  /** Earlier events dropped because the outbox overflowed; the subscriber should list holds to resynchronise. */
+  readonly missed?: number;
+}
+
+/** Receives hold events from the deployment's single delivery duty. Must deduplicate by eventId. Core ships an in-process callback and a signed webhook. */
+export interface HoldEventSubscriber {
+  readonly name: string;
+  deliver(events: readonly HoldEvent[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
 }
 
 /**
@@ -406,7 +549,7 @@ export const RESERVED_ARGS = ['plan_handle', 'hold_id'] as const;
 /** Argument keys rejected outright, on top of the own-property schema check and null-prototype parsing (QA F-10). */
 export const FORBIDDEN_ARG_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
 /** Caps on what the gate persists (ADR-001 §4.6, QA F-6). A held call's request and result are capped before sealing (ADR-003 §5.3, §5.4): a larger request is denied, not held; a larger result is stored cut short and marked truncated. */
-export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024 } as const;
+export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024 } as const;
 
 // ── Evidence (Phase 19) ──────────────────────────────────────────────────────
 
@@ -439,6 +582,8 @@ export interface EvidenceRecord {
   readonly facts: Readonly<Record<string, string | number | boolean>> | null;
   /** For 'gap' records: a lower bound on unrecorded decisions (D9). */
   readonly gapCount?: number;
+  /** On 'approval' records, and on the 'authorized' record of a call run on approval: who decided, and the opaque attestation unchanged (ADR-004 decisions 10 and 12). */
+  readonly approval?: ApprovalEvidence;
   /** Only on a 'checkpoint' record: the deployment's first record (the starting setting), a switch announcement, or the first record of a compaction snapshot (a restatement of the active setting). All three are sent to the sink; at startup the latest local `nextHash` must equal the latest one the sink acknowledged, when the sink keeps checkpoints (ADR-004 decision 9). Switches happen only at startup: the gate serves no call until the sink acknowledges this checkpoint, or, if the sink has no `checkpoint`, logs that the switch isn't anchored outside. `alg` may only stay the same or get stronger. Each key ID must match [A-Za-z0-9_-]{1,32}, checked at runtime. Phase 19 turns this into a discriminated union. */
   readonly nextHash?: { readonly alg: HashAlg; readonly contentKeyId: string; readonly principalKeyId: string };
   /** The previous record's `hash`, method name included; after a switch it still carries the old tag. Only the deployment's very first record has an all-zero `prev`: the method name, a colon, then zeros as long as its hex output (96 for sha384). A snapshot's first record links to the head of the journal it replaces. */
@@ -520,11 +665,14 @@ export interface StateStore {
 - **Rolling-cap counter layout.** It is internal to core and lives behind `StateStore` keys.
 - **Proxy-mode upstream configuration** (`upstreams: [...]`). It is config, not an adapter interface (Phase 18).
 - **Response detector interfaces** beyond the `evaluateResponse` placeholder (Phase 21).
+- **The approval screen.** Built outside MCPack; it calls the approver API (decision 10).
+- **Webhook wire details** (header names, signature encoding, retry schedule). Phase 18 fixes them.
+- **Where stored requests, results and the event outbox live** in the `StateStore`. Internal to core, like the rolling-cap counters.
 
 ## Consequences
 
 - Phase 17 implements `Principal`, `IdentityResolver` and `RoleMapping`, and the OIDC adapter targets `VerifiedToken`.
-- Phase 18 implements the decision pipeline against `RiskEngine` and the plan and hold types.
+- Phase 18 implements the decision pipeline against `RiskEngine` and the plan and hold types, run on approval and the check-back (ADR-003 §5), the approver API with the approver rule, hold events, the attestation field and the developer command-line approver (decisions 10–12).
 - Phase 19 implements `EvidenceRecord`, the buffer and `EvidenceSink`, and changes the file store's handling of mid-file corruption to match `StateStore.open`. It builds the file store for several copies (ADR-001 §4.7).
 - Phase 19 turns `toolBytes` (present only with a hashed `tool`) and `nextHash` (only on `checkpoint` records) into discriminated unions.
 - Phase 20 revises this ADR once (to v1). Phase 21 freezes it.
@@ -537,3 +685,7 @@ export interface StateStore {
 4. **Durable-state contract:** `StateStore` shared by every copy of a deployment (`sharing`, `get(…, {fresh})`), `open` with the presence and write locks and refusal on non-tail damage (decision 8). This ties ADR-004 to ADR-001's lock decision and its several-copies design (ADR-001 §8 decisions 1 and 5).
 5. **Keyed content hashes and pseudonymous principal keys at rest,** in place of unkeyed hashes and raw subjects.
 6. **Default hash method SHA-384; SHA-256 may be chosen as the starting method** (decision 9).
+7. **Approver API wire v0** (decision 10): its own listener and token audience, loopback by default, and the three requests above. The mechanism itself (an API, events and an attestation field, with the screen built outside MCPack) was decided on 2026-12-05.
+8. **Developer approver with a static principal** (decision 10): allowed on loopback, only when explicitly enabled, never for an HTTP deployment in enforce mode. On a machine where the agent runs commands as the same user, it gives no protection against the agent approving its own holds (TM-64).
+9. **Size caps and retention:** attestation 4 KiB; held request and result 8 KiB each; results kept 24 h (ADR-003 open decision 5).
+10. **`StateStore.sharing` replaces `shared`** (decision 8).
