@@ -212,7 +212,7 @@ export type PlanResult =
 /**
  * A hold leaves 'pending' exactly once, by CAS (ADR-003 §5). 'approved' is used by plan holds only. A call hold
  * runs on approval: pending -> executing -> completed | failed | uncertain, or pending -> refused | denied |
- * expired | closed. 'uncertain' changes only through a late result from the same execution or an operator action.
+ * expired | closed. 'uncertain' changes only through a late result from the same execution (CAS on status and execution ID) or an operator action; after an operator settled it, a late result goes to evidence only.
  */
 export type HoldStatus = 'pending' | 'approved' | 'executing' | 'completed' | 'failed' | 'uncertain' | 'refused' | 'denied' | 'expired' | 'closed';
 
@@ -484,6 +484,8 @@ export interface CommitBatch {
   readonly expect?: Readonly<Record<string, number>>;
   /** key -> new value, or null to delete. */
   readonly put: Readonly<Record<string, unknown | null>>;
+  /** If set, the store refuses the batch (conflict 'notAfter') when its clock is past this time as the batch is appended under the write lock. Same clock and units as the records' `expiresAt`. Re-checks expiry at commit time (ADR-003 §5.4). */
+  readonly notAfter?: number;
 }
 
 export type CommitResult = { readonly ok: true } | { readonly ok: false; readonly conflict: string };

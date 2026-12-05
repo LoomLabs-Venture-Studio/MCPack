@@ -74,6 +74,7 @@ On 2026-12-05 the board decided that an approved hold runs on approval, and that
 - Before it answers, the gate commits one durable batch: the hold (`pending`), its sealed request (§5.3), the `held` evidence record and a `hold.created` event (ADR-004 decision 11).
 - **Approver role.** Each hold records the role that may approve it: the engine's `Decision.hold.approverRole`, or else the rulebook's default. If there is neither, nobody could approve the hold, so the call is denied with the generic refusal instead of being held (fail closed).
 - **Dedupe.** An identical call (same principal, same plan, same keyed content hash) while a hold is pending returns the same hold. The dedupe key includes the plan ID.
+  - **Across copies** (QA M1). The batch that creates the hold also writes a dedupe index entry, keyed by a keyed hash (content key) of the principal key, plan ID and content hash, with `expect: 0`, so it commits only if no such entry exists. If another copy created the same hold first, the batch conflicts; the gate then reads the entry and returns that copy's hold. The entry is deleted in the batch that moves the hold out of `pending`, and with the hold when it is closed at a switch.
 - **Limits.** A cap on pending holds per principal (TM-36). A call whose canonical request is larger than `PERSISTED_LIMITS.heldRequestBytes` is denied, not held, because it can't be stored.
 - **Expiry.** Set by the server, and never later than the plan's expiry.
 
@@ -138,6 +139,8 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 5. The tool is still visible to the role that `RoleMapping` gives the stored principal under the current configuration, and it is in the plan.
 6. The plan budget and the per-principal rolling caps have room. The charge goes to **the hold's own plan**, never to another plan, and is reserved in this batch, so it happens once.
 
+**What the batch's CAS covers** (QA M2). The batch's `expect` lists the versions of the hold, the plan, and every rolling-cap counter it charges, as read for checks 4 to 6. Any change since then makes the batch conflict, for example another copy spending the plan's last unit or deciding the hold, and the gate starts again from check 1. Expiry is checked again at commit time: the batch carries `notAfter`, the earlier of the hold's and the plan's expiry, and the store refuses the batch if its clock has passed that time when the batch is appended under the write lock (`CommitBatch.notAfter`, ADR-004 decision 8).
+
 **Where checks 2 and 3 run.** The gate opens the stored request and calls the hook just before the batch, outside the write lock, because the hook may wait on the network and the lock is never held across a network wait (ADR-001 §4.7). The batch's CAS on the hold's version then makes sure nothing changed while the hook ran; on a conflict the gate starts again from check 1. Plan holds don't call the hook: approving a plan runs nothing, and every later call under the plan is verified as usual.
 
 **If every check passes,** the batch records the approval grant, moves the hold to `executing` with an execution ID and a deadline (the handler timeout plus a margin), reserves the budget, and writes the `approval` and `authorized` evidence records and a `hold.decided` event. **The evidence is durable before the upstream sees the call.** The gate then dispatches the call with its own upstream credentials.
@@ -145,8 +148,9 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 **If check 1 fails,** the decision itself is refused (`expired` or `already_decided`, §5.2) and nothing is recorded as a grant; an expired hold moves to `expired`. **If any of checks 2 to 6 fails,** the batch records the approval, moves the hold to `refused` with a fixed reason (`request_unreadable`, `caller_inactive`, `plan_expired`, `policy_changed`, `tool_not_available` or `over_limits`), deletes the stored request, and writes the evidence and a `hold.completed` event. Nothing runs. The approver API answers with the reason.
 
 **After the call:**
-- **A result came back,** whether a success or a tool error result. One batch stores it, sealed like the request and capped at `heldResultBytes` (8 KiB; a longer result is stored cut short, marked `truncated`, with its full length). The same batch moves the hold to `completed`, or `failed` for a tool error result; commits the reservation as for a direct call (§4); deletes the stored request; and writes the `completed` evidence and a `hold.completed` event.
-- **Timeout, lost reply, or the executing copy died:** the hold becomes `uncertain`. The executing copy marks it at its handler timeout; if that copy died, the expiry sweep (ADR-001 §4.7) marks it once the deadline has passed. The budget stays charged (TM-16). **The gate never runs it again by itself.** Settling it is an operator action recorded as evidence. A late result from the same execution ID still settles the hold.
+- **A result came back,** whether a success or a tool error result. One batch, with a CAS that expects the hold in `executing` or `uncertain` with this execution ID (QA L6), stores the result sealed like the request and capped at `heldResultBytes` (8 KiB; a longer result is stored cut short, marked `truncated`, with its full length). The same batch moves the hold to `completed`, or `failed` for a tool error result; commits the reservation as for a direct call (§4); deletes the stored request; and writes the `completed` evidence and a `hold.completed` event.
+- **Timeout, lost reply, or the executing copy died:** the hold becomes `uncertain`. The executing copy marks it at its handler timeout; if that copy died, the expiry sweep (ADR-001 §4.7) marks it once the deadline has passed. The budget stays charged (TM-16). **The gate never runs it again by itself.** Settling it is an operator action recorded as evidence.
+- **A late result** (QA L6), one that arrives after the hold was marked `uncertain`, settles the hold only through that same CAS: status `executing` or `uncertain`, same execution ID. If an operator has already settled the hold, the late result goes to evidence only, as a `completed` record marked late, and the hold is unchanged.
 
 **The cases the board asked to define:**
 
@@ -167,6 +171,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 - **A call that carries `hold_id` is a status check. It never runs anything and never charges anything.** This replaces "retry with the same arguments plus `hold_id` executes".
 - The agent calls the same tool again, directly or through `call_tool`, with `hold_id`. Other arguments are optional; if present, their keyed content hash must equal the hold's, so a check-back can't be mistaken for a different call. A `plan_handle`, if present, is ignored: the run uses the hold's own plan.
 - The hold must belong to the caller's principal and be for this tool. Otherwise the answer is the same as for an unknown hold.
+- **Fresh read before "unknown"** (QA M1). Before answering as for an unknown hold, the gate reads the hold again with `get(…, {fresh: true})`, so a hold another copy has just created isn't reported as unknown.
 - What it returns:
 
   | Hold | Check-back returns |
@@ -207,7 +212,7 @@ When an approver approves a pending call hold (ADR-004 decision 10), the gate ch
 - **H-9** The hook throws, or doesn't answer within its timeout → `refused` (`caller_inactive`), fail closed; evidence has `caller.check_failed`; nothing runs.
 - **H-10** The hook is called with the caller's principal from the stored request, never the approver's, and never while the write lock is held. A hold changed by another copy while the hook ran → the batch conflicts and the gate starts again from check 1 (one run at most).
 - **H-11** No hook configured → the call runs on approval with the caller's token long expired (as RA-8); the residual risk is documented, not tested away.
-- **RA-1** Exactly once: two approvers approving the same hold through two copies, with 100 concurrent check-backs → one upstream effect, one `executing` transition.
+- **RA-1** At most once: two approvers approving the same hold through two copies, with 100 concurrent check-backs → one upstream effect, one `executing` transition. **Stale budget across copies** (QA M2): copy A spends the plan's last unit with a direct call while copy B, having read the plan before A's commit, runs an approved hold → B's batch conflicts on the plan or cap version, re-checks, and refuses with `over_limits`; total charges never exceed the budget. **Expiry at commit:** a run whose batch waits for the write lock past the hold's or plan's expiry is refused by `notAfter`.
 - **RA-2** Upstream timeout during the run → `uncertain`, still charged, never re-run; the check-back says so.
 - **RA-3** Upstream tool error → `failed`; the check-back returns the stored error result.
 - **RA-4** The executing copy is killed after the starting batch → `uncertain` once the deadline passes; never re-run.

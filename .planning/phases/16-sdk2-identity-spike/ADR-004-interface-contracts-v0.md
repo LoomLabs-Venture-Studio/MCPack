@@ -77,6 +77,7 @@
    - **Several copies of a deployment share one store** (board decision 2026-12-05; ADR-001 §4.7). Each `commit` takes the OS write lock for that batch, catches up on other copies' batches, and checks `expect` against that head. `get` may be one catch-up behind; `get(key, {fresh: true})` catches up first. A stale read can only make a later `commit` conflict.
    - `open` takes the shared presence lock, then the write lock to recover: it validates the journal, repairs only a defined torn tail (quarantined, reported in `tornTailBytes` and `quarantineFile`) and rejects every other kind of damage (ADR-001 §4.5, F-3). It writes this copy's `writer` record (`RecoveryReport.epoch` is the writer number, which replaced the pid-based `lockTakenOverFromStalePid`, QA F-1) and releases the write lock.
    - A short write or an `fsync` error puts the copy's store in a failed state in which every commit rejects (F-2).
+   - `CommitBatch.notAfter` makes the store refuse a batch whose time has passed when it is appended under the write lock. The run on approval uses it to re-check expiry at commit time (ADR-003 §5.4, QA M2).
    - `sharing` says which copies may share a store, replacing `shared: boolean`: `'process'` for the memory store (one copy; enforce mode uses it only in tests), `'host'` for the file store (every copy on one machine with a local filesystem), `'cluster'` for a later shared-store adapter across machines.
 9. **Hashes name their method** (R-19, board-approved 2026-12-04).
    - **Format.** Every persisted hash is a string that names the method that produced it. A later switch to a stronger hash then needs no record-format change and no migration.
@@ -364,7 +365,7 @@ export type PlanResult =
 /**
  * A hold leaves 'pending' exactly once, by CAS (ADR-003 §5). 'approved' is used by plan holds only. A call hold
  * runs on approval: pending -> executing -> completed | failed | uncertain, or pending -> refused | denied |
- * expired | closed. 'uncertain' changes only through a late result from the same execution or an operator action.
+ * expired | closed. 'uncertain' changes only through a late result from the same execution (CAS on status and execution ID) or an operator action; after an operator settled it, a late result goes to evidence only.
  */
 export type HoldStatus = 'pending' | 'approved' | 'executing' | 'completed' | 'failed' | 'uncertain' | 'refused' | 'denied' | 'expired' | 'closed';
 
@@ -636,6 +637,8 @@ export interface CommitBatch {
   readonly expect?: Readonly<Record<string, number>>;
   /** key -> new value, or null to delete. */
   readonly put: Readonly<Record<string, unknown | null>>;
+  /** If set, the store refuses the batch (conflict 'notAfter') when its clock is past this time as the batch is appended under the write lock. Same clock and units as the records' `expiresAt`. Re-checks expiry at commit time (ADR-003 §5.4). */
+  readonly notAfter?: number;
 }
 
 export type CommitResult = { readonly ok: true } | { readonly ok: false; readonly conflict: string };
