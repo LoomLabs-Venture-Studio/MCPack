@@ -1,0 +1,57 @@
+{
+  "generated_at": "2026-12-01T05:49:06.875Z",
+  "node": "v22.23.3",
+  "explicit_twoJobs": {
+    "outcomes": [
+      "ok",
+      "sent",
+      "ok",
+      "sent",
+      "Refused: this call would exceed the plan limits. (decision d",
+      "Refused: this tool is not in the plan. Call declare_intent w"
+    ],
+    "effects": [
+      "inv_A:1000",
+      "email:c1",
+      "inv_A:1500",
+      "email:c2"
+    ],
+    "correct": true
+  },
+  "explicit_crossPrincipalReplay": {
+    "outcome": "Refused: plan_handle is not valid for this caller. Call declare_intent to get a ",
+    "refused": true
+  },
+  "implicit_twoJobs": {
+    "log": [
+      "A:refund_payment: allowed, charged to A",
+      "B:send_email: allowed, charged to B",
+      "A:refund_payment: refused (not in active plan, which belongs to B)",
+      "B:send_email: allowed, charged to B",
+      "B:refund_payment: allowed, charged to A+B"
+    ],
+    "problems": [
+      "replace: job A is refused once job B declares",
+      "merge: job B gains job A's tools and budget (a plan widens instead of narrowing)"
+    ]
+  },
+  "explicit_policyChangeAndExpiry": {
+    "afterPolicyChange": "Refused: this plan has expired. Call declare_intent to get a new plan.",
+    "afterExpiry": "Refused: this plan has expired. Call declare_intent to get a new plan."
+  },
+  "explicit_concurrency100vs10": {
+    "allowed": 10,
+    "upstreamEffects": 10,
+    "fsyncs": 4,
+    "records": 132,
+    "afterRestart": {
+      "usedCalls": 10,
+      "usedAmount": 1000
+    },
+    "evidenceChain": {
+      "ok": true,
+      "count": 111
+    },
+    "pass": true
+  }
+}

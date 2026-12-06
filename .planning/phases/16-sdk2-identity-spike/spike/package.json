@@ -1,0 +1,36 @@
+{
+  "name": "mcpack-phase16-spike",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Throwaway Phase 16 spike code (SDK 2.x, identity, gate prototype, latency). Not part of the published package.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p .",
+    "check-contracts": "node check-contracts.ts",
+    "smoke": "node smoke-gate.ts",
+    "q01": "node q01-session-id.ts",
+    "q02": "node q02-auth-flow.ts",
+    "q03": "node q03-engine-hoist.ts",
+    "q04": "node q04-mrtr-hold.ts",
+    "q06": "node q06-wrap-cost.ts",
+    "q07": "node q07-code-exec.ts",
+    "q09": "node q09-plan-binding.ts",
+    "durability": "node q10-durability.ts",
+    "bench": "node bench/latency-bench.ts",
+    "test-server:stdio": "node src/test-server.ts --transport stdio",
+    "test-server:http": "node src/test-server.ts --transport http --port 3916",
+    "approve": "node src/approve.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "25.5.0",
+    "typescript": "5.8.3"
+  }
+}

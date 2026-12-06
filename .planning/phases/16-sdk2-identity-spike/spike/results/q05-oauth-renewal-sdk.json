@@ -1,0 +1,23 @@
+{
+  "generated_at": "2026-12-01T06:10:49.445Z",
+  "node": "v22.23.3",
+  "accessTtlSeconds": 5,
+  "steps": {
+    "firstConnect": "refused: UnauthorizedError",
+    "callBeforeExpiry": "ok",
+    "callAfterExpiry": "ok"
+  },
+  "oauthEvents": [
+    "register",
+    "authorize",
+    "token:authorization_code",
+    "token:refresh_token"
+  ],
+  "authorizeCount": 1,
+  "refreshGrantsOk": 1,
+  "refusalsForExpiredToken": 1,
+  "principals": [
+    "user:board"
+  ],
+  "renewalPass": true
+}

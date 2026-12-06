@@ -1,0 +1,469 @@
+{
+  "session": {
+    "startedAt": "2026-12-01T05:57:15.962Z",
+    "node": "v22.23.3",
+    "libuv": "1.51.0",
+    "scratch": "<session scratch directory on the internal APFS data volume (path redacted)>",
+    "freeBytesAtStart": 29077004288,
+    "w1ArgBytes": 161,
+    "reps": 1,
+    "conc": [
+      1,
+      32
+    ],
+    "warm": 200,
+    "measured": 1000,
+    "measuredFsync": 300,
+    "quick": true,
+    "finishedAt": "2026-12-01T05:57:50.265Z"
+  },
+  "fsyncReference": {
+    "p99StartMs": [
+      6.833
+    ],
+    "p99EndMs": [
+      5.429
+    ],
+    "medianP99Ms": 6.833
+  },
+  "es256VerifyMs": {
+    "p50": 0.03479200000015226,
+    "p99": 0.16150000000016007
+  },
+  "cells": {
+    "B0@1": {
+      "variant": "B0",
+      "conc": 1,
+      "p99Median": 0.048,
+      "p99Min": 0.048,
+      "p99Max": 0.048,
+      "p50Median": 0.028,
+      "throughputMedian": 31554
+    },
+    "B0@32": {
+      "variant": "B0",
+      "conc": 32,
+      "p99Median": 3.134,
+      "p99Min": 3.134,
+      "p99Max": 3.134,
+      "p50Median": 1.021,
+      "throughputMedian": 25383
+    },
+    "B1@1": {
+      "variant": "B1",
+      "conc": 1,
+      "p99Median": 0.039,
+      "p99Min": 0.039,
+      "p99Max": 0.039,
+      "p50Median": 0.021,
+      "throughputMedian": 41198
+    },
+    "B1@32": {
+      "variant": "B1",
+      "conc": 32,
+      "p99Median": 1.097,
+      "p99Min": 1.097,
+      "p99Max": 1.097,
+      "p50Median": 0.281,
+      "throughputMedian": 96336
+    },
+    "G0@1": {
+      "variant": "G0",
+      "conc": 1,
+      "p99Median": 0.082,
+      "p99Min": 0.082,
+      "p99Max": 0.082,
+      "p50Median": 0.031,
+      "throughputMedian": 28917,
+      "recordsPerFsyncMedian": 0
+    },
+    "G0@32": {
+      "variant": "G0",
+      "conc": 32,
+      "p99Median": 2.34,
+      "p99Min": 2.34,
+      "p99Max": 2.34,
+      "p50Median": 0.541,
+      "throughputMedian": 43299,
+      "recordsPerFsyncMedian": 0
+    },
+    "G1@1": {
+      "variant": "G1",
+      "conc": 1,
+      "p99Median": 21.991,
+      "p99Min": 21.991,
+      "p99Max": 21.991,
+      "p50Median": 15.888,
+      "throughputMedian": 64,
+      "recordsPerFsyncMedian": 1
+    },
+    "G1@32": {
+      "variant": "G1",
+      "conc": 32,
+      "p99Median": 593.768,
+      "p99Min": 593.768,
+      "p99Max": 593.768,
+      "p50Median": 548.918,
+      "throughputMedian": 53,
+      "recordsPerFsyncMedian": 1
+    },
+    "G2@1": {
+      "variant": "G2",
+      "conc": 1,
+      "p99Median": 22.706,
+      "p99Min": 22.706,
+      "p99Max": 22.706,
+      "p50Median": 15.909,
+      "throughputMedian": 64,
+      "recordsPerFsyncMedian": 1
+    },
+    "G2@32": {
+      "variant": "G2",
+      "conc": 32,
+      "p99Median": 22.038,
+      "p99Min": 22.038,
+      "p99Max": 22.038,
+      "p50Median": 19.428,
+      "throughputMedian": 1549,
+      "recordsPerFsyncMedian": 31.8
+    },
+    "G2s@1": {
+      "variant": "G2s",
+      "conc": 1,
+      "p99Median": 14.012,
+      "p99Min": 14.012,
+      "p99Max": 14.012,
+      "p50Median": 8.071,
+      "throughputMedian": 123,
+      "recordsPerFsyncMedian": 2
+    },
+    "G2s@32": {
+      "variant": "G2s",
+      "conc": 32,
+      "p99Median": 28.635,
+      "p99Min": 28.635,
+      "p99Max": 28.635,
+      "p50Median": 14.437,
+      "throughputMedian": 1806,
+      "recordsPerFsyncMedian": 62.5
+    },
+    "G2s-lazy@1": {
+      "variant": "G2s-lazy",
+      "conc": 1,
+      "p99Median": 9.481,
+      "p99Min": 9.481,
+      "p99Max": 9.481,
+      "p50Median": 4.552,
+      "throughputMedian": 219,
+      "recordsPerFsyncMedian": 4
+    },
+    "G2s-lazy@32": {
+      "variant": "G2s-lazy",
+      "conc": 32,
+      "p99Median": 42.486,
+      "p99Min": 42.486,
+      "p99Max": 42.486,
+      "p50Median": 5.055,
+      "throughputMedian": 3238,
+      "recordsPerFsyncMedian": 117.7
+    }
+  },
+  "acceptance": {
+    "fsyncP99Ms": 6.833,
+    "line1_nonDurable": {
+      "addedP99AtN1": 0.043,
+      "limitN1": 1,
+      "addedP99AtN32": 1.243,
+      "limitN32": 2,
+      "pass": true
+    },
+    "line2_durable": {
+      "best": "G2",
+      "addedP99AtN32": 20.941,
+      "limit": 15.666,
+      "pass": false
+    },
+    "addedP99VsB1": {
+      "B0": {
+        "1": 0.009,
+        "32": 2.037
+      },
+      "G0": {
+        "1": 0.043,
+        "32": 1.243
+      },
+      "G1": {
+        "1": 21.952,
+        "32": 592.671
+      },
+      "G2": {
+        "1": 22.667,
+        "32": 20.941
+      },
+      "G2s": {
+        "1": 13.973,
+        "32": 27.538
+      },
+      "G2s-lazy": {
+        "1": 9.442,
+        "32": 41.389
+      }
+    }
+  },
+  "runs": [
+    {
+      "workload": "W1",
+      "variant": "B0",
+      "conc": 1,
+      "rep": 0,
+      "era": "legacy (SDK 1.27.1)",
+      "n": 1000,
+      "p50": 0.028,
+      "p95": 0.036,
+      "p99": 0.048,
+      "p999": 1.88,
+      "max": 1.88,
+      "throughputPerSec": 31554
+    },
+    {
+      "workload": "W1",
+      "variant": "B1",
+      "conc": 1,
+      "rep": 0,
+      "era": "legacy",
+      "n": 1000,
+      "p50": 0.021,
+      "p95": 0.03,
+      "p99": 0.039,
+      "p999": 1.302,
+      "max": 1.302,
+      "throughputPerSec": 41198
+    },
+    {
+      "workload": "W1",
+      "variant": "G0",
+      "conc": 1,
+      "rep": 0,
+      "era": "legacy",
+      "n": 1000,
+      "p50": 0.031,
+      "p95": 0.045,
+      "p99": 0.082,
+      "p999": 0.664,
+      "max": 0.664,
+      "throughputPerSec": 28917,
+      "fsyncs": 0,
+      "records": 0,
+      "recordsPerFsync": null
+    },
+    {
+      "workload": "W1",
+      "variant": "G1",
+      "conc": 1,
+      "rep": 0,
+      "era": "legacy",
+      "n": 300,
+      "p50": 15.888,
+      "p95": 19.752,
+      "p99": 21.991,
+      "p999": 30.383,
+      "max": 30.383,
+      "throughputPerSec": 64,
+      "fsyncs": 1999,
+      "records": 2001,
+      "recordsPerFsync": 1
+    },
+    {
+      "workload": "W1",
+      "variant": "G2",
+      "conc": 1,
+      "rep": 0,
+      "era": "legacy",
+      "n": 300,
+      "p50": 15.909,
+      "p95": 19.353,
+      "p99": 22.706,
+      "p999": 24.625,
+      "max": 24.625,
+      "throughputPerSec": 64,
+      "fsyncs": 1999,
+      "records": 2001,
+      "recordsPerFsync": 1
+    },
+    {
+      "workload": "W1",
+      "variant": "G2s",
+      "conc": 1,
+      "rep": 0,
+      "era": "legacy",
+      "n": 300,
+      "p50": 8.071,
+      "p95": 9.198,
+      "p99": 14.012,
+      "p999": 22.632,
+      "max": 22.632,
+      "throughputPerSec": 123,
+      "fsyncs": 1000,
+      "records": 2001,
+      "recordsPerFsync": 2
+    },
+    {
+      "workload": "W1",
+      "variant": "G2s-lazy",
+      "conc": 1,
+      "rep": 0,
+      "era": "legacy",
+      "n": 300,
+      "p50": 4.552,
+      "p95": 6.045,
+      "p99": 9.481,
+      "p999": 12.072,
+      "max": 12.072,
+      "throughputPerSec": 219,
+      "fsyncs": 501,
+      "records": 2001,
+      "recordsPerFsync": 4
+    },
+    {
+      "workload": "W1",
+      "variant": "B0",
+      "conc": 32,
+      "rep": 0,
+      "era": "legacy (SDK 1.27.1)",
+      "n": 1000,
+      "p50": 1.021,
+      "p95": 2.163,
+      "p99": 3.134,
+      "p999": 3.158,
+      "max": 3.158,
+      "throughputPerSec": 25383
+    },
+    {
+      "workload": "W1",
+      "variant": "B1",
+      "conc": 32,
+      "rep": 0,
+      "era": "legacy",
+      "n": 1000,
+      "p50": 0.281,
+      "p95": 0.991,
+      "p99": 1.097,
+      "p999": 1.098,
+      "max": 1.098,
+      "throughputPerSec": 96336
+    },
+    {
+      "workload": "W1",
+      "variant": "G0",
+      "conc": 32,
+      "rep": 0,
+      "era": "legacy",
+      "n": 1000,
+      "p50": 0.541,
+      "p95": 1.92,
+      "p99": 2.34,
+      "p999": 2.344,
+      "max": 2.344,
+      "throughputPerSec": 43299,
+      "fsyncs": 0,
+      "records": 0,
+      "recordsPerFsync": null
+    },
+    {
+      "workload": "W1",
+      "variant": "G1",
+      "conc": 32,
+      "rep": 0,
+      "era": "legacy",
+      "n": 300,
+      "p50": 548.918,
+      "p95": 590.051,
+      "p99": 593.768,
+      "p999": 595.931,
+      "max": 595.931,
+      "throughputPerSec": 53,
+      "fsyncs": 1938,
+      "records": 2001,
+      "recordsPerFsync": 1
+    },
+    {
+      "workload": "W1",
+      "variant": "G2",
+      "conc": 32,
+      "rep": 0,
+      "era": "legacy",
+      "n": 300,
+      "p50": 19.428,
+      "p95": 22.031,
+      "p99": 22.038,
+      "p999": 22.038,
+      "max": 22.038,
+      "throughputPerSec": 1549,
+      "fsyncs": 63,
+      "records": 2001,
+      "recordsPerFsync": 31.8
+    },
+    {
+      "workload": "W1",
+      "variant": "G2s",
+      "conc": 32,
+      "rep": 0,
+      "era": "legacy",
+      "n": 300,
+      "p50": 14.437,
+      "p95": 28.628,
+      "p99": 28.635,
+      "p999": 28.641,
+      "max": 28.641,
+      "throughputPerSec": 1806,
+      "fsyncs": 32,
+      "records": 2001,
+      "recordsPerFsync": 62.5
+    },
+    {
+      "workload": "W1",
+      "variant": "G2s-lazy",
+      "conc": 32,
+      "rep": 0,
+      "era": "legacy",
+      "n": 300,
+      "p50": 5.055,
+      "p95": 42.477,
+      "p99": 42.486,
+      "p999": 42.501,
+      "max": 42.501,
+      "throughputPerSec": 3238,
+      "fsyncs": 17,
+      "records": 2001,
+      "recordsPerFsync": 117.7
+    },
+    {
+      "workload": "W2",
+      "variant": "B0",
+      "conc": 1,
+      "rep": 0,
+      "era": "legacy (SDK 1.27.1)",
+      "n": 1000,
+      "p50": 0.074,
+      "p95": 0.119,
+      "p99": 0.208,
+      "p999": 2.122,
+      "max": 2.122,
+      "throughputPerSec": 12042
+    },
+    {
+      "workload": "W2",
+      "variant": "G0",
+      "conc": 1,
+      "rep": 0,
+      "era": "legacy",
+      "n": 1000,
+      "p50": 0.064,
+      "p95": 0.085,
+      "p99": 0.104,
+      "p999": 0.559,
+      "max": 0.559,
+      "throughputPerSec": 14990
+    }
+  ]
+}

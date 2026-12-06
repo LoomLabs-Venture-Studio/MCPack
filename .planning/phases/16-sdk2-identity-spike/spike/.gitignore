@@ -1,0 +1,3 @@
+# Raw run directories (server logs, journals, approver tokens). Curated
+# results are copied into results/ deliberately.
+runs/

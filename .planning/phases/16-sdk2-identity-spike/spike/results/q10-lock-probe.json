@@ -1,0 +1,30 @@
+{
+  "generated_at": "2026-12-01T07:44:21.923Z",
+  "node": "v22.23.3",
+  "platform": "darwin",
+  "proto_fresh": {
+    "trials": 40,
+    "trialsWithMoreThanOneWriter": 5,
+    "trialsWithNoWriter": 0
+  },
+  "proto_stale": {
+    "trials": 40,
+    "trialsWithMoreThanOneWriter": 13,
+    "trialsWithNoWriter": 0
+  },
+  "oslock_fresh": {
+    "trials": 40,
+    "trialsWithMoreThanOneWriter": 0,
+    "trialsWithNoWriter": 0
+  },
+  "oslock_stale": {
+    "trials": 40,
+    "trialsWithMoreThanOneWriter": 0,
+    "trialsWithNoWriter": 0
+  },
+  "oslock_extra": {
+    "firstHolder": "OK 1",
+    "secondOpenerViaSymlinkWhileHeld": "REFUSED database is locked",
+    "openerAfterKill9": "OK 2"
+  }
+}
