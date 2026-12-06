@@ -96,10 +96,16 @@ See `REQUIREMENTS.md` (`## v1.1 Requirements` and `## Success Criteria — v1.1`
 | In-memory sessions only | Simplicity for v1 | ✓ Good — no complaints |
 | @llvs/mcpack scoped package | mcpack taken on npm (Minecraft datapacks) | ✓ Good — professional org scope |
 | DEC-BOARD-01: v1.1 milestone slot = Search & Observability PRD (`mcpack-prd-v1.1-gsd.md`) | Two PRDs claimed v1.1; the search/analytics PRD aligns with the milestone slot and has the smaller blast radius | Pending — v1.1 in flight |
-| DEC-BOARD-02: v1.2 milestone slot = Partner Hub PRD (`mcpack-prd-v1.1-final.md`), version override 1.1.0 → 1.2.0 | Partner Hub introduces multi-source + transport changes — sequenced after the v1.1 search overlay; version rewritten everywhere in the PRD | Pending — DEFERRED until v1.1 ships |
+| DEC-BOARD-02: v1.2 milestone slot = Partner Hub PRD (`mcpack-prd-v1.1-final.md`), version override 1.1.0 → 1.2.0 | Partner Hub introduces multi-source + transport changes — sequenced after the v1.1 search overlay; version rewritten everywhere in the PRD | Superseded by DEC-BOARD-06 (2026-11-30) |
 | DEC-BOARD-03: Semantic search ships in v1.1, not v1.2 | Closes the keyword-recall ceiling earliest; isolates the model dep behind an adapter package | Pending — v1.1 Phase 1-3 |
 | DEC-BOARD-04: `@llvs/mcpack` core stays zero-dep through v1.1 and v1.2 | Non-negotiable v1.0 invariant; protects upgrade path and install footprint | Locked through v1.2 |
 | DEC-BOARD-05: Adapter package pattern is the v1.1+ contract (model deps in `@llvs/mcpack-embeddings`, auth deps in `@llvs/mcpack-google`) | Keeps core lean; lets each provider package version independently | Locked — applies to all sibling packages |
+| DEC-BOARD-06 (D1, 2026-11-30): v2.0 is the secure MCP gate; v1.2 Partner Hub is superseded | See `ROADMAP-v2-DRAFT.md` §1–§2 and §8 | Approved |
+| DEC-BOARD-07 (D2, 2026-11-30): core ships mechanism and reference implementations only; production engines, detectors and storage are adapters | Keeps core small and zero-dep; adapters version independently | Approved |
+| DEC-BOARD-08 (D3, 2026-11-30): evolve this repo as 2.0.0; keep engine, search, roles and analytics; replace the transport layer | The SDK coupling and session bug live in `wrap.ts`/`build.ts` | Approved |
+| DEC-BOARD-09 (D4, 2026-11-30): target SDK 2.x and protocol 2026-07-28 over stdio and Streamable HTTP | Provisional until the Phase 16 client test meets its pass threshold; confirmed or changed in ADR-002 | Approved (provisional) |
+| DEC-BOARD-10 (D6, 2026-11-30): MCPack verifies callers and never issues identity | No identity provider, credential store or agent registry in MCPack; `Principal` fixed before ADR-004 | Approved |
+| DEC-BOARD-11 (D8, 2026-11-30): one process per deployment, state behind `StateStore`; durable file store with a single-writer lock; enforce mode over HTTP refuses the in-memory store | Budgets and used approvals must survive restarts | Approved (shapes ADR-001) |
 
 ---
-*Last updated: 2026-04-25 after v1.1 PRD ingest*
+*Last updated: 2026-11-30 after the v2 board decisions (D1–D4, D6, D8)*

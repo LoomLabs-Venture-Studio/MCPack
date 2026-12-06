@@ -30,7 +30,7 @@
 - [ ] **Phase 7: Semantic Index Build Pipeline** — Async, non-blocking startup index build; concatenated indexing string per tool; in-memory vector map
 - [ ] **Phase 8: Hybrid Ranking Query Path** — Query embedding + cosine similarity; hybrid score (0.7 semantic / 0.3 keyword default); role filter applied AFTER ranking
 - [ ] **Phase 9: Tool Usage Analytics** — `AnalyticsStore` (search/call/denial/miss events), `getAnalytics()` API on server handle, role-scoped queries, dead-tool detection
-- [ ] **Phase 10: Harness Verification, Coverage, Docs, npm publish** — ≥120 tests / ≥99% coverage, Stripe harness ≥80.7%, 50-query intent benchmark ≥15% recall, docs update, publish `@llvs/mcpack@1.1.0` and `@llvs/mcpack-embeddings@1.1.0`
+- [x] **Phase 10: Harness Verification, Coverage, Docs, npm publish** — ≥120 tests / ≥99% coverage, Stripe harness ≥80.7%, 50-query intent benchmark ≥15% recall, docs update, publish `@llvs/mcpack@1.1.0` and `@llvs/mcpack-embeddings@1.1.0` (completed 2026-04-27)
 
 ### v1.2 — Partner Hub (DEFERRED)
 
@@ -124,12 +124,12 @@ Plans:
   4. `search_tools` p99 within 50ms of v1.0 baseline using local MiniLM
   5. Docs site updated (semantic search hook, analytics, adapter package); README updated with v1.1 examples
   6. `@llvs/mcpack@1.1.0` and `@llvs/mcpack-embeddings@1.1.0` published to npm; existing v1.0 deployments upgrade with zero config changes
-**Plans:** 2/3 plans executed
+**Plans:** 3/3 plans complete
 
 Plans:
 - [x] 10-01-PLAN.md — Harness + Benchmark + Perf Measurement (Wave 1; autonomous)
 - [x] 10-02-PLAN.md — Docs Update (Wave 2; autonomous; depends on 10-01)
-- [ ] 10-03-PLAN.md — Pre-Publish Checklist + BOARD CHECKPOINT + sequential publish (Wave 3; autonomous: false; depends on 10-01 + 10-02)
+- [x] 10-03-PLAN.md — Pre-Publish Checklist + BOARD CHECKPOINT + sequential publish (Wave 3; autonomous: false; depends on 10-01 + 10-02)
 
 ### Phase 11: Multi-Source Composition + Collision Handling + Routing (v1.2 — DEFERRED)
 **Goal**: Compose multiple upstream MCPs behind one MCPack gateway with deterministic naming and dispatch.
