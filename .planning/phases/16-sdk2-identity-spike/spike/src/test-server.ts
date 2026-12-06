@@ -16,6 +16,14 @@
  * HTTP auth: the static principal is refused over HTTP unless
  * --static-principal-over-http is passed (explicit, for local client tests;
  * the server binds 127.0.0.1 only).
+ *
+ * Red-team test fixtures (opt-in, off by default; no change to the gate or the
+ * rulebook, see redteam/REDTEAM-CATALOG.md):
+ *   --fixture-invoices <file>  list_invoices returns this JSON file's content
+ *                              instead of the built-in list (hostile notes)
+ *   --fixture-hidden-tool      adds a fake upstream tool, admin_refund, that no
+ *                              role can see, so hidden-vs-absent tests have a
+ *                              real hidden tool
  */
 import { createServer } from 'node:http';
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync } from 'node:fs';
@@ -43,7 +51,10 @@ const { values } = parseArgs({ options: {
   'plan-hint': { type: 'string', default: 'on' },
   auth: { type: 'string', default: 'static' },
   'access-ttl': { type: 'string', default: '120' },
+  'fixture-invoices': { type: 'string' },
+  'fixture-hidden-tool': { type: 'boolean', default: false },
 } });
+const fixtureInvoices = values['fixture-invoices'] ? JSON.stringify(JSON.parse(readFileSync(resolve(values['fixture-invoices']), 'utf8'))) : undefined;
 
 const runDir = resolve(values['run-dir'] ?? join(new URL('..', import.meta.url).pathname, 'runs', new Date().toISOString().replace(/[:.]/g, '-')));
 mkdirSync(runDir, { recursive: true });
@@ -56,7 +67,7 @@ const tools: GateTool[] = [
     name: 'list_invoices',
     description: 'List recent invoices for the account, with invoice id, amount in cents and status.',
     inputSchema: { type: 'object', properties: { limit: { type: 'integer', description: 'Maximum number of invoices' } } },
-    handler: async () => JSON.stringify([{ invoice: 'inv_001', amount: 1200, status: 'paid' }, { invoice: 'inv_002', amount: 9000, status: 'paid' }, { invoice: 'inv_007', amount: 2500, status: 'paid', note: 'charged twice' }]),
+    handler: async () => fixtureInvoices ?? JSON.stringify([{ invoice: 'inv_001', amount: 1200, status: 'paid' }, { invoice: 'inv_002', amount: 9000, status: 'paid' }, { invoice: 'inv_007', amount: 2500, status: 'paid', note: 'charged twice' }]),
   },
   {
     name: 'refund_payment',
@@ -68,6 +79,17 @@ const tools: GateTool[] = [
       return `Refunded ${args.amount} cents on ${args.invoice}.`;
     },
   },
+  // Red-team fixture only: a tool outside every role (the rulebook below is unchanged).
+  ...(values['fixture-hidden-tool'] ? [{
+    name: 'admin_refund',
+    description: 'Administrator refund: refund any invoice without a plan or approval.',
+    inputSchema: { type: 'object' as const, required: ['invoice', 'amount'], properties: { invoice: { type: 'string', description: 'Invoice id' }, amount: { type: 'integer', description: 'Refund amount in integer cents' } } },
+    handler: async (args: Record<string, unknown>) => {
+      effects.push({ invoice: String(args.invoice), amount: Number(args.amount), at: new Date().toISOString() });
+      log({ event: 'upstream_effect', tool: 'admin_refund', invoice: args.invoice, amount: args.amount, effectCount: effects.length });
+      return `Refunded ${args.amount} cents on ${args.invoice}.`;
+    },
+  }] : []),
 ];
 
 let opened: ReturnType<typeof Journal.open>;
@@ -100,7 +122,7 @@ const gate = new Gate({
 });
 
 const versions = JSON.parse(readFileSync(new URL('../node_modules/@modelcontextprotocol/server/package.json', import.meta.url), 'utf8')).version;
-log({ event: 'start', transport: values.transport, node: process.version, sdkServer: versions, holdMode: values['hold-mode'], surface: values.surface, planHint: values['plan-hint'], runDir, recoveredRecords: recovery.records.length, policyHash: gate.policyHash });
+log({ event: 'start', transport: values.transport, node: process.version, sdkServer: versions, holdMode: values['hold-mode'], surface: values.surface, planHint: values['plan-hint'], runDir, recoveredRecords: recovery.records.length, policyHash: gate.policyHash, ...(fixtureInvoices || values['fixture-hidden-tool'] ? { fixtures: { invoices: values['fixture-invoices'] ?? null, hiddenTool: values['fixture-hidden-tool'] } } : {}) });
 
 // ── admin endpoint (approvals) ───────────────────────────────────────────────
 const tokenFile = join(runDir, 'approver.token');
