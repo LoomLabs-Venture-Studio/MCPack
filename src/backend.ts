@@ -3,6 +3,7 @@ import type { CallToolResult, Transport } from '@modelcontextprotocol/server';
 // Types only: erased at run time. The client package is an optional peer,
 // loaded by createWrapBackend's dynamic import and nowhere else.
 import type { Client } from '@modelcontextprotocol/client';
+import { describeValue } from './roles.js';
 import type { MCPackHandlerContext, ToolDefinition } from './types.js';
 
 // ─── Contracts ──────────────────────────────────────────────────────────────────
@@ -42,6 +43,59 @@ export type BuildToolDefinition = ToolDefinition & {
 };
 
 type Handler = BuildToolDefinition['handler'];
+
+// ─── Startup shape checks ───────────────────────────────────────────────────────
+
+/**
+ * Refuse a configuration that is not an object (`null`, an array, a string…)
+ * with `MCPack: config must be an object, …`, the text `assemble` gives, but
+ * before an entry point reads any key from it (QA W7-L1).
+ *
+ * @since v2.0 (Phase 17)
+ */
+export function assertConfigObject(config: unknown): asserts config is object {
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+    throw new Error(`MCPack: config must be an object, but it is ${describeValue(config)}.`);
+  }
+}
+
+/**
+ * Refuse a tool list whose shape the engine can't index, with an `MCPack: …`
+ * message naming the entry, before anything reads it (QA W7-L1):
+ * - the list must be an array (an array-like is refused);
+ * - each slot must be an own element that is an object;
+ * - its `name` must be a string;
+ * - `description`, when given, must be a string;
+ * - `inputSchema`, when given, must be an object.
+ *
+ * Only the shape is checked here; empty lists, duplicate and reserved names
+ * and build handlers keep their own checks and texts.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export function assertToolDefinitions(tools: unknown, label: string): asserts tools is readonly ToolDefinition[] {
+  if (!Array.isArray(tools)) {
+    throw new Error(`MCPack: ${label} must be an array of tool definitions, but it is ${describeValue(tools)}.`);
+  }
+  for (let index = 0; index < tools.length; index++) {
+    // A hole is not read through Array.prototype.
+    const tool: unknown = Object.hasOwn(tools, index) ? tools[index] : undefined;
+    const at = `${label}[${index}]`;
+    if (typeof tool !== 'object' || tool === null || Array.isArray(tool)) {
+      throw new Error(`MCPack: ${at} must be a tool definition object, but it is ${describeValue(tool)}.`);
+    }
+    const { name, description, inputSchema } = tool as Record<string, unknown>;
+    if (typeof name !== 'string') {
+      throw new Error(`MCPack: ${at}.name must be a string, but it is ${describeValue(name)}.`);
+    }
+    if (description !== undefined && typeof description !== 'string') {
+      throw new Error(`MCPack: ${at}.description must be a string when given, but it is ${describeValue(description)}.`);
+    }
+    if (inputSchema !== undefined && (typeof inputSchema !== 'object' || inputSchema === null || Array.isArray(inputSchema))) {
+      throw new Error(`MCPack: ${at}.inputSchema must be an object when given, but it is ${describeValue(inputSchema)}.`);
+    }
+  }
+}
 
 // ─── Results ────────────────────────────────────────────────────────────────────
 
@@ -206,6 +260,18 @@ export const WRAP_PEER_MISSING =
 
 const WRAP_CLIENT_INFO = { name: 'mcpack-wrap', version: '0.0.0' } as const;
 
+/**
+ * The request timeout wrap mode gives each forwarded call: the largest delay
+ * `setTimeout` accepts (2^31 − 1 ms, about 24.8 days). MCPack sets no limit
+ * of its own; the caller's timeout governs, as in v1.1 and build mode, and
+ * the caller's cancellation reaches the wrapped handler through the gate's
+ * signal. The SDK client has no "no timeout" option, and without one it
+ * would cut every call off at its 60 s default (QA W7-M1).
+ *
+ * @since v2.0 (Phase 17)
+ */
+export const WRAP_CALL_TIMEOUT_MS = 2_147_483_647;
+
 /** Freeze `value` and every object inside it. */
 function deepFreeze<T extends object>(value: T): T {
   for (const key of Reflect.ownKeys(value)) {
@@ -273,6 +339,9 @@ async function listAllTools(inner: Client): Promise<ToolDefinition[]> {
  * 4. Forward an allowed call as `callTool({ name, arguments })` with a
  *    structured clone of the arguments and nothing else: no `_meta`, no auth
  *    info, no token (D-17-19). The inner client carries no authorization.
+ *    The request carries the gate's abort signal, so a caller's cancellation
+ *    reaches the wrapped handler, and {@link WRAP_CALL_TIMEOUT_MS}, so
+ *    MCPack adds no timeout of its own (QA W7-M1).
  *    A valid result is returned unchanged (`isError` and `structuredContent`
  *    included). An invalid one, whether the wrapped server's SDK refused it
  *    or the client returned it, becomes the fixed invalid-result failure (QA
@@ -323,10 +392,13 @@ export async function createWrapBackend(
         : { name: 'mcpack-wrap', version: '0.0.0' };
 
     const backend: ToolBackend = {
-      async call(name, args) {
+      async call(name, args, ctx) {
         let result: unknown;
         try {
-          result = await inner.callTool({ name, arguments: structuredClone(args) });
+          result = await inner.callTool(
+            { name, arguments: structuredClone(args) },
+            { signal: ctx.signal, timeout: WRAP_CALL_TIMEOUT_MS },
+          );
         } catch (error: unknown) {
           return isInvalidResultRejection(error) ? invalidResult(name) : toolFailure(name, error);
         }

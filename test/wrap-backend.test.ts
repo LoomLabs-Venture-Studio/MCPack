@@ -4,6 +4,7 @@ import { InMemoryTransport, McpServer, ProtocolError, ProtocolErrorCode, Server 
 import {
   INVALID_RESULT_REASON,
   MAX_TOOL_LIST_PAGES,
+  WRAP_CALL_TIMEOUT_MS,
   WRAP_PEER_MISSING,
   createBuildBackend,
   createWrapBackend,
@@ -297,6 +298,41 @@ describe('createWrapBackend: forwarding a call', () => {
       content: [{ type: 'text', text: 'Tool "throws" failed: connection refused' }],
       isError: true,
     });
+  });
+
+  it('W7-M1: each call carries the gate\'s signal and the largest timeout setTimeout accepts, never the SDK\'s 60 s default', async () => {
+    const seen: unknown[] = [];
+    class RecordingClient extends Client {
+      override callTool(...args: Parameters<Client['callTool']>): ReturnType<Client['callTool']> {
+        seen.push(args[1]);
+        return super.callTool(...args);
+      }
+    }
+    const { server } = pagedServer(TWO_PAGES);
+    const { backend } = await wrap(server, { importClient: async () => ({ Client: RecordingClient }) });
+    const context = ctx();
+
+    expect(await backend.call('create_customer', {}, context)).toEqual({ content: [{ type: 'text', text: 'original:create_customer' }] });
+    expect(WRAP_CALL_TIMEOUT_MS).toBe(2 ** 31 - 1);
+    expect(seen).toEqual([{ signal: context.signal, timeout: WRAP_CALL_TIMEOUT_MS }]);
+    expect((seen[0] as { signal: unknown }).signal).toBe(context.signal);
+  });
+
+  it('W7-M1: a signal that is already aborted stops the call before it reaches the wrapped server', async () => {
+    let calls = 0;
+    const server = new Server({ name: 'low', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', () => ({ tools: [tool('never')] as never }));
+    server.setRequestHandler('tools/call', () => {
+      calls++;
+      return { content: [{ type: 'text', text: 'ran' }] };
+    });
+    const { backend } = await wrap(server);
+    const controller = new AbortController();
+    controller.abort('caller gone');
+
+    const result = await backend.call('never', {}, { ...ctx(), signal: controller.signal });
+    expect(result.isError).toBe(true);
+    expect(calls).toBe(0);
   });
 
   it("wrap pass-through: an McpServer tool's own error result comes back unchanged", async () => {

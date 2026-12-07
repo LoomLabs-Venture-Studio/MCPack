@@ -4,6 +4,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { InMemoryTransport, McpServer, Server } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
+import { createMCPackServer } from '../src/build.js';
 import { mcpack } from '../src/wrap.js';
 import type { MCPackConfig, MCPackServer, ToolDefinition } from '../src/types.js';
 import { deepContains, newCanary } from './support/canary.js';
@@ -345,6 +346,65 @@ describe('W6-L1: mcpack() refuses an unknown top-level config key', () => {
   it('accepts tools, the v1.1 fallback list', async () => {
     const surface = await wrap(createMockServer(), { allowAll: true, tools: MOCK_TOOLS });
     expect(surface.handle.stats().tools).toBe(MOCK_TOOLS.length);
+  });
+});
+
+describe('W7-L1: mcpack() refuses a malformed config with MCPack: messages', () => {
+  /** An SDK 2.x server that lists no tools, so the fallback list would be read. */
+  function emptyServer(): Server {
+    const server = new Server({ name: 'empty-server', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', async () => ({ tools: [] }));
+    return server;
+  }
+
+  it('W7-L1 (wrap): mcpack(server, null) is refused, and the server is left free', async () => {
+    const server = emptyServer();
+    await expect(mcpack(server, null as never)).rejects.toThrow('MCPack: config must be an object, but it is null.');
+    await expectDisconnected(server);
+  });
+
+  it.each([
+    ['tools is a string', 'abc', 'MCPack: config.tools must be an array of tool definitions, but it is the string "abc".'],
+    ['tools holds null', [null], 'MCPack: config.tools[0] must be a tool definition object, but it is null.'],
+    ['a tool has no name', [{}], 'MCPack: config.tools[0].name must be a string, but it is undefined.'],
+    ['a tool name is a number', [{ name: 5 }], 'MCPack: config.tools[0].name must be a string, but it is number 5.'],
+    [
+      'a tool inputSchema is a string',
+      [{ name: 'x', inputSchema: 'bad' }],
+      'MCPack: config.tools[0].inputSchema must be an object when given, but it is the string "bad".',
+    ],
+    [
+      'tools is an array-like',
+      { 0: MOCK_TOOLS[0], length: 1 },
+      'MCPack: config.tools must be an array of tool definitions, but it is an object.',
+    ],
+    [
+      'a tool description is not a string',
+      [{ name: 'x', description: 7, inputSchema: { type: 'object' } }],
+      'MCPack: config.tools[0].description must be a string when given, but it is number 7.',
+    ],
+    ['tools has a hole', [MOCK_TOOLS[0], , MOCK_TOOLS[1]], 'MCPack: config.tools[1] must be a tool definition object, but it is undefined.'],
+  ])('W7-L1 (wrap): %s is refused, and the server is left free', async (_case, tools, message) => {
+    const server = emptyServer();
+    await expect(mcpack(server, { allowAll: true, tools } as never)).rejects.toThrow(message);
+    await expectDisconnected(server);
+  });
+
+  it('W7-L1 (wrap): malformed fallback tools are refused even when the server lists its own tools', async () => {
+    const server = createMockServer();
+    await expect(mcpack(server, { allowAll: true, tools: [{ name: 5 }] } as never)).rejects.toThrow(
+      'MCPack: config.tools[0].name must be a string, but it is number 5.',
+    );
+    await expectDisconnected(server);
+  });
+
+  it('W7-L1 (wrap): an inherited tools key is ignored, as the key check ignores it', async () => {
+    const server = emptyServer();
+    const config = Object.assign(Object.create({ tools: MOCK_TOOLS }) as WrapConfig, { allowAll: true });
+    await expect(mcpack(server, config)).rejects.toThrow(
+      'MCPack: no tools found on server. Ensure tools are registered before calling mcpack()',
+    );
+    await expectDisconnected(server);
   });
 });
 
@@ -915,4 +975,90 @@ describe('mcpack(): no token, auth info or _meta reaches the wrapped server', ()
     expect(deepContains(seen, canary)).toBeUndefined();
     expect((seen[0] as { http?: unknown }).http).toBeUndefined();
   });
+});
+
+// ─── W7-M1: cancellation is forwarded, and MCPack sets no timeout ─────────────
+
+describe('W7-M1: wrap mode forwards cancellation and adds no timeout, like build mode', () => {
+  /** What the slow tool's handler reports: when it started, and when its signal aborted. */
+  function probe() {
+    let markStarted!: () => void;
+    let markAborted!: (reason: unknown) => void;
+    return {
+      started: new Promise<void>((resolve) => (markStarted = resolve)),
+      aborted: new Promise<unknown>((resolve) => (markAborted = resolve)),
+      /** Run as the tool: wait 65 s (fake or real timers), or until `signal` aborts. */
+      run: async (signal: AbortSignal): Promise<string> => {
+        signal.addEventListener('abort', () => markAborted(signal.reason), { once: true });
+        markStarted();
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 65_000);
+          signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
+        });
+        return 'done after 65 s';
+      },
+    };
+  }
+
+  type Probe = ReturnType<typeof probe>;
+
+  /** A wrapped low-level server whose tool `slow` runs `p`. */
+  async function wrappedSlow(p: Probe): Promise<MCPackServer> {
+    const server = new Server({ name: 'slow-server', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', async () => ({ tools: [{ name: 'slow', inputSchema: { type: 'object' } }] as never }));
+    server.setRequestHandler('tools/call', async (_request, ctx) => ({
+      content: [{ type: 'text', text: await p.run(ctx.mcpReq.signal) }],
+    }));
+    return wrap(server);
+  }
+
+  /** The same tool in build mode. */
+  function builtSlow(p: Probe): MCPackServer {
+    const surface = createMCPackServer({
+      name: 'slow-build',
+      version: '1.0.0',
+      allowAll: true,
+      tools: [{ name: 'slow', description: 'slow', inputSchema: { type: 'object' }, handler: (_args, ctx) => p.run(ctx.signal) }],
+    });
+    cleanups.push(() => surface.handle.destroy());
+    return surface;
+  }
+
+  const modes = [
+    ['wrap', wrappedSlow],
+    ['build', async (p: Probe) => builtSlow(p)],
+  ] as const;
+
+  for (const [mode, make] of modes) {
+    it(`W7-M1 (${mode}): a call that runs past 60 s still returns; the caller's timeout governs (fake timers)`, async () => {
+      const p = probe();
+      const session = await connect(await make(p));
+      // Only the timers: stdio streams and promises keep running for real.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      cleanups.push(() => vi.useRealTimers());
+      const pending = session.client.callTool({ name: 'slow', arguments: {} }, { timeout: 120_000 });
+      await p.started;
+      // Before W7-M1, wrap mode's inner client cut the call off here, at its 60 s default.
+      await vi.advanceTimersByTimeAsync(65_000);
+      const result = await pending;
+      expect(result.isError).toBeUndefined();
+      expect(firstText(result)).toBe('done after 65 s');
+    });
+
+    it(`W7-M1 (${mode}): a caller's abort reaches the handler's signal`, async () => {
+      const p = probe();
+      const session = await connect(await make(p));
+      const controller = new AbortController();
+      const pending = session.client.callTool({ name: 'slow', arguments: {} }, { signal: controller.signal });
+      const settled = pending.then(
+        () => 'resolved',
+        () => 'rejected',
+      );
+      await p.started;
+      controller.abort('caller gone');
+      expect(await settled).toBe('rejected');
+      // The handler's own signal aborts: the wrapped work is told to stop.
+      await expect(p.aborted).resolves.toBeDefined();
+    });
+  }
 });

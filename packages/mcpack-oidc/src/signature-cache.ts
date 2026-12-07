@@ -12,7 +12,10 @@
  *   rotated, removed or refetched key never serves a hit.
  * - An entry expires at the earlier of the token's `exp` and its insertion
  *   time plus `maxTtlMs`.
- * - At most `maxEntries` entries; the oldest insertion is evicted first.
+ * - At most `maxEntries` entries. When an insert finds it full, the oldest
+ *   insertions are evicted first, in a batch of 1/16 of `maxEntries` (at
+ *   least one) walked with a single iterator, so eviction costs the same at
+ *   any cap (QA-1715-M1).
  * - `clear()` empties it; the verifier calls it whenever a key set is fetched.
  *
  * Only tokens that passed every check are added; there is no negative cache.
@@ -23,7 +26,7 @@ import type { KeyObject } from 'node:crypto';
 
 /**
  * Accepted ranges of the cache options (inclusive). The caps bound memory
- * (an entry is about 200 bytes, so 65,536 entries is about 13 MiB) and how
+ * (an entry is about 130 bytes, so 65,536 entries is about 8 MiB) and how
  * long a verified signature is trusted without recomputing it (one hour).
  * @since v2.0 (Phase 17)
  */
@@ -45,6 +48,8 @@ export class SignatureCache {
   readonly #entries = new Map<string, Entry>();
   readonly #maxEntries: number;
   readonly #maxTtlMs: number;
+  /** How many of the oldest entries one eviction drops: 1/16 of the cap, at least one. */
+  readonly #evictBatch: number;
 
   constructor(opts: { readonly maxEntries: number; readonly maxTtlMs: number }) {
     const { maxEntries, maxTtlMs } = SIGNATURE_CACHE_BOUNDS;
@@ -56,6 +61,7 @@ export class SignatureCache {
     }
     this.#maxEntries = opts.maxEntries;
     this.#maxTtlMs = opts.maxTtlMs;
+    this.#evictBatch = Math.max(1, Math.floor(opts.maxEntries / 16));
   }
 
   /** The entry key for `token`: HMAC-SHA256 of its exact UTF-8 bytes, base64url. */
@@ -79,17 +85,31 @@ export class SignatureCache {
   /**
    * Remember that `digest`'s signature verified under `key`, until the earlier
    * of `tokenExpMs` and `nowMs + maxTtlMs`. Nothing is added when that time has
-   * already passed. Evicts the oldest entries beyond `maxEntries`.
+   * already passed. When the cache is full, first evicts the oldest entries
+   * in one batch (see the class notes).
    */
   add(digest: string, key: KeyObject, tokenExpMs: number, nowMs: number): void {
     const expiresAtMs = Math.min(tokenExpMs, nowMs + this.#maxTtlMs);
     if (!(nowMs < expiresAtMs)) return;
     this.#entries.delete(digest);
-    while (this.#entries.size >= this.#maxEntries) {
-      const oldest = this.#entries.keys().next().value as string;
-      this.#entries.delete(oldest);
-    }
+    if (this.#entries.size >= this.#maxEntries) this.#evictOldest();
     this.#entries.set(digest, { key, expiresAtMs });
+  }
+
+  /**
+   * Drop the oldest `#evictBatch` entries with one iterator. A Map keeps a
+   * deleted entry as a hole until it rebuilds its table, and every new
+   * iterator walks past those holes; evicting one entry per insert, each with
+   * a new iterator, made the cost grow with the cap (QA-1715-M1). One
+   * iterator per batch walks the holes once per 1/16 of the cap instead.
+   * Deleting the entry an iterator has just returned is safe in a Map.
+   */
+  #evictOldest(): void {
+    let left = this.#evictBatch;
+    for (const oldest of this.#entries.keys()) {
+      this.#entries.delete(oldest);
+      if (--left === 0) break;
+    }
   }
 
   /** Forget every entry. */
