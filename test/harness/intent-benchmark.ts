@@ -162,9 +162,9 @@ function expectedMatch(returned: string[], expected: string): { matched: boolean
 
 /** Wait up to `timeoutMs` for `predicate()` to return true. Polls every 100ms. */
 async function waitFor(predicate: () => boolean, timeoutMs: number, label: string): Promise<void> {
-  const start = Date.now();
+  const start = performance.now();
   while (!predicate()) {
-    if (Date.now() - start > timeoutMs) {
+    if (performance.now() - start > timeoutMs) {
       throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`);
     }
     await new Promise((r) => setTimeout(r, 100));

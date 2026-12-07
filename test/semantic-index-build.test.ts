@@ -188,11 +188,11 @@ describe('MCPackEngine — semantic index build (Phase 7)', () => {
         new Promise((resolve) =>
           setTimeout(() => resolve(texts.map(() => [1])), 50),
         );
-      const start = Date.now();
+      const start = performance.now();
       engine = new MCPackEngine([makeTool('a', '')], {
         embeddings: { provider: slowProvider },
       });
-      const elapsed = Date.now() - start;
+      const elapsed = performance.now() - start;
       // Sync return; build is detached. CONTEXT §"Build Lifecycle" budget is < 50ms.
       // The 50ms provider sleep is the synchronization marker (proves the constructor
       // returned before the provider resolved), NOT a perf budget. 50ms gives 5×
@@ -333,12 +333,12 @@ describe('MCPackEngine — semantic index build (Phase 7)', () => {
       const tools = Array.from({ length: 50 }, (_, i) =>
         makeTool(`tool_${i}`, `description ${i}`, { p1: { type: 'string' } }),
       );
-      const start = Date.now();
+      const start = performance.now();
       engine = new MCPackEngine(tools, {
         embeddings: { provider: mockProvider },
       });
       await (engine as any).indexBuildPromise;
-      const elapsed = Date.now() - start;
+      const elapsed = performance.now() - start;
       // Mock is sub-ms; 1000ms cap is pure async-orchestration overhead.
       // Real-MiniLM 5s budget is asserted in Phase 10's harness, NOT here.
       expect(elapsed).toBeLessThan(1000);
