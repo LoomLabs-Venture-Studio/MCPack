@@ -122,7 +122,7 @@ Plans:
 
 **Wave 8** *(blocked on Wave 7 completion)*
 - [x] 17-17-PLAN.md — (wave 8) Prove roadmap success criterion 1 end to end: two principals, separate roles, both protocol eras, both transports, both modes
-- [ ] 17-19-PLAN.md — (wave 8) ⏸ Measure the token cost of the two candidate default tool surfaces, get the CTO's decision, and apply it
+- [x] 17-19-PLAN.md — (wave 8) ⏸ Measure the token cost of the two candidate default tool surfaces, get the CTO's decision, and apply it
 - [ ] 17-20-PLAN.md — (wave 8) ⏸ Prepare and run the board-operated real-client follow-ups, and record the results in the phase folder
 
 **Wave 9** *(blocked on Wave 8 completion)*

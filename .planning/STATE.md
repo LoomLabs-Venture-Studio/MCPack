@@ -10,7 +10,7 @@ progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 23
-  completed_plans: 19
+  completed_plans: 20
   percent: 14
 ---
 
@@ -26,7 +26,7 @@ See: .planning/PROJECT.md (updated 2026-12-05)
 ## Current Position
 
 Phase: 17 of 16–22 (SDK 2.x port and identity foundation)
-Plan: 19 of 23 complete (17-01 to 17-18, 17-23). 17-15 passed on its second full-length run (2026-12-07), after the board-approved verified-token cache and fixes F1 and F4: N=1 added p99 0.952 ms (limit 1 ms), N=32 -0.054 ms (limit 2 ms); run 1 failed and is kept as history in `17-LT-latency.md`. Next: wrap-mode latency cells (board request, reported not judged), 17-19, W7-M1/W7-L1 and QA-1715-M1, then 17-20 (board) and 17-21
+Plan: 20 of 23 complete (17-01 to 17-19, 17-23). 17-15 passed on its second full-length run (2026-12-07), after the board-approved verified-token cache and fixes F1 and F4: N=1 added p99 0.952 ms (limit 1 ms), N=32 -0.054 ms (limit 2 ms); run 1 failed and is kept as history in `17-LT-latency.md`. 17-19 decided call-tool-only (CTO, 2026-12-07; revisit opt-in listing in v2.1 with the Stripe corpus and 17-20 results). Next: the full run with wrap-mode latency cells (board request, reported not judged), W7-M1/W7-L1 and QA-1715-M1, then 17-20 (board) and 17-21
 Status: Executing on branch `feat/17-sdk2-port` (draft PR to `main`). PR #4 merged; the D-17-02 dependency checkpoint passed (board, 2026-12-05)
 QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
 Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
@@ -211,4 +211,4 @@ Last session: 2026-12-07
 Stopped at: 17-15 complete (PASS after the verified-token cache); 17-17 and 17-18 merged
 Resume file: None
 
-**Next action when resuming:** wrap-mode latency cells, 17-19, W7-M1/W7-L1 and QA-1715-M1, then 17-20 (board) and 17-21, in `.planning/phases/17-sdk-2-x-port-and-identity-foundation/` (Node 22.13+).
+**Next action when resuming:** full latency run with the wrap-mode cells (branch `feat/17-15-wrap`), W7-M1/W7-L1 and QA-1715-M1 (branch `fix/w7-wrap-followups`), then 17-20 (board) and 17-21, in `.planning/phases/17-sdk-2-x-port-and-identity-foundation/` (Node 22.13+).
