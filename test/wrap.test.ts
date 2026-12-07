@@ -4,6 +4,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { InMemoryTransport, McpServer, Server } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
+import { createMCPackServer } from '../src/build.js';
 import { mcpack } from '../src/wrap.js';
 import type { MCPackConfig, MCPackServer, ToolDefinition } from '../src/types.js';
 import { deepContains, newCanary } from './support/canary.js';
@@ -915,4 +916,90 @@ describe('mcpack(): no token, auth info or _meta reaches the wrapped server', ()
     expect(deepContains(seen, canary)).toBeUndefined();
     expect((seen[0] as { http?: unknown }).http).toBeUndefined();
   });
+});
+
+// ─── W7-M1: cancellation is forwarded, and MCPack sets no timeout ─────────────
+
+describe('W7-M1: wrap mode forwards cancellation and adds no timeout, like build mode', () => {
+  /** What the slow tool's handler reports: when it started, and when its signal aborted. */
+  function probe() {
+    let markStarted!: () => void;
+    let markAborted!: (reason: unknown) => void;
+    return {
+      started: new Promise<void>((resolve) => (markStarted = resolve)),
+      aborted: new Promise<unknown>((resolve) => (markAborted = resolve)),
+      /** Run as the tool: wait 65 s (fake or real timers), or until `signal` aborts. */
+      run: async (signal: AbortSignal): Promise<string> => {
+        signal.addEventListener('abort', () => markAborted(signal.reason), { once: true });
+        markStarted();
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 65_000);
+          signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
+        });
+        return 'done after 65 s';
+      },
+    };
+  }
+
+  type Probe = ReturnType<typeof probe>;
+
+  /** A wrapped low-level server whose tool `slow` runs `p`. */
+  async function wrappedSlow(p: Probe): Promise<MCPackServer> {
+    const server = new Server({ name: 'slow-server', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', async () => ({ tools: [{ name: 'slow', inputSchema: { type: 'object' } }] as never }));
+    server.setRequestHandler('tools/call', async (_request, ctx) => ({
+      content: [{ type: 'text', text: await p.run(ctx.mcpReq.signal) }],
+    }));
+    return wrap(server);
+  }
+
+  /** The same tool in build mode. */
+  function builtSlow(p: Probe): MCPackServer {
+    const surface = createMCPackServer({
+      name: 'slow-build',
+      version: '1.0.0',
+      allowAll: true,
+      tools: [{ name: 'slow', description: 'slow', inputSchema: { type: 'object' }, handler: (_args, ctx) => p.run(ctx.signal) }],
+    });
+    cleanups.push(() => surface.handle.destroy());
+    return surface;
+  }
+
+  const modes = [
+    ['wrap', wrappedSlow],
+    ['build', async (p: Probe) => builtSlow(p)],
+  ] as const;
+
+  for (const [mode, make] of modes) {
+    it(`W7-M1 (${mode}): a call that runs past 60 s still returns; the caller's timeout governs (fake timers)`, async () => {
+      const p = probe();
+      const session = await connect(await make(p));
+      // Only the timers: stdio streams and promises keep running for real.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      cleanups.push(() => vi.useRealTimers());
+      const pending = session.client.callTool({ name: 'slow', arguments: {} }, { timeout: 120_000 });
+      await p.started;
+      // Before W7-M1, wrap mode's inner client cut the call off here, at its 60 s default.
+      await vi.advanceTimersByTimeAsync(65_000);
+      const result = await pending;
+      expect(result.isError).toBeUndefined();
+      expect(firstText(result)).toBe('done after 65 s');
+    });
+
+    it(`W7-M1 (${mode}): a caller's abort reaches the handler's signal`, async () => {
+      const p = probe();
+      const session = await connect(await make(p));
+      const controller = new AbortController();
+      const pending = session.client.callTool({ name: 'slow', arguments: {} }, { signal: controller.signal });
+      const settled = pending.then(
+        () => 'resolved',
+        () => 'rejected',
+      );
+      await p.started;
+      controller.abort('caller gone');
+      expect(await settled).toBe('rejected');
+      // The handler's own signal aborts: the wrapped work is told to stop.
+      await expect(p.aborted).resolves.toBeDefined();
+    });
+  }
 });

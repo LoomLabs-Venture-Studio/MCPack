@@ -26,6 +26,9 @@ import type { MCPackConfig, MCPackServer, ToolDefinition } from './types.js';
  * - **Nothing of the caller reaches your server**: no token, no auth info,
  *   no request `_meta`; arguments arrive as a copy. Your handlers see a
  *   client named `mcpack-wrap`.
+ * - **Cancellation is forwarded, and MCPack sets no timeout.** When a caller
+ *   cancels a call, your handler's abort signal fires. How long a call may
+ *   run is up to the caller's own timeout, as in build mode and v1.1.
  * - **Not forwarded:** requests from your server to the client (elicitation,
  *   sampling, roots) and its progress and log notifications.
  * - **The in-memory transport** is described by the SDK as intended for
