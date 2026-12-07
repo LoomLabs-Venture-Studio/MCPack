@@ -1,4 +1,4 @@
-import { assertConfigObject, assertToolDefinitions, createWrapBackend } from './backend.js';
+import { createWrapBackend, snapshotConfig, snapshotToolDefinitions } from './backend.js';
 import type { WrappableServer } from './backend.js';
 import { WRAP_CONFIG_KEYS, assemble, servingSurface } from './serve.js';
 import type { MCPackConfig, MCPackServer, ToolDefinition } from './types.js';
@@ -59,13 +59,15 @@ export async function mcpack(
     throw new Error('MCPack: mcpack() needs an SDK 2.x Server or McpServer (an object with connect(transport)).');
   }
   // The shape is checked before your server is connected, so a refusal leaves it free (QA W7-L1).
-  assertConfigObject(config);
-  // An own key only, as the top-level key check counts them; an inherited `tools` is ignored.
-  const fallbackTools: unknown = Object.hasOwn(config, 'tools') ? config.tools : undefined;
-  if (fallbackTools !== undefined) assertToolDefinitions(fallbackTools, 'config.tools');
+  // Each own key is read once into a copy, which is all that is checked and
+  // used: an inherited key is ignored, and a getter can't change its value
+  // between the checks and the setup (QA W8-L5).
+  const snapshot = snapshotConfig(config);
+  const fallbackTools = snapshot.tools === undefined ? undefined : snapshotToolDefinitions(snapshot.tools, 'config.tools');
+  if (fallbackTools !== undefined) snapshot.tools = fallbackTools;
   const wrapped = await createWrapBackend(server, { fallbackTools });
   try {
-    return servingSurface(assemble(config, { ...wrapped, configKeys: WRAP_CONFIG_KEYS }));
+    return servingSurface(assemble(snapshot as MCPackConfig, { ...wrapped, configKeys: WRAP_CONFIG_KEYS }));
   } catch (error: unknown) {
     await wrapped.backend.close?.();
     throw error;

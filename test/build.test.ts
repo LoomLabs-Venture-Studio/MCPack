@@ -407,6 +407,161 @@ describe('W7-L1: createMCPackServer() refuses a malformed config with MCPack: me
   });
 });
 
+describe('W8-L5: createMCPackServer() snapshots its config before checking it', () => {
+  /** A config whose `key` getter throws. */
+  function throwingKey(key: string): MCPackServerConfig {
+    const config: Record<string, unknown> = { name: 'test-server', version: '1.0.0', tools: MOCK_TOOLS, allowAll: true };
+    delete config[key];
+    Object.defineProperty(config, key, {
+      enumerable: true,
+      get() {
+        throw new Error('boom');
+      },
+    });
+    return config as unknown as MCPackServerConfig;
+  }
+
+  it.each(['tools', 'name', 'roles', 'allowAll'])('W8-L5 (build): a config.%s getter that throws is refused with an MCPack: message', (key) => {
+    let caught: unknown;
+    try {
+      createMCPackServer(throwingKey(key));
+    } catch (error: unknown) {
+      caught = error;
+    }
+    expect((caught as Error).message).toBe(`MCPack: config.${key} could not be read.`);
+    // The raw error is kept as the cause, never as the message.
+    expect(((caught as Error).cause as Error).message).toBe('boom');
+  });
+
+  it("W8-L5 (build): a tool's name getter that throws is refused with an MCPack: message", () => {
+    const tool = { ...MOCK_TOOLS[0]! };
+    Object.defineProperty(tool, 'name', {
+      enumerable: true,
+      get() {
+        throw new Error('boom');
+      },
+    });
+    expect(() => createMCPackServer(makeConfig({ tools: [tool], allowAll: true }))).toThrow(
+      'MCPack: config.tools[0].name could not be read.',
+    );
+  });
+
+  it('W8-L5 (build): a config Proxy whose ownKeys trap throws is refused with an MCPack: message', () => {
+    const config = new Proxy(makeConfig({ allowAll: true }), {
+      ownKeys() {
+        throw new Error('boom');
+      },
+    });
+    expect(() => createMCPackServer(config)).toThrow('MCPack: config could not be read.');
+  });
+
+  it('W8-L5 (build): a tools Proxy whose own-key check throws is refused with an MCPack: message', () => {
+    const tools = new Proxy([...MOCK_TOOLS], {
+      getOwnPropertyDescriptor() {
+        throw new Error('boom');
+      },
+    });
+    expect(() => createMCPackServer(makeConfig({ tools, allowAll: true }))).toThrow('MCPack: config.tools[0] could not be read.');
+  });
+
+  it('W8-L5 (build): non-array tools whose length getter throws are refused as not an array', () => {
+    const tools = {
+      get length(): number {
+        throw new Error('boom');
+      },
+    };
+    expect(() => createMCPackServer(makeConfig({ tools: tools as never, allowAll: true }))).toThrow(
+      'MCPack: config.tools must be an array of tool definitions, but it is an object.',
+    );
+  });
+
+  it("W8-L5 (build): a tool's name getter is read once, so the check and the setup see the same value", () => {
+    let reads = 0;
+    const tool = { ...MOCK_TOOLS[0]! };
+    Object.defineProperty(tool, 'name', {
+      enumerable: true,
+      get() {
+        reads++;
+        return reads === 1 ? 'create_customer' : 5;
+      },
+    });
+    const surface = createMCPackServer(makeConfig({ tools: [tool, MOCK_TOOLS[1]!], allowAll: true }));
+    servers.push({ handle: surface.handle } as TestServer);
+    expect(reads).toBe(1);
+    expect(surface.handle.stats().tools).toBe(2);
+  });
+
+  it('W8-L5 (build): each top-level key is read once', () => {
+    const reads: Record<string, number> = {};
+    const config: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(makeConfig({ allowAll: true }))) {
+      Object.defineProperty(config, key, {
+        enumerable: true,
+        get() {
+          reads[key] = (reads[key] ?? 0) + 1;
+          return value;
+        },
+      });
+    }
+    const surface = createMCPackServer(config as unknown as MCPackServerConfig);
+    servers.push({ handle: surface.handle } as TestServer);
+    expect(reads).toEqual({ name: 1, version: 1, tools: 1, allowAll: 1 });
+  });
+
+  it('W8-L5 (build): inherited tools are not read, as in wrap mode', () => {
+    const config = Object.assign(Object.create({ tools: MOCK_TOOLS }) as MCPackServerConfig, {
+      name: 'test-server',
+      version: '1.0.0',
+      allowAll: true,
+    });
+    expect(() => createMCPackServer(config)).toThrow('MCPack: config.tools is empty. Provide at least one tool definition.');
+  });
+
+  it('W8-L5 (build): an inherited allowAll is not read', () => {
+    const config = Object.assign(Object.create({ allowAll: true }) as MCPackServerConfig, {
+      name: 'test-server',
+      version: '1.0.0',
+      tools: MOCK_TOOLS,
+    });
+    expect(() => createMCPackServer(config)).toThrow('MCPack: config.roles is missing, so no caller could see any tool.');
+  });
+
+  it('W8-L5 (build): a polluted Object.prototype.tools is not served', () => {
+    const proto = Object.prototype as Record<string, unknown>;
+    proto.tools = MOCK_TOOLS;
+    try {
+      const config = { name: 'test-server', version: '1.0.0', allowAll: true } as unknown as MCPackServerConfig;
+      expect(() => createMCPackServer(config)).toThrow('MCPack: config.tools is empty. Provide at least one tool definition.');
+    } finally {
+      delete proto.tools;
+    }
+  });
+
+  it('W8-L5 (build): a tool whose handler is a prototype method still runs (compatibility)', async () => {
+    class EchoTool {
+      readonly name = 'echo';
+      readonly description = 'Echo a note';
+      readonly inputSchema = { type: 'object' as const, properties: { note: { type: 'string' } } };
+      handler(args: Record<string, unknown>): string {
+        return `echo:${String(args.note)}`;
+      }
+    }
+    const surface = createMCPackServer(makeConfig({ tools: [new EchoTool()], allowAll: true }));
+    servers.push({ handle: surface.handle } as TestServer);
+    const pair = createStdioPair();
+    const served = await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+    const client = new Client({ name: 'build-test', version: '1.0.0' });
+    await client.connect(pair.client);
+    try {
+      const result = (await client.callTool({ name: 'echo', arguments: { note: 'hi' } })) as CallToolResult;
+      expect(result.content).toEqual([{ type: 'text', text: 'echo:hi' }]);
+    } finally {
+      await client.close();
+      await served.close();
+    }
+  });
+});
+
 describe('createMCPackServer() role configuration hardening', () => {
   async function searchAll(client: GateClient): Promise<SearchResponse> {
     return (await client.search({ query: 'customer payments account', limit: 10 })) as SearchResponse;

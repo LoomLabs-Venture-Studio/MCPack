@@ -59,32 +59,114 @@ export function assertConfigObject(config: unknown): asserts config is object {
   }
 }
 
+/** A key that can follow a dot in a label: `config.tools`, else `config["a-b"]`. */
+const DOTTED_KEY = /^[A-Za-z_$][\w$]*$/;
+
+function keyLabel(base: string, key: string): string {
+  return DOTTED_KEY.test(key) ? `${base}.${key}` : `${base}[${JSON.stringify(key)}]`;
+}
+
 /**
- * Refuse a tool list whose shape the engine can't index, with an `MCPack: …`
- * message naming the entry, before anything reads it (QA W7-L1):
- * - the list must be an array (an array-like is refused);
- * - each slot must be an own element that is an object;
- * - its `name` must be a string;
- * - `description`, when given, must be a string;
- * - `inputSchema`, when given, must be an object.
+ * Read `source[key]` once. A getter or Proxy trap that throws becomes
+ * `MCPack: <label> could not be read.`, never the raw error (QA W8-L5); the
+ * raw error is kept as the `cause`.
+ */
+function readOnce(source: object, key: PropertyKey, label: string): unknown {
+  try {
+    return (source as Record<PropertyKey, unknown>)[key];
+  } catch (error: unknown) {
+    throw new Error(`MCPack: ${label} could not be read.`, { cause: error });
+  }
+}
+
+/** The own enumerable string keys of `source`; a Proxy trap that throws becomes `MCPack: <label> could not be read.` */
+function ownKeysOnce(source: object, label: string): string[] {
+  try {
+    return Object.keys(source);
+  } catch (error: unknown) {
+    throw new Error(`MCPack: ${label} could not be read.`, { cause: error });
+  }
+}
+
+/**
+ * Copy a configuration's own enumerable keys into a null-prototype object,
+ * reading each key once (QA W8-L5). Both entry points validate and use only
+ * this copy, so:
+ * - a getter can't give the checks one value and the setup another;
+ * - an inherited key (`Object.create({ tools })`, a polluted
+ *   `Object.prototype`) is never read, in either mode;
+ * - a getter or Proxy trap that throws is refused with
+ *   `MCPack: config.<key> could not be read.`
+ *
+ * A configuration that is not an object is refused first, as by
+ * {@link assertConfigObject}. Nested values are not copied here; the role,
+ * identity and tool snapshots copy their own parts.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export function snapshotConfig(config: unknown): Record<string, unknown> {
+  assertConfigObject(config);
+  const copy = Object.create(null) as Record<string, unknown>;
+  for (const key of ownKeysOnce(config, 'config')) copy[key] = readOnce(config, key, keyLabel('config', key));
+  return copy;
+}
+
+/**
+ * Tool keys still read through the prototype chain when a tool has no own
+ * key of that name, as before the snapshot: a tool may be a class instance
+ * whose `handler` (or `name`) is a prototype member.
+ */
+const TOOL_KEYS_READ_THROUGH: readonly string[] = ['name', 'description', 'inputSchema', 'handler'];
+
+/**
+ * Copy and check a tool list (QA W7-L1, W8-L5). Each tool is copied once,
+ * every key read once, so the checks and the setup see the same values, and a
+ * getter or Proxy trap that throws is refused with
+ * `MCPack: <label>[i].<key> could not be read.` The copy is then refused,
+ * with an `MCPack: …` message naming the entry, when:
+ * - the list is not an array (an array-like is refused);
+ * - a slot is not an own element that is an object;
+ * - its `name` is not a string;
+ * - `description`, when given, is not a string;
+ * - `inputSchema`, when given, is not an object.
  *
  * Only the shape is checked here; empty lists, duplicate and reserved names
  * and build handlers keep their own checks and texts.
  *
+ * @returns the copied tools, in order
  * @since v2.0 (Phase 17)
  */
-export function assertToolDefinitions(tools: unknown, label: string): asserts tools is readonly ToolDefinition[] {
+export function snapshotToolDefinitions(tools: unknown, label: string): ToolDefinition[] {
   if (!Array.isArray(tools)) {
     throw new Error(`MCPack: ${label} must be an array of tool definitions, but it is ${describeValue(tools)}.`);
   }
-  for (let index = 0; index < tools.length; index++) {
-    // A hole is not read through Array.prototype.
-    const tool: unknown = Object.hasOwn(tools, index) ? tools[index] : undefined;
+  const length = readOnce(tools, 'length', `${label}.length`) as number;
+  const copies: ToolDefinition[] = [];
+  for (let index = 0; index < length; index++) {
     const at = `${label}[${index}]`;
+    // A hole is not read through Array.prototype.
+    let own: boolean;
+    try {
+      own = Object.hasOwn(tools, index);
+    } catch (error: unknown) {
+      throw new Error(`MCPack: ${at} could not be read.`, { cause: error });
+    }
+    const tool: unknown = own ? readOnce(tools, index, at) : undefined;
     if (typeof tool !== 'object' || tool === null || Array.isArray(tool)) {
       throw new Error(`MCPack: ${at} must be a tool definition object, but it is ${describeValue(tool)}.`);
     }
-    const { name, description, inputSchema } = tool as Record<string, unknown>;
+    const copy: Record<string, unknown> = {};
+    const define = (key: string, value: unknown): void => {
+      // defineProperty, so a key named `__proto__` stays a plain key.
+      Object.defineProperty(copy, key, { value, writable: true, enumerable: true, configurable: true });
+    };
+    for (const key of ownKeysOnce(tool, at)) define(key, readOnce(tool, key, keyLabel(at, key)));
+    for (const key of TOOL_KEYS_READ_THROUGH) {
+      if (Object.hasOwn(copy, key)) continue;
+      const value = readOnce(tool, key, keyLabel(at, key));
+      if (value !== undefined) define(key, value);
+    }
+    const { name, description, inputSchema } = copy;
     if (typeof name !== 'string') {
       throw new Error(`MCPack: ${at}.name must be a string, but it is ${describeValue(name)}.`);
     }
@@ -94,7 +176,9 @@ export function assertToolDefinitions(tools: unknown, label: string): asserts to
     if (inputSchema !== undefined && (typeof inputSchema !== 'object' || inputSchema === null || Array.isArray(inputSchema))) {
       throw new Error(`MCPack: ${at}.inputSchema must be an object when given, but it is ${describeValue(inputSchema)}.`);
     }
+    copies.push(copy as unknown as ToolDefinition);
   }
+  return copies;
 }
 
 // ─── Results ────────────────────────────────────────────────────────────────────
