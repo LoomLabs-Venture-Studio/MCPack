@@ -96,6 +96,16 @@ Entra ID **v2.0** access tokens carry the API's client ID (a GUID, not a URL) as
 
 v1.0 tokens carry the client in `appid`, so set `clientIdClaims: ['appid', 'azp']`. Scopes are in `scp`, which the default `scopeClaims` covers. Entra's `typ` is `JWT`, which the default `typ` list covers. Use `oid` as the person claim in MCPack's `identity.issuers`.
 
+### Key set outages: the stale-key policy
+
+A key is never used longer than `maxKeyAgeMs` (default 10 minutes) after its key set was fetched, even when the refresh fails. So **a key set outage longer than `maxKeyAgeMs` refuses every token from that issuer** until a refresh succeeds; tokens from other issuers are unaffected. This is deliberate: a key the issuer has retired, for example after a compromise, stops being accepted within `maxKeyAgeMs`.
+
+If your issuer's key endpoint is less available than your MCP endpoint needs, raise `maxKeyAgeMs`, up to 24 hours (`86400000`). The trade-off is the other way round: a retired key can then be accepted for up to that long. Each failed refresh logs one line (see [Errors and logging](#errors-and-logging)).
+
+### Pinning `jwksUri`
+
+By default the key set URL comes from the issuer's discovery document. Discovery accepts any `https:` `jwks_uri`, including one on a private, link-local or loopback address: the issuer is already trusted, so MCPack does not block such hosts. If you don't want the verifier to fetch keys from wherever the discovery document points (for example because your MCP server can reach internal hosts), set `issuers[].jwksUri` to the key set URL you expect. The verifier then fetches keys only from that URL, and still reads the discovery document for its issuer check and metadata. With `discovery: false` as well, it fetches nothing but the key set; the verifier then has no discovery metadata for that issuer, so MCPack refuses `sub` as the issuer's person claim unless you supply the metadata through MCPack's `identity.issuerMetadata`.
+
 ## Rules
 
 Every token must pass all of these. Anything else is refused.

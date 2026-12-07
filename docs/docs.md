@@ -1,6 +1,6 @@
 # MCPack
 
-RBAC for MCP servers. Drop-in role-based access control for any MCP server — agents only see the tools their role permits.
+Identity-verified, role-based access to MCP tools. MCPack checks who is calling (a verified bearer token over HTTP, a configured principal on stdio), maps the caller to a role, and lets agents see and call only the tools that role permits. Agents find those tools through one `search_tools` tool instead of receiving every schema on connect.
 
 Built for a venture studio that needed to give co-founders and partners agent-level access to a shared stack without building another admin dashboard. Their Claude session becomes a terminal into the shared venture, scoped to what they should actually be able to touch.
 
@@ -10,44 +10,43 @@ Built for a venture studio that needed to give co-founders and partners agent-le
 npm install @llvs/mcpack
 ```
 
-Peer dependency: `@modelcontextprotocol/sdk ^1.0.0`
+This page describes MCPack 2.0, which is in progress and not yet published; `npm install @llvs/mcpack` still installs 1.1.x. Upgrading from 1.1 is a breaking change: read the "Upgrade notes (2.0.0 in progress)" entry in the [CHANGELOG](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/CHANGELOG.md) before you update.
 
-### SDK compatibility
+### Requirements
 
-The peer range is `^1.0.0` and the tested floor is **1.0.0**. For v1.1.1, typecheck and the full test suite passed against every stable `@modelcontextprotocol/sdk` 1.x release on npm: 78 versions, 1.0.0 through 1.32.2. The matrix was last run on the final 1.1.1 code and dev dependencies (`zod` 4, refreshed lockfile) with all 387 tests; earlier runs used the 239- and 380-test suites. The 1.23.0-beta.0 prerelease was not tested.
-
-Method, on Node 22: from a clean checkout, `npm ci`, then for each version `npm install --no-save @modelcontextprotocol/sdk@<version>`, `npm run typecheck` and `npm test`. CI repeats this on every pull request for the floor (1.0.0) and the latest 1.x.
-
-The matrix checks MCPack's own use of the SDK. It says nothing about the SDK's security: npm lists high-severity advisories for SDK releases up to 1.31.0, so run the latest 1.x.
+- **Node.js 22.13 or later.** Stay on MCPack 1.1.x for older Node.
+- **Peer dependencies (MCP SDK 2.x):** `@modelcontextprotocol/server ^2.4.0` (required); `@modelcontextprotocol/node ^2.1.2` (optional, for HTTP serving) and `@modelcontextprotocol/client ^2.4.0` (optional, for wrap mode). The optional ones are loaded only when used.
+- MCPack 2.0 does not support `@modelcontextprotocol/sdk` 1.x. MCPack 1.1.x serves SDK 1.x servers; its SDK compatibility matrix is in the 1.1.1 CHANGELOG entry.
 
 ## Quick Start
 
 ```typescript
 import { mcpack } from '@llvs/mcpack';
 
-// your existing MCP server
+// your existing MCP server (an SDK 2.x Server or McpServer), with every tool registered
 const server = createMyServer();
 
-const handle = await mcpack(server, {
+const { handle, serveStdio } = await mcpack(server, {
   roles: {
-    cofounder: ['get_deals', 'update_deal_status', 'list_payments'],
-    advisor:   ['get_deals'],
+    cofounder: { tools: ['get_deals', 'update_deal_status', 'list_payments'] },
+    advisor:   { tools: ['get_deals'] },
     admin:     '*'
   },
   defaultRole: 'advisor'
 });
 
-server.connect(transport);
+// MCPack is now connected to your server: serve through MCPack, not server.connect()
+await serveStdio();
 ```
 
 That's it. Your server now enforces role-based access at both layers:
 
-- **Discovery:** `tools/list` returns a single `search_tools` tool. Agents search by keyword and only see tools their role permits.
+- **Discovery:** `tools/list` returns `search_tools` and `call_tool`. Agents search by keyword and only see tools their role permits, then call them directly or through `call_tool`.
 - **Execution:** `tools/call` is blocked for out-of-role tools — even if the agent somehow knows the name. The error is deliberately opaque: `"Unknown tool: {name}"`. Restricted tools are invisible, not just blocked.
 
 ## How It Works
 
-**1. Agent connects.** `tools/list` returns one tool: `search_tools`. No schema dump.
+**1. Agent connects.** `tools/list` returns two tools: `search_tools` and `call_tool`. No schema dump.
 
 **2. Agent searches.** Calls `search_tools` with a natural language query. MCPack returns matching schemas, filtered by role, ranked by relevance.
 
@@ -68,20 +67,25 @@ A `cofounder` searching "deals and payments" sees `get_deals`, `update_deal_stat
 
 ### Wrap Mode
 
-Wrap any existing MCP server with one function call. MCPack intercepts `tools/list` and `tools/call`, adds RBAC and lazy discovery on top.
+Wrap any existing MCP server with one function call. MCPack connects to your server in-process, as a proxy, and puts RBAC and lazy discovery in front of it.
 
 ```typescript
 import { mcpack } from '@llvs/mcpack';
 
-const handle = await mcpack(server, {
+const { handle, serveStdio } = await mcpack(server, {
   roles: {
-    cofounder: ['get_deals', 'update_deal_status', 'list_payments'],
-    advisor:   ['get_deals'],
+    cofounder: { tools: ['get_deals', 'update_deal_status', 'list_payments'] },
+    advisor:   { tools: ['get_deals'] },
     admin:     '*'
   },
   defaultRole: 'advisor'
 });
+
+await serveStdio();
 ```
+
+- **Register every tool before you call `mcpack()`.** The tool list is fixed at startup: a tool registered after wrapping is refused with `Unknown tool: <name>`, even for a role with `'*'`.
+- Don't connect your server to stdio or HTTP yourself; MCPack serves it through `serveStdio()` and `createHttpListener()`.
 
 ### Build Mode
 
@@ -90,12 +94,12 @@ Build a new MCP server from scratch with RBAC baked in from the start.
 ```typescript
 import { createMCPackServer } from '@llvs/mcpack';
 
-const { server, handle } = createMCPackServer({
+const { handle, serveStdio, createHttpListener } = createMCPackServer({
   name: 'venture-server',
   version: '1.0.0',
   roles: {
-    cofounder: ['get_deals', 'update_deal_status', 'list_payments'],
-    advisor:   ['get_deals'],
+    cofounder: { tools: ['get_deals', 'update_deal_status', 'list_payments'] },
+    advisor:   { tools: ['get_deals'] },
     admin:     '*'
   },
   defaultRole: 'advisor',
@@ -112,8 +116,12 @@ const { server, handle } = createMCPackServer({
   ],
 });
 
-server.connect(transport);
+await serveStdio();
 ```
+
+Both modes return the same `{ handle, serveStdio, createHttpListener }`. On stdio, every caller is the configured principal (here, `defaultRole`). Over HTTP, `createHttpListener()` serves callers that present a verified bearer token, configured through `identity` (for example with [`@llvs/mcpack-oidc`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/packages/mcpack-oidc/README.md)), and `roleMapping` gives each verified caller a role.
+
+**Microsoft Entra ID:** Entra v2.0 access tokens carry a client ID, not a URL, as their audience, and MCPack refuses them. Give the API an App ID URI equal to the endpoint URL (`identity.resources.mcp`), request v1.0 access tokens, and use a tenant-specific issuer.
 
 Both modes use the same engine. Same RBAC enforcement. Same `search_tools` interface. Same session-aware behavior.
 
@@ -121,25 +129,23 @@ Both modes use the same engine. Same RBAC enforcement. Same `search_tools` inter
 
 ```typescript
 roles: {
-  reader: ['get_deals', 'list_payments'],    // tool names
-  editor: ['reader', 'update_deal_status'],  // 'reader' is a role, so editor inherits it
-  admin:  '*',                               // every tool
+  reader: { tools: ['get_deals', 'list_payments'] },                  // tool names
+  editor: { inherits: ['reader'], tools: ['update_deal_status'] },    // plus every tool of reader
+  admin:  '*',                                                        // every tool
 }
 ```
 
-- A role set to the string `'*'` sees every tool. Any other role value must be an array of names; anything else (a string such as `'all'`, `null`, an object, or a list with a non-string entry) makes setup throw.
-- In a role's list, an entry that names a role defined in `roles` inherits all of that role's tools, including `'*'`. Any other entry is a tool name. Inheritance cycles are safe.
-- A name can't be both a role and a tool. If it is, `mcpack()` and `createMCPackServer()` throw at setup, because a list entry with that name would grant the whole role instead of the one tool. Wrap mode reads every page of the server's `tools/list` for this check (if a page after the first fails, setup throws), and `tools/call` refuses any tool whose name is a role name, even one the server only starts serving after setup. Names that differ only in letter case or Unicode form, such as `Billing` and `billing`, are different names; setup logs a warning about such pairs.
-- Example: with `roles: { ops: '*', viewer: ['read', 'ops'] }`, a tool named `ops` that the wrapped server starts serving after setup is never callable, and `ops` in `viewer`'s list still means the role `ops`, so `viewer` keeps every tool through it.
-- Only roles you define count. Names such as `constructor`, `toString` or `__proto__` are ordinary names and never match JavaScript's built-in object properties.
-- Every session gets `defaultRole`. If `defaultRole` is not defined in `roles`, MCPack warns at setup and sessions see no tools. If `roles` is set and `defaultRole` is not, sessions see no tools.
-- Omit `roles` (leave it `undefined`) to run without RBAC: every session sees and can call every tool. Nothing else means "no RBAC": an empty `roles: {}`, or `null`, `false`, `0`, `''` or an array, makes setup throw.
+- A role is `'*'` (every tool) or `{ inherits, tools }`: `inherits` names roles whose tools it also gets, and `tools` is a list of tool names or `'*'`. Use `tools: []` for a role that only inherits. Anything else makes setup throw.
+- The 1.x list format (`reader: ['get_deals', 'list_payments']`, where an entry that names a role inherits it) is still accepted and converted at startup, with a deprecation warning.
+- A name can't be both a role and a tool, and an `inherits` entry must be a role you define. Inheritance cycles, role or tool names such as `constructor` or `__proto__` (names of JavaScript's built-in object properties), role names over 64 bytes, and duplicate tool names make setup throw. Names that differ only in letter case or Unicode form, such as `Billing` and `billing`, are different names; setup logs a warning about such pairs.
+- Access is denied by default. Leaving `roles` out, or setting `roles: {}`, makes setup throw unless you set `allowAll: true`, which lets every caller see and call every tool; `allowAll: true` together with roles is refused as ambiguous.
+- On stdio, every caller gets `defaultRole` (or `identity.static.role`), which must be one of your roles. Over HTTP, `roleMapping` maps each verified caller to a role; a caller no rule places sees no tools.
 - MCPack copies `roles` and `defaultRole` once at setup. Changing your config object afterwards has no effect; restart with the new configuration instead.
-- If a setup check fails, `mcpack()` rejects and leaves your server's original handlers in place, **without** role filtering. Don't catch the error and connect the server anyway: `await mcpack(...)` before `server.connect(transport)` and let a failure stop startup. `createMCPackServer()` throws before it returns a server.
+- If a setup check fails, `mcpack()` rejects and `createMCPackServer()` throws, before anything is served. A rejected `mcpack()` disconnects your server from MCPack again, so you can fix the configuration and wrap it once more.
 
 ## Session Tracking
 
-Schemas loaded once per session are returned as lightweight references on subsequent calls. No duplicate payloads, ever.
+Within a session, schemas already delivered are returned as lightweight references on later searches. Sessions are opt-in: pass `session_handle: 'new'` to `search_tools`, then the `session_handle` from the response on later calls. Each stdio connection has a session by default. Without a session, every search returns full schemas.
 
 ```json
 {
@@ -150,7 +156,7 @@ Schemas loaded once per session are returned as lightweight references on subseq
 }
 ```
 
-`loaded: false` — full schema included (first time this session). `loaded: true` — agent already has it, MCPack sends a reference only.
+`loaded: false` — full schema included (first time in this session). `loaded: true` — agent already has it, MCPack sends a reference only. Calling a tool does not count as having its schema; only a search that delivered it does.
 
 ## Token Reduction: A Side Effect Worth Measuring
 
@@ -175,13 +181,13 @@ Run it yourself: `STRIPE_SECRET_KEY=sk_test_... npm run harness`. `STRIPE_MCP_VE
 
 ## Roadmap
 
-- **v1.0:** RBAC, keyword search, session tracking (this release)
+- **v1.0:** RBAC, keyword search, session tracking
 - **v1.1:** Semantic search, tool usage analytics
-- **v2.0:** Binary encoding layer
+- **v2.0 (in progress):** Secure MCP gate: verified callers, declared plans, a sealed rulebook and an evidence record for every decision
 
 ## Specification
 
-See the [full specification](spec/mcpack-spec-v1.md) for protocol details, architecture, and configuration reference.
+See the [v1 specification](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/spec/mcpack-spec-v1.md) for the 1.x protocol details, architecture and configuration reference. It predates 2.0; the CHANGELOG upgrade notes list what changed.
 
 ## License
 

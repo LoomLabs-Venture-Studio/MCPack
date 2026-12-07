@@ -26,7 +26,7 @@ hide:
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M12 3c-4.97 0-9 4.03-9 9s4.03 9 9 9 9-4.03 9-9-4.03-9-9-9m0 16c-3.86 0-7-3.14-7-7s3.14-7 7-7 7 3.14 7 7-3.14 7-7 7m.5-11H11v6l5.25 3.15.75-1.23-4.5-2.67z"/></svg>
     </div>
     <h3 class="mp-card__title">Session Memory</h3>
-    <p class="mp-card__text">Schemas loaded once per session are returned as references on subsequent calls. Zero duplicate payloads across the session lifetime.</p>
+    <p class="mp-card__text">Within an opt-in session, schemas already delivered are returned as references on later searches. No duplicate payloads across the session lifetime.</p>
   </div>
   <div class="mp-card">
     <div class="mp-card__icon mp-card__icon--modes">
@@ -44,11 +44,11 @@ hide:
 <div class="mp-how">
   <div class="mp-step">
     <h4 class="mp-step__title">Define Roles</h4>
-    <p class="mp-step__text">Map role names to allowed tool lists. <code>'*'</code> for admin access. Each agent session is assigned a role — defaults apply when none is specified.</p>
+    <p class="mp-step__text">Map role names to allowed tool lists. <code>'*'</code> for admin access. Each caller gets a role: from its verified token over HTTP, or the configured one on stdio. A caller with no role sees no tools.</p>
   </div>
   <div class="mp-step">
     <h4 class="mp-step__title">Agents Search</h4>
-    <p class="mp-step__text"><code>tools/list</code> returns one tool: <code>search_tools</code>. Agents query with natural language. Results are filtered by role and ranked by relevance.</p>
+    <p class="mp-step__text"><code>tools/list</code> returns <code>search_tools</code> and <code>call_tool</code>. Agents query with natural language. Results are filtered by role and ranked by relevance.</p>
   </div>
   <div class="mp-step">
     <h4 class="mp-step__title">Enforce on Execute</h4>
