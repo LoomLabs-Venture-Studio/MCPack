@@ -42,9 +42,12 @@ npm install @llvs/mcpack @llvs/mcpack-embeddings
 import { mcpack } from '@llvs/mcpack';
 import { createMiniLMProvider } from '@llvs/mcpack-embeddings';
 
-const handle = await mcpack(server, {
+const { handle, serveStdio } = await mcpack(server, {
+  roles,                  // your roles; 2.0 refuses a config without roles unless allowAll: true
+  defaultRole: 'advisor', // the stdio caller's role
   embeddings: { provider: await createMiniLMProvider() },
 });
+await serveStdio();
 ```
 
 `createMiniLMProvider()` returns an `EmbeddingProvider` that uses the locally-cached `Xenova/all-MiniLM-L6-v2` ONNX model via `@huggingface/transformers ^4.0.0`. First-run cost: ~25–90 MB ONNX download to `node_modules/@huggingface/transformers/.cache/`. Warm-cache embedding calls are sub-second.
@@ -67,7 +70,9 @@ where `normalize(...)` is a min-max normalization over the candidate set for tha
 **Tuning weights:**
 
 ```ts
-const handle = await mcpack(server, {
+const { handle, serveStdio } = await mcpack(server, {
+  roles,
+  defaultRole: 'advisor',
   embeddings: {
     provider: await createMiniLMProvider(),
     weights: { semanticWeight: 0.6, keywordWeight: 0.4 },
@@ -79,11 +84,10 @@ When `embeddings` is unset, the implicit weights are `semanticWeight: 0.0 / keyw
 
 ## Build lifecycle
 
-Semantic vectors are computed **asynchronously after construction**. The `mcpack(server, { embeddings })` call returns synchronously; the index build runs in the background.
+Semantic vectors are computed **asynchronously after construction**. `mcpack()` and `createMCPackServer()` return without waiting for them; the index build runs in the background.
 
-- `tools/list` returns within v1.0 noise floor regardless of build state. Phase 7's locked invariant: `handleToolsList()` always returns the synchronous single-tool synthetic response and never blocks on the in-flight build. Plan 10-01's `tools/list` no-regression microbench measured a median delta of `0.000 ms` (≤ 5 ms threshold) — the in-flight build does not slow `tools/list` calls.
-- `handle.isIndexReady()` returns `true` once the build promise has settled (success OR failure path; "the build phase is over"). Poll this if your bootstrap needs to wait for a deterministic readiness signal.
-- `handle.hasVectors()` returns `true` when the in-memory vector store is populated and usable for semantic ranking. Use this to verify hybrid ranking is active before benchmarking.
+- `tools/list` returns within v1.0 noise floor regardless of build state. It always returns the fixed `search_tools` and `call_tool` definitions and never waits on the in-flight build (v1.1's `handleToolsList()` is removed in 2.0; the invariant is unchanged). Plan 10-01's `tools/list` no-regression microbench measured a median delta of `0.000 ms` (≤ 5 ms threshold) — the in-flight build does not slow `tools/list` calls.
+- The returned `handle` has no readiness method. Earlier versions of this page named `handle.isIndexReady()` and `handle.hasVectors()`; those are internal engine methods, not part of `MCPackHandle`. Until the build finishes, searches use the keyword fallback below.
 
 ## Build-pending fallback
 
@@ -119,7 +123,7 @@ The PRD memory budget is ≤ 2 MiB (2,097,152 bytes) for a 50-tool MiniLM engine
 
 ## Caveats and future work
 
-- **No `listChanged`-driven rebuild yet.** When the underlying server emits `notifications/tools/list_changed`, MCPack does not currently re-embed the new tool surface. v1.2 candidate per OQ3.
+- **No `listChanged`-driven rebuild.** In wrap mode the tool list is a snapshot taken at startup: MCPack ignores `notifications/tools/list_changed`, and a tool registered after wrapping is refused, so there is nothing new to embed.
 - **No persistent vector cache yet.** Vectors are recomputed on every process start. v1.2 candidate.
 - **No batched query support beyond what the provider does internally.** Each `search_tools` call embeds its single query; the adapter handles batching of *tool* embeddings during the startup index build.
 - **Hosted providers (OpenAI, Cohere, etc.) not shipped.** Implement the `EmbeddingProvider` type against the hosted API of your choice; MCPack's hybrid pipeline is provider-agnostic.

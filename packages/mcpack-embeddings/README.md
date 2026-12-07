@@ -18,10 +18,15 @@ npm install @llvs/mcpack @llvs/mcpack-embeddings
 import { mcpack } from '@llvs/mcpack';
 import { createMiniLMProvider } from '@llvs/mcpack-embeddings';
 
-const handle = await mcpack(server, {
+const { handle, serveStdio } = await mcpack(server, {
+  roles,                  // your roles (or allowAll: true)
+  defaultRole: 'advisor', // the stdio caller's role
   embeddings: { provider: await createMiniLMProvider() },
 });
+await serveStdio();
 ```
+
+With `@llvs/mcpack` 2.0, `mcpack()` returns `{ handle, serveStdio, createHttpListener }` and serves your server itself; see the core package's README.
 
 That's the full surface. `createMiniLMProvider()` returns a function typed as `EmbeddingProvider`: `(texts: string[]) => Promise<number[][]>`. Pass it to `MCPackConfig.embeddings.provider` and `@llvs/mcpack` handles the rest — startup index build, hybrid scoring, build-pending fallback, error handling.
 

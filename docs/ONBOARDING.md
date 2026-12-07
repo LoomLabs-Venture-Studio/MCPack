@@ -3,6 +3,8 @@
 **Date:** 2026-04-23
 **Initialized by:** Loom Labs Agent Kit (loom-labs skill)
 
+> **Dated snapshot (2026-04-23, v1.0).** The stack and state below describe MCPack at onboarding. Since then: v1.1 shipped (2026-04-27), and v2.0, the "Secure MCP Gate", is in progress (Phases 16–22): Node 22.13+, MCP SDK 2.x peers, verified callers and default deny. For the current state read `CLAUDE.md`, `.planning/PROJECT.md` and `.planning/STATE.md`.
+
 ## Synopsis
 
 - **Stack:** TypeScript (strict, NodeNext ESM, ES2022) • Node ≥18 • Vitest 4 + v8 coverage • `@modelcontextprotocol/sdk` peer dep (sole runtime dep) • MkDocs Material for docs • npm registry + GitHub Pages
@@ -58,6 +60,6 @@ None outstanding. Per `.planning/STATE.md`:
 
 ## Recommended First Actions
 
-1. **Decide next milestone.** v1.0 is shipped; v1.1 (semantic search, tool usage analytics) and v2.0 (binary encoding) are on the roadmap but have no PRD. Board picks direction; Phase 999.1 (CI/CD) was delivered by v1.1.1 (PR #4), so it is not a candidate.
+1. **Decide next milestone.** v1.0 is shipped; v1.1 (semantic search, tool usage analytics) is on the roadmap but has no PRD. (Later outcome: v1.1 shipped 2026-04-27, and the board made v2.0 the "Secure MCP Gate", replacing v1.2; see `.planning/ROADMAP.md`.) Board picks direction; Phase 999.1 (CI/CD) was delivered by v1.1.1 (PR #4), so it is not a candidate.
 2. **CI/CD is in place.** Phase 999.1 was delivered by v1.1.1 (PR #4); every PR runs the CI workflow.
 3. **Run `npm install && npm test`** to confirm the local toolchain still reproduces the 100/100 green baseline before any new work begins.

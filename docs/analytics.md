@@ -56,7 +56,7 @@ interface AnalyticsByRoleSummary {
 }
 ```
 
-The empty-string role `""` represents "undefined role" — the SessionRegistry coerces `role ?? ''` for events emitted before any role is bound to the session. Empty-string roles are excluded from `summary.byRole` keys (WR-04 fix), so role-scoped consumers don't have to special-case them.
+The empty-string role `""` represents "undefined role" — the gate records `role ?? ''` for a caller that has no role (for example under `allowAll: true`). (v1.1's `SessionRegistry` is removed in 2.0; roles come from the caller, not from a session.) Empty-string roles are excluded from `summary.byRole` keys (WR-04 fix), so role-scoped consumers don't have to special-case them.
 
 `summary.byRole` is an object with no prototype (since 1.1.1), so every role name, including `__proto__`, is an ordinary own key. Check for a role with `Object.hasOwn(byRole, role)` or `role in byRole`; `byRole.hasOwnProperty(role)` is not available on it.
 
@@ -69,13 +69,13 @@ Each of the four event types fires at exactly one site in the engine.
 Fire on **every** `search_tools` invocation. Record `{ query, role, tools, ts }` where:
 
 - `query`: the caller-provided query string (truncation policy: documented as v1.2 concern WR-06).
-- `role`: the session's bound role at call time, or `""` if undefined.
+- `role`: the caller's role at call time, or `""` if undefined.
 - `tools`: the array of tool names returned to the caller (post role-filter, post limit). Snapshot-aliased on read — `record()` copies the array (WR-03 fix).
 - `ts`: `Date.now()` at emission.
 
 ### `call` events
 
-Fire on **every successful** non-`search_tools` `tools/call`. Record `{ tool, role, ts }`. A "successful" call is one whose handler did not return `{ isError: true }` and did not throw. The MCP convention is clean-error returns (not throws); per WR-02, `wrap.ts` and `build.ts` both skip `call` emission when `result.isError === true`.
+Fire on **every successful** non-`search_tools` `tools/call`. Record `{ tool, role, ts }`. A "successful" call is one whose handler did not return `{ isError: true }` and did not throw. The MCP convention is clean-error returns (not throws); per WR-02, the gate skips `call` emission when `result.isError === true`, in both modes.
 
 ### `denial` events
 
@@ -129,8 +129,8 @@ if (cofounderDead.length > 0) {
 
 `getAnalytics()` is unreachable via the MCP wire. Verified across both wrap and build modes by Phase 9's Pr5 invariant tests (`tools/call getAnalytics → "Unknown tool: getAnalytics"`):
 
-- `getAnalytics` does not appear in `tools/list` — `tools/list` returns exactly one synthetic tool, `search_tools`.
-- `tools/call` with name `getAnalytics` routes to the unknown-tool handler — same opaque-denial path as any other unknown name.
+- `getAnalytics` does not appear in `tools/list` — `tools/list` returns exactly MCPack's two standard tools, `search_tools` and `call_tool`.
+- `tools/call` with name `getAnalytics`, directly or through `call_tool`, routes to the unknown-tool handler — same opaque-denial path as any other unknown name.
 - The host-process method on `MCPackHandle` is the only entry point. Code that holds the handle reference can call it; code that only has the MCP wire cannot.
 
 ## In-memory only; resets on process restart
@@ -148,14 +148,8 @@ setInterval(() => {
 
 ## Bounded retention
 
-`MCPackConfig.analytics.maxEvents` defaults to `10000` events across all four event types combined. On overflow, the oldest event is evicted via `Array.shift` (amortized — the JSDoc claim of "O(1)" is amortized rather than worst-case; documented as IN-02). Configure for high-traffic deployments:
+The store keeps at most `10000` events across all four event types combined. On overflow, the oldest event is evicted via `Array.shift` (amortized — the JSDoc claim of "O(1)" is amortized rather than worst-case; documented as IN-02).
 
-```ts
-const handle = await mcpack(server, {
-  roles,
-  defaultRole: 'advisor',
-  analytics: { maxEvents: 50_000 },
-});
-```
+The limit is not configurable. Earlier versions of this page showed an `analytics: { maxEvents }` config key, which MCPack never read; since 2.0, unknown config keys are refused at setup, so a config carrying `analytics` fails to start. Remove the key.
 
-The `10000` default is a magic constant inside the engine module; promoting it to a named export is tracked as IN-01. For most deployments it's the right floor — large enough to capture an hour of moderate traffic, small enough to bound process memory.
+The `10000` limit is a magic constant inside the engine module; promoting it to a named export is tracked as IN-01. For most deployments it's the right floor — large enough to capture an hour of moderate traffic, small enough to bound process memory.

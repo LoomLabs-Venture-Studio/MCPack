@@ -247,7 +247,7 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 6–10 | v1.1 | 11/11 | Complete | 2026-04-27 |
 | 11–15 | v1.2 | — | Superseded | - |
 | 16. SDK 2.x and identity spike | v2.0 | spike | Complete | 2026-12-05 |
-| 17. SDK 2.x port and identity foundation | v2.0 | 16/23 | In Progress | - |
+| 17. SDK 2.x port and identity foundation | v2.0 | 20/23 | In Progress (17-20, 17-21, 17-22 remaining) | - |
 | 18. Gate pipeline and declared plans | v2.0 | 0/TBD | Not started | - |
 | 19. Sealed policy, shared journal and evidence | v2.0 | 0/TBD | Not started | - |
 | 20. Adapter conformance and end-to-end example | v2.0 | 0/TBD | Not started | - |
