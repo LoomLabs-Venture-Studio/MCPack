@@ -282,6 +282,11 @@ export interface JwksCacheOptions {
   algorithms: readonly JwsAlgorithm[];
   /** The configured issuer, named in diagnostics. Nothing else from the cache is logged. */
   issuer?: string;
+  /**
+   * Called when a key set fetch starts and again when its keys replace the
+   * cached ones. The verifier clears its verified-signature cache here.
+   */
+  onKeysChanging?: () => void;
 }
 
 function requireNumber(value: unknown, name: string): void {
@@ -311,6 +316,7 @@ export class JwksCache {
   #lastFetchAt = Number.NEGATIVE_INFINITY;
   #inflight: Promise<void> | undefined;
   #fetchCount = 0;
+  readonly #onKeysChanging: () => void;
 
   constructor(opts: JwksCacheOptions) {
     if (typeof opts.allowInsecureLocalhost !== 'boolean') {
@@ -330,6 +336,10 @@ export class JwksCache {
     if (typeof opts.fetch !== 'function' || typeof opts.now !== 'function') {
       throw new Error('MCPack: JwksCache fetch and now must be functions.');
     }
+    if (opts.onKeysChanging !== undefined && typeof opts.onKeysChanging !== 'function') {
+      throw new Error('MCPack: JwksCache onKeysChanging must be a function.');
+    }
+    this.#onKeysChanging = opts.onKeysChanging ?? ((): void => undefined);
     this.#jwksUri = opts.jwksUri;
     this.#fetch = opts.fetch;
     this.#now = opts.now;
@@ -384,6 +394,7 @@ export class JwksCache {
   async #refresh(): Promise<void> {
     this.#lastFetchAt = this.#now();
     this.#fetchCount += 1;
+    this.#onKeysChanging();
     const result = await fetchJson(this.#jwksUri, { fetch: this.#fetch, timeoutMs: this.#timeoutMs, maxBytes: this.#maxBytes });
     if (!result.ok) {
       this.#report(result);
@@ -394,6 +405,7 @@ export class JwksCache {
       this.#report({ failure: 'document', outcome: 'not a JWK set (no "keys" array)' });
       return;
     }
+    this.#onKeysChanging();
     this.#keys = keys;
     this.#loadedAt = this.#now();
   }

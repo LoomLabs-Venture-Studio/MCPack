@@ -14,6 +14,7 @@
 import { KeyObject, constants, verify } from 'node:crypto';
 import { OAuthError, OAuthErrorCode } from '@modelcontextprotocol/server';
 import type { AuthInfo } from '@modelcontextprotocol/server';
+import type { SignatureCache } from './signature-cache.js';
 
 // ─── Types ───
 
@@ -292,15 +293,27 @@ function scopesOf(payload: Record<string, unknown>, names: readonly string[]): s
  * @since v2.0 (Phase 17)
  */
 export async function verifyJws(token: string, opts: JwsVerifyOptions): Promise<AuthInfo> {
+  return verifyJwsCached(token, opts, undefined);
+}
+
+/**
+ * `verifyJws` with a verified-signature cache (internal; `createOidcVerifier`
+ * builds one per verifier). Every check runs as in `verifyJws`; only the
+ * public-key operation is skipped when `cache` holds the token's signature
+ * as verified under the very key `keyFor` serves for it now. A token is added
+ * to `cache` only after every check has passed.
+ * @since v2.0 (Phase 17)
+ */
+export async function verifyJwsCached(token: string, opts: JwsVerifyOptions, cache: SignatureCache | undefined): Promise<AuthInfo> {
   try {
-    return await check(token, opts);
+    return await check(token, opts, cache);
   } catch (error) {
     if (error instanceof OAuthError) throw error;
     refuse(REFUSAL.failed);
   }
 }
 
-async function check(token: unknown, opts: JwsVerifyOptions): Promise<AuthInfo> {
+async function check(token: unknown, opts: JwsVerifyOptions, cache: SignatureCache | undefined): Promise<AuthInfo> {
   const nowMs = opts.now();
   if (!validOptions(opts, nowMs)) refuse(REFUSAL.failed);
 
@@ -349,11 +362,16 @@ async function check(token: unknown, opts: JwsVerifyOptions): Promise<AuthInfo> 
   if (!checkKeyForAlg(key as KeyObject, algorithm)) refuse(REFUSAL.keyMismatch);
   const publicKey = key as KeyObject;
   if (signature.length !== signatureBytes(algorithm, publicKey)) refuse(REFUSAL.signature);
-  let valid = false;
-  try {
-    valid = verifySignature(algorithm, Buffer.from(`${headerSegment}.${payloadSegment}`, 'ascii'), publicKey, signature);
-  } catch {
-    valid = false;
+  // A cache hit replaces only the public-key operation; every check below still runs.
+  const digest = cache?.digest(token);
+  const cached = digest !== undefined && cache!.hit(digest, publicKey, nowMs);
+  let valid = cached;
+  if (!cached) {
+    try {
+      valid = verifySignature(algorithm, Buffer.from(`${headerSegment}.${payloadSegment}`, 'ascii'), publicKey, signature);
+    } catch {
+      valid = false;
+    }
   }
   if (!valid) refuse(REFUSAL.signature);
 
@@ -389,7 +407,7 @@ async function check(token: unknown, opts: JwsVerifyOptions): Promise<AuthInfo> 
   };
   if (config.tenantClaim !== undefined) extra.tenant = own(payload, config.tenantClaim);
 
-  return {
+  const info: AuthInfo = {
     token,
     clientId: clientIdOf(payload, config.clientIdClaims),
     scopes: scopesOf(payload, config.scopeClaims),
@@ -397,4 +415,7 @@ async function check(token: unknown, opts: JwsVerifyOptions): Promise<AuthInfo> 
     resource,
     extra,
   };
+  // Every check passed: only now is the signature remembered.
+  if (digest !== undefined && !cached) cache!.add(digest, publicKey, exp * 1000, nowMs);
+  return info;
 }
