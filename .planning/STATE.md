@@ -99,7 +99,7 @@ Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explai
 
 ### Pending Todos
 
-- Board question (from 17-21's A1 check): the blocking `npm audit --omit=dev` covers no third-party package, because the SDK 2.x peers are also dev dependencies; only the non-blocking full audit reads them. Make the full audit blocking (a dev-tool advisory would then also fail CI), or keep it advisory?
+- ~~Board question: audit the SDK peers~~ Decided (board, 2026-12-07): CI fails on critical advisories in the full tree (SDK peers included); high stays a warning
 - Before PR #1 merges to `main` (the docs site deploys from `main`): the landing page shows the 2.0 API while `npm i @llvs/mcpack` still installs 1.1.x; reconcile, or merge only at the 2.0 release
 - Phase 22: bump packages/mcpack-embeddings' peer range to 2.0 and its Node floor; CHANGELOG link definitions; the migration guide notes that class-instance tools must declare `readonly [key: string]: unknown`
 
@@ -229,4 +229,4 @@ Last session: 2026-12-07
 Stopped at: 17-21 complete and QA'd (waves 8 and 9 closed); PR #1 CI green on all 8 jobs
 Resume file: None
 
-**Next action when resuming:** 17-20 needs the board (Railway project, Claude Desktop sign-in); then 17-22 (close Phase 17). Open board question: blocking audit for the SDK peers. Merging PR #1 to `main` needs the board.
+**Next action when resuming:** 17-20 needs the board (Railway project, Claude Desktop sign-in); then 17-22 (close Phase 17). Merging PR #1 to `main` needs the board.
