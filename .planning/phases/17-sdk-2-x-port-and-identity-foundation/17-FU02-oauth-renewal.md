@@ -87,11 +87,11 @@ Record versions exactly as the client shows them. No tokens, passphrases, accoun
 
 | Client | Version | Model | OS | Date | Transport | authorize ok | authorize refused | `authorization_code` grants | `refresh_token` grants ok | Token refusals (reason) | Post-expiry call | Second sign-in asked? | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Claude Code | | | | | Streamable HTTP, loopback | | | | | | | | |
-| Claude Desktop (optional) | | | | | Streamable HTTP, public HTTPS via the board's Railway project | | | | | | | | |
+| Claude Code | 2.1.337 (Claude Code) | Opus 5.5 | Linux (WSL2) | 2026-12-07 | Streamable HTTP, loopback | 1 | 0 | 1 | 2 | 0 | Succeeded (22:30:54Z, after the 22:27:27Z token expired at 22:29:27Z) | No | `clientKind: metadata-url` (client ID metadata document, no dynamic registration). The first refresh came at 22:27:27Z, before expiry. Separate finding: vague queries ("list available tools") returned no tools although 2 were available; see 17-20-SUMMARY. |
+| Claude Desktop (optional) | | | | | Streamable HTTP, public HTTPS via the board's Railway project | | | | | | | | Not run (optional leg) |
 
-Result: Claude Code — 
+Result: Claude Code — PASS (1 authorize, 1 `authorization_code` grant, 2 `refresh_token` grants ok, 0 refusals; the post-expiry call succeeded with no second sign-in)
 
-Result: Claude Desktop — 
+Result: Claude Desktop — NOT RUN — optional leg; Desktop's sign-in renewal was not part of the board's run
 
-Desktop teardown (if run):
+Desktop teardown (if run): not applicable (no Desktop deployment)

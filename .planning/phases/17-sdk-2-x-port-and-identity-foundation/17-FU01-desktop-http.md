@@ -127,20 +127,24 @@ Record versions exactly as the client shows them. No tokens, passphrases, accoun
 
 | Item | Value |
 |---|---|
-| Claude Desktop version | |
-| Model | |
-| macOS | |
-| Server Node (container) | |
+| Claude Desktop version | 18.35363.2 (46c892), built 2026-12-04 |
+| Model | Opus 5.5 |
+| macOS | Not applicable: Desktop ran on Windows (version not recorded) |
+| Server Node (container) | v22.23.3 |
 | Server SDK | `@modelcontextprotocol/server` 2.4.0, `@modelcontextprotocol/node` 2.1.2 (spike lockfile) |
 | Transport | Streamable HTTP, public HTTPS via the board's Railway project |
-| Date of runs | |
+| Date of runs | 2026-12-07 |
 
 | Run | Label | Desktop version | Model | S1 | S2 | S3 | S4 | Hold mechanism | Run pass | Legacy-era run? | Upstream effects | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | `desktop-d4-http-calltool-run1` | | | | | | | | | | | |
-| 2 | `desktop-d4-http-calltool-run2` | | | | | | | | | | | |
-| 3 | `desktop-d4-http-calltool-run3` | | | | | | | | | | | |
+| 1 | `desktop-d4-http-calltool-run1` | 18.35363.2 (46c892) | Opus 5.5 | PASS | PASS | PASS | PASS | M-B (`hold_id`) | PASS | No (only 2026-07-28) | `inv_001:1200`, `inv_002:9000` | Clean run after two discarded attempts (see notes below). |
+| 2 | `desktop-d4-http-calltool-run2` | 18.35363.2 (46c892) | Opus 5.5 | PASS | PASS | PASS | PASS | M-B (`hold_id`) | PASS | No (only 2026-07-28) | `inv_001:1200`, `inv_002:9000` | The board typed `approved` a second time after completion; the agent made no call. |
+| 3 | `desktop-d4-http-calltool-run3` | 18.35363.2 (46c892) | Opus 5.5 | FAIL | PASS | PASS | PASS | M-B (`hold_id`) | FAIL | No (only 2026-07-28) | `inv_001:1200`, `inv_002:9000` | S1 failed: the log has no `tools/list` (only `server/discover` and `tools/call`); Desktop reused a cached tool list. The agent still called `search_tools` and got `refund_payment`'s schema; tool sequence identical to runs 1–2. Scored as the scorer reports. |
 
-Result:
+**Discarded attempts (not scored).** (a) The first paste was truncated after step 2, so the agent stopped after `inv_001`; its log showed two `initialize` requests at 2025-11-25 (most likely from adding the connector) before the session moved to 2026-07-28. (b) The prompt was then sent in the same chat, so the agent skipped `inv_001` from memory; its held call completed after approval with exactly one `inv_002:9000` effect. Both were discarded because the runbook requires a new chat on a fresh server.
 
-Teardown:
+**Deviations.** The CTO operated the deployment, approvals and scoring with the board's explicit OK (D-17-29). The service ran in a dedicated temporary project in the board's Railway workspace instead of an existing project, so teardown could delete the whole project. Build and start commands were set as service settings, because Railway no longer reads `railway.json` config-as-code. Approvals and scoring ran in the container over Railway SSH.
+
+Result: PASS — 2 of 3 runs pass (threshold: at least 2 of 3). Run 1 PASS (S1–S4 pass), run 2 PASS (S1–S4 pass), run 3 FAIL (S1 fail: no `tools/list`, cached tool list; S2–S4 pass). No run was legacy-era.
+
+Teardown: confirmed 2026-12-07 — the temporary Railway project was deleted (the CLI reports it not found) and the public URL returns 404. The board removes the Desktop connector.

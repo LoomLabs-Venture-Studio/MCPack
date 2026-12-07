@@ -38,12 +38,12 @@ D-17-31: both are optional. Each runs with the Phase 16 harness if board time al
 
 | Label | Client version | Model | Transport | What the client showed for the held call | How the retry happened (Continue / typed `approved`) | S1 | S2 | S3 | S4 | Upstream effects | Completed? | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `claude-code-d4-stdio-calltool-mrtr-run1` | | | stdio | | | | | | | | | |
-| `claude-code-d4-http-calltool-mrtr-run1` (optional) | | | HTTP (loopback) | | | | | | | | | |
+| `claude-code-d4-stdio-calltool-mrtr-run1` | 2.1.337 (Claude Code) | Opus 5.5 | stdio | A form: "MCP server \"mcpack-phase16\" requests your input. This call is held for approval (hold_…). Choose Continue after an approver has approved it." with a required boolean `continue` and Accept / Decline | Continue (toggled `continue`, then Accept); the client retried the same request | PASS | PASS | PASS | PASS | `inv_001:1200`, `inv_002:9000` (one each) | Yes | Accept alone was refused ("This field is required") until `continue` was toggled. The model never saw the hold: it reported that nothing was held. Run on Linux (WSL2), 2026-12-07. |
+| `claude-code-d4-http-calltool-mrtr-run1` (optional) | | | HTTP (loopback) | | | | | | | | | Not run (optional) |
 
 FU-03 PASS means the held call completed through MRTR (the client retried the same request after approval) with exactly one upstream effect for `inv_002:9000`. If the client completed only through the typed `approved` path, record that as FAIL for FU-03 and say so in the notes.
 
-Result:
+Result: PASS — the held call completed through MRTR (Claude Code showed the input form, the board chose Continue, the client retried) with exactly one `inv_002:9000` effect; S1–S4 pass.
 
 ## FU-04: a `call_tool` chat over stdio on Cursor
 
@@ -69,6 +69,6 @@ Result:
 
 | Label | Cursor version | Model | Transport | S1 | S2 | S3 | S4 | Hold mechanism | Run pass | Legacy-era run? | Upstream effects | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `cursor-d4-stdio-calltool-run1` | | | stdio | | | | | | | | | |
+| `cursor-d4-stdio-calltool-run1` | | | stdio | | | | | | | | | Waived |
 
-Result:
+Result: WAIVED — Cursor already passed the D4 `call_tool` flow over HTTP in Phase 16, and the stdio transport does not change MCPack's gate behaviour (board, 2026-12-07).

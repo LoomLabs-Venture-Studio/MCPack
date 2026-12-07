@@ -123,7 +123,7 @@ Plans:
 **Wave 8** *(blocked on Wave 7 completion)*
 - [x] 17-17-PLAN.md — (wave 8) Prove roadmap success criterion 1 end to end: two principals, separate roles, both protocol eras, both transports, both modes
 - [x] 17-19-PLAN.md — (wave 8) ⏸ Measure the token cost of the two candidate default tool surfaces, get the CTO's decision, and apply it
-- [ ] 17-20-PLAN.md — (wave 8) ⏸ Prepare and run the board-operated real-client follow-ups, and record the results in the phase folder
+- [x] 17-20-PLAN.md — (wave 8) Prepare and run the board-operated real-client follow-ups, and record the results in the phase folder
 
 **Wave 9** *(blocked on Wave 8 completion)*
 - [x] 17-18-PLAN.md — (wave 9) Lock in two invariants with tests that fail loudly if a later change breaks them: the token never passes the edge, and the code uses only public SDK interfaces with peers equal to imports
@@ -247,7 +247,7 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 6–10 | v1.1 | 11/11 | Complete | 2026-04-27 |
 | 11–15 | v1.2 | — | Superseded | - |
 | 16. SDK 2.x and identity spike | v2.0 | spike | Complete | 2026-12-05 |
-| 17. SDK 2.x port and identity foundation | v2.0 | 21/23 | In Progress (17-20, 17-22 remaining) | - |
+| 17. SDK 2.x port and identity foundation | v2.0 | 22/23 | In Progress (17-22 remaining) | - |
 | 18. Gate pipeline and declared plans | v2.0 | 0/TBD | Not started | - |
 | 19. Sealed policy, shared journal and evidence | v2.0 | 0/TBD | Not started | - |
 | 20. Adapter conformance and end-to-end example | v2.0 | 0/TBD | Not started | - |
