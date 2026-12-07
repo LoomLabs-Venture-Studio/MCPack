@@ -142,7 +142,7 @@ async function measureHybrid(
   const adapter: AdapterModule = await import('../../packages/mcpack-embeddings/src/index.js');
   const provider = await adapter.createMiniLMProvider();
 
-  const buildStart = Date.now();
+  const buildStart = performance.now();
   const engine = new MCPackEngine(tools, { embeddings: { provider } });
 
   // Wait for hasVectors() — internal API accessed via narrow type cast for
@@ -150,14 +150,14 @@ async function measureHybrid(
   const hasVectors = () =>
     (engine as unknown as { hasVectors(): boolean }).hasVectors();
   const buildTimeoutMs = 300_000;
-  const pollStart = Date.now();
+  const pollStart = performance.now();
   while (!hasVectors()) {
-    if (Date.now() - pollStart > buildTimeoutMs) {
+    if (performance.now() - pollStart > buildTimeoutMs) {
       throw new Error(`Hybrid index build did not complete within ${buildTimeoutMs}ms`);
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  const indexBuildMs = Date.now() - buildStart;
+  const indexBuildMs = performance.now() - buildStart;
   console.log(`Hybrid index built in ${indexBuildMs}ms\n`);
 
   try {

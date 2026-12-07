@@ -716,7 +716,7 @@ async function laterRequestOnClosingSocket(
   then: string,
 ): Promise<{ received: string; serverClosed: Promise<number> }> {
   const serverClosed = new Promise<number>((resolve) =>
-    server.once('connection', (serverSocket) => serverSocket.once('close', () => resolve(Date.now()))),
+    server.once('connection', (serverSocket) => serverSocket.once('close', () => resolve(performance.now()))),
   );
   const socket = connect({ port, host: '127.0.0.1', allowHalfOpen: true });
   cleanups.push(() => socket.destroy());
@@ -792,7 +792,7 @@ describe('linger: no request after an early answer is served (QA W3-M1)', () => 
 
   it('W3-M1: a flood of later requests is cut off: the connection is destroyed after a few, long before the linger ends', async () => {
     const h = await startEdge();
-    const started = Date.now();
+    const started = performance.now();
     const flood = Array.from({ length: 50 }, () => rawRequest()).join('');
     const { received, serverClosed } = await laterRequestOnClosingSocket(h.server, h.port, rawRequest({ headers: { authorization: undefined } }), flood);
     // Destroyed well before the 2 s linger would have closed it.
@@ -805,7 +805,7 @@ describe('linger: no request after an early answer is served (QA W3-M1)', () => 
 
   it('W3-M1: a few later requests are only ignored, so the connection still closes by the linger', async () => {
     const h = await startEdge();
-    const started = Date.now();
+    const started = performance.now();
     const { serverClosed } = await laterRequestOnClosingSocket(h.server, h.port, rawRequest({ path: '/other' }), rawRequest() + rawRequest());
     expect((await serverClosed) - started).toBeGreaterThanOrEqual(1_500);
     expectUntouched(h);
@@ -1586,7 +1586,7 @@ describe('IG-2: a chunked body stops at the limit with bounded memory (AV-4, RT-
   it('IG-2: headers, one byte of a declared 4 MiB body, then a stall: cut off by requestTimeout (408), holding one 16 KiB buffer', async () => {
     const h = await startEdge({}, { server: { requestTimeoutMs: 300, headersTimeoutMs: 200 } });
     const allocations = allocationsFrom('transport/ingress');
-    const started = Date.now();
+    const started = performance.now();
     let raw: string;
     try {
       raw = await rawExchange(
@@ -1596,7 +1596,7 @@ describe('IG-2: a chunked body stops at the limit with bounded memory (AV-4, RT-
     } finally {
       allocations.restore();
     }
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
     expect(statusOf(raw)).toBe(408);
     expect(elapsed).toBeGreaterThanOrEqual(250);
     expect(elapsed).toBeLessThan(5_000);
@@ -1610,9 +1610,9 @@ describe('IG-2: a chunked body stops at the limit with bounded memory (AV-4, RT-
     reader.calls = 0;
     const allocations = allocationsFrom('transport/ingress');
     const serverSocketClosed = new Promise<number>((resolve) =>
-      h.server.once('connection', (socket) => socket.once('close', () => resolve(Date.now()))),
+      h.server.once('connection', (socket) => socket.once('close', () => resolve(performance.now()))),
     );
-    const started = Date.now();
+    const started = performance.now();
     let answeredAt = 0;
     let received = '';
     // allowHalfOpen: this client never closes its side, even after the server's FIN.
@@ -1626,7 +1626,7 @@ describe('IG-2: a chunked body stops at the limit with bounded memory (AV-4, RT-
         client.on('data', (data: string) => {
           received += data;
           if (answeredAt === 0 && received.endsWith(CHALLENGE_BODY)) {
-            answeredAt = Date.now();
+            answeredAt = performance.now();
             resolve();
           }
         }),
@@ -1752,10 +1752,10 @@ describe('IG-2: a chunked body stops at the limit with bounded memory (AV-4, RT-
 
   it('IG-2: a client that never finishes its headers is cut off by headersTimeout (408)', async () => {
     const h = await startEdge({}, { server: { requestTimeoutMs: 5_000, headersTimeoutMs: 200 } });
-    const started = Date.now();
+    const started = performance.now();
     const raw = await rawExchange(h.port, 'POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: appl');
     expect(statusOf(raw)).toBe(408);
-    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(performance.now() - started).toBeLessThan(3_000);
     expectUntouched(h);
   });
 });
@@ -2410,7 +2410,7 @@ describe('413: a client still uploading its body receives the whole 413', () => 
     const h = await startEdge({ maxBodyBytes: LIMIT });
     const counter = countBodyBytes(h.server);
     const serverClosed = new Promise<number>((resolve) =>
-      h.server.once('connection', (socket) => socket.once('close', () => resolve(Date.now()))),
+      h.server.once('connection', (socket) => socket.once('close', () => resolve(performance.now()))),
     );
     const socket = connect(h.port, '127.0.0.1');
     cleanups.push(() => socket.destroy());
@@ -2420,7 +2420,7 @@ describe('413: a client still uploading its body receives the whole 413', () => 
     const answered = new Promise<number>((resolve) =>
       socket.on('data', (data: string) => {
         received += data;
-        if (finalAnswer(received) !== undefined) resolve(Date.now());
+        if (finalAnswer(received) !== undefined) resolve(performance.now());
       }),
     );
     const head = Object.entries(DEFAULT_HEADERS)

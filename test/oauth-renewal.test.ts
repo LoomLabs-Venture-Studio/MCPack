@@ -295,6 +295,52 @@ describe('local AS: a separate test authorization server', () => {
       expect(as.counts().authorize).toBe(0);
     });
 
+    // W7-H1: Chromium applies form-action to the redirect after the form POST, so 'self' alone
+    // blocks the 302 to the client. The CSP adds the validated redirect_uri's origin, nothing more.
+    it("local AS: passphrase: the form's CSP allows 'self' plus only the redirect_uri's origin", async () => {
+      const { as, params } = await passphraseSetup();
+      const page = await fetch(authorizeUrl(as, params), { redirect: 'manual' });
+      expect(page.status).toBe(200);
+      expect(page.headers.get('content-security-policy')).toBe(
+        "default-src 'none'; form-action 'self' http://127.0.0.1:65530; frame-ancestors 'none'",
+      );
+      expect(page.headers.get('x-frame-options')).toBe('DENY');
+    });
+
+    it('local AS: passphrase: the CSP origin drops the path, query and default port, and keeps an IPv6 host', async () => {
+      const { as } = await startAs({ passphrase: PASSPHRASE });
+      const uris = ['http://[::1]:65529/cb?x=1', 'https://localhost:443/deep/path'];
+      const clientId = ((await (await register(as, uris)).json()) as { client_id: string }).client_id;
+      const csp = async (redirectUri: string): Promise<string | null> =>
+        (await fetch(authorizeUrl(as, authorizeParams(clientId, pkce().challenge, { redirect_uri: redirectUri })))).headers.get('content-security-policy');
+      expect(await csp(uris[0]!)).toBe("default-src 'none'; form-action 'self' http://[::1]:65529; frame-ancestors 'none'");
+      expect(await csp(uris[1]!)).toBe("default-src 'none'; form-action 'self' https://localhost; frame-ancestors 'none'");
+    });
+
+    it('local AS: passphrase: a redirect_uri whose origin is not CSP-safe gets the bad redirect_uri error, not a weaker CSP', async () => {
+      const probe = createServer();
+      await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+      const port = (probe.address() as AddressInfo).port;
+      await new Promise<void>((resolve) => probe.close(() => resolve()));
+      const { as, events } = await startAs({ passphrase: PASSPHRASE, publicOrigin: 'https://as.test.invalid', port });
+      const local = `http://127.0.0.1:${port}`;
+      const hostile = 'https://evil;sandbox/cb';
+      const registered = await fetch(`${local}/register`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ redirect_uris: [hostile] }),
+      });
+      expect(registered.status).toBe(201);
+      const clientId = ((await registered.json()) as { client_id: string }).client_id;
+      const url = new URL(authorizeUrl(as, authorizeParams(clientId, pkce().challenge, { redirect_uri: hostile })));
+      const page = await fetch(`${local}${url.pathname}${url.search}`, { redirect: 'manual' });
+      expect(page.status).toBe(400);
+      expect(await page.json()).toEqual({ error: 'invalid_request', error_description: 'unknown client or redirect_uri' });
+      expect(page.headers.get('content-security-policy')).toBeNull();
+      expect(events.at(-1)).toMatchObject({ step: 'authorize', ok: false, reason: 'unknown client or redirect_uri' });
+      expect(as.counts().authorize).toBe(0);
+    });
+
     it('local AS: passphrase: form values are HTML-escaped', async () => {
       const { as, params } = await passphraseSetup();
       const html = await (await fetch(authorizeUrl(as, { ...params, state: '"><script>alert(1)</script>' }))).text();
