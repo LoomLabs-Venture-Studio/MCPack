@@ -7,8 +7,8 @@ export default defineConfig({
     include: ['test/**/*.test.ts'],
     coverage: {
       provider: 'v8',
+      // src/index.ts holds createOidcVerifier, so it is measured too.
       include: ['src/**/*.ts'],
-      exclude: ['src/index.ts'],
       // `npm run test:coverage` fails below 99% statement coverage.
       thresholds: {
         statements: 99,
