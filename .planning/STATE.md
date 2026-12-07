@@ -3,14 +3,14 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: executing
-stopped_at: Completed wave 7 (17-14, 17-16; 17-15 harness only, its measurement waits for a quiet machine); wave 8 next
-last_updated: "2026-12-06T22:39:25.000Z"
-last_activity: 2026-12-06 -- Wave 7 (17-14, 17-16, and 17-15's harness) merged into branch feat/17-sdk2-port
+stopped_at: Wave 7 QA done and its test-only fixes merged; 17-17 merged; 17-15 failed its measurement and the board-approved fix is in progress
+last_updated: "2026-12-07T12:00:00.000Z"
+last_activity: 2026-12-07 -- 17-15 measured (FAIL, escalated); wave 7 QA; W7-H1 and W7-M2 fixed; 17-17 merged
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 23
-  completed_plans: 16
+  completed_plans: 17
   percent: 14
 ---
 
@@ -26,9 +26,9 @@ See: .planning/PROJECT.md (updated 2026-12-05)
 ## Current Position
 
 Phase: 17 of 16–22 (SDK 2.x port and identity foundation)
-Plan: 16 of 23 complete (17-01 to 17-14, 17-16, 17-23). 17-15's harness is merged; its acceptance measurement waits for a quiet machine (the board frees memory first). Next is wave 8: 17-17 (the full two-principal proof), 17-19 (the default tool surface: measure, then a CTO decision) and 17-20 (the board's real-client follow-ups)
+Plan: 17 of 23 complete (17-01 to 17-14, 17-16, 17-17, 17-23). 17-15's full-length measurement on 2026-12-07 FAILED ADR-002 line 1 (N=1 added p99 1.924 ms against 1 ms; N=32 2.969 ms against 2 ms) and was escalated; the board chose "profile first, then fix", and after profiling approved a bounded verified-token cache in the OIDC verifier (board, 2026-12-07). The fix (branch `feat/17-15-perf`) is in progress, then a full re-measure. Next: 17-19 (needs 17-15), 17-20 (the board's real-client follow-ups), W7-M1 and W7-L1 after the 17-15 fix merges
 Status: Executing on branch `feat/17-sdk2-port` (draft PR to `main`). PR #4 merged; the D-17-02 dependency checkpoint passed (board, 2026-12-05)
-QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16) is pending
+QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
 Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
 
 Progress: [█░░░░░░] 1 of 7 phases
@@ -85,12 +85,12 @@ Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explai
 
 ### Pending Todos
 
-- Continue Phase 17 on `feat/17-sdk2-port` with wave 8 (17-17 the full two-principal proof, 17-19 the default tool surface, 17-20 the board's real-client follow-ups); merging the Phase 17 draft PR needs board approval
-- Plan 17-15 Task 2: run the acceptance latency measurement on a quiet machine, after the board frees memory
+- Continue Phase 17 on `feat/17-sdk2-port`: finish the 17-15 fix and re-measure, then 17-19 and 17-20 (17-17 done 2026-12-07); merging the Phase 17 draft PR needs board approval
+- Plan 17-15: the 2026-12-07 measurement failed (record on branch `feat/17-15`, unmerged until the re-measure); finish the cache and the F1/F4 fixes on `feat/17-15-perf`, QA them, then re-run `npm run latency` at full length on a quiet machine
 - ~~QA: re-verify the W3-M1 and W3-L1 fixes, and run wave 4 QA (17-07, 17-09)~~ Done: wave 4 QA passed and confirmed both fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged.
 - ~~QA: run wave 5 QA (17-10, 17-11, 17-12)~~ Done: wave 5 QA passed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13.
 - ~~QA: run wave 6 QA (17-13)~~ Done: wave 6 QA passed; its LOW finding W6-L1 is fixed in 17-14.
-- QA: run wave 7 QA (17-14, 17-16)
+- ~~QA: run wave 7 QA (17-14, 17-16)~~ Done 2026-12-07: request changes; W7-H1 and W7-M2 fixed and merged, W7-M1 and W7-L1 open
 - Plan 17-21: the SDK-1 CI jobs (`sdk-compat` matrix) and the `--omit=dev` audit need rework for SDK 2.x peers (see `17-01-SUMMARY.md`, assumption A1)
 - ~~Before Phase 19 planning: board confirmation of D9~~ Done: `PLAYBOOK.md` records D7 and D9 confirmed by the board on 2026-12-05.
 
@@ -170,6 +170,18 @@ Carried forward from wave 6 QA and the 17-14 and 17-16 reviews (CTO, 2026-12-06)
 - A deployment that mounts `edge.listener` on its own HTTP server keeps Node's automatic 100 Continue (a helper is possible later), and refused connections can be held for up to 2 s (the linger). For plan 17-21's docs.
 - The FU-02 server is ready for the board: `npx tsx test/harness/fu02-server.ts`, ports 3916 and 3917, with passphrase rules; `--self-test` is loopback-only. The two-service public split (`--role as` and `--role mcp` over https) is untested until a real deployment. For plan 17-20.
 
+Carried forward from wave 7 QA and the 17-15 profiling (CTO, 2026-12-07):
+
+- The CORS change on the protected-resource metadata document (17-16: `Access-Control-Allow-Origin: *` and a fixed preflight, only on that document) was approved by the board on 2026-12-07.
+- W7-H1 (fixed): the FU-02 passphrase form's CSP `form-action 'self'` made Chromium block the redirect after the POST and burn the one-time passphrase. The CSP now lists `'self'` plus the validated redirect_uri's origin; an origin that could inject a directive gets the bad redirect_uri error. Checked in Chromium; Firefox not checked.
+- W7-M2 (fixed): test intervals measured with `Date.now()` broke on a host whose wall clock steps back (about 2.9 s every ~32 s under WSL2). Every test interval now uses `performance.now()`.
+- W7-M1 (open, after the 17-15 fix merges, since both touch `src/backend.ts`): wrap mode caps calls at 60 s (the inner client's default request timeout) and does not forward cancellation; v1.1 had neither limit. Direction: pass the gate's signal through and let the caller's timeout govern; document it for 17-21.
+- W7-L1 (open, with W7-M1): bad config shapes (`mcpack(server, null)`, malformed fallback tools, `createMCPackServer(null)`) give raw TypeErrors instead of `MCPack: ...` messages. Fails closed.
+- QA observation: a wrapped result with no `content` key is accepted (the SDK defaults it to `[]`) and passes extra keys through; build mode turns the same value into JSON text. For 17-21's docs.
+- 17-17 notes: `server/discover` works only as a 2026-07-28 request (with `_meta`, and over HTTP with the `MCP-Protocol-Version` and `Mcp-Method` headers), which is SDK behaviour; 2026-07-28 tool results carry a `_meta` with the server's name and version (the wrapped server's in wrap mode). For 17-18 and 17-21.
+- 17-15 profiling: per-request ES256 verification plus token parsing is about 60% of MCPack's added CPU (about 100 µs per call), which queues at N=32; the N=1 tail is young-generation GC pauses tipping past 1% of calls. Off-thread verification measured worse. The harness's G0′ N=1 p99 runs higher than in a fresh process, probably from sharing one process with the L2 and W1c runs (not confirmed).
+- `packages/mcpack-oidc` has no lockfile, so `npm ci` cannot run in it; its tests run on the root install. For plan 17-21's CI job.
+
 ### Quick Tasks Completed
 
 | # | Description | Date | Commit | Directory |
@@ -183,8 +195,8 @@ Carried forward from wave 6 QA and the 17-14 and 17-16 reviews (CTO, 2026-12-06)
 
 ## Session Continuity
 
-Last session: 2026-12-06
-Stopped at: Completed wave 7 (17-14, 17-16; 17-15 harness only, its measurement waits for a quiet machine)
+Last session: 2026-12-07
+Stopped at: 17-15 fix in progress (board-approved verified-token cache); 17-17 merged; wave 7 QA fixes W7-H1 and W7-M2 merged
 Resume file: None
 
-**Next action when resuming:** `/gsd-execute-phase 17` on branch `feat/17-sdk2-port` (Node 22.13+). Next: wave 8, plans 17-17 (the full two-principal proof), 17-19 (the default tool surface) and 17-20 (the board's real-client follow-ups), and 17-15 Task 2 on a quiet machine, in `.planning/phases/17-sdk-2-x-port-and-identity-foundation/`.
+**Next action when resuming:** finish the 17-15 fix on `feat/17-15-perf` (verified-token cache plus F1/F4), QA it, re-run `npm run latency` at full length on a quiet machine, then 17-19, W7-M1/W7-L1 and 17-20, in `.planning/phases/17-sdk-2-x-port-and-identity-foundation/` (Node 22.13+).
