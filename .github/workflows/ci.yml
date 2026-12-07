@@ -34,6 +34,12 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
 
+      # docs/docs.md (the site's Documentation page) is a byte-for-byte copy of
+      # README.md; the docs deploy re-copies it. Fails when the two drift:
+      # after editing README.md, run `cp README.md docs/docs.md`.
+      - name: Check docs/docs.md matches README.md
+        run: cmp README.md docs/docs.md
+
       - name: Install
         run: npm ci
 
@@ -162,6 +168,10 @@ jobs:
 
       - name: Typecheck
         run: npm --prefix packages/mcpack-oidc run typecheck
+
+      # src/ and test/ together (its tsconfig.test.json); tsconfig.json covers src/ only.
+      - name: Typecheck tests
+        run: npm --prefix packages/mcpack-oidc run typecheck:test
 
       - name: Tests with coverage (fails below 99% statements, see its vitest.config.ts)
         run: npm --prefix packages/mcpack-oidc run test:coverage

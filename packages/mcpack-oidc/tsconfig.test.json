@@ -1,0 +1,12 @@
+// Typechecks src/ and test/ together (npm run typecheck:test). The build
+// config, tsconfig.json, covers src/ only. rootDir is the repository root
+// because the tests import the shared helpers in ../../test/support.
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "../.."
+  },
+  "include": ["src", "test"],
+  "exclude": ["node_modules", "dist"]
+}
