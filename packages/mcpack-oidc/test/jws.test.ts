@@ -15,6 +15,7 @@ import {
   createPublicKey,
   createSecretKey,
   generateKeyPairSync,
+  randomBytes,
   sign,
   verify as cryptoVerify,
 } from 'node:crypto';
@@ -30,7 +31,7 @@ import {
 } from '../../../test/support/identity-kit.js';
 import type { ForgeKind, MintOptions } from '../../../test/support/identity-kit.js';
 import { newCanary } from '../../../test/support/canary.js';
-import { checkKeyForAlg, verifyJws } from '../src/jws.js';
+import { MAX_RSA_BITS, checkKeyForAlg, verifyJws } from '../src/jws.js';
 import type { IssuerVerifyConfig, JwsAlgorithm, JwsVerifyOptions } from '../src/jws.js';
 
 // A pass-through spy on crypto.verify, so a test can show which signatures
@@ -195,6 +196,27 @@ function withSignature(token: string, bytes: Buffer): string {
  * error) with code `invalid_token`, the expected text from the fixed set, and
  * no claim value (the token's `sub`) in the message or the OAuth response body.
  */
+/** A non-negative integer as unpadded base64url, big-endian, without leading zero bytes. */
+function base64urlInt(value: bigint): string {
+  let hex = value.toString(16);
+  if (hex.length % 2 === 1) hex = `0${hex}`;
+  return Buffer.from(hex, 'hex').toString('base64url');
+}
+
+/**
+ * An RSA public key with a random odd modulus of exactly `bits` bits and
+ * public exponent `e`. Not a real key pair (there is no private key), but
+ * Node imports it, so it stands in for keys too slow to generate (8192 bits
+ * takes several seconds) or that a generator refuses to make (even or huge e).
+ */
+function syntheticRsaKey(bits: number, e = 65_537n): KeyObject {
+  const bytes = randomBytes(Math.ceil(bits / 8));
+  const topBits = bits % 8 === 0 ? 8 : bits % 8;
+  bytes[0] = (bytes[0]! & ((1 << topBits) - 1)) | (1 << (topBits - 1));
+  bytes[bytes.length - 1]! |= 1;
+  return createPublicKey({ key: { kty: 'RSA', n: bytes.toString('base64url'), e: base64urlInt(e) }, format: 'jwk' });
+}
+
 async function expectRefusal(pending: Promise<unknown>, message: string): Promise<void> {
   let caught: unknown;
   try {
@@ -493,6 +515,35 @@ describe('IV-5: key and signature binding', () => {
     await expectRefusal(verifyJws(mint(kit), harness({ issuers: [kit] }).opts), 'signing key does not fit the algorithm');
   });
 
+  it('IV-5: an RSA key over MAX_RSA_BITS from the key lookup is refused before node:crypto', async () => {
+    // The key lookup bypasses the key set import cap, so checkKeyForAlg must refuse it.
+    const bits = MAX_RSA_BITS + 8;
+    const h = harness({ configs: [issuerConfig(DEFAULT_ISSUER)], algorithms: ['RS256', 'PS256'] });
+    h.addKey(DEFAULT_ISSUER, 'k-1', syntheticRsaKey(bits));
+    vi.mocked(cryptoVerify).mockClear();
+    for (const alg of ['RS256', 'PS256']) {
+      // A signature of the modulus length, so only the key check can refuse it.
+      const token = compact({ alg, typ: 'at+jwt', kid: 'k-1' }, claims(), () => randomBytes(bits / 8));
+      await expectRefusal(verifyJws(token, h.opts), 'signing key does not fit the algorithm');
+    }
+    expect(cryptoVerify).not.toHaveBeenCalled();
+  });
+
+  it('IV-5: an RSA key with an even public exponent from the key lookup is refused', async () => {
+    const h = harness({ configs: [issuerConfig(DEFAULT_ISSUER)], algorithms: ['RS256'] });
+    h.addKey(DEFAULT_ISSUER, 'k-1', syntheticRsaKey(2048, 65_536n));
+    const token = compact({ alg: 'RS256', typ: 'at+jwt', kid: 'k-1' }, claims(), () => randomBytes(256));
+    await expectRefusal(verifyJws(token, h.opts), 'signing key does not fit the algorithm');
+  });
+
+  it('IV-5: an RS256 token signed with an e = 3 key verifies', async () => {
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048, publicExponent: 3 });
+    const token = compact({ alg: 'RS256', typ: 'at+jwt', kid: 'k-1' }, claims(), (input) => sign('sha256', Buffer.from(input), privateKey));
+    const h = harness({ configs: [issuerConfig(DEFAULT_ISSUER)], algorithms: ['RS256'] });
+    h.addKey(DEFAULT_ISSUER, 'k-1', publicKey);
+    await expect(verifyJws(token, h.opts)).resolves.toBeDefined();
+  });
+
   it('IV-5: a DER-encoded ES256 signature is refused', async () => {
     const kit = new TestIssuer();
     await expectRefusal(verifyJws(forge(kit, 'der-signature'), harness({ issuers: [kit] }).opts), 'invalid signature');
@@ -614,6 +665,50 @@ describe('IV-5: key and signature binding', () => {
       for (const alg of ['HS256', 'none', 'ES512', 'RS512', ''] as unknown as JwsAlgorithm[]) {
         for (const pair of Object.values(pairs)) expect(checkKeyForAlg(pair.publicKey, alg)).toBe(false);
       }
+    });
+
+    it('IV-5: RSA keys of 2048 to MAX_RSA_BITS (8192) bits are accepted; larger ones are refused', () => {
+      expect(MAX_RSA_BITS).toBe(8192);
+      for (const bits of [2048, 4096, 8192]) {
+        const key = syntheticRsaKey(bits);
+        expect(key.asymmetricKeyDetails?.modulusLength).toBe(bits);
+        expect(checkKeyForAlg(key, 'RS256'), `RS256 with ${bits} bits`).toBe(true);
+        expect(checkKeyForAlg(key, 'PS256'), `PS256 with ${bits} bits`).toBe(true);
+      }
+      for (const bits of [8193, 8200, 9216, 16_384]) {
+        const key = syntheticRsaKey(bits);
+        expect(key.asymmetricKeyDetails?.modulusLength).toBe(bits);
+        expect(checkKeyForAlg(key, 'RS256'), `RS256 with ${bits} bits`).toBe(false);
+        expect(checkKeyForAlg(key, 'PS256'), `PS256 with ${bits} bits`).toBe(false);
+      }
+    });
+
+    it('IV-5: an RSA public exponent must be odd, at least 3 and below 2^32', () => {
+      // Generated keys with e = 3 and the usual 65537.
+      for (const publicExponent of [3, 65_537]) {
+        const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048, publicExponent });
+        expect(publicKey.asymmetricKeyDetails?.publicExponent).toBe(BigInt(publicExponent));
+        expect(checkKeyForAlg(publicKey, 'RS256'), `e = ${publicExponent}`).toBe(true);
+        expect(checkKeyForAlg(publicKey, 'PS256'), `e = ${publicExponent}`).toBe(true);
+      }
+      // OpenSSL will not generate these, but Node imports them from a JWK, so
+      // the refusal happens here, in checkKeyForAlg.
+      for (const e of [3n, 65_537n, 2n ** 32n - 1n]) {
+        expect(checkKeyForAlg(syntheticRsaKey(2048, e), 'RS256'), `e = ${e}`).toBe(true);
+      }
+      for (const e of [1n, 2n, 4n, 65_536n, 2n ** 32n, 2n ** 32n + 1n, 2n ** 64n + 1n]) {
+        const key = syntheticRsaKey(2048, e);
+        expect(key.asymmetricKeyDetails?.publicExponent).toBe(e);
+        expect(checkKeyForAlg(key, 'RS256'), `RS256 with e = ${e}`).toBe(false);
+        expect(checkKeyForAlg(key, 'PS256'), `PS256 with e = ${e}`).toBe(false);
+      }
+    });
+
+    it('IV-5: an RSA key whose details lack the public exponent is refused', () => {
+      const key = syntheticRsaKey(2048);
+      Object.defineProperty(key, 'asymmetricKeyDetails', { value: { modulusLength: 2048 } });
+      expect(checkKeyForAlg(key, 'RS256')).toBe(false);
+      expect(checkKeyForAlg(key, 'PS256')).toBe(false);
     });
 
     it('IV-5: refuses values that are not KeyObjects', () => {

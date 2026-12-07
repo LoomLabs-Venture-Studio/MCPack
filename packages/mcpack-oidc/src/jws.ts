@@ -97,13 +97,18 @@ function refuse(message: Refusal): never {
 
 const SUPPORTED: ReadonlySet<string> = new Set<JwsAlgorithm>(['ES256', 'ES384', 'RS256', 'PS256', 'EdDSA']);
 const MIN_RSA_BITS = 2048;
+/** RSA keys above this size are refused: verification cost grows with the modulus. */
+export const MAX_RSA_BITS = 8192;
+/** RSA public exponents must be below this (2^32); 65537 is the norm. */
+const RSA_EXPONENT_LIMIT = 2n ** 32n;
 /** RFC 7518 §3.5: the PS256 salt is as long as the SHA-256 output. */
 const PS256_SALT_BYTES = 32;
 
 /**
  * Whether `key` is a public key of the type, curve and size `alg` requires:
  * ES256 a P-256 EC key, ES384 a P-384 EC key, RS256 an RSA key and PS256 an
- * RSA or RSA-PSS key of at least 2048 bits, EdDSA an Ed25519 key. Secret
+ * RSA or RSA-PSS key of 2048 to `MAX_RSA_BITS` bits with an odd public
+ * exponent e, 3 <= e < 2^32, EdDSA an Ed25519 key. Secret
  * (`oct`) keys, private keys, anything that is not a `KeyObject` and any
  * algorithm outside `JwsAlgorithm` give `false`.
  * @since v2.0 (Phase 17)
@@ -113,15 +118,23 @@ export function checkKeyForAlg(key: KeyObject, alg: JwsAlgorithm): boolean {
   const type = key.asymmetricKeyType;
   const details = key.asymmetricKeyDetails ?? {};
   const rsaBits = details.modulusLength ?? 0;
+  const e = details.publicExponent;
+  const rsaSized =
+    rsaBits >= MIN_RSA_BITS &&
+    rsaBits <= MAX_RSA_BITS &&
+    typeof e === 'bigint' &&
+    e % 2n === 1n &&
+    e >= 3n &&
+    e < RSA_EXPONENT_LIMIT;
   switch (alg) {
     case 'ES256':
       return type === 'ec' && details.namedCurve === 'prime256v1';
     case 'ES384':
       return type === 'ec' && details.namedCurve === 'secp384r1';
     case 'RS256':
-      return type === 'rsa' && rsaBits >= MIN_RSA_BITS;
+      return type === 'rsa' && rsaSized;
     case 'PS256':
-      return (type === 'rsa' || type === 'rsa-pss') && rsaBits >= MIN_RSA_BITS;
+      return (type === 'rsa' || type === 'rsa-pss') && rsaSized;
     case 'EdDSA':
       return type === 'ed25519';
     default:
