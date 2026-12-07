@@ -75,4 +75,6 @@ The alternative, `call-tool-only`, is the right choice if the CTO prefers no new
 
 ## Decision
 
-Decision:
+Decision: call-tool-only (CTO, 2026-12-07). An opt-in listing setting can be added later without a breaking change, so v2.0 keeps the smallest surface and configuration. The measured gain is small where listing is cheap (narrow roles repay after about 2 full searches) and the cost is large where it is not (all-tools listing adds about 5,844 tokens and repays only after about 10 full searches). The Stripe corpus and the real-client results (17-20) are not in yet; revisit opt-in listing in v2.1 with that evidence.
+
+Applied: no source change. `tools/list` stays `search_tools` + `call_tool` for every caller; no setting is added (17-19 Task 3).
