@@ -14,12 +14,28 @@
  * @since v2.0 (Phase 17, plan 17-15)
  */
 
-/** Every (d_i + d_j) / 2 for i <= j, sorted ascending. */
+/**
+ * Throws unless every value is a finite number (QA W8-M1). null, undefined,
+ * NaN and ±Infinity are all rejected: in JavaScript `null - x` is a number
+ * and NaN breaks the sort order, so either could turn a FAIL into a PASS.
+ */
+export function assertFiniteSample(values: readonly unknown[], what: string): void {
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (typeof v !== 'number' || !Number.isFinite(v)) {
+      throw new Error(`stats: ${what}[${i}] is ${String(v)}, not a finite number`);
+    }
+  }
+}
+
+/** Every (d_i + d_j) / 2 for i <= j, sorted ascending; throws on any non-finite input or average. */
 export function walshAverages(d: readonly number[]): number[] {
+  assertFiniteSample(d, 'd');
   const out: number[] = [];
   for (let i = 0; i < d.length; i++) {
     for (let j = i; j < d.length; j++) out.push((d[i]! + d[j]!) / 2);
   }
+  assertFiniteSample(out, 'Walsh averages');
   return out.sort((a, b) => a - b);
 }
 
@@ -105,7 +121,11 @@ export function wilcoxonCI(d: readonly number[], alphaTwoSided: number): ShiftIn
   };
 }
 
-/** The paired comparison of one cell pair: d_i = treatment_i − baseline_i, by repetition. */
+/**
+ * The paired comparison of one cell pair: d_i = treatment_i − baseline_i, by
+ * repetition. Throws on any non-finite sample or difference, or a NaN limit
+ * (+Infinity is allowed: it means "no limit").
+ */
 export interface PairedSummary {
   readonly n: number;
   readonly differences: readonly number[];
@@ -125,7 +145,11 @@ export function pairedSummary(
   if (baseline.length === 0 || baseline.length !== treatment.length) {
     throw new Error(`stats: paired samples must be non-empty and equal in length (${baseline.length} vs ${treatment.length})`);
   }
+  assertFiniteSample(baseline, 'baseline');
+  assertFiniteSample(treatment, 'treatment');
+  if (typeof limit !== 'number' || Number.isNaN(limit)) throw new Error(`stats: limit is ${String(limit)}, not a number`);
   const differences = treatment.map((t, i) => t - baseline[i]!);
+  assertFiniteSample(differences, 'differences');
   const ci = wilcoxonCI(differences, alphaTwoSided);
   return {
     n: differences.length,
