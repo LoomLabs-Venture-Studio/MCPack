@@ -1,0 +1,289 @@
+import type { Readable, Writable } from 'node:stream';
+import { parseJSONRPCMessage, serializeMessage } from '@modelcontextprotocol/server';
+import type { JSONRPCMessage, Transport } from '@modelcontextprotocol/server';
+import {
+  BATCH_REFUSED_BODY,
+  DEFAULT_MAX_MESSAGE_BYTES,
+  INVALID_REQUEST_BODY,
+  PARSE_ERROR_BODY,
+  TOO_LARGE_BODY,
+  decodeUtf8Strict,
+  noopScan,
+} from './ingress.js';
+import type { IngressScan } from './ingress.js';
+
+// ─── Constants ─────────────────────────────────────────────────────────────────
+
+const NEWLINE = 0x0a;
+const CARRIAGE_RETURN = 0x0d;
+
+/**
+ * First capacity of the pending-line buffer. A buffer that grew past it for a long
+ * message is released once that message ends; one this size is kept for the next.
+ */
+const INITIAL_LINE_CAPACITY = 16 * 1024;
+
+const NO_BYTES: Buffer = Buffer.alloc(0);
+
+// ─── Options ───────────────────────────────────────────────────────────────────
+
+/**
+ * Options for {@link MCPackStdioTransport}.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export interface MCPackStdioTransportOptions {
+  /** Per-message byte limit, enforced while reading. Default {@link DEFAULT_MAX_MESSAGE_BYTES} (4 MiB). */
+  maxMessageBytes?: number;
+  /** Raw-byte hook called once per message before parsing. Default {@link noopScan}. */
+  scan?: IngressScan;
+}
+
+// ─── MCPackStdioTransport ──────────────────────────────────────────────────────
+
+/**
+ * MCPack's own stdio server transport: newline-delimited JSON-RPC, read byte by byte
+ * by MCPack, so the SDK only ever sees messages MCPack has size-checked, scanned and
+ * parsed. Pass it to `serveStdio(factory, { transport })`.
+ *
+ * The SDK's default stdio transport is deliberately not used (D-17-35): it closes the
+ * connection when one message is larger than its buffer, and silently drops lines it
+ * can't parse. This transport instead:
+ * - splits on the newline byte (`0x0A`) at the `Buffer` level, so a multi-byte UTF-8
+ *   character split across two reads is safe;
+ * - copies each read into one pending-line buffer it owns, grown geometrically up to the
+ *   limit, so memory follows the bytes held, not the number of reads;
+ * - enforces the per-message limit while accumulating. A message over the limit gets
+ *   one fixed {@link TOO_LARGE_BODY} line the moment it crosses the limit; the rest of
+ *   it is discarded up to the next newline and the connection carries on;
+ * - strips a trailing `\r` and skips empty lines silently;
+ * - calls the scan hook with the message's exact bytes (without the line terminator);
+ *   only a result whose `ok` is exactly `true` passes, and anything else gets
+ *   {@link INVALID_REQUEST_BODY};
+ * - decodes strict UTF-8 and parses JSON ({@link PARSE_ERROR_BODY} on failure), refuses
+ *   a JSON array ({@link BATCH_REFUSED_BODY}), and validates the JSON-RPC shape with the
+ *   SDK's `parseJSONRPCMessage` ({@link INVALID_REQUEST_BODY} on failure).
+ *
+ * Every error line is a constant with `id: null` and never echoes input. When `output`
+ * is backed up after an error line, reading stops until `output` drains. Nothing but
+ * JSON-RPC is written to `output`; failures are reported through `onerror` only.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export class MCPackStdioTransport implements Transport {
+  onmessage?: Transport['onmessage'];
+  onclose?: Transport['onclose'];
+  onerror?: Transport['onerror'];
+
+  private readonly maxMessageBytes: number;
+  private readonly scan: IngressScan;
+  /** The current message's bytes are `line[0, size)`. */
+  private line: Buffer = NO_BYTES;
+  private size = 0;
+  private skipping = false;
+  private started = false;
+  private closed = false;
+  /** An error line filled `output`: input is paused until `drain`. */
+  private awaitingDrain = false;
+
+  constructor(
+    private readonly input: Readable,
+    private readonly output: Writable,
+    opts?: MCPackStdioTransportOptions,
+  ) {
+    const max = opts?.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
+    if (!Number.isSafeInteger(max) || max < 1) {
+      throw new Error(`MCPack: maxMessageBytes must be a positive integer, got ${JSON.stringify(max)}`);
+    }
+    this.maxMessageBytes = max;
+    this.scan = opts?.scan ?? noopScan;
+  }
+
+  /**
+   * Bytes of the current, incomplete message held in memory. Never above the
+   * per-message limit.
+   *
+   * @internal Exposed for tests.
+   */
+  get bufferedBytes(): number {
+    return this.size;
+  }
+
+  /**
+   * Capacity of the one buffer that holds the current message. Never above the
+   * per-message limit.
+   *
+   * @internal Exposed for tests.
+   */
+  get bufferedCapacity(): number {
+    return this.line.length;
+  }
+
+  /**
+   * Starts reading `input`. `serveStdio` calls it; it may be called only once.
+   * The end of `input` closes the transport.
+   */
+  async start(): Promise<void> {
+    if (this.started) throw new Error('MCPack: stdio transport already started');
+    this.started = true;
+    this.input.on('data', this.onData);
+    this.input.on('end', this.onInputEnd);
+    this.input.on('close', this.onInputEnd);
+    this.input.on('error', this.onInputError);
+    // Stays attached after close, so a late write failure (EPIPE) is never an
+    // uncaught 'error' event.
+    this.output.on('error', this.onOutputError);
+    if (this.input.readableEnded || this.input.destroyed) setImmediate(this.onInputEnd);
+  }
+
+  /** Writes one message as a single line; resolves once `output` has accepted it. */
+  async send(message: JSONRPCMessage): Promise<void> {
+    if (this.closed) throw new Error('MCPack: stdio transport is closed');
+    const line = serializeMessage(message);
+    await new Promise<void>((resolve, reject) => {
+      this.output.write(line, (error) => (error ? reject(error) : resolve()));
+    });
+  }
+
+  /** Stops reading, drops any partial message and calls `onclose` once. */
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.input.off('data', this.onData);
+    this.input.off('end', this.onInputEnd);
+    this.input.off('close', this.onInputEnd);
+    this.input.off('error', this.onInputError);
+    this.output.off('drain', this.onDrain);
+    this.awaitingDrain = false;
+    if (this.input.listenerCount('data') === 0) this.input.pause();
+    this.discard();
+    this.onclose?.();
+  }
+
+  // ─── Reading ─────────────────────────────────────────────────────────────────
+
+  private readonly onData = (chunk: Buffer | string): void => {
+    const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    let from = 0;
+    let newline = bytes.indexOf(NEWLINE);
+    while (newline !== -1 && !this.closed) {
+      this.append(bytes.subarray(from, newline));
+      this.endMessage();
+      from = newline + 1;
+      newline = bytes.indexOf(NEWLINE, from);
+    }
+    if (!this.closed) this.append(bytes.subarray(from));
+  };
+
+  /** Adds part of the current message, enforcing the limit before anything is kept. */
+  private append(part: Buffer): void {
+    if (this.skipping || part.length === 0) return;
+    const needed = this.size + part.length;
+    if (needed > this.maxMessageBytes) {
+      this.discard();
+      this.skipping = true;
+      this.writeFixed(TOO_LARGE_BODY);
+      return;
+    }
+    if (needed > this.line.length) {
+      const capacity = Math.min(this.maxMessageBytes, Math.max(needed, this.line.length * 2, INITIAL_LINE_CAPACITY));
+      const grown = Buffer.alloc(capacity);
+      this.line.copy(grown, 0, 0, this.size);
+      this.line = grown;
+    }
+    part.copy(this.line, this.size);
+    this.size = needed;
+  }
+
+  /** A newline arrived: the current message is complete. */
+  private endMessage(): void {
+    if (this.skipping) {
+      // The oversized message ends here; its one error line was already written.
+      this.skipping = false;
+      return;
+    }
+    // A copy of its own, as before: the line buffer is reused for the next message.
+    let raw = Buffer.from(this.line.subarray(0, this.size));
+    this.discard();
+    if (raw[raw.length - 1] === CARRIAGE_RETURN) raw = raw.subarray(0, raw.length - 1);
+    if (raw.length === 0) return;
+    this.handleMessage(raw);
+  }
+
+  private handleMessage(raw: Buffer): void {
+    if (!this.passesScan(raw)) return this.writeFixed(INVALID_REQUEST_BODY);
+    const text = decodeUtf8Strict(raw);
+    if (text === undefined) return this.writeFixed(PARSE_ERROR_BODY);
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      return this.writeFixed(PARSE_ERROR_BODY);
+    }
+    if (Array.isArray(value)) return this.writeFixed(BATCH_REFUSED_BODY);
+    let message: JSONRPCMessage;
+    try {
+      message = parseJSONRPCMessage(value);
+    } catch {
+      return this.writeFixed(INVALID_REQUEST_BODY);
+    }
+    try {
+      this.onmessage?.(message);
+    } catch (error) {
+      this.reportError(error);
+    }
+  }
+
+  /** Only `ok === true` passes; a scan hook that throws fails closed too. */
+  private passesScan(raw: Buffer): boolean {
+    try {
+      return this.scan(raw, 'stdio').ok === true;
+    } catch (error) {
+      this.reportError(error);
+      return false;
+    }
+  }
+
+  private discard(): void {
+    this.size = 0;
+    if (this.line.length > INITIAL_LINE_CAPACITY) this.line = NO_BYTES;
+  }
+
+  // ─── Writing and events ──────────────────────────────────────────────────────
+
+  /**
+   * Writes one error line. If `output` is now backed up (the client isn't reading),
+   * stops reading `input` until `output` drains. The rest of the current read is still
+   * framed, so at most one read's worth of error lines is queued past the high-water mark.
+   */
+  private writeFixed(body: string): void {
+    if (this.output.write(body + '\n') || this.awaitingDrain) return;
+    this.awaitingDrain = true;
+    this.input.pause();
+    this.output.once('drain', this.onDrain);
+  }
+
+  /** `close` removes this listener, so it only ever resumes an open transport. */
+  private readonly onDrain = (): void => {
+    this.awaitingDrain = false;
+    this.input.resume();
+  };
+
+  private reportError(error: unknown): void {
+    this.onerror?.(error instanceof Error ? error : new Error(String(error)));
+  }
+
+  private readonly onInputEnd = (): void => {
+    void this.close();
+  };
+
+  private readonly onInputError = (error: Error): void => {
+    this.reportError(error);
+  };
+
+  private readonly onOutputError = (error: Error): void => {
+    if (this.closed) return;
+    this.reportError(error);
+    void this.close();
+  };
+}

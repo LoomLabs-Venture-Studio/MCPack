@@ -1,5 +1,4 @@
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import type { ToolIndexEntry } from './types.js';
+import type { ToolDefinition, ToolIndexEntry } from './types.js';
 
 /**
  * Stop words filtered out during keyword extraction.
@@ -45,7 +44,7 @@ function extractKeywords(name: string, description: string): string[] {
  * Extract schema keywords from inputSchema property names.
  * Each property name is tokenized (camelCase/underscore split).
  */
-function extractSchemaKeywords(inputSchema?: Tool['inputSchema']): string[] {
+function extractSchemaKeywords(inputSchema?: ToolDefinition['inputSchema']): string[] {
   if (!inputSchema || !('properties' in inputSchema) || !inputSchema.properties) {
     return [];
   }
@@ -59,11 +58,12 @@ function extractSchemaKeywords(inputSchema?: Tool['inputSchema']): string[] {
 }
 
 /**
- * Build a searchable index from an array of MCP Tool definitions.
+ * Build a searchable index from an array of MCP tool definitions
+ * (SDK 1.x and SDK 2.x `Tool` objects both satisfy `ToolDefinition`).
  * Each tool is mapped to a ToolIndexEntry with extracted keywords
  * for name/description and schema property names.
  */
-export function buildIndex(tools: Tool[]): ToolIndexEntry[] {
+export function buildIndex(tools: readonly ToolDefinition[]): ToolIndexEntry[] {
   return tools.map(tool => ({
     name: tool.name,
     description: tool.description ?? '',

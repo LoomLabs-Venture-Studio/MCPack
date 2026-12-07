@@ -1,4 +1,4 @@
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import type { ToolDefinition } from './types.js';
 
 /**
  * Extract parameter names from a tool's inputSchema.properties keys.
@@ -14,7 +14,7 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
  *
  * @internal Module-private; not re-exported from `src/index.ts`.
  */
-export function extractParameterNames(inputSchema: Tool['inputSchema']): string[] {
+export function extractParameterNames(inputSchema: ToolDefinition['inputSchema']): string[] {
   if (!inputSchema || !('properties' in inputSchema) || !inputSchema.properties) {
     return [];
   }
@@ -33,7 +33,7 @@ export function extractParameterNames(inputSchema: Tool['inputSchema']): string[
  *
  * @internal Module-private; not re-exported from `src/index.ts`.
  */
-export function buildIndexingString(tool: Tool): string {
+export function buildIndexingString(tool: ToolDefinition): string {
   const name = tool.name;
   const description = tool.description ?? '';
   const paramNames = extractParameterNames(tool.inputSchema);

@@ -20,4 +20,25 @@ export type {
   AnalyticsByRoleSummary,
   AnalyticsSnapshot,
   AnalyticsOptions,
+  // Phase 17 — build mode on SDK 2.x (17-13)
+  ToolDefinition,
+  StdioServeOptions,
+  HttpListenerOptions,
+  MCPackHttpListener,
 } from './types.js';
+
+// Phase 17 — identity configuration (17-05, 17-12)
+export type { IdentityConfig, TrustedIssuerConfig, StaticPrincipalConfig } from './identity/config.js';
+export type { RoleMappingRule } from './identity/role-mapping.js';
+
+// Phase 17 — ADR-004 identity contracts (D-17-12)
+export type {
+  Principal,
+  VerifiedToken,
+  IdentityResolver,
+  PersonResolver,
+  RoleMapping,
+  DelegationHop,
+  CallToolArguments,
+  GateMode,
+} from './contracts.js';

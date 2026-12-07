@@ -1,0 +1,51 @@
+{
+  "name": "@llvs/mcpack-oidc",
+  "version": "2.0.0-dev.0",
+  "description": "OIDC/JWKS bearer-token verifier for @llvs/mcpack",
+  "license": "MIT",
+  "author": "LoomLabs Venture Studio",
+  "homepage": "https://github.com/LoomLabs-Venture-Studio/MCPack/tree/main/packages/mcpack-oidc#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LoomLabs-Venture-Studio/MCPack.git",
+    "directory": "packages/mcpack-oidc"
+  },
+  "bugs": {
+    "url": "https://github.com/LoomLabs-Venture-Studio/MCPack/issues"
+  },
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --reporter=verbose",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "peerDependencies": {
+    "@modelcontextprotocol/server": "^2.4.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "@types/node": "^25.5.0",
+    "@vitest/coverage-v8": "^4.1.0",
+    "typescript": "~5.8.3",
+    "vitest": "^4.1.0"
+  }
+}

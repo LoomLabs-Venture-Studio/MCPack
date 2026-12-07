@@ -1,0 +1,418 @@
+/**
+ * The shared assembly behind build mode (and wrap mode, 17-14): every piece
+ * is validated and built once at setup (D-17-05), then served over stdio
+ * (MCPack's own transport, D-17-35) or HTTP (MCPack's edge, D-17-04).
+ *
+ * Every startup refusal throws `MCPack: …` before the engine exists, so before
+ * an embedding provider is ever called.
+ *
+ * @since v2.0 (Phase 17)
+ */
+import type { Readable, Writable } from 'node:stream';
+import { serveStdio as sdkServeStdio } from '@modelcontextprotocol/server/stdio';
+import type { ToolBackend } from './backend.js';
+import type { Principal } from './contracts.js';
+import { MCPackEngine } from './core.js';
+import { assertNoReservedToolNames, createGate } from './gate.js';
+import type { Gate } from './gate.js';
+import { resolveGateMode, snapshotIdentityConfig } from './identity/config.js';
+import type { IdentitySnapshot, StaticPrincipalConfig } from './identity/config.js';
+import { createIdentityRuntime } from './identity/resolver.js';
+import type { IdentityRuntime } from './identity/resolver.js';
+import { createRoleMapping } from './identity/role-mapping.js';
+import {
+  assertStaticAllowed,
+  createStaticPrincipal,
+  staticConfigFromDefaultRole,
+  validateStaticConfig,
+} from './identity/static.js';
+import { describeValue, snapshotRoleConfig } from './roles.js';
+import { principalFromAuthInfo } from './transport/auth-info.js';
+import { createHttpEdge, createHttpServer } from './transport/http-edge.js';
+import { noopScan } from './transport/ingress.js';
+import { MCPackStdioTransport } from './transport/stdio.js';
+import type { MCPackStdioTransportOptions } from './transport/stdio.js';
+import type {
+  HttpListenerOptions,
+  MCPackConfig,
+  MCPackHandle,
+  MCPackHttpListener,
+  MCPackServer,
+  StdioServeOptions,
+  ToolDefinition,
+} from './types.js';
+
+// ─── Contracts ──────────────────────────────────────────────────────────────────
+
+/**
+ * What build and wrap mode hand their users: the public {@link MCPackServer}.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export type ServingSurface = MCPackServer;
+
+/**
+ * Everything built once at setup.
+ *
+ * - `roleOf`: a static principal's configured role, else the role mapping.
+ * - `stdioPrincipal`: the principal stdio serves, or undefined when stdio
+ *   serving is refused (see {@link assemble}).
+ *
+ * @since v2.0 (Phase 17)
+ */
+export interface Assembled {
+  readonly gate: Gate;
+  readonly engine: MCPackEngine;
+  readonly runtime: IdentityRuntime;
+  roleOf(principal: Principal): string | undefined;
+  readonly handle: MCPackHandle;
+  readonly config: Readonly<MCPackConfig>;
+  readonly mode: 'enforce';
+  readonly identity: IdentitySnapshot;
+  readonly stdioPrincipal: Principal | undefined;
+  readonly stdio: { readonly maxMessageBytes: number | undefined; readonly implicitSession: boolean };
+}
+
+// ─── Assembly ───────────────────────────────────────────────────────────────────
+
+/**
+ * With `allowAll: true` and no identity configuration, stdio serves this
+ * built-in local principal: the `defaultRole` shorthand's identity. It has no
+ * role (the gate's role for it is `undefined`), and with no roles every
+ * caller sees every tool, as a v1.1 server without roles did. The `role`
+ * field only satisfies the static configuration's shape check.
+ */
+const LOCAL_STATIC_CONFIG: StaticPrincipalConfig = Object.freeze({
+  issuer: 'static',
+  subject: 'stdio',
+  tenant: 'local',
+  userKey: JSON.stringify(['static', 'stdio']),
+  role: 'local',
+});
+
+/** Every top-level key `MCPackConfig` declares. */
+const CONFIG_KEYS = [
+  'roles',
+  'allowAll',
+  'defaultRole',
+  'mode',
+  'identity',
+  'roleMapping',
+  'stdio',
+  'index',
+  'session',
+  'embeddings',
+] as const satisfies readonly (keyof MCPackConfig)[];
+
+// Fails to compile if MCPackConfig gains a key that CONFIG_KEYS lacks.
+const CONFIG_KEYS_COMPLETE: Exclude<keyof MCPackConfig, (typeof CONFIG_KEYS)[number]> extends never ? true : never = true;
+void CONFIG_KEYS_COMPLETE;
+
+/**
+ * The top-level keys build mode accepts: `MCPackConfig`'s, plus the server's
+ * name and version and its tools (W6-L1).
+ *
+ * @since v2.0 (Phase 17)
+ */
+export const BUILD_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEYS, 'name', 'version', 'tools']);
+
+/**
+ * The top-level keys wrap mode accepts: `MCPackConfig`'s, plus the fallback
+ * `tools`. Name and version come from the wrapped server, so they are refused
+ * rather than ignored (W6-L1).
+ *
+ * @since v2.0 (Phase 17)
+ */
+export const WRAP_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEYS, 'tools']);
+
+const STDIO_CONFIG_KEYS: readonly string[] = ['maxMessageBytes', 'implicitSession'];
+const STDIO_SERVE_KEYS: readonly string[] = ['input', 'output'];
+const HTTP_LISTENER_KEYS: readonly string[] = [
+  'allowedHosts',
+  'allowedOrigins',
+  'maxBodyBytes',
+  'requestTimeoutMs',
+  'headersTimeoutMs',
+];
+
+function own(source: object, key: string): unknown {
+  return Object.hasOwn(source, key) ? (source as Record<string, unknown>)[key] : undefined;
+}
+
+/** An options object (or undefined) with only `keys`; anything else is refused. */
+function readOptions(value: unknown, keys: readonly string[], label: string): Readonly<Record<string, unknown>> {
+  if (value === undefined) return {};
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(`MCPack: ${label} must be an object, but it is ${describeValue(value)}.`);
+  }
+  for (const key of Object.keys(value)) {
+    if (!keys.includes(key)) {
+      throw new Error(
+        `MCPack: ${label} has the unknown key ${JSON.stringify(key)}; it accepts ` +
+          `${keys.map((name) => JSON.stringify(name)).join(', ')}.`,
+      );
+    }
+  }
+  return Object.freeze(Object.fromEntries(keys.map((key) => [key, own(value, key)])));
+}
+
+/** `config.stdio`, validated at setup so a bad value never waits for serveStdio. */
+function readStdioConfig(value: unknown): Assembled['stdio'] {
+  const options = readOptions(value, STDIO_CONFIG_KEYS, 'config.stdio');
+  const max = options.maxMessageBytes;
+  if (max !== undefined && (typeof max !== 'number' || !Number.isSafeInteger(max) || max < 1)) {
+    throw new Error(`MCPack: config.stdio.maxMessageBytes must be a positive integer, but it is ${describeValue(max)}.`);
+  }
+  const implicit = options.implicitSession;
+  if (implicit !== undefined && typeof implicit !== 'boolean') {
+    throw new Error(`MCPack: config.stdio.implicitSession must be true or false, but it is ${describeValue(implicit)}.`);
+  }
+  return Object.freeze({ maxMessageBytes: max, implicitSession: implicit !== false });
+}
+
+/**
+ * Refuse a tool list that names a tool twice: the gate and the engine would
+ * disagree on which one runs.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export function assertUniqueToolNames(names: readonly string[]): void {
+  const seen = new Set<string>();
+  for (const name of names) {
+    if (seen.has(name)) {
+      throw new Error(`MCPack: tool name ${JSON.stringify(name)} appears more than once. Tool names must be unique.`);
+    }
+    seen.add(name);
+  }
+}
+
+/**
+ * Validate the configuration and build everything once (D-17-05), in this
+ * order, each step refusing with `MCPack: …`:
+ *
+ * 0. the top-level keys: anything outside `input.configKeys` (default
+ *    {@link BUILD_CONFIG_KEYS}) is refused, so a misspelled key never falls
+ *    back to a default silently (W6-L1);
+ * 1. the gate mode (`'watch'` is refused, D-17-20);
+ * 2. server name and version, a non-empty tool list with unique names, and no
+ *    reserved names (D-17-08);
+ * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate;
+ * 4. `defaultRole` together with `identity` (ambiguous; refused);
+ * 5. the identity snapshot; the static principal configuration
+ *    (`identity.static`, else the `defaultRole` shorthand) validated against
+ *    the roles; the role mapping; the identity runtime;
+ * 6. `config.stdio`;
+ * 7. the engine (which may start the embedding build), then the gate.
+ *
+ * stdio serves the static principal. With `allowAll: true`, no identity
+ * configuration and no `defaultRole`, it serves a built-in local principal
+ * without a role. Otherwise, without a static principal, `serveStdio` is
+ * refused when called.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export function assemble(
+  config: MCPackConfig,
+  input: {
+    readonly backend: ToolBackend;
+    readonly toolDefinitions: readonly ToolDefinition[];
+    readonly serverInfo: { readonly name: string; readonly version: string };
+    /** The top-level config keys this entry point accepts; default {@link BUILD_CONFIG_KEYS}. */
+    readonly configKeys?: readonly string[];
+  },
+): Assembled {
+  readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
+  const mode = resolveGateMode(config.mode);
+  const serverInfo = { name: input.serverInfo.name, version: input.serverInfo.version };
+  if (!serverInfo.name) throw new Error('MCPack: config.name is required');
+  if (!serverInfo.version) throw new Error('MCPack: config.version is required');
+  if (input.toolDefinitions.length === 0) {
+    throw new Error('MCPack: config.tools is empty. Provide at least one tool definition.');
+  }
+  const names = input.toolDefinitions.map((tool) => tool.name);
+  assertUniqueToolNames(names);
+  assertNoReservedToolNames(names);
+
+  // One role snapshot, given to both the engine and the gate.
+  const roles = snapshotRoleConfig(config.roles, names, { mode, allowAll: config.allowAll === true });
+
+  if (config.defaultRole !== undefined && config.identity !== undefined) {
+    throw new Error('MCPack: use identity.static.role instead of defaultRole when identity is configured.');
+  }
+  const identity = snapshotIdentityConfig(config.identity, { mode });
+  const staticConfig = identity.static ?? staticConfigFromDefaultRole(config.defaultRole);
+  if (staticConfig !== undefined) validateStaticConfig(staticConfig, roles);
+  const allowlistedClaims = new Set<string>();
+  for (const issuer of identity.issuers.values()) for (const claim of issuer.claims) allowlistedClaims.add(claim);
+  const roleMapping = createRoleMapping(config.roleMapping, { roles, allowlistedClaims });
+  const runtime = createIdentityRuntime(identity, { mode, staticConfig });
+  const stdio = readStdioConfig(config.stdio);
+  const stdioPrincipal =
+    runtime.staticPrincipal ??
+    (roles === undefined && config.identity === undefined ? createStaticPrincipal(LOCAL_STATIC_CONFIG) : undefined);
+
+  // Every refusal is above this line: the engine may call the embedding provider.
+  const engine = new MCPackEngine(input.toolDefinitions, { ...config, roles });
+  const staticRole = runtime.staticRole;
+  const roleOf = (principal: Principal): string | undefined =>
+    principal.kind === 'static' ? staticRole : roleMapping(principal);
+  const gate = createGate({
+    engine,
+    roles,
+    roleOf,
+    backend: input.backend,
+    toolNames: new Set(names),
+    serverInfo,
+  });
+
+  const handle: MCPackHandle = Object.freeze({
+    destroy: () => {
+      engine.destroy();
+      void Promise.resolve()
+        .then(() => input.backend.close?.())
+        .catch(() => undefined);
+    },
+    stats: () => engine.stats(),
+    getAnalytics: (options?: Parameters<MCPackHandle['getAnalytics']>[0]) => engine.getAnalytics(options),
+  });
+
+  return Object.freeze({
+    gate,
+    engine,
+    runtime,
+    roleOf,
+    handle,
+    config: Object.freeze({ ...config }),
+    mode,
+    identity,
+    stdioPrincipal,
+    stdio,
+  });
+}
+
+// ─── Serving ────────────────────────────────────────────────────────────────────
+
+/** MCPack's stdio transport, reporting its close once (input end, an output error, or close()). */
+class ConnectionStdioTransport extends MCPackStdioTransport {
+  constructor(
+    input: Readable,
+    output: Writable,
+    opts: MCPackStdioTransportOptions,
+    private readonly onClosed: () => void,
+  ) {
+    super(input, output, opts);
+  }
+
+  override async close(): Promise<void> {
+    try {
+      await super.close();
+    } finally {
+      this.onClosed();
+    }
+  }
+}
+
+/**
+ * Serve an assembly.
+ *
+ * - `serveStdio`: one connection over MCPack's stdio transport with the stdio
+ *   principal. Unless `stdio.implicitSession` is false, the connection gets
+ *   one pinned session handle (exempt from idle expiry), released when the
+ *   connection closes (D-17-39 item 5).
+ * - `createHttpListener`: MCPack's HTTP edge with the identity hook. Refused
+ *   without `identity.verifier` and `identity.resources.mcp`; a configured
+ *   static principal is never served over HTTP in enforce mode (SR-2, SR-3).
+ *   The listener is created, not listening.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export function servingSurface(assembled: Assembled): ServingSurface {
+  const { gate, engine, runtime, identity, mode, stdio } = assembled;
+
+  const serveStdio = async (opts?: StdioServeOptions): Promise<{ close(): Promise<void> }> => {
+    const streams = readOptions(opts, STDIO_SERVE_KEYS, 'serveStdio options');
+    assertStaticAllowed({ transport: 'stdio', endpoint: 'mcp', mode, allowStaticOverHttp: identity.allowStaticOverHttp });
+    const principal = assembled.stdioPrincipal;
+    if (principal === undefined) {
+      throw new Error(
+        'MCPack: stdio serving needs identity.static or defaultRole. Without a static principal, every stdio call ' +
+          'would be refused.',
+      );
+    }
+    // Only undefined means "use the process's stream"; null is refused below.
+    const input = (streams.input === undefined ? process.stdin : streams.input) as Readable;
+    const output = (streams.output === undefined ? process.stdout : streams.output) as Writable;
+    if (typeof (input as Partial<Readable> | null)?.on !== 'function') {
+      throw new Error(`MCPack: serveStdio options.input must be a readable stream, but it is ${describeValue(input)}.`);
+    }
+    if (typeof (output as Partial<Writable> | null)?.write !== 'function') {
+      throw new Error(`MCPack: serveStdio options.output must be a writable stream, but it is ${describeValue(output)}.`);
+    }
+    let implicitHandle: string | undefined;
+    const release = (): void => {
+      if (implicitHandle !== undefined) engine.releaseSessionHandle(implicitHandle);
+    };
+    const transport = new ConnectionStdioTransport(
+      input,
+      output,
+      { maxMessageBytes: stdio.maxMessageBytes, scan: noopScan },
+      release,
+    );
+    if (stdio.implicitSession) implicitHandle = engine.mintSessionHandle(principal.budgetKey, { pinned: true });
+    const served = sdkServeStdio(() => gate.newServer(principal, { implicitHandle }), { transport });
+    return Object.freeze({
+      close: async () => {
+        try {
+          await served.close();
+        } finally {
+          release();
+        }
+      },
+    });
+  };
+
+  const createHttpListener = async (opts?: HttpListenerOptions): Promise<MCPackHttpListener> => {
+    const options = readOptions(opts, HTTP_LISTENER_KEYS, 'createHttpListener options');
+    const resource = identity.resources.mcp;
+    if (identity.verifier === undefined || resource === undefined) {
+      if (runtime.staticPrincipal !== undefined) {
+        assertStaticAllowed({ transport: 'http', endpoint: 'mcp', mode, allowStaticOverHttp: identity.allowStaticOverHttp });
+      }
+      throw new Error('MCPack: HTTP serving needs identity.verifier and identity.resources.mcp.');
+    }
+    const edge = await createHttpEdge({
+      factory: (ctx) => gate.newServer(principalFromAuthInfo(ctx.authInfo)),
+      authenticate: runtime.authenticate,
+      resourceUrl: resource,
+      authorizationServers: identity.authorizationServers,
+      scan: noopScan,
+      allowedHosts: options.allowedHosts as readonly string[] | undefined,
+      allowedOrigins: options.allowedOrigins as readonly string[] | undefined,
+      maxBodyBytes: options.maxBodyBytes as number | undefined,
+    });
+    let server: MCPackHttpListener['server'];
+    try {
+      server = createHttpServer(edge, {
+        requestTimeoutMs: options.requestTimeoutMs as number | undefined,
+        headersTimeoutMs: options.headersTimeoutMs as number | undefined,
+      });
+    } catch (error: unknown) {
+      await edge.close();
+      throw error;
+    }
+    return Object.freeze({
+      server,
+      fetch: (request: Request) => edge.fetch(request),
+      resourceMetadataUrl: edge.resourceMetadataUrl,
+      close: async () => {
+        if (server.listening) {
+          server.closeAllConnections();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+        await edge.close();
+      },
+    });
+  };
+
+  return Object.freeze({ handle: assembled.handle, serveStdio, createHttpListener });
+}

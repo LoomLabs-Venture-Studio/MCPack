@@ -1,0 +1,336 @@
+import { INVALID_PARAMS, InMemoryTransport, isCallToolResult } from '@modelcontextprotocol/server';
+import type { CallToolResult, Transport } from '@modelcontextprotocol/server';
+// Types only: erased at run time. The client package is an optional peer,
+// loaded by createWrapBackend's dynamic import and nowhere else.
+import type { Client } from '@modelcontextprotocol/client';
+import type { MCPackHandlerContext, ToolDefinition } from './types.js';
+
+// ─── Contracts ──────────────────────────────────────────────────────────────────
+
+/**
+ * What a tool handler receives besides its arguments: the public
+ * {@link MCPackHandlerContext}. Exactly these four keys: no token, no
+ * `AuthInfo`, no transport session ID and no request `_meta` (D-17-19,
+ * threat TM-02). The gate builds and freezes it.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export type GateHandlerContext = MCPackHandlerContext;
+
+/**
+ * Where the gate sends a call it has allowed. Build mode dispatches to the
+ * user's handlers; wrap mode (17-14) forwards to the wrapped server.
+ *
+ * `call` receives a copy of the arguments, never the caller's object. It
+ * resolves to the tool's result, `isError: true` included; a rejection is
+ * turned into a `Tool "<name>" failed: …` result by the gate.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export interface ToolBackend {
+  call(name: string, args: Record<string, unknown>, ctx: GateHandlerContext): Promise<CallToolResult>;
+  close?(): Promise<void>;
+}
+
+/**
+ * A build-mode tool: a tool definition plus the handler that runs it.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export type BuildToolDefinition = ToolDefinition & {
+  handler(args: Record<string, unknown>, ctx: GateHandlerContext): unknown;
+};
+
+type Handler = BuildToolDefinition['handler'];
+
+// ─── Results ────────────────────────────────────────────────────────────────────
+
+/**
+ * Turn whatever a build handler returned into a tool result (v1.1.1 rules,
+ * unchanged):
+ * - `null` or `undefined` → empty text;
+ * - a string → that text;
+ * - an object with a `content` array → passed through as is;
+ * - anything else → its JSON as text.
+ */
+export function normalizeResult(value: unknown): CallToolResult {
+  if (value === null || value === undefined) {
+    return { content: [{ type: 'text', text: '' }] };
+  }
+  if (typeof value === 'string') {
+    return { content: [{ type: 'text', text: value }] };
+  }
+  if (typeof value === 'object' && 'content' in value && Array.isArray(value.content)) {
+    return value as CallToolResult;
+  }
+  return { content: [{ type: 'text', text: JSON.stringify(value) }] };
+}
+
+/**
+ * The result for a tool that failed: `Tool "<name>" failed: <message>`, with
+ * `isError: true` (v1.1.1 text). The message is the thrown value's string
+ * `message`, read once; anything else (a thrown string, `null`, a non-string
+ * message, or a `message` whose getter or Proxy trap throws) gives
+ * `Unknown error`.
+ */
+export function toolFailure(name: string, error: unknown): CallToolResult {
+  let message = 'Unknown error';
+  try {
+    if (typeof error === 'object' && error !== null && 'message' in error) {
+      const value: unknown = error.message;
+      if (typeof value === 'string') message = value;
+    }
+  } catch {
+    // The message can't be read (QA W5-L2): keep `Unknown error`, never the secondary error's text.
+  }
+  return { content: [{ type: 'text', text: `Tool "${name}" failed: ${message}` }], isError: true };
+}
+
+/**
+ * The fixed reason for a result that is not a valid tool result (QA O1). It
+ * names no value from the result.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export const INVALID_RESULT_REASON = 'the tool returned an invalid result';
+
+/** `Tool "<name>" failed: the tool returned an invalid result`, with `isError: true`. */
+function invalidResult(name: string): CallToolResult {
+  return { content: [{ type: 'text', text: `Tool "${name}" failed: ${INVALID_RESULT_REASON}` }], isError: true };
+}
+
+/**
+ * The result itself when it is a valid tool result (the SDK's own
+ * `isCallToolResult`, the same schema the SDK validates with), so it passes
+ * byte for byte; otherwise the fixed invalid-result failure. Without this the
+ * SDK answers an invalid result with a `-32602` error carrying its validator
+ * output, instead of a tool result.
+ */
+function checkedResult(name: string, result: unknown): CallToolResult {
+  return isCallToolResult(result) ? result : invalidResult(name);
+}
+
+/**
+ * True for the SDK's rejection of an invalid tools/call result: a protocol
+ * error with code `-32602` whose message starts `Invalid tools/call result`.
+ * Other `-32602` errors (an unknown tool, invalid arguments) are the wrapped
+ * server's own and keep their message. Read without trusting the value.
+ */
+function isInvalidResultRejection(error: unknown): boolean {
+  try {
+    if (typeof error !== 'object' || error === null) return false;
+    const { code, message } = error as { code?: unknown; message?: unknown };
+    return code === INVALID_PARAMS && typeof message === 'string' && message.startsWith('Invalid tools/call result');
+  } catch {
+    return false;
+  }
+}
+
+// ─── Build backend ──────────────────────────────────────────────────────────────
+
+/**
+ * The build-mode backend: a dispatch map from tool name to handler.
+ *
+ * - A duplicate tool name warns once per duplicate and the last definition
+ *   wins, for the handler and for the definition the engine indexes (v1.1.1
+ *   warning text). The definitions keep the order of each name's first use.
+ * - A tool whose `handler` is not a function is refused at startup.
+ * - `toolDefinitions` are the definitions without their handlers, for the
+ *   engine's index and the gate's name snapshot.
+ *
+ * A handler is called with `this` undefined, the arguments copy and the
+ * gate's frozen context. Its return value goes through `normalizeResult`,
+ * and anything that is then not a valid tool result becomes the fixed
+ * invalid-result failure (QA O1); a throw becomes `toolFailure`.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export function createBuildBackend(tools: readonly BuildToolDefinition[]): {
+  backend: ToolBackend;
+  toolDefinitions: readonly ToolDefinition[];
+} {
+  const handlers = new Map<string, Handler>();
+  const definitions = new Map<string, ToolDefinition>();
+  for (const tool of tools) {
+    if (handlers.has(tool.name)) {
+      console.warn(`MCPack: duplicate tool name "${tool.name}" in config.tools. Last definition wins.`);
+    }
+    const { handler, ...definition } = tool;
+    if (typeof handler !== 'function') {
+      throw new Error(`MCPack: tool ${JSON.stringify(tool.name)} has no handler function.`);
+    }
+    handlers.set(tool.name, handler);
+    definitions.set(tool.name, definition);
+  }
+
+  const backend: ToolBackend = {
+    async call(name, args, ctx) {
+      const handler = handlers.get(name);
+      // The gate only forwards names in its snapshot, which comes from these
+      // same definitions; reaching this means the two were wired apart.
+      if (handler === undefined) throw new Error(`MCPack: no handler for tool ${JSON.stringify(name)}.`);
+      try {
+        return checkedResult(name, normalizeResult(await handler(args, ctx)));
+      } catch (error: unknown) {
+        return toolFailure(name, error);
+      }
+    },
+  };
+  return { backend, toolDefinitions: Object.freeze([...definitions.values()]) };
+}
+
+// ─── Wrap backend ───────────────────────────────────────────────────────────────
+
+/**
+ * A server wrap mode can proxy: an SDK 2.x `Server` or `McpServer`. MCPack
+ * connects it to its own in-memory transport.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export interface WrappableServer {
+  connect(transport: Transport): Promise<void>;
+}
+
+/** Upper bound on tools/list pages read at setup, so a server that never stops paginating can't hang mcpack(). */
+export const MAX_TOOL_LIST_PAGES = 1000;
+
+/** The error when the optional client package is missing. */
+export const WRAP_PEER_MISSING =
+  'MCPack: wrap mode requires the optional peer dependency @modelcontextprotocol/client. Install it with: npm install @modelcontextprotocol/client';
+
+const WRAP_CLIENT_INFO = { name: 'mcpack-wrap', version: '0.0.0' } as const;
+
+/** Freeze `value` and every object inside it. */
+function deepFreeze<T extends object>(value: T): T {
+  for (const key of Reflect.ownKeys(value)) {
+    const child: unknown = (value as Record<PropertyKey, unknown>)[key];
+    if (typeof child === 'object' && child !== null) deepFreeze(child);
+  }
+  return Object.freeze(value);
+}
+
+/** A frozen copy of a tool definition. */
+function frozenCopy(tool: ToolDefinition): ToolDefinition {
+  return deepFreeze(structuredClone(tool));
+}
+
+/**
+ * Read every page of the wrapped server's tools/list (v1.1.1 rules):
+ * - each page with the client's raw `tools/list` request, so the client's
+ *   aggregating `listTools()` cache is never filled;
+ * - names already seen are skipped on later pages (a server that ignores
+ *   the cursor sends the same page again);
+ * - stop on a missing, empty or repeated cursor, or after
+ *   {@link MAX_TOOL_LIST_PAGES} pages;
+ * - a page-1 failure returns `[]` (the caller falls back); a later failure
+ *   throws `MCPack: tools/list page N failed: <cause>` with the cause (N1).
+ */
+async function listAllTools(inner: Client): Promise<ToolDefinition[]> {
+  const tools: ToolDefinition[] = [];
+  const names = new Set<string>();
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_TOOL_LIST_PAGES; page++) {
+    let next: unknown;
+    try {
+      const result = await inner.request({ method: 'tools/list', params: cursor === undefined ? {} : { cursor } });
+      for (const tool of result.tools) {
+        if (page > 0 && names.has(tool.name)) continue;
+        names.add(tool.name);
+        tools.push(tool);
+      }
+      next = result.nextCursor;
+    } catch (error: unknown) {
+      if (page === 0) return [];
+      const cause = error instanceof Error ? error.message : String(error);
+      throw new Error(`MCPack: tools/list page ${page + 1} failed: ${cause}`, { cause: error });
+    }
+    if (typeof next !== 'string' || next === '' || seenCursors.has(next)) break;
+    seenCursors.add(next);
+    cursor = next;
+  }
+  return tools;
+}
+
+/**
+ * The wrap-mode backend: an in-process proxy to the user's server (D-17-06).
+ *
+ * 1. Load `@modelcontextprotocol/client` (an optional peer) with a dynamic
+ *    import; if it is missing, throw {@link WRAP_PEER_MISSING}.
+ * 2. Connect `server` to one end of an in-memory transport pair and an
+ *    inner SDK client to the other.
+ * 3. Read the tools page by page and freeze them as the startup snapshot.
+ *    `fallbackTools` stand in when page 1 fails or lists nothing (v1.1.1);
+ *    with neither, throw "no tools found". `notifications/tools/list_changed`
+ *    is ignored: the snapshot never changes, and the gate refuses any name
+ *    outside it (D-17-36).
+ * 4. Forward an allowed call as `callTool({ name, arguments })` with a
+ *    structured clone of the arguments and nothing else: no `_meta`, no auth
+ *    info, no token (D-17-19). The inner client carries no authorization.
+ *    A valid result is returned unchanged (`isError` and `structuredContent`
+ *    included). An invalid one, whether the wrapped server's SDK refused it
+ *    or the client returned it, becomes the fixed invalid-result failure (QA
+ *    O1); any other rejection becomes `Tool "<name>" failed: <message>`.
+ *
+ * Any failure during setup closes the inner client, which disconnects the
+ * user's server again.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export async function createWrapBackend(
+  server: WrappableServer,
+  opts: { fallbackTools?: readonly ToolDefinition[]; importClient?: () => Promise<unknown> } = {},
+): Promise<{
+  backend: ToolBackend;
+  toolDefinitions: readonly ToolDefinition[];
+  serverInfo: { name: string; version: string };
+}> {
+  const importClient = opts.importClient ?? ((): Promise<unknown> => import('@modelcontextprotocol/client'));
+  let loaded: unknown;
+  try {
+    loaded = await importClient();
+  } catch {
+    throw new Error(WRAP_PEER_MISSING);
+  }
+  const ClientClass = (loaded as { Client?: unknown } | null | undefined)?.Client;
+  if (typeof ClientClass !== 'function') throw new Error(WRAP_PEER_MISSING);
+
+  const [toUser, toGate] = InMemoryTransport.createLinkedPair();
+  await server.connect(toUser);
+  const inner = new (ClientClass as typeof Client)({ ...WRAP_CLIENT_INFO });
+  try {
+    await inner.connect(toGate);
+    // The snapshot never changes; a list_changed notification does nothing.
+    inner.setNotificationHandler('notifications/tools/list_changed', () => undefined);
+
+    const listed = await listAllTools(inner);
+    const tools = listed.length > 0 ? listed : [...(opts.fallbackTools ?? [])];
+    if (tools.length === 0) {
+      throw new Error('MCPack: no tools found on server. Ensure tools are registered before calling mcpack()');
+    }
+    const toolDefinitions = Object.freeze(tools.map(frozenCopy));
+
+    const version = inner.getServerVersion();
+    const serverInfo =
+      typeof version?.name === 'string' && typeof version.version === 'string' && version.name !== '' && version.version !== ''
+        ? { name: version.name, version: version.version }
+        : { name: 'mcpack-wrap', version: '0.0.0' };
+
+    const backend: ToolBackend = {
+      async call(name, args) {
+        let result: unknown;
+        try {
+          result = await inner.callTool({ name, arguments: structuredClone(args) });
+        } catch (error: unknown) {
+          return isInvalidResultRejection(error) ? invalidResult(name) : toolFailure(name, error);
+        }
+        return checkedResult(name, result);
+      },
+      close: () => inner.close(),
+    };
+    return { backend, toolDefinitions, serverInfo };
+  } catch (error: unknown) {
+    await inner.close().catch(() => undefined);
+    throw error;
+  }
+}

@@ -1,14 +1,15 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import type { Tool } from '@modelcontextprotocol/server';
 import { MCPackEngine } from '../src/core.js';
 import type { EmbeddingProvider } from '../src/index.js';
+import type { SearchContext } from '../src/types.js';
 
 // ─── Test fixtures ────────────────────────────────────────────────────────
 
 function makeTool(
   name: string,
   description: string,
-  properties?: Record<string, object>,
+  properties?: NonNullable<Tool['inputSchema']['properties']>,
 ): Tool {
   return {
     name,
@@ -28,12 +29,20 @@ const mockProvider: EmbeddingProvider = async (texts) =>
     return Array.from({ length: 8 }, (_, i) => ((hash + i * 17) % 1000) / 1000);
   });
 
-// Helper: parse the JSON envelope returned by handleSearchTools.
+// v2 search context (17-10): the role the test configured (v1.1 read it from
+// config.defaultRole) and a fixed owner. No session handle is passed unless a
+// test relies on {loaded: true} across calls or on the response naming its
+// session; those mint one handle (D-17-24: elision is opt-in).
+const OWNER = 'test-owner';
+const CTX: SearchContext = { role: undefined, owner: OWNER };
+const RESTRICTED: SearchContext = { role: 'restricted', owner: OWNER };
+
+// Helper: parse the JSON envelope returned by searchTools.
 function parseSearchResponse(result: { content: Array<{ text: string }> }): {
-  tools: Array<{ name: string; loaded: boolean; schema?: object }>;
+  tools: Array<{ name: string; loaded?: boolean; schema?: object }>;
   total_available: number;
   showing: number;
-  session_id: string;
+  session_handle?: string;
 } {
   return JSON.parse(result.content[0]!.text);
 }
@@ -109,7 +118,7 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
 
   // ─── Group 2: query-path routing ────────────────────────────────────────
 
-  describe('handleSearchTools — query-path routing', () => {
+  describe('searchTools — query-path routing', () => {
     it('routes to hybrid path when hasVectors() is true and embedQuery succeeds', async () => {
       const tools = [
         makeTool('create_customer', 'Create a new customer'),
@@ -122,9 +131,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       await (engine as any).indexBuildPromise;
       expect(engine.hasVectors()).toBe(true);
 
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'customer' },
-        'sess-1',
+        CTX,
       );
       const response = parseSearchResponse(result);
       // Hybrid scoring: 'create_customer' has both semantic + keyword signal.
@@ -138,9 +147,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
         makeTool('list_payments', 'List payments'),
       ];
       engine = new MCPackEngine(tools, {});
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'customer' },
-        'sess-2',
+        CTX,
       );
       const response = parseSearchResponse(result);
       expect(response.tools.map((t) => t.name)).toContain('create_customer');
@@ -169,9 +178,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       await (engine as any).indexBuildPromise;
       expect(engine.hasVectors()).toBe(true);
 
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'customer' },
-        'sess-3',
+        CTX,
       );
       const response = parseSearchResponse(result);
       // Hybrid path attempted, embedQuery failed, fell through to keyword path.
@@ -192,13 +201,12 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       engine = new MCPackEngine(tools, {
         embeddings: { provider: mockProvider },
         roles: { restricted: ['allowed_one', 'allowed_two'] },
-        defaultRole: 'restricted',
       });
       await (engine as any).indexBuildPromise;
 
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'customer payment' },
-        'sess-rbac-1',
+        RESTRICTED,
       );
       const response = parseSearchResponse(result);
       // WR-03 rename-safe pattern: iterate ACTUAL fixture names.
@@ -230,13 +238,12 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
         roles: {
           restricted: ['allowed_alpha', 'allowed_gamma', 'allowed_epsilon'],
         },
-        defaultRole: 'restricted',
       });
       await (engine as any).indexBuildPromise;
 
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'customer' },
-        'sess-rbac-2',
+        RESTRICTED,
       );
       const response = parseSearchResponse(result);
       // No blocked tools in output regardless of their hybrid score.
@@ -274,9 +281,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
         });
         await (engine as any).indexBuildPromise;
 
-        await engine.handleSearchTools({ query: 'first' }, 'sess-p8-1');
-        await engine.handleSearchTools({ query: 'second' }, 'sess-p8-2');
-        await engine.handleSearchTools({ query: 'third' }, 'sess-p8-3');
+        await engine.searchTools({ query: 'first' }, CTX);
+        await engine.searchTools({ query: 'second' }, CTX);
+        await engine.searchTools({ query: 'third' }, CTX);
 
         // Drain microtasks AND macrotasks twice (WR-02 pattern from 08-RESEARCH).
         await new Promise((r) => setImmediate(r));
@@ -304,11 +311,11 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       });
       await (engine as any).indexBuildPromise;
 
-      await engine.handleSearchTools({ query: 'q1' }, 'sess-p8-warn-1');
-      await engine.handleSearchTools({ query: 'q2' }, 'sess-p8-warn-2');
-      await engine.handleSearchTools({ query: 'q3' }, 'sess-p8-warn-3');
-      await engine.handleSearchTools({ query: 'q4' }, 'sess-p8-warn-4');
-      await engine.handleSearchTools({ query: 'q5' }, 'sess-p8-warn-5');
+      await engine.searchTools({ query: 'q1' }, CTX);
+      await engine.searchTools({ query: 'q2' }, CTX);
+      await engine.searchTools({ query: 'q3' }, CTX);
+      await engine.searchTools({ query: 'q4' }, CTX);
+      await engine.searchTools({ query: 'q5' }, CTX);
 
       // hasWarnedQueryEmbeddingFailure flag → warn fires EXACTLY ONCE per instance.
       expect(warnSpy).toHaveBeenCalledTimes(1);
@@ -362,14 +369,15 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       // hasVectors still true because beta's vector remains.
       expect(engine.hasVectors()).toBe(true);
 
-      const result = await engine.handleSearchTools(
-        { query: 'first' },
-        'sess-defensive-1',
+      const handle = engine.mintSessionHandle(OWNER);
+      const result = await engine.searchTools(
+        { query: 'first', session_handle: handle },
+        CTX,
       );
       const response = parseSearchResponse(result);
       // Path executed without crash; query returns SOMETHING (alpha keyword score
       // dominates if normalized signal exists).
-      expect(response.session_id).toBe('sess-defensive-1');
+      expect(response.session_handle).toBe(handle);
     });
 
     it('embedQuery: non-Error rejection (string thrown) coerces via String(err) in warn message', async () => {
@@ -391,7 +399,7 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       });
       await (engine as any).indexBuildPromise;
 
-      await engine.handleSearchTools({ query: 'first' }, 'sess-non-error');
+      await engine.searchTools({ query: 'first' }, CTX);
 
       expect(warnSpy).toHaveBeenCalledTimes(1);
       const message = warnSpy.mock.calls[0]![0] as string;
@@ -420,9 +428,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       await (engine as any).indexBuildPromise;
       expect(engine.hasVectors()).toBe(true);
 
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'first' },
-        'sess-malformed-1',
+        CTX,
       );
       const response = parseSearchResponse(result);
       // Fell through to keyword path — keyword score for 'first' matches 'first' description.
@@ -463,7 +471,7 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       });
       await (engine as any).indexBuildPromise;
 
-      await engine.handleSearchTools({ query: 'anything' }, 'sess-p9-1');
+      await engine.searchTools({ query: 'anything' }, CTX);
 
       expect(warnSpy).toHaveBeenCalledTimes(1);
       const fullLog = warnSpy.mock.calls[0]!.join(' ');
@@ -491,15 +499,15 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
         embeddings: { provider: slowProvider },
       });
       // Spy AFTER construction so the constructor's success path (no warn anyway)
-      // is not observed. We isolate the warn surface of handleSearchTools alone.
+      // is not observed. We isolate the warn surface of searchTools alone.
       // Build is still in flight at this point (slowProvider has 200ms delay).
       expect(engine.hasVectors()).toBe(false);
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
       // Multiple queries during build-pending state — none should warn.
-      await engine.handleSearchTools({ query: 'customer' }, 'sess-pending-1');
-      await engine.handleSearchTools({ query: 'payments' }, 'sess-pending-2');
-      await engine.handleSearchTools({ query: 'unrelated' }, 'sess-pending-3');
+      await engine.searchTools({ query: 'customer' }, CTX);
+      await engine.searchTools({ query: 'payments' }, CTX);
+      await engine.searchTools({ query: 'unrelated' }, CTX);
 
       expect(engine.hasVectors()).toBe(false); // still pending
       // The negative invariant: zero new warn calls during build-pending queries.
@@ -525,9 +533,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       ];
       engine = new MCPackEngine(tools, {}); // NO embeddings configured
 
-      await engine.handleSearchTools({ query: 'customer' }, 'sess-p10-1');
-      await engine.handleSearchTools({ query: 'payment' }, 'sess-p10-2');
-      await engine.handleSearchTools({ query: 'foo' }, 'sess-p10-3');
+      await engine.searchTools({ query: 'customer' }, CTX);
+      await engine.searchTools({ query: 'payment' }, CTX);
+      await engine.searchTools({ query: 'foo' }, CTX);
 
       expect(callCount).toBe(0);
       expect(warnSpy).toHaveBeenCalledTimes(0);
@@ -550,9 +558,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
         makeTool('unmatched', 'has nothing relevant'), // 0 — excluded
       ];
       engine = new MCPackEngine(tools, {});
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'customer' },
-        'sess-p10-tier',
+        CTX,
       );
       const response = parseSearchResponse(result);
       const returnedNames = response.tools.map((t) => t.name);
@@ -580,9 +588,10 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       });
       await (engine as any).indexBuildPromise;
 
-      const r1 = await engine.handleSearchTools(
-        { query: 'customer' },
-        'sess-loaded-hybrid',
+      const handle = engine.mintSessionHandle(OWNER);
+      const r1 = await engine.searchTools(
+        { query: 'customer', session_handle: handle },
+        CTX,
       );
       const resp1 = parseSearchResponse(r1);
       // Find the create_customer entry — top-ranked since it has both semantic + keyword signal.
@@ -591,9 +600,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       expect(entry1!.loaded).toBe(false);
       expect(entry1!.schema).toBeDefined();
 
-      const r2 = await engine.handleSearchTools(
-        { query: 'customer' },
-        'sess-loaded-hybrid',
+      const r2 = await engine.searchTools(
+        { query: 'customer', session_handle: handle },
+        CTX,
       );
       const resp2 = parseSearchResponse(r2);
       const entry2 = resp2.tools.find((t) => t.name === 'create_customer');
@@ -606,17 +615,18 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       const tools = [makeTool('create_customer', 'Create a customer')];
       engine = new MCPackEngine(tools, {});
 
-      const r1 = await engine.handleSearchTools(
-        { query: 'customer' },
-        'sess-loaded-keyword',
+      const handle = engine.mintSessionHandle(OWNER);
+      const r1 = await engine.searchTools(
+        { query: 'customer', session_handle: handle },
+        CTX,
       );
       const resp1 = parseSearchResponse(r1);
       expect(resp1.tools[0]!.loaded).toBe(false);
       expect(resp1.tools[0]!.schema).toBeDefined();
 
-      const r2 = await engine.handleSearchTools(
-        { query: 'customer' },
-        'sess-loaded-keyword',
+      const r2 = await engine.searchTools(
+        { query: 'customer', session_handle: handle },
+        CTX,
       );
       const resp2 = parseSearchResponse(r2);
       expect(resp2.tools[0]!.loaded).toBe(true);
@@ -633,11 +643,10 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       ];
       engine = new MCPackEngine(tools, {
         roles: { restricted: ['a', 'b'] },
-        defaultRole: 'restricted',
       });
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'a' },
-        'sess-total-1',
+        RESTRICTED,
       );
       const response = parseSearchResponse(result);
       // 2 of 5 tools allowed.
@@ -672,9 +681,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       });
       await (engine as any).indexBuildPromise;
 
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'customer' },
-        'sess-wr02-partial-1',
+        CTX,
       );
       const response = parseSearchResponse(result);
       // Engine ran without throwing; results are non-empty (keywordWeight
@@ -698,9 +707,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       });
       await (engine as any).indexBuildPromise;
 
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'customer' },
-        'sess-wr02-partial-2',
+        CTX,
       );
       const response = parseSearchResponse(result);
       expect(response.tools.map((t) => t.name)).toContain('create_customer');
@@ -742,16 +751,17 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       expect(engine.hasVectors()).toBe(true);
 
       // The MCP call MUST resolve successfully — no rejection from cosine throw.
-      const result = await engine.handleSearchTools(
-        { query: 'customer' },
-        'sess-wr01-1',
+      const handle = engine.mintSessionHandle(OWNER);
+      const result = await engine.searchTools(
+        { query: 'customer', session_handle: handle },
+        CTX,
       );
       const response = parseSearchResponse(result);
       // Hybrid path executed end-to-end: semantic scores all 0 (dim-mismatch
       // catch), keyword normalization carries the signal. 'create_customer'
       // returns because it has keyword signal on 'customer'.
       expect(response.tools.map((t) => t.name)).toContain('create_customer');
-      expect(response.session_id).toBe('sess-wr01-1');
+      expect(response.session_handle).toBe(handle);
     });
 
     it('WR-01: dimension mismatch produces zero semantic score, keyword signal still ranks correctly', async () => {
@@ -777,9 +787,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       });
       await (engine as any).indexBuildPromise;
 
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'customer' },
-        'sess-wr01-2',
+        CTX,
       );
       const response = parseSearchResponse(result);
       const returnedNames = response.tools.map((t) => t.name);
@@ -830,12 +840,11 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       const allowedNames = ['lowscore_allowed'];
       engine = new MCPackEngine(tools, {
         roles: { restricted: allowedNames },
-        defaultRole: 'restricted',
       });
 
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'customer' },
-        'sess-cr01-1',
+        RESTRICTED,
       );
       const response = parseSearchResponse(result);
       const returnedNames = response.tools.map((t) => t.name);
@@ -867,9 +876,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
       engine = new MCPackEngine(tools, {});
 
       // Without explicit limit arg → defaults to 5 (v1.0 default).
-      const result = await engine.handleSearchTools(
+      const result = await engine.searchTools(
         { query: 'customer' },
-        'sess-cr01-2',
+        CTX,
       );
       const response = parseSearchResponse(result);
       // 5 results returned (default limit), but total_available reflects the
@@ -897,8 +906,8 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
         await (engine as any).indexBuildPromise;
         // hasVectors() is false because build failed → query path falls through to keyword.
         expect(engine.hasVectors()).toBe(false);
-        await engine.handleSearchTools({ query: 'x' }, 'sess-wr02-build-1');
-        await engine.handleSearchTools({ query: 'y' }, 'sess-wr02-build-2');
+        await engine.searchTools({ query: 'x' }, CTX);
+        await engine.searchTools({ query: 'y' }, CTX);
         // Drain microtasks AND macrotasks twice.
         await new Promise((r) => setImmediate(r));
         await new Promise((r) => setImmediate(r));
@@ -928,9 +937,9 @@ describe('MCPackEngine — Phase 8 hybrid ranking query path', () => {
         await (engine as any).indexBuildPromise;
         expect(engine.hasVectors()).toBe(true);
 
-        await engine.handleSearchTools({ query: 'q1' }, 'sess-wr02-query-1');
-        await engine.handleSearchTools({ query: 'q2' }, 'sess-wr02-query-2');
-        await engine.handleSearchTools({ query: 'q3' }, 'sess-wr02-query-3');
+        await engine.searchTools({ query: 'q1' }, CTX);
+        await engine.searchTools({ query: 'q2' }, CTX);
+        await engine.searchTools({ query: 'q3' }, CTX);
 
         // Drain twice.
         await new Promise((r) => setImmediate(r));

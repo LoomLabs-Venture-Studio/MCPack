@@ -15,6 +15,10 @@
  *   - Build keyword engine; warm-cache 100 search_tools calls; p99.
  *   - Build hybrid engine with createMiniLMProvider(); wait for hasVectors();
  *     warm-cache 100 search_tools calls; p99.
+ *   - Each engine's sweep runs under one session handle, as v1.1 ran it under
+ *     one session: schemas delivered by earlier calls come back as
+ *     {loaded: true}, so the numbers stay comparable with v1.1 reports.
+ *     (17-10: the v2 search path, engine.searchTools.)
  *   - First MiniLM call downloads ~90MB to the @huggingface/transformers
  *     cache. Subsequent runs are warm.
  *
@@ -23,13 +27,15 @@
  * Phase 10 — Plan 10-01.
  */
 
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { writeFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 
 import { MCPackEngine } from '../../src/core.js';
+import { createGate, toSdkTools } from '../../src/gate.js';
+import type { Gate } from '../../src/gate.js';
+import { buildSyntheticTools } from './corpus.js';
 // Adapter loaded via dynamic import inside main() for the same rationale
 // as intent-benchmark.ts: keeps the script importable in environments
 // where the adapter's transitive deps are absent (worktree without
@@ -88,50 +94,13 @@ const TOOLS_LIST_ITERATIONS = 100;
 const INDEX_BUILD_MS_MAX = 5000;
 const SEARCH_P99_DELTA_MS_MAX = 50;
 const VECTOR_BYTES_MAX = 2_097_152; // 2 MiB
-// tools/list noise floor — REQ-v11-tools-list-no-regression. handleToolsList
-// is a single-tool synthetic response; v1.0 measurements never exceeded
+// tools/list noise floor — REQ-v11-tools-list-no-regression. The tools/list
+// answer is a fixed two-tool response; v1.0 measurements never exceeded
 // 0.5ms median. We allow up to 5ms delta to leave headroom for cold-cache
 // jitter without masking real regressions.
 const TOOLS_LIST_DELTA_MS_MAX = 5;
-
-// ─── Synthetic tool corpus ──────────────────────────────────────────────────
-
-const RESOURCES = [
-  'customer', 'invoice', 'subscription', 'payment', 'product', 'price',
-  'refund', 'coupon', 'transfer', 'payout', 'charge', 'dispute',
-  'session', 'webhook', 'token', 'method', 'plan', 'usage',
-  'discount', 'event', 'capability', 'order', 'tax', 'shipping', 'document',
-];
-const ACTIONS = ['create', 'list', 'retrieve', 'update', 'delete', 'cancel'];
-
-/**
- * Deterministic synthetic 50-tool corpus. Each tool has a name like
- * `<action>_<resource>`, a realistic description, and a small inputSchema
- * with 1-3 properties. Cycles through the resource/action grid for stable
- * ordering.
- */
-function buildSyntheticTools(count: number): Tool[] {
-  const tools: Tool[] = [];
-  let i = 0;
-  while (tools.length < count) {
-    const resource = RESOURCES[i % RESOURCES.length]!;
-    const action = ACTIONS[Math.floor(i / RESOURCES.length) % ACTIONS.length]!;
-    const name = `${action}_${resource}`;
-    const description = `${action[0]!.toUpperCase()}${action.slice(1)} a ${resource} record. Useful when working with Stripe-style ${resource} resources for billing, subscription management, or transactional flows.`;
-    const inputSchema: Tool['inputSchema'] = {
-      type: 'object',
-      properties: {
-        [`${resource}_id`]: { type: 'string', description: `${resource} identifier` },
-        amount: { type: 'number', description: 'Amount in smallest currency unit' },
-        currency: { type: 'string', description: 'ISO 4217 currency code' },
-      },
-      required: action === 'create' ? ['amount', 'currency'] : [`${resource}_id`],
-    };
-    tools.push({ name, description, inputSchema });
-    i++;
-  }
-  return tools;
-}
+/** Owner (budget key) of the bench's session handles; no roles are configured. */
+const BENCH_OWNER = 'perf-bench';
 
 const QUERIES = [
   'create a new customer record',
@@ -170,24 +139,24 @@ async function waitFor(predicate: () => boolean, timeoutMs: number, label: strin
   return performance.now() - start;
 }
 
-async function timeSearch(engine: MCPackEngine, query: string, sessionId: string): Promise<number> {
+async function timeSearch(engine: MCPackEngine, query: string, sessionHandle: string): Promise<number> {
   const start = performance.now();
-  await Promise.resolve(engine.handleSearchTools({ query, limit: 5 }, sessionId));
+  await Promise.resolve(
+    engine.searchTools({ query, limit: 5, session_handle: sessionHandle }, { role: undefined, owner: BENCH_OWNER }),
+  );
   return performance.now() - start;
 }
 
-async function runSearchSweep(
-  engine: MCPackEngine,
-  sessionId: string,
-  iterations: number,
-): Promise<number[]> {
+/** One sweep under one session handle per engine (the v1.1 sweep used one session). */
+async function runSearchSweep(engine: MCPackEngine, iterations: number): Promise<number[]> {
+  const sessionHandle = engine.mintSessionHandle(BENCH_OWNER);
   // Warm-up — first 10 calls discarded to avoid cold-cache noise
   for (let i = 0; i < 10; i++) {
-    await timeSearch(engine, QUERIES[i % QUERIES.length]!, sessionId);
+    await timeSearch(engine, QUERIES[i % QUERIES.length]!, sessionHandle);
   }
   const samples: number[] = [];
   for (let i = 0; i < iterations; i++) {
-    const t = await timeSearch(engine, QUERIES[i % QUERIES.length]!, sessionId);
+    const t = await timeSearch(engine, QUERIES[i % QUERIES.length]!, sessionHandle);
     samples.push(t);
   }
   return samples;
@@ -195,26 +164,38 @@ async function runSearchSweep(
 
 /**
  * tools/list no-regression microbench (REQ-v11-tools-list-no-regression).
- * Measures handleToolsList() latency; this is the cold-path that v1.0
- * already returns the same {tools:[search_tools]} response for, regardless
- * of whether `embeddings` is configured. The phase-7-locked invariant is
- * "handleToolsList never blocks on the in-flight semantic build" — the
- * microbench proves this empirically by:
+ * Measures building the tools/list answer: exactly what the gate's
+ * tools/list handler returns, `{ tools: toSdkTools(gate.listTools()) }`
+ * (search_tools and call_tool), the same whether or not `embeddings` is
+ * configured. The phase-7-locked invariant is "tools/list never blocks on
+ * the in-flight semantic build" — the microbench proves this empirically by:
  *   (a) measuring with embeddings unset (v1.0 path).
  *   (b) measuring with embeddings configured BEFORE the index resolves
  *       (i.e. immediately after the constructor returns; build still in
  *       flight). Median latency delta must be within the noise floor.
+ * (v1.1 timed the engine's own tools/list method, which v2 removes; 17-15.)
  */
-function timeToolsList(engine: MCPackEngine): number {
+function listGate(engine: MCPackEngine, toolNames: readonly string[]): Gate {
+  return createGate({
+    engine,
+    roles: undefined,
+    roleOf: () => undefined,
+    backend: { call: async () => ({ content: [] }) },
+    toolNames: new Set(toolNames),
+    serverInfo: { name: 'perf-bench', version: '0' },
+  });
+}
+
+function timeToolsList(gate: Gate): number {
   const start = performance.now();
-  engine.handleToolsList();
+  void { tools: toSdkTools(gate.listTools()) };
   return performance.now() - start;
 }
 
-function runToolsListSweep(engine: MCPackEngine, iterations: number): number[] {
-  for (let i = 0; i < 10; i++) timeToolsList(engine);
+function runToolsListSweep(gate: Gate, iterations: number): number[] {
+  for (let i = 0; i < 10; i++) timeToolsList(gate);
   const samples: number[] = [];
-  for (let i = 0; i < iterations; i++) samples.push(timeToolsList(engine));
+  for (let i = 0; i < iterations; i++) samples.push(timeToolsList(gate));
   return samples;
 }
 
@@ -246,12 +227,13 @@ async function main(): Promise<void> {
 
   // tools/list no-regression microbench — keyword-only baseline
   console.log(`Running ${TOOLS_LIST_ITERATIONS} tools/list calls (keyword baseline)...`);
-  const toolsListKeywordSamples = runToolsListSweep(keywordEngine, TOOLS_LIST_ITERATIONS);
+  const toolNames = tools.map((t) => t.name);
+  const toolsListKeywordSamples = runToolsListSweep(listGate(keywordEngine, toolNames), TOOLS_LIST_ITERATIONS);
   const toolsListKeywordMedian = computeMedian(toolsListKeywordSamples);
   console.log(`  tools/list median (keyword): ${toolsListKeywordMedian.toFixed(3)}ms`);
 
   console.log(`Running ${SEARCH_ITERATIONS} search calls (warm cache)...`);
-  const keywordSamples = await runSearchSweep(keywordEngine, 'perf-keyword', SEARCH_ITERATIONS);
+  const keywordSamples = await runSearchSweep(keywordEngine, SEARCH_ITERATIONS);
   const keywordP99 = computePercentile(keywordSamples, 99);
   const keywordMedian = computeMedian(keywordSamples);
   console.log(`  median: ${keywordMedian.toFixed(3)}ms, p99: ${keywordP99.toFixed(3)}ms`);
@@ -266,11 +248,11 @@ async function main(): Promise<void> {
   const hybridEngine = new MCPackEngine(tools, { embeddings: { provider } });
 
   // tools/list no-regression microbench — hybrid path WHILE INDEX BUILD IS
-  // IN FLIGHT. Phase 7's locked invariant: handleToolsList returns the
-  // search_tools synthetic response synchronously regardless of build
-  // state. Capture this immediately after the constructor returns.
+  // IN FLIGHT. Phase 7's locked invariant: the tools/list answer is built
+  // synchronously regardless of build state. Capture this immediately after
+  // the constructor returns.
   console.log(`Running ${TOOLS_LIST_ITERATIONS} tools/list calls (hybrid, build in-flight)...`);
-  const toolsListHybridSamples = runToolsListSweep(hybridEngine, TOOLS_LIST_ITERATIONS);
+  const toolsListHybridSamples = runToolsListSweep(listGate(hybridEngine, toolNames), TOOLS_LIST_ITERATIONS);
   const toolsListHybridMedian = computeMedian(toolsListHybridSamples);
   console.log(`  tools/list median (hybrid):  ${toolsListHybridMedian.toFixed(3)}ms`);
   const toolsListDelta = toolsListHybridMedian - toolsListKeywordMedian;
@@ -286,7 +268,7 @@ async function main(): Promise<void> {
   console.log(`  index_build_ms (wall-clock):    ${wallBuildMs.toFixed(1)}`);
 
   console.log(`Running ${SEARCH_ITERATIONS} hybrid search calls (warm cache)...`);
-  const hybridSamples = await runSearchSweep(hybridEngine, 'perf-hybrid', SEARCH_ITERATIONS);
+  const hybridSamples = await runSearchSweep(hybridEngine, SEARCH_ITERATIONS);
   const hybridP99 = computePercentile(hybridSamples, 99);
   const hybridMedian = computeMedian(hybridSamples);
   console.log(`  median: ${hybridMedian.toFixed(3)}ms, p99: ${hybridP99.toFixed(3)}ms`);
@@ -345,7 +327,7 @@ async function main(): Promise<void> {
       'p99 measured over 100 warm-cache search_tools calls (10-call warm-up discarded). ' +
       'tools/list no-regression: 100 calls each side; hybrid path measured ' +
       'BEFORE the semantic build resolves to verify Phase 7 invariant ' +
-      '(handleToolsList never blocks on in-flight build). ' +
+      '(the tools/list answer never blocks on the in-flight build). ' +
       'First run downloads ~90MB MiniLM model to @huggingface/transformers cache; ' +
       'subsequent runs are warm.',
   };

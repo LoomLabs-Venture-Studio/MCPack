@@ -1,18 +1,18 @@
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type {
   EmbeddingProvider,
   MCPackConfig,
+  ToolDefinition,
   ToolIndexEntry,
   ToolCallResult,
+  SearchContext,
   SearchToolResponse,
   SearchResult,
-  Session,
   AnalyticsOptions,
   AnalyticsSnapshot,
 } from './types.js';
 import { buildIndex } from './index-builder.js';
 import { scoreAndRank, keywordScoreForEntry } from './search.js';
-import { SessionRegistry, STDIO_SESSION_ID } from './session.js';
+import { HandleStore, SESSION_HANDLE_PREFIX } from './handles.js';
 import { resolveRoleAccess } from './roles.js';
 import { AnalyticsStore } from './analytics-store.js';
 import { buildIndexingString } from './semantic-index-builder.js';
@@ -22,17 +22,156 @@ import {
   combineHybrid,
 } from './hybrid-scoring.js';
 
+// ─── search_tools arguments ─────────────────────────────────────────────────
+
+/**
+ * The one error text for `search_tools` arguments that break its contract:
+ * an unknown key, a wrong type, a query out of bounds, a bad `tools` list,
+ * both `query` and `tools`, or neither (D-17-25, fixes P-12's `search_tools`
+ * part). Fixed: it echoes nothing the caller sent.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export const SEARCH_ARGS_ERROR =
+  'search_tools: invalid arguments. Pass "query" (a string of 1 to 1024 characters) or "tools" ' +
+  '(a list of tool names whose full schemas to fetch again), not both. Optional: "limit" (a number), ' +
+  '"detail" ("names", "descriptions" or "full"; only with "query") and "session_handle" ("new" or a ' +
+  'handle from an earlier response). No other arguments are accepted.';
+
+const MAX_QUERY_LENGTH = 1024;
+const DEFAULT_LIMIT = 5;
+const DEFAULT_MAX_RESULTS = 10;
+/** The `session_handle` value that asks for a fresh session handle. */
+const NEW_SESSION_HANDLE = 'new';
+const SEARCH_ARG_NAMES: ReadonlySet<string> = new Set(['query', 'limit', 'detail', 'session_handle', 'tools']);
+
+/** How much `search_tools` returns per tool. */
+type DetailLevel = 'names' | 'descriptions' | 'full';
+
+/** Validated `search_tools` arguments: a ranked query or an explicit re-fetch by name. */
+type SearchArgs =
+  | {
+      readonly kind: 'query';
+      readonly query: string;
+      readonly limit: number;
+      readonly detail: DetailLevel;
+      readonly sessionHandle: string | undefined;
+    }
+  | {
+      readonly kind: 'refetch';
+      readonly names: readonly string[];
+      readonly sessionHandle: string | undefined;
+    };
+
+/** Names of the tools whose schemas were delivered in full under one session. */
+interface DeliveredSchemas {
+  has(name: string): boolean;
+  add(name: string): unknown;
+}
+
+/** A resolved session handle and its delivered-schema set. */
+interface HandleSession {
+  readonly handle: string;
+  readonly delivered: Set<string>;
+}
+
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 function errorResult(message: string): ToolCallResult {
   return { content: [{ type: 'text', text: message }], isError: true };
 }
 
+function jsonResult(response: SearchToolResponse): ToolCallResult {
+  return { content: [{ type: 'text', text: JSON.stringify(response) }] };
+}
+
+/**
+ * The client's limit (default 5) rounded down and clamped to [1, maxResults].
+ * Unclamped, a negative limit sliced from the end of the ranked list and
+ * returned more than maxResults schemas. A non-number or NaN counts as not
+ * given (the v1.1 rule; the v2 path refuses both before getting here).
+ */
+function clampLimit(value: unknown, maxResults: number): number {
+  const requested = typeof value === 'number' && !Number.isNaN(value) ? Math.floor(value) : DEFAULT_LIMIT;
+  return Math.min(Math.max(requested, 1), maxResults);
+}
+
+/** Freeze `value` and every object inside it. */
+function deepFreeze<T extends object>(value: T): T {
+  for (const key of Reflect.ownKeys(value)) {
+    const child: unknown = (value as Record<PropertyKey, unknown>)[key];
+    if (typeof child === 'object' && child !== null) deepFreeze(child);
+  }
+  Object.freeze(value);
+  return value;
+}
+
+/** Run `next` on a value now, or once it resolves. Keeps the no-vectors path synchronous. */
+function whenReady<T, R>(value: T | Promise<T>, next: (ready: T) => R): R | Promise<R> {
+  return value instanceof Promise ? value.then(next) : next(value);
+}
+
+/**
+ * Validate `search_tools` arguments strictly. Every own key must be a known
+ * argument held as an own, enumerable data property: a symbol key, an
+ * accessor or a non-enumerable property refuses the arguments, even for a
+ * known name (17-07 decision 9; QA W4-L2). A polluted `Object.prototype`
+ * contributes nothing. Returns `undefined` for anything outside the contract.
+ */
+function parseSearchArgs(args: unknown, maxResults: number): SearchArgs | undefined {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) return undefined;
+  const values = new Map<string, unknown>();
+  for (const key of Reflect.ownKeys(args)) {
+    if (typeof key !== 'string' || !SEARCH_ARG_NAMES.has(key)) return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(args, key)!;
+    if (!('value' in descriptor) || descriptor.enumerable !== true) return undefined;
+    values.set(key, descriptor.value);
+  }
+  const query = values.get('query');
+  const limit = values.get('limit');
+  const detail = values.get('detail');
+  const sessionHandle = values.get('session_handle');
+  const tools = values.get('tools');
+
+  if (sessionHandle !== undefined && typeof sessionHandle !== 'string') return undefined;
+  if (limit !== undefined && (typeof limit !== 'number' || Number.isNaN(limit))) return undefined;
+  if (detail !== undefined && detail !== 'names' && detail !== 'descriptions' && detail !== 'full') return undefined;
+
+  if (tools !== undefined) {
+    // A re-fetch always returns full schemas, so it takes no query and no lighter detail level.
+    if (query !== undefined || (detail !== undefined && detail !== 'full')) return undefined;
+    const names = parseToolNames(tools, maxResults);
+    return names === undefined ? undefined : { kind: 'refetch', names, sessionHandle };
+  }
+  if (typeof query !== 'string' || query.length === 0 || query.length > MAX_QUERY_LENGTH) return undefined;
+  return {
+    kind: 'query',
+    query,
+    limit: clampLimit(limit, maxResults),
+    detail: detail ?? 'full',
+    sessionHandle,
+  };
+}
+
+/** A non-empty array of at most `maxResults` strings, duplicates dropped; else `undefined`. */
+function parseToolNames(value: unknown, maxResults: number): string[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > maxResults) return undefined;
+  const names: string[] = [];
+  for (let i = 0; i < value.length; i++) {
+    if (!Object.hasOwn(value, i)) return undefined;
+    const name: unknown = value[i];
+    if (typeof name !== 'string') return undefined;
+    if (!names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
 // ─── MCPackEngine ───────────────────────────────────────────────────────────
 
 /**
- * Core engine that composes all four leaf modules (index-builder, search,
- * session, roles) into a single integration point.
+ * Core engine that composes the leaf modules (index-builder, search, roles,
+ * the handle store) into a single integration point. Transport-agnostic: the
+ * gate supplies the caller's role and budget key with each call.
  *
  * Internal to the package -- not exported from src/index.ts.
  * Used by both wrap mode (Phase 2) and build mode (Phase 3).
@@ -40,8 +179,16 @@ function errorResult(message: string): ToolCallResult {
 export class MCPackEngine {
   private readonly config: MCPackConfig;
   private readonly index: ToolIndexEntry[];
-  private readonly sessions: SessionRegistry;
-  private readonly searchToolDefinition: Tool;
+  /** v2 session handles (`ses_`), bound to the caller's budget key; each holds its delivered-schema set. */
+  private readonly handles: HandleStore<Set<string>>;
+  /**
+   * The v2 `search_tools` definition: `query` or `tools`, plus `limit`,
+   * `detail` and `session_handle`; no other arguments (`additionalProperties:
+   * false`). Frozen.
+   *
+   * @since v2.0 (Phase 17)
+   */
+  public readonly searchToolDefinition: ToolDefinition;
   // ─── Phase 9: analytics state (additive — bounded in-memory event log) ───
   /**
    * In-memory analytics store capturing search/call/denial/miss events.
@@ -61,31 +208,55 @@ export class MCPackEngine {
   /** Set to true after the first query-embedding-failure warning is logged. Prevents log-spam if the provider is consistently broken (DEC-v11-08-04 — warn once per engine instance for the whole process lifetime). */
   private hasWarnedQueryEmbeddingFailure: boolean = false;
 
-  constructor(tools: Tool[], config: MCPackConfig) {
+  constructor(tools: readonly ToolDefinition[], config: MCPackConfig) {
     this.config = config;
     this.index = buildIndex(tools);
-    this.sessions = new SessionRegistry(config.session);
+    this.handles = new HandleStore<Set<string>>({
+      prefix: SESSION_HANDLE_PREFIX,
+      ttlMs: config.session?.ttl,
+    });
     this.analytics = new AnalyticsStore();
-    this.searchToolDefinition = {
+    const maxResults = this.maxResults();
+    this.searchToolDefinition = deepFreeze<ToolDefinition>({
       name: 'search_tools',
       description:
-        'Search available tools by capability. Returns matching tool schemas ranked by relevance. Call this to discover what tools are available before attempting any operation.',
+        'Search available tools by capability. Returns matching tool schemas ranked by relevance. Call this to discover what tools are available before attempting any operation. Pass query, or tools to re-fetch full schemas.',
       inputSchema: {
         type: 'object',
         properties: {
           query: {
             type: 'string',
             description: 'Natural language description of what you want to do',
+            minLength: 1,
+            maxLength: MAX_QUERY_LENGTH,
           },
           limit: {
             type: 'number',
             description: 'Maximum number of results to return',
           },
+          detail: {
+            type: 'string',
+            enum: ['names', 'descriptions', 'full'],
+            description:
+              "What to return for each tool: 'names', 'descriptions' (names and descriptions) or 'full' schemas (the default).",
+          },
+          session_handle: {
+            type: 'string',
+            description:
+              "Optional. Pass 'new' to start a session, then the session_handle from the response on later calls: schemas already delivered under it come back as {loaded: true} instead of in full.",
+          },
+          tools: {
+            type: 'array',
+            items: { type: 'string' },
+            minItems: 1,
+            maxItems: maxResults,
+            description:
+              'Tool names whose full schemas to fetch again, for example after {loaded: true}. Use instead of query.',
+          },
         },
-        required: ['query'],
+        additionalProperties: false,
       },
-    };
-
+    });
     // ─── Phase 7: kick off semantic index build if configured ───
     // CRITICAL: do NOT await — constructor MUST return synchronously per
     // REQ-v11-tools-list-no-regression and REQ-v11-public-api-lock.
@@ -102,13 +273,6 @@ export class MCPackEngine {
         console.warn(`MCPack: semantic index build failed: ${message}`);
       });
     }
-  }
-
-  /**
-   * Returns the tools/list response containing exactly one tool: search_tools.
-   */
-  handleToolsList(): { tools: Tool[] } {
-    return { tools: [this.searchToolDefinition] };
   }
 
   /**
@@ -159,131 +323,134 @@ export class MCPackEngine {
   }
 
   /**
-   * Handle a search_tools invocation.
+   * Handle a v2 `search_tools` call for the caller described by `ctx`.
    *
-   * Validates args, resolves session and role, ranks the tool surface
-   * (hybrid scoring when vectors are available; v1.0 keyword scoring otherwise,
-   * with role-filter applied AFTER ranking per REQ-v11-role-filter-after-rank),
-   * and returns results with session-gated schema delivery.
+   * 1. Validate `args` strictly; anything outside the contract gets one
+   *    `isError` result with the fixed text {@link SEARCH_ARGS_ERROR}, before
+   *    any state is touched.
+   * 2. Role from `ctx.role` only, never the configured default role.
+   * 3. Session handle: `session_handle`, else `ctx.implicitHandle`, else none.
+   *    No handle means full schemas and no per-caller state (D-17-24). A
+   *    handle is looked up for `ctx.owner`; an unknown, expired or foreign
+   *    handle is answered exactly like `'new'`: a fresh handle (IH-2).
+   * 4. `query`: the v1.1 ranking (rank, then filter by role) and the v1.1
+   *    `search`/`miss` analytics events; results at the requested detail level.
+   *    Only `detail: 'full'` marks schemas delivered under the handle.
+   *    `tools`: full schemas of the role-visible names among those asked for;
+   *    hidden and unknown names are both left out (IH-7). No analytics event.
    *
-   * Return type is union `ToolCallResult | Promise<ToolCallResult>`:
-   *   - SYNC return when `hasVectors()` is false (no embeddings, build pending,
-   *     build failed, or empty no-op) — preserves byte-identical v1.0 sync
-   *     contract for callers that destructure `result.content[0].text` directly.
-   *     Required by Gate 4 (baseline test files byte-identical).
-   *   - ASYNC return (Promise) when `hasVectors()` is true — needed because
-   *     `embedQuery` is async. Callers in wrap.ts and build.ts already invoke
-   *     this from inside async arrows, so awaiting the Promise is transparent.
+   * Synchronous unless semantic vectors are available (the v1.1 rule).
    *
-   * @since v1.0 — extended to optionally-async in v1.1 Phase 8 (REQ-v11-semantic-query-path).
+   * @since v2.0 (Phase 17)
    */
-  handleSearchTools(
-    args: Record<string, unknown>,
-    sessionId: string | undefined,
-  ): ToolCallResult | Promise<ToolCallResult> {
-    // 1. Validate query parameter (UNCHANGED from v1.0)
-    if (!args.query || typeof args.query !== 'string') {
-      return errorResult('search_tools requires a "query" string parameter');
-    }
+  searchTools(args: unknown, ctx: SearchContext): ToolCallResult | Promise<ToolCallResult> {
+    const parsed = parseSearchArgs(args, this.maxResults());
+    if (parsed === undefined) return errorResult(SEARCH_ARGS_ERROR);
 
-    // 2. Resolve session (UNCHANGED from v1.0)
-    const sid = sessionId ?? STDIO_SESSION_ID;
-    const role = this.config.defaultRole;
-    const session = this.sessions.getOrCreate(sid, role ?? '');
+    const role = ctx.role;
+    const session = this.resolveSession(parsed.sessionHandle ?? ctx.implicitHandle, ctx.owner);
+    if (parsed.kind === 'refetch') return this.refetchSchemas(parsed.names, role, session);
 
-    // 3. Compute limit: the client's value (default 5), rounded down and
-    // clamped to [1, maxResults]. Unclamped, a negative limit sliced from the
-    // end of the ranked list and returned more than maxResults schemas.
-    const maxResults = this.config.index?.maxResults ?? 10;
-    const requested =
-      typeof args.limit === 'number' && !Number.isNaN(args.limit)
-        ? Math.floor(args.limit)
-        : 5;
-    const limit = Math.min(Math.max(requested, 1), maxResults);
-
-    // 4. NEW (Phase 8): route to hybrid path or keyword-with-role-after-rank fallback
-    if (this.hasVectors()) {
-      // Async hybrid path — embedQuery is async; return a Promise.
-      return this.runHybridQuery(args.query, role, limit, session);
-    }
-
-    // No vectors: v1.0 keyword path with role-filter-after-rank pivot
-    // (Wave 0 empirical check verified byte-identical observable behavior to v1.0).
-    // SYNC return — preserves Gate 4 baseline test compatibility (no `await` needed).
-    const matches = this.scoreAndRankKeywordWithRoleAfter(args.query, role, limit);
-    return this.buildSearchResponse(args.query, matches, role, session);
+    const { query, limit, detail } = parsed;
+    return whenReady(this.rankQuery(query, role, limit), (matches) => {
+      const results = this.deliverResults(matches, detail, session?.delivered);
+      this.recordSearch(query, role, results);
+      return this.searchResponse(results, this.countAllowed(role), session);
+    });
   }
 
   /**
-   * Async wrapper for the hybrid query path. Awaits `embedQuery`, then either
+   * Mint a session handle for `owner` (the principal's budget key). stdio's
+   * serveStdio mints the implicit per-connection session with
+   * `{ pinned: true }` and releases it when the connection closes.
+   *
+   * @since v2.0 (Phase 17)
+   */
+  mintSessionHandle(owner: string, opts?: { readonly pinned?: boolean }): string {
+    return this.handles.mint(owner, new Set<string>(), opts);
+  }
+
+  /**
+   * Release a session handle, pinned or not. Unknown handles are ignored.
+   *
+   * @since v2.0 (Phase 17)
+   */
+  releaseSessionHandle(handle: string): void {
+    this.handles.delete(handle);
+  }
+
+  /**
+   * Rank the tool surface for `query` and keep the first `limit` tools the
+   * role may see. Hybrid scoring when vectors are available (asynchronous,
+   * because `embedQuery` is); the v1.0 keyword path otherwise (synchronous).
+   * Both paths filter by role after ranking (REQ-v11-role-filter-after-rank).
+   *
+   * @since v1.1 (Phase 8)
+   */
+  private rankQuery(
+    query: string,
+    role: string | undefined,
+    limit: number,
+  ): ToolIndexEntry[] | Promise<ToolIndexEntry[]> {
+    if (this.hasVectors()) return this.rankHybrid(query, role, limit);
+    return this.scoreAndRankKeywordWithRoleAfter(query, role, limit);
+  }
+
+  /**
+   * Async half of the hybrid query path. Awaits `embedQuery`, then either
    * runs the hybrid scoring path (when query embedding succeeds) or falls
    * through to the keyword path (when query embedding fails — warn already
    * logged at most once by embedQuery).
    *
-   * Internal helper extracted from `handleSearchTools` so the public method
-   * can return synchronously when `hasVectors()` is false (Gate 4 baseline
-   * compatibility) and asynchronously when it's true.
-   *
-   * @internal Phase 8 — only invoked from `handleSearchTools` when `hasVectors()` returns true.
+   * @internal Phase 8 — only invoked from `rankQuery` when `hasVectors()` returns true.
    * @since v1.1 (Phase 8)
    */
-  private async runHybridQuery(
+  private async rankHybrid(
     query: string,
     role: string | undefined,
     limit: number,
-    session: Session,
-  ): Promise<ToolCallResult> {
+  ): Promise<ToolIndexEntry[]> {
     const queryVec = await this.embedQuery(query);
-    let matches: ToolIndexEntry[];
     if (queryVec !== null) {
       // Hybrid path: rank-then-filter against full surface (REQ-v11-hybrid-ranking).
-      matches = this.scoreAndRankHybrid(query, queryVec, role, limit);
-    } else {
-      // Query embedding failed — fall through to keyword (warn already logged at most once by embedQuery).
-      matches = this.scoreAndRankKeywordWithRoleAfter(query, role, limit);
+      return this.scoreAndRankHybrid(query, queryVec, role, limit);
     }
-    return this.buildSearchResponse(query, matches, role, session);
+    // Query embedding failed — fall through to keyword (warn already logged at most once by embedQuery).
+    return this.scoreAndRankKeywordWithRoleAfter(query, role, limit);
   }
 
   /**
-   * Build the final search-tools response from a matches list.
+   * Turn ranked matches into results at `detail`. At `'full'` with a
+   * delivered set, a tool already delivered comes back as `{ name, loaded:
+   * true }` and every other tool is returned in full and marked delivered;
+   * without a set, every tool is returned in full. `'names'` and
+   * `'descriptions'` never mark anything delivered (IH-5).
    *
-   * Encapsulates the session-loadedTools mutation block + queryLog push +
-   * response envelope construction so both sync and async paths in
-   * handleSearchTools share identical mutation semantics. The block is
-   * byte-identical to v1.0 (REQ-v11-session-invariants + Pitfall 7
-   * carry-forward — same has/add ordering on session.loadedTools, same
-   * map iteration, no buffering).
-   *
-   * @internal Phase 8 — extracted from handleSearchTools without changing observable behavior.
-   * @since v1.1 (Phase 8)
+   * The `'full'` branch keeps v1.0's has/add order on the set (Pitfall 7
+   * carry-forward).
    */
-  private buildSearchResponse(
-    query: string,
+  private deliverResults(
     matches: ToolIndexEntry[],
-    role: string | undefined,
-    session: Session,
-  ): ToolCallResult {
-    // 5. Build session-gated SearchResult[] (UNCHANGED from v1.0 — Pitfall 7 carry-forward demands byte-identical mutation order)
-    const results: SearchResult[] = matches.map((entry) => {
-      const loaded = session.loadedTools.has(entry.name);
-      if (!loaded) session.loadedTools.add(entry.name);
-      return loaded
-        ? { name: entry.name, loaded: true }
-        : { name: entry.name, loaded: false, schema: entry.schema };
+    detail: DetailLevel,
+    delivered: DeliveredSchemas | undefined,
+  ): SearchResult[] {
+    return matches.map((entry): SearchResult => {
+      if (detail === 'names') return { name: entry.name };
+      if (detail === 'descriptions') return { name: entry.name, description: entry.description };
+      if (delivered !== undefined) {
+        if (delivered.has(entry.name)) return { name: entry.name, loaded: true };
+        delivered.add(entry.name);
+      }
+      return { name: entry.name, loaded: false, schema: entry.schema };
     });
+  }
 
-    // 6. Log query to session (UNCHANGED from v1.0)
-    session.queryLog.push({
-      query,
-      results: results.map((r) => r.name),
-      timestamp: Date.now(),
-    });
-
-    // Phase 9: emit `search` event AFTER queryLog.push but BEFORE response build.
-    // Both sync (no-vectors) and async (hybrid) paths funnel through this method,
-    // so emission is exactly once per search_tools invocation.
-    // `miss` event is a subset signal — emitted at the SAME site, conditional on empty matches.
+  /**
+   * Emit the `search` event for one ranked query, and the `miss` event at the
+   * same site when nothing matched (Phase 9, unchanged). Exactly once per
+   * ranked `search_tools` call on either path.
+   */
+  private recordSearch(query: string, role: string | undefined, results: SearchResult[]): void {
     const analyticsTs = Date.now();
     this.analytics.record({
       type: 'search',
@@ -292,7 +459,7 @@ export class MCPackEngine {
       tools: results.map((r) => r.name),
       ts: analyticsTs,
     });
-    if (matches.length === 0) {
+    if (results.length === 0) {
       this.analytics.record({
         type: 'miss',
         query,
@@ -300,42 +467,88 @@ export class MCPackEngine {
         ts: analyticsTs,
       });
     }
+  }
 
-    // 7. Build response (UNCHANGED from v1.0 — total_available reflects role-allowed surface count per REQ-v11-session-invariants)
+  /** Number of tools `role` may see (`total_available`). */
+  private countAllowed(role: string | undefined): number {
+    return resolveRoleAccess(role, this.config.roles, this.index).length;
+  }
+
+  /**
+   * Resolve the session handle for one call. `undefined` (no handle asked
+   * for) creates no state. `'new'`, and any handle that is unknown, expired
+   * or another owner's, get a freshly minted handle; the three cases are
+   * indistinguishable to the caller (IH-2).
+   */
+  private resolveSession(requested: string | undefined, owner: string): HandleSession | undefined {
+    if (requested === undefined) return undefined;
+    if (requested !== NEW_SESSION_HANDLE) {
+      const delivered = this.handles.get(requested, owner);
+      if (delivered !== undefined) return { handle: requested, delivered };
+    }
+    const delivered = new Set<string>();
+    return { handle: this.handles.mint(owner, delivered), delivered };
+  }
+
+  /**
+   * Explicit re-fetch: full schemas for the role-visible tools among `names`,
+   * in the order asked, each marked delivered under the session handle.
+   * Hidden and unknown names are both left out, so their answers are
+   * identical (IH-7).
+   */
+  private refetchSchemas(
+    names: readonly string[],
+    role: string | undefined,
+    session: HandleSession | undefined,
+  ): ToolCallResult {
     const allowed = resolveRoleAccess(role, this.config.roles, this.index);
+    const visible = new Map<string, ToolIndexEntry>();
+    for (const entry of allowed) {
+      if (!visible.has(entry.name)) visible.set(entry.name, entry);
+    }
+    const results: SearchResult[] = [];
+    for (const name of names) {
+      const entry = visible.get(name);
+      if (entry === undefined) continue;
+      session?.delivered.add(name);
+      results.push({ name, loaded: false, schema: entry.schema });
+    }
+    return this.searchResponse(results, allowed.length, session);
+  }
+
+  /** The v2 response envelope; `session_handle` only when a handle is in use. */
+  private searchResponse(
+    results: SearchResult[],
+    totalAvailable: number,
+    session: HandleSession | undefined,
+  ): ToolCallResult {
     const response: SearchToolResponse = {
       tools: results,
-      total_available: allowed.length,
+      total_available: totalAvailable,
       showing: results.length,
-      session_id: session.id,
     };
+    if (session !== undefined) response.session_handle = session.handle;
+    return jsonResult(response);
+  }
 
-    return { content: [{ type: 'text', text: JSON.stringify(response) }] };
+  /** `config.index.maxResults`, default 10. */
+  private maxResults(): number {
+    return this.config.index?.maxResults ?? DEFAULT_MAX_RESULTS;
   }
 
   /**
-   * Stop the session registry timer and clear all sessions.
+   * Stop the handle timers and clear every session handle.
    */
   destroy(): void {
-    this.sessions.destroy();
+    this.handles.destroy();
   }
 
   /**
-   * Return current engine statistics.
+   * Return current engine statistics. `sessions` counts live session handles
+   * (minted and implicit stdio ones) and nothing else.
    */
   stats(): { sessions: number; tools: number } {
-    return { sessions: this.sessions.size, tools: this.index.length };
-  }
-
-  /**
-   * Mark a tool as loaded in the given session.
-   * Called by both wrap and build mode when tools/call is invoked directly.
-   */
-  markToolLoaded(toolName: string, sessionId: string | undefined): void {
-    const sid = sessionId ?? STDIO_SESSION_ID;
-    const role = this.config.defaultRole;
-    const session = this.sessions.getOrCreate(sid, role ?? '');
-    session.loadedTools.add(toolName);
+    return { sessions: this.handles.size, tools: this.index.length };
   }
 
   /**
@@ -376,7 +589,7 @@ export class MCPackEngine {
    *     One warning per engine instance for the whole process lifetime, NOT one per query.
    *   - Return null so the caller branches to keyword fallback without try/catch noise.
    *
-   * @internal Phase 8 — called from handleSearchTools when hasVectors() is true.
+   * @internal Phase 8 — called from rankHybrid when hasVectors() is true.
    * @since v1.1 (Phase 8)
    */
   private async embedQuery(query: string): Promise<Float32Array | null> {
@@ -420,7 +633,7 @@ export class MCPackEngine {
    * hybrid score descending, drop zero-score entries, apply role filter
    * (rank-then-filter pivot — REQ-v11-role-filter-after-rank), slice to limit.
    *
-   * Caller (handleSearchTools) only invokes this when hasVectors() returned true
+   * Caller (rankHybrid) only invokes this when hasVectors() returned true
    * AND embedQuery returned a non-null Float32Array. Inside this method,
    * this.semanticIndex is therefore non-null and non-empty by precondition.
    *
@@ -578,7 +791,7 @@ export class MCPackEngine {
    * @internal Phase 7 — Phase 8 consumes the resulting `semanticIndex` for cosine similarity.
    */
   private async buildSemanticIndex(
-    tools: Tool[],
+    tools: readonly ToolDefinition[],
     provider: EmbeddingProvider,
   ): Promise<void> {
     if (tools.length === 0) {

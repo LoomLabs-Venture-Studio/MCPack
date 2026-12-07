@@ -6,7 +6,7 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       include: ['src/**/*.ts'],
-      exclude: ['src/index.ts'],
+      exclude: ['src/index.ts', 'packages/**'],
       // CI floor: `npm run test:coverage` fails below 99% statement coverage.
       thresholds: {
         statements: 99,

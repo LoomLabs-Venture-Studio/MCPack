@@ -17,7 +17,7 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "build": "tsc",
@@ -28,14 +28,28 @@
     "harness": "npx tsx test/harness/stripe-harness.ts",
     "benchmark": "npx tsx test/harness/intent-benchmark.ts",
     "perf-bench": "npx tsx test/harness/perf-bench.ts",
+    "latency": "npx tsx test/harness/latency-v2.ts",
     "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "peerDependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0"
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@modelcontextprotocol/node": "^2.1.2",
+    "@modelcontextprotocol/server": "^2.4.0"
+  },
+  "peerDependenciesMeta": {
+    "@modelcontextprotocol/client": {
+      "optional": true
+    },
+    "@modelcontextprotocol/node": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@cfworker/json-schema": "^4.1.1",
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@modelcontextprotocol/node": "^2.1.2",
     "@modelcontextprotocol/sdk": "^1.27.1",
+    "@modelcontextprotocol/server": "^2.4.0",
     "@types/node": "^25.5.0",
     "@vitest/coverage-v8": "^4.1.0",
     "typescript": "~5.8.3",
