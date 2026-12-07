@@ -2052,6 +2052,33 @@ describe('fetch face: the same answers as the Node face', () => {
     expect(handlerCtx.http?.req?.bodyUsed).toBe(false);
   });
 
+  it('fetch face (17-15 F1): the forwarded Request has no body and no content-length, and the SDK still gets the parsed arguments', async () => {
+    const seen: Array<{ args: unknown; req: Request | undefined }> = [];
+    const h = await startEdge({
+      factory: () => {
+        const server = new Server({ name: 'args-server', version: '1.0.0' }, { capabilities: { tools: {} } });
+        server.setRequestHandler('tools/call', async (request, handlerCtx) => {
+          seen.push({ args: request.params.arguments, req: handlerCtx.http?.req });
+          return { content: [{ type: 'text' as const, text: 'ok' }] };
+        });
+        return server;
+      },
+    });
+    const args = { customer_id: 'cus_1', amount: 1001, nested: { list: [1, 'é', null, { deep: true }] } };
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'echo', arguments: args } });
+    const reply = await h.edge.fetch(fetchRequest({ headers: { 'content-length': String(Buffer.byteLength(body)) }, body }));
+
+    expect(reply.status).toBe(200);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.args).toEqual(args);
+    const forwarded = seen[0]!.req!;
+    expect(forwarded.method).toBe('POST');
+    expect(forwarded.body).toBeNull();
+    expect(forwarded.headers.get('content-length')).toBeNull();
+    expect(forwarded.headers.get('authorization')).toBeNull();
+    expect(forwarded.headers.get('content-type')).toBe('application/json');
+  });
+
   it('fetch face: a POST with no body at all gets 400 INVALID_REQUEST_BODY (never forwarded without parsedBody)', async () => {
     const h = await startEdge();
     const request = fetchRequest({ body: null });

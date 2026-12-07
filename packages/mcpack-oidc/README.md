@@ -75,6 +75,9 @@ const server = createMCPackServer({
 | `maxTokenBytes` | `16384` | 1 024 to 65 536 |
 | `allowInsecureLocalhost` | `false` | boolean. Allows `http:` issuers, key sets and audiences on `localhost`, `127.0.0.1` or `[::1]`. **For tests only.** |
 | `fetch`, `now` | global `fetch`, `Date.now` | functions; `now()` returns milliseconds |
+| `verifiedTokenCache` | on | `false` turns it off, or `{ maxEntries, maxTtlMs }` (see [Verified-token cache](#verified-token-cache)) |
+| `verifiedTokenCache.maxEntries` | `1024` | integer, 1 to 65 536 |
+| `verifiedTokenCache.maxTtlMs` | `300000` | integer, 1 000 to 3 600 000 |
 
 Unknown option names are refused, so a misspelled option can't be silently ignored.
 
@@ -111,6 +114,29 @@ Every token must pass all of these. Anything else is refused.
 - **Exact issuer match.** The `iss` claim must equal a configured issuer exactly, character for character. A trailing slash or a different letter case counts as another issuer.
 - **Time claims are numbers, checked with the clock skew.** `exp` is required, must be a number, and must not have passed. `nbf`, if present, must be a number and must not be in the future. A string `nbf` is refused, never skipped. `iat`, if present, must be a number and must not be in the future.
 - **Exactly one audience, and it must be the endpoint's own resource** (RFC 8707). `aud` must be one string, or an array with exactly one string. That string must be an absolute URL that the issuer's `audiences` list. A token naming several audiences is refused, even if one of them matches. A non-URL audience is refused as an invalid token, never with a raw `TypeError`.
+
+## Verified-token cache
+
+A client sends the same access token on every request until it expires, and checking its signature is the most expensive step. So each verifier remembers, for a short time, that a token's signature verified. It is on by default; `verifiedTokenCache: false` turns it off.
+
+**What is cached:** only the fact that a token's signature verified under one particular key. An entry is keyed by HMAC-SHA256 of the exact token, under a random 32-byte key drawn for each verifier, and holds that key and an expiry time. The token itself is never stored, and nothing else about it is kept. Verifiers share nothing.
+
+**What still runs on every request,** whether or not the token is in the cache:
+- the size cap and the strict token format;
+- the header (`alg`, `kid`, no `crit`, `typ`) and the exact issuer;
+- the key lookup in the issuer's current key set, which never serves a key past `maxKeyAgeMs`. A cached entry counts only if the key it names is the very key the key set serves for the token now;
+- `exp`, `nbf` and `iat` against the current clock with `clockSkewSeconds`, the audience rule and the claim types.
+
+So the cache skips only the public-key operation, and a token is never accepted that the same verifier would refuse with the cache off.
+
+**When an entry stops counting:**
+- at the token's `exp`, or `maxTtlMs` after it was added, whichever comes first;
+- when its key is no longer served for the token's `kid`: rotated, removed, or past `maxKeyAgeMs`. The token is then checked in full;
+- every key set fetch, successful or not, empties the cache.
+
+Only a token that passed every check is added. A refused token is never cached, so every refused token is checked in full each time.
+
+**Memory bound:** at most `maxEntries` entries (default 1 024; at most 65 536). When it is full, the oldest entry is dropped. An entry takes about 200 bytes, so the default holds about 200 KiB and the cap about 13 MiB.
 
 ## Errors and logging
 

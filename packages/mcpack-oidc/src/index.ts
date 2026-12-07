@@ -9,11 +9,12 @@
  * @since v2.0 (Phase 17)
  */
 import type { OAuthTokenVerifier } from '@modelcontextprotocol/server';
-import { verifyJws } from './jws.js';
+import { verifyJwsCached } from './jws.js';
 import type { IssuerVerifyConfig, JwsAlgorithm, JwsVerifyOptions } from './jws.js';
 import { JwksCache, isAllowedUrl } from './jwks.js';
 import { DiscoveryError, fetchIssuerMetadata } from './discovery.js';
 import type { IssuerMetadata } from './discovery.js';
+import { SIGNATURE_CACHE_BOUNDS, SignatureCache } from './signature-cache.js';
 
 export { checkKeyForAlg, verifyJws } from './jws.js';
 export type { IssuerVerifyConfig, JwsAlgorithm, JwsVerifyOptions } from './jws.js';
@@ -70,6 +71,14 @@ export interface OidcVerifierOptions {
   fetch?: typeof fetch;
   /** Milliseconds since the epoch. Default `Date.now`. */
   now?: () => number;
+  /**
+   * The verified-signature cache: on by default; `false` turns it off. It
+   * remembers only that a token's signature verified under one key, so a
+   * repeated token skips the public-key operation; every other check still
+   * runs on every call. `maxEntries`: default 1 024, 1 to 65 536. `maxTtlMs`:
+   * default 300 000, 1 000 to 3 600 000. See the README.
+   */
+  verifiedTokenCache?: { maxEntries?: number; maxTtlMs?: number } | false;
 }
 
 /**
@@ -123,8 +132,10 @@ const OPTION_KEYS: ReadonlySet<string> = new Set([
   'allowInsecureLocalhost',
   'fetch',
   'now',
+  'verifiedTokenCache',
   ...Object.keys(BOUNDS),
 ]);
+const CACHE_KEYS: ReadonlySet<string> = new Set(Object.keys(SIGNATURE_CACHE_BOUNDS));
 const ISSUER_KEYS: ReadonlySet<string> = new Set([
   'issuer',
   'audiences',
@@ -220,6 +231,27 @@ interface Settings {
   readonly allowInsecureLocalhost: boolean;
   readonly fetch: typeof fetch;
   readonly now: () => number;
+  /** `false` when the verified-signature cache is off. */
+  readonly verifiedTokenCache: { readonly maxEntries: number; readonly maxTtlMs: number } | false;
+}
+
+/** `verifiedTokenCache`: `false`, or an object with only known keys, each an integer within its bound. */
+function readCacheOptions(input: Record<string, unknown>): Settings['verifiedTokenCache'] {
+  const raw = own(input, 'verifiedTokenCache');
+  if (raw === false) return false;
+  if (raw !== undefined && !isObject(raw)) refuse('verifiedTokenCache', 'false or an object', raw);
+  const object = raw ?? {};
+  refuseUnknownKeys(object, CACHE_KEYS, 'verifiedTokenCache.');
+  const read = (name: keyof typeof SIGNATURE_CACHE_BOUNDS): number => {
+    const bound = SIGNATURE_CACHE_BOUNDS[name];
+    const value = own(object, name);
+    if (value === undefined) return bound.fallback;
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < bound.min || value > bound.max) {
+      refuse(`verifiedTokenCache.${name}`, `an integer from ${bound.min} to ${bound.max}`, value);
+    }
+    return value;
+  };
+  return Object.freeze({ maxEntries: read('maxEntries'), maxTtlMs: read('maxTtlMs') });
 }
 
 function readIssuer(raw: unknown, i: number, allowInsecureLocalhost: boolean, seen: Set<string>): IssuerSettings {
@@ -313,6 +345,7 @@ function readOptions(input: unknown): Settings {
     allowInsecureLocalhost,
     fetch: fetchImpl as typeof fetch,
     now: now as () => number,
+    verifiedTokenCache: readCacheOptions(input),
   });
 }
 
@@ -371,6 +404,9 @@ export async function createOidcVerifier(opts: OidcVerifierOptions): Promise<Oid
     }),
   );
 
+  // One verified-signature cache per verifier, cleared whenever any key set is fetched.
+  const signatures = settings.verifiedTokenCache === false ? undefined : new SignatureCache(settings.verifiedTokenCache);
+  const onKeysChanging = (): void => signatures?.clear();
   const caches = new Map<string, JwksCache>();
   const trusted = new Map<string, IssuerVerifyConfig>();
   const metadata: Array<readonly [string, OidcIssuerMetadata]> = [];
@@ -402,6 +438,7 @@ export async function createOidcVerifier(opts: OidcVerifierOptions): Promise<Oid
         allowInsecureLocalhost: settings.allowInsecureLocalhost,
         algorithms: settings.algorithms,
         issuer: config.issuer,
+        onKeysChanging,
       }),
     );
     trusted.set(config.issuer, config);
@@ -421,7 +458,7 @@ export async function createOidcVerifier(opts: OidcVerifierOptions): Promise<Oid
   });
 
   return Object.freeze({
-    verifyAccessToken: (token: string) => verifyJws(token, jwsOptions),
+    verifyAccessToken: (token: string) => verifyJwsCached(token, jwsOptions, signatures),
     metadata: new ReadonlyMetadataMap(metadata),
     fetchCounts: () => ({
       jwks: [...caches.values()].reduce((sum, cache) => sum + cache.fetchCount, 0),

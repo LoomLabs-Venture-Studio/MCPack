@@ -420,6 +420,27 @@ describe('backends: a result that is not a valid tool result becomes a fixed too
     expect(await backend.call('t', {}, ctx())).toEqual({ content: [{ type: 'text', text: 'plain' }] });
   });
 
+  it('O1 (build, 17-15 F4): only a string, null or undefined skips the schema check; every other value is still checked', async () => {
+    const call = async (value: unknown) => {
+      const { backend } = createBuildBackend([{ name: 't', inputSchema: { type: 'object' }, handler: () => value }]);
+      return backend.call('t', {}, ctx());
+    };
+    // Skipped: a single text block, valid by construction.
+    for (const text of ['', 'plain', 'é \uD800 lone surrogate']) {
+      expect(await call(text)).toEqual({ content: [{ type: 'text', text }] });
+    }
+    expect(await call(null)).toEqual({ content: [{ type: 'text', text: '' }] });
+    expect(await call(undefined)).toEqual({ content: [{ type: 'text', text: '' }] });
+    // Still checked: an invalid object result, and values whose JSON text is not a string.
+    expect(await call({ content: [{ type: 'text' }] })).toEqual(fixed('t'));
+    expect(await call({ content: [{ type: 'text', text: 1 }] })).toEqual(fixed('t'));
+    expect(await call(() => 1)).toEqual(fixed('t'));
+    expect(await call(Symbol('s'))).toEqual(fixed('t'));
+    // Still checked and valid: other values become their JSON text.
+    expect(await call(42)).toEqual({ content: [{ type: 'text', text: '42' }] });
+    expect(await call({ rows: [1] })).toEqual({ content: [{ type: 'text', text: '{"rows":[1]}' }] });
+  });
+
   it('O1 (build): through the gate and an SDK client, an invalid result arrives as a tool error, not a -32602 dump', async () => {
     const { backend, toolDefinitions } = createBuildBackend([
       { name: 'bad', inputSchema: { type: 'object' }, handler: () => ({ content: [{ type: 'text', CANARY_KEY: 1 }] }) },
