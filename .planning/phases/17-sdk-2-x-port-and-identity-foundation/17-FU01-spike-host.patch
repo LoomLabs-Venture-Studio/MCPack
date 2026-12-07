@@ -1,0 +1,19 @@
+diff --git a/.planning/phases/16-sdk2-identity-spike/spike/src/test-server.ts b/.planning/phases/16-sdk2-identity-spike/spike/src/test-server.ts
+index 4ea3f57..4cf9326 100644
+--- a/.planning/phases/16-sdk2-identity-spike/spike/src/test-server.ts
++++ b/.planning/phases/16-sdk2-identity-spike/spike/src/test-server.ts
+@@ -48,6 +48,7 @@ const { values } = parseArgs({ options: {
+   transport: { type: 'string', default: 'stdio' },
+   'run-dir': { type: 'string' },
+   port: { type: 'string', default: '3916' },
++  host: { type: 'string', default: '127.0.0.1' },
+   'admin-port': { type: 'string', default: '3917' },
+   'stdio-test-fixture': { type: 'boolean', default: false },
+   'hold-mode': { type: 'string', default: 'poll' },
+@@ -197,5 +198,5 @@ if (values.transport === 'stdio') {
+     log({ event: 'http', httpMethod: req.method, path: req.url, tokenExp: req.auth?.expiresAt ?? null, mcpProtocolVersionHeader: req.headers['mcp-protocol-version'] ?? null, mcpSessionIdHeader: req.headers['mcp-session-id'] ?? null, rpc: msgs.map((m: any) => ({ method: m.method ?? null, id: m.id ?? null, envelopeVersion: m.params?._meta?.['io.modelcontextprotocol/protocolVersion'] ?? null })) });
+     node(req, res, parsed);
+   });
+-  http.listen(Number(values.port), '127.0.0.1', () => console.error(`MCPack Phase 16 test server on http://127.0.0.1:${values.port}/mcp (run dir ${runDir})`));
++  http.listen(Number(values.port), values.host, () => console.error(`MCPack Phase 16 test server on http://${values.host}:${values.port}/mcp (run dir ${runDir})`));
+ }
