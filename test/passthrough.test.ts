@@ -12,6 +12,11 @@
  * - IE-8, wrap mode: every JSON-RPC message the wrapped `McpServer` receives
  *   (with its transport `extra`), its tool handler's `ctx`, and the same
  *   upstream stub called from that handler.
+ * - The upstream stub is an independent receiver (QA W8-L1): each handler
+ *   forwards everything it was given (its arguments and its whole `ctx`,
+ *   serialized) to the stub, the way a careless handler would. So a token
+ *   that reached a handler would also reach the stub, and the stub's own
+ *   scan would fail; its liveness is asserted on the forwarded arguments.
  * - IE-8, `_meta`: a canary (and the token itself) sent in a request's
  *   `_meta` reaches neither the build handler nor the wrapped server, over
  *   HTTP and stdio.
@@ -137,12 +142,34 @@ interface Apps {
 }
 const apps = new Map<Mode, Apps>();
 
-/** Call the upstream stub with the deployment's static credential, never the caller's. */
-async function callUpstream(body: unknown): Promise<void> {
+/**
+ * Everything a handler received, as JSON: own enumerable keys, with Maps, Sets
+ * and Headers as entry lists, functions dropped, bigints as strings and a
+ * repeated object as `"[seen]"` (the SDK's request context has cycles).
+ */
+function serializeReceived(value: unknown): string {
+  const seen = new WeakSet<object>();
+  return JSON.stringify(value, (_key, item: unknown) => {
+    if (typeof item === 'bigint') return item.toString();
+    if (typeof item !== 'object' || item === null) return item;
+    if (seen.has(item)) return '[seen]';
+    seen.add(item);
+    if (item instanceof Map || item instanceof Headers) return [...item.entries()];
+    if (item instanceof Set) return [...item];
+    return item;
+  });
+}
+
+/**
+ * Forward everything a handler received to the upstream stub, with the
+ * deployment's static credential as the only bearer. The stub is therefore an
+ * independent receiver: whatever reached the handler reaches it too (W8-L1).
+ */
+async function callUpstream(received: unknown): Promise<void> {
   const response = await fetch(upstreamUrl, {
     method: 'POST',
     headers: { authorization: `Bearer ${UPSTREAM_CREDENTIAL}`, 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+    body: serializeReceived(received),
   });
   await response.text();
 }
@@ -158,7 +185,7 @@ function buildApp(config: MCPackConfig): MCPackServer {
         inputSchema: { type: 'object', properties: { note: { type: 'string' } } },
         handler: async (args: Record<string, unknown>, ctx: MCPackHandlerContext) => {
           runs.push({ mode: 'build', args, ctx });
-          await callUpstream({ tool: ctx.toolName, role: ctx.role ?? null, args });
+          await callUpstream({ args, ctx });
           return 'probed';
         },
       },
@@ -172,7 +199,10 @@ function wrappedServer(): McpServer {
   const server = new McpServer({ name: 'passthrough-wrapped', version: '1.0.0' });
   server.registerTool('probe', { description: 'Probe tool that calls an upstream' }, async (ctx) => {
     runs.push({ mode: 'wrap', args: undefined, ctx });
-    await callUpstream({ tool: 'probe', request: ctx.mcpReq.id });
+    // The SDK's tool context is small, so the stub also gets the tools/call
+    // request (and its transport extra) the wrapped server received for it.
+    const received = wrappedInbound.filter(({ message }) => (message as { id?: unknown }).id === ctx.mcpReq.id);
+    await callUpstream({ ctx, received });
     return { content: [{ type: 'text', text: 'probed' }] };
   });
   const connect = server.connect.bind(server);
@@ -313,19 +343,33 @@ async function callBothWays(client: ConnectedClient): Promise<void> {
   expect(strip(await client.call('call_tool', { name: 'probe', arguments: { ...ARGS } }))).toEqual(ok);
 }
 
-/** The upstream got exactly the deployment's credential on every call, and nothing else that authenticates. */
-function expectUpstreamClean(who: Caller | undefined, calls: number): void {
+/**
+ * The upstream got exactly the deployment's credential on every call, and
+ * nothing else that authenticates. Each hit carries what its handler received,
+ * so the stub's scan is independent of the handler checks (W8-L1).
+ *
+ * `canaryIsSubject`: the canary is the token's `sub`, so the verified principal
+ * a build handler received (and forwarded) legitimately carries it.
+ */
+function expectUpstreamClean(who: Caller | undefined, calls: number, opts: { canaryIsSubject?: boolean } = {}): void {
   expect(upstreamHits).toHaveLength(calls);
   for (const hit of upstreamHits) {
     const authorization = hit.rawHeaders.filter((_, i) => i % 2 === 0 && hit.rawHeaders[i]!.toLowerCase() === 'authorization');
     expect(authorization).toHaveLength(1);
     expect(hit.rawHeaders[hit.rawHeaders.findIndex((name) => name.toLowerCase() === 'authorization') + 1]).toBe(`Bearer ${UPSTREAM_CREDENTIAL}`);
+    // The stub is live: each body is the forwarded handler context.
+    expect(deepContains(hit.body, '"ctx"')).toBeDefined();
   }
   expect(deepContains(upstreamHits, UPSTREAM_CREDENTIAL)).toBeDefined(); // the scan is live
   expect(deepContains(upstreamHits, REDACTED_TOKEN)).toBeUndefined();
   if (who !== undefined) {
     expectNoToken('the upstream stub', upstreamHits, who);
-    expectNoCanaryIn('the upstream stub', upstreamHits, who.canary);
+    if (opts.canaryIsSubject === true) {
+      // The forwarded principal reached the stub, so a forwarded token would have too.
+      expect(deepContains(upstreamHits, who.canary)).toBeDefined();
+    } else {
+      expectNoCanaryIn('the upstream stub', upstreamHits, who.canary);
+    }
   }
 }
 
@@ -420,7 +464,9 @@ describe('IE-8: the caller token never reaches a handler, the wrapped server or 
               expectNoCanaryIn('the wrapped server', { inbound: wrappedInbound, runs }, who.canary);
               expectWrappedHasNoAuth();
             }
-            expectUpstreamClean(who, 2);
+            expectUpstreamClean(who, 2, { canaryIsSubject: mode === 'build' && placement === 'sub' });
+            // The forwarded arguments reached the stub in both modes.
+            expect(deepContains(upstreamHits, ARGS.note)).toBeDefined();
           },
         );
       }
