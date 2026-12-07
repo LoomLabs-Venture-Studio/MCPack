@@ -10,7 +10,7 @@ progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 23
-  completed_plans: 20
+  completed_plans: 21
   percent: 14
 ---
 
@@ -26,7 +26,7 @@ See: .planning/PROJECT.md (updated 2026-12-05)
 ## Current Position
 
 Phase: 17 of 16–22 (SDK 2.x port and identity foundation)
-Plan: 20 of 23 complete (17-01 to 17-19, 17-23). 17-15 PASS under the board's sounder method (run 6, 2026-12-07: process per run, 15 paired repetitions, 95% CI): N=1 added p99 0.699 ms (95% CI 0.638–0.741; limit 1 ms), N=32 0.416 ms (CI −0.051–0.916; limit 2 ms). Wrap mode, reported not judged: 1.177 ms at N=1, 1.535 ms at N=32; the board set no wrap budget. Runs 1 and 3 to 5 are history in `17-LT-latency.md`. 17-19 decided call-tool-only (CTO, 2026-12-07; revisit opt-in listing in v2.1). Next: QA pass over 17-17, 17-18, 17-19 and the W7/QA-1715 fixes, then 17-21; 17-20 needs the board
+Plan: 21 of 23 complete (17-01 to 17-19, 17-21, 17-23). 17-15 PASS under the board's sounder method (run 6, 2026-12-07): N=1 added p99 0.699 ms (95% CI 0.638–0.741; limit 1 ms), N=32 0.416 ms (CI −0.051–0.916; limit 2 ms); wrap mode reported, not judged, 1.177 ms at N=1 (no budget, board). 17-21 complete (2026-12-07): CI on Node 22.13.0/22, SDK 2.x and SDK 1.x clients, the oidc job; CHANGELOG upgrade notes; docs without removed APIs; first CI run on PR #1 passed all 8 jobs. QA waves 8 and 9 closed. Next: 17-20 (needs the board: Railway project, Claude Desktop sign-in), then 17-22
 Status: Executing on branch `feat/17-sdk2-port` (draft PR to `main`). PR #4 merged; the D-17-02 dependency checkpoint passed (board, 2026-12-05)
 QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
 Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
@@ -50,12 +50,21 @@ Progress: [█░░░░░░] 1 of 7 phases
 
 ### Decisions
 
+All notes below tagged "For plan 17-21" were placed in the CHANGELOG upgrade notes, the README, the docs or the package READMEs by 17-21 (see `17-21-SUMMARY.md`), unless marked otherwise.
+
 Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explains every decision label (D1–D9) and ID family.
 
 **Phase 17 latency decisions (board, 2026-12-07):**
 
 - Latency method (board, 2026-12-07, "Sounder test, then decide"): ADR-002 line 1 is judged with a process per run, 15 paired repetitions with alternating order, and the Hodges–Lehmann estimate's exact 95% CI; PASS only if the CI's upper bound is within the limit. Limits unchanged. Run 3's 2.324 ms came from wrap cells in the same process; an independent review (agy, external round 1 of 3) partly agreed and recommended this method
 - Wrap-mode latency (board, 2026-12-07): document wrap mode's overhead (about 1.2 ms at N=1), set no budget, keep going; revisit if users report it
+
+**Phase 17 decisions (2026-12-07), from 17-21:**
+
+- RSA key bounds in `checkKeyForAlg` (board): RS256/PS256 keys 2048–8192 bits; public exponent odd, 3 ≤ e < 2^32
+- CI keeps SDK 1.x client coverage as `sdk1-client-compat` (CTO; the SDK 1.0.0 floor is a merge gate)
+- `docs/index.md` is the MkDocs landing page; `docs/docs.md` is a byte-for-byte copy of README.md, checked in CI (CTO)
+- Scope limits for principals and the custom resolver bound: Phase 20 (ADR-004 revision). `TenantMode`, `PersonSource`, `IssuerMetadata`: export on demand, not breaking (CTO)
 
 **v2.0 decisions that shape Phase 17 onward (board, 2026-11-30 and 2026-12-05):**
 
@@ -90,6 +99,10 @@ Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explai
 
 ### Pending Todos
 
+- Board question (from 17-21's A1 check): the blocking `npm audit --omit=dev` covers no third-party package, because the SDK 2.x peers are also dev dependencies; only the non-blocking full audit reads them. Make the full audit blocking (a dev-tool advisory would then also fail CI), or keep it advisory?
+- Before PR #1 merges to `main` (the docs site deploys from `main`): the landing page shows the 2.0 API while `npm i @llvs/mcpack` still installs 1.1.x; reconcile, or merge only at the 2.0 release
+- Phase 22: bump packages/mcpack-embeddings' peer range to 2.0 and its Node floor; CHANGELOG link definitions; the migration guide notes that class-instance tools must declare `readonly [key: string]: unknown`
+
 - Continue Phase 17 on `feat/17-sdk2-port`: finish the 17-15 fix and re-measure, then 17-19 and 17-20 (17-17 done 2026-12-07); merging the Phase 17 draft PR needs board approval
 - ~~Plan 17-15~~ Done 2026-12-07: PASS on the second run (see `17-15-SUMMARY.md`)
 - ~~Wrap-mode latency cells in the harness (board, 2026-12-07)~~ Done: measured in their own process (`npm run latency:wrap`); 1.177 ms at N=1 and 1.535 ms at N=32 added p99, reported not judged; board: document, no budget
@@ -97,7 +110,7 @@ Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explai
 - ~~QA: run wave 5 QA (17-10, 17-11, 17-12)~~ Done: wave 5 QA passed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13.
 - ~~QA: run wave 6 QA (17-13)~~ Done: wave 6 QA passed; its LOW finding W6-L1 is fixed in 17-14.
 - ~~QA: run wave 7 QA (17-14, 17-16)~~ Done 2026-12-07: request changes; W7-H1 and W7-M2 fixed and merged, W7-M1 and W7-L1 open
-- Plan 17-21: the SDK-1 CI jobs (`sdk-compat` matrix) and the `--omit=dev` audit need rework for SDK 2.x peers (see `17-01-SUMMARY.md`, assumption A1)
+- ~~Plan 17-21: the SDK-1 CI jobs and the `--omit=dev` audit need rework for SDK 2.x peers~~ Done in 17-21 (see `17-21-SUMMARY.md`, A1)
 - ~~Before Phase 19 planning: board confirmation of D9~~ Done: `PLAYBOOK.md` records D7 and D9 confirmed by the board on 2026-12-05.
 
 ### Blockers/Concerns
@@ -213,7 +226,7 @@ Carried forward from the 17-15 fix and its QA (CTO, 2026-12-07):
 ## Session Continuity
 
 Last session: 2026-12-07
-Stopped at: 17-15 PASS on run 6 (board method) with wrap mode measured; 17-17, 17-18 and 17-19 merged; W7-M1, W7-L1 and QA-1715-M1 fixed
+Stopped at: 17-21 complete and QA'd (waves 8 and 9 closed); PR #1 CI green on all 8 jobs
 Resume file: None
 
-**Next action when resuming:** QA pass over 17-17, 17-18, 17-19 and the W7/QA-1715 fixes (note: one unexplained 2-test failure on the SDK 1.0.0 floor gate that did not reproduce in 3 reruns), then 17-21 (CI, upgrade notes, docs), 17-20 (board: Railway, Claude Desktop sign-in) and 17-22, in `.planning/phases/17-sdk-2-x-port-and-identity-foundation/` (Node 22.13+).
+**Next action when resuming:** 17-20 needs the board (Railway project, Claude Desktop sign-in); then 17-22 (close Phase 17). Open board question: blocking audit for the SDK peers. Merging PR #1 to `main` needs the board.
