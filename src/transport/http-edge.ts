@@ -697,13 +697,16 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
       if (auth === undefined) return answerFetchBeforeBody(request, CHALLENGE);
       const body = await readFetchFaceBody(request);
       if (!body.ok) return toResponse(body.answer);
+      // The SDK takes the body from `parsedBody` and never reads the Request's own
+      // (on the Node face the stream refuses to be read). So the forwarded Request
+      // carries no body: nothing is serialized again or wrapped in a stream per
+      // request, and none of the original body's framing headers is kept.
       const headers = new Headers(request.headers);
       headers.delete('authorization');
+      headers.delete('content-length');
       headers.delete('content-encoding');
       headers.delete('transfer-encoding');
-      const serialized = JSON.stringify(body.parsed);
-      headers.set('content-length', String(Buffer.byteLength(serialized)));
-      const forwarded = new Request(url, { method: 'POST', headers, body: serialized, signal: request.signal });
+      const forwarded = new Request(url, { method: 'POST', headers, signal: request.signal });
       return await handler.fetch(forwarded, { authInfo: auth, parsedBody: body.parsed });
     } catch {
       warnOnce('internal', 'MCPack: the HTTP edge could not answer a request.');
