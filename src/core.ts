@@ -776,8 +776,10 @@ export class MCPackEngine {
    * them through the configured EmbeddingProvider, and storing the resulting
    * vectors as Float32Array keyed by tool name.
    *
-   * Single batch call (per DEC-v11-01 + 07-CONTEXT.md §"Indexing String Composition"):
-   * pass N strings, expect N vectors, parallel-array semantics.
+   * Single batch call: pass N indexing strings (see `buildIndexingString`),
+   * expect N vectors in the same order. This is the `EmbeddingProvider`
+   * contract (batch in, vectors out in the same order, DEC-v11-01), and one
+   * call lets the provider batch the whole tool surface itself.
    *
    * Validates:
    *   - vectors.length === tools.length (parallel-array contract)
