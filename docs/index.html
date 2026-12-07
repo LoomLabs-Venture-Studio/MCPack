@@ -1,0 +1,1064 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Role-based access control and lazy, queryable tool discovery for MCP servers.">
+      
+      
+        <meta name="author" content="LoomLabs">
+      
+      
+        <link rel="canonical" href="https://loomlabs-venture-studio.github.io/mcpack/docs/">
+      
+      
+        <link rel="prev" href="..">
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Documentation - MCPack</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Inter:300,300i,400,400i,700,700i%7CJetBrains+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Inter";--md-code-font:"JetBrains Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="slate" data-md-color-primary="custom" data-md-color-accent="custom">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#mcpack" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="MCPack" class="md-header__button md-logo" aria-label="MCPack" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            MCPack
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Documentation
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="slate" data-md-color-primary="custom" data-md-color-accent="custom"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="default" data-md-color-primary="custom" data-md-color-accent="custom"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/LoomLabs-Venture-Studio/mcpack" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    mcpack
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="MCPack" class="md-nav__button md-logo" aria-label="MCPack" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    MCPack
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/LoomLabs-Venture-Studio/mcpack" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+  </div>
+  <div class="md-source__repository">
+    mcpack
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#install" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Install
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Install">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#sdk-compatibility" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        SDK compatibility
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#whats-new-in-v11-search-observability" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What's New in v1.1 (Search &amp; Observability)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="What&#39;s New in v1.1 (Search &amp; Observability)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#semantic-search-opt-in" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Semantic search (opt-in)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#tool-usage-analytics-in-process" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tool usage analytics (in-process)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#measured-v11-results" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Measured v1.1 results
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#quick-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quick Start
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#how-it-works" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How It Works
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#two-modes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Two Modes
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Two Modes">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#wrap-mode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Wrap Mode
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#build-mode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Build Mode
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#role-resolution" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Role Resolution
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#session-tracking" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Session Tracking
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#token-reduction-a-side-effect-worth-measuring" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Token Reduction: A Side Effect Worth Measuring
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#roadmap" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Roadmap
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#specification" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Specification
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#license" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        License
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#install" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Install
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Install">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#sdk-compatibility" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        SDK compatibility
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#whats-new-in-v11-search-observability" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What's New in v1.1 (Search &amp; Observability)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="What&#39;s New in v1.1 (Search &amp; Observability)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#semantic-search-opt-in" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Semantic search (opt-in)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#tool-usage-analytics-in-process" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tool usage analytics (in-process)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#measured-v11-results" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Measured v1.1 results
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#quick-start" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Quick Start
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#how-it-works" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        How It Works
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#two-modes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Two Modes
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Two Modes">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#wrap-mode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Wrap Mode
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#build-mode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Build Mode
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#role-resolution" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Role Resolution
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#session-tracking" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Session Tracking
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#token-reduction-a-side-effect-worth-measuring" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Token Reduction: A Side Effect Worth Measuring
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#roadmap" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Roadmap
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#specification" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Specification
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#license" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        License
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="mcpack">MCPack</h1>
+<p>RBAC for MCP servers. Drop-in role-based access control for any MCP server — agents only see the tools their role permits.</p>
+<p>Built for a venture studio that needed to give co-founders and partners agent-level access to a shared stack without building another admin dashboard. Their Claude session becomes a terminal into the shared venture, scoped to what they should actually be able to touch.</p>
+<h2 id="install">Install</h2>
+<div class="highlight"><pre><span></span><code>npm install @llvs/mcpack
+</code></pre></div>
+<p>Peer dependency: <code>@modelcontextprotocol/sdk ^1.0.0</code></p>
+<h3 id="sdk-compatibility">SDK compatibility</h3>
+<p>The peer range is <code>^1.0.0</code> and the tested floor is <strong>1.0.0</strong>. For v1.1.1, typecheck and the full test suite passed against every stable <code>@modelcontextprotocol/sdk</code> 1.x release on npm: 78 versions, 1.0.0 through 1.32.2. The matrix was last run on the final 1.1.1 code and dev dependencies (<code>zod</code> 4, refreshed lockfile) with all 387 tests; earlier runs used the 239- and 380-test suites. The 1.23.0-beta.0 prerelease was not tested.</p>
+<p>Method, on Node 22: from a clean checkout, <code>npm ci</code>, then for each version <code>npm install --no-save @modelcontextprotocol/sdk@&lt;version&gt;</code>, <code>npm run typecheck</code> and <code>npm test</code>. CI repeats this on every pull request for the floor (1.0.0) and the latest 1.x.</p>
+<p>The matrix checks MCPack's own use of the SDK. It says nothing about the SDK's security: npm lists high-severity advisories for SDK releases up to 1.31.0, so run the latest 1.x.</p>
+<h2 id="whats-new-in-v11-search-observability">What's New in v1.1 (Search &amp; Observability)</h2>
+<p>v1.1 is fully backward compatible: <code>v1.0 → v1.1 requires zero config changes</code>. The new features are opt-in; with no <code>embeddings</code> configured, the search code path is byte-identical to v1.0 keyword-only behavior.</p>
+<h3 id="semantic-search-opt-in">Semantic search (opt-in)</h3>
+<p>Pair MCPack with <a href="./packages/mcpack-embeddings/README.md"><code>@llvs/mcpack-embeddings</code></a> to enable hybrid semantic + keyword ranking:</p>
+<div class="highlight"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">mcpack</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@llvs/mcpack'</span><span class="p">;</span>
+<span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">createMiniLMProvider</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@llvs/mcpack-embeddings'</span><span class="p">;</span>
+
+<span class="kd">const</span><span class="w"> </span><span class="nx">handle</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">mcpack</span><span class="p">(</span><span class="nx">server</span><span class="p">,</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="nx">embeddings</span><span class="o">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">provider</span><span class="o">:</span><span class="w"> </span><span class="kt">await</span><span class="w"> </span><span class="nx">createMiniLMProvider</span><span class="p">()</span><span class="w"> </span><span class="p">},</span>
+<span class="p">});</span>
+</code></pre></div>
+<p>Default hybrid weights: <code>0.7</code> semantic + <code>0.3</code> keyword (configurable via <code>MCPackConfig.embeddings.weights</code>). When the semantic index is still building, queries fall back to v1.0 keyword scoring — <code>search_tools</code> is never blocked. See <a href="./docs/semantic-search.md"><code>docs/semantic-search.md</code></a> for the full reference.</p>
+<h3 id="tool-usage-analytics-in-process">Tool usage analytics (in-process)</h3>
+<p>Inspect search / call / denial / miss patterns and dead tools without exposing analytics over the MCP wire:</p>
+<div class="highlight"><pre><span></span><code><span class="kd">const</span><span class="w"> </span><span class="nx">snap</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">handle</span><span class="p">.</span><span class="nx">getAnalytics</span><span class="p">({</span><span class="w"> </span><span class="nx">role</span><span class="o">:</span><span class="w"> </span><span class="s1">'cofounder'</span><span class="w"> </span><span class="p">});</span>
+<span class="nx">console</span><span class="p">.</span><span class="nx">log</span><span class="p">(</span><span class="nx">snap</span><span class="p">.</span><span class="nx">summary</span><span class="p">.</span><span class="nx">byRole</span><span class="p">.</span><span class="nx">cofounder</span><span class="p">.</span><span class="nx">deadTools</span><span class="p">);</span>
+</code></pre></div>
+<p><code>getAnalytics()</code> lives on the returned server handle, NOT as a callable MCP tool. Operator-only by architecture — agents calling <code>tools/call</code> with name <code>getAnalytics</code> receive the standard <code>"Unknown tool: getAnalytics"</code> opaque-denial response. See <a href="./docs/analytics.md"><code>docs/analytics.md</code></a> for the API reference.</p>
+<h3 id="measured-v11-results">Measured v1.1 results</h3>
+<p>The two Stripe targets were set against Stripe MCP tool surfaces that Stripe has since replaced, so each Stripe figure below names its date and surface. The two performance targets were measured offline, without Stripe.</p>
+<table>
+<thead>
+<tr>
+<th>Target</th>
+<th>Threshold</th>
+<th>v1.1 status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Stripe MCP token reduction (hybrid)</td>
+<td>≥ <strong>80.7%</strong> aggregate, the v1.0 figure on Stripe's 28-tool surface (2026-03-22, keyword)</td>
+<td><strong>Not comparable.</strong> That surface no longer exists. On Stripe's current 9-tool surface (2026-12-06, cold sessions, character-based estimate): 46.6% hybrid, 43.8% keyword with 1 miss. See <a href="#token-reduction-a-side-effect-worth-measuring">Token Reduction</a>.</td>
+</tr>
+<tr>
+<td>50-query intent benchmark recall@5 delta</td>
+<td>hybrid ≥ keyword + 15 pp</td>
+<td>+37.5 pp, measured 2026-04-27 on Stripe's 31-tool surface. Can't be re-run as written: none of the benchmark's 21 expected tools exists in the current 9-tool surface.</td>
+</tr>
+<tr>
+<td><code>search_tools</code> p99 latency delta vs v1.0</td>
+<td>≤ 50 ms</td>
+<td><strong>3.057 ms</strong> PASS</td>
+</tr>
+<tr>
+<td>Semantic index build for 50-tool MiniLM engine</td>
+<td>≤ 5,000 ms</td>
+<td><strong>216.6 ms</strong> PASS</td>
+</tr>
+</tbody>
+</table>
+<p>Full release-measurement report: <a href="./docs/reports/v1.1-release-report.md"><code>docs/reports/v1.1-release-report.md</code></a>.</p>
+<h2 id="quick-start">Quick Start</h2>
+<div class="highlight"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">mcpack</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@llvs/mcpack'</span><span class="p">;</span>
+
+<span class="c1">// your existing MCP server</span>
+<span class="kd">const</span><span class="w"> </span><span class="nx">server</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">createMyServer</span><span class="p">();</span>
+
+<span class="kd">const</span><span class="w"> </span><span class="nx">handle</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">mcpack</span><span class="p">(</span><span class="nx">server</span><span class="p">,</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="nx">roles</span><span class="o">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">cofounder</span><span class="o">:</span><span class="w"> </span><span class="p">[</span><span class="s1">'get_deals'</span><span class="p">,</span><span class="w"> </span><span class="s1">'update_deal_status'</span><span class="p">,</span><span class="w"> </span><span class="s1">'list_payments'</span><span class="p">],</span>
+<span class="w">    </span><span class="nx">advisor</span><span class="o">:</span><span class="w">   </span><span class="p">[</span><span class="s1">'get_deals'</span><span class="p">],</span>
+<span class="w">    </span><span class="nx">admin</span><span class="o">:</span><span class="w">     </span><span class="s1">'*'</span>
+<span class="w">  </span><span class="p">},</span>
+<span class="w">  </span><span class="nx">defaultRole</span><span class="o">:</span><span class="w"> </span><span class="s1">'advisor'</span>
+<span class="p">});</span>
+
+<span class="nx">server</span><span class="p">.</span><span class="nx">connect</span><span class="p">(</span><span class="nx">transport</span><span class="p">);</span>
+</code></pre></div>
+<p>That's it. Your server now enforces role-based access at both layers:</p>
+<ul>
+<li><strong>Discovery:</strong> <code>tools/list</code> returns a single <code>search_tools</code> tool. Agents search by keyword and only see tools their role permits.</li>
+<li><strong>Execution:</strong> <code>tools/call</code> is blocked for out-of-role tools — even if the agent somehow knows the name. The error is deliberately opaque: <code>"Unknown tool: {name}"</code>. Restricted tools are invisible, not just blocked.</li>
+</ul>
+<h2 id="how-it-works">How It Works</h2>
+<p><strong>1. Agent connects.</strong> <code>tools/list</code> returns one tool: <code>search_tools</code>. No schema dump.</p>
+<p><strong>2. Agent searches.</strong> Calls <code>search_tools</code> with a natural language query. MCPack returns matching schemas, filtered by role, ranked by relevance.</p>
+<div class="highlight"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"search_tools"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"arguments"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"query"</span><span class="p">:</span><span class="w"> </span><span class="s2">"deals and payments"</span><span class="p">,</span><span class="w"> </span><span class="nt">"limit"</span><span class="p">:</span><span class="w"> </span><span class="mi">3</span><span class="w"> </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+<p><strong>3. Agent sees only what their role allows.</strong></p>
+<p>A <code>cofounder</code> searching "deals and payments" sees <code>get_deals</code>, <code>update_deal_status</code>, <code>list_payments</code>. An <code>advisor</code> searching the same query sees only <code>get_deals</code>. An <code>admin</code> with <code>'*'</code> sees everything.</p>
+<p><strong>4. Execution is enforced.</strong> If an <code>advisor</code> tries to call <code>update_deal_status</code> directly, MCPack returns <code>"Unknown tool: update_deal_status"</code> — not "access denied", not "insufficient permissions". The tool doesn't exist as far as that agent knows.</p>
+<h2 id="two-modes">Two Modes</h2>
+<h3 id="wrap-mode">Wrap Mode</h3>
+<p>Wrap any existing MCP server with one function call. MCPack intercepts <code>tools/list</code> and <code>tools/call</code>, adds RBAC and lazy discovery on top.</p>
+<div class="highlight"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">mcpack</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@llvs/mcpack'</span><span class="p">;</span>
+
+<span class="kd">const</span><span class="w"> </span><span class="nx">handle</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">mcpack</span><span class="p">(</span><span class="nx">server</span><span class="p">,</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="nx">roles</span><span class="o">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">cofounder</span><span class="o">:</span><span class="w"> </span><span class="p">[</span><span class="s1">'get_deals'</span><span class="p">,</span><span class="w"> </span><span class="s1">'update_deal_status'</span><span class="p">,</span><span class="w"> </span><span class="s1">'list_payments'</span><span class="p">],</span>
+<span class="w">    </span><span class="nx">advisor</span><span class="o">:</span><span class="w">   </span><span class="p">[</span><span class="s1">'get_deals'</span><span class="p">],</span>
+<span class="w">    </span><span class="nx">admin</span><span class="o">:</span><span class="w">     </span><span class="s1">'*'</span>
+<span class="w">  </span><span class="p">},</span>
+<span class="w">  </span><span class="nx">defaultRole</span><span class="o">:</span><span class="w"> </span><span class="s1">'advisor'</span>
+<span class="p">});</span>
+</code></pre></div>
+<h3 id="build-mode">Build Mode</h3>
+<p>Build a new MCP server from scratch with RBAC baked in from the start.</p>
+<div class="highlight"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">createMCPackServer</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@llvs/mcpack'</span><span class="p">;</span>
+
+<span class="kd">const</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">server</span><span class="p">,</span><span class="w"> </span><span class="nx">handle</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">createMCPackServer</span><span class="p">({</span>
+<span class="w">  </span><span class="nx">name</span><span class="o">:</span><span class="w"> </span><span class="s1">'venture-server'</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">version</span><span class="o">:</span><span class="w"> </span><span class="s1">'1.0.0'</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">roles</span><span class="o">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">cofounder</span><span class="o">:</span><span class="w"> </span><span class="p">[</span><span class="s1">'get_deals'</span><span class="p">,</span><span class="w"> </span><span class="s1">'update_deal_status'</span><span class="p">,</span><span class="w"> </span><span class="s1">'list_payments'</span><span class="p">],</span>
+<span class="w">    </span><span class="nx">advisor</span><span class="o">:</span><span class="w">   </span><span class="p">[</span><span class="s1">'get_deals'</span><span class="p">],</span>
+<span class="w">    </span><span class="nx">admin</span><span class="o">:</span><span class="w">     </span><span class="s1">'*'</span>
+<span class="w">  </span><span class="p">},</span>
+<span class="w">  </span><span class="nx">defaultRole</span><span class="o">:</span><span class="w"> </span><span class="s1">'advisor'</span><span class="p">,</span>
+<span class="w">  </span><span class="nx">tools</span><span class="o">:</span><span class="w"> </span><span class="p">[</span>
+<span class="w">    </span><span class="p">{</span>
+<span class="w">      </span><span class="nx">name</span><span class="o">:</span><span class="w"> </span><span class="s1">'get_deals'</span><span class="p">,</span>
+<span class="w">      </span><span class="nx">description</span><span class="o">:</span><span class="w"> </span><span class="s1">'List all active deals in the pipeline'</span><span class="p">,</span>
+<span class="w">      </span><span class="nx">inputSchema</span><span class="o">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="kr">type</span><span class="o">:</span><span class="w"> </span><span class="s1">'object'</span><span class="p">,</span><span class="w"> </span><span class="nx">properties</span><span class="o">:</span><span class="w"> </span><span class="p">{}</span><span class="w"> </span><span class="p">},</span>
+<span class="w">      </span><span class="nx">handler</span><span class="o">:</span><span class="w"> </span><span class="kt">async</span><span class="w"> </span><span class="p">(</span><span class="nx">args</span><span class="p">,</span><span class="w"> </span><span class="nx">ctx</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">deals</span><span class="o">:</span><span class="w"> </span><span class="kt">await</span><span class="w"> </span><span class="nx">db</span><span class="p">.</span><span class="nx">getDeals</span><span class="p">()</span><span class="w"> </span><span class="p">};</span>
+<span class="w">      </span><span class="p">},</span>
+<span class="w">    </span><span class="p">},</span>
+<span class="w">    </span><span class="c1">// ... more tools</span>
+<span class="w">  </span><span class="p">],</span>
+<span class="p">});</span>
+
+<span class="nx">server</span><span class="p">.</span><span class="nx">connect</span><span class="p">(</span><span class="nx">transport</span><span class="p">);</span>
+</code></pre></div>
+<p>Both modes use the same engine. Same RBAC enforcement. Same <code>search_tools</code> interface. Same session-aware behavior.</p>
+<h2 id="role-resolution">Role Resolution</h2>
+<div class="highlight"><pre><span></span><code><span class="nx">roles</span><span class="o">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="nx">reader</span><span class="o">:</span><span class="w"> </span><span class="p">[</span><span class="s1">'get_deals'</span><span class="p">,</span><span class="w"> </span><span class="s1">'list_payments'</span><span class="p">],</span><span class="w">    </span><span class="c1">// tool names</span>
+<span class="w">  </span><span class="nx">editor</span><span class="o">:</span><span class="w"> </span><span class="p">[</span><span class="s1">'reader'</span><span class="p">,</span><span class="w"> </span><span class="s1">'update_deal_status'</span><span class="p">],</span><span class="w">  </span><span class="c1">// 'reader' is a role, so editor inherits it</span>
+<span class="w">  </span><span class="nx">admin</span><span class="o">:</span><span class="w">  </span><span class="s1">'*'</span><span class="p">,</span><span class="w">                               </span><span class="c1">// every tool</span>
+<span class="p">}</span>
+</code></pre></div>
+<ul>
+<li>A role set to the string <code>'*'</code> sees every tool. Any other role value must be an array of names; anything else (a string such as <code>'all'</code>, <code>null</code>, an object, or a list with a non-string entry) makes setup throw.</li>
+<li>In a role's list, an entry that names a role defined in <code>roles</code> inherits all of that role's tools, including <code>'*'</code>. Any other entry is a tool name. Inheritance cycles are safe.</li>
+<li>A name can't be both a role and a tool. If it is, <code>mcpack()</code> and <code>createMCPackServer()</code> throw at setup, because a list entry with that name would grant the whole role instead of the one tool. Wrap mode reads every page of the server's <code>tools/list</code> for this check (if a page after the first fails, setup throws), and <code>tools/call</code> refuses any tool whose name is a role name, even one the server only starts serving after setup. Names that differ only in letter case or Unicode form, such as <code>Billing</code> and <code>billing</code>, are different names; setup logs a warning about such pairs.</li>
+<li>Example: with <code>roles: { ops: '*', viewer: ['read', 'ops'] }</code>, a tool named <code>ops</code> that the wrapped server starts serving after setup is never callable, and <code>ops</code> in <code>viewer</code>'s list still means the role <code>ops</code>, so <code>viewer</code> keeps every tool through it.</li>
+<li>Only roles you define count. Names such as <code>constructor</code>, <code>toString</code> or <code>__proto__</code> are ordinary names and never match JavaScript's built-in object properties.</li>
+<li>Every session gets <code>defaultRole</code>. If <code>defaultRole</code> is not defined in <code>roles</code>, MCPack warns at setup and sessions see no tools. If <code>roles</code> is set and <code>defaultRole</code> is not, sessions see no tools.</li>
+<li>Omit <code>roles</code> (leave it <code>undefined</code>) to run without RBAC: every session sees and can call every tool. Nothing else means "no RBAC": an empty <code>roles: {}</code>, or <code>null</code>, <code>false</code>, <code>0</code>, <code>''</code> or an array, makes setup throw.</li>
+<li>MCPack copies <code>roles</code> and <code>defaultRole</code> once at setup. Changing your config object afterwards has no effect; restart with the new configuration instead.</li>
+<li>If a setup check fails, <code>mcpack()</code> rejects and leaves your server's original handlers in place, <strong>without</strong> role filtering. Don't catch the error and connect the server anyway: <code>await mcpack(...)</code> before <code>server.connect(transport)</code> and let a failure stop startup. <code>createMCPackServer()</code> throws before it returns a server.</li>
+</ul>
+<h2 id="session-tracking">Session Tracking</h2>
+<p>Schemas loaded once per session are returned as lightweight references on subsequent calls. No duplicate payloads, ever.</p>
+<div class="highlight"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"tools"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<span class="w">    </span><span class="p">{</span><span class="w"> </span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"get_deals"</span><span class="p">,</span><span class="w"> </span><span class="nt">"loaded"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span><span class="p">,</span><span class="w"> </span><span class="nt">"schema"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="s2">"..."</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">},</span>
+<span class="w">    </span><span class="p">{</span><span class="w"> </span><span class="nt">"name"</span><span class="p">:</span><span class="w"> </span><span class="s2">"list_payments"</span><span class="p">,</span><span class="w"> </span><span class="nt">"loaded"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="w"> </span><span class="p">}</span>
+<span class="w">  </span><span class="p">]</span>
+<span class="p">}</span>
+</code></pre></div>
+<p><code>loaded: false</code> — full schema included (first time this session). <code>loaded: true</code> — agent already has it, MCPack sends a reference only.</p>
+<h2 id="token-reduction-a-side-effect-worth-measuring">Token Reduction: A Side Effect Worth Measuring</h2>
+<p>RBAC is the primary value. Scoping what agents can see also means they load only the schemas they need instead of the whole tool surface. How much that saves depends on how many tools the server has and how narrow the query is.</p>
+<p><strong>Latest measurement: 2026-12-06, Stripe MCP, 9 tools.</strong> Stripe's hosted MCP server (<code>stripe-mcp</code> 1.0.0), reached through <code>@stripe/mcp</code> 0.3.1 (the harness's pinned proxy) and 0.3.4 (the current release); both gave identical results. Five queries, each in a fresh MCPack session (cold), up to 5 results each. Figures are character-based estimates: characters of serialized JSON schemas, with tokens estimated as characters ÷ 4.</p>
+<table>
+<thead>
+<tr>
+<th>Query</th>
+<th>Without MCPack</th>
+<th>Keyword</th>
+<th>Hybrid (MiniLM)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>create a payment</td>
+<td>6,361 est. tokens (9 tools)</td>
+<td>5,110 (5 tools), 19.7% less</td>
+<td>2,728 (5 tools), 57.1% less</td>
+</tr>
+<tr>
+<td>manage customers</td>
+<td>6,361</td>
+<td>1,069 (2 tools), 83.2% less</td>
+<td>2,277 (5 tools), 64.2% less</td>
+</tr>
+<tr>
+<td>subscription billing</td>
+<td>6,361</td>
+<td>3,371 (2 tools), 47.0% less</td>
+<td>4,648 (5 tools), 26.9% less</td>
+</tr>
+<tr>
+<td>issue refund</td>
+<td>6,361</td>
+<td>miss: no tools returned</td>
+<td>2,345 (5 tools), 63.1% less</td>
+</tr>
+<tr>
+<td>list invoices</td>
+<td>6,361</td>
+<td>4,761 (5 tools), 25.1% less</td>
+<td>4,997 (5 tools), 21.4% less</td>
+</tr>
+<tr>
+<td><strong>Aggregate</strong></td>
+<td></td>
+<td><strong>43.8% less</strong> (4 queries; 1 miss excluded)</td>
+<td><strong>46.6% less</strong> (5 queries)</td>
+</tr>
+</tbody>
+</table>
+<p>Stripe's server now exposes nine general-purpose tools (such as <code>stripe_api_read</code> and <code>stripe_api_write</code>) instead of one tool per resource, and a query can return 5 of those 9, so the saving is modest. A query that returns no tools is a miss: it is listed, not counted as a saving. Keyword search missed "issue refund" because no tool's name or description matches it. Hybrid ranking always returns up to 5 tools, so it records no misses; this measurement counts schema text, not whether the returned tools fit the query.</p>
+<p><strong>Earlier measurement: 2026-03-22 (v1.0), Stripe MCP, 28 tools: 80.7% less</strong> (keyword, the same five queries, each scored without session reuse; character-based estimate). Stripe's hosted server then exposed 28 per-resource tools, reached through <code>@stripe/mcp</code> 0.3.1, the release current on that date. This figure can't be reproduced: <code>@stripe/mcp</code> is a proxy to Stripe's hosted server, which now serves a different set of 9 tools, so pinning the package doesn't bring the old tool list back.</p>
+<p>Run it yourself: <code>STRIPE_SECRET_KEY=sk_test_... npm run harness</code>. <code>STRIPE_MCP_VERSION</code> picks another <code>@stripe/mcp</code> version; the hybrid column needs the optional adapter's dependencies (<code>cd packages/mcpack-embeddings &amp;&amp; npm install --no-package-lock --legacy-peer-deps</code>). The report records the server, its tool list and a fingerprint of that list; two runs are comparable only when the fingerprints match.</p>
+<h2 id="roadmap">Roadmap</h2>
+<ul>
+<li><strong>v1.0:</strong> RBAC, keyword search, session tracking (this release)</li>
+<li><strong>v1.1:</strong> Semantic search, tool usage analytics</li>
+<li><strong>v2.0:</strong> Binary encoding layer</li>
+</ul>
+<h2 id="specification">Specification</h2>
+<p>See the <a href="spec/mcpack-spec-v1.md">full specification</a> for protocol details, architecture, and configuration reference.</p>
+<h2 id="license">License</h2>
+<p>MIT</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["content.code.copy", "content.tabs.link"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
