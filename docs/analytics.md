@@ -52,7 +52,7 @@ interface AnalyticsByRoleSummary {
   denialCount: number;
   missCount: number;
   topTools: string[];   // up to 5 tool names, ordered by call count desc
-  deadTools: string[];  // tools-visible-to-role minus tools-with-≥1-call-by-role
+  deadTools: string[];  // tools visible to the role minus tools with ≥1 call event (by any role)
 }
 ```
 
@@ -66,7 +66,7 @@ Each of the four event types fires at exactly one site in the engine.
 
 ### `search` events
 
-Fire on **every** `search_tools` invocation. Record `{ query, role, tools, ts }` where:
+Fire on every `search_tools` call that runs a ranked `query`. No event is recorded when the arguments are invalid (the call gets the `search_tools: invalid arguments.` error) or when the call re-fetches schemas by name with `tools` instead of `query`. Record `{ query, role, tools, ts }` where:
 
 - `query`: the caller-provided query string (truncation policy: documented as v1.2 concern WR-06).
 - `role`: the caller's role at call time, or `""` if undefined.
@@ -87,7 +87,7 @@ For **operator-unscoped** queries: every denial event appears in `denials[]` and
 
 ### `miss` events
 
-Fire on **every** `search_tools` query whose ranked-and-filtered results are empty. Record `{ query, role, ts }`. A `miss` event coexists with a `search` event for the same call (the search event records `tools: []`).
+Fire on every ranked `search_tools` query (as for `search` events) whose ranked-and-filtered results are empty. Record `{ query, role, ts }`. A `miss` event coexists with a `search` event for the same call (the search event records `tools: []`).
 
 Use `summary.byRole[role].missCount` to spot under-served query patterns — common queries that consistently return zero results indicate a gap in tool surface or in role config.
 
@@ -97,21 +97,21 @@ REQ-v11-analytics-privacy: a role-scoped query MUST NOT expose tools outside tha
 
 The implementation is an event-exclusion filter, not string redaction. A role-scoped `getAnalytics({ role })` call:
 
-1. Drops `call`/`denial` events whose `tool` is not in the role's currently-allowed set (computed via `isToolAllowed(role, rolesConfig, index)`, the same helper Phase 8 hybrid-ranking uses).
+1. Drops `call`/`denial` events whose `tool` is not in the role's currently-allowed set (computed via `isToolAllowed(tool, role, rolesConfig)`, the same helper Phase 8 hybrid-ranking uses).
 2. Drops `search`/`miss` events authored by other roles (`event.role !== options.role`).
 3. Recomputes `summary.byRole[role]` over the filtered event arrays.
 
-Filtering uses **current** role-config state, not historical: a denial recorded BEFORE the role gained tool Y will still be filtered out if Y is currently in the role's allowed set (DEC-v11-09-02 edge case 5). This is intentional — the filter answers "what can this role see right now" rather than "what did this role's permissions look like at event time".
+Filtering uses **current** role-config state, not historical: a denial of tool Y is kept in the role-scoped `denials` array whenever Y is in the role's allowed set now, even if it was recorded BEFORE the role gained Y, and it is dropped whenever Y is not allowed now (DEC-v11-09-02 edge case 5). This is intentional — the filter answers "what can this role see right now" rather than "what did this role's permissions look like at event time".
 
 Operator-unscoped queries are unfiltered. Treat the operator-unscoped snapshot as a sensitive artifact: it contains tool names, queries, and the full denial pattern across every role.
 
 ## Dead-tool detection
 
-`summary.byRole[role].deadTools` lists tools the role can SEE but has zero recorded `call` events for in the current process lifetime (DEC-v11-09-03). Computed as:
+`summary.byRole[role].deadTools` lists tools the role can SEE that have zero recorded `call` events in the current process lifetime (DEC-v11-09-03). A call counts whichever role made it: a tool another role called is not dead for this role either. Computed as:
 
 ```
 deadTools = resolveRoleAccess(role, rolesConfig, index).map(e => e.name)
-            ∖ tools-with-≥1-call-event-by-role
+            ∖ tools-with-≥1-call-event (by any role)
 ```
 
 Search-emitted tools without a `call` event REMAIN in `deadTools` (Pitfall 5 — being returned by `search_tools` doesn't promote a tool out of dead-tool status; only an actual `tools/call` does).
@@ -135,7 +135,7 @@ if (cofounderDead.length > 0) {
 
 ## In-memory only; resets on process restart
 
-Per REQ-v11-analytics-storage. Events are stored in a single `AnalyticsStore` instance owned by the engine; no disk persistence, no OTEL export, no webhook in v1.1. On `handle.destroy()` or process exit, the event log is gone.
+Per REQ-v11-analytics-storage. Events are stored in a single `AnalyticsStore` instance owned by the engine; no disk persistence, no OTEL export, no webhook in v1.1. When the process exits, the event log is gone. `handle.destroy()` does not clear it: it clears the session handles (and releases a wrapped server), and `getAnalytics()` still returns the recorded events afterwards.
 
 Persistence (file / OTEL / webhook) is a v1.2 candidate per the PRD non-goals. If you need durable analytics now, consume the snapshot synchronously and forward to your own observability pipeline:
 

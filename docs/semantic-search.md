@@ -6,7 +6,7 @@ MCPack v1.1 adds an opt-in **semantic search** layer on top of v1.0's keyword sc
 
 ## Why semantic search
 
-The v1.0 5-tier weighted keyword scorer (name-exact, name-prefix, description, params, schema-keywords) ranks well when callers know the lexical surface of the tools. It misses on three patterns:
+The v1.0 5-tier weighted keyword scorer (exact name, partial name, description, keywords from the name and description, schema property names) ranks well when callers know the lexical surface of the tools. It misses on three patterns:
 
 - **Paraphrased intent** — `"set up a new buyer"` should rank `customers.create` highly even though no token overlaps.
 - **Domain abbreviation** — `"revoke sub"` should rank `subscriptions.cancel` highly even though `sub` does not appear in the schema.
@@ -91,11 +91,11 @@ Semantic vectors are computed **asynchronously after construction**. `mcpack()` 
 
 ## Build-pending fallback
 
-If a `search_tools` query arrives BEFORE vectors are ready, the engine falls through to v1.0 keyword scoring transparently and logs a single warn-once-per-instance line in the `MCPack: build pending` family. `search_tools` is never blocked on the in-flight build — the caller always gets results, just on the v1.0 path until the index resolves.
+If a `search_tools` query arrives BEFORE vectors are ready, the engine falls through to v1.0 keyword scoring silently: a pending build logs nothing. `search_tools` is never blocked on the in-flight build — the caller always gets results, just on the v1.0 path until the index resolves.
 
 This is the same fall-through path used when:
 
-1. The build promise rejected (provider error during indexing — also warn-once: `MCPack: semantic index build failed: ${err.message}`).
+1. The build promise rejected (provider error during indexing — logged once: `MCPack: semantic index build failed: ${err.message}`).
 2. The runtime query embedding fails (provider rejected mid-query — see error handling below).
 
 ## Error handling
