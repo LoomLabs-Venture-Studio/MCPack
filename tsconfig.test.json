@@ -1,0 +1,20 @@
+// Typechecks src/ and test/ together (npm run typecheck:test). The build
+// config, tsconfig.json, covers src/ only.
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "."
+  },
+  "include": ["src", "test"],
+  "exclude": [
+    "node_modules",
+    "dist",
+    // These harness scripts load packages/mcpack-embeddings/src at run time.
+    // That package has its own dependencies (not installed by the root
+    // npm ci) and is typechecked by its own CI job.
+    "test/harness/intent-benchmark.ts",
+    "test/harness/perf-bench.ts",
+    "test/harness/stripe-harness.ts"
+  ]
+}
