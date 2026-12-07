@@ -37,15 +37,16 @@
           <span class="mp-terminal__title">mcpack.config</span>
         </div>
         <div class="mp-terminal__body">
-<pre><code><span class="t-dim">const</span> handle <span class="t-dim">=</span> <span class="t-dim">await</span> <span class="t-header">mcpack</span><span class="t-dim">(</span>server<span class="t-dim">, {</span>
+<pre><code><span class="t-dim">const</span> <span class="t-dim">{</span> serveStdio <span class="t-dim">}</span> <span class="t-dim">=</span> <span class="t-dim">await</span> <span class="t-header">mcpack</span><span class="t-dim">(</span>server<span class="t-dim">, {</span>
   roles<span class="t-dim">:</span> <span class="t-dim">{</span>
-    <span class="t-green">cofounder</span><span class="t-dim">:</span> <span class="t-dim">[</span><span class="t-accent">'get_deals'</span><span class="t-dim">,</span> <span class="t-accent">'update_deal_status'</span><span class="t-dim">,</span>
-               <span class="t-accent">'list_payments'</span><span class="t-dim">],</span>
-    <span class="t-yellow">advisor</span><span class="t-dim">:  [</span><span class="t-accent">'get_deals'</span><span class="t-dim">],</span>
-    <span class="t-purple">admin</span><span class="t-dim">:    [</span><span class="t-accent">'*'</span><span class="t-dim">]</span>
+    <span class="t-green">cofounder</span><span class="t-dim">:</span> <span class="t-dim">{</span> tools<span class="t-dim">: [</span><span class="t-accent">'get_deals'</span><span class="t-dim">,</span> <span class="t-accent">'update_deal_status'</span><span class="t-dim">,</span>
+                         <span class="t-accent">'list_payments'</span><span class="t-dim">] },</span>
+    <span class="t-yellow">advisor</span><span class="t-dim">:   {</span> tools<span class="t-dim">: [</span><span class="t-accent">'get_deals'</span><span class="t-dim">] },</span>
+    <span class="t-purple">admin</span><span class="t-dim">:</span>     <span class="t-accent">'*'</span>
   <span class="t-dim">},</span>
   defaultRole<span class="t-dim">:</span> <span class="t-accent">'advisor'</span>
 <span class="t-dim">});</span>
+<span class="t-dim">await</span> serveStdio<span class="t-dim">();</span>
 
 <span class="t-dim">// advisor calls update_deal_status:</span>
 <span class="t-red">→ "Unknown tool: update_deal_status"</span>
@@ -64,7 +65,7 @@
     </div>
     <div class="mp-proof__sep"></div>
     <div class="mp-proof">
-      <span class="mp-proof__num">1 tool</span>
+      <span class="mp-proof__num">2 tools</span>
       <span class="mp-proof__label">In tools/list</span>
     </div>
     <div class="mp-proof__sep"></div>

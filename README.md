@@ -10,7 +10,7 @@ Built for a venture studio that needed to give co-founders and partners agent-le
 npm install @llvs/mcpack
 ```
 
-This README describes MCPack 2.0, which is in progress and not yet published; `npm install @llvs/mcpack` still installs 1.1.x. Upgrading from 1.1 is a breaking change: read the "Upgrade notes (2.0.0 in progress)" entry in the [CHANGELOG](./CHANGELOG.md) before you update.
+This page describes MCPack 2.0, which is in progress and not yet published; `npm install @llvs/mcpack` still installs 1.1.x. Upgrading from 1.1 is a breaking change: read the "Upgrade notes (2.0.0 in progress)" entry in the [CHANGELOG](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/CHANGELOG.md) before you update.
 
 ### Requirements
 
@@ -24,7 +24,7 @@ v1.1 is fully backward compatible: `v1.0 → v1.1 requires zero config changes`.
 
 ### Semantic search (opt-in)
 
-Pair MCPack with [`@llvs/mcpack-embeddings`](./packages/mcpack-embeddings/README.md) to enable hybrid semantic + keyword ranking:
+Pair MCPack with [`@llvs/mcpack-embeddings`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/packages/mcpack-embeddings/README.md) to enable hybrid semantic + keyword ranking:
 
 ```ts
 import { mcpack } from '@llvs/mcpack';
@@ -37,7 +37,7 @@ const { handle, serveStdio } = await mcpack(server, {
 });
 ```
 
-Default hybrid weights: `0.7` semantic + `0.3` keyword (configurable via `MCPackConfig.embeddings.weights`). When the semantic index is still building, queries fall back to v1.0 keyword scoring — `search_tools` is never blocked. See [`docs/semantic-search.md`](./docs/semantic-search.md) for the full reference.
+Default hybrid weights: `0.7` semantic + `0.3` keyword (configurable via `MCPackConfig.embeddings.weights`). When the semantic index is still building, queries fall back to v1.0 keyword scoring — `search_tools` is never blocked. See [`docs/semantic-search.md`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/semantic-search.md) for the full reference.
 
 ### Tool usage analytics (in-process)
 
@@ -48,7 +48,7 @@ const snap = handle.getAnalytics({ role: 'cofounder' });
 console.log(snap.summary.byRole.cofounder.deadTools);
 ```
 
-`getAnalytics()` lives on the returned server handle, NOT as a callable MCP tool. Operator-only by architecture — agents calling `tools/call` with name `getAnalytics` receive the standard `"Unknown tool: getAnalytics"` opaque-denial response. See [`docs/analytics.md`](./docs/analytics.md) for the API reference.
+`getAnalytics()` lives on the returned server handle, NOT as a callable MCP tool. Operator-only by architecture — agents calling `tools/call` with name `getAnalytics` receive the standard `"Unknown tool: getAnalytics"` opaque-denial response. See [`docs/analytics.md`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/analytics.md) for the API reference.
 
 ### Measured v1.1 results
 
@@ -61,7 +61,7 @@ The two Stripe targets were set against Stripe MCP tool surfaces that Stripe has
 | `search_tools` p99 latency delta vs v1.0 | ≤ 50 ms | **3.057 ms** PASS |
 | Semantic index build for 50-tool MiniLM engine | ≤ 5,000 ms | **216.6 ms** PASS |
 
-Full release-measurement report: [`docs/reports/v1.1-release-report.md`](./docs/reports/v1.1-release-report.md).
+Full release-measurement report: [`docs/reports/v1.1-release-report.md`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/reports/v1.1-release-report.md).
 
 ## Quick Start
 
@@ -164,7 +164,7 @@ const { handle, serveStdio, createHttpListener } = createMCPackServer({
 await serveStdio();
 ```
 
-Both modes return the same `{ handle, serveStdio, createHttpListener }`. On stdio, every caller is the configured principal (here, `defaultRole`). Over HTTP, `createHttpListener()` serves callers that present a verified bearer token, configured through `identity` (for example with [`@llvs/mcpack-oidc`](./packages/mcpack-oidc/README.md)), and `roleMapping` gives each verified caller a role.
+Both modes return the same `{ handle, serveStdio, createHttpListener }`. On stdio, every caller is the configured principal (here, `defaultRole`). Over HTTP, `createHttpListener()` serves callers that present a verified bearer token, configured through `identity` (for example with [`@llvs/mcpack-oidc`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/packages/mcpack-oidc/README.md)), and `roleMapping` gives each verified caller a role.
 
 **Microsoft Entra ID:** Entra v2.0 access tokens carry a client ID, not a URL, as their audience, and MCPack refuses them. Give the API an App ID URI equal to the endpoint URL (`identity.resources.mcp`), request v1.0 access tokens, and use a tenant-specific issuer.
 
@@ -182,7 +182,7 @@ roles: {
 
 - A role is `'*'` (every tool) or `{ inherits, tools }`: `inherits` names roles whose tools it also gets, and `tools` is a list of tool names or `'*'`. Use `tools: []` for a role that only inherits. Anything else makes setup throw.
 - The 1.x list format (`reader: ['get_deals', 'list_payments']`, where an entry that names a role inherits it) is still accepted and converted at startup, with a deprecation warning.
-- A name can't be both a role and a tool, and an `inherits` entry must be a role you define. Inheritance cycles, role or tool names such as `constructor` or `__proto__` (names of JavaScript's built-in object properties), role names over 64 bytes, and duplicate tool names make setup throw. Names that differ only in letter case or Unicode form, such as `Billing` and `billing`, are different names; setup logs a warning about such pairs.
+- A name can't be both a role and a tool, and an `inherits` entry must be a role you define. Inheritance cycles, role or tool names such as `constructor` or `__proto__` (names of JavaScript's built-in object properties), role names over 64 bytes, and duplicate tool names make setup throw. Names that differ only in letter case or Unicode form, such as `Billing` and `billing`, are different names. Setup logs a warning when a role name and a tool name differ only in this way; it does not warn about two tool names or two role names.
 - Access is denied by default. Leaving `roles` out, or setting `roles: {}`, makes setup throw unless you set `allowAll: true`, which lets every caller see and call every tool; `allowAll: true` together with roles is refused as ambiguous.
 - On stdio, every caller gets `defaultRole` (or `identity.static.role`), which must be one of your roles. Over HTTP, `roleMapping` maps each verified caller to a role; a caller no rule places sees no tools.
 - MCPack copies `roles` and `defaultRole` once at setup. Changing your config object afterwards has no effect; restart with the new configuration instead.
@@ -232,7 +232,7 @@ Run it yourself: `STRIPE_SECRET_KEY=sk_test_... npm run harness`. `STRIPE_MCP_VE
 
 ## Specification
 
-See the [v1 specification](spec/mcpack-spec-v1.md) for the 1.x protocol details, architecture and configuration reference. It predates 2.0; the CHANGELOG upgrade notes list what changed.
+See the [v1 specification](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/spec/mcpack-spec-v1.md) for the 1.x protocol details, architecture and configuration reference. It predates 2.0; the CHANGELOG upgrade notes list what changed.
 
 ## License
 

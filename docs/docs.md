@@ -18,6 +18,51 @@ This page describes MCPack 2.0, which is in progress and not yet published; `npm
 - **Peer dependencies (MCP SDK 2.x):** `@modelcontextprotocol/server ^2.4.0` (required); `@modelcontextprotocol/node ^2.1.2` (optional, for HTTP serving) and `@modelcontextprotocol/client ^2.4.0` (optional, for wrap mode). The optional ones are loaded only when used.
 - MCPack 2.0 does not support `@modelcontextprotocol/sdk` 1.x. MCPack 1.1.x serves SDK 1.x servers; its SDK compatibility matrix is in the 1.1.1 CHANGELOG entry.
 
+## What's New in v1.1 (Search & Observability)
+
+v1.1 is fully backward compatible: `v1.0 → v1.1 requires zero config changes`. The new features are opt-in; with no `embeddings` configured, the search code path is byte-identical to v1.0 keyword-only behavior.
+
+### Semantic search (opt-in)
+
+Pair MCPack with [`@llvs/mcpack-embeddings`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/packages/mcpack-embeddings/README.md) to enable hybrid semantic + keyword ranking:
+
+```ts
+import { mcpack } from '@llvs/mcpack';
+import { createMiniLMProvider } from '@llvs/mcpack-embeddings';
+
+const { handle, serveStdio } = await mcpack(server, {
+  roles,                // as in the Quick Start below
+  defaultRole: 'advisor',
+  embeddings: { provider: await createMiniLMProvider() },
+});
+```
+
+Default hybrid weights: `0.7` semantic + `0.3` keyword (configurable via `MCPackConfig.embeddings.weights`). When the semantic index is still building, queries fall back to v1.0 keyword scoring — `search_tools` is never blocked. See [`docs/semantic-search.md`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/semantic-search.md) for the full reference.
+
+### Tool usage analytics (in-process)
+
+Inspect search / call / denial / miss patterns and dead tools without exposing analytics over the MCP wire:
+
+```ts
+const snap = handle.getAnalytics({ role: 'cofounder' });
+console.log(snap.summary.byRole.cofounder.deadTools);
+```
+
+`getAnalytics()` lives on the returned server handle, NOT as a callable MCP tool. Operator-only by architecture — agents calling `tools/call` with name `getAnalytics` receive the standard `"Unknown tool: getAnalytics"` opaque-denial response. See [`docs/analytics.md`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/analytics.md) for the API reference.
+
+### Measured v1.1 results
+
+The two Stripe targets were set against Stripe MCP tool surfaces that Stripe has since replaced, so each Stripe figure below names its date and surface. The two performance targets were measured offline, without Stripe.
+
+| Target | Threshold | v1.1 status |
+|--------|-----------|-------------|
+| Stripe MCP token reduction (hybrid) | ≥ **80.7%** aggregate, the v1.0 figure on Stripe's 28-tool surface (2026-03-22, keyword) | **Not comparable.** That surface no longer exists. On Stripe's current 9-tool surface (2026-12-06, cold sessions, character-based estimate): 46.6% hybrid, 43.8% keyword with 1 miss. See [Token Reduction](#token-reduction-a-side-effect-worth-measuring). |
+| 50-query intent benchmark recall@5 delta | hybrid ≥ keyword + 15 pp | +37.5 pp, measured 2026-04-27 on Stripe's 31-tool surface. Can't be re-run as written: none of the benchmark's 21 expected tools exists in the current 9-tool surface. |
+| `search_tools` p99 latency delta vs v1.0 | ≤ 50 ms | **3.057 ms** PASS |
+| Semantic index build for 50-tool MiniLM engine | ≤ 5,000 ms | **216.6 ms** PASS |
+
+Full release-measurement report: [`docs/reports/v1.1-release-report.md`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/reports/v1.1-release-report.md).
+
 ## Quick Start
 
 ```typescript
@@ -137,7 +182,7 @@ roles: {
 
 - A role is `'*'` (every tool) or `{ inherits, tools }`: `inherits` names roles whose tools it also gets, and `tools` is a list of tool names or `'*'`. Use `tools: []` for a role that only inherits. Anything else makes setup throw.
 - The 1.x list format (`reader: ['get_deals', 'list_payments']`, where an entry that names a role inherits it) is still accepted and converted at startup, with a deprecation warning.
-- A name can't be both a role and a tool, and an `inherits` entry must be a role you define. Inheritance cycles, role or tool names such as `constructor` or `__proto__` (names of JavaScript's built-in object properties), role names over 64 bytes, and duplicate tool names make setup throw. Names that differ only in letter case or Unicode form, such as `Billing` and `billing`, are different names; setup logs a warning about such pairs.
+- A name can't be both a role and a tool, and an `inherits` entry must be a role you define. Inheritance cycles, role or tool names such as `constructor` or `__proto__` (names of JavaScript's built-in object properties), role names over 64 bytes, and duplicate tool names make setup throw. Names that differ only in letter case or Unicode form, such as `Billing` and `billing`, are different names. Setup logs a warning when a role name and a tool name differ only in this way; it does not warn about two tool names or two role names.
 - Access is denied by default. Leaving `roles` out, or setting `roles: {}`, makes setup throw unless you set `allowAll: true`, which lets every caller see and call every tool; `allowAll: true` together with roles is refused as ambiguous.
 - On stdio, every caller gets `defaultRole` (or `identity.static.role`), which must be one of your roles. Over HTTP, `roleMapping` maps each verified caller to a role; a caller no rule places sees no tools.
 - MCPack copies `roles` and `defaultRole` once at setup. Changing your config object afterwards has no effect; restart with the new configuration instead.

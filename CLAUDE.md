@@ -42,7 +42,7 @@ packages/mcpack-embeddings/  # @llvs/mcpack-embeddings
 packages/mcpack-oidc/        # @llvs/mcpack-oidc
 test/                        # 35 test files, about 2,100 tests (2026-12-07); support/ and harness/
 spec/mcpack-spec-v1.md       # v1 protocol + architecture reference (predates 2.0)
-docs/                        # MkDocs site: index.md is the landing page; docs.md mirrors README (minus "What's New in v1.1", repo links absolute)
+docs/                        # MkDocs site: index.md is the landing page; docs.md is a byte-for-byte copy of README.md (CI runs `cmp`; the docs deploy re-copies it), so README links to repo files are absolute GitHub URLs
 .planning/                   # GSD artifacts (phases, plans, ADRs in phases/16-…, state, retro)
 ```
 
@@ -87,7 +87,7 @@ No separate lint step — TypeScript `strict` + `verbatimModuleSyntax` is the li
 - **Phase 17 in progress:** 17-20 (board-operated real-client runs), 17-21 (CI, upgrade notes, docs) and 17-22 (close-out) remain. Breaking changes and known limits are in the CHANGELOG "Upgrade notes (2.0.0 in progress)" entry.
 - **CI/CD (Phase 999.1):** delivered by v1.1.1 (PR #4). GitHub Actions runs typecheck, tests with coverage and `npm audit` on every PR.
 - `npm audit --omit=dev` does not cover the SDK peers (they are also dev dependencies).
-- **v1.1.1** is merged but unpublished; npm has 1.1.0.
+- **v1.1.1** has been published on npm since 2026-12-06.
 - Lessons from the retros: check MCP SDK conventions upfront; audit peer deps against actual imports before a release; close each milestone when it ships.
 
 ## Environment Variables
