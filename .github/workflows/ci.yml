@@ -60,14 +60,25 @@ jobs:
       # runtime dependencies. The SDK 2.x packages are peers the host installs;
       # they are also dev dependencies here, so npm counts them as dev and
       # --omit=dev leaves them out. This step fails only if a runtime
-      # dependency is added with a known high or critical advisory.
+      # dependency is added with a known high or critical advisory. The SDK
+      # peers are covered by the next step.
       - name: Audit runtime dependencies (blocking)
         run: npm audit --omit=dev --audit-level=high
 
-      # Report only: the full tree, including dev dependencies (test runner,
-      # the SDK 2.x peers and their dependencies, SDK 1.x and zod used for
-      # tests). Read this step's output for advisories in the SDK peers.
-      - name: Audit including dev dependencies (non-blocking)
+      # Blocking on critical: the full tree, including dev dependencies. It
+      # exists because the SDK 2.x peers are dev dependencies in this repo, so
+      # the --omit=dev step above skips them, yet hosts install them next to
+      # MCPack. A critical advisory anywhere in the tree (the SDK peers and
+      # their dependencies, the test runner, SDK 1.x and zod used for tests)
+      # fails the job. Board decision, 2026-12-07.
+      - name: Audit full tree incl. SDK peers (blocking on critical)
+        run: npm audit --audit-level=critical
+
+      # Advisory only: the same full tree at high. High advisories outside the
+      # runtime dependencies are reported here as a warning and do not fail
+      # the job (board decision, 2026-12-07). Read this step's output for high
+      # advisories in the SDK peers.
+      - name: Audit full tree incl. SDK peers (non-blocking on high)
         continue-on-error: true
         run: npm audit --audit-level=high
 
