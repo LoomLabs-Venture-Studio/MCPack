@@ -117,7 +117,7 @@ Plans:
 
 **Wave 7** *(blocked on Wave 6 completion)*
 - [x] 17-14-PLAN.md — (wave 7) Rebuild wrap mode as an in-process proxy on public SDK interfaces, then delete the legacy v1 session path
-- [ ] 17-15-PLAN.md — (wave 7) Re-measure the non-durable decision path on protocol 2026-07-28 and record it against the accepted latency budget
+- [x] 17-15-PLAN.md — (wave 7) Re-measure the non-durable decision path on protocol 2026-07-28 and record it against the accepted latency budget
 - [x] 17-16-PLAN.md — (wave 7) Prove the identity rules end to end over HTTP, and build the OAuth renewal precursor and the server the board uses for FU-02
 
 **Wave 8** *(blocked on Wave 7 completion)*

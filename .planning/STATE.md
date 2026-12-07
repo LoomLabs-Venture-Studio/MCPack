@@ -3,14 +3,14 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: executing
-stopped_at: Wave 7 QA done and its test-only fixes merged; 17-17 merged; 17-15 failed its measurement and the board-approved fix is in progress
+stopped_at: 17-15 complete (PASS after the verified-token cache); 17-17 and 17-18 merged
 last_updated: "2026-12-07T12:00:00.000Z"
 last_activity: 2026-12-07 -- 17-15 measured (FAIL, escalated); wave 7 QA; W7-H1 and W7-M2 fixed; 17-17 merged
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 23
-  completed_plans: 18
+  completed_plans: 19
   percent: 14
 ---
 
@@ -26,7 +26,7 @@ See: .planning/PROJECT.md (updated 2026-12-05)
 ## Current Position
 
 Phase: 17 of 16–22 (SDK 2.x port and identity foundation)
-Plan: 18 of 23 complete (17-01 to 17-14, 17-16 to 17-18, 17-23). 17-15's full-length measurement on 2026-12-07 FAILED ADR-002 line 1 (N=1 added p99 1.924 ms against 1 ms; N=32 2.969 ms against 2 ms) and was escalated; the board chose "profile first, then fix", and after profiling approved a bounded verified-token cache in the OIDC verifier (board, 2026-12-07). The fix (branch `feat/17-15-perf`) is in progress, then a full re-measure. Next: 17-19 (needs 17-15), 17-20 (the board's real-client follow-ups), W7-M1 and W7-L1 after the 17-15 fix merges
+Plan: 19 of 23 complete (17-01 to 17-18, 17-23). 17-15 passed on its second full-length run (2026-12-07), after the board-approved verified-token cache and fixes F1 and F4: N=1 added p99 0.952 ms (limit 1 ms), N=32 -0.054 ms (limit 2 ms); run 1 failed and is kept as history in `17-LT-latency.md`. Next: wrap-mode latency cells (board request, reported not judged), 17-19, W7-M1/W7-L1 and QA-1715-M1, then 17-20 (board) and 17-21
 Status: Executing on branch `feat/17-sdk2-port` (draft PR to `main`). PR #4 merged; the D-17-02 dependency checkpoint passed (board, 2026-12-05)
 QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
 Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
@@ -86,7 +86,8 @@ Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explai
 ### Pending Todos
 
 - Continue Phase 17 on `feat/17-sdk2-port`: finish the 17-15 fix and re-measure, then 17-19 and 17-20 (17-17 done 2026-12-07); merging the Phase 17 draft PR needs board approval
-- Plan 17-15: the 2026-12-07 measurement failed (record on branch `feat/17-15`, unmerged until the re-measure); finish the cache and the F1/F4 fixes on `feat/17-15-perf`, QA them, then re-run `npm run latency` at full length on a quiet machine
+- ~~Plan 17-15~~ Done 2026-12-07: PASS on the second run (see `17-15-SUMMARY.md`)
+- Wrap-mode latency cells in the harness (board, 2026-12-07): report wrap mode (`mcpack(server, ...)` around a bare SDK 2.x server, same token and tool) against the same server bare, at N = 1 and 32; reported, not judged
 - ~~QA: re-verify the W3-M1 and W3-L1 fixes, and run wave 4 QA (17-07, 17-09)~~ Done: wave 4 QA passed and confirmed both fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged.
 - ~~QA: run wave 5 QA (17-10, 17-11, 17-12)~~ Done: wave 5 QA passed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13.
 - ~~QA: run wave 6 QA (17-13)~~ Done: wave 6 QA passed; its LOW finding W6-L1 is fixed in 17-14.
@@ -183,6 +184,16 @@ Carried forward from wave 7 QA and the 17-15 profiling (CTO, 2026-12-07):
 - 17-15 profiling: per-request ES256 verification plus token parsing is about 60% of MCPack's added CPU (about 100 µs per call), which queues at N=32; the N=1 tail is young-generation GC pauses tipping past 1% of calls. Off-thread verification measured worse. The harness's G0′ N=1 p99 runs higher than in a fresh process, probably from sharing one process with the L2 and W1c runs (not confirmed).
 - `packages/mcpack-oidc` has no lockfile, so `npm ci` cannot run in it; its tests run on the root install. For plan 17-21's CI job.
 
+Carried forward from the 17-15 fix and its QA (CTO, 2026-12-07):
+
+- The N=1 margin is thin (0.952 ms against 1 ms; 5 of 5 paired repetitions under 1 ms). A slower server CPU could tip it; the remaining N=1 cost is mostly GC-pause tail, not verification. Watch it when Phase 18/19 add per-call work.
+- The harness reuses one token, so nearly every call is a cache hit; a new token's first call pays full verification (about 0.06 ms p50, 0.14 ms p99).
+- L2 (loopback HTTP, reported) still shows about 13 ms added p99 at N=32: the full Node edge over sockets.
+- QA-1715-M1 (open, medium, performance): the cache's oldest-first eviction gets slower near large `maxEntries` (about 14 µs per insert and about 2 ms spikes at 65,536). Fix with batch eviction or a ring buffer. Default 1,024 is unaffected.
+- QA-1715-L1 (noted, no change): a token with a trusted `iss` and an unknown `kid` can force a key-set refetch, which empties the cache, at most once per `minRefetchIntervalMs` (30 s) per issuer.
+- QA-1715-I2: fetch-face handlers now see a Request with no body (as on the Node face). For plan 17-21's changelog.
+- The `verifiedTokenCache` option (on by default, `false` to disable) is new public API in `packages/mcpack-oidc`. For plan 17-21's docs and upgrade notes.
+
 ### Quick Tasks Completed
 
 | # | Description | Date | Commit | Directory |
@@ -197,7 +208,7 @@ Carried forward from wave 7 QA and the 17-15 profiling (CTO, 2026-12-07):
 ## Session Continuity
 
 Last session: 2026-12-07
-Stopped at: 17-15 fix in progress (board-approved verified-token cache); 17-17 merged; wave 7 QA fixes W7-H1 and W7-M2 merged
+Stopped at: 17-15 complete (PASS after the verified-token cache); 17-17 and 17-18 merged
 Resume file: None
 
-**Next action when resuming:** finish the 17-15 fix on `feat/17-15-perf` (verified-token cache plus F1/F4), QA it, re-run `npm run latency` at full length on a quiet machine, then 17-19, W7-M1/W7-L1 and 17-20, in `.planning/phases/17-sdk-2-x-port-and-identity-foundation/` (Node 22.13+).
+**Next action when resuming:** wrap-mode latency cells, 17-19, W7-M1/W7-L1 and QA-1715-M1, then 17-20 (board) and 17-21, in `.planning/phases/17-sdk-2-x-port-and-identity-foundation/` (Node 22.13+).
