@@ -163,6 +163,9 @@ class RecordingLineTransport extends LineClientTransport {
 
 const MODERN: ClientOptions = { versionNegotiation: { mode: { pin: '2026-07-28' } } };
 
+/** SDK 1.0.0's client requires an options object with capabilities. */
+const SDK1_OPTIONS = { capabilities: {} };
+
 function clientInfoFor(kind: ClientKind, opts: ConnectOptions | undefined): { name: string; version: string } {
   return opts?.clientInfo ?? { name: `eras-${kind}`, version: '1' };
 }
@@ -233,7 +236,7 @@ export async function connectHttp(
     if (sdk1Http === undefined) throw new Error('clients: this SDK 1.x version has no Streamable HTTP client');
     const transport = new sdk1Http.StreamableHTTPClientTransport(url, { requestInit, ...(fetchFn === undefined ? {} : { fetch: fetchFn }) });
     const wire = recordInitialize(transport);
-    const client = new Sdk1Client(clientInfoFor(kind, opts));
+    const client = new Sdk1Client(clientInfoFor(kind, opts), SDK1_OPTIONS);
     await client.connect(transport);
     const protocol = assertEra(kind, sdk1Protocol(wire(), transport.protocolVersion));
     return wrapClient(kind, protocol, client, () => client.close());
@@ -267,7 +270,7 @@ export async function connectStdio(kind: ClientKind, serve: StdioServe, opts?: C
     // The same pipes as the pair's own client, with the protocol version recorded.
     const transport = new RecordingLineTransport(pair.serverOutput, pair.serverInput);
     const wire = recordInitialize(transport);
-    const client = new Sdk1Client(clientInfoFor(kind, opts));
+    const client = new Sdk1Client(clientInfoFor(kind, opts), SDK1_OPTIONS);
     await client.connect(transport);
     const protocol = assertEra(kind, sdk1Protocol(wire(), transport.protocolVersion));
     return wrapClient(kind, protocol, client, () => closeBoth(client));
