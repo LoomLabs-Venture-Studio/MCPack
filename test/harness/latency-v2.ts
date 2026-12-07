@@ -13,6 +13,17 @@
  * W0′ below, uses it inside MCPack between its gate and the wrapped server;
  * that hop is MCPack's own, and the caller's era is asserted as for every run.)
  *
+ * Two modes, each in its own process:
+ * - Default (`npm run latency`): the judged run. Exactly the sequence 17-15
+ *   was accepted on (6ba0129): B1′ and G0′ at L1 and the context cells below.
+ *   No wrap-mode server is built in this process: with the wrap cells in the
+ *   same process and repetitions, the judged G0′ N=1 p99 rose from
+ *   0.65-0.95 ms to 2.32 ms on the same code (GC pressure and code-path
+ *   interference from the in-memory transport and the wrapped server).
+ * - Wrap (`npm run latency:wrap`, i.e. `--wrap`): reported, not judged. B1′,
+ *   B1w′ and W0′ only, in their own process, with their own report
+ *   (test/harness/latency-wrap-report.json, gitignored) and no line 1 verdict.
+ *
  * Variants (16-THRESHOLDS.md §4, ported):
  * - B1′: bare SDK 2.x. `createMcpHandler(() => new Server(...))` listing
  *   `bench_noop`; no MCPack.
@@ -20,14 +31,14 @@
  *   `bench_noop`, behind MCPack's edge core: Host/Origin, JSON parse, ES256
  *   bearer verification by the OIDC adapter against the identity kit's
  *   issuer (key set fetched once), identity mapping, role mapping, the gate.
- * - W0′ (reported, not judged): MCPack wrap mode. `mcpack(server, config)`
- *   over an SDK 2.x `Server` that lists the same 50-tool corpus plus
- *   `bench_noop` as G0′, behind the same edge, token, OIDC verifier and role
- *   mapping; one in-process proxy hop, a frozen tool snapshot and a
- *   structuredClone of the arguments on every call.
- * - B1w′ (reported, not judged): W0′'s bare comparison, that same wrapped
- *   server served bare with `createMcpHandler`. It differs from B1′ only in
- *   listing the corpus too, so B1′ is left exactly as it was.
+ * - W0′ (wrap mode only; reported, not judged): MCPack wrap mode.
+ *   `mcpack(server, config)` over an SDK 2.x `Server` that lists the same
+ *   50-tool corpus plus `bench_noop` as G0′, behind the same edge, token,
+ *   OIDC verifier and role mapping; one in-process proxy hop, a frozen tool
+ *   snapshot and a structuredClone of the arguments on every call.
+ * - B1w′ (wrap mode only; reported, not judged): W0′'s bare comparison, that
+ *   same wrapped server served bare with `createMcpHandler`. It differs from
+ *   B1′ only in listing the corpus too, so B1′ is left exactly as it was.
  *
  * Layers and workloads:
  * - L1 (judged): the client's `fetch` goes straight into the handler's fetch
@@ -37,23 +48,25 @@
  *   `call_tool`, at N = 1 and 32.
  * - L2 (reported, not judged): the same pair over a loopback `node:http`
  *   server; MCPack through its full Node edge. N = 1 and 32.
- * - Wrap (reported, not judged): B1w′ and W0′, W1 at L1, N = 1 and 32,
- *   interleaved in the same repetitions after the cells above. Added p99 for
- *   wrap = W0′ − B1w′ (W0′ − B1′ is reported alongside). The line 1 verdict
- *   is computed from B1′ and G0′ only.
+ * - Wrap mode (reported, not judged): B1′ (reference), B1w′ and W0′, W1 at
+ *   L1, N = 1 and 32, interleaved in that order within each repetition.
+ *   Added p99 for wrap = W0′ − B1w′; W0′ − B1′ is reported alongside.
  *
- * Statistics: 2,000 warm-up and 20,000 measured calls per run; 5
- * repetitions interleaved across variants; a cell's value is the median of
+ * Statistics (both modes): 2,000 warm-up and 20,000 measured calls per run;
+ * 5 repetitions interleaved across variants; a cell's value is the median of
  * its run p99s; added p99 = G0′ − B1′ at the same N. ES256 verification is
  * timed on its own (p50, p99).
  *
- * Output: test/harness/latency-v2-report.json (gitignored), with the
+ * Output: default mode writes test/harness/latency-v2-report.json, wrap mode
+ * test/harness/latency-wrap-report.json (both gitignored), each with the
  * protocol of every run, machine conditions at start and end, and no
- * absolute paths. `--quick` (1 repetition, N = 1 and 32, short runs) is for
- * smoke runs only: the report says `"quick": true` and its acceptance does
- * not count (F-15).
+ * absolute paths; each mode removes only its own stale report. The era
+ * assertion and the path guard apply to both. `--quick` (1 repetition,
+ * N = 1 and 32, short runs) is for smoke runs only, in either mode: the
+ * report says `"quick": true` and its numbers do not count (F-15).
  *
  * Usage: npm run latency [-- --quick]
+ *        npm run latency:wrap [-- --quick]
  *
  * @since v2.0 (Phase 17, plan 17-15)
  */
@@ -85,13 +98,19 @@ const PROTOCOL = '2026-07-28';
 
 const ARGS = process.argv.slice(2);
 for (const arg of ARGS) {
-  if (arg !== '--quick') throw new Error(`latency-v2: unknown argument ${JSON.stringify(arg)}; the only option is --quick`);
+  if (arg !== '--quick' && arg !== '--wrap') {
+    throw new Error(`latency-v2: unknown argument ${JSON.stringify(arg)}; the only options are --quick and --wrap`);
+  }
 }
 const QUICK = ARGS.includes('--quick');
+/** Wrap mode: B1′, B1w′ and W0′ only, in this process; reported, not judged. */
+const WRAP = ARGS.includes('--wrap');
 const REPS = QUICK ? 1 : 5;
 const CONC = QUICK ? [1, 32] : [1, 8, 32, 128];
 /** Concurrencies of the context cells (W1c, L2); the two judged ones. */
 const CONTEXT_CONC = [1, 32];
+/** Concurrencies of wrap mode, in full and quick runs alike. */
+const WRAP_CONC = [1, 32];
 const WARM = QUICK ? 200 : 2000;
 const MEASURED = QUICK ? 1000 : 20000;
 const ES256_SAMPLES = QUICK ? 1000 : 5000;
@@ -103,6 +122,7 @@ const LIMIT_N1_MS = 1;
 const LIMIT_N32_MS = 2;
 
 const REPORT_URL = new URL('./latency-v2-report.json', import.meta.url);
+const WRAP_REPORT_URL = new URL('./latency-wrap-report.json', import.meta.url);
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const MIB = 1024 * 1024;
 
@@ -242,24 +262,9 @@ async function stopServer(server: NodeHttpServer): Promise<void> {
   await new Promise<void>((done) => server.close(() => done()));
 }
 
-/**
- * The server W0′ wraps and B1w′ serves bare: an SDK 2.x `Server` listing the
- * 50-tool corpus plus `bench_noop`, as G0′ does, and answering every call
- * with the no-op text, as B1′ does.
- */
-function wrappableServer(): Server {
-  const server = new Server({ name: 'w0-wrapped', version: '0' }, { capabilities: { tools: {} } });
-  server.setRequestHandler('tools/list', () => ({ tools: [...CORPUS, BENCH_TOOL] }));
-  server.setRequestHandler('tools/call', () => ({ content: [{ type: 'text', text: NOOP_TEXT }] }));
-  return server;
-}
-
-/**
- * B1′ (and B1w′ with `wrappableServer`): bare `createMcpHandler`, in process
- * (L1) or over loopback HTTP (L2).
- */
-async function makeBare(layer: 'L1' | 'L2', serverFactory: () => Server = bareServer): Promise<Harness> {
-  const handler = createMcpHandler(() => serverFactory());
+/** B1′: bare `createMcpHandler`, in process (L1) or over loopback HTTP (L2). */
+async function makeBare(layer: 'L1' | 'L2'): Promise<Harness> {
+  const handler = createMcpHandler(() => bareServer());
   let http: NodeHttpServer | undefined;
   let url = new URL(ENDPOINT);
   if (layer === 'L2') {
@@ -331,9 +336,40 @@ async function makeMCPack(layer: 'L1' | 'L2', identity: IdentitySetup, via: 'dir
   }
 }
 
+// ─── Wrap-mode harnesses (only `--wrap` builds these; reported, not judged) ──
+
+/**
+ * The server W0′ wraps and B1w′ serves bare: an SDK 2.x `Server` listing the
+ * 50-tool corpus plus `bench_noop`, as G0′ does, and answering every call
+ * with the no-op text, as B1′ does.
+ */
+function wrappableServer(): Server {
+  const server = new Server({ name: 'w0-wrapped', version: '0' }, { capabilities: { tools: {} } });
+  server.setRequestHandler('tools/list', () => ({ tools: [...CORPUS, BENCH_TOOL] }));
+  server.setRequestHandler('tools/call', () => ({ content: [{ type: 'text', text: NOOP_TEXT }] }));
+  return server;
+}
+
+/**
+ * B1w′: `wrappableServer()` served bare by `createMcpHandler`, in process
+ * (L1). As `makeBare('L1')`, which stays exactly as the judged run had it.
+ */
+async function makeBareWrappable(): Promise<Harness> {
+  const handler = createMcpHandler(() => wrappableServer());
+  const { client, protocol } = await connectClient(new URL(ENDPOINT), { face: (request) => handler.fetch(request) });
+  return {
+    protocol,
+    call: (i) => client.callTool({ name: BENCH_TOOL.name, arguments: w1Args(i) }) as Promise<CallResult>,
+    close: async () => {
+      await client.close();
+      await handler.close?.();
+    },
+  };
+}
+
 /**
  * W0′: MCPack wrap mode over `wrappableServer()`, in process (L1), behind the
- * same edge, token, OIDC verifier and role mapping as G0′. Reported, not judged.
+ * same edge, token, OIDC verifier and role mapping as G0′.
  */
 async function makeWrap(identity: IdentitySetup): Promise<Harness> {
   const wrapped = await mcpack(wrappableServer(), {
@@ -367,8 +403,6 @@ async function makeWrap(identity: IdentitySetup): Promise<Harness> {
   }
 }
 
-/** The variants that are reported, not judged: wrap mode and its bare comparison. */
-const WRAP_VARIANTS: readonly string[] = ['B1w', 'W0'];
 const NOT_JUDGED = '(reported, not judged)';
 
 // ─── Closed-loop runner (Phase 16 spike, unchanged method) ──────────────────
@@ -403,6 +437,17 @@ async function closedLoop(call: Harness['call'], conc: number, warm: number, mea
   };
 }
 
+// ─── Reports ────────────────────────────────────────────────────────────────
+
+/** The report as JSON, or a throw if it would contain an absolute local path (both modes). */
+function guardedReportText(out: unknown): string {
+  const text = JSON.stringify(out, null, 2);
+  if (text.includes(REPO_ROOT) || /\/(Users|home)\//.test(text)) {
+    throw new Error('latency-v2: the report would contain an absolute local path; not written');
+  }
+  return text;
+}
+
 // ─── Session ────────────────────────────────────────────────────────────────
 
 interface RunRecord {
@@ -424,8 +469,9 @@ interface RunRecord {
 }
 
 async function main(): Promise<void> {
-  // A stale report must never pass for this run's: remove it first.
-  rmSync(REPORT_URL, { force: true });
+  // A stale report must never pass for this run's: remove it first (each mode only its own).
+  const reportUrl = WRAP ? WRAP_REPORT_URL : REPORT_URL;
+  rmSync(reportUrl, { force: true });
 
   const w1Bytes = Buffer.byteLength(JSON.stringify(w1Args(1)));
   if (w1Bytes !== W1_ARG_BYTES) throw new Error(`latency-v2: w1Args(1) is ${w1Bytes} bytes, expected ${W1_ARG_BYTES}`);
@@ -451,11 +497,12 @@ async function main(): Promise<void> {
     machineAtStart: machineConditions(),
     w1ArgBytes: { atIndex1: w1Bytes, max: Buffer.byteLength(JSON.stringify(w1Args(lastIndex))) },
     reps: REPS,
-    conc: CONC,
+    conc: WRAP ? WRAP_CONC : CONC,
     contextConc: CONTEXT_CONC.filter((c) => CONC.includes(c)),
     warm: WARM,
     measured: MEASURED,
-    report: describePath(fileURLToPath(REPORT_URL)),
+    report: describePath(fileURLToPath(reportUrl)),
+    ...(WRAP ? { mode: `wrap ${NOT_JUDGED}` } : {}),
   };
   console.error('session', session);
 
@@ -496,7 +543,7 @@ async function main(): Promise<void> {
         console.error(
           `rep ${key.rep} N=${key.conc} ${key.workload}/${key.layer}/${key.variant}: ` +
             `p50 ${result.p50} p99 ${result.p99} ms, ${result.throughputPerSec}/s [${harness.protocol}]` +
-            (WRAP_VARIANTS.includes(key.variant) ? ` ${NOT_JUDGED}` : ''),
+            (WRAP ? ` ${NOT_JUDGED}` : ''),
         );
       } finally {
         await harness.close();
@@ -504,19 +551,27 @@ async function main(): Promise<void> {
     };
 
     // Interleaved: each repetition walks every concurrency, and every variant within it.
-    for (let rep = 0; rep < REPS; rep++) {
-      for (const conc of CONC) {
-        await measure({ workload: 'W1', layer: 'L1', variant: 'B1', conc, rep }, () => makeBare('L1'));
-        await measure({ workload: 'W1', layer: 'L1', variant: 'G0', conc, rep }, () => makeMCPack('L1', identity, 'direct'));
-        if (CONTEXT_CONC.includes(conc)) {
-          await measure({ workload: 'W1c', layer: 'L1', variant: 'G0', conc, rep }, () =>
-            makeMCPack('L1', identity, 'call_tool'),
-          );
-          await measure({ workload: 'W1', layer: 'L2', variant: 'B1', conc, rep }, () => makeBare('L2'));
-          await measure({ workload: 'W1', layer: 'L2', variant: 'G0', conc, rep }, () => makeMCPack('L2', identity, 'direct'));
-          // Wrap mode (reported, not judged), after every cell above so their order is unchanged.
-          await measure({ workload: 'W1', layer: 'L1', variant: 'B1w', conc, rep }, () => makeBare('L1', wrappableServer));
+    if (WRAP) {
+      // Wrap mode (reported, not judged): B1′ as the reference, then B1w′ and W0′.
+      for (let rep = 0; rep < REPS; rep++) {
+        for (const conc of WRAP_CONC) {
+          await measure({ workload: 'W1', layer: 'L1', variant: 'B1', conc, rep }, () => makeBare('L1'));
+          await measure({ workload: 'W1', layer: 'L1', variant: 'B1w', conc, rep }, () => makeBareWrappable());
           await measure({ workload: 'W1', layer: 'L1', variant: 'W0', conc, rep }, () => makeWrap(identity));
+        }
+      }
+    } else {
+      for (let rep = 0; rep < REPS; rep++) {
+        for (const conc of CONC) {
+          await measure({ workload: 'W1', layer: 'L1', variant: 'B1', conc, rep }, () => makeBare('L1'));
+          await measure({ workload: 'W1', layer: 'L1', variant: 'G0', conc, rep }, () => makeMCPack('L1', identity, 'direct'));
+          if (CONTEXT_CONC.includes(conc)) {
+            await measure({ workload: 'W1c', layer: 'L1', variant: 'G0', conc, rep }, () =>
+              makeMCPack('L1', identity, 'call_tool'),
+            );
+            await measure({ workload: 'W1', layer: 'L2', variant: 'B1', conc, rep }, () => makeBare('L2'));
+            await measure({ workload: 'W1', layer: 'L2', variant: 'G0', conc, rep }, () => makeMCPack('L2', identity, 'direct'));
+          }
         }
       }
     }
@@ -554,11 +609,80 @@ async function main(): Promise<void> {
       if (!found) throw new Error(`latency-v2: missing cell ${cellKey(w, l, v, c)}`);
       return found;
     };
+
+    const conditionsAcrossRuns = () => ({
+      minFreeMemMiB: Math.min(...runs.map((r) => r.conditions.freeMemMiB)),
+      maxSwapUsedMiB: runs.some((r) => r.conditions.swapUsedMiB === null)
+        ? null
+        : Math.max(...runs.map((r) => r.conditions.swapUsedMiB ?? 0)),
+      maxLoadAvg1m: Math.max(...runs.map((r) => r.conditions.loadAvg1m)),
+    });
+
+    if (WRAP) {
+      // ── Wrap mode: reported, not judged; no line 1 verdict here ──
+      /** Wrap mode's added p99 at L1, W1: W0′ minus `bare` at the same N. */
+      const addedWrap = (bare: 'B1w' | 'B1', c: number): number =>
+        r3(cell('W1', 'L1', 'W0', c).p99Median - cell('W1', 'L1', bare, c).p99Median);
+      const wrap = {
+        note:
+          `${NOT_JUDGED}: wrap mode (W0′) is not part of the ADR-002 line 1 verdict, which only ` +
+          '`npm run latency` computes, from B1′ and G0′ in its own process',
+        ...(QUICK ? { quickNote: 'quick run: smoke test only (F-15)' } : {}),
+        W0_minus_B1w_addedP99ByConc: Object.fromEntries(WRAP_CONC.map((c) => [c, addedWrap('B1w', c)])),
+        W0_minus_B1_addedP99ByConc: Object.fromEntries(WRAP_CONC.map((c) => [c, addedWrap('B1', c)])),
+      };
+      const wrapOut = {
+        quick: QUICK,
+        mode: 'wrap',
+        judged: false,
+        note: wrap.note,
+        variants: {
+          B1: `B1′ ${NOT_JUDGED} here: bare SDK 2.x, createMcpHandler(() => new Server(...)) listing bench_noop; the reference for W0′ − B1′`,
+          B1w: `B1w′ ${NOT_JUDGED}: the server W0′ wraps (SDK 2.x Server listing the 50-tool corpus + bench_noop) served bare by createMcpHandler; W0′'s bare comparison`,
+          W0: `W0′ ${NOT_JUDGED}: MCPack wrap mode, mcpack(server, config) over B1w′'s server, behind the same edge, token, OIDC verifier and role mapping as G0′`,
+        },
+        layers: { L1: 'in process: the client fetch goes straight into the fetch face' },
+        workloads: { W1: `direct tools/call of bench_noop, ${W1_ARG_BYTES}-byte arguments, ~50-byte text result` },
+        session: {
+          ...session,
+          finishedAt: new Date().toISOString(),
+          machineAtEnd: machineConditions(),
+          conditionsAcrossRuns: conditionsAcrossRuns(),
+          jwksFetches: verifier.fetchCounts().jwks,
+        },
+        es256VerifyMs,
+        cells,
+        wrap,
+        runs,
+      };
+      writeFileSync(WRAP_REPORT_URL, guardedReportText(wrapOut));
+      console.log(
+        JSON.stringify(
+          {
+            quick: QUICK,
+            mode: `wrap ${NOT_JUDGED}`,
+            protocol: PROTOCOL,
+            es256VerifyMs,
+            cells: Object.fromEntries(
+              Object.entries(cells).map(([k, c]) => [k, `${c.p99Median} [${String(c.p99Min)}-${String(c.p99Max)}]`]),
+            ),
+            wrap:
+              `${NOT_JUDGED} W0′ − B1w′ p99: ` +
+              WRAP_CONC.map((c) => `N=${c}: ${addedWrap('B1w', c)} ms`).join('; ') +
+              '; W0′ − B1′ p99: ' +
+              WRAP_CONC.map((c) => `N=${c}: ${addedWrap('B1', c)} ms`).join('; ') +
+              (QUICK ? ' (quick run: smoke only)' : ''),
+          },
+          null,
+          1,
+        ),
+      );
+      console.log(`Report written to ${session.report}`);
+      return;
+    }
+
     const added = (workload: 'W1' | 'W1c', layer: 'L1' | 'L2', c: number): number =>
       r3(cell(workload, layer, 'G0', c).p99Median - cell('W1', layer, 'B1', c).p99Median);
-    /** Wrap mode's added p99 at L1, W1: W0′ minus `bare` at the same N. Reported, not judged. */
-    const addedWrap = (bare: 'B1w' | 'B1', c: number): number =>
-      r3(cell('W1', 'L1', 'W0', c).p99Median - cell('W1', 'L1', bare, c).p99Median);
     const addedN1 = added('W1', 'L1', 1);
     const addedN32 = added('W1', 'L1', 32);
     const acceptance = {
@@ -579,11 +703,6 @@ async function main(): Promise<void> {
         note: 'reported, not judged',
         W1c_viaCallTool_addedP99ByConc: Object.fromEntries(session.contextConc.map((c) => [c, added('W1c', 'L1', c)])),
         L2_loopbackHttp_addedP99ByConc: Object.fromEntries(session.contextConc.map((c) => [c, added('W1', 'L2', c)])),
-        wrap: {
-          note: 'reported, not judged: wrap mode (W0′) is not part of the ADR-002 line 1 verdict, which uses B1′ and G0′ only',
-          W0_minus_B1w_addedP99ByConc: Object.fromEntries(session.contextConc.map((c) => [c, addedWrap('B1w', c)])),
-          W0_minus_B1_addedP99ByConc: Object.fromEntries(session.contextConc.map((c) => [c, addedWrap('B1', c)])),
-        },
       },
     };
 
@@ -592,28 +711,20 @@ async function main(): Promise<void> {
       variants: {
         B1: "B1′: bare SDK 2.x, createMcpHandler(() => new Server(...)) listing bench_noop",
         G0: 'G0′: MCPack createMCPackServer (50-tool corpus + bench_noop) behind its edge: ES256 verification, identity, role mapping, gate',
-        B1w: `B1w′ ${NOT_JUDGED}: the server W0′ wraps (SDK 2.x Server listing the 50-tool corpus + bench_noop) served bare by createMcpHandler; W0′'s bare comparison`,
-        W0: `W0′ ${NOT_JUDGED}: MCPack wrap mode, mcpack(server, config) over B1w′'s server, behind the same edge, token, OIDC verifier and role mapping as G0′`,
       },
       layers: {
-        L1: `in process: the client fetch goes straight into the fetch face (judged for B1′ and G0′; the B1w′ and W0′ cells on it are ${NOT_JUDGED})`,
+        L1: 'in process: the client fetch goes straight into the fetch face (judged)',
         L2: 'loopback node:http server; MCPack through its full Node edge (context)',
       },
       workloads: {
-        W1: `direct tools/call of bench_noop, ${W1_ARG_BYTES}-byte arguments, ~50-byte text result (judged for B1′ and G0′ at L1; the B1w′ and W0′ cells are ${NOT_JUDGED})`,
+        W1: `direct tools/call of bench_noop, ${W1_ARG_BYTES}-byte arguments, ~50-byte text result`,
         W1c: 'the same call through call_tool (context)',
       },
       session: {
         ...session,
         finishedAt: new Date().toISOString(),
         machineAtEnd: machineConditions(),
-        conditionsAcrossRuns: {
-          minFreeMemMiB: Math.min(...runs.map((r) => r.conditions.freeMemMiB)),
-          maxSwapUsedMiB: runs.some((r) => r.conditions.swapUsedMiB === null)
-            ? null
-            : Math.max(...runs.map((r) => r.conditions.swapUsedMiB ?? 0)),
-          maxLoadAvg1m: Math.max(...runs.map((r) => r.conditions.loadAvg1m)),
-        },
+        conditionsAcrossRuns: conditionsAcrossRuns(),
         jwksFetches: verifier.fetchCounts().jwks,
       },
       es256VerifyMs,
@@ -622,11 +733,7 @@ async function main(): Promise<void> {
       runs,
     };
 
-    const text = JSON.stringify(out, null, 2);
-    if (text.includes(REPO_ROOT) || /\/(Users|home)\//.test(text)) {
-      throw new Error('latency-v2: the report would contain an absolute local path; not written');
-    }
-    writeFileSync(REPORT_URL, text);
+    writeFileSync(REPORT_URL, guardedReportText(out));
     const line = acceptance.line1_nonDurable;
     console.log(
       JSON.stringify(
@@ -635,21 +742,11 @@ async function main(): Promise<void> {
           protocol: PROTOCOL,
           es256VerifyMs,
           cells: Object.fromEntries(
-            Object.entries(cells).map(([k, c]) => [
-              k,
-              `${c.p99Median} [${String(c.p99Min)}-${String(c.p99Max)}]` +
-                (WRAP_VARIANTS.includes(String(c.variant)) ? ` ${NOT_JUDGED}` : ''),
-            ]),
+            Object.entries(cells).map(([k, c]) => [k, `${c.p99Median} [${String(c.p99Min)}-${String(c.p99Max)}]`]),
           ),
           line1: `N=1: added p99 = ${line.addedP99AtN1} ms (limit ${LIMIT_N1_MS} ms) ${line.passN1 ? 'PASS' : 'FAIL'}; ` +
             `N=32: added p99 = ${line.addedP99AtN32} ms (limit ${LIMIT_N32_MS} ms) ${line.passN32 ? 'PASS' : 'FAIL'}` +
             (QUICK ? ' (quick run: does not count)' : ''),
-          wrap:
-            `${NOT_JUDGED} W0′ − B1w′ p99: ` +
-            session.contextConc.map((c) => `N=${c}: ${addedWrap('B1w', c)} ms`).join('; ') +
-            '; W0′ − B1′ p99: ' +
-            session.contextConc.map((c) => `N=${c}: ${addedWrap('B1', c)} ms`).join('; ') +
-            (QUICK ? ' (quick run: smoke only)' : ''),
         },
         null,
         1,
