@@ -538,7 +538,10 @@ describe('W8-L5: createMCPackServer() snapshots its config before checking it', 
   });
 
   it('W8-L5 (build): a tool whose handler is a prototype method still runs (compatibility)', async () => {
-    class EchoTool {
+    // `implements` checks the class against the public type. ToolDefinition has
+    // a string index signature, which a class only satisfies by declaring one.
+    class EchoTool implements MCPackToolDefinition {
+      readonly [key: string]: unknown;
       readonly name = 'echo';
       readonly description = 'Echo a note';
       readonly inputSchema = { type: 'object' as const, properties: { note: { type: 'string' } } };
