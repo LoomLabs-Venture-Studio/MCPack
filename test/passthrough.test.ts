@@ -17,6 +17,9 @@
  *   serialized) to the stub, the way a careless handler would. So a token
  *   that reached a handler would also reach the stub, and the stub's own
  *   scan would fail; its liveness is asserted on the forwarded arguments.
+ * - IE-8 and IG-9, fetch face: the same checks with the client driving the
+ *   listener's public `fetch(Request)` entry point instead of its Node
+ *   server (QA W8-L4).
  * - IE-8, `_meta`: a canary (and the token itself) sent in a request's
  *   `_meta` reaches neither the build handler nor the wrapped server, over
  *   HTTP and stdio.
@@ -138,6 +141,8 @@ const closers: Array<() => Promise<void>> = [];
 
 interface Apps {
   readonly url: URL;
+  /** The same HTTP app's listener, for its public `fetch` face (W8-L4). */
+  readonly listener: MCPackHttpListener;
   readonly stdio: MCPackServer;
 }
 const apps = new Map<Mode, Apps>();
@@ -258,7 +263,7 @@ beforeAll(async () => {
     await new Promise<void>((resolve) => listener.server.listen(0, '127.0.0.1', () => resolve()));
     const url = new URL(`http://127.0.0.1:${(listener.server.address() as AddressInfo).port}/mcp`);
     // stdio: `allowAll` without identity serves MCPack's built-in local static principal.
-    apps.set(mode, { url, stdio: await makeApp(mode, { allowAll: true }) });
+    apps.set(mode, { url, listener, stdio: await makeApp(mode, { allowAll: true }) });
   }
 });
 
@@ -591,6 +596,56 @@ describe('IG-9 (e2e): the SDK never sees the caller token, through a full app', 
           expect(deepContains(sdkSide, 'Bearer')).toBeUndefined();
         },
       );
+    }
+  }
+});
+
+// ─── IE-8 and IG-9 through the listener's public fetch face (W8-L4) ───────────
+
+describe("IE-8 and IG-9: the listener's fetch face forwards no token either", () => {
+  for (const mode of MODES) {
+    for (const kind of SDK2_KINDS) {
+      it(`IG-9 (fetch face): ${mode} mode, ${kind}: listener.fetch(Request) hands the SDK no token, and no receiver gets one`, async () => {
+        const who = caller('custom claim');
+        const { listener } = appsFor(mode);
+        // The host is in the listener's allowlist; no socket is opened.
+        const transport = new StreamableHTTPClientTransport(new URL('http://127.0.0.1/mcp'), {
+          requestInit: { headers: { Authorization: `Bearer ${who.token}` } },
+          fetch: (input, init) => listener.fetch(new Request(input, init)),
+        });
+        const client = track(await rawClient(kind, transport));
+        await client.callTool({ name: 'probe', arguments: { ...ARGS } });
+        await client.callTool({ name: 'call_tool', arguments: { name: 'probe', arguments: { ...ARGS } } });
+        await client.close();
+
+        // What the SDK received: the factory's ctx (its request info and the
+        // forwarded Request itself, read through its getters).
+        const factory = sdkSeen.factory as McpRequestContext[];
+        expect(factory.length).toBeGreaterThanOrEqual(2);
+        // The fetch face never goes through the Node adapter.
+        expect(sdkSeen.handedOff).toHaveLength(0);
+        for (const ctx of factory) {
+          expect(ctx.authInfo?.token).toBe(REDACTED_TOKEN);
+          expect(ctx.requestInfo?.headers.get('authorization')).toBeNull();
+          expect(principalFromAuthInfo(ctx.authInfo)?.subject).toBe(who.subject);
+        }
+        expect(deepContains(factory, 'person-alice')).toBeDefined(); // the scan reaches the principal
+        expectNoToken('what the SDK received (fetch face)', factory, who);
+        expectNoCanaryIn('what the SDK received (fetch face)', factory, who.canary);
+        expect(deepContains(factory, 'Bearer')).toBeUndefined();
+
+        // IE-8: the handler, the wrapped server and the upstream stub.
+        expect(runs.filter((run) => run.mode === mode)).toHaveLength(2);
+        expectNoToken(`the ${mode} receiver (fetch face)`, { runs, wrappedInbound }, who);
+        expectNoCanaryIn(`the ${mode} receiver (fetch face)`, { runs, wrappedInbound }, who.canary);
+        if (mode === 'build') {
+          for (const ctx of buildContexts()) expectFourKeyContext(ctx);
+        } else {
+          expectWrappedHasNoAuth();
+        }
+        expectUpstreamClean(who, 2);
+        expect(deepContains(upstreamHits, ARGS.note)).toBeDefined();
+      });
     }
   }
 });
