@@ -120,38 +120,6 @@ export function snapshotRoleConfig(
 }
 
 /**
- * Refuse role configurations that would resolve ambiguously (the v1.1.1
- * checks), as a standalone helper. snapshotRoleConfig no longer calls it: the
- * v2 rules include these refusals and the near-collision warning.
- * A developer mistake throws; it never warns.
- *
- * - An empty roles object: omitting roles is the way to run without RBAC, so
- *   {} is refused rather than read as "every tool for everyone".
- * - A name that is both a role and a tool: in a role's list that name is read
- *   as inheriting the whole role (possibly '*'), not as granting the one tool.
- *
- * Warns (does not throw) when a role name and a tool name differ only in
- * letter case or Unicode form (equal after NFKC normalization and lowercasing):
- * MCPack treats them as different names, which is easy to get wrong.
- */
-export function validateRoleConfig(
-  roles: RoleConfig | undefined,
-  toolNames: readonly string[],
-): void {
-  if (!roles) return;
-
-  if (Object.keys(roles).length === 0) {
-    throw new Error(
-      'MCPack: config.roles is empty, so no session could see any tool. ' +
-        "Define at least one role (a role set to '*' sees every tool), or omit roles to run without RBAC.",
-    );
-  }
-
-  refuseOverlap(roles, toolNames);
-  warnNearCollisions(Object.keys(roles), toolNames);
-}
-
-/**
  * Describe a config value for an error message, without echoing objects.
  *
  * @since v2.0 (Phase 17), exported so other startup validators reuse it
