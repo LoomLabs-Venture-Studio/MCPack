@@ -388,6 +388,25 @@ describe('createMCPackServer() build mode', () => {
 
 // ─── Role configuration hardening (1.1.1) ──────────────────────────────────────
 
+describe('W7-L1: createMCPackServer() refuses a malformed config with MCPack: messages', () => {
+  it('W7-L1 (build): createMCPackServer(null) is refused', () => {
+    expect(() => createMCPackServer(null as never)).toThrow('MCPack: config must be an object, but it is null.');
+  });
+
+  it('W7-L1 (build): a tool whose name is not a string is refused', () => {
+    const tools = [{ name: 5, inputSchema: { type: 'object' }, handler: () => 'x' }] as never;
+    expect(() => createMCPackServer(makeConfig({ tools, allowAll: true }))).toThrow(
+      'MCPack: config.tools[0].name must be a string, but it is number 5.',
+    );
+  });
+
+  it('W7-L1 (build): tools that are not an array are refused', () => {
+    expect(() => createMCPackServer(makeConfig({ tools: 'abc' as never, allowAll: true }))).toThrow(
+      'MCPack: config.tools must be an array of tool definitions, but it is the string "abc".',
+    );
+  });
+});
+
 describe('createMCPackServer() role configuration hardening', () => {
   async function searchAll(client: GateClient): Promise<SearchResponse> {
     return (await client.search({ query: 'customer payments account', limit: 10 })) as SearchResponse;

@@ -1,4 +1,4 @@
-import { createBuildBackend } from './backend.js';
+import { assertConfigObject, assertToolDefinitions, createBuildBackend } from './backend.js';
 import { assemble, assertUniqueToolNames, servingSurface } from './serve.js';
 import type { MCPackServer, MCPackServerConfig } from './types.js';
 
@@ -21,6 +21,8 @@ import type { MCPackServer, MCPackServerConfig } from './types.js';
  * @returns `{ handle, serveStdio, createHttpListener }`
  */
 export function createMCPackServer(config: MCPackServerConfig): MCPackServer {
+  // Not an object (null, an array…): refused before any key is read (QA W7-L1).
+  assertConfigObject(config);
   // v1.1.1 checks and texts, before the tools are read.
   if (!config.name) {
     throw new Error('MCPack: config.name is required');
@@ -31,6 +33,8 @@ export function createMCPackServer(config: MCPackServerConfig): MCPackServer {
   if (!config.tools || config.tools.length === 0) {
     throw new Error('MCPack: config.tools is empty. Provide at least one tool definition.');
   }
+  // Each tool's shape, before its name is read (QA W7-L1).
+  assertToolDefinitions(config.tools, 'config.tools');
   // Refused here, before the build backend would let the last duplicate win.
   assertUniqueToolNames(config.tools.map((tool) => tool.name));
 

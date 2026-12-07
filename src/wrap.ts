@@ -1,4 +1,4 @@
-import { createWrapBackend } from './backend.js';
+import { assertConfigObject, assertToolDefinitions, createWrapBackend } from './backend.js';
 import type { WrappableServer } from './backend.js';
 import { WRAP_CONFIG_KEYS, assemble, servingSurface } from './serve.js';
 import type { MCPackConfig, MCPackServer, ToolDefinition } from './types.js';
@@ -38,7 +38,9 @@ import type { MCPackConfig, MCPackServer, ToolDefinition } from './types.js';
  * - **`@modelcontextprotocol/client`** is an optional peer dependency that
  *   wrap mode needs; without it, `mcpack` rejects with an install hint.
  * - `config.tools` stands in for the server's list when its first
- *   tools/list page fails or it lists no tools (v1.1 behaviour).
+ *   tools/list page fails or it lists no tools (v1.1 behaviour). It must be
+ *   an own key holding an array of tool definitions; a malformed one is
+ *   refused even when the server lists its tools.
  *
  * A refused configuration rejects with `MCPack: …` and disconnects your
  * server again, so you can fix the configuration and wrap it once more. An
@@ -56,7 +58,12 @@ export async function mcpack(
   if (typeof (server as Partial<WrappableServer> | null | undefined)?.connect !== 'function') {
     throw new Error('MCPack: mcpack() needs an SDK 2.x Server or McpServer (an object with connect(transport)).');
   }
-  const wrapped = await createWrapBackend(server, { fallbackTools: config.tools });
+  // The shape is checked before your server is connected, so a refusal leaves it free (QA W7-L1).
+  assertConfigObject(config);
+  // An own key only, as the top-level key check counts them; an inherited `tools` is ignored.
+  const fallbackTools: unknown = Object.hasOwn(config, 'tools') ? config.tools : undefined;
+  if (fallbackTools !== undefined) assertToolDefinitions(fallbackTools, 'config.tools');
+  const wrapped = await createWrapBackend(server, { fallbackTools });
   try {
     return servingSurface(assemble(config, { ...wrapped, configKeys: WRAP_CONFIG_KEYS }));
   } catch (error: unknown) {

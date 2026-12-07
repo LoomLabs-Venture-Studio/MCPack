@@ -3,6 +3,7 @@ import type { CallToolResult, Transport } from '@modelcontextprotocol/server';
 // Types only: erased at run time. The client package is an optional peer,
 // loaded by createWrapBackend's dynamic import and nowhere else.
 import type { Client } from '@modelcontextprotocol/client';
+import { describeValue } from './roles.js';
 import type { MCPackHandlerContext, ToolDefinition } from './types.js';
 
 // ─── Contracts ──────────────────────────────────────────────────────────────────
@@ -42,6 +43,59 @@ export type BuildToolDefinition = ToolDefinition & {
 };
 
 type Handler = BuildToolDefinition['handler'];
+
+// ─── Startup shape checks ───────────────────────────────────────────────────────
+
+/**
+ * Refuse a configuration that is not an object (`null`, an array, a string…)
+ * with `MCPack: config must be an object, …`, the text `assemble` gives, but
+ * before an entry point reads any key from it (QA W7-L1).
+ *
+ * @since v2.0 (Phase 17)
+ */
+export function assertConfigObject(config: unknown): asserts config is object {
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+    throw new Error(`MCPack: config must be an object, but it is ${describeValue(config)}.`);
+  }
+}
+
+/**
+ * Refuse a tool list whose shape the engine can't index, with an `MCPack: …`
+ * message naming the entry, before anything reads it (QA W7-L1):
+ * - the list must be an array (an array-like is refused);
+ * - each slot must be an own element that is an object;
+ * - its `name` must be a string;
+ * - `description`, when given, must be a string;
+ * - `inputSchema`, when given, must be an object.
+ *
+ * Only the shape is checked here; empty lists, duplicate and reserved names
+ * and build handlers keep their own checks and texts.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export function assertToolDefinitions(tools: unknown, label: string): asserts tools is readonly ToolDefinition[] {
+  if (!Array.isArray(tools)) {
+    throw new Error(`MCPack: ${label} must be an array of tool definitions, but it is ${describeValue(tools)}.`);
+  }
+  for (let index = 0; index < tools.length; index++) {
+    // A hole is not read through Array.prototype.
+    const tool: unknown = Object.hasOwn(tools, index) ? tools[index] : undefined;
+    const at = `${label}[${index}]`;
+    if (typeof tool !== 'object' || tool === null || Array.isArray(tool)) {
+      throw new Error(`MCPack: ${at} must be a tool definition object, but it is ${describeValue(tool)}.`);
+    }
+    const { name, description, inputSchema } = tool as Record<string, unknown>;
+    if (typeof name !== 'string') {
+      throw new Error(`MCPack: ${at}.name must be a string, but it is ${describeValue(name)}.`);
+    }
+    if (description !== undefined && typeof description !== 'string') {
+      throw new Error(`MCPack: ${at}.description must be a string when given, but it is ${describeValue(description)}.`);
+    }
+    if (inputSchema !== undefined && (typeof inputSchema !== 'object' || inputSchema === null || Array.isArray(inputSchema))) {
+      throw new Error(`MCPack: ${at}.inputSchema must be an object when given, but it is ${describeValue(inputSchema)}.`);
+    }
+  }
+}
 
 // ─── Results ────────────────────────────────────────────────────────────────────
 

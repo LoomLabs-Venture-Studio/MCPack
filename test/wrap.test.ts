@@ -349,6 +349,65 @@ describe('W6-L1: mcpack() refuses an unknown top-level config key', () => {
   });
 });
 
+describe('W7-L1: mcpack() refuses a malformed config with MCPack: messages', () => {
+  /** An SDK 2.x server that lists no tools, so the fallback list would be read. */
+  function emptyServer(): Server {
+    const server = new Server({ name: 'empty-server', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', async () => ({ tools: [] }));
+    return server;
+  }
+
+  it('W7-L1 (wrap): mcpack(server, null) is refused, and the server is left free', async () => {
+    const server = emptyServer();
+    await expect(mcpack(server, null as never)).rejects.toThrow('MCPack: config must be an object, but it is null.');
+    await expectDisconnected(server);
+  });
+
+  it.each([
+    ['tools is a string', 'abc', 'MCPack: config.tools must be an array of tool definitions, but it is the string "abc".'],
+    ['tools holds null', [null], 'MCPack: config.tools[0] must be a tool definition object, but it is null.'],
+    ['a tool has no name', [{}], 'MCPack: config.tools[0].name must be a string, but it is undefined.'],
+    ['a tool name is a number', [{ name: 5 }], 'MCPack: config.tools[0].name must be a string, but it is number 5.'],
+    [
+      'a tool inputSchema is a string',
+      [{ name: 'x', inputSchema: 'bad' }],
+      'MCPack: config.tools[0].inputSchema must be an object when given, but it is the string "bad".',
+    ],
+    [
+      'tools is an array-like',
+      { 0: MOCK_TOOLS[0], length: 1 },
+      'MCPack: config.tools must be an array of tool definitions, but it is an object.',
+    ],
+    [
+      'a tool description is not a string',
+      [{ name: 'x', description: 7, inputSchema: { type: 'object' } }],
+      'MCPack: config.tools[0].description must be a string when given, but it is number 7.',
+    ],
+    ['tools has a hole', [MOCK_TOOLS[0], , MOCK_TOOLS[1]], 'MCPack: config.tools[1] must be a tool definition object, but it is undefined.'],
+  ])('W7-L1 (wrap): %s is refused, and the server is left free', async (_case, tools, message) => {
+    const server = emptyServer();
+    await expect(mcpack(server, { allowAll: true, tools } as never)).rejects.toThrow(message);
+    await expectDisconnected(server);
+  });
+
+  it('W7-L1 (wrap): malformed fallback tools are refused even when the server lists its own tools', async () => {
+    const server = createMockServer();
+    await expect(mcpack(server, { allowAll: true, tools: [{ name: 5 }] } as never)).rejects.toThrow(
+      'MCPack: config.tools[0].name must be a string, but it is number 5.',
+    );
+    await expectDisconnected(server);
+  });
+
+  it('W7-L1 (wrap): an inherited tools key is ignored, as the key check ignores it', async () => {
+    const server = emptyServer();
+    const config = Object.assign(Object.create({ tools: MOCK_TOOLS }) as WrapConfig, { allowAll: true });
+    await expect(mcpack(server, config)).rejects.toThrow(
+      'MCPack: no tools found on server. Ensure tools are registered before calling mcpack()',
+    );
+    await expectDisconnected(server);
+  });
+});
+
 describe('mcpack() refuses an empty roles object', () => {
   it('rejects at setup and releases the server', async () => {
     const server = createMockServer();
