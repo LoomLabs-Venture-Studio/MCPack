@@ -291,7 +291,20 @@ export async function startLocalAuthServer(opts: LocalAuthServerOptions): Promis
     return { access_token: access, token_type: 'Bearer', expires_in: ttl, refresh_token: refresh, scope };
   };
 
-  const passphraseForm = (res: ServerResponse, request: Record<string, string>): void => {
+  /**
+   * The passphrase form's CSP. Chromium applies `form-action` to the redirect that follows the
+   * form POST, so the validated redirect_uri's origin is allowed as well as 'self' (W7-H1). Only
+   * the parsed URL's origin is used; undefined if no safe http(s) origin can be derived.
+   */
+  const passphraseCsp = (redirectUri: string): string | undefined => {
+    const target = URL.canParse(redirectUri) ? new URL(redirectUri) : undefined;
+    if (!target || (target.protocol !== 'http:' && target.protocol !== 'https:')) return undefined;
+    const allowed = target.origin;
+    if (!/^https?:\/\/[A-Za-z0-9.\-[\]:]+$/.test(allowed)) return undefined;
+    return `default-src 'none'; form-action 'self' ${allowed}; frame-ancestors 'none'`;
+  };
+
+  const passphraseForm = (res: ServerResponse, request: Record<string, string>, csp: string): void => {
     const hidden = AUTHORIZE_PARAMS.filter((name) => request[name] !== undefined)
       .map((name) => `<input type="hidden" name="${name}" value="${escapeHtml(request[name]!)}">`)
       .join('');
@@ -305,7 +318,7 @@ export async function startLocalAuthServer(opts: LocalAuthServerOptions): Promis
       'content-type': 'text/html; charset=utf-8',
       'content-length': String(Buffer.byteLength(page)),
       'cache-control': 'no-store',
-      'content-security-policy': "default-src 'none'; form-action 'self'; frame-ancestors 'none'",
+      'content-security-policy': csp,
       'x-frame-options': 'DENY',
     });
     res.end(page);
@@ -376,12 +389,18 @@ export async function startLocalAuthServer(opts: LocalAuthServerOptions): Promis
         return;
       }
       if (form === undefined) {
+        const csp = passphraseCsp(request.redirectUri);
+        if (csp === undefined) {
+          log({ at: at(), event: 'oauth', step: 'authorize', ok: false, reason: 'unknown client or redirect_uri' });
+          json(res, 400, { error: 'invalid_request', error_description: 'unknown client or redirect_uri' });
+          return;
+        }
         const values: Record<string, string> = {};
         for (const name of AUTHORIZE_PARAMS) {
           const value = url.searchParams.get(name);
           if (value !== null) values[name] = value;
         }
-        passphraseForm(res, values);
+        passphraseForm(res, values, csp);
         return;
       }
       const given = field(form, 'passphrase');
