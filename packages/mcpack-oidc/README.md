@@ -136,7 +136,7 @@ So the cache skips only the public-key operation, and a token is never accepted 
 
 Only a token that passed every check is added. A refused token is never cached, so every refused token is checked in full each time.
 
-**Memory bound:** at most `maxEntries` entries (default 1 024; at most 65 536). When it is full, the oldest entry is dropped. An entry takes about 200 bytes, so the default holds about 200 KiB and the cap about 13 MiB.
+**Memory bound:** at most `maxEntries` entries (default 1 024; at most 65 536). When it is full, the oldest entries are dropped in one batch of 1/16 of `maxEntries` (at least one), so eviction costs the same at any size. An entry takes about 130 bytes, so the default holds about 130 KiB and the cap about 8 MiB (approximate).
 
 ## Errors and logging
 

@@ -497,4 +497,38 @@ describe('SignatureCache', () => {
     cache.clear();
     expect(cache.size).toBe(0);
   });
+
+  it('SignatureCache: a full cache evicts its oldest 1/16 (at least one) in one batch, oldest first, and never exceeds maxEntries (QA-1715-M1)', () => {
+    const cache = new SignatureCache({ maxEntries: 64, maxTtlMs: 60_000 });
+    const names = Array.from({ length: 200 }, (_, i) => `e${i}`);
+    for (const name of names.slice(0, 64)) cache.add(name, key, 1e12, 0);
+    expect(cache.digests()).toEqual(names.slice(0, 64));
+    cache.add(names[64]!, key, 1e12, 0); // full: e0..e3 go in one batch of 64 / 16
+    expect(cache.digests()).toEqual(names.slice(4, 65));
+    for (const name of names.slice(65, 68)) cache.add(name, key, 1e12, 0); // room left: no eviction
+    expect(cache.digests()).toEqual(names.slice(4, 68));
+    cache.add(names[68]!, key, 1e12, 0); // full again: e4..e7 go
+    expect(cache.digests()).toEqual(names.slice(8, 69));
+    // Every later insert keeps the size bounded, and what is held is always the newest suffix.
+    for (let i = 69; i < names.length; i++) {
+      cache.add(names[i]!, key, 1e12, 0);
+      expect(cache.size).toBeLessThanOrEqual(64);
+      expect(cache.digests()).toEqual(names.slice(i + 1 - cache.size, i + 1));
+    }
+    // The batch is at least one: a cap under 16 evicts exactly one, as before.
+    for (const maxEntries of [1, 15]) {
+      const small = new SignatureCache({ maxEntries, maxTtlMs: 60_000 });
+      for (let i = 0; i <= maxEntries; i++) small.add(`s${i}`, key, 1e12, 0);
+      expect(small.size).toBe(maxEntries);
+      expect(small.digests()[0]).toBe('s1');
+    }
+    // At the largest cap, one insert into a full cache drops 4,096 entries, the oldest ones.
+    const large = new SignatureCache({ maxEntries: 65_536, maxTtlMs: 60_000 });
+    for (let i = 0; i < 65_536; i++) large.add(`l${i}`, key, 1e12, 0);
+    large.add('l65536', key, 1e12, 0);
+    expect(large.size).toBe(65_536 - 4_096 + 1);
+    const held = large.digests();
+    expect(held[0]).toBe('l4096');
+    expect(held.at(-1)).toBe('l65536');
+  });
 });
