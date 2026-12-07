@@ -145,6 +145,8 @@ Decision labels are explained in plain words in each row; `LABELS.md` lists them
 | D7 (language): stay on TypeScript | Every consumer is TypeScript | Confirmed by the board 2026-12-05 |
 | D9 (evidence can't be written): enforce mode fails closed, watch-only records a gap | Accepted records are never dropped | Built into ADR-001 §4.4 and ADR-002 §3 (accepted 2026-12-05); confirmed by the board 2026-12-05 |
 | DEC-BOARD (2026-12-06): `.planning/` keeps only files describing the current design. At each milestone close, remove plans, summaries, research and prototype code; keep design records (ADRs, threat model, requirements, project/roadmap/state). | MCPack is public; old planning files carried private details and no longer describe the product. | Approved |
+| DEC-BOARD (2026-12-07): ADR-002 line 1 is judged with a process per run, 15 paired repetitions with alternating order and the Hodges–Lehmann estimate's exact 95% CI; PASS only if the upper bound is within the limit. Limits unchanged. | Five repetitions in one process were too noisy (about 0.3 ms at N=1, up to 1.7 ms at N=32) and other code in the process shifted results (run 3) | Approved; run 6 PASS: 0.699 ms (CI 0.638–0.741) at N=1, 0.416 ms (CI −0.051–0.916) at N=32 |
+| DEC-BOARD (2026-12-07): wrap mode's latency is documented, with no budget | About 1.2 ms added p99 per call at N=1 (1.5 ms at N=32) is small beside real tool calls; build mode carries the budget | Approved; revisit if users report it |
 
 ## Evolution
 

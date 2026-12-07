@@ -42,9 +42,9 @@ completed: 2026-12-07
 
 # Phase 17 Plan 15: latency re-measure on protocol 2026-07-28 Summary
 
-**Complete.** The first full-length run failed ADR-002 line 1 and was escalated. The board chose to profile first, then approved a fix. The re-run after the fix passes both judged points, with the budget and the harness unchanged. Both runs are recorded in `17-LT-latency.md`.
+**Complete.** The first full-length run failed ADR-002 line 1 and was escalated. The board chose to profile first, then approved a fix. The re-run after the fix passes both judged points, with the budget and the harness unchanged. Later runs showed the 5-repetition method was too noisy, so the board approved a sounder method (process per run, 15 paired repetitions, 95% CI) with the same limits. Run 6 under that method passes: N=1 added p99 0.699 ms (95% CI 0.638–0.741; limit 1 ms), N=32 0.416 ms (CI −0.051–0.916; limit 2 ms). Wrap mode is reported, not judged: 1.177 ms at N=1, 1.535 ms at N=32. All runs are recorded in `17-LT-latency.md`.
 
-## Verdict (run 2, copied from `17-LT-latency.md`)
+## Verdict (run 2, original method, copied from `17-LT-latency.md`; run 6 under the board's method is now the judged result)
 
 N=1: added p99 = 0.952 ms (limit 1 ms) PASS
 N=32: added p99 = -0.054 ms (limit 2 ms) PASS
