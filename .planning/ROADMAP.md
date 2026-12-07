@@ -126,7 +126,7 @@ Plans:
 - [ ] 17-20-PLAN.md — (wave 8) ⏸ Prepare and run the board-operated real-client follow-ups, and record the results in the phase folder
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 17-18-PLAN.md — (wave 9) Lock in two invariants with tests that fail loudly if a later change breaks them: the token never passes the edge, and the code uses only public SDK interfaces with peers equal to imports
+- [x] 17-18-PLAN.md — (wave 9) Lock in two invariants with tests that fail loudly if a later change breaks them: the token never passes the edge, and the code uses only public SDK interfaces with peers equal to imports
 - [ ] 17-21-PLAN.md — (wave 9) Keep CI meaningful for the SDK 2.x code, record Phase 17's breaking changes as upgrade notes, and correct the docs where they show removed APIs
 
 **Wave 10** *(blocked on Wave 9 completion)*

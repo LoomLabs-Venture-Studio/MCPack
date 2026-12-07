@@ -10,7 +10,7 @@ progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 23
-  completed_plans: 17
+  completed_plans: 18
   percent: 14
 ---
 
@@ -26,7 +26,7 @@ See: .planning/PROJECT.md (updated 2026-12-05)
 ## Current Position
 
 Phase: 17 of 16–22 (SDK 2.x port and identity foundation)
-Plan: 17 of 23 complete (17-01 to 17-14, 17-16, 17-17, 17-23). 17-15's full-length measurement on 2026-12-07 FAILED ADR-002 line 1 (N=1 added p99 1.924 ms against 1 ms; N=32 2.969 ms against 2 ms) and was escalated; the board chose "profile first, then fix", and after profiling approved a bounded verified-token cache in the OIDC verifier (board, 2026-12-07). The fix (branch `feat/17-15-perf`) is in progress, then a full re-measure. Next: 17-19 (needs 17-15), 17-20 (the board's real-client follow-ups), W7-M1 and W7-L1 after the 17-15 fix merges
+Plan: 18 of 23 complete (17-01 to 17-14, 17-16 to 17-18, 17-23). 17-15's full-length measurement on 2026-12-07 FAILED ADR-002 line 1 (N=1 added p99 1.924 ms against 1 ms; N=32 2.969 ms against 2 ms) and was escalated; the board chose "profile first, then fix", and after profiling approved a bounded verified-token cache in the OIDC verifier (board, 2026-12-07). The fix (branch `feat/17-15-perf`) is in progress, then a full re-measure. Next: 17-19 (needs 17-15), 17-20 (the board's real-client follow-ups), W7-M1 and W7-L1 after the 17-15 fix merges
 Status: Executing on branch `feat/17-sdk2-port` (draft PR to `main`). PR #4 merged; the D-17-02 dependency checkpoint passed (board, 2026-12-05)
 QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
 Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
@@ -178,6 +178,7 @@ Carried forward from wave 7 QA and the 17-15 profiling (CTO, 2026-12-07):
 - W7-M1 (open, after the 17-15 fix merges, since both touch `src/backend.ts`): wrap mode caps calls at 60 s (the inner client's default request timeout) and does not forward cancellation; v1.1 had neither limit. Direction: pass the gate's signal through and let the caller's timeout govern; document it for 17-21.
 - W7-L1 (open, with W7-M1): bad config shapes (`mcpack(server, null)`, malformed fallback tools, `createMCPackServer(null)`) give raw TypeErrors instead of `MCPack: ...` messages. Fails closed.
 - QA observation: a wrapped result with no `content` key is accepted (the SDK defaults it to `[]`) and passes extra keys through; build mode turns the same value into JSON text. For 17-21's docs.
+- 17-18 notes: the guards parse `src/` with the TypeScript compiler; IE-2 allows exactly one name, `WRAP_CLIENT_INFO` in `src/backend.ts` (sent by MCPack's inner wrap client, never read). The `_meta` canary tests use SDK 2.x clients only (the 17-17 client helper cannot send `_meta`). The IG-9 test wraps `createHttpEdge`'s `factory` and `importNode` options, so renaming them needs a one-line test change.
 - 17-17 notes: `server/discover` works only as a 2026-07-28 request (with `_meta`, and over HTTP with the `MCP-Protocol-Version` and `Mcp-Method` headers), which is SDK behaviour; 2026-07-28 tool results carry a `_meta` with the server's name and version (the wrapped server's in wrap mode). For 17-18 and 17-21.
 - 17-15 profiling: per-request ES256 verification plus token parsing is about 60% of MCPack's added CPU (about 100 µs per call), which queues at N=32; the N=1 tail is young-generation GC pauses tipping past 1% of calls. Off-thread verification measured worse. The harness's G0′ N=1 p99 runs higher than in a fresh process, probably from sharing one process with the L2 and W1c runs (not confirmed).
 - `packages/mcpack-oidc` has no lockfile, so `npm ci` cannot run in it; its tests run on the root install. For plan 17-21's CI job.
