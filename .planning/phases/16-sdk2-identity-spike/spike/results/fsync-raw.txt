@@ -1,0 +1,3 @@
+{"mode":"fsync","n":500,"p50_us":19.0,"p99_us":40.0,"max_us":50.0}
+{"mode":"fullfsync","n":500,"p50_us":3929.0,"p99_us":6380.0,"max_us":10701.0}
+{"mode":"barrierfsync","n":500,"p50_us":256.0,"p99_us":645.0,"max_us":670.0}

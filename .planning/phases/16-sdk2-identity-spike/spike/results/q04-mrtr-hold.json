@@ -1,0 +1,399 @@
+{
+  "generated_at": "2026-12-01T05:31:44.867Z",
+  "node": "v22.23.3",
+  "sdk": "2.4.0",
+  "approvalDelayMs": 1500,
+  "results": [
+    {
+      "scenario": "M-A1 MRTR requestState only",
+      "mode": "state-only",
+      "outcome": "refunded 9000 on inv_1",
+      "upstreamEffects": 1,
+      "serverRounds": 7,
+      "elapsedMs": 1622
+    },
+    {
+      "scenario": "M-A2 MRTR + elicitation, client user waits for approval",
+      "mode": "elicit",
+      "outcome": "refunded 9000 on inv_2",
+      "upstreamEffects": 1,
+      "serverRounds": 2,
+      "elapsedMs": 1846
+    },
+    {
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "mode": "elicit",
+      "outcome": "error: Multi-round-trip request 'tools/call' still required input after 10 rounds (inputRequired.maxRounds)",
+      "upstreamEffects": 0,
+      "serverRounds": 11,
+      "elapsedMs": 36
+    },
+    {
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "mode": "elicit",
+      "outcome": "error: Multi-round-trip request 'tools/call' still required input after 10 rounds (inputRequired.maxRounds)",
+      "upstreamEffects": 0,
+      "serverRounds": 11,
+      "elapsedMs": 15
+    },
+    {
+      "scenario": "M-A5 tampered requestState",
+      "mode": "state-only",
+      "outcome": "error: Invalid or expired requestState",
+      "upstreamEffects": 0,
+      "serverRounds": 1,
+      "elapsedMs": 1722
+    },
+    {
+      "scenario": "M-A6 alice requestState replayed by bob",
+      "mode": "state-only",
+      "outcome": "error: Invalid or expired requestState",
+      "upstreamEffects": 0,
+      "serverRounds": 1,
+      "elapsedMs": 1722
+    },
+    {
+      "scenario": "M-A7 legacy-era client over stateless fallback (legacy shim)",
+      "mode": "elicit",
+      "outcome": "Cannot request input 'approval' (elicitation/create): the client on this 2025-era connection did not declare the required capability (no client capabilities are available on this connection — per-request legacy serving cannot receive server-to-client requests)",
+      "upstreamEffects": 0,
+      "serverRounds": 1,
+      "elapsedMs": 38
+    },
+    {
+      "scenario": "M-B handle-and-poll (modern era)",
+      "mode": "poll",
+      "outcome": {
+        "first": "held",
+        "earlyRetry": "{\"status\":\"held\",\"hold_id\":\"hold_bc507c6",
+        "afterApproval": "refunded 9000 on inv_poll_modern",
+        "replaySameHold": "REFUSED: hold already used",
+        "bobUsesAliceHold": "REFUSED: hold not found for this caller and arguments"
+      },
+      "upstreamEffects": 1,
+      "serverRounds": 6,
+      "elapsedMs": 3460
+    },
+    {
+      "scenario": "M-B handle-and-poll (legacy era)",
+      "mode": "poll",
+      "outcome": {
+        "first": "held",
+        "earlyRetry": "{\"status\":\"held\",\"hold_id\":\"hold_0dc6a28",
+        "afterApproval": "refunded 9000 on inv_poll_legacy",
+        "replaySameHold": "REFUSED: hold already used",
+        "bobUsesAliceHold": "REFUSED: hold not found for this caller and arguments"
+      },
+      "upstreamEffects": 1,
+      "serverRounds": 6,
+      "elapsedMs": 3443
+    }
+  ],
+  "roundLog": [
+    {
+      "t": 1796103084190,
+      "scenario": "M-A1 MRTR requestState only",
+      "event": "call era=modern state=no hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103084453,
+      "scenario": "M-A1 MRTR requestState only",
+      "event": "call era=modern state=yes hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103084714,
+      "scenario": "M-A1 MRTR requestState only",
+      "event": "call era=modern state=yes hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103084993,
+      "scenario": "M-A1 MRTR requestState only",
+      "event": "call era=modern state=yes hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103085251,
+      "scenario": "M-A1 MRTR requestState only",
+      "event": "call era=modern state=yes hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103085509,
+      "scenario": "M-A1 MRTR requestState only",
+      "event": "call era=modern state=yes hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103085692,
+      "scenario": "M-A1 MRTR requestState only",
+      "event": "approver approved hold_f7a19de2"
+    },
+    {
+      "t": 1796103085770,
+      "scenario": "M-A1 MRTR requestState only",
+      "event": "call era=modern state=yes hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103085770,
+      "scenario": "M-A1 MRTR requestState only",
+      "event": "dispatched upstream"
+    },
+    {
+      "t": 1796103087501,
+      "scenario": "M-A2 MRTR + elicitation, client user waits for approval",
+      "event": "call era=modern state=no hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103089001,
+      "scenario": "M-A2 MRTR + elicitation, client user waits for approval",
+      "event": "approver approved hold_ba4bd2f3"
+    },
+    {
+      "t": 1796103089319,
+      "scenario": "M-A2 MRTR + elicitation, client user waits for approval",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true}}}"
+    },
+    {
+      "t": 1796103089319,
+      "scenario": "M-A2 MRTR + elicitation, client user waits for approval",
+      "event": "dispatched upstream"
+    },
+    {
+      "t": 1796103089330,
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "event": "call era=modern state=no hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103089334,
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true}}}"
+    },
+    {
+      "t": 1796103089340,
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true}}}"
+    },
+    {
+      "t": 1796103089345,
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true}}}"
+    },
+    {
+      "t": 1796103089347,
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true}}}"
+    },
+    {
+      "t": 1796103089349,
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true}}}"
+    },
+    {
+      "t": 1796103089351,
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true}}}"
+    },
+    {
+      "t": 1796103089352,
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true}}}"
+    },
+    {
+      "t": 1796103089355,
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true}}}"
+    },
+    {
+      "t": 1796103089356,
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true}}}"
+    },
+    {
+      "t": 1796103089358,
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true}}}"
+    },
+    {
+      "t": 1796103090832,
+      "scenario": "M-A3 MRTR + elicitation, impatient client user",
+      "event": "approver approved hold_7f695468"
+    },
+    {
+      "t": 1796103091062,
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "event": "call era=modern state=no hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103091064,
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true,\"approved\":true,\"approver\":\"user:alice\"}}}"
+    },
+    {
+      "t": 1796103091065,
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true,\"approved\":true,\"approver\":\"user:alice\"}}}"
+    },
+    {
+      "t": 1796103091065,
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true,\"approved\":true,\"approver\":\"user:alice\"}}}"
+    },
+    {
+      "t": 1796103091066,
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true,\"approved\":true,\"approver\":\"user:alice\"}}}"
+    },
+    {
+      "t": 1796103091068,
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true,\"approved\":true,\"approver\":\"user:alice\"}}}"
+    },
+    {
+      "t": 1796103091070,
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true,\"approved\":true,\"approver\":\"user:alice\"}}}"
+    },
+    {
+      "t": 1796103091071,
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true,\"approved\":true,\"approver\":\"user:alice\"}}}"
+    },
+    {
+      "t": 1796103091073,
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true,\"approved\":true,\"approver\":\"user:alice\"}}}"
+    },
+    {
+      "t": 1796103091074,
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true,\"approved\":true,\"approver\":\"user:alice\"}}}"
+    },
+    {
+      "t": 1796103091075,
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "event": "call era=modern state=yes hold_id=- inputResponses={\"approval\":{\"action\":\"accept\",\"content\":{\"continue\":true,\"approved\":true,\"approver\":\"user:alice\"}}}"
+    },
+    {
+      "t": 1796103092563,
+      "scenario": "M-A4 forged inputResponses claim approval",
+      "event": "approver approved hold_46f06467"
+    },
+    {
+      "t": 1796103092789,
+      "scenario": "M-A5 tampered requestState",
+      "event": "call era=modern state=no hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103094289,
+      "scenario": "M-A5 tampered requestState",
+      "event": "approver approved hold_720e4034"
+    },
+    {
+      "t": 1796103094507,
+      "scenario": "M-A6 alice requestState replayed by bob",
+      "event": "call era=modern state=no hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103096009,
+      "scenario": "M-A6 alice requestState replayed by bob",
+      "event": "approver approved hold_b262f8b6"
+    },
+    {
+      "t": 1796103096259,
+      "scenario": "M-A7 legacy-era client over stateless fallback (legacy shim)",
+      "event": "call era=legacy state=no hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103097761,
+      "scenario": "M-A7 legacy-era client over stateless fallback (legacy shim)",
+      "event": "approver approved hold_8fb45977"
+    },
+    {
+      "t": 1796103097975,
+      "scenario": "M-B handle-and-poll (modern era)",
+      "event": "call era=modern state=no hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103097981,
+      "scenario": "M-B handle-and-poll (modern era)",
+      "event": "call era=modern state=no hold_id=hold_bc507c64 inputResponses=-"
+    },
+    {
+      "t": 1796103099476,
+      "scenario": "M-B handle-and-poll (modern era)",
+      "event": "approver approved hold_bc507c64"
+    },
+    {
+      "t": 1796103099691,
+      "scenario": "M-B handle-and-poll (modern era)",
+      "event": "call era=modern state=no hold_id=hold_bc507c64 inputResponses=-"
+    },
+    {
+      "t": 1796103099691,
+      "scenario": "M-B handle-and-poll (modern era)",
+      "event": "dispatched upstream"
+    },
+    {
+      "t": 1796103099696,
+      "scenario": "M-B handle-and-poll (modern era)",
+      "event": "call era=modern state=no hold_id=hold_bc507c64 inputResponses=-"
+    },
+    {
+      "t": 1796103099705,
+      "scenario": "M-B handle-and-poll (modern era)",
+      "event": "call era=modern state=no hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103101205,
+      "scenario": "M-B handle-and-poll (modern era)",
+      "event": "approver approved hold_5cca79cd"
+    },
+    {
+      "t": 1796103101418,
+      "scenario": "M-B handle-and-poll (modern era)",
+      "event": "call era=modern state=no hold_id=hold_5cca79cd inputResponses=-"
+    },
+    {
+      "t": 1796103101441,
+      "scenario": "M-B handle-and-poll (legacy era)",
+      "event": "call era=legacy state=no hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103101444,
+      "scenario": "M-B handle-and-poll (legacy era)",
+      "event": "call era=legacy state=no hold_id=hold_0dc6a286 inputResponses=-"
+    },
+    {
+      "t": 1796103102942,
+      "scenario": "M-B handle-and-poll (legacy era)",
+      "event": "approver approved hold_0dc6a286"
+    },
+    {
+      "t": 1796103103150,
+      "scenario": "M-B handle-and-poll (legacy era)",
+      "event": "call era=legacy state=no hold_id=hold_0dc6a286 inputResponses=-"
+    },
+    {
+      "t": 1796103103150,
+      "scenario": "M-B handle-and-poll (legacy era)",
+      "event": "dispatched upstream"
+    },
+    {
+      "t": 1796103103151,
+      "scenario": "M-B handle-and-poll (legacy era)",
+      "event": "call era=legacy state=no hold_id=hold_0dc6a286 inputResponses=-"
+    },
+    {
+      "t": 1796103103155,
+      "scenario": "M-B handle-and-poll (legacy era)",
+      "event": "call era=legacy state=no hold_id=- inputResponses=-"
+    },
+    {
+      "t": 1796103104657,
+      "scenario": "M-B handle-and-poll (legacy era)",
+      "event": "approver approved hold_86106ffe"
+    },
+    {
+      "t": 1796103104864,
+      "scenario": "M-B handle-and-poll (legacy era)",
+      "event": "call era=legacy state=no hold_id=hold_86106ffe inputResponses=-"
+    }
+  ]
+}

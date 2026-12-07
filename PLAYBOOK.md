@@ -1,0 +1,395 @@
+# MCPack — Playbook
+
+## Project Standards (Permanent)
+
+### Development Protocol
+
+Before ANY code change:
+1. Read the target file(s) completely
+2. Understand current behavior
+3. Identify all callers/consumers (grep `src/` and `test/`)
+4. Check `.planning/` phase artifacts for prior decisions on this module
+
+After EVERY code change:
+1. `npm run typecheck` — must pass
+2. `npm run build` — must pass (tsc emits to `dist/`)
+3. `npm test` — must pass, no regressions (100 tests baseline, 99.56% coverage)
+4. If touching search/index/roles/session/core/wrap/build: `npm run test:coverage` — don't let statement coverage regress
+5. All green → commit
+6. Any red → fix before continuing
+
+This protocol applies whether using a harness or not.
+
+### Commit Messages
+```
+type(scope): description
+type: fix | feat | refactor | test | docs | chore
+scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/area name
+```
+
+### Quality Gates
+1. Typecheck passes (`tsc --noEmit`)
+2. Build passes (`tsc` emits dist/)
+3. No test regressions; coverage does not drop below 99%
+4. Scope check: only change what's assigned
+5. Security: no secrets committed, no new peer/runtime deps without board approval, no leaking of restricted tools' existence via error messages (RBAC invariant)
+6. Public API: any change to `src/index.ts` exports or `src/types.ts` public types is a breaking-change review point
+
+### Rollback Protocol
+1. `git stash` current changes
+2. Verify clean state: `npm run typecheck && npm test`
+3. Report failure
+4. Do NOT retry same approach
+5. Propose alternative, wait for approval
+
+---
+
+## Current Sprint (CTO Updates This Section)
+
+### Sprint 1: Phase 17 (SDK 2.x port and identity foundation) — IN PROGRESS (started 2026-12-06)
+**Priority:** P0
+**Plan:** `.planning/phases/17-sdk-2-x-port-and-identity-foundation/` (23 plans in 10 waves)
+**Harness:** GSD v2
+**Branch:** `feat/17-sdk2-port`, draft PR #9 (the whole of Phase 17 lands there; merging needs board approval)
+**Acceptance criteria:** Phase 17's success criteria in `.planning/ROADMAP.md`, plus every plan's own acceptance criteria.
+**Progress:** 16 of 23 plans done: 17-01 to 17-14, 17-16 and 17-23 are merged into `feat/17-sdk2-port`. 17-15's harness is merged; its measurement is pending.
+**Next:** the 17-15 latency measurement on a quiet machine, then wave 7 QA (17-14, 17-16), then wave 8 (17-17, 17-19, 17-20).
+**Board items:** none pending now. Still ahead: 17-20 needs the board's Railway project and the board's machine (Claude Desktop, real sign-in), or an explicit waiver; merging PR #9 needs board approval. 17-19 needs a CTO decision on the default tool surface.
+**Notes:**
+- 2026-12-06: planning-files cleanup (board decision) — `.planning/` keeps only the current design.
+
+### Sprint 0: v2 kickoff — COMPLETE (2026-12-06) (board gate passed 2026-11-30)
+**Type:** Planning + hygiene patch + spike
+**Priority:** P0
+**Plan:** `.planning/ROADMAP-v2-DRAFT.md`
+**Harness:** GSD v2
+**Latest (2026-12-06), read this first.** Sprint 0 is complete.
+- **v1.1.1 is published** (`@llvs/mcpack@1.1.1`, npm `latest`, shasum `386ee1c8…`, tag `v1.1.1`, PR #4 merged). It contains:
+  - the roles security fix (red team RT-06);
+  - a clean `npm audit` (zod 4, lockfile refresh, blocking runtime-only audit in CI);
+  - honest Stripe figures: on Stripe's current 9 tools, 46.6% hybrid and 43.8% keyword with 1 miss. The old 80.7% was measured on a 28-tool surface that no longer exists, so it can't be reproduced.
+- **Board 2026-12-06:** the token-savings release gate is dropped. Savings are informational and never block a release, because MCPack v2's purpose is the security gate.
+- **Merged to main:** PRs #2 to #8. Phase 17 work is on draft PR #9.
+- **Local clean-up:** all extra worktrees, local branches and the 6 merged remote branches were deleted after checking they were merged. The local archive of raw test-run logs and scratch files was deleted too.
+- **Phase 17 (SDK 2.x port and identity)** started 2026-12-06 and is tracked in Sprint 1 above (draft PR #9). Plan 17-01's checkpoints were met: PR #4 merged, and the SDK 2 peer change was approved 2026-12-05 (PR #7).
+
+**Superseded by "Latest" above:** every item below is done; PR #4 merged and v1.1.1 was published 2026-12-06. **Status:** Board gate passed 2026-11-30 except the PR #2 merge. A1 open as PR #3. A3 open as draft PR #4: done apart from the audit decision, the harness rerun and the publish checkpoint. A4 open as draft PR #5 (2026-12-01): spike report, threat model and ADR-001 to ADR-004 (Proposed). QA passed it with issues. The ADRs were revised 2026-12-01 to fix every finding and now list their open decisions. On 2026-12-04 the board approved making every stored hash name its method (ADR-004 decision 9, default SHA-384, one-way switches); QA passed it after two rounds and it is pushed to PR #5. On 2026-12-05 the Claude Desktop and Cursor runs finished: both still open with the 2025-11-25 handshake (captured first message), so the D4 bar is not met; with `call_tool` the full scenario passed in both through SDK 2.x's 2025-era fallback. Board decisions the same day are listed below. A4.1 wrote them into the ADRs. QA passed it after two fix rounds, with 3 non-blocking follow-ups for Phase 17, and it is pushed to PR #5 (4508ae1). Later the same day the board decided every ADR open decision (listed below). The dead-letter design and the recorded decisions passed QA and are pushed (140c420). Ten Phase 17 follow-ups are logged in the QA reports; none block. Q8 on Cursor: 4 refusal-path passes, 6 proactive plans, 0 failures; every trial had one effect inside a plan (8e0b52a). The latency budget is accepted as per-machine (1 ms + 2 × fsync_p99 on the deployment's own storage), with a startup measurement.
+
+**Red team (2026-12-05).** Claude round pushed (0d6446d):
+- 91 scripted attacks: 60 blocked, 21 bypassed, 9 partial. Most are known prototype defects.
+- 24 hostile-model runs: 0 breaches.
+- 6 design gaps: G1 HIGH, same-user journal forgery; G2 split actions; G3 plans don't bind targets; G4 limit discovery; G5 raw `__proto__` invisible on stdio; G6 PH-2 test design.
+
+Independent Gemini and Codex red teams are running on branches `redteam/gemini` and `redteam/codex` (worktrees from 140c420). All three are consolidated (98c4f7b): 54 unique issues, of which 28 are design gaps (5 HIGH), 19 prototype-only, 3 accepted residuals and 4 rejected. On 2026-12-05 the board decided all 9 decision items with the recommended options:
+- RT-01: enforce mode needs a separate OS user or off-machine checkpoints, otherwise watch-only.
+- RT-03: a configured stable person claim.
+- RT-04: cumulative per-target thresholds.
+- RT-05: plan targets, required for sensitive tools.
+- RT-06: patch v1.1.x now.
+- RT-08: caps secret.
+- RT-10: the target is always shown in full.
+- RT-13: a budget release needs a written reason and is recorded as an override.
+- RT-14: rules re-checked at run time.
+
+Q8: the board counts proactive plans, so Cursor is 10/10 under that reading and 4/10 strict, recorded both ways.
+
+A4.2, the design fix round for all 28 gaps, passed QA after two rounds.
+- Board revisit of RT-01: enforce mode **requires** a separate OS user (option (a)), and off-machine checkpoints are an optional tamper alarm only.
+- Last board decisions: ADR-001 decision 9, the raw-data deadline wins; ADR-004 decision 14, the default evidence profile is `facts`, with `raw` opt-in.
+
+**ADR-001 to ADR-004, the threat model and the spike report: ACCEPTED by the board on 2026-12-05** (249983e, pushed to PR #5). The Phase 17 follow-ups (QA LOWs, untested real-client runs) are listed in report §7. A4 is done; A5 is unblocked.
+
+**Done 2026-12-06:** the audit options were applied and v1.1.1 was published (PR #4). The v1.1.1 roles security patch:
+- 4 commits pushed to PR #4.
+- 9 follow-up commits are local and in QA re-verification.
+- CI audit options await the board: make the `--omit=dev` audit blocking, refresh the dev lockfile (clears 17 of 18 advisories), and approve the zod upgrade.
+- Publishing waits for the board checkpoint. A2 is done: the board merged PR #2 on 2026-12-05.
+**Timebox:** 10 working days from the board gate (2026-11-30) to accepted ADRs, so by 2026-12-14. A2 and the 1.1.1 npm publish run on their own schedule and don't count toward it.
+**Public repo rule:** MCPack is public, including `.planning/`. Only MCPack's own code, interfaces and releases go in this repo. Before any push, the CTO runs the private-content check against a term list kept outside this repo.
+
+#### Board gate (blocks the items marked ⛔)
+- [x] OK to fold the second external review into the roadmap (2026-11-29)
+- [x] OK to drop `verify-deploy.mjs` from PR #2 and fix its lockfile (2026-11-29)
+- [x] Merge or close PR #2 (A2): merged 2026-12-05
+- [x] OK to open the docs-only planning PR (A1) (2026-11-30)
+- [x] OK to start v1.1.1 (A3) (2026-11-30)
+- [x] D1–D4 and D8 approved as recommended, D4 provisional (2026-11-30; recorded in `PROJECT.md`)
+- [x] D6 approved as recommended (2026-11-30)
+- [x] D4 outcome (2026-12-05): bar not met (only Claude Code speaks 2026-07-28). Board chose option (a): ship v2 on SDK 2.x and keep v1.1.x available as a fallback
+- [x] `call_tool` becomes part of the standard surface (2026-12-05)
+- [x] D8 revisited (2026-12-05): v2 must work when a client starts several server copies (Claude Desktop starts at least two)
+- [x] ADR open decisions, reviewed one by one (2026-12-05):
+  - All 26 technical defaults accepted.
+  - Node 22.13+ is the single minimum.
+  - Run on approval is at most once. An `uncertain` run becomes a dead letter kept 7 days for any tool, with operator settle or re-dispatch and a stable idempotency key.
+  - One company per deployment for now; multi-company is a future feature. Approvers are tenant-scoped.
+  - Build mode first (D5).
+  - v1.1.x gets 6 months of security fixes, extendable.
+  - Desktop HTTP will be tested through a public deployment in the Railway project the board named.
+  - The damaged-journal refusal must present both recovery options.
+  - Plan-fixing hints are accepted under 4 rules: visible tools only; own plan only, with a foreign handle answered the same as an unknown one; rulebook and risk refusals stay generic; fixed text only.
+  - Still open: the latency budget (per-machine framing, after the Railway and cloud research) and Q8 on a second client.
+- [x] Approvals (2026-12-05): an approved hold runs on approval and the agent checks back for the result; the approval screen is built outside MCPack, which ships the approver API, hold events and a developer command-line approver
+
+#### Tasks
+| # | Task | Owner | Acceptance criteria | Timebox | Blocked by |
+|---|---|---|---|---|---|
+| A1 | Planning PR | CTO | Branch `planning/v2-roadmap` holds `ROADMAP-v2-DRAFT.md`, `MCP-2026-07-28-STATELESS-ASSESSMENT.md` and this sprint section. Draft PR, docs only. The private-content check finds nothing. | 0.5 day | — (done; PR #3 merged 2026-12-05) |
+| A2 | Resolve PR #2 (Loom kit 1.7.12 sync) | QA → engineer → board | Done: QA report (deps, `scripts/verify-deploy.mjs`, `.gitignore`); fix pushed (`verify-deploy.mjs` and its `yaml` devDependency dropped, lockfile restored so `npm ci` passes; 234 tests pass, coverage unchanged; merging changes only `.gitignore`, `.loom/*` and the lockfile's version field). The board merged it on 2026-12-05, and the local leftovers from the sync were cleaned up. | 1 day | — (done; PR #2 merged 2026-12-05) |
+| A3 ✅ | v1.1.1 hygiene patch (published to npm 2026-12-06, tag v1.1.1) | Engineer (GSD quick task) | Branch `fix/v1.1.1-hygiene`. H1: the harness uses a fresh session per query, and the reports show the **measured five-query cold-session aggregate** (86.8% is query 1 only). H2: keep the peer range `^1.0.0`; a test matrix finds the lowest SDK 1.x version that works, and it is documented. H3: GitHub Actions on PRs runs typecheck, tests, a 99% statement coverage floor and `npm audit --audit-level=high` on Node 22 (the test tooling doesn't run on Node 20), with no new secrets and no dependency on the Stripe harness. Publish 1.1.1 only after a board checkpoint. | 2 days | — |
+| A4 ✅ | Phase 16 spike (ADRs accepted 2026-12-05) | Engineer (GSD spike; no milestone regeneration yet) | Each of the 11 roadmap questions is answered with evidence: a code spike, a test or a cited source. The client and plan-declaration tests run on at least 2 real clients against pass thresholds set before testing. The latency budget, including the durable writes, is measured and set. A threat model is written before ADR-003 and ADR-004. Outputs: spike report; threat model; ADR-001 session identity and state; ADR-002 SDK target, modes and latency budget; ADR-003 plan binding; ADR-004 interface contracts v0. Board accepts the ADRs. | 5 days | — (done; ADRs accepted 2026-12-05) |
+| A4.1 | Write the 2026-12-05 board decisions into the ADRs | Engineer → CTO review → QA | On `spike/phase-16`, design docs only (contracts file excepted): (1) `call_tool` standard; (2) several server copies of one deployment share plans, holds, approvals, budgets and the evidence chain safely (revises the D8 single-process lock); (3) identity guarantees for 2025-era clients documented; (4) approvals: an approver API an external service can call with its own verified identity, hold events (notification only), an opaque approver attestation carried into evidence, required approver role and no self-approval by default, run-on-approval at most once with the stored request (an `uncertain` outcome is settled by an operator) and a status check for the agent; (5) threat model rows for every new surface; (6) board-run results in the spike report and ADR-002; (7) `npm run check-contracts` passes; (8) no private names. | 2 days | — |
+| A5 ✅ | Phase 17 kickoff (planned 2026-12-05, PR #6 merged; execution started 2026-12-06 after PR #4 merged and the board passed the SDK 2.x dependency checkpoint) | Engineer | `/gsd-new-milestone` v2.0 regenerates `PROJECT.md`, `REQUIREMENTS.md` and `ROADMAP.md` from the accepted draft and ADRs, then Phase 17 planning starts. | — | A4 accepted |
+
+- [x] Merges approved and done 2026-12-05: PR #2 (Loom kit sync), #3 (v2 roadmap and Sprint 0), #5 (accepted Phase 16 design and red team), #6 (v2.0 milestone and Phase 17 plan). PR #4 (v1.1.1) merged and published 2026-12-06.
+- [x] Phase 17 dependency checkpoint (D-17-02) approved 2026-12-05: `@modelcontextprotocol/server ^2.4.0` required peer; `@modelcontextprotocol/node ^2.1.2` and `@modelcontextprotocol/client ^2.4.0` optional peers. The six identity defaults in 17-CONTEXT D-17-39 are accepted.
+- [x] D7 (stay on TypeScript) and D9 (enforce mode refuses when evidence can't be written; watch-only records a gap) confirmed 2026-12-05.
+- [x] Standing merge approval (2026-12-06): a PR whose only changed file is PLAYBOOK.md may be merged by the CTO once CI passes and the private-names check finds nothing. Every other merge to main still needs the board's approval each time.
+- [x] SDK 2.x license (2026-12-06): the board accepted that `@modelcontextprotocol/server`, `node`, `client` and `core` 2.x are Apache-2.0 (the 2026-12-05 brief had said MIT). MCPack stays MIT and only declares them as peers.
+- [x] v2.1 headline (2026-12-06): support for several MCP servers behind one MCPack is the headline of v2.1, after 2.0.0 ships. That means one combined tool list, prefixes when names collide, each call routed to the right server, and role rules per server. The optional `@llvs/mcpack-gateway` package follows it. Two things in v2.0 keep this from being a breaking change:
+  - Phase 18 keeps the list-shaped `upstreams: [...]` setting (already planned as REQ-v2-proxy-upstreams; one entry works in v2.0).
+  - Phase 19's evidence records name the upstream server for every forwarded call, even when there is only one, so the record format doesn't change in v2.1.
+
+#### Future features and reviews logged by the board (2026-12-05)
+- Slack approval connector (after v2.0 core).
+- Secure journal storage options beyond local and attached disks.
+- Multi-company (cross-tenant) deployments.
+- Usage review and exploit testing of the plan-fixing hints.
+- Monitoring of record sizes, shortened facts and `record_too_large` refusals.
+- Optional background recording for low-risk calls (only if the latency budget needs it).
+
+#### Order
+1. Board gate → A1 and A3 start immediately (A2 is already under way).
+2. D1–D4 and D8 → A4. D6 → ADR-004.
+3. ADRs accepted → A5.
+
+### Sprint: v1.2 Partner Hub — SUPERSEDED by v2.0 (D1 approved 2026-11-30)
+**Note (2026-11-29):** if the board approves D1, v2.0 replaces v1.2. See `ROADMAP-v2-DRAFT.md` §8 for what happens to each v1.2 phase.
+**Type:** v1.2 milestone — opens for planning now that v1.1 is GA
+**Priority:** P1 (no immediate gate; coordinate with board on cadence)
+**PRD Status:** the v1.2 Partner Hub PRD was superseded by v2.0 (D1, 2026-11-30) and removed from the repo on 2026-12-06.
+**Harness:** GSD v2
+**Status:** **DEFERRED until v1.2 ADR (REQ-v12-search-engine-direction) is authored and accepted.** Phase plans cannot start until the ADR locks the keyword-leg direction (swap to inverted index / run side-by-side / keep 5-tier scorer untouched).
+
+### 🎉 v1.1 SHIPPED — 2026-04-27
+- **`@llvs/mcpack@1.1.0`** live on npm: https://www.npmjs.com/package/@llvs/mcpack/v/1.1.0
+- **`@llvs/mcpack-embeddings@1.1.0`** live on npm: https://www.npmjs.com/package/@llvs/mcpack-embeddings/v/1.1.0
+- **Tag:** v1.1.0 pushed to origin
+- **Stripe harness:** ~~89.8% token reduction~~ *withdrawn 2026-11-30: it was measured with one shared session, so later queries were under-counted. The cold-session rerun is part of v1.1.1 (PR #4).*
+- **Intent benchmark:** +37.5pp recall@5 over v1.0 keyword (+22.5pp over the ≥15pp PRD threshold)
+- **Perf:** search p99 delta 3.057ms (vs 50ms budget, 16× headroom); index build 216.6ms (vs 5s budget, 23× headroom)
+- **Tests:** 234/234 passing | **Coverage:** 99.78% statement
+- All 7 BLOCKING gates PASS; all 11/11 verification dimensions PASS across all 5 v1.1 phases (6/7/8/9/10)
+- Backward compat invariant proven byte-identical when embeddings unset
+
+### v1.1 milestone summary (5 phases, 2026-04-26 → 2026-04-27)
+| Phase | Outcome | Tests | Coverage |
+|---|---|---|---|
+| 6 — EmbeddingProvider Interface | type plumbing + adapter scaffold | 107→107 (Phase 6 added 5 adapter tests) | 99.56% |
+| 7 — Semantic Index Build Pipeline | non-blocking startup index | 124 (+17) | 99.61% |
+| 8 — Hybrid Ranking Query Path | per-query embedding + cosine + role-filter-after-rank | 187 (+63) | 99.73% |
+| 9 — Tool Usage Analytics | AnalyticsStore + getAnalytics handle API | 234 (+47) | 99.78% |
+| 10 — Harness, Coverage, Docs, npm Publish | v1.1 GA: harness rerun + 50-query benchmark + perf + docs + dual publish | 234 | 99.78% |
+
+### v1.1 lessons logged (for v1.2 retro reference)
+- **Plan-checker can verify literal patterns but can't catch semantic bugs at the role-filter intersection.** Phase 9 WR-01 (denialCount always 0 for non-wildcard roles) surfaced because existing summary tests only used wildcard admin.
+- **Plan-checker can verify async signatures are "callable" (callers await) but can't catch BREAK on sync test assertions.** Phase 8 caught at Wave 0 empirical check.
+- **First-time scoped npm publishes have ~5-15min CDN propagation lag** for unauthenticated `npm view`. Authenticated `npm install` works immediately. Skip `npm view` smoke; go straight to authenticated install.
+- **2FA passkey vs TOTP friction.** macOS pushes operators toward passkey-only; npm CLI prefers TOTP for orchestrator-driven publishes. v1.2 pre-stage TOTP OR generate granular automation token.
+- **Researcher's pre-flight catches** of Pitfall A (packaging gap — missing LICENSE/README from `files:` arrays) and DEC-v11-10-05 (Gate 3 needs `--exclude-dir=harness`) saved a full plan-checker iteration.
+
+### Backlog promotion candidates (post-v1.1)
+- **Phase 999.1** — CI/CD Pipeline (GitHub Actions: lint/typecheck/vitest/coverage on PRs; `npm audit` as PR gate)
+- **Phase 999.2** — MCP Inspector Integration / Demo Asset (tangible value-prop demo for onboarding; 4 sub-scopes)
+- **Phase 8 INFOs (3) + Phase 9 INFOs (4)** — code-quality polish from review loops; promote individually if accumulating
+
+### Implementation Plan (v1.2 prep)
+1. Author v1.2 ADR (REQ-v12-search-engine-direction) — keyword leg direction must be locked before phase planning
+2. Re-evaluate v1.2 PRD §9 non-goals (WorkOS, Auth0, audit log, rate limiting, per-project scoping, token expiry/refresh) — board decides in vs slip-to-v1.3
+3. `/gsd-review-backlog` to triage Phase 999.x candidates against v1.2 sprint capacity
+4. `/gsd-discuss-phase 11` once ADR + non-goals decisions land
+5. v1.2 phases 11-15 follow same pattern as v1.1: discuss → plan → execute → verify
+
+### Old Phase 10 sprint notes (preserved below for retro reference) ↓
+
+### Board Locks (still active across all v1.1 phases)
+- **v1.1 = Search & Observability** (PRD B): semantic search via `EmbeddingProvider` hook + `getAnalytics()` API. Adapter package `@llvs/mcpack-embeddings`.
+- **v1.2 = Partner Hub** (PRD A): multi-source, dynamic role resolution, Google OAuth, HTTP/SSE transport. **Deferred** — locked at the planning artifact level; do not start until v1.1 ships.
+- **Embedding library:** `@huggingface/transformers ^4.0.0` (DEC-v11-03 clerical-correction; `@xenova/transformers` was renamed and frozen).
+- **Core stays zero-dep** through both milestones — non-negotiable. Three [BLOCKING] gates enforce this on every phase.
+
+### What's Done in v1.1 So Far
+- ✅ **Phase 6 — EmbeddingProvider Interface + Adapter Scaffold** (2026-04-26): types + version bump 1.0.0→1.1.0 + sibling package `@llvs/mcpack-embeddings`. 11/11 verification dimensions PASS.
+- ✅ **Phase 7 — Semantic Index Build Pipeline** (2026-04-26): non-blocking startup index build, `isIndexReady()`, RBAC-safe failure path. 11/11 verification dimensions PASS, 124/124 tests, 99.61% coverage.
+- ✅ **Phase 8 — Hybrid Ranking Query Path** (2026-04-27): per-query embedding + cosine similarity + hybrid scoring (0.7·sem + 0.3·kw) + role-filter-after-rank pivot + `hasVectors()` helper. 11/11 verification dimensions PASS, 187/187 tests, 99.73% coverage. Code review surfaced 1 BLOCKER (CR-01 — Infinity-clamp bug in v1.0 keyword-fallback path); auto-fix loop resolved with 13 net new regression tests.
+- ✅ **Phase 9 — Tool Usage Analytics** (2026-04-27): `AnalyticsStore` (in-memory bounded), 4 event types (search/call/denial/miss), `handle.getAnalytics()` (NEVER over MCP wire — Gate 5 architectural ban), role-scoped privacy via event exclusion (reusing `isToolAllowed`), process-lifetime dead-tool detection per role. 11/11 verification dimensions PASS, 234/234 tests, 99.78% coverage. Code review surfaced 2 semantic warnings (WR-01: `denialCount` always 0 for non-wildcard roles; WR-02: `call` events emitted on `isError` returns) + 4 minor; auto-fix loop resolved with 5 net new regression tests.
+
+### Open Code Review Items (carry forward to Phase 8)
+- **WR-01** — `isIndexReady()` returns `true` for empty-tools no-op path. Phase 8's hybrid router must not treat `isIndexReady() === true` as "vectors are present" — gate on `semanticIndex.size > 0` instead, or refactor to an `indexBuildState` enum during Phase 8 planning.
+- **WR-02** — No regression test asserts the unhandled-rejection invariant (removing the `.catch` in `core.ts:74-80` would silently pass current suite). Add an `unhandledRejection` listener test in Phase 8 or as a tiny standalone fix.
+- **WR-03** — RBAC "no tool names in warn" test is fixture-name-coupled; tighten to assert locked warn format directly + iterate actual fixture names.
+
+### Open Code Review Items (advisory, deferred to v1.1 polish or v1.2)
+Phase 8 fix-loop closed all critical+warnings; 3 INFOs deferred:
+- **08 IN-01** — keyword fallback called from two sites in `core.ts`; could be centralized to a single helper.
+- **08 IN-02** — `scoreAndRank` and `keywordScoreForEntry` duplicate the 5-tier loop; extract into a shared helper.
+- **08 IN-03** — P9 RBAC test passes by construction; the truly adversarial provider-error-contains-tool-names case isn't tested.
+
+Phase 9 fix-loop closed all 6 warnings; 4 INFOs deferred:
+- **09 IN-01** — `maxEvents = 10000` is a magic constant; consider a named export or config field.
+- **09 IN-02** — `record()` JSDoc says "O(1)" but is amortized due to `Array.shift` eviction; doc inaccuracy (perf out of v1 scope).
+- **09 IN-03** — denial emission duplicated between `wrap.ts` and `build.ts`; could share a helper.
+- **09 IN-04** — `public readonly analytics` field surface on internal `MCPackEngine` class — visible in TS shape even though class isn't exported.
+
+Promote any of these to Phase 999.x backlog if they accumulate weight before v1.1 ships.
+
+### Phase 10 Locked Decisions (from /gsd-discuss-phase 10)
+- **DEC-v11-10-01** — 50-query intent benchmark = Stripe-derived (28 real Stripe tools + 50 hand-authored queries: 10 easy / 20 paraphrased / 10 abbreviation / 10 typo-or-partial; recall@5 metric; ≥15% improvement target)
+- **DEC-v11-10-02** — 3 plans (Measurement / Docs / Publish); only Plan 10-03 board-gated
+- **DEC-v11-10-03** — Docs minimal deltas + CHANGELOG (NO full restructure — defer to v1.2)
+- **DEC-v11-10-04** — Direct publish to `latest` tag, no RC/beta dance
+- **DEC-v11-10-05** — Gate 3 REVISED for Phase 10 with `--exclude-dir=harness` (researcher caught: harness must import adapter for measurement; src/ + non-harness test/ stay isolated)
+
+### Active Sprint — Phase 10 plans authored + verified
+- **10-01 (Wave 1)** — Harness + Benchmark + Perf Measurement (autonomous): Stripe rerun with hybrid ON; 50-query intent benchmark; real-MiniLM perf measurement; release report. 3 tasks; 7 files (4 NEW under `test/harness/`).
+- **10-02 (Wave 2)** — Docs Update (autonomous, depends on 10-01): README v1.1 quick-start, CHANGELOG.md NEW, docs/semantic-search.md NEW, docs/analytics.md NEW, adapter README. 2 tasks; 5 files.
+- **10-03 (Wave 3)** — Pre-Publish + BOARD CHECKPOINT + Sequential Publish (**autonomous: false**, depends on 10-01 + 10-02): packaging fix (LICENSE + files: arrays) → 11-check pre-publish checklist → BOARD APPROVAL CHECKPOINT → root publish → adapter publish → Gate 7 registry smoke test → git tag v1.1.0 → state close. 7 tasks; 6 files.
+- **Plan-checker:** iter 1 VERIFICATION PASSED — all 11 dimensions clean on first pass.
+- **Researcher caught two pre-execution gaps:** (a) Pitfall A — root + adapter `npm pack --dry-run` missing LICENSE/README; Plan 10-03 Task 1 fixes BEFORE publish; (b) Pitfall B/DEC-v11-10-05 — Gate 3 grep needed `--exclude-dir=harness` to allow harness adapter imports.
+- **7 BLOCKING gates encoded:** 5 carry-forward (zero-deps, public-API additive, Gate 3 REVISED, baseline tests byte-identical, wire-protocol exposure ban) + Gate 6 (PRD numerical targets, sub-checks 6a/6b/6c/6d) + Gate 7 (registry resolution proof).
+
+### Acceptance Criteria (Phase 10 execution — v1.1 GA)
+- [ ] All 3 phase REQ-IDs delivered (`test-coverage-floor`, `perf-budget`, `tools-list-no-regression`)
+- [ ] Stripe harness ≥80.7% token reduction with hybrid ON (Gate 6a)
+- [ ] 50-query intent benchmark ≥15% recall@5 improvement over v1.0 (Gate 6b)
+- [ ] search_tools p99 within 50ms of v1.0 baseline with local MiniLM (Gate 6c)
+- [ ] Index build ≤5s for 50-tool MiniLM (Gate 6d)
+- [ ] All 7 BLOCKING gates pass against `d732eaa` baseline
+- [ ] `npm run typecheck && npm run build && npm test` all green; **234+ tests passing, ≥99.73% coverage** (already exceeded; preserve)
+- [ ] Phase 10 makes ZERO source/test changes (Gates 2/4 — only NEW files in `test/harness/` and docs)
+- [ ] `package.json files:` arrays include LICENSE + README in BOTH packages
+- [ ] Adapter has LICENSE file (currently missing — Plan 10-03 Task 1 fixes)
+- [ ] **BOARD APPROVAL** received before `npm publish` (governance gate; checkpoint cannot auto-approve under `_auto_chain_active`)
+- [ ] `@llvs/mcpack@1.1.0` published to `latest` (root first)
+- [ ] `@llvs/mcpack-embeddings@1.1.0` published to `latest` (adapter second)
+- [ ] Gate 7: fresh `npm install` in temp dir + 5-line smoke test resolves both packages, instantiates engine with MiniLM, runs `search_tools` + `getAnalytics` without error
+- [ ] Git tag `v1.1.0` pushed to remote
+- [ ] Both publish commands use `--access public` (Pitfall E)
+
+### Implementation Plan
+1. `/gsd-execute-phase 10` — Wave 1 (10-01) measurement, then Wave 2 (10-02) docs, then Wave 3 (10-03) which **PAUSES at BOARD CHECKPOINT** before publish
+2. Board responds with `approved` (or rejection rationale) at the checkpoint
+3. Plan 10-03 resumes: sequential publish → smoke test → git tag → STATE close
+4. After Phase 10 ships → **v1.1 milestone CLOSED** → v1.2 (Partner Hub) opens for planning
+
+### Open Questions surfaced AT board checkpoint (RESEARCH §"Open Questions")
+- **OQ-10-07** — Whether the board executes publish directly OR delegates with OTP token
+- **OQ-10-08** — Confirm `npm publish --access public` flag for first-time scoped publish of adapter
+
+### Old "Next Sprint" notes (now active above) ↓
+- **Goal:** Harness verification + coverage gate + docs update + npm publish for `@llvs/mcpack@1.1.0` and `@llvs/mcpack-embeddings@1.1.0`. This is the v1.1 GA cut.
+- **Requirements:** REQ-v11-test-coverage-floor + harness/benchmark success criteria from PRD §"Success Criteria — v1.1"
+- **Provisional success criteria (from PRD):**
+  - ≥120 tests / ≥99% coverage (currently 234 / 99.78% — already exceeded)
+  - Stripe MCP harness: ≥80.7% token reduction with hybrid ranking (v1.0 baseline)
+  - 50-query intent benchmark: ≥15% recall improvement over v1.0 keyword-only
+  - Docs site (MkDocs Material) updated with v1.1 features
+  - `npm publish @llvs/mcpack@1.1.0` AND `@llvs/mcpack-embeddings@1.1.0`
+- **Open questions to resolve in discuss-phase:**
+  - **OQ4** — 50-query intent benchmark source (Stripe / synthetic / community-curated)
+  - **Phase 6 OQ** — adapter package `@llvs/mcpack-embeddings@^1.1.0` couldn't resolve from registry during Phase 6 dev (used `npm link`); Phase 10 publish resolves it. Order matters: publish core first, then publish adapter.
+- **Pre-plan asks for the engineer/researcher:**
+  1. Run the existing Stripe harness against v1.1 and measure token reduction with embeddings ON vs OFF — confirm ≥80.7%.
+  2. Author/source the 50-query intent benchmark; measure recall@5 for v1.0 keyword vs v1.1 hybrid.
+  3. Docs deltas: new `EmbeddingProvider` section, hybrid ranking explainer, `getAnalytics()` API reference, adapter package README.
+  4. Pre-publish checklist: version bump verification, package.json `files:` audit, README sync, CHANGELOG, license headers, `npm pack --dry-run` review.
+  5. Board approval gate: npm publish is a board-locked operation per governance.md.
+
+### Provisional Phase 10 acceptance criteria (locked during plan-phase)
+- [ ] Coverage gate met: ≥120 tests / ≥99% statement (already passing — 234 / 99.78%)
+- [ ] Stripe harness produces ≥80.7% token reduction report
+- [ ] 50-query intent benchmark passes recall threshold
+- [ ] Docs site updated and deployed
+- [ ] `@llvs/mcpack@1.1.0` published to npm registry (board-approved)
+- [ ] `@llvs/mcpack-embeddings@1.1.0` published to npm registry (board-approved)
+- [ ] Adapter package's `peerDependencies: @llvs/mcpack@^1.1.0` resolves cleanly from registry post-publish
+- [ ] All 5 BLOCKING gates pass against post-Phase-9 baseline
+- [ ] No regression on the 234-test baseline
+
+### Implementation Plan
+1. `/gsd-discuss-phase 10` — lock OQ4 + benchmark source + docs scope + publish ordering
+2. `/gsd-plan-phase 10` — author plans + plan-checker verification cycle
+3. `/gsd-execute-phase 10` — wave-based execution (harness measurement, benchmark, docs, publish)
+4. **Board approval required before `npm publish`** (governance.md — billing/publish gates)
+5. After Phase 10 ships → v1.1 milestone closed; v1.2 (Partner Hub) opens for planning
+
+---
+
+## Recent Sprints (Log)
+
+### Phase 9 — Tool Usage Analytics ✓ (2026-04-27)
+- **Type:** v1.1 milestone phase 4 of 5
+- **Outcome:** `AnalyticsStore` (sibling module mirroring `session.ts`/`hybrid-scoring.ts`) captures 4 event types (search/call/denial/miss) into in-memory bounded retention (`maxEvents: 10000` default, `Array.shift` eviction). `MCPackEngine.analytics` field; `MCPackHandle.getAnalytics(options?)` REQUIRED method (NEVER over MCP wire — Gate 5 architectural ban). Role-scoped privacy via event exclusion using Phase 8's `isToolAllowed` helper. Process-lifetime dead-tool detection per role.
+- **Engineer:** delivered 14 commits across 2 waves + fix loop (09-01 W1: 5 commits 396c298/92d9554/4c4a95a/254c380/24787e9; 09-02 W2: 7 commits 15341dc/5383f42/26c2884/9f207f1/4a340da/fe617ff/bb7a641 + 2 merges; fix loop: 6 commits f6753b8/98f50ec/a08f0b9/64db82d/db05308/089b3b8)
+- **Plans:** 09-01 (AnalyticsStore module + 20 unit tests), 09-02 (engine event emission at 4 sites + handle API + 22 integration tests with Pr1-Pr6 + Step Z 4-site WR-03 + Wave 0 BLOCKING empirical check)
+- **Result:** 234/234 tests pass (187 baseline + 47 new = 23 unit + 24 integration) | **99.78% statement coverage** (up from Phase 8's 99.73%; `analytics-store.ts`/`build.ts`/`core.ts` all 100%) | All 5 [BLOCKING] gates pass against `0a1759f` (incl. NEW Gate 5: wire-protocol exposure ban) | 11/11 verification dimensions PASS | All 6 privacy invariants Pr1-Pr6 verified behaviorally (Pr5 in BOTH wrap and build modes asserting `tools/call getAnalytics → "Unknown tool"`) | Step Z: 10 occurrences of `tools.map((t) => t.name)` (250% over the ≥4 floor)
+- **Code review:** 0 critical, 6 warnings, 4 info. Auto-fix loop closed all 6 warnings (5/5 in scope + 1 doc-only).
+  - **WR-01 (semantic bug):** `summary.byRole[role].denialCount` was always 0 for non-wildcard roles because the role-tool-allowlist filter excluded denials by definition (denials are emitted BECAUSE the tool is not in the allowed set). Fix: count denials on `event.role === role` match (denials authored by this role) — separate semantic from privacy-filter event-array. +1 regression test that would have caught it.
+  - **WR-02:** `call` events emitted on `{ isError: true }` returns from handlers — broke "success path only" promise. MCP convention is clean-error returns, not throws. Fix: `wrap.ts`/`build.ts` skip `call` emission + `markToolLoaded` when `result.isError === true`. +2 regression tests.
+  - **WR-03:** Snapshot reference aliasing on `search.tools[]` — `record()` now copies the array. +1 test.
+  - **WR-04:** Empty-string `byRole[""]` exposure — excluded from `summary.byRole` keys. +1 test.
+  - **WR-05:** `clear()` JSDoc/visibility mismatch — added `@internal` JSDoc tag; kept public.
+  - **WR-06:** Unbounded query/tool-name lengths in retention — documented as v1.2 concern (out of scope).
+- **2 executor deviations during 09-01 (auto-fixed, documented):**
+  1. Test fixture `topTools[5]` expectation conflicted with locked DEC-v11-09-02 (admin's calls visible to reader's role-scoped query because reader's allowed set covers tool1/tool2). Switched to `ghost` role with zero visible tools — the locked semantic was correct; the test was wrong.
+  2. Wave 2 executor renamed worktree branch to `phase-09-02-execute` for clarity (instead of the original `worktree-agent-...`); orchestrator merged it cleanly via the renamed branch.
+- **Lesson:** Phase 8 lesson reaffirmed — "plan-checker can verify literal patterns but can't catch semantic bugs at the role-filter intersection." WR-01 surfaced because the existing summary tests only used wildcard admin; non-wildcard role coverage was a gap. Future plans involving role-scoped aggregations should require explicit non-wildcard test coverage as an acceptance criterion.
+
+### Phase 8 — Hybrid Ranking Query Path ✓ (2026-04-27)
+- **Type:** v1.1 milestone phase 3 of 5
+- **Outcome:** Per-query embedding + cosine similarity + hybrid scoring (0.7·sem + 0.3·kw default) + role-filter-after-rank pivot. `MCPackEngine.hasVectors()` helper added; `isIndexReady()` API unchanged. `handleSearchTools` returns `ToolCallResult | Promise<ToolCallResult>` (sync on no-vectors path to preserve Gate 4 byte-identicality; Promise on hybrid path).
+- **Engineer:** delivered 11 commits across 2 waves + 1 fix loop (08-01: 4 commits 83e8225/2ecf6f8/9363a06/5daea4e; 08-02: 3 commits c963cc5/4bf8a5e/a6c570b + 1 merge 059aaf4; fix loop: 4 commits 4566261/072af42/f144588/8f5361e)
+- **Plans:** 08-01 (scoring kernel + 25 unit tests, including 1 deviation coverage test), 08-02 (engine integration + 25 integration tests, Wave 0 BLOCKING empirical check passed)
+- **Result:** 187/187 tests pass (124 baseline + 63 new = 32 in `hybrid-scoring.test.ts` + 31 in `hybrid-ranking.test.ts`) | **99.73% statement coverage** (up from 99.61% Phase 7 baseline; `core.ts`/`hybrid-scoring.ts`/`search.ts` all 100%) | All 4 [BLOCKING] gates pass against `cd1fc52` (zero-deps, public-API additive, adapter-isolation, baseline tests byte-identical) | 11/11 verification dimensions PASS | Wave 0 empirical check passed (149 tests against unified rank-then-filter on disposable spike) | RBAC invariants proved across 14 RBAC sites using rename-safe `tools.map(t => t.name)` pattern
+- **Code review:** 1 BLOCKER + 4 WARN + 3 INFO. Auto-fix loop closed all critical+warnings (5/5).
+  - **CR-01 (BLOCKER):** `scoreAndRank(query, this.index, Infinity)` was clamped to MAX_LIMIT=10 — broke role-filter-after-rank for >10-tool servers where top-10 keyword matches are role-blocked. Fix: Infinity sentinel honored in `scoreAndRank` (preserves Gate 4 byte-identicality with `test/search.test.ts`'s `limit=20` clamp). +2 regression tests with ≥11-tool fixture.
+  - **WR-01:** Cosine dimension mismatch propagated rejection → fixed with per-tool try/catch returning 0 (silent fall-through to keyword via min-max). +2 tests.
+  - **WR-02:** `combineHybrid` didn't validate weights → fixed with two-layer defense (canonical contract + ergonomic boundary). +9 tests.
+  - **WR-03:** Added `// LOCKED: per DEC-v11-08-02` comment above `score > 0` filter (algorithmic change would need board-approved DEC update).
+  - **WR-04:** Auto-resolved by CR-01.
+- **3 executor deviations (all auto-fixed, documented):**
+  1. Plan's pure async signature broke 11 baseline tests (sync callers). Pivoted to union return type — sync on no-vectors, Promise on hybrid. Plan-checker missed this even with the wrap.ts/build.ts grep.
+  2. Single-tool fixture in session-invariants test degenerated min-max (per DEC-v11-08-02 single-element returns [0]); fixed with 2-tool fixture.
+  3. Coverage dipped to 99.45% from new defensive guards; added 4 white-box tests → 99.72% pre-fix-loop, 99.73% post.
+- **Lesson:** Plan-checker can verify async signature is "callable" (callers await) but can't catch BREAK on sync test assertions. Future async-introduction phases need an explicit "all baseline tests pass with new signature" empirical check at planning time, not just plan-checker grep verification. Wave 0 caught this implicitly via test re-run, but at execution time. Cheaper to catch in plan-phase.
+
+### Phase 7 — Semantic Index Build Pipeline ✓ (2026-04-26)
+- **Type:** v1.1 milestone phase 2 of 5
+- **Outcome:** Non-blocking startup semantic-index build wired into `MCPackEngine`. Constructor returns synchronously; `tools/list` byte-identical to v1.0 when query path unchanged.
+- **Engineer:** delivered 5 commits across 2 waves (972ad77, 61b5aea, f2df1f7 → Wave 1; 6d4f208, 2c9a249 → Wave 2)
+- **Plans:** 07-01 (engine pipeline + helper file), 07-02 (17-test suite across 7 describe groups)
+- **Result:** 124/124 tests pass (107 baseline + 17 new) | **99.61% statement coverage** (up from 99.56% Phase 6 baseline; `core.ts` and `semantic-index-builder.ts` both 100%) | All 4 [BLOCKING] gates pass against `bec3f6f` (zero-dep, public-API additive, adapter-isolation, baseline tests byte-identical) | 11/11 verification dimensions PASS | RBAC invariant proved via Pitfall 7 negative-control test (zero new `console.warn` during build-pending) | Build-failure path emits exactly one warn matching `^MCPack: semantic index build failed: ` with no tool names leaked
+- **Notable observations:**
+  - Wave 2 executor committed directly to `main` from inside its worktree rather than to the worktree branch — irregular but the commits landed correctly with no conflicts; cleanup needed only the stale branch
+  - Wave 1 executor had to rewrite its own JSDoc to avoid tripping the plan's adapter-literals grep (clerical fix, behavior unchanged) — same pattern as Phase 6's adapter-isolation gate
+- **Code review:** 0 critical, 3 warnings, 5 info — all carry forward to Phase 8 as guardrails (see Open Code Review Items above)
+- **Lesson:** When orchestrator-owned files (STATE.md, ROADMAP.md) need to be re-protected during worktree merge, the snapshot-restore-amend dance works but adds noise to history; consider whether the orchestrator can write tracking updates AFTER all worktree merges land in a single commit instead of per-wave.
+
+### Phase 6 — EmbeddingProvider Interface + Adapter Scaffold ✓ (2026-04-26)
+- **Type:** v1.1 milestone phase 1 of 5
+- **Outcome:** Type-only plumbing + new sibling package `@llvs/mcpack-embeddings` scaffolded
+- **Engineer:** delivered 6 commits (e10e25c → 9571d8b)
+- **Plans:** 06-01 (core types + version bump 1.0.0→1.1.0), 06-02 (adapter package + MiniLM via @huggingface/transformers ^4.0.0)
+- **Result:** 107/107 root tests pass + 5 adapter tests pass | 99.56% statement coverage (v1.0 baseline preserved) | All 3 [BLOCKING] gates pass (zero-deps, public-API additive-only, adapter-isolation) | 11/11 verification dimensions PASS
+- **Notable deviation:** `npm install` in adapter couldn't resolve `@llvs/mcpack@^1.1.0` from registry (not yet published) — used `npm link` per plan's documented fallback. Phase 10 publish resolves it.
+- **Lesson:** Pre-Phase-6 PRD ingest carried forward a stale `@xenova/transformers` reference (frozen since May 2024). Researcher caught it before plan execution; corrected to `@huggingface/transformers ^4.0.0` via DEC-v11-03 clerical-correction. Future PRD ingests should `npm view <pkg>` for active maintenance status before locking dep names.
+
+### DEPS-1 — Dependabot vuln cleanup ✓ (2026-04-25)
+- **Type:** chore (security)
+- **Outcome:** All 6 transitive CVEs resolved via `npm audit fix` (no `--force`)
+- **Engineer:** delivered commit `08d6bfa`
+- **Result:** `npm audit` → 0 vulns | 100/100 tests pass | 99.56% statement coverage (baseline match) | `package.json` unchanged | 256 lines of `package-lock.json` churn, net -6
+- **Lesson:** Phase 999.1 (CI/CD) should add `npm audit` as a PR gate to catch these at submit time, not via post-push Dependabot
+
+### Harness Integration
+Harness active: **GSD v2**. Drive work via `/gsd-new-milestone` → `/gsd-plan-phase` → `/gsd-execute-phase`. The Current Sprint section above feeds the harness as the high-level spec; GSD artifacts in `.planning/phases/<phase>/` are the detailed contract.

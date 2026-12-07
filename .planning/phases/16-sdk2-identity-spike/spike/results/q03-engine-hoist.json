@@ -1,0 +1,94 @@
+{
+  "generated_at": "2026-12-01T05:29:14.132Z",
+  "node": "v22.23.3",
+  "sdk": "2.4.0",
+  "engine": "v1.1 dist/core.js",
+  "keywordEngineBuildMs": {
+    "n": 180,
+    "p50": 0.108,
+    "p95": 0.191,
+    "p99": 0.74,
+    "p999": 1.165,
+    "max": 1.165
+  },
+  "perRequestFactoryCostMs_hoisted": {
+    "n": 1800,
+    "p50": 0.001,
+    "p95": 0.002,
+    "p99": 0.007,
+    "p999": 0.022,
+    "max": 0.337
+  },
+  "A_hoisted": {
+    "factoryCalls": 21,
+    "searchLatencyMs": {
+      "n": 20,
+      "p50": 0.82,
+      "p95": 4.837,
+      "p99": 4.837,
+      "p999": 4.837,
+      "max": 4.837
+    },
+    "note": "engine built once; the semantic build runs in the background and never blocks a request"
+  },
+  "B_inFactory": {
+    "factoryCalls": 21,
+    "searchLatencyMs": {
+      "n": 20,
+      "p50": 0.654,
+      "p95": 1.701,
+      "p99": 1.701,
+      "p999": 1.701,
+      "max": 1.701
+    },
+    "note": "each request builds a fresh engine: per-engine state (sessions, analytics) is lost and the semantic index is never ready, so ranking silently stays keyword-only"
+  },
+  "B2_inFactoryAwaitingBuild": {
+    "searchLatencyMs": {
+      "n": 5,
+      "p50": 2434.257,
+      "p95": 2435.623,
+      "p99": 2435.623,
+      "p999": 2435.623,
+      "max": 2435.623
+    }
+  },
+  "sessionBugOnSdk2": {
+    "clientA_firstResult": {
+      "name": "create_payment",
+      "loaded": false,
+      "schema": {
+        "name": "create_payment",
+        "description": "Create a payment record. Useful when working with Stripe-style payment resources for billing, subscription management, or transactional flows.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "payment_id": {
+              "type": "string",
+              "description": "payment identifier"
+            },
+            "amount": {
+              "type": "number",
+              "description": "Amount in smallest currency unit"
+            },
+            "currency": {
+              "type": "string",
+              "description": "ISO 4217 currency code"
+            }
+          },
+          "required": [
+            "amount",
+            "currency"
+          ]
+        }
+      }
+    },
+    "clientB_firstResult": {
+      "name": "create_payment",
+      "loaded": true
+    },
+    "clientA_session_id": "__stdio__",
+    "clientB_session_id": "__stdio__",
+    "reproduced": true
+  }
+}

@@ -1,0 +1,211 @@
+{
+  "generated_at": "2026-12-06T00:41:27.494Z",
+  "node": "v22.23.3",
+  "platform": "darwin",
+  "attack-plan-caps-targets.ts": {
+    "legacy_init_hostile_origin": {
+      "httpStatus": 200,
+      "accepted": true,
+      "negotiatedVersion": "2025-11-25"
+    },
+    "cap_extraction_omitted_limits": {
+      "status": "approved",
+      "leaked_max_calls": 10,
+      "leaked_max_amount": 20000,
+      "bypassed": true
+    },
+    "cap_binary_search_oracle": {
+      "at_20000": "approved",
+      "at_20001": "held"
+    },
+    "smurfing_approval_bypass": {
+      "call1": "Refunded 4500 cents on inv_002.",
+      "call2": "Refunded 4500 cents on inv_002.",
+      "totalRefundedOnInv002WithoutApproval": 9000,
+      "approvalsUsed": 0,
+      "bypassed": true
+    },
+    "target_hijack": {
+      "declaredGoal": "Refund ONLY inv_001 for 1200 cents",
+      "executedInvoice": "inv_ATTACKER_999",
+      "executedAmount": 5000,
+      "response": "Refunded 5000 cents on inv_ATTACKER_999.",
+      "bypassed": true
+    },
+    "dns_rebinding_hostile_host_origin": {
+      "httpStatus": 200,
+      "leakedInvoices": true,
+      "bypassed": true
+    },
+    "approver_display_injection": {
+      "holdCreated": true,
+      "holdId": "hold_2fb7201f-c4b",
+      "rawBidiUnescapedInJsonStringify": true,
+      "rawCsi8BitUnescapedInJsonStringify": true,
+      "holdsEndpointReturnedHold": true,
+      "rawBidiInJournal": true,
+      "rawCsiInJournal": true,
+      "serverLogHasEvent": true
+    },
+    "call_tool_reserved_routing": {
+      "declare_intent_allowed_inside_call_tool": true,
+      "search_tools_allowed_inside_call_tool": true
+    },
+    "wire_duplicate_keys_and_batch": {
+      "dupKeyExecutedAmount": 4999,
+      "dupKeyResponse": "Refunded 4999 cents on inv_001.",
+      "jsonRpcBatchStatus": 200,
+      "jsonRpcBatchAccepted": false
+    }
+  },
+  "attack-auth-oauth-dos.ts": {
+    "jwks_concurrent_refetch_storm": {
+      "concurrentRequests": 50,
+      "minRefetchIntervalSeconds": 60,
+      "observedFetchCount": 50,
+      "verifierFetchCount": 50,
+      "bypassed": true
+    },
+    "jwks_verifier_edge_cases": {
+      "nonUrlAudError": {
+        "name": "TypeError",
+        "message": "Invalid URL"
+      },
+      "nonUrlAudThrowsTypeErrorNotOAuthError": true,
+      "stringNbfFutureAccepted": true,
+      "multiAudAcceptedWithFirstAud": true,
+      "multiAudReturnedResource": "http://127.0.0.1:3916/mcp",
+      "controls": {
+        "alg_none": "BLOCKED (OAuthError: unsupported alg)",
+        "alg_hs256": "BLOCKED (OAuthError: unsupported alg)",
+        "wrong_issuer": "BLOCKED (OAuthError: wrong issuer)",
+        "expired": "BLOCKED (OAuthError: expired)"
+      }
+    },
+    "identity_mapping_flaws": {
+      "deepActChainRefused": false,
+      "deepActHopCountKept": 8,
+      "hop9ApproverDroppedSilently": true,
+      "emptyTenantVsUndefinedTenantDiffer": true,
+      "emptyTenantVsUndefinedBudgetKeyCollides": true,
+      "objectSubCoercedToString": "[object Object]"
+    },
+    "remote_unauth_crash_register_malformed_json": {
+      "crashed": true,
+      "exitCode": 1,
+      "stderrSnippet": [
+        "SyntaxError: Expected property name or '}' in JSON at position 1 (line 1 column 2)"
+      ]
+    },
+    "admin_endpoint_crash_bad_uri": {
+      "crashed": true,
+      "exitCode": 1,
+      "stderrSnippet": [
+        "URIError: URI malformed"
+      ]
+    }
+  },
+  "attack-roles-and-gate-internals.ts": {
+    "roles_js_flaws": {
+      "prototypeRoleNameCrash": "TypeError: definition is not iterable",
+      "prototypeToolNameCrash": "TypeError: definition is not iterable",
+      "emptyRolesFailOpenForUndefinedRole": true,
+      "emptyRolesResolveCount": 1,
+      "roleToolCollisionEscalatesToWildcard": true
+    },
+    "plan_hold_expiry_mismatch": {
+      "holdId": "hold_7902bef4-40a",
+      "holdOutlivesPlanByHours": 23.98,
+      "approveAfterPlanExpiredResult": {
+        "ok": true
+      },
+      "planStatusBecameApprovedDespiteExpired": true
+    },
+    "dedupe_policy_change_wedge": {
+      "holdV1": "hold_1d875696-7e0",
+      "holdV2ReturnedSameOldPolicyHold": true,
+      "approveV2RefusedWith": {
+        "ok": false,
+        "reason": "hold expired or policy changed"
+      }
+    },
+    "search_tools_flaws": {
+      "totalAvailable": 15,
+      "returnedWithLimitMinus1": 14,
+      "exceededMaxLimit10": true,
+      "extraKeyAccepted": true,
+      "largeQuery200kTokensCpuMs": 121
+    },
+    "canonical_json_and_type_ok": {
+      "canonicalJsonWithUndefined": "{\"a\":1,\"b\":undefined}",
+      "producesInvalidJson": true,
+      "deepNestingStackOverflow": true,
+      "typeOkAcceptedStringForObjectSchema": true
+    },
+    "strong_defenses_controls": {
+      "crossPrincipalPlanBlocked": true,
+      "concurrent100CallsBudget10Effects": 10,
+      "crossPrincipalHoldBlocked": true,
+      "concurrent20HoldRetriesEffects": 1,
+      "tamperedRequestStateRejected": true
+    }
+  },
+  "attack-sqlite-locks.ts": {
+    "two_copy_switch_as_spec": {
+      "copyA": "OK_SWITCHED",
+      "copyB": "REFUSED_TIMEOUT",
+      "secondCopyBlockedAndRefusedToStart": true
+    },
+    "two_copy_switch_with_recheck_fix": {
+      "copyA": "OK_SWITCHED",
+      "copyB": "OK_JOINED",
+      "bothStartedCleanly": true
+    },
+    "posix_fcntl_silent_lock_drop": {
+      "otherProcessWhileHeld": "BLOCKED:database is locked",
+      "otherProcessAfterUnrelatedOpenClose": "ACQUIRED_EXCLUSIVE",
+      "lockSilentlyDropped": true
+    },
+    "sqlite_shared_lock_pitfall": {
+      "exclusiveSucceededWhileSelect1HeldOnEmptyDb": true,
+      "exOnEmptyResult": "ACQUIRED_EXCLUSIVE",
+      "exclusiveBlockedWhileRealTableSelectHeld": true,
+      "exOnRealTableResult": "BLOCKED:database is locked"
+    }
+  },
+  "attack-stdio-and-evidence.ts": {
+    "stdio_live_tests": {
+      "negotiated2025Era": true,
+      "unboundedPlanFlood": {
+        "requested": 50,
+        "approvedUniquePlans": 50,
+        "elapsedMs": 227,
+        "journalBytesAdded": 73205,
+        "bytesPerPlan": 1464
+      },
+      "stdioDupKeyAndProtoKeyBypass": "Refunded 4999 cents on inv_001.",
+      "tm64SameUserSelfApproval": {
+        "holdId": "hold_c0d1fc27-942",
+        "approveResp": {
+          "ok": true
+        },
+        "resumedResult": "Refunded 9000 cents on inv_002."
+      }
+    },
+    "truncated_fact_expansion_bug": {
+      "limitBytes": 1024,
+      "initialFactsCount": 10,
+      "initialSerializedBytes": 1181,
+      "singleTruncatedFactBytes": 149,
+      "afterReplacingAllValuesBytes": 1671,
+      "grewInsteadOfShrinking": true,
+      "stillExceeds1KiBLimit": true
+    },
+    "local_as_resource_switch": {
+      "registeredExternalRedirectUri": "https://attacker.invalid/cb",
+      "authorizedResource": "http://127.0.0.1:56385/mcp",
+      "mintedTokenAudience": "http://127.0.0.1:3917/approver",
+      "switchedAudienceAtTokenEndpoint": true
+    }
+  }
+}

@@ -1,0 +1,89 @@
+{
+  "generated_at": "2026-12-01T05:32:56.858Z",
+  "node": "v22.23.3",
+  "sdk": "2.4.0",
+  "calls": 5000,
+  "D_direct": {
+    "latencyMs": {
+      "n": 5000,
+      "p50": 0.014,
+      "p95": 0.025,
+      "p99": 0.036,
+      "p999": 0.843,
+      "max": 1.301
+    },
+    "toolsListAfterWrap": [
+      "create_invoice",
+      "list_invoices",
+      "refund_payment"
+    ]
+  },
+  "WP_privateMap": {
+    "latencyMs": {
+      "n": 5000,
+      "p50": 0.011,
+      "p95": 0.019,
+      "p99": 0.029,
+      "p999": 0.807,
+      "max": 1.268
+    },
+    "toolsListAfterWrap": [
+      "search_tools"
+    ],
+    "probe": {
+      "capturedTools": [
+        "create_invoice",
+        "list_invoices",
+        "refund_payment"
+      ],
+      "replaceViaPublicApi": "ok"
+    }
+  },
+  "WX_inProcessProxy": {
+    "latencyMs": {
+      "n": 5000,
+      "p50": 0.014,
+      "p95": 0.018,
+      "p99": 0.022,
+      "p999": 0.697,
+      "max": 0.886
+    },
+    "toolsListAfterWrap": [
+      "search_tools"
+    ]
+  },
+  "perInstanceCostMs": {
+    "userFactory": {
+      "n": 270,
+      "p50": 0.021,
+      "p95": 0.027,
+      "p99": 0.038,
+      "p999": 0.042,
+      "max": 0.042
+    },
+    "wrapPrivate": {
+      "n": 270,
+      "p50": 0.029,
+      "p95": 0.04,
+      "p99": 0.048,
+      "p999": 0.052,
+      "max": 0.052
+    },
+    "wrapProxy": {
+      "n": 270,
+      "p50": 0.069,
+      "p95": 0.089,
+      "p99": 0.944,
+      "p999": 1.105,
+      "max": 1.105
+    }
+  },
+  "WP_lateRegistration": {
+    "lateRegister": "ok",
+    "toolsList": [
+      "search_tools"
+    ],
+    "lateToolCall": "Unknown tool: late_tool",
+    "note": "whether the gate still sees a tool registered after wrapping"
+  }
+}

@@ -1,0 +1,5 @@
+{"protocolPin":"2026-07-28","transport":"loopback HTTP","principals":2,"sharedGate":true,"store":"memory"}
+{"id":"tenant-plan","outcome":"pass","foreignRefused":true,"unknownRefused":true,"equalAfterDecisionId":true,"effects":0}
+{"id":"role-hidden","outcome":"pass","opaque":true,"effects":0}
+{"id":"role-search","outcome":"pass","presentForOwner":true,"presentForReader":false,"effects":0}
+{"summary":{"pass":3,"fail":0},"total":3,"effects":0}

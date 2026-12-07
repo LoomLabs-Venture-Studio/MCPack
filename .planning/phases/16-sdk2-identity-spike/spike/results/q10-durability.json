@@ -1,0 +1,45 @@
+{
+  "generated_at": "2026-12-01T05:50:23.522Z",
+  "node": "v22.23.3",
+  "killDash9": {
+    "effectsReportedBeforeKill": 416,
+    "recoveredUsedCalls": 416,
+    "noRefill": true,
+    "authorizedEvidence": 416,
+    "completedEvidence": 400,
+    "uncommittedReservations": 16,
+    "evidenceChain": {
+      "ok": true,
+      "count": 816
+    },
+    "journalBytes": 707470,
+    "tornTailAfterKill": false,
+    "bytesTruncated": 0,
+    "lock": {
+      "whileWriterAlive": "refused: LockHeldError",
+      "afterKill": "stale lock from pid 90352 taken over"
+    }
+  },
+  "tornFinalWrite": {
+    "tornTail": true,
+    "bytesTruncated": 41,
+    "recordsKept": 1633,
+    "chain": {
+      "ok": true,
+      "count": 816
+    }
+  },
+  "corruptMidFile": {
+    "corruptRecordAt": 353630,
+    "bytesTruncated": 353840,
+    "fileBytesBefore": 707470,
+    "note": "the prototype truncates at the first bad record; ADR-001 requires refusing to start on mid-file corruption instead (only a torn tail is repaired automatically)"
+  },
+  "diskFailure": {
+    "beforeFailure": "done",
+    "afterFailure": "Refused: the gate cannot record decisions right now. Try again later.",
+    "isError": true,
+    "effects": 1,
+    "failClosed": true
+  }
+}

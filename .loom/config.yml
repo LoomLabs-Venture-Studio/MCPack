@@ -1,0 +1,27 @@
+project_name: MCPack
+mode: agent-teams
+harness: gsd
+knowledge_base: graphify
+memory:
+  enabled: true
+remote_enabled: true
+detected_tooling:
+  clis:
+    - gh
+    - npm
+    - bun
+    - node
+    - npx
+    - git
+    - railway
+    - supabase
+    - stripe
+    - redis-cli
+  missing:
+    - tsx (used by npm run harness via npx — no global install required)
+    - clerk
+  harnesses:
+    - gsd-v2
+    - ruflo
+last_setup: 2026-10-25T03:09:19.797Z
+loom_version: 1.7.12
