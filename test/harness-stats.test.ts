@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  assertFiniteSample,
   hodgesLehmann,
   pairedSummary,
   signedRankNullCounts,
@@ -151,5 +152,65 @@ describe('pairedSummary', () => {
   it('rejects unequal or empty samples', () => {
     expect(() => pairedSummary([1, 2], [1], 1)).toThrow();
     expect(() => pairedSummary([], [], 1)).toThrow();
+  });
+});
+
+describe('non-finite inputs (QA W8-M1): a NaN, Infinity or null can never turn FAIL into PASS', () => {
+  const base15 = (): number[] => Array.from({ length: 15 }, () => 5);
+  const bad: ReadonlyArray<[string, unknown]> = [
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['-Infinity', Number.NEGATIVE_INFINITY],
+    ['null', null],
+    ['undefined', undefined],
+    ['a string', '5'],
+  ];
+
+  it.each(bad)('assertFiniteSample rejects %s', (_name, value) => {
+    expect(() => assertFiniteSample([1, value, 2], 'x')).toThrow(/x\[1\].*not a finite number/);
+  });
+
+  it('assertFiniteSample accepts finite numbers, including 0 and negatives', () => {
+    expect(() => assertFiniteSample([0, -1.5, 3], 'x')).not.toThrow();
+  });
+
+  it.each(bad)('pairedSummary throws on one %s in the treatment among real values', (_name, value) => {
+    const treatment: unknown[] = base15().map((x) => x + 0.5);
+    treatment[7] = value;
+    expect(() => pairedSummary(base15(), treatment as number[], 1)).toThrow(/treatment\[7\]/);
+  });
+
+  it.each(bad)('pairedSummary throws on one %s in the baseline', (_name, value) => {
+    const baseline: unknown[] = base15();
+    baseline[0] = value;
+    expect(() => pairedSummary(baseline as number[], base15(), 1)).toThrow(/baseline\[0\]/);
+  });
+
+  it('pairedSummary throws on an all-null or all-NaN treatment, which used to PASS', () => {
+    const nulls = Array.from({ length: 15 }, () => null) as unknown as number[];
+    const nans = Array.from({ length: 15 }, () => Number.NaN);
+    expect(() => pairedSummary(base15(), nulls, 1)).toThrow(/not a finite number/);
+    expect(() => pairedSummary(base15(), nans, 1)).toThrow(/not a finite number/);
+  });
+
+  it('pairedSummary throws when a difference overflows to Infinity', () => {
+    expect(() => pairedSummary([-Number.MAX_VALUE], [Number.MAX_VALUE], 1)).toThrow(/differences\[0\]/);
+  });
+
+  it('pairedSummary rejects a NaN limit but allows +Infinity (no limit)', () => {
+    expect(() => pairedSummary(base15(), base15(), Number.NaN)).toThrow(/limit/);
+    expect(pairedSummary(base15(), base15(), Number.POSITIVE_INFINITY).pass).toBe(true);
+  });
+
+  it('walshAverages, hodgesLehmann and wilcoxonCI throw on a non-finite difference', () => {
+    const d = [0.1, Number.NaN, 0.3];
+    expect(() => walshAverages(d)).toThrow(/d\[1\]/);
+    expect(() => hodgesLehmann(d)).toThrow(/not a finite number/);
+    expect(() => wilcoxonCI([...d, ...base15()], 0.05)).toThrow(/not a finite number/);
+  });
+
+  it('walshAverages throws when an average overflows', () => {
+    // (MAX + MAX) / 2 overflows to Infinity before the division.
+    expect(() => walshAverages([Number.MAX_VALUE, Number.MAX_VALUE])).toThrow(/Walsh averages/);
   });
 });

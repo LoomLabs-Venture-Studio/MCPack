@@ -83,10 +83,21 @@
  * test/harness/latency-wrap-report.json (both gitignored), each with the
  * method, the protocol and wall time of every run, machine conditions at
  * start and end (orchestrator) and before every run (child), and no absolute
- * paths; each mode removes only its own stale report. The era assertion and
- * the path guard apply to both. `--quick` (1 repetition, N = 1 and 32, short
- * runs) is for smoke runs only, in either mode: the report says
- * `"quick": true` and its numbers do not count (F-15).
+ * paths. The era assertion and the path guard apply to both. `--quick`
+ * (1 repetition, N = 1 and 32, short runs) is for smoke runs only, in either
+ * mode: the report says `"quick": true`, its numbers do not count (F-15), and
+ * it goes to its own gitignored file (latency-v2-report.quick.json,
+ * latency-wrap-report.quick.json), so a smoke run never touches a full
+ * report (QA W8-L9). Each of the four mode/length combinations removes only
+ * its own stale file.
+ *
+ * Robustness (QA W8-M1, W8-L6..L8; the measurement itself is unchanged):
+ * every child's result is validated (era, planned n, finite positive and
+ * non-decreasing percentiles) and rebuilt field by field before use; each
+ * child has a kill timeout scaled from its call counts; children get a
+ * minimal environment, never the token (that goes over stdin); and the
+ * report is refused if it holds any absolute local path pattern. Checks:
+ * test/harness/latency-child-check.ts.
  *
  * Usage: npm run latency [-- --quick]
  *        npm run latency:wrap [-- --quick]
@@ -117,6 +128,7 @@ import {
 } from './latency-variants.js';
 import type { ChildResult, RunSpec, Variant } from './latency-variants.js';
 import { judgedPlan, wrapPlan } from './latency-plan.js';
+import { childTimeoutMs, containsLocalPath, runLabel, validateChildResult } from './latency-child-check.js';
 import { pairedSummary } from './stats.js';
 
 // ─── Settings ───────────────────────────────────────────────────────────────
@@ -152,8 +164,9 @@ const LIMIT_N1_MS = 1;
 const LIMIT_N32_MS = 2;
 const LIMITS: Readonly<Record<number, number>> = { 1: LIMIT_N1_MS, 32: LIMIT_N32_MS };
 
-const REPORT_URL = new URL('./latency-v2-report.json', import.meta.url);
-const WRAP_REPORT_URL = new URL('./latency-wrap-report.json', import.meta.url);
+/** Each mode and length has its own report file, so a quick run never touches a full report (QA W8-L9). */
+const REPORT_URL = new URL(QUICK ? './latency-v2-report.quick.json' : './latency-v2-report.json', import.meta.url);
+const WRAP_REPORT_URL = new URL(QUICK ? './latency-wrap-report.quick.json' : './latency-wrap-report.json', import.meta.url);
 const CHILD_PATH = fileURLToPath(new URL('./latency-v2-run.ts', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const NOT_JUDGED = '(reported, not judged)';
@@ -186,7 +199,7 @@ function packageVersion(relativeToRepo: string): string {
 /** The report as JSON, or a throw if it would contain an absolute local path (both modes). */
 function guardedReportText(out: unknown): string {
   const text = JSON.stringify(out, null, 2);
-  if (text.includes(REPO_ROOT) || /\/(Users|home)\//.test(text)) {
+  if (containsLocalPath(text, REPO_ROOT)) {
     throw new Error('latency-v2: the report would contain an absolute local path; not written');
   }
   return text;
@@ -202,6 +215,22 @@ function loaderArgs(): string[] {
   return [...process.execArgv];
 }
 
+/**
+ * The environment a child gets (QA W8-L7): only what Node and the tsx loader
+ * need, never the parent's whole environment (which may hold unrelated
+ * secrets). The token is never in env or argv; it goes over stdin.
+ */
+const CHILD_ENV_KEYS = ['PATH', 'HOME', 'NODE_OPTIONS', 'TMPDIR', 'TMP', 'TEMP', 'SystemRoot'] as const;
+
+function childEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of CHILD_ENV_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
 interface RunRecord extends ChildResult {
   /** Position in the session's run order (0-based). */
   seq: number;
@@ -209,35 +238,73 @@ interface RunRecord extends ChildResult {
   processWallMs: number;
 }
 
-/** Spawns one child for one run and returns its result; any failure aborts the report. */
+/**
+ * Spawns one child for one run and returns its validated result; any failure
+ * (exit code, era, timeout, unparseable or invalid output) aborts the report.
+ */
 async function runChild(spec: RunSpec, seq: number, execArgv: readonly string[]): Promise<RunRecord> {
-  const label = `${spec.workload}/${spec.layer}/${spec.variant}@${spec.conc} rep ${spec.rep}`;
+  const label = runLabel(spec);
+  const timeoutMs = childTimeoutMs(spec.warm, spec.measured);
   const t0 = performance.now();
-  const child = spawn(process.execPath, [...execArgv, CHILD_PATH], { cwd: REPO_ROOT, stdio: ['pipe', 'pipe', 'inherit'] });
+  const child = spawn(process.execPath, [...execArgv, CHILD_PATH], {
+    cwd: REPO_ROOT,
+    env: childEnv(),
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
   let out = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk: string) => {
     out += chunk;
   });
+  // QA W8-L6: a hung child is killed and the report aborted, instead of stalling forever.
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    child.kill('SIGKILL');
+  }, timeoutMs);
   const exited = new Promise<number | null>((done, fail) => {
     child.on('error', fail);
     child.on('close', (code) => done(code));
   });
   child.stdin.end(JSON.stringify(spec));
-  const code = await exited;
+  let code: number | null;
+  try {
+    code = await exited;
+  } finally {
+    clearTimeout(timer);
+  }
   const processWallMs = Math.round(performance.now() - t0);
+  if (timedOut) throw new Error(`latency-v2: the child for ${label} did not finish within ${timeoutMs} ms; killed, aborting the whole report`);
   if (code === ERA_EXIT_CODE) throw new EraError(`latency-v2: ${label} negotiated another era than ${PROTOCOL}; aborting the whole report (F-7)`);
   if (code !== 0) throw new Error(`latency-v2: the child for ${label} exited with ${String(code)}`);
   const line = out.trim().split('\n').at(-1) ?? '';
-  const result = JSON.parse(line) as ChildResult;
-  const same =
-    result.workload === spec.workload &&
-    result.layer === spec.layer &&
-    result.variant === spec.variant &&
-    result.conc === spec.conc &&
-    result.rep === spec.rep;
-  if (!same) throw new Error(`latency-v2: the child for ${label} answered for another run`);
-  return { ...result, seq, processWallMs };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    throw new Error(`latency-v2: the child for ${label} printed no JSON result; aborting the whole report`);
+  }
+  // QA W8-M1 / W8-L8: validated, then copied field by field; nothing else from the child reaches the report.
+  const r = validateChildResult(parsed, spec, PROTOCOL);
+  return {
+    workload: r.workload,
+    layer: r.layer,
+    variant: r.variant,
+    conc: r.conc,
+    rep: r.rep,
+    protocol: r.protocol,
+    n: r.n,
+    p50: r.p50,
+    p95: r.p95,
+    p99: r.p99,
+    p999: r.p999,
+    max: r.max,
+    throughputPerSec: r.throughputPerSec,
+    conditions: r.conditions,
+    jwksFetches: r.jwksFetches,
+    seq,
+    processWallMs,
+  };
 }
 
 // ─── Statistics over runs ───────────────────────────────────────────────────
@@ -294,6 +361,10 @@ function paired(
   if (base.length === 0 || base.length !== treat.length || base.some((r, i) => r.rep !== treat[i]!.rep)) {
     throw new Error(`latency-v2: ${baseline} and ${treatment} at ${where.layer} N=${where.conc} are not paired by repetition`);
   }
+  // A judged comparison must have every planned repetition (QA W8-M1).
+  if (limit !== undefined && base.length !== REPS) {
+    throw new Error(`latency-v2: ${baseline} and ${treatment} at ${where.layer} N=${where.conc} have ${base.length} pairs, expected ${REPS}`);
+  }
   const s = pairedSummary(
     base.map((r) => r.p99),
     treat.map((r) => r.p99),
@@ -340,7 +411,7 @@ const ciText = (p: Paired): string =>
 // ─── Session ────────────────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
-  // A stale report must never pass for this run's: remove it first (each mode only its own).
+  // A stale report must never pass for this run's: remove it first (each mode and length only its own file).
   const reportUrl = WRAP ? WRAP_REPORT_URL : REPORT_URL;
   rmSync(reportUrl, { force: true });
   const execArgv = loaderArgs();
