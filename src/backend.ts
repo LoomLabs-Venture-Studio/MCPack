@@ -141,7 +141,9 @@ function isInvalidResultRejection(error: unknown): boolean {
  * A handler is called with `this` undefined, the arguments copy and the
  * gate's frozen context. Its return value goes through `normalizeResult`,
  * and anything that is then not a valid tool result becomes the fixed
- * invalid-result failure (QA O1); a throw becomes `toolFailure`.
+ * invalid-result failure (QA O1); a throw becomes `toolFailure`. A string,
+ * `null` or `undefined` becomes a single text block, valid by construction,
+ * so only other values are checked against the schema.
  *
  * @since v2.0 (Phase 17)
  */
@@ -170,7 +172,11 @@ export function createBuildBackend(tools: readonly BuildToolDefinition[]): {
       // same definitions; reaching this means the two were wired apart.
       if (handler === undefined) throw new Error(`MCPack: no handler for tool ${JSON.stringify(name)}.`);
       try {
-        return checkedResult(name, normalizeResult(await handler(args, ctx)));
+        const value: unknown = await handler(args, ctx);
+        const result = normalizeResult(value);
+        // From a string or nothing, normalizeResult builds a single text block:
+        // a valid tool result by construction, so the schema check is skipped.
+        return typeof value === 'string' || value === null || value === undefined ? result : checkedResult(name, result);
       } catch (error: unknown) {
         return toolFailure(name, error);
       }
