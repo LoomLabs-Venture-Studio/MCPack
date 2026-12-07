@@ -408,6 +408,92 @@ describe('W7-L1: mcpack() refuses a malformed config with MCPack: messages', () 
   });
 });
 
+describe('W8-L5: mcpack() snapshots its config before checking it', () => {
+  function emptyServer(): Server {
+    const server = new Server({ name: 'empty-server', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', async () => ({ tools: [] }));
+    return server;
+  }
+
+  /** A wrap config whose `key` getter throws. */
+  function throwingKey(key: string): WrapConfig {
+    const config: Record<string, unknown> = { tools: MOCK_TOOLS, allowAll: true };
+    delete config[key];
+    Object.defineProperty(config, key, {
+      enumerable: true,
+      get() {
+        throw new Error('boom');
+      },
+    });
+    return config as WrapConfig;
+  }
+
+  it.each(['tools', 'roles', 'allowAll', 'identity'])(
+    'W8-L5 (wrap): a config.%s getter that throws is refused with an MCPack: message, and the server is left free',
+    async (key) => {
+      const server = emptyServer();
+      const refusal = await mcpack(server, throwingKey(key)).then(
+        () => undefined,
+        (error: unknown) => error as Error,
+      );
+      expect(refusal?.message).toBe(`MCPack: config.${key} could not be read.`);
+      expect((refusal?.cause as Error).message).toBe('boom');
+      await expectDisconnected(server);
+    },
+  );
+
+  it("W8-L5 (wrap): a fallback tool's name getter that throws is refused with an MCPack: message", async () => {
+    const server = emptyServer();
+    const tool = { ...MOCK_TOOLS[0]! };
+    Object.defineProperty(tool, 'name', {
+      enumerable: true,
+      get() {
+        throw new Error('boom');
+      },
+    });
+    await expect(mcpack(server, { allowAll: true, tools: [tool] })).rejects.toThrow('MCPack: config.tools[0].name could not be read.');
+    await expectDisconnected(server);
+  });
+
+  it("W8-L5 (wrap): a fallback tool's name getter is read once, so the check and the setup see the same value", async () => {
+    let reads = 0;
+    const tool = { ...MOCK_TOOLS[0]! };
+    Object.defineProperty(tool, 'name', {
+      enumerable: true,
+      get() {
+        reads++;
+        return reads === 1 ? MOCK_TOOLS[0]!.name : 5;
+      },
+    });
+    const surface = await wrap(emptyServer(), { allowAll: true, tools: [tool] });
+    expect(reads).toBe(1);
+    expect(surface.handle.stats().tools).toBe(1);
+  });
+
+  it('W8-L5 (wrap): each top-level key is read once', async () => {
+    const reads: Record<string, number> = {};
+    const config: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries({ allowAll: true, tools: MOCK_TOOLS })) {
+      Object.defineProperty(config, key, {
+        enumerable: true,
+        get() {
+          reads[key] = (reads[key] ?? 0) + 1;
+          return value;
+        },
+      });
+    }
+    await wrap(emptyServer(), config as WrapConfig);
+    expect(reads).toEqual({ allowAll: 1, tools: 1 });
+  });
+
+  it('W8-L5 (wrap): an inherited allowAll is not read', async () => {
+    const server = createMockServer();
+    const config = Object.create({ allowAll: true }) as WrapConfig;
+    await expect(mcpack(server, config)).rejects.toThrow('MCPack: config.roles is missing, so no caller could see any tool.');
+    await expectDisconnected(server);
+  });
+});
+
 describe('mcpack() refuses an empty roles object', () => {
   it('rejects at setup and releases the server', async () => {
     const server = createMockServer();

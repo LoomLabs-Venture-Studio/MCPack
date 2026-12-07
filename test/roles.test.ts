@@ -3,7 +3,6 @@ import type { ToolIndexEntry, RoleConfig } from '../src/types.js';
 import {
   resolveRoleAccess,
   isToolAllowed,
-  validateRoleConfig,
   snapshotRoleConfig,
   isPrototypeMemberName,
   describeValue,
@@ -251,7 +250,7 @@ describe('prototype names: refused at startup, resolved as own properties only',
 
 // ─── Role/tool name collisions (refused at setup) ────────────────────────────
 
-describe('validateRoleConfig: role/tool name collisions', () => {
+describe('role/tool name collisions (RR-1, refused by snapshotRoleConfig)', () => {
   // The red-team configuration: "billing" was meant as a tool in support's
   // list, but it is also a role that inherits admin's '*'.
   const RED_TEAM_ROLES: RoleConfig = {
@@ -260,21 +259,30 @@ describe('validateRoleConfig: role/tool name collisions', () => {
     support: ['billing', 'list_invoices'],
   };
 
+  beforeEach(() => {
+    // RED_TEAM_ROLES uses v1 lists, which the snapshot converts with a deprecation warning.
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('documents the escalation the setup check prevents', () => {
     // Resolution alone reads a role-named entry as inheritance, so support
-    // reaches admin's wildcard. validateRoleConfig refuses this config.
+    // reaches admin's wildcard. snapshotRoleConfig refuses this config.
     expect(isToolAllowed('secret_delete_all', 'support', RED_TEAM_ROLES)).toBe(true);
   });
 
   it('refuses the red-team configuration when "billing" is also a tool', () => {
     expect(() =>
-      validateRoleConfig(RED_TEAM_ROLES, ['billing', 'list_invoices', 'secret_delete_all']),
+      snapshotRoleConfig(RED_TEAM_ROLES, ['billing', 'list_invoices', 'secret_delete_all'], ENFORCE),
     ).toThrow('MCPack: "billing" is used as both a role name and a tool name.');
   });
 
   it('refuses an overlap even when no role list refers to it', () => {
-    const roles: RoleConfig = { billing: ['list_invoices'], viewer: ['list_invoices'] };
-    expect(() => validateRoleConfig(roles, ['billing', 'list_invoices'])).toThrow(
+    const roles: RoleConfig = { billing: { tools: ['list_invoices'] }, viewer: { tools: ['list_invoices'] } };
+    expect(() => snapshotRoleConfig(roles, ['billing', 'list_invoices'], ENFORCE)).toThrow(
       /"billing" is used as both a role name and a tool name/,
     );
   });
@@ -282,21 +290,16 @@ describe('validateRoleConfig: role/tool name collisions', () => {
   it('names every overlapping name once', () => {
     const roles: RoleConfig = { admin: '*', billing: ['admin'], viewer: ['toolA'] };
     expect(() =>
-      validateRoleConfig(roles, ['billing', 'admin', 'toolA', 'billing']),
+      snapshotRoleConfig(roles, ['billing', 'admin', 'toolA', 'billing'], ENFORCE),
     ).toThrow('MCPack: "billing", "admin" are each used as both a role name and a tool name.');
   });
 
-  it('accepts an omitted roles config', () => {
-    expect(() => validateRoleConfig(undefined, ['toolA'])).not.toThrow();
-  });
-
   it('accepts roles whose names do not overlap tool names', () => {
-    expect(() => validateRoleConfig(RED_TEAM_ROLES, ['list_invoices', 'secret_delete_all'])).not.toThrow();
+    expect(() => snapshotRoleConfig(RED_TEAM_ROLES, ['list_invoices', 'secret_delete_all'], ENFORCE)).not.toThrow();
   });
 
-  it('does not report tools named like Object.prototype members as collisions; the v2 rules refuse them as such names', () => {
+  it('refuses tools named like Object.prototype members as such names, not as collisions', () => {
     const tools = ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf'];
-    expect(() => validateRoleConfig({ admin: '*' }, tools)).not.toThrow();
     for (const tool of tools) {
       expect(() => snapshotRoleConfig({ admin: '*' }, [tool], ENFORCE)).toThrow(
         `MCPack: ${JSON.stringify(tool)} is used as a tool name, but it is the name of an Object.prototype member`,
@@ -305,11 +308,11 @@ describe('validateRoleConfig: role/tool name collisions', () => {
   });
 
   it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
-    'refuses a defined role "%s" that is also a tool name',
+    'refuses a defined role "%s" that is also a tool name, as an Object.prototype member name',
     (name) => {
-      const roles = JSON.parse(`{"${name}": ["toolA"]}`) as RoleConfig;
-      expect(() => validateRoleConfig(roles, [name, 'toolA'])).toThrow(
-        `MCPack: "${name}" is used as both a role name and a tool name.`,
+      const roles = JSON.parse(`{"${name}": {"tools": ["toolA"]}}`) as RoleConfig;
+      expect(() => snapshotRoleConfig(roles, [name, 'toolA'], ENFORCE)).toThrow(
+        `MCPack: ${JSON.stringify(name)} is used as a role name, but it is the name of an Object.prototype member`,
       );
     },
   );
@@ -323,14 +326,10 @@ describe('empty roles config', () => {
     expect(resolveRoleAccess(undefined, {}, makeIndex(['secret_delete_all']))).toHaveLength(0);
   });
 
-  it('validateRoleConfig refuses an empty roles object', () => {
-    expect(() => validateRoleConfig({}, ['toolA'])).toThrow(
-      'MCPack: config.roles is empty, so no session could see any tool.',
+  it('snapshotRoleConfig refuses an empty roles object', () => {
+    expect(() => snapshotRoleConfig({}, ['toolA'], ENFORCE)).toThrow(
+      'MCPack: config.roles is empty, so no caller could see any tool.',
     );
-  });
-
-  it('validateRoleConfig still accepts an omitted roles config (no RBAC)', () => {
-    expect(() => validateRoleConfig(undefined, ['toolA'])).not.toThrow();
   });
 });
 
@@ -543,41 +542,42 @@ describe('isToolAllowed denies a tool whose name is a role name', () => {
 
 // ─── Near collisions: case and Unicode form (warn, don't throw) ──────────────
 
-describe('validateRoleConfig warns about names that differ only in case or Unicode form', () => {
+describe('snapshotRoleConfig warns about names that differ only in case or Unicode form', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
+  // The roles use the v2 format, so the only warning is the near-collision one.
   function warnings(roles: RoleConfig, tools: string[]): string[] {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    expect(() => validateRoleConfig(roles, tools)).not.toThrow();
+    expect(() => snapshotRoleConfig(roles, tools, ENFORCE)).not.toThrow();
     return warnSpy.mock.calls.map((call) => String(call[0]));
   }
 
   it('warns for a case-only difference', () => {
-    const out = warnings({ Billing: ['list_invoices'] }, ['billing', 'list_invoices']);
+    const out = warnings({ Billing: { tools: ['list_invoices'] } }, ['billing', 'list_invoices']);
     expect(out).toHaveLength(1);
     expect(out[0]).toContain('role "Billing" and tool "billing" differ only in letter case or Unicode form');
   });
 
   it('warns for a fullwidth spelling (NFKC)', () => {
-    const out = warnings({ 'ｂｉｌｌｉｎｇ': ['list_invoices'] }, ['billing', 'list_invoices']);
+    const out = warnings({ 'ｂｉｌｌｉｎｇ': { tools: ['list_invoices'] } }, ['billing', 'list_invoices']);
     expect(out[0]).toContain('role "ｂｉｌｌｉｎｇ" and tool "billing"');
   });
 
   it('warns for a ligature spelling (NFKC)', () => {
-    const out = warnings({ 'ﬁle_admin': ['list_invoices'] }, ['file_admin', 'list_invoices']);
+    const out = warnings({ 'ﬁle_admin': { tools: ['list_invoices'] } }, ['file_admin', 'list_invoices']);
     expect(out[0]).toContain('role "ﬁle_admin" and tool "file_admin"');
   });
 
   it('lists every pair in one warning', () => {
-    const out = warnings({ Billing: ['x'], ADMIN: '*' }, ['billing', 'admin', 'x']);
+    const out = warnings({ Billing: { tools: ['x'] }, ADMIN: '*' }, ['billing', 'admin', 'x']);
     expect(out).toHaveLength(1);
     expect(out[0]).toContain('role "Billing" and tool "billing"; role "ADMIN" and tool "admin"');
   });
 
   it('does not warn when names differ in more than case or Unicode form', () => {
-    expect(warnings({ billing_admin: ['billing'] }, ['billing'])).toEqual([]);
+    expect(warnings({ billing_admin: { tools: ['billing'] } }, ['billing'])).toEqual([]);
   });
 
   it('ignores a tool listed without a string name', () => {
@@ -586,7 +586,7 @@ describe('validateRoleConfig warns about names that differ only in case or Unico
 
   it('still throws, without warning, for an exact match', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    expect(() => validateRoleConfig({ billing: ['x'] }, ['billing', 'x'])).toThrow(
+    expect(() => snapshotRoleConfig({ billing: { tools: ['x'] } }, ['billing', 'x'], ENFORCE)).toThrow(
       /used as both a role name and a tool name/,
     );
     expect(warnSpy).not.toHaveBeenCalled();
