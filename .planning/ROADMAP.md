@@ -127,7 +127,7 @@ Plans:
 
 **Wave 9** *(blocked on Wave 8 completion)*
 - [x] 17-18-PLAN.md — (wave 9) Lock in two invariants with tests that fail loudly if a later change breaks them: the token never passes the edge, and the code uses only public SDK interfaces with peers equal to imports
-- [ ] 17-21-PLAN.md — (wave 9) Keep CI meaningful for the SDK 2.x code, record Phase 17's breaking changes as upgrade notes, and correct the docs where they show removed APIs
+- [x] 17-21-PLAN.md — (wave 9) Keep CI meaningful for the SDK 2.x code, record Phase 17's breaking changes as upgrade notes, and correct the docs where they show removed APIs
 
 **Wave 10** *(blocked on Wave 9 completion)*
 - [ ] 17-22-PLAN.md — (wave 10) ⏸ Close Phase 17: run the full gate locally, hand over to the CTO for the private-content check, the push and the draft PR, then watch CI on the exact Node floor and record it
@@ -247,7 +247,7 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 6–10 | v1.1 | 11/11 | Complete | 2026-04-27 |
 | 11–15 | v1.2 | — | Superseded | - |
 | 16. SDK 2.x and identity spike | v2.0 | spike | Complete | 2026-12-05 |
-| 17. SDK 2.x port and identity foundation | v2.0 | 20/23 | In Progress (17-20, 17-21, 17-22 remaining) | - |
+| 17. SDK 2.x port and identity foundation | v2.0 | 21/23 | In Progress (17-20, 17-22 remaining) | - |
 | 18. Gate pipeline and declared plans | v2.0 | 0/TBD | Not started | - |
 | 19. Sealed policy, shared journal and evidence | v2.0 | 0/TBD | Not started | - |
 | 20. Adapter conformance and end-to-end example | v2.0 | 0/TBD | Not started | - |
