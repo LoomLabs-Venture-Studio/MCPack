@@ -18,7 +18,7 @@
  */
 import { createPublicKey } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
-import { checkKeyForAlg } from './jws.js';
+import { MAX_RSA_BITS, checkKeyForAlg } from './jws.js';
 import type { JwsAlgorithm } from './jws.js';
 
 // ─── URLs ───
@@ -194,8 +194,8 @@ export async function fetchJson(url: string, opts: FetchJsonOptions): Promise<Fe
 
 // ─── Key import ───
 
-/** RSA keys above this size are refused: verification cost grows with the modulus. */
-export const MAX_RSA_BITS = 8192;
+/** Defined in jws.ts (checkKeyForAlg enforces it); re-exported so existing imports keep working. */
+export { MAX_RSA_BITS };
 const KEY_TYPES: ReadonlySet<string> = new Set(['EC', 'RSA', 'OKP']);
 /** Members only a private or symmetric JWK has. A key set that publishes one is broken; such keys are refused. */
 const PRIVATE_MEMBERS: readonly string[] = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'oth', 'k'];
@@ -219,8 +219,8 @@ function own(object: Record<string, unknown>, name: string): unknown {
  * non-empty `kid`; `kty` is EC, RSA or OKP (never `oct`); it has no private
  * members; `use` is absent or `sig`; `key_ops`, if present, includes
  * `verify`; `alg`, if present, is one of `algorithms`; Node can import it;
- * an RSA modulus is at most `MAX_RSA_BITS`; and it fits (`checkKeyForAlg`)
- * at least one allowed algorithm (its own `alg` when it declares one).
+ * an RSA modulus is at most `MAX_RSA_BITS`; and it fits (`checkKeyForAlg`,
+ * which also bounds the RSA size and public exponent) at least one allowed algorithm (its own `alg` when it declares one).
  */
 function toSigningKey(jwk: unknown, algorithms: readonly JwsAlgorithm[]): { kid: string; cached: CachedKey } | undefined {
   if (!isObject(jwk)) return undefined;

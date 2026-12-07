@@ -111,7 +111,7 @@ By default the key set URL comes from the issuer's discovery document. Discovery
 Every token must pass all of these. Anything else is refused.
 
 - **Asymmetric algorithms only, from an allowlist.** The supported algorithms are `ES256`, `ES384`, `RS256`, `PS256` and `EdDSA` (Ed25519), and a deployment can narrow the list. `none` and every HMAC algorithm (`HS256` and the others) are never accepted, so a token can't be signed with a public key used as an HMAC secret.
-- **The key must fit the algorithm.** `ES256` needs a P-256 key and `ES384` a P-384 key. `RS256` needs an RSA key and `PS256` an RSA or RSA-PSS key, of 2048 to 8192 bits. `EdDSA` needs an Ed25519 key. The signature must have the length the algorithm and key produce.
+- **The key must fit the algorithm.** `ES256` needs a P-256 key and `ES384` a P-384 key. `RS256` needs an RSA key and `PS256` an RSA or RSA-PSS key, of 2048 to 8192 bits with an odd public exponent from 3 to 2^32 − 1 (65537 is usual). These limits also apply to a `KeyObject` passed straight to `verifyJws` or `checkKeyForAlg`, not only to keys loaded from a key set. `EdDSA` needs an Ed25519 key. The signature must have the length the algorithm and key produce.
 - **Keys come only from the issuer's configured key set,** looked up by the header's `kid`. A key URL or key inside the token (`jku`, `x5u`, `jwk`, `x5c`) is ignored and never fetched. From the key set, a key is used only if:
   - it is an EC, RSA or OKP key (never a symmetric `oct` key) without private members;
   - its `use` is absent or `sig`, and its `key_ops`, if present, include `verify`;

@@ -104,13 +104,16 @@ function rsaJwk(kid: string, bits = 2048, extra: Jwk = {}): Jwk {
   return { ...publicKey.export({ format: 'jwk' }), kid, ...extra };
 }
 
-/** An RSA JWK with a random modulus of exactly `bits` bits (not a real key pair; import only checks the format). */
-function syntheticRsaJwk(kid: string, bits: number): Jwk {
+/**
+ * An RSA JWK with a random modulus of exactly `bits` bits and exponent `e`
+ * (base64url; default 65537). Not a real key pair; import only checks the format.
+ */
+function syntheticRsaJwk(kid: string, bits: number, e = 'AQAB'): Jwk {
   const bytes = randomBytes(Math.ceil(bits / 8));
   const topBits = bits % 8 === 0 ? 8 : bits % 8;
   bytes[0] = (bytes[0]! & ((1 << topBits) - 1)) | (1 << (topBits - 1));
   bytes[bytes.length - 1]! |= 1;
-  return { kty: 'RSA', n: bytes.toString('base64url'), e: 'AQAB', kid };
+  return { kty: 'RSA', n: bytes.toString('base64url'), e, kid };
 }
 
 async function keyAfterLoad(jwks: unknown[], kid: string, alg: 'ES256' | 'RS256' = 'ES256'): Promise<KeyObject | undefined> {
@@ -686,6 +689,23 @@ describe('IV-13: key import', () => {
     expect(await keyAfterLoad([syntheticRsaJwk('k-1', 16_384)], 'k-1', 'RS256')).toBeUndefined();
     expect((await keyAfterLoad([syntheticRsaJwk('k-1', 8192)], 'k-1', 'RS256'))?.asymmetricKeyDetails?.modulusLength).toBe(8192);
     expect((await keyAfterLoad([syntheticRsaJwk('k-1', 2048)], 'k-1', 'RS256'))?.asymmetricKeyDetails?.modulusLength).toBe(2048);
+  });
+
+  it('IV-13: an RSA key whose public exponent is not odd, at least 3 and below 2^32 is ignored without throwing', async () => {
+    // Node imports every one of these; checkKeyForAlg is what refuses them.
+    const e = (value: bigint): string => {
+      const hex = value.toString(16);
+      return Buffer.from(hex.length % 2 === 1 ? `0${hex}` : hex, 'hex').toString('base64url');
+    };
+    for (const bad of [1n, 2n, 65_536n, 2n ** 32n, 2n ** 32n + 1n]) {
+      const cache = craftedCache(fetchAnswering(() => jsonResponse({ keys: [syntheticRsaJwk('k-bad', 2048, e(bad)), ecJwk('k-ec')] })));
+      expect(await cache.keyFor('k-bad', 'RS256'), `e = ${bad}`).toBeUndefined();
+      // The rest of the key set still loads.
+      expect(await cache.keyFor('k-ec', 'ES256'), `e = ${bad}`).toBeDefined();
+    }
+    for (const good of [3n, 65_537n, 2n ** 32n - 1n]) {
+      expect(await keyAfterLoad([syntheticRsaJwk('k-1', 2048, e(good))], 'k-1', 'RS256'), `e = ${good}`).toBeDefined();
+    }
   });
 
   it('IV-13: a kid with two usable keys for the requested algorithm is refused as ambiguous', async () => {
