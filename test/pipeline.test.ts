@@ -434,6 +434,19 @@ describe('review round 1 (R1-A): stages', () => {
     expect(textOf(requested).replace(DECISION, '')).toBe(PLAN_HINT_TEXTS.over_limits);
   });
 
+  it('R1-A-9: a role that inherits a forbidden role is refused at stage 4', async () => {
+    const roles = { ...ROLES, 'viewer-plus': { inherits: ['viewer'], tools: '*' as const }, 'viewer-max': { inherits: ['viewer-plus'], tools: [] } };
+    const rulebook = normaliseRulebook(RULEBOOK, { tools: TOOLS, roles, mode: 'enforce', keys: true, warn: () => undefined });
+    const run = createPipeline({
+      schemas: SCHEMAS, isVisible: () => true, rulebook, policyHash: policyHash(rulebook), plans: PLANS,
+      dispatch: async (): Promise<CallToolResult> => ({ content: [] }),
+    });
+    const as = (role: string) =>
+      run({ decisionId: 'dec_0000000000000000000000', principal: PRINCIPAL, role, tool: 'drop_db', args: { name: 'x', plan_handle: 'pln_live' }, now: 5, signal: new AbortController().signal });
+    for (const role of ['viewer', 'viewer-plus', 'viewer-max']) expect([role, (await as(role)).stage]).toEqual([role, 4]);
+    expect((await as('owner')).stage).toBe(9);
+  });
+
   it('R1-A-13: an empty each-target array is refused at stage 5, so it cannot pass a plan that names targets (review B PoC)', async () => {
     const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
     const handle = (await f.declare(PERSON, { goal: 'g', tools: ['send'], targets: { send: ['ops'] } })).plan_handle as string;

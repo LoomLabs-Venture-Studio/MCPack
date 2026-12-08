@@ -272,6 +272,33 @@ function readRole(value: unknown, path: string, ctx: Ctx): string {
   return role;
 }
 
+/** The roles a role entry inherits: `{ inherits }`, or the role names in a v1 list. */
+function parentsOf(roles: RoleConfig, name: string): readonly string[] {
+  const entry: unknown = roles[name];
+  const list: unknown = Array.isArray(entry) ? entry : isPlainObject(entry) ? entry.inherits : undefined;
+  if (!Array.isArray(list)) return [];
+  return list.filter((parent): parent is string => typeof parent === 'string' && Object.hasOwn(roles, parent));
+}
+
+/**
+ * Every other role that inherits, directly or not, from one of `listed`,
+ * sorted (R1-A-9). Cycles are walked once.
+ */
+function inheritorsOf(listed: readonly string[], roles: RoleConfig | undefined): string[] {
+  if (roles === undefined) return [];
+  const forbidden = new Set(listed);
+  const inherits = (name: string, seen: Set<string>): boolean =>
+    parentsOf(roles, name).some((parent) => {
+      if (forbidden.has(parent)) return true;
+      if (seen.has(parent)) return false;
+      seen.add(parent);
+      return inherits(parent, seen);
+    });
+  return Object.keys(roles)
+    .filter((name) => !forbidden.has(name) && inherits(name, new Set([name])))
+    .sort();
+}
+
 function readRoles(value: unknown, path: string, ctx: Ctx): string[] {
   const list = readList(value, path).map((role, i) => readRole(role, `${path}[${i}]`, ctx));
   const dup = list.find((role, i) => list.indexOf(role) !== i);
@@ -517,9 +544,9 @@ function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinit
     }
   }
 
-  const forbiddenFor = Object.freeze(
-    r.forbiddenFor === undefined ? [] : readRoles(r.forbiddenFor, `${path}.forbiddenFor`, ctx),
-  );
+  // A role that inherits a forbidden role is forbidden too (R1-A-9): the listed roles, then their inheritors.
+  const listed = r.forbiddenFor === undefined ? [] : readRoles(r.forbiddenFor, `${path}.forbiddenFor`, ctx);
+  const forbiddenFor = Object.freeze([...listed, ...inheritorsOf(listed, ctx.roles)]);
   const denyIf = Object.freeze(r.denyIf === undefined ? [] : readConditions(r.denyIf, `${path}.denyIf`, def, target, ctx));
   const ids = [...(hold?.when ?? []), ...denyIf].map((c) => c.id);
   const dupId = ids.find((id, i) => ids.indexOf(id) !== i);

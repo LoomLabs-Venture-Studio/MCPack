@@ -84,7 +84,10 @@ export interface ToolRule {
   readonly measure?: { readonly arg: ArgPath; readonly of?: 'value' | 'length' | 'bytes'; readonly unit: string };
   readonly target?: TargetRule;
   readonly hold?: HoldRule;
-  /** Static hard rule (stage 4). */
+  /**
+   * Static hard rule (stage 4). Applies to each listed role and to every role that inherits from one,
+   * directly or not (R1-A-9); the normalised list names them all.
+   */
   readonly forbiddenFor?: readonly string[];
   /** Argument hard rules (stage 7), generic refusal; at most 16. */
   readonly denyIf?: readonly Condition[];

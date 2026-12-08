@@ -765,6 +765,26 @@ describe('rulebook: review round 1 (R1-A)', () => {
     expect(targetOfCall(rb.tools.push!.target!, { repo: 'a/b', branch: 'x'.repeat(4097) })).toEqual({ ok: false, reason: 'too_long' });
   });
 
+  it('R1-A-9: forbiddenFor applies to the listed role and to every role that inherits from it, directly or not', () => {
+    const roles: RoleConfig = {
+      ...ROLES,
+      'support-lead': { inherits: ['support-bot'], tools: [] },
+      'support-head': { inherits: ['support-lead', 'sre'], tools: [] },
+      'legacy-support': ['support-bot', 'search_docs'],
+      'loop-a': { inherits: ['loop-b'], tools: [] },
+      'loop-b': { inherits: ['loop-a'], tools: [] },
+    };
+    const { rb } = load(EXAMPLE, { roles });
+    expect(rb.tools.deploy_service!.forbiddenFor).toEqual(['support-bot', 'legacy-support', 'support-head', 'support-lead']);
+    expect(rb.tools.push!.forbiddenFor).toEqual([]);
+    // A role that inherits a forbidden role can't have a plan cap for the tool either.
+    const capped = clone();
+    capped.planCaps['support-lead'] = { tools: { deploy_service: { calls: 1 } }, maxExpiresInSeconds: 60 };
+    expect(() => load(capped, { roles })).toThrow('names "deploy_service", which is forbidden to role "support-lead".');
+    // The role list is part of the policy: a new inheriting role changes the hash.
+    expect(policyHash(rb)).not.toBe(policyHash(load(EXAMPLE, { roles: { ...roles, 'support-new': { inherits: ['support-bot'], tools: [] } } }).rb));
+  });
+
   it('R1-A-8: handlerTimeoutMs is at most 2^31 − 1 ms (setTimeout fires at once above it)', () => {
     refuses((rb) => (rb.tools.push.handlerTimeoutMs = 2 ** 31), 'tools["push"].handlerTimeoutMs', 'from 1 to 2147483647');
     refuses((rb) => (rb.tools.push.handlerTimeoutMs = Number.MAX_SAFE_INTEGER), 'from 1 to 2147483647');
