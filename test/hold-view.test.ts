@@ -182,9 +182,9 @@ function fixture(input: { selfApprovalRoles?: ReadonlySet<string>; developerAppr
   return f;
 }
 
-/** The view without its two exact parts (`request`, `statement`): what a screen renders. */
+/** The view without its exact parts (`request`, `requesterExact`, `statement`): what a screen renders. */
 function displayed(view: HoldView): string {
-  const { request: _request, statement, ...rest } = view;
+  const { request: _request, requesterExact: _requesterExact, statement, ...rest } = view;
   return JSON.stringify({ ...rest, facts: statement?.facts });
 }
 

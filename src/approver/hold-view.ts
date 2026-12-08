@@ -18,8 +18,11 @@
  * invisible characters written as visible `\u{…}` escapes (`src/display.ts`):
  * the requester's fields, the plan's targets, the agent's own words
  * (`agentStatement`: the plan goal, labelled as the agent's and never a fact)
- * and `requestDisplay`. Two things stay exact on purpose: `request`, so
- * `statement.requestDigest` can be recomputed from it and `requestSalt`; and
+ * and `requestDisplay`. Three things stay exact on purpose, and none is for
+ * rendering: `request`, so `statement.requestDigest` can be recomputed from
+ * it and `requestSalt`; `requesterExact`, present only when escaping changed
+ * a requester field, so `statement.requesterDigest` can be recomputed from it
+ * and `requesterSalt` (otherwise `requester` itself recomputes it); and
  * `statement`, so `statementDigest` can be recomputed and the statement
  * signed.
  *
@@ -36,7 +39,7 @@
  * `tool` are new, so an entry names its hold when the statement is gone;
  * `statement` is optional for that reason; `plan` is null for a hold on a tool
  * that needs no plan, or when the plan is gone; a plan hold's `decided` is its
- * latest role's decision.
+ * latest role's decision; `requesterExact` is new (CTO review, round 1).
  *
  * @since v2.0 (Phase 18)
  */
@@ -45,12 +48,13 @@ import type { Principal } from '../contracts.js';
 import { keyedDigest } from '../crypto/digest.js';
 import type { Digest } from '../crypto/digest.js';
 import { open, sealAd } from '../crypto/seal.js';
+import { canonicalise } from '../canonical.js';
 import { escapeForDisplay, requestDisplay } from '../display.js';
 import type { PlanView } from '../engine/risk-engine.js';
 import { requestKeyOf } from '../holds/hold-store.js';
 import type { HoldRefusal, HoldStore, ReadHold, RecordedDecision } from '../holds/hold-store.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
-import { planKeyOf } from '../plans/plan-store.js';
+import { planKeyOf, requesterOf } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanHoldRequest, PlanRecord } from '../plans/plan-store.js';
 import type { Facts, HoldStatus, TruncatedFact } from '../state/store.js';
 import { openStoredRequest } from '../approvals/run.js';
@@ -74,8 +78,15 @@ export interface HoldView {
   /** The digest persisted on the hold: what a decision must carry. */
   readonly statementDigest: Digest;
   readonly status: HoldStatus;
-  /** Who asked, as verified when the hold was created, its strings escaped. Present while the hold is pending. */
+  /** Who asked, as verified when the hold was created, its strings escaped: what a screen renders. Present while the hold is pending. */
   readonly requester?: Requester;
+  /**
+   * The exact `Requester` fields, present with `requester` only when escaping
+   * changed at least one of them. For recomputing `statement.requesterDigest`
+   * with `requesterSalt`, never for rendering; without it, `requester` is
+   * exact and recomputes the digest itself.
+   */
+  readonly requesterExact?: Requester;
   /** With `requester`: the salt of `statement.requesterDigest`. */
   readonly requesterSalt?: string;
   /** A call hold, while pending: exactly what will run (canonical arguments, reserved arguments removed). For recomputing `statement.requestDigest`; screens render `requestDisplay`. */
@@ -146,6 +157,22 @@ function displayRequester(principal: Principal): Requester {
   });
 }
 
+/** The requester exactly as its digest covers it (`requesterOf`, the one shape holds digest), frozen. */
+function exactRequester(principal: Principal): Requester {
+  const requester = requesterOf(principal) as unknown as Requester;
+  return Object.freeze({ ...requester, delegation: Object.freeze(requester.delegation.map((hop) => Object.freeze({ ...hop }))) });
+}
+
+/**
+ * The requester's display form, with its exact form when escaping changed
+ * anything (the `request` / `requestDisplay` pattern).
+ */
+function requesterParts(principal: Principal): { readonly requester: Requester; readonly requesterExact?: Requester } {
+  const shown = displayRequester(principal);
+  const exact = exactRequester(principal);
+  return canonicalise(shown) === canonicalise(exact) ? { requester: shown } : { requester: shown, requesterExact: exact };
+}
+
 /** The plan as an approver sees it: limits and usage per tool, targets escaped. */
 function displayPlan(plan: PlanRecord): PlanView {
   const targets: Record<string, readonly string[]> = {};
@@ -177,7 +204,7 @@ export function holdView(input: HoldViewInput): HoldView {
     ...(input.statement === undefined ? {} : { statement: input.statement }),
     statementDigest: input.statementDigest,
     status: input.status,
-    ...(shown && caller !== undefined ? { requester: displayRequester(caller.principal), requesterSalt: caller.salt } : {}),
+    ...(shown && caller !== undefined ? { ...requesterParts(caller.principal), requesterSalt: caller.salt } : {}),
     ...(shown && request !== undefined
       ? {
           request: Object.freeze({ tool: request.tool, args: request.args }),
