@@ -272,6 +272,25 @@ export function admit(
 }
 
 /**
+ * D-18-49: an approved hold, call or plan, stops counting toward the
+ * person's pending-hold limit when it is approved. The record with one entry
+ * for `until` taken out, the instant the hold was counting until (a call
+ * hold's `expiresAt`, a plan hold's `countsUntil`); entries with the same
+ * instant are interchangeable. Unchanged when there is none (already past
+ * and pruned). A denied or expired hold is never released: it keeps counting
+ * until its original end (a plan hold at least
+ * {@link PLAN_HOLD_MIN_COUNT_MS}), so refused requests can't be churned to
+ * dodge the limit.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function releaseHold(user: UserAdmission, until: number): UserAdmission {
+  const at = user.holds.indexOf(until);
+  if (at === -1) return user;
+  return { ...user, holds: [...user.holds.slice(0, at), ...user.holds.slice(at + 1)] };
+}
+
+/**
  * FU-12: whether the person's unused auto-approved plans make a burst. On a
  * burst the caller records the evidence and the metric and clears `unused`,
  * so one burst alerts once.

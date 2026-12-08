@@ -12,7 +12,7 @@ import type { StrictSchema } from './canonical.js';
 import type { Digest } from './crypto/digest.js';
 import type { RiskEngine } from './engine/risk-engine.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
-import { createPipeline, reservedArgumentOf } from './pipeline/stages.js';
+import { createPipeline, createReservationQueue, reservedArgumentOf } from './pipeline/stages.js';
 import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
 import { newDecisionId } from './pipeline/refusals.js';
 import { randomBytes } from 'node:crypto';
@@ -24,6 +24,12 @@ import { createPlanStore } from './plans/plan-store.js';
 import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore } from './holds/hold-store.js';
+import { createApprovalQueue } from './approvals/queue.js';
+import type { ApprovalQueue } from './approvals/queue.js';
+import { createRunner } from './approvals/run.js';
+import type { RunContext } from './approvals/run.js';
+import type { CallerStatusCheck } from './approvals/caller-status.js';
+import { DEFAULT_APPROVER_RESOURCE } from './approvals/statement.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
 import { createGateClock, createMemoryStateStore } from './state/memory-store.js';
@@ -221,6 +227,20 @@ export interface GateOptions {
   readonly unusedBurst?: UnusedBurstSetting | undefined;
   /** Hooks for stages 3, 8 and 9 (18-09, 18-10). */
   readonly hooks?: PipelineHooks | undefined;
+  /**
+   * The approver API's resource identifier (`identity.resources.approver`),
+   * which hold statements and signed actions name (18-11). Default
+   * `urn:mcpack:approver`.
+   */
+  readonly approverResource?: string | undefined;
+  /** The caller-status hook (ADR-004 `CallerStatusCheck`), asked before an approved hold runs (18-11). */
+  readonly callerStatus?: CallerStatusCheck | undefined;
+  /** Internal: the caller-status hook's timeout, default 5 s. */
+  readonly callerStatusTimeoutMs?: number | undefined;
+  /** Accept a static approver principal (the developer approver, ADR-004 decision 10; 18-16). Default false. */
+  readonly developerApprover?: boolean | undefined;
+  /** Internal: roles the rulebook allows to approve their own calls (ADR-003 §5.2 rule 4). Default none. */
+  readonly selfApprovalRoles?: ReadonlySet<string> | undefined;
 }
 
 /**
@@ -258,6 +278,13 @@ export interface Gate {
   planMetrics(): PlanMetrics;
   /** Hold-sweep counters: sweeps run, ticks skipped while one ran, failures, and what the sweeps did. */
   holdMetrics(): HoldMetrics;
+  /**
+   * The in-process approval contract (ADR-004 `ApprovalQueue`; 18-11): decide
+   * a hold as a verified approver. Never exposed over MCP.
+   */
+  readonly approvals: ApprovalQueue;
+  /** Internal: resolves once every run on approval in flight has written its outcome (tests). */
+  runsIdle(): Promise<void>;
   /** Stop the gate's timers (the hold sweep). Idempotent. */
   destroy(): void;
 }
@@ -273,6 +300,8 @@ export interface HoldMetrics {
   readonly skipped: number;
   readonly errors: number;
   readonly expired: number;
+  /** Executing holds the sweep marked uncertain: their copy died past the run's deadline (18-11). */
+  readonly uncertain: number;
   readonly results: number;
   readonly tombstones: number;
   /** Operation records deleted past their retention (D-18-44). */
@@ -347,6 +376,8 @@ export function createGate(opts: GateOptions): Gate {
   let fallbackRequestRing: LoadedKeyRing | undefined;
   const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
   const holdStore = createHoldStore({ store, contentKey, requestKey, now });
+  // What hold statements and signed actions name (18-11).
+  const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
   // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
   const quotas = createQuotas({
     store,
@@ -367,15 +398,20 @@ export function createGate(opts: GateOptions): Gate {
     toolNames,
     unusedBurst: opts.unusedBurst,
     now,
+    holds: { resource, sealRequest: (holdId, contentHash, plaintext) => holdStore.sealRequest(holdId, contentHash, plaintext) },
   });
   const holdHooks: PipelineHooks = {
-    admitHold: createHoldAdmission(holdStore, { rulebook, policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH }),
+    admitHold: createHoldAdmission(holdStore, {
+      rulebook,
+      policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+      approverResource: resource,
+    }),
     checkBack: createCheckBack(holdStore),
   };
 
   // The hold sweep: one unref'd timer with a rulebook or a risk engine (whose holds and MCPack-named
   // operations need it too; R1-C-6), one sweep at a time (Phase 19: the journal's compaction).
-  const sweepCounts = { sweeps: 0, skipped: 0, errors: 0, expired: 0, results: 0, tombstones: 0, operations: 0, windows: 0 };
+  const sweepCounts = { sweeps: 0, skipped: 0, errors: 0, expired: 0, uncertain: 0, results: 0, tombstones: 0, operations: 0, windows: 0 };
   let sweeping = false;
   const sweepMs = opts.holdSweepMs ?? DEFAULT_HOLD_SWEEP_MS;
   const sweepTimer =
@@ -391,6 +427,7 @@ export function createGate(opts: GateOptions): Gate {
             .then(
               (report) => {
                 sweepCounts.expired += report.expired;
+                sweepCounts.uncertain += report.uncertain;
                 sweepCounts.results += report.results;
                 sweepCounts.tombstones += report.tombstones;
                 sweepCounts.operations += report.operations;
@@ -425,6 +462,25 @@ export function createGate(opts: GateOptions): Gate {
     return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
   };
 
+  /** Send an allowed call to the backend with its frozen handler context; a throw becomes the tool's failure. */
+  const toBackend = async (call: StagedCall, ctx: GateHandlerContext): Promise<CallToolResult> => {
+    let result: CallToolResult;
+    try {
+      // A fresh copy of the arguments: the backend never holds the pipeline's frozen object. A call
+      // that went straight to dispatch already has its own copy, as sent (P1-5).
+      const args = call.argsAsSent === true ? (call.args as Record<string, unknown>) : (JSON.parse(call.canonicalArgs) as Record<string, unknown>);
+      result = await backend.call(call.tool, args, ctx);
+    } catch (error: unknown) {
+      return toolFailure(call.tool, error);
+    }
+    if (result.isError !== true) {
+      engine.analytics.record({ type: 'call', tool: call.tool, role: call.role ?? '', ts: Date.now() });
+    }
+    return result;
+  };
+
+  // One person's turns (D-18-46), shared by the pipeline and the run on approval (18-11).
+  const queue = createReservationQueue();
   const pipeline = createPipeline({
     // The gate clock: every stage reads the call's time from it, once per call (R1-A-14, R1-C-7).
     now,
@@ -434,35 +490,67 @@ export function createGate(opts: GateOptions): Gate {
     policyHash: opts.policyHash,
     riskEngine: opts.riskEngine,
     plans: opts.plans ?? planStore,
+    queue,
     // Reservations (18-09), holds and the check-back (18-10) are on by default; a test may replace any hook.
     hooks: { ...quotas.hooks, ...holdHooks, ...opts.hooks },
-    dispatch: async (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
+    dispatch: (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
       // An operation MCPack named carries its idempotency key on every attempt
       // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
       // deduplicate a retried run. A call without MCPack's operation ID has
       // none, so nothing the agent sends can carry one (RA-11).
       const named = call.operationId !== call.decisionId;
-      const ctx: GateHandlerContext = Object.freeze({
-        toolName: call.tool,
-        principal: call.principal,
-        role: call.role,
-        signal,
-        ...(named ? { idempotencyKey: idempotencyKeyOf(contentKey(), call.principal, call.operationId) } : {}),
-      });
-      let result: CallToolResult;
-      try {
-        // A fresh copy of the arguments: the backend never holds the pipeline's frozen object. A call
-        // that went straight to dispatch already has its own copy, as sent (P1-5).
-        const args = call.argsAsSent === true ? (call.args as Record<string, unknown>) : (JSON.parse(call.canonicalArgs) as Record<string, unknown>);
-        result = await backend.call(call.tool, args, ctx);
-      } catch (error: unknown) {
-        return toolFailure(call.tool, error);
-      }
-      if (result.isError !== true) {
-        engine.analytics.record({ type: 'call', tool: call.tool, role: call.role ?? '', ts: Date.now() });
-      }
-      return result;
+      return toBackend(
+        call,
+        Object.freeze({
+          toolName: call.tool,
+          principal: call.principal,
+          role: call.role,
+          signal,
+          ...(named ? { idempotencyKey: idempotencyKeyOf(contentKey(), call.principal, call.operationId) } : {}),
+        }),
+      );
     },
+  });
+
+  // The run on approval (18-11): checks 2 to 7 and the start batch, then the gate runs the stored
+  // request itself with the hold's idempotency key, under the caller's stored principal and role.
+  const runner = createRunner({
+    holds: holdStore,
+    quotas,
+    plans: opts.plans ?? planStore,
+    rulebook,
+    policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    riskEngine: opts.riskEngine,
+    isVisible,
+    roleOf: (principal) => roleFor(principal),
+    queue,
+    now,
+    dispatch: (call: StagedCall, run: RunContext, signal: AbortSignal): Promise<CallToolResult> =>
+      toBackend(
+        call,
+        Object.freeze({
+          toolName: call.tool,
+          principal: call.principal,
+          role: call.role,
+          signal,
+          idempotencyKey: run.idempotencyKey,
+          trigger: 'approval' as const,
+          holdId: run.holdId,
+          executionId: run.executionId,
+          attempt: run.attempt,
+          decisionId: run.decisionId,
+        }),
+      ),
+  });
+  const approvals = createApprovalQueue({
+    holds: holdStore,
+    runner,
+    roleOf: (principal) => roleFor(principal),
+    resource,
+    developerApprover: opts.developerApprover,
+    selfApprovalRoles: opts.selfApprovalRoles,
+    callerStatus: opts.callerStatus,
+    callerStatusTimeoutMs: opts.callerStatusTimeoutMs,
   });
 
   /**
@@ -570,6 +658,8 @@ export function createGate(opts: GateOptions): Gate {
     engine,
     planMetrics: () => planStore.metrics(),
     holdMetrics: () => Object.freeze({ ...sweepCounts }),
+    approvals,
+    runsIdle: () => runner.idle(),
     destroy: () => clearInterval(sweepTimer),
   };
 }

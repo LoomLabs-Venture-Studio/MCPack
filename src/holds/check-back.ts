@@ -19,7 +19,7 @@
  * | `executing` | `HeldResult` with the fixed "approved and running" text |
  * | `completed`, `failed` | the stored result exactly as stored, while kept; then `HoldStatusResult` from the tombstone |
  * | `uncertain`, `not_done`, `denied`, `expired`, `closed` | `HoldStatusResult` with its fixed text |
- * | `refused` | the plan hint for its reason; the generic refusal for `tool_not_available`, `request_unreadable`, `caller_inactive`; the fixed "rules changed" text |
+ * | `refused` | the plan hint for its reason; the generic refusal for `tool_not_available`, `request_unreadable`, `caller_inactive`, and for a run a secret limit refused (D-18-41); the fixed "rules changed" text |
  *
  * Past its tombstone's end the hold ID is unknown.
  *
@@ -137,7 +137,8 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
       }
       case 'refused': {
         if (record.refusal === 'rules_changed') return holdStatusResult('refused', id, decisionId, HOLD_TEXTS.rules_changed);
-        const hint = record.refusal === undefined ? undefined : REFUSAL_HINTS[record.refusal];
+        // A secret limit refused the run: no hint that would reveal it (D-18-41).
+        const hint = record.refusal === undefined || record.genericAnswer === true ? undefined : REFUSAL_HINTS[record.refusal];
         if (hint === undefined) return genericRefusal(decisionId);
         return holdStatusResult('refused', id, decisionId, PLAN_HINT_TEXTS[hint]);
       }

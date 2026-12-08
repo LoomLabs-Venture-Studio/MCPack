@@ -188,6 +188,14 @@ export interface StagedCall {
    * gives the tool a fresh parse of `canonicalArgs`. Internal.
    */
   readonly argsAsSent?: true | undefined;
+  /**
+   * A run of a hold (18-11): the operation keys of the hold's own earlier
+   * executions. The usage read leaves their charges out of the cumulative
+   * windows the rules re-check, so a re-dispatch is never held again for
+   * what the hold itself already used (FU-11); rolling caps still count them.
+   * Internal.
+   */
+  readonly ownOperations?: readonly string[] | undefined;
 }
 
 /**
@@ -318,8 +326,13 @@ export interface ReservationQueue {
    * resolves when it comes, or `false` when {@link MAX_QUEUED_PER_PERSON}
    * calls are already waiting. Every `true` or promise must be followed by
    * one {@link ReservationQueue.leave}.
+   *
+   * `front`: an approved hold's run (18-11) waits at the head of the line,
+   * behind only the call whose turn it is, and is never refused for a full
+   * line, so the person's own live calls can't starve a decision a person
+   * made.
    */
-  enter(person: string): boolean | Promise<void>;
+  enter(person: string, opts?: { readonly front?: boolean }): boolean | Promise<void>;
   /** End the turn: the person's next waiting call, if any, takes it. */
   leave(person: string): void;
   /** People with a turn taken now (0 once every call has left). */
@@ -335,12 +348,13 @@ export function createReservationQueue(): ReservationQueue {
   // Present while a call of the person has the turn; the array holds the waiting calls, oldest first.
   const people = new Map<string, (() => void)[]>();
   return {
-    enter(person: string): boolean | Promise<void> {
+    enter(person: string, opts?: { readonly front?: boolean }): boolean | Promise<void> {
       const waiting = people.get(person);
       if (waiting === undefined) {
         people.set(person, []);
         return true;
       }
+      if (opts?.front === true) return new Promise<void>((resolve) => waiting.unshift(resolve));
       if (waiting.length >= MAX_QUEUED_PER_PERSON) return false;
       return new Promise<void>((resolve) => waiting.push(resolve));
     },
@@ -495,7 +509,12 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       if (reserved.kind === 'recorded') {
         return { stage: 9, outcome: 'allow', rulesFired: ['quota.reconciled'], result: reserved.result };
       }
-      return { stage: 9, outcome: 'allow', rulesFired: fired, result: await dispatchReserved(config, staged, input.signal, reserved) };
+      return {
+        stage: 9,
+        outcome: 'allow',
+        rulesFired: fired,
+        result: await dispatchReserved((call, signal) => config.dispatch(call, signal), staged, input.signal, reserved),
+      };
     };
 
     // Stage 2: role.
@@ -698,9 +717,12 @@ export const MAX_RESERVE_ATTEMPTS = 64;
  * the handler timeout passes; a result that comes later still settles, as
  * `late`. A thrown error settles as `error`. One promise and at most one
  * timer (P1-9): whichever of the dispatch and the timer comes first decides.
+ * The pipeline's dispatch and an approved hold's run (18-11) both use it.
+ *
+ * @since v2.0 (Phase 18)
  */
-function dispatchReserved(
-  config: PipelineConfig,
+export function dispatchReserved(
+  dispatch: (call: StagedCall, signal: AbortSignal) => Promise<CallToolResult>,
   staged: StagedCall,
   signal: AbortSignal,
   reserved: Reserved,
@@ -732,7 +754,7 @@ function dispatchReserved(
     };
     let running: Promise<CallToolResult>;
     try {
-      running = config.dispatch(staged, controller.signal);
+      running = dispatch(staged, controller.signal);
     } catch (error: unknown) {
       // A dispatch that throws at once rejects the call, and no timeout settles after it.
       clearTimeout(timer);

@@ -21,6 +21,11 @@
  * as a tombstone until the later of that and its plan's expiry plus a margin
  * (default 24 h); after that the hold ID is unknown (ADR-003 §5.5).
  *
+ * Plan holds (18-08, 18-11) live under the same `hold/` keys. The sweep moves a
+ * pending one past its expiry to `expired` ({@link HoldStore.planExpireParts}),
+ * and deletes a finished one (approved, denied or expired) once its tombstone
+ * ends ({@link planHoldFinalTimes}), with its sealed request and every grant.
+ *
  * The same sweep deletes the quotas' operation records past their retention
  * (`op/`) and usage windows whose buckets have all left the window
  * (`usage/`, `rolling/`; D-18-44).
@@ -36,9 +41,10 @@ import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, sealAd, SEAL_BLOCK, SealCounter, sealCounterKey, SealLimitError } from '../crypto/seal.js';
 import type { SealBlock, SealCounterOptions, SealCounterStore, SealedBlob } from '../crypto/seal.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
-import { HOLD_ID_PREFIX, holdKeyOf, principalDigest } from '../plans/plan-store.js';
+import { HOLD_ID_PREFIX, holdKeyOf, planHoldEvent, principalDigest } from '../plans/plan-store.js';
+import type { PlanHoldRecord } from '../plans/plan-store.js';
 import { buildEvidenceRecord, buildHoldEvent, withRecords } from '../state/records.js';
-import type { Facts, HoldStatus, StateStore } from '../state/store.js';
+import type { EvidenceRecord, Facts, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
 import type { OperationRecord } from '../pipeline/reserve.js';
 import { isSpent } from '../pipeline/rolling.js';
 import type { WindowRecord } from '../pipeline/rolling.js';
@@ -69,6 +75,18 @@ export function resultKeyOf(holdKey: string): string {
   return `hold-result/${holdKey.slice('hold/'.length)}`;
 }
 
+/**
+ * The store key of a hold's approval grant (ADR-004 `ApprovalGrant`): one per
+ * decision, `index` 0 for a call hold, the role's position for a plan hold
+ * (D-18-42). Written with `expect: 0`, so a grant is recorded once.
+ */
+export function grantKeyOf(holdKey: string, index: number): string {
+  return `hold-grant/${holdKey.slice('hold/'.length)}/${index}`;
+}
+
+/** How long a dead letter keeps its sealed request by default (ADR-003 §5.10). */
+export const DEAD_LETTER_RETENTION_MS = 7 * 24 * 3600 * 1000;
+
 /** The input of a content hash: the tool and its canonical arguments. */
 const contentInput = (tool: string, canonicalArgs: string): Uint8Array => utf8(`${JSON.stringify(tool)},${canonicalArgs}`);
 
@@ -93,17 +111,45 @@ export function dedupeKeyOf(ring: LoadedKeyRing, budgetKey: string, planId: stri
 }
 
 /**
- * Keyed digests of the caller's identifiers (ADR-004 `Hold.callerKeys`), so
- * the self-approval check works after the sealed request is deleted.
+ * Keyed digests of a principal's identifiers (ADR-004 `Hold.callerKeys`), so
+ * rule AR's self-approval check (ADR-003 §5.2 rule 4) works after the sealed
+ * request is deleted. Each side of the comparison is built the same way: the
+ * hold stores the caller's at creation; the check computes the approver's.
+ *
+ * - `person`: the person key (`userKey`);
+ * - `subject`: the token's own issuer and `sub`;
+ * - `issuer`: the token's issuer alone, to tell whether two tokens' issuers
+ *   differ (the ambiguity rule, QA M6);
+ * - `client`: the OAuth client ID, when there is one;
+ * - `alone`: the subject alone of every member (its own `sub` and each hop's
+ *   subject), which an issuer-less hop on the other side is compared with;
+ * - `hops`: each delegation hop as issuer and subject (an issuer-less hop
+ *   under the token's issuer), plus `subjectOnly` for an issuer-less hop.
  *
  * @since v2.0 (Phase 18)
  */
-export function callerKeysOf(ring: LoadedKeyRing, principal: Principal): CallHoldRecord['callerKeys'] {
+export interface CallerKeys {
+  readonly person: KeyedDigest;
+  readonly subject: KeyedDigest;
+  readonly issuer: KeyedDigest;
+  readonly client?: KeyedDigest;
+  readonly alone: readonly KeyedDigest[];
+  readonly hops: readonly { readonly hop: KeyedDigest; readonly subjectOnly?: KeyedDigest }[];
+}
+
+/**
+ * The {@link CallerKeys} of a principal, under the content key.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function callerKeysOf(ring: LoadedKeyRing, principal: Principal): CallerKeys {
   const k = (value: unknown): KeyedDigest => keyedDigest(ring, CALLER_LABEL, utf8(JSON.stringify(value)));
   return {
     person: k(['person', principal.userKey]),
     subject: k(['subject', principal.issuer, principal.subject]),
+    issuer: k(['issuer', principal.issuer]),
     ...(principal.clientId === undefined ? {} : { client: k(['client', principal.clientId]) }),
+    alone: [principal.subject, ...principal.delegation.map((hop) => hop.subject)].map((subject) => k(['hop', subject])),
     hops: principal.delegation.map((hop) => ({
       hop: k(['subject', hop.issuer ?? principal.issuer, hop.subject]),
       ...(hop.issuer === undefined ? { subjectOnly: k(['hop', hop.subject]) } : {}),
@@ -111,9 +157,15 @@ export function callerKeysOf(ring: LoadedKeyRing, principal: Principal): CallHol
   };
 }
 
+/** Why a run's outcome is unknown (ADR-004 `ExecutionErrorClass`); coarse, never upstream text. */
+export type ExecutionErrorClass = 'handler_timeout' | 'lost_reply' | 'copy_died' | 'switch' | 'tool_error';
+
 /**
  * One run of a call hold (ADR-004 `ExecutionRecord`); written by the run on
- * approval (18-11).
+ * approval (18-11). `opKey` names the execution's own operation record, whose
+ * charges a settlement releases or commits and a re-dispatch's cumulative
+ * re-check leaves out (FU-11); it is kept on the hold so it outlives the
+ * sealed request (the principal it is keyed with).
  *
  * @since v2.0 (Phase 18)
  */
@@ -124,8 +176,23 @@ export interface ExecutionRecord {
   readonly reservedAt: number;
   readonly deadline: number;
   readonly outcome: 'running' | 'completed' | 'failed' | 'uncertain' | 'settled_done' | 'settled_not_done';
-  readonly errorClass?: 'handler_timeout' | 'lost_reply' | 'copy_died' | 'switch' | 'tool_error';
+  readonly errorClass?: ExecutionErrorClass;
   readonly finishedAt?: number;
+  readonly opKey: string;
+}
+
+/**
+ * One recorded decision on a hold (rule AR rule 6): who decided, in which
+ * role, what and when. A call hold has at most one; a plan hold one per
+ * required role (D-18-42). The approver is named only by a keyed digest.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface RecordedDecision {
+  readonly decision: 'approve' | 'deny';
+  readonly approverKey: KeyedDigest;
+  readonly approverRole: string;
+  readonly at: number;
 }
 
 /** Why an approved call did not run (ADR-004 `HoldRefusal`). */
@@ -141,8 +208,8 @@ export type HoldRefusal =
 /**
  * A stored call hold (ADR-004 `Hold`, kind `call`). The raw hold ID is kept
  * only sealed (`sealedId`), so the expiry sweep and a dedupe hit can name it.
- * `statementDigest` is not stored yet: the `HoldStatement` names the approver
- * API's resource, which arrives with 18-12/18-13 (change log).
+ * `statementDigest` is the digest of the hold's statement, computed once at
+ * creation (`src/approvals/statement.ts`).
  *
  * @since v2.0 (Phase 18)
  */
@@ -161,18 +228,19 @@ export interface CallHoldRecord {
   readonly policyHash: Digest;
   readonly approverRole: string;
   readonly alsoApprovedBy: readonly string[];
-  readonly callerKeys: {
-    readonly person: KeyedDigest;
-    readonly subject: KeyedDigest;
-    readonly client?: KeyedDigest;
-    readonly hops: readonly { readonly hop: KeyedDigest; readonly subjectOnly?: KeyedDigest }[];
-  };
+  readonly callerKeys: CallerKeys;
   readonly holdRules: readonly string[];
   readonly tenant?: string;
   readonly createdAt: number;
   readonly expiresAt: number;
   readonly facts: Facts;
+  /** The digest of the hold's statement, persisted at creation (QA LOW-7; ADR-004 `Hold.statementDigest`). */
+  readonly statementDigest: Digest;
   readonly executions: readonly ExecutionRecord[];
+  /** The decision recorded on the hold, once there is one (rule AR rule 6). */
+  readonly decided?: RecordedDecision;
+  /** While the hold is a dead letter: when its sealed request is deleted if no operator settles it (ADR-003 §5.10). */
+  readonly deadLetterUntil?: number;
   /** The hold ID, sealed under the request key (associated data names the hold key). */
   readonly sealedId: SealedBlob;
   /** The dedupe index entry pointing at this hold while it is pending. */
@@ -187,6 +255,12 @@ export interface CallHoldRecord {
   readonly sealKeyCheck: string;
   readonly resultSeals: number;
   readonly refusal?: HoldRefusal;
+  /**
+   * A run refused by a secret limit (a cap-derived plan limit or a rolling
+   * cap): the check-back answers the generic refusal instead of the
+   * over-limits hint, so no answer to the agent depends on a cap (D-18-41).
+   */
+  readonly genericAnswer?: true;
   readonly finishedAt?: number;
   /** Until when a stored result is kept. */
   readonly resultUntil?: number;
@@ -202,6 +276,12 @@ export interface StoredRequest {
   readonly principal: Principal;
   readonly role: string | null;
   readonly planId: string | null;
+  /**
+   * The caller's `plan_handle` for the hold's plan, so the run on approval
+   * re-checks and charges exactly that plan through the plan store (ADR-003
+   * §5.4 checks 4 to 6; H-2). Kept only sealed, and deleted with the request.
+   */
+  readonly planHandle: string | null;
   readonly policyHash: Digest;
   /** `mcpack-idk2-` plus 128 random bits; never shown to the agent (ADR-003 §5.4). */
   readonly idempotencyKey: string;
@@ -337,8 +417,11 @@ export interface HoldStore {
   readByKey(key: string, opts?: { readonly fresh?: boolean }): Promise<ReadHold | undefined>;
   /** Take `count` seals under the active request key (all or nothing; `SealLimitError` when they can't be had). */
   takeSeals(count: number): Promise<SealBlock>;
-  /** The hold ID of a record, from its sealed form. */
-  holdIdOf(key: string, record: CallHoldRecord): string;
+  /**
+   * The hold ID of a record, call or plan, from its sealed form. Throws when
+   * it has none (a plan hold made without sealing) or it doesn't open.
+   */
+  holdIdOf(key: string, record: { readonly sealedId?: SealedBlob; readonly contentHash: string }): string;
   /** The stored result of a hold, if one is kept. */
   readResult(holdId: string, hold: ReadHold): Promise<CallToolResult | undefined>;
   /**
@@ -355,16 +438,86 @@ export interface HoldStore {
   /** The batch parts that move a pending hold to `expired`. */
   expireParts(holdId: string, hold: ReadHold, now: number, decisionId: string): ExpireParts;
   /**
-   * Expire pending holds past their expiry; delete results past retention and
-   * tombstones past their end; delete operation records past their retention
-   * and spent usage windows.
+   * The batch parts that end a pending plan hold as `expired` (review round
+   * 1): the record final with its tombstone end, its sealed request deleted,
+   * the `expired` evidence record, and a `hold.expired` event carrying every
+   * approver role (D-18-42). It keeps counting toward the person's pending
+   * holds until its original end (D-18-49).
+   */
+  planExpireParts(holdId: string, hold: ReadPlanHold, now: number, decisionId: string): BatchParts;
+  /** A plan hold's final-state times ({@link planHoldFinalTimes}) under this store's margins. */
+  planFinalTimes(record: Pick<PlanHoldRecord, 'expiresAt'>, finishedAt: number): { readonly finishedAt: number; readonly tombstoneUntil: number };
+  /**
+   * Seal a plan hold's stored request (its caller and the requester salt;
+   * ADR-003 §5.3) under the active request key, with the associated data of
+   * a request for `holdId` and `contentHash`. One seal from this copy's block.
+   */
+  sealRequest(holdId: string, contentHash: string, plaintext: Uint8Array): Promise<SealedBlob>;
+  /**
+   * The batch parts that settle one execution of a run (ADR-003 §5.4,
+   * §5.10), read fresh; undefined when the hold has no such execution, or it
+   * is no longer `running` or `uncertain` (a late result after something else
+   * settled it). See {@link ExecutionSettlement}.
+   */
+  executionParts(input: ExecutionSettlement): Promise<BatchParts | undefined>;
+  /**
+   * Expire pending holds past their expiry; mark an `executing` hold whose
+   * latest execution is past its deadline `uncertain` (the executing copy
+   * died; ADR-003 §5.4); delete results past retention and tombstones past
+   * their end; delete operation records past their retention and spent usage
+   * windows.
    */
   sweep(): Promise<SweepReport>;
+}
+
+/**
+ * How one execution of a run ended (ADR-003 §5.4):
+ *
+ * - `completed` / `failed`: a result came back (`failed` only for a tool that
+ *   declares `sideEffects: 'none'`, whose error or timeout changed nothing);
+ *   the result is sealed and stored, capped at `heldResultBytes`;
+ * - `uncertain`: the outcome is unknown (`errorClass`); the hold becomes a
+ *   dead letter and keeps its sealed request until `deadLetterUntil`; a tool
+ *   error result is stored for the operator (red team RT-13).
+ *
+ * Only the latest execution changes the hold's status and deletes its stored
+ * request; a late result of an earlier one settles that execution alone
+ * (red team RT-21).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ExecutionSettlement {
+  readonly holdId: string;
+  readonly executionId: string;
+  readonly outcome: 'completed' | 'failed' | 'uncertain';
+  readonly errorClass?: ExecutionErrorClass;
+  readonly result?: CallToolResult;
+  readonly decisionId: string;
+  /** A result after the execution was marked uncertain. */
+  readonly late: boolean;
+  readonly now: number;
+  /** Dead-letter retention for an uncertain outcome (default {@link DEAD_LETTER_RETENTION_MS}). */
+  readonly deadLetterMs?: number;
+}
+
+/**
+ * Parts of one compare-and-set batch: versions expected, values put, and the
+ * evidence records and outbox events written with them (D-18-08).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface BatchParts {
+  readonly expect: Readonly<Record<string, number>>;
+  readonly put: Readonly<Record<string, unknown>>;
+  readonly evidence: readonly EvidenceRecord[];
+  readonly events: readonly HoldEvent[];
 }
 
 /** What one sweep did; `errors` counts records it skipped after a failure. */
 export interface SweepReport {
   readonly expired: number;
+  /** Executing holds past their latest execution's deadline, marked uncertain (the executing copy died). */
+  readonly uncertain: number;
   readonly results: number;
   readonly tombstones: number;
   /** Operation records deleted past their retention. */
@@ -380,6 +533,32 @@ export interface ExpireParts {
   readonly put: Readonly<Record<string, unknown>>;
   readonly evidence: ReturnType<typeof buildEvidenceRecord>;
   readonly event: ReturnType<typeof buildHoldEvent>;
+}
+
+/** A plan hold as read: its store key and version, and the record. */
+export interface ReadPlanHold {
+  readonly key: string;
+  readonly version: number;
+  readonly record: PlanHoldRecord;
+}
+
+/**
+ * A finished plan hold's times (review round 1): when it ended, and the end of
+ * its tombstone, by the rule call holds follow (ADR-003 §5.5, decision 5):
+ * the later of `retentionMs` after it ended and its plan's expiry (the plan
+ * hold's own `expiresAt`) plus `marginMs`, by default 24 h each. Until then a
+ * decision gets `already_decided`; after it the hold ID is unknown.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function planHoldFinalTimes(
+  record: Pick<PlanHoldRecord, 'expiresAt'>,
+  finishedAt: number,
+  retentionMs: number,
+  marginMs: number,
+): { readonly finishedAt: number; readonly tombstoneUntil: number } {
+  const { tombstoneUntil } = finalTimes({ planExpiresAt: record.expiresAt, expiresAt: record.expiresAt }, finishedAt, retentionMs, marginMs);
+  return { finishedAt, tombstoneUntil };
 }
 
 /** Final-state times: result retention, then the tombstone (ADR-003 §5.5). */
@@ -443,19 +622,22 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     }
   };
 
-  const idAd = (key: string, record: Pick<CallHoldRecord, 'contentHash'>): Uint8Array =>
+  const idAd = (key: string, record: { readonly contentHash: string }): Uint8Array =>
     sealAd('request', `id:${key}`, record.contentHash);
 
-  const holdIdOf = (key: string, record: CallHoldRecord): string =>
-    Buffer.from(open(opts.requestKey(), record.sealedId, idAd(key, record))).toString('utf8');
+  const holdIdOf: HoldStore['holdIdOf'] = (key, record) => {
+    if (record.sealedId === undefined) throw new Error('MCPack: this hold keeps no sealed ID.');
+    return Buffer.from(open(opts.requestKey(), record.sealedId, idAd(key, record))).toString('utf8');
+  };
 
   const evidenceFor = (
     holdId: string,
     record: CallHoldRecord,
-    phase: 'completed' | 'expired',
+    phase: 'completed' | 'expired' | 'uncertain',
     decisionId: string,
     now: number,
     rule: string,
+    also: readonly string[] = [],
   ): ReturnType<typeof buildEvidenceRecord> =>
     buildEvidenceRecord({
       ts: now,
@@ -465,13 +647,124 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       principalKey: record.principalKey,
       tool: record.tool,
       argHash: record.contentHash,
-      outcome: phase === 'completed' ? 'allow' : 'deny',
-      rulesFired: [rule],
+      outcome: phase === 'expired' ? 'deny' : 'allow',
+      rulesFired: [rule, ...also],
       planId: record.planId,
       holdId,
       policyHash: record.policyHash,
       facts: null,
     });
+
+  /**
+   * A result sealed for a hold: under a seal accounted for at its creation,
+   * unless the request key has changed since (another ID, or other bytes under
+   * the same ID: its check value), which takes a fresh seal (R1-C-5).
+   */
+  const sealResult = async (
+    holdId: string,
+    record: CallHoldRecord,
+    result: CallToolResult,
+  ): Promise<{ readonly stored: StoredResult; readonly resultSeals: number }> => {
+    const cut = truncateResult(result);
+    const active = opts.requestKey().active;
+    const own = record.sealKeyId === active.id && record.sealKeyCheck === active.checkValue && record.resultSeals > 0;
+    const seals = own ? counter.carried(active, 1) : await takeSeals(1);
+    const sealed = seal(opts.requestKey(), utf8(JSON.stringify(cut.result)), sealAd('result', holdId, record.contentHash), seals);
+    return { stored: { sealed, truncated: cut.truncated, bytes: cut.bytes }, resultSeals: own ? record.resultSeals - 1 : record.resultSeals };
+  };
+
+  const executionParts: HoldStore['executionParts'] = async (input) => {
+    const { holdId, executionId, outcome, now } = input;
+    const hold = await readByKey(holdKeyOf(opts.contentKey(), holdId), { fresh: true });
+    if (hold === undefined) return undefined;
+    const { key, version, record } = hold;
+    const at = record.executions.findIndex((e) => e.id === executionId);
+    const execution = record.executions[at];
+    if (execution === undefined || (execution.outcome !== 'running' && execution.outcome !== 'uncertain')) return undefined;
+    const latest = at === record.executions.length - 1;
+    const settled: ExecutionRecord = {
+      ...execution,
+      outcome,
+      ...(input.errorClass === undefined ? {} : { errorClass: input.errorClass }),
+      ...(outcome === 'uncertain' ? {} : { finishedAt: now }),
+    };
+    const executions = record.executions.map((e, i) => (i === at ? settled : e));
+    let next: CallHoldRecord = { ...record, executions };
+    const put: Record<string, unknown> = {};
+    const events: HoldEvent[] = [];
+    if (latest) {
+      if (outcome === 'uncertain') {
+        // A dead letter: the sealed request stays for the operator (ADR-003 §5.10).
+        next = { ...next, status: 'uncertain', deadLetterUntil: now + (input.deadLetterMs ?? DEAD_LETTER_RETENTION_MS) };
+      } else {
+        next = { ...next, status: outcome, ...finalTimes(record, now, retention, margin) };
+        put[requestKeyOf(key)] = null;
+      }
+      if (input.result !== undefined) {
+        const sealed = await sealResult(holdId, record, input.result);
+        next = { ...next, resultSeals: sealed.resultSeals };
+        put[resultKeyOf(key)] = sealed.stored;
+      }
+      events.push(
+        buildHoldEvent({
+          eventId: eventId(),
+          type: outcome === 'uncertain' ? 'hold.uncertain' : 'hold.completed',
+          holdId,
+          kind: 'call',
+          status: outcome,
+          approverRole: record.approverRole,
+          at: now,
+        }),
+      );
+    }
+    put[key] = next;
+    const phase = outcome === 'uncertain' ? 'uncertain' : 'completed';
+    const evidenceId = input.late ? `${input.decisionId}.late` : input.decisionId;
+    return {
+      expect: { [key]: version },
+      put,
+      evidence: [
+        evidenceFor(holdId, record, phase, evidenceId, now, `hold.${outcome}`, [
+          ...(input.errorClass === undefined ? [] : [`hold.${input.errorClass}`]),
+          ...(latest ? [] : ['hold.earlier_execution']),
+        ]),
+      ],
+      events,
+    };
+  };
+
+  const planFinalTimes: HoldStore['planFinalTimes'] = (record, finishedAt) => planHoldFinalTimes(record, finishedAt, retention, margin);
+
+  const planExpireParts: HoldStore['planExpireParts'] = (holdId, hold, now, decisionId) => {
+    const { key, version, record } = hold;
+    const next: PlanHoldRecord = { ...record, status: 'expired', ...planFinalTimes(record, now) };
+    return {
+      expect: { [key]: version },
+      put: { [key]: next, [requestKeyOf(key)]: null },
+      evidence: [
+        buildEvidenceRecord({
+          ts: now,
+          phase: 'expired',
+          decisionId: `${decisionId}.expired`,
+          principalKey: record.principalKey,
+          tool: record.tool,
+          argHash: record.contentHash,
+          outcome: 'deny',
+          rulesFired: ['hold.expired'],
+          planId: record.planId,
+          holdId,
+          policyHash: record.policyHash,
+          facts: null,
+        }),
+      ],
+      events: [
+        planHoldEvent(
+          { eventId: eventId(), type: 'hold.expired', holdId, status: 'expired', approverRole: record.approverRole, at: now },
+          record.approverRoles,
+        ),
+      ],
+    };
+  };
 
   const expireParts: HoldStore['expireParts'] = (holdId, hold, now, decisionId) => {
     const { key, version, record } = hold;
@@ -516,20 +809,14 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       if (hold === undefined || (hold.record.status !== 'executing' && hold.record.status !== 'uncertain')) return false;
       const { key, version, record } = hold;
       const now = clock();
-      const cut = truncateResult(result);
-      // A seal accounted for at creation, unless the request key has changed since: another ID, or
-      // other bytes under the same ID (its check value), takes a fresh seal (R1-C-5).
-      const active = opts.requestKey().active;
-      const own = record.sealKeyId === active.id && record.sealKeyCheck === active.checkValue && record.resultSeals > 0;
-      const seals = own ? counter.carried(active, 1) : await takeSeals(1);
-      const sealed = seal(opts.requestKey(), utf8(JSON.stringify(cut.result)), sealAd('result', holdId, record.contentHash), seals);
+      const sealed = await sealResult(holdId, record, result);
       const next: CallHoldRecord = {
         ...record,
         status,
-        resultSeals: own ? record.resultSeals - 1 : record.resultSeals,
+        resultSeals: sealed.resultSeals,
         ...finalTimes(record, now, retention, margin),
       };
-      const stored: StoredResult = { sealed, truncated: cut.truncated, bytes: cut.bytes };
+      const stored = sealed.stored;
       const committed = await store.commit(
         withRecords(
           { expect: { [key]: version }, put: { [key]: next, [resultKeyOf(key)]: stored, [requestKeyOf(key)]: null } },
@@ -553,17 +840,28 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     },
 
     expireParts,
+    planExpireParts,
+    planFinalTimes,
+    executionParts,
+
+    async sealRequest(holdId, contentHash, plaintext) {
+      const seals = await takeSeals(1);
+      return seal(opts.requestKey(), plaintext, sealAd('request', holdId, contentHash), seals);
+    },
 
     async sweep() {
       const now = clock();
       let expired = 0;
+      let uncertain = 0;
       let results = 0;
       let tombstones = 0;
       let errors = 0;
       const found: [string, number, CallHoldRecord][] = [];
+      const planHolds: [string, number, PlanHoldRecord][] = [];
       for await (const [key, entry] of store.scan('hold/')) {
-        const value = entry.value as CallHoldRecord | { readonly kind: 'plan' };
-        if (value.kind === 'call') found.push([key, entry.version, value as CallHoldRecord]);
+        const value = entry.value as CallHoldRecord | PlanHoldRecord;
+        if (value.kind === 'call') found.push([key, entry.version, value]);
+        else planHolds.push([key, entry.version, value]);
       }
       /** One record; a failure (an unreadable sealed ID, a store error) skips it and is counted. */
       const one = async (key: string, version: number, record: CallHoldRecord): Promise<void> => {
@@ -582,8 +880,28 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           if (ok.ok) expired += 1;
           return;
         }
+        const latest = record.executions[record.executions.length - 1];
+        if (record.status === 'executing' && latest?.outcome === 'running') {
+          // The executing copy marks its run uncertain at the handler timeout; past the
+          // deadline, that copy died: the sweep marks it, and never runs it again (ADR-003 §5.4).
+          if (now < latest.deadline) return;
+          const parts = await executionParts({
+            holdId: holdIdOf(key, record),
+            executionId: latest.id,
+            outcome: 'uncertain',
+            errorClass: 'copy_died',
+            decisionId: `swp_${randomBytes(16).toString('base64url')}`,
+            late: false,
+            now,
+          });
+          if (parts !== undefined && (await store.commit(withRecords({ expect: parts.expect, put: parts.put }, parts))).ok) uncertain += 1;
+          return;
+        }
         if (record.tombstoneUntil !== undefined && now >= record.tombstoneUntil) {
-          const ok = await store.commit({ expect: { [key]: version }, put: { [key]: null, [resultKeyOf(key)]: null } });
+          const ok = await store.commit({
+            expect: { [key]: version },
+            put: { [key]: null, [resultKeyOf(key)]: null, [requestKeyOf(key)]: null, [grantKeyOf(key, 0)]: null },
+          });
           if (ok.ok) tombstones += 1;
           return;
         }
@@ -597,6 +915,26 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       for (const [key, version, record] of found) {
         try {
           await one(key, version, record);
+        } catch {
+          errors += 1;
+        }
+      }
+      /** One plan hold: expire it past its expiry, or delete it, its request and its grants past its tombstone. */
+      const onePlan = async (key: string, version: number, record: PlanHoldRecord): Promise<void> => {
+        if (record.status === 'pending') {
+          if (now < record.expiresAt) return;
+          const parts = planExpireParts(holdIdOf(key, record), { key, version, record }, now, `swp_${randomBytes(16).toString('base64url')}`);
+          if ((await store.commit(withRecords({ expect: parts.expect, put: parts.put }, parts))).ok) expired += 1;
+          return;
+        }
+        if (record.tombstoneUntil === undefined || now < record.tombstoneUntil) return;
+        const put: Record<string, unknown> = { [key]: null, [requestKeyOf(key)]: null };
+        for (let i = 0; i < record.approverRoles.length; i += 1) put[grantKeyOf(key, i)] = null;
+        if ((await store.commit({ expect: { [key]: version }, put })).ok) tombstones += 1;
+      };
+      for (const [key, version, record] of planHolds) {
+        try {
+          await onePlan(key, version, record);
         } catch {
           errors += 1;
         }
@@ -627,7 +965,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       }
       let windows = 0;
       for (const [key, version] of spent) if (await remove(key, version)) windows += 1;
-      return { expired, results, tombstones, operations, windows, errors };
+      return { expired, uncertain, results, tombstones, operations, windows, errors };
     },
   };
 }
