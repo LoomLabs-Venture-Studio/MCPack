@@ -18,7 +18,9 @@
  *   catch up on.
  *
  * Stored values are frozen copies, so a caller can neither change the store
- * through a value it put nor through one it read.
+ * through a value it put nor through one it read: a record is serialised
+ * once, at commit, and parsed and frozen on its first read (one copy for
+ * every read after).
  *
  * Enforce mode refuses this store outside tests (`assertStoreAllowed`,
  * ADR-001 §8 decision 6).
@@ -100,13 +102,43 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
-/** The JSON form of a record, or undefined when it has none (undefined, a function, a cycle, a bigint). */
-function serialize(key: string, value: unknown): string | undefined {
+/** The JSON form of a value, or undefined when it has none (undefined, a function, a cycle, a bigint). */
+function toJson(value: unknown): string | undefined {
   try {
-    return JSON.stringify(value) === undefined ? undefined : JSON.stringify([key, value]);
+    return JSON.stringify(value) as string | undefined;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * A record's size as the record limit measures it, the UTF-8 bytes of
+ * `JSON.stringify([key, value])`, from the value's JSON without building
+ * that string: the brackets and the comma are 3 bytes.
+ */
+function recordBytes(key: string, json: string): number {
+  return Buffer.byteLength(JSON.stringify(key), 'utf8') + Buffer.byteLength(json, 'utf8') + 3;
+}
+
+/**
+ * A stored record: the JSON taken at commit, so nothing the caller does to
+ * the value it put changes it, parsed and deep-frozen on its first read and
+ * that frozen copy answered from then on.
+ */
+interface Entry {
+  readonly version: number;
+  json: string | undefined;
+  frozen: Versioned<unknown> | undefined;
+}
+
+/** The entry's frozen copy, made on its first read. */
+function readEntry(entry: Entry | undefined): Versioned<unknown> | undefined {
+  if (entry === undefined) return undefined;
+  if (entry.frozen === undefined) {
+    entry.frozen = deepFreeze({ version: entry.version, value: JSON.parse(entry.json!) as unknown });
+    entry.json = undefined;
+  }
+  return entry.frozen;
 }
 
 /**
@@ -114,7 +146,7 @@ function serialize(key: string, value: unknown): string | undefined {
  */
 export function createMemoryStateStore(options: { readonly clock?: GateClock } = {}): MemoryStateStore {
   const clock = options.clock ?? createGateClock();
-  const data = new Map<string, Versioned<unknown>>();
+  const data = new Map<string, Entry>();
   let version = 0;
   let closed = false;
 
@@ -128,19 +160,20 @@ export function createMemoryStateStore(options: { readonly clock?: GateClock } =
     await Promise.resolve();
     ensureOpen();
 
-    const writes: [string, Versioned<unknown> | null][] = [];
+    // One serialisation per record: its JSON is both the size check and the stored copy.
+    const writes: [string, string | null][] = [];
     let batchBytes = 0;
     for (const [key, value] of Object.entries(batch.put)) {
       if (value === null) {
         writes.push([key, null]);
         continue;
       }
-      const json = serialize(key, value);
+      const json = toJson(value);
       if (json === undefined) return { ok: false, conflict: RECORD_INVALID };
-      const bytes = Buffer.byteLength(json, 'utf8');
+      const bytes = recordBytes(key, json);
       if (bytes > PERSISTED_LIMITS.recordBytes) return { ok: false, conflict: RECORD_TOO_LARGE };
       batchBytes += bytes;
-      writes.push([key, { version: 0, value: (JSON.parse(json) as [string, unknown])[1] }]);
+      writes.push([key, json]);
     }
     if (batchBytes > PERSISTED_LIMITS.batchBytes) return { ok: false, conflict: BATCH_TOO_LARGE };
 
@@ -151,9 +184,9 @@ export function createMemoryStateStore(options: { readonly clock?: GateClock } =
     }
 
     version += 1;
-    for (const [key, write] of writes) {
-      if (write === null) data.delete(key);
-      else data.set(key, deepFreeze({ version, value: write.value }));
+    for (const [key, json] of writes) {
+      if (json === null) data.delete(key);
+      else data.set(key, { version, json, frozen: undefined });
     }
     return { ok: true };
   };
@@ -174,14 +207,14 @@ export function createMemoryStateStore(options: { readonly clock?: GateClock } =
     },
     async get<T>(key: string): Promise<Versioned<T> | undefined> {
       ensureOpen();
-      return data.get(key) as Versioned<T> | undefined;
+      return readEntry(data.get(key)) as Versioned<T> | undefined;
     },
     commit,
     async *scan(prefix: string, opts: { readonly limit?: number } = {}): AsyncIterable<readonly [string, Versioned<unknown>]> {
       ensureOpen();
       const keys = [...data.keys()].filter((key) => key.startsWith(prefix)).sort();
       for (const key of keys.slice(0, opts.limit ?? keys.length)) {
-        const entry = data.get(key);
+        const entry = readEntry(data.get(key));
         if (entry !== undefined) yield [key, entry] as const;
       }
     },

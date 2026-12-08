@@ -2,8 +2,14 @@
 //
 // A streaming tokenizer over the bytes MCPack already read. It builds no objects:
 // it tracks only the open containers (at most `maxDepth` of them) and, per open
-// object, the set of keys seen so far. Keys are compared after JSON unescaping, so
+// object, the keys seen so far. Keys are compared after JSON unescaping, so
 // `"name"` duplicates `name` and `"__proto__"` is `__proto__`.
+//
+// Most keys are plain ASCII with no escape: their bytes are their characters, so
+// they are compared as bytes where they lie, with no decode and no set (P1-8). An
+// object switches to a set of decoded keys only when it has a key with an escape
+// or a byte outside ASCII (decoded as before) or more than LINEAR_KEYS keys, so
+// the cost stays linear in the keys.
 
 /**
  * Why {@link scanRawJson} refused a message. Never shown to the caller: the edge
@@ -51,10 +57,29 @@ const COMMA = 0x2c;
 /** Lenient decoder for key bytes: invalid UTF-8 is refused later by the strict parse. */
 const keyDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
 
-/** One open container: an object keeps its keys, an array keeps `null`. */
-interface Frame {
-  readonly keys: Set<string> | null;
-  expectKey: boolean;
+/** The forbidden keys as bytes, for plain ASCII keys compared where they lie. */
+const FORBIDDEN_BYTES: readonly Uint8Array[] = [...FORBIDDEN_KEYS].map((key) => Buffer.from(key, 'latin1'));
+
+/** Most keys of one object compared byte by byte; past it, the object keeps a set of decoded keys. */
+const LINEAR_KEYS = 16;
+
+/** Whether `bytes[aStart, aEnd)` and `bytes[bStart, bEnd)` hold the same bytes. */
+function sameBytes(bytes: Uint8Array, aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+  const n = aEnd - aStart;
+  if (n !== bEnd - bStart) return false;
+  for (let k = 0; k < n; k += 1) if (bytes[aStart + k] !== bytes[bStart + k]) return false;
+  return true;
+}
+
+/** Whether the plain ASCII key `bytes[start, end)` is a forbidden key. */
+function isForbiddenAscii(bytes: Uint8Array, start: number, end: number): boolean {
+  for (const name of FORBIDDEN_BYTES) {
+    if (name.length !== end - start) continue;
+    let k = 0;
+    while (k < name.length && bytes[start + k] === name[k]) k += 1;
+    if (k === name.length) return true;
+  }
+  return false;
 }
 
 /**
@@ -73,45 +98,89 @@ interface Frame {
  */
 export function scanRawJson(bytes: Uint8Array, opts?: RawScanOptions): RawScanResult {
   const maxDepth = opts?.maxDepth ?? DEFAULT_MAX_DEPTH;
-  const stack: Frame[] = [];
+  // The open containers, innermost last: an object's entry is where its keys start in
+  // `spans`, an array's is -1.
+  const open: number[] = [];
+  // The plain ASCII keys of the open objects, as [start, end) byte offsets, innermost last.
+  const spans: number[] = [];
+  // By depth, the decoded keys of an open object that keeps a set; made only when one needs it.
+  let sets: (Set<string> | undefined)[] | undefined;
+  // Whether the innermost container is an object waiting for a key (after `{` or `,`); each
+  // outer container's own flag waits in `outer` until its inner one closes.
+  let expectKey = false;
+  const outer: boolean[] = [];
   const length = bytes.length;
   let i = 0;
   while (i < length) {
     const byte = bytes[i]!;
     if (byte === QUOTE) {
-      // Find the closing quote, noting whether the string has any escape.
+      // Find the closing quote, noting whether the string has an escape or a byte outside ASCII.
       const start = i + 1;
       let j = start;
       let escaped = false;
+      let ascii = true;
       while (j < length && bytes[j] !== QUOTE) {
-        if (bytes[j] === BACKSLASH) {
+        const b = bytes[j]!;
+        if (b === BACKSLASH) {
           escaped = true;
           j += 2;
         } else {
+          if (b >= 0x80) ascii = false;
           j += 1;
         }
       }
       if (j >= length) return { ok: true }; // unterminated: the parser refuses it
-      const top = stack[stack.length - 1];
-      if (top !== undefined && top.keys !== null && top.expectKey) {
-        top.expectKey = false;
-        const key = decodeKey(bytes.subarray(start, j), escaped);
-        if (key === undefined) return { ok: true }; // bad escape: the parser refuses it
-        if (FORBIDDEN_KEYS.has(key)) return { ok: false, reason: 'forbidden_key' };
-        if (top.keys.has(key)) return { ok: false, reason: 'duplicate_key' };
-        top.keys.add(key);
+      if (expectKey) {
+        expectKey = false;
+        const depth = open.length - 1;
+        const base = open[depth]!;
+        let set = sets?.[depth];
+        let key: string | undefined;
+        if (escaped || !ascii) {
+          key = decodeKey(bytes.subarray(start, j), escaped);
+          if (key === undefined) return { ok: true }; // bad escape: the parser refuses it
+          if (FORBIDDEN_KEYS.has(key)) return { ok: false, reason: 'forbidden_key' };
+        } else {
+          if (isForbiddenAscii(bytes, start, j)) return { ok: false, reason: 'forbidden_key' };
+          if (set === undefined && spans.length - base < 2 * LINEAR_KEYS) {
+            for (let k = base; k < spans.length; k += 2) {
+              if (sameBytes(bytes, spans[k]!, spans[k + 1]!, start, j)) return { ok: false, reason: 'duplicate_key' };
+            }
+            spans.push(start, j);
+            i = j + 1;
+            continue;
+          }
+          key = keyDecoder.decode(bytes.subarray(start, j));
+        }
+        if (set === undefined) {
+          // This object's keys so far, decoded once, from here on in a set.
+          set = new Set();
+          for (let k = base; k < spans.length; k += 2) set.add(keyDecoder.decode(bytes.subarray(spans[k]!, spans[k + 1]!)));
+          spans.length = base;
+          (sets ??= [])[depth] = set;
+        }
+        if (set.has(key)) return { ok: false, reason: 'duplicate_key' };
+        set.add(key);
       }
       i = j + 1;
       continue;
     }
     if (byte === OPEN_OBJECT || byte === OPEN_ARRAY) {
-      if (stack.length >= maxDepth) return { ok: false, reason: 'too_deep' };
-      stack.push(byte === OPEN_OBJECT ? { keys: new Set(), expectKey: true } : { keys: null, expectKey: false });
+      if (open.length >= maxDepth) return { ok: false, reason: 'too_deep' };
+      const object = byte === OPEN_OBJECT;
+      open.push(object ? spans.length : -1);
+      outer.push(expectKey);
+      expectKey = object;
     } else if (byte === CLOSE_OBJECT || byte === CLOSE_ARRAY) {
-      if (stack.pop() === undefined) return { ok: true }; // unbalanced: the parser refuses it
+      const base = open.pop();
+      if (base === undefined) return { ok: true }; // unbalanced: the parser refuses it
+      if (base >= 0) {
+        spans.length = base;
+        if (sets !== undefined) sets[open.length] = undefined;
+      }
+      expectKey = outer.pop()!;
     } else if (byte === COMMA) {
-      const top = stack[stack.length - 1];
-      if (top !== undefined && top.keys !== null) top.expectKey = true;
+      if (open.length > 0 && open[open.length - 1]! >= 0) expectKey = true;
     }
     i += 1;
   }

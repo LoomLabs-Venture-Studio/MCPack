@@ -451,8 +451,10 @@ export function createGate(opts: GateOptions): Gate {
       });
       let result: CallToolResult;
       try {
-        // A fresh copy of the canonical arguments: the backend never holds the pipeline's frozen object.
-        result = await backend.call(call.tool, JSON.parse(call.canonicalArgs) as Record<string, unknown>, ctx);
+        // A fresh copy of the arguments: the backend never holds the pipeline's frozen object. A call
+        // that went straight to dispatch already has its own copy, as sent (P1-5).
+        const args = call.argsAsSent === true ? (call.args as Record<string, unknown>) : (JSON.parse(call.canonicalArgs) as Record<string, unknown>);
+        result = await backend.call(call.tool, args, ctx);
       } catch (error: unknown) {
         return toolFailure(call.tool, error);
       }

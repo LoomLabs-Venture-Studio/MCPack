@@ -7,7 +7,8 @@
  * commit). No sleeps synchronise anything: hanging calls are released by
  * the test and commits are awaited through the store.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { getEventListeners } from 'node:events';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
@@ -15,12 +16,14 @@ import type { StrictSchema } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
 import { createGate, OPERATION_META_KEY } from '../src/gate.js';
 import type { GateHandlerContext } from '../src/backend.js';
-import { PLAN_HINT_TEXTS, GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
+import { PLAN_HINT_TEXTS, GENERIC_REFUSAL_TEXT, newDecisionId } from '../src/pipeline/refusals.js';
 import { createQuotas, groupWindowCharges, OPERATION_RETENTION_MS, QUOTA_TEXTS, UNCERTAIN_RETENTION_MS, windowChargesOf } from '../src/pipeline/reserve.js';
 import type { OperationRecord, WindowCharge } from '../src/pipeline/reserve.js';
 import { addTo, bucketOf, bucketWidth, capHasRoom, EMPTY_WINDOW, prune, rollingCapsFor, sumWindow } from '../src/pipeline/rolling.js';
 import type { WindowRecord } from '../src/pipeline/rolling.js';
-import { createPipeline } from '../src/pipeline/stages.js';
+import { CallMemo, createPipeline, createReservationQueue, MAX_QUEUED_PER_PERSON, MAX_RESERVE_ATTEMPTS, onceFor } from '../src/pipeline/stages.js';
+import type { PipelineHooks, PipelineOutcome, PlanLookup, ReservationQueue } from '../src/pipeline/stages.js';
+import { principalDigest, PRINCIPAL_DIGESTS_KEPT } from '../src/plans/plan-store.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
 import { createHoldStore } from '../src/holds/hold-store.js';
 import { snapshotRoleConfig } from '../src/roles.js';
@@ -29,9 +32,11 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { KeyedDigest } from '../src/crypto/digest.js';
-import type { EvidenceRecord } from '../src/state/store.js';
-import { quotaFixture, testRing, textOf } from './support/counting-upstream.js';
+import type { LoadedKeyRing } from '../src/keys/provider.js';
+import type { EvidenceRecord, StateStore } from '../src/state/store.js';
+import { HELD_TEXT, quotaFixture, testRing, textOf } from './support/counting-upstream.js';
 import type { QuotaFixture } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
 
@@ -1212,3 +1217,473 @@ describe('review round 1 (R1-C)', () => {
     expect((await planOf(f))[0]!.used[WIDE]).toEqual({ calls: 1, measure: 7 });
   });
 });
+
+// ─── P1-1: the per-person reservation queue (D-18-46) ───────────────────────────
+
+const NOTE_SCHEMA: StrictSchema = {
+  type: 'object',
+  properties: { amount: { type: 'integer', minimum: 0 }, currency: { type: 'string', maxLength: 16 }, note: { type: 'string', maxLength: 64 } },
+  required: ['amount', 'currency'],
+};
+/** The latency workload's rule (18-19): a plan, a measure, a target, a threshold window, a denyIf and a rolling cap. */
+const queueRulebook = (): Rulebook => ({
+  version: 1,
+  tools: {
+    record_note: {
+      needsPlan: true,
+      effect: 'record payment note',
+      measure: { arg: '/amount', unit: 'cents' },
+      target: { arg: '/currency', canonicalise: ['trim', 'casefold'], pattern: '^[a-z]{3}$' },
+      hold: { approvalThreshold: 1_000_000_000, windowSeconds: 3600, approverRole: 'lead' },
+      denyIf: [{ id: 'negative-amount', arg: '/amount', op: 'lt', value: 0 }],
+      sideEffects: 'once',
+    },
+    held_note: { needsPlan: false, effect: 'note', hold: { approvalThreshold: 0, windowSeconds: 3600, approverRole: 'lead' } },
+    free: { needsPlan: false },
+  },
+  planApproverRole: 'lead',
+  planCaps: { '*': { tools: { record_note: { calls: 1000, measure: 1_000_000 } }, maxExpiresInSeconds: 3600 } },
+  rollingCaps: [{ id: 'notes.hourly', tools: ['record_note'], windowSeconds: 3600, calls: 1000 }],
+});
+const QUEUE_SCHEMAS: Record<string, StrictSchema> = {
+  record_note: NOTE_SCHEMA,
+  held_note: { type: 'object', properties: { note: { type: 'string' } } },
+  free: { type: 'object', properties: { q: { type: 'string' } } },
+};
+const noteArgs = (i: number, handle: string): Record<string, unknown> => ({ amount: i, currency: 'usd', note: `n${i}`, plan_handle: handle });
+
+/** Calls in each window record under `prefix`. */
+async function windowCalls(store: StateStore, prefix: string, now: number): Promise<number[]> {
+  const out: number[] = [];
+  for await (const [, entry] of store.scan(prefix)) {
+    const window = entry.value as WindowRecord;
+    out.push(sumWindow(window, now, window.windowSeconds!).calls);
+  }
+  return out;
+}
+
+/** The fixture's plan store, quotas and upstream, behind a pipeline with a queue the test watches. */
+function queueFixture(hooks: PipelineHooks = {}, plans?: (f: QuotaFixture) => PlanLookup): {
+  readonly f: QuotaFixture;
+  readonly queue: ReservationQueue;
+  call(principal: typeof ALICE, tool: string, args: unknown): Promise<PipelineOutcome>;
+} {
+  const f = quotaFixture({ schemas: QUEUE_SCHEMAS, rulebook: queueRulebook() });
+  const queue = createReservationQueue();
+  const pipeline = createPipeline({
+    schemas: new Map(Object.entries(QUEUE_SCHEMAS)),
+    isVisible: () => true,
+    rulebook: f.rulebook,
+    policyHash: policyHash(f.rulebook),
+    plans: plans?.(f) ?? f.plans,
+    hooks: { ...f.quotas.hooks, ...hooks },
+    dispatch: (call, signal) => f.upstream.dispatch(call, signal),
+    queue,
+  });
+  const signal = new AbortController().signal;
+  return {
+    f,
+    queue,
+    call: (principal, tool, args) =>
+      pipeline({ decisionId: newDecisionId(), principal, role: 'agent', tool, args, now: f.now(), signal }),
+  };
+}
+
+/**
+ * The default gate (its own plan store, quotas, holds and pipeline) with the
+ * workload's rule, over a memory store that counts lost compare-and-sets.
+ */
+function queueGate(opts: { readonly contentKey?: LoadedKeyRing; readonly wrap?: (memory: MemoryStateStore) => StateStore } = {}): {
+  readonly store: StateStore;
+  readonly effects: string[];
+  conflicts(): number;
+  declare(maxCalls: number): Promise<string>;
+  call(args: Record<string, unknown>): Promise<CallToolResult>;
+  plans(): Promise<PlanRecord[]>;
+  destroy(): void;
+} {
+  const names = Object.keys(QUEUE_SCHEMAS);
+  const effects: string[] = [];
+  const { backend, toolDefinitions } = createBuildBackend(
+    names.map((name) => ({
+      name,
+      inputSchema: QUEUE_SCHEMAS[name] as BuildToolDefinition['inputSchema'],
+      handler: async (args: Record<string, unknown>) => {
+        effects.push(JSON.stringify(args));
+        return 'noted';
+      },
+    })),
+  );
+  const roles = snapshotRoleConfig({ agent: { tools: names }, lead: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+  const rb = normaliseRulebook(queueRulebook(), { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
+  const engine = new MCPackEngine(toolDefinitions, { roles });
+  engines.push(engine);
+  const memory = createMemoryStateStore();
+  const inner = opts.wrap?.(memory) ?? memory;
+  let conflicts = 0;
+  const store: StateStore = {
+    ...inner,
+    commit: async (batch, commitOpts) => {
+      const result = await inner.commit(batch, commitOpts);
+      if (!result.ok) conflicts += 1;
+      return result;
+    },
+  };
+  const gate = createGate({
+    engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
+    serverInfo: { name: 'queue-test', version: '0.0.0' },
+    schemas: new Map(Object.entries(QUEUE_SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store, holdSweepMs: 0,
+    ...(opts.contentKey === undefined ? {} : { contentKey: () => opts.contentKey! }),
+  });
+  const signal = new AbortController().signal;
+  return {
+    store,
+    effects,
+    conflicts: () => conflicts,
+    declare: async (maxCalls) => {
+      const reply = await gate.callTool(
+        ALICE, 'declare_intent',
+        { goal: 'notes', tools: ['record_note'], limits: { record_note: { max_calls: maxCalls } }, targets: { record_note: ['usd'] } },
+        signal,
+      );
+      return (JSON.parse(textOf(reply)) as { plan_handle: string }).plan_handle;
+    },
+    call: (args) => gate.callTool(ALICE, 'record_note', args, signal),
+    plans: async () => {
+      const out: PlanRecord[] = [];
+      for await (const [, entry] of store.scan('plan/')) out.push(entry.value as PlanRecord);
+      return out;
+    },
+    destroy: () => gate.destroy(),
+  };
+}
+
+describe('P1-1: the per-person reservation queue (D-18-46)', () => {
+  it('regression: 32 concurrent plan-gated calls by one person on one plan all run, none refused, none losing a compare-and-set; the usage is counted exactly 32 times', async () => {
+    const g = queueGate();
+    const handle = await g.declare(32);
+    const results = await Promise.all(Array.from({ length: 32 }, (_, i) => g.call(noteArgs(i, handle))));
+    expect(results.filter((r) => r.isError === true).map((r) => textOf(r))).toEqual([]);
+    expect(g.effects).toHaveLength(32);
+    // Without turns the k-th caller needed k attempts: 496 lost compare-and-sets.
+    expect(g.conflicts()).toBe(0);
+    expect((await g.plans())[0]!.used.record_note).toEqual({ calls: 32, measure: (31 * 32) / 2 });
+    expect(await windowCalls(g.store, 'usage/', Date.now())).toEqual([32]);
+    expect(await windowCalls(g.store, 'rolling/', Date.now())).toEqual([32]);
+    g.destroy();
+  });
+
+  it('regression: more concurrent calls by one person than MAX_RESERVE_ATTEMPTS all run; none is refused for contention', async () => {
+    const g = queueGate();
+    const count = MAX_RESERVE_ATTEMPTS + 32;
+    const handle = await g.declare(count);
+    // Without turns every caller past attempt 64 got the generic refusal (quota.contention).
+    const results = await Promise.all(Array.from({ length: count }, (_, i) => g.call(noteArgs(i, handle))));
+    expect(results.filter((r) => r.isError === true)).toHaveLength(0);
+    expect((await g.plans())[0]!.used.record_note!.calls).toBe(count);
+    expect(g.conflicts()).toBe(0);
+    g.destroy();
+  });
+
+  it('past MAX_QUEUED_PER_PERSON waiting calls, the next gets the generic refusal; other people and calls with nothing shared never wait', async () => {
+    const { f, queue, call } = queueFixture();
+    const handle = await handleOf(f, ALICE, { goal: 'notes', tools: ['record_note'], limits: { record_note: { max_calls: 300 } } });
+    const bobHandle = await handleOf(f, BOB, { goal: 'notes', tools: ['record_note'] });
+    // ALICE's first call holds her turn at its reservation commit.
+    const paused = f.store.pauseNextCommit();
+    const first = call(ALICE, 'record_note', noteArgs(0, handle));
+    await paused.reached;
+    expect(queue.size).toBe(1);
+    const waiting = Array.from({ length: MAX_QUEUED_PER_PERSON }, (_, i) => call(ALICE, 'record_note', noteArgs(i + 1, handle)));
+    const full = await call(ALICE, 'record_note', noteArgs(999, handle));
+    expect(full).toMatchObject({ stage: 6, outcome: 'deny', rulesFired: ['quota.queue_full'] });
+    expect(plain(textOf(full))).toBe(GENERIC_REFUSAL_TEXT);
+    // Another person, and a tool with nothing shared to reserve against, run meanwhile.
+    expect((await call(BOB, 'record_note', noteArgs(1, bobHandle))).outcome).toBe('allow');
+    expect((await call(ALICE, 'free', { q: 'x' })).outcome).toBe('allow');
+    expect(f.upstream.effects.map((e) => e.tool)).toEqual(['record_note', 'free']);
+    paused.go();
+    const outcomes = await Promise.all([first, ...waiting]);
+    expect(outcomes.filter((o) => o.outcome !== 'allow')).toEqual([]);
+    expect(queue.size).toBe(0);
+    const used = (await planOf(f)).map((p) => p.used.record_note!.calls).sort((a, b) => a - b);
+    expect(used).toEqual([1, MAX_QUEUED_PER_PERSON + 1]);
+  });
+
+  it("a slow tool's run, a hold, a refusal and a thrown error never hold the turn; the queue empties", async () => {
+    let admit!: () => void;
+    const admitted = new Promise<void>((resolve) => {
+      admit = resolve;
+    });
+    const { f, queue, call } = queueFixture(
+      {
+        // A hold admission that takes its time: stage 8 runs after the turn.
+        admitHold: async () => {
+          await admitted;
+          return { content: [{ type: 'text', text: HELD_TEXT }] };
+        },
+      },
+      (fixture) => ({
+        check: async (q) => {
+          if (q.handle === 'pln_throws') throw new Error('lookup broke');
+          return fixture.plans.check(q);
+        },
+      }),
+    );
+    const handle = await handleOf(f, ALICE, { goal: 'notes', tools: ['record_note'], limits: { record_note: { max_calls: 3 } } });
+
+    // A run that hangs: the same person's next call is reserved and dispatched meanwhile.
+    f.upstream.hang();
+    const slow = call(ALICE, 'record_note', noteArgs(1, handle));
+    while (f.upstream.received.length < 1) await Promise.resolve();
+    expect(queue.size).toBe(0);
+    const next = call(ALICE, 'record_note', noteArgs(2, handle));
+    while (f.upstream.received.length < 2) await Promise.resolve();
+    expect((await planOf(f))[0]!.used.record_note).toEqual({ calls: 2, measure: 3 });
+
+    // A held call waits for its admission outside the turn.
+    const holding = call(ALICE, 'held_note', { note: 'n' });
+    while (queue.size > 0 || f.upstream.received.length < 2) await Promise.resolve();
+    const third = call(ALICE, 'record_note', noteArgs(3, handle));
+    while (f.upstream.received.length < 3) await Promise.resolve();
+
+    // A refusal (over the plan's limits) and a thrown error end the turn.
+    expect(plain(textOf(await call(ALICE, 'record_note', noteArgs(4, handle))))).toBe(OVER);
+    expect(queue.size).toBe(0);
+    await expect(call(ALICE, 'record_note', noteArgs(5, 'pln_throws'))).rejects.toThrow('lookup broke');
+    expect(queue.size).toBe(0);
+
+    f.upstream.release();
+    admit();
+    expect((await Promise.all([slow, next, third])).map((o) => o.outcome)).toEqual(['allow', 'allow', 'allow']);
+    expect(await holding).toMatchObject({ stage: 8, outcome: 'hold' });
+    expect(queue.size).toBe(0);
+  });
+
+  it('the queue: turns in arrival order, a free turn at once, the person forgotten once every call has left', async () => {
+    const queue = createReservationQueue();
+    const order: string[] = [];
+    expect(queue.enter('p')).toBe(true);
+    expect(queue.enter('q')).toBe(true);
+    const second = queue.enter('p') as Promise<void>;
+    const third = queue.enter('p') as Promise<void>;
+    void second.then(() => order.push('second'));
+    void third.then(() => order.push('third'));
+    expect(queue.size).toBe(2);
+    queue.leave('q');
+    queue.leave('p');
+    await second;
+    expect(order).toEqual(['second']);
+    queue.leave('p');
+    await third;
+    expect(order).toEqual(['second', 'third']);
+    queue.leave('p');
+    expect(queue.size).toBe(0);
+    // A leave without a turn changes nothing.
+    queue.leave('nobody');
+    expect(queue.size).toBe(0);
+  });
+});
+
+// ─── P1-3: keyed digests once per call ──────────────────────────────────────────
+
+/** A content key ring that counts its HMACs: a keyed digest reads the active key once. */
+function countingRing(id = 'count'): { readonly ring: LoadedKeyRing; hmacs(): number } {
+  const base = testRing();
+  let reads = 0;
+  const active = Object.freeze({
+    id,
+    checkValue: base.active.checkValue,
+    get key(): Uint8Array {
+      reads += 1;
+      return base.active.key;
+    },
+  });
+  const ring: LoadedKeyRing = Object.freeze({ active, retired: Object.freeze([]), byId: (k: string) => (k === id ? active : undefined) });
+  return { ring, hmacs: () => reads };
+}
+
+describe('P1-3: keyed digests once per call', () => {
+  it('a plan-gated call computes each keyed digest once (6; was 10), the plan key again on every call', async () => {
+    const { ring, hmacs } = countingRing();
+    const g = queueGate({ contentKey: ring });
+    const handle = await g.declare(10);
+    for (let i = 1; i <= 3; i += 1) {
+      const before = hmacs();
+      expect((await g.call(noteArgs(i, handle))).isError).toBeFalsy();
+      // Plan key, usage window, target, rolling cap, call arguments, operation. The principal's
+      // digest is kept since declare_intent; the plan key is never kept across calls.
+      expect(hmacs() - before).toBe(6);
+    }
+    g.destroy();
+  });
+
+  it('principal digests are kept across calls by key check value, key ID and budget key, bounded and least recently used first out', () => {
+    const { ring, hmacs } = countingRing('kept');
+    const principal = (n: number) => testPrincipal({ subject: `person-${n}` });
+    const first = principalDigest(ring, principal(0));
+    expect(hmacs()).toBe(1);
+    expect(principalDigest(ring, principal(0))).toBe(first);
+    expect(hmacs()).toBe(1);
+    // Another key under the same ID, and the same key under another ID, are other entries.
+    const other = countingRing('kept');
+    expect(principalDigest(other.ring, principal(0))).not.toBe(first);
+    expect(other.hmacs()).toBe(1);
+    const renamed: LoadedKeyRing = Object.freeze({ ...ring, active: Object.freeze({ id: 'renamed', key: testRing().active.key, checkValue: ring.active.checkValue }) });
+    expect(principalDigest(renamed, principal(0))).toMatch(/^hmac-sha384:renamed:/);
+    // Bounded: filling the cache drops the least recently used entry, not one just used.
+    const filled = hmacs();
+    for (let n = 1; n <= PRINCIPAL_DIGESTS_KEPT; n += 1) {
+      principalDigest(ring, principal(n));
+      if (n === PRINCIPAL_DIGESTS_KEPT / 2) principalDigest(ring, principal(0));
+    }
+    expect(hmacs() - filled).toBe(PRINCIPAL_DIGESTS_KEPT);
+    const touched = hmacs();
+    expect(principalDigest(ring, principal(0))).toBe(first);
+    expect(hmacs()).toBe(touched);
+    expect(principalDigest(ring, principal(1))).toMatch(/^hmac-sha384:kept:/);
+    expect(hmacs()).toBe(touched + 1);
+  });
+
+  it('the call memo makes each value once per ring and starts over under another; without a memo every use makes it', () => {
+    const memo = new CallMemo();
+    const a = testRing();
+    const b = testRing();
+    let made = 0;
+    const make = (): number => (made += 1);
+    expect(memo.once(a, 'x', make)).toBe(1);
+    expect(memo.once(a, 'x', make)).toBe(1);
+    expect(memo.once(a, 'y', make)).toBe(2);
+    expect(memo.once(b, 'x', make)).toBe(3);
+    expect(memo.once(a, 'x', make)).toBe(4);
+    expect(onceFor(undefined, a, 'x', make)).toBe(5);
+    expect(onceFor(undefined, a, 'x', make)).toBe(6);
+    expect(onceFor(memo, a, 'x', make)).toBe(4);
+  });
+});
+
+// ─── P1-7: built once per call, not once per attempt ────────────────────────────
+
+describe('P1-7: the argument hash, operation key and authorized record once per call', () => {
+  it('a reservation that another writer makes conflict three times still computes 6 digests and builds one authorized record', async () => {
+    const { ring, hmacs } = countingRing();
+    const attempts: { opKeys: string[]; authorized: unknown }[] = [];
+    let interfere = 3;
+    // Another writer bumps the rolling-cap record just before each of the first three reservation commits.
+    const wrap = (memory: MemoryStateStore): StateStore => ({
+      ...memory,
+      commit: async (batch, commitOpts) => {
+        const keys = Object.keys(batch.put);
+        const opKeys = keys.filter((k) => k.startsWith('op/'));
+        const rolling = keys.find((k) => k.startsWith('rolling/'));
+        if (rolling !== undefined && opKeys.length > 0) {
+          attempts.push({ opKeys, authorized: batch.put[keys.find((k) => k.endsWith('/authorized'))!] });
+          if (interfere > 0) {
+            interfere -= 1;
+            const current = await memory.get(rolling);
+            expect((await memory.commit({ put: { [rolling]: current?.value ?? EMPTY_WINDOW } })).ok).toBe(true);
+          }
+        }
+        return memory.commit(batch, commitOpts);
+      },
+    });
+    const g = queueGate({ contentKey: ring, wrap });
+    const handle = await g.declare(10);
+    const before = hmacs();
+    expect((await g.call(noteArgs(1, handle))).isError).toBeFalsy();
+    expect(attempts).toHaveLength(4);
+    expect(g.conflicts()).toBe(3);
+    // Every attempt committed the same operation key and the very same authorized record.
+    expect(new Set(attempts.flatMap((a) => a.opKeys)).size).toBe(1);
+    expect(attempts.every((a) => a.authorized === attempts[0]!.authorized)).toBe(true);
+    expect(attempts[0]!.authorized).toMatchObject({ phase: 'authorized', rulesFired: ['quota.reserved'] });
+    // As many keyed digests as a call that never conflicted (was 6 plus 2 per extra attempt).
+    expect(hmacs() - before).toBe(6);
+    expect(g.effects).toHaveLength(1);
+    expect((await g.plans())[0]!.used.record_note!.calls).toBe(1);
+    g.destroy();
+  });
+});
+
+// ─── P1-9: the timed dispatch ───────────────────────────────────────────────────
+
+describe('P1-9: the timed dispatch: one timer, no extra promise', () => {
+  const TIMED: Rulebook = {
+    version: 1,
+    tools: { timed_job: { needsPlan: false, effect: 'run job', handlerTimeoutMs: 4321 } },
+    planApproverRole: 'lead',
+    planCaps: {},
+  };
+  const timedSchemas = { timed_job: { type: 'object', properties: { job: { type: 'string' } } } } as Record<string, StrictSchema>;
+
+  it("sets one timer of the tool's handler timeout and clears it with the answer; the request's abort listener goes too", async () => {
+    const f = quotaFixture({ schemas: timedSchemas, rulebook: TIMED });
+    const set = vi.spyOn(globalThis, 'setTimeout');
+    const clear = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      const controller = new AbortController();
+      const pipeline = createPipeline({
+        schemas: new Map(Object.entries(timedSchemas)), isVisible: () => true, rulebook: f.rulebook, policyHash: policyHash(f.rulebook),
+        hooks: f.quotas.hooks, dispatch: (call, signal) => f.upstream.dispatch(call, signal),
+      });
+      const outcome = await pipeline({
+        decisionId: newDecisionId(), principal: ALICE, role: 'agent', tool: 'timed_job', args: { job: 'j' }, now: f.now(), signal: controller.signal,
+      });
+      expect(outcome.outcome).toBe('allow');
+      const timers = set.mock.calls.map((args, k) => [args[1], set.mock.results[k]!.value] as const).filter(([ms]) => ms === 4321);
+      expect(timers).toHaveLength(1);
+      expect(clear.mock.calls.some(([handle]) => handle === timers[0]![1])).toBe(true);
+      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+      // Without a handler timeout (a tool without a rulebook entry, under an operation ID) there is no timer at all.
+      set.mockClear();
+      const store = createMemoryStateStore();
+      const ring = testRing();
+      const quotas = createQuotas({ store, contentKey: () => ring, rulebook: undefined, policyHash: 'sha384:x' });
+      const bare = createPipeline({ schemas: new Map(), isVisible: () => true, hooks: quotas.hooks, dispatch: async () => ({ content: [] }) });
+      await bare({ decisionId: newDecisionId(), principal: ALICE, role: undefined, tool: 't', args: {}, now: Date.now(), signal: controller.signal, operationId: 'op-untimed' });
+      expect(set).not.toHaveBeenCalled();
+    } finally {
+      set.mockRestore();
+      clear.mockRestore();
+    }
+  });
+
+  it('a dispatch that throws at once rejects the call, and no timeout settles the operation after it', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    const pipeline = createPipeline({
+      schemas: new Map(Object.entries(SCHEMAS)), isVisible: () => true, rulebook: f.rulebook, policyHash: policyHash(f.rulebook),
+      plans: f.plans, hooks: f.quotas.hooks,
+      dispatch: () => {
+        throw new Error('dispatch broke');
+      },
+    });
+    await expect(
+      pipeline({ decisionId: newDecisionId(), principal: ALICE, role: 'agent', tool: 'slow_job', args: { job: 'j', plan_handle: handle }, now: f.now(), signal: new AbortController().signal }),
+    ).rejects.toThrow('dispatch broke');
+    // Past the tool's 5 ms handler timeout, the operation is still as reserved: nothing settled it as a timeout.
+    await new Promise((done) => setTimeout(done, 30));
+    expect((await opsOf(f)).map((op) => op.status)).toEqual(['reserved']);
+    expect((await evidenceOf(f)).map((e) => e.phase).filter((phase) => phase !== 'plan')).toEqual(['authorized']);
+  });
+
+  it('an error after the timeout changes nothing: the operation stays uncertain', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    let fail!: (error: Error) => void;
+    const pipeline = createPipeline({
+      schemas: new Map(Object.entries(SCHEMAS)), isVisible: () => true, rulebook: f.rulebook, policyHash: policyHash(f.rulebook),
+      plans: f.plans, hooks: f.quotas.hooks,
+      dispatch: () => new Promise<CallToolResult>((_resolve, reject) => (fail = reject)),
+    });
+    const outcome = await pipeline({
+      decisionId: newDecisionId(), principal: ALICE, role: 'agent', tool: 'slow_job', args: { job: 'j', plan_handle: handle }, now: f.now(), signal: new AbortController().signal,
+    });
+    expect(plain(textOf(outcome))).toBe(QUOTA_TEXTS.uncertain);
+    await settledTo(f, 'uncertain');
+    fail(new Error('too late'));
+    await quiesce();
+    expect((await opsOf(f)).map((op) => op.status)).toEqual(['uncertain']);
+  });
+});
+

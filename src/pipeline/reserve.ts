@@ -68,6 +68,7 @@ import { buildEvidenceRecord, withRecords } from '../state/records.js';
 import type { CommitBatch, EvidencePhase, EvidenceRecord, Outcome, StateStore } from '../state/store.js';
 import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } from './rolling.js';
 import type { WindowRecord } from './rolling.js';
+import { onceFor } from './stages.js';
 import type { PipelineHooks, Reserved, ReserveOutcome, Settlement, StagedCall, UsageRead, UsageView } from './stages.js';
 
 /** Largest result kept for a reconcile, as canonical JSON (bytes; G10). */
@@ -317,6 +318,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     keyedDigest(ring, label, utf8(typeof value === 'string' ? value : canonicalise(value)));
   const opKeyOf = (ring: LoadedKeyRing, principal: Principal, operationId: string): string =>
     `op/${digest(ring, OPERATION_LABEL, [principal.budgetKey, operationId])}`;
+  // A call's argument hash and operation key: once per call, through its memo, for the reconcile
+  // and every attempt of the reservation (P1-7).
+  const argHashOf = (ring: LoadedKeyRing, call: StagedCall): KeyedDigest =>
+    onceFor(call.memo, ring, 'args', () => digest(ring, CALL_ARGS_LABEL, call.canonicalArgs));
+  const callOpKeyOf = (ring: LoadedKeyRing, call: StagedCall): string =>
+    onceFor(call.memo, ring, 'op', () => opKeyOf(ring, call.principal, call.operationId));
 
   // ─── Kept results (D-18-44) ──────────────────────────────────────────────────
 
@@ -394,6 +401,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // Refused at stage 5 with the generic refusal, before any usage is read.
     if (!isMeasure(call.measure)) return { ok: false, rule: 'measure.invalid' };
     const ring = opts.contentKey();
+    // Each keyed digest once per call, whatever the attempt (P1-3).
+    const keyed = (name: string, label: string, value: unknown): KeyedDigest =>
+      onceFor(call.memo, ring, name, () => digest(ring, label, value));
     let targets: readonly string[] | undefined;
     if (rule.target !== undefined) {
       const found = targetOfCall(rule.target, call.args);
@@ -417,18 +427,20 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const entries: { hash: KeyedDigest; usedInWindow: number }[] = [];
       for (const target of targets) {
         const used =
-          tracked === undefined ? 0 : await read(`usage/${digest(ring, USAGE_LABEL, [person, call.tool, target])}`, tracked);
-        entries.push({ hash: digest(ring, TARGET_LABEL, [call.tool, target]), usedInWindow: used });
+          tracked === undefined
+            ? 0
+            : await read(`usage/${keyed(`usage\n${target}`, USAGE_LABEL, [person, call.tool, target])}`, tracked);
+        entries.push({ hash: keyed(`target\n${target}`, TARGET_LABEL, [call.tool, target]), usedInWindow: used });
       }
       view = { target: entries };
     } else if (tracked !== undefined) {
-      view = { usedInWindow: await read(`usage/${digest(ring, USAGE_LABEL, [person, call.tool, null])}`, tracked) };
+      view = { usedInWindow: await read(`usage/${keyed('usage', USAGE_LABEL, [person, call.tool, null])}`, tracked) };
     }
 
     // The per-person rolling caps.
     let capsHaveRoom = true;
     for (const cap of rollingCapsFor(rulebook, call.tool, call.role)) {
-      const key = `rolling/${digest(ring, ROLLING_LABEL, [person, cap.id])}`;
+      const key = `rolling/${keyed(`rolling\n${cap.id}`, ROLLING_LABEL, [person, cap.id])}`;
       await read(key, cap.windowSeconds);
       const entry = windows[windows.length - 1]!;
       if (!capHasRoom(cap, sumWindow(entry.record, call.now, cap.windowSeconds), call.measure)) capsHaveRoom = false;
@@ -624,8 +636,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     if (!isMeasure(call.measure)) return { kind: 'refused', rule: 'measure.invalid' };
     const snapshot = raw as Snapshot | undefined;
     const ring = snapshot?.ring ?? opts.contentKey();
-    const argHash = digest(ring, CALL_ARGS_LABEL, call.canonicalArgs);
-    const opKey = opKeyOf(ring, call.principal, call.operationId);
+    const argHash = argHashOf(ring, call);
+    const opKey = callOpKeyOf(ring, call);
     const expect: Record<string, number> = { [opKey]: 0 };
     const put: Record<string, unknown> = {};
     let notAfter: number | undefined;
@@ -633,7 +645,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
 
     // The plan's usage.
     if (call.plan !== undefined && call.planHandle !== undefined) {
-      const planKey = planKeyOf(ring, call.planHandle);
+      const planKey = planKeyOf(ring, call.planHandle, call.memo);
       const found = await store.get<PlanRecord>(planKey, { fresh: true });
       const plan = found?.value;
       const limit = plan?.limits[call.tool];
@@ -677,17 +689,20 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       result: null,
     };
     put[opKey] = op;
-    const authorized = evidence(ring, {
-      phase: 'authorized',
-      decisionId: call.decisionId,
-      principal: call.principal,
-      tool: call.tool,
-      argHash,
-      outcome: 'allow',
-      rule: 'quota.reserved',
-      planId: op.planId,
-      now: call.now,
-    });
+    // Once per call, whatever the attempt (P1-7); keyed by the plan it names.
+    const authorized = onceFor(call.memo, ring, `authorized\n${op.planId}`, () =>
+      evidence(ring, {
+        phase: 'authorized',
+        decisionId: call.decisionId,
+        principal: call.principal,
+        tool: call.tool,
+        argHash,
+        outcome: 'allow',
+        rule: 'quota.reserved',
+        planId: op.planId,
+        now: call.now,
+      }),
+    );
     const batch: CommitBatch = notAfter === undefined ? { expect, put } : { expect, put, notAfter };
     // Durable before dispatch (ADR-003 §4): the default commit waits for it.
     const committed = await store
@@ -710,8 +725,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
 
   const reconcile: Quotas['hooks']['reconcile'] = async (call) => {
     const ring = opts.contentKey();
-    const opKey = opKeyOf(ring, call.principal, call.operationId);
-    const argHash = digest(ring, CALL_ARGS_LABEL, call.canonicalArgs);
+    const opKey = callOpKeyOf(ring, call);
+    const argHash = argHashOf(ring, call);
     const rule = ruleOf(call.tool);
     const refused = (name: string) => ({ kind: 'refused' as const, rule: name });
     for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt += 1) {
@@ -760,17 +775,19 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         attempt: op.attempt + 1,
         keepUntil: call.now + UNCERTAIN_RETENTION_MS,
       };
-      const authorized = evidence(ring, {
-        phase: 'authorized',
-        decisionId: call.decisionId,
-        principal: call.principal,
-        tool: call.tool,
-        argHash,
-        outcome: 'allow',
-        rule: 'quota.reconcile',
-        planId: op.planId,
-        now: call.now,
-      });
+      const authorized = onceFor(call.memo, ring, `authorized-reconcile\n${op.planId}`, () =>
+        evidence(ring, {
+          phase: 'authorized',
+          decisionId: call.decisionId,
+          principal: call.principal,
+          tool: call.tool,
+          argHash,
+          outcome: 'allow',
+          rule: 'quota.reconcile',
+          planId: op.planId,
+          now: call.now,
+        }),
+      );
       const batch: CommitBatch = { expect, put: { [opKey]: claimed } };
       const committed = await store
         .commit(withRecords(op.notAfter === null ? batch : { ...batch, notAfter: op.notAfter }, { evidence: [authorized] }))
