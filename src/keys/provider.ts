@@ -10,7 +10,7 @@
  * Keys come from a pluggable async {@link KeyProvider}. Core ships two: config
  * fields (`configKeyProvider`) and a key file (`fileKeyProvider`). Keys are
  * loaded once at startup by {@link loadDeploymentKeys}; any failure refuses
- * startup.
+ * startup. So does a retired content key (D-18-43).
  *
  * Key bytes never appear in an error message, a log or a record. Refusals
  * name the purpose and the key ID only, and a provider's own error text is
@@ -255,12 +255,30 @@ export function validateRing(ring: unknown, purpose: KeyPurpose, provider: strin
   return Object.freeze({ active, retired, byId: (id: string) => all.find((k) => k.id === id) });
 }
 
+// ─── Startup checks across rings ───
+
+/**
+ * One content key until keyed lookups can use several (D-18-43): plans,
+ * quotas, rolling caps and admission counters are all looked up under the
+ * active content key, so a rotation would silently reset them. A retired
+ * content key is refused at load.
+ */
+function assertNoRetiredContentKey(ring: LoadedKeyRing, provider: string): void {
+  const retired = ring.retired[0];
+  if (retired === undefined) return;
+  throw new Error(
+    `MCPack: key provider ${JSON.stringify(provider)} content keys include retired key ${JSON.stringify(retired.id)}. ` +
+      'Content-key rotation is not supported yet: every plan, quota and cap lookup uses the active content key, ' +
+      'so a rotation would reset them. Load one content key and no retired ones.',
+  );
+}
+
 // ─── Startup load ───
 
 /**
  * Load all four deployment keys once, at startup (D-18-03). Each purpose's
  * ring is validated (key IDs, 32-byte keys, no duplicate IDs), given key
- * check values and frozen. A provider that throws, returns a bad ring or
+ * check values and frozen. A retired content key refuses startup. A provider that throws, returns a bad ring or
  * does not resolve within `timeoutMs` refuses startup; the refusal names the
  * provider and purpose and never repeats the provider's own error text.
  *
@@ -301,6 +319,7 @@ export async function loadDeploymentKeys(
     const rings = await Promise.race([loadAll, timeout]);
     const out = { provider: name } as { -readonly [P in KeyPurpose]: LoadedKeyRing } & { provider: string };
     for (const [purpose, ring] of rings) out[purpose] = ring;
+    assertNoRetiredContentKey(out.content, name);
     return Object.freeze(out);
   } catch (error) {
     controller.abort();
