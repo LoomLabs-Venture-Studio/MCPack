@@ -1,7 +1,7 @@
 # Phase 18: Gate pipeline and declared plans - Context
 
 **Gathered:** 2026-12-07
-**Status:** Planned; execution waits on the board's sign-off of `18-RULEBOOK-DRAFT.md` (plan 18-04) for every rulebook-dependent plan
+**Status:** Planned, plan-checked and revised (2026-12-07). The board signed off `18-RULEBOOK-DRAFT.md` on 2026-12-07 (plan 18-04, done). 18-18 is BLOCKED on the PATH pass-through decision (Board-visible items).
 **Source:** the CTO's Phase 18 analysis (scope, locked decisions, open questions), the accepted Phase 16 design (ADR-001 to ADR-004), Phase 17's results (`17-20-SUMMARY.md`, `17-FU05-surface.md`), and the board's answers of 2026-12-07.
 
 **How to read the labels.** Decisions here are **D-18-01** onward. D-17-nn are Phase 17's (`17-CONTEXT.md`). R-n, TM-nn, RT-nn, FU-n as in `17-CONTEXT.md`. Test IDs from the ADRs (PH, SP, PT, H, RA, CB, RD, AP, AV, VW, EV, FL) are cited as they are. Phase 18's own test families: **RS** raw scan, **SS** state store, **KP** keys and key providers, **SE** sealing and digests, **RB** rulebook, **RE** risk engine, **PL** pipeline, **DI** `declare_intent`, **BU** budgets, **MR** MRTR, **PX** proxy, **AC** approval connector, **CLI** developer approver, **LC** latency CI.
@@ -17,7 +17,7 @@
 - Holds, check-back, run on approval (single copy), dead letters, `CallerStatusCheck`, `ProofVerifier`.
 - The `StateStore` contract and an in-memory store; ADR-004-shaped evidence and outbox records written in the same batch.
 - Deployment keys: config fields, a key-file helper, a pluggable `KeyProvider`; AES-256-GCM sealing, HMAC codecs, salted digests.
-- The public `rulebook` config (after board sign-off) and the `RiskEngine` interface with a rule-only reference engine.
+- The public `rulebook` config (signed off 2026-12-07; generic `measure`, every tool listed in enforce mode) and the `RiskEngine` interface with a rule-only reference engine.
 - The approver API (Unix socket), `HoldView`, attestation, signed hold-event webhooks, the approval-connector interface with a reference webhook connector, and the developer CLI `mcpack-approve`.
 - Optional MRTR hold prompt; proxy mode with exactly one upstream; latency CI; FU-06, FU-09..13, FU-16.
 
@@ -40,13 +40,13 @@
 | D-18-01 | **Surface.** `tools/list` = `search_tools`, `declare_intent`, `call_tool` for every caller. `declare_intent` is also reachable as `call_tool({name:'declare_intent'})`, with identical validation and results (an exception to D-17-08; `search_tools` and `call_tool` stay refused as inner names). The server sends `notifications/tools/list_changed` when the surface changes, where the connection allows it. | board, 2026-12-07 |
 | D-18-02 | **Hold mechanism.** Default: `HeldResult` with `hold_id`, check-back (M-B). MRTR in-client form is opt-in (`holdPrompt: 'mrtr'`, default `'none'`). Its input schema has one OPTIONAL boolean defaulting to `true`, so one Accept suffices. Any answer means only "check again"; it never authorises. | board, 2026-12-07 |
 | D-18-03 | **Keys.** Four deployment keys (request, `requestState` HMAC, content/pseudonym, webhook), each with a key ID, supplied as config fields; an optional key-file helper that refuses group- or world-readable files, symlinks and files not owned by the process user; a pluggable async `KeyProvider` so keys can come from secret managers. Core ships the interface plus the config and file providers only. No new dependencies, no new env vars. Vendor providers are out of scope; adapter examples may be documented. Keys are loaded once at startup; failure refuses startup. | board, 2026-12-07 |
-| D-18-04 | **Rulebook.** The CTO drafts the public `rulebook` config shape in `18-RULEBOOK-DRAFT.md`. The board signs it off (plan 18-04) before any plan that implements or depends on it executes. | board, 2026-12-07 |
+| D-18-04 | **Rulebook.** The CTO drafts the public `rulebook` config shape in `18-RULEBOOK-DRAFT.md`. The board signs it off (plan 18-04) before any plan that implements or depends on it executes. **Signed off 2026-12-07** (D-18-23..27). | board, 2026-12-07 |
 | D-18-05 | **Approvals, easiest integration first.** Phase 18 ships the approver API (ADR-004 dec. 10), signed hold-event webhooks (dec. 11), and a small public approval-connector interface/helper on top (receive hold event, fetch `HoldView`, present, call approve/deny), a reference webhook connector example, and `mcpack-approve` built on the same interface. No new runtime deps. | board, 2026-12-07 |
 | D-18-06 | **MRTR form shape** (17-20 finding 3): one optional boolean `continue`, `default: true`, not required. | CTO, 2026-12-07 |
 | D-18-07 | **Storage.** Phase 18 builds the `StateStore` contract and an in-memory store; all tests run against the interface. **Enforce mode with gated tools refuses to start outside tests until Phase 19's durable journal exists. No release cut from `main` between Phase 18 and Phase 19 can enforce.** | CTO, 2026-12-07 |
 | D-18-08 | **Evidence before Phase 19** (17-20 finding 2). ADR-004-shaped `EvidenceRecord`s (and hold-event outbox entries) are written in the same store batch as the state change. Chain, sink and keyed hashing of records come in Phase 19. MCPack's log, not the chat, is the record of approvals. | CTO, 2026-12-07 |
-| D-18-09 | **Proxy.** Minimal proxy to exactly one upstream through the SDK `Client`; config `upstreams: [{ id, ... }]`; a second entry is refused ("several upstreams arrive in v2.x"). No credential or env pass-through to a spawned upstream without board approval. | CTO, 2026-12-07 |
-| D-18-10 | **Latency CI.** Measure W1 (ungated no-op) and a plan-gated call with an in-memory reservation, at N=1 and N=32, judged by the board's method (15 paired repetitions, Hodges–Lehmann 95% CI upper bound). The blocking job uses that method on the gated workload. A miss is escalated to the board; the bound is never loosened. | CTO, 2026-12-07 |
+| D-18-09 | **Proxy.** Minimal proxy to exactly one upstream through the SDK `Client`; config `upstreams: [{ id, ... }]`; a second entry is refused ("several upstreams arrive in v2.x"). **stdio upstreams only in Phase 18;** a Streamable HTTP upstream is refused and deferred to a later phase. No credential or env pass-through to a spawned upstream without board approval (PATH included; 18-18 BLOCKED on it). | CTO, 2026-12-07 |
+| D-18-10 | **Latency CI.** Measure W1 (ungated no-op) and a plan-gated call with an in-memory reservation, at N=1 and N=32, judged by the board's method (15 paired repetitions, Hodges–Lehmann 95% CI upper bound) on a pinned runner image. The blocking job uses that method on the gated workload. A miss is a human checkpoint escalated to the board; the bound is never loosened. 18-21 re-measures on the final pipeline. CI also checks zero runtime dependencies. PH-2's timing class runs in its own statistical job with an A/A control, outside the coverage suite; its text/shape check stays blocking. | CTO, 2026-12-07 |
 | D-18-11 | **Approver API POSIX-only in Phase 18.** On Windows, starting the approver listener fails with a clear error naming the deferral. | CTO, 2026-12-07 |
 | D-18-12 | **Follow-ups.** FU-13: document the strict fired-rule re-check (no code change). FU-09: a `mixedScript` fact on targets mixing Unicode scripts in `HoldView`. FU-12: a metric and evidence rule `plan.unused_burst` for bursts of unused auto-approved plans. FU-16: per-role `aboveCapPerDay` in the rulebook. FU-11: a re-dispatch excludes the hold's own executions from its cumulative re-check. FU-10: tests AV-1..3, CB-5. | CTO, 2026-12-07 |
 | D-18-13 | **17-20 findings carried.** (1) Nothing may depend on `tools/list` being called; every state is keyed on the principal. (2) MCPack's log is the approval record (D-18-08). (3) The MRTR form toggle fix (D-18-06). (4) Vague-search fallback is Phase 20, out of scope. | CTO, 2026-12-07 |
@@ -59,17 +59,25 @@
 | D-18-20 | **Sealing.** AES-256-GCM from `node:crypto`, random 96-bit nonces, associated data, seal counter per key, 8 KiB caps, results 24 h, tombstones. | ADR-003 §5.3; ADR-001 §5 (verified) |
 | D-18-21 | **Developer approver.** Static principal only when explicitly enabled and only on the local socket (or opt-in loopback); never for HTTP in enforce mode; token file mode 0600; evidence `approverKind:'static'`. `mcpack-approve` is a `bin` in core using `node:util` `parseArgs`. | ADR-004 dec. 10 (verified); REQ-v2-dev-approver |
 | D-18-22 | **Core stays zero runtime dependencies.** `node:crypto`, `node:http`, `node:net`, `node:util` only. | DEC-BOARD-04 |
+| D-18-23 | **Every tool needs a rulebook entry in enforce mode;** startup refuses otherwise. `{ needsPlan: false }` is the one-line entry for harmless tools. So the in-memory-store guard (D-18-07) applies to every enforce deployment with a rulebook. | board, 2026-12-07 |
+| D-18-24 | **Plan caps:** default `'*'` table plus optional per-role tables. | board, 2026-12-07 |
+| D-18-25 | **Hard rules declarative only:** `forbiddenFor` and `denyIf` (five operators); anything richer in a `RiskEngine`. | board, 2026-12-07 |
+| D-18-26 | **One approval threshold per tool,** for the single call or the same-target cumulative sum in the window. | board, 2026-12-07 |
+| D-18-27 | **Generic rulebook.** `amount` → `measure` (`{ arg, unit }`, free unit label: rows, emails, GB, USD cents); caps use `calls` and optional `measure`; one measure per tool (multi-unit tools out of v2.0). | board, 2026-12-07 |
+| D-18-28 | **Async startup.** Keys load in one async startup step (plan 18-22); `createMCPackServer` becomes async (returns a Promise), `mcpack()` already is. Public API change, board-visible. | CTO, 2026-12-07 (plan check B2) |
 
 ### ADR-004 change log for Phase 20 (do not edit ADRs now)
 1. Decision 5 / `RESERVED_TOOLS`: `declare_intent` reachable through `call_tool` (D-18-01); `notifications/tools/list_changed`.
 2. New config `holdPrompt: 'none' | 'mrtr'` and the MRTR elicitation schema (D-18-02, D-18-06).
 3. New `KeyProvider`, `KeyRing`, `KeyPurpose` types; `keys` config (D-18-03).
-4. New `Rulebook`, `ToolRule` and related types (D-18-04), after board sign-off.
+4. New `Rulebook`, `ToolRule` and related types (D-18-04, signed off). `PlanRequest.max_amount` / `Limits.amount` / `PlanView` read as the tool's `measure` (D-18-27); rename them at the revision.
 5. New `ApprovalConnector` interface and helper (D-18-05).
 6. `upstreams` config type for proxy mode (D-18-09).
 7. `mixedScript` fact name in `HoldView` facts (no type change; documented fact) and `plan.unused_burst` evidence rule (D-18-12).
 8. Named-pipe listener deferred (D-18-11); decision 10's wording needs a note.
 9. Any field the in-memory `StateStore` proves missing from `StateStore` / `CommitBatch` (recorded by plan 18-02, if any).
+10. `createMCPackServer` returns a Promise (D-18-28).
+11. `hold.targetPattern` in the signed-off rulebook example (holds only matching targets, e.g. production).
 
 ### Claude's Discretion
 - Module layout under `src/` (suggested: `src/pipeline/`, `src/state/`, `src/keys/`, `src/approver/`, `src/rulebook/`), as long as `gate.ts`, `core.ts`, `backend.ts` evolve rather than get rewritten.
@@ -104,12 +112,24 @@
 
 </deferred>
 
+## Board-visible items
+
+Each needs the board's explicit OK before release; 18-21's board checkpoint presents this list.
+
+1. **PATH pass-through to a spawned upstream** (18-18). Needs board approval; 18-18 is BLOCKED on it. If refused: empty environment, absolute command path required.
+2. **Async startup API change** (D-18-28): `createMCPackServer` returns a Promise (18-22).
+3. **The `mcpack-approve` bin** in the published package (18-16).
+4. **New public exports:** `KeyProvider` (and config/file providers), `verifyHoldWebhook`, `ApprovalConnector` (and helper/client), `createMCPackProxy`, `Rulebook` types.
+5. **The approver Unix socket** (an authenticated listener; 18-13).
+6. **Outbound webhook calls** for hold events (18-14).
+7. **Release guard** against publishing an enforce-capable build before Phase 19: a `prepublishOnly` check plus a CHANGELOG note (18-21).
+
 ## Risks
 
 1. **Latency headroom.** N=1 is 0.699 ms (CI upper 0.741) against 1 ms; Phase 18 adds a byte scan, canonicalisation, HMACs and CAS commits. 18-19 measures early (after budgets); a miss goes to the board.
-2. **Scale.** About 120 named tests; 21 plans. Plans 18-11 and 18-12 carry the heaviest coverage load.
+2. **Scale.** About 120 named tests; 22 plans in 14 waves. Plans 18-11 and 18-12 carry the heaviest coverage load.
 3. **Phase 18→19 gap** (D-18-07). The `StateStore` contract must be right first time.
-4. **Board checkpoint on the critical path.** Every plan from 18-06 on waits for 18-04.
+4. **Board items on the critical path.** 18-04 is passed; 18-18 waits for the PATH decision; 18-21 waits for the board-visible list.
 5. **Timing test PH-2** is CI-flaky-prone; use ADR-003's pre-registered statistics and A/A control.
 6. **Restructuring `gate.ts`/`core.ts`** must keep CT-1..4, RR and SR tests green.
 7. **Stale client caches** (17-20 finding 1): covered by D-18-01 and checked by the board re-run 18-20.

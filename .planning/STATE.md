@@ -3,7 +3,7 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: planning
-stopped_at: Phase 18 planned (21 plans, 12 waves); waiting for board sign-off of 18-RULEBOOK-DRAFT.md
+stopped_at: Phase 18 planned and revised (22 plans, 14 waves); rulebook signed off; ready to execute wave 1
 last_updated: "2026-12-08T00:30:00.000Z"
 last_activity: 2026-12-07 -- 17-20 and 17-22 done; Phase 17 merged to main
 progress:
@@ -26,8 +26,8 @@ See: .planning/PROJECT.md (updated 2026-12-05)
 ## Current Position
 
 Phase: 18 of 16–22 (Gate pipeline and declared plans) — planning
-Plan: 0 of 21 complete. Phase 18 planned 2026-12-07 on `feat/18-gate-pipeline`: `18-CONTEXT.md` (D-18-01..22, board and CTO decisions of 2026-12-07), `18-RULEBOOK-DRAFT.md`, plans 18-01..18-21 in 12 waves.
-Next action: the board signs off `18-RULEBOOK-DRAFT.md` (plan 18-04), then execute wave 1 (18-01, 18-02, 18-03 can start before the sign-off; 18-06 onward wait for it).
+Plan: 1 of 22 complete (18-04, board rulebook sign-off, 2026-12-07). Phase 18 planned 2026-12-07 on `feat/18-gate-pipeline`: `18-CONTEXT.md` (D-18-01..22, board and CTO decisions of 2026-12-07), `18-RULEBOOK-DRAFT.md`, plans 18-01..18-22 in 14 waves, revised after the plan check and the board's rulebook answers (D-18-23..28).
+Next action: execute wave 1 (18-01, 18-02, 18-03). Open board item: PATH pass-through for 18-18 (see 18-CONTEXT "Board-visible items").
 Note: enforce mode with plan-gated tools refuses to start outside tests until Phase 19's durable journal (D-18-07); no release from `main` between Phase 18 and Phase 19 can enforce.
 
 Phase 17 (complete):
