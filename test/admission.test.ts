@@ -290,6 +290,7 @@ const normalised = (rulebook: Rulebook): NormalisedRulebook =>
 
 /** A plan store over its own store and gate time, with a commit that can be made to conflict. */
 function planStoreFixture(opts: { riskEngine?: RiskEngine; unusedBurst?: { count: number; windowMs: number } } = {}) {
+  let throws = 0;
   let time = Date.UTC(2026, 11, 7, 12);
   const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => time, monotonic: () => 0 }) });
   let conflicts = 0;
@@ -302,6 +303,10 @@ function planStoreFixture(opts: { riskEngine?: RiskEngine; unusedBurst?: { count
     scan: (prefix, o) => memory.scan(prefix, o),
     close: () => memory.close(),
     commit: (batch, o) => {
+      if (throws > 0) {
+        throws -= 1;
+        return Promise.reject(new Error('store down'));
+      }
       if (conflicts > 0) {
         conflicts -= 1;
         return Promise.resolve({ ok: false, conflict: 'version:admission/user/x' });
@@ -326,6 +331,9 @@ function planStoreFixture(opts: { riskEngine?: RiskEngine; unusedBurst?: { count
     },
     conflictNext: (count: number) => {
       conflicts = count;
+    },
+    throwNext: (count: number) => {
+      throws = count;
     },
     declare: (principal: Principal, args: unknown) =>
       plans.declare({ decisionId: `dec_${String(n++).padStart(22, '0')}`, principal, role: 'agent', args }),
@@ -408,5 +416,27 @@ describe('review round 1 (R1-B)', () => {
     expect(statusOf(await declare(me, WITHIN))).toBe('approved');
     // Another person has their own bucket.
     expect(statusOf(await declare(testPrincipal({ subject: 'someone-else' }), WITHIN))).toBe('approved');
+  });
+});
+
+describe('review round 1 (R1-B): refusal batches', () => {
+  it('R1-B-15: a refusal batch that conflicts is retried once on fresh state; one the store fails still answers Plan denied', async () => {
+    const f = planStoreFixture();
+    const me = testPrincipal({ subject: 'conflicted' });
+    for (let i = 0; i < 3; i++) expect(statusOf(await f.declare(me, ABOVE))).toBe('held');
+    // The above-cap refusal's batch conflicts, then commits: one evidence record.
+    f.conflictNext(1);
+    expect(statusOf(await f.declare(me, ABOVE))).toBe('denied');
+    // A store that fails the refusal's batch: the same answer, nothing recorded.
+    f.throwNext(1);
+    expect(statusOf(await f.declare(me, ABOVE))).toBe('denied');
+    expect((await evidenceRules(f.store)).filter((r) => r === 'plan.above_cap_limit')).toHaveLength(1);
+    // The same before admission: an invalid request whose batch conflicts, then one the store fails.
+    f.conflictNext(1);
+    expect(statusOf(await f.declare(me, { goal: 'g', tools: [] }))).toBe('denied');
+    f.throwNext(1);
+    expect(statusOf(await f.declare(me, { goal: 'g', tools: [] }))).toBe('denied');
+    expect((await evidenceRules(f.store)).filter((r) => r === 'plan.invalid_request')).toHaveLength(1);
+    expect(f.plans.metrics().refusals).toMatchObject({ 'plan.above_cap_limit': 3, 'plan.invalid_request': 2 });
   });
 });

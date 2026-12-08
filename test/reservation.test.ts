@@ -983,3 +983,69 @@ describe('review round 1 (R1-B): operation-ID retries and late results', () => {
   });
 });
 
+
+describe('review round 1 (R1-B): edges', () => {
+  it('R1-B-4: a result that cannot be sealed is answered but not kept', async () => {
+    const store = createMemoryStateStore();
+    const ring = testRing();
+    const quotas = createQuotas({
+      store, contentKey: () => ring, rulebook: undefined, policyHash: 'sha384:x', takeSeals: () => Promise.reject(new Error('no seals')),
+    });
+    const pipeline = createPipeline({
+      schemas: new Map(), isVisible: () => true, hooks: quotas.hooks,
+      dispatch: async () => ({ content: [{ type: 'text', text: 'done' }] }) as CallToolResult,
+    });
+    const run = (decisionId: string) =>
+      pipeline({ decisionId, principal: ALICE, role: undefined, tool: 't', args: {}, now: Date.now(), signal: new AbortController().signal, operationId: 'op-noseal' });
+    expect(textOf(await run('dec_1'))).toBe('done');
+    expect(textOf(await run('dec_2'))).toBe(`${QUOTA_TEXTS.notKept} (decision dec_2)`);
+  });
+
+  it('R1-B-13: a charge again skips a window whose record is gone and whose bucket has left the window', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    f.upstream.hang();
+    await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-gone-window' });
+    expect(await f.quotas.release({ principal: ALICE, operationId: 'op-gone-window', operator: 'ops-1' })).toBe(true);
+    for await (const [key] of f.memory.scan('rolling/')) await f.memory.commit({ put: { [key]: null } });
+    f.advance(2 * 86_400_000);
+    f.upstream.release();
+    await quiesce();
+    expect((await opsOf(f))[0]!.status).toBe('completed');
+    expect((await planOf(f))[0]!.used.slow_job.calls).toBe(1);
+    let windows = 0;
+    for await (const _ of f.memory.scan('rolling/')) windows += 1;
+    expect(windows).toBe(0);
+  });
+
+  it('R1-B-3: a retry claim held at the write lock across the plan expiry is refused by notAfter; one whose plan moved checks again', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'], expires_in_seconds: 60 });
+    f.upstream.loseNext(2);
+    await f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-late-claim' });
+    await f.call(ALICE, 'retry_job', { job: 'b', plan_handle: handle }, { operationId: 'op-moved-plan' });
+    // The plan expires while the claim waits at the lock.
+    const paused = f.store.pauseNextCommit();
+    const late = f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-late-claim' });
+    await paused.reached;
+    const plan = (await planOf(f))[0]!;
+    f.advance(plan.expiresAt - f.now());
+    paused.go();
+    expect((await late).rulesFired).toEqual(['plan.expired_at_commit']);
+    // A fresh plan: it changes while the claim waits, so the claim checks it again and then runs.
+    const g = fixture();
+    g.upstream.dedupe = true;
+    const h = await handleOf(g, ALICE, { goal: 'g', tools: ['retry_job'] });
+    g.upstream.loseNext(1);
+    await g.call(ALICE, 'retry_job', { job: 'b', plan_handle: h }, { operationId: 'op-moved-plan' });
+    const held = g.store.pauseNextCommit();
+    const retry = g.call(ALICE, 'retry_job', { job: 'b', plan_handle: h }, { operationId: 'op-moved-plan' });
+    await held.reached;
+    for await (const [key, entry] of g.memory.scan('plan/')) {
+      await g.memory.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as PlanRecord), goal: 'moved' } } });
+    }
+    held.go();
+    expect(textOf(await retry)).toBe('ran retry_job {"job":"b"}');
+    expect(g.upstream.received).toHaveLength(2);
+  });
+});

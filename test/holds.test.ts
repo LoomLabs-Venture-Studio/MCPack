@@ -829,4 +829,12 @@ describe('holds through the gate, and the hold sweep', () => {
     expect(gateFixture({ rulebook: false }).timersStarted).toBe(0);
     expect(gateFixture({ holdSweepMs: 0 }).timersStarted).toBe(0);
   });
+
+  it('R1-B-7: a hold store built without a clock reads the wall clock', () => {
+    const holdStore = createHoldStore({ store: createMemoryStateStore(), contentKey: () => testRing(), requestKey: () => testRing() });
+    const before = Date.now();
+    const now = holdStore.now();
+    expect(now).toBeGreaterThanOrEqual(before);
+    expect(now).toBeLessThanOrEqual(Date.now());
+  });
 });
