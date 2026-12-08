@@ -35,6 +35,10 @@ import { noopScan } from './transport/ingress.js';
 import { configKeyProvider } from './keys/config-provider.js';
 import { DEFAULT_KEY_LOAD_TIMEOUT_MS, loadDeploymentKeys } from './keys/provider.js';
 import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider } from './keys/provider.js';
+import type { Digest } from './crypto/digest.js';
+import { normaliseRulebook, policyHash } from './rulebook/validate.js';
+import type { NormalisedRulebook } from './rulebook/types.js';
+import type { RiskEngine } from './engine/risk-engine.js';
 import { MCPackStdioTransport } from './transport/stdio.js';
 import type { MCPackStdioTransportOptions } from './transport/stdio.js';
 import type {
@@ -80,6 +84,12 @@ export interface Assembled {
   readonly keyProvider: KeyProvider | undefined;
   /** The deployment keys, set only on the assembly {@link startAssembled} returns. */
   readonly keys?: DeploymentKeys | undefined;
+  /** The validated, normalised `config.rulebook`, or undefined without one (18-06). */
+  readonly rulebook: NormalisedRulebook | undefined;
+  /** {@link policyHash} of {@link rulebook}, or undefined without one. */
+  readonly policyHash: Digest | undefined;
+  /** `config.riskEngine`, shape-checked, or undefined. */
+  readonly riskEngine: RiskEngine | undefined;
 }
 
 // ─── Assembly ───────────────────────────────────────────────────────────────────
@@ -109,6 +119,8 @@ const CONFIG_KEYS = [
   'roleMapping',
   'stdio',
   'keys',
+  'rulebook',
+  'riskEngine',
   'index',
   'session',
   'embeddings',
@@ -204,11 +216,13 @@ export function assertUniqueToolNames(names: readonly string[]): void {
  *    {@link BUILD_CONFIG_KEYS}) is refused, so a misspelled key never falls
  *    back to a default silently (W6-L1);
  * 1. the gate mode (`'watch'` is refused, D-17-20), then the state store:
- *    enforce mode with a rulebook refuses the in-memory store outside tests
- *    (D-18-07, D-18-36);
+ *    enforce mode with a rulebook (`config.rulebook`, or `input.rulebook`)
+ *    refuses the in-memory store outside tests (D-18-07, D-18-36);
  * 2. server name and version, a non-empty tool list with unique names, and no
  *    reserved names (D-17-08);
- * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate;
+ * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate,
+ *    then `config.rulebook` against the tools and roles (18-06; in enforce
+ *    mode every tool needs an entry and `config.keys` must be set);
  * 4. `defaultRole` together with `identity` (ambiguous; refused);
  * 5. the identity snapshot; the static principal configuration
  *    (`identity.static`, else the `defaultRole` shorthand) validated against
@@ -233,13 +247,13 @@ export function assemble(
     readonly configKeys?: readonly string[];
     /** The state store; default the in-memory store until Phase 19's durable journal. */
     readonly store?: StateStore;
-    /** The rulebook (its type arrives with 18-06); with one, enforce mode needs a durable store. */
+    /** A rulebook for the store guard only (tests); `config.rulebook` is validated and also guarded. */
     readonly rulebook?: unknown;
   },
 ): Assembled {
   readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
   const mode = resolveGateMode(config.mode);
-  assertStoreAllowed({ mode, rulebook: input.rulebook, store: input.store });
+  assertStoreAllowed({ mode, rulebook: input.rulebook ?? config.rulebook, store: input.store });
   const serverInfo = { name: input.serverInfo.name, version: input.serverInfo.version };
   if (!serverInfo.name) throw new Error('MCPack: config.name is required');
   if (!serverInfo.version) throw new Error('MCPack: config.version is required');
@@ -252,6 +266,15 @@ export function assemble(
 
   // One role snapshot, given to both the engine and the gate.
   const roles = snapshotRoleConfig(config.roles, names, { mode, allowAll: config.allowAll === true });
+  const rulebook =
+    config.rulebook === undefined
+      ? undefined
+      : normaliseRulebook(config.rulebook, {
+          tools: input.toolDefinitions,
+          roles,
+          mode,
+          keys: config.keys !== undefined,
+        });
 
   if (config.defaultRole !== undefined && config.identity !== undefined) {
     throw new Error('MCPack: use identity.static.role instead of defaultRole when identity is configured.');
@@ -264,6 +287,7 @@ export function assemble(
   const roleMapping = createRoleMapping(config.roleMapping, { roles, allowlistedClaims });
   const runtime = createIdentityRuntime(identity, { mode, staticConfig });
   const stdio = readStdioConfig(config.stdio);
+  const riskEngine = readRiskEngine(config.riskEngine);
   const keyProvider = resolveKeyProvider(config.keys);
   const stdioPrincipal =
     runtime.staticPrincipal ??
@@ -306,7 +330,29 @@ export function assemble(
     stdioPrincipal,
     stdio,
     keyProvider,
+    rulebook,
+    policyHash: rulebook === undefined ? undefined : policyHash(rulebook),
+    riskEngine,
   });
+}
+
+/** `config.riskEngine`: an object with string `name` and `version` and an `evaluateCall` function. */
+function readRiskEngine(value: unknown): RiskEngine | undefined {
+  if (value === undefined) return undefined;
+  const engine = value as Partial<RiskEngine> | null;
+  if (
+    typeof engine !== 'object' ||
+    engine === null ||
+    typeof engine.name !== 'string' ||
+    typeof engine.version !== 'string' ||
+    typeof engine.evaluateCall !== 'function' ||
+    (engine.evaluatePlan !== undefined && typeof engine.evaluatePlan !== 'function')
+  ) {
+    throw new Error(
+      'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.',
+    );
+  }
+  return engine as RiskEngine;
 }
 
 /** `config.keys` as a provider: a `KeyProvider` as given, config fields through `configKeyProvider`. */
