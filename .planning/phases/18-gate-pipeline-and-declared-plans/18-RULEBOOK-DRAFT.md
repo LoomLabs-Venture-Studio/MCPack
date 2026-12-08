@@ -60,6 +60,13 @@ export interface ToolRule {
     readonly capture?: string;                           // regex with exactly one group, applied after canonicalise (not with a composite)
     readonly pattern: string | readonly string[];        // full match; a list (one per part) exactly when arg is a list
     readonly sensitive?: boolean;                        // plans naming this tool must name targets
+    /**
+     * A raw value that differs from its canonical form (D-18-38, board 2026-12-07):
+     * 'refuse' (default) gives the generic refusal, so the gate checks exactly what the tool gets;
+     * 'forward' sends the canonical value to the tool instead (for example emails, paths).
+     * With `capture`, the comparison is on the whole value before capture.
+     */
+    readonly onVariant?: 'refuse' | 'forward';
   };
   readonly hold?: {
     /** Hold when the measure (or 1 per call without one), alone or plus this person's usage in the window, exceeds it. 0 = always hold. Optional. */
