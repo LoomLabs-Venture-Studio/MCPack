@@ -440,3 +440,29 @@ describe('review round 1 (R1-B): refusal batches', () => {
     expect(f.plans.metrics().refusals).toMatchObject({ 'plan.above_cap_limit': 3, 'plan.invalid_request': 2 });
   });
 });
+
+// ─── Review round 1, batch C (R1-C) ─────────────────────────────────────────────
+
+describe('review round 1 (R1-C)', () => {
+  it('R1-C-2: through normaliseRulebook, a role table without aboveCapPerDay takes the "*" value (R1-B-8 end to end)', () => {
+    const rb = normalised({
+      ...BASE,
+      planCaps: {
+        '*': { tools: { delete_rows: { calls: 5, measure: 100 } }, maxExpiresInSeconds: 3600, aboveCapPerDay: 0 },
+        service: { tools: {}, maxExpiresInSeconds: 3600 },
+      },
+    });
+    // Validation leaves the role table's field unset instead of filling the default 3.
+    expect(Object.hasOwn(rb.planCaps.service!, 'aboveCapPerDay')).toBe(false);
+    expect(rb.planCaps['*']!.aboveCapPerDay).toBe(0);
+    expect(limitsFor(rb, 'service').aboveCapPerDay).toBe(0);
+    expect(limitsFor(rb, 'agent').aboveCapPerDay).toBe(0);
+    // With neither table setting it, the default 3 ('*' carries it).
+    const bare = normalised({ ...BASE, planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3600 }, service: { tools: {}, maxExpiresInSeconds: 3600 } } });
+    expect(bare.planCaps['*']!.aboveCapPerDay).toBe(3);
+    expect(limitsFor(bare, 'service').aboveCapPerDay).toBe(3);
+    // Without a '*' table, a role table that omits it gets the default 3 too.
+    const roleOnly = normalised({ ...BASE, planCaps: { service: { tools: {}, maxExpiresInSeconds: 3600 } } });
+    expect(limitsFor(roleOnly, 'service').aboveCapPerDay).toBe(3);
+  });
+});

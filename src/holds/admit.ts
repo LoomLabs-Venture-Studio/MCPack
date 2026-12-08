@@ -14,8 +14,10 @@
  *    (H-13). A configurable limit comes with the Phase 19 journal.
  * 3. **Mandatory facts** (ADR-004 decision 10, VW-3): the target in full
  *    (canonical, every element or part, invisible characters escaped), the
- *    measure with its unit, the effect, the cumulative usage in the window and
- *    `mixedScript` (FU-09). Every fact is mandatory, so none is truncated;
+ *    measure with its unit, the effect, the cumulative usage in the window,
+ *    `mixedScript` (FU-09) and `nonAscii` (any character outside ASCII, which
+ *    also flags a whole-word look-alike in one other script; R1-A-11). Every
+ *    fact is mandatory, so none is truncated;
  *    facts over `factsBytes` (1 KiB) are denied (`hold.facts_unshowable`).
  * 4. **Record sizes** (RA-10): the worst-case `authorized` record (this call's
  *    raw arguments, principal and facts, plus a maximum-size attestation,
@@ -46,13 +48,13 @@ import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { seal, sealAd, SealLimitError } from '../crypto/seal.js';
-import { escapeForDisplay, isMixedScript } from '../display.js';
+import { escapeForDisplay, hasNonAscii, isMixedScript } from '../display.js';
 import type { Decision } from '../engine/risk-engine.js';
 import type { AdmissionLimits } from '../rulebook/types.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { limitsFor, pruneDeployment, EMPTY_DEPLOYMENT, EMPTY_USER } from '../plans/admission.js';
 import type { DeploymentAdmission, UserAdmission } from '../plans/admission.js';
-import { DEPLOYMENT_ADMISSION_KEY as DEPLOYMENT_KEY, principalDigest, userAdmissionKeyOf } from '../plans/plan-store.js';
+import { DEPLOYMENT_ADMISSION_KEY as DEPLOYMENT_KEY, personDigest, principalDigest, userAdmissionKeyOf } from '../plans/plan-store.js';
 import { genericRefusal } from '../pipeline/refusals.js';
 import type { StagedCall } from '../pipeline/stages.js';
 import { targetOfCall, pointerTokens } from '../rulebook/target.js';
@@ -135,6 +137,7 @@ export function holdFacts(rule: NormalisedToolRule | undefined, call: StagedCall
     const read = targetOfCall(target, call.args);
     if (!read.ok) return undefined;
     let mixed = false;
+    let nonAscii = false;
     if (Array.isArray(target.arg)) {
       // A composite target: one fact per part, labelled by its argument (D-18-35).
       const parts = read.parts!;
@@ -142,17 +145,21 @@ export function holdFacts(rule: NormalisedToolRule | undefined, call: StagedCall
         const tokens = pointerTokens(pointer)!;
         facts[`target.${tokens.join('.')}`] = escapeForDisplay(parts[i]!);
         mixed ||= isMixedScript(parts[i]!);
+        nonAscii ||= hasNonAscii(parts[i]!);
       });
     } else if (target.each) {
       read.keys.forEach((key, i) => {
         facts[`target.${i}`] = escapeForDisplay(key);
         mixed ||= isMixedScript(key);
+        nonAscii ||= hasNonAscii(key);
       });
     } else {
       facts.target = escapeForDisplay(read.keys[0]!);
       mixed = isMixedScript(read.keys[0]!);
+      nonAscii = hasNonAscii(read.keys[0]!);
     }
     facts.mixedScript = mixed;
+    facts.nonAscii = nonAscii;
   }
   return facts;
 }
@@ -379,8 +386,9 @@ export function createHoldAdmission(
         v: 1,
         kind: 'call',
         status: 'pending',
-        principalKey: call.principal.budgetKey,
-        userKey: call.principal.userKey,
+        // Keyed digests, never the raw keys (R1-B-6 for call holds; R1-C-4).
+        principalKey: principalDigest(ring, call.principal),
+        userKey: personDigest(ring, call.principal.userKey),
         tool: call.tool,
         contentHash,
         planId,
@@ -398,6 +406,7 @@ export function createHoldAdmission(
         sealedId,
         dedupeKey,
         sealKeyId: seals.keyId,
+        sealKeyCheck: seals.checkValue,
         resultSeals: seals.remaining,
       };
       if (

@@ -16,16 +16,20 @@ import { MCPackEngine } from '../src/core.js';
 import { createGate, OPERATION_META_KEY } from '../src/gate.js';
 import type { GateHandlerContext } from '../src/backend.js';
 import { PLAN_HINT_TEXTS, GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
-import { createQuotas, OPERATION_RETENTION_MS, QUOTA_TEXTS, UNCERTAIN_RETENTION_MS } from '../src/pipeline/reserve.js';
-import type { OperationRecord } from '../src/pipeline/reserve.js';
+import { createQuotas, groupWindowCharges, OPERATION_RETENTION_MS, QUOTA_TEXTS, UNCERTAIN_RETENTION_MS, windowChargesOf } from '../src/pipeline/reserve.js';
+import type { OperationRecord, WindowCharge } from '../src/pipeline/reserve.js';
 import { addTo, bucketOf, bucketWidth, capHasRoom, EMPTY_WINDOW, prune, rollingCapsFor, sumWindow } from '../src/pipeline/rolling.js';
+import type { WindowRecord } from '../src/pipeline/rolling.js';
 import { createPipeline } from '../src/pipeline/stages.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
 import { createHoldStore } from '../src/holds/hold-store.js';
 import { snapshotRoleConfig } from '../src/roles.js';
+import { MAX_ROLLING_CAPS_PER_TOOL, MAX_TARGET_ELEMENTS } from '../src/rulebook/target.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
-import { createMemoryStateStore } from '../src/state/memory-store.js';
+import { PERSISTED_LIMITS } from '../src/contracts.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import type { KeyedDigest } from '../src/crypto/digest.js';
 import type { EvidenceRecord } from '../src/state/store.js';
 import { quotaFixture, testRing, textOf } from './support/counting-upstream.js';
 import type { QuotaFixture } from './support/counting-upstream.js';
@@ -261,7 +265,7 @@ describe('reservations', () => {
     // Plan B has room (600 of 600), but the person's rolling cap (1000 a day) does not.
     const refused = await f.call(ALICE, 'delete_rows', { table: 'logs', limit: 600, plan_handle: b });
     expect(refused).toMatchObject({ stage: 6, rulesFired: ['quota.rolling_cap'] });
-    expect(plain(textOf(refused))).toBe(OVER);
+    expect(plain(textOf(refused))).toBe(GENERIC_REFUSAL_TEXT);
     // A second OAuth client of the same person shares the cap.
     expect((await f.call(ALICE_2, 'delete_rows', { table: 'logs', limit: 600, plan_handle: c })).rulesFired).toEqual(['quota.rolling_cap']);
     // Within the cap still runs; another person has their own.
@@ -707,7 +711,7 @@ describe('review round 1 (R1-B)', () => {
   it('R1-B-1: a negative measure cannot reset the cumulative approval threshold', async () => {
     const f = reviewFixture();
     const outcomes: string[] = [];
-    for (const amount of [4500, -4500, 4500]) outcomes.push((await f.call(ALICE, 'refund', { invoice_id: 'INV-1', amount })).outcome);
+    for (const amount of [4500, -4500, 4500]) outcomes.push((await f.call(ALICE, 'refund', { invoice_id: 'inv-1', amount })).outcome);
     expect(outcomes).toEqual(['allow', 'deny', 'hold']);
     expect(f.upstream.effects).toHaveLength(1);
   });
@@ -1047,5 +1051,164 @@ describe('review round 1 (R1-B): edges', () => {
     held.go();
     expect(textOf(await retry)).toBe('ran retry_job {"job":"b"}');
     expect(g.upstream.received).toHaveLength(2);
+  });
+});
+
+// ─── Review round 1, batch C (R1-C) ─────────────────────────────────────────────
+
+/** A tool name of the largest persisted size (`toolNameBytes`). */
+const WIDE = `notify_${'a'.repeat(PERSISTED_LIMITS.toolNameBytes - 'notify_'.length)}`;
+const MAX = Number.MAX_SAFE_INTEGER;
+const WIDE_SCHEMA: StrictSchema = {
+  type: 'object',
+  properties: { to: { type: 'array', items: { type: 'string', maxLength: 16 } }, amount: { type: 'integer', minimum: 0 } },
+  required: ['to', 'amount'],
+};
+/**
+ * The largest operation record a rule can make (R1-C-10): a plan, a threshold
+ * window per target, and every rolling cap allowed, each of its own width.
+ */
+const worstRulebook = (extra: { readonly handlerTimeoutMs?: number } = {}): Rulebook => ({
+  version: 1,
+  tools: {
+    [WIDE]: {
+      needsPlan: true,
+      effect: 'notify',
+      measure: { arg: '/amount', unit: 'units' },
+      target: { arg: '/to', each: true, canonicalise: [], pattern: '^t-[0-9]{1,4}$' },
+      // An 11-digit width that still leaves a 13-digit bucket start.
+      hold: { approvalThreshold: MAX, windowSeconds: 99_999_999_999, approverRole: 'lead' },
+      ...extra,
+    },
+  },
+  planApproverRole: 'lead',
+  planCaps: { '*': { tools: { [WIDE]: { calls: 5, measure: MAX } }, maxExpiresInSeconds: 3600 } },
+  rollingCaps: Array.from({ length: MAX_ROLLING_CAPS_PER_TOOL }, (_, j) => ({
+    id: `cap-${j}`, tools: [WIDE], windowSeconds: 86_400 + j, calls: 1_000, measure: MAX,
+  })),
+});
+const recipients = (n: number): string[] => Array.from({ length: n }, (_, i) => `t-${i}`);
+const all = (n: number, value: number): number[] => Array.from({ length: n }, () => value);
+const worstFixture = (extra?: { readonly handlerTimeoutMs?: number }): QuotaFixture =>
+  quotaFixture({ schemas: { [WIDE]: WIDE_SCHEMA }, rulebook: worstRulebook(extra) });
+
+describe('review round 1 (R1-C)', () => {
+  it('R1-C-10: at MAX_TARGET_ELEMENTS the worst-case each call is reserved through the gate and its operation record fits; one more element is refused', async () => {
+    // The longest key ID (32 characters) for every keyed digest in the record.
+    const active = Object.freeze({ ...testRing().active, id: 'k'.repeat(32) });
+    const ring = Object.freeze({ active, retired: Object.freeze([]), byId: (id: string) => (id === active.id ? active : undefined) });
+    const ran: number[] = [];
+    const { backend, toolDefinitions } = createBuildBackend([
+      {
+        name: WIDE,
+        inputSchema: WIDE_SCHEMA as BuildToolDefinition['inputSchema'],
+        handler: (args: Record<string, unknown>) => (ran.push((args.to as unknown[]).length), 'sent'),
+      },
+    ]);
+    const names = [WIDE];
+    const roles = snapshotRoleConfig({ agent: { tools: names }, lead: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+    const rb = normaliseRulebook(worstRulebook(), { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    engines.push(engine);
+    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.UTC(2026, 11, 7, 12), monotonic: () => 0 }) });
+    const gate = createGate({
+      engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
+      serverInfo: { name: 'worst-case', version: '0.0.0' },
+      schemas: new Map([[WIDE, WIDE_SCHEMA]]), rulebook: rb, policyHash: policyHash(rb), store, contentKey: () => ring, holdSweepMs: 0,
+    });
+    const signal = new AbortController().signal;
+    const plan = JSON.parse(textOf(await gate.callTool(ALICE, 'declare_intent', { goal: 'notify', tools: [WIDE] }, signal))) as Record<string, string>;
+    expect(plan.status).toBe('approved');
+    const call = (n: number) => gate.callTool(ALICE, WIDE, { to: recipients(n), amount: MAX, plan_handle: plan.plan_handle }, signal);
+    const ops = async (): Promise<[string, OperationRecord][]> => {
+      const out: [string, OperationRecord][] = [];
+      for await (const [key, entry] of store.scan('op/')) out.push([key, entry.value as OperationRecord]);
+      return out;
+    };
+
+    expect(textOf(await call(MAX_TARGET_ELEMENTS))).toBe('sent');
+    const [[opKey, op]] = (await ops()) as [[string, OperationRecord]];
+    expect(Buffer.byteLength(JSON.stringify([opKey, op]), 'utf8')).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
+    // One window group for the targets and one per rolling cap; one charge per key, each key once.
+    expect(op.charges.windows).toHaveLength(1 + MAX_ROLLING_CAPS_PER_TOOL);
+    const charges = windowChargesOf(op.charges.windows);
+    expect(charges).toHaveLength(MAX_TARGET_ELEMENTS + MAX_ROLLING_CAPS_PER_TOOL);
+    expect(new Set(charges.map((c) => c.key)).size).toBe(charges.length);
+    expect(charges.every((c) => c.key.includes(`:${active.id}:`) && c.measure === MAX && c.calls === 1)).toBe(true);
+    // One more element is refused before anything is read or reserved.
+    expect(plain(textOf(await call(MAX_TARGET_ELEMENTS + 1)))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(ran).toEqual([MAX_TARGET_ELEMENTS]);
+    expect(await ops()).toHaveLength(1);
+    gate.destroy();
+  });
+
+  it('R1-C-10: one element over the cap is a stage-5 refusal (target.too_many); at the cap the worst-case call is reserved at stage 9', async () => {
+    const f = worstFixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: [WIDE] });
+    const over = await f.call(ALICE, WIDE, { to: recipients(MAX_TARGET_ELEMENTS + 1), amount: MAX, plan_handle: handle });
+    expect(over).toMatchObject({ stage: 5, outcome: 'deny', rulesFired: ['target.too_many'] });
+    expect(await f.call(ALICE, WIDE, { to: recipients(MAX_TARGET_ELEMENTS), amount: MAX, plan_handle: handle })).toMatchObject({ stage: 9, outcome: 'allow' });
+    expect(f.upstream.effects).toHaveLength(1);
+  });
+
+  it('R1-C-10: the bound: the largest record any rule makes fits at MAX_TARGET_ELEMENTS and not one target more; the grouping is lossless', () => {
+    const id = 'k'.repeat(32);
+    const key = (prefix: string, i: number): string => `${prefix}hmac-sha384:${id}:${i.toString(16).padStart(96, 'f')}`;
+    const tool = 't'.repeat(PERSISTED_LIMITS.toolNameBytes);
+    const chargesFor = (targets: number): WindowCharge[] => [
+      ...Array.from({ length: targets }, (_, i) => ({ key: key('usage/', i), start: MAX, windowSeconds: MAX, calls: 1, measure: MAX })),
+      // Every rolling cap in a group of its own (its own width).
+      ...Array.from({ length: MAX_ROLLING_CAPS_PER_TOOL }, (_, j) => ({ key: key('rolling/', j), start: MAX, windowSeconds: MAX - 1 - j, calls: 1, measure: MAX })),
+    ];
+    const size = (targets: number): number => {
+      const op: OperationRecord = {
+        v: 1, status: 'uncertain', tool, argHash: key('', 1_000_000) as KeyedDigest, decisionId: `dec_${'A'.repeat(22)}`, planId: `plan_${'A'.repeat(22)}`,
+        policyHash: `sha384:${'A'.repeat(64)}`, attempt: MAX, notAfter: MAX, reservedAt: MAX, keepUntil: MAX,
+        charges: { plan: { key: key('plan/', 2_000_000), tool, measure: MAX }, windows: groupWindowCharges(chargesFor(targets)) },
+        result: null,
+      };
+      return Buffer.byteLength(JSON.stringify([key('op/', 3_000_000), op]), 'utf8');
+    };
+    expect(size(MAX_TARGET_ELEMENTS)).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
+    expect(size(MAX_TARGET_ELEMENTS + 1)).toBeGreaterThan(PERSISTED_LIMITS.recordBytes);
+    expect(MAX_TARGET_ELEMENTS).toBeGreaterThanOrEqual(128);
+    // Lossless: the same charges come back, one per key, whatever the keys look like.
+    const mixed: WindowCharge[] = [
+      ...chargesFor(2),
+      { key: 'plain-key', start: 1, windowSeconds: 60, calls: 1, measure: 0 },
+      { key: key('usage/', 99), start: MAX, windowSeconds: MAX, calls: 1, measure: MAX },
+    ];
+    const groups = groupWindowCharges(mixed);
+    expect(groups.map((g) => g.keys.length)).toEqual([3, ...all(MAX_ROLLING_CAPS_PER_TOOL, 1), 1]);
+    const byKey = (list: WindowCharge[]): WindowCharge[] => [...list].sort((a, b) => a.key.localeCompare(b.key));
+    expect(byKey(windowChargesOf(groups))).toEqual(byKey(mixed));
+  });
+
+  it('R1-C-10: an operator release takes back every window of a many-target operation, and a late success charges them all again', async () => {
+    const f = worstFixture({ handlerTimeoutMs: 5 });
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: [WIDE] });
+    const measures = async (prefix: string): Promise<number[]> => {
+      const out: number[] = [];
+      for await (const [, entry] of f.memory.scan(prefix)) {
+        const window = entry.value as WindowRecord;
+        out.push(sumWindow(window, f.now(), window.windowSeconds!).measure);
+      }
+      return out;
+    };
+    f.upstream.hang();
+    const uncertain = await f.call(ALICE, WIDE, { to: recipients(MAX_TARGET_ELEMENTS), amount: 7, plan_handle: handle }, { operationId: 'op-many' });
+    expect(plain(textOf(uncertain))).toBe(QUOTA_TEXTS.uncertain);
+    expect(await measures('usage/')).toEqual(all(MAX_TARGET_ELEMENTS, 7));
+    expect(await measures('rolling/')).toEqual(all(MAX_ROLLING_CAPS_PER_TOOL, 7));
+    expect(await f.quotas.release({ principal: ALICE, operationId: 'op-many', operator: 'ops-1' })).toBe(true);
+    expect(await measures('usage/')).toEqual(all(MAX_TARGET_ELEMENTS, 0));
+    expect(await measures('rolling/')).toEqual(all(MAX_ROLLING_CAPS_PER_TOOL, 0));
+    expect((await planOf(f))[0]!.used[WIDE]).toEqual({ calls: 0, measure: 0 });
+    f.upstream.release();
+    await quiesce();
+    expect((await opsOf(f))[0]!.status).toBe('completed');
+    expect(await measures('usage/')).toEqual(all(MAX_TARGET_ELEMENTS, 7));
+    expect(await measures('rolling/')).toEqual(all(MAX_ROLLING_CAPS_PER_TOOL, 7));
+    expect((await planOf(f))[0]!.used[WIDE]).toEqual({ calls: 1, measure: 7 });
   });
 });

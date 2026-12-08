@@ -114,6 +114,59 @@ export interface WindowCharge {
 }
 
 /**
+ * Window charges as an operation record stores them (R1-C-10): the windows
+ * charged in one bucket of one width with one charge, whose keys share
+ * `prefix`, each key once. A key is `prefix` plus an entry of `keys`; for a
+ * keyed-digest key the prefix ends at its last `:`, so only the digest's hex
+ * is repeated. So an `each` call with many targets fits its record.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface WindowChargeGroup {
+  readonly start: number;
+  readonly windowSeconds: number;
+  readonly calls: number;
+  readonly measure: number;
+  readonly prefix: string;
+  readonly keys: readonly string[];
+}
+
+/**
+ * Group window charges for an operation record: one group per bucket, width,
+ * charge and key prefix, in the order each group is first seen.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function groupWindowCharges(charges: readonly WindowCharge[]): WindowChargeGroup[] {
+  const groups = new Map<string, { start: number; windowSeconds: number; calls: number; measure: number; prefix: string; keys: string[] }>();
+  for (const { key, start, windowSeconds, calls, measure } of charges) {
+    const cut = key.lastIndexOf(':') + 1;
+    const prefix = key.slice(0, cut);
+    const id = JSON.stringify([start, windowSeconds, calls, measure, prefix]);
+    let group = groups.get(id);
+    if (group === undefined) {
+      group = { start, windowSeconds, calls, measure, prefix, keys: [] };
+      groups.set(id, group);
+    }
+    group.keys.push(key.slice(cut));
+  }
+  return [...groups.values()];
+}
+
+/**
+ * The window charges an operation record's groups stand for, one per key,
+ * group by group. Each window is charged or released on its own, so their
+ * order doesn't matter.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function windowChargesOf(groups: readonly WindowChargeGroup[]): WindowCharge[] {
+  return groups.flatMap(({ start, windowSeconds, calls, measure, prefix, keys }) =>
+    keys.map((rest) => ({ key: `${prefix}${rest}`, start, windowSeconds, calls, measure })),
+  );
+}
+
+/**
  * A stored operation (`op/<keyed digest>`).
  *
  * @since v2.0 (Phase 18)
@@ -135,7 +188,8 @@ export interface OperationRecord {
   readonly keepUntil: number;
   readonly charges: {
     readonly plan: { readonly key: string; readonly tool: string; readonly measure: number } | null;
-    readonly windows: readonly WindowCharge[];
+    /** Grouped: {@link windowChargesOf} gives one charge per window (R1-C-10). */
+    readonly windows: readonly WindowChargeGroup[];
   };
   /**
    * The tool's result as canonical JSON sealed under the request key, kept
@@ -446,7 +500,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           }
         }
         // Only the windows the operation was charged to, in the buckets it was charged in (SP-3).
-        for (const charge of got.value.charges.windows) {
+        for (const charge of windowChargesOf(got.value.charges.windows)) {
           const found = await store.get<WindowRecord>(charge.key, { fresh: true });
           if (found === undefined && mode === 'release') continue;
           const window = addTo(
@@ -619,7 +673,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       notAfter: notAfter ?? null,
       reservedAt: call.now,
       keepUntil: call.now + UNCERTAIN_RETENTION_MS,
-      charges: { plan: planCharge, windows },
+      charges: { plan: planCharge, windows: groupWindowCharges(windows) },
       result: null,
     };
     put[opKey] = op;

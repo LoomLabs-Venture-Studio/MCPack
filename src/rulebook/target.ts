@@ -170,13 +170,34 @@ export type TargetRefusal =
   | 'too_long';
 
 /**
+ * Most rolling caps that may name one tool (R1-C-10). Each can add a window
+ * group of its own to the tool's operation record, so
+ * {@link MAX_TARGET_ELEMENTS} is computed with this many; validation refuses
+ * a rulebook with more.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const MAX_ROLLING_CAPS_PER_TOOL = 8;
+
+/**
  * Most elements of an `each` target (R1-A-5): every element is canonicalised
  * and pattern-checked at stage 5, then keyed and read once per window, so a
  * larger array is refused at stage 5 before any of that.
  *
+ * It is also the largest count whose operation record fits at stage 9, for
+ * any rule (R1-C-10). The record (`[key, record]` as JSON, at most
+ * `PERSISTED_LIMITS.recordBytes`, 16,384 bytes) is largest for a tool with a
+ * plan, an `approvalThreshold` (one window per target) and
+ * {@link MAX_ROLLING_CAPS_PER_TOOL} rolling caps of different widths, a
+ * 128-byte name (`toolNameBytes`), 32-character key IDs and 16-digit numbers:
+ * 1,119 bytes without windows, 267 for the first target's window group, 99 for
+ * each further target (one digest's hex) and 270 for each rolling cap's group.
+ * 1,119 + 267 + 99 × 129 + 270 × 8 = 16,317 bytes at 130 targets; 131 would
+ * take 16,416.
+ *
  * @since v2.0 (Phase 18)
  */
-export const MAX_TARGET_ELEMENTS = 256;
+export const MAX_TARGET_ELEMENTS = 130;
 
 /**
  * A canonical target: one key per target (one per element for `each`). A
@@ -197,7 +218,12 @@ function scalarText(value: unknown): string | undefined {
   return undefined;
 }
 
-/** Canonicalise one single-part value: steps, then capture, then the full-match pattern. */
+/**
+ * Canonicalise one single-part value: steps, then capture, then the pattern.
+ * Both capture and pattern must match the whole canonical value (R1-A-4): a
+ * capture that searched would take `example.com` out of
+ * `x1@outside.net, x2@example.com`.
+ */
 function canonicalPart(
   value: unknown,
   steps: readonly CanonicaliseStep[],
@@ -209,7 +235,7 @@ function canonicalPart(
   let canonical = applySteps(text, steps);
   if (tooLongForRegex(canonical)) return 'too_long';
   if (capture !== undefined) {
-    const m = compileRegex(capture).exec(canonical);
+    const m = compileRegex(capture, true).exec(canonical);
     if (m === null || m[1] === undefined) return 'no_capture';
     canonical = m[1];
   }
@@ -220,9 +246,9 @@ function canonicalPart(
  * The canonical target of a value (ADR-003 §3a, D-18-35): `value` is the
  * argument's value for a single target (an array for `each`), or the list of
  * part values for a composite target (as a plan's `targets` carry it). Steps
- * run in the fixed order, then capture, then the pattern must match in full.
- * An `each` value must be a non-empty array (R1-A-13) of at most
- * {@link MAX_TARGET_ELEMENTS} elements (R1-A-5).
+ * run in the fixed order, then capture, then the pattern; capture and pattern
+ * both match in full. An `each` value must be a non-empty array (R1-A-13) of
+ * at most {@link MAX_TARGET_ELEMENTS} elements (R1-A-5).
  *
  * @since v2.0 (Phase 18)
  */
@@ -272,6 +298,69 @@ export function targetOfCall(target: NormalisedTarget, args: unknown): TargetRes
     return canonicaliseTarget(target, values);
   }
   return canonicaliseTarget(target, resolvePointer(args, target.arg as string));
+}
+
+// ─── Variants (D-18-38) ─────────────────────────────────────────────────────────
+
+/**
+ * What {@link forwardTarget} decided: the arguments to use from stage 5 on
+ * (the canonical target values in place of the ones sent, with
+ * `onVariant: 'forward'`), or a refusal.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type VariantResult = { readonly ok: true; readonly args: Record<string, unknown> } | { readonly ok: false };
+
+/** A copy of `node` with the value at `tokens` replaced; objects keep a null prototype. */
+function withValueAt(node: unknown, tokens: readonly string[], value: unknown): unknown {
+  if (tokens.length === 0) return value;
+  const [head, ...rest] = tokens as [string, ...string[]];
+  if (Array.isArray(node)) {
+    const copy = node.slice();
+    copy[Number(head)] = withValueAt(node[Number(head)], rest, value);
+    return copy;
+  }
+  const copy: Record<string, unknown> = Object.assign(Object.create(null) as Record<string, unknown>, node);
+  copy[head] = withValueAt((node as Record<string, unknown>)[head], rest, value);
+  return copy;
+}
+
+/**
+ * Compare each target value as sent with its canonical form: the target's
+ * steps only, on the whole value, before any capture (D-18-38). Equal: the
+ * arguments are used as they are. Different: the generic refusal, or with
+ * `onVariant: 'forward'` the canonical value replaces the one sent, so the
+ * tool acts on exactly what the plan, the windows and the conditions saw. A
+ * number whose canonical text differs from its text is refused either way.
+ * A missing or non-scalar value is left for {@link targetOfCall} to refuse.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function forwardTarget(target: NormalisedTarget, args: Record<string, unknown>): VariantResult {
+  let out: Record<string, unknown> = args;
+  for (const pointer of targetPointers(target)) {
+    const value = resolvePointer(out, pointer);
+    // A non-array, empty or over-long each value is left for targetOfCall to refuse, before any canonicalising (R1-A-5).
+    if (target.each && (!Array.isArray(value) || value.length === 0 || value.length > MAX_TARGET_ELEMENTS)) continue;
+    const elements: readonly unknown[] = target.each ? (value as readonly unknown[]) : [value];
+    let changed = false;
+    let numberVariant = false;
+    const canonical = elements.map((element) => {
+      if (typeof element === 'number') {
+        numberVariant ||= applySteps(String(element), target.canonicalise) !== String(element);
+        return element;
+      }
+      if (typeof element !== 'string') return element;
+      const text = applySteps(element, target.canonicalise);
+      changed ||= text !== element;
+      return text;
+    });
+    if (numberVariant) return { ok: false };
+    if (!changed) continue;
+    if (target.onVariant !== 'forward') return { ok: false };
+    out = withValueAt(out, pointerTokens(pointer)!, target.each ? canonical : canonical[0]) as Record<string, unknown>;
+  }
+  return { ok: true, args: out };
 }
 
 // ─── Measures ───────────────────────────────────────────────────────────────────

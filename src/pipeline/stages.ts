@@ -11,9 +11,10 @@
  * 4. static hard rules (`forbiddenFor`) → the generic refusal;
  * 5. arguments: `parseStrict` against the tool's schema, after the reserved
  *    arguments are stripped, and the measure argument present (D-18-34) and
- *    a non-negative safe integer (D-18-39), and the target's pure checks
- *    (shape, at most 256 `each` elements, pattern; R1-A-5) → the generic
- *    refusal;
+ *    a non-negative safe integer (D-18-39), the target sent in its canonical
+ *    spelling (D-18-38; with `onVariant: 'forward'` the canonical value
+ *    replaces it), and the target's pure checks (shape, at most 256 `each`
+ *    elements, pattern; R1-A-5) → the generic refusal;
  * 6. plan checks through {@link PlanLookup} for a tool that needs a plan →
  *    `PLAN_REQUIRED` without a handle, else one of the five fixed hints;
  *    only then is usage read (keyed windows and rolling caps; R1-A-5);
@@ -41,7 +42,7 @@ import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
-import { MISSING, readMeasure, resolvePointer, targetOfCall } from '../rulebook/target.js';
+import { forwardTarget, MISSING, readMeasure, resolvePointer, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { genericRefusal, planHint, planRequired } from './refusals.js';
 import type { PlanHint } from './refusals.js';
@@ -393,13 +394,16 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     // only where the schema says additionalProperties: false) otherwise.
     const parsed = rule === undefined ? parseLoose(schema, stripReserved(raw)) : parseStrict(schema, stripReserved(raw));
     if (!parsed.ok) return refuse(5, [`args.${parsed.reason}`]);
-    const measure = rule === undefined ? 1 : readMeasure(rule, parsed.args);
+    // D-18-38: a target sent in another spelling than its canonical form is refused, or forwarded canonical.
+    const variant = rule?.target === undefined ? { ok: true as const, args: parsed.args } : forwardTarget(rule.target, parsed.args);
+    if (!variant.ok) return refuse(5, ['target.variant']);
+    const measure = rule === undefined ? 1 : readMeasure(rule, variant.args);
     if (measure === undefined) {
       // Absent (D-18-34), or not a non-negative safe integer (D-18-39).
-      const absent = resolvePointer(parsed.args, rule!.measure!.arg) === MISSING;
+      const absent = resolvePointer(variant.args, rule!.measure!.arg) === MISSING;
       return refuse(5, [absent ? 'measure.missing' : 'measure.invalid']);
     }
-    const canonicalArgs = canonicalise(parsed.args);
+    const canonicalArgs = canonicalise(variant.args);
     const args = Object.freeze(JSON.parse(canonicalArgs) as Record<string, unknown>);
     // The target's pure checks (shape, at most 256 elements, pattern; SP-4) stay at stage 5; the
     // keyed usage reads wait until the plan check has passed (R1-A-5).
@@ -442,13 +446,9 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       // Usage, only once the plan check has passed (R1-A-5); a target it refuses is a stage-5 refusal.
       const read = hooks.usage === undefined ? undefined : await hooks.usage(base);
       if (read !== undefined && !read.ok) return refuse(5, [read.rule]);
-      // Check 6: the per-person rolling caps have room.
-      if (read !== undefined && !read.capsHaveRoom) {
-        if (plan !== undefined) {
-          return { stage: 6, outcome: 'deny', rulesFired: ['quota.rolling_cap'], result: planHint('over_limits', decisionId) };
-        }
-        return refuse(9, ['quota.rolling_cap']);
-      }
+      // Check 6: the per-person rolling caps have room. Always the generic refusal: a rolling cap is
+      // secret, and refused probes with different measures would bracket its room for free (D-18-41).
+      if (read !== undefined && !read.capsHaveRoom) return refuse(plan === undefined ? 9 : 6, ['quota.rolling_cap']);
 
       const staged: StagedCall = Object.freeze({
         ...base,

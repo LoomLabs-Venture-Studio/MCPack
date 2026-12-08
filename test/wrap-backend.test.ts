@@ -10,6 +10,11 @@ import {
   createWrapBackend,
 } from '../src/backend.js';
 import { assemble } from '../src/serve.js';
+import type { StrictSchema } from '../src/canonical.js';
+import { MCPackEngine } from '../src/core.js';
+import { createGate, OPERATION_META_KEY } from '../src/gate.js';
+import { snapshotRoleConfig } from '../src/roles.js';
+import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { GateHandlerContext } from '../src/backend.js';
 import type { ToolDefinition } from '../src/types.js';
 import { deepContains, newCanary } from './support/canary.js';
@@ -573,5 +578,78 @@ describe('backends: a result that is not a valid tool result becomes a fixed too
       content: [{ type: 'text', text: 'Tool "create_customer" failed: Unknown error' }],
       isError: true,
     });
+  });
+});
+
+// ─── Review round 1, batch C (R1-C) ────────────────────────────────────────────
+
+describe('review round 1 (R1-C)', () => {
+  it('R1-C-3: wrap mode forwards the idempotency key of an operation MCPack named as _meta, the same on every attempt; no other call carries it', async () => {
+    const IDK = 'mcpack/idempotency-key';
+    const seen: Array<{ tool: string; meta: Record<string, unknown> | undefined; ctxMeta: unknown }> = [];
+    let hangFirst = true;
+    const server = new Server({ name: 'idk', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', () => ({ tools: [tool('pay'), tool('refund')] as never }));
+    server.setRequestHandler('tools/call', (request, handlerCtx) => {
+      seen.push({ tool: request.params.name, meta: request.params._meta as Record<string, unknown> | undefined, ctxMeta: handlerCtx.mcpReq._meta });
+      if (request.params.name === 'pay' && hangFirst) {
+        hangFirst = false;
+        return new Promise<never>(() => undefined);
+      }
+      return { content: [{ type: 'text', text: `${request.params.name} ok` }] };
+    });
+    const { backend, toolDefinitions } = await wrap(server);
+    const names = toolDefinitions.map((t) => t.name);
+    const roles = snapshotRoleConfig({ agent: { tools: names }, lead: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+    const rb = normaliseRulebook(
+      {
+        version: 1,
+        tools: {
+          pay: { needsPlan: false, effect: 'pay', handlerTimeoutMs: 5, sideEffects: 'retryable' },
+          refund: { needsPlan: false, effect: 'refund' },
+        },
+        planApproverRole: 'lead',
+        planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3600 } },
+      },
+      { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined },
+    );
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    closers.push(() => engine.destroy());
+    const gate = createGate({
+      engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
+      serverInfo: { name: 'idk', version: '0.0.0' },
+      schemas: new Map(names.map((n) => [n, { type: 'object', properties: {} } as StrictSchema])), rulebook: rb, policyHash: policyHash(rb),
+    });
+    closers.push(() => gate.destroy());
+    const alice = testPrincipal({ subject: 'person-a' });
+    const signal = new AbortController().signal;
+    const meta = { [OPERATION_META_KEY]: 'op-pay-1' };
+    const text = (result: { content: unknown[] }) => (result.content[0] as { text: string }).text;
+
+    // The first attempt times out (uncertain); the retry of the retryable operation runs again.
+    expect(text(await gate.callTool(alice, 'pay', {}, signal, { meta }))).not.toBe('pay ok');
+    expect(text(await gate.callTool(alice, 'pay', {}, signal, { meta }))).toBe('pay ok');
+    // A call without MCPack's operation ID, and one over the wire whose _meta tries to set the key and the ID.
+    expect(text(await gate.callTool(alice, 'refund', {}, signal))).toBe('refund ok');
+    const [serverEnd, clientEnd] = InMemoryTransport.createLinkedPair();
+    const gateServer = gate.newServer(alice);
+    await gateServer.connect(serverEnd);
+    const client = new Client({ name: 'agent', version: '0.0.0' });
+    await client.connect(clientEnd);
+    closers.push(() => client.close());
+    const forged = { [IDK]: 'mcpack-idk1-forged', [OPERATION_META_KEY]: 'op-pay-1' };
+    expect(text((await client.callTool({ name: 'refund', arguments: {}, _meta: forged })) as { content: unknown[] })).toBe('refund ok');
+    expect(text((await client.callTool({ name: 'call_tool', arguments: { name: 'refund', arguments: {} }, _meta: forged })) as { content: unknown[] })).toBe('refund ok');
+
+    expect(seen.map((s) => s.tool)).toEqual(['pay', 'pay', 'refund', 'refund', 'refund']);
+    const [first, second, ...others] = seen;
+    expect(Object.keys(first!.meta ?? {})).toEqual([IDK]);
+    expect(first!.meta![IDK]).toMatch(/^mcpack-idk1-[A-Za-z0-9_-]{22}$/);
+    expect(first!.ctxMeta).toEqual({ [IDK]: first!.meta![IDK] });
+    expect(second!.meta).toEqual(first!.meta);
+    for (const other of others) {
+      expect(other.meta).toBeUndefined();
+      expect(other.ctxMeta).toBeUndefined();
+    }
   });
 });

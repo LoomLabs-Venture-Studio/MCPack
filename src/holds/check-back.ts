@@ -30,6 +30,7 @@ import type { Principal } from '../contracts.js';
 import { decodeRequestState } from '../crypto/request-state.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { genericRefusal, PLAN_HINT_TEXTS } from '../pipeline/refusals.js';
+import { principalDigest } from '../plans/plan-store.js';
 import type { PlanHint } from '../pipeline/refusals.js';
 import { heldResult } from './admit.js';
 import { matchesContentHash } from './hold-store.js';
@@ -91,11 +92,15 @@ export interface CheckBackInput {
  * @since v2.0 (Phase 18)
  */
 export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Promise<CallToolResult> {
-  /** The hold, if it is this caller's call hold for this tool, with matching arguments. */
-  const own = (input: CheckBackInput, found: ReadHold | undefined, now: number): ReadHold | undefined => {
+  /**
+   * The hold, if it is this caller's call hold for this tool, with matching
+   * arguments. `caller` is the keyed digest of the caller's budget key: the
+   * record keeps only that (R1-C-4).
+   */
+  const own = (input: CheckBackInput, caller: string, found: ReadHold | undefined, now: number): ReadHold | undefined => {
     if (found === undefined) return undefined;
     const { record } = found;
-    if (record.principalKey !== input.principal.budgetKey || record.tool !== input.tool) return undefined;
+    if (record.principalKey !== caller || record.tool !== input.tool) return undefined;
     if (record.tombstoneUntil !== undefined && now >= record.tombstoneUntil) return undefined;
     if (input.canonicalArgs === null) return undefined;
     if (
@@ -110,10 +115,11 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
   return async (input) => {
     const { decisionId } = input;
     const now = holds.now();
-    // One path for every ID: the keyed digest and the reads, whatever it looks like.
+    // One path for every ID: the keyed digests and the reads, whatever it looks like.
     const id = typeof input.holdId === 'string' ? input.holdId : '';
-    let hold = own(input, await holds.read(id), now);
-    if (hold === undefined) hold = own(input, await holds.read(id, { fresh: true }), now);
+    const caller = principalDigest(holds.contentKey(), input.principal);
+    let hold = own(input, caller, await holds.read(id), now);
+    if (hold === undefined) hold = own(input, caller, await holds.read(id, { fresh: true }), now);
     if (hold === undefined) return genericRefusal(decisionId);
 
     const { record } = hold;

@@ -17,6 +17,7 @@ import { assertNoReservedArguments } from '../src/gate.js';
 import { NO_PLANS, NO_RULEBOOK_POLICY_HASH, createPipeline, parseLoose } from '../src/pipeline/stages.js';
 import type { PipelineHooks, PipelineOutcome, PlanLookup, StagedCall } from '../src/pipeline/stages.js';
 import { GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
+import { MAX_TARGET_ELEMENTS } from '../src/rulebook/target.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { ToolDefinition } from '../src/types.js';
@@ -392,15 +393,15 @@ describe('review round 1 (R1-A): stages', () => {
     expect(f.upstream.effects).toEqual([]);
   });
 
-  it('R1-A-5: an each target of more than 256 elements is refused at stage 5, before any plan check or usage read (review PoC)', async () => {
+  it('R1-A-5: an each target of more than MAX_TARGET_ELEMENTS elements is refused at stage 5, before any plan check or usage read (review PoC)', async () => {
     const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
     // The review's call: 200,000 unique elements and no plan took ~1.3 s of event-loop time before PLAN_REQUIRED.
     const huge = Array.from({ length: 200_000 }, (_, i) => i.toString(26).replace(/[0-9]/g, (d) => 'qrstuvwxyz'[Number(d)]!));
     expect(await f.call(PERSON, 'send', { to: huge })).toMatchObject({ stage: 5, outcome: 'deny', rulesFired: ['target.too_many'] });
     const handle = (await f.declare(PERSON, { goal: 'g', tools: ['send'] })).plan_handle as string;
     const names = (n: number): string[] => Array.from({ length: n }, (_, i) => 'a'.repeat(1 + (i % 7)) + String.fromCharCode(97 + Math.floor(i / 7) % 26).repeat(1 + Math.floor(i / 182)));
-    expect(await f.call(PERSON, 'send', { to: names(257), plan_handle: handle })).toMatchObject({ stage: 5, rulesFired: ['target.too_many'] });
-    expect(await f.call(PERSON, 'send', { to: names(256), plan_handle: handle })).toMatchObject({ stage: 9, outcome: 'allow' });
+    expect(await f.call(PERSON, 'send', { to: names(MAX_TARGET_ELEMENTS + 1), plan_handle: handle })).toMatchObject({ stage: 5, rulesFired: ['target.too_many'] });
+    expect(await f.call(PERSON, 'send', { to: names(MAX_TARGET_ELEMENTS), plan_handle: handle })).toMatchObject({ stage: 9, outcome: 'allow' });
     expect(f.upstream.effects).toHaveLength(1);
   });
 
@@ -477,6 +478,28 @@ describe('review round 1 (R1-A): stages', () => {
     await expect(createPipeline(config)(input)).rejects.toThrow('MCPack: the decision pipeline has no clock');
   });
 
+  it('R1-A-7: a rolling-cap refusal is always the generic refusal, so probes with different measures cannot bracket the cap (D-18-41)', async () => {
+    const rows: StrictSchema = { type: 'object', properties: { rows: { type: 'integer', minimum: 0 } }, required: ['rows'] };
+    const f = quotaFixture({
+      schemas: { export_rows: rows },
+      rulebook: {
+        version: 1,
+        tools: { export_rows: { needsPlan: true, effect: 'export', measure: { arg: '/rows', unit: 'rows' } } },
+        planApproverRole: 'lead',
+        planCaps: { '*': { tools: { export_rows: { calls: 50, measure: 10_000 } }, maxExpiresInSeconds: 3600 } },
+        rollingCaps: [{ id: 'rows.daily', tools: ['export_rows'], windowSeconds: 86_400, measure: 100 }],
+      },
+    });
+    const handle = (await f.declare(PERSON, { goal: 'g', tools: ['export_rows'], limits: { export_rows: { max_calls: 50, max_measure: 1000 } } })).plan_handle as string;
+    expect((await f.call(PERSON, 'export_rows', { rows: 80, plan_handle: handle })).outcome).toBe('allow');
+    // The plan has room (920 more); the person's rolling cap (100 a day) has 20.
+    for (const rows of [900, 30, 21]) {
+      const r = await f.call(PERSON, 'export_rows', { rows, plan_handle: handle });
+      expect([rows, r.stage, r.rulesFired, textOf(r).replace(DECISION, '')]).toEqual([rows, 6, ['quota.rolling_cap'], GENERIC_REFUSAL_TEXT]);
+    }
+    expect((await f.call(PERSON, 'export_rows', { rows: 20, plan_handle: handle })).outcome).toBe('allow');
+  });
+
   it('R1-A-13: an empty each-target array is refused at stage 5, so it cannot pass a plan that names targets (review B PoC)', async () => {
     const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
     const handle = (await f.declare(PERSON, { goal: 'g', tools: ['send'], targets: { send: ['ops'] } })).plan_handle as string;
@@ -485,6 +508,39 @@ describe('review round 1 (R1-A): stages', () => {
     expect(textOf(empty).replace(DECISION, '')).toBe(GENERIC_REFUSAL_TEXT);
     expect(f.upstream.effects).toEqual([]);
     expect((await f.call(PERSON, 'send', { to: ['ops'], plan_handle: handle })).outcome).toBe('allow');
+  });
+
+  it('R1-A-3: a target sent in another spelling is refused by default; with onVariant forward the tool gets the canonical value (review M2)', async () => {
+    const account = { type: 'object', properties: { account: { type: 'string' }, note: { type: 'string' } }, required: ['account'] } as StrictSchema;
+    const target = { arg: '/account', canonicalise: ['trim', 'casefold'], pattern: '^acct_[a-z0-9]{8,32}$' } as const;
+    const f = quotaFixture({
+      schemas: { charge: account, charge_fwd: account },
+      rulebook: {
+        version: 1,
+        tools: {
+          charge: { needsPlan: true, effect: 'charge', target: { ...target, canonicalise: [...target.canonicalise] } },
+          charge_fwd: { needsPlan: true, effect: 'charge', target: { ...target, canonicalise: [...target.canonicalise], onVariant: 'forward' } },
+        },
+        planApproverRole: 'lead',
+        planCaps: { '*': { tools: { charge: { calls: 10 }, charge_fwd: { calls: 10 } }, maxExpiresInSeconds: 3600 } },
+      },
+    });
+    const plan = await f.declare(PERSON, { goal: 'g', tools: ['charge', 'charge_fwd'], targets: { charge: ['acct_abcdefgh'], charge_fwd: ['acct_abcdefgh'] } });
+    const handle = plan.plan_handle as string;
+    // Before the fix, ACCT_ABCDEFGH passed the plan check and the tool acted on a different (case-sensitive) ID.
+    for (const account of ['ACCT_ABCDEFGH', ' acct_abcdefgh', 'acct_abcdefgh\t']) {
+      const r = await f.call(PERSON, 'charge', { account, plan_handle: handle });
+      expect([account, r.stage, r.rulesFired]).toEqual([account, 5, ['target.variant']]);
+      expect(textOf(r).replace(DECISION, '')).toBe(GENERIC_REFUSAL_TEXT);
+    }
+    expect(f.upstream.effects).toEqual([]);
+    expect((await f.call(PERSON, 'charge', { account: 'acct_abcdefgh', note: ' Kept As Sent ', plan_handle: handle })).outcome).toBe('allow');
+    // forward: the tool receives the canonical value, the one the plan check saw; other arguments are untouched.
+    expect((await f.call(PERSON, 'charge_fwd', { account: ' ACCT_abcdefgh ', note: ' Kept As Sent ', plan_handle: handle })).outcome).toBe('allow');
+    expect(f.upstream.effects.map((e) => e.args)).toEqual([
+      '{"account":"acct_abcdefgh","note":" Kept As Sent "}',
+      '{"account":"acct_abcdefgh","note":" Kept As Sent "}',
+    ]);
   });
 
   it('R1-A-12: strict parsing enforces the string-or-null type of where, so [], 0 and {} are refused at stage 5 (review PoC)', async () => {

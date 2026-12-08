@@ -16,6 +16,9 @@ import type { BuildToolDefinition, GateHandlerContext, ToolBackend } from '../sr
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Principal } from '../src/contracts.js';
 import type { RoleConfig, ToolDefinition } from '../src/types.js';
+import { createPipeline } from '../src/pipeline/stages.js';
+import type { StagedCall } from '../src/pipeline/stages.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import { connectGate, testPrincipal } from './support/gate-harness.js';
 import type { GateClient } from './support/gate-harness.js';
 import { deepContains, newCanary } from './support/canary.js';
@@ -24,6 +27,12 @@ import { deepContains, newCanary } from './support/canary.js';
 vi.mock('../src/index-builder.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/index-builder.js')>();
   return { ...actual, buildIndex: vi.fn(actual.buildIndex) };
+});
+
+// R1-C-7 reads the configuration the gate gives the real pipeline.
+vi.mock('../src/pipeline/stages.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/pipeline/stages.js')>();
+  return { ...actual, createPipeline: vi.fn(actual.createPipeline) };
 });
 
 // ─── Test Helpers ──────────────────────────────────────────────────────────────
@@ -746,5 +755,38 @@ describe('build backend: a thrown value whose message cannot be read gives Unkno
     const once = Object.defineProperty({}, 'message', { get: () => (++reads === 1 ? 'first read' : 'second read') });
     expect(toolFailure('t', once)).toEqual({ content: [{ type: 'text', text: 'Tool "t" failed: first read' }], isError: true });
     expect(reads).toBe(1);
+  });
+});
+
+// ─── Review round 1, batch C (R1-C) ─────────────────────────────────────────────
+
+describe('review round 1 (R1-C)', () => {
+  it('R1-C-7: the gate hands its clock to the pipeline as config.now, so every stage reads the gate clock', async () => {
+    let wall = Date.UTC(2026, 11, 7, 12);
+    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => wall, monotonic: () => 0 }) });
+    const built = createBuildBackend([makeTool('list_payments', 'List all payments for a customer', [])]);
+    const names = built.toolDefinitions.map((t) => t.name);
+    const roles = snapshotRoleConfig(ROLES, names, { mode: 'enforce', allowAll: false });
+    const engine = new MCPackEngine(built.toolDefinitions, { roles });
+    engines.push(engine);
+    const seen: number[] = [];
+    vi.mocked(createPipeline).mockClear();
+    const gate = createGate({
+      engine, roles, roleOf: ROLE_OF, backend: built.backend, toolNames: new Set(names),
+      serverInfo: { name: 'gate-clock', version: '0.0.0' },
+      schemas: new Map(built.toolDefinitions.map((t) => [t.name, t.inputSchema])),
+      store,
+      hooks: { reserve: (call: StagedCall) => (seen.push(call.now), true) },
+    });
+    expect(createPipeline).toHaveBeenCalledTimes(1);
+    const config = vi.mocked(createPipeline).mock.calls[0]![0];
+    expect(typeof config.now).toBe('function');
+    expect(config.now!()).toBe(wall);
+    wall += 5_000;
+    expect(config.now!()).toBe(wall);
+    // A call reads that clock, never the wall clock of the process.
+    await gate.callTool(BOB, 'list_payments', {}, signal());
+    expect(seen).toEqual([wall]);
+    gate.destroy();
   });
 });

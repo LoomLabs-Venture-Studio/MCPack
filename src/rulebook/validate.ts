@@ -18,7 +18,7 @@ import type { GateMode } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 import type { RoleConfig, ToolDefinition } from '../types.js';
-import { compileRegex, groupCount, orderSteps, pointerTokens, toPointer } from './target.js';
+import { compileRegex, groupCount, MAX_ROLLING_CAPS_PER_TOOL, orderSteps, pointerTokens, toPointer } from './target.js';
 import { CANONICALISE_ORDER, DEFAULT_ADMISSION } from './types.js';
 import type {
   AdmissionLimits,
@@ -51,6 +51,7 @@ export const MAX_CONDITIONS = 16;
 const OPS: readonly ConditionOp[] = ['gt', 'lt', 'eq', 'in', 'notIn', 'matches', 'notMatches', 'exists', 'notExists'];
 const OF = ['value', 'length', 'bytes'] as const;
 const SIDE_EFFECTS = ['none', 'retryable', 'once'] as const;
+const ON_VARIANT = ['refuse', 'forward'] as const;
 const ADMISSION_KEYS = ['openPlans', 'pendingHolds', 'perMinute', 'burst', 'deploymentWide'] as const;
 
 /** A JSON Schema node, as far as validation reads one. */
@@ -425,9 +426,10 @@ const TOOL_KEYS = [
 ];
 
 function readTarget(raw: unknown, path: string, def: ToolDefinition): NormalisedTarget {
-  const t = readObject(raw, path, ['arg', 'each', 'canonicalise', 'capture', 'pattern', 'sensitive']);
+  const t = readObject(raw, path, ['arg', 'each', 'canonicalise', 'capture', 'pattern', 'sensitive', 'onVariant']);
   const canonicalise = Object.freeze(readSteps(t.canonicalise, `${path}.canonicalise`));
   const sensitive = t.sensitive === undefined ? false : readBoolean(t.sensitive, `${path}.sensitive`);
+  const onVariant = t.onVariant === undefined ? 'refuse' : readEnum(t.onVariant, `${path}.onVariant`, ON_VARIANT);
   const each = t.each === undefined ? false : readBoolean(t.each, `${path}.each`);
   const scalar = (node: SchemaNode, at: string, pointer: string): void => {
     if (hasType(node, 'string', 'number', 'integer') === false) {
@@ -462,6 +464,7 @@ function readTarget(raw: unknown, path: string, def: ToolDefinition): Normalised
       canonicalise,
       pattern: Object.freeze(patterns.map((p, i) => compiles(p, `${path}.pattern[${i}]`))),
       sensitive,
+      onVariant,
     });
   }
 
@@ -480,7 +483,7 @@ function readTarget(raw: unknown, path: string, def: ToolDefinition): Normalised
     const groups = groupCount(capture);
     if (groups !== 1) fail(`${path}.capture`, `must have exactly one group, but it has ${groups}.`);
   }
-  return rec<NormalisedTarget>({ arg: pointer, each, canonicalise, capture, pattern, sensitive });
+  return rec<NormalisedTarget>({ arg: pointer, each, canonicalise, capture, pattern, sensitive, onVariant });
 }
 
 function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinition, ctx: Ctx): NormalisedToolRule {
@@ -610,6 +613,13 @@ function readPlanCaps(
     if (t.measure !== undefined && rule.measure === undefined) {
       fail(`${tpath}.measure`, `is set, but tool ${q(tool)} has no measure.`);
     }
+    // R1-B-9: a missing measure cap means "always held", never an unlimited measure; say so at load (R1-C-9).
+    if (t.measure === undefined && rule.measure !== undefined) {
+      ctx.warn(
+        `MCPack: ${tpath} has no measure, but tool ${q(tool)} has one; ` +
+          'every plan naming it under this table is always held for approval (plan.no_measure_cap).',
+      );
+    }
     capTools[tool] = rec({
       calls: readInt(t.calls, `${tpath}.calls`),
       measure: t.measure === undefined ? undefined : readInt(t.measure, `${tpath}.measure`),
@@ -618,7 +628,10 @@ function readPlanCaps(
   return rec<NormalisedPlanCaps>({
     tools: Object.freeze(capTools),
     maxExpiresInSeconds: readInt(c.maxExpiresInSeconds, `${path}.maxExpiresInSeconds`, 1),
-    aboveCapPerDay: c.aboveCapPerDay === undefined ? 3 : readInt(c.aboveCapPerDay, `${path}.aboveCapPerDay`),
+    // A role table that omits it stays unset, so limitsFor falls back to '*' (R1-B-8, R1-C-2); '*' itself
+    // defaults to 3, so writing that default explicitly leaves the policy hash unchanged.
+    aboveCapPerDay:
+      c.aboveCapPerDay !== undefined ? readInt(c.aboveCapPerDay, `${path}.aboveCapPerDay`) : role === '*' ? 3 : undefined,
     planApproverRole:
       c.planApproverRole === undefined ? undefined : readRole(c.planApproverRole, `${path}.planApproverRole`, ctx),
   });
@@ -631,6 +644,8 @@ function readRollingCaps(
   ctx: Ctx,
 ): RollingCap[] {
   const seen = new Set<string>();
+  // Each cap naming a tool adds a window to its operation record, which must fit (R1-C-10).
+  const perTool = new Map<string, number>();
   return readList(raw, path).map((item, i) => {
     const cpath = `${path}[${i}]`;
     const c = readObject(item, cpath, ['id', 'tools', 'windowSeconds', 'calls', 'measure', 'roles']);
@@ -646,6 +661,11 @@ function readRollingCaps(
         fail(tpath, `names ${q(tool as string)}, which has no entry in config.rulebook.tools.`);
       }
       if (capTools.indexOf(tool) !== j) fail(tpath, `repeats ${q(tool as string)}.`);
+      const count = (perTool.get(tool as string) ?? 0) + 1;
+      if (count > MAX_ROLLING_CAPS_PER_TOOL) {
+        fail(tpath, `names ${q(tool as string)} in a rolling cap again; at most ${MAX_ROLLING_CAPS_PER_TOOL} rolling caps may name one tool.`);
+      }
+      perTool.set(tool as string, count);
     });
     const measure = c.measure === undefined ? undefined : readInt(c.measure, `${cpath}.measure`);
     if (measure !== undefined) {

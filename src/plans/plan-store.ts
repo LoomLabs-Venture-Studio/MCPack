@@ -130,16 +130,6 @@ export interface RequestedLimits {
 }
 
 /**
- * A failed plan check, which the plan store marks `generic` when the
- * exceeded limit was cap-derived: the agent didn't request it, so stage 6
- * answers the generic refusal instead of the over-limits hint (D-18-41;
- * R1-A-7). Declared here until `PlanCheck` carries the field itself.
- *
- * @since v2.0 (Phase 18)
- */
-export type PlanStoreCheck = PlanCheck | (Extract<PlanCheck, { readonly ok: false }> & { readonly generic?: true });
-
-/**
  * A stored plan hold, status `pending` until 18-11's approval path.
  *
  * @since v2.0 (Phase 18)
@@ -203,7 +193,8 @@ export interface PlanStoreOptions {
 
 /** @since v2.0 (Phase 18) */
 export interface PlanStore extends PlanLookup {
-  check(query: PlanQuery): Promise<PlanStoreCheck>;
+  /** Stage 6's checks; a failure over a cap-derived limit carries `generic: true` (D-18-41). */
+  check(query: PlanQuery): Promise<PlanCheck>;
   declare(input: {
     readonly decisionId: string;
     readonly principal: Principal;
@@ -335,7 +326,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
   // ─── Stage 6 (checks 1 to 5) ─────────────────────────────────────────────────
 
-  const check = async (query: PlanQuery): Promise<PlanStoreCheck> => {
+  const check = async (query: PlanQuery): Promise<PlanCheck> => {
     // One path for every handle: the keyed hashes and one read, whatever the
     // handle looks like; "not found" and "another principal's" refuse alike.
     const ring = opts.contentKey();

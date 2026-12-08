@@ -10,13 +10,23 @@ import type { MCPackHandlerContext, ToolDefinition } from './types.js';
 
 /**
  * What a tool handler receives besides its arguments: the public
- * {@link MCPackHandlerContext}. Exactly these four keys: no token, no
- * `AuthInfo`, no transport session ID and no request `_meta` (D-17-19,
- * threat TM-02). The gate builds and freezes it.
+ * {@link MCPackHandlerContext}. Four keys, plus `idempotencyKey` on an
+ * operation MCPack named: no token, no `AuthInfo`, no transport session ID
+ * and no request `_meta` (D-17-19, threat TM-02). The gate builds and
+ * freezes it.
  *
  * @since v2.0 (Phase 17)
  */
 export type GateHandlerContext = MCPackHandlerContext;
+
+/**
+ * The `_meta` key under which wrap mode sends an operation's idempotency key
+ * to the wrapped server (ADR-003 §5.4). Only MCPack sets it: the gate never
+ * forwards the caller's `_meta` (RA-11).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const IDEMPOTENCY_META_KEY = 'mcpack/idempotency-key';
 
 /**
  * Where the gate sends a call it has allowed. Build mode dispatches to the
@@ -421,8 +431,11 @@ async function listAllTools(inner: Client): Promise<ToolDefinition[]> {
  *    is ignored: the snapshot never changes, and the gate refuses any name
  *    outside it (D-17-36).
  * 4. Forward an allowed call as `callTool({ name, arguments })` with a
- *    structured clone of the arguments and nothing else: no `_meta`, no auth
- *    info, no token (D-17-19). The inner client carries no authorization.
+ *    structured clone of the arguments and nothing of the caller: no caller
+ *    `_meta`, no auth info, no token (D-17-19). The inner client carries no
+ *    authorization. The one `_meta` key it may carry is MCPack's own: the
+ *    context's `idempotencyKey`, on an operation MCPack named, as
+ *    {@link IDEMPOTENCY_META_KEY} (ADR-003 §5.4); any other call has no `_meta`.
  *    The request carries the gate's abort signal, so a caller's cancellation
  *    reaches the wrapped handler, and {@link WRAP_CALL_TIMEOUT_MS}, so
  *    MCPack adds no timeout of its own (QA W7-M1).
@@ -478,9 +491,14 @@ export async function createWrapBackend(
     const backend: ToolBackend = {
       async call(name, args, ctx) {
         let result: unknown;
+        const key = ctx.idempotencyKey;
         try {
           result = await inner.callTool(
-            { name, arguments: structuredClone(args) },
+            {
+              name,
+              arguments: structuredClone(args),
+              ...(typeof key === 'string' ? { _meta: { [IDEMPOTENCY_META_KEY]: key } } : {}),
+            },
             { signal: ctx.signal, timeout: WRAP_CALL_TIMEOUT_MS },
           );
         } catch (error: unknown) {

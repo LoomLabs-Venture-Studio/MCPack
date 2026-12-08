@@ -12,13 +12,13 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
-import { createGate } from '../src/gate.js';
+import { createGate, OPERATION_META_KEY } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { Principal } from '../src/contracts.js';
 import { open, sealAd, SealCounter, SealLimitError } from '../src/crypto/seal.js';
-import type { Decision } from '../src/engine/risk-engine.js';
-import { admitCallHold, createHoldAdmission, heldText, holdFacts } from '../src/holds/admit.js';
+import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
+import { admitCallHold, createHoldAdmission, DEFAULT_HOLD_TTL_MS, heldText, holdFacts } from '../src/holds/admit.js';
 import { createCheckBack } from '../src/holds/check-back.js';
 import {
   callerKeysOf,
@@ -34,7 +34,9 @@ import {
 } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, HoldStore, HoldStoreOptions, StoredRequest } from '../src/holds/hold-store.js';
 import { EMPTY_DEPLOYMENT, EMPTY_USER, pruneDeployment } from '../src/plans/admission.js';
+import { personDigest, principalDigest } from '../src/plans/plan-store.js';
 import { GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
+import { OPERATION_RETENTION_MS } from '../src/pipeline/reserve.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { snapshotRoleConfig } from '../src/roles.js';
@@ -44,6 +46,7 @@ import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import { quotaFixture, testRing, textOf } from './support/counting-upstream.js';
 import type { QuotaFixture } from './support/counting-upstream.js';
+import { deepContains } from './support/canary.js';
 import { testPrincipal } from './support/gate-harness.js';
 
 const ALICE = testPrincipal({ subject: 'person-a', clientId: 'oauth-a1' });
@@ -84,7 +87,7 @@ const RULEBOOK: Rulebook = {
     push: {
       needsPlan: true,
       effect: 'git push',
-      target: { arg: ['/repo', '/branch'], canonicalise: ['trim', 'casefold'], pattern: ['^[a-z0-9._-]+/[a-z0-9._-]+$', '^[a-z0-9._/-]+$'] },
+      target: { arg: ['/repo', '/branch'], canonicalise: ['trim', 'casefold'], pattern: ['^[a-z0-9._-]+/[a-z0-9._-]+$', '^[a-z0-9._/-]+$'], onVariant: 'forward' },
       hold: {
         when: [
           { id: 'push.force', arg: '/force', op: 'eq', value: true },
@@ -110,7 +113,7 @@ const RULEBOOK: Rulebook = {
       needsPlan: true,
       effect: 'send email',
       measure: { arg: '/to', of: 'length', unit: 'recipients' },
-      target: { arg: '/to', each: true, canonicalise: ['trim', 'nfkc', 'casefold'], capture: '@([a-z0-9.-]+)$', pattern: '^[a-z0-9.-]{1,253}$' },
+      target: { arg: '/to', each: true, canonicalise: ['trim', 'nfkc', 'casefold'], capture: '[a-z0-9._%+-]*@([a-z0-9.-]+)', pattern: '^[a-z0-9.-]{1,253}$', onVariant: 'forward' },
       hold: { approvalThreshold: 50, when: [{ id: 'email.external', arg: '/to', op: 'notMatches', value: '@example\\.com$' }], approverRole: 'lead' },
     },
     write_file: {
@@ -239,6 +242,7 @@ describe('hold admission (stage 8)', () => {
       'target.repo': 'org/app',
       'target.branch': 'feature',
       mixedScript: false,
+      nonAscii: false,
       cumulative: 1,
     });
     const events = keys.filter((k) => k.startsWith('outbox/')).map((k) => batch.put[k] as HoldEvent);
@@ -381,7 +385,7 @@ describe('hold admission (stage 8)', () => {
     const ok = await f.call(ALICE, 'delete_path', { path: '/workspace/a‮b/pаth', recursive: true, plan_handle: plan });
     const [[, record]] = await callHolds(f);
     expect(heldOf(ok.result).status).toBe('held');
-    expect(record.facts).toEqual({ effect: 'delete files', target: '/workspace/a\\u{202e}b/pаth', mixedScript: true, cumulative: 1 });
+    expect(record.facts).toEqual({ effect: 'delete files', target: '/workspace/a\\u{202e}b/pаth', mixedScript: true, nonAscii: true, cumulative: 1 });
   });
 
   it('per-element facts for an each target, with the measure and its unit and the cumulative usage', async () => {
@@ -398,6 +402,7 @@ describe('hold admission (stage 8)', () => {
       'target.0': 'other.org',
       'target.1': 'example.com',
       mixedScript: false,
+      nonAscii: false,
     });
   });
 
@@ -433,6 +438,25 @@ describe('hold admission (stage 8)', () => {
     expect((await f.holdStore.read(held.hold_id!))!.record).toMatchObject({ approverRole: 'lead', planId: null, expiresAt: f.now() + 86_400_000 });
     // A tool with no rulebook entry: no facts beyond what the call has.
     expect(holdFacts(undefined, call)).toEqual({});
+  });
+
+  it('R1-A-11: a target written wholly in another script is not mixed-script, but the nonAscii fact flags it for the approver', () => {
+    const rule = normaliseRulebook(
+      {
+        version: 1,
+        tools: { pay: { needsPlan: false, effect: 'pay', target: { arg: '/to', canonicalise: [], pattern: '^.+$' }, hold: { when: [{ id: 'x', arg: '/to', op: 'exists' }], approverRole: 'lead' } } },
+        planApproverRole: 'lead',
+        planCaps: {},
+      },
+      { tools: [{ name: 'pay', inputSchema: { type: 'object', properties: { to: { type: 'string', maxLength: 64 } }, required: ['to'] } }], roles: { lead: { tools: '*' } }, mode: 'enforce', keys: true, warn: () => undefined },
+    ).tools.pay!;
+    const facts = (to: string) => holdFacts(rule, Object.freeze({
+      decisionId: 'dec_AAAAAAAAAAAAAAAAAAAAAA', principal: ALICE, role: 'agent', tool: 'pay', args: { to }, canonicalArgs: JSON.stringify({ to }),
+      measure: 1, plan: undefined, now: 0, operationId: 'op',
+    }) as StagedCall);
+    // Looks like "payee", every letter Cyrillic.
+    expect(facts('\u0440\u0430\u0443\u0435\u0435')).toMatchObject({ mixedScript: false, nonAscii: true });
+    expect(facts('payee')).toMatchObject({ mixedScript: false, nonAscii: false });
   });
 
   it('admission: the pending-hold limit per person refuses the next hold with the generic refusal; another person is unaffected', async () => {
@@ -662,7 +686,9 @@ describe('holds through the gate, and the hold sweep', () => {
   });
 
   /** A real gate over a memory store with a rulebook (or none); fake timers must already be on. */
-  const gateFixture = (input: { rulebook?: boolean; holdSweepMs?: number; wrap?: (store: MemoryStateStore) => StateStore } = {}) => {
+  const gateFixture = (
+    input: { rulebook?: boolean; riskEngine?: RiskEngine; holdSweepMs?: number; wrap?: (store: MemoryStateStore) => StateStore } = {},
+  ) => {
     const effects: string[] = [];
     const { backend, toolDefinitions } = createBuildBackend([
       {
@@ -694,6 +720,7 @@ describe('holds through the gate, and the hold sweep', () => {
       serverInfo: { name: 'hold-test', version: '0.0.0' },
       schemas: new Map([['push', SCHEMAS.push!]]),
       ...(input.rulebook === false ? {} : { rulebook: rb, policyHash: policyHash(rb) }),
+      ...(input.riskEngine === undefined ? {} : { riskEngine: input.riskEngine }),
       store: input.wrap === undefined ? memory : input.wrap(memory),
       contentKey: () => content,
       requestKey: () => testRingFixed,
@@ -830,11 +857,88 @@ describe('holds through the gate, and the hold sweep', () => {
     expect(gateFixture({ holdSweepMs: 0 }).timersStarted).toBe(0);
   });
 
+  it('R1-C-6: with a risk engine and no rulebook the sweep runs too; holdMetrics reports the operations and windows it deleted', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+    const allow: RiskEngine = {
+      name: 'allow', version: '1',
+      evaluateCall: (ctx) => ({ outcome: 'allow', decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'allow', version: '1' }, scores: {}, rulesFired: [] }),
+    };
+    const g = gateFixture({ rulebook: false, riskEngine: allow });
+    expect(g.timersStarted).toBe(1);
+    // An operation MCPack named keeps its record for a reconcile; a spent usage window waits for the sweep.
+    const meta = { [OPERATION_META_KEY]: 'op-sweep' };
+    expect(textOf(await g.gate.callTool(ALICE, 'push', { ...PUSH, force: false }, new AbortController().signal, { meta }))).toBe('pushed');
+    expect(await g.records('op/')).toHaveLength(1);
+    expect((await g.memory.commit({ expect: { 'usage/spent': 0 }, put: { 'usage/spent': { v: 1, buckets: [], windowSeconds: 60 } } })).ok).toBe(true);
+    await g.tick();
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 1, operations: 0, windows: 1, errors: 0 });
+    expect(await g.records('usage/')).toHaveLength(0);
+    // Past the operation's retention, the next sweep deletes its record.
+    vi.setSystemTime(Date.now() + OPERATION_RETENTION_MS);
+    await g.tick();
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 2, operations: 1, windows: 1, errors: 0 });
+    expect(await g.records('op/')).toHaveLength(0);
+    // Neither a rulebook nor a risk engine: still no timer.
+    expect(gateFixture({ rulebook: false }).timersStarted).toBe(0);
+  });
+
   it('R1-B-7: a hold store built without a clock reads the wall clock', () => {
     const holdStore = createHoldStore({ store: createMemoryStateStore(), contentKey: () => testRing(), requestKey: () => testRing() });
     const before = Date.now();
     const now = holdStore.now();
     expect(now).toBeGreaterThanOrEqual(before);
     expect(now).toBeLessThanOrEqual(Date.now());
+  });
+});
+
+// ─── Review round 1, batch C (R1-C) ─────────────────────────────────────────────
+
+describe('review round 1 (R1-C)', () => {
+  it('R1-C-4: a call hold stores keyed digests of the caller\'s keys, never the raw budgetKey or userKey; the check-back compares digests', async () => {
+    const f = holdFixture();
+    const plan = await f.plan(ALICE, ['push']);
+    const held = heldOf((await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan })).result);
+    const [[, record]] = await callHolds(f);
+    const ring = f.holdStore.contentKey();
+    expect(record.principalKey).toBe(principalDigest(ring, ALICE));
+    expect(record.userKey).toBe(personDigest(ring, ALICE.userKey));
+    // No stored hold record (call or plan hold) carries either raw key, anywhere in it.
+    const holds = await f.records('hold/');
+    expect(holds.length).toBeGreaterThanOrEqual(1);
+    for (const [, value] of holds) {
+      for (const raw of [ALICE.budgetKey, ALICE.userKey]) expect(deepContains(value, raw)).toBeUndefined();
+    }
+    // The check-back finds the caller's own hold by its digest; another principal's check-back gets the unknown-hold answer.
+    expect(heldOf((await f.call(ALICE, 'push', { hold_id: held.hold_id })).result)).toMatchObject({ status: 'held', hold_id: held.hold_id });
+    expect(plain(textOf(await f.call(BOB, 'push', { hold_id: held.hold_id })))).toBe(GENERIC_REFUSAL_TEXT);
+    // The expiry evidence names the same keyed digest as every other record of this principal.
+    f.advance(DEFAULT_HOLD_TTL_MS + 1);
+    expect((await f.holdStore.sweep()).expired).toBe(1);
+    expect((await evidenceOf(f, 'expired')).map((e) => e.principalKey)).toEqual([principalDigest(ring, ALICE)]);
+  });
+
+  it('R1-C-5: a result sealed after the request key changed its bytes under the same key ID takes a fresh seal, not a carried one', async () => {
+    let ring = testRing();
+    const f = holdFixture({ store: { requestKey: () => ring } });
+    const plan = await f.plan(ALICE, ['push']);
+    const id = heldOf((await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan })).result).hold_id!;
+    const hold = (await f.holdStore.read(id))!;
+    // The record names the request key by ID and by check value.
+    expect(hold.record.sealKeyId).toBe(ring.active.id);
+    expect(hold.record.sealKeyCheck).toBe(ring.active.checkValue);
+    await f.memory.commit({ expect: { [hold.key]: hold.version }, put: { [hold.key]: { ...hold.record, status: 'executing' } } });
+    const before = ring.active;
+    // Other bytes under the same key ID.
+    const changed = testRing().active;
+    expect(changed.id).toBe(before.id);
+    expect(changed.checkValue).not.toBe(before.checkValue);
+    ring = Object.freeze({ active: changed, retired: Object.freeze([]), byId: (k: string) => (k === changed.id ? changed : undefined) });
+    const result = { content: [{ type: 'text' as const, text: 'ok' }] };
+    expect(await f.holdStore.recordResult({ holdId: id, result, status: 'completed', decisionId: 'dec_x' })).toBe(true);
+    // The seal came from a reservation under the new bytes' counter; the carried seals stay unused.
+    expect((await f.memory.get<number>(sealCounterKey(changed)))?.value).toBe(4096);
+    const after = (await f.holdStore.read(id))!;
+    expect(after.record.resultSeals).toBe(hold.record.resultSeals);
+    expect(await f.holdStore.readResult(id, after)).toEqual(result);
   });
 });

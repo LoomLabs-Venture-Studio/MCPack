@@ -110,12 +110,23 @@ export interface TargetRule {
   readonly each?: boolean;
   /** Steps always run in the fixed order trim, nfkc, casefold, digitsOnly, stripLeadingZeros, posixPath, whatever the listed order. Per part for a composite. */
   readonly canonicalise: readonly CanonicaliseStep[];
-  /** Regex with exactly one group, applied after canonicalise (not with a composite). */
+  /**
+   * Regex with exactly one group, applied after canonicalise (not with a composite). Like `pattern`, it must
+   * match the whole canonical value (R1-A-4), e.g. `[a-z0-9._%+-]*@([a-z0-9.-]+)` for an email's domain
+   * (which also accepts a plan target written `@example.com`).
+   */
   readonly capture?: string;
   /** Full match; a list (one per part) exactly when arg is a list. A canonical value over 4 KiB (UTF-8) is refused (R1-A-6). */
   readonly pattern: string | readonly string[];
   /** Plans naming this tool must name targets. */
   readonly sensitive?: boolean;
+  /**
+   * When a target value as sent differs from its canonical form (D-18-38): 'refuse' (the default) gives the
+   * generic refusal; 'forward' sends the canonical value to the tool instead (for example emails, paths).
+   * With `capture`, the comparison is on the whole value before capture. A number whose canonical text
+   * differs from its text is refused either way.
+   */
+  readonly onVariant?: 'refuse' | 'forward';
 }
 
 /**
@@ -197,6 +208,7 @@ export interface NormalisedTarget {
   readonly capture?: string;
   readonly pattern: string | readonly string[];
   readonly sensitive: boolean;
+  readonly onVariant: 'refuse' | 'forward';
 }
 
 export interface NormalisedToolRule {
@@ -221,7 +233,8 @@ export interface NormalisedToolRule {
 export interface NormalisedPlanCaps {
   readonly tools: Readonly<Record<string, { readonly calls: number; readonly measure?: number }>>;
   readonly maxExpiresInSeconds: number;
-  readonly aboveCapPerDay: number;
+  /** `'*'`: default 3. A role table that leaves it out has none, and `limitsFor` takes `'*'`'s, else 3 (R1-B-8). */
+  readonly aboveCapPerDay?: number;
   readonly planApproverRole?: string;
 }
 
