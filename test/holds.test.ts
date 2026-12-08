@@ -613,23 +613,23 @@ describe('results and retention', () => {
     expect(await f.holdStore.recordResult({ holdId: done, result: { content: [{ type: 'text', text: 'r' }] }, status: 'completed', decisionId: 'dec_x' })).toBe(true);
     // A second result for the same hold is refused: it is no longer executing.
     expect(await f.holdStore.recordResult({ holdId: done, result: { content: [] }, status: 'failed', decisionId: 'dec_y' })).toBe(false);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 0, uncertain: 0, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 0 });
 
     f.advance(60_001);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 1, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 1, uncertain: 0, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 0 });
     const expired = (await f.holdStore.read(pending))!;
     expect(expired.record.status).toBe('expired');
     expect(await f.memory.get(expired.record.dedupeKey)).toBeUndefined();
     expect((await evidenceOf(f, 'expired')).length).toBe(1);
 
     f.advance(24 * 3600 * 1000);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 1, tombstones: 0, operations: 0, windows: 0, errors: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 0, uncertain: 0, results: 1, tombstones: 0, operations: 0, windows: 0, errors: 0 });
     const doneHold = (await f.holdStore.read(done))!;
     expect(await f.memory.get(resultKeyOf(doneHold.key))).toBeUndefined();
-    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 0, uncertain: 0, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 0 });
 
     f.advance(3600 * 1000);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 2, operations: 0, windows: 0, errors: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 0, uncertain: 0, results: 0, tombstones: 2, operations: 0, windows: 0, errors: 0 });
     expect(await callHolds(f)).toHaveLength(0);
   });
 
@@ -641,7 +641,7 @@ describe('results and retention', () => {
     const h = (await f.holdStore.read(broken))!;
     await f.memory.commit({ expect: { [h.key]: h.version }, put: { [h.key]: { ...h.record, sealedId: 'aes256gcm:test:AAAA' } } });
     f.advance(60_001);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 1, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 1 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 1, uncertain: 0, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 1 });
     expect((await f.holdStore.read(fine))!.record.status).toBe('expired');
     expect((await f.holdStore.read(broken))!.record.status).toBe('pending');
   });

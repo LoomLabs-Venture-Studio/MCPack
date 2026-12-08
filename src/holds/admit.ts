@@ -39,13 +39,18 @@
  * with the fixed `HELD:` text. Expiry: the server's hold lifetime (default
  * 24 h), never later than the plan's expiry.
  *
+ * The hold's statement digest is computed here, once, from the record, the
+ * salted request and requester digests and the plan's scope
+ * (`src/approvals/statement.ts`, 18-11), and persisted on the hold; rule AR
+ * checks every decision against it.
+ *
  * @since v2.0 (Phase 18)
  */
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { DEFAULT_APPROVER_RESOURCE, holdStatement, jsonDigest, statementDigestOf } from '../approvals/statement.js';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
-import type { Principal } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { seal, sealAd, SealLimitError } from '../crypto/seal.js';
 import { escapeForDisplay, hasNonAscii, isMixedScript } from '../display.js';
@@ -54,7 +59,13 @@ import type { AdmissionLimits } from '../rulebook/types.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { limitsFor, pruneDeployment, EMPTY_DEPLOYMENT, EMPTY_USER } from '../plans/admission.js';
 import type { DeploymentAdmission, UserAdmission } from '../plans/admission.js';
-import { DEPLOYMENT_ADMISSION_KEY as DEPLOYMENT_KEY, personDigest, principalDigest, userAdmissionKeyOf } from '../plans/plan-store.js';
+import {
+  DEPLOYMENT_ADMISSION_KEY as DEPLOYMENT_KEY,
+  personDigest,
+  principalDigest,
+  requesterOf,
+  userAdmissionKeyOf,
+} from '../plans/plan-store.js';
 import { genericRefusal } from '../pipeline/refusals.js';
 import type { StagedCall } from '../pipeline/stages.js';
 import { targetOfCall, pointerTokens } from '../rulebook/target.js';
@@ -112,11 +123,12 @@ export interface HoldAdmissionOptions {
   readonly policyHash: Digest;
   /** Hold lifetime (default 24 h). */
   readonly holdTtlMs?: number;
+  /** The approver API's resource identifier, which hold statements name (default {@link DEFAULT_APPROVER_RESOURCE}). */
+  readonly approverResource?: string;
 }
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
 const bytesOf = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
-const sha384 = (value: unknown): Digest => `sha384:${createHash('sha384').update(canonicalise(value)).digest('hex')}`;
 
 /** The mandatory facts of a held call (ADR-004 decision 10), or undefined when the target can't be read. */
 export function holdFacts(rule: NormalisedToolRule | undefined, call: StagedCall): Record<string, string | number | boolean> | undefined {
@@ -203,7 +215,11 @@ function worstAuthorized(call: StagedCall, facts: Record<string, unknown>, polic
   });
 }
 
-/** The hold record at its largest: the maximum execution history (ADR-003 §5.10). */
+/**
+ * The hold record at its largest: the maximum execution history, each with
+ * its operation key (ADR-003 §5.10), a recorded decision, and every final
+ * field.
+ */
 function worstHold(record: CallHoldRecord): CallHoldRecord {
   return {
     ...record,
@@ -217,8 +233,12 @@ function worstHold(record: CallHoldRecord): CallHoldRecord {
       outcome: 'settled_not_done' as const,
       errorClass: 'handler_timeout' as const,
       finishedAt: Number.MAX_SAFE_INTEGER,
+      opKey: `op/${MAX_KEYED}`,
     })),
+    decided: { decision: 'approve', approverKey: MAX_KEYED, approverRole: 'r'.repeat(PERSISTED_LIMITS.roleBytes), at: Number.MAX_SAFE_INTEGER },
+    deadLetterUntil: Number.MAX_SAFE_INTEGER,
     refusal: 'request_unreadable',
+    genericAnswer: true,
     finishedAt: Number.MAX_SAFE_INTEGER,
     resultUntil: Number.MAX_SAFE_INTEGER,
     tombstoneUntil: Number.MAX_SAFE_INTEGER,
@@ -273,6 +293,7 @@ export function createHoldAdmission(
   const { rulebook, policyHash } = opts;
   const { store } = holds;
   const ttl = opts.holdTtlMs ?? DEFAULT_HOLD_TTL_MS;
+  const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
   const ruleOf = (tool: string): NormalisedToolRule | undefined =>
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
 
@@ -373,15 +394,33 @@ export function createHoldAdmission(
         principal: call.principal,
         role: call.role ?? null,
         planId,
+        planHandle: planId === null ? null : (call.planHandle ?? null),
         policyHash,
         idempotencyKey: `mcpack-idk2-${randomBytes(16).toString('base64url')}`,
         requestSalt,
-        requestDigest: sha384({ salt: requestSalt, request }),
+        requestDigest: jsonDigest({ salt: requestSalt, request }),
         requesterSalt,
-        requesterDigest: sha384({ salt: requesterSalt, requester }),
+        requesterDigest: jsonDigest({ salt: requesterSalt, requester }),
       };
       const sealedRequest = seal(requestRing, utf8(JSON.stringify(stored)), sealAd('request', holdId, contentHash), seals);
       const sealedId = seal(requestRing, utf8(holdId), sealAd('request', `id:${holdKey}`, contentHash), seals);
+      const tenant = call.principal.tenant;
+      const statementDigest = statementDigestOf(
+        holdStatement({
+          resource,
+          holdId,
+          hold: {
+            kind: 'call', tool: call.tool, contentHash, planId, policyHash, approverRole,
+            ...(tenant === undefined ? {} : { tenant }), facts, createdAt: now, expiresAt,
+          },
+          requestDigest: stored.requestDigest,
+          requesterDigest: stored.requesterDigest,
+          planScope:
+            call.plan === undefined
+              ? null
+              : { tools: call.plan.tools, limits: call.plan.limits, targets: call.plan.targets, expiresAt: call.plan.expiresAt },
+        }),
+      );
       const record: CallHoldRecord = {
         v: 1,
         kind: 'call',
@@ -402,6 +441,7 @@ export function createHoldAdmission(
         createdAt: now,
         expiresAt,
         facts,
+        statementDigest,
         executions: [],
         sealedId,
         dedupeKey,
@@ -476,16 +516,5 @@ export function createHoldAdmission(
       return deny(call, committed.conflict === 'record_too_large' ? 'record_too_large' : 'hold.store_refused', facts);
     }
     return deny(call, 'hold.store_contention', facts);
-  };
-}
-
-/** Who asked, as verified (ADR-004 `Requester`). */
-function requesterOf(principal: Principal): Record<string, unknown> {
-  return {
-    kind: principal.kind,
-    issuer: principal.issuer,
-    subject: principal.subject,
-    ...(principal.clientId === undefined ? {} : { clientId: principal.clientId }),
-    delegation: principal.delegation,
   };
 }

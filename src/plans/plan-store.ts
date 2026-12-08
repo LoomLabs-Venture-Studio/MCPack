@@ -18,7 +18,12 @@
  *   like a requested one; a plan naming only tools that need no plan gates
  *   nothing, so its expiry isn't judged against any cap.
  * - A plan hold goes to the held tools' own `hold.approverRole`, else the
- *   role's `planApproverRole` override, else the top-level one.
+ *   role's `planApproverRole` override, else the top-level one. A plan whose
+ *   held tools have different approver roles needs an approval from every
+ *   distinct role (D-18-42): the hold record and its events list them all.
+ *   The hold keeps what rule AR needs (the caller's tenant and keyed
+ *   identifiers) and its statement digest; its stored request (the caller
+ *   and the requester salt) is sealed under the request key (ADR-003 §5.3).
  * - Plans and plan holds name their principal and person only by keyed
  *   digests under the content key, never the raw `budgetKey` or `userKey`
  *   (ADR-001 §4.4; L-14).
@@ -30,10 +35,14 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { DEFAULT_APPROVER_RESOURCE, holdStatement, jsonDigest, statementDigestOf } from '../approvals/statement.js';
 import { canonicalise } from '../canonical.js';
 import type { Principal } from '../contracts.js';
 import { keyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
+import type { SealedBlob } from '../crypto/seal.js';
+import { callerKeysOf, requestKeyOf } from '../holds/hold-store.js';
+import type { CallerKeys, RecordedDecision } from '../holds/hold-store.js';
 import { runEngine } from '../engine/risk-engine.js';
 import type { Limits, PlanContext, PlanRequest, PlanView, RiskEngine } from '../engine/risk-engine.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
@@ -131,21 +140,38 @@ export interface RequestedLimits {
 }
 
 /**
- * A stored plan hold, status `pending` until 18-11's approval path.
+ * A stored plan hold. `pending` until every role in `approverRoles` has
+ * approved (then `approved`, and the plan with it) or any of them denies
+ * (`denied`, the plan closed), D-18-42; `expired` when an approval comes after
+ * the plan's own expiry (L-13).
  *
  * @since v2.0 (Phase 18)
  */
 export interface PlanHoldRecord {
   readonly v: 1;
   readonly kind: 'plan';
-  readonly status: 'pending';
+  readonly status: 'pending' | 'approved' | 'denied' | 'expired';
   readonly planKey: string;
+  readonly planId: string;
   /** Keyed digests, as on the plan. */
   readonly principalKey: KeyedDigest;
   readonly userKey: KeyedDigest;
+  /** Always `declare_intent`: what a plan hold's statement and evidence name. */
+  readonly tool: 'declare_intent';
+  /** The keyed hash of the canonical plan request (the statement's `contentHash`). */
+  readonly contentHash: KeyedDigest;
+  readonly policyHash: Digest;
   /** The first held tool's approver role; `approverRoles` lists every distinct one, in request order. */
   readonly approverRole: string;
   readonly approverRoles: readonly string[];
+  /** The caller's canonical tenant, as verified (rule AR rule 2). */
+  readonly tenant?: string;
+  /** Keyed digests of the caller's identifiers (rule AR rule 4). */
+  readonly callerKeys: CallerKeys;
+  /** The digest of the hold's statement, persisted at creation. */
+  readonly statementDigest: Digest;
+  /** One per role that has decided, in decision order (D-18-42). */
+  readonly decisions: readonly RecordedDecision[];
   readonly createdAt: number;
   readonly expiresAt: number;
   /** Until when it counts toward the pending-hold limit (at least 15 minutes). */
@@ -156,6 +182,38 @@ export interface PlanHoldRecord {
     readonly targets: Readonly<Record<string, readonly string[]>>;
     readonly expiresAt: number;
   };
+  readonly finishedAt?: number;
+}
+
+/**
+ * A plan hold's sealed request (ADR-003 §5.3): only the caller as verified,
+ * the caller's role and the requester digest with its salt.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface PlanHoldRequest {
+  readonly v: 1;
+  readonly principal: Principal;
+  readonly role: string | null;
+  readonly requesterSalt: string;
+  readonly requesterDigest: Digest;
+}
+
+/**
+ * A hold event of a plan hold: every role that must approve rides along
+ * (D-18-42; ADR-004 `HoldEvent` change log).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type PlanHoldEvent = HoldEvent & { readonly approverRoles: readonly string[] };
+
+/**
+ * A plan hold's event: the ADR-004 event plus `approverRoles`.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function planHoldEvent(input: Omit<HoldEvent, 'v' | 'seq' | 'kind'>, approverRoles: readonly string[]): PlanHoldEvent {
+  return Object.freeze({ ...buildHoldEvent({ ...input, kind: 'plan' }), approverRoles: Object.freeze([...approverRoles]) });
 }
 
 /**
@@ -190,6 +248,16 @@ export interface PlanStoreOptions {
   readonly unusedBurst?: UnusedBurstSetting | undefined;
   /** Gate time; default `Date.now`. */
   now?(): number;
+  /**
+   * Plan holds (18-11): the approver API's resource, which statements name
+   * (default {@link DEFAULT_APPROVER_RESOURCE}), and the sealing of a plan
+   * hold's stored request. Without `sealRequest` (unit tests), the requester
+   * salt is not kept.
+   */
+  readonly holds?: {
+    readonly resource?: string;
+    sealRequest(holdId: string, contentHash: string, plaintext: Uint8Array): Promise<SealedBlob>;
+  };
 }
 
 /** @since v2.0 (Phase 18) */
@@ -254,7 +322,18 @@ export function holdKeyOf(ring: LoadedKeyRing, holdId: string): string {
  * @since v2.0 (Phase 18)
  */
 export function userAdmissionKeyOf(ring: LoadedKeyRing, userKey: string): string {
-  return `admission/user/${personDigest(ring, userKey)}`;
+  return admissionKeyOfPerson(personDigest(ring, userKey));
+}
+
+/**
+ * The same key from the person's keyed digest, as plans and holds store it,
+ * so an approval can release a hold from the count (D-18-49) without the raw
+ * person key.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function admissionKeyOfPerson(person: KeyedDigest): string {
+  return `admission/user/${person}`;
 }
 
 /**
@@ -605,6 +684,35 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       ...(holdKey === undefined ? {} : { holdKey }),
     };
 
+    // A plan hold's statement and sealed request (18-11): made once, before the batch.
+    let holdParts: { readonly statementDigest: Digest; readonly sealed: SealedBlob | undefined } | undefined;
+    if (holdId !== undefined) {
+      const requesterSalt = randomBytes(16).toString('base64url');
+      const requesterDigest = jsonDigest({ salt: requesterSalt, requester: requesterOf(principal) });
+      const tenant = principal.tenant;
+      const statementDigest = statementDigestOf(
+        holdStatement({
+          resource: opts.holds?.resource ?? DEFAULT_APPROVER_RESOURCE,
+          holdId,
+          hold: {
+            kind: 'plan', tool: 'declare_intent', contentHash: argHash!, planId, policyHash: policy,
+            approverRole: planned.approvers[0]!, approverRoles: planned.approvers,
+            ...(tenant === undefined ? {} : { tenant }), facts: {}, createdAt: now, expiresAt: planned.expiresAt,
+          },
+          requesterDigest,
+          planScope: { tools: plan.tools, limits: plan.limits, targets: plan.targets, expiresAt: plan.expiresAt },
+        }),
+      );
+      const request: PlanHoldRequest = { v: 1, principal, role: role ?? null, requesterSalt, requesterDigest };
+      let sealed: SealedBlob | undefined;
+      try {
+        sealed = await opts.holds?.sealRequest(holdId, argHash!, Buffer.from(JSON.stringify(request), 'utf8'));
+      } catch {
+        return deny(ring, base, 'plan.seal_limit', role);
+      }
+      holdParts = { statementDigest, sealed };
+    }
+
     const userKey = userAdmissionKeyOf(ring, principal.userKey);
     const limits = limitsFor(rulebook, role);
     for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
@@ -652,16 +760,25 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const put: Record<string, unknown> = { [userKey]: result.user, [DEPLOYMENT_KEY]: result.deployment, [planKey]: plan };
       const batchExpect: Record<string, number> = { ...expect, [planKey]: 0 };
       const events: HoldEvent[] = [];
-      if (holdKey !== undefined && holdId !== undefined) {
+      if (holdKey !== undefined && holdId !== undefined && holdParts !== undefined) {
+        const tenant = principal.tenant;
         const hold: PlanHoldRecord = {
           v: 1,
           kind: 'plan',
           status: 'pending',
           planKey,
+          planId,
           principalKey: plan.principalKey,
           userKey: plan.userKey,
+          tool: 'declare_intent',
+          contentHash: argHash!,
+          policyHash: policy,
           approverRole: planned.approvers[0]!,
           approverRoles: [...planned.approvers],
+          ...(tenant === undefined ? {} : { tenant }),
+          callerKeys: callerKeysOf(ring, principal),
+          statementDigest: holdParts.statementDigest,
+          decisions: [],
           createdAt: now,
           expiresAt: planned.expiresAt,
           countsUntil: result.user.holds[result.user.holds.length - 1]!,
@@ -669,16 +786,22 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         };
         put[holdKey] = hold;
         batchExpect[holdKey] = 0;
+        if (holdParts.sealed !== undefined) {
+          put[requestKeyOf(holdKey)] = holdParts.sealed;
+          batchExpect[requestKeyOf(holdKey)] = 0;
+        }
         events.push(
-          buildHoldEvent({
-            eventId: `evt_${randomBytes(16).toString('base64url')}`,
-            type: 'hold.created',
-            holdId,
-            kind: 'plan',
-            status: 'pending',
-            approverRole: hold.approverRole,
-            at: now,
-          }),
+          planHoldEvent(
+            {
+              eventId: `evt_${randomBytes(16).toString('base64url')}`,
+              type: 'hold.created',
+              holdId,
+              status: 'pending',
+              approverRole: hold.approverRole,
+              at: now,
+            },
+            hold.approverRoles,
+          ),
         );
       }
       const record = evidence(ring, {
@@ -712,5 +835,16 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     declare,
     metrics: () =>
       Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld }),
+  };
+}
+
+/** Who asked, as verified (ADR-004 `Requester`); the same shape call holds digest. */
+export function requesterOf(principal: Principal): Record<string, unknown> {
+  return {
+    kind: principal.kind,
+    issuer: principal.issuer,
+    subject: principal.subject,
+    ...(principal.clientId === undefined ? {} : { clientId: principal.clientId }),
+    delegation: principal.delegation,
   };
 }
