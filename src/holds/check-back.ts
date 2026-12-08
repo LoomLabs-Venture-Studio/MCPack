@@ -27,8 +27,6 @@
  */
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import type { Principal } from '../contracts.js';
-import { decodeRequestState } from '../crypto/request-state.js';
-import type { LoadedKeyRing } from '../keys/provider.js';
 import { genericRefusal, PLAN_HINT_TEXTS } from '../pipeline/refusals.js';
 import { principalDigest } from '../plans/plan-store.js';
 import type { PlanHint } from '../pipeline/refusals.js';
@@ -154,23 +152,4 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
         return genericRefusal(decisionId);
     }
   };
-}
-
-/**
- * A retry carrying a `requestState` (the opt-in MRTR form, 18-17) is a
- * check-back and nothing more (ADR-003 §5.9; CB-3, CB-5): the state is
- * decoded under the caller's principal, and anything not issued to this
- * principal gets the unknown-hold answer.
- *
- * @since v2.0 (Phase 18)
- */
-export function checkBackFromRequestState(
-  checkBack: (input: CheckBackInput) => Promise<CallToolResult>,
-  ring: LoadedKeyRing,
-  state: unknown,
-  input: Omit<CheckBackInput, 'holdId'>,
-  options: { readonly now?: number } = {},
-): Promise<CallToolResult> {
-  const holdId = decodeRequestState(ring, state, input.principal, options);
-  return checkBack({ ...input, holdId: holdId ?? '' });
 }
