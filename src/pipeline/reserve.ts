@@ -158,6 +158,12 @@ export interface Quotas {
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
 
+/**
+ * A usable measure: a non-negative safe integer (D-18-39). Stage 5 refuses
+ * any other; the quotas check again, so no usage ever moves the wrong way.
+ */
+const isMeasure = (measure: number): boolean => Number.isSafeInteger(measure) && measure >= 0;
+
 const fixed = (text: string, decisionId: string): CallToolResult => ({
   content: [{ type: 'text', text: `${text} (decision ${decisionId})` }],
   isError: true,
@@ -226,6 +232,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   const usage = async (call: StagedCall): Promise<UsageRead> => {
     const rule = ruleOf(call.tool);
     if (rule === undefined) return { ok: true, view: {}, snapshot: undefined, capsHaveRoom: true };
+    // Refused at stage 5 with the generic refusal, before any usage is read.
+    if (!isMeasure(call.measure)) return { ok: false, rule: 'measure.invalid' };
     const ring = opts.contentKey();
     let targets: readonly string[] | undefined;
     if (rule.target !== undefined) {
@@ -331,9 +339,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           put[charge.key] = addTo(
             found.value,
             charge.start,
-            { calls: -charge.calls, measure: -charge.measure },
+            { calls: charge.calls, measure: charge.measure },
             now,
             charge.windowSeconds,
+            'release',
           );
         }
       }
@@ -418,6 +427,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // A tool without a rulebook entry has nothing to reserve and no handler
     // timeout; only an operation ID MCPack set is recorded, for reconcile.
     if (rule === undefined && call.operationId === call.decisionId) return true;
+    if (!isMeasure(call.measure)) return { kind: 'refused', rule: 'measure.invalid' };
     const snapshot = raw as Snapshot | undefined;
     const ring = snapshot?.ring ?? opts.contentKey();
     const argHash = digest(ring, CALL_ARGS_LABEL, call.canonicalArgs);
@@ -453,7 +463,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     for (const entry of snapshot?.windows ?? []) {
       const start = bucketOf(call.now, entry.windowSeconds);
       expect[entry.key] = entry.version;
-      put[entry.key] = addTo(entry.record, start, { calls: 1, measure: call.measure }, call.now, entry.windowSeconds);
+      put[entry.key] = addTo(entry.record, start, { calls: 1, measure: call.measure }, call.now, entry.windowSeconds, 'charge');
       windows.push({ key: entry.key, start, windowSeconds: entry.windowSeconds, calls: 1, measure: call.measure });
     }
 

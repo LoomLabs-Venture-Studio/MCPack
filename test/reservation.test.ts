@@ -618,16 +618,16 @@ describe('reservation edges', () => {
     expect(bucketWidth(86_400)).toBe(1_350_000);
     const t = 10_000_000;
     const start = bucketOf(t, 3600);
-    let w = addTo(EMPTY_WINDOW, start, { calls: 1, measure: 5 }, t, 3600);
-    w = addTo(w, start, { calls: 1, measure: 2 }, t, 3600);
+    let w = addTo(EMPTY_WINDOW, start, { calls: 1, measure: 5 }, t, 3600, 'charge');
+    w = addTo(w, start, { calls: 1, measure: 2 }, t, 3600, 'charge');
     expect(sumWindow(w, t, 3600)).toEqual({ calls: 2, measure: 7 });
     // A release never goes below zero, and a release into a missing bucket changes nothing.
-    expect(sumWindow(addTo(w, start, { calls: -5, measure: -50 }, t, 3600), t, 3600)).toEqual({ calls: 0, measure: 0 });
-    expect(addTo(w, start - 60_000, { calls: -1, measure: -1 }, t, 3600)).toEqual(w);
+    expect(sumWindow(addTo(w, start, { calls: 5, measure: 50 }, t, 3600, 'release'), t, 3600)).toEqual({ calls: 0, measure: 0 });
+    expect(addTo(w, start - 60_000, { calls: 1, measure: 1 }, t, 3600, 'release')).toEqual(w);
     // A charge into a bucket that already left the window is dropped.
-    expect(addTo(EMPTY_WINDOW, 0, { calls: 1, measure: 1 }, t, 60)).toEqual(EMPTY_WINDOW);
+    expect(addTo(EMPTY_WINDOW, 0, { calls: 1, measure: 1 }, t, 60, 'charge')).toEqual(EMPTY_WINDOW);
     // An earlier bucket sorts first.
-    const two = addTo(w, start - bucketWidth(3600), { calls: 1, measure: 1 }, t, 3600);
+    const two = addTo(w, start - bucketWidth(3600), { calls: 1, measure: 1 }, t, 3600, 'charge');
     expect(two.buckets[0]![0]).toBeLessThan(two.buckets[1]![0]);
     // After the window, the buckets are gone.
     const later = t + 3_600_000 + bucketWidth(3600) * 2;
@@ -639,5 +639,88 @@ describe('reservation edges', () => {
     expect(capHasRoom(cap, { calls: 1, measure: 5 }, 5)).toBe(true);
     expect(capHasRoom(cap, { calls: 2, measure: 0 }, 1)).toBe(false);
     expect(capHasRoom(cap, { calls: 0, measure: 6 }, 5)).toBe(false);
+  });
+});
+
+// ─── Review round 1, batch B (R1-B) ─────────────────────────────────────────────
+
+const REVIEW_SCHEMAS: Record<string, StrictSchema> = {
+  delete_rows: { type: 'object', properties: { table: { type: 'string' }, limit: { type: 'integer' } }, required: ['table', 'limit'] },
+  refund: { type: 'object', properties: { invoice_id: { type: 'string' }, amount: { type: 'integer' } }, required: ['invoice_id', 'amount'] },
+};
+const REVIEW_RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    delete_rows: {
+      needsPlan: true,
+      effect: 'delete rows',
+      measure: { arg: '/limit', unit: 'rows' },
+      target: { arg: '/table', canonicalise: ['trim', 'casefold'], pattern: '^[a-z_][a-z0-9_]{0,62}$' },
+    },
+    refund: {
+      needsPlan: false,
+      effect: 'refund',
+      measure: { arg: '/amount', unit: 'cents' },
+      target: { arg: '/invoice_id', canonicalise: ['trim', 'casefold'], pattern: '^inv-[0-9]+$' },
+      hold: { approvalThreshold: 5000, windowSeconds: 86_400, approverRole: 'lead' },
+    },
+  },
+  planApproverRole: 'lead',
+  planCaps: { '*': { tools: { delete_rows: { calls: 10, measure: 1000 } }, maxExpiresInSeconds: 3600 } },
+  rollingCaps: [{ id: 'rows.daily', tools: ['delete_rows'], windowSeconds: 86_400, measure: 1000 }],
+};
+const reviewFixture = (): QuotaFixture => quotaFixture({ schemas: REVIEW_SCHEMAS, rulebook: REVIEW_RULEBOOK });
+
+describe('review round 1 (R1-B)', () => {
+  it('R1-B-1: a negative measure is refused at stage 5; it never lowers the plan usage or the rolling cap', async () => {
+    const f = reviewFixture();
+    const handle = await handleOf(f, ALICE, { goal: 'x', tools: ['delete_rows'], limits: { delete_rows: { max_measure: 1000 } } });
+    const call = (limit: number) => f.call(ALICE, 'delete_rows', { table: 't', limit, plan_handle: handle });
+    expect((await call(1000)).outcome).toBe('allow');
+    expect((await call(1)).outcome).toBe('deny');
+    const negative = await call(-1000);
+    expect(negative).toMatchObject({ stage: 5, outcome: 'deny' });
+    expect(plain(textOf(negative))).toBe(GENERIC_REFUSAL_TEXT);
+    expect((await call(1000)).outcome).toBe('deny');
+    expect((await planOf(f))[0]!.used.delete_rows).toEqual({ calls: 1, measure: 1000 });
+    expect(f.upstream.effects).toHaveLength(1);
+  });
+
+  it('R1-B-1: a negative measure cannot reset the cumulative approval threshold', async () => {
+    const f = reviewFixture();
+    const outcomes: string[] = [];
+    for (const amount of [4500, -4500, 4500]) outcomes.push((await f.call(ALICE, 'refund', { invoice_id: 'INV-1', amount })).outcome);
+    expect(outcomes).toEqual(['allow', 'deny', 'hold']);
+    expect(f.upstream.effects).toHaveLength(1);
+  });
+
+  it('R1-B-1: the usage and reservation hooks refuse a measure that is not a non-negative safe integer', async () => {
+    const f = reviewFixture();
+    const staged = (measure: number) =>
+      Object.freeze({
+        decisionId: 'dec_r1b1', principal: ALICE, role: 'agent', tool: 'refund',
+        args: Object.freeze({ invoice_id: 'inv-1', amount: measure }), canonicalArgs: JSON.stringify({ amount: measure, invoice_id: 'inv-1' }),
+        measure, plan: undefined, now: f.now(), operationId: 'dec_r1b1',
+      });
+    for (const bad of [-1, 1.5, Number.MAX_SAFE_INTEGER + 2, Number.NaN]) {
+      expect(await f.quotas.hooks.usage(staged(bad))).toEqual({ ok: false, rule: 'measure.invalid' });
+      expect(await f.quotas.hooks.reserve(staged(bad))).toEqual({ kind: 'refused', rule: 'measure.invalid' });
+    }
+    expect(await opsOf(f)).toEqual([]);
+    expect((await f.quotas.hooks.usage(staged(0))).ok).toBe(true);
+  });
+
+  it('R1-B-1: a window change takes its direction from an explicit flag, never from a sign; usage never goes below zero', () => {
+    const t = 10_000_000;
+    const start = bucketOf(t, 3600);
+    // A charge with a negative measure still charges its call and never lowers the bucket.
+    const charged = addTo(EMPTY_WINDOW, start, { calls: 1, measure: -5 }, t, 3600, 'charge');
+    expect(sumWindow(charged, t, 3600)).toEqual({ calls: 1, measure: 0 });
+    const w = addTo(charged, start, { calls: 1, measure: 7 }, t, 3600, 'charge');
+    expect(sumWindow(addTo(w, start, { calls: 0, measure: -100 }, t, 3600, 'charge'), t, 3600)).toEqual({ calls: 2, measure: 7 });
+    // A release takes back, clamped at zero; a negative release takes nothing back.
+    expect(sumWindow(addTo(w, start, { calls: 1, measure: 3 }, t, 3600, 'release'), t, 3600)).toEqual({ calls: 1, measure: 4 });
+    expect(sumWindow(addTo(w, start, { calls: 9, measure: 99 }, t, 3600, 'release'), t, 3600)).toEqual({ calls: 0, measure: 0 });
+    expect(sumWindow(addTo(w, start, { calls: -1, measure: -1 }, t, 3600, 'release'), t, 3600)).toEqual({ calls: 2, measure: 7 });
   });
 });
