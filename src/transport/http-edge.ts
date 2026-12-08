@@ -28,6 +28,7 @@ import {
   readLimitedBody,
 } from './ingress.js';
 import type { IngressScan, ReadBodyResult } from './ingress.js';
+import { scanRawJson } from './raw-scan.js';
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -530,6 +531,8 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
 
   /** Only a result whose `ok` is exactly `true` passes; a throw is a refusal. */
   const scanAccepts = (bytes: Uint8Array): boolean => {
+    // The built-in raw scan (ADR-003 §5a) always runs first; the hook can only add refusals.
+    if (!scanRawJson(bytes).ok) return false;
     let result: unknown;
     try {
       result = scan(bytes, 'http');

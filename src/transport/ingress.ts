@@ -11,15 +11,19 @@ import { DEFAULT_MAX_REQUEST_BODY_SIZE } from '@modelcontextprotocol/server';
  * is exactly `true` lets the message through. Anything else fails closed: `{ ok: false }`,
  * a truthy non-boolean such as `{ ok: 1 }`, a non-object, or a hook that throws. The
  * edge then answers the fixed {@link INVALID_REQUEST_BODY} error, and the message never
- * reaches the SDK. Phase 17 ships only the hook point and {@link noopScan}; the scan
- * rules (duplicate keys, prototype keys, nesting depth) arrive in Phase 18.
+ * reaches the SDK.
+ *
+ * Since Phase 18 both edges always run the built-in raw scan (`scanRawJson` in
+ * `raw-scan.ts`: duplicate keys after unescaping, `__proto__`/`constructor`/`prototype`
+ * keys at any depth, nesting deeper than 64) before this hook. The hook can only add
+ * refusals, never lift one; {@link noopScan} therefore adds nothing.
  *
  * @since v2.0 (Phase 17)
  */
 export type IngressScan = (raw: Uint8Array, transport: 'http' | 'stdio') => { ok: true } | { ok: false };
 
 /**
- * The default scan: accepts every message.
+ * The default hook: adds no refusal beyond the built-in raw scan.
  *
  * @since v2.0 (Phase 17)
  */
