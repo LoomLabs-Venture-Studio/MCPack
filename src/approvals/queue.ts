@@ -156,9 +156,9 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     const key = holdKeyOf(ring, holdId);
     const found = await store.get<CallHoldRecord | PlanHoldRecord>(key, { fresh: true });
     if (found === undefined) return undefined;
-    if (found.value.kind === 'plan') return { kind: 'plan', key, version: found.version, record: found.value };
     const record = found.value;
     if (record.tombstoneUntil !== undefined && now >= record.tombstoneUntil) return undefined;
+    if (record.kind === 'plan') return { kind: 'plan', key, version: found.version, record };
     return { kind: 'call', read: { key, version: found.version, record } };
   };
 
@@ -456,9 +456,10 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
       put[grantKey] = grant;
       const approvedBy = new Set(decisions.filter((d) => d.decision === 'approve').map((d) => d.approverRole));
       if (record.approverRoles.every((r) => approvedBy.has(r))) {
-        // The last required role: the plan is approved (L-13: not after its own expiry).
+        // The last required role: the plan is approved (L-13: not after its own expiry). A plan that
+        // is gone or no longer pending can't be: the hold expires in the batch that records this.
         if (plan === undefined || plan.value.status !== 'pending') {
-          return refused('expired', 'approval.plan_gone', { ...ctx, hold, decision: 'approve' });
+          return expire(hold, { holdId, hold, ring, approver, role, decisionId, now, decision: 'approve' }, 'approval.plan_gone');
         }
         status = 'approved';
         expect[record.planKey] = plan.version;
@@ -470,8 +471,10 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
         events.push(event('approved'));
       }
     }
-    const next: PlanHoldRecord = { ...record, status, decisions, ...(status === 'pending' ? {} : { finishedAt: now }) };
+    const next: PlanHoldRecord = { ...record, status, decisions, ...(status === 'pending' ? {} : holds.planFinalTimes(record, now)) };
     put[hold.key] = next;
+    // A final plan hold no longer needs its sealed request (the caller's principal and the requester salt).
+    if (status !== 'pending') put[requestKeyOf(hold.key)] = null;
     const rule = request.decision === 'deny' ? 'approval.denied' : status === 'approved' ? 'approval.approved' : 'approval.approved_partly';
     return commitDecision(
       notAfter === undefined ? { expect, put } : { expect, put, notAfter },
@@ -530,23 +533,20 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   };
 
   /**
-   * A decision after the hold's expiry: `expired`, and the hold moves to
-   * `expired` in the batch that records the attempt. Undefined when that
-   * batch conflicted: decide again.
+   * A decision after the hold's expiry, or the last approval of a plan hold
+   * whose plan is gone: `expired`, and the hold moves to `expired` in the
+   * batch that records the attempt, its sealed request deleted. Undefined when
+   * that batch conflicted: decide again.
    */
   const expire = async (hold: AnyHold, ctx: AttemptContext, rule: string): Promise<ApprovalDecisionResponse | undefined> => {
     let batch: CommitBatch;
     const evidence: EvidenceRecord[] = [refusedRecord(rule, ctx)];
     const events: HoldEvent[] = [];
     if (hold.kind === 'plan') {
-      const next: PlanHoldRecord = { ...hold.record, status: 'expired', finishedAt: ctx.now };
-      batch = { expect: { [hold.key]: hold.version }, put: { [hold.key]: next } };
-      events.push(
-        planHoldEvent(
-          { eventId: eventId(), type: 'hold.expired', holdId: ctx.holdId, status: 'expired', approverRole: hold.record.approverRole, at: ctx.now },
-          hold.record.approverRoles,
-        ),
-      );
+      const parts = holds.planExpireParts(ctx.holdId, hold, ctx.now, ctx.decisionId);
+      batch = { expect: parts.expect, put: parts.put };
+      evidence.push(...parts.evidence);
+      events.push(...parts.events);
     } else {
       const parts = holds.expireParts(ctx.holdId, hold.read, ctx.now, ctx.decisionId);
       const dedupe = await dedupeParts(hold.read);

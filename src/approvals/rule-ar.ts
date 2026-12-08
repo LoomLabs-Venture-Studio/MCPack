@@ -2,10 +2,11 @@
  * Rule AR: who may decide a hold (ADR-003 §5.2; board decision 2026-12-05;
  * ADR-004 decisions 10 and 12).
  *
- * A decision counts only if all of these hold, checked in this order; the
- * first that fails refuses it, the hold is unchanged, and the caller of
- * {@link ruleAR} writes an `approval` evidence record of the refused attempt
- * (the approver's keyed digest and the rule):
+ * A decision counts only if all of these hold. They are checked in this
+ * order, except that rule 6 comes before rule 5 (below); the first that fails
+ * refuses it, the hold is unchanged, and the caller of {@link ruleAR} writes
+ * an `approval` evidence record of the refused attempt (the approver's keyed
+ * digest and the rule):
  *
  * 1. **A verified approver.** A usable principal of kind `verified`; a static
  *    one only where the deployment enables the developer approver (ADR-004
@@ -36,6 +37,12 @@
  *    hold whose approver's role has already decided, gets `already_decided`;
  *    the same decision repeated by the same approver gets the current status
  *    instead.
+ *
+ * **Rule 6 is checked before rule 5**, on purpose: a hold that was already
+ * decided answers `already_decided` (or, to a repeat of the same decision,
+ * its current status) even after its expiry, and whatever statement digest
+ * the late decision carries. Only a hold still pending is judged expired or
+ * stale.
  *
  * The attestation is checked as a request field first: base64url only and at
  * most 4 KiB, never cut (ADR-004 decision 12).
@@ -211,7 +218,7 @@ export function ruleAR(input: {
     }
   }
 
-  // 6. The first decision wins; the same decision by the same approver is a repeat.
+  // 6, before 5: a decided hold answers already_decided (or, to a repeat, its status) even once expired.
   const key = approverKeyOf(input.ring, approver);
   if (hold.decisions.some((d) => d.approverKey === key && d.approverRole === approverRole && d.decision === input.decision)) {
     return { ok: 'repeat' };

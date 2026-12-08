@@ -183,6 +183,19 @@ export interface PlanHoldRecord {
     readonly expiresAt: number;
   };
   readonly finishedAt?: number;
+  /**
+   * Once it is final: until when it answers `already_decided`; then the hold
+   * sweep deletes it, its sealed request and every grant (`planHoldFinalTimes`
+   * in the hold store).
+   */
+  readonly tombstoneUntil?: number;
+  /**
+   * The hold ID, sealed under the request key like a call hold's (associated
+   * data names the hold key), so the hold sweep can name an expiring hold in
+   * its evidence and event. Absent only from a plan store built without
+   * sealing (unit tests).
+   */
+  readonly sealedId?: SealedBlob;
 }
 
 /**
@@ -685,7 +698,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     };
 
     // A plan hold's statement and sealed request (18-11): made once, before the batch.
-    let holdParts: { readonly statementDigest: Digest; readonly sealed: SealedBlob | undefined } | undefined;
+    let holdParts:
+      | { readonly statementDigest: Digest; readonly sealed: SealedBlob | undefined; readonly sealedId: SealedBlob | undefined }
+      | undefined;
     if (holdId !== undefined) {
       const requesterSalt = randomBytes(16).toString('base64url');
       const requesterDigest = jsonDigest({ salt: requesterSalt, requester: requesterOf(principal) });
@@ -705,12 +720,15 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       );
       const request: PlanHoldRequest = { v: 1, principal, role: role ?? null, requesterSalt, requesterDigest };
       let sealed: SealedBlob | undefined;
+      let sealedId: SealedBlob | undefined;
       try {
         sealed = await opts.holds?.sealRequest(holdId, argHash!, Buffer.from(JSON.stringify(request), 'utf8'));
+        // The hold ID too, as call holds keep it, under the associated data `id:<hold key>`.
+        sealedId = await opts.holds?.sealRequest(`id:${holdKey!}`, argHash!, Buffer.from(holdId, 'utf8'));
       } catch {
         return deny(ring, base, 'plan.seal_limit', role);
       }
-      holdParts = { statementDigest, sealed };
+      holdParts = { statementDigest, sealed, sealedId };
     }
 
     const userKey = userAdmissionKeyOf(ring, principal.userKey);
@@ -778,6 +796,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
           ...(tenant === undefined ? {} : { tenant }),
           callerKeys: callerKeysOf(ring, principal),
           statementDigest: holdParts.statementDigest,
+          ...(holdParts.sealedId === undefined ? {} : { sealedId: holdParts.sealedId }),
           decisions: [],
           createdAt: now,
           expiresAt: planned.expiresAt,
