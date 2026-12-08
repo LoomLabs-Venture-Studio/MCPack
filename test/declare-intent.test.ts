@@ -20,14 +20,15 @@ import { createGate } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
 import { DECLARE_INTENT_DEFINITION, parsePlanRequest, PLAN_HELD_TEXT } from '../src/plans/declare.js';
 import type { PlanHoldRecord, PlanRecord } from '../src/plans/plan-store.js';
-import { createPlanStore } from '../src/plans/plan-store.js';
+import { createPlanStore, DEFAULT_PLAN_EXPIRES_SECONDS } from '../src/plans/plan-store.js';
 import { PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
-import { createMemoryStateStore } from '../src/state/memory-store.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { EvidenceRecord } from '../src/state/store.js';
+import { quotaFixture } from './support/counting-upstream.js';
 import { connectGate, testPrincipal } from './support/gate-harness.js';
 
 // ─── Fixture ────────────────────────────────────────────────────────────────────
@@ -110,7 +111,8 @@ afterEach(() => {
 
 /** The memory store behind a plain object, so a test can spy on its methods. */
 function spyableStore(): MemoryStateStore {
-  const inner = createMemoryStateStore();
+  // The gate runs on the store's gate clock (R1-B-7); reading Date.now late lets a test move it with fake timers.
+  const inner = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now(), monotonic: () => 0 }) });
   return {
     durability: inner.durability,
     sharing: inner.sharing,
@@ -248,9 +250,9 @@ describe('declare_intent: the surface', () => {
     expect(found.tools[0]!.schema.inputSchema.properties).not.toHaveProperty('plan_handle');
     const result = await client.callTool('declare_intent', { goal: 'g', tools: ['delete_rows'] });
     expect(bodyOf(result).status).toBe('approved');
-    // Over the default expiry with nothing to approve it: denied.
+    // Nothing is gated without a rulebook, so no expiry cap is judged (D-18-41): the same answer for any expiry.
     const long = await client.callTool('declare_intent', { goal: 'g', tools: ['delete_rows'], expires_in_seconds: 7200 });
-    expect(norm(textOf(long))).toBe(PLAN_DENIED);
+    expect(bodyOf(long).status).toBe('approved');
     await client.close();
   });
 });
@@ -345,12 +347,12 @@ describe('declare_intent: strict request validation', () => {
 describe('PH-2: unknown, compacted and foreign handles share one path', () => {
   it('PH-2: a garbage handle, a compacted plan\'s handle and another principal\'s live handle give byte-identical answers, with one store read each', async () => {
     const { declare, call, store, gate } = fixture();
-    const mine = bodyOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
-    const theirs = bodyOf(await declare(AGENT_OTHER, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
-    // Compact "mine" away: delete its plan record.
+    const mine = bodyOf(await declare(AGENT, { goal: 'mine', tools: ['delete_rows'] })).plan_handle as string;
+    const theirs = bodyOf(await declare(AGENT_OTHER, { goal: 'theirs', tools: ['delete_rows'] })).plan_handle as string;
+    // Compact "mine" away: delete its plan record (records name no raw principal, so find it by goal).
     const keys: string[] = [];
     for await (const [key, entry] of store.scan('plan/')) {
-      if ((entry.value as PlanRecord).principalKey === AGENT.budgetKey) keys.push(key);
+      if ((entry.value as PlanRecord).goal === 'mine') keys.push(key);
     }
     expect(keys).toHaveLength(1);
     expect((await store.commit({ put: { [keys[0]!]: null } })).ok).toBe(true);
@@ -715,5 +717,126 @@ describe('declare_intent: the configured engine and the store', () => {
     for await (const [key] of store.scan('plan/')) keys.push(key);
     expect(keys.map((k) => k.split(':')[1]).sort()).toEqual(['ephemeral', 'late']);
     expect(gate.planMetrics().plansApproved).toBe(2);
+  });
+});
+
+// ─── Review round 1, batch B (R1-B) ─────────────────────────────────────────────
+
+const R1_SCHEMAS: Record<string, StrictSchema> = {
+  delete_rows: { type: 'object', properties: { table: { type: 'string' }, limit: { type: 'integer' } }, required: ['table', 'limit'] },
+  read_rows: { type: 'object', properties: { table: { type: 'string' } } },
+  export_rows: { type: 'object', properties: { table: { type: 'string' }, limit: { type: 'integer' } }, required: ['table', 'limit'] },
+};
+
+const r1Rulebook = (maxExpiresInSeconds: number): Rulebook => ({
+  version: 1,
+  tools: {
+    delete_rows: { needsPlan: true, measure: { arg: '/limit', unit: 'rows' } },
+    read_rows: { needsPlan: false },
+    export_rows: { needsPlan: true, measure: { arg: '/limit', unit: 'rows' } },
+  },
+  planApproverRole: 'lead',
+  planCaps: { '*': { tools: { delete_rows: { calls: 10, measure: 1000 }, export_rows: { calls: 10 } }, maxExpiresInSeconds } },
+});
+
+describe('review round 1 (R1-B)', () => {
+  it('R1-B-2: a call over a limit the agent did not request gets a check marked generic; over a requested limit, the hint', async () => {
+    const f = quotaFixture({ schemas: R1_SCHEMAS, rulebook: r1Rulebook(3600) });
+    const policy = policyHash(f.rulebook);
+    const check = (handle: string, measure: number) =>
+      f.plans.check({
+        handle, principal: AGENT, role: 'agent', tool: 'delete_rows', args: { table: 't', limit: measure }, measure, policyHash: policy, now: f.now(),
+      });
+    const handleOf = async (request: unknown): Promise<string> => (await f.declare(AGENT, request)).plan_handle as string;
+    // No limits: both come from the cap, so going over either is generic.
+    const capOnly = await handleOf({ goal: 'g', tools: ['delete_rows'] });
+    expect(await check(capOnly, 1000)).toMatchObject({ ok: true });
+    expect(await check(capOnly, 1001)).toEqual({ ok: false, hint: 'over_limits', rule: 'plan.over_cap_limit', generic: true });
+    // A requested measure: the hint.
+    const asked = await handleOf({ goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_measure: 500 } } });
+    expect(await check(asked, 501)).toEqual({ ok: false, hint: 'over_limits', rule: 'plan.over_limits' });
+    // Calls requested, measure from the cap: over the measure is generic, over the calls the hint.
+    const calls = await handleOf({ goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 1 } } });
+    expect(await check(calls, 1001)).toMatchObject({ ok: false, generic: true });
+    expect((await f.call(AGENT, 'delete_rows', { table: 't', limit: 1, plan_handle: calls })).outcome).toBe('allow');
+    expect(await check(calls, 1)).toEqual({ ok: false, hint: 'over_limits', rule: 'plan.over_limits' });
+    // Over a requested and a cap-derived limit at once: generic.
+    expect(await check(calls, 5000)).toMatchObject({ ok: false, generic: true });
+  });
+
+  it('R1-B-2: a plan that asks for no expiry gets the fixed default whatever the role maximum, judged against it like a requested one', async () => {
+    const long = quotaFixture({ schemas: R1_SCHEMAS, rulebook: r1Rulebook(7200) });
+    const before = long.now();
+    const reply = await long.declare(AGENT, { goal: 'g', tools: ['delete_rows'] });
+    expect(reply.status).toBe('approved');
+    expect(Date.parse(reply.expires_at as string) - before).toBe(DEFAULT_PLAN_EXPIRES_SECONDS * 1000);
+    // A role maximum below the default: the default is over it, so the plan is held (the above-cap budget).
+    const short = quotaFixture({ schemas: R1_SCHEMAS, rulebook: r1Rulebook(1800) });
+    expect((await short.declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).status).toBe('held');
+    expect((await short.declare(AGENT, { goal: 'g', tools: ['delete_rows'], expires_in_seconds: 1800 })).status).toBe('approved');
+  });
+
+  it('R1-B-2: a plan naming only tools that need no plan gets the same answer whatever the expiry caps', async () => {
+    for (const max of [600, 3600, 7200]) {
+      const f = quotaFixture({ schemas: R1_SCHEMAS, rulebook: r1Rulebook(max) });
+      for (const expires of [60, 3600, 7201]) {
+        expect((await f.declare(AGENT, { goal: 'g', tools: ['read_rows'], expires_in_seconds: expires })).status).toBe('approved');
+      }
+      expect((await f.declare(AGENT, { goal: 'g', tools: ['read_rows'] })).status).toBe('approved');
+    }
+  });
+
+  it('R1-B-6: plan and plan-hold records keep keyed digests of the budget and person keys, never the raw keys', async () => {
+    const { declare, call, store } = fixture();
+    const handle = bodyOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
+    await declare(AGENT, { goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 6 } } });
+    const stored = [...(await records<PlanRecord>(store, 'plan/')), ...(await records<PlanHoldRecord>(store, 'hold/'))];
+    expect(stored).toHaveLength(3);
+    for (const record of stored) {
+      const json = JSON.stringify(record);
+      for (const raw of [AGENT.budgetKey, AGENT.userKey]) expect(json).not.toContain(JSON.stringify(raw).slice(1, -1));
+      expect(json).not.toContain(AGENT.subject);
+      expect(record.principalKey).toMatch(/^hmac-sha384:/);
+      expect(record.userKey).toMatch(/^hmac-sha384:/);
+    }
+    // The owner still uses the plan; another principal's call with the handle is "not valid".
+    expect(textOf(await call(AGENT, 'delete_rows', { table: 'orders', rows: 1, plan_handle: handle }))).toBe('ran delete_rows');
+    expect(norm(textOf(await call(AGENT_OTHER, 'delete_rows', { table: 'orders', rows: 1, plan_handle: handle })))).toBe(hint('invalid'));
+  });
+
+  it('R1-B-7: the gate\'s plan store, quotas and pipeline run on the store\'s gate clock, not the wall clock', async () => {
+    let wall = Date.UTC(2031, 0, 1, 9);
+    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => wall, monotonic: () => 0 }) });
+    const roles = snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false });
+    const { backend, toolDefinitions } = createBuildBackend(
+      NAMES.map((name) => ({ name, inputSchema: SCHEMAS[name] as BuildToolDefinition['inputSchema'], handler: () => `ran ${name}` })),
+    );
+    const rb = normaliseRulebook(RULEBOOK, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    engines.push(engine);
+    const gate = createGate({
+      engine, roles, roleOf: (p) => ROLE_BY_SUBJECT.get(p.subject), backend, toolNames: new Set(NAMES),
+      serverInfo: { name: 'clock', version: '0' }, schemas: new Map(Object.entries(SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store,
+    });
+    const signal = new AbortController().signal;
+    const reply = bodyOf(await gate.callTool(AGENT, 'declare_intent', { goal: 'g', tools: ['delete_rows'], expires_in_seconds: 60 }, signal));
+    expect(reply.expires_at).toBe(new Date(wall + 60_000).toISOString());
+    const args = { table: 'orders', rows: 1, plan_handle: reply.plan_handle };
+    expect(textOf(await gate.callTool(AGENT, 'delete_rows', args, signal))).toBe('ran delete_rows');
+    const ops: { reservedAt: number }[] = await records(store, 'op/');
+    expect(ops.map((op) => op.reservedAt)).toEqual([wall]);
+    // Gate time passes the plan's expiry while the wall clock does not.
+    wall += 61_000;
+    expect(norm(textOf(await gate.callTool(AGENT, 'delete_rows', args, signal)))).toBe(hint('expired'));
+    gate.destroy();
+  });
+
+  it('R1-B-9: a measured tool whose cap has no measure is always plan-held, however little the plan asks for', async () => {
+    const f = quotaFixture({ schemas: R1_SCHEMAS, rulebook: r1Rulebook(3600) });
+    expect((await f.declare(AGENT, { goal: 'g', tools: ['export_rows'] })).status).toBe('held');
+    const small = { goal: 'g', tools: ['export_rows'], limits: { export_rows: { max_calls: 1, max_measure: 1 } } };
+    expect((await f.declare(AGENT, small)).status).toBe('held');
+    // A cap with a measure still approves within it.
+    expect((await f.declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).status).toBe('approved');
   });
 });

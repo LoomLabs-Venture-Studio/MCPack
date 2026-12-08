@@ -25,12 +25,15 @@ import {
   pruneUser,
 } from '../src/plans/admission.js';
 import { snapshotRoleConfig } from '../src/roles.js';
-import type { Rulebook } from '../src/rulebook/types.js';
+import { createPlanStore } from '../src/plans/plan-store.js';
+import type { NormalisedRulebook, Rulebook } from '../src/rulebook/types.js';
+import type { RiskEngine } from '../src/engine/risk-engine.js';
 import { DEFAULT_ADMISSION } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
-import { createMemoryStateStore } from '../src/state/memory-store.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { EvidenceRecord } from '../src/state/store.js';
+import { testRing } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
 
 const SCHEMAS: Record<string, StrictSchema> = {
@@ -62,7 +65,8 @@ function fixture(rulebook: Rulebook = BASE, roleOf: (p: Principal) => string = (
   const rb = normaliseRulebook(rulebook, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
   const engine = new MCPackEngine(toolDefinitions, { roles });
   engines.push(engine);
-  const store = createMemoryStateStore();
+  // The gate runs on the store's gate clock (R1-B-7); reading Date.now late lets the tests move it with fake timers.
+  const store = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now(), monotonic: () => 0 }) });
   const gate: Gate = createGate({
     engine, roles, roleOf, backend, toolNames: new Set(NAMES), serverInfo: { name: 'admission-test', version: '0' },
     schemas: new Map(Object.entries(SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store, unusedBurst,
@@ -96,23 +100,26 @@ async function evidenceRules(store: MemoryStateStore): Promise<string[]> {
 const withAdmission = (admission: NonNullable<Rulebook['admission']>): Rulebook => ({ ...BASE, admission });
 
 describe('admission limits', () => {
-  it('FL-1: one person\'s flood is bounded by the open-plan limit and the rate limit; refusals create nothing and name the limit', async () => {
+  it('FL-1: one person\'s flood is bounded by the open-plan limit and the rate limit; refusals create nothing, take rate tokens and name the limit', async () => {
     // Bound stated before the run: 4 open plans per person, a burst of 6.
     const OPEN = 4;
     const { declare, store, gate } = fixture(withAdmission({ openPlans: OPEN, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
+    vi.useFakeTimers({ toFake: ['Date'] });
     const me = testPrincipal({ subject: 'flood' });
     const answers: string[] = [];
     for (let i = 0; i < 50; i++) answers.push(statusOf(await declare(me, WITHIN)));
     expect(answers.filter((a) => a === 'approved')).toHaveLength(OPEN);
     expect(await count(store, 'plan/')).toBe(OPEN);
     expect(answers.slice(OPEN).every((a) => a === 'denied')).toBe(true);
+    // Refusals take tokens too (R1-B-15): the two left after the four plans go to open-limit refusals, then the
+    // rate refuses; only its first refusal is recorded.
     const rules = await evidenceRules(store);
-    expect(rules.filter((r) => r === 'plan.open_limit')).toHaveLength(46);
-    expect(gate.planMetrics().refusals['plan.open_limit']).toBe(46);
+    expect(rules.filter((r) => r === 'plan.open_limit')).toHaveLength(2);
+    expect(rules.filter((r) => r === 'plan.rate_limit')).toHaveLength(1);
+    expect(gate.planMetrics().refusals).toMatchObject({ 'plan.open_limit': 2, 'plan.rate_limit': 44 });
 
     // The rate limit: a fresh person with a high open limit gets the burst, then is refused.
     const rate = fixture(withAdmission({ openPlans: 100, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
-    vi.useFakeTimers({ toFake: ['Date'] });
     const t0 = Date.now();
     const out: string[] = [];
     for (let i = 0; i < 10; i++) out.push(statusOf(await rate.declare(me, WITHIN)));
@@ -264,8 +271,172 @@ describe('admission: the pure functions', () => {
     const deployment = pruneDeployment({ buckets: { [String(now)]: 4, [String(now + 3600_000)]: 3 } }, now);
     expect(deployment.count).toBe(3);
     const limits = { ...DEFAULT_ADMISSION, deploymentWide: 4, aboveCapPerDay: 3 };
-    expect(admit(EMPTY_USER, deployment, limits, { key: 'k', expiresAt: now + 1, held: true, now })).toEqual({ ok: false, rule: 'plan.deployment_limit' });
-    const ok = admit(EMPTY_USER, pruneDeployment(EMPTY_DEPLOYMENT, now), limits, { key: 'k', expiresAt: now + 1, held: false, now });
+    expect(admit(EMPTY_USER, deployment, limits, { key: 'k', expiresAt: now + 1, held: true, aboveCap: true, now })).toEqual({ ok: false, rule: 'plan.deployment_limit' });
+    const ok = admit(EMPTY_USER, pruneDeployment(EMPTY_DEPLOYMENT, now), limits, { key: 'k', expiresAt: now + 1, held: false, aboveCap: false, now });
     expect(ok.ok).toBe(true);
+  });
+});
+
+// ─── Review round 1, batch B (R1-B) ─────────────────────────────────────────────
+
+const normalised = (rulebook: Rulebook): NormalisedRulebook =>
+  normaliseRulebook(rulebook, {
+    tools: [{ name: 'delete_rows', inputSchema: SCHEMAS.delete_rows! as never }],
+    roles: snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false }),
+    mode: 'enforce',
+    keys: true,
+    warn: () => undefined,
+  });
+
+/** A plan store over its own store and gate time, with a commit that can be made to conflict. */
+function planStoreFixture(opts: { riskEngine?: RiskEngine; unusedBurst?: { count: number; windowMs: number } } = {}) {
+  let throws = 0;
+  let time = Date.UTC(2026, 11, 7, 12);
+  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => time, monotonic: () => 0 }) });
+  let conflicts = 0;
+  const store: MemoryStateStore = {
+    durability: memory.durability,
+    sharing: memory.sharing,
+    clock: memory.clock,
+    open: () => memory.open(),
+    get: (key, o) => memory.get(key, o),
+    scan: (prefix, o) => memory.scan(prefix, o),
+    close: () => memory.close(),
+    commit: (batch, o) => {
+      if (throws > 0) {
+        throws -= 1;
+        return Promise.reject(new Error('store down'));
+      }
+      if (conflicts > 0) {
+        conflicts -= 1;
+        return Promise.resolve({ ok: false, conflict: 'version:admission/user/x' });
+      }
+      return memory.commit(batch, o);
+    },
+  };
+  const rb = normalised(BASE);
+  const ring = testRing();
+  const plans = createPlanStore({
+    store, contentKey: () => ring, rulebook: rb, policyHash: policyHash(rb), isVisible: () => true, toolNames: new Set(NAMES),
+    riskEngine: opts.riskEngine, unusedBurst: opts.unusedBurst, now: () => time,
+  });
+  let n = 0;
+  return {
+    plans,
+    store,
+    policy: policyHash(rb),
+    now: () => time,
+    advance: (ms: number) => {
+      time += ms;
+    },
+    conflictNext: (count: number) => {
+      conflicts = count;
+    },
+    throwNext: (count: number) => {
+      throws = count;
+    },
+    declare: (principal: Principal, args: unknown) =>
+      plans.declare({ decisionId: `dec_${String(n++).padStart(22, '0')}`, principal, role: 'agent', args }),
+  };
+}
+
+describe('review round 1 (R1-B)', () => {
+  it('R1-B-8: a role table without aboveCapPerDay takes the "*" table\'s value, not the default 3', () => {
+    const base = normalised({
+      ...BASE,
+      planCaps: {
+        '*': { tools: { delete_rows: { calls: 5, measure: 100 } }, maxExpiresInSeconds: 3600, aboveCapPerDay: 0 },
+        service: { tools: {}, maxExpiresInSeconds: 3600, aboveCapPerDay: 5 },
+      },
+    });
+    // A role table as the rulebook wrote it, without aboveCapPerDay.
+    const { aboveCapPerDay: _set, ...unset } = base.planCaps.service!;
+    const rb = { ...base, planCaps: { ...base.planCaps, ops: unset } } as unknown as NormalisedRulebook;
+    expect(limitsFor(rb, 'ops').aboveCapPerDay).toBe(0);
+    expect(limitsFor(rb, 'agent').aboveCapPerDay).toBe(0);
+    expect(limitsFor(rb, 'service').aboveCapPerDay).toBe(5);
+    const { aboveCapPerDay: _star, ...bareStar } = base.planCaps['*']!;
+    const none = { ...base, planCaps: { '*': bareStar } } as unknown as NormalisedRulebook;
+    expect(limitsFor(none, 'agent').aboveCapPerDay).toBe(3);
+  });
+
+  it('R1-B-10: engine holds within the caps do not use the above-cap budget; only plans above the caps do', async () => {
+    const reviewing: RiskEngine = {
+      name: 'review', version: '1',
+      evaluateCall: () => {
+        throw new Error('unused');
+      },
+      evaluatePlan: (ctx) => {
+        const hold = ctx.request.goal === 'review';
+        return {
+          outcome: hold ? 'hold' : 'allow', decisionId: ctx.decisionId, policyHash: ctx.policyHash,
+          engine: { name: 'review', version: '1' }, scores: {}, rulesFired: [], ...(hold ? { hold: { reason: 'review' } } : {}),
+        };
+      },
+    };
+    const f = planStoreFixture({ riskEngine: reviewing });
+    const me = testPrincipal({ subject: 'engine-held' });
+    const answers: string[] = [];
+    for (let i = 0; i < 4; i++) answers.push(statusOf(await f.declare(me, { goal: 'review', tools: ['delete_rows'] })));
+    expect(answers).toEqual(['held', 'held', 'held', 'held']);
+    const above: string[] = [];
+    for (let i = 0; i < 4; i++) above.push(statusOf(await f.declare(me, ABOVE)));
+    expect(above).toEqual(['held', 'held', 'held', 'denied']);
+    expect(f.plans.metrics().refusals['plan.above_cap_limit']).toBe(1);
+  });
+
+  it('R1-B-11: a used plan is still known as used when the declare that prunes it retries its batch', async () => {
+    const f = planStoreFixture({ unusedBurst: { count: 1, windowMs: 3600_000 } });
+    const me = testPrincipal({ subject: 'retrying' });
+    const handle = (JSON.parse(textOf(await f.declare(me, { ...WITHIN, expires_in_seconds: 1 }))) as { plan_handle: string }).plan_handle;
+    const used = await f.plans.check({
+      handle, principal: me, role: 'agent', tool: 'delete_rows', args: { table: 't', rows: 1 }, measure: 1, policyHash: f.policy, now: f.now(),
+    });
+    expect(used.ok).toBe(true);
+    f.advance(2000);
+    // The first batch of the next declare conflicts; its retry prunes the expired plan again.
+    f.conflictNext(1);
+    expect(statusOf(await f.declare(me, WITHIN))).toBe('approved');
+    expect(f.plans.metrics().unusedBursts).toBe(0);
+    expect((await evidenceRules(f.store)).filter((r) => r === 'plan.unused_burst')).toEqual([]);
+  });
+
+  it('R1-B-15: refused declares take creation-rate tokens; past the rate a refusal writes no more evidence', async () => {
+    // Bound stated before the run: a burst of 6, so at most 6 refusals with a token plus one record for the dry spell.
+    const { declare, store, gate } = fixture(withAdmission({ openPlans: 100, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = Date.now();
+    const me = testPrincipal({ subject: 'refused-flood' });
+    for (let i = 0; i < 100; i++) expect(statusOf(await declare(me, { goal: 'g', tools: [] }))).toBe('denied');
+    expect((await evidenceRules(store)).filter((r) => r === 'plan.invalid_request')).toHaveLength(7);
+    expect(gate.planMetrics().refusals['plan.invalid_request']).toBe(100);
+    // The refusals used the bucket: a valid request is over the rate until a token refills.
+    expect(statusOf(await declare(me, WITHIN))).toBe('denied');
+    vi.setSystemTime(t0 + 1000);
+    expect(statusOf(await declare(me, WITHIN))).toBe('approved');
+    // Another person has their own bucket.
+    expect(statusOf(await declare(testPrincipal({ subject: 'someone-else' }), WITHIN))).toBe('approved');
+  });
+});
+
+describe('review round 1 (R1-B): refusal batches', () => {
+  it('R1-B-15: a refusal batch that conflicts is retried once on fresh state; one the store fails still answers Plan denied', async () => {
+    const f = planStoreFixture();
+    const me = testPrincipal({ subject: 'conflicted' });
+    for (let i = 0; i < 3; i++) expect(statusOf(await f.declare(me, ABOVE))).toBe('held');
+    // The above-cap refusal's batch conflicts, then commits: one evidence record.
+    f.conflictNext(1);
+    expect(statusOf(await f.declare(me, ABOVE))).toBe('denied');
+    // A store that fails the refusal's batch: the same answer, nothing recorded.
+    f.throwNext(1);
+    expect(statusOf(await f.declare(me, ABOVE))).toBe('denied');
+    expect((await evidenceRules(f.store)).filter((r) => r === 'plan.above_cap_limit')).toHaveLength(1);
+    // The same before admission: an invalid request whose batch conflicts, then one the store fails.
+    f.conflictNext(1);
+    expect(statusOf(await f.declare(me, { goal: 'g', tools: [] }))).toBe('denied');
+    f.throwNext(1);
+    expect(statusOf(await f.declare(me, { goal: 'g', tools: [] }))).toBe('denied');
+    expect((await evidenceRules(f.store)).filter((r) => r === 'plan.invalid_request')).toHaveLength(1);
+    expect(f.plans.metrics().refusals).toMatchObject({ 'plan.above_cap_limit': 3, 'plan.invalid_request': 2 });
   });
 });

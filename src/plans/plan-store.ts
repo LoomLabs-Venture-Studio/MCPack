@@ -8,10 +8,20 @@
  *   handle, garbage, compacted or another principal's alike, and refuses all
  *   three with the same hint on the same path (PH-2).
  * - Caps per tool from the caller's role table, else `'*'` (D-18-33); a tool
- *   in neither is always plan-held. Missing limits take the cap's value,
- *   never shown on the wire (RT-08).
+ *   in neither, or a measured tool whose cap has no measure, is always
+ *   plan-held. Missing limits take the cap's value, never shown on the wire
+ *   (RT-08).
+ * - Caps stay secret (D-18-41): a call over a limit the agent didn't request
+ *   gets a check marked `generic`, so stage 6 answers the generic refusal, not
+ *   the over-limits hint; a plan that asks for no expiry gets the fixed public
+ *   {@link DEFAULT_PLAN_EXPIRES_SECONDS}, judged against the role's maximum
+ *   like a requested one; a plan naming only tools that need no plan gates
+ *   nothing, so its expiry isn't judged against any cap.
  * - A plan hold goes to the held tools' own `hold.approverRole`, else the
  *   role's `planApproverRole` override, else the top-level one.
+ * - Plans and plan holds name their principal and person only by keyed
+ *   digests under the content key, never the raw `budgetKey` or `userKey`
+ *   (ADR-001 §4.4; L-14).
  * - Targets are canonicalised by the tool's target rule before they are
  *   stored or compared; a composite target arrives as `string[]` and is
  *   stored as its canonical JSON array (D-18-35).
@@ -40,8 +50,10 @@ import {
   EMPTY_USER,
   isUnusedBurst,
   limitsFor,
+  markDry,
   pruneDeployment,
   pruneUser,
+  takeToken,
 } from './admission.js';
 import type { DeploymentAdmission, UnusedBurstSetting, UserAdmission } from './admission.js';
 import {
@@ -57,7 +69,11 @@ import {
 export const PLAN_HANDLE_PREFIX = 'pln_';
 /** Hold ID prefix. */
 export const HOLD_ID_PREFIX = 'hold_';
-/** Expiry when no cap table gives one. */
+/**
+ * The expiry of a plan that asks for none: fixed and public, the same for
+ * every role, so the reply's `expires_at` reveals no cap (D-18-41). Also the
+ * maximum when no cap table gives one.
+ */
 export const DEFAULT_PLAN_EXPIRES_SECONDS = 3600;
 
 const PLAN_LABEL = 'mcpack-plan-handle-v1';
@@ -77,18 +93,21 @@ const MAX_USED_TRACKED = 100_000;
 
 /**
  * A stored plan (ADR-004 `Plan`, per tool after G1). `principalKey` is the
- * budget key; `userKey` the person key.
+ * keyed digest of the budget key ({@link principalDigest}); `userKey` that of
+ * the person key ({@link personDigest}).
  *
  * @since v2.0 (Phase 18)
  */
 export interface PlanRecord {
   readonly v: 1;
   readonly id: string;
-  readonly principalKey: string;
-  readonly userKey: string;
+  readonly principalKey: KeyedDigest;
+  readonly userKey: KeyedDigest;
   readonly role: string | null;
   readonly tools: readonly string[];
   readonly limits: Readonly<Record<string, Required<Limits>>>;
+  /** Per tool, which limits the agent requested; the others came from a cap or the default (D-18-41). */
+  readonly requested: Readonly<Record<string, RequestedLimits>>;
   readonly used: Readonly<Record<string, Required<Limits>>>;
   readonly targets: Readonly<Record<string, readonly string[]>>;
   readonly status: 'pending' | 'approved' | 'closed';
@@ -100,6 +119,27 @@ export interface PlanRecord {
 }
 
 /**
+ * Which of a tool's plan limits the agent requested. For a tool without a
+ * measure, the measure limit is the calls limit, so it shares `calls`.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface RequestedLimits {
+  readonly calls: boolean;
+  readonly measure: boolean;
+}
+
+/**
+ * A failed plan check, which the plan store marks `generic` when the
+ * exceeded limit was cap-derived: the agent didn't request it, so stage 6
+ * answers the generic refusal instead of the over-limits hint (D-18-41;
+ * R1-A-7). Declared here until `PlanCheck` carries the field itself.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type PlanStoreCheck = PlanCheck | (Extract<PlanCheck, { readonly ok: false }> & { readonly generic?: true });
+
+/**
  * A stored plan hold, status `pending` until 18-11's approval path.
  *
  * @since v2.0 (Phase 18)
@@ -109,8 +149,9 @@ export interface PlanHoldRecord {
   readonly kind: 'plan';
   readonly status: 'pending';
   readonly planKey: string;
-  readonly principalKey: string;
-  readonly userKey: string;
+  /** Keyed digests, as on the plan. */
+  readonly principalKey: KeyedDigest;
+  readonly userKey: KeyedDigest;
   /** The first held tool's approver role; `approverRoles` lists every distinct one, in request order. */
   readonly approverRole: string;
   readonly approverRoles: readonly string[];
@@ -162,6 +203,7 @@ export interface PlanStoreOptions {
 
 /** @since v2.0 (Phase 18) */
 export interface PlanStore extends PlanLookup {
+  check(query: PlanQuery): Promise<PlanStoreCheck>;
   declare(input: {
     readonly decisionId: string;
     readonly principal: Principal;
@@ -218,7 +260,17 @@ export function holdKeyOf(ring: LoadedKeyRing, holdId: string): string {
  * @since v2.0 (Phase 18)
  */
 export function userAdmissionKeyOf(ring: LoadedKeyRing, userKey: string): string {
-  return `admission/user/${keyedDigest(ring, USER_LABEL, utf8(userKey))}`;
+  return `admission/user/${personDigest(ring, userKey)}`;
+}
+
+/**
+ * The keyed digest of a person key (`userKey`) that plans and plan holds
+ * store instead of the key.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function personDigest(ring: LoadedKeyRing, userKey: string): KeyedDigest {
+  return keyedDigest(ring, USER_LABEL, utf8(userKey));
 }
 
 /**
@@ -236,6 +288,7 @@ type Draft =
   | {
       readonly ok: true;
       readonly limits: Record<string, Required<Limits>>;
+      readonly requested: Record<string, RequestedLimits>;
       readonly targets: Record<string, readonly string[]>;
       readonly expiresAt: number;
       /** The approver roles of the held tools; empty when within the caps. */
@@ -261,8 +314,16 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     if (usedPlans.size >= MAX_USED_TRACKED) usedPlans.delete(usedPlans.values().next().value as string);
     usedPlans.add(key);
   };
-  /** Whether an expired plan was used; forgets it, since it is never asked again. */
-  const wasUsed = (key: string): boolean => usedPlans.delete(key);
+  /** Whether an expired plan was used. Read inside the compare-and-set loop, so it forgets nothing. */
+  const wasUsed = (key: string): boolean => usedPlans.has(key);
+  /**
+   * Forget the used-plan marks of the plans a committed batch pruned from the
+   * person's record: they are never asked again. Only after the commit, so a
+   * retried batch still sees them (R1-B-11).
+   */
+  const forgetPruned = (before: UserAdmission | undefined, now: number): void => {
+    for (const entry of before?.open ?? []) if (entry.expiresAt <= now) usedPlans.delete(entry.key);
+  };
   const refusals: Record<string, number> = {};
   let unusedBursts = 0;
   let plansApproved = 0;
@@ -274,13 +335,15 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
   // ─── Stage 6 (checks 1 to 5) ─────────────────────────────────────────────────
 
-  const check = async (query: PlanQuery): Promise<PlanCheck> => {
-    // One path for every handle: the keyed hash and one read, whatever the
+  const check = async (query: PlanQuery): Promise<PlanStoreCheck> => {
+    // One path for every handle: the keyed hashes and one read, whatever the
     // handle looks like; "not found" and "another principal's" refuse alike.
-    const key = planKeyOf(opts.contentKey(), query.handle);
+    const ring = opts.contentKey();
+    const key = planKeyOf(ring, query.handle);
+    const caller = principalDigest(ring, query.principal);
     const found = await store.get<PlanRecord>(key);
     const record = found?.value;
-    if (record === undefined || record.principalKey !== query.principal.budgetKey || record.status === 'closed') {
+    if (record === undefined || record.principalKey !== caller || record.status === 'closed') {
       return { ok: false, hint: 'invalid', rule: record === undefined ? 'plan.unknown' : 'plan.other_principal_or_closed' };
     }
     if (record.status === 'pending') return { ok: false, hint: 'pending', rule: 'plan.pending' };
@@ -297,7 +360,14 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     }
     const limit = record.limits[query.tool]!;
     const used = record.used[query.tool]!;
-    if (used.calls + 1 > limit.calls || used.measure + query.measure > limit.measure) {
+    const overCalls = used.calls + 1 > limit.calls;
+    const overMeasure = used.measure + query.measure > limit.measure;
+    if (overCalls || overMeasure) {
+      // A limit the agent didn't request came from a cap: the hint would reveal it (D-18-41).
+      const asked = record.requested[query.tool];
+      if ((overCalls && asked?.calls !== true) || (overMeasure && asked?.measure !== true)) {
+        return { ok: false, hint: 'over_limits', rule: 'plan.over_cap_limit', generic: true };
+      }
       return { ok: false, hint: 'over_limits', rule: 'plan.over_limits' };
     }
     markUsed(key);
@@ -309,6 +379,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   /** The plan a request asks for, or the rule that denies it. */
   const draft = (request: PlanRequest, role: string | undefined, now: number): Draft => {
     const limits: Record<string, Required<Limits>> = {};
+    const requested: Record<string, RequestedLimits> = {};
     const targets: Record<string, readonly string[]> = {};
     const approvers: string[] = [];
     let held = false;
@@ -320,7 +391,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
           ? rulebook.planCaps[role]
           : rulebook.planCaps['*'];
     const maxExpires = table?.maxExpiresInSeconds ?? DEFAULT_PLAN_EXPIRES_SECONDS;
-    const expiresIn = request.expires_in_seconds ?? maxExpires;
+    // An omitted expiry is the fixed public default, judged like a requested one (D-18-41).
+    const expiresIn = request.expires_in_seconds ?? DEFAULT_PLAN_EXPIRES_SECONDS;
     const expiryAbove = expiresIn > maxExpires;
 
     for (const tool of request.tools) {
@@ -357,24 +429,30 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const calls = asked.max_calls ?? cap?.calls ?? UNLIMITED;
       const measure = rule?.measure === undefined ? calls : (asked.max_measure ?? cap?.measure ?? UNLIMITED);
       limits[tool] = Object.freeze({ calls, measure });
+      const askedCalls = asked.max_calls !== undefined;
+      requested[tool] = Object.freeze({
+        calls: askedCalls,
+        measure: rule?.measure === undefined ? askedCalls : asked.max_measure !== undefined,
+      });
       if (rule?.needsPlan !== true) continue;
+      // A measured tool whose cap has no measure has no limit to approve by rule: always held (ADR-003 §3).
+      const noMeasureCap = rule.measure !== undefined && cap !== undefined && cap.measure === undefined;
       const above =
         expiryAbove ||
         cap === undefined ||
+        noMeasureCap ||
         calls > cap.calls ||
         (rule.measure !== undefined && cap.measure !== undefined && measure > cap.measure);
       if (above) {
         held = true;
-        fired.push(cap === undefined ? 'plan.no_cap' : 'plan.above_cap');
+        fired.push(cap === undefined ? 'plan.no_cap' : noMeasureCap ? 'plan.no_measure_cap' : 'plan.above_cap');
         const approver = rule.hold?.approverRole ?? planApproverFor(rulebook!, role);
         if (!approvers.includes(approver)) approvers.push(approver);
       }
     }
-    if (expiryAbove && !held) {
-      // Over the expiry cap with no plan-gated tool: nobody to approve it.
-      return { ok: false, rule: 'plan.no_approver' };
-    }
-    return { ok: true, limits, targets, expiresAt: now + expiresIn * 1000, approvers, held, rulesFired: fired };
+    // A plan naming no tool that needs one gates nothing: its expiry is not
+    // judged against a cap, so its answer is the same whatever the caps (D-18-41).
+    return { ok: true, limits, requested, targets, expiresAt: now + expiresIn * 1000, approvers, held, rulesFired: fired };
   };
 
 
@@ -407,16 +485,37 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       facts: null,
     });
 
-  /** Record a denial: one evidence record, nothing else. Best effort: the answer is the same either way. */
+  /**
+   * Record a denial: it takes a creation-rate token from the person's record
+   * and writes one evidence record in the same batch (R1-B-15). With no token
+   * left, the first refusal is recorded and marks the record dry; later ones
+   * write nothing until a token is taken again. Best effort: the answer is
+   * the same either way.
+   */
   const deny = async (
     ring: LoadedKeyRing,
     base: { decisionId: string; principal: Principal; now: number; argHash: KeyedDigest | null },
     rule: string,
+    role: string | undefined,
   ): Promise<CallToolResult> => {
     refusals[rule] = (refusals[rule] ?? 0) + 1;
-    await store
-      .commit(withRecords({ put: {} }, { evidence: [evidence(ring, { ...base, outcome: 'deny', rulesFired: [rule] })] }))
-      .catch(() => undefined);
+    const limits = limitsFor(rulebook, role);
+    const userKey = userAdmissionKeyOf(ring, base.principal.userKey);
+    const record = evidence(ring, { ...base, outcome: 'deny', rulesFired: [rule] });
+    try {
+      for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+        const found = await store.get<UserAdmission>(userKey, { fresh: true });
+        const user = found?.value ?? EMPTY_USER;
+        const next = takeToken(user, limits, base.now) ?? (user.rate.dry === true ? undefined : markDry(user));
+        if (next === undefined) break;
+        const committed = await store.commit(
+          withRecords({ expect: { [userKey]: found?.version ?? 0 }, put: { [userKey]: next } }, { evidence: [record] }),
+        );
+        if (committed.ok || !committed.conflict.startsWith('version:')) break;
+      }
+    } catch {
+      // The store failed: the answer doesn't change.
+    }
     return planDenied(base.decisionId);
   };
 
@@ -426,10 +525,10 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const request = parsePlanRequest(args);
     const argHash = request === undefined ? null : keyedDigest(ring, ARGS_LABEL, utf8(canonicalise(request)));
     const base = { decisionId, principal, now, argHash };
-    if (request === undefined) return deny(ring, base, 'plan.invalid_request');
+    if (request === undefined) return deny(ring, base, 'plan.invalid_request', role);
 
     const planned = draft(request, role, now);
-    if (!planned.ok) return deny(ring, base, planned.rule);
+    if (!planned.ok) return deny(ring, base, planned.rule, role);
     let held = planned.held;
     const fired = [...planned.rulesFired];
 
@@ -452,12 +551,12 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       });
       const decision = await runEngine(opts.riskEngine, ctx);
       for (const hit of decision.rulesFired) fired.push(hit.id);
-      if (decision.outcome === 'deny') return deny(ring, base, 'plan.engine_deny');
+      if (decision.outcome === 'deny') return deny(ring, base, 'plan.engine_deny', role);
       if (decision.outcome === 'hold' && !held) {
         held = true;
         const approver =
           decision.hold?.approverRole ?? (rulebook === undefined ? undefined : planApproverFor(rulebook, role));
-        if (approver === undefined) return deny(ring, base, 'plan.no_approver');
+        if (approver === undefined) return deny(ring, base, 'plan.no_approver', role);
         (planned.approvers as string[]).push(approver);
       }
     }
@@ -472,11 +571,12 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const plan: PlanRecord = {
       v: 1,
       id: planId,
-      principalKey: principal.budgetKey,
-      userKey: principal.userKey,
+      principalKey: principalDigest(ring, principal),
+      userKey: personDigest(ring, principal.userKey),
       role: role ?? null,
       tools: [...request.tools],
       limits: planned.limits,
+      requested: planned.requested,
       used,
       targets: planned.targets,
       status: held ? 'pending' : 'approved',
@@ -505,20 +605,30 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         key: planKey,
         expiresAt: planned.expiresAt,
         held,
+        // Only a plan above its caps uses the above-cap budget, never an engine hold within them (R1-B-10).
+        aboveCap: planned.held,
         now,
       });
       const expect = { [userKey]: userRec?.version ?? 0, [DEPLOYMENT_KEY]: deployRec?.version ?? 0 };
       if (!result.ok) {
         refusals[result.rule] = (refusals[result.rule] ?? 0) + 1;
-        // Nothing created; the evidence names the limit. A burst found on the way is still recorded.
-        const batch: CommitBatch = extra.length > 0 ? { expect, put: { [userKey]: user } } : { put: {} };
+        // Nothing created; the refusal takes a creation-rate token and its
+        // evidence names the limit (R1-B-15). With no token left only the
+        // first refusal is recorded. A burst found on the way is still recorded.
+        const charged = takeToken(user, limits, now);
+        const quiet = charged === undefined && user.rate.dry === true;
+        const records = [...extra, ...(quiet ? [] : [evidence(ring, { ...base, outcome: 'deny', rulesFired: [result.rule] })])];
+        if (records.length === 0) return planDenied(decisionId);
+        const batch: CommitBatch = { expect: { [userKey]: userRec?.version ?? 0 }, put: { [userKey]: charged ?? markDry(user) } };
         const committed = await store
-          .commit(withRecords(batch, { evidence: [...extra, evidence(ring, { ...base, outcome: 'deny', rulesFired: [result.rule] })] }))
+          .commit(withRecords(batch, { evidence: records }))
           .catch(() => ({ ok: false as const, conflict: 'error' }));
-        if (!committed.ok && extra.length > 0) {
-          unusedBursts -= 1;
-          continue;
+        if (!committed.ok) {
+          if (extra.length > 0) unusedBursts -= 1;
+          if (committed.conflict.startsWith('version:')) continue;
+          return planDenied(decisionId);
         }
+        forgetPruned(userRec?.value, now);
         return planDenied(decisionId);
       }
       const put: Record<string, unknown> = { [userKey]: result.user, [DEPLOYMENT_KEY]: result.deployment, [planKey]: plan };
@@ -530,8 +640,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
           kind: 'plan',
           status: 'pending',
           planKey,
-          principalKey: principal.budgetKey,
-          userKey: principal.userKey,
+          principalKey: plan.principalKey,
+          userKey: plan.userKey,
           approverRole: planned.approvers[0]!,
           approverRoles: [...planned.approvers],
           createdAt: now,
@@ -566,8 +676,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       if (!committed.ok) {
         if (extra.length > 0) unusedBursts -= 1;
         if (committed.conflict.startsWith('version:')) continue;
-        return deny(ring, base, 'plan.store_refused');
+        return deny(ring, base, 'plan.store_refused', role);
       }
+      forgetPruned(userRec?.value, now);
       if (held) {
         plansHeld += 1;
         return planResultToWire({ status: 'held', plan_handle: handle, hold_id: holdId!, message: PLAN_HELD_TEXT });
@@ -575,7 +686,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       plansApproved += 1;
       return planResultToWire(approvedResult(request, handle, planned.expiresAt));
     }
-    return deny(ring, base, 'plan.store_contention');
+    return deny(ring, base, 'plan.store_contention', role);
   };
 
   return {

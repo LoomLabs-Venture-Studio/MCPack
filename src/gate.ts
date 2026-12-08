@@ -19,14 +19,15 @@ import { randomBytes } from 'node:crypto';
 import { keyCheckValue } from './keys/provider.js';
 import type { LoadedKey, LoadedKeyRing } from './keys/provider.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
-import { createQuotas } from './pipeline/reserve.js';
+import { createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
 import { createPlanStore } from './plans/plan-store.js';
 import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore } from './holds/hold-store.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
-import { createMemoryStateStore } from './state/memory-store.js';
+import { createGateClock, createMemoryStateStore } from './state/memory-store.js';
+import type { GateClock } from './state/memory-store.js';
 import type { StateStore } from './state/store.js';
 import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
@@ -280,6 +281,16 @@ export const DEFAULT_HOLD_SWEEP_MS = 60_000;
 /** MCPack's internal `_meta` key for an operation ID (set by MCPack only, never read from the wire). */
 export const OPERATION_META_KEY = 'mcpack/operation-id';
 
+/**
+ * The gate's time (ADR-001 §4.4): the store's own gate clock when it has one,
+ * the clock its `notAfter` checks use, else a fresh one. Plans, quotas, holds
+ * and the pipeline all read it, never `Date.now`.
+ */
+function gateClockOf(store: StateStore): GateClock {
+  const clock = (store as { readonly clock?: Partial<GateClock> }).clock;
+  return typeof clock?.now === 'function' && typeof clock.observe === 'function' ? (clock as GateClock) : createGateClock();
+}
+
 /** A random per-process content key ring, for a gate without deployment keys. */
 function ephemeralRing(): LoadedKeyRing {
   const key = new Uint8Array(randomBytes(32));
@@ -324,11 +335,21 @@ export function createGate(opts: GateOptions): Gate {
   let fallbackRing: LoadedKeyRing | undefined;
   const contentKey = (): LoadedKeyRing => opts.contentKey?.() ?? (fallbackRing ??= ephemeralRing());
   const store = opts.store ?? createMemoryStateStore();
+  const clock = gateClockOf(store);
+  const now = (): number => clock.now();
+  // Holds and the check-back are live by default (18-10).
+  let fallbackRequestRing: LoadedKeyRing | undefined;
+  const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
+  const holdStore = createHoldStore({ store, contentKey, requestKey, now });
+  // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
   const quotas = createQuotas({
     store,
     contentKey,
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    now,
+    requestKey,
+    takeSeals: (count) => holdStore.takeSeals(count),
   });
   const planStore = createPlanStore({
     store,
@@ -339,11 +360,8 @@ export function createGate(opts: GateOptions): Gate {
     isVisible,
     toolNames,
     unusedBurst: opts.unusedBurst,
+    now,
   });
-  // Holds and the check-back are live by default (18-10).
-  let fallbackRequestRing: LoadedKeyRing | undefined;
-  const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
-  const holdStore = createHoldStore({ store, contentKey, requestKey });
   const holdHooks: PipelineHooks = {
     admitHold: createHoldAdmission(holdStore, { rulebook, policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH }),
     checkBack: createCheckBack(holdStore),
@@ -408,11 +426,17 @@ export function createGate(opts: GateOptions): Gate {
     // Reservations (18-09), holds and the check-back (18-10) are on by default; a test may replace any hook.
     hooks: { ...quotas.hooks, ...holdHooks, ...opts.hooks },
     dispatch: async (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
-      const ctx: GateHandlerContext = Object.freeze({
+      // An operation MCPack named carries its idempotency key on every attempt
+      // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
+      // deduplicate a retried run. A call without MCPack's operation ID has
+      // none, so nothing the agent sends can carry one (RA-11).
+      const named = call.operationId !== call.decisionId;
+      const ctx: GateHandlerContext & { readonly idempotencyKey?: string } = Object.freeze({
         toolName: call.tool,
         principal: call.principal,
         role: call.role,
         signal,
+        ...(named ? { idempotencyKey: idempotencyKeyOf(contentKey(), call.principal, call.operationId) } : {}),
       });
       let result: CallToolResult;
       try {
@@ -448,7 +472,7 @@ export function createGate(opts: GateOptions): Gate {
       role,
       tool: name,
       args,
-      now: Date.now(),
+      now: now(),
       signal,
       // Without MCPack's key, the pipeline uses the fresh decision ID.
       ...(operationId === undefined ? {} : { operationId }),

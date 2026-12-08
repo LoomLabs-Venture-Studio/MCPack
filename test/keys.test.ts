@@ -45,9 +45,9 @@ function configKeys(): DeploymentKeysConfig {
 function fileJson(): string {
   const b64 = () => randomBytes(32).toString('base64url');
   return JSON.stringify({
-    request: { active: { id: 'r1', key: b64() } },
+    request: { active: { id: 'r1', key: b64() }, retired: [{ id: 'r0', key: b64() }] },
     requestState: { active: { id: 's1', key: b64() } },
-    content: { active: { id: 'c1', key: b64() }, retired: [{ id: 'c0', key: b64() }] },
+    content: { active: { id: 'c1', key: b64() } },
     webhook: { active: { id: 'w1', key: b64() } },
   });
 }
@@ -119,7 +119,7 @@ describe('deployment keys (18-03)', () => {
     }
     const keys = await loadDeploymentKeys(fileKeyProvider({ path: keyFile(json, 0o600) }));
     expect(keys.provider).toBe('file');
-    expect(keys.content.retired.map((k) => k.id)).toEqual(['c0']);
+    expect(keys.request.retired.map((k) => k.id)).toEqual(['r0']);
     expect(keys.webhook.active.id).toBe('w1');
   });
 
@@ -293,5 +293,47 @@ describe('deployment keys (18-03)', () => {
   it('KP-7: the public entry exports both providers', () => {
     expect(publicApi.configKeyProvider).toBe(configKeyProvider);
     expect(publicApi.fileKeyProvider).toBe(fileKeyProvider);
+  });
+});
+
+// ─── Review round 1, batch B (R1-B) ─────────────────────────────────────────────
+
+describe('review round 1 (R1-B)', () => {
+  it('R1-B-5: retired content keys are refused at load: every keyed lookup uses the active content key (D-18-43)', async () => {
+    const cfg = configKeys();
+    cfg.content.retired = [{ id: 'ct-0', key: fresh() }];
+    const refused = loadDeploymentKeys(configKeyProvider(cfg));
+    await expect(refused).rejects.toThrow(/content keys.*retired key "ct-0"/);
+    await expect(refused).rejects.toThrow(/rotation/);
+    // Retired keys of the other purposes still load.
+    const keys = await loadDeploymentKeys(configKeyProvider(configKeys()));
+    expect(keys.request.retired.map((k) => k.id)).toEqual(['req-1']);
+    expect(keys.content.retired).toEqual([]);
+  });
+
+  it('R1-B-12: two purposes sharing key bytes are refused at load, active or retired, naming purposes and key IDs only', async () => {
+    const shared = fresh();
+    const text = Buffer.from(shared).toString('base64');
+    const cases: [(cfg: DeploymentKeysConfig) => void, RegExp][] = [
+      [(cfg) => { cfg.webhook.active.key = shared; cfg.content.active.key = text; }, /content and webhook keys.*"ct-1".*"wh-1"/],
+      [(cfg) => { cfg.requestState.active.key = shared; cfg.request.retired = [{ id: 'req-1', key: shared }]; }, /request and requestState keys.*"req-1".*"rs-1"/],
+    ];
+    for (const [change, message] of cases) {
+      const cfg = configKeys();
+      change(cfg);
+      let error: unknown;
+      try {
+        await loadDeploymentKeys(configKeyProvider(cfg));
+      } catch (e) {
+        error = e;
+      }
+      expect(String(error)).toMatch(message);
+      expect(String(error)).not.toContain(text);
+      expect(String(error)).not.toContain(keyCheckValue(shared));
+    }
+    // The same bytes twice within one purpose (active and retired) is not this refusal.
+    const cfg = configKeys();
+    cfg.request.retired = [{ id: 'req-1', key: cfg.request.active.key }];
+    expect((await loadDeploymentKeys(configKeyProvider(cfg))).request.retired).toHaveLength(1);
   });
 });

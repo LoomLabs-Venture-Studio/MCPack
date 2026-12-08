@@ -14,12 +14,14 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
 import { createGate, OPERATION_META_KEY } from '../src/gate.js';
+import type { GateHandlerContext } from '../src/backend.js';
 import { PLAN_HINT_TEXTS, GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
-import { createQuotas, QUOTA_TEXTS } from '../src/pipeline/reserve.js';
+import { createQuotas, OPERATION_RETENTION_MS, QUOTA_TEXTS, UNCERTAIN_RETENTION_MS } from '../src/pipeline/reserve.js';
 import type { OperationRecord } from '../src/pipeline/reserve.js';
 import { addTo, bucketOf, bucketWidth, capHasRoom, EMPTY_WINDOW, prune, rollingCapsFor, sumWindow } from '../src/pipeline/rolling.js';
 import { createPipeline } from '../src/pipeline/stages.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
+import { createHoldStore } from '../src/holds/hold-store.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
@@ -45,6 +47,7 @@ const SCHEMAS: Record<string, StrictSchema> = {
     required: ['path', 'content'],
   },
   slow_job: { type: 'object', properties: { job: { type: 'string' } }, required: ['job'] },
+  retry_job: { type: 'object', properties: { job: { type: 'string' } }, required: ['job'] },
   notify_team: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] },
   read_report: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
   free: { type: 'object', properties: { q: { type: 'string' } } },
@@ -66,6 +69,7 @@ const RULEBOOK: Rulebook = {
       target: { arg: '/path', canonicalise: ['trim', 'posixPath'], pattern: '^/workspace/.+' },
     },
     slow_job: { needsPlan: true, effect: 'run job', handlerTimeoutMs: 5 },
+    retry_job: { needsPlan: true, effect: 'run job', handlerTimeoutMs: 5, sideEffects: 'retryable' },
     notify_team: {
       needsPlan: false,
       effect: 'notify',
@@ -81,6 +85,7 @@ const RULEBOOK: Rulebook = {
         delete_rows: { calls: 10, measure: 1000 },
         write_file: { calls: 50, measure: 5_000_000 },
         slow_job: { calls: 5 },
+        retry_job: { calls: 5 },
       },
       maxExpiresInSeconds: 3600,
     },
@@ -117,6 +122,19 @@ async function evidenceOf(f: QuotaFixture): Promise<EvidenceRecord[]> {
   const out: EvidenceRecord[] = [];
   for await (const [, entry] of f.memory.scan('evidence/')) out.push(entry.value as EvidenceRecord);
   return out;
+}
+
+/**
+ * Wait, commit by commit, until the first operation reaches `status` (at most
+ * `commits` commits). The watcher is set before each check, so a commit that
+ * lands in between is never missed.
+ */
+async function settledTo(f: QuotaFixture, status: OperationRecord['status'], commits = 8): Promise<void> {
+  for (let i = 0; i < commits; i += 1) {
+    const next = f.store.afterNextCommit();
+    if ((await opsOf(f))[0]?.status === status) return;
+    await next;
+  }
 }
 
 const handleOf = async (f: QuotaFixture, principal: typeof ALICE, args: unknown): Promise<string> => {
@@ -345,7 +363,7 @@ describe('reservations', () => {
     f.upstream.hang();
     const first = await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-late' });
     expect(plain(textOf(first))).toBe(QUOTA_TEXTS.uncertain);
-    const settled = f.store.afterNextCommit();
+    const settled = settledTo(f, 'completed');
     f.upstream.release();
     await settled;
     expect((await opsOf(f))[0]!.status).toBe('completed');
@@ -355,23 +373,23 @@ describe('reservations', () => {
     expect((await planOf(f))[0]!.used.slow_job.calls).toBe(1);
   });
 
-  it('QU-4: an uncertain operation with no reply is completed by the retry, which an idempotent upstream applies once', async () => {
+  it('QU-4: an uncertain retryable operation with no reply is completed by the retry, which an idempotent upstream applies once', async () => {
     const f = fixture();
     f.upstream.dedupe = true;
-    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'], limits: { slow_job: { max_calls: 1 } } });
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'], limits: { retry_job: { max_calls: 1 } } });
     f.upstream.loseNext(1);
-    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' })))).toBe(
+    expect(plain(textOf(await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' })))).toBe(
       QUOTA_TEXTS.uncertain,
     );
     // The plan is used up, but the retry reserves nothing new: it completes the pending operation.
-    const retry = await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' });
-    expect(textOf(retry)).toBe('ran slow_job {"job":"j"}');
+    const retry = await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' });
+    expect(textOf(retry)).toBe('ran retry_job {"job":"j"}');
     expect(f.upstream.received.map((c) => c.operationId)).toEqual(['op-lost', 'op-lost']);
     expect(f.upstream.effects).toHaveLength(1);
-    expect((await planOf(f))[0]!.used.slow_job.calls).toBe(1);
+    expect((await planOf(f))[0]!.used.retry_job.calls).toBe(1);
     expect((await opsOf(f))[0]).toMatchObject({ status: 'completed', attempt: 2 });
     // A third request gets the recorded result.
-    expect(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' }))).toBe(textOf(retry));
+    expect(textOf(await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' }))).toBe(textOf(retry));
     expect(f.upstream.received).toHaveLength(2);
   });
 
@@ -392,12 +410,12 @@ describe('reservations', () => {
 
   it('QU-4: an uncertain operation whose plan expired is not dispatched again', async () => {
     const f = fixture();
-    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'], expires_in_seconds: 60 });
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'], expires_in_seconds: 60 });
     f.upstream.loseNext(1);
-    await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
+    await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
     f.advance(60_000);
-    const retry = await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
-    expect(retry.rulesFired).toEqual(['plan.expired_at_commit']);
+    const retry = await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
+    expect(retry.rulesFired).toEqual(['plan.expired']);
     expect(f.upstream.received).toHaveLength(1);
   });
 
@@ -590,10 +608,10 @@ describe('reservation edges', () => {
   it('a reconcile whose claim the store refuses is refused and runs nothing', async () => {
     const f = fixture();
     f.upstream.loseNext(1);
-    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
-    await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-claim' });
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'] });
+    await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-claim' });
     const paused = f.store.pauseNextCommit();
-    const pending = f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-claim' });
+    const pending = f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-claim' });
     await paused.reached;
     await f.memory.close();
     paused.go();
@@ -618,16 +636,16 @@ describe('reservation edges', () => {
     expect(bucketWidth(86_400)).toBe(1_350_000);
     const t = 10_000_000;
     const start = bucketOf(t, 3600);
-    let w = addTo(EMPTY_WINDOW, start, { calls: 1, measure: 5 }, t, 3600);
-    w = addTo(w, start, { calls: 1, measure: 2 }, t, 3600);
+    let w = addTo(EMPTY_WINDOW, start, { calls: 1, measure: 5 }, t, 3600, 'charge');
+    w = addTo(w, start, { calls: 1, measure: 2 }, t, 3600, 'charge');
     expect(sumWindow(w, t, 3600)).toEqual({ calls: 2, measure: 7 });
     // A release never goes below zero, and a release into a missing bucket changes nothing.
-    expect(sumWindow(addTo(w, start, { calls: -5, measure: -50 }, t, 3600), t, 3600)).toEqual({ calls: 0, measure: 0 });
-    expect(addTo(w, start - 60_000, { calls: -1, measure: -1 }, t, 3600)).toEqual(w);
+    expect(sumWindow(addTo(w, start, { calls: 5, measure: 50 }, t, 3600, 'release'), t, 3600)).toEqual({ calls: 0, measure: 0 });
+    expect(addTo(w, start - 60_000, { calls: 1, measure: 1 }, t, 3600, 'release')).toEqual(w);
     // A charge into a bucket that already left the window is dropped.
-    expect(addTo(EMPTY_WINDOW, 0, { calls: 1, measure: 1 }, t, 60)).toEqual(EMPTY_WINDOW);
+    expect(addTo(EMPTY_WINDOW, 0, { calls: 1, measure: 1 }, t, 60, 'charge')).toEqual({ v: 1, buckets: [], windowSeconds: 60 });
     // An earlier bucket sorts first.
-    const two = addTo(w, start - bucketWidth(3600), { calls: 1, measure: 1 }, t, 3600);
+    const two = addTo(w, start - bucketWidth(3600), { calls: 1, measure: 1 }, t, 3600, 'charge');
     expect(two.buckets[0]![0]).toBeLessThan(two.buckets[1]![0]);
     // After the window, the buckets are gone.
     const later = t + 3_600_000 + bucketWidth(3600) * 2;
@@ -639,5 +657,395 @@ describe('reservation edges', () => {
     expect(capHasRoom(cap, { calls: 1, measure: 5 }, 5)).toBe(true);
     expect(capHasRoom(cap, { calls: 2, measure: 0 }, 1)).toBe(false);
     expect(capHasRoom(cap, { calls: 0, measure: 6 }, 5)).toBe(false);
+  });
+});
+
+// ─── Review round 1, batch B (R1-B) ─────────────────────────────────────────────
+
+const REVIEW_SCHEMAS: Record<string, StrictSchema> = {
+  delete_rows: { type: 'object', properties: { table: { type: 'string' }, limit: { type: 'integer' } }, required: ['table', 'limit'] },
+  refund: { type: 'object', properties: { invoice_id: { type: 'string' }, amount: { type: 'integer' } }, required: ['invoice_id', 'amount'] },
+};
+const REVIEW_RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    delete_rows: {
+      needsPlan: true,
+      effect: 'delete rows',
+      measure: { arg: '/limit', unit: 'rows' },
+      target: { arg: '/table', canonicalise: ['trim', 'casefold'], pattern: '^[a-z_][a-z0-9_]{0,62}$' },
+    },
+    refund: {
+      needsPlan: false,
+      effect: 'refund',
+      measure: { arg: '/amount', unit: 'cents' },
+      target: { arg: '/invoice_id', canonicalise: ['trim', 'casefold'], pattern: '^inv-[0-9]+$' },
+      hold: { approvalThreshold: 5000, windowSeconds: 86_400, approverRole: 'lead' },
+    },
+  },
+  planApproverRole: 'lead',
+  planCaps: { '*': { tools: { delete_rows: { calls: 10, measure: 1000 } }, maxExpiresInSeconds: 3600 } },
+  rollingCaps: [{ id: 'rows.daily', tools: ['delete_rows'], windowSeconds: 86_400, measure: 1000 }],
+};
+const reviewFixture = (): QuotaFixture => quotaFixture({ schemas: REVIEW_SCHEMAS, rulebook: REVIEW_RULEBOOK });
+
+describe('review round 1 (R1-B)', () => {
+  it('R1-B-1: a negative measure is refused at stage 5; it never lowers the plan usage or the rolling cap', async () => {
+    const f = reviewFixture();
+    const handle = await handleOf(f, ALICE, { goal: 'x', tools: ['delete_rows'], limits: { delete_rows: { max_measure: 1000 } } });
+    const call = (limit: number) => f.call(ALICE, 'delete_rows', { table: 't', limit, plan_handle: handle });
+    expect((await call(1000)).outcome).toBe('allow');
+    expect((await call(1)).outcome).toBe('deny');
+    const negative = await call(-1000);
+    expect(negative).toMatchObject({ stage: 5, outcome: 'deny' });
+    expect(plain(textOf(negative))).toBe(GENERIC_REFUSAL_TEXT);
+    expect((await call(1000)).outcome).toBe('deny');
+    expect((await planOf(f))[0]!.used.delete_rows).toEqual({ calls: 1, measure: 1000 });
+    expect(f.upstream.effects).toHaveLength(1);
+  });
+
+  it('R1-B-1: a negative measure cannot reset the cumulative approval threshold', async () => {
+    const f = reviewFixture();
+    const outcomes: string[] = [];
+    for (const amount of [4500, -4500, 4500]) outcomes.push((await f.call(ALICE, 'refund', { invoice_id: 'INV-1', amount })).outcome);
+    expect(outcomes).toEqual(['allow', 'deny', 'hold']);
+    expect(f.upstream.effects).toHaveLength(1);
+  });
+
+  it('R1-B-1: the usage and reservation hooks refuse a measure that is not a non-negative safe integer', async () => {
+    const f = reviewFixture();
+    const staged = (measure: number) =>
+      Object.freeze({
+        decisionId: 'dec_r1b1', principal: ALICE, role: 'agent', tool: 'refund',
+        args: Object.freeze({ invoice_id: 'inv-1', amount: measure }), canonicalArgs: JSON.stringify({ amount: measure, invoice_id: 'inv-1' }),
+        measure, plan: undefined, now: f.now(), operationId: 'dec_r1b1',
+      });
+    for (const bad of [-1, 1.5, Number.MAX_SAFE_INTEGER + 2, Number.NaN]) {
+      expect(await f.quotas.hooks.usage(staged(bad))).toEqual({ ok: false, rule: 'measure.invalid' });
+      expect(await f.quotas.hooks.reserve(staged(bad))).toEqual({ kind: 'refused', rule: 'measure.invalid' });
+    }
+    expect(await opsOf(f)).toEqual([]);
+    expect((await f.quotas.hooks.usage(staged(0))).ok).toBe(true);
+  });
+
+  it('R1-B-1: a window change takes its direction from an explicit flag, never from a sign; usage never goes below zero', () => {
+    const t = 10_000_000;
+    const start = bucketOf(t, 3600);
+    // A charge with a negative measure still charges its call and never lowers the bucket.
+    const charged = addTo(EMPTY_WINDOW, start, { calls: 1, measure: -5 }, t, 3600, 'charge');
+    expect(sumWindow(charged, t, 3600)).toEqual({ calls: 1, measure: 0 });
+    const w = addTo(charged, start, { calls: 1, measure: 7 }, t, 3600, 'charge');
+    expect(sumWindow(addTo(w, start, { calls: 0, measure: -100 }, t, 3600, 'charge'), t, 3600)).toEqual({ calls: 2, measure: 7 });
+    // A release takes back, clamped at zero; a negative release takes nothing back.
+    expect(sumWindow(addTo(w, start, { calls: 1, measure: 3 }, t, 3600, 'release'), t, 3600)).toEqual({ calls: 1, measure: 4 });
+    expect(sumWindow(addTo(w, start, { calls: 9, measure: 99 }, t, 3600, 'release'), t, 3600)).toEqual({ calls: 0, measure: 0 });
+    expect(sumWindow(addTo(w, start, { calls: -1, measure: -1 }, t, 3600, 'release'), t, 3600)).toEqual({ calls: 2, measure: 7 });
+  });
+});
+
+describe('review round 1 (R1-B): operation records', () => {
+  it('R1-B-4: a result is kept only for an operation ID MCPack set, sealed under the request key; without one nothing of it is stored', async () => {
+    const f = fixture();
+    const secret = 'canary-argument-7c1f';
+    expect(textOf(await f.call(ALICE, 'free', { q: secret }))).toContain(secret);
+    const [plainOp] = await opsOf(f);
+    expect(plainOp!.result).toBeNull();
+    expect(JSON.stringify(plainOp)).not.toContain(secret);
+
+    const first = await f.call(ALICE, 'free', { q: secret }, { operationId: 'op-kept' });
+    const kept = (await opsOf(f)).find((op) => op.result !== null)!;
+    expect(kept.result).toMatch(/^aes256gcm:/);
+    expect(JSON.stringify(kept)).not.toContain(secret);
+    // The retry opens it and answers the recorded result.
+    expect(textOf(await f.call(ALICE, 'free', { q: secret }, { operationId: 'op-kept' }))).toBe(textOf(first));
+  });
+
+  it('R1-B-4: a kept result whose seal no longer opens is answered with the fixed text', async () => {
+    const f = fixture();
+    await f.call(ALICE, 'free', { q: 'x' }, { operationId: 'op-moved' });
+    for await (const [key, entry] of f.memory.scan('op/')) {
+      const op = entry.value as OperationRecord;
+      await f.memory.commit({ expect: { [key]: entry.version }, put: { [key]: { ...op, result: 'aes256gcm:test:AAAA' } } });
+    }
+    expect(plain(textOf(await f.call(ALICE, 'free', { q: 'x' }, { operationId: 'op-moved' })))).toBe(QUOTA_TEXTS.notKept);
+  });
+
+  it('R1-B-4: the sweep deletes operation records past their retention and usage windows whose buckets all left the window', async () => {
+    const f = fixture();
+    const holds = createHoldStore({ store: f.memory, contentKey: () => testRing(), requestKey: () => testRing(), now: () => f.now() });
+    const count = async (prefix: string): Promise<number> => {
+      let n = 0;
+      for await (const _ of f.memory.scan(prefix)) n += 1;
+      return n;
+    };
+    expect((await f.call(ALICE, 'notify_team', { message: 'hi' })).outcome).toBe('allow');
+    expect((await f.call(ALICE, 'read_report', { id: 'r1' })).outcome).toBe('allow');
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    f.upstream.loseNext(1);
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle })))).toBe(QUOTA_TEXTS.uncertain);
+    const before = { ops: await count('op/'), usage: await count('usage/'), rolling: await count('rolling/') };
+    expect(before).toEqual({ ops: 3, usage: 1, rolling: 2 });
+    expect(await holds.sweep()).toMatchObject({ operations: 0, windows: 0, errors: 0 });
+
+    // An hour later the hourly windows are empty and go; the daily one stays.
+    f.advance(3_600_000 + bucketWidth(3600));
+    expect(await holds.sweep()).toMatchObject({ operations: 0, windows: 2 });
+    expect([await count('usage/'), await count('rolling/')]).toEqual([0, 1]);
+    // After a day the settled operations go; the uncertain one is kept 7 days.
+    f.advance(OPERATION_RETENTION_MS);
+    expect(await holds.sweep()).toMatchObject({ operations: 2, windows: 1 });
+    expect((await opsOf(f)).map((op) => op.status)).toEqual(['uncertain']);
+    f.advance(UNCERTAIN_RETENTION_MS);
+    expect(await holds.sweep()).toMatchObject({ operations: 1 });
+    expect(await count('op/')).toBe(0);
+  });
+
+  it('R1-B-4: the sweep leaves records without a retention or a window width, and a refused delete counts as nothing done', async () => {
+    const f = fixture();
+    const holds = createHoldStore({ store: f.memory, contentKey: () => testRing(), requestKey: () => testRing(), now: () => f.now() });
+    expect((await f.call(ALICE, 'notify_team', { message: 'hi' })).outcome).toBe('allow');
+    await f.memory.commit({ put: { 'rolling/odd': { v: 1, buckets: [] }, 'op/odd': { v: 1 } } });
+    f.advance(UNCERTAIN_RETENTION_MS * 2);
+    // A store that refuses every delete: nothing is swept, nothing is counted as done.
+    const refusing = createHoldStore({
+      store: { ...f.memory, commit: async () => ({ ok: false, conflict: 'version:x' }) },
+      contentKey: () => testRing(), requestKey: () => testRing(), now: () => f.now(),
+    });
+    expect(await refusing.sweep()).toMatchObject({ operations: 0, windows: 0, errors: 0 });
+    // A store that throws on delete: each failure is counted, and the sweep goes on.
+    const throwing = createHoldStore({
+      store: { ...f.memory, commit: async () => { throw new Error('store down'); } },
+      contentKey: () => testRing(), requestKey: () => testRing(), now: () => f.now(),
+    });
+    expect(await throwing.sweep()).toMatchObject({ operations: 0, windows: 0, errors: 2 });
+    const report = await holds.sweep();
+    expect(report).toMatchObject({ operations: 1, windows: 1 });
+    // The record without a retention and the window without its width are left alone.
+    expect((await f.memory.get('op/odd'))).toBeDefined();
+    expect((await f.memory.get('rolling/odd'))).toBeDefined();
+  });
+});
+
+/** Let every pending store operation finish: macrotask turns, no timers. */
+const quiesce = async (): Promise<void> => {
+  for (let i = 0; i < 20; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+};
+
+describe('review round 1 (R1-B): operation-ID retries and late results', () => {
+  it('R1-B-3: an uncertain operation of a tool that is not retryable is not run again; the retry gets the uncertain answer', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    f.upstream.loseNext(1);
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'pay', plan_handle: handle }, { operationId: 'op-once' })))).toBe(QUOTA_TEXTS.uncertain);
+    const retry = await f.call(ALICE, 'slow_job', { job: 'pay', plan_handle: handle }, { operationId: 'op-once' });
+    expect(plain(textOf(retry))).toBe(QUOTA_TEXTS.uncertain);
+    expect(retry.rulesFired).toEqual(['quota.reconciled']);
+    expect(f.upstream.received).toHaveLength(1);
+    expect(f.upstream.effects).toHaveLength(1);
+    expect((await opsOf(f))[0]).toMatchObject({ status: 'uncertain', attempt: 1 });
+  });
+
+  it('R1-B-3: a retry re-checks the policy hash and the plan before it runs again', async () => {
+    // The policy the operation was reserved under is not the gate's any more.
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'] });
+    f.upstream.loseNext(1);
+    await f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-policy' });
+    for await (const [key, entry] of f.memory.scan('op/')) {
+      await f.memory.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as OperationRecord), policyHash: 'sha384:other' } } });
+    }
+    const changed = await f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-policy' });
+    expect(changed).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: ['quota.policy_changed'] });
+    expect(plain(textOf(changed))).toBe(GENERIC_REFUSAL_TEXT);
+    // The plan was closed after the operation was reserved.
+    const g = fixture();
+    const h = await handleOf(g, ALICE, { goal: 'g', tools: ['retry_job'] });
+    g.upstream.loseNext(1);
+    await g.call(ALICE, 'retry_job', { job: 'a', plan_handle: h }, { operationId: 'op-plan' });
+    for await (const [key, entry] of g.memory.scan('plan/')) {
+      await g.memory.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as PlanRecord), status: 'closed' } } });
+    }
+    const closed = await g.call(ALICE, 'retry_job', { job: 'a', plan_handle: h }, { operationId: 'op-plan' });
+    expect(closed).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: ['plan.not_usable'] });
+    expect(plain(textOf(closed))).toBe(GENERIC_REFUSAL_TEXT);
+    // Compacted away entirely: refused the same way.
+    for await (const [key] of g.memory.scan('plan/')) await g.memory.commit({ put: { [key]: null } });
+    expect((await g.call(ALICE, 'retry_job', { job: 'a', plan_handle: h }, { operationId: 'op-plan' })).rulesFired).toEqual(['plan.not_usable']);
+    expect([f.upstream.received.length, g.upstream.received.length]).toEqual([1, 1]);
+  });
+
+  it('R1-B-3: a late result that arrives while the timeout is still being recorded settles the operation as completed', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    f.upstream.hang();
+    const running = f.call(ALICE, 'slow_job', { job: 'race', plan_handle: handle }, { operationId: 'op-race' });
+    while (f.upstream.received.length === 0) await Promise.resolve();
+    // Hold the timeout's write at the lock; the late result arrives meanwhile.
+    const paused = f.store.pauseNextCommit();
+    await paused.reached;
+    f.upstream.release();
+    await quiesce();
+    paused.go();
+    expect(plain(textOf(await running))).toBe(QUOTA_TEXTS.uncertain);
+    await quiesce();
+    expect((await opsOf(f))[0]!.status).toBe('completed');
+    expect((await evidenceOf(f)).some((e) => e.rulesFired.includes('quota.completed_late'))).toBe(true);
+    // The retry gets the late result.
+    expect(textOf(await f.call(ALICE, 'slow_job', { job: 'race', plan_handle: handle }, { operationId: 'op-race' }))).toBe(
+      'ran slow_job {"job":"race"}',
+    );
+  });
+
+  it('R1-B-3: through the gate, an operation MCPack named carries one idempotency key to the handler on every attempt; other calls carry none', async () => {
+    const names = ['pay', 'refund'];
+    const seen: { tool: string; key: string | undefined; keys: string[] }[] = [];
+    const applied = new Set<string>();
+    let hangFirst = true;
+    const handler = (tool: string) => (_args: Record<string, unknown>, ctx: GateHandlerContext) => {
+      const key = (ctx as GateHandlerContext & { readonly idempotencyKey?: string }).idempotencyKey;
+      seen.push({ tool, key, keys: Object.keys(ctx).sort() });
+      if (hangFirst) {
+        hangFirst = false;
+        return new Promise<string>(() => undefined);
+      }
+      // An upstream that deduplicates by the key applies each key once.
+      if (key !== undefined) applied.add(key);
+      return `${tool} ok`;
+    };
+    const schema = { type: 'object', properties: { to: { type: 'string' } }, required: ['to'] } as const;
+    const { backend, toolDefinitions } = createBuildBackend(
+      names.map((name) => ({ name, inputSchema: schema as BuildToolDefinition['inputSchema'], handler: handler(name) })),
+    );
+    const roles = snapshotRoleConfig({ agent: { tools: names }, lead: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+    const rb = normaliseRulebook(
+      {
+        version: 1,
+        tools: {
+          pay: { needsPlan: false, effect: 'pay', handlerTimeoutMs: 5, sideEffects: 'retryable' },
+          refund: { needsPlan: false, effect: 'refund' },
+        },
+        planApproverRole: 'lead',
+        planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3600 } },
+      },
+      { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined },
+    );
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    engines.push(engine);
+    const gate = createGate({
+      engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
+      serverInfo: { name: 'idempotency', version: '0.0.0' },
+      schemas: new Map(names.map((n) => [n, schema as StrictSchema])), rulebook: rb, policyHash: policyHash(rb),
+    });
+    const signal = new AbortController().signal;
+    const meta = { [OPERATION_META_KEY]: 'op-pay-1' };
+    expect(plain(textOf(await gate.callTool(ALICE, 'pay', { to: 'shop' }, signal, { meta })))).toBe(QUOTA_TEXTS.uncertain);
+    expect(textOf(await gate.callTool(ALICE, 'pay', { to: 'shop' }, signal, { meta }))).toBe('pay ok');
+    expect(textOf(await gate.callTool(ALICE, 'call_tool', { name: 'refund', arguments: { to: 'shop' } }, signal, { meta: { [OPERATION_META_KEY]: 'op-refund' } }))).toBe('refund ok');
+    expect(textOf(await gate.callTool(ALICE, 'refund', { to: 'shop' }, signal))).toBe('refund ok');
+    expect(textOf(await gate.callTool(BOB, 'pay', { to: 'shop' }, signal, { meta }))).toBe('pay ok');
+    const [first, second, named, unnamed, other] = seen;
+    expect(first!.key).toMatch(/^mcpack-idk1-[A-Za-z0-9_-]{22}$/);
+    expect(second!.key).toBe(first!.key);
+    expect(named!.key).toMatch(/^mcpack-idk1-/);
+    expect(named!.key).not.toBe(first!.key);
+    // A call the agent sent without MCPack's operation ID has no key, and the context keeps its four keys.
+    expect(unnamed!.key).toBeUndefined();
+    expect(unnamed!.keys).toEqual(['principal', 'role', 'signal', 'toolName']);
+    // Another principal's same operation ID is another operation with another key.
+    expect(other!.key).not.toBe(first!.key);
+    expect(JSON.stringify(first!.key)).not.toContain('op-pay-1');
+    expect(applied.size).toBe(3);
+    gate.destroy();
+  });
+
+  it('R1-B-13: a late success after an operator release is charged again and recorded as settlement.contradicted', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'], limits: { slow_job: { max_calls: 1 } } });
+    f.upstream.hang();
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-13' })))).toBe(QUOTA_TEXTS.uncertain);
+    expect(await f.quotas.release({ principal: ALICE, operationId: 'op-13', operator: 'ops-1' })).toBe(true);
+    expect((await planOf(f))[0]!.used.slow_job).toEqual({ calls: 0, measure: 0 });
+    const daily = async (): Promise<number> => {
+      for await (const [, entry] of f.memory.scan('rolling/')) return sumWindow(entry.value as never, f.now(), 86_400).calls;
+      return -1;
+    };
+    expect(await daily()).toBe(0);
+    f.upstream.release();
+    await quiesce();
+    expect((await opsOf(f))[0]!.status).toBe('completed');
+    // The charge is back, even though it takes the plan to its limit again.
+    expect((await planOf(f))[0]!.used.slow_job).toEqual({ calls: 1, measure: 1 });
+    expect(await daily()).toBe(1);
+    const late = (await evidenceOf(f)).filter((e) => e.rulesFired.includes('settlement.contradicted'));
+    expect(late).toHaveLength(1);
+    expect(late[0]).toMatchObject({ phase: 'completed', outcome: 'allow', rulesFired: ['quota.completed_late', 'settlement.contradicted'] });
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle })))).toBe(OVER);
+  });
+});
+
+
+describe('review round 1 (R1-B): edges', () => {
+  it('R1-B-4: a result that cannot be sealed is answered but not kept', async () => {
+    const store = createMemoryStateStore();
+    const ring = testRing();
+    const quotas = createQuotas({
+      store, contentKey: () => ring, rulebook: undefined, policyHash: 'sha384:x', takeSeals: () => Promise.reject(new Error('no seals')),
+    });
+    const pipeline = createPipeline({
+      schemas: new Map(), isVisible: () => true, hooks: quotas.hooks,
+      dispatch: async () => ({ content: [{ type: 'text', text: 'done' }] }) as CallToolResult,
+    });
+    const run = (decisionId: string) =>
+      pipeline({ decisionId, principal: ALICE, role: undefined, tool: 't', args: {}, now: Date.now(), signal: new AbortController().signal, operationId: 'op-noseal' });
+    expect(textOf(await run('dec_1'))).toBe('done');
+    expect(textOf(await run('dec_2'))).toBe(`${QUOTA_TEXTS.notKept} (decision dec_2)`);
+  });
+
+  it('R1-B-13: a charge again skips a window whose record is gone and whose bucket has left the window', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    f.upstream.hang();
+    await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-gone-window' });
+    expect(await f.quotas.release({ principal: ALICE, operationId: 'op-gone-window', operator: 'ops-1' })).toBe(true);
+    for await (const [key] of f.memory.scan('rolling/')) await f.memory.commit({ put: { [key]: null } });
+    f.advance(2 * 86_400_000);
+    f.upstream.release();
+    await quiesce();
+    expect((await opsOf(f))[0]!.status).toBe('completed');
+    expect((await planOf(f))[0]!.used.slow_job.calls).toBe(1);
+    let windows = 0;
+    for await (const _ of f.memory.scan('rolling/')) windows += 1;
+    expect(windows).toBe(0);
+  });
+
+  it('R1-B-3: a retry claim held at the write lock across the plan expiry is refused by notAfter; one whose plan moved checks again', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'], expires_in_seconds: 60 });
+    f.upstream.loseNext(2);
+    await f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-late-claim' });
+    await f.call(ALICE, 'retry_job', { job: 'b', plan_handle: handle }, { operationId: 'op-moved-plan' });
+    // The plan expires while the claim waits at the lock.
+    const paused = f.store.pauseNextCommit();
+    const late = f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-late-claim' });
+    await paused.reached;
+    const plan = (await planOf(f))[0]!;
+    f.advance(plan.expiresAt - f.now());
+    paused.go();
+    expect((await late).rulesFired).toEqual(['plan.expired_at_commit']);
+    // A fresh plan: it changes while the claim waits, so the claim checks it again and then runs.
+    const g = fixture();
+    g.upstream.dedupe = true;
+    const h = await handleOf(g, ALICE, { goal: 'g', tools: ['retry_job'] });
+    g.upstream.loseNext(1);
+    await g.call(ALICE, 'retry_job', { job: 'b', plan_handle: h }, { operationId: 'op-moved-plan' });
+    const held = g.store.pauseNextCommit();
+    const retry = g.call(ALICE, 'retry_job', { job: 'b', plan_handle: h }, { operationId: 'op-moved-plan' });
+    await held.reached;
+    for await (const [key, entry] of g.memory.scan('plan/')) {
+      await g.memory.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as PlanRecord), goal: 'moved' } } });
+    }
+    held.go();
+    expect(textOf(await retry)).toBe('ran retry_job {"job":"b"}');
+    expect(g.upstream.received).toHaveLength(2);
   });
 });

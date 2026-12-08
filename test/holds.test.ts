@@ -263,7 +263,7 @@ describe('hold admission (stage 8)', () => {
     expect(stored.requesterDigest).toMatch(/^sha384:[0-9a-f]{96}$/);
     expect(textOf(await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan }))).not.toContain(stored.idempotencyKey);
     // Seal accounting: one counter for the request key, read and written by compare-and-set.
-    expect((await f.memory.get<number>(sealCounterKey('test')))!.value).toBe(4096);
+    expect((await f.memory.get<number>(sealCounterKey(f.holdStore.requestKey().active)))!.value).toBe(4096);
   });
 
   it('dedupe: an identical pending call returns the same hold; 20 concurrent identical calls make one hold', async () => {
@@ -463,20 +463,22 @@ describe('hold admission (stage 8)', () => {
 });
 
 describe('seal accounting over the state store', () => {
-  it('the seal counter is one integer per request key under seal-counter:<keyId>, written by compare-and-set', async () => {
+  it('the seal counter is one integer per request key under seal-counter:<key check value>, written by compare-and-set', async () => {
     const store = createMemoryStateStore();
     const adapter = stateSealCounterStore(store);
-    expect(await adapter.get(sealCounterKey('k1'))).toBeUndefined();
-    expect(await adapter.compareAndSet(sealCounterKey('k1'), undefined, 5)).toBe(true);
-    const read = (await adapter.get(sealCounterKey('k1')))!;
+    const k1 = testRing().active;
+    expect(await adapter.get(sealCounterKey(k1))).toBeUndefined();
+    expect(await adapter.compareAndSet(sealCounterKey(k1), undefined, 5)).toBe(true);
+    const read = (await adapter.get(sealCounterKey(k1)))!;
     expect(read.value).toBe(5);
-    expect(await adapter.compareAndSet(sealCounterKey('k1'), undefined, 9)).toBe(false);
-    expect(await adapter.compareAndSet(sealCounterKey('k1'), read.version + 1, 9)).toBe(false);
-    expect(await adapter.compareAndSet(sealCounterKey('k1'), read.version, 9)).toBe(true);
+    expect(await adapter.compareAndSet(sealCounterKey(k1), undefined, 9)).toBe(false);
+    expect(await adapter.compareAndSet(sealCounterKey(k1), read.version + 1, 9)).toBe(false);
+    expect(await adapter.compareAndSet(sealCounterKey(k1), read.version, 9)).toBe(true);
     const counter = new SealCounter(adapter);
-    const [a, b] = await Promise.all([counter.reserve('k2', 10), counter.reserve('k2', 10)]);
+    const k2 = testRing().active;
+    const [a, b] = await Promise.all([counter.reserve(k2, 10), counter.reserve(k2, 10)]);
     expect(a.remaining + b.remaining).toBe(20);
-    expect((await store.get<number>(sealCounterKey('k2')))!.value).toBe(20);
+    expect((await store.get<number>(sealCounterKey(k2)))!.value).toBe(20);
   });
 
   it('a new hold is denied once its seals cannot all be reserved (hold.seal_limit); a pending hold still seals its result', async () => {
@@ -484,14 +486,14 @@ describe('seal accounting over the state store', () => {
     const plan = await f.plan(ALICE, ['push']);
     const ids: string[] = [];
     for (const branch of ['b1', 'b2']) ids.push(heldOf((await f.call(ALICE, 'push', { ...PUSH, branch, plan_handle: plan })).result).hold_id!);
-    expect((await f.memory.get<number>(sealCounterKey('test')))!.value).toBe(20);
+    expect((await f.memory.get<number>(sealCounterKey(f.holdStore.requestKey().active)))!.value).toBe(20);
     expect(plain(textOf(await f.call(ALICE, 'push', { ...PUSH, branch: 'b3', plan_handle: plan })))).toBe(GENERIC_REFUSAL_TEXT);
     expect((await evidenceOf(f, 'denied')).map((e) => e.rulesFired)).toEqual([['hold.seal_limit']]);
     // The first hold's result is sealed from the seals it reserved, with no counter change.
     const hold = (await f.holdStore.read(ids[0]!))!;
     await f.memory.commit({ expect: { [hold.key]: hold.version }, put: { [hold.key]: { ...hold.record, status: 'executing' } } });
     expect(await f.holdStore.recordResult({ holdId: ids[0]!, result: { content: [{ type: 'text', text: 'done' }] }, status: 'completed', decisionId: 'dec_x' })).toBe(true);
-    expect((await f.memory.get<number>(sealCounterKey('test')))!.value).toBe(20);
+    expect((await f.memory.get<number>(sealCounterKey(f.holdStore.requestKey().active)))!.value).toBe(20);
     expect((await f.holdStore.read(ids[0]!))!.record.resultSeals).toBe(7);
   });
 
@@ -511,9 +513,11 @@ describe('seal accounting over the state store', () => {
     const hold = (await f.holdStore.read(id))!;
     await f.memory.commit({ expect: { [hold.key]: hold.version }, put: { [hold.key]: { ...hold.record, status: 'executing', sealKeyId: 'old' } } });
     const before = ring;
-    ring = Object.freeze({ ...before, active: { ...before.active, id: 'next' }, byId: (k: string) => (k === 'next' ? { ...before.active, id: 'next' } : before.byId(k)) });
+    const next = { ...testRing().active, id: 'next' };
+    ring = Object.freeze({ ...before, active: next, byId: (k: string) => (k === 'next' ? next : before.byId(k)) });
     expect(await f.holdStore.recordResult({ holdId: id, result: { content: [{ type: 'text', text: 'ok' }] }, status: 'completed', decisionId: 'dec_x' })).toBe(true);
-    expect((await f.memory.get<number>(sealCounterKey('next')))!.value).toBe(4096);
+    expect((await f.memory.get<number>(sealCounterKey(next)))!.value).toBe(4096);
+    expect((await f.memory.get<number>(sealCounterKey(before.active)))!.value).toBe(4096);
   });
 });
 
@@ -585,23 +589,23 @@ describe('results and retention', () => {
     expect(await f.holdStore.recordResult({ holdId: done, result: { content: [{ type: 'text', text: 'r' }] }, status: 'completed', decisionId: 'dec_x' })).toBe(true);
     // A second result for the same hold is refused: it is no longer executing.
     expect(await f.holdStore.recordResult({ holdId: done, result: { content: [] }, status: 'failed', decisionId: 'dec_y' })).toBe(false);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 0, errors: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 0 });
 
     f.advance(60_001);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 1, results: 0, tombstones: 0, errors: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 1, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 0 });
     const expired = (await f.holdStore.read(pending))!;
     expect(expired.record.status).toBe('expired');
     expect(await f.memory.get(expired.record.dedupeKey)).toBeUndefined();
     expect((await evidenceOf(f, 'expired')).length).toBe(1);
 
     f.advance(24 * 3600 * 1000);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 1, tombstones: 0, errors: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 1, tombstones: 0, operations: 0, windows: 0, errors: 0 });
     const doneHold = (await f.holdStore.read(done))!;
     expect(await f.memory.get(resultKeyOf(doneHold.key))).toBeUndefined();
-    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 0, errors: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 0 });
 
     f.advance(3600 * 1000);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 2, errors: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 2, operations: 0, windows: 0, errors: 0 });
     expect(await callHolds(f)).toHaveLength(0);
   });
 
@@ -613,7 +617,7 @@ describe('results and retention', () => {
     const h = (await f.holdStore.read(broken))!;
     await f.memory.commit({ expect: { [h.key]: h.version }, put: { [h.key]: { ...h.record, sealedId: 'aes256gcm:test:AAAA' } } });
     f.advance(60_001);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 1, results: 0, tombstones: 0, errors: 1 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 1, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 1 });
     expect((await f.holdStore.read(fine))!.record.status).toBe('expired');
     expect((await f.holdStore.read(broken))!.record.status).toBe('pending');
   });
@@ -824,5 +828,13 @@ describe('holds through the gate, and the hold sweep', () => {
     g.gate.destroy();
     expect(gateFixture({ rulebook: false }).timersStarted).toBe(0);
     expect(gateFixture({ holdSweepMs: 0 }).timersStarted).toBe(0);
+  });
+
+  it('R1-B-7: a hold store built without a clock reads the wall clock', () => {
+    const holdStore = createHoldStore({ store: createMemoryStateStore(), contentKey: () => testRing(), requestKey: () => testRing() });
+    const before = Date.now();
+    const now = holdStore.now();
+    expect(now).toBeGreaterThanOrEqual(before);
+    expect(now).toBeLessThanOrEqual(Date.now());
   });
 });

@@ -7,16 +7,19 @@
  * request, fails to open. Wire form: `aes256gcm:<keyId>:<base64url(nonce ||
  * ciphertext || tag)>`.
  *
- * Seal accounting: one counter per key, held in a store under
- * `seal-counter:<keyId>`. A copy reserves a block of seal numbers by
- * compare-and-set before sealing and never gives unused ones back, so the
- * counter only goes up. A reservation past the limit (2^32 by default) is
- * refused.
+ * Seal accounting: one counter per key's bytes, held in a store under
+ * `seal-counter:<key check value>`, so the same bytes under two key IDs share
+ * one count and new bytes under an old ID start their own. A copy reserves a
+ * block of seal numbers by compare-and-set before sealing and never gives
+ * unused ones back, so the counter only goes up. A reservation past the limit
+ * (2^32 by default) is refused. Only a {@link SealCounter} makes a
+ * {@link SealBlock}, and {@link seal} takes nothing else, so no caller can
+ * seal outside the accounting with a look-alike object.
  *
  * @since v2.0 (Phase 18)
  */
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import type { LoadedKeyRing } from '../keys/provider.js';
+import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 
 /** Data sealed at rest naming its method and key (ADR-004 `SealedBlob`). */
 export type SealedBlob = `aes256gcm:${string}:${string}`;
@@ -74,32 +77,75 @@ export interface SealCounterStore {
   compareAndSet(key: string, expectedVersion: number | undefined, value: number): Promise<boolean>;
 }
 
-/** Store key holding the seal counter of one request key. */
-export function sealCounterKey(keyId: string): string {
-  return `seal-counter:${keyId}`;
-}
-
 /**
- * Seal numbers reserved under one key. `seal` takes one per call.
+ * What identifies a key for seal accounting: its ID (for messages) and its
+ * key check value (for the count).
  *
  * @since v2.0 (Phase 18)
  */
-export interface SealBlock {
-  readonly keyId: string;
-  /** Seals left in this block. */
-  readonly remaining: number;
-  /** Take one seal; throws `SealLimitError` when the block is empty. */
-  take(): void;
+export type SealKey = Pick<LoadedKey, 'id' | 'checkValue'>;
+
+/** Store key holding the seal counter of one request key: by its bytes' check value, never its ID. */
+export function sealCounterKey(key: SealKey): string {
+  return `seal-counter:${key.checkValue}`;
 }
 
-class Block implements SealBlock {
-  constructor(
-    readonly keyId: string,
-    public remaining: number,
-  ) {}
+/** Only this module mints blocks: the constructor refuses any other token. */
+const MINT: unique symbol = Symbol('mcpack-seal-block');
+
+/**
+ * Seal numbers reserved under one key. `seal` takes one per call. Only a
+ * {@link SealCounter} makes one (its constructor refuses everyone else), and
+ * {@link seal} refuses any other object, so every seal goes through the
+ * accounting.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export class SealBlock {
+  readonly #keyId: string;
+  readonly #checkValue: string;
+  #remaining: number;
+
+  /** @internal Use {@link SealCounter.reserve}. */
+  constructor(mint: symbol, keyId: string, checkValue: string, remaining: number) {
+    if (mint !== MINT) throw new Error('MCPack: seal blocks come only from a SealCounter.');
+    this.#keyId = keyId;
+    this.#checkValue = checkValue;
+    this.#remaining = remaining;
+  }
+
+  /** Whether `value` is a block this module made. */
+  static isBlock(value: unknown): value is SealBlock {
+    return typeof value === 'object' && value !== null && #remaining in value;
+  }
+
+  /** The ID of the key the seals were reserved under. */
+  get keyId(): string {
+    return this.#keyId;
+  }
+
+  /** The check value of the key the seals were reserved under. */
+  get checkValue(): string {
+    return this.#checkValue;
+  }
+
+  /** Seals left in this block. */
+  get remaining(): number {
+    return this.#remaining;
+  }
+
+  /** Take one seal; throws `SealLimitError` when the block is empty. */
   take(): void {
-    if (this.remaining <= 0) throw new SealLimitError(this.keyId);
-    this.remaining -= 1;
+    if (this.#remaining <= 0) throw new SealLimitError(this.#keyId);
+    this.#remaining -= 1;
+  }
+
+  /** Move `count` seals out of this block into a new one under the same key; throws `SealLimitError` when it has fewer. */
+  split(count: number): SealBlock {
+    if (!Number.isSafeInteger(count) || count < 1) throw new Error('MCPack: a seal reservation must be a positive integer.');
+    if (count > this.#remaining) throw new SealLimitError(this.#keyId);
+    this.#remaining -= count;
+    return new SealBlock(MINT, this.#keyId, this.#checkValue, count);
   }
 }
 
@@ -137,26 +183,37 @@ export class SealCounter {
   }
 
   /**
-   * Reserve `count` seals under `keyId` (default {@link SEAL_BLOCK}). All or
-   * nothing: if they can't all be reserved, throws `SealLimitError` and
-   * reserves none.
+   * Reserve `count` seals under `key` (default {@link SEAL_BLOCK}), counted
+   * by its bytes' check value. All or nothing: if they can't all be
+   * reserved, throws `SealLimitError` and reserves none.
    */
-  async reserve(keyId: string, count: number = SEAL_BLOCK): Promise<SealBlock> {
+  async reserve(key: SealKey, count: number = SEAL_BLOCK): Promise<SealBlock> {
     if (!Number.isSafeInteger(count) || count < 1) throw new Error('MCPack: a seal reservation must be a positive integer.');
-    const key = sealCounterKey(keyId);
+    const counterKey = sealCounterKey(key);
     for (let i = 0; i < this.maxRetries; i++) {
-      const cur = await this.store.get(key);
+      const cur = await this.store.get(counterKey);
       const used = cur?.value ?? 0;
-      if (used + count > this.limit) throw new SealLimitError(keyId);
-      if (await this.store.compareAndSet(key, cur?.version, used + count)) {
-        if (used + count >= this.limit / 2 && !this.warned.has(keyId)) {
-          this.warned.add(keyId);
-          this.options.onHalfLimit?.(keyId, used + count);
+      if (used + count > this.limit) throw new SealLimitError(key.id);
+      if (await this.store.compareAndSet(counterKey, cur?.version, used + count)) {
+        if (used + count >= this.limit / 2 && !this.warned.has(counterKey)) {
+          this.warned.add(counterKey);
+          this.options.onHalfLimit?.(key.id, used + count);
         }
-        return new Block(keyId, count);
+        return new SealBlock(MINT, key.id, key.checkValue, count);
       }
     }
     throw new Error('MCPack: the seal counter is contended; try again.');
+  }
+
+  /**
+   * Seals a record already accounted for in this counter when it was made,
+   * kept with it (a hold's result seals): a block of `count` under `key`,
+   * with no new reservation. The caller vouches that the record's count came
+   * from {@link reserve} under this key.
+   */
+  carried(key: SealKey, count: number): SealBlock {
+    if (!Number.isSafeInteger(count) || count < 1) throw new Error('MCPack: a seal reservation must be a positive integer.');
+    return new SealBlock(MINT, key.id, key.checkValue, count);
   }
 }
 
@@ -185,14 +242,16 @@ export function memorySealCounterStore(): SealCounterStore & { readonly size: nu
 
 /**
  * Seal `plaintext` under the ring's active key with associated data `ad`,
- * taking one seal from `block`, which must be reserved under that key.
+ * taking one seal from `block`, which must come from a {@link SealCounter}
+ * and be reserved under that key (its ID and its bytes).
  *
  * @since v2.0 (Phase 18)
  */
 export function seal(ring: LoadedKeyRing, plaintext: Uint8Array, ad: Uint8Array, block: SealBlock): SealedBlob {
-  const { id, key } = ring.active;
-  if (block.keyId !== id) {
-    throw new Error(`MCPack: the seal block is for key ${JSON.stringify(block.keyId)}, not the active key ${JSON.stringify(id)}.`);
+  const { id, key, checkValue } = ring.active;
+  if (!SealBlock.isBlock(block)) throw new Error('MCPack: not a seal block; reserve one from a SealCounter.');
+  if (block.keyId !== id || block.checkValue !== checkValue) {
+    throw new Error(`MCPack: the seal block is for another key, not the active key ${JSON.stringify(id)}.`);
   }
   block.take();
   const nonce = randomBytes(NONCE_BYTES);

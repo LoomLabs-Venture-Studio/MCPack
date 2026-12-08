@@ -9,6 +9,7 @@ import {
   SealCounter,
   SealOpenError,
   SealLimitError,
+  SealBlock,
   memorySealCounterStore,
   NONCE_BYTES,
   type SealCounterStore,
@@ -24,7 +25,7 @@ function ring(active = k('k1'), retired: { id: string; key: Uint8Array }[] = [])
 const bytes = (s: string) => Buffer.from(s, 'utf8');
 const text = (b: Uint8Array) => Buffer.from(b).toString('utf8');
 async function block(r: LoadedKeyRing, n = 64) {
-  return new SealCounter(memorySealCounterStore()).reserve(r.active.id, n);
+  return new SealCounter(memorySealCounterStore()).reserve(r.active, n);
 }
 
 describe('seal and open', () => {
@@ -70,7 +71,7 @@ describe('seal and open', () => {
 
   it('SE-1: nonces never repeat over 1e5 seals (statistical check)', async () => {
     const r = ring();
-    const b = await new SealCounter(memorySealCounterStore()).reserve('k1', 100_000);
+    const b = await new SealCounter(memorySealCounterStore()).reserve(r.active, 100_000);
     const ad = sealAd('request', 'h', 'c');
     const nonces = new Set<string>();
     const firstByte = new Array<number>(256).fill(0);
@@ -110,7 +111,7 @@ describe('seal counter', () => {
     const holds = [];
     for (;;) {
       try {
-        holds.push(await counter.reserve('k1', perHold));
+        holds.push(await counter.reserve(r.active, perHold));
       } catch (e) {
         expect(e).toBeInstanceOf(SealLimitError);
         break;
@@ -124,15 +125,15 @@ describe('seal counter', () => {
     pending.take();
     expect(seal(r, bytes('result'), sealAd('result', 'h', 'c'), pending)).toMatch(/^aes256gcm:k1:/);
     // The block is spent after its reserved seals.
-    const tiny = await new SealCounter(memorySealCounterStore()).reserve('k1', 1);
+    const tiny = await new SealCounter(memorySealCounterStore()).reserve(r.active, 1);
     tiny.take();
     expect(() => tiny.take()).toThrow(SealLimitError);
     // 100 restarts add no state beyond the one counter, which never goes down.
     const s2 = memorySealCounterStore();
     let last = 0;
     for (let i = 0; i < 100; i++) {
-      await new SealCounter(s2).reserve('k1');
-      const v = (await s2.get(sealCounterKey('k1')))!.value;
+      await new SealCounter(s2).reserve(r.active);
+      const v = (await s2.get(sealCounterKey(r.active)))!.value;
       expect(v).toBeGreaterThan(last);
       last = v;
     }
@@ -147,9 +148,10 @@ describe('seal counter', () => {
       get: inner.get,
       compareAndSet: async (key, v, value) => (fail-- > 0 ? false : inner.compareAndSet(key, v, value)),
     };
-    expect((await new SealCounter(flaky).reserve('k1', 5)).remaining).toBe(5);
+    const key = ring().active;
+    expect((await new SealCounter(flaky).reserve(key, 5)).remaining).toBe(5);
     const never: SealCounterStore = { get: inner.get, compareAndSet: async () => false };
-    await expect(new SealCounter(never, { maxRetries: 2 }).reserve('k1', 1)).rejects.toThrow(/contended/);
+    await expect(new SealCounter(never, { maxRetries: 2 }).reserve(key, 1)).rejects.toThrow(/contended/);
   });
 
   it('memory store refuses a stale compare-and-set', async () => {
@@ -161,7 +163,10 @@ describe('seal counter', () => {
 
   it('refuses bad limits and counts', async () => {
     expect(() => new SealCounter(memorySealCounterStore(), { limit: 0 })).toThrow(/seal limit/);
-    await expect(new SealCounter(memorySealCounterStore()).reserve('k1', 0)).rejects.toThrow(/positive integer/);
+    await expect(new SealCounter(memorySealCounterStore()).reserve(ring().active, 0)).rejects.toThrow(/positive integer/);
+    expect(() => new SealCounter(memorySealCounterStore()).carried(ring().active, 0)).toThrow(/positive integer/);
+    expect([SealBlock.isBlock(1), SealBlock.isBlock(null), SealBlock.isBlock({ remaining: 1 })]).toEqual([false, false, false]);
+    expect(() => new SealCounter(memorySealCounterStore()).carried(ring().active, 1).split(0)).toThrow(/positive integer/);
   });
 });
 
@@ -238,5 +243,50 @@ describe('requestState codec', () => {
     expect(decodeRequestState(r, s, alice, { now: 1000 + REQUEST_STATE_TTL_MS })).toBeUndefined();
     const short = encodeRequestState(r, 'hold_1', alice, { now: 0, ttlMs: 5 });
     expect(decodeRequestState(r, short, alice, { now: 5 })).toBeUndefined();
+  });
+});
+
+// ─── Review round 1, batch B (R1-B) ─────────────────────────────────────────────
+
+describe('review round 1 (R1-B)', () => {
+  it('R1-B-14: the seal counter is keyed by the key bytes (check value): the same bytes share a count, new bytes under an old ID start their own', async () => {
+    const store = memorySealCounterStore();
+    const counter = new SealCounter(store, { limit: 10 });
+    const shared = randomBytes(32);
+    const renamed = [ring({ id: 'k1', key: shared }), ring({ id: 'k2', key: shared })] as const;
+    expect((await counter.reserve(renamed[0].active, 6)).remaining).toBe(6);
+    // The same bytes under another ID count against the same limit.
+    await expect(counter.reserve(renamed[1].active, 6)).rejects.toBeInstanceOf(SealLimitError);
+    // New bytes under the old ID have their own counter.
+    const replaced = ring({ id: 'k1', key: randomBytes(32) });
+    expect((await counter.reserve(replaced.active, 10)).remaining).toBe(10);
+    expect(sealCounterKey(renamed[0].active)).toBe(sealCounterKey(renamed[1].active));
+    expect(sealCounterKey(replaced.active)).not.toBe(sealCounterKey(renamed[0].active));
+    expect(sealCounterKey(replaced.active)).toBe(`seal-counter:${replaced.active.checkValue}`);
+  });
+
+  it('R1-B-14: only a block from a SealCounter seals; a look-alike, a rebuilt block and a block for other key bytes are refused', async () => {
+    const r = ring();
+    const ad = sealAd('request', 'h', 'c');
+    const lookAlike = { keyId: 'k1', remaining: 1_000_000, take: () => undefined };
+    expect(() => seal(r, bytes('x'), ad, lookAlike as never)).toThrow(/not a seal block/);
+    const real = await block(r, 4);
+    const Rebuilt = real.constructor as new (...args: unknown[]) => unknown;
+    expect(() => new Rebuilt(Symbol('mint'), 'k1', r.active.checkValue, 1_000_000)).toThrow(/SealCounter/);
+    // The same key ID with other bytes: the block was reserved for another key.
+    const other = ring({ id: 'k1', key: randomBytes(32) });
+    expect(() => seal(other, bytes('x'), ad, real)).toThrow(/seal block is for another key/);
+    // A block splits into genuine blocks; it never gives more than it holds.
+    const part = real.split(3);
+    expect([real.remaining, part.remaining]).toEqual([1, 3]);
+    expect(() => real.split(2)).toThrow(SealLimitError);
+    expect(seal(r, bytes('x'), ad, part)).toMatch(/^aes256gcm:k1:/);
+    expect(part.remaining).toBe(2);
+    // Seals a record already accounted for: a block with no new reservation.
+    const store = memorySealCounterStore();
+    const carried = new SealCounter(store).carried(r.active, 2);
+    expect(carried.remaining).toBe(2);
+    expect(store.size).toBe(0);
+    expect(open(r, seal(r, bytes('kept'), ad, carried), ad)).toEqual(new Uint8Array(bytes('kept')));
   });
 });
