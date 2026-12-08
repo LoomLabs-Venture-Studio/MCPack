@@ -25,12 +25,15 @@ import {
   pruneUser,
 } from '../src/plans/admission.js';
 import { snapshotRoleConfig } from '../src/roles.js';
-import type { Rulebook } from '../src/rulebook/types.js';
+import { createPlanStore } from '../src/plans/plan-store.js';
+import type { NormalisedRulebook, Rulebook } from '../src/rulebook/types.js';
+import type { RiskEngine } from '../src/engine/risk-engine.js';
 import { DEFAULT_ADMISSION } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { EvidenceRecord } from '../src/state/store.js';
+import { testRing } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
 
 const SCHEMAS: Record<string, StrictSchema> = {
@@ -265,8 +268,109 @@ describe('admission: the pure functions', () => {
     const deployment = pruneDeployment({ buckets: { [String(now)]: 4, [String(now + 3600_000)]: 3 } }, now);
     expect(deployment.count).toBe(3);
     const limits = { ...DEFAULT_ADMISSION, deploymentWide: 4, aboveCapPerDay: 3 };
-    expect(admit(EMPTY_USER, deployment, limits, { key: 'k', expiresAt: now + 1, held: true, now })).toEqual({ ok: false, rule: 'plan.deployment_limit' });
-    const ok = admit(EMPTY_USER, pruneDeployment(EMPTY_DEPLOYMENT, now), limits, { key: 'k', expiresAt: now + 1, held: false, now });
+    expect(admit(EMPTY_USER, deployment, limits, { key: 'k', expiresAt: now + 1, held: true, aboveCap: true, now })).toEqual({ ok: false, rule: 'plan.deployment_limit' });
+    const ok = admit(EMPTY_USER, pruneDeployment(EMPTY_DEPLOYMENT, now), limits, { key: 'k', expiresAt: now + 1, held: false, aboveCap: false, now });
     expect(ok.ok).toBe(true);
+  });
+});
+
+// ─── Review round 1, batch B (R1-B) ─────────────────────────────────────────────
+
+const normalised = (rulebook: Rulebook): NormalisedRulebook =>
+  normaliseRulebook(rulebook, {
+    tools: [{ name: 'delete_rows', inputSchema: SCHEMAS.delete_rows! as never }],
+    roles: snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false }),
+    mode: 'enforce',
+    keys: true,
+    warn: () => undefined,
+  });
+
+/** A plan store over its own store and gate time, with a commit that can be made to conflict. */
+function planStoreFixture(opts: { riskEngine?: RiskEngine; unusedBurst?: { count: number; windowMs: number } } = {}) {
+  let time = Date.UTC(2026, 11, 7, 12);
+  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => time, monotonic: () => 0 }) });
+  let conflicts = 0;
+  const store: MemoryStateStore = {
+    durability: memory.durability,
+    sharing: memory.sharing,
+    clock: memory.clock,
+    open: () => memory.open(),
+    get: (key, o) => memory.get(key, o),
+    scan: (prefix, o) => memory.scan(prefix, o),
+    close: () => memory.close(),
+    commit: (batch, o) => {
+      if (conflicts > 0) {
+        conflicts -= 1;
+        return Promise.resolve({ ok: false, conflict: 'version:admission/user/x' });
+      }
+      return memory.commit(batch, o);
+    },
+  };
+  const rb = normalised(BASE);
+  const ring = testRing();
+  const plans = createPlanStore({
+    store, contentKey: () => ring, rulebook: rb, policyHash: policyHash(rb), isVisible: () => true, toolNames: new Set(NAMES),
+    riskEngine: opts.riskEngine, unusedBurst: opts.unusedBurst, now: () => time,
+  });
+  let n = 0;
+  return {
+    plans,
+    store,
+    policy: policyHash(rb),
+    now: () => time,
+    advance: (ms: number) => {
+      time += ms;
+    },
+    conflictNext: (count: number) => {
+      conflicts = count;
+    },
+    declare: (principal: Principal, args: unknown) =>
+      plans.declare({ decisionId: `dec_${String(n++).padStart(22, '0')}`, principal, role: 'agent', args }),
+  };
+}
+
+describe('review round 1 (R1-B)', () => {
+  it('R1-B-8: a role table without aboveCapPerDay takes the "*" table\'s value, not the default 3', () => {
+    const base = normalised({
+      ...BASE,
+      planCaps: {
+        '*': { tools: { delete_rows: { calls: 5, measure: 100 } }, maxExpiresInSeconds: 3600, aboveCapPerDay: 0 },
+        service: { tools: {}, maxExpiresInSeconds: 3600, aboveCapPerDay: 5 },
+      },
+    });
+    // A role table as the rulebook wrote it, without aboveCapPerDay.
+    const { aboveCapPerDay: _set, ...unset } = base.planCaps.service!;
+    const rb = { ...base, planCaps: { ...base.planCaps, ops: unset } } as unknown as NormalisedRulebook;
+    expect(limitsFor(rb, 'ops').aboveCapPerDay).toBe(0);
+    expect(limitsFor(rb, 'agent').aboveCapPerDay).toBe(0);
+    expect(limitsFor(rb, 'service').aboveCapPerDay).toBe(5);
+    const { aboveCapPerDay: _star, ...bareStar } = base.planCaps['*']!;
+    const none = { ...base, planCaps: { '*': bareStar } } as unknown as NormalisedRulebook;
+    expect(limitsFor(none, 'agent').aboveCapPerDay).toBe(3);
+  });
+
+  it('R1-B-10: engine holds within the caps do not use the above-cap budget; only plans above the caps do', async () => {
+    const reviewing: RiskEngine = {
+      name: 'review', version: '1',
+      evaluateCall: () => {
+        throw new Error('unused');
+      },
+      evaluatePlan: (ctx) => {
+        const hold = ctx.request.goal === 'review';
+        return {
+          outcome: hold ? 'hold' : 'allow', decisionId: ctx.decisionId, policyHash: ctx.policyHash,
+          engine: { name: 'review', version: '1' }, scores: {}, rulesFired: [], ...(hold ? { hold: { reason: 'review' } } : {}),
+        };
+      },
+    };
+    const f = planStoreFixture({ riskEngine: reviewing });
+    const me = testPrincipal({ subject: 'engine-held' });
+    const answers: string[] = [];
+    for (let i = 0; i < 4; i++) answers.push(statusOf(await f.declare(me, { goal: 'review', tools: ['delete_rows'] })));
+    expect(answers).toEqual(['held', 'held', 'held', 'held']);
+    const above: string[] = [];
+    for (let i = 0; i < 4; i++) above.push(statusOf(await f.declare(me, ABOVE)));
+    expect(above).toEqual(['held', 'held', 'held', 'denied']);
+    expect(f.plans.metrics().refusals['plan.above_cap_limit']).toBe(1);
   });
 });

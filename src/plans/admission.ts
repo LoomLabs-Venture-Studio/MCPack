@@ -10,7 +10,9 @@
  *   whatever its plan's expiry, default 32;
  * - creation rate per person, 60 a minute in bursts of up to 20;
  * - above-cap plan requests per person in 24 hours, the limit taken from the
- *   caller's role table (FU-16), default 3;
+ *   caller's role table, else the `'*'` table (FU-16), default 3. Only a plan
+ *   held because it asks above its caps counts; an engine hold within the
+ *   caps doesn't;
  * - open plans and pending holds deployment-wide, default 10,000.
  *
  * Over a limit: the generic `Plan denied.`, nothing created, and evidence
@@ -100,7 +102,8 @@ export const EMPTY_DEPLOYMENT: DeploymentAdmission = Object.freeze({ buckets: Ob
 /**
  * The admission limits for a role: the rulebook's, with the role's
  * overrides (FU-16), and its above-cap limit from the role's cap table, else
- * `'*'`'s, else 3.
+ * `'*'`'s, else 3. A role table without `aboveCapPerDay` takes `'*'`'s, so a
+ * stricter `'*'` setting is never loosened.
  *
  * @since v2.0 (Phase 18)
  */
@@ -113,19 +116,18 @@ export function limitsFor(
     rulebook !== undefined && role !== undefined && Object.hasOwn(rulebook.admission.perRole, role)
       ? rulebook.admission.perRole[role]
       : undefined;
-  const table =
-    rulebook === undefined
-      ? undefined
-      : role !== undefined && Object.hasOwn(rulebook.planCaps, role)
-        ? rulebook.planCaps[role]
-        : rulebook.planCaps['*'];
+  const own =
+    rulebook !== undefined && role !== undefined && Object.hasOwn(rulebook.planCaps, role) ? rulebook.planCaps[role] : undefined;
+  const star = rulebook?.planCaps['*'];
+  // Optional in the rulebook: a table that leaves it out falls back to '*', then to the default.
+  const aboveCapOf = (table: { readonly aboveCapPerDay?: number } | undefined): number | undefined => table?.aboveCapPerDay;
   return Object.freeze({
     openPlans: perRole?.openPlans ?? base.openPlans,
     pendingHolds: perRole?.pendingHolds ?? base.pendingHolds,
     perMinute: perRole?.perMinute ?? base.perMinute,
     burst: perRole?.burst ?? base.burst,
     deploymentWide: perRole?.deploymentWide ?? base.deploymentWide,
-    aboveCapPerDay: table?.aboveCapPerDay ?? DEFAULT_ABOVE_CAP_PER_DAY,
+    aboveCapPerDay: aboveCapOf(own) ?? aboveCapOf(star) ?? DEFAULT_ABOVE_CAP_PER_DAY,
   });
 }
 
@@ -178,11 +180,16 @@ function tokensAt(user: UserAdmission, limits: AdmissionLimits, now: number): nu
   return Math.min(limits.burst, user.rate.tokens + Math.max(0, refill));
 }
 
-/** What one plan adds: whether it is held, its expiry, and its store key. */
+/**
+ * What one plan adds: whether it is held, whether it asks above its caps
+ * (only that uses the above-cap budget; an engine hold within the caps
+ * doesn't), its expiry, and its store key.
+ */
 export interface Admit {
   readonly key: string;
   readonly expiresAt: number;
   readonly held: boolean;
+  readonly aboveCap: boolean;
   readonly now: number;
 }
 
@@ -216,11 +223,11 @@ export function admit(
   };
   count(plan.expiresAt);
   if (plan.held) {
-    if (user.aboveCap.length + 1 > limits.aboveCapPerDay) return { ok: false, rule: 'plan.above_cap_limit' };
+    if (plan.aboveCap && user.aboveCap.length + 1 > limits.aboveCapPerDay) return { ok: false, rule: 'plan.above_cap_limit' };
     if (user.holds.length + 1 > limits.pendingHolds) return { ok: false, rule: 'plan.pending_hold_limit' };
     const until = Math.max(plan.expiresAt, now + PLAN_HOLD_MIN_COUNT_MS);
     holds = [...holds, until];
-    aboveCap = [...aboveCap, now];
+    if (plan.aboveCap) aboveCap = [...aboveCap, now];
     count(until);
   }
   return {

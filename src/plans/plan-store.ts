@@ -574,6 +574,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         key: planKey,
         expiresAt: planned.expiresAt,
         held,
+        // Only a plan above its caps uses the above-cap budget, never an engine hold within them (R1-B-10).
+        aboveCap: planned.held,
         now,
       });
       const expect = { [userKey]: userRec?.version ?? 0, [DEPLOYMENT_KEY]: deployRec?.version ?? 0 };
