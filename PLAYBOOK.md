@@ -64,7 +64,8 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] 18-15 approval connector (`ApprovalConnector`, `createApproverClient`, `runApprovalConnector`, reference webhook connector, `docs/approvals.md`) and hold-event delivery in served deployments (`config.holdEvents`) merged 2026-12-08.
 - [x] 18-17 opt-in MRTR hold prompt (`holdPrompt`), requestState on the gate clock with the hold's lifetime, and the CI guard against raw invisible characters, merged 2026-12-08 after one review round.
 - [x] 18-16 (`mcpack-approve`): merged 2026-12-08 (verified or static token; review round 1 added verified-token support per ADR-004 decision 10).
-- [ ] 18-18 (stdio upstream proxy): in progress; then 18-20 (board real-client run) and 18-21 (close-out).
+- [x] 18-18 (stdio upstream proxy, `createMCPackProxy`): merged 2026-12-08 after one review round (own stdio transport so the upstream gets exactly PATH plus listed names, D-18-30).
+- [ ] Next: 18-20 (board real-client run) and 18-21 (close-out).
 - [ ] 18-20 real-client run (board-operated); 18-21 close-out.
 **Carried forward:**
 - 17-20 finding: clients may skip `tools/list` (cached tool lists); nothing may depend on it being called.
