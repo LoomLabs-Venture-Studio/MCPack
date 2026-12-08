@@ -3,14 +3,14 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: executing
-stopped_at: Phase 17 planned (23 plans, plan checker passed on iteration 2); execution waits for PR #4
-last_updated: "2026-12-05T23:00:00.000Z"
-last_activity: 2026-12-05 -- Phase 17 planning complete
+stopped_at: 17-15 complete (PASS after the verified-token cache); 17-17 and 17-18 merged
+last_updated: "2026-12-07T12:00:00.000Z"
+last_activity: 2026-12-07 -- 17-15 measured (FAIL, escalated); wave 7 QA; W7-H1 and W7-M2 fixed; 17-17 merged
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 23
-  completed_plans: 0
+  completed_plans: 21
   percent: 14
 ---
 
@@ -26,9 +26,10 @@ See: .planning/PROJECT.md (updated 2026-12-05)
 ## Current Position
 
 Phase: 17 of 16–22 (SDK 2.x port and identity foundation)
-Plan: —
-Status: Ready to execute — blocked until PR #4 (v1.1.1) merges; plan 17-01's first task checks this
-Last activity: 2026-12-05 — Phase 17 planned: 23 plans in 10 waves, plan checker passed on iteration 2
+Plan: 23 of 23 complete. 17-22 (2026-12-07): full local gate green (root 99.9% statements, oidc 100%), CI green on all 8 jobs, record in 17-PHASE-GATE.md. 17-15 PASS under the board's sounder method (run 6, 2026-12-07): N=1 added p99 0.699 ms (95% CI 0.638–0.741; limit 1 ms), N=32 0.416 ms (CI −0.051–0.916; limit 2 ms); wrap mode reported, not judged, 1.177 ms at N=1 (no budget, board). 17-21 complete (2026-12-07): CI on Node 22.13.0/22, SDK 2.x and SDK 1.x clients, the oidc job; CHANGELOG upgrade notes; docs without removed APIs; first CI run on PR #1 passed all 8 jobs. QA waves 8 and 9 closed. 17-20 complete (2026-12-07): FU-01 PASS 2 of 3 (Claude Desktop), FU-02 PASS (Claude Code renewal), FU-03 PASS (MRTR), FU-04 waived. Next: 17-22
+Status: Executing on branch `feat/17-sdk2-port` (draft PR to `main`). PR #4 merged; the D-17-02 dependency checkpoint passed (board, 2026-12-05)
+QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
+Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
 
 Progress: [█░░░░░░] 1 of 7 phases
 
@@ -43,13 +44,27 @@ Progress: [█░░░░░░] 1 of 7 phases
 
 **v1.1 milestone summary (historical):** 5 phases (6–10), 11 plans, 2026-04-25 → 2026-04-27; 234 tests, 99.78% statement coverage.
 
-**v2.0:** Phase 16 (spike) complete 2026-12-05; no build plans executed yet.
+**v2.0:** Phase 16 (spike) complete 2026-12-05. Phase 17: plan 17-01 complete 2026-12-06 (3 tasks, 3 files). v1.1.1 baseline on Node 22: 403 tests, 99.82% statement coverage. Wave 2 (17-02, 17-03, 17-04) complete 2026-12-06: 752 tests, 99.88% statement coverage. Wave 3 (17-05, 17-06, 17-08, 17-23) complete 2026-12-06: 1,198 root tests, 99.93% statement coverage (only `src/wrap.ts:41` uncovered); `packages/mcpack-oidc` 158 tests, 100% statement coverage; on SDK floor 1.0.0, 1,197 pass and 1 skips (the SDK 1.x HTTP client case). Wave 4 (17-07, 17-09) and the wave 3 QA fixes (W3-M1, W3-L1) complete 2026-12-06: 1,430 root tests, 99.94% statement coverage (only `src/wrap.ts:41` uncovered); `packages/mcpack-oidc` 352 tests, 100% statement coverage; on SDK floor 1.0.0, 1,429 pass and 1 skips (the same case). Wave 5 (17-10, 17-11, 17-12) and the wave 4 QA fixes (W4-L1, W4-L2, W4-L3) complete 2026-12-06: 1,720 root tests, 99.95% statement coverage (only `src/wrap.ts:41` uncovered); `packages/mcpack-oidc` 356 tests, 100% statement coverage; on SDK floor 1.0.0, 1,719 pass and 1 skips (the same case). Wave 6 (17-13) with the wave 5 QA fixes (W5-L1, W5-L2) complete 2026-12-06: 1,814 root tests, 99.95% statement coverage (only `src/wrap.ts:41` uncovered); `packages/mcpack-oidc` 356 tests, 100% statement coverage; on SDK floor 1.0.0, 1,813 pass and 1 skips (the same case). Wave 7 (17-14, 17-16, and 17-15's harness) complete 2026-12-06: 1,916 root tests, 99.9% statement coverage (2 of 2,144 statements uncovered, both defensive `.catch` bodies: `src/backend.ts:333` and `src/transport/http-edge.ts:751`; the old `src/wrap.ts:41` is gone); `packages/mcpack-oidc` 356 tests, 100% statement coverage; on SDK floor 1.0.0, 1,915 pass and 1 skips (the same case).
 
 ## Accumulated Context
 
 ### Decisions
 
+All notes below tagged "For plan 17-21" were placed in the CHANGELOG upgrade notes, the README, the docs or the package READMEs by 17-21 (see `17-21-SUMMARY.md`), unless marked otherwise.
+
 Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explains every decision label (D1–D9) and ID family.
+
+**Phase 17 latency decisions (board, 2026-12-07):**
+
+- Latency method (board, 2026-12-07, "Sounder test, then decide"): ADR-002 line 1 is judged with a process per run, 15 paired repetitions with alternating order, and the Hodges–Lehmann estimate's exact 95% CI; PASS only if the CI's upper bound is within the limit. Limits unchanged. Run 3's 2.324 ms came from wrap cells in the same process; an independent review (agy, external round 1 of 3) partly agreed and recommended this method
+- Wrap-mode latency (board, 2026-12-07): document wrap mode's overhead (about 1.2 ms at N=1), set no budget, keep going; revisit if users report it
+
+**Phase 17 decisions (2026-12-07), from 17-21:**
+
+- RSA key bounds in `checkKeyForAlg` (board): RS256/PS256 keys 2048–8192 bits; public exponent odd, 3 ≤ e < 2^32
+- CI keeps SDK 1.x client coverage as `sdk1-client-compat` (CTO; the SDK 1.0.0 floor is a merge gate)
+- `docs/index.md` is the MkDocs landing page; `docs/docs.md` is a byte-for-byte copy of README.md, checked in CI (CTO)
+- Scope limits for principals and the custom resolver bound: Phase 20 (ADR-004 revision). `TenantMode`, `PersonSource`, `IssuerMetadata`: export on demand, not breaking (CTO)
 
 **v2.0 decisions that shape Phase 17 onward (board, 2026-11-30 and 2026-12-05):**
 
@@ -60,6 +75,7 @@ Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explai
 - Node 22.13 or later for every use
 - Approved holds run on approval at most once; unknown outcomes become dead letters an operator settles
 - Enforce mode requires a separate OS user; otherwise watch mode
+- [Phase 17-01]: SDK 2.x dependency change approved as `approve-defaults` (D-17-02, D-17-39; board 2026-12-05, PR #7): `@modelcontextprotocol/server ^2.4.0` required peer, `node ^2.1.2` and `client ^2.4.0` optional peers, SDK 1.x kept as a dev dependency only; the six D-17-39 defaults bind later plans (see `17-01-SUMMARY.md`)
 - One company per deployment; approvers scoped to the caller's tenant
 - The same person is recognised by a configured stable person claim (red-team finding RT-03)
 - Latency budget per machine: 1 ms + 2 × fsync_p99; default evidence profile `facts`
@@ -83,14 +99,118 @@ Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explai
 
 ### Pending Todos
 
-- Merge PR #4 (v1.1.1), then `/gsd-execute-phase 17`; plan 17-01 stops at the board's dependency checkpoint (D-17-02, D-17-39)
-- Before Phase 19 planning: board confirmation of D9
+- ~~Board question: audit the SDK peers~~ Decided (board, 2026-12-07): CI fails on critical advisories in the full tree (SDK peers included); high stays a warning
+- Before PR #1 merges to `main` (the docs site deploys from `main`): the landing page shows the 2.0 API while `npm i @llvs/mcpack` still installs 1.1.x; reconcile, or merge only at the 2.0 release
+- Phase 22: bump packages/mcpack-embeddings' peer range to 2.0 and its Node floor; CHANGELOG link definitions; the migration guide notes that class-instance tools must declare `readonly [key: string]: unknown`
+
+- Continue Phase 17 on `feat/17-sdk2-port`: finish the 17-15 fix and re-measure, then 17-19 and 17-20 (17-17 done 2026-12-07); merging the Phase 17 draft PR needs board approval
+- ~~Plan 17-15~~ Done 2026-12-07: PASS on the second run (see `17-15-SUMMARY.md`)
+- ~~Wrap-mode latency cells in the harness (board, 2026-12-07)~~ Done: measured in their own process (`npm run latency:wrap`); 1.177 ms at N=1 and 1.535 ms at N=32 added p99, reported not judged; board: document, no budget
+- ~~QA: re-verify the W3-M1 and W3-L1 fixes, and run wave 4 QA (17-07, 17-09)~~ Done: wave 4 QA passed and confirmed both fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged.
+- ~~QA: run wave 5 QA (17-10, 17-11, 17-12)~~ Done: wave 5 QA passed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13.
+- ~~QA: run wave 6 QA (17-13)~~ Done: wave 6 QA passed; its LOW finding W6-L1 is fixed in 17-14.
+- ~~QA: run wave 7 QA (17-14, 17-16)~~ Done 2026-12-07: request changes; W7-H1 and W7-M2 fixed and merged, W7-M1 and W7-L1 open
+- ~~Plan 17-21: the SDK-1 CI jobs and the `--omit=dev` audit need rework for SDK 2.x peers~~ Done in 17-21 (see `17-21-SUMMARY.md`, A1)
+- ~~Before Phase 19 planning: board confirmation of D9~~ Done: `PLAYBOOK.md` records D7 and D9 confirmed by the board on 2026-12-05.
 
 ### Blockers/Concerns
 
-- **v1.1.1 (PR #4) is unmerged** and edits `ROADMAP.md`, `STATE.md` and two files in the v1.1 release folder (since removed). When it merges into `main`, take this branch's `ROADMAP.md` and `STATE.md`; its Quick Tasks row is carried below.
-- **D7 (language) and D9 (what happens when evidence can't be written) have no recorded board vote.** D9's design is in the accepted ADRs; confirm it before Phase 19 planning.
+- ~~v1.1.1 (PR #4) is unmerged~~ Resolved: PR #4 merged 2026-12-06 (ed3f123); plan 17-01 checked the gate (D-17-01).
+- The SDK 2.x packages are Apache-2.0, not MIT as the 2026-12-05 checkpoint brief said (SDK 1.x is MIT). The board accepted Apache-2.0 on 2026-12-06.
+- ~~D7 and D9 have no recorded board vote~~ Resolved: `PLAYBOOK.md` records D7 (stay on TypeScript) and D9 (enforce mode refuses when evidence can't be written; watch-only records a gap) confirmed by the board on 2026-12-05.
+- No committed config typechecks `test/` (`tsconfig.json` covers only `src/`). Plan 17-21 (CI) should add one. A throwaway strict check after wave 3 (2026-12-06) found 22 errors with `src/` and `test/` included: `core.test.ts` 14, `analytics-integration.test.ts` 4, `semantic-index-build.test.ts` 1, and 3 in `packages/mcpack-embeddings/src/minilm.ts`, which a harness imports. With the embeddings package's `src/` and `test/` also included it is 23; `packages/mcpack-oidc` adds none. All of them predate wave 3. (This line said 26 before; the 4 `test/roles.test.ts` errors in that count are gone.) After 17-10, the 3 embeddings-package errors remain, through the import in `test/harness/intent-benchmark.ts`; `17-10-SUMMARY.md` gives an option. After wave 7 the same throwaway check finds only those 3 errors (the embeddings package's dependencies are not installed); `test/` has none, and the `perf-bench.ts` `handleToolsList` error is gone. For plan 17-21.
+- `npm audit --omit=dev` doesn't cover the SDK peer packages, because they are also dev dependencies (found in 17-01). For plan 17-21.
+- ~~Four test files assert exact `console.warn` counts that will change in 17-23: `build`, `wrap`, `hybrid-ranking` and `semantic-index-build`.~~ Closed: 17-23 needed no warn-count changes.
+- QA L-4: the exported RoleConfig type changed shape (v1.1.1 code that reads role lists no longer compiles); 17-21's upgrade notes must cover it. ~~17-23 must make the runtime accept what the type allows.~~ Done: wave 3 QA confirmed both entry points accept the v2 `{ inherits, tools }` format and `allowAll: true`.
 - Retrospective lessons carry forward: verify SDK conventions up front; audit peer dependencies against actual imports; close each milestone when it ships.
+
+Carried forward from the wave 3 review (CTO, 2026-12-06):
+
+- ~~17-05 puts no byte limit on a hop's `iss`, the tenant label, the person value, `clientId` or allowlisted claim values; only the 16 KiB token cap bounds them. For plan 17-12.~~ Done in 17-12 (QA W3-L2): each is capped at 256 bytes, and an over-limit value refuses the token.
+- ~~The identity exports are not in `src/index.ts` yet (`FrozenIssuer` is already exported from `src/identity/config.ts`, because declaration emit needs it). Since 17-12 they include `createRoleMapping`, `createIdentityRuntime`, the static helpers and their types. For plan 17-13.~~ Done in 17-13: the package entry exports the identity types (`IdentityConfig`, `TrustedIssuerConfig`, `StaticPrincipalConfig`, `RoleMappingRule`); the identity factories stay internal.
+- ~~The OIDC verifier factory must check every option when it is built (throw at startup), with upper bounds on clock skew and RSA key size. For plan 17-09.~~ Done in 17-09.
+- ~~`keyFor` failures must log their own diagnostics, because `verifyJws` drops the error. For plan 17-09.~~ Done in 17-09.
+- ~~`verifyJws` refuses a token with no `typ`, so identity providers that omit `typ` won't work; the package README must say so. For plan 17-09.~~ Done in 17-09.
+- CI has no job for `packages/mcpack-oidc` (it needs the root `npm ci` first), and nothing typechecks the package's `test/`. For plan 17-21.
+- The HTTP edge has no aggregate body cap: each authenticated caller can hold up to `maxBodyBytes` until `requestTimeoutMs` (8, 32, 128 and 512 MB at 2, 8, 32 and 128 stalled clients). Per-caller body budgets for authenticated callers belong to Phase 18 (admission limits under a flood, FL-1/FL-2); operators should put a connection limit in front, and the docs must say so.
+- ~~HTTP edge follow-ups, for plan 17-16: the protected-resource metadata document has no CORS and `OPTIONS` gets 405; answer `Expect: 100-continue` only after authentication (Node's `checkContinue` event); a 413 still destroys the connection at once, so a client mid-upload may not see it (consider lingering, as for the other refusals).~~ Done in 17-16: CORS with a fixed preflight on the metadata document, 100 Continue sent only after authentication (servers from `createHttpServer`), and a lingering 413.
+- HTTP edge design notes: early refusals (401, 403, 404, 405, 415) half-close and discard input for at most 2 s per connection, buffering nothing; this relies on Node's HTTP server calling `socket.destroySoon()`, and tests catch a change. The `Origin` check is hostname-based (the SDK's `validateOriginHeader`).
+- QA, HTTP edge: one unreproduced run (128 authenticated stalled clients, client heap capped at 1 GiB) reported 17 answers of 400 and 18 bytes more than sent; four reruns were exact. Try to reproduce it with client and server in separate processes, and add a randomized chunking property test of `readLimitedBody`. Also test a pipelined second request during the linger window, and many lingering connections at once.
+- ~~A `defaultRole` named like an `Object.prototype` member gets a warning, not a refusal. For plan 17-12.~~ Done in 17-12: `validateStaticConfig` in `src/identity/static.ts` refuses it and checks the static configuration's byte limits. 17-13 wired it into build mode and deleted the `src/build.ts` warning; 17-14 wired it into wrap mode and deleted the `src/wrap.ts` warning.
+- `validateRoleConfig` in `src/roles.ts` is no longer called by any `src/` code, only by its own tests: remove it or fold its tests into the v2 path. For plan 17-21 (17-13 left it, because `src/roles.ts` was not in its files).
+- A 17-23 test pins that leaving the options out throws; it is the only guard against the removed fallback coming back.
+
+Carried forward from the wave 4 review and the wave 3 QA fixes (CTO, 2026-12-06):
+
+- ~~QA W3-H1 (open): under heavy memory pressure on macOS, a few connections in fresh processes received duplicated 64 KiB blocks of their own earlier data at the socket layer, before any MCPack code ran (no cross-connection data). Investigation continuing against plain Node net/http servers.~~ Closed: not an MCPack defect. It was sending-side duplication on macOS under memory pressure (the Node client only); a plain `node:net` server reproduced it, and a Python client got 0 in 24 runs. A report upstream needs the board's approval.
+- W3-M1: a closing connection ignores up to 8 more requests, then is destroyed. A request pipelined in the same write after an async 401 from a slow `authenticate` is still processed (standard HTTP/1.1, as Node's own close does); the docs must say so. For plan 17-21.
+- ~~W3-L1: `src/roles.ts:330` copies role lists with `Array.from(value)`, which reads sparse slots through `Object.prototype`, so pollution before startup could add a tool name (low). For plan 17-13 or 17-21, with the `validateRoleConfig` cleanup.~~ Done as QA W4-L1: role list slots are read as own properties, so a hole is refused at startup.
+- 17-07 now validates `session.ttl` when the engine is built (0, negative, NaN and Infinity throw; v1.1 accepted them silently). For plan 17-21's upgrade notes.
+- ~~With duplicate tool names the engine uses the first definition; startup should refuse duplicates. For plans 17-13 (build mode) and 17-14 (wrap snapshot). The 17-11 gate uses the last definition for both its index and its handler, so until then the two disagree.~~ Done in 17-13: `createMCPackServer` and `assemble` refuse duplicate names at startup; 17-14 gives wrap mode the same refusal through `assemble`.
+- A 17-07 re-fetch by name records no analytics event (accepted as is).
+- 17-09: `checkKeyForAlg` in `jws.ts` has no upper bound on the RSA modulus (the 8192-bit cap applies only at JWKS import) and no bound on the RSA exponent. For plan 17-21.
+- `packages/mcpack-oidc`'s vitest config leaves `src/index.ts`, which now holds `createOidcVerifier`, out of coverage. For plan 17-21, with the package CI job.
+- The OIDC README must state the stale-key policy: keys are never served past `maxKeyAgeMs` (default 10 min), so a JWKS outage longer than that refuses every token from that issuer; operators can raise it to 24 h. For plan 17-21's docs.
+- An optional warm-up fetch when the OIDC verifier is created (a wrong `jwksUri` first shows at the first request) is not planned; revisit if operators ask.
+
+Carried forward from wave 4 QA and the wave 5 review (CTO, 2026-12-06):
+
+- OIDC discovery accepts an https `jwks_uri` on a private, link-local or loopback host (the issuer must already be trusted). Decision: no blocking in v2.0; the README must tell operators they can pin `jwksUri`. For plan 17-21's docs.
+- ~~Some tests still use the engine's legacy search path after 17-10: `handleToolsList` callers in `test/harness/perf-bench.ts`, `test/semantic-index-build.test.ts` and a legacy block in `test/core.test.ts`, plus the wrap-mode blocks in `test/analytics-integration.test.ts`. Port them before the method is deleted. For plan 17-14 (17-13 ported the build-mode analytics tests only).~~ Done: 17-14 ported the analytics wrap blocks and `semantic-index-build`, removed the `core.test.ts` legacy blocks and deleted the method; 17-15 ported `perf-bench.ts`.
+- `test/harness/perf-bench.ts` keeps the v1.1 workload (one handle per engine sweep) so results stay comparable; a cold first run fails the 5 s index-build check only because of the model download (accepted as is, 17-10).
+- ~~The gate and the engine take the role snapshot separately (`GateOptions.roles`). Both must get the same snapshot, or search and calls disagree. For plans 17-13 and 17-14.~~ Done in 17-13: `assemble` gives one snapshot to both.
+- ~~The gate refuses every call when there is no principal, even with `allowAll`. Build mode and stdio must always supply the static (implicit) principal by default, or v1.1-style setups break. For plans 17-13 and 17-14.~~ Done in 17-13: stdio serves the static principal, or a built-in local principal with no role under `allowAll`; roles with neither a static principal nor `defaultRole` make `serveStdio` refuse.
+- ~~The gate never calls `server.projectCallToolResult`, which the SDK asks for when a result carries `structuredContent`. Decide and wire it for build handlers and wrap mode. For plans 17-13 and 17-14.~~ Done in 17-13: the gate projects every `tools/call` result for the connection's era.
+- The gate drops a top-level `__proto__` argument key (as the SDK's direct path does) and passes nested ones as data. Refusing prototype keys belongs to Phase 18's raw-byte scan (R-16).
+- ~~17-13 should assemble the identity layer in the order `17-12-SUMMARY.md` gives: gate mode, identity snapshot, the static config validated against the roles, the role mapping, then the identity runtime, whose `authenticate` goes to the HTTP edge. For plan 17-13.~~ Done in 17-13 (`assemble` in `src/serve.ts`).
+- An empty `defaultRole` is refused since 17-13 wired in the static config (v1 read it as "no role"), and a build tool without a handler function is refused at startup (v1.1 failed on each call). For plan 17-21's upgrade notes.
+- ~~`test/wrap.test.ts` uses `a@b.com`, a real domain, as test data; switch to `a@example.com`. For plan 17-21, or 17-14 if it touches that file. (`test/build.test.ts` was switched in 17-13.)~~ Done in 17-14.
+- LOW, open: a principal's scopes have no size or count limit, and a custom resolver is not bounded by the 16 KiB token cap. Decide at the ADR-004 revision (Phase 20) or in plan 17-21.
+- The static config's `userKey` may be up to 1024 bytes (17-12), the one identity value over 256, because it may mirror a verified person key. Record it at the ADR-004 revision (Phase 20).
+
+Carried forward from wave 5 QA and the 17-13 review (CTO, 2026-12-06):
+
+- Wave 5 QA confirmed W4-L1, W4-L2 and W4-L3 closed. W4-L3's corrected worst case: the old reader used about 68 MB extra for a 256 KiB body; the fixed one uses about 10 MB at the full 1 MiB cap (closed by the wave 4 fix round).
+- QA W5-L1 (the gate accepted a null principal: fail-open if the wiring passed on `resolve()`'s null) and W5-L2 (a backend error whose `message` getter throws leaked the secondary error's text): fixed in 17-13, in the 17-11 gate and backend.
+- ~~QA O1: a result with invalid content items becomes an SDK `-32602` validator error (about 3.4 KB, none of the handler's values). The preferred direction is for MCPack to check the shape and return `Tool "<name>" failed: ...` with `isError`. Decide for build and wrapped results in plan 17-14.~~ Done in 17-14: in both modes an invalid result becomes `Tool "<name>" failed: the tool returned an invalid result`.
+- ~~Wrap mode must get the same result projection, stdio identity rules and duplicate-name refusal through `assemble`. For plan 17-14.~~ Done in 17-14.
+- Docs: `handle.destroy()` does not close open stdio connections or HTTP listeners; stdio serves only the static principal (custom resolvers are HTTP-only); stdio refuses to serve with roles but no static principal or `defaultRole`; a handler's own `Error` message reaches the client by design (v1.1.1 behaviour). For plan 17-21's docs.
+- `TenantMode`, `PersonSource` and `IssuerMetadata` are not exported (they are reachable through `IdentityConfig`). Revisit in plan 17-21 if users need them; adding them later is not breaking.
+
+Carried forward from wave 6 QA and the 17-14 and 17-16 reviews (CTO, 2026-12-06):
+
+- Wave 6 QA confirmed W5-L1 and W5-L2 closed; real clients passed 14 of 14 over stdio and 10 of 10 over HTTP, across three client kinds.
+- QA W6-L1 (unknown top-level config keys were accepted silently) and `serveStdio({ input: null })` falling back to stdin: fixed in 17-14. The upgrade notes must say both are now refused. For plan 17-21's upgrade notes.
+- Docs still show removed APIs: `packages/mcpack-embeddings/README.md` shows `const handle = await mcpack(server, ...)`, and `docs/analytics.md` and `docs/semantic-search.md` name `SessionRegistry` and `handleToolsList`. For plan 17-21's docs.
+- Wrap-mode upgrade notes: a listed, allowed tool the wrapped server can't call now answers `Tool "<name>" failed: Method not found` (v1.1: `Unknown tool`); `SearchToolResponse.session_id` is removed; SDK 1.x servers are unsupported for wrap (documented, not refused); `mcpack()` refuses a non-server with a new message. For plan 17-21's upgrade notes.
+- Wrap configs refuse `name` and `version` (they come from the wrapped server and would be ignored). For plan 17-21's upgrade notes.
+- Non-object `structuredContent` in wrap mode (CTO decision: don't pin the inner era): a wrapped `McpServer` returns it as `{ result: ... }` to every client kind; only a wrapped low-level `Server` refuses it (its own SDK does, as for any 2025-era client), which gives the fixed tool error. The only difference from build mode is that a 2026-07-28 client sees `{ result }` instead of the raw value. Pinning needs an API change (`mcpack` taking a factory), so not in v2.0. For plan 17-21's docs.
+- Wrap mode detects QA O1 by the SDK's "-32602 Invalid tools/call result" wording, pinned by a test (17-14 decision 2). Revisit on every SDK upgrade.
+- A deployment that mounts `edge.listener` on its own HTTP server keeps Node's automatic 100 Continue (a helper is possible later), and refused connections can be held for up to 2 s (the linger). For plan 17-21's docs.
+- The FU-02 server is ready for the board: `npx tsx test/harness/fu02-server.ts`, ports 3916 and 3917, with passphrase rules; `--self-test` is loopback-only. The two-service public split (`--role as` and `--role mcp` over https) is untested until a real deployment. For plan 17-20.
+
+Carried forward from wave 7 QA and the 17-15 profiling (CTO, 2026-12-07):
+
+- The CORS change on the protected-resource metadata document (17-16: `Access-Control-Allow-Origin: *` and a fixed preflight, only on that document) was approved by the board on 2026-12-07.
+- W7-H1 (fixed): the FU-02 passphrase form's CSP `form-action 'self'` made Chromium block the redirect after the POST and burn the one-time passphrase. The CSP now lists `'self'` plus the validated redirect_uri's origin; an origin that could inject a directive gets the bad redirect_uri error. Checked in Chromium; Firefox not checked.
+- W7-M2 (fixed): test intervals measured with `Date.now()` broke on a host whose wall clock steps back (about 2.9 s every ~32 s under WSL2). Every test interval now uses `performance.now()`.
+- W7-M1 (open, after the 17-15 fix merges, since both touch `src/backend.ts`): wrap mode caps calls at 60 s (the inner client's default request timeout) and does not forward cancellation; v1.1 had neither limit. Direction: pass the gate's signal through and let the caller's timeout govern; document it for 17-21.
+- W7-L1 (open, with W7-M1): bad config shapes (`mcpack(server, null)`, malformed fallback tools, `createMCPackServer(null)`) give raw TypeErrors instead of `MCPack: ...` messages. Fails closed.
+- QA observation: a wrapped result with no `content` key is accepted (the SDK defaults it to `[]`) and passes extra keys through; build mode turns the same value into JSON text. For 17-21's docs.
+- 17-18 notes: the guards parse `src/` with the TypeScript compiler; IE-2 allows exactly one name, `WRAP_CLIENT_INFO` in `src/backend.ts` (sent by MCPack's inner wrap client, never read). The `_meta` canary tests use SDK 2.x clients only (the 17-17 client helper cannot send `_meta`). The IG-9 test wraps `createHttpEdge`'s `factory` and `importNode` options, so renaming them needs a one-line test change.
+- 17-17 notes: `server/discover` works only as a 2026-07-28 request (with `_meta`, and over HTTP with the `MCP-Protocol-Version` and `Mcp-Method` headers), which is SDK behaviour; 2026-07-28 tool results carry a `_meta` with the server's name and version (the wrapped server's in wrap mode). For 17-18 and 17-21.
+- 17-15 profiling: per-request ES256 verification plus token parsing is about 60% of MCPack's added CPU (about 100 µs per call), which queues at N=32; the N=1 tail is young-generation GC pauses tipping past 1% of calls. Off-thread verification measured worse. The harness's G0′ N=1 p99 runs higher than in a fresh process, probably from sharing one process with the L2 and W1c runs (not confirmed).
+- `packages/mcpack-oidc` has no lockfile, so `npm ci` cannot run in it; its tests run on the root install. For plan 17-21's CI job.
+
+Carried forward from the 17-15 fix and its QA (CTO, 2026-12-07):
+
+- The N=1 margin is thin (0.952 ms against 1 ms; 5 of 5 paired repetitions under 1 ms). A slower server CPU could tip it; the remaining N=1 cost is mostly GC-pause tail, not verification. Watch it when Phase 18/19 add per-call work.
+- The harness reuses one token, so nearly every call is a cache hit; a new token's first call pays full verification (about 0.06 ms p50, 0.14 ms p99).
+- L2 (loopback HTTP, reported) still shows about 13 ms added p99 at N=32: the full Node edge over sockets.
+- QA-1715-M1 (open, medium, performance): the cache's oldest-first eviction gets slower near large `maxEntries` (about 14 µs per insert and about 2 ms spikes at 65,536). Fix with batch eviction or a ring buffer. Default 1,024 is unaffected.
+- QA-1715-L1 (noted, no change): a token with a trusted `iss` and an unknown `kid` can force a key-set refetch, which empties the cache, at most once per `minRefetchIntervalMs` (30 s) per issuer.
+- QA-1715-I2: fetch-face handlers now see a Request with no body (as on the Node face). For plan 17-21's changelog.
+- The `verifiedTokenCache` option (on by default, `false` to disable) is new public API in `packages/mcpack-oidc`. For plan 17-21's docs and upgrade notes.
 
 ### Quick Tasks Completed
 
@@ -105,8 +225,8 @@ Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explai
 
 ## Session Continuity
 
-Last session: 2026-12-05
-Stopped at: Phase 17 planned; execution waits for PR #4
-Resume file: —
+Last session: 2026-12-07
+Stopped at: 17-21 complete and QA'd (waves 8 and 9 closed); PR #1 CI green on all 8 jobs
+Resume file: None
 
-**Next action when resuming:** after PR #4 merges, `/gsd-execute-phase 17`. Resume file: `.planning/phases/17-sdk-2-x-port-and-identity-foundation/17-01-PLAN.md`.
+**Next action when resuming:** board decides on merging PR #1 to `main`; then Phase 18. Landing-page/npm mismatch decided (board, 2026-12-07, option 2): the docs site deploys only when a GitHub release is published (or by manual run), so it stays on 1.1.x until 2.0.0 is released. Publishing 2.0.0 must include a GitHub release so the site updates. 17-20's four findings (clients may skip tools/list; MRTR approvals invisible to the model; MRTR form needs a toggle; vague searches return nothing) are in 17-20-SUMMARY for Phases 18–20. Merging PR #1 to `main` needs the board.

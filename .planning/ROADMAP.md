@@ -90,47 +90,47 @@ Never started. The board decided on 2026-11-30 that v2.0 is a secure MCP gate an
 
 Plans:
 **Wave 1**
-- [ ] 17-01-PLAN.md — (wave 1) ⏸ Open Phase 17 safely: confirm the starting point, then get the board's approval for the dependency change, then make it
+- [x] 17-01-PLAN.md — (wave 1) ⏸ Open Phase 17 safely: confirm the starting point, then get the board's approval for the dependency change, then make it
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 17-02-PLAN.md — (wave 2) Lay the two foundations every later plan uses: the identity contracts exactly as the board accepted them, and the v2 role rules
-- [ ] 17-03-PLAN.md — (wave 2) Build the test identity kit that every identity test in Phases 17 and 18 uses
-- [ ] 17-04-PLAN.md — (wave 2) Build MCPack's own byte readers: the shared ingress pieces, the HTTP body reader, and the stdio transport the SDK's `serveStdio` will use
+- [x] 17-02-PLAN.md — (wave 2) Lay the two foundations every later plan uses: the identity contracts exactly as the board accepted them, and the v2 role rules
+- [x] 17-03-PLAN.md — (wave 2) Build the test identity kit that every identity test in Phases 17 and 18 uses
+- [x] 17-04-PLAN.md — (wave 2) Build MCPack's own byte readers: the shared ingress pieces, the HTTP body reader, and the stdio transport the SDK's `serveStdio` will use
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 17-05-PLAN.md — (wave 3) Turn a verified token into a verified caller, and validate the identity configuration at startup
-- [ ] 17-06-PLAN.md — (wave 3) Create the OIDC adapter package and its JWS verification core
-- [ ] 17-08-PLAN.md — (wave 3) Build MCPack's HTTP ingress edge in front of the SDK's per-request handler
-- [ ] 17-23-PLAN.md — (wave 3) Wire the v2 role rules from 17-02 into both v1.1.1 entry points and update the v1.1 tests whose behaviour deliberately changes
+- [x] 17-05-PLAN.md — (wave 3) Turn a verified token into a verified caller, and validate the identity configuration at startup
+- [x] 17-06-PLAN.md — (wave 3) Create the OIDC adapter package and its JWS verification core
+- [x] 17-08-PLAN.md — (wave 3) Build MCPack's HTTP ingress edge in front of the SDK's per-request handler
+- [x] 17-23-PLAN.md — (wave 3) Wire the v2 role rules from 17-02 into both v1.1.1 entry points and update the v1.1 tests whose behaviour deliberately changes
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 17-07-PLAN.md — (wave 4) Evolve the engine for v2 schema delivery: principal-bound handles, opt-in elision, detail levels and strict `search_tools` arguments
-- [ ] 17-09-PLAN.md — (wave 4) Finish the OIDC adapter: the JWKS key cache, OIDC discovery and the public `createOidcVerifier` factory
+- [x] 17-07-PLAN.md — (wave 4) Evolve the engine for v2 schema delivery: principal-bound handles, opt-in elision, detail levels and strict `search_tools` arguments
+- [x] 17-09-PLAN.md — (wave 4) Finish the OIDC adapter: the JWKS key cache, OIDC discovery and the public `createOidcVerifier` factory
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 17-10-PLAN.md — (wave 5) Port the hidden callers of the engine's legacy search API (flagged in `17-PATTERNS.md`) to the v2 search path, so the legacy path can be deleted when wrap mode is ported
-- [ ] 17-11-PLAN.md — (wave 5) Build the transport-agnostic gate: the standard tool surface, `call_tool`, the single call path with its opaque denial, and the build-mode backend
-- [ ] 17-12-PLAN.md — (wave 5) Finish the identity layer: the configured role mapping, the static resolver, and the identity hook (`authenticate`) that serves both the agent endpoint and the approver endpoint
+- [x] 17-10-PLAN.md — (wave 5) Port the hidden callers of the engine's legacy search API (flagged in `17-PATTERNS.md`) to the v2 search path, so the legacy path can be deleted when wrap mode is ported
+- [x] 17-11-PLAN.md — (wave 5) Build the transport-agnostic gate: the standard tool surface, `call_tool`, the single call path with its opaque denial, and the build-mode backend
+- [x] 17-12-PLAN.md — (wave 5) Finish the identity layer: the configured role mapping, the static resolver, and the identity hook (`authenticate`) that serves both the agent endpoint and the approver endpoint
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 17-13-PLAN.md — (wave 6) Port build mode (`createMCPackServer`) to SDK 2.x by assembling the pieces built so far: roles, identity, engine, gate, the stdio transport and the HTTP edge
+- [x] 17-13-PLAN.md — (wave 6) Port build mode (`createMCPackServer`) to SDK 2.x by assembling the pieces built so far: roles, identity, engine, gate, the stdio transport and the HTTP edge
 
 **Wave 7** *(blocked on Wave 6 completion)*
-- [ ] 17-14-PLAN.md — (wave 7) Rebuild wrap mode as an in-process proxy on public SDK interfaces, then delete the legacy v1 session path
-- [ ] 17-15-PLAN.md — (wave 7) Re-measure the non-durable decision path on protocol 2026-07-28 and record it against the accepted latency budget
-- [ ] 17-16-PLAN.md — (wave 7) Prove the identity rules end to end over HTTP, and build the OAuth renewal precursor and the server the board uses for FU-02
+- [x] 17-14-PLAN.md — (wave 7) Rebuild wrap mode as an in-process proxy on public SDK interfaces, then delete the legacy v1 session path
+- [x] 17-15-PLAN.md — (wave 7) Re-measure the non-durable decision path on protocol 2026-07-28 and record it against the accepted latency budget
+- [x] 17-16-PLAN.md — (wave 7) Prove the identity rules end to end over HTTP, and build the OAuth renewal precursor and the server the board uses for FU-02
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 17-17-PLAN.md — (wave 8) Prove roadmap success criterion 1 end to end: two principals, separate roles, both protocol eras, both transports, both modes
-- [ ] 17-19-PLAN.md — (wave 8) ⏸ Measure the token cost of the two candidate default tool surfaces, get the CTO's decision, and apply it
-- [ ] 17-20-PLAN.md — (wave 8) ⏸ Prepare and run the board-operated real-client follow-ups, and record the results in the phase folder
+- [x] 17-17-PLAN.md — (wave 8) Prove roadmap success criterion 1 end to end: two principals, separate roles, both protocol eras, both transports, both modes
+- [x] 17-19-PLAN.md — (wave 8) ⏸ Measure the token cost of the two candidate default tool surfaces, get the CTO's decision, and apply it
+- [x] 17-20-PLAN.md — (wave 8) Prepare and run the board-operated real-client follow-ups, and record the results in the phase folder
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 17-18-PLAN.md — (wave 9) Lock in two invariants with tests that fail loudly if a later change breaks them: the token never passes the edge, and the code uses only public SDK interfaces with peers equal to imports
-- [ ] 17-21-PLAN.md — (wave 9) Keep CI meaningful for the SDK 2.x code, record Phase 17's breaking changes as upgrade notes, and correct the docs where they show removed APIs
+- [x] 17-18-PLAN.md — (wave 9) Lock in two invariants with tests that fail loudly if a later change breaks them: the token never passes the edge, and the code uses only public SDK interfaces with peers equal to imports
+- [x] 17-21-PLAN.md — (wave 9) Keep CI meaningful for the SDK 2.x code, record Phase 17's breaking changes as upgrade notes, and correct the docs where they show removed APIs
 
 **Wave 10** *(blocked on Wave 9 completion)*
-- [ ] 17-22-PLAN.md — (wave 10) ⏸ Close Phase 17: run the full gate locally, hand over to the CTO for the private-content check, the push and the draft PR, then watch CI on the exact Node floor and record it
+- [x] 17-22-PLAN.md — (wave 10) ⏸ Close Phase 17: run the full gate locally, hand over to the CTO for the private-content check, the push and the draft PR, then watch CI on the exact Node floor and record it
 
 **Cross-cutting constraints:**
 - Each task's commit typechecks and leaves the suite green
@@ -150,7 +150,7 @@ Plans:
 
 ### Phase 19: Sealed policy, shared journal and evidence
 **Goal**: Every decision can be proven later; state and evidence survive crashes, restarts and several server copies; a slow or failed sink never blocks a call; and the durable path meets the latency budget.
-**Depends on**: Phase 18; confirmation of decision D9 (what happens when evidence can't be written) before planning
+**Depends on**: Phase 18 (decision D9, what happens when evidence can't be written, was confirmed by the board on 2026-12-05)
 **Requirements**: REQ-v2-sealed-rulebook, REQ-v2-deployment-manifest, REQ-v2-evidence-failure, REQ-v2-analytics-view, REQ-v2-latency-durable-ci, R-3, R-10, R-12, R-13, R-14, R-17, R-18, R-19, R-20, R-29, R-30, R-33, FU-07, FU-08
 **Success Criteria** (what must be TRUE):
   1. The lock-handoff latency test (ADR-001 T-M9) runs first and decides between a shared journal with a per-batch lock and thin relays to one gate process; then 2 and 6 copies of one deployment share plans, holds, grants, budgets, caps and the evidence chain (T-M1 to T-M7, T-M10), and Claude Desktop and Cursor work without a per-copy launcher (T-M8).
@@ -158,6 +158,7 @@ Plans:
   3. With the sink down, decisions continue until the buffer limit; at the limit and on a disk write failure, enforce mode and watch-only mode behave as decision D9 says; replay after a crash doesn't duplicate acknowledged records; a mismatched policy hash stops startup.
   4. Records hold keyed hashes and only what the evidence profile allows (`facts` by default; byte scan RA-9 per profile); with a checkpoint store, a rolled-back or rewritten journal is refused (T-C4, T-C6, T-J1, T-J3); hash switches are one-way (T-S3, T-M5); sizes stay bounded (T-S1, T-S2); time never goes backwards (T-T1, T-T2, FU-07); compaction waits for acknowledgement (FU-08).
   5. The gate's added p99 latency, including the durable write, stays within 1 ms + 2 × fsync_p99 at 32 concurrent calls on the Phase 16 benchmark, checked in CI on Linux storage with a two-copy cell; the gate measures fsync at startup and warns above the configured ceiling.
+**Note** (board decision, 2026-12-06): evidence records name the upstream server for every forwarded call, even when there is only one, so v2.1's multi-server support doesn't change the record format.
 **Plans**: TBD
 
 ### Phase 20: Adapter conformance and end-to-end example
@@ -198,11 +199,11 @@ Plans:
 |---|---|
 | Phase 17 execution | Approval of the dependency changes (SDK 2.x peer dependency; any dependency of the OIDC adapter package) |
 | Phase 17, FU-01 and FU-02 | The board's Railway project for a short-lived public deployment, and the board's machine for Claude Desktop and OAuth sign-in |
-| Phase 19 planning | Confirmation of D9; the design is in the accepted ADRs but no separate vote is recorded |
+| Phase 19 planning | ~~Confirmation of D9~~ Done: the board confirmed D9 on 2026-12-05 (recorded in `PLAYBOOK.md`) |
 | Phase 19, if the write-path changes can't close the gap | A board decision on a looser measured budget (ADR-002 §3); not assumed |
 | Phase 22 | Board checkpoint before publishing |
 
-D7 (stay on TypeScript) has no recorded vote either; nothing is blocked on it.
+D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded in `PLAYBOOK.md`).
 
 ### Where the accepted ADRs changed the draft
 
@@ -224,7 +225,7 @@ D7 (stay on TypeScript) has no recorded vote either; nothing is blocked on it.
 
 ### v2.x — Later (not scheduled)
 
-- **One gate in front of many servers** (from v1.2 Phase 11): combined index, collision prefixes, routing, namespace wildcards
+- **One gate in front of many servers** (from v1.2 Phase 11): combined index, collision prefixes, routing, namespace wildcards. **The v2.1 headline** (board decision, 2026-12-06)
 - **Optional gateway package** (`@llvs/mcpack-gateway`). **Never:** a hosted gateway service, an admin UI, our own OAuth server or a credential store
 - **Shared state store across machines** (D8's later adapter)
 - **Several companies in one deployment**
@@ -246,7 +247,7 @@ D7 (stay on TypeScript) has no recorded vote either; nothing is blocked on it.
 | 6–10 | v1.1 | 11/11 | Complete | 2026-04-27 |
 | 11–15 | v1.2 | — | Superseded | - |
 | 16. SDK 2.x and identity spike | v2.0 | spike | Complete | 2026-12-05 |
-| 17. SDK 2.x port and identity foundation | v2.0 | 0/23 | Planned | - |
+| 17. SDK 2.x port and identity foundation | v2.0 | 23/23 | Complete; awaiting board merge of PR #1 | - |
 | 18. Gate pipeline and declared plans | v2.0 | 0/TBD | Not started | - |
 | 19. Sealed policy, shared journal and evidence | v2.0 | 0/TBD | Not started | - |
 | 20. Adapter conformance and end-to-end example | v2.0 | 0/TBD | Not started | - |

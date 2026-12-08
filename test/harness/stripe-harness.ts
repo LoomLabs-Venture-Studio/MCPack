@@ -3,8 +3,8 @@
  *
  * Connects to the Stripe MCP server through a pinned @stripe/mcp proxy,
  * retrieves all tool schemas (vanilla), runs the representative queries
- * through MCPack's engine (one fresh session per query, so each query is
- * measured cold), and produces a JSON report + console summary showing the
+ * through MCPack's engine (no session handle, so each query is measured
+ * cold), and produces a JSON report + console summary showing the
  * character count and estimated token reduction.
  *
  * A query that returns no tools is a search miss, not a saving: it is listed
@@ -16,7 +16,7 @@
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import type { Tool } from '@modelcontextprotocol/server';
 import { MCPackEngine } from '../../src/core.js';
 import { measureColdQueries } from './session-measure.js';
 import {
@@ -78,7 +78,7 @@ const REPORT_PATH = join(__dirname, 'report.json');
 const LIMIT = 5;
 
 const METHOD =
-  `Each query runs through MCPackEngine.handleSearchTools in its own fresh session (cold), limit ${LIMIT}. ` +
+  `Each query runs through MCPackEngine.searchTools with no session handle (cold), limit ${LIMIT}. ` +
   'Vanilla = the full serialized tools/list payload; MCPack = the serialized schemas search_tools returned. ' +
   'Queries that return no tools are misses and are excluded from the aggregate.';
 
@@ -123,7 +123,7 @@ function printScored(label: string, scored: ScoredQueries): void {
 
 /**
  * Run the same `queries` against an MCPackEngine with hybrid ranking enabled,
- * one fresh session per query. Throws on adapter/MiniLM failure; the caller
+ * each one cold (no session handle). Throws on adapter/MiniLM failure; the caller
  * records the hybrid block as skipped.
  */
 async function measureHybrid(
@@ -142,7 +142,7 @@ async function measureHybrid(
   const adapter: AdapterModule = await import('../../packages/mcpack-embeddings/src/index.js');
   const provider = await adapter.createMiniLMProvider();
 
-  const buildStart = Date.now();
+  const buildStart = performance.now();
   const engine = new MCPackEngine(tools, { embeddings: { provider } });
 
   // Wait for hasVectors() — internal API accessed via narrow type cast for
@@ -150,21 +150,18 @@ async function measureHybrid(
   const hasVectors = () =>
     (engine as unknown as { hasVectors(): boolean }).hasVectors();
   const buildTimeoutMs = 300_000;
-  const pollStart = Date.now();
+  const pollStart = performance.now();
   while (!hasVectors()) {
-    if (Date.now() - pollStart > buildTimeoutMs) {
+    if (performance.now() - pollStart > buildTimeoutMs) {
       throw new Error(`Hybrid index build did not complete within ${buildTimeoutMs}ms`);
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  const indexBuildMs = Date.now() - buildStart;
+  const indexBuildMs = performance.now() - buildStart;
   console.log(`Hybrid index built in ${indexBuildMs}ms\n`);
 
   try {
-    const measurements = await measureColdQueries(engine, queries, {
-      limit: LIMIT,
-      sessionPrefix: 'harness-hybrid',
-    });
+    const measurements = await measureColdQueries(engine, queries, { limit: LIMIT });
     const scored = scoreQueries(measurements, { toolCount: tools.length, chars: vanillaChars });
     printScored('Hybrid ', scored);
     return { ...scored, index_build_ms: indexBuildMs };
@@ -212,14 +209,11 @@ async function main(): Promise<void> {
     console.log(`Stripe MCP tools discovered: ${tools.length}`);
     console.log(`Tool surface sha256: ${surface.payload_sha256}\n`);
 
-    // Keyword measurement: the engine without embeddings, one fresh session per query.
+    // Keyword measurement: the engine without embeddings, each query cold (no session handle).
     const keywordEngine = new MCPackEngine(tools as Tool[], {});
     let keyword: ScoredQueries;
     try {
-      const measurements = await measureColdQueries(keywordEngine, queries, {
-        limit: LIMIT,
-        sessionPrefix: 'harness-keyword',
-      });
+      const measurements = await measureColdQueries(keywordEngine, queries, { limit: LIMIT });
       keyword = scoreQueries(measurements, { toolCount: tools.length, chars: vanillaChars });
     } finally {
       keywordEngine.destroy();

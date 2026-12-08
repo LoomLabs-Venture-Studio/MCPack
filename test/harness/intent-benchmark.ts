@@ -21,7 +21,7 @@
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import type { Tool } from '@modelcontextprotocol/server';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -94,6 +94,8 @@ const REPORT_PATH = join(__dirname, 'intent-benchmark-report.json');
 
 const RECALL_THRESHOLD_PP = 15;
 const TOP_K = 5;
+/** Owner (budget key) of the benchmark's searches; no roles are configured, and no session handle is passed. */
+const BENCH_OWNER = 'intent-benchmark';
 
 // ─── API Key Check (mirrors stripe-harness.ts:55-59) ────────────────────────
 
@@ -110,18 +112,18 @@ if (!STRIPE_KEY) {
 /**
  * Drive `search_tools` through the engine and return the ranked tool names.
  *
- * `handleSearchTools` returns either ToolCallResult or Promise<ToolCallResult>
+ * `searchTools` returns either ToolCallResult or Promise<ToolCallResult>
  * depending on whether vectors are present. This helper normalises both paths
- * to an async return.
+ * to an async return. No session handle is passed: only names are used, and
+ * elision never changes which names are returned.
  */
 async function searchTopK(
   engine: MCPackEngine,
   query: string,
-  sessionId: string,
   k: number = TOP_K,
 ): Promise<string[]> {
   const result = await Promise.resolve(
-    engine.handleSearchTools({ query, limit: k }, sessionId),
+    engine.searchTools({ query, limit: k }, { role: undefined, owner: BENCH_OWNER }),
   );
   if (result.isError) {
     throw new Error(`search_tools failed: ${result.content[0]?.text ?? '(no content)'}`);
@@ -160,9 +162,9 @@ function expectedMatch(returned: string[], expected: string): { matched: boolean
 
 /** Wait up to `timeoutMs` for `predicate()` to return true. Polls every 100ms. */
 async function waitFor(predicate: () => boolean, timeoutMs: number, label: string): Promise<void> {
-  const start = Date.now();
+  const start = performance.now();
   while (!predicate()) {
-    if (Date.now() - start > timeoutMs) {
+    if (performance.now() - start > timeoutMs) {
       throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`);
     }
     await new Promise((r) => setTimeout(r, 100));
@@ -224,14 +226,12 @@ async function main(): Promise<void> {
   console.log('Hybrid engine ready (semantic vectors built).');
 
   // 5. Drive each query through both engines
-  const sessionKeyword = 'bench-keyword-session';
-  const sessionHybrid = 'bench-hybrid-session';
   const perQuery: PerQueryRow[] = [];
 
   for (let i = 0; i < queries.length; i++) {
     const q = queries[i]!;
-    const kHits = await searchTopK(keywordEngine, q.query, sessionKeyword, TOP_K);
-    const hHits = await searchTopK(hybridEngine, q.query, sessionHybrid, TOP_K);
+    const kHits = await searchTopK(keywordEngine, q.query, TOP_K);
+    const hHits = await searchTopK(hybridEngine, q.query, TOP_K);
 
     const kMatch = expectedMatch(kHits, q.expectedTool);
     const hMatch = expectedMatch(hHits, q.expectedTool);
@@ -327,7 +327,7 @@ async function main(): Promise<void> {
   await writeFile(REPORT_PATH, JSON.stringify(report, null, 2), 'utf-8');
   console.log(`Report written to ${REPORT_PATH}`);
 
-  // 9. Cleanup engines (stops session-registry timers)
+  // 9. Cleanup engines (stops the engines' handle and session timers)
   keywordEngine.destroy();
   hybridEngine.destroy();
 

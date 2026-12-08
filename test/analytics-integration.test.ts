@@ -1,29 +1,26 @@
-import { describe, it, expect } from 'vitest';
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import {
-  ListToolsRequestSchema,
-  CallToolRequestSchema,
-} from '@modelcontextprotocol/sdk/types.js';
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import { mcpack, createMCPackServer } from '../src/index.js';
-import type {
-  AnalyticsSnapshot,
-  MCPackToolDefinition,
-  MCPackHandlerContext,
-} from '../src/index.js';
+import { describe, it, expect, afterEach } from 'vitest';
+import { Server } from '@modelcontextprotocol/server';
+import type { CallToolResult } from '@modelcontextprotocol/server';
+import type { AnalyticsSnapshot, MCPackConfig, MCPackHandle, ToolDefinition } from '../src/index.js';
+import { createBuildBackend, createWrapBackend } from '../src/backend.js';
+import type { BuildToolDefinition } from '../src/backend.js';
+import { assemble } from '../src/serve.js';
+import { connectGate } from './support/gate-harness.js';
+import type { GateClient } from './support/gate-harness.js';
 
 // ─── Fixtures ──────────────────────────────────────────────────────────────
 
-const FOUR_TOOLS: Tool[] = [
+const FOUR_TOOLS: ToolDefinition[] = [
   { name: 'tool1', description: 'first tool', inputSchema: { type: 'object' } },
   { name: 'tool2', description: 'second tool', inputSchema: { type: 'object' } },
   { name: 'tool3', description: 'third tool', inputSchema: { type: 'object' } },
   { name: 'tool4', description: 'fourth tool', inputSchema: { type: 'object' } },
 ];
 
-const FOUR_TOOL_DEFS: MCPackToolDefinition[] = FOUR_TOOLS.map((t) => ({
+const FOUR_TOOL_DEFS: BuildToolDefinition[] = FOUR_TOOLS.map((t) => ({
   ...t,
-  handler: async (_args: Record<string, unknown>, _ctx: MCPackHandlerContext) => ({
+  inputSchema: { type: 'object' as const },
+  handler: async () => ({
     content: [{ type: 'text', text: `${t.name} ok` }],
   }),
 }));
@@ -34,50 +31,68 @@ const ROLES = {
   analyst: ['tool3'],
 };
 
-function fakeExtra(sessionId: string = 'test-session') {
-  return {
-    signal: new AbortController().signal,
-    requestId: 0,
-    sessionId,
-    sendNotification: async () => {},
-    sendRequest: async () => {
-      throw new Error('not available');
-    },
-  };
-}
-
-async function buildWrapServer(opts: { defaultRole?: string } = {}) {
-  const server = new Server(
-    { name: 'test', version: '1.0.0' },
-    { capabilities: { tools: {} } },
-  );
-  // Register a baseline tools/list + tools/call so mcpack() can capture them.
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: FOUR_TOOLS }));
-  server.setRequestHandler(CallToolRequestSchema, async (request) => ({
-    content: [{ type: 'text', text: `${(request as any).params.name} ok` }],
+/** An SDK 2.x server listing FOUR_TOOLS; its tools/call answers "<name> ok" for any name. */
+function fourToolServer(): Server {
+  const server = new Server({ name: 'test', version: '1.0.0' }, { capabilities: { tools: {} } });
+  server.setRequestHandler('tools/list', async () => ({ tools: FOUR_TOOLS as never }));
+  server.setRequestHandler('tools/call', async (request) => ({
+    content: [{ type: 'text', text: `${request.params.name} ok` }],
   }));
-  const handle = await mcpack(server, {
-    roles: ROLES,
-    defaultRole: opts.defaultRole ?? 'reader',
-  });
-  return { server, handle };
+  return server;
 }
 
-function callHandler(
-  server: Server,
-  name: string,
-  args: Record<string, unknown> = {},
-) {
-  const handler = (server as any)._requestHandlers.get('tools/call');
-  return handler(
-    { method: 'tools/call', params: { name, arguments: args } },
-    fakeExtra(),
-  );
+const wrapClients: GateClient[] = [];
+
+afterEach(async () => {
+  for (const client of wrapClients.splice(0)) await client.close();
+});
+
+/**
+ * Wrap mode as mcpack() assembles it (17-14): the wrap backend over `server`,
+ * then assemble, with a client connected as the defaultRole's static principal
+ * (stdio's caller).
+ */
+async function buildWrapServer(
+  opts: { defaultRole?: string; server?: Server; roles?: MCPackConfig['roles'] } = {},
+): Promise<{ client: GateClient; handle: MCPackHandle }> {
+  const wrapped = await createWrapBackend(opts.server ?? fourToolServer());
+  const assembled = assemble({ roles: opts.roles ?? ROLES, defaultRole: opts.defaultRole ?? 'reader' }, wrapped);
+  const client = await connectGate(assembled.gate, assembled.stdioPrincipal!);
+  wrapClients.push(client);
+  return { client, handle: assembled.handle };
 }
 
-function listHandler(server: Server) {
-  const handler = (server as any)._requestHandlers.get('tools/list');
-  return handler({ method: 'tools/list', params: {} }, fakeExtra());
+// ─── Build mode on the v2 assembly (17-13) ────────────────────────────────
+
+const buildClients: GateClient[] = [];
+
+afterEach(async () => {
+  for (const client of buildClients.splice(0)) await client.close();
+});
+
+/**
+ * Build mode as createMCPackServer assembles it, with a client connected as the
+ * defaultRole's static principal (stdio's caller). `implicitSession` gives the
+ * connection a pinned session handle, as stdio does.
+ */
+async function buildServer(
+  config: MCPackConfig & { tools: BuildToolDefinition[] },
+  opts: { implicitSession?: boolean } = {},
+): Promise<{ client: GateClient; handle: MCPackHandle }> {
+  const { backend, toolDefinitions } = createBuildBackend(config.tools);
+  const assembled = assemble(config, { backend, toolDefinitions, serverInfo: { name: 'test', version: '1.0.0' } });
+  const principal = assembled.stdioPrincipal!;
+  const implicitHandle =
+    opts.implicitSession === true ? assembled.engine.mintSessionHandle(principal.budgetKey, { pinned: true }) : undefined;
+  const client = await connectGate(assembled.gate, principal, { implicitHandle });
+  buildClients.push(client);
+  return { client, handle: assembled.handle };
+}
+
+/** The first content block's text. */
+function textOf(result: CallToolResult): string {
+  const first = result.content[0];
+  return first?.type === 'text' ? first.text : '';
 }
 
 // ─── Test 1: Wave 0 sentinel ──────────────────────────────────────────────
@@ -97,18 +112,18 @@ describe('Phase 9 Wave 0 sentinel — baseline tests still pass with emission wi
 // ─── Tests 2-6: Engine emission end-to-end ────────────────────────────────
 
 describe('Phase 9 — engine emission end-to-end', () => {
-  it('handleSearchTools emits a search event after results are computed (wrap mode)', async () => {
-    const { server, handle } = await buildWrapServer();
-    await callHandler(server, 'search_tools', { query: 'first', limit: 5 });
+  it('search_tools emits a search event after results are computed (wrap mode)', async () => {
+    const { client, handle } = await buildWrapServer();
+    await client.callTool('search_tools', { query: 'first', limit: 5 });
     const snap = handle.getAnalytics();
     expect(snap.searches.length).toBeGreaterThanOrEqual(1);
     expect(snap.searches[0]?.query).toBe('first');
     handle.destroy();
   });
 
-  it('handleSearchTools emits a miss event when matches are empty (wrap mode)', async () => {
-    const { server, handle } = await buildWrapServer();
-    await callHandler(server, 'search_tools', { query: 'xyz_no_match_qq' });
+  it('search_tools emits a miss event when matches are empty (wrap mode)', async () => {
+    const { client, handle } = await buildWrapServer();
+    await client.callTool('search_tools', { query: 'xyz_no_match_qq' });
     const snap = handle.getAnalytics();
     expect(snap.misses.length).toBeGreaterThanOrEqual(1);
     // Both search and miss emit at the same site; both should be present.
@@ -116,10 +131,10 @@ describe('Phase 9 — engine emission end-to-end', () => {
     handle.destroy();
   });
 
-  it('wrap mode tools/call emits a call event on the success path AFTER markToolLoaded', async () => {
-    const { server, handle } = await buildWrapServer({ defaultRole: 'reader' });
-    // reader has tool1+tool2 — tool1 is allowed, dispatch via originalCallHandler succeeds.
-    await callHandler(server, 'tool1');
+  it('wrap mode tools/call emits a call event on the success path', async () => {
+    const { client, handle } = await buildWrapServer({ defaultRole: 'reader' });
+    // reader has tool1+tool2 — tool1 is allowed, and the wrapped server answers it.
+    expect(textOf(await client.callTool('tool1'))).toBe('tool1 ok');
     const snap = handle.getAnalytics();
     const tools = snap.calls.map((c) => c.tool);
     expect(tools).toContain('tool1');
@@ -127,9 +142,9 @@ describe('Phase 9 — engine emission end-to-end', () => {
   });
 
   it('wrap mode tools/call emits a denial event when role blocks (Pr1 partial)', async () => {
-    const { server, handle } = await buildWrapServer({ defaultRole: 'reader' });
+    const { client, handle } = await buildWrapServer({ defaultRole: 'reader' });
     // tool3 is NOT in reader's allowed set — should denial-emit.
-    await callHandler(server, 'tool3');
+    await client.callTool('tool3');
     const snap = handle.getAnalytics(); // operator-unscoped: denial visible
     const denials = snap.denials.map((d) => d.tool);
     expect(denials).toContain('tool3');
@@ -137,17 +152,15 @@ describe('Phase 9 — engine emission end-to-end', () => {
   });
 
   it('build mode tools/call emits call AND denial events at correct sites', async () => {
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+    const { client, handle } = await buildServer({
       tools: FOUR_TOOL_DEFS,
       roles: ROLES,
       defaultRole: 'reader',
     });
     // tool1 allowed → call event
-    await callHandler(server, 'tool1');
+    await client.callTool('tool1');
     // tool3 denied → denial event
-    await callHandler(server, 'tool3');
+    await client.callTool('tool3');
     const snap = handle.getAnalytics();
     const calls = snap.calls.map((c) => c.tool);
     const denials = snap.denials.map((d) => d.tool);
@@ -161,7 +174,7 @@ describe('Phase 9 — engine emission end-to-end', () => {
 
 describe('Phase 9 — handler failures do NOT emit call events', () => {
   it('build mode: a handler that throws does not produce a call event in the snapshot', async () => {
-    const throwingDef: MCPackToolDefinition = {
+    const throwingDef: BuildToolDefinition = {
       name: 'throwsTool',
       description: 'tool that always throws',
       inputSchema: { type: 'object' },
@@ -169,22 +182,20 @@ describe('Phase 9 — handler failures do NOT emit call events', () => {
         throw new Error('boom');
       },
     };
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+    const { client, handle } = await buildServer({
       tools: [throwingDef],
       roles: { admin: '*' },
       defaultRole: 'admin',
     });
-    const result = await callHandler(server, 'throwsTool');
+    const result = await client.callTool('throwsTool');
     expect(result.isError).toBe(true);
     const snap = handle.getAnalytics();
     expect(snap.calls).toEqual([]); // failure path does NOT emit
     handle.destroy();
   });
 
-  it('WR-02 regression (build mode): a handler returning {isError: true, content: [...]} does NOT emit a call event AND does NOT markToolLoaded', async () => {
-    const cleanErrorDef: MCPackToolDefinition = {
+  it('WR-02 regression (build mode): a handler returning {isError: true, content: [...]} does NOT emit a call event AND does NOT mark the schema delivered', async () => {
+    const cleanErrorDef: BuildToolDefinition = {
       name: 'cleanError',
       description: 'tool that reports failure via isError without throwing',
       inputSchema: { type: 'object' },
@@ -193,26 +204,27 @@ describe('Phase 9 — handler failures do NOT emit call events', () => {
         isError: true,
       }),
     };
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
-      tools: [cleanErrorDef],
-      roles: { admin: '*' },
-      defaultRole: 'admin',
-    });
+    const { client, handle } = await buildServer(
+      {
+        tools: [cleanErrorDef],
+        roles: { admin: '*' },
+        defaultRole: 'admin',
+      },
+      { implicitSession: true },
+    );
     // First call returns isError — must not emit call AND must not consume the
     // session's "schema delivered" gate.
-    const result1 = await callHandler(server, 'cleanError');
+    const result1 = await client.callTool('cleanError');
     expect(result1.isError).toBe(true);
-    expect(result1.content[0].text).toBe('validation failed');
+    expect(textOf(result1)).toBe('validation failed');
     const snap1 = handle.getAnalytics();
     expect(snap1.calls).toEqual([]);
-    // Verify markToolLoaded was NOT called by issuing a search and checking
-    // the schema is delivered (not gated to {loaded: true}).
-    const searchResult = await callHandler(server, 'search_tools', {
+    // Verify the schema was NOT marked delivered by issuing a search and
+    // checking it comes back in full (not gated to {loaded: true}).
+    const searchResult = await client.callTool('search_tools', {
       query: 'tool that reports failure',
     });
-    const parsed = JSON.parse(searchResult.content[0].text);
+    const parsed = JSON.parse(textOf(searchResult));
     const cleanErrorEntry = parsed.tools.find(
       (t: { name: string }) => t.name === 'cleanError',
     );
@@ -224,25 +236,18 @@ describe('Phase 9 — handler failures do NOT emit call events', () => {
   });
 
   it('WR-02 regression (wrap mode): a handler returning {isError: true} via the wrapped tools/call does NOT emit a call event', async () => {
-    const server = new Server(
-      { name: 'test', version: '1.0.0' },
-      { capabilities: { tools: {} } },
-    );
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: [
-        { name: 'cleanError', description: 'fails cleanly', inputSchema: { type: 'object' } },
-      ],
+    const server = new Server({ name: 'test', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', async () => ({
+      tools: [{ name: 'cleanError', description: 'fails cleanly', inputSchema: { type: 'object' as const } }],
     }));
-    server.setRequestHandler(CallToolRequestSchema, async () => ({
+    server.setRequestHandler('tools/call', async () => ({
       content: [{ type: 'text', text: 'validation failed' }],
       isError: true,
     }));
-    const handle = await mcpack(server, {
-      roles: { admin: '*' },
-      defaultRole: 'admin',
-    });
-    const result = await callHandler(server, 'cleanError');
+    const { client, handle } = await buildWrapServer({ server, roles: { admin: '*' }, defaultRole: 'admin' });
+    const result = await client.callTool('cleanError');
     expect(result.isError).toBe(true);
+    expect(textOf(result)).toBe('validation failed');
     const snap = handle.getAnalytics();
     expect(snap.calls).toEqual([]); // clean-error path does NOT emit
     handle.destroy();
@@ -265,15 +270,13 @@ describe('Phase 9 — handle API exposed on both modes', () => {
   });
 
   it('build mode handle exposes getAnalytics; role-scoped vs operator-unscoped semantics work', async () => {
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+    const { client, handle } = await buildServer({
       tools: FOUR_TOOL_DEFS,
       roles: ROLES,
       defaultRole: 'reader',
     });
-    await callHandler(server, 'tool1'); // reader allowed
-    await callHandler(server, 'tool3'); // reader denied
+    await client.callTool('tool1'); // reader allowed
+    await client.callTool('tool3'); // reader denied
     const op = handle.getAnalytics();
     const scoped = handle.getAnalytics({ role: 'reader' });
     // Operator sees both
@@ -289,21 +292,19 @@ describe('Phase 9 — handle API exposed on both modes', () => {
 
 describe('Phase 9 — privacy invariants Pr1-Pr4', () => {
   it('Pr1: role-scoped denial query EXCLUDES events for tools not in role allowed set', async () => {
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+    const { client, handle } = await buildServer({
       tools: FOUR_TOOL_DEFS,
       roles: ROLES,
       defaultRole: 'reader',
     });
     // reader has tool1+tool2; deny tool3 (out-of-role) and tool4 (out-of-role).
-    await callHandler(server, 'tool3'); // denial emitted
-    await callHandler(server, 'tool4'); // denial emitted
+    await client.callTool('tool3'); // denial emitted
+    await client.callTool('tool4'); // denial emitted
     // Hit !handler branch with a non-existent name (in-role allowed but no dispatch entry would
     // require an in-role tool with no handler — instead we exercise the !isToolAllowed path
     // for non-existent tool to simulate a denial event). 'nonexistent' is not in reader's allowed
     // set, so it hits !isToolAllowed (a denial for an out-of-role tool name).
-    await callHandler(server, 'nonexistent');
+    await client.callTool('nonexistent');
     const scoped = handle.getAnalytics({ role: 'reader' });
     // reader-scoped query MUST NOT include tool3, tool4 in denials (out-of-reader's allowed set)
     const denials = scoped.denials.map((d) => d.tool);
@@ -314,15 +315,13 @@ describe('Phase 9 — privacy invariants Pr1-Pr4', () => {
   });
 
   it('Pr2: role-scoped search/miss EXCLUDES events authored by other roles', async () => {
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+    const { client, handle } = await buildServer({
       tools: FOUR_TOOL_DEFS,
       roles: ROLES,
       defaultRole: 'reader', // engine emits all search events with role='reader'
     });
-    await callHandler(server, 'search_tools', { query: 'first' });
-    await callHandler(server, 'search_tools', { query: 'second' });
+    await client.callTool('search_tools', { query: 'first' });
+    await client.callTool('search_tools', { query: 'second' });
     const adminScoped = handle.getAnalytics({ role: 'admin' });
     const readerScoped = handle.getAnalytics({ role: 'reader' });
     // admin scoped: zero searches because event.role === 'reader' !== 'admin'
@@ -333,14 +332,12 @@ describe('Phase 9 — privacy invariants Pr1-Pr4', () => {
   });
 
   it('Pr3: operator unscoped query returns full data including out-of-role tool names in denials', async () => {
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+    const { client, handle } = await buildServer({
       tools: FOUR_TOOL_DEFS,
       roles: ROLES,
       defaultRole: 'reader',
     });
-    await callHandler(server, 'tool3'); // reader denied for tool3
+    await client.callTool('tool3'); // reader denied for tool3
     const op = handle.getAnalytics(); // no role arg
     const denialTools = op.denials.map((d) => d.tool);
     expect(denialTools).toContain('tool3'); // tool name visible in operator view
@@ -348,18 +345,16 @@ describe('Phase 9 — privacy invariants Pr1-Pr4', () => {
   });
 
   it('Pr4: wildcard role (*) sees full universe of events', async () => {
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+    const { client, handle } = await buildServer({
       tools: FOUR_TOOL_DEFS,
       roles: ROLES,
       defaultRole: 'admin', // admin = '*'
     });
     // Issue calls covering all 4 tools (admin allowed all)
-    await callHandler(server, 'tool1');
-    await callHandler(server, 'tool2');
-    await callHandler(server, 'tool3');
-    await callHandler(server, 'tool4');
+    await client.callTool('tool1');
+    await client.callTool('tool2');
+    await client.callTool('tool3');
+    await client.callTool('tool4');
     const adminScoped = handle.getAnalytics({ role: 'admin' });
     const calls = adminScoped.calls.map((c) => c.tool).sort();
     expect(calls).toEqual(['tool1', 'tool2', 'tool3', 'tool4']);
@@ -371,44 +366,36 @@ describe('Phase 9 — privacy invariants Pr1-Pr4', () => {
 
 describe('Phase 9 — RBAC architectural invariants (Pr5, Pr6, Gate 5)', () => {
   it('Pr5: tools/call with name "getAnalytics" returns "Unknown tool: getAnalytics" via the wire (build mode)', async () => {
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+    const { client, handle } = await buildServer({
       tools: FOUR_TOOL_DEFS,
       roles: ROLES,
       defaultRole: 'admin',
     });
-    const result = await callHandler(server, 'getAnalytics', {});
+    const result = await client.callTool('getAnalytics', {});
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toBe('Unknown tool: getAnalytics');
+    expect(textOf(result)).toBe('Unknown tool: getAnalytics');
     handle.destroy();
   });
 
-  it('Pr6: tools/list returns exactly one tool, name === "search_tools" (architectural lock)', async () => {
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+  it('Pr6: tools/list returns exactly the standard surface, search_tools and call_tool (architectural lock)', async () => {
+    const { client, handle } = await buildServer({
       tools: FOUR_TOOL_DEFS,
       roles: ROLES,
       defaultRole: 'admin',
     });
-    const response = await listHandler(server);
-    expect(response.tools).toHaveLength(1);
-    expect(response.tools[0].name).toBe('search_tools');
+    const response = { tools: await client.listTools() };
+    expect(response.tools).toHaveLength(2);
+    expect(response.tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
     handle.destroy();
   });
 
-  it('Pr5 (wrap mode): tools/call with name "getAnalytics" returns "Unknown tool: getAnalytics"', async () => {
-    // Use a non-wildcard role so the role check denies "getAnalytics" (not in
-    // reader's allowed set), exercising the !isToolAllowed denial branch and
-    // returning the canonical "Unknown tool" message. With admin wildcard the
-    // role check would pass and the underlying passthrough handler would accept
-    // any name — Pr5 is about the wire-protocol surface, not the behavior of
-    // the underlying server, so we pin the test to the role-denial path.
-    const { server, handle } = await buildWrapServer({ defaultRole: 'reader' });
-    const result = await callHandler(server, 'getAnalytics', {});
+  it.each(['reader', 'admin'])('Pr5 (wrap mode, %s): tools/call with name "getAnalytics" returns "Unknown tool: getAnalytics"', async (role) => {
+    // The wrapped server would answer any name, but "getAnalytics" is not in
+    // the startup snapshot, so it is refused even for admin's '*' (IE-7).
+    const { client, handle } = await buildWrapServer({ defaultRole: role });
+    const result = await client.callTool('getAnalytics', {});
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toBe('Unknown tool: getAnalytics');
+    expect(textOf(result)).toBe('Unknown tool: getAnalytics');
     handle.destroy();
   });
 });
@@ -417,30 +404,26 @@ describe('Phase 9 — RBAC architectural invariants (Pr5, Pr6, Gate 5)', () => {
 
 describe('Phase 9 — dead-tool detection at integration level', () => {
   it('deadTools includes role-visible tools that were never called via tools/call', async () => {
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+    const { client, handle } = await buildServer({
       tools: FOUR_TOOL_DEFS,
       roles: ROLES,
       defaultRole: 'reader',
     });
     // reader sees tool1 + tool2; call only tool1
-    await callHandler(server, 'tool1');
+    await client.callTool('tool1');
     const snap = handle.getAnalytics({ role: 'reader' });
     expect(snap.summary.byRole.reader?.deadTools).toEqual(['tool2']);
     handle.destroy();
   });
 
   it('deadTools — search-emitted tools that were never called via tools/call REMAIN in deadTools (Pitfall 5 integration)', async () => {
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+    const { client, handle } = await buildServer({
       tools: FOUR_TOOL_DEFS,
       roles: ROLES,
       defaultRole: 'reader',
     });
     // search_tools may return tool1/tool2 in results, but no actual call occurs.
-    await callHandler(server, 'search_tools', { query: 'first' });
+    await client.callTool('search_tools', { query: 'first' });
     const snap = handle.getAnalytics({ role: 'reader' });
     // Both reader-visible tools should remain in deadTools (search emission alone does not "use" them).
     expect(snap.summary.byRole.reader?.deadTools.sort()).toEqual(['tool1', 'tool2']);
@@ -456,52 +439,49 @@ describe('Phase 9 — WR-03 rename-safe RBAC parity (Phase 8 pattern: response.t
   // `tools\.map\(\(?t\)? => t\.name\)` is the literal regex Phase 8 enforces (test/hybrid-ranking.test.ts
   // lines 131, 146-147, 178, 206, 243). The four occurrences below are the canonical sites for that grep.
 
-  it('WR-03 #1 (build mode, admin wildcard): tools/list response yields [search_tools]', async () => {
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+  it('WR-03 #1 (build mode, admin wildcard): tools/list response yields [search_tools, call_tool]', async () => {
+    const { client, handle } = await buildServer({
       tools: FOUR_TOOL_DEFS,
       roles: ROLES,
       defaultRole: 'admin',
     });
-    const response = await listHandler(server);
+    const response = { tools: await client.listTools() };
     // WR-03 occurrence #1: literal `tools.map((t) => t.name)` against the tools/list response.
     const names = response.tools.map((t) => t.name);
-    expect(names).toEqual(['search_tools']);
+    expect(names).toEqual(['search_tools', 'call_tool']);
     handle.destroy();
   });
 
-  it('WR-03 #2 (build mode, reader subset): tools/list response yields [search_tools] regardless of role surface', async () => {
-    const { server, handle } = createMCPackServer({
-      name: 'test',
-      version: '1.0.0',
+  it('WR-03 #2 (build mode, reader subset): tools/list response yields [search_tools, call_tool] regardless of role surface', async () => {
+    const { client, handle } = await buildServer({
       tools: FOUR_TOOL_DEFS,
       roles: ROLES,
       defaultRole: 'reader',
     });
-    const response = await listHandler(server);
+    const response = { tools: await client.listTools() };
     // WR-03 occurrence #2: literal `tools.map((t) => t.name)`.
     const names = response.tools.map((t) => t.name);
-    expect(names).toEqual(['search_tools']);
+    expect(names).toEqual(['search_tools', 'call_tool']);
     expect(names).not.toContain('tool1'); // even allowed underlying tools never appear here
     handle.destroy();
   });
 
-  it('WR-03 #3 (wrap mode, reader subset): tools/list response yields [search_tools]', async () => {
-    const { server, handle } = await buildWrapServer({ defaultRole: 'reader' });
-    const response = await listHandler(server);
+  it('WR-03 #3 (wrap mode, reader subset): tools/list response yields [search_tools, call_tool]', async () => {
+    const { client, handle } = await buildWrapServer({ defaultRole: 'reader' });
+    const response = { tools: await client.listTools() };
     // WR-03 occurrence #3: literal `tools.map((t) => t.name)`.
     const names = response.tools.map((t) => t.name);
-    expect(names).toEqual(['search_tools']);
+    expect(names).toEqual(['search_tools', 'call_tool']);
+    expect(names).not.toContain('tool1');
     handle.destroy();
   });
 
-  it('WR-03 #4 (wrap mode, admin wildcard): tools/list response yields [search_tools]', async () => {
-    const { server, handle } = await buildWrapServer({ defaultRole: 'admin' });
-    const response = await listHandler(server);
+  it('WR-03 #4 (wrap mode, admin wildcard): tools/list response yields [search_tools, call_tool]', async () => {
+    const { client, handle } = await buildWrapServer({ defaultRole: 'admin' });
+    const response = { tools: await client.listTools() };
     // WR-03 occurrence #4: literal `tools.map((t) => t.name)`.
     const names = response.tools.map((t) => t.name);
-    expect(names).toEqual(['search_tools']);
+    expect(names).toEqual(['search_tools', 'call_tool']);
     handle.destroy();
   });
 });

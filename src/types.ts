@@ -1,5 +1,8 @@
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import type { Server as HttpServer } from 'node:http';
+import type { Readable, Writable } from 'node:stream';
+import type { GateMode, Principal, RoleMapping } from './contracts.js';
+import type { IdentityConfig } from './identity/config.js';
+import type { RoleMappingRule } from './identity/role-mapping.js';
 
 // ─── Public Types ───────────────────────────────────────────────────────────
 
@@ -23,7 +26,45 @@ export type EmbeddingProvider = (texts: string[]) => Promise<number[][]>;
  */
 export interface MCPackConfig {
   roles?: RoleConfig;
+  /**
+   * Let every caller see every tool, with no roles. In enforce mode an omitted
+   * or empty `roles` is refused at startup unless this is `true`, and `true`
+   * together with roles is refused as ambiguous.
+   *
+   * @since v2.0 (Phase 17)
+   */
+  allowAll?: boolean;
   defaultRole?: string;
+  /**
+   * The gate mode. Only `'enforce'`, the default, is available; `'watch'` is
+   * refused at startup until watch-only mode exists (D-17-20).
+   *
+   * @since v2.0 (Phase 17)
+   */
+  mode?: GateMode;
+  /**
+   * Caller identity: trusted issuers, the token verifier and each endpoint's
+   * audience for HTTP, and the static principal for stdio. Without it, stdio
+   * serving uses `defaultRole` (or, with `allowAll: true`, a built-in local
+   * principal) and HTTP serving is refused.
+   *
+   * @since v2.0 (Phase 17)
+   */
+  identity?: IdentityConfig;
+  /**
+   * Verified principal → role: configured rules (the first match wins) or a
+   * function. A caller no rule places gets no tools. Refused with `allowAll`.
+   *
+   * @since v2.0 (Phase 17)
+   */
+  roleMapping?: readonly RoleMappingRule[] | RoleMapping;
+  /**
+   * stdio serving: the per-message byte limit (default 4 MiB) and the
+   * implicit per-connection session (on unless `implicitSession: false`).
+   *
+   * @since v2.0 (Phase 17)
+   */
+  stdio?: { maxMessageBytes?: number; implicitSession?: boolean };
   index?: IndexConfig;
   session?: SessionConfig;
   /**
@@ -56,26 +97,61 @@ export interface MCPackServerConfig extends MCPackConfig {
 }
 
 /**
- * Context passed to every tool handler invocation.
+ * What a build-mode tool handler receives besides its arguments: exactly
+ * these four keys, frozen. The caller's verified (or static) principal and
+ * its role, the tool's name, and the request's abort signal. Never a token,
+ * never a transport session ID (D-17-19, R-1).
+ *
+ * @since v2.0 (Phase 17); v1.1's `sessionId` is removed
  */
 export interface MCPackHandlerContext {
-  toolName: string;
-  sessionId: string;
-  role: string | undefined;
+  readonly toolName: string;
+  readonly principal: Principal;
+  readonly role: string | undefined;
+  readonly signal: AbortSignal;
 }
 
 /**
- * A tool definition with an attached handler function for build mode.
+ * A build-mode tool: its definition plus the handler that runs it. The
+ * handler receives a copy of the call's arguments and the context; its
+ * return value becomes the result (a string as text, an object with a
+ * `content` array as is, anything else as JSON text). A throw becomes
+ * `Tool "<name>" failed: <message>`.
+ *
+ * @since v2.0 (Phase 17): a structural ToolDefinition, no longer the SDK 1.x `Tool`
  */
-export interface MCPackToolDefinition extends Tool {
-  handler: (args: Record<string, unknown>, ctx: MCPackHandlerContext) => Promise<unknown>;
-}
+export type MCPackToolDefinition = ToolDefinition & {
+  handler(args: Record<string, unknown>, ctx: MCPackHandlerContext): unknown;
+};
 
 /**
- * Role configuration mapping role names to allowed tool names or wildcard.
+ * Role configuration: role names mapped to role entries.
+ *
+ * A role entry is `{ inherits, tools }` (v2), `'*'` (every tool), or a v1
+ * list that mixes tool names and the names of roles it inherits. A v1 list is
+ * converted to `{ inherits, tools }` at startup, with a deprecation warning.
  */
-export interface RoleConfig {
-  [roleName: string]: string[] | '*';
+export type RoleConfig = Record<string, RoleEntry>;
+
+/**
+ * One role's definition: a v2 entry, `'*'` for every tool, or a v1 list.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export type RoleEntry = readonly string[] | '*' | RoleEntryV2;
+
+/**
+ * A v2 role entry. Inheritance and tools are kept apart, so a tool named
+ * like a role never grants that role.
+ *
+ * - `inherits`: names of roles whose tools this role also gets.
+ * - `tools`: tool names, or `'*'` for every tool.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export interface RoleEntryV2 {
+  readonly inherits?: readonly string[];
+  readonly tools: readonly string[] | '*';
 }
 
 /**
@@ -94,20 +170,36 @@ export interface SessionConfig {
 
 /**
  * Response shape returned by the search_tools tool.
+ *
+ * - `session_handle` (v2): the `ses_` handle in use, present only when the
+ *   caller opted into `{loaded: true}` elision (a `session_handle` argument
+ *   or the stdio implicit session).
+ *
+ * Breaking type change in v2.0: v1.1's `session_id` is gone; sessions are
+ * `ses_` handles.
  */
 export interface SearchToolResponse {
   tools: SearchResult[];
   total_available: number;
   showing: number;
-  session_id: string;
+  /** @since v2.0 (Phase 17) */
+  session_handle?: string;
 }
 
 /**
- * A single search result entry.
+ * A single search result entry. Its fields depend on the detail level:
+ *
+ * - `names`: `{ name }`
+ * - `descriptions`: `{ name, description }`
+ * - `full` (default): `{ name, loaded: false, schema }`, or `{ name, loaded: true }`
+ *   when the schema was already delivered under the caller's session handle
+ *
+ * Breaking type change in v2.0: `loaded` is optional and `description` is new.
  */
 export interface SearchResult {
   name: string;
-  loaded: boolean;
+  description?: string;
+  loaded?: boolean;
   schema?: object;
 }
 
@@ -120,7 +212,8 @@ export interface ToolCallResult {
 }
 
 /**
- * Control handle returned by mcpack() for lifecycle management.
+ * Control handle for lifecycle management: the `handle` of what mcpack() and
+ * createMCPackServer() return.
  */
 export interface MCPackHandle {
   destroy(): void;
@@ -151,11 +244,21 @@ export interface MCPackHandle {
 }
 
 /**
- * Return value from createMCPackServer() containing the server and control handle.
+ * What createMCPackServer() and mcpack() return: the lifecycle handle and the
+ * two ways to serve. There is no single SDK server any more; each stdio
+ * connection and each HTTP request gets its own, built from the same engine.
+ *
+ * - `serveStdio(opts?)`: serve one stdio connection (default: the process's
+ *   stdin and stdout) as the static principal.
+ * - `createHttpListener(opts?)`: an HTTP listener whose callers present
+ *   verified bearer tokens; created, not listening.
+ *
+ * @since v2.0 (Phase 17); v1.1's `server` is removed
  */
 export interface MCPackServer {
-  server: Server;
-  handle: MCPackHandle;
+  readonly handle: MCPackHandle;
+  serveStdio(opts?: StdioServeOptions): Promise<{ close(): Promise<void> }>;
+  createHttpListener(opts?: HttpListenerOptions): Promise<MCPackHttpListener>;
 }
 
 // ─── Public Analytics Types (Phase 9 — additive) ──────────────────────────
@@ -172,7 +275,7 @@ export interface MCPackServer {
  *   (carries query, role, ts). Coexists with a `search` event for the same call.
  *
  * `role` is always a string — empty string `''` represents "undefined role"
- * to match the SessionRegistry convention at src/core.ts (`role ?? ''` on line 178).
+ * (the gate records `role ?? ''`).
  *
  * @since v1.1 (Phase 9)
  */
@@ -242,7 +345,93 @@ export interface AnalyticsOptions {
   role?: string;
 }
 
+/**
+ * Options for `serveStdio`: the streams to serve (default: the process's
+ * stdin and stdout). Only an omitted or `undefined` stream means the
+ * default; `null` or any other non-stream is refused.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export interface StdioServeOptions {
+  input?: Readable;
+  output?: Writable;
+}
+
+/**
+ * Options for `createHttpListener`.
+ *
+ * - `allowedHosts`, `allowedOrigins`: hostnames accepted in `Host` and
+ *   `Origin` (default: the `identity.resources.mcp` hostname, plus the
+ *   loopback names when it is a loopback host).
+ * - `maxBodyBytes`: per-request body limit (default 4 MiB).
+ * - `requestTimeoutMs`, `headersTimeoutMs`: default 30,000 and 15,000 ms.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export interface HttpListenerOptions {
+  allowedHosts?: readonly string[];
+  allowedOrigins?: readonly string[];
+  maxBodyBytes?: number;
+  requestTimeoutMs?: number;
+  headersTimeoutMs?: number;
+}
+
+/**
+ * An HTTP listener for the MCP endpoint at `identity.resources.mcp`, created
+ * but not listening: call `server.listen(...)`. Every request needs a verified
+ * bearer token; the token never reaches a tool handler.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export interface MCPackHttpListener {
+  /** The `node:http` server; not yet listening. */
+  readonly server: HttpServer;
+  /** The same endpoint for an in-process `Request`. */
+  fetch(request: Request): Promise<Response>;
+  /** The OAuth Protected Resource Metadata URL (RFC 9728) named in the 401 challenge. */
+  readonly resourceMetadataUrl: string;
+  /** Stop listening, drop open connections and close the endpoint. */
+  close(): Promise<void>;
+}
+
 // ─── Internal Types ─────────────────────────────────────────────────────────
+
+/**
+ * The engine's structural tool type. Both SDK 1.x and SDK 2.x `Tool` objects
+ * are assignable to it, so the engine and the index builders import neither
+ * SDK while build and wrap mode are ported. Where an SDK API needs its own
+ * `Tool` type, one helper converts at that boundary.
+ *
+ * A type alias, not an interface, so SDK tool objects satisfy its index
+ * signature.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export type ToolDefinition = {
+  readonly name: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly inputSchema: { readonly type: 'object'; readonly [key: string]: unknown };
+  readonly [key: string]: unknown;
+};
+
+/**
+ * What the gate tells the engine about one `search_tools` call. Nothing here
+ * comes from the transport (R-1).
+ *
+ * - `role`: the caller's role from the role mapping; `undefined` sees no tools
+ *   when roles are configured.
+ * - `owner`: the principal's budget key; session handles are bound to it.
+ * - `implicitHandle`: stdio's per-connection session handle, used when the
+ *   caller passes no `session_handle`.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export interface SearchContext {
+  readonly role: string | undefined;
+  readonly owner: string;
+  readonly implicitHandle?: string;
+}
 
 /**
  * An indexed tool entry used internally for search scoring.
@@ -253,18 +442,5 @@ export interface ToolIndexEntry {
   description: string;
   keywords: string[];
   schemaKeywords: string[];
-  schema: Tool;
-}
-
-/**
- * An active session tracking loaded tools and query history.
- * NOT exported from the package entry point.
- */
-export interface Session {
-  id: string;
-  role: string;
-  loadedTools: Set<string>;
-  queryLog: Array<{ query: string; results: string[]; timestamp: number }>;
-  createdAt: number;
-  lastActiveAt: number;
+  schema: ToolDefinition;
 }

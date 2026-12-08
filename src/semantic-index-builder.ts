@@ -1,4 +1,4 @@
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import type { ToolDefinition } from './types.js';
 
 /**
  * Extract parameter names from a tool's inputSchema.properties keys.
@@ -14,7 +14,7 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
  *
  * @internal Module-private; not re-exported from `src/index.ts`.
  */
-export function extractParameterNames(inputSchema: Tool['inputSchema']): string[] {
+export function extractParameterNames(inputSchema: ToolDefinition['inputSchema']): string[] {
   if (!inputSchema || !('properties' in inputSchema) || !inputSchema.properties) {
     return [];
   }
@@ -24,8 +24,14 @@ export function extractParameterNames(inputSchema: Tool['inputSchema']): string[
 /**
  * Compose the per-tool indexing string used by the semantic index build.
  *
- * Format (locked by 07-CONTEXT.md decision §"Indexing String Composition" + DEC-v11-01):
+ * Format (fixed since v1.1):
  *   `tool.name + " " + (tool.description ?? "") + " " + parameter-names-joined-by-space`
+ *
+ * Only the name, the description and the top-level parameter names go in;
+ * the rest of the input schema (types, enums, nested properties) does not.
+ * Every tool vector and every hybrid ranking depends on this string, and the
+ * v1.1 recall and latency measurements were taken with it, so changing the
+ * format is a ranking change that needs re-measuring, not a refactor.
  *
  * Trimmed to collapse trailing/leading spaces when description is empty or
  * the tool has no parameters. Original case preserved (no case-folding) — the
@@ -33,7 +39,7 @@ export function extractParameterNames(inputSchema: Tool['inputSchema']): string[
  *
  * @internal Module-private; not re-exported from `src/index.ts`.
  */
-export function buildIndexingString(tool: Tool): string {
+export function buildIndexingString(tool: ToolDefinition): string {
   const name = tool.name;
   const description = tool.description ?? '';
   const paramNames = extractParameterNames(tool.inputSchema);

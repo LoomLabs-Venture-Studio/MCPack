@@ -1,33 +1,26 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import type { CallToolResult } from '@modelcontextprotocol/server';
+import { createBuildBackend } from '../src/backend.js';
+import { assemble } from '../src/serve.js';
+import type { Assembled } from '../src/serve.js';
+import type { MCPackHandle } from '../src/types.js';
+import { connectGate } from './support/gate-harness.js';
+import type { GateClient } from './support/gate-harness.js';
+import { Client } from '@modelcontextprotocol/client';
 import { createMCPackServer } from '../src/build.js';
-import type {
-  MCPackServerConfig,
-  MCPackServer,
-  MCPackHandlerContext,
-  MCPackToolDefinition,
-  ToolCallResult,
-} from '../src/types.js';
+import type { MCPackHandlerContext, MCPackServerConfig, MCPackToolDefinition } from '../src/types.js';
+import { createStdioPair } from './support/line-transport.js';
 
 // ─── Test Helpers ──────────────────────────────────────────────────────────────
 
-function makeExtra(sessionId?: string) {
-  return {
-    signal: new AbortController().signal,
-    requestId: 1,
-    ...(sessionId !== undefined ? { sessionId } : {}),
-    sendNotification: async () => {},
-    sendRequest: async () => {
-      throw new Error('not available');
-    },
-  };
-}
 
-type RawHandler = (request: any, extra: any) => Promise<any>;
-
-function getHandler(server: any, method: string): RawHandler {
-  const handler = (server as any)._requestHandlers?.get(method);
-  if (!handler) throw new Error(`No handler for ${method}`);
-  return handler;
+/** The parsed `search_tools` response. */
+interface SearchResponse {
+  tools: Array<{ name: string; loaded?: boolean; schema?: object; description?: string }>;
+  total_available: number;
+  showing: number;
+  session_id?: string;
+  session_handle?: string;
 }
 
 const MOCK_TOOLS: MCPackToolDefinition[] = [
@@ -64,7 +57,7 @@ const MOCK_TOOLS: MCPackToolDefinition[] = [
       required: ['accountId'],
     },
     handler: async () => {
-      return { content: [{ type: 'text', text: 'deleted' }] } as ToolCallResult;
+      return { content: [{ type: 'text', text: 'deleted' }] };
     },
   },
 ];
@@ -78,76 +71,100 @@ function makeConfig(overrides: Partial<MCPackServerConfig> = {}): MCPackServerCo
   };
 }
 
+interface TestServer {
+  readonly handle: MCPackHandle;
+  readonly assembled: Assembled;
+  /** A client connected as the stdio principal; with `implicitSession`, over a pinned session handle as stdio has. */
+  connect(opts?: { implicitSession?: boolean }): Promise<GateClient>;
+}
+
+const servers: TestServer[] = [];
+const clients: GateClient[] = [];
+
+afterEach(async () => {
+  for (const client of clients.splice(0)) await client.close();
+  for (const server of servers.splice(0)) server.handle.destroy();
+  vi.restoreAllMocks();
+});
+
+/** Build mode on the v2 assembly, as createMCPackServer builds it. */
+function createServer(config: MCPackServerConfig): TestServer {
+  const { backend, toolDefinitions } = createBuildBackend(config.tools);
+  const assembled = assemble(config, {
+    backend,
+    toolDefinitions,
+    serverInfo: { name: config.name, version: config.version },
+  });
+  const server: TestServer = {
+    handle: assembled.handle,
+    assembled,
+    async connect(opts = {}) {
+      const principal = assembled.stdioPrincipal;
+      if (principal === undefined) throw new Error('test: this configuration has no stdio principal');
+      const implicitHandle =
+        opts.implicitSession === true ? assembled.engine.mintSessionHandle(principal.budgetKey, { pinned: true }) : undefined;
+      const client = await connectGate(assembled.gate, principal, { implicitHandle });
+      clients.push(client);
+      return client;
+    },
+  };
+  servers.push(server);
+  return server;
+}
+
+/** The first content block's text. */
+function text(result: CallToolResult): string | undefined {
+  const first = result.content[0];
+  return first?.type === 'text' ? first.text : undefined;
+}
+
 // ─── Tests ─────────────────────────────────────────────────────────────────────
 
 describe('createMCPackServer() build mode', () => {
-  let result: MCPackServer | undefined;
+  it('the assembly returns a handle with destroy(), stats() and getAnalytics()', () => {
+    const result = createServer(makeConfig({ allowAll: true }));
 
-  afterEach(() => {
-    result?.handle.destroy();
-    result = undefined;
-  });
-
-  it('returns MCPackServer with server and handle properties', () => {
-    result = createMCPackServer(makeConfig());
-
-    expect(result.server).toBeDefined();
     expect(result.handle).toBeDefined();
     expect(typeof result.handle.destroy).toBe('function');
     expect(typeof result.handle.stats).toBe('function');
+    expect(typeof result.handle.getAnalytics).toBe('function');
   });
 
-  it('tools/list returns exactly one tool named search_tools', async () => {
-    result = createMCPackServer(makeConfig());
+  it('tools/list returns exactly search_tools and call_tool', async () => {
+    const client = await createServer(makeConfig({ allowAll: true })).connect();
 
-    const listHandler = getHandler(result.server, 'tools/list');
-    const listResult = await listHandler(
-      { method: 'tools/list', params: {} },
-      makeExtra(),
-    );
+    const tools = await client.listTools();
 
-    expect(listResult.tools).toHaveLength(1);
-    expect(listResult.tools[0].name).toBe('search_tools');
-    expect(listResult.tools[0].inputSchema.properties).toHaveProperty('query');
+    expect(tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+    expect(tools[0]!.inputSchema.properties).toHaveProperty('query');
   });
 
-  it('tools/call with search_tools returns search results', async () => {
-    result = createMCPackServer(makeConfig());
+  it('tools/call with search_tools returns search results; a session handle appears only with a session', async () => {
+    const result = createServer(makeConfig({ allowAll: true }));
 
-    const callHandler = getHandler(result.server, 'tools/call');
-    const callResult = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'search_tools', arguments: { query: 'customer' } },
-      },
-      makeExtra('session-1'),
-    );
-
-    expect(callResult.isError).toBeUndefined();
-    expect(callResult.content).toHaveLength(1);
-    const response = JSON.parse(callResult.content[0].text);
+    const response = (await (await result.connect()).search({ query: 'customer' })) as SearchResponse;
     expect(response.tools).toBeDefined();
     expect(response.total_available).toBeGreaterThan(0);
-    expect(response.session_id).toBe('session-1');
+    expect(response.session_id).toBeUndefined();
+    expect(response.session_handle).toBeUndefined();
+
+    const withSession = await result.connect({ implicitSession: true });
+    const first = (await withSession.search({ query: 'customer' })) as SearchResponse;
+    const second = (await withSession.search({ query: 'customer' })) as SearchResponse;
+    expect(first.session_handle).toMatch(/^ses_/);
+    expect(second.session_handle).toBe(first.session_handle);
   });
 
   it('tools/call routes to correct handler by tool name', async () => {
-    result = createMCPackServer(makeConfig());
+    const client = await createServer(makeConfig({ allowAll: true })).connect();
 
-    const callHandler = getHandler(result.server, 'tools/call');
-    const callResult = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'create_customer', arguments: { name: 'Alice', email: 'a@b.com' } },
-      },
-      makeExtra('session-1'),
-    );
+    const callResult = await client.callTool('create_customer', { name: 'Alice', email: 'a@example.com' });
 
     expect(callResult.isError).toBeUndefined();
-    expect(callResult.content[0].text).toBe('created:Alice');
+    expect(text(callResult)).toBe('created:Alice');
   });
 
-  it('handler receives MCPackHandlerContext with toolName, sessionId, role', async () => {
+  it('handler receives MCPackHandlerContext with toolName, principal, role and signal', async () => {
     let capturedCtx: MCPackHandlerContext | undefined;
     const tools: MCPackToolDefinition[] = [
       {
@@ -161,70 +178,43 @@ describe('createMCPackServer() build mode', () => {
       },
     ];
 
-    result = createMCPackServer(makeConfig({ tools, defaultRole: 'admin' }));
-
-    const callHandler = getHandler(result.server, 'tools/call');
-    await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'ctx_tool', arguments: {} },
-      },
-      makeExtra('session-ctx'),
-    );
+    const client = await createServer(makeConfig({ tools, defaultRole: 'admin', allowAll: true })).connect();
+    await client.callTool('ctx_tool', {});
 
     expect(capturedCtx).toBeDefined();
+    expect(Object.keys(capturedCtx!).sort()).toEqual(['principal', 'role', 'signal', 'toolName']);
     expect(capturedCtx!.toolName).toBe('ctx_tool');
-    expect(capturedCtx!.sessionId).toBe('session-ctx');
+    expect(capturedCtx!.principal).toMatchObject({ kind: 'static', issuer: 'static', subject: 'stdio', tenant: 'local' });
     expect(capturedCtx!.role).toBe('admin');
+    expect(capturedCtx!.signal).toBeInstanceOf(AbortSignal);
   });
 
   it('string return from handler becomes text content', async () => {
-    result = createMCPackServer(makeConfig());
+    const client = await createServer(makeConfig({ allowAll: true })).connect();
 
-    const callHandler = getHandler(result.server, 'tools/call');
-    const callResult = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'create_customer', arguments: { name: 'Bob' } },
-      },
-      makeExtra('session-1'),
-    );
+    const callResult = await client.callTool('create_customer', { name: 'Bob' });
 
-    expect(callResult.content[0].type).toBe('text');
-    expect(callResult.content[0].text).toBe('created:Bob');
+    expect(callResult.content[0]!.type).toBe('text');
+    expect(text(callResult)).toBe('created:Bob');
   });
 
   it('object return from handler becomes JSON.stringify text content', async () => {
-    result = createMCPackServer(makeConfig());
+    const client = await createServer(makeConfig({ allowAll: true })).connect();
 
-    const callHandler = getHandler(result.server, 'tools/call');
-    const callResult = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'list_payments', arguments: { customerId: 'c1' } },
-      },
-      makeExtra('session-1'),
-    );
+    const callResult = await client.callTool('list_payments', { customerId: 'c1' });
 
-    expect(callResult.content[0].type).toBe('text');
-    const parsed = JSON.parse(callResult.content[0].text);
+    expect(callResult.content[0]!.type).toBe('text');
+    const parsed = JSON.parse(text(callResult)!);
     expect(parsed.payments).toBeDefined();
     expect(parsed.customerId).toBe('c1');
   });
 
   it('ToolCallResult-shaped return passes through as-is', async () => {
-    result = createMCPackServer(makeConfig());
+    const client = await createServer(makeConfig({ allowAll: true })).connect();
 
-    const callHandler = getHandler(result.server, 'tools/call');
-    const callResult = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'delete_account', arguments: { accountId: '123' } },
-      },
-      makeExtra('session-1'),
-    );
+    const callResult = await client.callTool('delete_account', { accountId: '123' });
 
-    expect(callResult.content[0].text).toBe('deleted');
+    expect(text(callResult)).toBe('deleted');
   });
 
   it('null/undefined return from handler becomes empty text content', async () => {
@@ -237,34 +227,19 @@ describe('createMCPackServer() build mode', () => {
       },
     ];
 
-    result = createMCPackServer(makeConfig({ tools }));
+    const client = await createServer(makeConfig({ tools, allowAll: true })).connect();
+    const callResult = await client.callTool('null_tool', {});
 
-    const callHandler = getHandler(result.server, 'tools/call');
-    const callResult = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'null_tool', arguments: {} },
-      },
-      makeExtra('session-1'),
-    );
-
-    expect(callResult.content[0].text).toBe('');
+    expect(text(callResult)).toBe('');
   });
 
   it('unknown tool returns isError true with "Unknown tool: {name}"', async () => {
-    result = createMCPackServer(makeConfig());
+    const client = await createServer(makeConfig({ allowAll: true })).connect();
 
-    const callHandler = getHandler(result.server, 'tools/call');
-    const callResult = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'nonexistent_tool', arguments: {} },
-      },
-      makeExtra('session-1'),
-    );
+    const callResult = await client.callTool('nonexistent_tool', {});
 
     expect(callResult.isError).toBe(true);
-    expect(callResult.content[0].text).toBe('Unknown tool: nonexistent_tool');
+    expect(text(callResult)).toBe('Unknown tool: nonexistent_tool');
   });
 
   it('handler throwing returns isError true with Tool failed message', async () => {
@@ -279,23 +254,15 @@ describe('createMCPackServer() build mode', () => {
       },
     ];
 
-    result = createMCPackServer(makeConfig({ tools }));
-
-    const callHandler = getHandler(result.server, 'tools/call');
-    const callResult = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'error_tool', arguments: {} },
-      },
-      makeExtra('session-1'),
-    );
+    const client = await createServer(makeConfig({ tools, allowAll: true })).connect();
+    const callResult = await client.callTool('error_tool', {});
 
     expect(callResult.isError).toBe(true);
-    expect(callResult.content[0].text).toBe('Tool "error_tool" failed: connection refused');
+    expect(text(callResult)).toBe('Tool "error_tool" failed: connection refused');
   });
 
-  it('duplicate tool names warn and last definition wins', async () => {
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  it('duplicate tool names are refused at setup, before the embedding provider is called', () => {
+    const provider = vi.fn(async (texts: string[]) => texts.map(() => [1, 0]));
 
     const tools: MCPackToolDefinition[] = [
       {
@@ -312,153 +279,92 @@ describe('createMCPackServer() build mode', () => {
       },
     ];
 
-    result = createMCPackServer(makeConfig({ tools }));
-
-    expect(warnSpy).toHaveBeenCalledWith(
-      'MCPack: duplicate tool name "dupe_tool" in config.tools. Last definition wins.',
+    expect(() => createMCPackServer(makeConfig({ tools, allowAll: true, embeddings: { provider } }))).toThrow(
+      'MCPack: tool name "dupe_tool" appears more than once. Tool names must be unique.',
     );
-
-    const callHandler = getHandler(result.server, 'tools/call');
-    const callResult = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'dupe_tool', arguments: {} },
-      },
-      makeExtra('session-1'),
-    );
-
-    expect(callResult.content[0].text).toBe('second');
-    warnSpy.mockRestore();
+    expect(provider).not.toHaveBeenCalled();
   });
 
   it('empty config.tools throws Error', () => {
-    expect(() => createMCPackServer(makeConfig({ tools: [] }))).toThrow(
-      'MCPack: config.tools is empty',
-    );
+    expect(() => createServer(makeConfig({ tools: [] }))).toThrow('MCPack: config.tools is empty');
   });
 
   it('missing config.name throws Error', () => {
-    expect(() => createMCPackServer(makeConfig({ name: '' }))).toThrow(
-      'MCPack: config.name is required',
-    );
+    expect(() => createServer(makeConfig({ name: '' }))).toThrow('MCPack: config.name is required');
   });
 
   it('missing config.version throws Error', () => {
-    expect(() => createMCPackServer(makeConfig({ version: '' }))).toThrow(
-      'MCPack: config.version is required',
-    );
+    expect(() => createServer(makeConfig({ version: '' }))).toThrow('MCPack: config.version is required');
   });
 
   it('role check blocks disallowed tools', async () => {
-    const config = makeConfig({
-      defaultRole: 'reader',
-      roles: { reader: ['list_payments'] },
-    });
+    const client = await createServer(
+      makeConfig({
+        defaultRole: 'reader',
+        roles: { reader: ['list_payments'] },
+      }),
+    ).connect();
 
-    result = createMCPackServer(config);
-
-    const callHandler = getHandler(result.server, 'tools/call');
-    const callResult = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'delete_account', arguments: { accountId: '123' } },
-      },
-      makeExtra('session-1'),
-    );
+    const callResult = await client.callTool('delete_account', { accountId: '123' });
 
     expect(callResult.isError).toBe(true);
-    expect(callResult.content[0].text).toBe('Unknown tool: delete_account');
+    expect(text(callResult)).toBe('Unknown tool: delete_account');
   });
 
-  it('successful tools/call marks tool as loaded in session', async () => {
-    result = createMCPackServer(makeConfig());
+  it('IH-5: a successful tools/call does not mark a tool as loaded; only a search that delivers its schema does', async () => {
+    const client = await createServer(makeConfig({ allowAll: true })).connect({ implicitSession: true });
 
-    const callHandler = getHandler(result.server, 'tools/call');
+    // Call the tool directly first: on v2 a call never marks a schema delivered (D-17-24).
+    await client.callTool('create_customer', { name: 'Alice' });
 
-    // First, search to create a session
-    await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'search_tools', arguments: { query: 'customer' } },
-      },
-      makeExtra('session-load'),
-    );
+    const first = (await client.search({ query: 'customer' })) as SearchResponse;
+    const firstEntry = first.tools.find((t) => t.name === 'create_customer');
+    expect(firstEntry?.loaded).toBe(false);
+    expect(firstEntry?.schema).toBeDefined();
 
-    // Then call a tool directly
-    await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'create_customer', arguments: { name: 'Alice' } },
-      },
-      makeExtra('session-load'),
-    );
-
-    // Search again -- the tool should now be marked as loaded
-    const searchResult = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'search_tools', arguments: { query: 'customer' } },
-      },
-      makeExtra('session-load'),
-    );
-
-    const response = JSON.parse(searchResult.content[0].text);
-    const customerTool = response.tools.find((t: any) => t.name === 'create_customer');
+    // Search again -- the search above delivered the schema, so it is now marked as loaded
+    const searchResult = (await client.search({ query: 'customer' })) as SearchResponse;
+    const customerTool = searchResult.tools.find((t) => t.name === 'create_customer');
     expect(customerTool?.loaded).toBe(true);
   });
 
   it('stats() returns correct session and tool counts', async () => {
-    result = createMCPackServer(makeConfig());
+    const result = createServer(makeConfig({ allowAll: true }));
 
     expect(result.handle.stats().tools).toBe(3);
     expect(result.handle.stats().sessions).toBe(0);
 
-    // Trigger a search to create a session
-    const callHandler = getHandler(result.server, 'tools/call');
-    await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'search_tools', arguments: { query: 'customer' } },
-      },
-      makeExtra('new-session'),
-    );
+    // A search without a session keeps no state; one that asks for a session creates one
+    const client = await result.connect();
+    await client.search({ query: 'customer' });
+    expect(result.handle.stats().sessions).toBe(0);
+    await client.search({ query: 'customer', session_handle: 'new' });
 
     expect(result.handle.stats().sessions).toBe(1);
   });
 
   it('destroy() cleans up session registry', async () => {
-    result = createMCPackServer(makeConfig());
+    const result = createServer(makeConfig({ allowAll: true }));
 
-    const callHandler = getHandler(result.server, 'tools/call');
-    await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'search_tools', arguments: { query: 'customer' } },
-      },
-      makeExtra('session-cleanup'),
-    );
+    await (await result.connect()).search({ query: 'customer', session_handle: 'new' });
 
     expect(result.handle.stats().sessions).toBe(1);
     result.handle.destroy();
     expect(result.handle.stats().sessions).toBe(0);
-    result = undefined; // already destroyed
   });
 
-  it('warns when defaultRole is not defined in roles config', () => {
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    result = createMCPackServer(makeConfig({
-      defaultRole: 'nonexistent',
-      roles: { admin: '*' },
-    }));
-
-    expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining('defaultRole "nonexistent" is not defined in roles config'),
-    );
-    warnSpy.mockRestore();
+  it('a defaultRole that is not defined in roles config is refused at setup', () => {
+    expect(() =>
+      createServer(
+        makeConfig({
+          defaultRole: 'nonexistent',
+          roles: { admin: '*' },
+        }),
+      ),
+    ).toThrow(`MCPack: the static principal's role "nonexistent" is not defined in config.roles.`);
   });
 
-  it('session ID falls back to __stdio__ when absent from extra', async () => {
+  it('the handler context has no session ID; the caller is the stdio static principal', async () => {
     let capturedCtx: MCPackHandlerContext | undefined;
     const tools: MCPackToolDefinition[] = [
       {
@@ -472,70 +378,223 @@ describe('createMCPackServer() build mode', () => {
       },
     ];
 
-    result = createMCPackServer(makeConfig({ tools }));
+    const client = await createServer(makeConfig({ tools, allowAll: true })).connect({ implicitSession: true });
+    await client.callTool('sid_tool', {});
 
-    const callHandler = getHandler(result.server, 'tools/call');
-    await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'sid_tool', arguments: {} },
-      },
-      makeExtra(), // no sessionId
-    );
-
-    expect(capturedCtx!.sessionId).toBe('__stdio__');
+    expect(capturedCtx).not.toHaveProperty('sessionId');
+    expect(capturedCtx!.principal).toMatchObject({ kind: 'static', subject: 'stdio' });
   });
 });
 
 // ─── Role configuration hardening (1.1.1) ──────────────────────────────────────
 
-describe('createMCPackServer() role configuration hardening', () => {
-  let result: MCPackServer | undefined;
-
-  afterEach(() => {
-    result?.handle.destroy();
-    result = undefined;
-    vi.restoreAllMocks();
+describe('W7-L1: createMCPackServer() refuses a malformed config with MCPack: messages', () => {
+  it('W7-L1 (build): createMCPackServer(null) is refused', () => {
+    expect(() => createMCPackServer(null as never)).toThrow('MCPack: config must be an object, but it is null.');
   });
 
-  async function searchAll(server: any) {
-    const callHandler = getHandler(server, 'tools/call');
-    const res = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'search_tools', arguments: { query: 'customer payments account', limit: 10 } },
-      },
-      makeExtra('session-1'),
+  it('W7-L1 (build): a tool whose name is not a string is refused', () => {
+    const tools = [{ name: 5, inputSchema: { type: 'object' }, handler: () => 'x' }] as never;
+    expect(() => createMCPackServer(makeConfig({ tools, allowAll: true }))).toThrow(
+      'MCPack: config.tools[0].name must be a string, but it is number 5.',
     );
-    return JSON.parse(res.content[0].text);
+  });
+
+  it('W7-L1 (build): tools that are not an array are refused', () => {
+    expect(() => createMCPackServer(makeConfig({ tools: 'abc' as never, allowAll: true }))).toThrow(
+      'MCPack: config.tools must be an array of tool definitions, but it is the string "abc".',
+    );
+  });
+});
+
+describe('W8-L5: createMCPackServer() snapshots its config before checking it', () => {
+  /** A config whose `key` getter throws. */
+  function throwingKey(key: string): MCPackServerConfig {
+    const config: Record<string, unknown> = { name: 'test-server', version: '1.0.0', tools: MOCK_TOOLS, allowAll: true };
+    delete config[key];
+    Object.defineProperty(config, key, {
+      enumerable: true,
+      get() {
+        throw new Error('boom');
+      },
+    });
+    return config as unknown as MCPackServerConfig;
+  }
+
+  it.each(['tools', 'name', 'roles', 'allowAll'])('W8-L5 (build): a config.%s getter that throws is refused with an MCPack: message', (key) => {
+    let caught: unknown;
+    try {
+      createMCPackServer(throwingKey(key));
+    } catch (error: unknown) {
+      caught = error;
+    }
+    expect((caught as Error).message).toBe(`MCPack: config.${key} could not be read.`);
+    // The raw error is kept as the cause, never as the message.
+    expect(((caught as Error).cause as Error).message).toBe('boom');
+  });
+
+  it("W8-L5 (build): a tool's name getter that throws is refused with an MCPack: message", () => {
+    const tool = { ...MOCK_TOOLS[0]! };
+    Object.defineProperty(tool, 'name', {
+      enumerable: true,
+      get() {
+        throw new Error('boom');
+      },
+    });
+    expect(() => createMCPackServer(makeConfig({ tools: [tool], allowAll: true }))).toThrow(
+      'MCPack: config.tools[0].name could not be read.',
+    );
+  });
+
+  it('W8-L5 (build): a config Proxy whose ownKeys trap throws is refused with an MCPack: message', () => {
+    const config = new Proxy(makeConfig({ allowAll: true }), {
+      ownKeys() {
+        throw new Error('boom');
+      },
+    });
+    expect(() => createMCPackServer(config)).toThrow('MCPack: config could not be read.');
+  });
+
+  it('W8-L5 (build): a tools Proxy whose own-key check throws is refused with an MCPack: message', () => {
+    const tools = new Proxy([...MOCK_TOOLS], {
+      getOwnPropertyDescriptor() {
+        throw new Error('boom');
+      },
+    });
+    expect(() => createMCPackServer(makeConfig({ tools, allowAll: true }))).toThrow('MCPack: config.tools[0] could not be read.');
+  });
+
+  it('W8-L5 (build): non-array tools whose length getter throws are refused as not an array', () => {
+    const tools = {
+      get length(): number {
+        throw new Error('boom');
+      },
+    };
+    expect(() => createMCPackServer(makeConfig({ tools: tools as never, allowAll: true }))).toThrow(
+      'MCPack: config.tools must be an array of tool definitions, but it is an object.',
+    );
+  });
+
+  it("W8-L5 (build): a tool's name getter is read once, so the check and the setup see the same value", () => {
+    let reads = 0;
+    const tool = { ...MOCK_TOOLS[0]! };
+    Object.defineProperty(tool, 'name', {
+      enumerable: true,
+      get() {
+        reads++;
+        return reads === 1 ? 'create_customer' : 5;
+      },
+    });
+    const surface = createMCPackServer(makeConfig({ tools: [tool, MOCK_TOOLS[1]!], allowAll: true }));
+    servers.push({ handle: surface.handle } as TestServer);
+    expect(reads).toBe(1);
+    expect(surface.handle.stats().tools).toBe(2);
+  });
+
+  it('W8-L5 (build): each top-level key is read once', () => {
+    const reads: Record<string, number> = {};
+    const config: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(makeConfig({ allowAll: true }))) {
+      Object.defineProperty(config, key, {
+        enumerable: true,
+        get() {
+          reads[key] = (reads[key] ?? 0) + 1;
+          return value;
+        },
+      });
+    }
+    const surface = createMCPackServer(config as unknown as MCPackServerConfig);
+    servers.push({ handle: surface.handle } as TestServer);
+    expect(reads).toEqual({ name: 1, version: 1, tools: 1, allowAll: 1 });
+  });
+
+  it('W8-L5 (build): inherited tools are not read, as in wrap mode', () => {
+    const config = Object.assign(Object.create({ tools: MOCK_TOOLS }) as MCPackServerConfig, {
+      name: 'test-server',
+      version: '1.0.0',
+      allowAll: true,
+    });
+    expect(() => createMCPackServer(config)).toThrow('MCPack: config.tools is empty. Provide at least one tool definition.');
+  });
+
+  it('W8-L5 (build): an inherited allowAll is not read', () => {
+    const config = Object.assign(Object.create({ allowAll: true }) as MCPackServerConfig, {
+      name: 'test-server',
+      version: '1.0.0',
+      tools: MOCK_TOOLS,
+    });
+    expect(() => createMCPackServer(config)).toThrow('MCPack: config.roles is missing, so no caller could see any tool.');
+  });
+
+  it('W8-L5 (build): a polluted Object.prototype.tools is not served', () => {
+    const proto = Object.prototype as Record<string, unknown>;
+    proto.tools = MOCK_TOOLS;
+    try {
+      const config = { name: 'test-server', version: '1.0.0', allowAll: true } as unknown as MCPackServerConfig;
+      expect(() => createMCPackServer(config)).toThrow('MCPack: config.tools is empty. Provide at least one tool definition.');
+    } finally {
+      delete proto.tools;
+    }
+  });
+
+  it('W8-L5 (build): a tool whose handler is a prototype method still runs (compatibility)', async () => {
+    // `implements` checks the class against the public type. ToolDefinition has
+    // a string index signature, which a class only satisfies by declaring one.
+    class EchoTool implements MCPackToolDefinition {
+      readonly [key: string]: unknown;
+      readonly name = 'echo';
+      readonly description = 'Echo a note';
+      readonly inputSchema = { type: 'object' as const, properties: { note: { type: 'string' } } };
+      handler(args: Record<string, unknown>): string {
+        return `echo:${String(args.note)}`;
+      }
+    }
+    const surface = createMCPackServer(makeConfig({ tools: [new EchoTool()], allowAll: true }));
+    servers.push({ handle: surface.handle } as TestServer);
+    const pair = createStdioPair();
+    const served = await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+    const client = new Client({ name: 'build-test', version: '1.0.0' });
+    await client.connect(pair.client);
+    try {
+      const result = (await client.callTool({ name: 'echo', arguments: { note: 'hi' } })) as CallToolResult;
+      expect(result.content).toEqual([{ type: 'text', text: 'echo:hi' }]);
+    } finally {
+      await client.close();
+      await served.close();
+    }
+  });
+});
+
+describe('createMCPackServer() role configuration hardening', () => {
+  async function searchAll(client: GateClient): Promise<SearchResponse> {
+    return (await client.search({ query: 'customer payments account', limit: 10 })) as SearchResponse;
   }
 
   it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
-    'defaultRole "%s" that is not an own role warns, sees no tools and does not crash',
-    async (name) => {
-      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-      result = createMCPackServer(makeConfig({ defaultRole: name, roles: { admin: '*' } }));
-
-      expect(warnSpy).toHaveBeenCalledWith(
-        expect.stringContaining(`defaultRole "${name}" is not defined in roles config`),
+    'RR-2: defaultRole "%s", the name of an Object.prototype member, is refused at setup',
+    (name) => {
+      expect(() => createServer(makeConfig({ defaultRole: name, roles: { admin: '*' } }))).toThrow(
+        `MCPack: config.defaultRole is ${JSON.stringify(name)}, the name of an Object.prototype member, which MCPack refuses as a role name.`,
       );
-
-      const search = await searchAll(result.server);
-      expect(search.tools).toEqual([]);
-      expect(search.total_available).toBe(0);
-
-      const callHandler = getHandler(result.server, 'tools/call');
-      const callResult = await callHandler(
-        { method: 'tools/call', params: { name: 'list_payments', arguments: {} } },
-        makeExtra('session-1'),
-      );
-      expect(callResult.isError).toBe(true);
-      expect(callResult.content[0].text).toBe('Unknown tool: list_payments');
     },
   );
 
-  it('a tool named like an Object.prototype member is granted as a tool when listed in a role', async () => {
+  it('a 3,000-level inheritance chain resolves inside the async request handlers (QA L-1)', async () => {
+    // r0 inherits r1, … down to r2999, the only role that grants list_payments.
+    const roles: Record<string, string[]> = {};
+    for (let i = 0; i < 3_000; i++) roles[`r${i}`] = i + 1 < 3_000 ? [`r${i + 1}`] : ['list_payments'];
+    const client = await createServer(makeConfig({ defaultRole: 'r0', roles })).connect();
+
+    const found = await searchAll(client);
+    expect(found.tools.map((t) => t.name)).toEqual(['list_payments']);
+
+    const allowed = await client.callTool('list_payments', { customerId: 'c1' });
+    expect(allowed.isError).toBeUndefined();
+    const blocked = await client.callTool('delete_account', { accountId: '1' });
+    expect(text(blocked)).toBe('Unknown tool: delete_account');
+  });
+
+  it('RR-2: a tool named like an Object.prototype member is refused at startup, even when a role lists it', () => {
     const tools: MCPackToolDefinition[] = [
       ...MOCK_TOOLS,
       {
@@ -546,22 +605,12 @@ describe('createMCPackServer() role configuration hardening', () => {
       },
     ];
 
-    result = createMCPackServer(
-      makeConfig({ tools, defaultRole: 'reader', roles: { reader: ['toString'] } }),
+    expect(() =>
+      createServer(makeConfig({ tools, defaultRole: 'reader', roles: { reader: ['toString'] } })),
+    ).toThrow(
+      'MCPack: "toString" is used as a tool name, but it is the name of an Object.prototype member, ' +
+        'which MCPack refuses. Rename the tool.',
     );
-
-    const callHandler = getHandler(result.server, 'tools/call');
-    const allowed = await callHandler(
-      { method: 'tools/call', params: { name: 'toString', arguments: {} } },
-      makeExtra('session-1'),
-    );
-    expect(allowed.content[0].text).toBe('rendered');
-
-    const blocked = await callHandler(
-      { method: 'tools/call', params: { name: 'delete_account', arguments: {} } },
-      makeExtra('session-1'),
-    );
-    expect(blocked.content[0].text).toBe('Unknown tool: delete_account');
   });
 });
 
@@ -575,7 +624,7 @@ describe('createMCPackServer() refuses role/tool name collisions', () => {
 
   it('throws at setup for the red-team configuration', () => {
     expect(() =>
-      createMCPackServer(
+      createServer(
         makeConfig({
           tools: [...MOCK_TOOLS, billingTool],
           roles: { admin: '*', billing: ['admin'], support: ['billing', 'list_payments'] },
@@ -589,7 +638,7 @@ describe('createMCPackServer() refuses role/tool name collisions', () => {
     const provider = vi.fn(async (texts: string[]) => texts.map(() => [1, 0]));
 
     expect(() =>
-      createMCPackServer(
+      createServer(
         makeConfig({
           tools: [...MOCK_TOOLS, billingTool],
           roles: { billing: ['list_payments'] },
@@ -603,58 +652,35 @@ describe('createMCPackServer() refuses role/tool name collisions', () => {
 
 describe('createMCPackServer() refuses an empty roles object', () => {
   it('throws at setup', () => {
-    expect(() => createMCPackServer(makeConfig({ roles: {} }))).toThrow(
-      'MCPack: config.roles is empty',
-    );
+    expect(() => createServer(makeConfig({ roles: {} }))).toThrow('MCPack: config.roles is empty');
   });
 
   it('throws before the embedding provider is called', () => {
     const provider = vi.fn(async (texts: string[]) => texts.map(() => [1, 0]));
 
-    expect(() =>
-      createMCPackServer(makeConfig({ roles: {}, defaultRole: 'admin', embeddings: { provider } })),
-    ).toThrow('MCPack: config.roles is empty');
+    expect(() => createServer(makeConfig({ roles: {}, defaultRole: 'admin', embeddings: { provider } }))).toThrow(
+      'MCPack: config.roles is empty',
+    );
     expect(provider).not.toHaveBeenCalled();
   });
 
-  it('omitting roles still runs without RBAC', async () => {
-    const result = createMCPackServer(makeConfig());
-    const callHandler = getHandler(result.server, 'tools/call');
-    const callResult = await callHandler(
-      { method: 'tools/call', params: { name: 'delete_account', arguments: {} } },
-      makeExtra('session-1'),
-    );
-    expect(callResult.content[0].text).toBe('deleted');
-    result.handle.destroy();
+  it('RR-3: omitting roles is refused at startup; with allowAll: true it runs without RBAC', async () => {
+    expect(() => createServer(makeConfig())).toThrow('MCPack: config.roles is missing, so no caller could see any tool.');
+
+    const client = await createServer(makeConfig({ allowAll: true })).connect();
+    const callResult = await client.callTool('delete_account', {});
+    expect(text(callResult)).toBe('deleted');
   });
 });
 
 describe('createMCPackServer() ignores config changes after setup', () => {
-  let result: MCPackServer | undefined;
-
-  afterEach(() => {
-    result?.handle.destroy();
-    result = undefined;
-  });
-
-  async function visibleAndCallable(server: any) {
-    const callHandler = getHandler(server, 'tools/call');
-    const search = await callHandler(
-      {
-        method: 'tools/call',
-        params: { name: 'search_tools', arguments: { query: 'customer payments account delete', limit: 10 } },
-      },
-      makeExtra('session-1'),
-    );
-    const parsed = JSON.parse(search.content[0].text);
-    const call = await callHandler(
-      { method: 'tools/call', params: { name: 'delete_account', arguments: {} } },
-      makeExtra('session-1'),
-    );
+  async function visibleAndCallable(client: GateClient) {
+    const parsed = (await client.search({ query: 'customer payments account delete', limit: 10 })) as SearchResponse;
+    const call = await client.callTool('delete_account', {});
     return {
-      totalAvailable: parsed.total_available as number,
-      found: (parsed.tools as Array<{ name: string }>).map((t) => t.name),
-      deleteCall: call.content[0].text as string,
+      totalAvailable: parsed.total_available,
+      found: parsed.tools.map((t) => t.name),
+      deleteCall: text(call),
     };
   }
 
@@ -663,26 +689,26 @@ describe('createMCPackServer() ignores config changes after setup', () => {
       roles: { admin: '*', support: ['list_payments'] },
       defaultRole: 'support',
     });
-    result = createMCPackServer(config);
+    const result = createServer(config);
 
     // A role named like the tool support lists would make support inherit admin's '*'.
     config.roles!.list_payments = ['admin'];
 
-    const seen = await visibleAndCallable(result.server);
+    const seen = await visibleAndCallable(await result.connect());
     expect(seen.totalAvailable).toBe(1);
     expect(seen.found).toEqual(['list_payments']);
     expect(seen.deleteCall).toBe('Unknown tool: delete_account');
-    expect(result.handle.getAnalytics().summary.byRole.support.deadTools).toEqual(['list_payments']);
+    expect(result.handle.getAnalytics().summary.byRole.support!.deadTools).toEqual(['list_payments']);
   });
 
   it('pushing into a list shared by two roles after setup has no effect', async () => {
     const shared = ['list_payments'];
     const config = makeConfig({ roles: { support: shared, viewer: shared }, defaultRole: 'support' });
-    result = createMCPackServer(config);
+    const result = createServer(config);
 
     shared.push('delete_account');
 
-    const seen = await visibleAndCallable(result.server);
+    const seen = await visibleAndCallable(await result.connect());
     expect(seen.totalAvailable).toBe(1);
     expect(seen.deleteCall).toBe('Unknown tool: delete_account');
   });
@@ -692,12 +718,12 @@ describe('createMCPackServer() ignores config changes after setup', () => {
       roles: { admin: '*', support: ['list_payments'] },
       defaultRole: 'support',
     });
-    result = createMCPackServer(config);
+    const result = createServer(config);
 
     config.roles = { support: '*' };
     config.defaultRole = 'admin';
 
-    const seen = await visibleAndCallable(result.server);
+    const seen = await visibleAndCallable(await result.connect());
     expect(seen.totalAvailable).toBe(1);
     expect(seen.deleteCall).toBe('Unknown tool: delete_account');
   });
@@ -705,30 +731,30 @@ describe('createMCPackServer() ignores config changes after setup', () => {
 
 describe('createMCPackServer() refuses a roles value that is not an object', () => {
   it.each([null, false, 0, ''])('throws at setup for roles = %j', (value) => {
-    expect(() => createMCPackServer(makeConfig({ roles: value as any }))).toThrow(
+    expect(() => createServer(makeConfig({ roles: value as never }))).toThrow(
       'MCPack: config.roles must be an object of role definitions',
     );
   });
 
-  it('an explicit roles: undefined still runs without RBAC', async () => {
-    const result = createMCPackServer(makeConfig({ roles: undefined }));
-    const callHandler = getHandler(result.server, 'tools/call');
-    const callResult = await callHandler(
-      { method: 'tools/call', params: { name: 'delete_account', arguments: {} } },
-      makeExtra('session-1'),
+  it('RR-3: an explicit roles: undefined is refused at startup; with allowAll: true it runs without RBAC', async () => {
+    expect(() => createServer(makeConfig({ roles: undefined }))).toThrow(
+      'MCPack: config.roles is missing, so no caller could see any tool.',
     );
-    expect(callResult.content[0].text).toBe('deleted');
-    result.handle.destroy();
+
+    const client = await createServer(makeConfig({ roles: undefined, allowAll: true })).connect();
+    const callResult = await client.callTool('delete_account', {});
+    expect(text(callResult)).toBe('deleted');
   });
 });
 
-describe("createMCPackServer() refuses a role value that is not '*' or a list", () => {
+describe("createMCPackServer() refuses a role value that is not '*', a list or { inherits, tools }", () => {
   it('throws at setup for a string role value', () => {
     expect(() =>
-      createMCPackServer(
-        makeConfig({ roles: { viewer: 'so', s: '*' } as any, defaultRole: 'viewer' }),
-      ),
-    ).toThrow(`MCPack: role "viewer" must be '*' or an array of tool and role names, but it is the string "so".`);
+      createServer(makeConfig({ roles: { viewer: 'so', s: '*' } as never, defaultRole: 'viewer' })),
+    ).toThrow(
+      `MCPack: role "viewer" must be '*', an array of tool and role names, or { inherits, tools }, ` +
+        'but it is the string "so".',
+    );
   });
 });
 
@@ -736,14 +762,190 @@ describe('createMCPackServer() warns about near role/tool name matches', () => {
   it('warns at setup and still creates the server', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    const result = createMCPackServer(
-      makeConfig({ roles: { List_Payments: ['create_customer'] }, defaultRole: 'List_Payments' }),
-    );
+    createServer(makeConfig({ roles: { List_Payments: ['create_customer'] }, defaultRole: 'List_Payments' }));
 
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('role "List_Payments" and tool "list_payments" differ only in letter case'),
     );
-    result.handle.destroy();
-    warnSpy.mockRestore();
+  });
+});
+
+// ─── v2 role rules through the entry point (17-23; QA L-4; RR-1 to RR-4) ─────
+
+describe('createMCPackServer() applies the v2 role rules at startup', () => {
+  async function searchNames(client: GateClient): Promise<string[]> {
+    const response = (await client.search({ query: 'customer payments account delete', limit: 10 })) as SearchResponse;
+    return response.tools.map((t) => t.name).sort();
+  }
+
+  async function call(client: GateClient, name: string, args: Record<string, unknown> = {}): Promise<string | undefined> {
+    return text(await client.callTool(name, args));
+  }
+
+  it('L-4: accepts the v2 { inherits, tools } format and resolves it, with no deprecation warning', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const client = await createServer(
+      makeConfig({
+        roles: {
+          reader: { tools: ['list_payments'] },
+          support: { inherits: ['reader'], tools: ['create_customer'] },
+        },
+        defaultRole: 'support',
+      }),
+    ).connect();
+
+    expect(warnSpy).not.toHaveBeenCalled();
+    expect(await searchNames(client)).toEqual(['create_customer', 'list_payments']);
+    expect(await call(client, 'create_customer', { name: 'Alice' })).toBe('created:Alice');
+    expect(await call(client, 'delete_account')).toBe('Unknown tool: delete_account');
+  });
+
+  it('L-4: accepts allowAll: true without roles; every tool is visible and callable', async () => {
+    const client = await createServer(makeConfig({ allowAll: true })).connect();
+
+    expect(await searchNames(client)).toEqual(['create_customer', 'delete_account', 'list_payments']);
+    expect(await call(client, 'delete_account')).toBe('deleted');
+  });
+
+  it('converts v1 lists with exactly one deprecation warning', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    createServer(
+      makeConfig({ roles: { admin: '*', reader: ['list_payments'], support: ['reader'] }, defaultRole: 'support' }),
+    );
+
+    const deprecations = warnSpy.mock.calls.filter(([message]) => String(message).includes('v1 list format'));
+    expect(deprecations).toEqual([
+      [
+        'MCPack: 2 role(s) use the v1 list format; write { inherits, tools } instead. ' +
+          'v1 lists are converted at startup.',
+      ],
+    ]);
+  });
+
+  it.each([
+    ['the string "true"', 'true'],
+    ['1', 1],
+    ['an object', {}],
+  ])('RR-3: allowAll set to %s is not true, so omitted roles are still refused', (_label, value) => {
+    expect(() => createServer(makeConfig({ allowAll: value as unknown as boolean }))).toThrow(
+      'MCPack: config.roles is missing',
+    );
+  });
+
+  it('RR-3: allowAll: true together with roles is refused as ambiguous, before the embedding provider is called', () => {
+    const provider = vi.fn(async (texts: string[]) => texts.map(() => [1, 0]));
+
+    expect(() =>
+      createServer(makeConfig({ allowAll: true, roles: { admin: '*' }, embeddings: { provider } })),
+    ).toThrow('MCPack: config.allowAll is true, but config.roles also defines roles');
+    expect(provider).not.toHaveBeenCalled();
+  });
+
+  it('RR-1: a v2 tools entry that names a role is refused', () => {
+    expect(() =>
+      createServer(makeConfig({ roles: { admin: { tools: '*' }, support: { tools: ['admin'] } } })),
+    ).toThrow('MCPack: role "support" lists "admin" in tools, but "admin" is a role.');
+  });
+
+  it.each([
+    ['omitted', undefined],
+    ['{}', {}],
+  ])('RR-2: allowAll: true with roles %s still refuses a tool named like an Object.prototype member', (_label, roles) => {
+    const tools: MCPackToolDefinition[] = [
+      ...MOCK_TOOLS,
+      { name: '__proto__', description: 'Odd name', inputSchema: { type: 'object', properties: {} }, handler: async () => 'x' },
+    ];
+    expect(() => createServer(makeConfig({ tools, roles, allowAll: true }))).toThrow(
+      'MCPack: "__proto__" is used as a tool name, but it is the name of an Object.prototype member',
+    );
+  });
+
+  it.each([
+    ['a role name', { constructor: { tools: '*' } }, 'is used as a role name'],
+    ['an inherits entry', { viewer: { inherits: ['toString'], tools: [] } }, 'is used as an inherits entry of role "viewer"'],
+    ['a v2 tools entry', { viewer: { tools: ['hasOwnProperty'] } }, 'is used as a tools entry of role "viewer"'],
+  ])('RR-2: an Object.prototype member name as %s is refused', (_label, roles, message) => {
+    expect(() => createServer(makeConfig({ roles: roles as never }))).toThrow(message);
+  });
+
+  it.each([
+    ['v2', { a: { inherits: ['b'], tools: [] }, b: { inherits: ['a'], tools: ['list_payments'] } }],
+    ['v1', { a: ['b'], b: ['a', 'list_payments'] }],
+  ])('RR-4: an inheritance cycle is refused (%s format)', (_format, roles) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(() => createServer(makeConfig({ roles: roles as never, defaultRole: 'a' }))).toThrow(
+      'MCPack: roles "a" -> "b" -> "a" form an inheritance cycle.',
+    );
+  });
+
+  it('RR-4: an unknown parent is refused', () => {
+    expect(() =>
+      createServer(makeConfig({ roles: { viewer: { inherits: ['ghost'], tools: ['list_payments'] } } })),
+    ).toThrow('MCPack: role "viewer" inherits "ghost", which is not a role.');
+  });
+});
+
+
+// ─── createMCPackServer on SDK 2.x (17-13) ──────────────────────────────────────
+
+describe('createMCPackServer() on SDK 2.x', () => {
+  it('returns exactly { handle, serveStdio, createHttpListener }; there is no single server any more', () => {
+    const result = createMCPackServer(makeConfig({ allowAll: true }));
+    servers.push({ handle: result.handle } as TestServer);
+
+    expect(Object.keys(result).sort()).toEqual(['createHttpListener', 'handle', 'serveStdio']);
+    expect(result).not.toHaveProperty('server');
+    expect(typeof result.serveStdio).toBe('function');
+    expect(typeof result.createHttpListener).toBe('function');
+    expect(Object.isFrozen(result)).toBe(true);
+  });
+
+  it.each([
+    ['config.name', { name: '' }, 'MCPack: config.name is required'],
+    ['config.version', { version: '' }, 'MCPack: config.version is required'],
+    ['config.tools', { tools: [] }, 'MCPack: config.tools is empty. Provide at least one tool definition.'],
+  ])('refuses a missing %s with the v1.1.1 text', (_label, patch, message) => {
+    expect(() => createMCPackServer(makeConfig({ allowAll: true, ...patch }))).toThrow(message);
+  });
+
+  it('a handler typed with the public MCPackHandlerContext gets toolName, principal, role and signal over stdio, and no sessionId', async () => {
+    const seen: MCPackHandlerContext[] = [];
+    const tools: MCPackToolDefinition[] = [
+      {
+        name: 'ctx_tool',
+        description: 'Tool to capture context',
+        inputSchema: { type: 'object', properties: {} },
+        handler: (_args, ctx: MCPackHandlerContext) => {
+          seen.push(ctx);
+          return 'ok';
+        },
+      },
+    ];
+    const result = createMCPackServer(makeConfig({ tools, roles: { admin: '*' }, defaultRole: 'admin' }));
+    servers.push({ handle: result.handle } as TestServer);
+    const pair = createStdioPair();
+    const served = await result.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+    const client = new Client({ name: 'build-test', version: '1.0.0' });
+    await client.connect(pair.client);
+    try {
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+      await client.callTool({ name: 'ctx_tool', arguments: {} });
+      await client.callTool({ name: 'call_tool', arguments: { name: 'ctx_tool', arguments: {} } });
+    } finally {
+      await client.close();
+      await served.close();
+    }
+
+    expect(seen).toHaveLength(2);
+    for (const ctx of seen) {
+      expect(Object.keys(ctx).sort()).toEqual(['principal', 'role', 'signal', 'toolName']);
+      expect(ctx).not.toHaveProperty('sessionId');
+      expect(ctx.toolName).toBe('ctx_tool');
+      expect(ctx.principal).toMatchObject({ kind: 'static', subject: 'stdio' });
+      expect(ctx.role).toBe('admin');
+      expect(ctx.signal).toBeInstanceOf(AbortSignal);
+    }
   });
 });

@@ -5,6 +5,11 @@ coverage/
 test/harness/report.json
 test/harness/intent-benchmark-report.json
 test/harness/perf-bench-report.json
+test/harness/latency-v2-report.json
+test/harness/latency-wrap-report.json
+test/harness/latency-v2-report.quick.json
+test/harness/latency-wrap-report.quick.json
+test/harness/surface-cost-report.json
 
 # Loom Labs local configs
 .claude/agents/

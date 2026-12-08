@@ -53,7 +53,6 @@ describe('toolSurface', () => {
 describe('scoreQueries', () => {
   const m = (query: string, toolCount: number, schemaChars: number): ColdQueryMeasurement => ({
     query,
-    sessionId: `s-${query}`,
     toolCount,
     schemaChars,
   });
@@ -150,7 +149,6 @@ describe('harness measurement end to end with a real engine', () => {
 
     const measurements = await measureColdQueries(engine, ['list invoices', 'issue refund'], {
       limit: 5,
-      sessionPrefix: 'e2e',
     });
     const scored = scoreQueries(measurements, { toolCount: tools.length, chars: payload.length });
 

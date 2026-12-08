@@ -19,7 +19,7 @@ import { isToolAllowed, resolveRoleAccess } from './roles.js';
  * internals stay internal). Phase 9 surfaces snapshots via MCPackHandle.getAnalytics,
  * which delegates to MCPackEngine.getAnalytics, which calls this.snapshot(...).
  *
- * Sibling-module pattern matches src/session.ts (SessionRegistry), src/semantic-index-builder.ts,
+ * Sibling-module pattern matches src/handles.ts (HandleStore), src/semantic-index-builder.ts,
  * and src/hybrid-scoring.ts — pure storage + computation, no engine state, no MCP knowledge.
  *
  * @internal Phase 9 — package-internal helper consumed by core.ts.
@@ -165,7 +165,7 @@ export class AnalyticsStore {
    * Production callers MAY use this to wipe in-memory analytics state at
    * meaningful checkpoints (e.g., per-deployment rollover). It is also the
    * canonical reset hook for test fixtures running sequential scenarios — the
-   * convention Phase 7/8 established for SessionRegistry.destroy and similar
+   * same convention as HandleStore.destroy and similar
    * state resets.
    *
    * WR-05 fix: previous JSDoc claimed "Production code does not call this"

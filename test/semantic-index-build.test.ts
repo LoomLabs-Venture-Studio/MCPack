@@ -1,14 +1,18 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import type { Tool } from '@modelcontextprotocol/server';
 import { MCPackEngine } from '../src/core.js';
+import { createBuildBackend } from '../src/backend.js';
+import { assemble } from '../src/serve.js';
 import type { EmbeddingProvider } from '../src/index.js';
+import type { SearchContext } from '../src/types.js';
+import { connectGate } from './support/gate-harness.js';
 
 // ─── Test fixtures ────────────────────────────────────────────────────────
 
 function makeTool(
   name: string,
   description: string,
-  properties?: Record<string, object>,
+  properties?: NonNullable<Tool['inputSchema']['properties']>,
 ): Tool {
   return {
     name,
@@ -29,6 +33,10 @@ const mockProvider: EmbeddingProvider = async (texts) =>
     for (let i = 0; i < t.length; i++) hash = (hash * 31 + t.charCodeAt(i)) | 0;
     return Array.from({ length: 8 }, (_, i) => ((hash + i * 17) % 1000) / 1000);
   });
+
+// v2 search context (17-10): no roles are configured here, and no session
+// handle is passed (D-17-24: no handle, no per-caller state).
+const CTX: SearchContext = { role: undefined, owner: 'test-owner' };
 
 // ─── Test suite ───────────────────────────────────────────────────────────
 
@@ -180,11 +188,11 @@ describe('MCPackEngine — semantic index build (Phase 7)', () => {
         new Promise((resolve) =>
           setTimeout(() => resolve(texts.map(() => [1])), 50),
         );
-      const start = Date.now();
+      const start = performance.now();
       engine = new MCPackEngine([makeTool('a', '')], {
         embeddings: { provider: slowProvider },
       });
-      const elapsed = Date.now() - start;
+      const elapsed = performance.now() - start;
       // Sync return; build is detached. CONTEXT §"Build Lifecycle" budget is < 50ms.
       // The 50ms provider sleep is the synchronization marker (proves the constructor
       // returned before the provider resolved), NOT a perf budget. 50ms gives 5×
@@ -195,21 +203,34 @@ describe('MCPackEngine — semantic index build (Phase 7)', () => {
       expect(engine.isIndexReady()).toBe(false);
     });
 
-    it('handleToolsList() works while build is in flight', () => {
-      const slowProvider: EmbeddingProvider = (texts) =>
-        new Promise((resolve) =>
-          setTimeout(() => resolve(texts.map(() => [1])), 50),
-        );
-      engine = new MCPackEngine([makeTool('a', '')], {
-        embeddings: { provider: slowProvider },
-      });
-      // Sync call, no await on build — proves no async dependency from list path.
-      const result = engine.handleToolsList();
-      expect(result.tools).toHaveLength(1);
-      expect(result.tools[0]!.name).toBe('search_tools');
+    it('tools/list answers while the build is in flight', async () => {
+      // A provider that stays pending until the test releases it: the build
+      // is certainly in flight when tools/list is asked.
+      let release: () => void = () => undefined;
+      const pendingProvider: EmbeddingProvider = (texts) =>
+        new Promise((resolve) => {
+          release = () => resolve(texts.map(() => [1]));
+        });
+      const { backend, toolDefinitions } = createBuildBackend([
+        { ...makeTool('a', ''), handler: () => 'ok' },
+      ]);
+      const assembled = assemble(
+        { allowAll: true, embeddings: { provider: pendingProvider } },
+        { backend, toolDefinitions, serverInfo: { name: 'in-flight', version: '1.0.0' } },
+      );
+      const client = await connectGate(assembled.gate, assembled.stdioPrincipal!);
+      try {
+        expect(assembled.engine.isIndexReady()).toBe(false);
+        expect((await client.listTools()).map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+        expect(assembled.engine.isIndexReady()).toBe(false);
+      } finally {
+        release();
+        await client.close();
+        assembled.handle.destroy();
+      }
     });
 
-    it('handleSearchTools() falls back to keyword scoring when build is in flight', () => {
+    it('searchTools() falls back to keyword scoring when build is in flight', () => {
       // Slow provider so build hasn't completed when we query.
       const slowProvider: EmbeddingProvider = (texts) =>
         new Promise((resolve) =>
@@ -222,10 +243,9 @@ describe('MCPackEngine — semantic index build (Phase 7)', () => {
       engine = new MCPackEngine(tools, { embeddings: { provider: slowProvider } });
       // Query immediately — build is in flight.
       expect(engine.isIndexReady()).toBe(false);
-      const result = engine.handleSearchTools(
-        { query: 'customer' },
-        'sess-fallback',
-      );
+      const result = engine.searchTools({ query: 'customer' }, CTX);
+      // The keyword fallback answers synchronously while the build is pending.
+      if (result instanceof Promise) throw new Error('expected a synchronous result while the build is in flight');
       // v1.0 keyword path matched 'create_customer' — proves fallback works.
       const response = JSON.parse(result.content[0]!.text);
       expect(response.tools.map((t: { name: string }) => t.name)).toContain(
@@ -275,13 +295,13 @@ describe('MCPackEngine — semantic index build (Phase 7)', () => {
       expect(fullLog).not.toContain('refund_charge');
     });
 
-    it('handleSearchTools during build-pending state emits NO warnings (Pitfall 7 negative control)', () => {
+    it('searchTools during build-pending state emits NO warnings (Pitfall 7 negative control)', () => {
       // Pitfall 7 enforcement: Phase 7 explicitly does NOT add per-query "build pending"
       // warnings — they would flood Phase 10's real-MiniLM harness logs. The only new
       // warn site introduced by Phase 7 is the constructor's `.catch` handler. This
       // test guards against future regressions where an executor could read
       // CONTEXT.md's "fallback to keyword + log warning" phrasing literally and add
-      // a per-query warn inside handleSearchTools.
+      // a per-query warn inside the search path (searchTools).
       const slowProvider: EmbeddingProvider = (texts) =>
         new Promise((resolve) =>
           setTimeout(() => resolve(texts.map(() => [1])), 200),
@@ -292,14 +312,14 @@ describe('MCPackEngine — semantic index build (Phase 7)', () => {
       ];
       engine = new MCPackEngine(tools, { embeddings: { provider: slowProvider } });
       // Spy AFTER construction so the constructor's success path (no warn here) is
-      // not observed — we want to isolate the warn surface of handleSearchTools alone.
+      // not observed — we want to isolate the warn surface of searchTools alone.
       // Build is still in flight at this point (slowProvider has 200ms timeout).
       expect(engine.isIndexReady()).toBe(false);
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       // Multiple queries during build-pending state — none should warn.
-      engine.handleSearchTools({ query: 'customer' }, 'sess-1');
-      engine.handleSearchTools({ query: 'payments' }, 'sess-2');
-      engine.handleSearchTools({ query: 'unrelated' }, 'sess-3');
+      engine.searchTools({ query: 'customer' }, CTX);
+      engine.searchTools({ query: 'payments' }, CTX);
+      engine.searchTools({ query: 'unrelated' }, CTX);
       expect(engine.isIndexReady()).toBe(false); // still pending
       // The negative invariant: zero new warn calls during build-pending queries.
       expect(warnSpy).toHaveBeenCalledTimes(0);
@@ -313,12 +333,12 @@ describe('MCPackEngine — semantic index build (Phase 7)', () => {
       const tools = Array.from({ length: 50 }, (_, i) =>
         makeTool(`tool_${i}`, `description ${i}`, { p1: { type: 'string' } }),
       );
-      const start = Date.now();
+      const start = performance.now();
       engine = new MCPackEngine(tools, {
         embeddings: { provider: mockProvider },
       });
       await (engine as any).indexBuildPromise;
-      const elapsed = Date.now() - start;
+      const elapsed = performance.now() - start;
       // Mock is sub-ms; 1000ms cap is pure async-orchestration overhead.
       // Real-MiniLM 5s budget is asserted in Phase 10's harness, NOT here.
       expect(elapsed).toBeLessThan(1000);

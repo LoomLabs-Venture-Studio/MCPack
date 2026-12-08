@@ -1,7 +1,7 @@
 # MCPack — Project Context
 
 ## What This Is
-MCPack is a TypeScript library (`@llvs/mcpack`) that provides RBAC + lazy, queryable, session-aware tool discovery for MCP servers. Instead of dumping every tool schema on connect, MCPack exposes a single `search_tools` tool that returns only schemas the caller's role permits, ranked by relevance. Ships in two modes: **wrap** (retrofit an existing MCP server in one call) and **build** (construct a new server with RBAC baked in). Published v1.0 to npm on 2026-03-23; on a real Stripe MCP (28 tools) it produced 80.7% aggregate token reduction.
+MCPack is a TypeScript library (`@llvs/mcpack`) that gives MCP servers identity-verified, role-based access to their tools, with lazy, queryable tool discovery. It verifies the caller (a bearer token over HTTP, a configured static principal on stdio), maps the caller to a role, and checks every call against it. Instead of dumping every tool schema on connect, `tools/list` returns `search_tools` and `call_tool`; `search_tools` returns only the schemas the caller's role permits, ranked by relevance. Ships in two modes: **wrap** (put MCPack in front of an existing SDK 2.x server in one call) and **build** (construct a new server with RBAC built in). v1.0 shipped to npm on 2026-03-23 and v1.1 on 2026-04-27; v2.0 ("Secure MCP Gate": declared plans, a sealed rulebook, evidence records) is in progress on Phases 16 to 22, and its first phase (17, SDK 2.x port and identity foundation) is not yet released. Token-reduction figures and their dates are in the README; the v1.0 80.7% Stripe figure can't be reproduced (Stripe replaced that tool surface).
 
 **Site:** https://loomlabs-venture-studio.github.io/MCPack/
 **Repo:** LoomLabs-Venture-Studio/MCPack
@@ -9,9 +9,10 @@ MCPack is a TypeScript library (`@llvs/mcpack`) that provides RBAC + lazy, query
 
 ## Stack
 - **Language:** TypeScript (strict, `verbatimModuleSyntax`, `NodeNext` modules, ES2022 target)
-- **Runtime:** Node.js >= 18, ESM only (`"type": "module"`)
-- **Peer dependency:** `@modelcontextprotocol/sdk ^1.0.0` (sole runtime dep)
-- **Testing:** Vitest 4.x with v8 coverage; real Stripe MCP integration harness via `npx tsx`
+- **Runtime:** Node.js >= 22.13 (`.nvmrc` pins 22.13.0), ESM only (`"type": "module"`)
+- **Peer dependencies (MCP SDK 2.x):** `@modelcontextprotocol/server ^2.4.0` required; `@modelcontextprotocol/node ^2.1.2` (HTTP serving) and `@modelcontextprotocol/client ^2.4.0` (wrap mode) optional. No runtime dependencies. SDK 1.x is no longer a peer (it stays a dev dependency for cross-version client tests).
+- **Sibling packages:** `packages/mcpack-embeddings` (MiniLM `EmbeddingProvider`, published 1.1.0) and `packages/mcpack-oidc` (OIDC/JWKS bearer-token verifier, unreleased, no runtime dependencies)
+- **Testing:** Vitest 4.x with v8 coverage (99% statement floor in `vitest.config.ts`); harnesses via `npx tsx` (Stripe token reduction, latency, surface cost)
 - **Docs:** MkDocs Material, deployed to GitHub Pages via `.github/workflows/docs.yml`
 - **Package Manager:** npm (package-lock.json committed). `bun` available locally but the project ships via npm.
 - **Hosting:** npm registry (`@llvs/mcpack`) + GitHub Pages for docs. No application server — library only.
@@ -19,49 +20,58 @@ MCPack is a TypeScript library (`@llvs/mcpack`) that provides RBAC + lazy, query
 ## Architecture
 ```
 src/
-├── index.ts            # public entry: mcpack(), createMCPackServer(), types
-├── wrap.ts             # wrap mode — intercept setRequestHandler on existing Server
-├── build.ts            # build mode — construct new Server with dispatch map
-├── core.ts             # MCPackEngine — composes index/search/session/roles
-├── index-builder.ts    # Tool → ToolIndexEntry (tokenize + STOP_WORDS)
-├── search.ts           # 5-tier weighted keyword scoring
-├── session.ts          # session registry, sliding TTL, dual cleanup
-├── roles.ts            # role filter, wildcard + hierarchical inheritance, cycle protection
-└── types.ts            # shared types, public type exports
+├── index.ts                 # public entry: mcpack(), createMCPackServer(), public types
+├── wrap.ts                  # wrap mode: in-process proxy (SDK client → in-memory transport → user's server)
+├── build.ts                 # build mode: validate config, build the tool backend
+├── serve.ts                 # shared assembly: config checks, role + identity snapshots, serveStdio / createHttpListener
+├── backend.ts               # tool backends: build handlers, or the wrapped server's tools/call
+├── gate.ts                  # per-connection SDK Server: tools/list, the single call path, call_tool parity
+├── core.ts                  # MCPackEngine: index, search, session handles, analytics
+├── handles.ts               # principal-bound `ses_` session handles (opt-in schema elision)
+├── roles.ts                 # role snapshot and v2 role rules ({ inherits, tools }, v1 lists converted)
+├── index-builder.ts         # tool → ToolIndexEntry (tokenize + STOP_WORDS)
+├── search.ts                # 5-tier weighted keyword scoring
+├── semantic-index-builder.ts, hybrid-scoring.ts   # opt-in semantic ranking (v1.1)
+├── analytics-store.ts       # in-memory bounded analytics events (v1.1)
+├── contracts.ts             # ADR-004 identity contracts (Principal, IdentityResolver, …)
+├── types.ts                 # shared and public types
+├── identity/                # config snapshot, token → principal, resolver hook, role mapping, static principal
+└── transport/               # HTTP edge, stdio transport, ingress byte checks, auth info
 
-test/                   # 8 test files, 100 tests @ 99.56% statement coverage
-├── harness/
-│   └── stripe-harness.ts   # real Stripe MCP → token-reduction JSON report
-└── *.test.ts               # one per src module
-
-spec/mcpack-spec-v1.md  # protocol + architecture reference
-docs/                   # MkDocs site (index.md mirrors README)
-.planning/              # GSD artifacts (phases, plans, verifications, retro)
+packages/mcpack-embeddings/  # @llvs/mcpack-embeddings
+packages/mcpack-oidc/        # @llvs/mcpack-oidc
+test/                        # 35 test files, about 2,100 tests (2026-12-07); support/ and harness/
+spec/mcpack-spec-v1.md       # v1 protocol + architecture reference (predates 2.0)
+docs/                        # MkDocs site: index.md is the landing page; docs.md is a byte-for-byte copy of README.md (CI runs `cmp`; the docs deploy re-copies it), so README links to repo files are absolute GitHub URLs
+.planning/                   # GSD artifacts (phases, plans, ADRs in phases/16-…, state, retro)
 ```
 
 ## Key Patterns
-- **Handler replacement over proxy.** Wrap mode walks the SDK `Server`'s private `_requestHandlers` Map and swaps the `tools/list` and `tools/call` handlers — no extra server layer. Defensive check with a clear error if the shape ever changes.
-- **Two modes, one engine.** `wrap.ts` and `build.ts` both construct a single `MCPackEngine` (core.ts). All RBAC + search + session logic lives there; the mode files are thin adapters.
-- **Single discovery tool.** `tools/list` always returns exactly one tool: `search_tools`. Callers query by keywords; engine returns role-filtered, relevance-ranked schema matches.
-- **Deliberately opaque denial.** Out-of-role `tools/call` returns `"Unknown tool: {name}"` — restricted tools are invisible, not just blocked.
-- **Session-gated schema delivery.** Schemas loaded once per session return as `{loaded: true}` references on subsequent calls. In-memory only by design (v1.0).
-- **Config snapshot at setup.** `mcpack()` clones config so external mutation after the call can't affect behavior.
-- **Handlers always receive `MCPackHandlerContext`** — not optional. Empty tools array throws (developer mistake), doesn't warn.
+- **Wrap mode is an in-process proxy.** MCPack connects the user's SDK 2.x server to an in-memory transport and calls it through an SDK client. Public SDK interfaces only (no private `_requestHandlers`). The tool list is a startup snapshot: tools registered later are refused, even for `'*'`.
+- **Two modes, one assembly.** `wrap.ts` and `build.ts` both go through `assemble` in `serve.ts`: one engine and one role snapshot per process, a fresh SDK `Server` per stdio connection or HTTP request. Both return `{ handle, serveStdio, createHttpListener }`.
+- **Verified caller, then role.** HTTP callers present bearer tokens checked by `identity.verifier`; `roleMapping` turns the verified principal into a role. stdio serves a static principal. The token never reaches handlers, wrapped servers or analytics.
+- **Default deny.** No `roles` (or `roles: {}`) is refused unless `allowAll: true`; `allowAll` with roles is refused as ambiguous; a caller with no role sees no tools.
+- **Standard surface.** `tools/list` returns `search_tools` and `call_tool`; `call_tool` goes through the same call path as a direct call.
+- **Deliberately opaque denial.** Out-of-role, unknown and late-registered names get `"Unknown tool: {name}"`; restricted tools are invisible, not just blocked.
+- **Opt-in schema elision.** `{loaded: true}` references only under a principal-bound `ses_` handle (`session_handle`), or stdio's implicit per-connection session. In-memory only.
+- **Fail at startup.** Config is snapshotted and validated once; anything unsafe or unknown throws `MCPack: …` before serving (unknown keys, role overlaps, duplicate tool names, missing handlers).
+- **Handlers always receive `MCPackHandlerContext`** `{ toolName, principal, role, signal }` — no session ID, never a token.
 
 ## People
 - **Org:** LoomLabs Venture Studio (GitHub: LoomLabs-Venture-Studio)
-- **Board:** the repository owner — approves merges, env vars, new deps, schema changes
-- v1.0 delivered via GSD-driven phases (5 phases, 10 plans, 21 tasks, 4 days). All decisions logged in `.planning/PROJECT.md` "Key Decisions" table.
+- **Board:** approves merges, env vars, new deps, schema changes
+- Delivered via GSD-driven phases (v1.0: phases 1–5; v1.1: 6–10; v2.0: 16–22). All decisions logged in `.planning/PROJECT.md` "Key Decisions" table; Phase 17's in `17-CONTEXT.md`.
 
 ## Build Commands
 ```bash
-npm install                  # install deps
+npm ci                       # install deps (Node 22.13+; `nvm use`)
 npm run build                # tsc → dist/
 npm run typecheck            # tsc --noEmit
 npm test                     # vitest run --reporter=verbose
 npm run test:coverage        # vitest + v8 coverage
 npm run test:watch           # vitest watch
 npm run harness              # npx tsx test/harness/stripe-harness.ts (needs STRIPE_SECRET_KEY)
+npm run latency              # gate latency harness (build mode); latency:wrap for wrap mode
 ```
 No separate lint step — TypeScript `strict` + `verbatimModuleSyntax` is the lint layer.
 
@@ -73,11 +83,12 @@ No separate lint step — TypeScript `strict` + `verbatimModuleSyntax` is the li
 - Never force push `main` or shared branches.
 
 ## Known Issues
-- v1.0 shipped clean; no outstanding bugs in `.planning/STATE.md`.
+- Open items and follow-ups live in `.planning/STATE.md` ("Accumulated Context"); read it before starting work.
+- **Phase 17 in progress:** 17-20 (board-operated real-client runs), 17-21 (CI, upgrade notes, docs) and 17-22 (close-out) remain. Breaking changes and known limits are in the CHANGELOG "Upgrade notes (2.0.0 in progress)" entry.
 - **CI/CD (Phase 999.1):** delivered by v1.1.1 (PR #4). GitHub Actions runs typecheck, tests with coverage and `npm audit` on every PR.
-- **v1.1 on deck:** semantic/embedding search, tool usage analytics.
-- **v2.0 future:** binary encoding layer.
-- Lessons from the v1.0 retro: check MCP SDK env-var conventions upfront; audit peer deps against actual imports before a release.
+- `npm audit --omit=dev` does not cover the SDK peers (they are also dev dependencies).
+- **v1.1.1** has been published on npm since 2026-12-06.
+- Lessons from the retros: check MCP SDK conventions upfront; audit peer deps against actual imports before a release; close each milestone when it ships.
 
 ## Environment Variables
 Runtime: **none required** by the library itself.

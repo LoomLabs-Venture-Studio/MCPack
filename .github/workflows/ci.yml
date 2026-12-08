@@ -1,7 +1,7 @@
 name: CI
 
 # Typecheck, tests, a 99% statement coverage floor and a dependency audit on
-# every pull request and every push to main. Uses no secrets. The Stripe
+# every pull request and every push to main. Uses no secrets: the Stripe
 # harness is not run here (it needs STRIPE_SECRET_KEY).
 
 on:
@@ -19,8 +19,86 @@ concurrency:
 
 jobs:
   core:
-    name: core (Node 22)
+    name: core (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22.13.0 is the engines floor in package.json; '22' is the latest 22.x.
+        node: ['22.13.0', '22']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      # docs/docs.md (the site's Documentation page) is a byte-for-byte copy of
+      # README.md; the docs deploy re-copies it. Fails when the two drift:
+      # after editing README.md, run `cp README.md docs/docs.md`.
+      - name: Check docs/docs.md matches README.md
+        run: cmp README.md docs/docs.md
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # src/ and test/ together (tsconfig.test.json); tsconfig.json covers src/ only.
+      - name: Typecheck tests
+        run: npm run typecheck:test
+
+      - name: Build
+        run: npm run build
+
+      - name: Tests with coverage (fails below 99% statements, see vitest.config.ts)
+        run: npm run test:coverage
+
+      # Blocking: the dependencies that ship to users. @llvs/mcpack has no
+      # runtime dependencies. The SDK 2.x packages are peers the host installs;
+      # they are also dev dependencies here, so npm counts them as dev and
+      # --omit=dev leaves them out. This step fails only if a runtime
+      # dependency is added with a known high or critical advisory. The SDK
+      # peers are covered by the next step.
+      - name: Audit runtime dependencies (blocking)
+        run: npm audit --omit=dev --audit-level=high
+
+      # Blocking on critical: the full tree, including dev dependencies. It
+      # exists because the SDK 2.x peers are dev dependencies in this repo, so
+      # the --omit=dev step above skips them, yet hosts install them next to
+      # MCPack. A critical advisory anywhere in the tree (the SDK peers and
+      # their dependencies, the test runner, SDK 1.x and zod used for tests)
+      # fails the job. Board decision, 2026-12-07.
+      - name: Audit full tree incl. SDK peers (blocking on critical)
+        run: npm audit --audit-level=critical
+
+      # Advisory only: the same full tree at high. High advisories outside the
+      # runtime dependencies are reported here as a warning and do not fail
+      # the job (board decision, 2026-12-07). Read this step's output for high
+      # advisories in the SDK peers.
+      - name: Audit full tree incl. SDK peers (non-blocking on high)
+        continue-on-error: true
+        run: npm audit --audit-level=high
+
+  # MCPack's own SDK: the 2.x packages it declares as peers, at the declared
+  # floor (server 2.4.0, client 2.4.0, node 2.1.2) and at the latest 2.x.
+  sdk2-compat:
+    name: core vs SDK 2.x ${{ matrix.label }} (Node 22)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: floor
+            server: '2.4.0'
+            client: '2.4.0'
+            node: '2.1.2'
+          - label: latest 2.x
+            server: '2'
+            client: '2'
+            node: '2'
     steps:
       - uses: actions/checkout@v4
 
@@ -32,26 +110,27 @@ jobs:
       - name: Install
         run: npm ci
 
+      # `node` here is the @modelcontextprotocol/node package, not Node.js.
+      - name: Swap in server@${{ matrix.server }}, client@${{ matrix.client }}, node@${{ matrix.node }} (no package.json or lockfile change)
+        run: >-
+          npm install --no-save --no-audit --no-fund
+          @modelcontextprotocol/server@${{ matrix.server }}
+          @modelcontextprotocol/client@${{ matrix.client }}
+          @modelcontextprotocol/node@${{ matrix.node }}
+
       - name: Typecheck
         run: npm run typecheck
 
-      - name: Tests with coverage (fails below 99% statements, see vitest.config.ts)
-        run: npm run test:coverage
+      - name: Tests
+        run: npm test
 
-      # Blocking: the dependencies that ship to users. @llvs/mcpack has no
-      # runtime dependencies (the SDK is a peer the host installs), so this
-      # fails only if one is added with a known high or critical advisory.
-      - name: Audit runtime dependencies (blocking)
-        run: npm audit --omit=dev --audit-level=high
-
-      # Report only: the full tree, including dev dependencies (test runner,
-      # the SDK and zod used for tests). These don't ship to users.
-      - name: Audit including dev dependencies (non-blocking)
-        continue-on-error: true
-        run: npm audit --audit-level=high
-
-  sdk-compat:
-    name: core vs SDK ${{ matrix.label }} (Node 22)
+  # Old clients against the current server. MCPack itself is built on the
+  # SDK 2.x packages (see sdk2-compat); @modelcontextprotocol/sdk 1.x is only a
+  # dev dependency, used by the tests to connect SDK 1.x clients to an MCPack
+  # server. This job swaps that client SDK to its floor (1.0.0) and the latest
+  # 1.x, so a v1.x client keeps working against the SDK 2.x-based server.
+  sdk1-client-compat:
+    name: SDK 1.x clients ${{ matrix.label }} vs core (Node 22)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -72,7 +151,7 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Swap in @modelcontextprotocol/sdk@${{ matrix.sdk }} (no package.json or lockfile change)
+      - name: Swap in client SDK @modelcontextprotocol/sdk@${{ matrix.sdk }} (no package.json or lockfile change)
         run: npm install --no-save --no-audit --no-fund @modelcontextprotocol/sdk@${{ matrix.sdk }}
 
       - name: Typecheck
@@ -80,6 +159,33 @@ jobs:
 
       - name: Tests
         run: npm test
+
+  oidc:
+    name: mcpack-oidc (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # The adapter has no lockfile of its own; it resolves the SDK, TypeScript
+      # and vitest from the root install. Its own vitest.config.ts keeps vitest
+      # from loading the root config.
+      - name: Install (root)
+        run: npm ci
+
+      - name: Typecheck
+        run: npm --prefix packages/mcpack-oidc run typecheck
+
+      # src/ and test/ together (its tsconfig.test.json); tsconfig.json covers src/ only.
+      - name: Typecheck tests
+        run: npm --prefix packages/mcpack-oidc run typecheck:test
+
+      - name: Tests with coverage (fails below 99% statements, see its vitest.config.ts)
+        run: npm --prefix packages/mcpack-oidc run test:coverage
 
   embeddings:
     name: mcpack-embeddings (Node 22)
