@@ -2,15 +2,15 @@
 gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
-status: executing
-stopped_at: 17-15 complete (PASS after the verified-token cache); 17-17 and 17-18 merged
-last_updated: "2026-12-07T12:00:00.000Z"
-last_activity: 2026-12-07 -- 17-15 measured (FAIL, escalated); wave 7 QA; W7-H1 and W7-M2 fixed; 17-17 merged
+status: phase-complete
+stopped_at: Phase 17 complete; PR #1 merged to main (dfae37b); Phase 18 not yet planned
+last_updated: "2026-12-08T00:30:00.000Z"
+last_activity: 2026-12-07 -- 17-20 and 17-22 done; Phase 17 merged to main
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 23
-  completed_plans: 21
+  completed_plans: 23
   percent: 14
 ---
 
@@ -27,7 +27,7 @@ See: .planning/PROJECT.md (updated 2026-12-05)
 
 Phase: 17 of 16–22 (SDK 2.x port and identity foundation)
 Plan: 23 of 23 complete. 17-22 (2026-12-07): full local gate green (root 99.9% statements, oidc 100%), CI green on all 8 jobs, record in 17-PHASE-GATE.md. 17-15 PASS under the board's sounder method (run 6, 2026-12-07): N=1 added p99 0.699 ms (95% CI 0.638–0.741; limit 1 ms), N=32 0.416 ms (CI −0.051–0.916; limit 2 ms); wrap mode reported, not judged, 1.177 ms at N=1 (no budget, board). 17-21 complete (2026-12-07): CI on Node 22.13.0/22, SDK 2.x and SDK 1.x clients, the oidc job; CHANGELOG upgrade notes; docs without removed APIs; first CI run on PR #1 passed all 8 jobs. QA waves 8 and 9 closed. 17-20 complete (2026-12-07): FU-01 PASS 2 of 3 (Claude Desktop), FU-02 PASS (Claude Code renewal), FU-03 PASS (MRTR), FU-04 waived. Next: 17-22
-Status: Executing on branch `feat/17-sdk2-port` (draft PR to `main`). PR #4 merged; the D-17-02 dependency checkpoint passed (board, 2026-12-05)
+Status: Phase 17 complete and merged to `main` (PR #1, squash `dfae37b`, 2026-12-07; board-approved). The D-17-02 dependency checkpoint passed (board, 2026-12-05)
 QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
 Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
 
@@ -103,7 +103,7 @@ Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explai
 - Before PR #1 merges to `main` (the docs site deploys from `main`): the landing page shows the 2.0 API while `npm i @llvs/mcpack` still installs 1.1.x; reconcile, or merge only at the 2.0 release
 - Phase 22: bump packages/mcpack-embeddings' peer range to 2.0 and its Node floor; CHANGELOG link definitions; the migration guide notes that class-instance tools must declare `readonly [key: string]: unknown`
 
-- Continue Phase 17 on `feat/17-sdk2-port`: finish the 17-15 fix and re-measure, then 17-19 and 17-20 (17-17 done 2026-12-07); merging the Phase 17 draft PR needs board approval
+- Plan Phase 18 (gate pipeline and declared plans), taking in the 17-20 findings
 - ~~Plan 17-15~~ Done 2026-12-07: PASS on the second run (see `17-15-SUMMARY.md`)
 - ~~Wrap-mode latency cells in the harness (board, 2026-12-07)~~ Done: measured in their own process (`npm run latency:wrap`); 1.177 ms at N=1 and 1.535 ms at N=32 added p99, reported not judged; board: document, no budget
 - ~~QA: re-verify the W3-M1 and W3-L1 fixes, and run wave 4 QA (17-07, 17-09)~~ Done: wave 4 QA passed and confirmed both fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged.

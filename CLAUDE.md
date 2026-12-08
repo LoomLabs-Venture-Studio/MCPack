@@ -14,7 +14,7 @@ MCPack is a TypeScript library (`@llvs/mcpack`) that gives MCP servers identity-
 - **Sibling packages:** `packages/mcpack-embeddings` (MiniLM `EmbeddingProvider`, published 1.1.0) and `packages/mcpack-oidc` (OIDC/JWKS bearer-token verifier, unreleased, no runtime dependencies)
 - **Testing:** Vitest 4.x with v8 coverage (99% statement floor in `vitest.config.ts`); harnesses via `npx tsx` (Stripe token reduction, latency, surface cost)
 - **Docs:** MkDocs Material, deployed to GitHub Pages by `.github/workflows/docs.yml` when a GitHub release is published (or manual dispatch), not on push to `main`
-- **CI (`.github/workflows/ci.yml`, PRs and pushes to `main`, 8 jobs):** core on Node 22.13.0 and 22 (`cmp README.md docs/docs.md`, typecheck, typecheck:test, build, coverage, `npm audit`); core vs SDK 2.x floor and latest 2.x; SDK 1.x clients (1.0.0 and latest 1.x) vs core; `packages/mcpack-oidc` typecheck, typecheck:test, coverage
+- **CI (`.github/workflows/ci.yml`, PRs and pushes to `main`, 8 jobs):** core on Node 22.13.0 and 22 (`cmp README.md docs/docs.md`, typecheck, typecheck:test, build, coverage, `npm audit`); core vs SDK 2.x floor and latest 2.x; SDK 1.x clients (1.0.0 and latest 1.x) vs core; `packages/mcpack-oidc` typecheck, typecheck:test, coverage; `packages/mcpack-embeddings`
 - **Package Manager:** npm (package-lock.json committed). `bun` available locally but the project ships via npm.
 - **Hosting:** npm registry (`@llvs/mcpack`) + GitHub Pages for docs. No application server — library only.
 
