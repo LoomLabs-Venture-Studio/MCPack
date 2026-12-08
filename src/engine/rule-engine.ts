@@ -6,12 +6,24 @@
  *
  * @since v2.0 (Phase 18)
  */
+import { PERSISTED_LIMITS } from '../contracts.js';
 import { evaluateCondition, readMeasure } from '../rulebook/target.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
 import type { CallContext, Decision, RiskEngine, RuleHit } from './risk-engine.js';
 
 /** Name and version the reference engine reports. */
 export const RULE_ENGINE = Object.freeze({ name: 'mcpack-rules', version: '1' });
+
+/**
+ * The reference engine: synchronous, and its decisions are well-formed by
+ * construction (what `runEngine`'s output check would make of them), so the
+ * pipeline runs it directly (P1-6; `runRuleEngine`).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface RuleEngine extends RiskEngine {
+  evaluateCall(ctx: CallContext, signal?: AbortSignal): Decision;
+}
 
 /**
  * A `RiskEngine` over a normalised rulebook. For a call:
@@ -23,9 +35,14 @@ export const RULE_ENGINE = Object.freeze({ name: 'mcpack-rules', version: '1' })
  *    (0 = always) → hold for the tool's approver role;
  * 4. otherwise allow.
  *
+ * Like any engine's output after `runEngine`'s check, a decision lists at
+ * most `PERSISTED_LIMITS.rulesFired` rules (a hold's 16 `when` conditions
+ * plus the threshold keep the first 16; a deny's hits are all critical and
+ * at most 16), each hit frozen.
+ *
  * @since v2.0 (Phase 18)
  */
-export function createRuleEngine(rulebook: NormalisedRulebook): RiskEngine {
+export function createRuleEngine(rulebook: NormalisedRulebook): RuleEngine {
   const decide = (ctx: CallContext, outcome: Decision['outcome'], rulesFired: RuleHit[], approverRole?: string): Decision =>
     Object.freeze({
       outcome,
@@ -33,7 +50,7 @@ export function createRuleEngine(rulebook: NormalisedRulebook): RiskEngine {
       policyHash: ctx.policyHash,
       engine: RULE_ENGINE,
       scores: Object.freeze({}),
-      rulesFired: Object.freeze(rulesFired),
+      rulesFired: Object.freeze(rulesFired.slice(0, PERSISTED_LIMITS.rulesFired).map((hit) => Object.freeze(hit))),
       ...(outcome === 'hold' ? { hold: Object.freeze({ reason: 'rule', approverRole }) } : {}),
     });
 

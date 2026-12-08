@@ -7,7 +7,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Principal } from '../src/contracts.js';
 import type { Digest, KeyedDigest } from '../src/crypto/digest.js';
-import { DEFAULT_ENGINE_TIMEOUT_MS, runEngine } from '../src/engine/risk-engine.js';
+import { DEFAULT_ENGINE_TIMEOUT_MS, runEngine, runRuleEngine } from '../src/engine/risk-engine.js';
 import type { CallContext, Decision, PlanContext, RiskEngine } from '../src/engine/risk-engine.js';
 import { RULE_ENGINE, createRuleEngine } from '../src/engine/rule-engine.js';
 import { evaluateCondition } from '../src/rulebook/target.js';
@@ -16,6 +16,7 @@ import { normaliseRulebook } from '../src/rulebook/validate.js';
 import type { ToolBackend } from '../src/backend.js';
 import { assemble } from '../src/serve.js';
 import type { ToolDefinition } from '../src/types.js';
+import { createPipeline } from '../src/pipeline/stages.js';
 
 const POLICY = 'sha384:policy' as Digest;
 const PRINCIPAL: Principal = {
@@ -332,6 +333,68 @@ describe('rule engine', () => {
     expect(evaluateCondition(c('notIn', ['a', 1]), { x: 'b' })).toBe(true);
     expect(evaluateCondition(c('notIn', ['a', 1]), { x: ['a', 1] })).toBe(false);
     expect(evaluateCondition(c('eq', 2, 'length'), { x: [1, 2] })).toBe(true);
+  });
+});
+
+describe('P1-6: the built-in rule engine runs directly', () => {
+  /** A rulebook whose hold fires all 16 `when` conditions and the threshold: 17 hits before the cap. */
+  const wide = (() => {
+    const when = Array.from({ length: 16 }, (_, i) => ({ id: `w.${i}`, arg: '/q', op: 'exists' as const }));
+    const denyIf = Array.from({ length: 16 }, (_, i) => ({ id: `d.${i}`, arg: '/n', op: 'gt' as const, value: i }));
+    const tools: ToolDefinition[] = [{ name: 'many', inputSchema: { type: 'object', properties: { q: s, n: { type: 'integer' } } } }];
+    const book: Rulebook = {
+      version: 1, tools: { many: { needsPlan: false, effect: 'many', hold: { approvalThreshold: 0, approverRole: 'owner', when }, denyIf } },
+      planApproverRole: 'lead', planCaps: {},
+    };
+    return createRuleEngine(normaliseRulebook(book, { tools, roles: ROLES, mode: 'enforce', keys: true, warn: () => undefined }));
+  })();
+
+  it('gives exactly what runEngine makes of it, capped at 16 rules, every hit frozen', async () => {
+    const cases: [RiskEngine & { evaluateCall(ctx: CallContext): Decision }, CallContext][] = [
+      [engine, call('free', {})],
+      [engine, call('unknown', {})],
+      [engine, call('delete_rows', { table: 'users' })],
+      [engine, call('delete_rows', { table: ' PG_class', limit: 1, where: 'x' })],
+      [engine, call('delete_rows', { table: 'users', limit: 1001 })],
+      [engine, call('send_email', { to: ['a@example.com', 'b@else.org'] })],
+      [engine, call('ping', {})],
+      [wide, call('many', { q: 'x' })],
+      [wide, call('many', { q: 'x', n: 99 })],
+    ];
+    for (const [rules, ctx] of cases) {
+      const direct = runRuleEngine(rules, ctx);
+      expect(direct).toEqual(await runEngine(rules, ctx));
+      expect(direct.rulesFired.length).toBeLessThanOrEqual(16);
+      expect(direct.rulesFired.every((hit) => Object.isFrozen(hit))).toBe(true);
+    }
+    const held = runRuleEngine(wide, call('many', { q: 'x' }));
+    expect(held.outcome).toBe('hold');
+    expect(held.rulesFired.map((hit) => hit.id)).toEqual(Array.from({ length: 16 }, (_, i) => `w.${i}`));
+    expect(runRuleEngine(wide, call('many', { q: 'x', n: 99 })).rulesFired).toHaveLength(16);
+  });
+
+  it('a throw still fails closed, as runEngine fails it', async () => {
+    const broken = { ...RULE_ENGINE, evaluateCall: (): Decision => { throw new Error('rule engine broke'); } };
+    const ctx = call('free', {});
+    expect(runRuleEngine(broken, ctx)).toEqual(await runEngine(broken, ctx));
+    expect(runRuleEngine(broken, ctx)).toMatchObject({ outcome: 'deny', rulesFired: [{ id: 'engine.error', severity: 'critical' }] });
+    expect(runRuleEngine(broken, ctx, { failClosed: 'hold', approverRole: 'owner' })).toMatchObject({
+      outcome: 'hold', hold: { reason: 'engine_unavailable', approverRole: 'owner' },
+    });
+  });
+
+  it('in the pipeline, a configured engine keeps its timer and its output check after the rule engine', async () => {
+    const pipelineFor = (configured: RiskEngine) =>
+      createPipeline({
+        schemas: new Map([['free', {}]]), isVisible: () => true, rulebook: rb, policyHash: POLICY, riskEngine: configured,
+        engineOptions: { timeoutMs: 5 }, dispatch: async () => ({ content: [] }),
+      });
+    const run = (configured: RiskEngine) =>
+      pipelineFor(configured)({ decisionId: 'dec_1', principal: PRINCIPAL, role: 'owner', tool: 'free', args: {}, now: 0, signal: new AbortController().signal });
+    expect(await run(stub(() => new Promise<Decision>(() => undefined)))).toMatchObject({ stage: 7, rulesFired: ['engine.timeout'] });
+    expect(await run(stub(() => ({ outcome: 'maybe' }) as unknown as Decision))).toMatchObject({ stage: 7, rulesFired: ['engine.error'] });
+    expect(await run(stub(() => ok({ rulesFired: [{ id: 'x'.repeat(65) }] })))).toMatchObject({ stage: 7, rulesFired: ['engine.error'] });
+    expect(await run(stub(() => ok({})))).toMatchObject({ stage: 9, outcome: 'allow' });
   });
 });
 

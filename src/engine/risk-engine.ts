@@ -248,6 +248,28 @@ function failed(ctx: CallContext | PlanContext, engine: RiskEngine, id: string, 
 }
 
 /**
+ * Run MCPack's own rule engine on a call (P1-6). It never waits and its
+ * decisions are well-formed by construction (`createRuleEngine`), so it runs
+ * directly, without the timer, the race and the output check of
+ * {@link runEngine}; a throw still fails closed the same way. Only for the
+ * engine `createRuleEngine` builds: a configured `RiskEngine` always runs
+ * through {@link runEngine}, with every guard. Never throws.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function runRuleEngine(
+  engine: RiskEngine & { evaluateCall(ctx: CallContext, signal?: AbortSignal): Decision },
+  ctx: CallContext,
+  options: RunEngineOptions = {},
+): Decision {
+  try {
+    return engine.evaluateCall(ctx);
+  } catch {
+    return failed(ctx, engine, 'engine.error', options);
+  }
+}
+
+/**
  * Run an engine on a call (`evaluateCall`) or a plan (`evaluatePlan`; an
  * engine without one allows), failing closed. Never throws.
  *

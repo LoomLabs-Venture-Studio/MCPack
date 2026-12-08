@@ -45,7 +45,7 @@ import type { Principal } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
-import { runEngine } from '../engine/risk-engine.js';
+import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
 import { forwardTarget, MISSING, readMeasure, resolvePointer, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
@@ -643,7 +643,9 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
             now,
           });
           for (const engine of engines) {
-            const decision = await runEngine(engine, ctx, engineOptions);
+            // P1-6: the built-in rule engine runs directly; a configured RiskEngine keeps every guard.
+            const decision =
+              engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
             for (const hit of decision.rulesFired) fired.push(hit.id);
             if (decision.outcome === 'deny') return refuse(7, fired);
             if (decision.outcome === 'hold') held ??= decision;
