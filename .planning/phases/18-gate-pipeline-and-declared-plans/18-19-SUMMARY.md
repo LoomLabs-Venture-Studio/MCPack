@@ -1,7 +1,7 @@
 ---
 phase: 18-gate-pipeline-and-declared-plans
 plan: 19
-status: blocked-at-checkpoint
+status: complete (board checkpoint resolved 2026-12-08: ADR-002 decision 6)
 requirements: [REQ-v2-latency-cpu-ci]
 ---
 

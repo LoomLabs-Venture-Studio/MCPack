@@ -56,7 +56,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] R1-C: held-back R1-A changes and the follow-ups both batches reported (merged 2026-12-08).
 - [x] Performance plan P1 merged 2026-12-08 (fixes the quota.contention refusals; 18-P1-SUMMARY.md).
 - [x] Full board-method latency re-run after P1 (2026-12-08): passes the board's limits of the same day (ADR-002 decision 6: no plan 1 / 2 ms, plan 1.5 / 20 ms on the board machine; CI runner ceilings 50 / 150 ms).
-- [ ] Harness and CI apply those limits (both variants blocking; CI ceilings).
+- [x] Harness and CI apply those limits (both variants blocking; CI ceilings), merged 2026-12-08.
 - [ ] Approvals path: 18-11 to 18-18.
 - [ ] 18-20 real-client run (board-operated); 18-21 close-out.
 **Carried forward:**
