@@ -65,6 +65,8 @@ afterAll(() => {
 
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
 const savedEnv = new Map<string, string | undefined>();
+/** Every upstream log of this test: each upstream that started must be gone once its test's cleanups ran. */
+const upstreamLogs: string[] = [];
 
 /** Set (or, with `undefined`, delete) one variable of this process's env until the test ends. */
 function setEnv(name: string, value: string | undefined): void {
@@ -81,6 +83,10 @@ afterEach(async () => {
   }
   savedEnv.clear();
   vi.restoreAllMocks();
+  // destroy() stops an upstream in the background: no upstream may outlive its test.
+  for (const log of upstreamLogs.splice(0)) {
+    for (const event of events(log)) if (event.event === 'start') await expectGone(event.pid!);
+  }
 });
 
 interface Upstream {
@@ -91,6 +97,7 @@ interface Upstream {
 /** An upstream entry running the fixture, logging to its own file. */
 function upstream(opts: { mode?: string; failFirst?: string; env?: string[]; id?: string } = {}): Upstream {
   const log = join(dir, `${randomBytes(6).toString('hex')}.log`);
+  upstreamLogs.push(log);
   const args = [FIXTURE, `--log=${log}`];
   if (opts.mode !== undefined) args.push(`--mode=${opts.mode}`);
   if (opts.failFirst !== undefined) args.push(`--fail-first=${opts.failFirst}`);
@@ -214,6 +221,7 @@ describe('PX-1: one stdio upstream works end to end', () => {
 
   it('PX-1: a real SDK 2.x stdio server works as the upstream', async () => {
     const log = join(dir, 'sdk.log');
+    upstreamLogs.push(log);
     const surface = await proxy({
       allowAll: true,
       upstreams: [{ id: 'sdk', transport: 'stdio', command: process.execPath, args: [SDK_FIXTURE, `--log=${log}`] }],
@@ -909,22 +917,31 @@ describe('UpstreamStdioTransport', () => {
     expect(seen.closes).toBe(1);
   }, SPAWN_TIMEOUT);
 
-  it('when another process still holds the child\'s output after it exits, onclose comes after the grace (short: the subject is the grace)', async () => {
+  it('when another process still holds the child\'s output after it exits, onclose comes after the grace (short: the subject is the grace); the test then kills that process', async () => {
+    // The grandchild's PID goes to a file in this test's temp dir before the child exits, so the
+    // test can always find it; a cleanup registered before anything starts kills it if the test fails.
+    const pidFile = join(dir, `grandchild-${randomBytes(6).toString('hex')}.pid`);
+    const grandchildOf = (): number | undefined => (existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : undefined);
+    cleanups.push(async () => {
+      const pid = grandchildOf();
+      if (pid === undefined) return;
+      if (alive(pid)) process.kill(pid, 'SIGKILL');
+      await expectGone(pid);
+    });
     const transport = node(
       `const g = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: ['ignore', 'inherit', 'ignore'] });
-       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'grandchild', params: { pid: g.pid } }) + '\\n', () => process.exit(0));`,
+       require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(g.pid));
+       process.exit(0);`,
       { closeGraceMs: 200 },
     );
     const seen = watch(transport);
     await transport.start();
-    await vi.waitFor(() => expect(seen.messages).toHaveLength(1), { timeout: 20_000 });
-    const grandchild = (seen.messages[0] as unknown as { params: { pid: number } }).params.pid;
-    cleanups.push(async () => {
-      if (alive(grandchild)) process.kill(grandchild, 'SIGKILL');
-      await expectGone(grandchild);
-    });
     await vi.waitFor(() => expect(seen.closes).toBe(1), { timeout: 20_000 });
+    const grandchild = grandchildOf()!;
+    // It still held the child's output when the transport gave up waiting for it.
     expect(alive(grandchild)).toBe(true);
+    process.kill(grandchild, 'SIGKILL');
+    await expectGone(grandchild);
   }, SPAWN_TIMEOUT);
 
   it('SIGTERM stops a child that ignores the end of its stdin (short grace: the subject is the escalation)', async () => {
