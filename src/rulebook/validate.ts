@@ -564,9 +564,15 @@ function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinit
       fail(dpath, "is not allowed on a tool with sideEffects: 'none'; its failures never become dead letters.");
     }
     const d = readObject(r.deadLetter, dpath, ['role', 'overrideRole', 'retentionDays']);
+    const role = readRole(d.role, `${dpath}.role`, ctx);
+    const overrideRole = d.overrideRole === undefined ? undefined : readRole(d.overrideRole, `${dpath}.overrideRole`, ctx);
+    // Overrides happen under a dedicated override role (ADR-003 board decision 15): never the dead-letter role itself.
+    if (overrideRole === role) {
+      fail(`${dpath}.overrideRole`, `is ${q(role)}, the same role as deadLetter.role; overrides need a dedicated role (ADR-003 decision 15).`);
+    }
     deadLetter = rec({
-      role: readRole(d.role, `${dpath}.role`, ctx),
-      overrideRole: d.overrideRole === undefined ? undefined : readRole(d.overrideRole, `${dpath}.overrideRole`, ctx),
+      role,
+      overrideRole,
       retentionDays: d.retentionDays === undefined ? undefined : readInt(d.retentionDays, `${dpath}.retentionDays`, 1),
     });
   }
