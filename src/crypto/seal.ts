@@ -96,7 +96,8 @@ const MINT: unique symbol = Symbol('mcpack-seal-block');
 /**
  * Seal numbers reserved under one key. `seal` takes one per call. Only a
  * {@link SealCounter} makes one (its constructor refuses everyone else), and
- * {@link seal} refuses any other object, so accounting can't be bypassed.
+ * {@link seal} refuses any other object, so every seal goes through the
+ * accounting.
  *
  * @since v2.0 (Phase 18)
  */
