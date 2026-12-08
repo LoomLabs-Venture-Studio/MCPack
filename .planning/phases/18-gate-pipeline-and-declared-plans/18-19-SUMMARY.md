@@ -77,3 +77,12 @@ None.
 **After:**
 - Local LC-3 HL was 4.47, 4.28 and 4.25 ms. Pinned to 4 CPUs it was 4.32 ms; pinned to 2 CPUs, 4.20 ms.
 - Cost: the N=32 stub calls now run one after another. That adds about 4 s to each N=32 Gp′ run, and LC-3 takes about 75 s locally instead of about 51 s.
+
+## Change after the board decision (2026-12-08): limits profiles, both variants block
+
+**What changed** (ADR-002 decision 6, D-18-47, D-18-48; limits only):
+- **`--limits board|ci`** in gated mode picks one of two constant tables in `latency-gated.ts`. `BOARD_LIMITS`, the default, holds the judged limits: G0′ 1 / 2 ms and Gp′ 1.5 / 20 ms at N=1 / 32. `CI_LIMITS` holds the runners' ceilings: G0′ 50 ms and Gp′ 150 ms at both N.
+- **Both variants block.** `judgeGated` judges Gp′ − B1′ and G0′ − B1′, each against its own limit, and a FAIL of either exits 1. Before, only Gp′ set the exit code. The stdout lines and the JSON name the profile and every limit, and mark both variants "blocking". A quick run whose CI can't be bounded is still not judged.
+- **CI:** the `latency` job runs `--gated --reps 15 --limits ci`, so it fails only past the ceilings. This resolves deviation 5.
+- **Tests:** LC-3 passes `--limits board` explicitly. LC-4 is new: one test checks that both tables hold exactly the board's numbers, and one checks that a G0′ failure alone makes the exit code 1.
+- **Unchanged:** the workload, variants, repetitions, statistic and judged code paths. The default mode (`npm run latency`) keeps its own 1 / 2 ms line 1 constants.

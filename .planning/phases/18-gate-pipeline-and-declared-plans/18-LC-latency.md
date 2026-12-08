@@ -1,6 +1,6 @@
 # Phase 18: latency CI, ungated and plan-gated (LC, plan 18-19)
 
-**Status: PASS under the board's decision of 2026-12-08 (ADR-002 decision 6): the second run, after P1, passes the plan-call limit (1.5 / 20 ms) and the no-plan limit (1 / 2 ms). The first run failed the original 1 / 2 ms on the gated workload. Repetitions and method are unchanged.**
+**Status: PASS under the board's decision of 2026-12-08 (ADR-002 decision 6): the second run, after P1, passes the plan-call limit (1.5 / 20 ms) and the no-plan limit (1 / 2 ms). The first run failed the original 1 / 2 ms on the gated workload. Repetitions and method are unchanged. Both variants now block: the harness judges these limits as its `board` profile (`--limits board`, the default), and the CI job runs `--limits ci`, which blocks only past the runners' ceilings (50 ms without a plan, 150 ms with one).**
 
 **First full run:** 2026-12-08, 03:39:05–03:56:00 UTC, full length (`quick: false`), 90 runs, every run on protocol `2026-07-28`.
 **Harness:** `npx tsx test/harness/latency-v2.ts --gated --reps 15` (gated mode writes no report file; the numbers below are copied from its stdout).
@@ -12,9 +12,13 @@
 - **Order.** Per repetition and N: B1′, G0′, Gp′ on even repetitions, the reverse on odd ones.
 - **Repetitions and load.** 15 repetitions at L1, N = 1 and 32. Each run is 2,000 warm-up and 20,000 measured calls.
 - **Statistic.** Paired differences of run p99 against B1′, the Hodges–Lehmann estimate, and an exact Wilcoxon 95% CI (T = 25). PASS only if the CI's upper bound is within the limit.
+- **Limits (ADR-002 decision 6, `--limits`).** G0′ and Gp′ both block, each against its own limit; a FAIL of either exits 1.
+  - `board` (the default; the judged limits, on the board's machine): G0′ 1 ms at N=1 and 2 ms at N=32; Gp′ 1.5 ms at N=1 and 20 ms at N=32.
+  - `ci` (the CI `latency` job; ceilings on GitHub's runners): G0′ 50 ms and Gp′ 150 ms, at both N.
+  - The two runs below predate the profiles: they were judged against ADR-002 line 1 (1 / 2 ms) for both variants, with only Gp′ blocking.
 - **Variants:**
   - **B1′:** bare SDK 2.x.
-  - **G0′ (W1, ungated):** as in 17-LT.
+  - **G0′ (W1, ungated, blocking):** as in 17-LT.
   - **Gp′ (Wg, plan-gated, blocking):**
     - G0′'s edge, identity and corpus, with an enforce-mode rulebook in which `bench_noop` needs a plan.
     - The rule for `bench_noop` has a measure, a target, a hold threshold, a denyIf condition and a rolling cap.
