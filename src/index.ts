@@ -100,6 +100,8 @@ export { verifyHoldWebhook } from './events/verify.js';
 export type { HoldWebhookHeaders, HoldWebhookRejection, VerifyHoldWebhookOptions, VerifyHoldWebhookResult } from './events/verify.js';
 export type { HoldEventSubscriber } from './events/delivery.js';
 export type { HoldEvent, HoldEventType } from './state/store.js';
+// Phase 18 — hold-event delivery in a served deployment (18-15; ADR-004 decision 11)
+export type { HoldEventsConfig, HoldEventWebhookConfig } from './types.js';
 
 // Phase 17 — identity configuration (17-05, 17-12)
 export type { IdentityConfig, TrustedIssuerConfig, StaticPrincipalConfig } from './identity/config.js';
