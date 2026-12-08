@@ -751,6 +751,21 @@ describe('rulebook: review round 1 (R1-A)', () => {
     expect(load(rb).rb.tools.push!.handlerTimeoutMs).toBe(2_147_483_647);
   });
 
+  it('R1-A-2: anyOf / oneOf argument types resolve to a type set, so a condition must fit it (D-18-40)', () => {
+    const nullable = (where: unknown) => TOOLS.map((t) => (t.name === 'delete_rows' ? { ...t, inputSchema: obj({ table: str(), limit: { type: 'integer', minimum: 0 }, where }, ['table', 'limit']) } : t));
+    const optional = nullable({ anyOf: [str(), { type: 'null' }] });
+    // The draft's delete_rows conditions fit a string-or-null where.
+    expect(() => load(EXAMPLE, { tools: optional })).not.toThrow();
+    expect(() => load(EXAMPLE, { tools: nullable({ oneOf: [str(), { type: 'null' }] }) })).not.toThrow();
+    const gt = clone();
+    gt.tools.delete_rows.hold.when[1] = { id: 'rows.big_where', arg: '/where', op: 'gt', value: 3 };
+    for (const where of [{ anyOf: [str(), { type: 'null' }] }, { oneOf: [{ type: ['string', 'null'] }, { type: 'boolean' }] }]) {
+      expect(() => load(gt, { tools: nullable(where) })).toThrow('is a number, but /where is not a number here');
+    }
+    // A branch without a type leaves the set unknown, as before: any value is accepted, and the condition fails closed at run time.
+    expect(() => load(gt, { tools: nullable({ anyOf: [str(), {}] }) })).not.toThrow();
+  });
+
   it('R1-A-1: a measure is a non-negative safe integer; validation warns when the schema allows a negative one', () => {
     const { rb, warnings } = load();
     const del = rb.tools.delete_rows!;

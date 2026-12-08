@@ -181,11 +181,24 @@ function rec<T>(entries: Record<string, unknown>): T {
 
 // ─── Schemas ────────────────────────────────────────────────────────────────────
 
-function schemaTypes(node: SchemaNode | undefined): readonly string[] | undefined {
+/**
+ * The JSON types a schema node allows: its `type`, or for `anyOf`/`oneOf` the
+ * union of every branch's types (D-18-40). Undefined when unknown (no type,
+ * or a branch without one).
+ */
+function schemaTypes(node: SchemaNode | undefined, depth = 0): readonly string[] | undefined {
   const type = node?.type;
   if (typeof type === 'string') return [type];
   if (Array.isArray(type)) return type.filter((t): t is string => typeof t === 'string');
-  return undefined;
+  const branches = node?.anyOf ?? node?.oneOf;
+  if (!Array.isArray(branches) || branches.length === 0 || depth >= 64) return undefined;
+  const union = new Set<string>();
+  for (const branch of branches) {
+    const types = isPlainObject(branch) ? schemaTypes(branch, depth + 1) : undefined;
+    if (types === undefined) return undefined;
+    for (const t of types) union.add(t);
+  }
+  return [...union];
 }
 
 function hasType(node: SchemaNode | undefined, ...wanted: string[]): boolean | undefined {

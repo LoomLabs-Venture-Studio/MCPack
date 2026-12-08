@@ -268,24 +268,47 @@ export function targetPointers(target: NormalisedTarget | undefined): readonly s
   return Array.isArray(target.arg) ? (target.arg as readonly string[]) : [target.arg as string];
 }
 
-/** One scalar against one operator. */
-function testScalar(condition: NormalisedCondition, value: unknown): boolean {
+/**
+ * Whether a scalar has the type its operator compares: a number for `gt` and
+ * `lt`, a string for `matches` and `notMatches`, the type of the value (or of
+ * one of the listed values) for `eq`, `in` and `notIn`.
+ */
+function typeFits(condition: NormalisedCondition, value: unknown): boolean {
   const expected = condition.value;
   switch (condition.op) {
     case 'gt':
-      return typeof value === 'number' && value > (expected as number);
     case 'lt':
-      return typeof value === 'number' && value < (expected as number);
-    case 'eq':
-      return isPrimitive(value) && value === expected;
-    case 'in':
-      return isPrimitive(value) && (expected as readonly unknown[]).includes(value);
-    case 'notIn':
-      return isPrimitive(value) && !(expected as readonly unknown[]).includes(value);
+      return typeof value === 'number';
     case 'matches':
-      return typeof value === 'string' && compileRegex(expected as string).test(value);
     case 'notMatches':
-      return typeof value === 'string' && !compileRegex(expected as string).test(value);
+      return typeof value === 'string';
+    case 'eq':
+      return isPrimitive(value) && typeof value === typeof expected;
+    default:
+      // in, notIn (exists and notExists are decided before any scalar is tested).
+      return isPrimitive(value) && (expected as readonly unknown[]).some((item) => typeof item === typeof value);
+  }
+}
+
+/** One scalar against one operator. A scalar of the wrong type matches (D-18-40). */
+function testScalar(condition: NormalisedCondition, value: unknown): boolean {
+  if (!typeFits(condition, value)) return true;
+  const expected = condition.value;
+  switch (condition.op) {
+    case 'gt':
+      return (value as number) > (expected as number);
+    case 'lt':
+      return (value as number) < (expected as number);
+    case 'eq':
+      return value === expected;
+    case 'in':
+      return (expected as readonly unknown[]).includes(value);
+    case 'notIn':
+      return !(expected as readonly unknown[]).includes(value);
+    case 'matches':
+      return compileRegex(expected as string).test(value as string);
+    case 'notMatches':
+      return !compileRegex(expected as string).test(value as string);
     /* v8 ignore next 2 -- exists/notExists are decided before this switch */
     default:
       return false;
@@ -297,15 +320,20 @@ function isPrimitive(value: unknown): value is string | number | boolean {
 }
 
 /**
- * Evaluate one condition against the arguments (D-18-25, D-18-32, D-18-34):
+ * Evaluate one condition against the arguments (D-18-25, D-18-32, D-18-34,
+ * D-18-40). Every condition is a deny or hold condition, so it fails closed:
  *
- * - a missing pointer makes every operator false except `exists` (false) and
- *   `notExists` (true);
+ * - a missing pointer, or `null`, is absent: every operator is false except
+ *   `exists` (false) and `notExists` (true);
+ * - an operand of the wrong type for the operator (a number for `matches`, a
+ *   string for `gt`, an object for `eq`, no length or bytes for a size)
+ *   matches, so it denies or holds and never silently passes;
  * - an argument that is (part of) the tool's target is seen in its canonical
  *   form (the target's steps, before any capture), and any condition may add
  *   its own `canonicalise`;
  * - with `of: 'value'` on an array, the condition holds if ANY element
- *   matches; `of: 'length'`/`'bytes'` compare a size.
+ *   matches, and an empty array matches; `of: 'length'`/`'bytes'` compare a
+ *   size.
  *
  * @since v2.0 (Phase 18)
  */
@@ -315,9 +343,10 @@ export function evaluateCondition(
   target?: NormalisedTarget,
 ): boolean {
   const raw = resolvePointer(args, condition.arg);
-  if (condition.op === 'exists') return raw !== MISSING;
-  if (condition.op === 'notExists') return raw === MISSING;
-  if (raw === MISSING) return false;
+  const absent = raw === MISSING || raw === null;
+  if (condition.op === 'exists') return !absent;
+  if (condition.op === 'notExists') return absent;
+  if (absent) return false;
   const steps = targetPointers(target).includes(condition.arg)
     ? [...target!.canonicalise, ...condition.canonicalise]
     : condition.canonicalise;
@@ -326,8 +355,8 @@ export function evaluateCondition(
   const value = Array.isArray(raw) ? raw.map(canon) : canon(raw);
   if (condition.of !== 'value') {
     const size = sizeOf(value, condition.of);
-    return size !== undefined && testScalar(condition, size);
+    return size === undefined || testScalar(condition, size);
   }
-  if (Array.isArray(value)) return value.some((element) => testScalar(condition, element));
+  if (Array.isArray(value)) return value.length === 0 || value.some((element) => testScalar(condition, element));
   return testScalar(condition, value);
 }

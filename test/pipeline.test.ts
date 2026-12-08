@@ -350,4 +350,18 @@ describe('review round 1 (R1-A): stages', () => {
     // Zero is a measure like any other.
     expect((await f.call(PERSON, 'credit', { account: 'acct_y', amount: 0 })).outcome).toBe('allow');
   });
+
+  it('R1-A-2: where null, [], 0 or {} no longer runs a delete without approval (review PoC, D-18-40)', async () => {
+    const f = r1();
+    const plan = await f.declare(PERSON, { goal: 'g', tools: ['delete_rows'] });
+    const handle = plan.plan_handle as string;
+    for (const where of [undefined, '', '  ', null, [], 0, {}]) {
+      const args: Record<string, unknown> = { table: 'users', limit: 5, plan_handle: handle };
+      if (where !== undefined) args.where = where;
+      const r = await f.call(PERSON, 'delete_rows', args);
+      expect([JSON.stringify(where), r.outcome]).not.toEqual([JSON.stringify(where), 'allow']);
+    }
+    expect(f.upstream.effects).toEqual([]);
+    expect((await f.call(PERSON, 'delete_rows', { table: 'users', limit: 5, where: 'id=1', plan_handle: handle })).outcome).toBe('allow');
+  });
 });

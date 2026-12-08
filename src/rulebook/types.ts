@@ -31,6 +31,8 @@ export type ConditionOp = 'gt' | 'lt' | 'eq' | 'in' | 'notIn' | 'matches' | 'not
  * Shared by denyIf and hold.when. On an array pointer with of:'value', the condition holds if ANY element matches.
  * An argument that is (part of) the tool's target is seen in its CANONICAL form (D-18-32).
  * A missing pointer makes every operator false except 'exists' (false) and 'notExists' (true) (D-18-34).
+ * Conditions fail closed (D-18-40): `null` counts as missing; an operand of the wrong type for the operator
+ * matches; any-element matching over an empty array matches.
  *
  * @since v2.0 (Phase 18)
  */

@@ -242,42 +242,42 @@ describe('rule engine', () => {
     expect(d('send_email', { to: Array.from({ length: 501 }, () => 'a@example.com') }).rulesFired[0]!.id).toBe('email.too_many');
   });
 
-  it('RE-6: Condition table — boolean eq, notIn, notMatches, exists, notExists, of:length, any-element on arrays', () => {
+  it('RE-6: Condition table — boolean eq, notIn, notMatches, exists, notExists, of:length, any-element on arrays; wrong types match (D-18-40)', () => {
     const c = (op: NormalisedCondition['op'], arg: string, value?: NormalisedCondition['value'], of: NormalisedCondition['of'] = 'value'): NormalisedCondition =>
       ({ id: 'c', arg, of, op, value, canonicalise: [] }) as NormalisedCondition;
     const args = { urgent: true, n: 5, s: 'hello', to: ['a@example.com', 'b@else.org'], o: { k: 1 }, empty: [] };
     const table: Array<[NormalisedCondition, boolean]> = [
       [c('eq', '/urgent', true), true],
       [c('eq', '/urgent', false), false],
-      [c('eq', '/urgent', 'true'), false],
+      [c('eq', '/urgent', 'true'), true], // a wrong type matches (D-18-40)
       [c('eq', '/n', 5), true],
       [c('gt', '/n', 4), true],
       [c('gt', '/n', 5), false],
       [c('lt', '/n', 6), true],
-      [c('lt', '/s', 6), false],
+      [c('lt', '/s', 6), true], // a wrong type matches
       [c('in', '/s', ['hello', 'x']), true],
       [c('in', '/s', ['x']), false],
       [c('notIn', '/s', ['x']), true],
       [c('notIn', '/s', ['hello']), false],
-      [c('notIn', '/o', ['x']), false],
+      [c('notIn', '/o', ['x']), true], // a wrong type matches
       [c('matches', '/s', '^h'), true],
-      [c('matches', '/n', '5'), false],
+      [c('matches', '/n', '5'), true], // a wrong type matches
       [c('notMatches', '/s', '^x'), true],
       [c('notMatches', '/s', '^h'), false],
-      [c('notMatches', '/n', '^x'), false],
+      [c('notMatches', '/n', '^x'), true], // a wrong type matches
       [c('exists', '/o/k'), true],
       [c('notExists', '/o/k'), false],
       [c('gt', '/s', 4, 'length'), true],
       [c('eq', '/to', 2, 'length'), true],
-      [c('gt', '/n', 0, 'length'), false],
+      [c('gt', '/n', 0, 'length'), true], // a number has no length: a wrong type matches
       [c('eq', '/s', 5, 'bytes'), true],
-      [c('eq', '/to', 2, 'bytes'), false],
+      [c('eq', '/to', 2, 'bytes'), true], // an array has no bytes: a wrong type matches
       // Any element of an array matches.
       [c('notMatches', '/to', '@example\\.com$'), true],
       [c('matches', '/to', '@example\\.com$'), true],
       [c('eq', '/to', 'b@else.org'), true],
       [c('eq', '/to', 'z@z.z'), false],
-      [c('matches', '/empty', '.'), false],
+      [c('matches', '/empty', '.'), true], // any element of an empty array matches (D-18-40)
       [c('exists', '/empty'), true],
       [c('eq', '/to/1', 'b@else.org'), true],
     ];
@@ -297,6 +297,33 @@ describe('rule engine', () => {
     expect(omitted).toMatchObject({ outcome: 'hold', rulesFired: [{ id: 'rows.no_where', severity: 'high' }] });
     const given = engine.evaluateCall(call('delete_rows', { table: 'users', limit: 1, where: 'id=1' }), new AbortController().signal) as Decision;
     expect(given.outcome).toBe('allow');
+  });
+
+  it('R1-A-2: conditions fail closed — null is absent, a wrong type matches, an empty array matches (D-18-40)', () => {
+    const c = (op: NormalisedCondition['op'], value?: NormalisedCondition['value'], of: NormalisedCondition['of'] = 'value'): NormalisedCondition =>
+      ({ id: 'c', arg: '/x', of, op, value, canonicalise: [] }) as NormalisedCondition;
+    // null counts as absent.
+    expect(evaluateCondition(c('notExists'), { x: null })).toBe(true);
+    expect(evaluateCondition(c('exists'), { x: null })).toBe(false);
+    expect(evaluateCondition(c('matches', '^\\s*$'), { x: null })).toBe(false);
+    // An operand of the wrong type matches, for every operator and size.
+    const wrong: Array<[NormalisedCondition, unknown]> = [
+      [c('matches', '^\\s*$'), 0], [c('matches', 'x'), {}], [c('notMatches', 'x'), true], [c('gt', 5), '9'], [c('lt', 5), {}],
+      [c('eq', 'prod'), 1], [c('eq', true), 'true'], [c('eq', 3), '3'], [c('in', ['a', 'b']), 1], [c('notIn', ['a']), false],
+      [c('in', [1, 2]), '1'], [c('gt', 1, 'length'), 5], [c('gt', 1, 'length'), {}], [c('eq', 0, 'bytes'), ['x']], [c('lt', 9, 'bytes'), 3],
+      [c('matches', 'x'), [['nested']]], [c('notIn', ['a']), ['a', {}]],
+    ];
+    for (const [cond, x] of wrong) expect([cond.op, cond.of, x, evaluateCondition(cond, { x })]).toEqual([cond.op, cond.of, x, true]);
+    // Any-element matching over an empty array matches.
+    for (const cond of [c('matches', '^\\s*$'), c('notMatches', 'x'), c('eq', 'a'), c('in', ['a']), c('notIn', ['a']), c('gt', 0)]) {
+      expect([cond.op, evaluateCondition(cond, { x: [] })]).toEqual([cond.op, true]);
+    }
+    // The right type still decides on its value.
+    expect(evaluateCondition(c('matches', '^\\s*$'), { x: 'id=1' })).toBe(false);
+    expect(evaluateCondition(c('in', ['a', 1]), { x: 1 })).toBe(true);
+    expect(evaluateCondition(c('notIn', ['a', 1]), { x: 'b' })).toBe(true);
+    expect(evaluateCondition(c('notIn', ['a', 1]), { x: ['a', 1] })).toBe(false);
+    expect(evaluateCondition(c('eq', 2, 'length'), { x: [1, 2] })).toBe(true);
   });
 });
 
