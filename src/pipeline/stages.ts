@@ -68,13 +68,16 @@ export interface PlanQuery {
 
 /**
  * Plan checks 1 to 6 of ADR-003 §1: a usable plan, or one fixed hint and the
- * rule behind it (evidence only, never the wire).
+ * rule behind it (evidence only, never the wire). A failed check with
+ * `generic: true` is answered with the generic refusal instead of its hint:
+ * the plan store sets it when the exceeded limit came from a secret cap,
+ * not from the agent's request, so no answer depends on a cap (D-18-41).
  *
  * @since v2.0 (Phase 18)
  */
 export type PlanCheck =
   | { readonly ok: true; readonly plan: PlanView }
-  | { readonly ok: false; readonly hint: PlanHint; readonly rule: string };
+  | { readonly ok: false; readonly hint: PlanHint; readonly rule: string; readonly generic?: true };
 
 /** @since v2.0 (Phase 18) */
 export interface PlanLookup {
@@ -416,7 +419,9 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
             ? await plans.check({ handle: planHandle, principal, role, tool, args, measure, policyHash: policy, now })
             : { ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' };
         if (!check.ok) {
-          return { stage: 6, outcome: 'deny', rulesFired: [check.rule], result: planHint(check.hint, decisionId) };
+          // D-18-41: a cap-derived limit is never hinted at.
+          const result = check.generic === true ? genericRefusal(decisionId) : planHint(check.hint, decisionId);
+          return { stage: 6, outcome: 'deny', rulesFired: [check.rule], result };
         }
         plan = check.plan;
       }

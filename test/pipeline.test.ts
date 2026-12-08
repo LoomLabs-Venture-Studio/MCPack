@@ -16,7 +16,7 @@ import { createMCPackServer } from '../src/build.js';
 import { assertNoReservedArguments } from '../src/gate.js';
 import { NO_PLANS, NO_RULEBOOK_POLICY_HASH, createPipeline, parseLoose } from '../src/pipeline/stages.js';
 import type { PipelineHooks, PipelineOutcome, PlanLookup, StagedCall } from '../src/pipeline/stages.js';
-import { GENERIC_REFUSAL_TEXT, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
+import { GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { ToolDefinition } from '../src/types.js';
@@ -420,6 +420,18 @@ describe('review round 1 (R1-A): stages', () => {
     // With the real quotas, a target outside its pattern is refused at stage 5 without a plan.
     const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
     expect(await f.call(PERSON, 'send', { to: ['Ops'] })).toMatchObject({ stage: 5, rulesFired: ['target.pattern'] });
+  });
+
+  it('R1-A-7: a failed plan check carrying generic: true gets the generic refusal, not its hint (D-18-41 contract with R1-B-2)', async () => {
+    const hint = (generic: boolean): PlanLookup => ({
+      check: () => ({ ok: false, hint: 'over_limits', rule: 'plan.over_limits', ...(generic ? { generic: true as const } : {}) }),
+    });
+    const capDerived = await build({ plans: hint(true) }).call('delete_rows', { table: 'u', limit: 1, where: 'x', plan_handle: 'p' });
+    expect(capDerived).toMatchObject({ stage: 6, outcome: 'deny', rulesFired: ['plan.over_limits'] });
+    expect(textOf(capDerived).replace(DECISION, '')).toBe(GENERIC_REFUSAL_TEXT);
+    // A limit the agent asked for keeps its hint.
+    const requested = await build({ plans: hint(false) }).call('delete_rows', { table: 'u', limit: 1, where: 'x', plan_handle: 'p' });
+    expect(textOf(requested).replace(DECISION, '')).toBe(PLAN_HINT_TEXTS.over_limits);
   });
 
   it('R1-A-13: an empty each-target array is refused at stage 5, so it cannot pass a plan that names targets (review B PoC)', async () => {
