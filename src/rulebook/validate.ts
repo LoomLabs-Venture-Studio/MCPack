@@ -121,13 +121,17 @@ function readBoolean(value: unknown, path: string): boolean {
   return value;
 }
 
-/** A safe integer ≥ `min` (negative, non-integer and unsafe numbers are refused, rule 8). */
-function readInt(value: unknown, path: string, min = 0): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min) {
-    fail(path, `must be a safe integer of at least ${min}, but it is ${describeValue(value)}.`);
+/** A safe integer ≥ `min`, and ≤ `max` when given (negative, non-integer and unsafe numbers are refused, rule 8). */
+function readInt(value: unknown, path: string, min = 0, max?: number): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || (max !== undefined && value > max)) {
+    const range = max === undefined ? `a safe integer of at least ${min}` : `an integer from ${min} to ${max}`;
+    fail(path, `must be ${range}, but it is ${describeValue(value)}.`);
   }
   return value;
 }
+
+/** The largest delay `setTimeout` honours; above it the timer fires at once (R1-A-8). */
+export const MAX_HANDLER_TIMEOUT_MS = 2 ** 31 - 1;
 
 function readEnum<T extends string>(value: unknown, path: string, allowed: readonly T[]): T {
   if (typeof value !== 'string' || !(allowed as readonly string[]).includes(value)) {
@@ -517,7 +521,9 @@ function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinit
   }
 
   const handlerTimeoutMs =
-    r.handlerTimeoutMs === undefined ? 30_000 : readInt(r.handlerTimeoutMs, `${path}.handlerTimeoutMs`, 1);
+    r.handlerTimeoutMs === undefined
+      ? 30_000
+      : readInt(r.handlerTimeoutMs, `${path}.handlerTimeoutMs`, 1, MAX_HANDLER_TIMEOUT_MS);
 
   return rec<NormalisedToolRule>({
     needsPlan,

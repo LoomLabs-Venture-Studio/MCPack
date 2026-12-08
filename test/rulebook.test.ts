@@ -346,7 +346,7 @@ describe('rulebook: loading and normalising', () => {
     refuses((rb) => (rb.tools.delete_rows.measure.arg = '/table'), 'is not number or integer');
     refuses((rb) => (rb.tools.delete_rows.measure.arg = '/a~2'), 'not a valid JSON Pointer');
     refuses((rb) => (rb.tools.update_contact.hold.when[0].arg = '/fields/nope'), 'does not resolve');
-    refuses((rb) => (rb.tools.delete_rows.handlerTimeoutMs = 0), 'handlerTimeoutMs must be a safe integer of at least 1');
+    refuses((rb) => (rb.tools.delete_rows.handlerTimeoutMs = 0), 'handlerTimeoutMs must be an integer from 1 to 2147483647');
     refuses((rb) => (rb.rollingCaps[0].id = 'email.daily', rb.rollingCaps[1].id = 'email.daily'), 'repeats the rolling cap ID');
     refuses((rb) => (rb.rollingCaps[0].tools = []), 'must name at least one tool');
     refuses((rb) => (rb.rollingCaps[0].tools = ['send_email', 'send_email']), 'tools[1] repeats "send_email"');
@@ -737,5 +737,17 @@ describe('rulebook: startup (assemble)', () => {
 
   it('with allowAll no role is known, so a rulebook naming roles is refused', () => {
     expect(() => assemble({ allowAll: true, keys, rulebook: EXAMPLE }, input())).toThrow('which is not a role in config.roles');
+  });
+});
+
+// ─── Review round 1 (R1-A) ──────────────────────────────────────────────────────
+
+describe('rulebook: review round 1 (R1-A)', () => {
+  it('R1-A-8: handlerTimeoutMs is at most 2^31 − 1 ms (setTimeout fires at once above it)', () => {
+    refuses((rb) => (rb.tools.push.handlerTimeoutMs = 2 ** 31), 'tools["push"].handlerTimeoutMs', 'from 1 to 2147483647');
+    refuses((rb) => (rb.tools.push.handlerTimeoutMs = Number.MAX_SAFE_INTEGER), 'from 1 to 2147483647');
+    const rb = clone();
+    rb.tools.push.handlerTimeoutMs = 2 ** 31 - 1;
+    expect(load(rb).rb.tools.push!.handlerTimeoutMs).toBe(2_147_483_647);
   });
 });

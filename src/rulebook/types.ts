@@ -88,7 +88,7 @@ export interface ToolRule {
   /** 'none' = a read: an error or timeout is `failed`, never a dead letter. 'retryable' = safe to re-dispatch. Default 'once'. */
   readonly sideEffects?: 'none' | 'retryable' | 'once';
   readonly deadLetter?: { readonly role: string; readonly overrideRole?: string; readonly retentionDays?: number };
-  /** Default 30000. */
+  /** Default 30000; from 1 to 2^31 − 1 (2147483647), the most `setTimeout` honours. */
   readonly handlerTimeoutMs?: number;
 }
 
