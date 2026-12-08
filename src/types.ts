@@ -4,6 +4,8 @@ import type { GateMode, Principal, RoleMapping } from './contracts.js';
 import type { IdentityConfig } from './identity/config.js';
 import type { DeploymentKeysConfig, KeyProvider } from './keys/provider.js';
 import type { RoleMappingRule } from './identity/role-mapping.js';
+import type { Rulebook } from './rulebook/types.js';
+import type { RiskEngine } from './engine/risk-engine.js';
 
 // ─── Public Types ───────────────────────────────────────────────────────────
 
@@ -76,6 +78,24 @@ export interface MCPackConfig {
    * @since v2.0 (Phase 18)
    */
   keys?: DeploymentKeysConfig | KeyProvider;
+  /**
+   * Per tool: what needs a plan, what is held, who approves and what limits
+   * apply (`18-RULEBOOK-DRAFT.md`). Validated at startup against the tools and
+   * roles; a refusal names the path. In enforce mode every tool needs an entry
+   * (`{ needsPlan: false }` for a harmless one) and `keys` must be set.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  rulebook?: Rulebook;
+  /**
+   * A pluggable risk engine, consulted after the hard rules and plan checks
+   * (ADR-004 decision 3). Core fails closed when it throws or times out, and
+   * a `critical` rule never maps to allow. Default: the rule-only reference
+   * engine over `rulebook`.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  riskEngine?: RiskEngine;
   index?: IndexConfig;
   session?: SessionConfig;
   /**

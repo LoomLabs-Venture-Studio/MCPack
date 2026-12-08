@@ -1,0 +1,288 @@
+/**
+ * The RiskEngine contract (18-06 task 2; ADR-004 decision 3): runEngine fails
+ * closed (RE-1, RE-2), a critical rule never allows (RE-3), outputs are capped
+ * (RE-4); the rule-only reference engine is deterministic (RE-5) and
+ * evaluates the shared Condition operators (RE-6) and absent pointers (RE-7).
+ */
+import { describe, expect, it, vi } from 'vitest';
+import type { Principal } from '../src/contracts.js';
+import type { Digest, KeyedDigest } from '../src/crypto/digest.js';
+import { DEFAULT_ENGINE_TIMEOUT_MS, runEngine } from '../src/engine/risk-engine.js';
+import type { CallContext, Decision, PlanContext, RiskEngine } from '../src/engine/risk-engine.js';
+import { RULE_ENGINE, createRuleEngine } from '../src/engine/rule-engine.js';
+import { evaluateCondition } from '../src/rulebook/target.js';
+import type { NormalisedCondition, Rulebook } from '../src/rulebook/types.js';
+import { normaliseRulebook } from '../src/rulebook/validate.js';
+import type { ToolBackend } from '../src/backend.js';
+import { assemble } from '../src/serve.js';
+import type { ToolDefinition } from '../src/types.js';
+
+const POLICY = 'sha384:policy' as Digest;
+const PRINCIPAL: Principal = {
+  kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], budgetKey: 'b', userKey: 'u',
+};
+
+const s = { type: 'string', maxLength: 200 };
+const TOOLS: ToolDefinition[] = [
+  { name: 'free', inputSchema: { type: 'object', properties: { q: s } } },
+  {
+    name: 'delete_rows',
+    inputSchema: { type: 'object', properties: { table: s, limit: { type: 'integer' }, where: s }, required: ['table', 'limit'] },
+  },
+  {
+    name: 'send_email',
+    inputSchema: { type: 'object', properties: { to: { type: 'array', items: s }, urgent: { type: 'boolean' } }, required: ['to'] },
+  },
+  { name: 'ping', inputSchema: { type: 'object', properties: { n: { type: 'integer' } } } },
+];
+const ROLES = { owner: { tools: '*' as const }, lead: { tools: '*' as const } };
+const RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    free: { needsPlan: false },
+    delete_rows: {
+      needsPlan: true, effect: 'delete rows',
+      measure: { arg: '/limit', unit: 'rows' },
+      target: { arg: '/table', canonicalise: ['trim', 'casefold'], pattern: '^[a-z_]+$' },
+      hold: { approvalThreshold: 1_000, approverRole: 'owner',
+              when: [{ id: 'rows.no_where', arg: '/where', op: 'notExists' }] },
+      denyIf: [{ id: 'rows.system_table', arg: '/table', op: 'matches', value: '^(pg_|sys_)' }],
+    },
+    send_email: {
+      needsPlan: true, effect: 'send email',
+      measure: { arg: '/to', of: 'length', unit: 'recipients' },
+      hold: { approvalThreshold: 50, approverRole: 'lead',
+              when: [{ id: 'email.external', arg: '/to', op: 'notMatches', value: '@example\\.com$' }] },
+      denyIf: [{ id: 'email.too_many', arg: '/to', of: 'length', op: 'gt', value: 500 }],
+    },
+    ping: { needsPlan: false, effect: 'ping', hold: { approvalThreshold: 0, approverRole: 'owner' } },
+  },
+  planApproverRole: 'lead',
+  planCaps: {},
+};
+const rb = normaliseRulebook(RULEBOOK, { tools: TOOLS, roles: ROLES, mode: 'enforce', keys: true, warn: () => undefined });
+const engine = createRuleEngine(rb);
+
+function call(tool: string, args: Record<string, unknown>, extra: Partial<CallContext> = {}): CallContext {
+  return {
+    decisionId: 'dec_1', principal: PRINCIPAL, role: 'owner',
+    tool: { name: tool, sensitive: false, needsPlan: true },
+    args, canonicalArgs: JSON.stringify(args), policyHash: POLICY, mode: 'enforce', now: 0, ...extra,
+  };
+}
+const planCtx: PlanContext = {
+  decisionId: 'dec_p', principal: PRINCIPAL, role: 'owner', request: { goal: 'g', tools: ['delete_rows'] },
+  caps: {}, policyHash: POLICY, mode: 'enforce', now: 0,
+};
+const stub = (evaluateCall: RiskEngine['evaluateCall'], more: Partial<RiskEngine> = {}): RiskEngine => ({
+  name: 'stub', version: '0', evaluateCall, ...more,
+});
+const ok = (d: Partial<Decision>): Decision =>
+  ({ outcome: 'allow', decisionId: 'x', policyHash: 'sha256:x', engine: { name: 'e', version: '1' }, scores: {}, rulesFired: [], ...d }) as Decision;
+
+describe('runEngine: fail closed', () => {
+  it('RE-1: an engine that throws (sync or async) or returns malformed output → deny', async () => {
+    for (const e of [
+      stub(() => { throw new Error('boom'); }),
+      stub(async () => { throw new Error('boom'); }),
+      stub(() => null as unknown as Decision),
+      stub(() => ok({ outcome: 'maybe' as Decision['outcome'] })),
+      stub(() => ok({ rulesFired: 'x' as unknown as [] })),
+      stub(() => ok({ rulesFired: [null as unknown as { id: string }] })),
+      stub(() => ok({ rulesFired: [{ id: 'a', severity: 'extreme' as 'low' }] })),
+      stub(() => ok({ rulesFired: [{ id: 'a', detail: 3 as unknown as string }] })),
+      stub(() => ok({ scores: [] as unknown as Record<string, number> })),
+      stub(() => ok({ scores: { a: Number.NaN } })),
+    ]) {
+      const d = await runEngine(e, call('free', {}));
+      expect(d).toEqual({
+        outcome: 'deny', decisionId: 'dec_1', policyHash: POLICY, engine: { name: 'stub', version: '0' },
+        scores: {}, rulesFired: [{ id: 'engine.error', severity: 'critical' }],
+      });
+    }
+    // Configured to hold instead.
+    const held = await runEngine(stub(() => { throw new Error('x'); }), call('free', {}), { failClosed: 'hold', approverRole: 'owner' });
+    expect(held.outcome).toBe('hold');
+    expect(held.hold).toEqual({ reason: 'engine_unavailable', approverRole: 'owner' });
+    const heldNoRole = await runEngine(stub(() => { throw new Error('x'); }), call('free', {}), { failClosed: 'hold' });
+    expect(heldNoRole.hold).toEqual({ reason: 'engine_unavailable' });
+  });
+
+  it('RE-2: an engine that does not answer in time → deny, and its signal is aborted', async () => {
+    vi.useFakeTimers();
+    let signal: AbortSignal | undefined;
+    const slow = stub((_ctx, s) => { signal = s; return new Promise<Decision>(() => undefined); });
+    const pending = runEngine(slow, call('free', {}), { timeoutMs: 50 });
+    await vi.advanceTimersByTimeAsync(50);
+    const d = await pending;
+    expect(d.outcome).toBe('deny');
+    expect(d.rulesFired).toEqual([{ id: 'engine.timeout', severity: 'critical' }]);
+    expect(signal!.aborted).toBe(true);
+    const def = runEngine(slow, call('free', {}));
+    await vi.advanceTimersByTimeAsync(DEFAULT_ENGINE_TIMEOUT_MS);
+    expect((await def).outcome).toBe('deny');
+    vi.useRealTimers();
+  });
+
+  it('RE-3: a critical rule never maps to allow; core sets decisionId and policyHash', async () => {
+    const d = await runEngine(stub(() => ok({ rulesFired: [{ id: 'x.bad', severity: 'critical', detail: 'why' }] })), call('free', {}));
+    expect(d.outcome).toBe('deny');
+    expect(d.rulesFired).toEqual([{ id: 'x.bad', severity: 'critical', detail: 'why' }]);
+    expect(d.decisionId).toBe('dec_1');
+    expect(d.policyHash).toBe(POLICY);
+    const hold = await runEngine(stub(() => ok({ outcome: 'hold', rulesFired: [{ id: 'c', severity: 'critical' }], hold: { reason: 'r', approverRole: 'lead' } })), call('free', {}));
+    expect(hold.outcome).toBe('hold');
+    expect(hold.hold).toEqual({ reason: 'r', approverRole: 'lead' });
+    const bare = await runEngine(stub(() => ok({ outcome: 'hold' })), call('free', {}));
+    expect(bare.hold).toEqual({ reason: 'engine' });
+    const fine = await runEngine(stub(() => ok({ rulesFired: [{ id: 'low', severity: 'low' }] })), call('free', {}));
+    expect(fine.outcome).toBe('allow');
+  });
+
+  it('RE-4: output capped at 16 rules and 16 scores; a critical hit is never dropped; long IDs are an engine error', async () => {
+    const many = Array.from({ length: 20 }, (_, i) => ({ id: `r${i}`, severity: 'low' as const }));
+    const scores = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`s${String(i).padStart(2, '0')}`, i]));
+    const d = await runEngine(stub(() => ok({ rulesFired: many, scores })), call('free', {}));
+    expect(d.rulesFired).toHaveLength(16);
+    expect(d.rulesFired[0]!.id).toBe('r0');
+    expect(Object.keys(d.scores)).toEqual(Array.from({ length: 16 }, (_, i) => `s${String(i).padStart(2, '0')}`));
+    const tail = await runEngine(stub(() => ok({ rulesFired: [...many, { id: 'late', severity: 'critical' }] })), call('free', {}));
+    expect(tail.outcome).toBe('deny');
+    expect(tail.rulesFired).toHaveLength(16);
+    expect(tail.rulesFired[0]).toEqual({ id: 'late', severity: 'critical' });
+    for (const bad of [
+      ok({ rulesFired: [{ id: 'x'.repeat(65) }] }),
+      ok({ rulesFired: [{ id: '' }] }),
+      ok({ scores: { ['k'.repeat(65)]: 1 } }),
+    ]) {
+      expect((await runEngine(stub(() => bad), call('free', {}))).rulesFired).toEqual([{ id: 'engine.error', severity: 'critical' }]);
+    }
+    expect((await runEngine(stub(() => ok({ rulesFired: [{ id: 'é'.repeat(32) }] })), call('free', {}))).outcome).toBe('allow');
+  });
+
+  it('plans: evaluatePlan is run with the same guards; an engine without one allows', async () => {
+    expect((await runEngine(engine, planCtx)).outcome).toBe('allow');
+    const planDeny = stub(() => ok({}), { evaluatePlan: () => ok({ outcome: 'deny', rulesFired: [{ id: 'p' }] }) });
+    expect(await runEngine(planDeny, planCtx)).toMatchObject({ outcome: 'deny', decisionId: 'dec_p' });
+    const planThrow = stub(() => ok({}), { evaluatePlan: () => { throw new Error('x'); } });
+    expect((await runEngine(planThrow, planCtx)).rulesFired[0]!.id).toBe('engine.error');
+  });
+});
+
+describe('rule engine', () => {
+  it('RE-5: determinism — identical inputs give identical decisions (property test)', async () => {
+    let seed = 12345;
+    const rand = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+    const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)]!;
+    for (let i = 0; i < 300; i += 1) {
+      const tool = pick(['free', 'delete_rows', 'send_email', 'ping', 'unknown']);
+      const args: Record<string, unknown> = {};
+      if (rand() < 0.8) args.table = pick(['users', ' PG_class', 'sys_x', 'Orders']);
+      if (rand() < 0.8) args.limit = Math.floor(rand() * 3000);
+      if (rand() < 0.5) args.where = pick(['', 'id=1']);
+      if (rand() < 0.8) args.to = Array.from({ length: Math.floor(rand() * 4) }, () => pick(['a@example.com', 'b@else.org']));
+      const used = Math.floor(rand() * 2000);
+      const ctx = call(tool, args, rand() < 0.5 ? { usedInWindow: used } : { target: [{ hash: 'hmac-sha384:k:aa' as KeyedDigest, usedInWindow: used }] });
+      const a = await runEngine(engine, ctx);
+      const b = await runEngine(createRuleEngine(rb), structuredClone(ctx));
+      expect(b).toEqual(a);
+    }
+  });
+
+  it('decisions: deny, hold (conditions and thresholds), allow', () => {
+    const d = (tool: string, args: Record<string, unknown>, extra?: Partial<CallContext>) => engine.evaluateCall(call(tool, args, extra), new AbortController().signal) as Decision;
+    expect(d('free', {})).toMatchObject({ outcome: 'allow', engine: RULE_ENGINE, rulesFired: [] });
+    expect(d('unknown', {}).rulesFired).toEqual([{ id: 'rules.no_entry', severity: 'critical' }]);
+    expect(d('delete_rows', { table: 'users' }).rulesFired).toEqual([{ id: 'measure.missing', severity: 'critical' }]);
+    // denyIf sees the canonical target: ' PG_class' is a system table.
+    expect(d('delete_rows', { table: ' PG_class', limit: 1, where: 'x' })).toMatchObject({ outcome: 'deny', rulesFired: [{ id: 'rows.system_table', severity: 'critical' }] });
+    expect(d('delete_rows', { table: 'users', limit: 10, where: 'id=1' }).outcome).toBe('allow');
+    // Threshold: measure alone, or plus usage in the window (per target, the largest).
+    expect(d('delete_rows', { table: 'users', limit: 1001, where: 'x' })).toMatchObject({ outcome: 'hold', hold: { reason: 'rule', approverRole: 'owner' }, rulesFired: [{ id: 'hold.threshold' }] });
+    expect(d('delete_rows', { table: 'users', limit: 600, where: 'x' }, { target: [{ hash: 'hmac-sha384:k:a' as KeyedDigest, usedInWindow: 500 }] }).outcome).toBe('hold');
+    expect(d('delete_rows', { table: 'users', limit: 400, where: 'x' }, { target: [{ hash: 'hmac-sha384:k:a' as KeyedDigest, usedInWindow: 600 }] }).outcome).toBe('allow');
+    expect(d('delete_rows', { table: 'users', limit: 400, where: 'x' }, { target: [] , usedInWindow: 700 }).outcome).toBe('hold');
+    // A tool without a measure counts 1 per call; threshold 0 always holds.
+    expect(d('ping', {}).outcome).toBe('hold');
+    // send_email: an external recipient holds; >500 recipients is denied.
+    expect(d('send_email', { to: ['a@example.com'] }).outcome).toBe('allow');
+    expect(d('send_email', { to: ['a@example.com', 'b@else.org'] })).toMatchObject({ outcome: 'hold', hold: { approverRole: 'lead' }, rulesFired: [{ id: 'email.external', severity: 'high' }] });
+    expect(d('send_email', { to: Array.from({ length: 501 }, () => 'a@example.com') }).rulesFired[0]!.id).toBe('email.too_many');
+  });
+
+  it('RE-6: Condition table — boolean eq, notIn, notMatches, exists, notExists, of:length, any-element on arrays', () => {
+    const c = (op: NormalisedCondition['op'], arg: string, value?: NormalisedCondition['value'], of: NormalisedCondition['of'] = 'value'): NormalisedCondition =>
+      ({ id: 'c', arg, of, op, value, canonicalise: [] }) as NormalisedCondition;
+    const args = { urgent: true, n: 5, s: 'hello', to: ['a@example.com', 'b@else.org'], o: { k: 1 }, empty: [] };
+    const table: Array<[NormalisedCondition, boolean]> = [
+      [c('eq', '/urgent', true), true],
+      [c('eq', '/urgent', false), false],
+      [c('eq', '/urgent', 'true'), false],
+      [c('eq', '/n', 5), true],
+      [c('gt', '/n', 4), true],
+      [c('gt', '/n', 5), false],
+      [c('lt', '/n', 6), true],
+      [c('lt', '/s', 6), false],
+      [c('in', '/s', ['hello', 'x']), true],
+      [c('in', '/s', ['x']), false],
+      [c('notIn', '/s', ['x']), true],
+      [c('notIn', '/s', ['hello']), false],
+      [c('notIn', '/o', ['x']), false],
+      [c('matches', '/s', '^h'), true],
+      [c('matches', '/n', '5'), false],
+      [c('notMatches', '/s', '^x'), true],
+      [c('notMatches', '/s', '^h'), false],
+      [c('notMatches', '/n', '^x'), false],
+      [c('exists', '/o/k'), true],
+      [c('notExists', '/o/k'), false],
+      [c('gt', '/s', 4, 'length'), true],
+      [c('eq', '/to', 2, 'length'), true],
+      [c('gt', '/n', 0, 'length'), false],
+      [c('eq', '/s', 5, 'bytes'), true],
+      [c('eq', '/to', 2, 'bytes'), false],
+      // Any element of an array matches.
+      [c('notMatches', '/to', '@example\\.com$'), true],
+      [c('matches', '/to', '@example\\.com$'), true],
+      [c('eq', '/to', 'b@else.org'), true],
+      [c('eq', '/to', 'z@z.z'), false],
+      [c('matches', '/empty', '.'), false],
+      [c('exists', '/empty'), true],
+      [c('eq', '/to/1', 'b@else.org'), true],
+    ];
+    for (const [cond, want] of table) expect([cond.op, cond.arg, evaluateCondition(cond, args)]).toEqual([cond.op, cond.arg, want]);
+  });
+
+  it('RE-7: an absent pointer makes every op false except exists/notExists; rows.no_where holds an omitted where', () => {
+    const ops: NormalisedCondition['op'][] = ['gt', 'lt', 'eq', 'in', 'notIn', 'matches', 'notMatches', 'exists', 'notExists'];
+    const values: Record<string, NormalisedCondition['value']> = { gt: 0, lt: 0, eq: 'x', in: ['x'], notIn: ['x'], matches: '.*', notMatches: 'x' };
+    for (const op of ops) {
+      for (const of of ['value', 'length', 'bytes'] as const) {
+        const cond = { id: 'c', arg: '/missing/deep', of, op, value: values[op], canonicalise: [] } as NormalisedCondition;
+        expect([op, of, evaluateCondition(cond, { other: 1 })]).toEqual([op, of, op === 'notExists']);
+      }
+    }
+    const omitted = engine.evaluateCall(call('delete_rows', { table: 'users', limit: 1 }), new AbortController().signal) as Decision;
+    expect(omitted).toMatchObject({ outcome: 'hold', rulesFired: [{ id: 'rows.no_where', severity: 'high' }] });
+    const given = engine.evaluateCall(call('delete_rows', { table: 'users', limit: 1, where: 'id=1' }), new AbortController().signal) as Decision;
+    expect(given.outcome).toBe('allow');
+  });
+});
+
+describe('config.riskEngine', () => {
+  const backend: ToolBackend = { call: async () => ({ content: [] }) };
+  const input = { backend, toolDefinitions: TOOLS, serverInfo: { name: 're', version: '1' } };
+  it('a pluggable engine is accepted at startup; a malformed one is refused', () => {
+    const custom = stub(() => ok({}));
+    const a = assemble({ allowAll: true, riskEngine: custom }, input);
+    expect(a.riskEngine).toBe(custom);
+    a.handle.destroy();
+    const b = assemble({ allowAll: true }, input);
+    expect(b.riskEngine).toBeUndefined();
+    b.handle.destroy();
+    for (const bad of [null, {}, { name: 'x', version: '1' }, { name: 'x', version: 1, evaluateCall: () => 1 }, { ...custom, evaluatePlan: 3 }]) {
+      expect(() => assemble({ allowAll: true, riskEngine: bad as unknown as RiskEngine }, input)).toThrow(
+        'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.',
+      );
+    }
+  });
+});

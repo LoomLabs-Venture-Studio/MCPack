@@ -1,0 +1,330 @@
+/**
+ * Reading the rulebook's declarative data against a call's arguments: JSON
+ * Pointers ({@link ArgPath}), the fixed canonicalisation steps, the canonical
+ * target ({@link canonicaliseTarget}), the measure ({@link readMeasure}) and
+ * the one {@link evaluateCondition} shared by `denyIf` and `hold.when`.
+ *
+ * Pure functions with no I/O, so the same inputs always give the same answer
+ * (RE-5).
+ *
+ * @since v2.0 (Phase 18)
+ */
+import { posix } from 'node:path';
+import { canonicalise } from '../canonical.js';
+import { CANONICALISE_ORDER } from './types.js';
+import type { ArgPath, CanonicaliseStep, NormalisedCondition, NormalisedTarget, NormalisedToolRule } from './types.js';
+
+// ─── Pointers ───────────────────────────────────────────────────────────────────
+
+/**
+ * An ArgPath as an RFC 6901 pointer: a bare name `x` becomes `/x` (with `~`
+ * and `/` in the name escaped); a pointer is kept as it is.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function toPointer(path: ArgPath): string {
+  if (path.startsWith('/')) return path;
+  return `/${path.replace(/~/g, '~0').replace(/\//g, '~1')}`;
+}
+
+/**
+ * The reference tokens of a pointer, unescaped. Undefined for a pointer that
+ * is malformed (no leading `/`, or a `~` not followed by 0 or 1).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function pointerTokens(pointer: string): string[] | undefined {
+  if (!pointer.startsWith('/')) return undefined;
+  const tokens = pointer.slice(1).split('/');
+  for (const token of tokens) if (/~(?![01])/.test(token)) return undefined;
+  return tokens.map((token) => token.replace(/~1/g, '/').replace(/~0/g, '~'));
+}
+
+/** What a pointer that doesn't resolve reads as. */
+export const MISSING: unique symbol = Symbol('mcpack.missing');
+
+/**
+ * Resolve a (normalised) pointer in the arguments, own properties only; an
+ * array is indexed by a decimal token. {@link MISSING} when any step is absent.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function resolvePointer(args: unknown, pointer: string): unknown {
+  const tokens = pointerTokens(pointer);
+  if (tokens === undefined) return MISSING;
+  let node: unknown = args;
+  for (const token of tokens) {
+    if (Array.isArray(node)) {
+      if (!/^(0|[1-9][0-9]*)$/.test(token)) return MISSING;
+      const index = Number(token);
+      if (!Object.hasOwn(node, index)) return MISSING;
+      node = node[index];
+    } else if (typeof node === 'object' && node !== null) {
+      if (!Object.hasOwn(node, token)) return MISSING;
+      node = (node as Record<string, unknown>)[token];
+    } else {
+      return MISSING;
+    }
+  }
+  return node === undefined ? MISSING : node;
+}
+
+// ─── Canonicalisation ───────────────────────────────────────────────────────────
+
+const STEP_FUNCTIONS: Readonly<Record<CanonicaliseStep, (s: string) => string>> = Object.freeze({
+  trim: (s: string) => s.trim(),
+  nfkc: (s: string) => s.normalize('NFKC'),
+  // Full case folding approximated by upper then lower case ('ß' → 'ss').
+  casefold: (s: string) => s.toUpperCase().toLowerCase(),
+  digitsOnly: (s: string) => s.replace(/[^0-9]/g, ''),
+  // Strip leading zeros from every run of digits; a run of zeros keeps one.
+  stripLeadingZeros: (s: string) => s.replace(/(?<![0-9])0+(?=[0-9])/g, ''),
+  posixPath: (s: string) => {
+    const normal = posix.normalize(s);
+    return normal.length > 1 && normal.endsWith('/') ? normal.slice(0, -1) : normal;
+  },
+});
+
+/**
+ * The listed steps in the fixed order trim, nfkc, casefold, digitsOnly,
+ * stripLeadingZeros, posixPath, whatever the listed order.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function orderSteps(steps: readonly CanonicaliseStep[]): CanonicaliseStep[] {
+  return CANONICALISE_ORDER.filter((step) => steps.includes(step));
+}
+
+/**
+ * Apply canonicalisation steps to a string, always in the fixed order.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function applySteps(value: string, steps: readonly CanonicaliseStep[]): string {
+  let out = value;
+  for (const step of orderSteps(steps)) out = STEP_FUNCTIONS[step](out);
+  return out;
+}
+
+// ─── Regexes ────────────────────────────────────────────────────────────────────
+
+const REGEX_CACHE = new Map<string, RegExp>();
+
+/**
+ * Compile a rulebook regex (Unicode mode). `full` anchors it to match the
+ * whole string. Throws a SyntaxError for a regex that doesn't compile.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function compileRegex(source: string, full = false): RegExp {
+  const key = `${full ? 'F' : 'S'}${source}`;
+  let re = REGEX_CACHE.get(key);
+  if (re === undefined) {
+    re = new RegExp(full ? `^(?:${source})$` : source, 'u');
+    REGEX_CACHE.set(key, re);
+  }
+  return re;
+}
+
+/**
+ * The number of capturing groups in a regex source (which must compile).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function groupCount(source: string): number {
+  return (new RegExp(`${source}|`, 'u').exec('') as RegExpExecArray).length - 1;
+}
+
+// ─── Targets ────────────────────────────────────────────────────────────────────
+
+/**
+ * Why a target was refused. Internal: the caller sees the generic refusal.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type TargetRefusal = 'missing' | 'not_scalar' | 'not_array' | 'no_capture' | 'pattern' | 'parts';
+
+/**
+ * A canonical target: one key per target (one per element for `each`). A
+ * composite target's key is the canonical JSON array of its parts, so
+ * `["a,b","c"]` and `["a","b,c"]` never collide (D-18-35); `parts` keeps the
+ * parts for display, labelled by argument.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type TargetResult =
+  | { readonly ok: true; readonly keys: readonly string[]; readonly parts?: readonly string[] }
+  | { readonly ok: false; readonly reason: TargetRefusal };
+
+/** One scalar part, canonicalised: a string, or a finite number as its decimal text. */
+function scalarText(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return undefined;
+}
+
+/** Canonicalise one single-part value: steps, then capture, then the full-match pattern. */
+function canonicalPart(
+  value: unknown,
+  steps: readonly CanonicaliseStep[],
+  pattern: string,
+  capture: string | undefined,
+): string | TargetRefusal {
+  const text = scalarText(value);
+  if (text === undefined) return 'not_scalar';
+  let canonical = applySteps(text, steps);
+  if (capture !== undefined) {
+    const m = compileRegex(capture).exec(canonical);
+    if (m === null || m[1] === undefined) return 'no_capture';
+    canonical = m[1];
+  }
+  return compileRegex(pattern, true).test(canonical) ? canonical : 'pattern';
+}
+
+/**
+ * The canonical target of a value (ADR-003 §3a, D-18-35): `value` is the
+ * argument's value for a single target (an array for `each`), or the list of
+ * part values for a composite target (as a plan's `targets` carry it). Steps
+ * run in the fixed order, then capture, then the pattern must match in full.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function canonicaliseTarget(target: NormalisedTarget, value: unknown): TargetResult {
+  if (value === MISSING || value === undefined) return { ok: false, reason: 'missing' };
+  if (Array.isArray(target.arg)) {
+    const patterns = target.pattern as readonly string[];
+    if (!Array.isArray(value) || value.length !== patterns.length) return { ok: false, reason: 'parts' };
+    const parts: string[] = [];
+    for (let i = 0; i < patterns.length; i += 1) {
+      const part = canonicalPart(value[i], target.canonicalise, patterns[i]!, undefined);
+      if (part === 'not_scalar' || part === 'pattern') return { ok: false, reason: part };
+      parts.push(part);
+    }
+    return { ok: true, keys: [canonicalise(parts)], parts };
+  }
+  const pattern = target.pattern as string;
+  const values: readonly unknown[] = target.each ? (Array.isArray(value) ? value : []) : [value];
+  if (target.each && !Array.isArray(value)) return { ok: false, reason: 'not_array' };
+  const keys: string[] = [];
+  for (const element of values) {
+    const part = canonicalPart(element, target.canonicalise, pattern, target.capture);
+    if (part === 'not_scalar' || part === 'no_capture' || part === 'pattern') return { ok: false, reason: part };
+    keys.push(part);
+  }
+  return { ok: true, keys };
+}
+
+/**
+ * The canonical target of a call: reads the target argument(s) from the
+ * arguments, then {@link canonicaliseTarget}.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function targetOfCall(target: NormalisedTarget, args: unknown): TargetResult {
+  if (Array.isArray(target.arg)) {
+    const values = (target.arg as readonly string[]).map((pointer) => resolvePointer(args, pointer));
+    if (values.includes(MISSING)) return { ok: false, reason: 'missing' };
+    return canonicaliseTarget(target, values);
+  }
+  return canonicaliseTarget(target, resolvePointer(args, target.arg as string));
+}
+
+// ─── Measures ───────────────────────────────────────────────────────────────────
+
+/** A value's size: `value` a number as is, `length` items or code points, `bytes` UTF-8 size. */
+function sizeOf(value: unknown, of: 'value' | 'length' | 'bytes'): number | undefined {
+  if (of === 'value') return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  if (of === 'length') {
+    if (Array.isArray(value)) return value.length;
+    if (typeof value === 'string') return [...value].length;
+    return undefined;
+  }
+  return typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : undefined;
+}
+
+/**
+ * The call's measure, read by the gate from the arguments, never from a
+ * self-reported count: 1 for a tool without a measure, undefined when the
+ * measure argument is absent or of the wrong kind (the call is refused,
+ * D-18-34).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function readMeasure(rule: NormalisedToolRule, args: unknown): number | undefined {
+  if (rule.measure === undefined) return 1;
+  const value = resolvePointer(args, rule.measure.arg);
+  if (value === MISSING) return undefined;
+  return sizeOf(value, rule.measure.of);
+}
+
+// ─── Conditions ─────────────────────────────────────────────────────────────────
+
+/** The pointers a target canonicalises (every part of a composite). */
+export function targetPointers(target: NormalisedTarget | undefined): readonly string[] {
+  if (target === undefined) return [];
+  return Array.isArray(target.arg) ? (target.arg as readonly string[]) : [target.arg as string];
+}
+
+/** One scalar against one operator. */
+function testScalar(condition: NormalisedCondition, value: unknown): boolean {
+  const expected = condition.value;
+  switch (condition.op) {
+    case 'gt':
+      return typeof value === 'number' && value > (expected as number);
+    case 'lt':
+      return typeof value === 'number' && value < (expected as number);
+    case 'eq':
+      return isPrimitive(value) && value === expected;
+    case 'in':
+      return isPrimitive(value) && (expected as readonly unknown[]).includes(value);
+    case 'notIn':
+      return isPrimitive(value) && !(expected as readonly unknown[]).includes(value);
+    case 'matches':
+      return typeof value === 'string' && compileRegex(expected as string).test(value);
+    case 'notMatches':
+      return typeof value === 'string' && !compileRegex(expected as string).test(value);
+    /* v8 ignore next 2 -- exists/notExists are decided before this switch */
+    default:
+      return false;
+  }
+}
+
+function isPrimitive(value: unknown): value is string | number | boolean {
+  return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
+}
+
+/**
+ * Evaluate one condition against the arguments (D-18-25, D-18-32, D-18-34):
+ *
+ * - a missing pointer makes every operator false except `exists` (false) and
+ *   `notExists` (true);
+ * - an argument that is (part of) the tool's target is seen in its canonical
+ *   form (the target's steps, before any capture), and any condition may add
+ *   its own `canonicalise`;
+ * - with `of: 'value'` on an array, the condition holds if ANY element
+ *   matches; `of: 'length'`/`'bytes'` compare a size.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function evaluateCondition(
+  condition: NormalisedCondition,
+  args: unknown,
+  target?: NormalisedTarget,
+): boolean {
+  const raw = resolvePointer(args, condition.arg);
+  if (condition.op === 'exists') return raw !== MISSING;
+  if (condition.op === 'notExists') return raw === MISSING;
+  if (raw === MISSING) return false;
+  const steps = targetPointers(target).includes(condition.arg)
+    ? [...target!.canonicalise, ...condition.canonicalise]
+    : condition.canonicalise;
+  const canon = (value: unknown): unknown =>
+    typeof value === 'string' && steps.length > 0 ? applySteps(value, steps) : value;
+  const value = Array.isArray(raw) ? raw.map(canon) : canon(raw);
+  if (condition.of !== 'value') {
+    const size = sizeOf(value, condition.of);
+    return size !== undefined && testScalar(condition, size);
+  }
+  if (Array.isArray(value)) return value.some((element) => testScalar(condition, element));
+  return testScalar(condition, value);
+}

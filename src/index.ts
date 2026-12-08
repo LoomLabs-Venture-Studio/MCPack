@@ -39,6 +39,35 @@ export type {
   FileKeyProviderOptions,
 } from './keys/index.js';
 
+// Phase 18 — the rulebook (18-06, D-18-04, D-18-29)
+export type {
+  ArgPath,
+  CanonicaliseStep,
+  ConditionOp,
+  Condition,
+  Rulebook,
+  ToolRule,
+  TargetRule,
+  HoldRule,
+  PlanCaps,
+  RollingCap,
+  AdmissionLimits,
+} from './rulebook/types.js';
+
+// Phase 18 — the pluggable risk engine (18-06, ADR-004 decision 3)
+export type {
+  RiskEngine,
+  Decision,
+  Outcome,
+  Severity,
+  RuleHit,
+  Limits,
+  CallContext,
+  PlanContext,
+  PlanRequest,
+  PlanView,
+} from './engine/risk-engine.js';
+
 // Phase 17 — identity configuration (17-05, 17-12)
 export type { IdentityConfig, TrustedIssuerConfig, StaticPrincipalConfig } from './identity/config.js';
 export type { RoleMappingRule } from './identity/role-mapping.js';

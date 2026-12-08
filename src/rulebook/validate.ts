@@ -1,0 +1,736 @@
+/**
+ * Rulebook validation, normalisation and the policy hash
+ * (`18-RULEBOOK-DRAFT.md`, signed off 2026-12-07; D-18-23 to D-18-36).
+ *
+ * {@link normaliseRulebook} refuses at startup, with `MCPack: config.rulebook…`
+ * naming the path, everything the draft's validation rules 1 to 8 and 10
+ * forbid (rule 9, reserved argument names in tool schemas, is plan 18-07's),
+ * warns about rule 11, and returns a frozen copy with the defaults filled,
+ * bare argument names turned into pointers and `canonicalise` lists in the
+ * fixed order. {@link policyHash} hashes that copy.
+ *
+ * @since v2.0 (Phase 18)
+ */
+import { createHash } from 'node:crypto';
+import { canonicalise } from '../canonical.js';
+import { PERSISTED_LIMITS } from '../contracts.js';
+import type { GateMode } from '../contracts.js';
+import type { Digest } from '../crypto/digest.js';
+import { describeValue, isPrototypeMemberName } from '../roles.js';
+import type { RoleConfig, ToolDefinition } from '../types.js';
+import { compileRegex, groupCount, orderSteps, pointerTokens, toPointer } from './target.js';
+import { CANONICALISE_ORDER, DEFAULT_ADMISSION } from './types.js';
+import type {
+  AdmissionLimits,
+  CanonicaliseStep,
+  ConditionOp,
+  NormalisedCondition,
+  NormalisedPlanCaps,
+  NormalisedRulebook,
+  NormalisedTarget,
+  NormalisedToolRule,
+  RollingCap,
+} from './types.js';
+
+/** Everything validation needs besides the rulebook itself. */
+export interface RulebookContext {
+  /** The tools the server serves, with their input schemas. */
+  readonly tools: readonly ToolDefinition[];
+  /** The role snapshot (undefined with `allowAll`: then no role name is known). */
+  readonly roles: RoleConfig | undefined;
+  readonly mode: GateMode;
+  /** Whether deployment keys are configured (`config.keys`). */
+  readonly keys: boolean;
+  /** Where warnings go; default `console.warn`. */
+  readonly warn?: (message: string) => void;
+}
+
+/** Most conditions in one `denyIf` or `hold.when` list. */
+export const MAX_CONDITIONS = 16;
+
+const OPS: readonly ConditionOp[] = ['gt', 'lt', 'eq', 'in', 'notIn', 'matches', 'notMatches', 'exists', 'notExists'];
+const OF = ['value', 'length', 'bytes'] as const;
+const SIDE_EFFECTS = ['none', 'retryable', 'once'] as const;
+const ADMISSION_KEYS = ['openPlans', 'pendingHolds', 'perMinute', 'burst', 'deploymentWide'] as const;
+
+/** A JSON Schema node, as far as validation reads one. */
+type SchemaNode = Readonly<Record<string, unknown>>;
+
+// ─── Small readers ──────────────────────────────────────────────────────────────
+
+function fail(path: string, message: string): never {
+  throw new Error(`MCPack: ${path} ${message}`);
+}
+
+const q = (name: string): string => JSON.stringify(name);
+const key = (path: string, name: string): string => `${path}[${q(name)}]`;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Extra explanations for keys the draft removed or never had. */
+const KEY_HINTS: Readonly<Record<string, string>> = Object.freeze({
+  display:
+    'A tool with a target is always shown to the approver in full, so a facts-only display is refused (VW-3).',
+  sensitive: '"sensitive" belongs in "target"; a tool without a target cannot be sensitive.',
+  effectFreeOnError: 'Use sideEffects: \'none\' | \'retryable\' | \'once\' instead.',
+  targetPattern: 'hold.targetPattern was removed; use hold.when conditions instead.',
+});
+
+/** An object with only `allowed` keys, read as own properties. */
+function readObject(value: unknown, path: string, allowed: readonly string[]): Record<string, unknown> {
+  if (!isPlainObject(value)) fail(path, `must be an object, but it is ${describeValue(value)}.`);
+  for (const name of Object.keys(value)) {
+    if (!allowed.includes(name)) {
+      const hint = Object.hasOwn(KEY_HINTS, name) ? ` ${KEY_HINTS[name]}` : '';
+      fail(path, `has the unknown key ${q(name)}; it accepts ${allowed.map(q).join(', ')}.${hint}`);
+    }
+  }
+  const out: Record<string, unknown> = Object.create(null);
+  for (const name of allowed) if (Object.hasOwn(value, name)) out[name] = value[name];
+  return out;
+}
+
+/** A record's own keys, each checked against the Object.prototype names. */
+function readRecord(value: unknown, path: string, what: string): Array<[string, unknown]> {
+  if (!isPlainObject(value)) fail(path, `must be an object, but it is ${describeValue(value)}.`);
+  return Object.keys(value).map((name) => {
+    if (isPrototypeMemberName(name)) {
+      fail(key(path, name), `is not allowed: ${q(name)} is an Object.prototype member name and cannot be ${what}.`);
+    }
+    return [name, value[name]];
+  });
+}
+
+/** A list, read slot by slot as own properties. */
+function readList(value: unknown, path: string): unknown[] {
+  if (!Array.isArray(value)) fail(path, `must be an array, but it is ${describeValue(value)}.`);
+  return Array.from({ length: value.length }, (_, i) => (Object.hasOwn(value, i) ? value[i] : undefined));
+}
+
+function readString(value: unknown, path: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    fail(path, `must be a non-empty string, but it is ${describeValue(value)}.`);
+  }
+  return value;
+}
+
+function readBoolean(value: unknown, path: string): boolean {
+  if (typeof value !== 'boolean') fail(path, `must be true or false, but it is ${describeValue(value)}.`);
+  return value;
+}
+
+/** A safe integer ≥ `min` (negative, non-integer and unsafe numbers are refused, rule 8). */
+function readInt(value: unknown, path: string, min = 0): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min) {
+    fail(path, `must be a safe integer of at least ${min}, but it is ${describeValue(value)}.`);
+  }
+  return value;
+}
+
+function readEnum<T extends string>(value: unknown, path: string, allowed: readonly T[]): T {
+  if (typeof value !== 'string' || !(allowed as readonly string[]).includes(value)) {
+    fail(path, `must be one of ${allowed.map(q).join(', ')}, but it is ${describeValue(value)}.`);
+  }
+  return value as T;
+}
+
+/** An ID: non-empty, at most 64 bytes, not an Object.prototype name. */
+function readId(value: unknown, path: string): string {
+  const id = readString(value, path);
+  if (isPrototypeMemberName(id)) fail(path, `is ${q(id)}, an Object.prototype member name; rename it.`);
+  const bytes = Buffer.byteLength(id, 'utf8');
+  if (bytes > PERSISTED_LIMITS.ruleIdBytes) {
+    fail(path, `is ${bytes} bytes long; IDs are at most ${PERSISTED_LIMITS.ruleIdBytes} bytes (UTF-8).`);
+  }
+  return id;
+}
+
+function compiles(source: unknown, path: string): string {
+  const text = readString(source, path);
+  try {
+    compileRegex(text);
+  } catch (error: unknown) {
+    fail(path, `is not a valid regular expression: ${(error as Error).message}`);
+  }
+  return text;
+}
+
+function readSteps(value: unknown, path: string): CanonicaliseStep[] {
+  const list = readList(value, path);
+  const seen = new Set<string>();
+  list.forEach((step, i) => {
+    readEnum(step, `${path}[${i}]`, CANONICALISE_ORDER);
+    if (seen.has(step as string)) fail(`${path}[${i}]`, `repeats the step ${q(step as string)}.`);
+    seen.add(step as string);
+  });
+  return orderSteps(list as CanonicaliseStep[]);
+}
+
+/** Freeze a null-prototype record without its undefined values (canonical JSON has none). */
+function rec<T>(entries: Record<string, unknown>): T {
+  const out: Record<string, unknown> = Object.create(null);
+  for (const name of Object.keys(entries).sort()) if (entries[name] !== undefined) out[name] = entries[name];
+  return Object.freeze(out) as T;
+}
+
+// ─── Schemas ────────────────────────────────────────────────────────────────────
+
+function schemaTypes(node: SchemaNode | undefined): readonly string[] | undefined {
+  const type = node?.type;
+  if (typeof type === 'string') return [type];
+  if (Array.isArray(type)) return type.filter((t): t is string => typeof t === 'string');
+  return undefined;
+}
+
+function hasType(node: SchemaNode | undefined, ...wanted: string[]): boolean | undefined {
+  const types = schemaTypes(node);
+  return types === undefined ? undefined : wanted.some((t) => types.includes(t));
+}
+
+function childSchema(node: SchemaNode, token: string): SchemaNode | undefined {
+  const properties = node.properties;
+  if (isPlainObject(properties) && Object.hasOwn(properties, token) && isPlainObject(properties[token])) {
+    return properties[token] as SchemaNode;
+  }
+  if (/^(0|[1-9][0-9]*)$/.test(token) && isPlainObject(node.items)) return node.items as SchemaNode;
+  return undefined;
+}
+
+/** The schema of an ArgPath, refusing one that doesn't resolve (rule 3); with whether every step is required. */
+function resolveSchema(
+  def: ToolDefinition,
+  raw: unknown,
+  path: string,
+): { pointer: string; node: SchemaNode; required: boolean } {
+  const name = readString(raw, path);
+  const pointer = toPointer(name);
+  const tokens = pointerTokens(pointer);
+  if (tokens === undefined) fail(path, `is ${q(name)}, which is not a valid JSON Pointer.`);
+  let node: SchemaNode = def.inputSchema;
+  let required = true;
+  for (const token of tokens) {
+    const next = childSchema(node, token);
+    if (next === undefined) {
+      fail(path, `is ${q(name)}, which does not resolve in the inputSchema of tool ${q(def.name)}.`);
+    }
+    if (node.items !== next) {
+      const req = node.required;
+      if (!Array.isArray(req) || !req.includes(token)) required = false;
+    }
+    node = next;
+  }
+  return { pointer, node, required };
+}
+
+/** True when a schema has a string with no maxLength anywhere inside it. */
+function hasUnboundedString(node: unknown, depth = 0): boolean {
+  if (!isPlainObject(node) || depth > 64) return false;
+  if (hasType(node, 'string') === true && typeof node.maxLength !== 'number') return true;
+  const properties = isPlainObject(node.properties) ? Object.values(node.properties) : [];
+  return [...properties, node.items].some((child) => hasUnboundedString(child, depth + 1));
+}
+
+// ─── Roles ──────────────────────────────────────────────────────────────────────
+
+interface Ctx {
+  readonly roles: RoleConfig | undefined;
+  readonly warn: (message: string) => void;
+}
+
+/** A role reference: a defined role (rule 2); a tenant-qualified name is cross-tenant (rule 7, AP-15). */
+function readRole(value: unknown, path: string, ctx: Ctx): string {
+  const role = readString(value, path);
+  if (isPrototypeMemberName(role)) fail(path, `is ${q(role)}, an Object.prototype member name, not a role.`);
+  if (ctx.roles === undefined || !Object.hasOwn(ctx.roles, role)) {
+    if (role.includes('/')) {
+      fail(
+        path,
+        `names ${q(role)}, a role in another tenant. Cross-tenant approver roles are out of scope for v2.0 (AP-15).`,
+      );
+    }
+    fail(path, `names ${q(role)}, which is not a role in config.roles.`);
+  }
+  return role;
+}
+
+function readRoles(value: unknown, path: string, ctx: Ctx): string[] {
+  const list = readList(value, path).map((role, i) => readRole(role, `${path}[${i}]`, ctx));
+  const dup = list.find((role, i) => list.indexOf(role) !== i);
+  if (dup !== undefined) fail(path, `names ${q(dup)} more than once.`);
+  return list;
+}
+
+// ─── Conditions ─────────────────────────────────────────────────────────────────
+
+const TYPE_NAME: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  boolean: ['boolean'],
+  string: ['string'],
+  number: ['number', 'integer'],
+});
+
+function readCondition(
+  raw: unknown,
+  path: string,
+  def: ToolDefinition,
+  target: NormalisedTarget | undefined,
+  ctx: Ctx,
+): NormalisedCondition {
+  const c = readObject(raw, path, ['id', 'arg', 'of', 'op', 'value', 'canonicalise']);
+  const id = readId(c.id, `${path}.id`);
+  const { pointer, node } = resolveSchema(def, c.arg, `${path}.arg`);
+  const of = c.of === undefined ? 'value' : readEnum(c.of, `${path}.of`, OF);
+  const op = readEnum(c.op, `${path}.op`, OPS);
+  const steps = c.canonicalise === undefined ? [] : readSteps(c.canonicalise, `${path}.canonicalise`);
+
+  if (of === 'length' && hasType(node, 'array', 'string') === false) {
+    fail(`${path}.of`, `is 'length', but ${pointer} is neither an array nor a string.`);
+  }
+  if (of === 'bytes' && hasType(node, 'string') === false) {
+    fail(`${path}.of`, `is 'bytes', but ${pointer} is not a string.`);
+  }
+
+  // The value must fit the operator (rule 6).
+  const value = c.value;
+  const vpath = `${path}.value`;
+  let normalValue: NormalisedCondition['value'];
+  if (op === 'exists' || op === 'notExists') {
+    if (value !== undefined) fail(vpath, `must be absent for op ${q(op)}.`);
+  } else if (op === 'in' || op === 'notIn') {
+    const list = readList(value, vpath);
+    if (list.length === 0) fail(vpath, `must be a non-empty list for op ${q(op)}.`);
+    list.forEach((item, i) => {
+      if (typeof item !== 'string' && !(typeof item === 'number' && Number.isFinite(item))) {
+        fail(`${vpath}[${i}]`, `must be a string or a finite number, but it is ${describeValue(item)}.`);
+      }
+    });
+    normalValue = Object.freeze(list as (string | number)[]);
+  } else if (op === 'gt' || op === 'lt') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      fail(vpath, `must be a finite number for op ${q(op)}, but it is ${describeValue(value)}.`);
+    }
+    normalValue = value;
+  } else if (op === 'eq') {
+    if (typeof value !== 'string' && typeof value !== 'boolean' && !(typeof value === 'number' && Number.isFinite(value))) {
+      fail(vpath, `must be a string, a finite number or a boolean for op 'eq', but it is ${describeValue(value)}.`);
+    }
+    normalValue = value;
+  } else {
+    normalValue = compiles(value, vpath);
+  }
+
+  // The value must fit the argument's type (rule 3). A size is a number.
+  const values: readonly unknown[] = Array.isArray(normalValue) ? normalValue : normalValue === undefined ? [] : [normalValue];
+  const element = hasType(node, 'array') === true && isPlainObject(node.items) ? (node.items as SchemaNode) : node;
+  const argTypes = of === 'value' ? schemaTypes(element) : ['number'];
+  if (argTypes !== undefined) {
+    const fits = (t: string): boolean => (TYPE_NAME[t] ?? []).some((name) => argTypes.includes(name));
+    if (op === 'matches' || op === 'notMatches') {
+      if (!fits('string')) fail(vpath, `is a regular expression, but ${pointer} is not a string here.`);
+    } else if (op === 'gt' || op === 'lt') {
+      if (!fits('number')) fail(vpath, `is a number, but ${pointer} is not a number here.`);
+    } else {
+      for (const v of values) {
+        if (!fits(typeof v)) fail(vpath, `is ${describeValue(v)}, which does not fit the type of ${pointer}.`);
+      }
+    }
+  }
+
+  // Rule 11: a condition on a canonicalised target argument sees the canonical value.
+  if (
+    (op === 'eq' || op === 'in' || op === 'matches') &&
+    target !== undefined &&
+    target.canonicalise.length > 0 &&
+    (Array.isArray(target.arg) ? (target.arg as readonly string[]) : [target.arg as string]).includes(pointer)
+  ) {
+    ctx.warn(
+      `MCPack: ${path} (${q(id)}) compares ${pointer}, which the target canonicalises ` +
+        `(${target.canonicalise.join(', ')}); it sees the canonical value, not the value as sent.`,
+    );
+  }
+
+  return rec<NormalisedCondition>({ id, arg: pointer, of, op, value: normalValue, canonicalise: Object.freeze(steps) });
+}
+
+function readConditions(
+  raw: unknown,
+  path: string,
+  def: ToolDefinition,
+  target: NormalisedTarget | undefined,
+  ctx: Ctx,
+): NormalisedCondition[] {
+  const list = readList(raw, path);
+  if (list.length > MAX_CONDITIONS) fail(path, `has ${list.length} conditions; at most ${MAX_CONDITIONS} are allowed.`);
+  return list.map((c, i) => readCondition(c, `${path}[${i}]`, def, target, ctx));
+}
+
+// ─── Tool rules ─────────────────────────────────────────────────────────────────
+
+const TOOL_KEYS = [
+  'needsPlan',
+  'effect',
+  'measure',
+  'target',
+  'hold',
+  'forbiddenFor',
+  'denyIf',
+  'sideEffects',
+  'deadLetter',
+  'handlerTimeoutMs',
+];
+
+function readTarget(raw: unknown, path: string, def: ToolDefinition): NormalisedTarget {
+  const t = readObject(raw, path, ['arg', 'each', 'canonicalise', 'capture', 'pattern', 'sensitive']);
+  const canonicalise = Object.freeze(readSteps(t.canonicalise, `${path}.canonicalise`));
+  const sensitive = t.sensitive === undefined ? false : readBoolean(t.sensitive, `${path}.sensitive`);
+  const each = t.each === undefined ? false : readBoolean(t.each, `${path}.each`);
+  const scalar = (node: SchemaNode, at: string, pointer: string): void => {
+    if (hasType(node, 'string', 'number', 'integer') === false) {
+      fail(at, `is ${pointer}, which is not a string or a number, so it cannot be a target.`);
+    }
+  };
+
+  if (Array.isArray(t.arg)) {
+    // Composite target (D-18-35).
+    const args = readList(t.arg, `${path}.arg`);
+    if (args.length === 0) fail(`${path}.arg`, 'must name at least one argument.');
+    if (each) fail(`${path}.each`, 'is not allowed on a composite target (a list arg).');
+    if (t.capture !== undefined) fail(`${path}.capture`, 'is not allowed on a composite target (a list arg).');
+    if (!Array.isArray(t.pattern)) {
+      fail(`${path}.pattern`, `must be a list of ${args.length} patterns, one per part, for a composite target.`);
+    }
+    const patterns = readList(t.pattern, `${path}.pattern`);
+    if (patterns.length !== args.length) {
+      fail(`${path}.pattern`, `has ${patterns.length} patterns, but arg names ${args.length} parts; give one per part.`);
+    }
+    const pointers = args.map((a, i) => {
+      const at = `${path}.arg[${i}]`;
+      const { pointer, node } = resolveSchema(def, a, at);
+      scalar(node, at, pointer);
+      return pointer;
+    });
+    const dup = pointers.find((p, i) => pointers.indexOf(p) !== i);
+    if (dup !== undefined) fail(`${path}.arg`, `names ${dup} more than once.`);
+    return rec<NormalisedTarget>({
+      arg: Object.freeze(pointers),
+      each,
+      canonicalise,
+      pattern: Object.freeze(patterns.map((p, i) => compiles(p, `${path}.pattern[${i}]`))),
+      sensitive,
+    });
+  }
+
+  const { pointer, node } = resolveSchema(def, t.arg, `${path}.arg`);
+  if (each) {
+    if (hasType(node, 'array') !== true) fail(`${path}.each`, `is true, but ${pointer} is not an array in the schema.`);
+    if (isPlainObject(node.items)) scalar(node.items as SchemaNode, `${path}.arg`, `${pointer}'s item`);
+  } else {
+    scalar(node, `${path}.arg`, pointer);
+  }
+  if (Array.isArray(t.pattern)) fail(`${path}.pattern`, 'must be a single pattern when arg names one argument.');
+  const pattern = compiles(t.pattern, `${path}.pattern`);
+  let capture: string | undefined;
+  if (t.capture !== undefined) {
+    capture = compiles(t.capture, `${path}.capture`);
+    const groups = groupCount(capture);
+    if (groups !== 1) fail(`${path}.capture`, `must have exactly one group, but it has ${groups}.`);
+  }
+  return rec<NormalisedTarget>({ arg: pointer, each, canonicalise, capture, pattern, sensitive });
+}
+
+function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinition, ctx: Ctx): NormalisedToolRule {
+  const r = readObject(raw, path, TOOL_KEYS);
+  const needsPlan = readBoolean(r.needsPlan, `${path}.needsPlan`);
+  const effect = r.effect === undefined ? undefined : readString(r.effect, `${path}.effect`);
+
+  let measure: NormalisedToolRule['measure'];
+  if (r.measure !== undefined) {
+    const mpath = `${path}.measure`;
+    const m = readObject(r.measure, mpath, ['arg', 'of', 'unit']);
+    const { pointer, node, required } = resolveSchema(def, m.arg, `${mpath}.arg`);
+    const of = m.of === undefined ? 'value' : readEnum(m.of, `${mpath}.of`, OF);
+    const wanted = of === 'value' ? ['number', 'integer'] : of === 'length' ? ['array', 'string'] : ['string'];
+    if (hasType(node, ...wanted) === false) {
+      fail(`${mpath}.of`, `is ${q(of)}, but ${pointer} is not ${wanted.join(' or ')} in the schema.`);
+    }
+    const unit = readString(m.unit, `${mpath}.unit`);
+    if (!required) {
+      ctx.warn(
+        `MCPack: ${mpath}.arg ${pointer} is not required in the inputSchema of tool ${q(name)}; ` +
+          'a call without it is refused.',
+      );
+    }
+    measure = rec({ arg: pointer, of, unit });
+  }
+
+  const target = r.target === undefined ? undefined : readTarget(r.target, `${path}.target`, def);
+
+  let hold: NormalisedToolRule['hold'];
+  if (r.hold !== undefined) {
+    const hpath = `${path}.hold`;
+    const h = readObject(r.hold, hpath, ['approvalThreshold', 'windowSeconds', 'when', 'approverRole', 'alsoApprovedBy']);
+    if (effect === undefined) fail(path, 'has a hold but no effect; the approver needs the effect label.');
+    if (h.approvalThreshold === undefined && h.when === undefined) {
+      fail(hpath, 'needs an approvalThreshold, a when list, or both.');
+    }
+    hold = rec({
+      approvalThreshold:
+        h.approvalThreshold === undefined ? undefined : readInt(h.approvalThreshold, `${hpath}.approvalThreshold`),
+      windowSeconds: h.windowSeconds === undefined ? 86_400 : readInt(h.windowSeconds, `${hpath}.windowSeconds`, 1),
+      when: Object.freeze(h.when === undefined ? [] : readConditions(h.when, `${hpath}.when`, def, target, ctx)),
+      approverRole: readRole(h.approverRole, `${hpath}.approverRole`, ctx),
+      alsoApprovedBy: Object.freeze(
+        h.alsoApprovedBy === undefined ? [] : readRoles(h.alsoApprovedBy, `${hpath}.alsoApprovedBy`, ctx),
+      ),
+    });
+    if (hasUnboundedString(def.inputSchema)) {
+      ctx.warn(
+        `MCPack: tool ${q(name)} can be held and has a string argument without maxLength; a held call's ` +
+          `canonical request must fit ${PERSISTED_LIMITS.heldRequestBytes} bytes, and a larger one is denied.`,
+      );
+    }
+  }
+
+  const forbiddenFor = Object.freeze(
+    r.forbiddenFor === undefined ? [] : readRoles(r.forbiddenFor, `${path}.forbiddenFor`, ctx),
+  );
+  const denyIf = Object.freeze(r.denyIf === undefined ? [] : readConditions(r.denyIf, `${path}.denyIf`, def, target, ctx));
+  const ids = [...(hold?.when ?? []), ...denyIf].map((c) => c.id);
+  const dupId = ids.find((id, i) => ids.indexOf(id) !== i);
+  if (dupId !== undefined) fail(path, `uses the condition ID ${q(dupId)} more than once; IDs are unique per tool.`);
+
+  const sideEffects = r.sideEffects === undefined ? 'once' : readEnum(r.sideEffects, `${path}.sideEffects`, SIDE_EFFECTS);
+
+  let deadLetter: NormalisedToolRule['deadLetter'];
+  if (r.deadLetter !== undefined) {
+    const dpath = `${path}.deadLetter`;
+    if (sideEffects === 'none') {
+      fail(dpath, "is not allowed on a tool with sideEffects: 'none'; its failures never become dead letters.");
+    }
+    const d = readObject(r.deadLetter, dpath, ['role', 'overrideRole', 'retentionDays']);
+    deadLetter = rec({
+      role: readRole(d.role, `${dpath}.role`, ctx),
+      overrideRole: d.overrideRole === undefined ? undefined : readRole(d.overrideRole, `${dpath}.overrideRole`, ctx),
+      retentionDays: d.retentionDays === undefined ? undefined : readInt(d.retentionDays, `${dpath}.retentionDays`, 1),
+    });
+  }
+
+  const handlerTimeoutMs =
+    r.handlerTimeoutMs === undefined ? 30_000 : readInt(r.handlerTimeoutMs, `${path}.handlerTimeoutMs`, 1);
+
+  return rec<NormalisedToolRule>({
+    needsPlan,
+    effect,
+    measure,
+    target,
+    hold,
+    forbiddenFor,
+    denyIf,
+    sideEffects,
+    deadLetter,
+    handlerTimeoutMs,
+  });
+}
+
+// ─── Caps and admission ─────────────────────────────────────────────────────────
+
+function readPlanCaps(
+  role: string,
+  raw: unknown,
+  path: string,
+  tools: Readonly<Record<string, NormalisedToolRule>>,
+  ctx: Ctx,
+): NormalisedPlanCaps {
+  const c = readObject(raw, path, ['tools', 'maxExpiresInSeconds', 'aboveCapPerDay', 'planApproverRole']);
+  const capTools: Record<string, { calls: number; measure?: number }> = Object.create(null);
+  for (const [tool, value] of readRecord(c.tools, `${path}.tools`, 'a tool name')) {
+    const tpath = key(`${path}.tools`, tool);
+    if (!Object.hasOwn(tools, tool)) fail(tpath, `names ${q(tool)}, which has no entry in config.rulebook.tools.`);
+    const rule = tools[tool]!;
+    if (!rule.needsPlan) fail(tpath, `names ${q(tool)}, which has needsPlan: false, so no plan ever names it.`);
+    if (role !== '*' && rule.forbiddenFor.includes(role)) {
+      fail(tpath, `names ${q(tool)}, which is forbidden to role ${q(role)}.`);
+    }
+    const t = readObject(value, tpath, ['calls', 'measure']);
+    if (t.measure !== undefined && rule.measure === undefined) {
+      fail(`${tpath}.measure`, `is set, but tool ${q(tool)} has no measure.`);
+    }
+    capTools[tool] = rec({
+      calls: readInt(t.calls, `${tpath}.calls`),
+      measure: t.measure === undefined ? undefined : readInt(t.measure, `${tpath}.measure`),
+    });
+  }
+  return rec<NormalisedPlanCaps>({
+    tools: Object.freeze(capTools),
+    maxExpiresInSeconds: readInt(c.maxExpiresInSeconds, `${path}.maxExpiresInSeconds`, 1),
+    aboveCapPerDay: c.aboveCapPerDay === undefined ? 3 : readInt(c.aboveCapPerDay, `${path}.aboveCapPerDay`),
+    planApproverRole:
+      c.planApproverRole === undefined ? undefined : readRole(c.planApproverRole, `${path}.planApproverRole`, ctx),
+  });
+}
+
+function readRollingCaps(
+  raw: unknown,
+  path: string,
+  tools: Readonly<Record<string, NormalisedToolRule>>,
+  ctx: Ctx,
+): RollingCap[] {
+  const seen = new Set<string>();
+  return readList(raw, path).map((item, i) => {
+    const cpath = `${path}[${i}]`;
+    const c = readObject(item, cpath, ['id', 'tools', 'windowSeconds', 'calls', 'measure', 'roles']);
+    const id = readId(c.id, `${cpath}.id`);
+    if (seen.has(id)) fail(`${cpath}.id`, `repeats the rolling cap ID ${q(id)}.`);
+    seen.add(id);
+    const capTools = readList(c.tools, `${cpath}.tools`);
+    if (capTools.length === 0) fail(`${cpath}.tools`, 'must name at least one tool.');
+    capTools.forEach((tool, j) => {
+      const tpath = `${cpath}.tools[${j}]`;
+      readString(tool, tpath);
+      if (!Object.hasOwn(tools, tool as string)) {
+        fail(tpath, `names ${q(tool as string)}, which has no entry in config.rulebook.tools.`);
+      }
+      if (capTools.indexOf(tool) !== j) fail(tpath, `repeats ${q(tool as string)}.`);
+    });
+    const measure = c.measure === undefined ? undefined : readInt(c.measure, `${cpath}.measure`);
+    if (measure !== undefined) {
+      const units = new Set<string>();
+      for (const tool of capTools as string[]) {
+        const unit = tools[tool]!.measure?.unit;
+        if (unit === undefined) fail(`${cpath}.measure`, `is set, but tool ${q(tool)} has no measure.`);
+        units.add(unit);
+      }
+      if (units.size > 1) fail(`${cpath}.tools`, `mixes measure units (${[...units].map(q).join(', ')}).`);
+    }
+    return rec<RollingCap>({
+      id,
+      tools: Object.freeze(capTools as string[]),
+      windowSeconds: readInt(c.windowSeconds, `${cpath}.windowSeconds`, 1),
+      calls: c.calls === undefined ? undefined : readInt(c.calls, `${cpath}.calls`),
+      measure,
+      roles: c.roles === undefined ? undefined : Object.freeze(readRoles(c.roles, `${cpath}.roles`, ctx)),
+    });
+  });
+}
+
+function readAdmission(raw: unknown, path: string, ctx: Ctx): NormalisedRulebook['admission'] {
+  if (raw === undefined) return rec({ ...DEFAULT_ADMISSION, perRole: Object.freeze(Object.create(null)) });
+  const a = readObject(raw, path, [...ADMISSION_KEYS, 'perRole']);
+  const limits: Record<string, number> = Object.create(null);
+  for (const name of ADMISSION_KEYS) limits[name] = readInt(a[name], `${path}.${name}`);
+  const perRole: Record<string, Partial<AdmissionLimits>> = Object.create(null);
+  if (a.perRole !== undefined) {
+    for (const [role, value] of readRecord(a.perRole, `${path}.perRole`, 'a role name')) {
+      const rpath = key(`${path}.perRole`, role);
+      readRole(role, rpath, ctx);
+      const p = readObject(value, rpath, ADMISSION_KEYS);
+      const out: Record<string, number> = {};
+      for (const name of ADMISSION_KEYS) if (p[name] !== undefined) out[name] = readInt(p[name], `${rpath}.${name}`);
+      perRole[role] = rec(out);
+    }
+  }
+  return rec({ ...limits, perRole: Object.freeze(perRole) });
+}
+
+// ─── Public API ─────────────────────────────────────────────────────────────────
+
+/**
+ * Validate a rulebook against the server's tools and roles and return its
+ * normalised, frozen form. Every refusal throws `MCPack: config.rulebook…`
+ * naming the path; warnings (rule 11) go to `context.warn`.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function normaliseRulebook(raw: unknown, context: RulebookContext): NormalisedRulebook {
+  const ctx: Ctx = { roles: context.roles, warn: context.warn ?? ((message) => console.warn(message)) };
+  const path = 'config.rulebook';
+  const top = readObject(raw, path, ['version', 'tools', 'planCaps', 'planApproverRole', 'rollingCaps', 'admission']);
+  if (top.version !== 1) fail(`${path}.version`, `must be 1, but it is ${describeValue(top.version)}.`);
+
+  const defs = new Map(context.tools.map((def) => [def.name, def]));
+  const tools: Record<string, NormalisedToolRule> = Object.create(null);
+  for (const [name, value] of readRecord(top.tools, `${path}.tools`, 'a tool name')) {
+    const tpath = key(`${path}.tools`, name);
+    const def = defs.get(name);
+    if (def === undefined) fail(tpath, `is a rule for ${q(name)}, which is not a tool this server serves.`);
+    tools[name] = readToolRule(name, value, tpath, def, ctx);
+  }
+  Object.freeze(tools);
+
+  if (context.mode === 'enforce') {
+    const missing = context.tools.map((def) => def.name).filter((name) => !Object.hasOwn(tools, name));
+    if (missing.length > 0) {
+      fail(
+        `${path}.tools`,
+        `has no entry for ${missing.map(q).join(', ')}. In enforce mode every tool needs one; ` +
+          'use { needsPlan: false } for a harmless tool.',
+      );
+    }
+    if (!context.keys) {
+      fail(path, 'is set in enforce mode, but config.keys is missing; plans and holds need the deployment keys.');
+    }
+  }
+
+  if (top.planApproverRole === undefined) {
+    fail(`${path}.planApproverRole`, 'is missing; a plan hold for a tool without its own hold would have no approver.');
+  }
+  const planApproverRole = readRole(top.planApproverRole, `${path}.planApproverRole`, ctx);
+
+  const planCaps: Record<string, NormalisedPlanCaps> = Object.create(null);
+  for (const [role, value] of readRecord(top.planCaps, `${path}.planCaps`, 'a role name')) {
+    const cpath = key(`${path}.planCaps`, role);
+    if (role !== '*') readRole(role, cpath, ctx);
+    planCaps[role] = readPlanCaps(role, value, cpath, tools, ctx);
+  }
+
+  return rec<NormalisedRulebook>({
+    version: 1,
+    tools,
+    planCaps: Object.freeze(planCaps),
+    planApproverRole,
+    rollingCaps: Object.freeze(
+      top.rollingCaps === undefined ? [] : readRollingCaps(top.rollingCaps, `${path}.rollingCaps`, tools, ctx),
+    ),
+    admission: readAdmission(top.admission, `${path}.admission`, ctx),
+  });
+}
+
+/**
+ * The policy hash: sha384 over the canonical JSON of the normalised rulebook,
+ * as `sha384:<base64url>`. Stable under key order; any value change changes it.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function policyHash(rulebook: NormalisedRulebook): Digest {
+  return `sha384:${createHash('sha384').update(canonicalise(rulebook), 'utf8').digest('base64url')}`;
+}
+
+/**
+ * The plan-cap entry for a tool and role (D-18-33): the role's table if it
+ * lists the tool, else `'*'`'s, else undefined (always plan-held).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function planCapFor(
+  rulebook: NormalisedRulebook,
+  role: string | undefined,
+  tool: string,
+): { readonly calls: number; readonly measure?: number } | undefined {
+  const tables = [role !== undefined && role !== '*' ? rulebook.planCaps[role] : undefined, rulebook.planCaps['*']];
+  for (const table of tables) {
+    if (table !== undefined && Object.hasOwn(table.tools, tool)) return table.tools[tool];
+  }
+  return undefined;
+}
+
+/**
+ * Who approves a plan hold for a role (D-18-33): the role table's
+ * `planApproverRole`, else the top-level one.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function planApproverFor(rulebook: NormalisedRulebook, role: string | undefined): string {
+  const table = role !== undefined && Object.hasOwn(rulebook.planCaps, role) ? rulebook.planCaps[role] : undefined;
+  return table?.planApproverRole ?? rulebook.planApproverRole;
+}
