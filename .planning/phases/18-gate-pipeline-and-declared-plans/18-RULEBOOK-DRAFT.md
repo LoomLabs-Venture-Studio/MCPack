@@ -1,6 +1,6 @@
 # Phase 18: `rulebook` config
 
-**Status:** SIGNED OFF (board, 2026-12-07), with **board-approved genericity additions (2026-12-07)** from the genericity review (gaps G1–G11). The five sign-off decisions are D-18-23 to D-18-27; the additions are D-18-29 in `18-CONTEXT.md`. Plan 18-04 is the recorded checkpoint.
+**Status:** SIGNED OFF (board, 2026-12-07), with **board-approved genericity additions (2026-12-07)** from the genericity review (gaps G1–G11). The five sign-off decisions are D-18-23 to D-18-27; the additions are D-18-29; the second plan check's clarifications are CTO decisions D-18-32 to D-18-36 in `18-CONTEXT.md`. Plan 18-04 is the recorded checkpoint.
 
 ## What it is
 
@@ -14,21 +14,34 @@ A **measure** is what a tool's size is counted in: rows, recipients, MB, USD cen
 /** RFC 6901 JSON Pointer into the canonical arguments, e.g. '/to', '/fields/email'. A bare name 'x' means '/x'. */
 export type ArgPath = string;
 
-/** Shared by denyIf and hold.when. On an array pointer with of:'value', the condition holds if ANY element matches. */
+type CanonicaliseStep = 'trim' | 'nfkc' | 'casefold' | 'digitsOnly' | 'stripLeadingZeros' | 'posixPath';
+
+/**
+ * Shared by denyIf and hold.when. On an array pointer with of:'value', the condition holds if ANY element matches.
+ * An argument that is (part of) the tool's target is seen in its CANONICAL form (D-18-32).
+ * A missing pointer makes every operator false except 'exists' (false) and 'notExists' (true) (D-18-34).
+ */
 export interface Condition {
   readonly id: string;                                   // ≤ 64 bytes, unique per tool
   readonly arg: ArgPath;
   readonly of?: 'value' | 'length' | 'bytes';           // length: array items / string code points; default value
-  readonly op: 'gt' | 'lt' | 'eq' | 'in' | 'notIn' | 'matches' | 'notMatches' | 'exists';
-  readonly value?: number | string | boolean | readonly (number | string)[];   // absent only for 'exists'
+  readonly op: 'gt' | 'lt' | 'eq' | 'in' | 'notIn' | 'matches' | 'notMatches' | 'exists' | 'notExists';
+  readonly value?: number | string | boolean | readonly (number | string)[];   // absent only for exists/notExists
+  readonly canonicalise?: readonly CanonicaliseStep[];   // for a non-target argument; same fixed order
 }
 
 export interface Rulebook {
   readonly version: 1;
   /** In enforce mode EVERY tool must have an entry; `{ needsPlan: false }` for harmless tools. */
   readonly tools: Readonly<Record<string, ToolRule>>;
-  /** Automatic-approval caps for plans: '*' is the default table, other keys are role names. Secret. */
+  /**
+   * Automatic-approval caps for plans: '*' is the default table, other keys are role names. Secret.
+   * A role table overrides '*' per tool; a tool missing from the role table falls back to '*';
+   * a tool in neither is always plan-held (D-18-33).
+   */
   readonly planCaps: Readonly<Record<string, PlanCaps>>;
+  /** Who approves a plan hold for a tool without its own `hold` block. Required. Per-role override in PlanCaps. */
+  readonly planApproverRole: string;
   readonly rollingCaps?: readonly RollingCap[];
   readonly admission?: AdmissionLimits & { readonly perRole?: Readonly<Record<string, Partial<AdmissionLimits>>> };
 }
@@ -36,17 +49,20 @@ export interface Rulebook {
 export interface ToolRule {
   readonly needsPlan: boolean;
   readonly effect?: string;                              // fixed approver label, e.g. "deploy"
+  /** A call whose measure argument is absent is refused (generic refusal, D-18-34). */
   readonly measure?: { readonly arg: ArgPath; readonly of?: 'value' | 'length' | 'bytes'; readonly unit: string };
   readonly target?: {
-    readonly arg: ArgPath | readonly ArgPath[];          // a list is a composite target, joined with U+001F, shown with ' / '
-    readonly each?: boolean;                             // arg is an array: every element is a target
-    readonly canonicalise: readonly ('trim' | 'nfkc' | 'casefold' | 'digitsOnly' | 'stripLeadingZeros' | 'posixPath')[];
-    readonly capture?: string;                           // regex with exactly one group, applied after canonicalise
-    readonly pattern: string;                            // full match on the final value
+    /** A list is a composite target: stored and hashed as a canonical JSON array of parts; shown labelled per part (`repo: x`, `branch: y`). */
+    readonly arg: ArgPath | readonly ArgPath[];
+    readonly each?: boolean;                             // arg is an array: every element is a target (not with a composite)
+    /** Steps always run in the fixed order trim, nfkc, casefold, digitsOnly, stripLeadingZeros, posixPath, whatever the listed order. Per part for a composite. */
+    readonly canonicalise: readonly CanonicaliseStep[];
+    readonly capture?: string;                           // regex with exactly one group, applied after canonicalise (not with a composite)
+    readonly pattern: string | readonly string[];        // full match; a list (one per part) exactly when arg is a list
     readonly sensitive?: boolean;                        // plans naming this tool must name targets
   };
   readonly hold?: {
-    /** Hold when the measure (or 1 per call without one), alone or plus this person's usage in the window, exceeds it. Optional. */
+    /** Hold when the measure (or 1 per call without one), alone or plus this person's usage in the window, exceeds it. 0 = always hold. Optional. */
     readonly approvalThreshold?: number;
     readonly windowSeconds?: number;                     // default 86400
     readonly when?: readonly Condition[];                // any match holds (OR with the threshold); at most 16
@@ -65,6 +81,7 @@ export interface PlanCaps {
   readonly tools: Readonly<Record<string, { readonly calls: number; readonly measure?: number }>>;  // unlisted tool: always held
   readonly maxExpiresInSeconds: number;
   readonly aboveCapPerDay?: number;                      // default 3 (FU-16)
+  readonly planApproverRole?: string;                    // overrides the top-level planApproverRole for this role
 }
 
 export interface RollingCap {
@@ -83,7 +100,7 @@ export interface AdmissionLimits {
 ```
 
 **`declare_intent` on the wire (G1):** limits are per tool, never shared across tools with different units:
-`limits?: { [tool]: { max_calls?: number; max_measure?: number } }`. `PlanView.limits/used` and the approved `PlanResult` are per tool too. (ADR-004 change, logged for Phase 20.)
+`limits?: { [tool]: { max_calls?: number; max_measure?: number } }`. In `targets`, a composite target's value is a `string[]` (one per part), never a joined string. `PlanView.limits/used` and the approved `PlanResult` are per tool too. (ADR-004 change, logged for Phase 20.)
 
 **Cumulative usage window (G8):** keyed by (person, tool, canonical target); one entry per element for an `each` target; (person, tool) for a tool without a target.
 
@@ -98,13 +115,14 @@ rulebook: {
     search_docs: { needsPlan: false },
     export_customers: {                                  // a read that must be approved
       needsPlan: true, effect: 'export data', sideEffects: 'none',
-      hold: { approvalThreshold: 0, approverRole: 'data-owner' },
+      hold: { approvalThreshold: 0, approverRole: 'data-owner' },   // threshold 0 = always hold
     },
     delete_rows: {
       needsPlan: true, effect: 'delete rows',
       measure: { arg: '/limit', unit: 'rows' },
       target: { arg: '/table', canonicalise: ['trim', 'casefold'], pattern: '^[a-z_][a-z0-9_]{0,62}$', sensitive: true },
-      hold: { approvalThreshold: 1_000, when: [{ id: 'rows.no_where', arg: '/where', op: 'matches', value: '^\\s*$' }],
+      hold: { approvalThreshold: 1_000, when: [{ id: 'rows.no_where', arg: '/where', op: 'notExists' },
+                     { id: 'rows.empty_where', arg: '/where', op: 'matches', value: '^\\s*$' }],
               approverRole: 'data-owner' },
       denyIf: [{ id: 'rows.system_table', arg: '/table', op: 'matches', value: '^(pg_|sys_)' }],
       deadLetter: { role: 'dba' },
@@ -120,16 +138,16 @@ rulebook: {
     },
     push: {
       needsPlan: true, effect: 'git push',
-      target: { arg: ['/repo', '/branch'], canonicalise: ['trim', 'casefold'], pattern: '^[a-z0-9._-]+/[a-z0-9._-]+\u001f[a-z0-9._/-]+$' },
+      target: { arg: ['/repo', '/branch'], canonicalise: ['trim', 'casefold'], pattern: ['^[a-z0-9._-]+/[a-z0-9._-]+$', '^[a-z0-9._/-]+$'] },
       hold: { when: [{ id: 'push.force', arg: '/force', op: 'eq', value: true },
-                     { id: 'push.main', arg: '/branch', op: 'in', value: ['main', 'master'] }],
+                     { id: 'push.main', arg: '/branch', op: 'in', value: ['main', 'master'] }],   // sees the canonical branch: ' MAIN' holds
               approverRole: 'maintainer' },
       sideEffects: 'retryable',
     },
     deploy_service: {
       needsPlan: true, effect: 'deploy',                                     // calls only
-      target: { arg: ['/service', '/env'], canonicalise: ['trim', 'casefold'], pattern: '^[a-z0-9-]+\u001f(dev|staging|prod)$', sensitive: true },
-      hold: { when: [{ id: 'deploy.prod', arg: '/env', op: 'eq', value: 'prod' }], approverRole: 'release-manager' },
+      target: { arg: ['/service', '/env'], canonicalise: ['trim', 'casefold'], pattern: ['^[a-z0-9-]+$', '^(dev|staging|prod)$'], sensitive: true },
+      hold: { when: [{ id: 'deploy.prod', arg: '/env', op: 'eq', value: 'prod' }], approverRole: 'release-manager' },   // 'Prod' holds too
       denyIf: [{ id: 'deploy.foreign_image', arg: '/image', op: 'notMatches', value: '^registry\\.internal/' }],
       forbiddenFor: ['support-bot'],
       deadLetter: { role: 'sre', overrideRole: 'release-manager' },
@@ -139,7 +157,7 @@ rulebook: {
       target: { arg: '/path', canonicalise: ['trim', 'posixPath'], pattern: '^/workspace/.+' },
       hold: { when: [{ id: 'path.recursive', arg: '/recursive', op: 'eq', value: true }], approverRole: 'maintainer' },
     },
-    write_file: {
+    write_file: {                                        // no hold block: plan holds go to planApproverRole
       needsPlan: true, effect: 'write file',
       measure: { arg: '/content', of: 'bytes', unit: 'bytes' },
       target: { arg: '/path', canonicalise: ['trim', 'posixPath'], pattern: '^/workspace/.+' },
@@ -157,12 +175,13 @@ rulebook: {
       deadLetter: { role: 'finance-ops' },
     },
   },
+  planApproverRole: 'platform-lead',
   planCaps: {
     '*':         { tools: { delete_rows: { calls: 5, measure: 500 }, send_email: { calls: 3, measure: 20 },
                             push: { calls: 5 }, deploy_service: { calls: 2 }, write_file: { calls: 50, measure: 5_000_000 } },
                    maxExpiresInSeconds: 3600 },
     'ops-agent': { tools: { deploy_service: { calls: 10 }, delete_rows: { calls: 20, measure: 5_000 } },
-                   maxExpiresInSeconds: 14_400, aboveCapPerDay: 10 },
+                   maxExpiresInSeconds: 14_400, aboveCapPerDay: 10, planApproverRole: 'ops-lead' },   // other tools fall back to '*'
   },
   rollingCaps: [
     { id: 'email.daily', tools: ['send_email'], windowSeconds: 86_400, measure: 2_000 },
@@ -175,27 +194,29 @@ rulebook: {
 
 1. Unknown keys anywhere; `version` other than 1; any `Object.prototype` name as a tool, role or rule ID.
 2. A rule for a tool that doesn't exist; a role name not in `roles`.
-3. An `ArgPath` that doesn't resolve in the tool's `inputSchema`; `each` on a non-array; `of: 'length'` on a non-array, non-string; `of: 'bytes'` on a non-string.
+3. An `ArgPath` that doesn't resolve in the tool's `inputSchema`; `each` on a non-array; `of: 'length'` on a non-array, non-string; `of: 'bytes'` on a non-string; a condition value whose type doesn't fit the argument's schema type (`eq true` on a string, `matches` on a number).
 4. `hold` without `effect`, or with neither `approvalThreshold` nor `when`; a target that can't be shown in full (VW-3).
-5. A `pattern`, `capture` or `matches`/`notMatches` value that fails to compile; `capture` without exactly one group; `canonicalise` with duplicates or an unknown step; `sensitive` without `target`.
-6. A `Condition` whose `value` type doesn't fit its `op` (`exists` takes none; `in`/`notIn` take a list; `gt`/`lt` a number); more than 16 conditions in `denyIf` or `when`; IDs over 64 bytes or repeated.
+5. A `pattern`, `capture` or `matches`/`notMatches` value that fails to compile; `capture` without exactly one group; `canonicalise` with duplicates or an unknown step; `sensitive` without `target`; a composite target whose `pattern` isn't a list of the same length (a single string with a list `arg` is refused); `capture` or `each` on a composite target.
+6. A `Condition` whose `value` type doesn't fit its `op` (`exists`/`notExists` take none; `in`/`notIn` take a list; `gt`/`lt` a number); more than 16 conditions in `denyIf` or `when`; IDs over 64 bytes or repeated.
 7. An approver, dead-letter or override role that is cross-tenant or unknown (AP-15); `deadLetter` on a `sideEffects: 'none'` tool.
-8. `planCaps` naming a tool with `needsPlan: false`, a tool forbidden to that role, or `measure` for a tool without one; a rolling cap mixing units; negative, non-integer or unsafe numbers.
+8. No `planApproverRole` (a plan hold would have no approver); `planCaps` naming a tool with `needsPlan: false`, a tool forbidden to that role, or `measure` for a tool without one; a rolling cap mixing units; negative, non-integer or unsafe numbers.
 9. A user tool schema declaring `plan_handle` or `hold_id` (implemented in 18-07).
 10. In enforce mode: any tool without an entry; no keys; the in-memory store outside tests.
-11. Warning (not refusal): a holdable tool with an unbounded string argument (8 KiB held-request limit).
+11. Warnings (not refusals): a holdable tool with an unbounded string argument (8 KiB held-request limit); a measure argument that isn't `required` in the schema (a call without it is refused); an `eq`/`in`/`matches` condition on an argument a target canonicalises (it sees the canonical value).
 
 ## Hashing now, sealing later
 
-- **Phase 18:** normalise (defaults filled, bare names turned into pointers, keys sorted, arrays in order), serialise as canonical JSON, `policyHash = sha384:<base64url>`. A change invalidates plans (`policy_changed`) and pending holds re-check (`rules_changed`).
+- **Phase 18:** normalise (defaults filled, bare names turned into pointers, `canonicalise` lists put in the fixed order, keys sorted, other arrays in order), serialise as canonical JSON, `policyHash = sha384:<base64url>`. A change invalidates plans (`policy_changed`) and pending holds re-check (`rules_changed`).
 - **Phase 19:** the same bytes go into the deployment manifest and load by hash; a mismatch refuses startup.
 
 ## Board decisions (2026-12-07)
 
 1. **Every tool needs an entry in enforce mode;** `{ needsPlan: false }` for harmless tools. (D-18-23)
 2. **Plan caps:** a default `'*'` table plus optional per-role tables. (D-18-24)
-3. **Declarative hard rules only;** anything richer in a `RiskEngine`. (D-18-25)
+3. **Declarative hard rules only** (`forbiddenFor`, `denyIf`; the operator set is in `Condition`); anything richer in a `RiskEngine`. (D-18-25)
 4. **One approval threshold per tool,** for the single call or the cumulative usage in the window. (D-18-26)
-5. **Generic, not payments:** `measure` (`{ arg, unit }`), one per tool. (D-18-27)
+5. **Generic, not payments:** `measure` (`{ arg, of?, unit }`), one per tool. (D-18-27)
 
-**Board-approved additions (genericity review, 2026-12-07; D-18-29):** per-tool plan limits on the wire (G1); `ArgPath` pointers and `measure.of` value/length/bytes (G2); `target.each` (G3); `target.capture` (G4); composite `target.arg` (G5); shared `Condition` for `denyIf` and `hold.when`, `hold.targetPattern` removed, `approvalThreshold` optional (G6); boolean values, `notIn`/`notMatches`/`exists`, any-element match (G7); usage window without a target (G8); `posixPath` step (G9); documented 8 KiB held-request limit and held-result truncation (G10); `sideEffects` replacing `effectFreeOnError` (G11). Deferred: several measures per call (G12), measures known only after the run (G14). RiskEngine/docs: content-driven risk (G13), irreversible effects whose upstream ignores the idempotency key (G15).
+**Board-approved additions (genericity review, 2026-12-07; D-18-29):** per-tool plan limits on the wire (G1); `ArgPath` pointers and `measure.of` value/length/bytes (G2); `target.each` (G3); `target.capture` (G4); composite `target.arg` with a per-part `pattern` list (G5, D-18-35); shared `Condition` for `denyIf` and `hold.when`, `hold.targetPattern` removed, `approvalThreshold` optional (G6); boolean values, `notIn`/`notMatches`/`exists`, any-element match (G7); usage window without a target (G8); `posixPath` step (G9); documented 8 KiB held-request limit and held-result truncation (G10); `sideEffects` replacing `effectFreeOnError` (G11). Deferred: several measures per call (G12), measures known only after the run (G14). RiskEngine/docs: content-driven risk (G13), irreversible effects whose upstream ignores the idempotency key (G15).
+
+**CTO decisions after the second plan check (2026-12-07; D-18-32 to D-18-36):** conditions see canonical target values and may declare `canonicalise` (D-18-32); role cap tables fall back to `'*'` per tool and `planApproverRole` is required (D-18-33); absent pointers and `notExists`, missing measure refused (D-18-34); composite targets with per-part patterns, stored as JSON arrays, shown labelled (D-18-35); the in-memory guard is "enforce + rulebook + memory store" (D-18-36).
