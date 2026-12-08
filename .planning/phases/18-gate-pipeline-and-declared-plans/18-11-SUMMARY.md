@@ -16,6 +16,9 @@ Branch `feature/18-11-run-on-approval`, from `feat/18-gate-pipeline` at 74efb5c.
 | 0bf0484 | `feat(18-11): the approval queue and run on approval` |
 | 013e772 | `test(18-11): rule AR and the approval queue` |
 | 839bf5e | `test(18-11): run on approval` |
+| 34f9730 | `docs(18-11): summary` |
+| d30867c | `fix(18-11): clean up plan holds; rule AR's check order` (review round 1) |
+| 68d902f | `test(18-11): plan-hold cleanup` (review round 1) |
 
 The commits follow the code's layers, not the two tasks: the queue's approval path calls the run, so the queue and the run land in one commit (see Deviations, item 1). Each commit typechecks and passes the suite on its own.
 
@@ -274,7 +277,7 @@ The commits follow the code's layers, not the two tasks: the queue's approval pa
 14. **Left for 18-12.**
     - A late result after an operator settlement (`settled_done`, `settled_not_done` plus the re-charge): `executionParts` declines executions that aren't `running` or `uncertain`.
     - A run's operation record lives 7 days while uncertain, the same as the dead-letter retention. Settling a tombstone after that (RD-9) finds no operation to release.
-15. **Unchanged.** Plan holds are still never swept, so their grants stay. The reconcile carry item is unchanged: runs never reconcile, because an execution ID can't come from a caller.
+15. **Unchanged.** The reconcile carry item: runs never reconcile, because an execution ID can't come from a caller. (Plan holds are now swept; see Review round 1.)
 
 ## ADR-004 change log for Phase 20 (D-18-14)
 
@@ -296,7 +299,8 @@ The commits follow the code's layers, not the two tasks: the queue's approval pa
 - **Plan hold record.**
   - `status` is now `pending`, `approved`, `denied` or `expired`.
   - New fields: `tenant`, `callerKeys`, `statementDigest`, `decisions`, `contentHash`, `policyHash`, `planId`, `tool`, `finishedAt`.
-  - It has a sealed request at `hold-request/<d>`: the principal, the role, and the requester salt and digest.
+  - It has a sealed request at `hold-request/<d>`: the principal, the role, and the requester salt and digest. It is deleted in the batch that ends the hold (review round 1).
+  - Review round 1: `tombstoneUntil` and `sealedId` (the hold ID sealed under the request key, associated data `id:<hold key>`, as call holds keep it).
 - **`HoldEvent`.** A plan hold's events carry `approverRoles` (D-18-42).
 - **`MCPackHandlerContext`** gains `trigger`, `holdId`, `executionId`, `attempt` and `decisionId` (ADR-003 §5.4's names). Wrap mode adds `_meta['mcpack/execution-id']`.
 - **`ExecutionErrorClass`.** `lost_reply` is used for a dispatch that throws.
@@ -305,6 +309,7 @@ The commits follow the code's layers, not the two tasks: the queue's approval pa
   - The caller-status hook: `caller.check_failed`, `caller.inactive`.
   - The run: `hold.run` (the `authorized` record), `hold.<refusal>`, `hold.request_unreadable`, `rules.forbidden`, `rules.deny`, `rules.other_hold`, `plan.not_the_holds`, `hold.completed` / `hold.failed` / `hold.uncertain` with `hold.<errorClass>`, `hold.earlier_execution`.
   - Plans: `plan.seal_limit`.
+  - Plan holds (review round 1): `hold.expired` on the `expired` record of a plan hold that expired, by a decision or by the sweep.
 - **Internal.**
   - `SweepReport.uncertain` and `HoldMetrics.uncertain`.
   - `GateOptions`: `approverResource`, `callerStatus`, `callerStatusTimeoutMs`, `developerApprover`, `selfApprovalRoles`.
@@ -312,6 +317,7 @@ The commits follow the code's layers, not the two tasks: the queue's approval pa
   - `Quotas.reserveRun`, `Quotas.settleOperation` and `operationKeyOf`.
   - `ReservationQueue.enter(person, { front })`, `dispatchReserved` exported, and `StagedCall.ownOperations`.
   - `PlanStoreOptions.holds` and `HoldStore.sealRequest` / `executionParts`.
+  - Review round 1: `HoldStore.planExpireParts` / `planFinalTimes`, `planHoldFinalTimes`, `ReadPlanHold`. `HoldStore.holdIdOf` takes a call or plan hold. `SweepReport.expired` and `tombstones` count plan holds too.
 
 ## Public API additions
 
@@ -320,16 +326,56 @@ The commits follow the code's layers, not the two tasks: the queue's approval pa
 - **Wire behaviour:** wrap mode sends `_meta['mcpack/execution-id']` on a run.
 - **No new runtime exports or functions** from the package entry, no new dependencies and no environment variables.
 
+## Review round 1 (CTO review)
+
+### What changed
+
+- **Plan holds are cleaned up.** A plan hold's sealed request holds the caller's verified principal and the requester salt. It is now deleted in every batch that ends the hold:
+  - `decidePlan` approved, and denied;
+  - `expire()` for a plan hold;
+  - the sweep's expiry.
+- **The last approval of a plan hold whose plan is gone or no longer pending.** It used to answer `expired` and leave the hold `pending`. Now it expires the hold in the batch that records the attempt: the `approval` record (`approval.plan_gone`), the `expired` record, a `hold.expired` event with every role, and the request deleted. The hold keeps counting toward the pending holds (D-18-49).
+- **The hold sweep handles plan holds.**
+  - A pending plan hold past its `expiresAt` becomes `expired`, with the `expired` evidence record, a `hold.expired` event carrying `approverRoles`, and its request deleted. It is counted in `expired`.
+  - A finished plan hold (approved, denied or expired) is deleted once its tombstone ends, together with its request and every grant (`grantKeyOf(key, i)` for each role index). It is counted in `tombstones`.
+  - The call-hold tombstone delete is unchanged: request, result and grant 0.
+- **The sweep needs a plan hold's ID** for its evidence and event, so plan holds now keep it sealed like call holds (`sealedId`, associated data `id:<hold key>`). That is a second seal at `declare_intent`. A plan hold made without sealing (a plan store built without `holds`, unit tests only) can't be named: the sweep skips it and counts an error, the same as an unreadable call hold.
+- **A decision after a plan hold's tombstone** reads as `not_found`, as it does for call holds.
+- **`rule-ar.ts`.** The module comment now says rule 6 is checked before rule 5, and why: a decided hold answers `already_decided`, or its status to a repeat, even after its expiry and whatever statement digest the late decision carries. The code order is unchanged.
+
+### The tombstone end
+
+A finished plan hold's tombstone ends at **the later of 24 h after it ended and its plan's expiry plus 24 h**. This is call holds' rule (`finalTimes`, ADR-003 §5.5 and decision 5), with the plan hold's own `expiresAt` as the plan's expiry; the 24 h are `resultRetentionMs` and `tombstoneMarginMs`.
+
+- For an approved or denied plan hold, that is the plan's expiry plus 24 h.
+- For one the sweep expires late, it is at least 24 h after the sweep.
+
+`planHoldFinalTimes` computes it, and every batch that ends a plan hold stores it as `tombstoneUntil`.
+
+The caller's tenant stays on the hold record until then (ADR-004 `Hold.tenant`; rule AR rule 2 needs it to answer `already_decided` rather than `not_found`), as it does on call holds.
+
+### Tests (`test/approval.test.ts`, 4 new, 1 changed; 44 in the file)
+
+- `R1-1: a plan hold approved, denied, or expired by a decision or by the sweep loses its sealed request in the batch that ends it`. It also checks the tombstone end, the sweep's `expired` evidence and its `hold.expired` event with `approverRoles`, and that the expired hold still counts (D-18-49).
+- `R1-1: past its tombstone the sweep deletes a finished plan hold with its request and every grant; the hold ID is then unknown`. Covers an approved hold with two roles (two grants), a denial after a partial approval, and an expired hold. One millisecond before the end nothing is deleted and a decision gets `already_decided`; at the end it gets `not_found`, and the sweep leaves no `hold/` or `hold-grant/` key.
+- `R1-1: once its plan holds are final, the store holds no raw field of the caller's principal and no requester salt; past the tombstone not even its tenant`. A byte scan over the whole store for the subject, client ID, delegation hop and issuer, and each hold's requester salt (read from the sealed request while it was pending).
+- `R1-1: the sweep skips and counts a plan hold it can't name (made without sealing), and leaves an unfinished one alone`.
+- Changed: `D-18-42: a single-role plan hold is approved by that role alone; …; a plan gone is never approved` now asserts that the hold is `expired`, its request is gone, the rule is `approval.plan_gone`, and a later denial gets `already_decided`.
+- All five fail on the source before the fix (checked with the source stashed).
+
 ## Gates (Node 22.23.3, branch head)
 
+After review round 1:
+
 - `npm run typecheck`, `npm run typecheck:test` and `npm run build` pass. `cmp README.md docs/docs.md` reports no difference.
-- `npm run test:coverage`: 57 files, 2,716 tests pass.
-  - Statements 99.75% (5,727 / 5,741; baseline 99.72%), branches 98.67%, functions 99.57%, lines 99.93%.
+- `npm run test:coverage`: 57 files, 2,720 tests pass.
+  - Statements 99.75% (5,763 / 5,777; baseline 99.72%), branches 98.66%, functions 99.57%, lines 99.93%.
   - Only the 14 statements uncovered before this plan remain.
 - `npm --prefix packages/mcpack-oidc run test:coverage`: 416 tests, 100% statements (unchanged).
 - Both verify loops pass: every listed test ID is present.
 - `npx tsx test/harness/ph2-timing.ts` exits 0 (PASS).
 - `npx tsx test/harness/latency-v2.ts --gated --quick` exits 0. Quick runs are not judged.
-  - Head: Gp′ − B1′ HL 0.340 ms (N=1) and 23.661 ms (N=32); G0′ − B1′ 0.106 ms and 0.124 ms.
+  - Head after review round 1: Gp′ − B1′ HL 0.23 ms (N=1) and 22.446 ms (N=32); G0′ − B1′ 0.044 ms and −1.427 ms.
+  - Before review round 1: Gp′ − B1′ HL 0.340 ms and 23.661 ms; G0′ − B1′ 0.106 ms and 0.124 ms.
   - A/B, three quick runs each, Gp′ N=32: the base (74efb5c) gives 23.6 to 24.2 ms; this branch 21.8 to 24.8 ms. N=1: base 0.16 to 0.31 ms, branch 0.24 to 0.34 ms. The base is already over the 20 ms limit in quick mode on this machine.
 - The privacy grep over tracked files and every commit message prints nothing. There are no absolute local paths.
