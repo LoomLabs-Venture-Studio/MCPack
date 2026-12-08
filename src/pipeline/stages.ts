@@ -43,6 +43,7 @@ import { canonicalise, parseStrict, RESERVED_ARGUMENTS, stripReserved } from '..
 import type { StrictReason, StrictResult, StrictSchema } from '../canonical.js';
 import type { Principal } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
+import type { LoadedKeyRing } from '../keys/provider.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
@@ -70,6 +71,8 @@ export interface PlanQuery {
   readonly measure: number;
   readonly policyHash: Digest;
   readonly now: number;
+  /** The call's memo (P1-3): the handle's keyed digest is computed once per call. Internal. */
+  readonly memo?: CallMemo | undefined;
 }
 
 /**
@@ -115,6 +118,44 @@ export interface UsageView {
 }
 
 /**
+ * One call's memo (P1-3, P1-7): a value that depends only on the call and
+ * the content key ring, such as a keyed digest, the operation key or the
+ * `authorized` evidence record, is made once, on first use, and reused by
+ * every later stage and every attempt of stages 6 to 9. A value is kept with
+ * the ring it was made under; asked under another ring, the memo starts
+ * over. The pipeline makes a fresh memo for each call, so nothing in it,
+ * plan handle digests included, outlives the call.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export class CallMemo {
+  #ring: LoadedKeyRing | undefined;
+  #values: Map<string, unknown> | undefined;
+
+  /** The value named `name` under `ring`: `make()` on its first use, the same value after. */
+  once<T>(ring: LoadedKeyRing, name: string, make: () => T): T {
+    if (ring !== this.#ring || this.#values === undefined) {
+      this.#ring = ring;
+      this.#values = new Map();
+    }
+    if (this.#values.has(name)) return this.#values.get(name) as T;
+    const value = make();
+    this.#values.set(name, value);
+    return value;
+  }
+}
+
+/**
+ * `memo.once(...)`, or `make()` when the caller has no memo (a hook called
+ * outside the pipeline).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function onceFor<T>(memo: CallMemo | undefined, ring: LoadedKeyRing, name: string, make: () => T): T {
+  return memo === undefined ? make() : memo.once(ring, name, make);
+}
+
+/**
  * The call as it reaches a hook: arguments strictly parsed, reserved names
  * stripped, in canonical form.
  *
@@ -136,6 +177,8 @@ export interface StagedCall {
   readonly operationId: string;
   /** The usage stage 7 saw, when quotas are configured (hold facts, 18-10). */
   readonly usage?: UsageView | undefined;
+  /** This call's memo (P1-3): the same one for every stage and attempt. Internal. */
+  readonly memo?: CallMemo | undefined;
 }
 
 /**
@@ -498,8 +541,10 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     }
 
     const operationId = input.operationId ?? decisionId;
+    // The call's memo: each keyed digest is computed once for every stage and attempt (P1-3).
+    const memo = new CallMemo();
     const base: StagedCall = Object.freeze({
-      decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId,
+      decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId, memo,
     });
 
     // Direct-call reconcile (ADR-003 §5.9): a retry carrying an operation ID
@@ -532,7 +577,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
           }
           const check: PlanCheck =
             planHandle !== undefined
-              ? await plans.check({ handle: planHandle, principal, role, tool, args, measure, policyHash: policy, now })
+              ? await plans.check({ handle: planHandle, principal, role, tool, args, measure, policyHash: policy, now, memo })
               : { ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' };
           if (!check.ok) {
             // D-18-41: a cap-derived limit is never hinted at.

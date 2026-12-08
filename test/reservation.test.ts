@@ -20,8 +20,9 @@ import { createQuotas, groupWindowCharges, OPERATION_RETENTION_MS, QUOTA_TEXTS, 
 import type { OperationRecord, WindowCharge } from '../src/pipeline/reserve.js';
 import { addTo, bucketOf, bucketWidth, capHasRoom, EMPTY_WINDOW, prune, rollingCapsFor, sumWindow } from '../src/pipeline/rolling.js';
 import type { WindowRecord } from '../src/pipeline/rolling.js';
-import { createPipeline, createReservationQueue, MAX_QUEUED_PER_PERSON, MAX_RESERVE_ATTEMPTS } from '../src/pipeline/stages.js';
+import { CallMemo, createPipeline, createReservationQueue, MAX_QUEUED_PER_PERSON, MAX_RESERVE_ATTEMPTS, onceFor } from '../src/pipeline/stages.js';
 import type { PipelineHooks, PipelineOutcome, PlanLookup, ReservationQueue } from '../src/pipeline/stages.js';
+import { principalDigest, PRINCIPAL_DIGESTS_KEPT } from '../src/plans/plan-store.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
 import { createHoldStore } from '../src/holds/hold-store.js';
 import { snapshotRoleConfig } from '../src/roles.js';
@@ -31,6 +32,7 @@ import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { KeyedDigest } from '../src/crypto/digest.js';
+import type { LoadedKeyRing } from '../src/keys/provider.js';
 import type { EvidenceRecord, StateStore } from '../src/state/store.js';
 import { HELD_TEXT, quotaFixture, testRing, textOf } from './support/counting-upstream.js';
 import type { QuotaFixture } from './support/counting-upstream.js';
@@ -1289,7 +1291,7 @@ function queueFixture(hooks: PipelineHooks = {}, plans?: (f: QuotaFixture) => Pl
  * The default gate (its own plan store, quotas, holds and pipeline) with the
  * workload's rule, over a memory store that counts lost compare-and-sets.
  */
-function queueGate(): {
+function queueGate(contentKey?: LoadedKeyRing): {
   readonly store: StateStore;
   readonly effects: string[];
   conflicts(): number;
@@ -1328,6 +1330,7 @@ function queueGate(): {
     engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
     serverInfo: { name: 'queue-test', version: '0.0.0' },
     schemas: new Map(Object.entries(QUEUE_SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store, holdSweepMs: 0,
+    ...(contentKey === undefined ? {} : { contentKey: () => contentKey }),
   });
   const signal = new AbortController().signal;
   return {
@@ -1476,5 +1479,82 @@ describe('P1-1: the per-person reservation queue (D-18-46)', () => {
     // A leave without a turn changes nothing.
     queue.leave('nobody');
     expect(queue.size).toBe(0);
+  });
+});
+
+// ─── P1-3: keyed digests once per call ──────────────────────────────────────────
+
+/** A content key ring that counts its HMACs: a keyed digest reads the active key once. */
+function countingRing(id = 'count'): { readonly ring: LoadedKeyRing; hmacs(): number } {
+  const base = testRing();
+  let reads = 0;
+  const active = Object.freeze({
+    id,
+    checkValue: base.active.checkValue,
+    get key(): Uint8Array {
+      reads += 1;
+      return base.active.key;
+    },
+  });
+  const ring: LoadedKeyRing = Object.freeze({ active, retired: Object.freeze([]), byId: (k: string) => (k === id ? active : undefined) });
+  return { ring, hmacs: () => reads };
+}
+
+describe('P1-3: keyed digests once per call', () => {
+  it('a plan-gated call computes each keyed digest once (6; was 10), the plan key again on every call', async () => {
+    const { ring, hmacs } = countingRing();
+    const g = queueGate(ring);
+    const handle = await g.declare(10);
+    for (let i = 1; i <= 3; i += 1) {
+      const before = hmacs();
+      expect((await g.call(noteArgs(i, handle))).isError).toBeFalsy();
+      // Plan key, usage window, target, rolling cap, call arguments, operation. The principal's
+      // digest is kept since declare_intent; the plan key is never kept across calls.
+      expect(hmacs() - before).toBe(6);
+    }
+    g.destroy();
+  });
+
+  it('principal digests are kept across calls by key check value, key ID and budget key, bounded and least recently used first out', () => {
+    const { ring, hmacs } = countingRing('kept');
+    const principal = (n: number) => testPrincipal({ subject: `person-${n}` });
+    const first = principalDigest(ring, principal(0));
+    expect(hmacs()).toBe(1);
+    expect(principalDigest(ring, principal(0))).toBe(first);
+    expect(hmacs()).toBe(1);
+    // Another key under the same ID, and the same key under another ID, are other entries.
+    const other = countingRing('kept');
+    expect(principalDigest(other.ring, principal(0))).not.toBe(first);
+    expect(other.hmacs()).toBe(1);
+    const renamed: LoadedKeyRing = Object.freeze({ ...ring, active: Object.freeze({ id: 'renamed', key: testRing().active.key, checkValue: ring.active.checkValue }) });
+    expect(principalDigest(renamed, principal(0))).toMatch(/^hmac-sha384:renamed:/);
+    // Bounded: filling the cache drops the least recently used entry, not one just used.
+    const filled = hmacs();
+    for (let n = 1; n <= PRINCIPAL_DIGESTS_KEPT; n += 1) {
+      principalDigest(ring, principal(n));
+      if (n === PRINCIPAL_DIGESTS_KEPT / 2) principalDigest(ring, principal(0));
+    }
+    expect(hmacs() - filled).toBe(PRINCIPAL_DIGESTS_KEPT);
+    const touched = hmacs();
+    expect(principalDigest(ring, principal(0))).toBe(first);
+    expect(hmacs()).toBe(touched);
+    expect(principalDigest(ring, principal(1))).toMatch(/^hmac-sha384:kept:/);
+    expect(hmacs()).toBe(touched + 1);
+  });
+
+  it('the call memo makes each value once per ring and starts over under another; without a memo every use makes it', () => {
+    const memo = new CallMemo();
+    const a = testRing();
+    const b = testRing();
+    let made = 0;
+    const make = (): number => (made += 1);
+    expect(memo.once(a, 'x', make)).toBe(1);
+    expect(memo.once(a, 'x', make)).toBe(1);
+    expect(memo.once(a, 'y', make)).toBe(2);
+    expect(memo.once(b, 'x', make)).toBe(3);
+    expect(memo.once(a, 'x', make)).toBe(4);
+    expect(onceFor(undefined, a, 'x', make)).toBe(5);
+    expect(onceFor(undefined, a, 'x', make)).toBe(6);
+    expect(onceFor(memo, a, 'x', make)).toBe(4);
   });
 });

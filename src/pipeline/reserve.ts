@@ -68,6 +68,7 @@ import { buildEvidenceRecord, withRecords } from '../state/records.js';
 import type { CommitBatch, EvidencePhase, EvidenceRecord, Outcome, StateStore } from '../state/store.js';
 import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } from './rolling.js';
 import type { WindowRecord } from './rolling.js';
+import { onceFor } from './stages.js';
 import type { PipelineHooks, Reserved, ReserveOutcome, Settlement, StagedCall, UsageRead, UsageView } from './stages.js';
 
 /** Largest result kept for a reconcile, as canonical JSON (bytes; G10). */
@@ -394,6 +395,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // Refused at stage 5 with the generic refusal, before any usage is read.
     if (!isMeasure(call.measure)) return { ok: false, rule: 'measure.invalid' };
     const ring = opts.contentKey();
+    // Each keyed digest once per call, whatever the attempt (P1-3).
+    const keyed = (name: string, label: string, value: unknown): KeyedDigest =>
+      onceFor(call.memo, ring, name, () => digest(ring, label, value));
     let targets: readonly string[] | undefined;
     if (rule.target !== undefined) {
       const found = targetOfCall(rule.target, call.args);
@@ -417,18 +421,20 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const entries: { hash: KeyedDigest; usedInWindow: number }[] = [];
       for (const target of targets) {
         const used =
-          tracked === undefined ? 0 : await read(`usage/${digest(ring, USAGE_LABEL, [person, call.tool, target])}`, tracked);
-        entries.push({ hash: digest(ring, TARGET_LABEL, [call.tool, target]), usedInWindow: used });
+          tracked === undefined
+            ? 0
+            : await read(`usage/${keyed(`usage\n${target}`, USAGE_LABEL, [person, call.tool, target])}`, tracked);
+        entries.push({ hash: keyed(`target\n${target}`, TARGET_LABEL, [call.tool, target]), usedInWindow: used });
       }
       view = { target: entries };
     } else if (tracked !== undefined) {
-      view = { usedInWindow: await read(`usage/${digest(ring, USAGE_LABEL, [person, call.tool, null])}`, tracked) };
+      view = { usedInWindow: await read(`usage/${keyed('usage', USAGE_LABEL, [person, call.tool, null])}`, tracked) };
     }
 
     // The per-person rolling caps.
     let capsHaveRoom = true;
     for (const cap of rollingCapsFor(rulebook, call.tool, call.role)) {
-      const key = `rolling/${digest(ring, ROLLING_LABEL, [person, cap.id])}`;
+      const key = `rolling/${keyed(`rolling\n${cap.id}`, ROLLING_LABEL, [person, cap.id])}`;
       await read(key, cap.windowSeconds);
       const entry = windows[windows.length - 1]!;
       if (!capHasRoom(cap, sumWindow(entry.record, call.now, cap.windowSeconds), call.measure)) capsHaveRoom = false;
@@ -633,7 +639,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
 
     // The plan's usage.
     if (call.plan !== undefined && call.planHandle !== undefined) {
-      const planKey = planKeyOf(ring, call.planHandle);
+      const planKey = planKeyOf(ring, call.planHandle, call.memo);
       const found = await store.get<PlanRecord>(planKey, { fresh: true });
       const plan = found?.value;
       const limit = plan?.limits[call.tool];

@@ -37,7 +37,8 @@ import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { runEngine } from '../engine/risk-engine.js';
 import type { Limits, PlanContext, PlanRequest, PlanView, RiskEngine } from '../engine/risk-engine.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
-import type { PlanCheck, PlanLookup, PlanQuery } from '../pipeline/stages.js';
+import { onceFor } from '../pipeline/stages.js';
+import type { CallMemo, PlanCheck, PlanLookup, PlanQuery } from '../pipeline/stages.js';
 import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { planApproverFor, planCapFor } from '../rulebook/validate.js';
@@ -226,12 +227,14 @@ function viewOf(record: PlanRecord): PlanView {
 
 /**
  * The store key of a plan: its handle's keyed digest under the content key.
- * Shared with the reservation (18-09).
+ * Shared with the reservation (18-09). With the call's memo, computed once
+ * per call (P1-3).
  *
  * @since v2.0 (Phase 18)
  */
-export function planKeyOf(ring: LoadedKeyRing, handle: string): string {
-  return `plan/${keyedDigest(ring, PLAN_LABEL, utf8(handle))}`;
+export function planKeyOf(ring: LoadedKeyRing, handle: string, memo?: CallMemo): string {
+  // Once per call through the call's memo (P1-3); never kept across calls.
+  return onceFor(memo, ring, `plan-key\n${handle}`, () => `plan/${keyedDigest(ring, PLAN_LABEL, utf8(handle))}`);
 }
 
 /**
@@ -264,13 +267,37 @@ export function personDigest(ring: LoadedKeyRing, userKey: string): KeyedDigest 
   return keyedDigest(ring, USER_LABEL, utf8(userKey));
 }
 
+/** Most principal digests kept across calls (P1-3); the least recently used goes first. */
+export const PRINCIPAL_DIGESTS_KEPT = 4096;
+
+/**
+ * Principal digests by the content key's check value and ID and the budget
+ * key: the only keyed digests kept across calls (P1-3). One principal's
+ * digest is the same on every call under one key, and each of its calls
+ * needs it for the plan check and every evidence record. Bounded, least
+ * recently used first out; in memory only.
+ */
+const principalDigests = new Map<string, KeyedDigest>();
+
 /**
  * The keyed digest of a principal's `budgetKey` that evidence records carry.
+ * Kept across calls in a bounded cache ({@link PRINCIPAL_DIGESTS_KEPT}).
  *
  * @since v2.0 (Phase 18)
  */
 export function principalDigest(ring: LoadedKeyRing, principal: Principal): KeyedDigest {
-  return keyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.budgetKey));
+  const { id, checkValue } = ring.active;
+  // The check value and ID name the key (the digest names its ID); the budget key comes last, so the entry is unambiguous.
+  const entry = `${checkValue}\n${id}\n${principal.budgetKey}`;
+  let digest = principalDigests.get(entry);
+  if (digest !== undefined) {
+    principalDigests.delete(entry);
+  } else {
+    digest = keyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.budgetKey));
+    if (principalDigests.size >= PRINCIPAL_DIGESTS_KEPT) principalDigests.delete(principalDigests.keys().next().value!);
+  }
+  principalDigests.set(entry, digest);
+  return digest;
 }
 
 /** What a declare decides before admission. */
@@ -330,7 +357,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     // One path for every handle: the keyed hashes and one read, whatever the
     // handle looks like; "not found" and "another principal's" refuse alike.
     const ring = opts.contentKey();
-    const key = planKeyOf(ring, query.handle);
+    const key = planKeyOf(ring, query.handle, query.memo);
     const caller = principalDigest(ring, query.principal);
     const found = await store.get<PlanRecord>(key);
     const record = found?.value;
