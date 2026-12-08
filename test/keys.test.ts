@@ -310,4 +310,30 @@ describe('review round 1 (R1-B)', () => {
     expect(keys.request.retired.map((k) => k.id)).toEqual(['req-1']);
     expect(keys.content.retired).toEqual([]);
   });
+
+  it('R1-B-12: two purposes sharing key bytes are refused at load, active or retired, naming purposes and key IDs only', async () => {
+    const shared = fresh();
+    const text = Buffer.from(shared).toString('base64');
+    const cases: [(cfg: DeploymentKeysConfig) => void, RegExp][] = [
+      [(cfg) => { cfg.webhook.active.key = shared; cfg.content.active.key = text; }, /content and webhook keys.*"ct-1".*"wh-1"/],
+      [(cfg) => { cfg.requestState.active.key = shared; cfg.request.retired = [{ id: 'req-1', key: shared }]; }, /request and requestState keys.*"req-1".*"rs-1"/],
+    ];
+    for (const [change, message] of cases) {
+      const cfg = configKeys();
+      change(cfg);
+      let error: unknown;
+      try {
+        await loadDeploymentKeys(configKeyProvider(cfg));
+      } catch (e) {
+        error = e;
+      }
+      expect(String(error)).toMatch(message);
+      expect(String(error)).not.toContain(text);
+      expect(String(error)).not.toContain(keyCheckValue(shared));
+    }
+    // The same bytes twice within one purpose (active and retired) is not this refusal.
+    const cfg = configKeys();
+    cfg.request.retired = [{ id: 'req-1', key: cfg.request.active.key }];
+    expect((await loadDeploymentKeys(configKeyProvider(cfg))).request.retired).toHaveLength(1);
+  });
 });

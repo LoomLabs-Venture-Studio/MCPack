@@ -10,7 +10,8 @@
  * Keys come from a pluggable async {@link KeyProvider}. Core ships two: config
  * fields (`configKeyProvider`) and a key file (`fileKeyProvider`). Keys are
  * loaded once at startup by {@link loadDeploymentKeys}; any failure refuses
- * startup. So does a retired content key (D-18-43).
+ * startup. So do retired content keys (D-18-43) and two purposes sharing key
+ * bytes.
  *
  * Key bytes never appear in an error message, a log or a record. Refusals
  * name the purpose and the key ID only, and a provider's own error text is
@@ -273,12 +274,39 @@ function assertNoRetiredContentKey(ring: LoadedKeyRing, provider: string): void 
   );
 }
 
+/**
+ * Refuse two purposes that share key bytes, active or retired: the webhook
+ * key is shared with receivers, so reusing it as another purpose's key would
+ * hand them that key. Compared by key check value; the refusal names the
+ * purposes and key IDs only. The same bytes twice within one purpose are not
+ * refused here.
+ */
+function assertDistinctPurposes(rings: { readonly [P in KeyPurpose]: LoadedKeyRing }, provider: string): void {
+  const seen = new Map<string, { readonly purpose: KeyPurpose; readonly id: string }>();
+  for (const purpose of KEY_PURPOSES) {
+    const ring = rings[purpose];
+    for (const key of [ring.active, ...ring.retired]) {
+      const other = seen.get(key.checkValue);
+      if (other === undefined) {
+        seen.set(key.checkValue, { purpose, id: key.id });
+      } else if (other.purpose !== purpose) {
+        throw new Error(
+          `MCPack: key provider ${JSON.stringify(provider)}: the ${other.purpose} and ${purpose} keys must use ` +
+            `different key bytes, but keys ${JSON.stringify(other.id)} and ${JSON.stringify(key.id)} are the same. ` +
+            'Give each purpose its own key.',
+        );
+      }
+    }
+  }
+}
+
 // ─── Startup load ───
 
 /**
  * Load all four deployment keys once, at startup (D-18-03). Each purpose's
  * ring is validated (key IDs, 32-byte keys, no duplicate IDs), given key
- * check values and frozen. A retired content key refuses startup. A provider that throws, returns a bad ring or
+ * check values and frozen. A retired content key, or key bytes shared by two
+ * purposes, refuses startup. A provider that throws, returns a bad ring or
  * does not resolve within `timeoutMs` refuses startup; the refusal names the
  * provider and purpose and never repeats the provider's own error text.
  *
@@ -320,6 +348,7 @@ export async function loadDeploymentKeys(
     const out = { provider: name } as { -readonly [P in KeyPurpose]: LoadedKeyRing } & { provider: string };
     for (const [purpose, ring] of rings) out[purpose] = ring;
     assertNoRetiredContentKey(out.content, name);
+    assertDistinctPurposes(out, name);
     return Object.freeze(out);
   } catch (error) {
     controller.abort();
