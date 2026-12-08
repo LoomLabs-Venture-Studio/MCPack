@@ -56,6 +56,11 @@ jobs:
       - name: Tests with coverage (fails below 99% statements, see vitest.config.ts)
         run: npm run test:coverage
 
+      # SC6 (18-19): @llvs/mcpack ships with zero runtime dependencies; the SDK
+      # 2.x packages are peers. Exits with the number of runtime dependencies.
+      - name: zero-runtime-deps
+        run: node -e "process.exit(Object.keys(require('./package.json').dependencies||{}).length)"
+
       # Blocking: the dependencies that ship to users. @llvs/mcpack has no
       # runtime dependencies. The SDK 2.x packages are peers the host installs;
       # they are also dev dependencies here, so npm counts them as dev and
@@ -112,6 +117,35 @@ jobs:
           npx tsx test/harness/ph2-timing.ts --quick --inject-delay-us 200
           code=$?
           if [ "$code" -ne 1 ]; then echo "expected LEAK (exit 1), got exit $code"; exit 1; fi
+
+  # Latency of the non-durable path (18-19, D-18-10), blocking. The board's
+  # method (17-LT-latency.md): every run its own process; B1′ (bare SDK 2.x),
+  # G0′ (MCPack, ungated W1) and Gp′ (MCPack, a plan-gated call: plan lookup,
+  # rule engine and an in-memory reservation) at L1, N = 1 and 32, on protocol
+  # 2026-07-28; 15 paired repetitions with alternating order; Hodges–Lehmann
+  # estimate with an exact Wilcoxon 95% CI. Fails when the CI's upper bound
+  # for Gp′ − B1′ exceeds 1 ms at N=1 or 2 ms at N=32; G0′ − B1′ is reported.
+  # Runner noise is handled only by the paired method: a miss is escalated to
+  # the board, never fixed by loosening the bound. Pinned image so runs
+  # compare like with like. The self-test (a 3 ms stub must fail) is LC-3 in
+  # the core job's test suite.
+  latency:
+    name: latency (gated, board method, Node 22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Latency, gated and ungated (fails when a gated verdict fails)
+        run: npx tsx test/harness/latency-v2.ts --gated --reps 15
 
   # MCPack's own SDK: the 2.x packages it declares as peers, at the declared
   # floor (server 2.4.0, client 2.4.0, node 2.1.2) and at the latest 2.x.

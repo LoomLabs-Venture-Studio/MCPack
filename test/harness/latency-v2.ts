@@ -99,8 +99,19 @@
  * report is refused if it holds any absolute local path pattern. Checks:
  * test/harness/latency-child-check.ts.
  *
+ * Gated mode (`--gated`, 18-19, D-18-10; blocking in CI): B1′, G0′ and the
+ * plan-gated Gp′ (test/harness/latency-gated.ts, which is also Gp′'s child)
+ * at L1, N = 1 and 32, 15 repetitions; even repetitions run B1′, G0′, Gp′,
+ * odd ones the reverse. Verdicts by the board method for Gp′ − B1′ (exit 1
+ * on a FAIL) and G0′ − B1′ (W1, reported with its verdict). `--reps N`
+ * overrides the repetitions (the CI job and the checkpoint use 15);
+ * `--stub-delay-ms N` makes Gp′'s handler sleep N ms per call, the
+ * self-test that must fail. Gated mode writes no report file (no gitignored
+ * name is reserved for it): the summary, pairs included, goes to stdout.
+ *
  * Usage: npm run latency [-- --quick]
  *        npm run latency:wrap [-- --quick]
+ *        npx tsx test/harness/latency-v2.ts --gated [--quick] [--reps N] [--stub-delay-ms N]
  *
  * @since v2.0 (Phase 17, plan 17-15)
  */
@@ -130,22 +141,40 @@ import type { ChildResult, RunSpec, Variant } from './latency-variants.js';
 import { judgedPlan, wrapPlan } from './latency-plan.js';
 import { childTimeoutMs, containsLocalPath, runLabel, validateChildResult } from './latency-child-check.js';
 import { pairedSummary } from './stats.js';
+import { GATED_CONC, GATED_VARIANT, gatedExitCode, gatedPlan, gatedVerdict } from './latency-gated.js';
+import type { GatedVerdict } from './latency-gated.js';
 
 // ─── Settings ───────────────────────────────────────────────────────────────
 
 const ARGS = process.argv.slice(2);
-for (const arg of ARGS) {
-  if (arg !== '--quick' && arg !== '--wrap') {
-    throw new Error(`latency-v2: unknown argument ${JSON.stringify(arg)}; the only options are --quick and --wrap`);
+/** Gated mode's numeric options, `--reps N` and `--stub-delay-ms N`. */
+const NUMERIC: Record<string, number> = {};
+for (let i = 0; i < ARGS.length; i++) {
+  const arg = ARGS[i]!;
+  if (arg === '--reps' || arg === '--stub-delay-ms') {
+    const value = Number(ARGS[++i]);
+    if (!Number.isInteger(value) || value < (arg === '--reps' ? 1 : 0)) {
+      throw new Error(`latency-v2: ${arg} needs a whole number${arg === '--reps' ? ' of at least 1' : ''}`);
+    }
+    NUMERIC[arg] = value;
+  } else if (arg !== '--quick' && arg !== '--wrap' && arg !== '--gated') {
+    throw new Error(
+      `latency-v2: unknown argument ${JSON.stringify(arg)}; the options are --quick, --wrap, --gated, --reps N and --stub-delay-ms N`,
+    );
   }
 }
 const QUICK = ARGS.includes('--quick');
 /** Wrap mode: B1′, B1w′ and W0′ only; reported, not judged. */
 const WRAP = ARGS.includes('--wrap');
+/** Gated mode (18-19): B1′, G0′ and Gp′; Gp′'s verdict sets the exit code. */
+const GATED = ARGS.includes('--gated');
+if (WRAP && GATED) throw new Error('latency-v2: --wrap and --gated are separate modes');
+if (!GATED && Object.keys(NUMERIC).length > 0) throw new Error('latency-v2: --reps and --stub-delay-ms need --gated');
+const STUB_DELAY_MS = NUMERIC['--stub-delay-ms'] ?? 0;
 
 const METHOD = 'process-per-run, paired, alternating order, 15 reps, HL + exact Wilcoxon 95% CI (board 2026-12-07)';
 /** Repetitions of the judged cells (and of wrap mode). */
-const REPS = QUICK ? 1 : 15;
+const REPS = NUMERIC['--reps'] ?? (QUICK ? 1 : 15);
 /** Repetitions of the context cells, to bound the run time. */
 const CONTEXT_REPS = QUICK ? 1 : 5;
 const CONC = QUICK ? [1, 32] : [1, 8, 32, 128];
@@ -168,6 +197,7 @@ const LIMITS: Readonly<Record<number, number>> = { 1: LIMIT_N1_MS, 32: LIMIT_N32
 const REPORT_URL = new URL(QUICK ? './latency-v2-report.quick.json' : './latency-v2-report.json', import.meta.url);
 const WRAP_REPORT_URL = new URL(QUICK ? './latency-wrap-report.quick.json' : './latency-wrap-report.json', import.meta.url);
 const CHILD_PATH = fileURLToPath(new URL('./latency-v2-run.ts', import.meta.url));
+const GATED_CHILD_PATH = fileURLToPath(new URL('./latency-gated.ts', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const NOT_JUDGED = '(reported, not judged)';
 
@@ -242,11 +272,11 @@ interface RunRecord extends ChildResult {
  * Spawns one child for one run and returns its validated result; any failure
  * (exit code, era, timeout, unparseable or invalid output) aborts the report.
  */
-async function runChild(spec: RunSpec, seq: number, execArgv: readonly string[]): Promise<RunRecord> {
+async function runChild(spec: RunSpec, seq: number, execArgv: readonly string[], childPath = CHILD_PATH): Promise<RunRecord> {
   const label = runLabel(spec);
   const timeoutMs = childTimeoutMs(spec.warm, spec.measured);
   const t0 = performance.now();
-  const child = spawn(process.execPath, [...execArgv, CHILD_PATH], {
+  const child = spawn(process.execPath, [...execArgv, childPath], {
     cwd: REPO_ROOT,
     env: childEnv(),
     stdio: ['pipe', 'pipe', 'inherit'],
@@ -412,9 +442,13 @@ const ciText = (p: Paired): string =>
 
 async function main(): Promise<void> {
   // A stale report must never pass for this run's: remove it first (each mode and length only its own file).
+  const execArgv = loaderArgs();
+  if (GATED) {
+    process.exitCode = await gatedMain(execArgv);
+    return;
+  }
   const reportUrl = WRAP ? WRAP_REPORT_URL : REPORT_URL;
   rmSync(reportUrl, { force: true });
-  const execArgv = loaderArgs();
 
   const w1Bytes = Buffer.byteLength(JSON.stringify(w1Args(1)));
   if (w1Bytes !== W1_ARG_BYTES) throw new Error(`latency-v2: w1Args(1) is ${w1Bytes} bytes, expected ${W1_ARG_BYTES}`);
@@ -668,8 +702,115 @@ async function main(): Promise<void> {
   }
 }
 
+// ─── Gated mode (18-19) ─────────────────────────────────────────────────────
+
+/** Gated mode: B1′, G0′, Gp′ by the board method; returns the exit code (1 when a Gp′ verdict fails). */
+async function gatedMain(execArgv: readonly string[]): Promise<number> {
+  const plan = gatedPlan({ reps: REPS, conc: GATED_CONC });
+  const session = {
+    startedAt: new Date().toISOString(),
+    mode: 'gated',
+    protocolRequired: PROTOCOL,
+    quick: QUICK,
+    method: METHOD,
+    node: process.version,
+    os: `${osType()} ${release()}`,
+    arch: arch(),
+    cpu: { model: cpus()[0]?.model ?? 'unknown', logicalCores: cpus().length },
+    mcpack: packageVersion('package.json'),
+    machineAtStart: machineConditions(),
+    reps: REPS,
+    conc: GATED_CONC,
+    warm: WARM,
+    measured: MEASURED,
+    stubDelayMs: STUB_DELAY_MS,
+    plannedRuns: plan.length,
+  };
+  console.error('session', session);
+
+  let issuers: IssuerServer | undefined;
+  try {
+    issuers = await startIssuerServer();
+    const issuer: TestIssuer = issuers.addIssuer('bench');
+    const runs: RunRecord[] = [];
+    const tRuns = performance.now();
+    for (const [seq, key] of plan.entries()) {
+      const identity =
+        key.variant === 'B1' ? {} : { identity: { issuerUrl: issuer.issuer, token: issuer.mint({}, { aud: ENDPOINT, ttlSeconds: TOKEN_TTL_SECONDS }) } };
+      const gated = key.variant === GATED_VARIANT;
+      // The gated key names a variant and workload the ungated types do not list; the child check compares them as given.
+      const spec = { ...key, warm: WARM, measured: MEASURED, ...identity, ...(gated ? { stubDelayMs: STUB_DELAY_MS } : {}) } as unknown as RunSpec;
+      const run = await runChild(spec, seq, execArgv, gated ? GATED_CHILD_PATH : CHILD_PATH);
+      runs.push(run);
+      console.error(
+        `[${seq + 1}/${plan.length}] rep ${run.rep} N=${run.conc} ${run.workload}/${run.layer}/${run.variant}: ` +
+          `p50 ${run.p50} p99 ${run.p99} ms, ${run.throughputPerSec}/s [${run.protocol}] (process ${run.processWallMs} ms)`,
+      );
+    }
+    if (!runs.every((run) => run.protocol === PROTOCOL)) {
+      throw new EraError(`latency-v2: a run negotiated another era than ${PROTOCOL}; aborting the whole report (F-7)`);
+    }
+    const p99s = (variant: string, conc: number): number[] => {
+      const rs = runs.filter((r) => (r.variant as string) === variant && r.conc === conc).sort((a, b) => a.rep - b.rep);
+      if (rs.length !== REPS || rs.some((r, i) => r.rep !== i)) {
+        throw new Error(`latency-v2: ${variant} at N=${conc} has ${rs.length} runs, expected ${REPS} paired by repetition`);
+      }
+      return rs.map((r) => r.p99);
+    };
+    const describe = (v: GatedVerdict) => ({
+      n: v.summary.n,
+      differences: v.summary.differences.map(r3),
+      hodgesLehmannMs: r3(v.summary.hodgesLehmann),
+      ci95: v.summary.ci.bounded ? { lower: r3(v.summary.ci.lower!), upper: r3(v.summary.ci.upper!) } : 'unbounded at this n',
+      limitMs: v.limitMs,
+      verdict: !v.judged && QUICK ? 'not judged (quick run, CI unbounded)' : v.pass ? 'PASS' : 'FAIL',
+    });
+    const gatedVerdicts = GATED_CONC.map((c) => gatedVerdict(c, p99s('B1', c), p99s(GATED_VARIANT, c)));
+    const ungatedVerdicts = GATED_CONC.map((c) => gatedVerdict(c, p99s('B1', c), p99s('G0', c)));
+    const cells = Object.fromEntries(
+      ['B1', 'G0', GATED_VARIANT].flatMap((v) =>
+        GATED_CONC.map((c) => {
+          const xs = p99s(v, c);
+          return [`${v}@${c}`, { p99Median: median(xs), p99Min: Math.min(...xs), p99Max: Math.max(...xs) }];
+        }),
+      ),
+    );
+    const exitCode = gatedExitCode(gatedVerdicts, QUICK);
+    const out = {
+      quick: QUICK,
+      mode: 'gated',
+      method: METHOD,
+      protocol: PROTOCOL,
+      rule:
+        'PASS only if the upper bound of the exact Wilcoxon 95% CI of the Hodges–Lehmann paired p99 difference ' +
+        '(variant − B1′, W1/Wg, L1) is ≤ 1 ms at N=1 and ≤ 2 ms at N=32; Gp′ blocks, G0′ is reported',
+      ...(QUICK ? { note: 'quick run: smoke test only; its numbers do not count (F-15)' } : {}),
+      session: { ...session, finishedAt: new Date().toISOString(), machineAtEnd: machineConditions(), runsWallMs: Math.round(performance.now() - tRuns) },
+      cells,
+      gated_Gp_minus_B1: Object.fromEntries(gatedVerdicts.map((v) => [`N=${v.conc}`, describe(v)])),
+      ungated_W1_G0_minus_B1: Object.fromEntries(ungatedVerdicts.map((v) => [`N=${v.conc}`, describe(v)])),
+      exitCode,
+    };
+    console.log(guardedReportText(out));
+    const line = (label: string, vs: readonly GatedVerdict[]): string =>
+      `${label}: ` +
+      vs
+        .map((v) => {
+          const d = describe(v);
+          const ci = typeof d.ci95 === 'string' ? d.ci95 : `95% CI ${d.ci95.lower}–${d.ci95.upper}`;
+          return `N=${v.conc}: HL ${d.hodgesLehmannMs} ms (${ci}; limit ${v.limitMs} ms) ${d.verdict}`;
+        })
+        .join('; ');
+    console.log(line('gated Gp′ − B1′ (blocking)', gatedVerdicts));
+    console.log(line('ungated W1 G0′ − B1′ (reported)', ungatedVerdicts));
+    return exitCode;
+  } finally {
+    await issuers?.close();
+  }
+}
+
 main().then(
-  () => process.exit(0),
+  () => process.exit(process.exitCode ?? 0),
   (error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exit(1);
