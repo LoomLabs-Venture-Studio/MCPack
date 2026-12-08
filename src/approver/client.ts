@@ -142,7 +142,13 @@ export const DEFAULT_APPROVER_CLIENT_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 /** RFC 6750 `b64token`. */
 const BEARER = /^[A-Za-z0-9\-._~+/]+=*$/;
-const MAX_TOKEN_CHARS = 8_192;
+/**
+ * The longest bearer token the client sends, in characters (all ASCII, so
+ * also bytes): 8 KiB.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const MAX_TOKEN_CHARS = 8_192;
 const HOLD_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const LOOPBACK = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i;
 const OPTION_KEYS: readonly string[] = ['socketPath', 'url', 'token', 'timeoutMs'];
@@ -179,7 +185,14 @@ function codeOf(error: unknown): string {
   return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code) ? code : 'error';
 }
 
-function isBearer(value: unknown): value is string {
+/**
+ * Whether `value` is a bearer token the client sends: RFC 6750 `b64token`
+ * characters, at most {@link MAX_TOKEN_CHARS}. `mcpack-approve` checks its
+ * token file's contents with it.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function isBearer(value: unknown): value is string {
   return typeof value === 'string' && value.length <= MAX_TOKEN_CHARS && BEARER.test(value);
 }
 

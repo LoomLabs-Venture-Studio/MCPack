@@ -7,11 +7,13 @@
  * **Commands.** `list`, `show <hold>`, `approve <hold>`, `deny <hold>`;
  * `--help` (or `-h`) prints {@link APPROVE_USAGE}.
  *
- * **The token** comes only from `--token-file`, which must pass the developer
- * approver's file checks ({@link readDeveloperToken}): a regular file, not a
- * symlink, owned by this user, mode 600 or stricter, holding one token. It is
- * never read from the arguments or the environment (both visible to other
- * processes), and no output or error repeats it.
+ * **The token** comes only from `--token-file`: a verified approver token
+ * (the CLI is then an ordinary approver), or the developer approver's static
+ * token. The file must pass {@link readPrivateTokenFile}'s checks (a regular
+ * file, not a symlink, owned by this user, mode 600 or stricter, at most
+ * 16 KiB) and hold one bearer token ({@link isBearer}: RFC 6750 characters,
+ * at most 8,192). It is never read from the arguments or the environment
+ * (both visible to other processes), and no output or error repeats it.
  *
  * **The socket** (`--socket`, default {@link defaultApproverSocketPath}, the
  * listener's own rule) is checked before the token file is read, and again by
@@ -45,9 +47,9 @@ import type { ApprovalDecisionResponse } from '../approvals/queue.js';
 import type { ApprovalDecisionRequest } from '../approvals/rule-ar.js';
 import { escapeForDisplay } from '../display.js';
 import type { HoldStatus } from '../state/store.js';
-import { checkSocket, createApproverClient, isHoldId } from './client.js';
+import { checkSocket, createApproverClient, isBearer, isHoldId, MAX_TOKEN_CHARS } from './client.js';
 import type { ApproverClient } from './client.js';
-import { currentEnvironment, defaultApproverSocketPath, POSIX_ONLY_MESSAGE, readDeveloperToken } from './listener.js';
+import { currentEnvironment, defaultApproverSocketPath, POSIX_ONLY_MESSAGE, readPrivateTokenFile } from './listener.js';
 import type { ListenerEnvironment } from './listener.js';
 
 /**
@@ -67,8 +69,9 @@ export const APPROVE_EXIT = Object.freeze({ ok: 0, refused: 1, usage: 2 });
 export const APPROVE_USAGE = `Usage: mcpack-approve <command> [options]
 
 Lists and decides held MCPack tool calls through a deployment's approver API,
-over its local socket by default. Meant for local development: see
-"mcpack-approve" in the approvals docs, and its warning (TM-64).
+over its local socket by default: as an ordinary approver with a verified
+approver token, or, for local development, with the developer approver's
+static token (see "mcpack-approve" in the approvals docs, and TM-64).
 
 Commands:
   list               The holds you may decide (every status; see --status)
@@ -78,9 +81,9 @@ Commands:
   deny <hold>        Deny a hold as it is now, or as pinned by --digest
 
 Options:
-  --token-file <path>  Your approver token (required): a regular file you own,
-                       mode 600, not a symlink. Never read from arguments or
-                       the environment.
+  --token-file <path>  Your approver token (required): one bearer token in a
+                       regular file you own, mode 600, not a symlink. Never
+                       read from arguments or the environment.
   --socket <path>      The approver socket (default:
                        <os tmpdir>/mcpack-<uid>/approver.sock)
   --url <url>          The approver API at an https: URL, or http: on a
@@ -333,8 +336,9 @@ async function run(argv: readonly string[], io: ApproveCliIo, fail: Fail): Promi
   // 3. The socket, before the token file is even read; the client checks it again before each request.
   const socketPath = values.url === undefined ? resolve(values.socket ?? defaultApproverSocketPath(env)) : undefined;
   if (socketPath !== undefined) await checkSocket(socketPath, env.uid);
-  // 4. The token, from its file only, under the developer approver's file checks.
-  const token = await readDeveloperToken(tokenFile, env.uid);
+  // 4. The token, from its file only: a private file holding one bearer token, verified or the developer approver's.
+  const token = await readPrivateTokenFile(tokenFile, env.uid);
+  if (!isBearer(token)) return fail(`the approver token file must hold one bearer token: RFC 6750 characters, at most ${MAX_TOKEN_CHARS}`);
   let client: ApproverClient;
   try {
     client = createApproverClient(socketPath === undefined ? { url: values.url!, token } : { socketPath, token }, env);

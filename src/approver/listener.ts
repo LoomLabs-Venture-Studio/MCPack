@@ -316,12 +316,25 @@ function checkTokenFile(stats: { isFile(): boolean; isSymbolicLink(): boolean; m
 }
 
 /**
- * Read the developer approver's token once: checked before it is opened, and
- * again on the open descriptor (`O_NOFOLLOW`), so it can't be swapped between.
+ * The largest token file read: 16 KiB, past any bearer token the approver
+ * client sends (8,192 characters) with its surrounding whitespace.
  *
  * @since v2.0 (Phase 18)
  */
-export async function readDeveloperToken(path: string, uid: number | undefined = process.getuid?.()): Promise<string> {
+export const TOKEN_FILE_MAX_BYTES = 16 * 1024;
+
+/**
+ * Read a private token file once: checked before it is opened, and again on
+ * the open descriptor (`O_NOFOLLOW`), so it can't be swapped between. It must
+ * be a regular file, not a symlink, owned by `uid`, with no group or other
+ * permission bits (600 or stricter), and at most {@link TOKEN_FILE_MAX_BYTES}.
+ * Resolves with its contents, surrounding whitespace (the trailing newline)
+ * removed; the caller checks the token's format. No error repeats the
+ * contents. `readDeveloperToken` and `mcpack-approve` read through it.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export async function readPrivateTokenFile(path: string, uid: number | undefined = process.getuid?.()): Promise<string> {
   // A file system failure names its code only, never the path's contents.
   const unreadable = (error: unknown): never => {
     throw new Error(`MCPack: the developer approver's token file could not be read (${codeOf(error)}).`);
@@ -330,14 +343,35 @@ export async function readDeveloperToken(path: string, uid: number | undefined =
   const handle = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW).catch(unreadable);
   try {
     checkTokenFile(await handle.stat(), uid);
-    const token = (await handle.readFile('utf8')).trim();
-    if (!TOKEN.test(token)) {
-      throw new Error("MCPack: the developer approver's token file must hold one token of 43 to 512 base64url characters (256 bits or more).");
+    // Read at most one byte past the cap, so a file that grew after the checks is still bounded.
+    const buffer = Buffer.alloc(TOKEN_FILE_MAX_BYTES + 1);
+    let size = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, size, buffer.length - size, size);
+      size += bytesRead;
+      if (bytesRead === 0 || size === buffer.length) break;
     }
-    return token;
+    if (size > TOKEN_FILE_MAX_BYTES) {
+      throw new Error(`MCPack: the developer approver's token file is larger than ${TOKEN_FILE_MAX_BYTES} bytes; it must hold one token.`);
+    }
+    return buffer.toString('utf8', 0, size).trim();
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * Read the developer approver's token once ({@link readPrivateTokenFile}),
+ * and check its format: one token of 43 to 512 base64url characters.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export async function readDeveloperToken(path: string, uid: number | undefined = process.getuid?.()): Promise<string> {
+  const token = await readPrivateTokenFile(path, uid);
+  if (!TOKEN.test(token)) {
+    throw new Error("MCPack: the developer approver's token file must hold one token of 43 to 512 base64url characters (256 bits or more).");
+  }
+  return token;
 }
 
 const sha256 = (text: string): Buffer => createHash('sha256').update(text, 'utf8').digest();
