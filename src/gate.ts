@@ -19,6 +19,7 @@ import { randomBytes } from 'node:crypto';
 import { keyCheckValue } from './keys/provider.js';
 import type { LoadedKey, LoadedKeyRing } from './keys/provider.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
+import { createQuotas } from './pipeline/reserve.js';
 import { createPlanStore } from './plans/plan-store.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
@@ -223,13 +224,24 @@ export interface Gate {
     name: string,
     args: unknown,
     signal: AbortSignal,
-    opts?: { readonly implicitHandle?: string },
+    opts?: {
+      readonly implicitHandle?: string;
+      /**
+       * MCPack's own `_meta` for this call, never the caller's: the wire
+       * handler doesn't pass the request's `_meta` here (RA-11).
+       * `mcpack/operation-id` makes a retry reconcile (ADR-003 §5.9).
+       */
+      readonly meta?: Readonly<Record<string, unknown>>;
+    },
   ): Promise<CallToolResult>;
   listTools(): ToolDefinition[];
   readonly engine: MCPackEngine;
   /** Plan counters: refusals by rule (`plan.above_cap_limit`, ...), unused bursts (FU-12). */
   planMetrics(): PlanMetrics;
 }
+
+/** MCPack's internal `_meta` key for an operation ID (set by MCPack only, never read from the wire). */
+export const OPERATION_META_KEY = 'mcpack/operation-id';
 
 /** A random per-process content key ring, for a gate without deployment keys. */
 function ephemeralRing(): LoadedKeyRing {
@@ -274,8 +286,15 @@ export function createGate(opts: GateOptions): Gate {
   }
   let fallbackRing: LoadedKeyRing | undefined;
   const contentKey = (): LoadedKeyRing => opts.contentKey?.() ?? (fallbackRing ??= ephemeralRing());
+  const store = opts.store ?? createMemoryStateStore();
+  const quotas = createQuotas({
+    store,
+    contentKey,
+    rulebook,
+    policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+  });
   const planStore = createPlanStore({
-    store: opts.store ?? createMemoryStateStore(),
+    store,
     contentKey,
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
@@ -308,7 +327,8 @@ export function createGate(opts: GateOptions): Gate {
     policyHash: opts.policyHash,
     riskEngine: opts.riskEngine,
     plans: opts.plans ?? planStore,
-    hooks: opts.hooks,
+    // Reservations are on by default (18-09); a test may replace any hook.
+    hooks: { ...quotas.hooks, ...opts.hooks },
     dispatch: async (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
       const ctx: GateHandlerContext = Object.freeze({
         toolName: call.tool,
@@ -339,6 +359,7 @@ export function createGate(opts: GateOptions): Gate {
     name: string,
     args: unknown,
     signal: AbortSignal,
+    operationId?: string,
   ): Promise<CallToolResult> => {
     const caller = isUsablePrincipal(principal) ? principal : undefined;
     const role = caller === undefined ? undefined : roleFor(caller);
@@ -351,6 +372,8 @@ export function createGate(opts: GateOptions): Gate {
       args,
       now: Date.now(),
       signal,
+      // Without MCPack's key, the pipeline uses the fresh decision ID.
+      ...(operationId === undefined ? {} : { operationId }),
     });
     return outcome.stage === 2 ? deny(name, role) : outcome.result;
   };
@@ -366,8 +389,12 @@ export function createGate(opts: GateOptions): Gate {
     name: string,
     args: unknown,
     signal: AbortSignal,
-    callOpts?: { readonly implicitHandle?: string },
+    callOpts?: { readonly implicitHandle?: string; readonly meta?: Readonly<Record<string, unknown>> },
   ): Promise<CallToolResult> => {
+    const metaId = callOpts?.meta !== undefined && Object.hasOwn(callOpts.meta, OPERATION_META_KEY)
+      ? callOpts.meta[OPERATION_META_KEY]
+      : undefined;
+    const operationId = typeof metaId === 'string' && metaId.length > 0 && metaId.length <= 128 ? metaId : undefined;
     if (name === 'search_tools') {
       if (!isUsablePrincipal(principal)) return deny(name, undefined);
       const result = await engine.searchTools(args, {
@@ -393,9 +420,9 @@ export function createGate(opts: GateOptions): Gate {
         innerArgs = { ...innerArgs };
         Reflect.deleteProperty(innerArgs, '__proto__');
       }
-      return callPath(principal, inner.name, innerArgs, signal);
+      return callPath(principal, inner.name, innerArgs, signal, operationId);
     }
-    return callPath(principal, name, args, signal);
+    return callPath(principal, name, args, signal, operationId);
   };
 
   const newServer = (principal: Principal | null | undefined, serverOpts?: { readonly implicitHandle?: string }): Server => {
