@@ -324,7 +324,7 @@ describe('mcpack() refuses role/tool name collisions', () => {
 
 describe('W6-L1: mcpack() refuses an unknown top-level config key', () => {
   const WRAP_ACCEPTS =
-    '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "index", "session", ' +
+    '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "keys", "index", "session", ' +
     '"embeddings", "tools"';
 
   it.each([
@@ -1099,8 +1099,8 @@ describe('W7-M1: wrap mode forwards cancellation and adds no timeout, like build
   }
 
   /** The same tool in build mode. */
-  function builtSlow(p: Probe): MCPackServer {
-    const surface = createMCPackServer({
+  async function builtSlow(p: Probe): Promise<MCPackServer> {
+    const surface = await createMCPackServer({
       name: 'slow-build',
       version: '1.0.0',
       allowAll: true,

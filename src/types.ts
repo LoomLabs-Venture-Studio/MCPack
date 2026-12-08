@@ -2,6 +2,7 @@ import type { Server as HttpServer } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
 import type { GateMode, Principal, RoleMapping } from './contracts.js';
 import type { IdentityConfig } from './identity/config.js';
+import type { DeploymentKeysConfig, KeyProvider } from './keys/provider.js';
 import type { RoleMappingRule } from './identity/role-mapping.js';
 
 // ─── Public Types ───────────────────────────────────────────────────────────
@@ -65,6 +66,16 @@ export interface MCPackConfig {
    * @since v2.0 (Phase 17)
    */
   stdio?: { maxMessageBytes?: number; implicitSession?: boolean };
+  /**
+   * The deployment keys (request, requestState, content, webhook): written as
+   * config fields, or a `KeyProvider` such as `fileKeyProvider(...)`. They are
+   * loaded once, during the async startup step, before anything is served; a
+   * provider that throws or does not resolve within 10 s refuses startup.
+   * Optional until a rulebook is configured.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  keys?: DeploymentKeysConfig | KeyProvider;
   index?: IndexConfig;
   session?: SessionConfig;
   /**

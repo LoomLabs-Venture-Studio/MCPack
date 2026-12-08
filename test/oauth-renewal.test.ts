@@ -451,7 +451,7 @@ describe('FU-02 precursor: OAuth renewal with an SDK 2.x client against MCPack\'
       clockSkewSeconds: 0,
       now,
     });
-    const server = createMCPackServer({
+    const server = await createMCPackServer({
       name: 'fu02-precursor',
       version: '1.0.0',
       tools: [

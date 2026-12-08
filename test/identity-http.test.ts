@@ -65,7 +65,7 @@ beforeAll(async () => {
     maxKeyAgeMs: MAX_KEY_AGE_MS,
     now: verifierNow,
   });
-  const server = createMCPackServer({
+  const server = await createMCPackServer({
     name: 'identity-http',
     version: '1.0.0',
     tools: [

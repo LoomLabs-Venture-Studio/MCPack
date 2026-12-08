@@ -32,6 +32,9 @@ import { assertStoreAllowed } from './state/test-only.js';
 import { principalFromAuthInfo } from './transport/auth-info.js';
 import { createHttpEdge, createHttpServer } from './transport/http-edge.js';
 import { noopScan } from './transport/ingress.js';
+import { configKeyProvider } from './keys/config-provider.js';
+import { DEFAULT_KEY_LOAD_TIMEOUT_MS, loadDeploymentKeys } from './keys/provider.js';
+import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider } from './keys/provider.js';
 import { MCPackStdioTransport } from './transport/stdio.js';
 import type { MCPackStdioTransportOptions } from './transport/stdio.js';
 import type {
@@ -73,6 +76,10 @@ export interface Assembled {
   readonly identity: IdentitySnapshot;
   readonly stdioPrincipal: Principal | undefined;
   readonly stdio: { readonly maxMessageBytes: number | undefined; readonly implicitSession: boolean };
+  /** The key provider from `config.keys`, or undefined without keys. Loaded by {@link startAssembled}. */
+  readonly keyProvider: KeyProvider | undefined;
+  /** The deployment keys, set only on the assembly {@link startAssembled} returns. */
+  readonly keys?: DeploymentKeys | undefined;
 }
 
 // ─── Assembly ───────────────────────────────────────────────────────────────────
@@ -101,6 +108,7 @@ const CONFIG_KEYS = [
   'identity',
   'roleMapping',
   'stdio',
+  'keys',
   'index',
   'session',
   'embeddings',
@@ -256,6 +264,7 @@ export function assemble(
   const roleMapping = createRoleMapping(config.roleMapping, { roles, allowlistedClaims });
   const runtime = createIdentityRuntime(identity, { mode, staticConfig });
   const stdio = readStdioConfig(config.stdio);
+  const keyProvider = resolveKeyProvider(config.keys);
   const stdioPrincipal =
     runtime.staticPrincipal ??
     (roles === undefined && config.identity === undefined ? createStaticPrincipal(LOCAL_STATIC_CONFIG) : undefined);
@@ -296,7 +305,41 @@ export function assemble(
     identity,
     stdioPrincipal,
     stdio,
+    keyProvider,
   });
+}
+
+/** `config.keys` as a provider: a `KeyProvider` as given, config fields through `configKeyProvider`. */
+function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined): KeyProvider | undefined {
+  if (keys === undefined) return undefined;
+  if (typeof keys === 'object' && keys !== null && typeof (keys as Partial<KeyProvider>).load === 'function') {
+    return keys as KeyProvider;
+  }
+  return configKeyProvider(keys as DeploymentKeysConfig);
+}
+
+/**
+ * The async startup step (D-18-28): load the deployment keys once, before
+ * anything is served, and return the assembly with them frozen on it. A
+ * provider that throws, returns a bad ring or does not resolve within
+ * `timeoutMs` (default 10 s) rejects startup; the engine is destroyed so no
+ * background work outlives the refusal. The caller closes its backend.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export async function startAssembled(
+  assembled: Assembled,
+  options: { readonly keyLoadTimeoutMs?: number } = {},
+): Promise<Assembled> {
+  if (assembled.keyProvider === undefined) return assembled;
+  let keys: DeploymentKeys;
+  try {
+    keys = await loadDeploymentKeys(assembled.keyProvider, options.keyLoadTimeoutMs ?? DEFAULT_KEY_LOAD_TIMEOUT_MS);
+  } catch (error: unknown) {
+    assembled.engine.destroy();
+    throw error;
+  }
+  return Object.freeze({ ...assembled, keys });
 }
 
 // ─── Serving ────────────────────────────────────────────────────────────────────

@@ -30,7 +30,7 @@ const verifier = await createOidcVerifier({
   issuers: [{ issuer, audiences: [resource] }],
 });
 
-const server = createMCPackServer({
+const server = await createMCPackServer({
   name: 'my-server',
   version: '1.0.0',
   tools,
