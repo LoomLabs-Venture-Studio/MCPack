@@ -7,7 +7,8 @@
  * commit). No sleeps synchronise anything: hanging calls are released by
  * the test and commits are awaited through the store.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { getEventListeners } from 'node:events';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
@@ -1601,6 +1602,88 @@ describe('P1-7: the argument hash, operation key and authorized record once per 
     expect(g.effects).toHaveLength(1);
     expect((await g.plans())[0]!.used.record_note!.calls).toBe(1);
     g.destroy();
+  });
+});
+
+// ─── P1-9: the timed dispatch ───────────────────────────────────────────────────
+
+describe('P1-9: the timed dispatch: one timer, no extra promise', () => {
+  const TIMED: Rulebook = {
+    version: 1,
+    tools: { timed_job: { needsPlan: false, effect: 'run job', handlerTimeoutMs: 4321 } },
+    planApproverRole: 'lead',
+    planCaps: {},
+  };
+  const timedSchemas = { timed_job: { type: 'object', properties: { job: { type: 'string' } } } } as Record<string, StrictSchema>;
+
+  it("sets one timer of the tool's handler timeout and clears it with the answer; the request's abort listener goes too", async () => {
+    const f = quotaFixture({ schemas: timedSchemas, rulebook: TIMED });
+    const set = vi.spyOn(globalThis, 'setTimeout');
+    const clear = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      const controller = new AbortController();
+      const pipeline = createPipeline({
+        schemas: new Map(Object.entries(timedSchemas)), isVisible: () => true, rulebook: f.rulebook, policyHash: policyHash(f.rulebook),
+        hooks: f.quotas.hooks, dispatch: (call, signal) => f.upstream.dispatch(call, signal),
+      });
+      const outcome = await pipeline({
+        decisionId: newDecisionId(), principal: ALICE, role: 'agent', tool: 'timed_job', args: { job: 'j' }, now: f.now(), signal: controller.signal,
+      });
+      expect(outcome.outcome).toBe('allow');
+      const timers = set.mock.calls.map((args, k) => [args[1], set.mock.results[k]!.value] as const).filter(([ms]) => ms === 4321);
+      expect(timers).toHaveLength(1);
+      expect(clear.mock.calls.some(([handle]) => handle === timers[0]![1])).toBe(true);
+      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+      // Without a handler timeout (a tool without a rulebook entry, under an operation ID) there is no timer at all.
+      set.mockClear();
+      const store = createMemoryStateStore();
+      const ring = testRing();
+      const quotas = createQuotas({ store, contentKey: () => ring, rulebook: undefined, policyHash: 'sha384:x' });
+      const bare = createPipeline({ schemas: new Map(), isVisible: () => true, hooks: quotas.hooks, dispatch: async () => ({ content: [] }) });
+      await bare({ decisionId: newDecisionId(), principal: ALICE, role: undefined, tool: 't', args: {}, now: Date.now(), signal: controller.signal, operationId: 'op-untimed' });
+      expect(set).not.toHaveBeenCalled();
+    } finally {
+      set.mockRestore();
+      clear.mockRestore();
+    }
+  });
+
+  it('a dispatch that throws at once rejects the call, and no timeout settles the operation after it', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    const pipeline = createPipeline({
+      schemas: new Map(Object.entries(SCHEMAS)), isVisible: () => true, rulebook: f.rulebook, policyHash: policyHash(f.rulebook),
+      plans: f.plans, hooks: f.quotas.hooks,
+      dispatch: () => {
+        throw new Error('dispatch broke');
+      },
+    });
+    await expect(
+      pipeline({ decisionId: newDecisionId(), principal: ALICE, role: 'agent', tool: 'slow_job', args: { job: 'j', plan_handle: handle }, now: f.now(), signal: new AbortController().signal }),
+    ).rejects.toThrow('dispatch broke');
+    // Past the tool's 5 ms handler timeout, the operation is still as reserved: nothing settled it as a timeout.
+    await new Promise((done) => setTimeout(done, 30));
+    expect((await opsOf(f)).map((op) => op.status)).toEqual(['reserved']);
+    expect((await evidenceOf(f)).map((e) => e.phase).filter((phase) => phase !== 'plan')).toEqual(['authorized']);
+  });
+
+  it('an error after the timeout changes nothing: the operation stays uncertain', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    let fail!: (error: Error) => void;
+    const pipeline = createPipeline({
+      schemas: new Map(Object.entries(SCHEMAS)), isVisible: () => true, rulebook: f.rulebook, policyHash: policyHash(f.rulebook),
+      plans: f.plans, hooks: f.quotas.hooks,
+      dispatch: () => new Promise<CallToolResult>((_resolve, reject) => (fail = reject)),
+    });
+    const outcome = await pipeline({
+      decisionId: newDecisionId(), principal: ALICE, role: 'agent', tool: 'slow_job', args: { job: 'j', plan_handle: handle }, now: f.now(), signal: new AbortController().signal,
+    });
+    expect(plain(textOf(outcome))).toBe(QUOTA_TEXTS.uncertain);
+    await settledTo(f, 'uncertain');
+    fail(new Error('too late'));
+    await quiesce();
+    expect((await opsOf(f)).map((op) => op.status)).toEqual(['uncertain']);
   });
 });
 

@@ -696,9 +696,10 @@ export const MAX_RESERVE_ATTEMPTS = 64;
 /**
  * Dispatch under a committed reservation: abort and settle as `timeout` once
  * the handler timeout passes; a result that comes later still settles, as
- * `late`. A thrown error settles as `error`.
+ * `late`. A thrown error settles as `error`. One promise and at most one
+ * timer (P1-9): whichever of the dispatch and the timer comes first decides.
  */
-async function dispatchReserved(
+function dispatchReserved(
   config: PipelineConfig,
   staged: StagedCall,
   signal: AbortSignal,
@@ -708,28 +709,46 @@ async function dispatchReserved(
   const onAbort = (): void => controller.abort(signal.reason);
   if (signal.aborted) onAbort();
   else signal.addEventListener('abort', onAbort, { once: true });
-  let timer: ReturnType<typeof setTimeout> | undefined;
   const limit = reserved.timeoutMs;
-  const timedOut =
-    limit === undefined
-      ? new Promise<'timeout'>(() => undefined)
-      : new Promise<'timeout'>((resolve) => {
-          timer = setTimeout(() => resolve('timeout'), limit);
-        });
-  const running: Promise<Settlement> = config.dispatch(staged, controller.signal).then(
-    (result): Settlement => ({ kind: 'result', result }),
-    (error: unknown): Settlement => ({ kind: 'error', error }),
-  );
-  const first = await Promise.race([running, timedOut]);
-  clearTimeout(timer);
-  signal.removeEventListener('abort', onAbort);
-  if (first === 'timeout') {
-    controller.abort();
-    // A result after the timeout still settles; settle never rejects.
-    void running.then((late) => (late.kind === 'result' ? reserved.settle({ kind: 'late', result: late.result }) : undefined));
-    return (await reserved.settle({ kind: 'timeout' }))!;
-  }
-  return (await reserved.settle(first))!;
+  return new Promise<CallToolResult>((answer, fail) => {
+    let decided = false;
+    const settle = (settlement: Settlement): void => {
+      void reserved.settle(settlement).then((result) => answer(result!), fail);
+    };
+    const timer =
+      limit === undefined
+        ? undefined
+        : setTimeout(() => {
+            decided = true;
+            signal.removeEventListener('abort', onAbort);
+            controller.abort();
+            settle({ kind: 'timeout' });
+          }, limit);
+    const decide = (settlement: Settlement): void => {
+      decided = true;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      settle(settlement);
+    };
+    let running: Promise<CallToolResult>;
+    try {
+      running = config.dispatch(staged, controller.signal);
+    } catch (error: unknown) {
+      // A dispatch that throws at once rejects the call, and no timeout settles after it.
+      clearTimeout(timer);
+      throw error;
+    }
+    running.then(
+      (result) => {
+        if (!decided) decide({ kind: 'result', result });
+        // A result after the timeout still settles; settle never rejects.
+        else void reserved.settle({ kind: 'late', result });
+      },
+      (error: unknown) => {
+        if (!decided) decide({ kind: 'error', error });
+      },
+    );
+  });
 }
 
 type LooseSchema = StrictSchema & { readonly additionalProperties?: unknown };
