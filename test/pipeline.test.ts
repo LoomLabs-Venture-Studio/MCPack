@@ -364,4 +364,18 @@ describe('review round 1 (R1-A): stages', () => {
     expect(f.upstream.effects).toEqual([]);
     expect((await f.call(PERSON, 'delete_rows', { table: 'users', limit: 5, where: 'id=1', plan_handle: handle })).outcome).toBe('allow');
   });
+
+  it('R1-A-12: strict parsing enforces the string-or-null type of where, so [], 0 and {} are refused at stage 5 (review PoC)', async () => {
+    const f = r1();
+    const handle = (await f.declare(PERSON, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
+    for (const where of [[], 0, {}, false]) {
+      const r = await f.call(PERSON, 'delete_rows', { table: 'users', limit: 5, where, plan_handle: handle });
+      expect([JSON.stringify(where), r.stage, r.rulesFired]).toEqual([JSON.stringify(where), 5, ['args.wrong_type']]);
+    }
+    // null is allowed by the schema and counts as absent: the no-WHERE hold catches it.
+    expect(await f.call(PERSON, 'delete_rows', { table: 'users', limit: 5, where: null, plan_handle: handle })).toMatchObject({
+      stage: 8, outcome: 'hold', rulesFired: ['rows.no_where'],
+    });
+    expect(f.upstream.effects).toEqual([]);
+  });
 });
