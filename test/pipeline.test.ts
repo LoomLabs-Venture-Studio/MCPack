@@ -477,6 +477,28 @@ describe('review round 1 (R1-A): stages', () => {
     await expect(createPipeline(config)(input)).rejects.toThrow('MCPack: the decision pipeline has no clock');
   });
 
+  it('R1-A-7: a rolling-cap refusal is always the generic refusal, so probes with different measures cannot bracket the cap (D-18-41)', async () => {
+    const rows: StrictSchema = { type: 'object', properties: { rows: { type: 'integer', minimum: 0 } }, required: ['rows'] };
+    const f = quotaFixture({
+      schemas: { export_rows: rows },
+      rulebook: {
+        version: 1,
+        tools: { export_rows: { needsPlan: true, effect: 'export', measure: { arg: '/rows', unit: 'rows' } } },
+        planApproverRole: 'lead',
+        planCaps: { '*': { tools: { export_rows: { calls: 50, measure: 10_000 } }, maxExpiresInSeconds: 3600 } },
+        rollingCaps: [{ id: 'rows.daily', tools: ['export_rows'], windowSeconds: 86_400, measure: 100 }],
+      },
+    });
+    const handle = (await f.declare(PERSON, { goal: 'g', tools: ['export_rows'], limits: { export_rows: { max_calls: 50, max_measure: 1000 } } })).plan_handle as string;
+    expect((await f.call(PERSON, 'export_rows', { rows: 80, plan_handle: handle })).outcome).toBe('allow');
+    // The plan has room (920 more); the person's rolling cap (100 a day) has 20.
+    for (const rows of [900, 30, 21]) {
+      const r = await f.call(PERSON, 'export_rows', { rows, plan_handle: handle });
+      expect([rows, r.stage, r.rulesFired, textOf(r).replace(DECISION, '')]).toEqual([rows, 6, ['quota.rolling_cap'], GENERIC_REFUSAL_TEXT]);
+    }
+    expect((await f.call(PERSON, 'export_rows', { rows: 20, plan_handle: handle })).outcome).toBe('allow');
+  });
+
   it('R1-A-13: an empty each-target array is refused at stage 5, so it cannot pass a plan that names targets (review B PoC)', async () => {
     const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
     const handle = (await f.declare(PERSON, { goal: 'g', tools: ['send'], targets: { send: ['ops'] } })).plan_handle as string;

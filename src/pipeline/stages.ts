@@ -446,13 +446,9 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       // Usage, only once the plan check has passed (R1-A-5); a target it refuses is a stage-5 refusal.
       const read = hooks.usage === undefined ? undefined : await hooks.usage(base);
       if (read !== undefined && !read.ok) return refuse(5, [read.rule]);
-      // Check 6: the per-person rolling caps have room.
-      if (read !== undefined && !read.capsHaveRoom) {
-        if (plan !== undefined) {
-          return { stage: 6, outcome: 'deny', rulesFired: ['quota.rolling_cap'], result: planHint('over_limits', decisionId) };
-        }
-        return refuse(9, ['quota.rolling_cap']);
-      }
+      // Check 6: the per-person rolling caps have room. Always the generic refusal: a rolling cap is
+      // secret, and refused probes with different measures would bracket its room for free (D-18-41).
+      if (read !== undefined && !read.capsHaveRoom) return refuse(plan === undefined ? 9 : 6, ['quota.rolling_cap']);
 
       const staged: StagedCall = Object.freeze({
         ...base,
