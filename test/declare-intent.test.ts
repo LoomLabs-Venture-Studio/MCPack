@@ -21,7 +21,7 @@ import type { Gate } from '../src/gate.js';
 import { DECLARE_INTENT_DEFINITION, parsePlanRequest, PLAN_HELD_TEXT } from '../src/plans/declare.js';
 import type { PlanHoldRecord, PlanRecord } from '../src/plans/plan-store.js';
 import { createPlanStore, DEFAULT_PLAN_EXPIRES_SECONDS } from '../src/plans/plan-store.js';
-import { PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
+import { GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
@@ -838,5 +838,30 @@ describe('review round 1 (R1-B)', () => {
     expect((await f.declare(AGENT, small)).status).toBe('held');
     // A cap with a measure still approves within it.
     expect((await f.declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).status).toBe('approved');
+  });
+});
+
+// ─── Review round 1, batch C (R1-C) ─────────────────────────────────────────────
+
+describe('review round 1 (R1-C)', () => {
+  it('R1-C-8: through the real gate, a call over a cap-derived plan limit gets the generic refusal; over a limit the agent requested, the over-limits hint', async () => {
+    const f = fixture();
+    const handleOf = async (request: unknown): Promise<string> => bodyOf(await f.declare(AGENT, request)).plan_handle as string;
+    const call = (handle: string, rows: number) => f.call(AGENT, 'delete_rows', { table: 'logs', rows, plan_handle: handle });
+    const refused = `${GENERIC_REFUSAL_TEXT} (decision dec_X)`;
+    // Nothing requested: both limits come from the '*' cap (5 calls, 100 rows).
+    const capOnly = await handleOf({ goal: 'g', tools: ['delete_rows'] });
+    expect(textOf(await call(capOnly, 100))).toBe('ran delete_rows');
+    expect(norm(textOf(await call(capOnly, 1)))).toBe(refused);
+    // A requested measure, calls from the cap: over the measure is the hint.
+    const asked = await handleOf({ goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_measure: 50 } } });
+    expect(norm(textOf(await call(asked, 51)))).toBe(hint('over_limits'));
+    expect(textOf(await call(asked, 50))).toBe('ran delete_rows');
+    // Requested calls, measure from the cap: over the calls is the hint, over the cap-derived measure is not.
+    const calls = await handleOf({ goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 1 } } });
+    expect(norm(textOf(await call(calls, 101)))).toBe(refused);
+    expect(textOf(await call(calls, 1))).toBe('ran delete_rows');
+    expect(norm(textOf(await call(calls, 1)))).toBe(hint('over_limits'));
+    expect(f.ran).toHaveLength(3);
   });
 });
