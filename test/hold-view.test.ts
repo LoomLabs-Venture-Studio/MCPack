@@ -123,7 +123,13 @@ function fixture(input: { selfApprovalRoles?: ReadonlySet<string>; developerAppr
   const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
   const content = testRing();
   let request: LoadedKeyRing = testRing();
-  const roleMap: Record<string, string> = { 'person-a': 'agent', 'person-b': 'finance', 'person-c': 'lead', 'person-a-finance': 'finance' };
+  const roleMap: Record<string, string> = {
+    'person-a': 'agent',
+    'person-b': 'finance',
+    'person-c': 'lead',
+    'person-a-finance': 'finance',
+    'person-\u200ba': 'agent',
+  };
   const options: GateOptions = {
     engine,
     roles,
@@ -230,6 +236,8 @@ describe('VW-1: the target in full and distinguishable; invisible characters mad
     expect(view.agentStatement).toBe('refund $5 \\u{202e}only');
     expect(view.plan!.targets.transfer).toEqual(['acct-\\u{202e}99\\u{85}']);
     expect(view.requester!.delegation).toEqual([{ subject: 'agent\\u{202e}-1', issuer: ISS }]);
+    expect(view.requesterExact!.delegation).toEqual([{ subject: 'agent\u202e-1', issuer: ISS }]);
+    expect(jsonDigest({ salt: view.requesterSalt, requester: view.requesterExact })).toBe(view.statement!.requesterDigest);
     expect(view.requestDisplay).toContain('see \\u{202e}attached\\u{85}');
     expect(view.requestDisplay).toContain('acct-\\u{202e}99\\u{85}');
     expect(displayed(view)).not.toMatch(RAW_INVISIBLE);
@@ -417,10 +425,43 @@ describe('the statement an approver sees is the one rule AR checks', () => {
     expect(view.statement).toMatchObject({ v: 0, resource: 'https://gate.example.com/approver', holdId, kind: 'call', tool: 'transfer', approverRole: 'finance', tenant: TENANT });
     expect(jsonDigest({ salt: view.requesterSalt, requester: requesterOf(ALICE) })).toBe(view.statement!.requesterDigest);
     expect(view.requester).toEqual(requesterOf(ALICE));
+    expect(view).not.toHaveProperty('requesterExact');
     expect(view.plan).toMatchObject({ tools: ['transfer'], used: { transfer: { calls: 0, measure: 0 } } });
     expect(view.statement!.planScope).toMatchObject({ tools: ['transfer'], expiresAt: view.plan!.expiresAt });
     // The approver echoes the view's digest: the decision is recorded.
     expect(await f.gate.approvals.decide(BOB, holdId, { decision: 'approve', statementDigest: view.statementDigest })).toEqual({ ok: true, status: 'executing' });
+  });
+
+  it('requesterExact: a requester that escaping changes also comes exact, and the exact form recomputes requesterDigest; an ordinary requester has none and recomputes it itself', async () => {
+    const f = fixture();
+    const odd = person('person-\u200ba');
+    const holdId = await f.held('transfer', { account: 'acct-1', amount: 5_000 }, odd);
+    const view = (await f.view(BOB, holdId))!;
+    expect(view.requester).toMatchObject({ subject: 'person-\\u{200b}a', clientId: 'person-\\u{200b}a-app' });
+    expect(view.requesterExact).toEqual(requesterOf(odd));
+    expect(view.requesterExact).toMatchObject({ subject: 'person-\u200ba', clientId: 'person-\u200ba-app' });
+    expect(jsonDigest({ salt: view.requesterSalt, requester: view.requesterExact })).toBe(view.statement!.requesterDigest);
+    expect(jsonDigest({ salt: view.requesterSalt, requester: view.requester })).not.toBe(view.statement!.requesterDigest);
+    expect(Object.isFrozen(view.requesterExact) && Object.isFrozen(view.requesterExact!.delegation)).toBe(true);
+    expect(displayed(view)).not.toMatch(RAW_INVISIBLE);
+
+    // A plan hold by the same caller: the same pair.
+    const planHold = (await f.plan(odd, ['transfer'], { limits: { transfer: { max_calls: 25 } } })).hold_id as string;
+    const planView = (await f.view(BOB, planHold))!;
+    expect(planView.requester!.subject).toBe('person-\\u{200b}a');
+    expect(planView.requesterExact!.subject).toBe('person-\u200ba');
+    expect(jsonDigest({ salt: planView.requesterSalt, requester: planView.requesterExact })).toBe(planView.statement!.requesterDigest);
+
+    // An ordinary requester: no requesterExact; requester itself recomputes the digest.
+    const plain = (await f.view(BOB, await f.held('transfer', { account: 'acct-2', amount: 5_000 })))!;
+    expect(plain).not.toHaveProperty('requesterExact');
+    expect(jsonDigest({ salt: plain.requesterSalt, requester: plain.requester })).toBe(plain.statement!.requesterDigest);
+
+    // The same visibility as requester: gone once the hold is decided.
+    expect(await f.gate.approvals.decide(BOB, holdId, { decision: 'deny', statementDigest: view.statementDigest })).toEqual({ ok: true, status: 'denied' });
+    const after = (await f.view(BOB, holdId))!;
+    expect(after).not.toHaveProperty('requester');
+    expect(after).not.toHaveProperty('requesterExact');
   });
 
   it('a hold on a tool that needs no plan: no plan, no plan scope, no agent statement', async () => {
@@ -465,7 +506,7 @@ describe('the statement an approver sees is the one rule AR checks', () => {
     expect(await f.gate.approvals.decide(BOB, holdId, { decision: 'deny', statementDigest: before.statementDigest })).toEqual({ ok: true, status: 'denied' });
     const after = (await f.view(BOB, holdId))!;
     expect(after).toMatchObject({ holdId, status: 'denied', statementDigest: before.statementDigest, decided: { decision: 'deny', approverRole: 'finance' } });
-    for (const key of ['statement', 'request', 'requestDisplay', 'requestSalt', 'requester', 'requesterSalt']) expect(after).not.toHaveProperty(key);
+    for (const key of ['statement', 'request', 'requestDisplay', 'requestSalt', 'requester', 'requesterExact', 'requesterSalt']) expect(after).not.toHaveProperty(key);
     // A view built from a verified statement of a hold no longer pending still hides the request.
     const built = holdView({
       holdId,
@@ -492,7 +533,7 @@ describe('the statement an approver sees is the one rule AR checks', () => {
     const restore = f.swapRequestKey();
     const blind = (await f.view(BOB, holdId))!;
     expect(blind).toMatchObject({ holdId, status: 'pending', plan: null });
-    for (const key of ['statement', 'request', 'requester']) expect(blind).not.toHaveProperty(key);
+    for (const key of ['statement', 'request', 'requester', 'requesterExact']) expect(blind).not.toHaveProperty(key);
     const blindPlan = (await f.view(BOB, planHold))!;
     expect(blindPlan).toMatchObject({ kind: 'plan', status: 'pending' });
     expect(blindPlan).not.toHaveProperty('statement');
