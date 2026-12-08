@@ -15,6 +15,16 @@ import type { NormalisedRulebook } from './rulebook/types.js';
 import { createPipeline, reservedArgumentOf } from './pipeline/stages.js';
 import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
 import { newDecisionId } from './pipeline/refusals.js';
+import { randomBytes } from 'node:crypto';
+import { keyCheckValue } from './keys/provider.js';
+import type { LoadedKey, LoadedKeyRing } from './keys/provider.js';
+import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
+import { createPlanStore } from './plans/plan-store.js';
+import type { PlanMetrics } from './plans/plan-store.js';
+import type { UnusedBurstSetting } from './plans/admission.js';
+import { createMemoryStateStore } from './state/memory-store.js';
+import type { StateStore } from './state/store.js';
+import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
 // The gate uses the low-level `Server`, not `McpServer`: McpServer dispatches
 // only tools registered with it and answers any other name with its own error
@@ -178,8 +188,18 @@ export interface GateOptions {
   readonly policyHash?: Digest | undefined;
   /** `config.riskEngine`, run at stage 7 after the rule-only engine. */
   readonly riskEngine?: RiskEngine | undefined;
-  /** Stage 6's plan lookup; default: no plans (18-08 implements). */
+  /** Stage 6's plan lookup; default: the gate's own plan store (18-08). A test may inject another. */
   readonly plans?: PlanLookup | undefined;
+  /** The state store for plans, plan holds and admission counters; default a fresh in-memory store. */
+  readonly store?: StateStore | undefined;
+  /**
+   * The content key ring (D-18-16), read on every use, so it may resolve after
+   * startup loads the keys. Undefined (or a getter answering undefined): a
+   * random per-process key, enough for the in-memory store.
+   */
+  readonly contentKey?: (() => LoadedKeyRing | undefined) | undefined;
+  /** FU-12's burst setting for unused auto-approved plans; default 10 in one hour. */
+  readonly unusedBurst?: UnusedBurstSetting | undefined;
   /** Hooks for stages 3, 8 and 9 (18-09, 18-10). */
   readonly hooks?: PipelineHooks | undefined;
 }
@@ -207,6 +227,15 @@ export interface Gate {
   ): Promise<CallToolResult>;
   listTools(): ToolDefinition[];
   readonly engine: MCPackEngine;
+  /** Plan counters: refusals by rule (`plan.above_cap_limit`, ...), unused bursts (FU-12). */
+  planMetrics(): PlanMetrics;
+}
+
+/** A random per-process content key ring, for a gate without deployment keys. */
+function ephemeralRing(): LoadedKeyRing {
+  const key = new Uint8Array(randomBytes(32));
+  const active: LoadedKey = Object.freeze({ id: 'ephemeral', key, checkValue: keyCheckValue(key) });
+  return Object.freeze({ active, retired: Object.freeze([]), byId: (id: string) => (id === active.id ? active : undefined) });
 }
 
 /**
@@ -235,7 +264,26 @@ export function createGate(opts: GateOptions): Gate {
   assertNoReservedToolNames(toolNames);
   const serverInfo = { name: opts.serverInfo.name, version: opts.serverInfo.version };
 
-  const listTools = (): ToolDefinition[] => [engine.searchToolDefinition, CALL_TOOL_DEFINITION];
+  const listTools = (): ToolDefinition[] => [engine.searchToolDefinition, DECLARE_INTENT_DEFINITION, CALL_TOOL_DEFINITION];
+  const isVisible = (tool: string, role: string | undefined): boolean => isToolAllowed(tool, role, roles);
+
+  // search_tools advertises plan_handle on the tools that need a plan (ADR-003 §6, D-18-17).
+  const rulebook = opts.rulebook;
+  if (rulebook !== undefined) {
+    engine.advertisePlanHandle(Object.keys(rulebook.tools).filter((tool) => rulebook.tools[tool]!.needsPlan));
+  }
+  let fallbackRing: LoadedKeyRing | undefined;
+  const contentKey = (): LoadedKeyRing => opts.contentKey?.() ?? (fallbackRing ??= ephemeralRing());
+  const planStore = createPlanStore({
+    store: opts.store ?? createMemoryStateStore(),
+    contentKey,
+    rulebook,
+    policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    riskEngine: opts.riskEngine,
+    isVisible,
+    toolNames,
+    unusedBurst: opts.unusedBurst,
+  });
 
   /** The caller's role; a role mapping that throws or returns a non-string gives no role (fail closed). */
   const roleFor = (principal: Principal): string | undefined => {
@@ -255,11 +303,11 @@ export function createGate(opts: GateOptions): Gate {
 
   const pipeline = createPipeline({
     schemas: opts.schemas ?? new Map(),
-    isVisible: (tool, role) => isToolAllowed(tool, role, roles),
-    rulebook: opts.rulebook,
+    isVisible,
+    rulebook,
     policyHash: opts.policyHash,
     riskEngine: opts.riskEngine,
-    plans: opts.plans,
+    plans: opts.plans ?? planStore,
     hooks: opts.hooks,
     dispatch: async (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
       const ctx: GateHandlerContext = Object.freeze({
@@ -307,6 +355,12 @@ export function createGate(opts: GateOptions): Gate {
     return outcome.stage === 2 ? deny(name, role) : outcome.result;
   };
 
+  /** declare_intent, direct or through call_tool: the same path and the same answer. */
+  const declareIntent = (principal: Principal | null | undefined, args: unknown): Promise<CallToolResult> => {
+    if (!isUsablePrincipal(principal)) return Promise.resolve(deny('declare_intent', undefined));
+    return planStore.declare({ decisionId: newDecisionId(), principal, role: roleFor(principal), args });
+  };
+
   const callTool = async (
     principal: Principal | null | undefined,
     name: string,
@@ -323,9 +377,13 @@ export function createGate(opts: GateOptions): Gate {
       });
       return toCallToolResult(result);
     }
+    if (name === 'declare_intent') return declareIntent(principal, args);
     if (name === 'call_tool') {
       const inner = parseCallToolArguments(args);
       if (inner === undefined) return { content: [{ type: 'text', text: CALL_TOOL_SHAPE_ERROR }], isError: true };
+      // declare_intent is the one standard tool reachable as an inner name, with
+      // the same validation and result as a direct call (D-18-01).
+      if (inner.name === 'declare_intent') return declareIntent(principal, inner.arguments);
       // The SDK drops an own top-level "__proto__" key from a direct call's
       // arguments while it parses the request; drop it here too, so both paths
       // see the same arguments (CT-4). Deeper ones are refused at stage 5, and
@@ -342,7 +400,12 @@ export function createGate(opts: GateOptions): Gate {
 
   const newServer = (principal: Principal | null | undefined, serverOpts?: { readonly implicitHandle?: string }): Server => {
     const implicitHandle = serverOpts?.implicitHandle;
-    const server = new Server({ ...serverInfo }, { capabilities: { tools: {} } });
+    const server = new Server({ ...serverInfo }, { capabilities: { tools: { listChanged: true } } });
+    // The standard surface changed with declare_intent (D-18-01): tell a client
+    // that may have cached the old list, where the connection allows a push.
+    server.oninitialized = () => {
+      server.sendToolListChanged().catch(() => undefined);
+    };
     server.setRequestHandler('tools/list', () => ({ tools: toSdkTools(listTools()) }));
     // The SDK asks low-level tools/call handlers to project their results for
     // the connection's era (SEP-2106): a non-object structuredContent gains a
@@ -359,5 +422,5 @@ export function createGate(opts: GateOptions): Gate {
     return server;
   };
 
-  return { newServer, callTool, listTools, engine };
+  return { newServer, callTool, listTools, engine, planMetrics: () => planStore.metrics() };
 }

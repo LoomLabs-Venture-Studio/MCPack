@@ -35,7 +35,7 @@ import { createHttpEdge, createHttpServer } from './transport/http-edge.js';
 import { noopScan } from './transport/ingress.js';
 import { configKeyProvider } from './keys/config-provider.js';
 import { DEFAULT_KEY_LOAD_TIMEOUT_MS, loadDeploymentKeys } from './keys/provider.js';
-import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider } from './keys/provider.js';
+import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing } from './keys/provider.js';
 import type { Digest } from './crypto/digest.js';
 import { normaliseRulebook, policyHash } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
@@ -305,7 +305,11 @@ export function assemble(
   const staticRole = runtime.staticRole;
   const roleOf = (principal: Principal): string | undefined =>
     principal.kind === 'static' ? staticRole : roleMapping(principal);
+  // The content key arrives with startAssembled; the gate reads it through this slot (18-08).
+  const contentKeySlot: { ring?: LoadedKeyRing } = {};
   const gate = createGate({
+    store: input.store,
+    contentKey: () => contentKeySlot.ring,
     engine,
     roles,
     roleOf,
@@ -317,6 +321,7 @@ export function assemble(
     policyHash: rulebookHash,
     riskEngine,
   });
+  CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
 
   const handle: MCPackHandle = Object.freeze({
     destroy: () => {
@@ -375,6 +380,9 @@ function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined
   return configKeyProvider(keys as DeploymentKeysConfig);
 }
 
+/** Each assembled gate's content-key slot, filled by {@link startAssembled}. */
+const CONTENT_KEY_SLOTS = new WeakMap<Gate, { ring?: LoadedKeyRing }>();
+
 /**
  * The async startup step (D-18-28): load the deployment keys once, before
  * anything is served, and return the assembly with them frozen on it. A
@@ -396,6 +404,8 @@ export async function startAssembled(
     assembled.engine.destroy();
     throw error;
   }
+  const slot = CONTENT_KEY_SLOTS.get(assembled.gate);
+  if (slot !== undefined) slot.ring = keys.content;
   return Object.freeze({ ...assembled, keys });
 }
 

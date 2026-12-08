@@ -69,7 +69,7 @@ const ROLES: MCPackConfig['roles'] = {
 const OWN: Readonly<Record<'alpha' | 'beta', readonly string[]>> = { alpha: ['a1', 'a2'], beta: ['b1'] };
 const FOREIGN: Readonly<Record<'alpha' | 'beta', readonly string[]>> = { alpha: ['b1'], beta: ['a1', 'a2'] };
 
-const SURFACE = ['search_tools', 'call_tool'];
+const SURFACE = ['search_tools', 'declare_intent', 'call_tool'];
 const QUERY = { query: 'widget report ledger', limit: 10 };
 
 function staticPrincipal(subject: string, role: string): StaticPrincipalConfig {

@@ -221,7 +221,7 @@ describe('MCPackEngine — semantic index build (Phase 7)', () => {
       const client = await connectGate(assembled.gate, assembled.stdioPrincipal!);
       try {
         expect(assembled.engine.isIndexReady()).toBe(false);
-        expect((await client.listTools()).map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+        expect((await client.listTools()).map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
         expect(assembled.engine.isIndexReady()).toBe(false);
       } finally {
         release();

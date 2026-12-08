@@ -384,8 +384,8 @@ describe('Phase 9 — RBAC architectural invariants (Pr5, Pr6, Gate 5)', () => {
       defaultRole: 'admin',
     });
     const response = { tools: await client.listTools() };
-    expect(response.tools).toHaveLength(2);
-    expect(response.tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+    expect(response.tools).toHaveLength(3);
+    expect(response.tools.map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     handle.destroy();
   });
 
@@ -448,7 +448,7 @@ describe('Phase 9 — WR-03 rename-safe RBAC parity (Phase 8 pattern: response.t
     const response = { tools: await client.listTools() };
     // WR-03 occurrence #1: literal `tools.map((t) => t.name)` against the tools/list response.
     const names = response.tools.map((t) => t.name);
-    expect(names).toEqual(['search_tools', 'call_tool']);
+    expect(names).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     handle.destroy();
   });
 
@@ -461,7 +461,7 @@ describe('Phase 9 — WR-03 rename-safe RBAC parity (Phase 8 pattern: response.t
     const response = { tools: await client.listTools() };
     // WR-03 occurrence #2: literal `tools.map((t) => t.name)`.
     const names = response.tools.map((t) => t.name);
-    expect(names).toEqual(['search_tools', 'call_tool']);
+    expect(names).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     expect(names).not.toContain('tool1'); // even allowed underlying tools never appear here
     handle.destroy();
   });
@@ -471,7 +471,7 @@ describe('Phase 9 — WR-03 rename-safe RBAC parity (Phase 8 pattern: response.t
     const response = { tools: await client.listTools() };
     // WR-03 occurrence #3: literal `tools.map((t) => t.name)`.
     const names = response.tools.map((t) => t.name);
-    expect(names).toEqual(['search_tools', 'call_tool']);
+    expect(names).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     expect(names).not.toContain('tool1');
     handle.destroy();
   });
@@ -481,7 +481,7 @@ describe('Phase 9 — WR-03 rename-safe RBAC parity (Phase 8 pattern: response.t
     const response = { tools: await client.listTools() };
     // WR-03 occurrence #4: literal `tools.map((t) => t.name)`.
     const names = response.tools.map((t) => t.name);
-    expect(names).toEqual(['search_tools', 'call_tool']);
+    expect(names).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     handle.destroy();
   });
 });

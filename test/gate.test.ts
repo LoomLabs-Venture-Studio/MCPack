@@ -157,7 +157,7 @@ afterEach(async () => {
 // ─── IE-11: the standard surface ────────────────────────────────────────────────
 
 describe('gate: the standard tool surface', () => {
-  it('IE-11: tools/list is exactly search_tools and call_tool for a mapped, an unmapped and an allowAll caller', async () => {
+  it('IE-11: tools/list is exactly search_tools, declare_intent and call_tool for a mapped, an unmapped and an allowAll caller', async () => {
     const { gate } = makeGate();
     const { gate: allowAllGate } = makeGate({ allowAll: true });
 
@@ -167,11 +167,11 @@ describe('gate: the standard tool surface', () => {
       await (await connect(allowAllGate, MALLORY)).listTools(),
     ];
     for (const tools of lists) {
-      expect(tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+      expect(tools.map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
       expect(tools).toEqual(lists[0]);
     }
-    expect(lists[0]![1]).toEqual(CALL_TOOL_DEFINITION);
-    expect(gate.listTools().map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+    expect(lists[0]![2]).toEqual(CALL_TOOL_DEFINITION);
+    expect(gate.listTools().map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
   });
 
   it('IE-11: the call_tool definition is frozen, and tools/list hands the SDK copies', () => {
@@ -483,7 +483,7 @@ describe('gate: what a handler receives', () => {
   it('handler-context: without a principal every name is refused, search_tools included, even with allowAll', async () => {
     for (const fixture of [makeGate(), makeGate({ allowAll: true })]) {
       const client = await rawConnect(fixture.gate.newServer(undefined));
-      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
       expect(await client.callTool({ name: 'list_payments', arguments: {} })).toEqual(unknownTool('list_payments'));
       expect(await client.callTool({ name: 'search_tools', arguments: { query: 'payments' } })).toEqual(
         unknownTool('search_tools'),
