@@ -1,0 +1,286 @@
+/**
+ * Approval connectors (D-18-05; ADR-004 decisions 10 and 11; TM-65, TM-66):
+ * the small interface any approval tool implements (a chat app, a ticket
+ * queue, an internal screen), and a helper that wires one to a verified
+ * hold-event webhook receiver and the approver API.
+ *
+ * The flow for each hold: a signed `hold.created` event arrives; the helper
+ * checks it with {@link verifyHoldWebhook}; it fetches the hold's
+ * {@link HoldView} through the approver API with the connector's own token;
+ * the connector presents it; a decision goes back through the API, bound to
+ * the statement digest the view showed. An event carries no authority: it
+ * only says which hold to fetch, and a forged one gets nowhere, because
+ * seeing and deciding a hold take the connector's own approver token.
+ *
+ * **The receiver** (18-14's receiver rules):
+ * - one `seen` map for the receiver's lifetime, so a captured delivery can't
+ *   be replayed and a redelivered event is processed once;
+ * - the raw body bytes are verified, never a re-serialised body, and the
+ *   body is capped (default 1 MiB) while it is read;
+ * - every accepted delivery is answered 204, duplicates included; a delivery
+ *   that fails the check is answered 401 and nothing in it is used;
+ * - when processing an accepted delivery fails (the API unreachable, the
+ *   connector throwing), its event IDs are deleted from `seen` before the
+ *   500 answer, so the sender's retry carries them again.
+ *
+ * **What is processed.** A `hold.created` event: the view is fetched (a hold
+ * that is unknown to this approver, or no longer pending, is skipped) and
+ * presented once per hold for the receiver's lifetime. Every other event goes
+ * to the connector's optional `onEvent` (for example to update a message when
+ * a hold is decided elsewhere, completes or expires). A delivery reporting
+ * `missed` events makes the helper list the pending holds and present those
+ * it hasn't (TM-66): the approver API is the source of truth.
+ *
+ * Nothing is logged.
+ *
+ * @since v2.0 (Phase 18)
+ */
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { ApprovalDecisionResponse } from '../approvals/queue.js';
+import type { ApprovalRefusal } from '../approvals/rule-ar.js';
+import { verifyHoldWebhook } from '../events/verify.js';
+import type { HoldWebhookHeaders } from '../events/verify.js';
+import type { KeyRing } from '../keys/provider.js';
+import type { HoldEvent } from '../state/store.js';
+import { readLimitedBody } from '../transport/ingress.js';
+import type { ApproverClient } from './client.js';
+import type { HoldView } from './hold-view.js';
+
+// ─── Public types ───────────────────────────────────────────────────────────────
+
+/**
+ * A decision on a hold. `attestation` is opaque (base64url, at most 4 KiB),
+ * for example the approver's signature over the statement or the signed
+ * action; MCPack records it unchanged and never verifies it.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ApprovalConnectorDecision {
+  readonly decision: 'approve' | 'deny';
+  readonly attestation?: string;
+}
+
+/**
+ * What a connector gets with a view.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ApprovalConnectorContext {
+  /** The event that announced the hold; undefined when a resynchronising list found it. Never authority. */
+  readonly event: HoldEvent | undefined;
+  /**
+   * Decide this hold now or later (when a person answers), through the
+   * approver API with the connector's own token, bound to the
+   * `statementDigest` of the view presented. Gives the API's answer; a
+   * refusal (`already_decided`, `expired`…) is an answer, not a throw.
+   */
+  decide(decision: ApprovalConnectorDecision): Promise<ApprovalDecisionResponse>;
+}
+
+/**
+ * An approval tool, as the helper drives it.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ApprovalConnector {
+  /**
+   * Show a pending hold to a person, or to a policy. Return a decision to
+   * have it sent now, or undefined to decide later with `ctx.decide` (or not
+   * at all). Return promptly: the webhook is answered once this settles, and
+   * the sender gives up after 30 s. Render `view.requestDisplay` and
+   * `view.requester`, never `view.request` or `view.requesterExact`; show
+   * `view.agentStatement` as the agent's own words.
+   */
+  present(view: HoldView, ctx: ApprovalConnectorContext): Promise<ApprovalConnectorDecision | undefined>;
+  /** Optional: every new event other than `hold.created` (decided, completed, uncertain, expired). Never authority. */
+  onEvent?(event: HoldEvent): Promise<void> | void;
+}
+
+/**
+ * The webhook receiver's settings.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ApprovalConnectorReceiverOptions {
+  /** The deployment's webhook key ring, shared with the receiver: the active key and any retired during a rotation. */
+  readonly keyRing: KeyRing;
+  /** Replay tolerance; default 300 s. */
+  readonly toleranceSeconds?: number;
+  /** The receiver's clock, in milliseconds; default `Date.now`. */
+  readonly now?: () => number;
+  /** The largest webhook body read; default 1 MiB. */
+  readonly maxBodyBytes?: number;
+}
+
+/**
+ * @since v2.0 (Phase 18)
+ */
+export interface RunApprovalConnectorOptions {
+  readonly connector: ApprovalConnector;
+  /** The approver API client, with the connector's own token. */
+  readonly client: ApproverClient;
+  readonly receiver: ApprovalConnectorReceiverOptions;
+}
+
+/**
+ * A running connector: the webhook endpoint, as a `node:http` request
+ * listener or for a body a framework already read.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ApprovalConnectorReceiver {
+  /** A `node:http` request listener for the webhook URL: POST only. */
+  readonly listener: (req: IncomingMessage, res: ServerResponse) => void;
+  /** Check and process one delivery from its headers and raw body bytes; resolves with the HTTP status to answer. */
+  receive(delivery: { readonly headers: HoldWebhookHeaders; readonly body: Uint8Array | string }): Promise<number>;
+  /** Resolves once every delivery being processed has been answered. */
+  idle(): Promise<void>;
+}
+
+// ─── Constants ──────────────────────────────────────────────────────────────────
+
+/** Default webhook body limit: a delivery carries at most 100 minimal events. */
+export const DEFAULT_CONNECTOR_MAX_BODY_BYTES = 1024 * 1024;
+/** Holds presented, remembered for the receiver's lifetime up to this many (oldest forgotten first). */
+const PRESENTED_MAX = 10_000;
+/** Refusals that leave the hold pending until the gate can answer: the delivery is answered 500 and retried. */
+const RETRYABLE: ReadonlySet<ApprovalRefusal> = new Set<ApprovalRefusal>([
+  'request_key_unavailable',
+  'caller_check_unavailable',
+  'engine_unavailable',
+]);
+
+// ─── The helper ─────────────────────────────────────────────────────────────────
+
+/**
+ * Wire a connector to a verified webhook receiver and the approver API.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function runApprovalConnector(options: RunApprovalConnectorOptions): ApprovalConnectorReceiver {
+  const { connector, client, receiver } = (options ?? {}) as Partial<RunApprovalConnectorOptions>;
+  if (typeof connector?.present !== 'function' || (connector.onEvent !== undefined && typeof connector.onEvent !== 'function')) {
+    throw new Error('MCPack: runApprovalConnector needs a connector with a present(view, ctx) function (and onEvent, if any, a function).');
+  }
+  if (typeof client?.getHold !== 'function' || typeof client.listHolds !== 'function' || typeof client.decide !== 'function') {
+    throw new Error('MCPack: runApprovalConnector needs an approver client (createApproverClient).');
+  }
+  if (typeof receiver !== 'object' || receiver === null) {
+    throw new Error('MCPack: runApprovalConnector needs receiver options { keyRing }.');
+  }
+  const keyRing = receiver.keyRing;
+  const maxBodyBytes = receiver.maxBodyBytes ?? DEFAULT_CONNECTOR_MAX_BODY_BYTES;
+  if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes <= 0) {
+    throw new Error('MCPack: the connector receiver maxBodyBytes must be a positive integer.');
+  }
+  // One seen map for the receiver's lifetime (18-14). A first check now refuses a bad ring or tolerance at startup.
+  const seen = new Map<string, number>();
+  const verify = (headers: HoldWebhookHeaders, body: Uint8Array | string) =>
+    verifyHoldWebhook({
+      headers,
+      body,
+      keyRing,
+      seen,
+      ...(receiver.toleranceSeconds === undefined ? {} : { toleranceSeconds: receiver.toleranceSeconds }),
+      ...(receiver.now === undefined ? {} : { now: receiver.now }),
+    });
+  verify({}, '');
+
+  const presented = new Set<string>();
+  const inFlight = new Set<Promise<unknown>>();
+
+  /** The view, presented once per hold; a decision it returns is sent. A failure forgets the hold, so a retry presents it again. */
+  const present = async (view: HoldView, event: HoldEvent | undefined): Promise<void> => {
+    if (view.status !== 'pending' || presented.has(view.holdId)) return;
+    presented.add(view.holdId);
+    if (presented.size > PRESENTED_MAX) presented.delete(presented.values().next().value!);
+    try {
+      const ctx: ApprovalConnectorContext = Object.freeze({
+        event,
+        decide: (d: ApprovalConnectorDecision) =>
+          client.decide(view.holdId, {
+            decision: d?.decision,
+            statementDigest: view.statementDigest,
+            ...(d?.attestation === undefined ? {} : { attestation: d.attestation }),
+          }),
+      });
+      const decision = await connector.present(view, ctx);
+      if (decision === undefined) return;
+      if (decision.decision !== 'approve' && decision.decision !== 'deny') {
+        throw new TypeError("MCPack: an approval connector's decision must be 'approve' or 'deny'.");
+      }
+      const answer = await ctx.decide(decision);
+      // The hold stays pending until the gate can answer: retried with the delivery.
+      if (!answer.ok && RETRYABLE.has(answer.reason)) throw new Error('MCPack: the decision can be retried later.');
+    } catch (error: unknown) {
+      presented.delete(view.holdId);
+      throw error;
+    }
+  };
+
+  /** List every pending hold this approver may decide and present those not yet presented (after `missed`). */
+  const resync = async (): Promise<void> => {
+    let cursor: string | undefined;
+    do {
+      const page = await client.listHolds({ status: 'pending', limit: 100, ...(cursor === undefined ? {} : { cursor }) });
+      for (const view of page.holds) await present(view, undefined);
+      cursor = page.next;
+    } while (cursor !== undefined);
+  };
+
+  const process = async (events: readonly HoldEvent[], missed: number): Promise<void> => {
+    for (const event of events) {
+      if (event.type === 'hold.created') {
+        if (presented.has(event.holdId)) continue;
+        // Fetched with the connector's own token: what it can't see, it can't present (TM-65).
+        const view = await client.getHold(event.holdId);
+        if (view !== undefined) await present(view, event);
+      } else {
+        await connector.onEvent?.(event);
+      }
+    }
+    if (missed > 0) await resync();
+  };
+
+  const receive = async (delivery: { readonly headers: HoldWebhookHeaders; readonly body: Uint8Array | string }): Promise<number> => {
+    const verdict = verify(delivery?.headers ?? {}, delivery?.body ?? '');
+    if (!verdict.ok) return 401;
+    const work = process(verdict.events, verdict.missed);
+    inFlight.add(work);
+    try {
+      await work;
+      return 204;
+    } catch {
+      // Processing failed: the retry must carry these events again (18-14).
+      for (const event of verdict.events) seen.delete(event.eventId);
+      return 500;
+    } finally {
+      inFlight.delete(work);
+    }
+  };
+
+  const answer = (res: ServerResponse, status: number, headers: Record<string, string> = {}): void => {
+    res.writeHead(status, { 'cache-control': 'no-store', ...headers }).end();
+  };
+
+  const listener = (req: IncomingMessage, res: ServerResponse): void => {
+    void (async () => {
+      if (req.method !== 'POST') return answer(res, 405, { allow: 'POST', connection: 'close' });
+      const read = await readLimitedBody(req, maxBodyBytes);
+      if (!read.ok) {
+        if (read.reason === 'too_large') return answer(res, 413, { connection: 'close' });
+        res.destroy();
+        return;
+      }
+      answer(res, await receive({ headers: req.headers, body: read.bytes }));
+    })().catch(() => res.destroy());
+  };
+
+  return Object.freeze({
+    listener,
+    receive,
+    idle: async () => {
+      while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
+    },
+  });
+}
