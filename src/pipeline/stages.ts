@@ -6,7 +6,8 @@
  * 1. raw request scan and identity: done at ingress and by the gate before
  *    {@link runPipeline} is called;
  * 2. role: the tool is visible to the caller's role → else `Unknown tool`;
- * 3. `hold_id` present: the check-back branch (hook, 18-10); nothing below runs;
+ * 3. `hold_id` present: the check-back branch (hook; 18-10's `createCheckBack`
+ *    in `src/holds/check-back.ts`); nothing below runs, nothing is reserved;
  * 4. static hard rules (`forbiddenFor`) → the generic refusal;
  * 5. arguments: `parseStrict` against the tool's schema, after the reserved
  *    arguments are stripped, and the measure argument present (D-18-34) →
@@ -16,7 +17,9 @@
  * 7. argument-dependent hard rules (`denyIf`, through the rule-only engine),
  *    then the configured `RiskEngine`, each through `runEngine` → the generic
  *    refusal for `deny`; stage 8 for `hold`;
- * 8. hold admission (hook, 18-10; default: the generic refusal);
+ * 8. hold admission (hook; 18-10's `createHoldAdmission` in
+ *    `src/holds/admit.ts`, answering `HeldResult`; without the hook: the
+ *    generic refusal, so a hold fails closed);
  * 9. reservation (hook, 18-09; default: nothing to reserve), then dispatch
  *    of the canonical arguments only.
  *
@@ -183,15 +186,24 @@ export type ReserveOutcome =
  * @since v2.0 (Phase 18)
  */
 export interface PipelineHooks {
-  /** Stage 3. Default: the generic refusal (no holds exist yet). */
+  /**
+   * Stage 3 (18-10: `createCheckBack`). `canonicalArgs` is the canonical form
+   * of the other arguments sent with `hold_id` (reserved names stripped, the
+   * always-on checks only, never `required`): undefined when none were sent,
+   * null when they don't parse. Default without the hook: the generic refusal.
+   */
   checkBack?(input: {
     readonly decisionId: string;
     readonly principal: Principal;
     readonly role: string | undefined;
     readonly tool: string;
     readonly holdId: unknown;
+    readonly canonicalArgs?: string | null | undefined;
   }): CallToolResult | Promise<CallToolResult>;
-  /** Stage 8. Default: the generic refusal (no hold admission yet, so a hold fails closed). */
+  /**
+   * Stage 8 (18-10: `createHoldAdmission`, which answers `HeldResult`).
+   * Default without the hook: the generic refusal, so a hold fails closed.
+   */
   admitHold?(call: StagedCall, decision: Decision): CallToolResult | Promise<CallToolResult>;
   /**
    * Direct-call reconcile (ADR-003 §5.9), after stage 5, only for a request
@@ -339,7 +351,9 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       const result =
         hooks.checkBack === undefined
           ? genericRefusal(decisionId)
-          : await hooks.checkBack({ decisionId, principal, role, tool, holdId });
+          : await hooks.checkBack({
+              decisionId, principal, role, tool, holdId, canonicalArgs: checkBackArgs(schemas.get(tool) ?? {}, input.args),
+            });
       return { stage: 3, outcome: 'deny', rulesFired: ['hold.check_back'], result };
     }
 
@@ -457,6 +471,20 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     // Contention on the same counters past every attempt: nothing was reserved.
     return refuse(9, ['quota.contention']);
   };
+}
+
+/**
+ * The canonical form of the arguments sent with `hold_id`, for the
+ * check-back's content-hash comparison (ADR-003 §5.5): reserved names
+ * stripped, the always-on checks of {@link parseLoose} only, never
+ * `required`. Undefined when nothing else was sent; null when they don't parse.
+ */
+function checkBackArgs(schema: StrictSchema, raw: unknown): string | null | undefined {
+  const rest = stripReserved(raw as Record<string, unknown>);
+  if (Object.keys(rest).length === 0) return undefined;
+  if (!isPlainPrototype(raw as object)) return null;
+  const parsed = parseLoose(schema, rest);
+  return parsed.ok ? canonicalise(parsed.args) : null;
 }
 
 /** Compare-and-set attempts of stages 6 to 9 before the generic refusal. */
