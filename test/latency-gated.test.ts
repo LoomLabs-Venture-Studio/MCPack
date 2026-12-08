@@ -133,6 +133,12 @@ describe('LC-3: self-test', () => {
     expect(run.status, run.stderr.slice(-2000)).toBe(1);
     const line = run.stdout.split('\n').find((l) => l.startsWith('gated Gp′ − B1′'));
     expect(line).toMatch(/N=1: HL \d+(\.\d+)? ms \(95% CI [^)]+\) FAIL/);
+    // The stub blocks the event loop for 3 ms per gated call (Atomics.wait), in
+    // series with the gated path and its GC pauses, so each Gp′ run's p99 rises
+    // by at least 3 ms over a path that already does more per call than B1′.
+    // 2.5 ms leaves room for pairing noise between separate processes.
+    // A timer stub could not promise this: GC ran inside its idle sleep, and
+    // GitHub's runners measured 1.2–2.5 ms.
     const hl = Number(/N=1: HL ([\d.]+) ms/.exec(line!)![1]);
     expect(hl).toBeGreaterThanOrEqual(2.5);
   }, 600_000);

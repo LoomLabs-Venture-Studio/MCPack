@@ -27,7 +27,8 @@
  * exits non-zero when a Gp′ verdict fails; G0′ − B1′ (W1) is reported with
  * its verdict. A quick run with too few repetitions for a bounded CI is not
  * judged and does not fail the exit code. `stubDelayMs` (`--stub-delay-ms`)
- * makes Gp′'s handler sleep that long per call: the self-test (LC-3).
+ * makes Gp′'s handler block the event loop that long per call: the
+ * self-test (LC-3).
  *
  * @since v2.0 (Phase 18, plan 18-19)
  */
@@ -149,6 +150,24 @@ export interface GatedHarness extends Harness {
 }
 
 /**
+ * The self-test's stub handler (LC-3): blocks the event loop for `delayMs`
+ * per call, in series with everything else on the gated path, as added
+ * synchronous work would. Not a timer: while a call sleeps on a timer the
+ * loop is idle, V8 runs its young-generation GCs inside the sleep, and the
+ * stubbed calls lose the GC pause that sets the N=1 p99, so less than
+ * `delayMs` reached the p99 (CI saw 1.2–2.5 ms for 3 ms). `Atomics.wait`
+ * runs no JavaScript while it blocks (no allocation, so no GC inside the
+ * wait) and never returns early.
+ */
+function stubHandler(delayMs: number): () => Promise<string> {
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  return async () => {
+    Atomics.wait(cell, 0, 0, delayMs);
+    return NOOP_TEXT;
+  };
+}
+
+/**
  * Gp′: MCPack build mode with the gated rulebook and the test-only memory
  * store, behind its edge, in process (L1). Declares the plan once.
  */
@@ -157,13 +176,7 @@ export async function makeGated(
   opts: { readonly totalCalls: number; readonly stubDelayMs?: number },
 ): Promise<GatedHarness> {
   const delay = opts.stubDelayMs ?? 0;
-  const handler =
-    delay > 0
-      ? async () => {
-          await new Promise((done) => setTimeout(done, delay));
-          return NOOP_TEXT;
-        }
-      : async () => NOOP_TEXT;
+  const handler = delay > 0 ? stubHandler(delay) : async () => NOOP_TEXT;
   const tools = [...CORPUS, BENCH_TOOL].map((tool) => ({ ...tool, handler })) as unknown as BuildToolDefinition[];
   const store = createTestMemoryStateStore();
   // createMCPackServer's own path (assemble, startAssembled, servingSurface) with the test-only store.
