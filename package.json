@@ -11,6 +11,9 @@
       "import": "./dist/index.js"
     }
   },
+  "bin": {
+    "mcpack-approve": "dist/bin/mcpack-approve.js"
+  },
   "files": [
     "dist",
     "LICENSE",
