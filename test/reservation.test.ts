@@ -15,11 +15,12 @@ import type { StrictSchema } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
 import { createGate, OPERATION_META_KEY } from '../src/gate.js';
 import { PLAN_HINT_TEXTS, GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
-import { createQuotas, QUOTA_TEXTS } from '../src/pipeline/reserve.js';
+import { createQuotas, OPERATION_RETENTION_MS, QUOTA_TEXTS, UNCERTAIN_RETENTION_MS } from '../src/pipeline/reserve.js';
 import type { OperationRecord } from '../src/pipeline/reserve.js';
 import { addTo, bucketOf, bucketWidth, capHasRoom, EMPTY_WINDOW, prune, rollingCapsFor, sumWindow } from '../src/pipeline/rolling.js';
 import { createPipeline } from '../src/pipeline/stages.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
+import { createHoldStore } from '../src/holds/hold-store.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
@@ -117,6 +118,19 @@ async function evidenceOf(f: QuotaFixture): Promise<EvidenceRecord[]> {
   const out: EvidenceRecord[] = [];
   for await (const [, entry] of f.memory.scan('evidence/')) out.push(entry.value as EvidenceRecord);
   return out;
+}
+
+/**
+ * Wait, commit by commit, until the first operation reaches `status` (at most
+ * `commits` commits). The watcher is set before each check, so a commit that
+ * lands in between is never missed.
+ */
+async function settledTo(f: QuotaFixture, status: OperationRecord['status'], commits = 8): Promise<void> {
+  for (let i = 0; i < commits; i += 1) {
+    const next = f.store.afterNextCommit();
+    if ((await opsOf(f))[0]?.status === status) return;
+    await next;
+  }
 }
 
 const handleOf = async (f: QuotaFixture, principal: typeof ALICE, args: unknown): Promise<string> => {
@@ -345,7 +359,7 @@ describe('reservations', () => {
     f.upstream.hang();
     const first = await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-late' });
     expect(plain(textOf(first))).toBe(QUOTA_TEXTS.uncertain);
-    const settled = f.store.afterNextCommit();
+    const settled = settledTo(f, 'completed');
     f.upstream.release();
     await settled;
     expect((await opsOf(f))[0]!.status).toBe('completed');
@@ -625,7 +639,7 @@ describe('reservation edges', () => {
     expect(sumWindow(addTo(w, start, { calls: 5, measure: 50 }, t, 3600, 'release'), t, 3600)).toEqual({ calls: 0, measure: 0 });
     expect(addTo(w, start - 60_000, { calls: 1, measure: 1 }, t, 3600, 'release')).toEqual(w);
     // A charge into a bucket that already left the window is dropped.
-    expect(addTo(EMPTY_WINDOW, 0, { calls: 1, measure: 1 }, t, 60, 'charge')).toEqual(EMPTY_WINDOW);
+    expect(addTo(EMPTY_WINDOW, 0, { calls: 1, measure: 1 }, t, 60, 'charge')).toEqual({ v: 1, buckets: [], windowSeconds: 60 });
     // An earlier bucket sorts first.
     const two = addTo(w, start - bucketWidth(3600), { calls: 1, measure: 1 }, t, 3600, 'charge');
     expect(two.buckets[0]![0]).toBeLessThan(two.buckets[1]![0]);
@@ -722,5 +736,88 @@ describe('review round 1 (R1-B)', () => {
     expect(sumWindow(addTo(w, start, { calls: 1, measure: 3 }, t, 3600, 'release'), t, 3600)).toEqual({ calls: 1, measure: 4 });
     expect(sumWindow(addTo(w, start, { calls: 9, measure: 99 }, t, 3600, 'release'), t, 3600)).toEqual({ calls: 0, measure: 0 });
     expect(sumWindow(addTo(w, start, { calls: -1, measure: -1 }, t, 3600, 'release'), t, 3600)).toEqual({ calls: 2, measure: 7 });
+  });
+});
+
+describe('review round 1 (R1-B): operation records', () => {
+  it('R1-B-4: a result is kept only for an operation ID MCPack set, sealed under the request key; without one nothing of it is stored', async () => {
+    const f = fixture();
+    const secret = 'canary-argument-7c1f';
+    expect(textOf(await f.call(ALICE, 'free', { q: secret }))).toContain(secret);
+    const [plainOp] = await opsOf(f);
+    expect(plainOp!.result).toBeNull();
+    expect(JSON.stringify(plainOp)).not.toContain(secret);
+
+    const first = await f.call(ALICE, 'free', { q: secret }, { operationId: 'op-kept' });
+    const kept = (await opsOf(f)).find((op) => op.result !== null)!;
+    expect(kept.result).toMatch(/^aes256gcm:/);
+    expect(JSON.stringify(kept)).not.toContain(secret);
+    // The retry opens it and answers the recorded result.
+    expect(textOf(await f.call(ALICE, 'free', { q: secret }, { operationId: 'op-kept' }))).toBe(textOf(first));
+  });
+
+  it('R1-B-4: a kept result whose seal no longer opens is answered with the fixed text', async () => {
+    const f = fixture();
+    await f.call(ALICE, 'free', { q: 'x' }, { operationId: 'op-moved' });
+    for await (const [key, entry] of f.memory.scan('op/')) {
+      const op = entry.value as OperationRecord;
+      await f.memory.commit({ expect: { [key]: entry.version }, put: { [key]: { ...op, result: 'aes256gcm:test:AAAA' } } });
+    }
+    expect(plain(textOf(await f.call(ALICE, 'free', { q: 'x' }, { operationId: 'op-moved' })))).toBe(QUOTA_TEXTS.notKept);
+  });
+
+  it('R1-B-4: the sweep deletes operation records past their retention and usage windows whose buckets all left the window', async () => {
+    const f = fixture();
+    const holds = createHoldStore({ store: f.memory, contentKey: () => testRing(), requestKey: () => testRing(), now: () => f.now() });
+    const count = async (prefix: string): Promise<number> => {
+      let n = 0;
+      for await (const _ of f.memory.scan(prefix)) n += 1;
+      return n;
+    };
+    expect((await f.call(ALICE, 'notify_team', { message: 'hi' })).outcome).toBe('allow');
+    expect((await f.call(ALICE, 'read_report', { id: 'r1' })).outcome).toBe('allow');
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    f.upstream.loseNext(1);
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle })))).toBe(QUOTA_TEXTS.uncertain);
+    const before = { ops: await count('op/'), usage: await count('usage/'), rolling: await count('rolling/') };
+    expect(before).toEqual({ ops: 3, usage: 1, rolling: 2 });
+    expect(await holds.sweep()).toMatchObject({ operations: 0, windows: 0, errors: 0 });
+
+    // An hour later the hourly windows are empty and go; the daily one stays.
+    f.advance(3_600_000 + bucketWidth(3600));
+    expect(await holds.sweep()).toMatchObject({ operations: 0, windows: 2 });
+    expect([await count('usage/'), await count('rolling/')]).toEqual([0, 1]);
+    // After a day the settled operations go; the uncertain one is kept 7 days.
+    f.advance(OPERATION_RETENTION_MS);
+    expect(await holds.sweep()).toMatchObject({ operations: 2, windows: 1 });
+    expect((await opsOf(f)).map((op) => op.status)).toEqual(['uncertain']);
+    f.advance(UNCERTAIN_RETENTION_MS);
+    expect(await holds.sweep()).toMatchObject({ operations: 1 });
+    expect(await count('op/')).toBe(0);
+  });
+
+  it('R1-B-4: the sweep leaves records without a retention or a window width, and a refused delete counts as nothing done', async () => {
+    const f = fixture();
+    const holds = createHoldStore({ store: f.memory, contentKey: () => testRing(), requestKey: () => testRing(), now: () => f.now() });
+    expect((await f.call(ALICE, 'notify_team', { message: 'hi' })).outcome).toBe('allow');
+    await f.memory.commit({ put: { 'rolling/odd': { v: 1, buckets: [] }, 'op/odd': { v: 1 } } });
+    f.advance(UNCERTAIN_RETENTION_MS * 2);
+    // A store that refuses every delete: nothing is swept, nothing is counted as done.
+    const refusing = createHoldStore({
+      store: { ...f.memory, commit: async () => ({ ok: false, conflict: 'version:x' }) },
+      contentKey: () => testRing(), requestKey: () => testRing(), now: () => f.now(),
+    });
+    expect(await refusing.sweep()).toMatchObject({ operations: 0, windows: 0, errors: 0 });
+    // A store that throws on delete: each failure is counted, and the sweep goes on.
+    const throwing = createHoldStore({
+      store: { ...f.memory, commit: async () => { throw new Error('store down'); } },
+      contentKey: () => testRing(), requestKey: () => testRing(), now: () => f.now(),
+    });
+    expect(await throwing.sweep()).toMatchObject({ operations: 0, windows: 0, errors: 2 });
+    const report = await holds.sweep();
+    expect(report).toMatchObject({ operations: 1, windows: 1 });
+    // The record without a retention and the window without its width are left alone.
+    expect((await f.memory.get('op/odd'))).toBeDefined();
+    expect((await f.memory.get('rolling/odd'))).toBeDefined();
   });
 });

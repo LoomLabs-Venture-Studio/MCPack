@@ -29,18 +29,29 @@
  *   the recorded outcome, or completes an `uncertain` one by dispatching it
  *   again with nothing reserved twice. An operator release takes an
  *   `uncertain` operation's usage back, recorded as evidence.
+ * - **Operation records** (D-18-44). A result is kept only when MCPack set
+ *   the operation ID, sealed under the request key; a call without one keeps
+ *   nothing of its result. A settled operation is kept
+ *   {@link OPERATION_RETENTION_MS}, an uncertain or unfinished one
+ *   {@link UNCERTAIN_RETENTION_MS}; the hold sweep deletes it after.
  *
  * Keys are keyed digests under the content key; no target, person or
  * operation ID is stored raw.
  *
  * @since v2.0 (Phase 18)
  */
+import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { canonicalise } from '../canonical.js';
+import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
 import { keyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
-import type { LoadedKeyRing } from '../keys/provider.js';
+import { open, seal, SEAL_BLOCK, sealAd, SealCounter } from '../crypto/seal.js';
+import type { SealBlock, SealedBlob } from '../crypto/seal.js';
+import { stateSealCounterStore } from '../holds/hold-store.js';
+import { keyCheckValue } from '../keys/provider.js';
+import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { planKeyOf, principalDigest } from '../plans/plan-store.js';
 import type { PlanRecord } from '../plans/plan-store.js';
 import { targetOfCall } from '../rulebook/target.js';
@@ -53,6 +64,10 @@ import type { PipelineHooks, Reserved, ReserveOutcome, Settlement, StagedCall, U
 
 /** Largest result kept for a reconcile, as canonical JSON (bytes; G10). */
 export const KEPT_RESULT_BYTES = 8 * 1024;
+/** How long a settled operation (completed, failed or released) is kept for a reconcile (D-18-44). */
+export const OPERATION_RETENTION_MS = 24 * 3600 * 1000;
+/** How long an uncertain or unfinished operation is kept for the operator: as long as a dead letter (ADR-003 §5.10). */
+export const UNCERTAIN_RETENTION_MS = 7 * 24 * 3600 * 1000;
 /** Compare-and-set attempts for a settlement or a release. */
 const SETTLE_ATTEMPTS = 16;
 
@@ -102,12 +117,18 @@ export interface OperationRecord {
   /** The plan's expiry: a re-dispatch after it is refused. */
   readonly notAfter: number | null;
   readonly reservedAt: number;
+  /** Until when the record is kept; the hold sweep deletes it after (D-18-44). */
+  readonly keepUntil: number;
   readonly charges: {
     readonly plan: { readonly key: string; readonly tool: string; readonly measure: number } | null;
     readonly windows: readonly WindowCharge[];
   };
-  /** The tool's result, when it fits {@link KEPT_RESULT_BYTES}; null otherwise or before it. */
-  readonly result: CallToolResult | null;
+  /**
+   * The tool's result as canonical JSON sealed under the request key, kept
+   * only when MCPack set the operation ID and it fits {@link KEPT_RESULT_BYTES};
+   * null otherwise or before it.
+   */
+  readonly result: SealedBlob | null;
 }
 
 /** What `usage` read, for `reserve` to commit against. */
@@ -134,6 +155,10 @@ export interface QuotaOptions {
   readonly policyHash: Digest;
   /** Gate time for settlements and releases; default `Date.now`. */
   now?(): number;
+  /** The request key ring that seals kept results; read on every use. Default: a random per-process key. */
+  requestKey?(): LoadedKeyRing;
+  /** Seals for kept results (the gate passes the hold store's). Default: a counter of the quotas' own on the store. */
+  takeSeals?(count: number): Promise<SealBlock>;
 }
 
 /**
@@ -169,15 +194,26 @@ const fixed = (text: string, decisionId: string): CallToolResult => ({
   isError: true,
 });
 
-/** The result, if it is small enough to keep for a reconcile. */
-function keptResult(result: CallToolResult): CallToolResult | null {
+/** The result's canonical JSON, if it is small enough to keep for a reconcile. */
+function keptJson(result: CallToolResult): string | null {
   let json: string;
   try {
     json = canonicalise(result);
   } catch {
     return null;
   }
-  return Buffer.byteLength(json, 'utf8') <= KEPT_RESULT_BYTES ? (JSON.parse(json) as CallToolResult) : null;
+  return Buffer.byteLength(json, 'utf8') <= KEPT_RESULT_BYTES ? json : null;
+}
+
+/** Whether a record fits the store's record limit, as the store measures it. */
+const fitsRecord = (key: string, value: unknown): boolean =>
+  Buffer.byteLength(JSON.stringify([key, value]), 'utf8') <= PERSISTED_LIMITS.recordBytes;
+
+/** A random per-process request key ring, for quotas built without one. */
+function randomRing(): LoadedKeyRing {
+  const key = new Uint8Array(randomBytes(32));
+  const active: LoadedKey = Object.freeze({ id: 'ephemeral', key, checkValue: keyCheckValue(key) });
+  return Object.freeze({ active, retired: Object.freeze([]), byId: (id: string) => (id === active.id ? active : undefined) });
 }
 
 /**
@@ -196,6 +232,42 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     keyedDigest(ring, label, utf8(typeof value === 'string' ? value : canonicalise(value)));
   const opKeyOf = (ring: LoadedKeyRing, principal: Principal, operationId: string): string =>
     `op/${digest(ring, OPERATION_LABEL, [principal.budgetKey, operationId])}`;
+
+  // ─── Kept results (D-18-44) ──────────────────────────────────────────────────
+
+  let ownRing: LoadedKeyRing | undefined;
+  const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (ownRing ??= randomRing());
+  const counter = new SealCounter(stateSealCounterStore(store));
+  let ownBlock: SealBlock | undefined;
+  const takeSeal = async (): Promise<SealBlock> => {
+    if (opts.takeSeals !== undefined) return opts.takeSeals(1);
+    const key = requestKey().active;
+    if (ownBlock === undefined || ownBlock.remaining < 1 || ownBlock.keyId !== key.id || ownBlock.checkValue !== key.checkValue) {
+      ownBlock = await counter.reserve(key, SEAL_BLOCK);
+    }
+    return ownBlock.split(1);
+  };
+  /** The result sealed for its operation, or null when it isn't kept (too large, no JSON form, no seal). */
+  const sealResult = async (opKey: string, argHash: KeyedDigest, result: CallToolResult): Promise<SealedBlob | null> => {
+    const json = keptJson(result);
+    if (json === null) return null;
+    try {
+      const block = await takeSeal();
+      return seal(requestKey(), utf8(json), sealAd('result', opKey, argHash), block);
+    } catch {
+      return null;
+    }
+  };
+  /** A kept result, or undefined when none is kept or its seal doesn't open. */
+  const openResult = (opKey: string, op: OperationRecord): CallToolResult | undefined => {
+    if (op.result === null) return undefined;
+    try {
+      const plain = open(requestKey(), op.result, sealAd('result', opKey, op.argHash));
+      return JSON.parse(Buffer.from(plain).toString('utf8')) as CallToolResult;
+    } catch {
+      return undefined;
+    }
+  };
 
   const evidence = (
     ring: LoadedKeyRing,
@@ -312,8 +384,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt += 1) {
       const got = await store.get<OperationRecord>(opKey, { fresh: true });
       if (got === undefined) return undefined;
-      const next = change(got.value);
-      if (next === undefined) return undefined;
+      const changed = change(got.value);
+      if (changed === undefined) return undefined;
+      // A kept result that would push the record past its limit isn't kept.
+      const next = changed.result === null || fitsRecord(opKey, changed) ? changed : { ...changed, result: null };
       const expect: Record<string, number> = { [opKey]: got.version };
       const put: Record<string, unknown> = { [opKey]: next };
       if (release) {
@@ -366,14 +440,20 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       (phase: EvidencePhase, outcome: Outcome, rule: string, now: number) =>
       (): EvidenceRecord =>
         evidence(ring, { phase, decisionId: call.decisionId, principal: call.principal, tool: call.tool, argHash, outcome, rule, planId, now });
+    // Only an operation ID MCPack set can be asked again, so only then is a result kept (D-18-44).
+    const keeps = call.operationId !== call.decisionId;
+    const kept = (result: CallToolResult): Promise<SealedBlob | null> =>
+      keeps ? sealResult(opKey, argHash, result) : Promise.resolve(null);
     return async (settlement: Settlement): Promise<CallToolResult | undefined> => {
       const now = clock();
+      const settled = now + OPERATION_RETENTION_MS;
       const mine = (op: OperationRecord): boolean => op.decisionId === call.decisionId;
       if (settlement.kind === 'late') {
         // A result after the timeout settles the uncertain operation; it stays reserved.
+        const result = await kept(settlement.result);
         await update(
           opKey,
-          (op) => (mine(op) && op.status === 'uncertain' ? { ...op, status: 'completed', result: keptResult(settlement.result) } : undefined),
+          (op) => (mine(op) && op.status === 'uncertain' ? { ...op, status: 'completed', result, keepUntil: settled } : undefined),
           false,
           note('completed', 'allow', 'quota.completed_late', now),
           now,
@@ -383,10 +463,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       }
       if (settlement.kind === 'result') {
         const failed = sideEffects === 'none' && settlement.result.isError === true;
+        const result = await kept(settlement.result);
         await update(
           opKey,
-          (op) =>
-            mine(op) ? { ...op, status: failed ? 'failed' : 'completed', result: keptResult(settlement.result) } : undefined,
+          (op) => (mine(op) ? { ...op, status: failed ? 'failed' : 'completed', result, keepUntil: settled } : undefined),
           failed,
           note('completed', failed ? 'deny' : 'allow', failed ? 'quota.failed' : 'quota.completed', now),
           now,
@@ -400,7 +480,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         const answer = fixed(QUOTA_TEXTS.failed, call.decisionId);
         await update(
           opKey,
-          (op) => (mine(op) ? { ...op, status: 'failed', result: answer } : undefined),
+          (op) => (mine(op) ? { ...op, status: 'failed', result: null, keepUntil: settled } : undefined),
           true,
           note('completed', 'deny', `quota.failed_${rule}`, now),
           now,
@@ -410,7 +490,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       }
       await update(
         opKey,
-        (op) => (mine(op) ? { ...op, status: 'uncertain' } : undefined),
+        (op) => (mine(op) ? { ...op, status: 'uncertain', keepUntil: now + UNCERTAIN_RETENTION_MS } : undefined),
         false,
         note('uncertain', 'allow', `quota.uncertain_${rule}`, now),
         now,
@@ -477,6 +557,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       attempt: 1,
       notAfter: notAfter ?? null,
       reservedAt: call.now,
+      keepUntil: call.now + UNCERTAIN_RETENTION_MS,
       charges: { plan: planCharge, windows },
       result: null,
     };
@@ -522,9 +603,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     if (op.tool !== call.tool || op.argHash !== argHash) return { kind: 'refused', rule: 'quota.operation_mismatch' };
     switch (op.status) {
       case 'completed':
-        return { kind: 'recorded', result: op.result ?? fixed(QUOTA_TEXTS.notKept, call.decisionId) };
+        return { kind: 'recorded', result: openResult(opKey, op) ?? fixed(QUOTA_TEXTS.notKept, call.decisionId) };
       case 'failed':
-        return { kind: 'recorded', result: op.result ?? fixed(QUOTA_TEXTS.failed, call.decisionId) };
+        return { kind: 'recorded', result: openResult(opKey, op) ?? fixed(QUOTA_TEXTS.failed, call.decisionId) };
       case 'released':
         return { kind: 'refused', rule: 'quota.operation_released' };
       case 'reserved':
@@ -534,7 +615,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         break;
     }
     // Uncertain: claim it and dispatch again; nothing is reserved twice.
-    const claimed: OperationRecord = { ...op, status: 'running', decisionId: call.decisionId, attempt: op.attempt + 1 };
+    const claimed: OperationRecord = {
+      ...op,
+      status: 'running',
+      decisionId: call.decisionId,
+      attempt: op.attempt + 1,
+      keepUntil: call.now + UNCERTAIN_RETENTION_MS,
+    };
     const authorized = evidence(ring, {
       phase: 'authorized',
       decisionId: call.decisionId,
@@ -568,7 +655,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const opKey = opKeyOf(ring, principal, operationId);
     const done = await update(
       opKey,
-      (op) => (op.status === 'uncertain' ? { ...op, status: 'released' } : undefined),
+      (op) => (op.status === 'uncertain' ? { ...op, status: 'released', keepUntil: now + OPERATION_RETENTION_MS } : undefined),
       true,
       (op) =>
         evidence(ring, {

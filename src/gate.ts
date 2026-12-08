@@ -337,12 +337,19 @@ export function createGate(opts: GateOptions): Gate {
   const store = opts.store ?? createMemoryStateStore();
   const clock = gateClockOf(store);
   const now = (): number => clock.now();
+  // Holds and the check-back are live by default (18-10).
+  let fallbackRequestRing: LoadedKeyRing | undefined;
+  const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
+  const holdStore = createHoldStore({ store, contentKey, requestKey, now });
+  // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
   const quotas = createQuotas({
     store,
     contentKey,
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     now,
+    requestKey,
+    takeSeals: (count) => holdStore.takeSeals(count),
   });
   const planStore = createPlanStore({
     store,
@@ -355,10 +362,6 @@ export function createGate(opts: GateOptions): Gate {
     unusedBurst: opts.unusedBurst,
     now,
   });
-  // Holds and the check-back are live by default (18-10).
-  let fallbackRequestRing: LoadedKeyRing | undefined;
-  const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
-  const holdStore = createHoldStore({ store, contentKey, requestKey, now });
   const holdHooks: PipelineHooks = {
     admitHold: createHoldAdmission(holdStore, { rulebook, policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH }),
     checkBack: createCheckBack(holdStore),

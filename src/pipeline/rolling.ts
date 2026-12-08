@@ -27,13 +27,16 @@ const BUCKETS_PER_WINDOW = 64;
 export type Bucket = readonly [start: number, calls: number, measure: number];
 
 /**
- * A stored usage window: buckets in start order.
+ * A stored usage window: buckets in start order, and the window's width, so
+ * the sweep can tell when every bucket has left it (D-18-44).
  *
  * @since v2.0 (Phase 18)
  */
 export interface WindowRecord {
   readonly v: 1;
   readonly buckets: readonly Bucket[];
+  /** Absent only on the empty window nothing was written to yet. */
+  readonly windowSeconds?: number;
 }
 
 /** Calls and measure in a window. */
@@ -64,7 +67,7 @@ function live(start: number, now: number, windowSeconds: number): boolean {
 /** The record without buckets that have left the window. */
 export function prune(record: WindowRecord, now: number, windowSeconds: number): WindowRecord {
   const kept = record.buckets.filter(([start]) => live(start, now, windowSeconds));
-  return kept.length === record.buckets.length ? record : { v: 1, buckets: kept };
+  return kept.length === record.buckets.length ? record : { v: 1, buckets: kept, windowSeconds };
 }
 
 /** Calls and measure reserved in the window ending at `now`. */
@@ -91,6 +94,7 @@ const amount = (value: number): number => (Number.isFinite(value) && value > 0 ?
  * `delta`: a negative or non-finite amount counts as 0, so a charge never
  * lowers a bucket and a release never raises one. A release whose bucket has
  * left the window, or is gone, changes nothing; no bucket goes below zero.
+ * The result records the window's width.
  */
 export function addTo(
   record: WindowRecord,
@@ -106,7 +110,7 @@ export function addTo(
   const calls = amount(delta.calls);
   const measure = amount(delta.measure);
   if (at === -1) {
-    if (change === 'release' || !live(start, now, windowSeconds)) return pruned;
+    if (change === 'release' || !live(start, now, windowSeconds)) return { v: 1, buckets, windowSeconds };
     buckets.push([start, calls, measure]);
     buckets.sort((a, b) => a[0] - b[0]);
   } else {
@@ -114,7 +118,17 @@ export function addTo(
     buckets[at] =
       change === 'release' ? [start, Math.max(0, c - calls), Math.max(0, m - measure)] : [start, c + calls, m + measure];
   }
-  return { v: 1, buckets };
+  return { v: 1, buckets, windowSeconds };
+}
+
+/**
+ * Whether a stored window has nothing left in it at `now`: every bucket has
+ * left the window, so the sweep may delete it (D-18-44). A record without its
+ * window's width is never judged empty.
+ */
+export function isSpent(record: WindowRecord, now: number): boolean {
+  const width = record.windowSeconds;
+  return typeof width === 'number' && width > 0 && prune(record, now, width).buckets.length === 0;
 }
 
 /**

@@ -21,6 +21,10 @@
  * as a tombstone until the later of that and its plan's expiry plus a margin
  * (default 24 h); after that the hold ID is unknown (ADR-003 §5.5).
  *
+ * The same sweep deletes the quotas' operation records past their retention
+ * (`op/`) and usage windows whose buckets have all left the window
+ * (`usage/`, `rolling/`; D-18-44).
+ *
  * @since v2.0 (Phase 18)
  */
 import { randomBytes } from 'node:crypto';
@@ -35,6 +39,9 @@ import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { HOLD_ID_PREFIX, holdKeyOf, principalDigest } from '../plans/plan-store.js';
 import { buildEvidenceRecord, buildHoldEvent, withRecords } from '../state/records.js';
 import type { Facts, HoldStatus, StateStore } from '../state/store.js';
+import type { OperationRecord } from '../pipeline/reserve.js';
+import { isSpent } from '../pipeline/rolling.js';
+import type { WindowRecord } from '../pipeline/rolling.js';
 
 const CONTENT_LABEL = 'mcpack-hold-content-v1';
 const DEDUPE_LABEL = 'mcpack-hold-dedupe-v1';
@@ -340,7 +347,11 @@ export interface HoldStore {
   }): Promise<boolean>;
   /** The batch parts that move a pending hold to `expired`. */
   expireParts(holdId: string, hold: ReadHold, now: number, decisionId: string): ExpireParts;
-  /** Expire pending holds past their expiry; delete results past retention and tombstones past their end. */
+  /**
+   * Expire pending holds past their expiry; delete results past retention and
+   * tombstones past their end; delete operation records past their retention
+   * and spent usage windows.
+   */
   sweep(): Promise<SweepReport>;
 }
 
@@ -349,6 +360,10 @@ export interface SweepReport {
   readonly expired: number;
   readonly results: number;
   readonly tombstones: number;
+  /** Operation records deleted past their retention. */
+  readonly operations: number;
+  /** Usage-window and rolling-cap records deleted once every bucket left the window. */
+  readonly windows: number;
   readonly errors: number;
 }
 
@@ -578,7 +593,33 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           errors += 1;
         }
       }
-      return { expired, results, tombstones, errors };
+
+      // Operation records past their retention, and spent usage windows (D-18-44).
+      // Each delete expects the version read, so a record changed meanwhile stays.
+      const remove = async (key: string, version: number): Promise<boolean> => {
+        try {
+          return (await store.commit({ expect: { [key]: version }, put: { [key]: null } })).ok;
+        } catch {
+          errors += 1;
+          return false;
+        }
+      };
+      const stale: [string, number][] = [];
+      for await (const [key, entry] of store.scan('op/')) {
+        const keepUntil = (entry.value as Partial<OperationRecord>).keepUntil;
+        if (typeof keepUntil === 'number' && now >= keepUntil) stale.push([key, entry.version]);
+      }
+      let operations = 0;
+      for (const [key, version] of stale) if (await remove(key, version)) operations += 1;
+      const spent: [string, number][] = [];
+      for (const prefix of ['usage/', 'rolling/']) {
+        for await (const [key, entry] of store.scan(prefix)) {
+          if (isSpent(entry.value as WindowRecord, now)) spent.push([key, entry.version]);
+        }
+      }
+      let windows = 0;
+      for (const [key, version] of spent) if (await remove(key, version)) windows += 1;
+      return { expired, results, tombstones, operations, windows, errors };
     },
   };
 }
