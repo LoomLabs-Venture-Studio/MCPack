@@ -393,6 +393,20 @@ function publicExecution(execution: StoredExecution, contradicted: boolean): Exe
 const eventId = (): string => `evt_${randomBytes(16).toString('base64url')}`;
 
 /**
+ * The roles that may act on a tool's dead letters: the rulebook's
+ * `deadLetter.role`, plus `deadLetter.overrideRole` when set; none for a tool
+ * without `deadLetter`, whose dead letters nobody may act on (fail closed).
+ * Hold-event delivery adds the same roles to a dead letter's audience (18-14).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function deadLetterRolesOf(rulebook: NormalisedRulebook | undefined, tool: string): readonly string[] {
+  const rule = rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool]!.deadLetter : undefined;
+  if (rule === undefined) return [];
+  return rule.overrideRole === undefined ? [rule.role] : [rule.role, rule.overrideRole];
+}
+
+/**
  * Build the dead-letter actions.
  *
  * @since v2.0 (Phase 18)
@@ -403,14 +417,10 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
   const { selfApprovalRoles } = opts;
   const developerApprover = opts.developerApprover === true;
 
-  /** The roles that may act on a tool's dead letters: its dead-letter role and its override role. */
+  /** A tool's `deadLetter` rule, and the roles that may act on its dead letters. */
   const deadLetterRule = (tool: string) =>
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool]!.deadLetter : undefined;
-  const rolesOf = (tool: string): readonly string[] => {
-    const rule = deadLetterRule(tool);
-    if (rule === undefined) return [];
-    return rule.overrideRole === undefined ? [rule.role] : [rule.role, rule.overrideRole];
-  };
+  const rolesOf = (tool: string): readonly string[] => deadLetterRolesOf(rulebook, tool);
 
   /** A call hold that is or was a dead letter, unless unknown or past its tombstone. */
   const readDeadLetter = async (holdId: string, now: number): Promise<DeadHold | undefined> => {
