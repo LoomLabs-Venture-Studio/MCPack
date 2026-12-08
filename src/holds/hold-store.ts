@@ -150,9 +150,10 @@ export interface CallHoldRecord {
   readonly v: 1;
   readonly kind: 'call';
   readonly status: HoldStatus;
-  /** The caller's `budgetKey`. */
-  readonly principalKey: string;
-  readonly userKey: string;
+  /** The keyed digest of the caller's `budgetKey` ({@link principalDigest}); never the raw key (R1-C-4). */
+  readonly principalKey: KeyedDigest;
+  /** The keyed digest of the caller's `userKey` (`personDigest`); never the raw key (R1-C-4). */
+  readonly userKey: KeyedDigest;
   readonly tool: string;
   readonly contentHash: KeyedDigest;
   readonly planId: string | null;
@@ -454,8 +455,8 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       ts: now,
       phase,
       decisionId: `${decisionId}.${phase}`,
-      // The principal key here is a keyed digest of the stored budget key.
-      principalKey: principalDigest(opts.contentKey(), { budgetKey: record.principalKey } as Principal),
+      // The record keeps the principal's keyed digest, as every evidence record carries it.
+      principalKey: record.principalKey,
       tool: record.tool,
       argHash: record.contentHash,
       outcome: phase === 'completed' ? 'allow' : 'deny',

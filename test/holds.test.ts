@@ -18,7 +18,7 @@ import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { Principal } from '../src/contracts.js';
 import { open, sealAd, SealCounter, SealLimitError } from '../src/crypto/seal.js';
 import type { Decision } from '../src/engine/risk-engine.js';
-import { admitCallHold, createHoldAdmission, heldText, holdFacts } from '../src/holds/admit.js';
+import { admitCallHold, createHoldAdmission, DEFAULT_HOLD_TTL_MS, heldText, holdFacts } from '../src/holds/admit.js';
 import { createCheckBack } from '../src/holds/check-back.js';
 import {
   callerKeysOf,
@@ -34,6 +34,7 @@ import {
 } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, HoldStore, HoldStoreOptions, StoredRequest } from '../src/holds/hold-store.js';
 import { EMPTY_DEPLOYMENT, EMPTY_USER, pruneDeployment } from '../src/plans/admission.js';
+import { personDigest, principalDigest } from '../src/plans/plan-store.js';
 import { GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
 import type { Rulebook } from '../src/rulebook/types.js';
@@ -44,6 +45,7 @@ import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import { quotaFixture, testRing, textOf } from './support/counting-upstream.js';
 import type { QuotaFixture } from './support/counting-upstream.js';
+import { deepContains } from './support/canary.js';
 import { testPrincipal } from './support/gate-harness.js';
 
 const ALICE = testPrincipal({ subject: 'person-a', clientId: 'oauth-a1' });
@@ -857,5 +859,32 @@ describe('holds through the gate, and the hold sweep', () => {
     const now = holdStore.now();
     expect(now).toBeGreaterThanOrEqual(before);
     expect(now).toBeLessThanOrEqual(Date.now());
+  });
+});
+
+// ─── Review round 1, batch C (R1-C) ─────────────────────────────────────────────
+
+describe('review round 1 (R1-C)', () => {
+  it('R1-C-4: a call hold stores keyed digests of the caller\'s keys, never the raw budgetKey or userKey; the check-back compares digests', async () => {
+    const f = holdFixture();
+    const plan = await f.plan(ALICE, ['push']);
+    const held = heldOf((await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan })).result);
+    const [[, record]] = await callHolds(f);
+    const ring = f.holdStore.contentKey();
+    expect(record.principalKey).toBe(principalDigest(ring, ALICE));
+    expect(record.userKey).toBe(personDigest(ring, ALICE.userKey));
+    // No stored hold record (call or plan hold) carries either raw key, anywhere in it.
+    const holds = await f.records('hold/');
+    expect(holds.length).toBeGreaterThanOrEqual(1);
+    for (const [, value] of holds) {
+      for (const raw of [ALICE.budgetKey, ALICE.userKey]) expect(deepContains(value, raw)).toBeUndefined();
+    }
+    // The check-back finds the caller's own hold by its digest; another principal's check-back gets the unknown-hold answer.
+    expect(heldOf((await f.call(ALICE, 'push', { hold_id: held.hold_id })).result)).toMatchObject({ status: 'held', hold_id: held.hold_id });
+    expect(plain(textOf(await f.call(BOB, 'push', { hold_id: held.hold_id })))).toBe(GENERIC_REFUSAL_TEXT);
+    // The expiry evidence names the same keyed digest as every other record of this principal.
+    f.advance(DEFAULT_HOLD_TTL_MS + 1);
+    expect((await f.holdStore.sweep()).expired).toBe(1);
+    expect((await evidenceOf(f, 'expired')).map((e) => e.principalKey)).toEqual([principalDigest(ring, ALICE)]);
   });
 });

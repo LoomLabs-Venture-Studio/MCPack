@@ -54,7 +54,7 @@ import type { AdmissionLimits } from '../rulebook/types.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { limitsFor, pruneDeployment, EMPTY_DEPLOYMENT, EMPTY_USER } from '../plans/admission.js';
 import type { DeploymentAdmission, UserAdmission } from '../plans/admission.js';
-import { DEPLOYMENT_ADMISSION_KEY as DEPLOYMENT_KEY, principalDigest, userAdmissionKeyOf } from '../plans/plan-store.js';
+import { DEPLOYMENT_ADMISSION_KEY as DEPLOYMENT_KEY, personDigest, principalDigest, userAdmissionKeyOf } from '../plans/plan-store.js';
 import { genericRefusal } from '../pipeline/refusals.js';
 import type { StagedCall } from '../pipeline/stages.js';
 import { targetOfCall, pointerTokens } from '../rulebook/target.js';
@@ -386,8 +386,9 @@ export function createHoldAdmission(
         v: 1,
         kind: 'call',
         status: 'pending',
-        principalKey: call.principal.budgetKey,
-        userKey: call.principal.userKey,
+        // Keyed digests, never the raw keys (R1-B-6 for call holds; R1-C-4).
+        principalKey: principalDigest(ring, call.principal),
+        userKey: personDigest(ring, call.principal.userKey),
         tool: call.tool,
         contentHash,
         planId,
