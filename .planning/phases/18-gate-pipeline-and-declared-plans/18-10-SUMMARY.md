@@ -1,7 +1,7 @@
 ---
 phase: 18-gate-pipeline-and-declared-plans
 plan: 10
-status: complete (live-by-default wiring awaits approval for src/gate.ts and src/serve.ts)
+status: complete
 requirements: [R-6, R-15, R-24]
 ---
 
@@ -26,23 +26,26 @@ requirements: [R-6, R-15, R-24]
   - Expiry: 24 h by default, never later than the plan's expiry.
   - The answer: `HeldResult` as JSON text (not an error) with the fixed `HELD:` text of ADR-003 §5.1.
 - `src/holds/check-back.ts`, `createCheckBack(holdStore)`, stage 3: the §5.5 table. Pending → `HeldResult` (expired once past its expiry, before the sweep, without writing); executing → `HeldResult` with the fixed "approved and running" text; completed/failed → the stored result exactly as stored, then the tombstone's status; uncertain, not_done, denied, expired, closed → `HoldStatusResult` with fixed texts (`HOLD_TEXTS`); refused → the plan hint for `plan_expired`/`policy_changed`/`over_limits`, the generic refusal for `tool_not_available`/`request_unreadable`/`caller_inactive`, the fixed "rules changed" text. Another principal's, another tool's, a plan hold's, a garbage or a past-tombstone ID, or arguments whose content hash differs, all get the generic refusal on one path (a read, then a fresh read). `checkBackFromRequestState` (for 18-17) decodes a `requestState` under the caller's principal and is a check-back only.
+- **Live by default (CTO review item 1).** `src/gate.ts` builds `createHoldStore` on the gate's store, content key and a new `requestKey` getter (a random per-process ring when none is given), and merges `admitHold` and `checkBack` into the hooks after the quotas and before `opts.hooks`, so a test can still replace any hook. `src/serve.ts` fills the request key into the gate's key slot next to the content key once `startAssembled` loads the keys, and the handle's `destroy()` calls `gate.destroy()`.
+- **One definition of the hold labels (CTO review item 2).** `src/plans/plan-store.ts` exports `HOLD_LABEL`, `USER_LABEL`, `DEPLOYMENT_ADMISSION_KEY`, `holdKeyOf` and `userAdmissionKeyOf`, and uses them itself; `hold-store.ts` and `admit.ts` import them. No label is copied.
+- **The scheduled sweep (CTO review item 3).** With a rulebook, `createGate` starts one `unref`'d interval (internal option `holdSweepMs`, default 60,000; 0 disables it) that calls `holdStore.sweep()`. A tick while a sweep runs is skipped and counted; a failing sweep is caught and counted, and nothing from the records is logged. `sweep()` itself skips and counts a record it can't handle (an unreadable sealed ID, a store error) and goes on with the others. `Gate.holdMetrics()` reports sweeps, skipped ticks, errors, and holds expired, results deleted and tombstones removed. `Gate.destroy()` clears the timer. **Phase 19 moves sweeping onto the journal's compaction.**
 - `src/pipeline/stages.ts`: stage 3 passes the hook `canonicalArgs`, the other arguments sent with `hold_id` after the always-on checks only (no `required`), undefined when none, null when they don't parse. Docs name the 18-10 hooks.
 
 ## Tests
 
 - `test/holds.test.ts` (24): GN-1; the one-batch write (hold, sealed request, dedupe, admission, `held` evidence, `hold.created`); dedupe including 20 concurrent identical calls → one hold; H-3; H-5; H-13; RA-10 (delegation-heavy principal; oversized sealed request); VW-3 (deny part) plus escaped and mixed-script facts; per-element facts; AP-7; the pending-hold limit; `admitCallHold` order; the seal counter adapter; seal limit (RA-13 shape, single copy), small blocks, rotation; store conflicts, refusals and throws; G10 truncation; the sweep; caller keys.
+- `test/holds.test.ts`, gate level with fake timers (5 more, 29 in all): holds are live through `createGate` (held push, check-back directly and through `call_tool`); the 60 s sweep deletes a result past retention, removes a tombstone past its end, and turns an expired pending hold `expired` with a `hold.expired` event and `expired` evidence; a tick during a running sweep is skipped and a failing sweep is counted with nothing logged; `destroy()` clears the timer, and no timer starts without a rulebook or with `holdSweepMs: 0`; a record the sweep can't handle is skipped and counted.
 - `test/check-back.test.ts` (8): CB-1, CB-2 (same text and same number of reads as unknown and garbage IDs), H-2, H-7, CB-4, CB-5, CB-6, the status table.
 - No sleeps: concurrency is `Promise.all` over the CAS store; time is the hand-moved gate clock.
 
 ## Deviations
 
-1. **Not live by default yet.** The stage 3 and 8 hooks are built and tested, but the gate does not build them: that needs `src/gate.ts` and `src/serve.ts` (the request key never reaches the gate today), both outside this plan's files. The exact lines are in the report to the CTO; until they land, a hold through `createGate` still fails closed with the generic refusal.
+1. **Files outside `files_modified`, approved by the CTO in review:** `src/gate.ts` and `src/serve.ts` (live-by-default wiring, the request-key slot, the sweep timer, `Gate.holdMetrics()` and `Gate.destroy()`, which `Gate` did not have before), and `src/plans/plan-store.ts` (exported labels and key helpers). Once holds were live, no test outside this plan's files needed a change.
 2. **Parts left to the plans that own them:** H-2's and H-3's "the run charges only `hold.planId`", H-5's "approval after expiry", CB-4's "another approval gets `already_decided`" (18-11, the run on approval); `statementDigest` (the `HoldStatement` names the approver API's `resource`, 18-12/18-13).
 3. **The unknown-hold answer is the generic refusal.** ADR-003 defines no separate text for it.
 4. **Effective held-request size.** With raw arguments in evidence assumed, the worst-case `authorized` record leaves about 7.4 KiB for arguments, so a request between that and 8 KiB is denied as `record_too_large`, not `hold.request_too_large`. H-13 shows both.
-5. **The sweep is a library function.** Nothing schedules it yet; check-backs read expiry and retention from the record, so answers are right before a sweep runs.
-6. The hold-ID and user-admission digest labels are repeated from `src/plans/plan-store.ts` (where they are private), so plan and call holds share key spaces.
-7. In tests, the holds use their own content key next to the plan store's, so a call hold and a plan hold of one person are counted in separate admission records there. In the gate they share one content key.
+5. **The sweep runs on a timer in each gate** until Phase 19 moves it onto the journal's compaction. Check-backs also read expiry and retention from the record, so answers are right between sweeps.
+6. In the unit tests, the holds use their own content key next to the plan store's, so a call hold and a plan hold of one person are counted in separate admission records there. In the gate they share one content key.
 
 ## ADR-004 change log for Phase 20 (D-18-14)
 
@@ -53,10 +56,11 @@ requirements: [R-6, R-15, R-24]
 - Fact names: `effect`, `measure`, `unit`, `cumulative`, `target` / `target.<i>` / `target.<arg>`, `mixedScript`.
 - Evidence rules: `hold.no_approver`, `hold.request_too_large` (also a fact), `hold.facts_unshowable`, `record_too_large`, `hold.pending_hold_limit`, `hold.rate_limit`, `hold.deployment_limit`, `hold.seal_limit`, `hold.store_refused`, `hold.store_contention`, `hold.expired`, `hold.completed`, `hold.failed`.
 - `PipelineHooks.checkBack` input gains `canonicalArgs`.
+- Internal gate surface: `GateOptions.requestKey`, `GateOptions.holdSweepMs`, `Gate.holdMetrics()`, `Gate.destroy()`.
 
 ## Gates
 
 - typecheck, typecheck:test and build pass.
-- test:coverage: 2,528 tests pass, 99.6% statements. The oidc package is unchanged: 416 tests, 100%.
+- test:coverage: 2,533 tests pass, 99.61% statements. The oidc package is unchanged: 416 tests, 100%.
 - The plan's verify command passes, including every ID grep. The privacy grep prints nothing.
-- Latency (`npm run latency -- --quick`): N=1 added p99 −0.036 ms, N=32 −0.219 ms; W1/L1/G0@1 1.674 ms, @32 7.856 ms. Noise: the gate doesn't build the hold hooks yet, and quick runs don't count.
+- Latency (`npm run latency -- --quick`, holds live): N=1 added p99 0.048, 0.109 and 0.251 ms; N=32 3.272, 0.619 and 3.422 ms; W1/L1/G0@1 1.784 ms. The same quick run without the wiring gave N=32 −0.056, 1.361 and 2.39 ms, so N=32 swings by several ms between runs on this machine either way. The harness's tools have no rulebook entries, so no sweep timer starts there, and the hold hooks run only for a hold or a `hold_id`. Quick runs don't count; 18-19 and 18-21 measure.
