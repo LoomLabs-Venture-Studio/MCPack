@@ -93,6 +93,45 @@ describe('memory store details', () => {
     expect(HASH_ALGS).toEqual(['sha256', 'sha384', 'sha512']);
   });
 
+  it('P1-2: a record is copied at commit and frozen on first read; every read answers that one frozen copy', async () => {
+    const store = createMemoryStateStore();
+    const value = { list: [{ n: 1 }], text: 'a' };
+    await store.commit({ put: { v: value } });
+    // Changed after the commit and before any read: the store keeps what was committed.
+    value.list[0]!.n = 2;
+    value.list.push({ n: 3 });
+    const first = await store.get<typeof value>('v');
+    expect(first).toEqual({ version: 1, value: { list: [{ n: 1 }], text: 'a' } });
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(Object.isFrozen(first!.value.list)).toBe(true);
+    expect(Object.isFrozen(first!.value.list[0])).toBe(true);
+    expect(() => (first!.value.list as unknown[]).push(1)).toThrow(TypeError);
+    expect(await store.get('v', { fresh: true })).toBe(first);
+    const scanned: unknown[] = [];
+    for await (const [, entry] of store.scan('v')) scanned.push(entry);
+    expect(scanned).toEqual([first]);
+    expect(scanned[0]).toBe(first);
+    // A record scanned before any get is frozen too, and the get answers the same copy.
+    await store.commit({ put: { w: { m: [1] } } });
+    const seen: unknown[] = [];
+    for await (const [, entry] of store.scan('w')) seen.push(entry);
+    expect(Object.isFrozen((seen[0] as { value: { m: number[] } }).value.m)).toBe(true);
+    expect(await store.get('w')).toBe(seen[0]);
+  });
+
+  it('P1-2: the record limit measures JSON.stringify([key, value]) in UTF-8 bytes, escapes and multi-byte characters included', async () => {
+    const store = createMemoryStateStore();
+    const key = 'k"\\é\u2028';
+    const sized = (extra: number): string => {
+      const base = Buffer.byteLength(JSON.stringify([key, '']), 'utf8');
+      return 'é'.repeat(Math.floor((PERSISTED_LIMITS.recordBytes - base) / 2)) + 'x'.repeat(((PERSISTED_LIMITS.recordBytes - base) % 2) + extra);
+    };
+    expect(Buffer.byteLength(JSON.stringify([key, sized(0)]), 'utf8')).toBe(PERSISTED_LIMITS.recordBytes);
+    expect(await store.commit({ put: { [key]: sized(0) } })).toEqual({ ok: true });
+    expect(await store.commit({ put: { [key]: sized(1) } })).toEqual({ ok: false, conflict: 'record_too_large' });
+    expect((await store.get<string>(key))?.value).toBe(sized(0));
+  });
+
   it('a manual clock stays put without monotonic time', () => {
     const { clock, set } = manualClock(10);
     set(5);
