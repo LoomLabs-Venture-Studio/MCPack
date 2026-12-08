@@ -135,7 +135,7 @@ describe('createMCPackServer() build mode', () => {
 
     const tools = await client.listTools();
 
-    expect(tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+    expect(tools.map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     expect(tools[0]!.inputSchema.properties).toHaveProperty('query');
   });
 
@@ -930,7 +930,7 @@ describe('createMCPackServer() on SDK 2.x', () => {
     const client = new Client({ name: 'build-test', version: '1.0.0' });
     await client.connect(pair.client);
     try {
-      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
       await client.callTool({ name: 'ctx_tool', arguments: {} });
       await client.callTool({ name: 'call_tool', arguments: { name: 'ctx_tool', arguments: {} } });
     } finally {

@@ -1,0 +1,271 @@
+/**
+ * Admission limits (ADR-003 §3; D-18-18; RT-15): FL-1 (one person's flood is
+ * bounded per limit), FL-2 (the deployment-wide bound, stated before the
+ * run), DI-5 (the fourth above-cap request in 24 hours, through a second
+ * OAuth client of the same person, is denied), DI-6 (FU-12: unused
+ * auto-approved plans), DI-7 (FU-16: per-role limits).
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { CallToolResult } from '@modelcontextprotocol/server';
+import { createBuildBackend } from '../src/backend.js';
+import type { BuildToolDefinition } from '../src/backend.js';
+import type { StrictSchema } from '../src/canonical.js';
+import type { Principal } from '../src/contracts.js';
+import { MCPackEngine } from '../src/core.js';
+import { createGate } from '../src/gate.js';
+import type { Gate } from '../src/gate.js';
+import {
+  admit,
+  EMPTY_DEPLOYMENT,
+  EMPTY_USER,
+  isUnusedBurst,
+  limitsFor,
+  PLAN_HOLD_MIN_COUNT_MS,
+  pruneDeployment,
+  pruneUser,
+} from '../src/plans/admission.js';
+import { snapshotRoleConfig } from '../src/roles.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { DEFAULT_ADMISSION } from '../src/rulebook/types.js';
+import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
+import { createMemoryStateStore } from '../src/state/memory-store.js';
+import type { MemoryStateStore } from '../src/state/memory-store.js';
+import type { EvidenceRecord } from '../src/state/store.js';
+import { testPrincipal } from './support/gate-harness.js';
+
+const SCHEMAS: Record<string, StrictSchema> = {
+  delete_rows: { type: 'object', properties: { table: { type: 'string' }, rows: { type: 'integer' } }, required: ['table', 'rows'] },
+};
+const NAMES = Object.keys(SCHEMAS);
+const ROLES = { agent: { tools: NAMES }, service: { tools: NAMES }, lead: { tools: '*' as const } };
+const BASE: Rulebook = {
+  version: 1,
+  tools: { delete_rows: { needsPlan: true, measure: { arg: 'rows', unit: 'rows' } } },
+  planApproverRole: 'lead',
+  planCaps: {
+    '*': { tools: { delete_rows: { calls: 5, measure: 100 } }, maxExpiresInSeconds: 3600 },
+    service: { tools: {}, maxExpiresInSeconds: 3600, aboveCapPerDay: 5 },
+  },
+};
+
+const engines: MCPackEngine[] = [];
+afterEach(() => {
+  for (const engine of engines.splice(0)) engine.destroy();
+  vi.useRealTimers();
+});
+
+function fixture(rulebook: Rulebook = BASE, roleOf: (p: Principal) => string = () => 'agent', unusedBurst?: { count: number; windowMs: number }) {
+  const { backend, toolDefinitions } = createBuildBackend(
+    NAMES.map((name) => ({ name, inputSchema: SCHEMAS[name] as BuildToolDefinition['inputSchema'], handler: () => `ran ${name}` })),
+  );
+  const roles = snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false });
+  const rb = normaliseRulebook(rulebook, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
+  const engine = new MCPackEngine(toolDefinitions, { roles });
+  engines.push(engine);
+  const store = createMemoryStateStore();
+  const gate: Gate = createGate({
+    engine, roles, roleOf, backend, toolNames: new Set(NAMES), serverInfo: { name: 'admission-test', version: '0' },
+    schemas: new Map(Object.entries(SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store, unusedBurst,
+  });
+  const signal = new AbortController().signal;
+  return {
+    gate,
+    store,
+    declare: (principal: Principal, args: unknown): Promise<CallToolResult> => gate.callTool(principal, 'declare_intent', args, signal),
+    call: (principal: Principal, args: Record<string, unknown>): Promise<CallToolResult> => gate.callTool(principal, 'delete_rows', args, signal),
+  };
+}
+
+const textOf = (r: CallToolResult): string => (r.content[0] as { text: string }).text;
+const statusOf = (r: CallToolResult): string => (r.isError === true ? 'denied' : (JSON.parse(textOf(r)) as { status: string }).status);
+const WITHIN = { goal: 'g', tools: ['delete_rows'] };
+const ABOVE = { goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 6 } } };
+
+async function count(store: MemoryStateStore, prefix: string): Promise<number> {
+  let n = 0;
+  for await (const _ of store.scan(prefix)) n += 1;
+  return n;
+}
+
+async function evidenceRules(store: MemoryStateStore): Promise<string[]> {
+  const rules: string[] = [];
+  for await (const [, entry] of store.scan('evidence/')) rules.push(...(entry.value as EvidenceRecord).rulesFired);
+  return rules;
+}
+
+const withAdmission = (admission: NonNullable<Rulebook['admission']>): Rulebook => ({ ...BASE, admission });
+
+describe('admission limits', () => {
+  it('FL-1: one person\'s flood is bounded by the open-plan limit and the rate limit; refusals create nothing and name the limit', async () => {
+    // Bound stated before the run: 4 open plans per person, a burst of 6.
+    const OPEN = 4;
+    const { declare, store, gate } = fixture(withAdmission({ openPlans: OPEN, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
+    const me = testPrincipal({ subject: 'flood' });
+    const answers: string[] = [];
+    for (let i = 0; i < 50; i++) answers.push(statusOf(await declare(me, WITHIN)));
+    expect(answers.filter((a) => a === 'approved')).toHaveLength(OPEN);
+    expect(await count(store, 'plan/')).toBe(OPEN);
+    expect(answers.slice(OPEN).every((a) => a === 'denied')).toBe(true);
+    const rules = await evidenceRules(store);
+    expect(rules.filter((r) => r === 'plan.open_limit')).toHaveLength(46);
+    expect(gate.planMetrics().refusals['plan.open_limit']).toBe(46);
+
+    // The rate limit: a fresh person with a high open limit gets the burst, then is refused.
+    const rate = fixture(withAdmission({ openPlans: 100, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = Date.now();
+    const out: string[] = [];
+    for (let i = 0; i < 10; i++) out.push(statusOf(await rate.declare(me, WITHIN)));
+    expect(out.filter((a) => a === 'approved')).toHaveLength(6);
+    expect(await evidenceRules(rate.store)).toContain('plan.rate_limit');
+    // One second refills one token at 60 a minute.
+    vi.setSystemTime(t0 + 1000);
+    expect(statusOf(await rate.declare(me, WITHIN))).toBe('approved');
+    expect(statusOf(await rate.declare(me, WITHIN))).toBe('denied');
+  });
+
+  it('FL-2: the deployment-wide bound holds across many people, holds and plans counted together', async () => {
+    // Bound stated before the run: at most 10 open plans and pending holds, deployment-wide.
+    const BOUND = 10;
+    const { declare, store } = fixture(withAdmission({ openPlans: 32, pendingHolds: 32, perMinute: 60, burst: 20, deploymentWide: BOUND }));
+    for (let p = 0; p < 12; p++) {
+      const person = testPrincipal({ subject: `p${p}` });
+      await declare(person, p % 3 === 0 ? ABOVE : WITHIN);
+      await declare(person, WITHIN);
+    }
+    const plans = await count(store, 'plan/');
+    const holds = await count(store, 'hold/');
+    expect(plans + holds).toBeLessThanOrEqual(BOUND);
+    expect(plans + holds).toBeGreaterThanOrEqual(BOUND - 1);
+    expect(await evidenceRules(store)).toContain('plan.deployment_limit');
+  });
+
+  it('DI-5: the fourth above-cap request in 24 hours by one person, through a second OAuth client, is Plan denied, creates no hold and raises the alert', async () => {
+    const { declare, store, gate } = fixture();
+    const first = testPrincipal({ subject: 'alice', clientId: 'client-a' });
+    const second = testPrincipal({ subject: 'alice', clientId: 'client-b' });
+    expect(first.budgetKey).not.toBe(second.budgetKey);
+    expect(first.userKey).toBe(second.userKey);
+    expect([await declare(first, ABOVE), await declare(first, ABOVE), await declare(second, ABOVE)].map(statusOf)).toEqual(['held', 'held', 'held']);
+    const fourth = await declare(second, ABOVE);
+    expect(textOf(fourth)).toMatch(/^Plan denied\. \(decision dec_[A-Za-z0-9_-]{22}\)$/);
+    expect(await count(store, 'hold/')).toBe(3);
+    expect(await evidenceRules(store)).toContain('plan.above_cap_limit');
+    expect(gate.planMetrics().refusals['plan.above_cap_limit']).toBe(1);
+    // A plan within the caps still works, and the window rolls after 24 hours.
+    expect(statusOf(await declare(second, WITHIN))).toBe('approved');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 24 * 3600 * 1000 + 1);
+    expect(statusOf(await declare(second, ABOVE))).toBe('held');
+  });
+
+  it('PH-5 (extended): a plan hold whose plan expires after 1 second still counts toward the pending-hold limit for 15 minutes', async () => {
+    const { declare } = fixture(withAdmission({ openPlans: 32, pendingHolds: 2, perMinute: 60, burst: 20, deploymentWide: 100 }));
+    const me = testPrincipal({ subject: 'short' });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = Date.now();
+    const short = { ...ABOVE, expires_in_seconds: 1 };
+    expect(statusOf(await declare(me, short))).toBe('held');
+    expect(statusOf(await declare(me, short))).toBe('held');
+    vi.setSystemTime(t0 + 2000);
+    expect(statusOf(await declare(me, short))).toBe('denied'); // pending-hold limit, though both plans expired
+    vi.setSystemTime(t0 + PLAN_HOLD_MIN_COUNT_MS + 1);
+    expect(statusOf(await declare(me, short))).toBe('held');
+  });
+
+  it('DI-6: auto-approved plans that expire unused raise plan.unused_burst evidence and the metric once per burst; used plans do not count', async () => {
+    const { declare, call, store, gate } = fixture(BASE, () => 'agent', { count: 3, windowMs: 3600_000 });
+    const me = testPrincipal({ subject: 'bursty' });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = Date.now();
+    const handles: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      handles.push((JSON.parse(textOf(await declare(me, { ...WITHIN, expires_in_seconds: 1 }))) as { plan_handle: string }).plan_handle);
+    }
+    // One of the four is used, so only three expire unused.
+    expect(textOf(await call(me, { table: 't', rows: 1, plan_handle: handles[0] }))).toBe('ran delete_rows');
+    vi.setSystemTime(t0 + 5000);
+    expect(statusOf(await declare(me, WITHIN))).toBe('approved');
+    expect(gate.planMetrics().unusedBursts).toBe(1);
+    expect((await evidenceRules(store)).filter((r) => r === 'plan.unused_burst')).toHaveLength(1);
+    // The burst was cleared: the next declare raises nothing.
+    expect(statusOf(await declare(me, WITHIN))).toBe('approved');
+    expect(gate.planMetrics().unusedBursts).toBe(1);
+  });
+
+  it('DI-6: a burst found while a limit refuses is still recorded', async () => {
+    const { declare, store, gate } = fixture(
+      withAdmission({ openPlans: 32, pendingHolds: 32, perMinute: 60, burst: 3, deploymentWide: 100 }),
+      () => 'agent',
+      { count: 3, windowMs: 3600_000 },
+    );
+    const me = testPrincipal({ subject: 'bursty2' });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = Date.now();
+    for (let i = 0; i < 3; i++) await declare(me, { ...WITHIN, expires_in_seconds: 1 });
+    vi.setSystemTime(t0 + 1500); // the plans expired; the bucket has 1.5 tokens
+    expect(statusOf(await declare(me, WITHIN))).toBe('approved');
+    expect(gate.planMetrics().unusedBursts).toBe(1);
+    expect(statusOf(await declare(me, WITHIN))).toBe('denied'); // rate
+    expect((await evidenceRules(store)).filter((r) => r === 'plan.unused_burst')).toHaveLength(1);
+  });
+
+  it('DI-7: per-role limits (FU-16): a role\'s aboveCapPerDay and admission overrides apply to that role only', async () => {
+    const rulebook = withAdmission({
+      ...DEFAULT_ADMISSION,
+      perRole: { service: { openPlans: 2 } },
+    });
+    const roleOf = (p: Principal): string => (p.subject.startsWith('svc') ? 'service' : 'agent');
+    const { declare } = fixture(rulebook, roleOf);
+    const agent = testPrincipal({ subject: 'agent-x' });
+    const svc = testPrincipal({ subject: 'svc-1' });
+    const svc2 = testPrincipal({ subject: 'svc-2' });
+    const agentAnswers: string[] = [];
+    for (let i = 0; i < 4; i++) agentAnswers.push(statusOf(await declare(agent, ABOVE)));
+    expect(agentAnswers).toEqual(['held', 'held', 'held', 'denied']);
+    // service: aboveCapPerDay 5, but only 2 open plans.
+    expect([await declare(svc, ABOVE), await declare(svc, ABOVE), await declare(svc, ABOVE)].map(statusOf)).toEqual(['held', 'held', 'denied']);
+    // service's table lists no tools: delete_rows falls back to '*'.
+    expect(statusOf(await declare(svc2, WITHIN))).toBe('approved');
+    expect(limitsFor(normaliseRulebook(rulebook, { tools: [{ name: 'delete_rows', inputSchema: SCHEMAS.delete_rows! as never }], roles: snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false }), mode: 'enforce', keys: true, warn: () => undefined }), 'service')).toMatchObject({ openPlans: 2, aboveCapPerDay: 5 });
+  });
+});
+
+describe('admission: the pure functions', () => {
+  it('limitsFor without a rulebook is the defaults with three above-cap requests a day', () => {
+    expect(limitsFor(undefined, 'any')).toEqual({ ...DEFAULT_ADMISSION, aboveCapPerDay: 3 });
+  });
+
+  it('pruneUser drops what no longer counts and collects unused auto plans inside the window only', () => {
+    const now = 10_000_000;
+    const user = {
+      ...EMPTY_USER,
+      open: [
+        { key: 'a', expiresAt: now + 1, auto: true },
+        { key: 'b', expiresAt: now - 1, auto: true },
+        { key: 'c', expiresAt: now - 1, auto: false },
+        { key: 'd', expiresAt: now - 10_000, auto: true },
+        { key: 'e', expiresAt: now - 1, auto: true },
+      ],
+      holds: [now - 1, now + 1],
+      aboveCap: [now - 25 * 3600 * 1000, now],
+      unused: [now - 10_000, now - 1],
+    };
+    const pruned = pruneUser(user, now, (key) => key === 'e', { count: 2, windowMs: 5000 });
+    expect(pruned.open.map((e) => e.key)).toEqual(['a']);
+    expect(pruned.holds).toEqual([now + 1]);
+    expect(pruned.aboveCap).toEqual([now]);
+    expect(pruned.unused).toEqual([now - 1, now - 1]);
+    expect(isUnusedBurst(pruned, { count: 2, windowMs: 5000 })).toBe(true);
+  });
+
+  it('pruneDeployment counts live buckets only; admit refuses past the deployment bound counting a hold twice', () => {
+    const now = 3600_000 * 5;
+    const deployment = pruneDeployment({ buckets: { [String(now)]: 4, [String(now + 3600_000)]: 3 } }, now);
+    expect(deployment.count).toBe(3);
+    const limits = { ...DEFAULT_ADMISSION, deploymentWide: 4, aboveCapPerDay: 3 };
+    expect(admit(EMPTY_USER, deployment, limits, { key: 'k', expiresAt: now + 1, held: true, now })).toEqual({ ok: false, rule: 'plan.deployment_limit' });
+    const ok = admit(EMPTY_USER, pruneDeployment(EMPTY_DEPLOYMENT, now), limits, { key: 'k', expiresAt: now + 1, held: false, now });
+    expect(ok.ok).toBe(true);
+  });
+});

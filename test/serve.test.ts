@@ -325,7 +325,7 @@ describe('serveStdio', () => {
     const session = await connectStdio(surface, kind);
     if (kind !== 'sdk1') expect(session.negotiated()).toBe(era);
 
-    expect(await session.listToolNames()).toEqual(['search_tools', 'call_tool']);
+    expect(await session.listToolNames()).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     const found = await session.search({ query: 'payments customer account' });
     expect(found.tools.map((t) => t.name)).toEqual(['list_payments']);
     expect(found.total_available).toBe(1);
@@ -526,7 +526,7 @@ describe('createHttpListener', () => {
     await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
     cleanups.push(() => client.close());
 
-    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     expect(await client.callTool({ name: 'list_payments', arguments: {} })).toMatchObject({
       content: [{ type: 'text', text: 'ran list_payments' }],
     });
@@ -770,7 +770,8 @@ describe("tools/call results are projected for the connection's era", () => {
     for (const [name, args] of CALLS) {
       const before = await unprojected.call(name, args);
       const after = await projected.call(name, args);
-      expect(after.wire, `${name} ${JSON.stringify(args)}`).toBe(before.wire);
+      const norm = (s: string) => s.replace(/dec_[A-Za-z0-9_-]{22}/g, 'dec_X');
+      expect(norm(after.wire), `${name} ${JSON.stringify(args)}`).toBe(norm(before.wire));
       sent.push(after.wire);
     }
     // The comparison covered a denial, the shape error, the failure text, plain text and a search.

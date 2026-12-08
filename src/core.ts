@@ -189,6 +189,48 @@ export class MCPackEngine {
    * @since v2.0 (Phase 17)
    */
   public readonly searchToolDefinition: ToolDefinition;
+
+  /** Tools whose returned schemas advertise `plan_handle` (18-08); set once by the gate. */
+  private planHandleTools: ReadonlySet<string> = new Set();
+  /** The advertised schema per tool, built once. */
+  private readonly advertisedSchemas = new Map<string, ToolDefinition>();
+
+  /**
+   * Advertise the reserved `plan_handle` argument in the schemas
+   * `search_tools` returns for these tools, the ones that need a plan
+   * (ADR-003 §6, D-18-17). The stored index is unchanged.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  advertisePlanHandle(tools: Iterable<string>): void {
+    this.planHandleTools = new Set(tools);
+    this.advertisedSchemas.clear();
+  }
+
+  /** A tool's schema as returned: with `plan_handle` added for a tool that needs a plan. */
+  private advertised(schema: ToolDefinition): ToolDefinition {
+    if (!this.planHandleTools.has(schema.name)) return schema;
+    let out = this.advertisedSchemas.get(schema.name);
+    if (out === undefined) {
+      const copy = structuredClone(schema);
+      const input = copy.inputSchema as { properties?: Record<string, unknown> } & Record<string, unknown>;
+      out = deepFreeze<ToolDefinition>({
+        ...copy,
+        inputSchema: {
+          ...input,
+          properties: {
+            ...(input.properties ?? {}),
+            plan_handle: {
+              type: 'string',
+              description: 'The plan_handle declare_intent returned for a plan that includes this tool.',
+            },
+          },
+        } as unknown as ToolDefinition['inputSchema'],
+      });
+      this.advertisedSchemas.set(schema.name, out);
+    }
+    return out;
+  }
   // ─── Phase 9: analytics state (additive — bounded in-memory event log) ───
   /**
    * In-memory analytics store capturing search/call/denial/miss events.
@@ -441,7 +483,7 @@ export class MCPackEngine {
         if (delivered.has(entry.name)) return { name: entry.name, loaded: true };
         delivered.add(entry.name);
       }
-      return { name: entry.name, loaded: false, schema: entry.schema };
+      return { name: entry.name, loaded: false, schema: this.advertised(entry.schema) };
     });
   }
 
@@ -511,7 +553,7 @@ export class MCPackEngine {
       const entry = visible.get(name);
       if (entry === undefined) continue;
       session?.delivered.add(name);
-      results.push({ name, loaded: false, schema: entry.schema });
+      results.push({ name, loaded: false, schema: this.advertised(entry.schema) });
     }
     return this.searchResponse(results, allowed.length, session);
   }

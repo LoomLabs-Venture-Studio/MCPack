@@ -1,0 +1,548 @@
+/**
+ * Plans: `declare_intent` and stage 6's plan lookup (ADR-003 §1, §3, §3a;
+ * D-18-16, D-18-33, D-18-35).
+ *
+ * - A plan handle is `pln_` plus 192 random bits. Only its keyed hash under
+ *   the content key is stored (`plan/<keyed digest>`); so is a hold ID's.
+ * - The lookup computes the keyed hash and reads the store once for every
+ *   handle, garbage, compacted or another principal's alike, and refuses all
+ *   three with the same hint on the same path (PH-2).
+ * - Caps per tool from the caller's role table, else `'*'` (D-18-33); a tool
+ *   in neither is always plan-held. Missing limits take the cap's value,
+ *   never shown on the wire (RT-08).
+ * - A plan hold goes to the held tools' own `hold.approverRole`, else the
+ *   role's `planApproverRole` override, else the top-level one.
+ * - Targets are canonicalised by the tool's target rule before they are
+ *   stored or compared; a composite target arrives as `string[]` and is
+ *   stored as its canonical JSON array (D-18-35).
+ *
+ * @since v2.0 (Phase 18)
+ */
+import { randomBytes } from 'node:crypto';
+import type { CallToolResult } from '@modelcontextprotocol/server';
+import { canonicalise } from '../canonical.js';
+import type { Principal } from '../contracts.js';
+import { keyedDigest } from '../crypto/digest.js';
+import type { Digest, KeyedDigest } from '../crypto/digest.js';
+import { runEngine } from '../engine/risk-engine.js';
+import type { Limits, PlanContext, PlanRequest, PlanView, RiskEngine } from '../engine/risk-engine.js';
+import type { LoadedKeyRing } from '../keys/provider.js';
+import type { PlanCheck, PlanLookup, PlanQuery } from '../pipeline/stages.js';
+import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
+import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
+import { planApproverFor, planCapFor } from '../rulebook/validate.js';
+import { buildEvidenceRecord, buildHoldEvent, withRecords } from '../state/records.js';
+import type { CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
+import {
+  admit,
+  DEFAULT_UNUSED_BURST,
+  EMPTY_DEPLOYMENT,
+  EMPTY_USER,
+  isUnusedBurst,
+  limitsFor,
+  pruneDeployment,
+  pruneUser,
+} from './admission.js';
+import type { DeploymentAdmission, UnusedBurstSetting, UserAdmission } from './admission.js';
+import {
+  approvedResult,
+  MAX_PLAN_LIMIT,
+  parsePlanRequest,
+  planDenied,
+  PLAN_HELD_TEXT,
+  planResultToWire,
+} from './declare.js';
+
+/** Plan handle prefix (ADR-003 §1). */
+export const PLAN_HANDLE_PREFIX = 'pln_';
+/** Hold ID prefix. */
+export const HOLD_ID_PREFIX = 'hold_';
+/** Expiry when no cap table gives one. */
+export const DEFAULT_PLAN_EXPIRES_SECONDS = 3600;
+
+const PLAN_LABEL = 'mcpack-plan-handle-v1';
+const HOLD_LABEL = 'mcpack-hold-id-v1';
+const USER_LABEL = 'mcpack-user-key-v1';
+const PRINCIPAL_LABEL = 'mcpack-principal-v1';
+const ARGS_LABEL = 'mcpack-args-v1';
+const DEPLOYMENT_KEY = 'admission/deployment';
+/** Compare-and-set retries before a declare_intent gives up (Plan denied). */
+const CAS_ATTEMPTS = 8;
+/** Most used-plan keys kept for FU-12; the oldest is forgotten first. */
+const MAX_USED_TRACKED = 100_000;
+
+/**
+ * A stored plan (ADR-004 `Plan`, per tool after G1). `principalKey` is the
+ * budget key; `userKey` the person key.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface PlanRecord {
+  readonly v: 1;
+  readonly id: string;
+  readonly principalKey: string;
+  readonly userKey: string;
+  readonly role: string | null;
+  readonly tools: readonly string[];
+  readonly limits: Readonly<Record<string, Required<Limits>>>;
+  readonly used: Readonly<Record<string, Required<Limits>>>;
+  readonly targets: Readonly<Record<string, readonly string[]>>;
+  readonly status: 'pending' | 'approved' | 'closed';
+  readonly policyHash: Digest;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly goal: string;
+  readonly holdKey?: string;
+}
+
+/**
+ * A stored plan hold, status `pending` until 18-11's approval path.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface PlanHoldRecord {
+  readonly v: 1;
+  readonly kind: 'plan';
+  readonly status: 'pending';
+  readonly planKey: string;
+  readonly principalKey: string;
+  readonly userKey: string;
+  /** The first held tool's approver role; `approverRoles` lists every distinct one, in request order. */
+  readonly approverRole: string;
+  readonly approverRoles: readonly string[];
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  /** Until when it counts toward the pending-hold limit (at least 15 minutes). */
+  readonly countsUntil: number;
+  readonly planScope: {
+    readonly tools: readonly string[];
+    readonly limits: Readonly<Record<string, Required<Limits>>>;
+    readonly targets: Readonly<Record<string, readonly string[]>>;
+    readonly expiresAt: number;
+  };
+}
+
+/**
+ * Plan-store counters for metrics: above-cap refusals (`plan.above_cap_limit`)
+ * and unused bursts (`plan.unused_burst`, FU-12), plus every admission refusal
+ * by rule.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface PlanMetrics {
+  readonly refusals: Readonly<Record<string, number>>;
+  readonly unusedBursts: number;
+  readonly plansApproved: number;
+  readonly plansHeld: number;
+}
+
+/**
+ * What the plan store is built from, once per gate.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface PlanStoreOptions {
+  readonly store: StateStore;
+  /** The content key ring; read on every use, so it may arrive after startup loads the keys. */
+  contentKey(): LoadedKeyRing;
+  readonly rulebook: NormalisedRulebook | undefined;
+  readonly policyHash: Digest;
+  readonly riskEngine?: RiskEngine | undefined;
+  /** Whether the role sees the tool (the gate's stage-2 check), and the startup name snapshot. */
+  isVisible(tool: string, role: string | undefined): boolean;
+  readonly toolNames: ReadonlySet<string>;
+  readonly unusedBurst?: UnusedBurstSetting | undefined;
+  /** Gate time; default `Date.now`. */
+  now?(): number;
+}
+
+/** @since v2.0 (Phase 18) */
+export interface PlanStore extends PlanLookup {
+  declare(input: {
+    readonly decisionId: string;
+    readonly principal: Principal;
+    readonly role: string | undefined;
+    readonly args: unknown;
+  }): Promise<CallToolResult>;
+  metrics(): PlanMetrics;
+}
+
+const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
+const UNLIMITED = MAX_PLAN_LIMIT;
+
+/** Mint a random handle or ID: prefix plus 192 bits in base64url. */
+function mint(prefix: string): string {
+  return `${prefix}${randomBytes(24).toString('base64url')}`;
+}
+
+/** The view of a stored plan an engine and the reservation see. */
+function viewOf(record: PlanRecord): PlanView {
+  return Object.freeze({
+    id: record.id,
+    tools: record.tools,
+    limits: record.limits,
+    used: record.used,
+    targets: record.targets,
+    expiresAt: record.expiresAt,
+  });
+}
+
+/** What a declare decides before admission. */
+type Draft =
+  | { readonly ok: false; readonly rule: string }
+  | {
+      readonly ok: true;
+      readonly limits: Record<string, Required<Limits>>;
+      readonly targets: Record<string, readonly string[]>;
+      readonly expiresAt: number;
+      /** The approver roles of the held tools; empty when within the caps. */
+      readonly approvers: readonly string[];
+      readonly held: boolean;
+      readonly rulesFired: readonly string[];
+    };
+
+/**
+ * Build the plan store.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function createPlanStore(opts: PlanStoreOptions): PlanStore {
+  const { store, rulebook } = opts;
+  const policy = opts.policyHash;
+  const burst = opts.unusedBurst ?? DEFAULT_UNUSED_BURST;
+  const clock = opts.now ?? ((): number => Date.now());
+  /** Plan keys that passed a lookup at least once (FU-12); process-local, bounded. */
+  const usedPlans = new Set<string>();
+  const markUsed = (key: string): void => {
+    if (usedPlans.has(key)) return;
+    if (usedPlans.size >= MAX_USED_TRACKED) usedPlans.delete(usedPlans.values().next().value as string);
+    usedPlans.add(key);
+  };
+  /** Whether an expired plan was used; forgets it, since it is never asked again. */
+  const wasUsed = (key: string): boolean => usedPlans.delete(key);
+  const refusals: Record<string, number> = {};
+  let unusedBursts = 0;
+  let plansApproved = 0;
+  let plansHeld = 0;
+
+  const ruleOf = (tool: string): NormalisedToolRule | undefined =>
+    rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
+
+  const planKeyOf = (ring: LoadedKeyRing, handle: string): string =>
+    `plan/${keyedDigest(ring, PLAN_LABEL, utf8(handle))}`;
+
+  // ─── Stage 6 (checks 1 to 5) ─────────────────────────────────────────────────
+
+  const check = async (query: PlanQuery): Promise<PlanCheck> => {
+    // One path for every handle: the keyed hash and one read, whatever the
+    // handle looks like; "not found" and "another principal's" refuse alike.
+    const key = planKeyOf(opts.contentKey(), query.handle);
+    const found = await store.get<PlanRecord>(key);
+    const record = found?.value;
+    if (record === undefined || record.principalKey !== query.principal.budgetKey || record.status === 'closed') {
+      return { ok: false, hint: 'invalid', rule: record === undefined ? 'plan.unknown' : 'plan.other_principal_or_closed' };
+    }
+    if (record.status === 'pending') return { ok: false, hint: 'pending', rule: 'plan.pending' };
+    if (query.now >= record.expiresAt) return { ok: false, hint: 'expired', rule: 'plan.expired' };
+    if (record.policyHash !== query.policyHash) return { ok: false, hint: 'expired', rule: 'plan.policy_changed' };
+    if (!record.tools.includes(query.tool)) return { ok: false, hint: 'not_in_plan', rule: 'plan.tool_not_in_plan' };
+    const named = Object.hasOwn(record.targets, query.tool) ? record.targets[query.tool] : undefined;
+    const rule = ruleOf(query.tool);
+    if (named !== undefined && rule?.target !== undefined) {
+      const target = targetOfCall(rule.target, query.args);
+      if (!target.ok || !target.keys.every((k) => named.includes(k))) {
+        return { ok: false, hint: 'not_in_plan', rule: 'plan.target_not_in_plan' };
+      }
+    }
+    const limit = record.limits[query.tool]!;
+    const used = record.used[query.tool]!;
+    if (used.calls + 1 > limit.calls || used.measure + query.measure > limit.measure) {
+      return { ok: false, hint: 'over_limits', rule: 'plan.over_limits' };
+    }
+    markUsed(key);
+    return { ok: true, plan: viewOf(record) };
+  };
+
+  // ─── declare_intent ──────────────────────────────────────────────────────────
+
+  /** The plan a request asks for, or the rule that denies it. */
+  const draft = (request: PlanRequest, role: string | undefined, now: number): Draft => {
+    const limits: Record<string, Required<Limits>> = {};
+    const targets: Record<string, readonly string[]> = {};
+    const approvers: string[] = [];
+    let held = false;
+    const fired: string[] = [];
+    const table =
+      rulebook === undefined
+        ? undefined
+        : role !== undefined && Object.hasOwn(rulebook.planCaps, role)
+          ? rulebook.planCaps[role]
+          : rulebook.planCaps['*'];
+    const maxExpires = table?.maxExpiresInSeconds ?? DEFAULT_PLAN_EXPIRES_SECONDS;
+    const expiresIn = request.expires_in_seconds ?? maxExpires;
+    const expiryAbove = expiresIn > maxExpires;
+
+    for (const tool of request.tools) {
+      // Named tools must exist, be visible and not forbidden (TM-19).
+      if (!opts.toolNames.has(tool) || !opts.isVisible(tool, role)) return { ok: false, rule: 'plan.tool_not_visible' };
+      const rule = ruleOf(tool);
+      if (rule !== undefined && role !== undefined && rule.forbiddenFor.includes(role)) {
+        return { ok: false, rule: 'plan.tool_forbidden' };
+      }
+      const asked = request.limits !== undefined && Object.hasOwn(request.limits, tool) ? request.limits[tool]! : {};
+      if (asked.max_measure !== undefined && rule?.measure === undefined) return { ok: false, rule: 'plan.no_measure' };
+
+      // Targets, canonicalised by the tool's rule.
+      const wanted = request.targets !== undefined && Object.hasOwn(request.targets, tool) ? request.targets[tool]! : undefined;
+      if (wanted !== undefined) {
+        const target = rule?.target;
+        if (target === undefined) return { ok: false, rule: 'plan.no_target' };
+        const composite = Array.isArray(target.arg);
+        const single = { ...target, each: false };
+        const keys: string[] = [];
+        for (const value of wanted) {
+          if (Array.isArray(value) !== composite) return { ok: false, rule: 'plan.target_shape' };
+          const result = canonicaliseTarget(composite ? target : single, value);
+          if (!result.ok) return { ok: false, rule: 'plan.target_pattern' };
+          for (const k of result.keys) if (!keys.includes(k)) keys.push(k);
+        }
+        targets[tool] = Object.freeze(keys);
+      } else if (rule?.target?.sensitive === true) {
+        return { ok: false, rule: 'plan.sensitive_without_targets' };
+      }
+
+      // Caps: only a tool that needs a plan has any.
+      const cap = rule?.needsPlan === true && rulebook !== undefined ? planCapFor(rulebook, role, tool) : undefined;
+      const calls = asked.max_calls ?? cap?.calls ?? UNLIMITED;
+      const measure = rule?.measure === undefined ? calls : (asked.max_measure ?? cap?.measure ?? UNLIMITED);
+      limits[tool] = Object.freeze({ calls, measure });
+      if (rule?.needsPlan !== true) continue;
+      const above =
+        expiryAbove ||
+        cap === undefined ||
+        calls > cap.calls ||
+        (rule.measure !== undefined && cap.measure !== undefined && measure > cap.measure);
+      if (above) {
+        held = true;
+        fired.push(cap === undefined ? 'plan.no_cap' : 'plan.above_cap');
+        const approver = rule.hold?.approverRole ?? planApproverFor(rulebook!, role);
+        if (!approvers.includes(approver)) approvers.push(approver);
+      }
+    }
+    if (expiryAbove && !held) {
+      // Over the expiry cap with no plan-gated tool: nobody to approve it.
+      return { ok: false, rule: 'plan.no_approver' };
+    }
+    return { ok: true, limits, targets, expiresAt: now + expiresIn * 1000, approvers, held, rulesFired: fired };
+  };
+
+  const principalDigest = (ring: LoadedKeyRing, principal: Principal): KeyedDigest =>
+    keyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.budgetKey));
+
+  const evidence = (
+    ring: LoadedKeyRing,
+    input: {
+      readonly decisionId: string;
+      readonly principal: Principal;
+      readonly now: number;
+      readonly outcome: 'allow' | 'deny' | 'hold';
+      readonly rulesFired: readonly string[];
+      readonly argHash: KeyedDigest | null;
+      readonly planId?: string;
+      readonly holdId?: string;
+      readonly phase?: string;
+    },
+  ): EvidenceRecord =>
+    buildEvidenceRecord({
+      ts: input.now,
+      phase: 'plan',
+      decisionId: input.phase === undefined ? input.decisionId : `${input.decisionId}.${input.phase}`,
+      principalKey: principalDigest(ring, input.principal),
+      tool: 'declare_intent',
+      argHash: input.argHash,
+      outcome: input.outcome,
+      rulesFired: [...input.rulesFired],
+      planId: input.planId ?? null,
+      holdId: input.holdId ?? null,
+      policyHash: policy,
+      facts: null,
+    });
+
+  /** Record a denial: one evidence record, nothing else. Best effort: the answer is the same either way. */
+  const deny = async (
+    ring: LoadedKeyRing,
+    base: { decisionId: string; principal: Principal; now: number; argHash: KeyedDigest | null },
+    rule: string,
+  ): Promise<CallToolResult> => {
+    refusals[rule] = (refusals[rule] ?? 0) + 1;
+    await store
+      .commit(withRecords({ put: {} }, { evidence: [evidence(ring, { ...base, outcome: 'deny', rulesFired: [rule] })] }))
+      .catch(() => undefined);
+    return planDenied(base.decisionId);
+  };
+
+  const declare: PlanStore['declare'] = async ({ decisionId, principal, role, args }) => {
+    const now = clock();
+    const ring = opts.contentKey();
+    const request = parsePlanRequest(args);
+    const argHash = request === undefined ? null : keyedDigest(ring, ARGS_LABEL, utf8(canonicalise(request)));
+    const base = { decisionId, principal, now, argHash };
+    if (request === undefined) return deny(ring, base, 'plan.invalid_request');
+
+    const planned = draft(request, role, now);
+    if (!planned.ok) return deny(ring, base, planned.rule);
+    let held = planned.held;
+    const fired = [...planned.rulesFired];
+
+    // The configured engine may deny or hold a plan; it never widens one.
+    if (opts.riskEngine !== undefined) {
+      const caps: Record<string, Required<Limits>> = {};
+      for (const tool of request.tools) {
+        const cap = rulebook === undefined ? undefined : planCapFor(rulebook, role, tool);
+        caps[tool] = Object.freeze({ calls: cap?.calls ?? 0, measure: cap?.measure ?? 0 });
+      }
+      const ctx: PlanContext = Object.freeze({
+        decisionId,
+        principal,
+        role,
+        request,
+        caps: Object.freeze(caps),
+        policyHash: policy,
+        mode: 'enforce' as const,
+        now,
+      });
+      const decision = await runEngine(opts.riskEngine, ctx);
+      for (const hit of decision.rulesFired) fired.push(hit.id);
+      if (decision.outcome === 'deny') return deny(ring, base, 'plan.engine_deny');
+      if (decision.outcome === 'hold' && !held) {
+        held = true;
+        const approver =
+          decision.hold?.approverRole ?? (rulebook === undefined ? undefined : planApproverFor(rulebook, role));
+        if (approver === undefined) return deny(ring, base, 'plan.no_approver');
+        (planned.approvers as string[]).push(approver);
+      }
+    }
+
+    const handle = mint(PLAN_HANDLE_PREFIX);
+    const planKey = planKeyOf(ring, handle);
+    const holdId = held ? mint(HOLD_ID_PREFIX) : undefined;
+    const holdKey = holdId === undefined ? undefined : `hold/${keyedDigest(ring, HOLD_LABEL, utf8(holdId))}`;
+    const planId = `plan_${randomBytes(16).toString('base64url')}`;
+    const used: Record<string, Required<Limits>> = {};
+    for (const tool of request.tools) used[tool] = Object.freeze({ calls: 0, measure: 0 });
+    const plan: PlanRecord = {
+      v: 1,
+      id: planId,
+      principalKey: principal.budgetKey,
+      userKey: principal.userKey,
+      role: role ?? null,
+      tools: [...request.tools],
+      limits: planned.limits,
+      used,
+      targets: planned.targets,
+      status: held ? 'pending' : 'approved',
+      policyHash: policy,
+      createdAt: now,
+      expiresAt: planned.expiresAt,
+      goal: request.goal,
+      ...(holdKey === undefined ? {} : { holdKey }),
+    };
+
+    const userKey = `admission/user/${keyedDigest(ring, USER_LABEL, utf8(principal.userKey))}`;
+    const limits = limitsFor(rulebook, role);
+    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+      const userRec = await store.get<UserAdmission>(userKey, { fresh: true });
+      const deployRec = await store.get<DeploymentAdmission>(DEPLOYMENT_KEY, { fresh: true });
+      let user = pruneUser(userRec?.value ?? EMPTY_USER, now, wasUsed, burst);
+      const extra: EvidenceRecord[] = [];
+      if (isUnusedBurst(user, burst)) {
+        unusedBursts += 1;
+        extra.push(
+          evidence(ring, { ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' }),
+        );
+        user = { ...user, unused: [] };
+      }
+      const result = admit(user, pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now), limits, {
+        key: planKey,
+        expiresAt: planned.expiresAt,
+        held,
+        now,
+      });
+      const expect = { [userKey]: userRec?.version ?? 0, [DEPLOYMENT_KEY]: deployRec?.version ?? 0 };
+      if (!result.ok) {
+        refusals[result.rule] = (refusals[result.rule] ?? 0) + 1;
+        // Nothing created; the evidence names the limit. A burst found on the way is still recorded.
+        const batch: CommitBatch = extra.length > 0 ? { expect, put: { [userKey]: user } } : { put: {} };
+        const committed = await store
+          .commit(withRecords(batch, { evidence: [...extra, evidence(ring, { ...base, outcome: 'deny', rulesFired: [result.rule] })] }))
+          .catch(() => ({ ok: false as const, conflict: 'error' }));
+        if (!committed.ok && extra.length > 0) {
+          unusedBursts -= 1;
+          continue;
+        }
+        return planDenied(decisionId);
+      }
+      const put: Record<string, unknown> = { [userKey]: result.user, [DEPLOYMENT_KEY]: result.deployment, [planKey]: plan };
+      const batchExpect: Record<string, number> = { ...expect, [planKey]: 0 };
+      const events: HoldEvent[] = [];
+      if (holdKey !== undefined && holdId !== undefined) {
+        const hold: PlanHoldRecord = {
+          v: 1,
+          kind: 'plan',
+          status: 'pending',
+          planKey,
+          principalKey: principal.budgetKey,
+          userKey: principal.userKey,
+          approverRole: planned.approvers[0]!,
+          approverRoles: [...planned.approvers],
+          createdAt: now,
+          expiresAt: planned.expiresAt,
+          countsUntil: result.user.holds[result.user.holds.length - 1]!,
+          planScope: { tools: plan.tools, limits: plan.limits, targets: plan.targets, expiresAt: plan.expiresAt },
+        };
+        put[holdKey] = hold;
+        batchExpect[holdKey] = 0;
+        events.push(
+          buildHoldEvent({
+            eventId: `evt_${randomBytes(16).toString('base64url')}`,
+            type: 'hold.created',
+            holdId,
+            kind: 'plan',
+            status: 'pending',
+            approverRole: hold.approverRole,
+            at: now,
+          }),
+        );
+      }
+      const record = evidence(ring, {
+        ...base,
+        outcome: held ? 'hold' : 'allow',
+        rulesFired: fired,
+        planId,
+        ...(holdId === undefined ? {} : { holdId }),
+      });
+      const committed = await store
+        .commit(withRecords({ expect: batchExpect, put }, { evidence: [...extra, record], events }))
+        .catch(() => ({ ok: false as const, conflict: 'error' }));
+      if (!committed.ok) {
+        if (extra.length > 0) unusedBursts -= 1;
+        if (committed.conflict.startsWith('version:')) continue;
+        return deny(ring, base, 'plan.store_refused');
+      }
+      if (held) {
+        plansHeld += 1;
+        return planResultToWire({ status: 'held', plan_handle: handle, hold_id: holdId!, message: PLAN_HELD_TEXT });
+      }
+      plansApproved += 1;
+      return planResultToWire(approvedResult(request, handle, planned.expiresAt));
+    }
+    return deny(ring, base, 'plan.store_contention');
+  };
+
+  return {
+    check,
+    declare,
+    metrics: () =>
+      Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld }),
+  };
+}

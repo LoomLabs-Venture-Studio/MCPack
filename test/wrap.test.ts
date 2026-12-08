@@ -148,7 +148,7 @@ describe('mcpack() wrap mode', () => {
     const { session } = await wrapAndConnect();
     const tools = (await session.client.listTools()).tools;
 
-    expect(tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+    expect(tools.map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     expect(tools[0]!.inputSchema.properties).toHaveProperty('query');
     expect(tools[0]!.inputSchema.properties).toHaveProperty('limit');
   });
