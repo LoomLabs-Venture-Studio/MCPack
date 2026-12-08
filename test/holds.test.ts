@@ -239,6 +239,7 @@ describe('hold admission (stage 8)', () => {
       'target.repo': 'org/app',
       'target.branch': 'feature',
       mixedScript: false,
+      nonAscii: false,
       cumulative: 1,
     });
     const events = keys.filter((k) => k.startsWith('outbox/')).map((k) => batch.put[k] as HoldEvent);
@@ -381,7 +382,7 @@ describe('hold admission (stage 8)', () => {
     const ok = await f.call(ALICE, 'delete_path', { path: '/workspace/a‮b/pаth', recursive: true, plan_handle: plan });
     const [[, record]] = await callHolds(f);
     expect(heldOf(ok.result).status).toBe('held');
-    expect(record.facts).toEqual({ effect: 'delete files', target: '/workspace/a\\u{202e}b/pаth', mixedScript: true, cumulative: 1 });
+    expect(record.facts).toEqual({ effect: 'delete files', target: '/workspace/a\\u{202e}b/pаth', mixedScript: true, nonAscii: true, cumulative: 1 });
   });
 
   it('per-element facts for an each target, with the measure and its unit and the cumulative usage', async () => {
@@ -398,6 +399,7 @@ describe('hold admission (stage 8)', () => {
       'target.0': 'other.org',
       'target.1': 'example.com',
       mixedScript: false,
+      nonAscii: false,
     });
   });
 
@@ -433,6 +435,25 @@ describe('hold admission (stage 8)', () => {
     expect((await f.holdStore.read(held.hold_id!))!.record).toMatchObject({ approverRole: 'lead', planId: null, expiresAt: f.now() + 86_400_000 });
     // A tool with no rulebook entry: no facts beyond what the call has.
     expect(holdFacts(undefined, call)).toEqual({});
+  });
+
+  it('R1-A-11: a target written wholly in another script is not mixed-script, but the nonAscii fact flags it for the approver', () => {
+    const rule = normaliseRulebook(
+      {
+        version: 1,
+        tools: { pay: { needsPlan: false, effect: 'pay', target: { arg: '/to', canonicalise: [], pattern: '^.+$' }, hold: { when: [{ id: 'x', arg: '/to', op: 'exists' }], approverRole: 'lead' } } },
+        planApproverRole: 'lead',
+        planCaps: {},
+      },
+      { tools: [{ name: 'pay', inputSchema: { type: 'object', properties: { to: { type: 'string', maxLength: 64 } }, required: ['to'] } }], roles: { lead: { tools: '*' } }, mode: 'enforce', keys: true, warn: () => undefined },
+    ).tools.pay!;
+    const facts = (to: string) => holdFacts(rule, Object.freeze({
+      decisionId: 'dec_AAAAAAAAAAAAAAAAAAAAAA', principal: ALICE, role: 'agent', tool: 'pay', args: { to }, canonicalArgs: JSON.stringify({ to }),
+      measure: 1, plan: undefined, now: 0, operationId: 'op',
+    }) as StagedCall);
+    // Looks like "payee", every letter Cyrillic.
+    expect(facts('\u0440\u0430\u0443\u0435\u0435')).toMatchObject({ mixedScript: false, nonAscii: true });
+    expect(facts('payee')).toMatchObject({ mixedScript: false, nonAscii: false });
   });
 
   it('admission: the pending-hold limit per person refuses the next hold with the generic refusal; another person is unaffected', async () => {
