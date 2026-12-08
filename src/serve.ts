@@ -27,6 +27,8 @@ import {
   validateStaticConfig,
 } from './identity/static.js';
 import { describeValue, snapshotRoleConfig } from './roles.js';
+import type { StateStore } from './state/store.js';
+import { assertStoreAllowed } from './state/test-only.js';
 import { principalFromAuthInfo } from './transport/auth-info.js';
 import { createHttpEdge, createHttpServer } from './transport/http-edge.js';
 import { noopScan } from './transport/ingress.js';
@@ -193,7 +195,9 @@ export function assertUniqueToolNames(names: readonly string[]): void {
  * 0. the top-level keys: anything outside `input.configKeys` (default
  *    {@link BUILD_CONFIG_KEYS}) is refused, so a misspelled key never falls
  *    back to a default silently (W6-L1);
- * 1. the gate mode (`'watch'` is refused, D-17-20);
+ * 1. the gate mode (`'watch'` is refused, D-17-20), then the state store:
+ *    enforce mode with a rulebook refuses the in-memory store outside tests
+ *    (D-18-07, D-18-36);
  * 2. server name and version, a non-empty tool list with unique names, and no
  *    reserved names (D-17-08);
  * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate;
@@ -219,10 +223,15 @@ export function assemble(
     readonly serverInfo: { readonly name: string; readonly version: string };
     /** The top-level config keys this entry point accepts; default {@link BUILD_CONFIG_KEYS}. */
     readonly configKeys?: readonly string[];
+    /** The state store; default the in-memory store until Phase 19's durable journal. */
+    readonly store?: StateStore;
+    /** The rulebook (its type arrives with 18-06); with one, enforce mode needs a durable store. */
+    readonly rulebook?: unknown;
   },
 ): Assembled {
   readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
   const mode = resolveGateMode(config.mode);
+  assertStoreAllowed({ mode, rulebook: input.rulebook, store: input.store });
   const serverInfo = { name: input.serverInfo.name, version: input.serverInfo.version };
   if (!serverInfo.name) throw new Error('MCPack: config.name is required');
   if (!serverInfo.version) throw new Error('MCPack: config.version is required');
