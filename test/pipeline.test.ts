@@ -487,6 +487,39 @@ describe('review round 1 (R1-A): stages', () => {
     expect((await f.call(PERSON, 'send', { to: ['ops'], plan_handle: handle })).outcome).toBe('allow');
   });
 
+  it('R1-A-3: a target sent in another spelling is refused by default; with onVariant forward the tool gets the canonical value (review M2)', async () => {
+    const account = { type: 'object', properties: { account: { type: 'string' }, note: { type: 'string' } }, required: ['account'] } as StrictSchema;
+    const target = { arg: '/account', canonicalise: ['trim', 'casefold'], pattern: '^acct_[a-z0-9]{8,32}$' } as const;
+    const f = quotaFixture({
+      schemas: { charge: account, charge_fwd: account },
+      rulebook: {
+        version: 1,
+        tools: {
+          charge: { needsPlan: true, effect: 'charge', target: { ...target, canonicalise: [...target.canonicalise] } },
+          charge_fwd: { needsPlan: true, effect: 'charge', target: { ...target, canonicalise: [...target.canonicalise], onVariant: 'forward' } },
+        },
+        planApproverRole: 'lead',
+        planCaps: { '*': { tools: { charge: { calls: 10 }, charge_fwd: { calls: 10 } }, maxExpiresInSeconds: 3600 } },
+      },
+    });
+    const plan = await f.declare(PERSON, { goal: 'g', tools: ['charge', 'charge_fwd'], targets: { charge: ['acct_abcdefgh'], charge_fwd: ['acct_abcdefgh'] } });
+    const handle = plan.plan_handle as string;
+    // Before the fix, ACCT_ABCDEFGH passed the plan check and the tool acted on a different (case-sensitive) ID.
+    for (const account of ['ACCT_ABCDEFGH', ' acct_abcdefgh', 'acct_abcdefgh\t']) {
+      const r = await f.call(PERSON, 'charge', { account, plan_handle: handle });
+      expect([account, r.stage, r.rulesFired]).toEqual([account, 5, ['target.variant']]);
+      expect(textOf(r).replace(DECISION, '')).toBe(GENERIC_REFUSAL_TEXT);
+    }
+    expect(f.upstream.effects).toEqual([]);
+    expect((await f.call(PERSON, 'charge', { account: 'acct_abcdefgh', note: ' Kept As Sent ', plan_handle: handle })).outcome).toBe('allow');
+    // forward: the tool receives the canonical value, the one the plan check saw; other arguments are untouched.
+    expect((await f.call(PERSON, 'charge_fwd', { account: ' ACCT_abcdefgh ', note: ' Kept As Sent ', plan_handle: handle })).outcome).toBe('allow');
+    expect(f.upstream.effects.map((e) => e.args)).toEqual([
+      '{"account":"acct_abcdefgh","note":" Kept As Sent "}',
+      '{"account":"acct_abcdefgh","note":" Kept As Sent "}',
+    ]);
+  });
+
   it('R1-A-12: strict parsing enforces the string-or-null type of where, so [], 0 and {} are refused at stage 5 (review PoC)', async () => {
     const f = r1();
     const handle = (await f.declare(PERSON, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;

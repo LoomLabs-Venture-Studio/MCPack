@@ -51,6 +51,7 @@ export const MAX_CONDITIONS = 16;
 const OPS: readonly ConditionOp[] = ['gt', 'lt', 'eq', 'in', 'notIn', 'matches', 'notMatches', 'exists', 'notExists'];
 const OF = ['value', 'length', 'bytes'] as const;
 const SIDE_EFFECTS = ['none', 'retryable', 'once'] as const;
+const ON_VARIANT = ['refuse', 'forward'] as const;
 const ADMISSION_KEYS = ['openPlans', 'pendingHolds', 'perMinute', 'burst', 'deploymentWide'] as const;
 
 /** A JSON Schema node, as far as validation reads one. */
@@ -425,9 +426,10 @@ const TOOL_KEYS = [
 ];
 
 function readTarget(raw: unknown, path: string, def: ToolDefinition): NormalisedTarget {
-  const t = readObject(raw, path, ['arg', 'each', 'canonicalise', 'capture', 'pattern', 'sensitive']);
+  const t = readObject(raw, path, ['arg', 'each', 'canonicalise', 'capture', 'pattern', 'sensitive', 'onVariant']);
   const canonicalise = Object.freeze(readSteps(t.canonicalise, `${path}.canonicalise`));
   const sensitive = t.sensitive === undefined ? false : readBoolean(t.sensitive, `${path}.sensitive`);
+  const onVariant = t.onVariant === undefined ? 'refuse' : readEnum(t.onVariant, `${path}.onVariant`, ON_VARIANT);
   const each = t.each === undefined ? false : readBoolean(t.each, `${path}.each`);
   const scalar = (node: SchemaNode, at: string, pointer: string): void => {
     if (hasType(node, 'string', 'number', 'integer') === false) {
@@ -462,6 +464,7 @@ function readTarget(raw: unknown, path: string, def: ToolDefinition): Normalised
       canonicalise,
       pattern: Object.freeze(patterns.map((p, i) => compiles(p, `${path}.pattern[${i}]`))),
       sensitive,
+      onVariant,
     });
   }
 
@@ -480,7 +483,7 @@ function readTarget(raw: unknown, path: string, def: ToolDefinition): Normalised
     const groups = groupCount(capture);
     if (groups !== 1) fail(`${path}.capture`, `must have exactly one group, but it has ${groups}.`);
   }
-  return rec<NormalisedTarget>({ arg: pointer, each, canonicalise, capture, pattern, sensitive });
+  return rec<NormalisedTarget>({ arg: pointer, each, canonicalise, capture, pattern, sensitive, onVariant });
 }
 
 function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinition, ctx: Ctx): NormalisedToolRule {

@@ -7,7 +7,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ToolBackend } from '../src/backend.js';
 import type { KeyProvider } from '../src/keys/provider.js';
-import { canonicaliseTarget, evaluateCondition, MISSING, readMeasure, resolvePointer, targetOfCall, toPointer, applySteps, groupCount } from '../src/rulebook/target.js';
+import { canonicaliseTarget, evaluateCondition, forwardTarget, MISSING, readMeasure, resolvePointer, targetOfCall, toPointer, applySteps, groupCount } from '../src/rulebook/target.js';
 import type { NormalisedRulebook, Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, planApproverFor, planCapFor, policyHash } from '../src/rulebook/validate.js';
 import type { RulebookContext } from '../src/rulebook/validate.js';
@@ -470,7 +470,7 @@ describe('rulebook: enforce mode and schema checks', () => {
     expect(canonicaliseTarget(push, ['a/b'])).toEqual({ ok: false, reason: 'parts' });
     expect(canonicaliseTarget(push, ['a/b', { x: 1 }])).toEqual({ ok: false, reason: 'not_scalar' });
     // No separator collisions: ["a,b","c"] and ["a","b,c"] are different keys.
-    const loose = { arg: ['/x', '/y'], each: false, canonicalise: [], pattern: ['^.*$', '^.*$'], sensitive: false } as const;
+    const loose = { arg: ['/x', '/y'], each: false, canonicalise: [], pattern: ['^.*$', '^.*$'], sensitive: false, onVariant: 'refuse' } as const;
     const k1 = canonicaliseTarget(loose, ['a,b', 'c']);
     const k2 = canonicaliseTarget(loose, ['a', 'b,c']);
     expect(k1).toMatchObject({ ok: true, keys: ['["a,b","c"]'] });
@@ -584,7 +584,7 @@ describe('rulebook: policy hash', () => {
 describe('rulebook: canonical targets and conditions', () => {
   it('SP-4 (canonicalisation part): spellings of one invoice give one target; steps run in the fixed order', () => {
     const target = {
-      arg: '/invoice_id', each: false, sensitive: false,
+      arg: '/invoice_id', each: false, sensitive: false, onVariant: 'refuse' as const,
       canonicalise: ['stripLeadingZeros', 'casefold', 'nfkc', 'trim'] as const,
       pattern: '^inv-[0-9]+$',
     };
@@ -783,6 +783,70 @@ describe('rulebook: review round 1 (R1-A)', () => {
     expect(() => load(capped, { roles })).toThrow('names "deploy_service", which is forbidden to role "support-lead".');
     // The role list is part of the policy: a new inheriting role changes the hash.
     expect(policyHash(rb)).not.toBe(policyHash(load(EXAMPLE, { roles: { ...roles, 'support-new': { inherits: ['support-bot'], tools: [] } } }).rb));
+  });
+
+  it('R1-A-3: onVariant defaults to refuse, accepts forward, and is part of the policy hash (D-18-38)', () => {
+    const { rb } = load();
+    expect(rb.tools.issue_credit!.target!.onVariant).toBe('refuse');
+    expect(rb.tools.push!.target!.onVariant).toBe('refuse');
+    const fwd = clone();
+    fwd.tools.send_email.target.onVariant = 'forward';
+    fwd.tools.push.target.onVariant = 'forward';
+    expect(load(fwd).rb.tools.send_email!.target!.onVariant).toBe('forward');
+    expect(policyHash(load(fwd).rb)).not.toBe(policyHash(rb));
+    const explicit = clone();
+    explicit.tools.push.target.onVariant = 'refuse';
+    expect(policyHash(load(explicit).rb)).toBe(policyHash(rb));
+    refuses((r) => (r.tools.push.target.onVariant = 'warn'), 'tools["push"].target.onVariant must be one of "refuse", "forward"');
+  });
+
+  it('R1-A-3: forwardTarget compares the whole value as sent with its canonical form; refuse, or forward the canonical value', () => {
+    const { rb } = load();
+    const credit = rb.tools.issue_credit!.target!;
+    expect(forwardTarget(credit, { account_id: 'acct_abcdefgh', amount_cents: 1 })).toEqual({ ok: true, args: { account_id: 'acct_abcdefgh', amount_cents: 1 } });
+    // The review's case: a case-sensitive ID in another case points at another object upstream.
+    expect(forwardTarget(credit, { account_id: 'ACCT_ABCDEFGH', amount_cents: 1 })).toEqual({ ok: false });
+    expect(forwardTarget(credit, { account_id: ' acct_abcdefgh', amount_cents: 1 })).toEqual({ ok: false });
+    const fwd = { ...credit, onVariant: 'forward' as const };
+    const sent = { account_id: ' ACCT_abcdefgh ', amount_cents: 1 };
+    expect(forwardTarget(fwd, sent)).toEqual({ ok: true, args: { account_id: 'acct_abcdefgh', amount_cents: 1 } });
+    expect(sent.account_id).toBe(' ACCT_abcdefgh ');
+    // Full-width look-alike paths: nfkc + posixPath.
+    const path = { ...rb.tools.delete_path!.target!, canonicalise: ['nfkc', 'posixPath'] as const };
+    const wide = { path: '/\uFF57\uFF4F\uFF52\uFF4B\uFF53\uFF50\uFF41\uFF43\uFF45/x' };
+    expect(forwardTarget({ ...path, canonicalise: [...path.canonicalise] }, wide)).toEqual({ ok: false });
+    expect(forwardTarget({ ...path, canonicalise: [...path.canonicalise], onVariant: 'forward' }, wide)).toEqual({ ok: true, args: { path: '/workspace/x' } });
+    // each: every element; with capture the whole element is compared and forwarded, not the captured part.
+    const email = rb.tools.send_email!.target!;
+    expect(forwardTarget(email, { to: ['x1@example.com', 'X2@Example.com'] })).toEqual({ ok: false });
+    expect(forwardTarget({ ...email, onVariant: 'forward' }, { to: ['x1@example.com', ' X2@Example.com'], subject: 's' })).toEqual({
+      ok: true, args: { to: ['x1@example.com', 'x2@example.com'], subject: 's' },
+    });
+    // Composite: each part; nested pointers keep null-prototype copies.
+    const push = { ...rb.tools.push!.target!, onVariant: 'forward' as const };
+    expect(forwardTarget(push, { repo: 'Org/Repo', branch: 'main', force: true })).toEqual({ ok: true, args: { repo: 'org/repo', branch: 'main', force: true } });
+    expect(forwardTarget(rb.tools.push!.target!, { repo: 'org/repo', branch: ' main' })).toEqual({ ok: false });
+    const nested = { arg: '/fields/email', each: false, canonicalise: ['casefold'], pattern: '^.+$', sensitive: false, onVariant: 'forward' } as const;
+    const out = forwardTarget({ ...nested, canonicalise: [...nested.canonicalise] }, { id: 'c', fields: { email: 'A@B', owner: 'o' } });
+    expect(out).toEqual({ ok: true, args: { id: 'c', fields: { email: 'a@b', owner: 'o' } } });
+    expect(out.ok && Object.getPrototypeOf(out.args.fields)).toBeNull();
+    // A target under an array element is replaced in a copy of that array.
+    const first = { arg: '/rows/0/id', each: false, canonicalise: ['trim'], pattern: '^.+$', sensitive: false, onVariant: 'forward' } as const;
+    const rows = { rows: [{ id: ' r1 ', n: 1 }, { id: ' r2 ' }] };
+    expect(forwardTarget({ ...first, canonicalise: [...first.canonicalise] }, rows)).toEqual({ ok: true, args: { rows: [{ id: 'r1', n: 1 }, { id: ' r2 ' }] } });
+    expect(rows.rows[0]!.id).toBe(' r1 ');
+    // A number whose canonical text differs is refused even with forward; one that doesn't is kept as a number.
+    const digits = { arg: '/n', each: false, canonicalise: ['digitsOnly'], pattern: '^[0-9]+$', sensitive: false, onVariant: 'forward' } as const;
+    expect(forwardTarget({ ...digits, canonicalise: [...digits.canonicalise] }, { n: -5 })).toEqual({ ok: false });
+    expect(forwardTarget({ ...digits, canonicalise: [...digits.canonicalise] }, { n: 42 })).toEqual({ ok: true, args: { n: 42 } });
+    // Missing, non-scalar or a non-array each value: left for targetOfCall to refuse.
+    expect(forwardTarget(credit, { amount_cents: 1 })).toEqual({ ok: true, args: { amount_cents: 1 } });
+    expect(forwardTarget(credit, { account_id: { x: 1 } })).toEqual({ ok: true, args: { account_id: { x: 1 } } });
+    expect(forwardTarget(email, { to: 'a@b' })).toEqual({ ok: true, args: { to: 'a@b' } });
+    // An each array over the element cap is not canonicalised at all; targetOfCall refuses it.
+    const many = { to: Array.from({ length: 257 }, () => 'A@B.C') };
+    expect(forwardTarget({ ...email, onVariant: 'forward' }, many)).toEqual({ ok: true, args: many });
+    expect(forwardTarget(email, { to: [] })).toEqual({ ok: true, args: { to: [] } });
   });
 
   it('R1-A-8: handlerTimeoutMs is at most 2^31 − 1 ms (setTimeout fires at once above it)', () => {

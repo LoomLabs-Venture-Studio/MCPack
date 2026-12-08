@@ -116,6 +116,13 @@ export interface TargetRule {
   readonly pattern: string | readonly string[];
   /** Plans naming this tool must name targets. */
   readonly sensitive?: boolean;
+  /**
+   * When a target value as sent differs from its canonical form (D-18-38): 'refuse' (the default) gives the
+   * generic refusal; 'forward' sends the canonical value to the tool instead (for example emails, paths).
+   * With `capture`, the comparison is on the whole value before capture. A number whose canonical text
+   * differs from its text is refused either way.
+   */
+  readonly onVariant?: 'refuse' | 'forward';
 }
 
 /**
@@ -197,6 +204,7 @@ export interface NormalisedTarget {
   readonly capture?: string;
   readonly pattern: string | readonly string[];
   readonly sensitive: boolean;
+  readonly onVariant: 'refuse' | 'forward';
 }
 
 export interface NormalisedToolRule {

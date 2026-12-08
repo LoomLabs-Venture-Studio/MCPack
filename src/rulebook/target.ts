@@ -274,6 +274,69 @@ export function targetOfCall(target: NormalisedTarget, args: unknown): TargetRes
   return canonicaliseTarget(target, resolvePointer(args, target.arg as string));
 }
 
+// ─── Variants (D-18-38) ─────────────────────────────────────────────────────────
+
+/**
+ * What {@link forwardTarget} decided: the arguments to use from stage 5 on
+ * (the canonical target values in place of the ones sent, with
+ * `onVariant: 'forward'`), or a refusal.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type VariantResult = { readonly ok: true; readonly args: Record<string, unknown> } | { readonly ok: false };
+
+/** A copy of `node` with the value at `tokens` replaced; objects keep a null prototype. */
+function withValueAt(node: unknown, tokens: readonly string[], value: unknown): unknown {
+  if (tokens.length === 0) return value;
+  const [head, ...rest] = tokens as [string, ...string[]];
+  if (Array.isArray(node)) {
+    const copy = node.slice();
+    copy[Number(head)] = withValueAt(node[Number(head)], rest, value);
+    return copy;
+  }
+  const copy: Record<string, unknown> = Object.assign(Object.create(null) as Record<string, unknown>, node);
+  copy[head] = withValueAt((node as Record<string, unknown>)[head], rest, value);
+  return copy;
+}
+
+/**
+ * Compare each target value as sent with its canonical form: the target's
+ * steps only, on the whole value, before any capture (D-18-38). Equal: the
+ * arguments are used as they are. Different: the generic refusal, or with
+ * `onVariant: 'forward'` the canonical value replaces the one sent, so the
+ * tool acts on exactly what the plan, the windows and the conditions saw. A
+ * number whose canonical text differs from its text is refused either way.
+ * A missing or non-scalar value is left for {@link targetOfCall} to refuse.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function forwardTarget(target: NormalisedTarget, args: Record<string, unknown>): VariantResult {
+  let out: Record<string, unknown> = args;
+  for (const pointer of targetPointers(target)) {
+    const value = resolvePointer(out, pointer);
+    // A non-array, empty or over-long each value is left for targetOfCall to refuse, before any canonicalising (R1-A-5).
+    if (target.each && (!Array.isArray(value) || value.length === 0 || value.length > MAX_TARGET_ELEMENTS)) continue;
+    const elements: readonly unknown[] = target.each ? (value as readonly unknown[]) : [value];
+    let changed = false;
+    let numberVariant = false;
+    const canonical = elements.map((element) => {
+      if (typeof element === 'number') {
+        numberVariant ||= applySteps(String(element), target.canonicalise) !== String(element);
+        return element;
+      }
+      if (typeof element !== 'string') return element;
+      const text = applySteps(element, target.canonicalise);
+      changed ||= text !== element;
+      return text;
+    });
+    if (numberVariant) return { ok: false };
+    if (!changed) continue;
+    if (target.onVariant !== 'forward') return { ok: false };
+    out = withValueAt(out, pointerTokens(pointer)!, target.each ? canonical : canonical[0]) as Record<string, unknown>;
+  }
+  return { ok: true, args: out };
+}
+
 // ─── Measures ───────────────────────────────────────────────────────────────────
 
 /** A value's size: `value` a number as is, `length` items or code points, `bytes` UTF-8 size. */

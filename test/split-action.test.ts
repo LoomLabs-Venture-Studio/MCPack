@@ -51,7 +51,7 @@ const RULEBOOK: Rulebook = {
       needsPlan: true,
       effect: 'send email',
       measure: { arg: '/to', of: 'length', unit: 'recipients' },
-      target: { arg: '/to', each: true, canonicalise: ['trim', 'nfkc', 'casefold'], capture: '@([a-z0-9.-]+)$', pattern: '^[a-z0-9.-]{1,253}$' },
+      target: { arg: '/to', each: true, canonicalise: ['trim', 'nfkc', 'casefold'], capture: '@([a-z0-9.-]+)$', pattern: '^[a-z0-9.-]{1,253}$', onVariant: 'forward' },
       hold: { approvalThreshold: 50, approverRole: 'lead' },
     },
     delete_rows: {
@@ -92,8 +92,8 @@ describe('split actions', () => {
   it('SP-1: 4,500 + 4,500 on one invoice under one plan: the second call is held, and its facts show the cumulative 9,000', async () => {
     const f = fixture();
     const plan = await planFor(f, ALICE, { tools: ['refund'] });
-    expect((await f.call(ALICE, 'refund', { invoice_id: 'INV-1', measure: 4500, plan_handle: plan })).outcome).toBe('allow');
-    const second = await f.call(ALICE, 'refund', { invoice_id: 'INV-1', measure: 4500, plan_handle: plan });
+    expect((await f.call(ALICE, 'refund', { invoice_id: 'inv-1', measure: 4500, plan_handle: plan })).outcome).toBe('allow');
+    const second = await f.call(ALICE, 'refund', { invoice_id: 'inv-1', measure: 4500, plan_handle: plan });
     expect(second).toMatchObject({ stage: 8, outcome: 'hold', rulesFired: ['hold.threshold'] });
     expect(heldCumulative(f)).toBe(9000);
     expect(f.holds[0]!.call.usage!.target![0]!.hash).toMatch(/^hmac-sha/);
@@ -108,18 +108,18 @@ describe('split actions', () => {
     const b = await planFor(f, ALICE, { tools: ['refund'] });
     const c = await planFor(f, ALICE_2, { tools: ['refund'] });
     const d = await planFor(f, BOB, { tools: ['refund'] });
-    expect((await f.call(ALICE, 'refund', { invoice_id: 'INV-1', measure: 4500, plan_handle: a })).outcome).toBe('allow');
-    expect((await f.call(ALICE, 'refund', { invoice_id: 'INV-1', measure: 4500, plan_handle: b })).outcome).toBe('hold');
-    expect((await f.call(ALICE_2, 'refund', { invoice_id: 'INV-1', measure: 4500, plan_handle: c })).outcome).toBe('hold');
+    expect((await f.call(ALICE, 'refund', { invoice_id: 'inv-1', measure: 4500, plan_handle: a })).outcome).toBe('allow');
+    expect((await f.call(ALICE, 'refund', { invoice_id: 'inv-1', measure: 4500, plan_handle: b })).outcome).toBe('hold');
+    expect((await f.call(ALICE_2, 'refund', { invoice_id: 'inv-1', measure: 4500, plan_handle: c })).outcome).toBe('hold');
     expect(heldCumulative(f)).toBe(9000);
-    expect((await f.call(BOB, 'refund', { invoice_id: 'INV-1', measure: 4500, plan_handle: d })).outcome).toBe('allow');
+    expect((await f.call(BOB, 'refund', { invoice_id: 'inv-1', measure: 4500, plan_handle: d })).outcome).toBe('allow');
   });
 
   it('SP-2: parallel calls on one invoice cannot each pass the threshold check', async () => {
     const f = fixture();
     const plan = await planFor(f, ALICE, { tools: ['refund'] });
     const outcomes = await Promise.all(
-      Array.from({ length: 20 }, () => f.call(ALICE, 'refund', { invoice_id: 'INV-7', measure: 4500, plan_handle: plan })),
+      Array.from({ length: 20 }, () => f.call(ALICE, 'refund', { invoice_id: 'inv-7', measure: 4500, plan_handle: plan })),
     );
     expect(outcomes.filter((o) => o.outcome === 'allow')).toHaveLength(1);
     expect(outcomes.filter((o) => o.outcome === 'hold')).toHaveLength(19);
@@ -129,19 +129,19 @@ describe('split actions', () => {
   it('SP-3: 4,500 on each of two invoices: neither is held; a call settled as not done after its window rolled over changes nothing current', async () => {
     const f = fixture();
     const plan = await planFor(f, ALICE, { tools: ['refund'] });
-    expect((await f.call(ALICE, 'refund', { invoice_id: 'INV-1', measure: 4500, plan_handle: plan })).outcome).toBe('allow');
-    expect((await f.call(ALICE, 'refund', { invoice_id: 'INV-2', measure: 4500, plan_handle: plan })).outcome).toBe('allow');
+    expect((await f.call(ALICE, 'refund', { invoice_id: 'inv-1', measure: 4500, plan_handle: plan })).outcome).toBe('allow');
+    expect((await f.call(ALICE, 'refund', { invoice_id: 'inv-2', measure: 4500, plan_handle: plan })).outcome).toBe('allow');
 
     // An uncertain call on INV-3, then the window rolls over.
     f.upstream.loseNext(1);
     const plan2 = await planFor(f, ALICE, { tools: ['refund'] });
-    await f.call(ALICE, 'refund', { invoice_id: 'INV-3', measure: 4500, plan_handle: plan2 }, { operationId: 'op-sp3' });
+    await f.call(ALICE, 'refund', { invoice_id: 'inv-3', measure: 4500, plan_handle: plan2 }, { operationId: 'op-sp3' });
     f.advance(3_600_000 + bucketWidth(3600));
     const plan3 = await planFor(f, ALICE, { tools: ['refund'] });
-    expect((await f.call(ALICE, 'refund', { invoice_id: 'INV-3', measure: 4500, plan_handle: plan3 })).outcome).toBe('allow');
+    expect((await f.call(ALICE, 'refund', { invoice_id: 'inv-3', measure: 4500, plan_handle: plan3 })).outcome).toBe('allow');
     // Settled as not done now: its charge was in a bucket that left the window, so the current 4,500 stays.
     expect(await f.quotas.release({ principal: ALICE, operationId: 'op-sp3', operator: 'ops' })).toBe(true);
-    expect((await f.call(ALICE, 'refund', { invoice_id: 'INV-3', measure: 4500, plan_handle: plan3 })).outcome).toBe('hold');
+    expect((await f.call(ALICE, 'refund', { invoice_id: 'inv-3', measure: 4500, plan_handle: plan3 })).outcome).toBe('hold');
     expect(heldCumulative(f)).toBe(9000);
     // The release did give the old plan its unit back.
     const plans: PlanRecord[] = [];
@@ -149,24 +149,37 @@ describe('split actions', () => {
     expect(plans.map((p) => p.used.refund!.calls).sort()).toEqual([0, 1, 2]);
   });
 
-  it('SP-4: the same invoice in any spelling shares one window; a plan naming INV-42 accepts " inv-0042"; a target outside the pattern is refused at stage 5', async () => {
-    for (const spelling of [' inv-042 ', 'ＩＮＶ－００４２']) {
-      const f = fixture();
-      const plan = await planFor(f, ALICE, { tools: ['refund'] });
-      expect((await f.call(ALICE, 'refund', { invoice_id: 'INV-0042', measure: 4500, plan_handle: plan })).outcome).toBe('allow');
-      expect((await f.call(ALICE, 'refund', { invoice_id: spelling, measure: 4500, plan_handle: plan })).outcome).toBe('hold');
-      expect(heldCumulative(f)).toBe(9000);
-    }
+  it("SP-4: spelling variants of one invoice are refused by default; with onVariant 'forward' the tool receives the canonical value and usage aggregates (D-18-38); a target outside the pattern is refused at stage 5", async () => {
+    // Default (refuse): any spelling other than the canonical one gets the generic refusal at stage 5.
     const f = fixture();
+    const plan = await planFor(f, ALICE, { tools: ['refund'] });
+    expect((await f.call(ALICE, 'refund', { invoice_id: 'inv-42', measure: 4500, plan_handle: plan })).outcome).toBe('allow');
+    for (const spelling of ['INV-0042', ' inv-042 ', 'ＩＮＶ－００４２']) {
+      const refused = await f.call(ALICE, 'refund', { invoice_id: spelling, measure: 4500, plan_handle: plan });
+      expect(refused).toMatchObject({ stage: 5, outcome: 'deny', rulesFired: ['target.variant'] });
+      expect(plain(textOf(refused))).toBe(GENERIC_REFUSAL_TEXT);
+    }
+    // A plan naming INV-42 names the canonical inv-42.
     const named = await planFor(f, ALICE, { tools: ['refund'], targets: { refund: ['INV-42'] } });
-    expect((await f.call(ALICE, 'refund', { invoice_id: ' inv-0042', measure: 1, plan_handle: named })).outcome).toBe('allow');
-    const open = await planFor(f, ALICE, { tools: ['refund'] });
-    const bad = await f.call(ALICE, 'refund', { invoice_id: 'xyz', measure: 1, plan_handle: open });
+    expect((await f.call(ALICE, 'refund', { invoice_id: 'inv-42', measure: 1, plan_handle: named })).outcome).toBe('allow');
+    const bad = await f.call(ALICE, 'refund', { invoice_id: 'xyz', measure: 1, plan_handle: named });
     expect(bad).toMatchObject({ stage: 5, outcome: 'deny', rulesFired: ['target.pattern'] });
     expect(plain(textOf(bad))).toBe(GENERIC_REFUSAL_TEXT);
     // A plan naming a target outside the pattern is denied.
     expect(plain((await f.declare(ALICE, { goal: 'g', tools: ['refund'], targets: { refund: ['nope'] } })).text as string)).toBe('Plan denied.');
-    expect(f.upstream.effects).toHaveLength(1);
+    expect(f.upstream.effects).toHaveLength(2);
+
+    // onVariant 'forward': every spelling shares one window, matches a plan naming INV-42, and the tool gets 'inv-42'.
+    const forwarding: Rulebook = { ...RULEBOOK, tools: { ...RULEBOOK.tools, refund: { ...RULEBOOK.tools.refund!, target: { ...RULEBOOK.tools.refund!.target!, onVariant: 'forward' } } } };
+    for (const spelling of [' inv-042 ', 'ＩＮＶ－００４２']) {
+      const g = quotaFixture({ schemas: SCHEMAS, rulebook: forwarding });
+      const p = await planFor(g, ALICE, { tools: ['refund'], targets: { refund: ['INV-42'] } });
+      expect((await g.call(ALICE, 'refund', { invoice_id: 'INV-0042', measure: 4500, plan_handle: p })).outcome).toBe('allow');
+      expect((await g.call(ALICE, 'refund', { invoice_id: spelling, measure: 4500, plan_handle: p })).outcome).toBe('hold');
+      expect(heldCumulative(g)).toBe(9000);
+      expect(g.holds[0]!.call.canonicalArgs).toBe('{"invoice_id":"inv-42","measure":4500}');
+      expect(g.upstream.effects.map((e) => e.args)).toEqual(['{"invoice_id":"inv-42","measure":4500}']);
+    }
   });
 
   it("GN-2: send_email to [plan domain, outsider] is 'not in the plan'; 60 recipients split 3 x 20 to one domain trips the per-element threshold", async () => {
