@@ -27,7 +27,7 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
 import { APPROVE_EXIT, APPROVE_USAGE, forTerminal, runApproveCli } from '../src/approver/cli.js';
-import { defaultApproverSocketPath, POSIX_ONLY_MESSAGE } from '../src/approver/listener.js';
+import { defaultApproverSocketPath, POSIX_ONLY_MESSAGE, readDeveloperToken, readPrivateTokenFile, TOKEN_FILE_MAX_BYTES } from '../src/approver/listener.js';
 import type { ListenerEnvironment } from '../src/approver/listener.js';
 import { escapeForDisplay } from '../src/display.js';
 import type { IdentityConfig, StaticPrincipalConfig } from '../src/identity/config.js';
@@ -146,7 +146,8 @@ async function tokenFile(mode = 0o600, value = randomBytes(32).toString('base64u
   const path = join(await tempDir(), 'approver.token');
   await fsp.writeFile(path, `${value}\n`, { mode });
   await fsp.chmod(path, mode);
-  SECRETS.push(value);
+  // An empty file holds no secret (and every string contains '').
+  if (value !== '') SECRETS.push(value);
   return { path, token: value };
 }
 
@@ -154,6 +155,13 @@ async function tokenFile(mode = 0o600, value = randomBytes(32).toString('base64u
 function token(subject: string, aud: string = AUDIENCE_APPROVER): string {
   return issuer.mint({ sub: subject, oid: subject, client_id: `${subject}-app` }, { aud });
 }
+
+/** An HTTP deployment's identity: the test issuer and verifier, both audiences, no developer approver. */
+const httpIdentity = (): IdentityConfig => ({
+  issuers: [{ issuer: issuer.issuer, namespace: 'a', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
+  resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
+  verifier,
+});
 
 interface DeploymentInput {
   /** Default: the static caller only. */
@@ -348,6 +356,41 @@ describe('AP-12 (client side): mcpack-approve over the developer approver\'s soc
     expect(after.stdout).not.toContain('requested by');
     expect((await cli(['list', ...args])).stdout).toBe(`${holdId}  completed  issue_refund (call hold)\n`);
     expect((await cli(['list', '--status', 'pending', ...args])).stdout).toBe('No holds.\n');
+  });
+
+  it('a verified approver token (a JWT for the approver API\'s audience) in a 0600 file: an ordinary approver, against a deployment without developerApprover; evidence says verified; the call runs once', async () => {
+    const d = await deployment({ identity: httpIdentity() });
+    const alice = await d.assembled.runtime.authenticate('mcp', `Bearer ${token(ALICE, AUDIENCE_MCP)}`);
+    const holdId = await d.held(alice);
+    const jwt = token(BOB);
+    expect(jwt).toMatch(/^[\w-]+\.[\w-]+\.[\w-]+$/);
+    const file = await tokenFile(0o600, jwt);
+    const args = [...d.socket(), '--token-file', file.path];
+
+    expect(await cli(['list', ...args])).toEqual({ code: 0, stdout: `${holdId}  pending  issue_refund (call hold)  by ${ALICE}\n`, stderr: '' });
+    const shown = await cli(['show', holdId, ...args]);
+    expect(shown.code).toBe(0);
+    expect(shown.stdout).toMatch(new RegExp(`\n {2}requested by: {6}${ALICE} via ${ALICE}-app \\(issuer .+, verified\\)\n`));
+    const approved = await cli(['approve', holdId, '--digest', digestIn(shown.stdout), ...args]);
+    expect(approved).toMatchObject({ code: APPROVE_EXIT.ok, stderr: '' });
+    expect(approved.stdout).toMatch(new RegExp(`\nApproved hold ${holdId}; its status is now executing\\.\n$`));
+    await d.assembled.gate.runsIdle();
+    expect(d.calls).toEqual([{ invoice_id: 'inv-42', amount: 20_000 }]);
+    const approvals = (await d.evidence()).filter((e) => e.phase === 'approval');
+    expect(approvals.map((e) => e.approval)).toEqual([
+      expect.objectContaining({ decision: 'approve', approverKind: 'verified', approverRole: 'finance' }),
+    ]);
+
+    // The agent's own token (the MCP endpoint's audience) in the same kind of file is refused: the CLI is no wider than the API.
+    const agentFile = await tokenFile(0o600, token(ALICE, AUDIENCE_MCP));
+    const other = await d.held(alice, { invoice_id: 'inv-43' });
+    expect(await cli(['approve', other, ...d.socket(), '--token-file', agentFile.path])).toEqual({
+      code: APPROVE_EXIT.refused,
+      stdout: '',
+      stderr: 'mcpack-approve: the approver API answered HTTP 401 (invalid_token).\n',
+    });
+    await d.assembled.gate.runsIdle();
+    expect(d.calls).toHaveLength(1);
   });
 
   it('already_decided: the other decision on a decided hold is refused (exit 1); a repeat of the same one answers its status (rule AR 6); the call runs once', async () => {
@@ -545,31 +588,30 @@ describe('CLI-1: mcpack-approve checks the socket before any token is sent', { t
 
 // ─── CLI-2: the token file ────────────────────────────────────────────────────
 
-describe('CLI-2: the token file must pass the developer approver\'s checks', { timeout: 30_000 }, () => {
-  it('CLI-2: a 0644 token file is refused (exit 1) without repeating the token; nothing is sent', async () => {
+describe('CLI-2: the token file is private and holds one bearer token', { timeout: 30_000 }, () => {
+  it('CLI-2: a 0644 token file is refused (exit 1), for a developer token and for a verified token (JWT), without repeating either; nothing is sent', async () => {
     const api = await fakeApi();
-    const open = await tokenFile(0o644);
-    const refused = await cli(['list', '--socket', api.socketPath, '--token-file', open.path]);
-    expect(refused).toEqual({
-      code: APPROVE_EXIT.refused,
-      stdout: '',
-      stderr: "mcpack-approve: the developer approver's token file has mode 644; it must be readable and writable by its owner only (600).\n",
-    });
-    expect(refused.stderr).not.toContain(open.token);
+    for (const open of [await tokenFile(0o644), await tokenFile(0o644, token(BOB))]) {
+      const refused = await cli(['list', '--socket', api.socketPath, '--token-file', open.path]);
+      expect(refused).toEqual({
+        code: APPROVE_EXIT.refused,
+        stdout: '',
+        stderr: "mcpack-approve: the developer approver's token file has mode 644; it must be readable and writable by its owner only (600).\n",
+      });
+      expect(refused.stderr).not.toContain(open.token);
+    }
     expect(api.seen).toEqual([]);
   });
 
-  it('CLI-2: a symlink, a directory, a missing file or a malformed token is refused too; nothing is sent', async () => {
+  it('CLI-2: a symlink, a directory or a missing file is refused too; nothing is sent', async () => {
     const api = await fakeApi();
     const real = await tokenFile();
     const link = join(await tempDir(), 'link.token');
     await fsp.symlink(real.path, link);
-    const short = await tokenFile(0o600, 'tooShortQ7');
     const cases: [string, string][] = [
       [link, "the developer approver's token file is a symlink; name the file itself."],
       [await tempDir(), "the developer approver's token file is not a regular file."],
       [join(await tempDir(), 'missing'), "the developer approver's token file could not be read (ENOENT)."],
-      [short.path, "the developer approver's token file must hold one token of 43 to 512 base64url characters (256 bits or more)."],
     ];
     for (const [path, message] of cases) {
       expect(await cli(['list', '--socket', api.socketPath, '--token-file', path])).toEqual({
@@ -580,17 +622,54 @@ describe('CLI-2: the token file must pass the developer approver\'s checks', { t
     }
     expect(api.seen).toEqual([]);
   });
+
+  it('a malformed bearer token (a space, a quote, two lines, empty, over 8,192 characters) or a file over 16 KiB is refused without repeating it; nothing is sent', async () => {
+    const api = await fakeApi();
+    const malformed = ['Zq7v Kp3w', 'Zq7v"Kp3w', 'Zq7vKp3w\nYt5rWm2x', '', 'B'.repeat(8_193), 'C'.repeat(TOKEN_FILE_MAX_BYTES - 1)];
+    for (const value of malformed) {
+      const file = await tokenFile(0o600, value);
+      const refused = await cli(['list', '--socket', api.socketPath, '--token-file', file.path]);
+      expect(refused, value.slice(0, 20)).toEqual({
+        code: APPROVE_EXIT.refused,
+        stdout: '',
+        stderr: 'mcpack-approve: the approver token file must hold one bearer token: RFC 6750 characters, at most 8192\n',
+      });
+    }
+    const huge = await tokenFile(0o600, 'D'.repeat(TOKEN_FILE_MAX_BYTES));
+    expect(await cli(['list', '--socket', api.socketPath, '--token-file', huge.path])).toEqual({
+      code: APPROVE_EXIT.refused,
+      stdout: '',
+      stderr: "mcpack-approve: the developer approver's token file is larger than 16384 bytes; it must hold one token.\n",
+    });
+    expect(api.seen).toEqual([]);
+    // The bound is inclusive: 8,192 characters is a bearer token, and it is sent.
+    const longest = await tokenFile(0o600, 'E'.repeat(8_192));
+    expect(await cli(['list', '--socket', api.socketPath, '--token-file', longest.path])).toMatchObject({ code: 0, stdout: 'No holds.\n' });
+    expect(api.seen).toEqual([`Bearer ${'E'.repeat(8_192)}`]);
+  });
+
+  it('readPrivateTokenFile reads any token under the file checks and the 16 KiB cap; readDeveloperToken keeps the developer format', async () => {
+    const jwt = await tokenFile(0o600, token(BOB));
+    expect(await readPrivateTokenFile(jwt.path)).toBe(jwt.token);
+    await expect(readDeveloperToken(jwt.path)).rejects.toThrow(
+      "MCPack: the developer approver's token file must hold one token of 43 to 512 base64url characters (256 bits or more).",
+    );
+    const developer = await tokenFile();
+    expect(await readDeveloperToken(developer.path)).toBe(developer.token);
+    // Exactly at the cap (the token and its newline) is read; one byte more is refused, by both.
+    const atCap = await tokenFile(0o600, 'F'.repeat(TOKEN_FILE_MAX_BYTES - 1));
+    expect(await readPrivateTokenFile(atCap.path)).toBe('F'.repeat(TOKEN_FILE_MAX_BYTES - 1));
+    const overCap = await tokenFile(0o600, 'G'.repeat(TOKEN_FILE_MAX_BYTES));
+    for (const read of [readPrivateTokenFile, readDeveloperToken]) {
+      await expect(read(overCap.path)).rejects.toThrow("MCPack: the developer approver's token file is larger than 16384 bytes; it must hold one token.");
+    }
+    await expect(readPrivateTokenFile(jwt.path, process.getuid!() + 1)).rejects.toThrow("MCPack: the developer approver's token file is owned by another user.");
+  });
 });
 
 // ─── CLI-3: never the static approver over HTTP in enforce mode ───────────────
 
 describe('CLI-3: the static approver is refused over HTTP in enforce mode', { timeout: 30_000 }, () => {
-  const httpIdentity = (): IdentityConfig => ({
-    issuers: [{ issuer: issuer.issuer, namespace: 'a', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
-    resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
-    verifier,
-  });
-
   it('CLI-3: a deployment that serves HTTP (identity.resources.mcp) with the developer approver is refused at startup', async () => {
     const file = await tokenFile();
     await expect(
