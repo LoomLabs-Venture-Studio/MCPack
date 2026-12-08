@@ -44,7 +44,6 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
-import { keyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { seal, sealAd, SealLimitError } from '../crypto/seal.js';
 import { escapeForDisplay, isMixedScript } from '../display.js';
@@ -53,7 +52,7 @@ import type { AdmissionLimits } from '../rulebook/types.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { limitsFor, pruneDeployment, EMPTY_DEPLOYMENT, EMPTY_USER } from '../plans/admission.js';
 import type { DeploymentAdmission, UserAdmission } from '../plans/admission.js';
-import { principalDigest } from '../plans/plan-store.js';
+import { DEPLOYMENT_ADMISSION_KEY as DEPLOYMENT_KEY, principalDigest, userAdmissionKeyOf } from '../plans/plan-store.js';
 import { genericRefusal } from '../pipeline/refusals.js';
 import type { StagedCall } from '../pipeline/stages.js';
 import { targetOfCall, pointerTokens } from '../rulebook/target.js';
@@ -73,8 +72,6 @@ import type { CallHoldRecord, DedupeEntry, HoldStore, ReadHold, StoredRequest } 
 export const DEFAULT_HOLD_TTL_MS = 24 * 3600 * 1000;
 /** Compare-and-set attempts before the generic refusal. */
 const CAS_ATTEMPTS = 8;
-const USER_LABEL = 'mcpack-user-key-v1';
-const DEPLOYMENT_KEY = 'admission/deployment';
 const BUCKET_MS = 3600 * 1000;
 
 /**
@@ -322,7 +319,7 @@ export function createHoldAdmission(
     const expiresAt = planExpiresAt === null ? now + ttl : Math.min(now + ttl, planExpiresAt);
     const contentHash = contentHashOf(ring, call.tool, call.canonicalArgs);
     const dedupeKey = dedupeKeyOf(ring, call.principal.budgetKey, planId, contentHash);
-    const userKey = `admission/user/${keyedDigest(ring, USER_LABEL, utf8(call.principal.userKey))}`;
+    const userKey = userAdmissionKeyOf(ring, call.principal.userKey);
     const limits = limitsFor(rulebook, call.role);
     const holdRules = decision.rulesFired.map((hit) => hit.id);
 

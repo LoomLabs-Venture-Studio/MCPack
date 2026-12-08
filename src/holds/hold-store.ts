@@ -32,14 +32,10 @@ import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, sealAd, SEAL_BLOCK, SealCounter, sealCounterKey, SealLimitError } from '../crypto/seal.js';
 import type { SealBlock, SealCounterOptions, SealCounterStore, SealedBlob } from '../crypto/seal.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
-import { principalDigest } from '../plans/plan-store.js';
+import { HOLD_ID_PREFIX, holdKeyOf, principalDigest } from '../plans/plan-store.js';
 import { buildEvidenceRecord, buildHoldEvent, withRecords } from '../state/records.js';
 import type { Facts, HoldStatus, StateStore } from '../state/store.js';
 
-/** Hold ID prefix; the ID is `hold_` plus 192 random bits. */
-export const HOLD_ID_PREFIX = 'hold_';
-/** The label of a hold ID's keyed digest; the same as 18-08's plan holds. */
-const HOLD_LABEL = 'mcpack-hold-id-v1';
 const CONTENT_LABEL = 'mcpack-hold-content-v1';
 const DEDUPE_LABEL = 'mcpack-hold-dedupe-v1';
 const CALLER_LABEL = 'mcpack-caller-key-v1';
@@ -54,11 +50,6 @@ const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
 /** Mint a hold ID: the prefix plus 192 random bits in base64url. */
 export function mintHoldId(): string {
   return `${HOLD_ID_PREFIX}${randomBytes(24).toString('base64url')}`;
-}
-
-/** The store key of a hold. */
-export function holdKeyOf(ring: LoadedKeyRing, holdId: string): string {
-  return `hold/${keyedDigest(ring, HOLD_LABEL, utf8(holdId))}`;
 }
 
 /** The store key of a hold's sealed request. */
@@ -365,7 +356,15 @@ export interface HoldStore {
   /** The batch parts that move a pending hold to `expired`. */
   expireParts(holdId: string, hold: ReadHold, now: number, decisionId: string): ExpireParts;
   /** Expire pending holds past their expiry; delete results past retention and tombstones past their end. */
-  sweep(): Promise<{ readonly expired: number; readonly results: number; readonly tombstones: number }>;
+  sweep(): Promise<SweepReport>;
+}
+
+/** What one sweep did; `errors` counts records it skipped after a failure. */
+export interface SweepReport {
+  readonly expired: number;
+  readonly results: number;
+  readonly tombstones: number;
+  readonly errors: number;
 }
 
 /** What expiring a pending hold puts in a batch. */
@@ -552,14 +551,16 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       let expired = 0;
       let results = 0;
       let tombstones = 0;
+      let errors = 0;
       const found: [string, number, CallHoldRecord][] = [];
       for await (const [key, entry] of store.scan('hold/')) {
         const value = entry.value as CallHoldRecord | { readonly kind: 'plan' };
         if (value.kind === 'call') found.push([key, entry.version, value as CallHoldRecord]);
       }
-      for (const [key, version, record] of found) {
+      /** One record; a failure (an unreadable sealed ID, a store error) skips it and is counted. */
+      const one = async (key: string, version: number, record: CallHoldRecord): Promise<void> => {
         if (record.status === 'pending') {
-          if (now < record.expiresAt) continue;
+          if (now < record.expiresAt) return;
           const holdId = holdIdOf(key, record);
           const parts = expireParts(holdId, { key, version, record }, now, `swp_${randomBytes(16).toString('base64url')}`);
           const dedupe = await store.get<DedupeEntry>(record.dedupeKey);
@@ -571,23 +572,31 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           }
           const ok = await store.commit(withRecords({ expect, put }, { evidence: [parts.evidence], events: [parts.event] }));
           if (ok.ok) expired += 1;
-          continue;
+          return;
         }
         if (record.tombstoneUntil !== undefined && now >= record.tombstoneUntil) {
           const ok = await store.commit({ expect: { [key]: version }, put: { [key]: null, [resultKeyOf(key)]: null } });
           if (ok.ok) tombstones += 1;
-          continue;
+          return;
         }
         if (record.resultUntil !== undefined && now >= record.resultUntil) {
           const result = await store.get(resultKeyOf(key));
-          if (result === undefined) continue;
+          if (result === undefined) return;
           const ok = await store.commit({ expect: { [resultKeyOf(key)]: result.version }, put: { [resultKeyOf(key)]: null } });
           if (ok.ok) results += 1;
         }
+      };
+      for (const [key, version, record] of found) {
+        try {
+          await one(key, version, record);
+        } catch {
+          errors += 1;
+        }
       }
-      return { expired, results, tombstones };
+      return { expired, results, tombstones, errors };
     },
   };
 }
 
-export { sealCounterKey };
+/** One definition with 18-08's plan holds: the hold ID prefix and the hold's store key. */
+export { HOLD_ID_PREFIX, holdKeyOf, sealCounterKey };

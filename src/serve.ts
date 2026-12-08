@@ -305,11 +305,12 @@ export function assemble(
   const staticRole = runtime.staticRole;
   const roleOf = (principal: Principal): string | undefined =>
     principal.kind === 'static' ? staticRole : roleMapping(principal);
-  // The content key arrives with startAssembled; the gate reads it through this slot (18-08).
-  const contentKeySlot: { ring?: LoadedKeyRing } = {};
+  // The content and request keys arrive with startAssembled; the gate reads them through this slot (18-08, 18-10).
+  const contentKeySlot: { ring?: LoadedKeyRing; request?: LoadedKeyRing } = {};
   const gate = createGate({
     store: input.store,
     contentKey: () => contentKeySlot.ring,
+    requestKey: () => contentKeySlot.request,
     engine,
     roles,
     roleOf,
@@ -325,6 +326,7 @@ export function assemble(
 
   const handle: MCPackHandle = Object.freeze({
     destroy: () => {
+      gate.destroy();
       engine.destroy();
       void Promise.resolve()
         .then(() => input.backend.close?.())
@@ -380,8 +382,8 @@ function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined
   return configKeyProvider(keys as DeploymentKeysConfig);
 }
 
-/** Each assembled gate's content-key slot, filled by {@link startAssembled}. */
-const CONTENT_KEY_SLOTS = new WeakMap<Gate, { ring?: LoadedKeyRing }>();
+/** Each assembled gate's content- and request-key slot, filled by {@link startAssembled}. */
+const CONTENT_KEY_SLOTS = new WeakMap<Gate, { ring?: LoadedKeyRing; request?: LoadedKeyRing }>();
 
 /**
  * The async startup step (D-18-28): load the deployment keys once, before
@@ -405,7 +407,10 @@ export async function startAssembled(
     throw error;
   }
   const slot = CONTENT_KEY_SLOTS.get(assembled.gate);
-  if (slot !== undefined) slot.ring = keys.content;
+  if (slot !== undefined) {
+    slot.ring = keys.content;
+    slot.request = keys.request;
+  }
   return Object.freeze({ ...assembled, keys });
 }
 

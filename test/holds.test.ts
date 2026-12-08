@@ -6,9 +6,14 @@
  * `Promise.all` over the compare-and-set store, and time is a hand-moved
  * gate clock.
  */
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { createBuildBackend } from '../src/backend.js';
+import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
+import { MCPackEngine } from '../src/core.js';
+import { createGate } from '../src/gate.js';
+import type { Gate } from '../src/gate.js';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { Principal } from '../src/contracts.js';
 import { open, sealAd, SealCounter, SealLimitError } from '../src/crypto/seal.js';
@@ -19,6 +24,7 @@ import {
   callerKeysOf,
   contentHashOf,
   createHoldStore,
+  holdKeyOf,
   requestKeyOf,
   resultKeyOf,
   sealCounterKey,
@@ -31,9 +37,11 @@ import { EMPTY_DEPLOYMENT, EMPTY_USER, pruneDeployment } from '../src/plans/admi
 import { GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { policyHash } from '../src/rulebook/validate.js';
-import { createMemoryStateStore } from '../src/state/memory-store.js';
-import type { CommitBatch, EvidenceRecord, HoldEvent } from '../src/state/store.js';
+import { snapshotRoleConfig } from '../src/roles.js';
+import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import type { MemoryStateStore } from '../src/state/memory-store.js';
+import type { CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import { quotaFixture, testRing, textOf } from './support/counting-upstream.js';
 import type { QuotaFixture } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
@@ -577,24 +585,37 @@ describe('results and retention', () => {
     expect(await f.holdStore.recordResult({ holdId: done, result: { content: [{ type: 'text', text: 'r' }] }, status: 'completed', decisionId: 'dec_x' })).toBe(true);
     // A second result for the same hold is refused: it is no longer executing.
     expect(await f.holdStore.recordResult({ holdId: done, result: { content: [] }, status: 'failed', decisionId: 'dec_y' })).toBe(false);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 0, errors: 0 });
 
     f.advance(60_001);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 1, results: 0, tombstones: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 1, results: 0, tombstones: 0, errors: 0 });
     const expired = (await f.holdStore.read(pending))!;
     expect(expired.record.status).toBe('expired');
     expect(await f.memory.get(expired.record.dedupeKey)).toBeUndefined();
     expect((await evidenceOf(f, 'expired')).length).toBe(1);
 
     f.advance(24 * 3600 * 1000);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 1, tombstones: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 1, tombstones: 0, errors: 0 });
     const doneHold = (await f.holdStore.read(done))!;
     expect(await f.memory.get(resultKeyOf(doneHold.key))).toBeUndefined();
-    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 0 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 0, errors: 0 });
 
     f.advance(3600 * 1000);
-    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 2 });
+    expect(await f.holdStore.sweep()).toEqual({ expired: 0, results: 0, tombstones: 2, errors: 0 });
     expect(await callHolds(f)).toHaveLength(0);
+  });
+
+  it('the sweep skips and counts a record it cannot handle, and still sweeps the others', async () => {
+    const f = holdFixture({ holdTtlMs: 60_000 });
+    const plan = await f.plan(ALICE, ['push']);
+    const broken = heldOf((await f.call(ALICE, 'push', { ...PUSH, branch: 'x', plan_handle: plan })).result).hold_id!;
+    const fine = heldOf((await f.call(ALICE, 'push', { ...PUSH, branch: 'y', plan_handle: plan })).result).hold_id!;
+    const h = (await f.holdStore.read(broken))!;
+    await f.memory.commit({ expect: { [h.key]: h.version }, put: { [h.key]: { ...h.record, sealedId: 'aes256gcm:test:AAAA' } } });
+    f.advance(60_001);
+    expect(await f.holdStore.sweep()).toEqual({ expired: 1, results: 0, tombstones: 0, errors: 1 });
+    expect((await f.holdStore.read(fine))!.record.status).toBe('expired');
+    expect((await f.holdStore.read(broken))!.record.status).toBe('pending');
   });
 
   it('the sweep leaves a dedupe entry that already points at a newer hold', async () => {
@@ -624,5 +645,184 @@ describe('results and retention', () => {
 
   it('a content hash is keyed: the same call under another content key differs', () => {
     expect(contentHashOf(testRing(), 't', '{}')).not.toBe(contentHashOf(testRing(), 't', '{}'));
+  });
+});
+
+describe('holds through the gate, and the hold sweep', () => {
+  const engines: MCPackEngine[] = [];
+  const gates: Gate[] = [];
+  afterEach(() => {
+    for (const gate of gates.splice(0)) gate.destroy();
+    for (const engine of engines.splice(0)) engine.destroy();
+    vi.useRealTimers();
+  });
+
+  /** A real gate over a memory store with a rulebook (or none); fake timers must already be on. */
+  const gateFixture = (input: { rulebook?: boolean; holdSweepMs?: number; wrap?: (store: MemoryStateStore) => StateStore } = {}) => {
+    const effects: string[] = [];
+    const { backend, toolDefinitions } = createBuildBackend([
+      {
+        name: 'push',
+        inputSchema: SCHEMAS.push as BuildToolDefinition['inputSchema'],
+        handler: (args: Record<string, unknown>) => {
+          effects.push(JSON.stringify(args));
+          return 'pushed';
+        },
+      },
+    ]);
+    const names = ['push'];
+    const roles = snapshotRoleConfig({ agent: { tools: names }, lead: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+    const rb = normaliseRulebook(
+      { version: 1, tools: { push: RULEBOOK.tools.push! }, planApproverRole: 'lead', planCaps: { '*': { tools: { push: { calls: 50 } }, maxExpiresInSeconds: 3600 } } },
+      { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined },
+    );
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    engines.push(engine);
+    const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now(), monotonic: () => 0 }) });
+    const content = testRing();
+    const timersBefore = vi.getTimerCount();
+    const gate = createGate({
+      engine,
+      roles,
+      roleOf: () => 'agent',
+      backend,
+      toolNames: new Set(names),
+      serverInfo: { name: 'hold-test', version: '0.0.0' },
+      schemas: new Map([['push', SCHEMAS.push!]]),
+      ...(input.rulebook === false ? {} : { rulebook: rb, policyHash: policyHash(rb) }),
+      store: input.wrap === undefined ? memory : input.wrap(memory),
+      contentKey: () => content,
+      requestKey: () => testRingFixed,
+      ...(input.holdSweepMs === undefined ? {} : { holdSweepMs: input.holdSweepMs }),
+    });
+    gates.push(gate);
+    const signal = new AbortController().signal;
+    return {
+      gate,
+      memory,
+      content,
+      effects,
+      timersStarted: vi.getTimerCount() - timersBefore,
+      call: (name: string, args: unknown) => gate.callTool(ALICE, name, args, signal),
+      async plan(extra: Record<string, unknown> = {}) {
+        return (JSON.parse(textOf(await gate.callTool(ALICE, 'declare_intent', { goal: 'g', tools: ['push'], ...extra }, signal))) as { plan_handle: string }).plan_handle;
+      },
+      /** Advance one sweep interval and let the sweep it starts finish. */
+      async tick(ms = 60_000) {
+        const before = gate.holdMetrics().sweeps + gate.holdMetrics().skipped;
+        await vi.advanceTimersByTimeAsync(ms);
+        for (let i = 0; i < 10_000 && gate.holdMetrics().sweeps + gate.holdMetrics().skipped === before; i += 1) await Promise.resolve();
+      },
+      async records(prefix: string) {
+        const out: unknown[] = [];
+        for await (const [, entry] of memory.scan(prefix)) out.push(entry.value);
+        return out;
+      },
+    };
+  };
+  const testRingFixed = testRing();
+
+  it('holds are live by default: a held push through createGate answers HeldResult; the check-back answers it, directly and through call_tool; nothing runs', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+    const g = gateFixture();
+    const plan = await g.plan();
+    const held = JSON.parse(textOf(await g.call('push', { ...PUSH, plan_handle: plan }))) as Record<string, string>;
+    expect(held.status).toBe('held');
+    const again = JSON.parse(textOf(await g.call('push', { hold_id: held.hold_id }))) as Record<string, string>;
+    expect(again).toMatchObject({ status: 'held', hold_id: held.hold_id });
+    const inner = JSON.parse(textOf(await g.call('call_tool', { name: 'push', arguments: { hold_id: held.hold_id } }))) as Record<string, string>;
+    expect(inner).toMatchObject({ status: 'held', hold_id: held.hold_id });
+    expect(plain(textOf(await g.call('push', { hold_id: 'hold_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' })))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(textOf(await g.call('push', { ...PUSH, force: false, plan_handle: plan }))).toBe('pushed');
+    expect(g.effects).toHaveLength(1);
+  });
+
+  it('the sweep runs every 60 s: a result past retention is deleted, a tombstone past its end is removed, an expired pending hold becomes expired and emits hold.expired', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+    const g = gateFixture();
+    const plan = await g.plan({ expires_in_seconds: 600 });
+    const pending = (JSON.parse(textOf(await g.call('push', { ...PUSH, plan_handle: plan }))) as Record<string, string>).hold_id!;
+    const done = (JSON.parse(textOf(await g.call('push', { ...PUSH, branch: 'done', plan_handle: plan }))) as Record<string, string>).hold_id!;
+    // Make the second hold a completed one with a stored result (18-11's run does this for real).
+    const key = holdKeyOf(g.content, done);
+    const read = (await g.memory.get<CallHoldRecord>(key))!;
+    const t0 = Date.now();
+    await g.memory.commit({
+      expect: { [key]: read.version },
+      put: {
+        [key]: { ...read.value, status: 'completed', finishedAt: t0, resultUntil: t0 + 120_000, tombstoneUntil: t0 + 300_000 },
+        [resultKeyOf(key)]: { sealed: 'aes256gcm:test:AAAA', truncated: false, bytes: 1 },
+      },
+    });
+
+    await g.tick();
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 1, results: 0, tombstones: 0, expired: 0, errors: 0 });
+    await g.tick();
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 2, results: 1 });
+    expect(await g.memory.get(resultKeyOf(key))).toBeUndefined();
+    for (let i = 0; i < 3; i += 1) await g.tick();
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 5, tombstones: 1 });
+    expect(await g.memory.get(key)).toBeUndefined();
+
+    expect((await g.memory.get<CallHoldRecord>(holdKeyOf(g.content, pending)))!.value.status).toBe('pending');
+    for (let i = 0; i < 5; i += 1) await g.tick();
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 10, expired: 1, skipped: 0, errors: 0 });
+    expect((await g.memory.get<CallHoldRecord>(holdKeyOf(g.content, pending)))!.value.status).toBe('expired');
+    const events = (await g.records('outbox/')) as HoldEvent[];
+    expect(events.filter((e) => e.type === 'hold.expired')).toEqual([expect.objectContaining({ holdId: pending, status: 'expired', kind: 'call' })]);
+    expect(((await g.records('evidence/')) as EvidenceRecord[]).filter((e) => e.phase === 'expired')).toHaveLength(1);
+    // The check-back now reads expired.
+    expect((JSON.parse(textOf(await g.call('push', { hold_id: pending }))) as Record<string, string>).status).toBe('expired');
+  });
+
+  it('never two sweeps at once: a tick during a sweep is skipped; a failing sweep is counted and nothing is logged', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+    let release!: () => void;
+    let gateScan: Promise<void> | undefined = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let fail = false;
+    const g = gateFixture({
+      holdSweepMs: 1000,
+      wrap: (memory) => ({
+        durability: memory.durability,
+        sharing: memory.sharing,
+        open: () => memory.open(),
+        get: (k, o) => memory.get(k, o),
+        commit: (b, o) => memory.commit(b, o),
+        close: () => memory.close(),
+        async *scan(prefix, o) {
+          if (gateScan !== undefined) await gateScan;
+          if (fail) throw new Error('scan failed');
+          yield* memory.scan(prefix, o);
+        },
+      }),
+    });
+    const logged = [vi.spyOn(console, 'error'), vi.spyOn(console, 'warn'), vi.spyOn(console, 'log')];
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 0, skipped: 0 });
+    await g.tick(1000);
+    await g.tick(1000);
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 0, skipped: 2 });
+    gateScan = undefined;
+    release();
+    for (let i = 0; i < 10_000 && g.gate.holdMetrics().sweeps === 0; i += 1) await Promise.resolve();
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 1, skipped: 2, errors: 0 });
+    fail = true;
+    await g.tick(1000);
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 2, errors: 1 });
+    for (const spy of logged) expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('destroy() clears the timer; with no rulebook, or holdSweepMs 0, no timer starts', () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+    const g = gateFixture();
+    expect(g.timersStarted).toBe(1);
+    const count = vi.getTimerCount();
+    g.gate.destroy();
+    expect(vi.getTimerCount()).toBe(count - 1);
+    g.gate.destroy();
+    expect(gateFixture({ rulebook: false }).timersStarted).toBe(0);
+    expect(gateFixture({ holdSweepMs: 0 }).timersStarted).toBe(0);
   });
 });
