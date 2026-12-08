@@ -138,7 +138,8 @@ rulebook: {
       needsPlan: true, effect: 'send email',
       measure: { arg: '/to', of: 'length', unit: 'recipients' },          // counted by the gate
       target: { arg: '/to', each: true, canonicalise: ['trim', 'nfkc', 'casefold'],
-                capture: '[a-z0-9._%+-]*@([a-z0-9.-]+)', pattern: '^[a-z0-9.-]{1,253}$' },   // target = recipient domain (whole-value capture, R1-A-4)
+                capture: '[a-z0-9._%+-]*@([a-z0-9.-]+)', pattern: '^[a-z0-9.-]{1,253}$',
+                onVariant: 'forward' },   // target = recipient domain (whole-value capture, R1-A-4); `Bob@Example.com` is sent as `bob@example.com` (D-18-38)
       hold: { approvalThreshold: 50, when: [{ id: 'email.external', arg: '/to', op: 'notMatches', value: '@example\\.com$' }],
               approverRole: 'comms-lead' },
       denyIf: [{ id: 'email.too_many', arg: '/to', of: 'length', op: 'gt', value: 500 }],
