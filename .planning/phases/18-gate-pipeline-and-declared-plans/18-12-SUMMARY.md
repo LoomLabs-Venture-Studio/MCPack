@@ -14,7 +14,12 @@ Branch `feature/18-12-dead-letters`, from `feat/18-gate-pipeline` at 4fc0518. No
 |---|---|
 | defc23b | `feat(18-12): dead letters: settle, re-dispatch, the override role, ProofVerifier` |
 | 7c9c7aa | `test(18-12): dead letters RD-1 to RD-16 and the carry items` |
-| (this) | `docs(18-12): summary` |
+| 23f0d14 | `docs(18-12): summary` |
+| 9999f0d | `merge(18-12): feat/18-gate-pipeline (18-14 hold events) into the dead-letter branch` (review round 1) |
+| 7e8df0e | `fix(18-12): an override role must not be the tool's dead-letter role` (review round 1) |
+| a115767 | `fix(18-12): dead-letter events reach the override role too` (review round 1) |
+| 4792768 | `test(18-12): review round 1: the override role's startup check and deadLetterRolesOf` |
+| (this) | `docs(18-12): review round 1 in the summary` |
 
 One `feat` commit: the carry items share hunks of `run.ts` and `hold-store.ts` with the dead-letter wiring. Checked out alone, `defc23b` typechecks (source and tests) and passes the suite (57 files, 2,720 tests).
 
@@ -264,9 +269,8 @@ It goes only with the record, when the tombstone is deleted. The dead-letter vie
     - a `TypeError` is 400;
     - the refusals take ADR-004 decision 10's HTTP statuses;
     - "kept changing" and store errors are 503.
-- **`rulebook/validate.ts`.** Refuse an `overrideRole` equal to the tool's dead-letter role or to any approver role (Deviations, item 2). This needs the board if it counts as a rulebook change.
-- **18-14 follow-up.** Whether the override role is added to a dead letter's event audience (Deviations, item 2).
-- **Merging with `feat/18-gate-pipeline`.** The base has moved to 92de9d9 (18-14 merged). `git merge-tree` shows one conflict, in `src/index.ts`: both plans added an export block after the 18-11 approvals block. Keep both blocks.
+- **18-13, hold events.** Wire the delivery duty with `deadLetterRoles: (tool) => deadLetterRolesOf(rulebook, tool)` (review round 1).
+- **Board (raised by the CTO).** Whether an override role may also be an approver role or another tool's dead-letter role. Review round 1 enforces only the narrow form: not the tool's own dead-letter role.
 - **Phase 19.**
   - RD-7 across two copies.
   - RD-8 across restarts and `kill -9`.
@@ -290,3 +294,46 @@ It goes only with the record, when the tombstone is deleted. The dead-letter vie
   - G0′ − B1′ HL: 0.124 ms and −0.732 ms.
   - 18-11's quick run was 0.23 / 22.446 and 0.044 / −1.427 ms. This plan adds nothing to an ordinary call's path.
 - The privacy grep over the changed files and the commit messages prints nothing. There are no absolute local paths.
+
+## Review round 1 (CTO review)
+
+The deviations and the override role's reach were accepted. 18-13 takes the `serve.ts` items: the queue on the handle, the public proof-verifier config, and the approver API's 400, refusal and 503 mapping.
+
+### What changed
+
+1. **The base merged in** (9999f0d). `feat/18-gate-pipeline` at 92de9d9, with 18-14, merged with a normal merge commit (no rebase).
+   - The one conflict, in `src/index.ts`, is resolved by keeping both export blocks: 18-12's dead-letter types, then 18-14's hold-event exports.
+   - Before the merge commit, the merged tree typechecked and `hold-events`, `dead-letter` and `holds` passed together (88 tests).
+2. **A dedicated override role** (7e8df0e; ADR-003 board decision 15). `src/rulebook/validate.ts` refuses, at startup, a tool whose `deadLetter.overrideRole` equals its own `deadLetter.role`, in the existing validation style:
+   - the message: `MCPack: config.rulebook.tools["<tool>"].deadLetter.overrideRole is "<role>", the same role as deadLetter.role; overrides need a dedicated role (ADR-003 decision 15).`
+   - No other rulebook change. The broader rule (no approver role, and no other tool's dead-letter role) is the board's question.
+3. **Dead-letter events reach the override role** (a115767). 18-14's `HoldEventDeliveryOptions.deadLetterRole?: (tool) => string | undefined` is now `deadLetterRoles?: (tool) => readonly string[]`. Every role it returns joins a dead letter's audience.
+   - `deadLetterRolesOf(rulebook, tool)` (new export in `src/approvals/dead-letter.ts`) gives those roles: the dead-letter role, plus the override role when set, and none without `deadLetter`. The dead-letter actions use the same function, so who may act and who hears the events stay one definition.
+   - The module doc is updated. Nothing calls the option yet (18-13 wires it).
+   - 18-14's test moves to the new option, in this commit, since the old name no longer compiles.
+
+### Tests
+
+- **`test/rulebook.test.ts`, new.** `RB-7: an override role that is the tool's own dead-letter role is refused, naming the tool path (ADR-003 decision 15: a dedicated override role); a distinct one loads`.
+- **`test/hold-events.test.ts`, changed.** The dead-letter audience test now also has an override-role subscriber, which gets exactly the dead-letter role's events: `hold_1`'s `hold.uncertain` and `hold.completed`, then `hold_3`'s events once it is a dead letter. Its title names both roles.
+- **`test/dead-letter.test.ts`, new.** `deadLetterRolesOf`: both roles, one, or none (no `deadLetter`, an unknown tool, no rulebook).
+- Each of 7e8df0e and a115767, checked out alone, typechecks (source and tests) and passes the suite (59 files, 2,774 tests).
+
+### Gates (Node 22.23.3, head 4792768)
+
+- `npm run typecheck`, `npm run typecheck:test` and `npm run build` pass. `cmp README.md docs/docs.md` reports no difference.
+- `npm run test:coverage`: 59 files, 2,776 tests pass.
+  - Statements 99.81% (6,449 / 6,461), branches 98.69% (4,904 / 4,969), functions 99.61%, lines 99.98%.
+  - The same 12 uncovered statements as before, all in files this plan doesn't touch.
+- `npm --prefix packages/mcpack-oidc run test:coverage`: 416 tests, 100% statements (unchanged).
+- The verify loop, with every ID from RD-1 to RD-16 plus EV-1 and EV-2, passes.
+- `npx tsx test/harness/ph2-timing.ts` exits 0 (PASS).
+- `npx tsx test/harness/latency-v2.ts --gated --quick`, two runs, both exit 0. Quick runs are not judged.
+
+  | Run | Gp′ − B1′ HL, N=1 | N=32 | G0′ − B1′ HL, N=1 | N=32 |
+  |---|---|---|---|---|
+  | 1 | 0.538 ms | 23.005 ms | 0.28 ms | −0.981 ms |
+  | 2 | 0.349 ms | 22.257 ms | 0.141 ms | −0.249 ms |
+
+  Nothing in this round is on a call's path (a startup check and the event audience).
+- The privacy grep over the changed files and every commit message prints nothing. There are no absolute local paths.
