@@ -15,7 +15,7 @@
  *
  * @since v2.0 (Phase 18)
  */
-import type { CommitBatch, Digest, EvidenceRecord, HoldEvent } from './store.js';
+import type { CommitBatch, Digest, EvidenceRecord, HoldEvent, StateStore } from './store.js';
 
 /** Key prefixes of evidence records and outbox entries. */
 export const EVIDENCE_PREFIX = 'evidence/';
@@ -80,4 +80,44 @@ export function withRecords(
   for (const record of records.evidence ?? []) add(evidenceKey(record), record);
   for (const event of records.events ?? []) add(outboxKey(event), event);
   return batch.notAfter === undefined ? { expect, put } : { expect, put, notAfter: batch.notAfter };
+}
+
+/**
+ * Proxy mode (18-18): `store`, except that every evidence record a batch
+ * writes whose `tool` the upstream serves gets `upstream`, that upstream's
+ * configured ID. Records about no upstream tool (a plan's `declare_intent`,
+ * a hashed over-long name) are written unchanged, and so is everything else.
+ *
+ * Every module that writes evidence commits through the gate's one store, so
+ * this is the one place the field is added; the builders stay as they are.
+ * The returned store keeps the original's gate clock (the gate reads it for
+ * `notAfter`).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function withUpstreamEvidence(store: StateStore, upstreamOf: (tool: string) => string | undefined): StateStore {
+  const stamp = (batch: CommitBatch): CommitBatch => {
+    let put: Record<string, unknown> | undefined;
+    for (const key of Object.keys(batch.put)) {
+      if (!key.startsWith(EVIDENCE_PREFIX)) continue;
+      const record = batch.put[key] as Partial<EvidenceRecord> | null;
+      if (typeof record?.tool !== 'string') continue;
+      const upstream = upstreamOf(record.tool);
+      if (upstream === undefined) continue;
+      put ??= { ...batch.put };
+      put[key] = Object.freeze({ ...record, upstream });
+    }
+    return put === undefined ? batch : { ...batch, put };
+  };
+  const stamped: StateStore = {
+    durability: store.durability,
+    sharing: store.sharing,
+    open: () => store.open(),
+    get: (key, opts) => store.get(key, opts),
+    commit: (batch, opts) => store.commit(stamp(batch), opts),
+    scan: (prefix, opts) => store.scan(prefix, opts),
+    close: () => store.close(),
+  };
+  const clock: unknown = (store as { readonly clock?: unknown }).clock;
+  return clock === undefined ? stamped : Object.assign(stamped, { clock });
 }

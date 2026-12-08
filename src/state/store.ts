@@ -145,6 +145,8 @@ export interface EvidenceRecord {
   readonly holdId: string | null;
   readonly policyHash: Digest;
   readonly engine?: { readonly name: string; readonly version: string };
+  /** Proxy mode only (18-18; D-18-09): the configured ID of the upstream that serves `tool`. Absent in build and wrap mode, and on records about no upstream tool (a plan's `declare_intent`). Added when the record is committed. */
+  readonly upstream?: string;
   /** The facts the deployment's evidence profile discloses (ADR-004 decision 7): null under 'minimal'; the rulebook's declared facts under 'facts' and 'raw', for example the amount and the limit it was checked against. */
   readonly facts: Facts | null;
   /** For 'gap' records: a lower bound on unrecorded decisions (D9). */
