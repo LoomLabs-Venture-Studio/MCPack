@@ -13,7 +13,6 @@ Items for later plans and phases, collected from reviews and engineer reports. A
 - dispatchReserved: a dispatch that throws synchronously leaves the abort listener on the caller's signal (once-listener, GC'd with the signal). Nit.
 - Memory store sweep scans and sorts every key each 60 s; long-lived processes on the memory store stall. Phase 19 file store / compaction.
 - Upgrade note: tools without a rule get arguments in the order sent (P1-5).
-- 18-17: `requestState` callers pass the gate clock (R1-B-7).
 - 18-21: tighten 18-19's verify grep (18-19 deviation 5); the 2.0 upgrade notes list every item above marked "upgrade note".
 - Board, later (from 18-11): ADR-003 §5.2 rule 4 lets the rulebook allow self-approval for a role. 18-11 implements it only as an internal, default-off gate option (`selfApprovalRoles`); the signed-off rulebook has no field. Exposing it loosens security: board decision first.
 - Phase 19: plan records (`plan/`) are never deleted (since 18-08); compaction must cover them. Plan holds are swept since 18-11 review round 1.
@@ -24,7 +23,8 @@ Items for later plans and phases, collected from reviews and engineer reports. A
 - Phase 19 (from 18-12): RD-10's restart, `kill -9`, compaction and key-switch forms and the two-copy forms of RD-*; `deadLetters()` scans every `hold/` key per page.
 - 18-21 docs (from 18-13, 18-15): `docs/approvals.md` (18-15) covers the approver API, config, HoldView, dead letters, hold events and connectors; 18-21 adds the README/`docs/docs.md` summary and links, and the 2.0 upgrade notes.
 - Later option (from 18-13): direct TLS on the approver listener (ADR-004 allows "directly or through a proxy"; Phase 18 ships proxy-only).
-- Hygiene (CTO, 18-13 review): raw invisible characters in tracked test sources (`test/holds.test.ts` has a raw U+202E; `test/http-edge.test.ts` and `test/ingress.test.ts` have raw U+FEFF): replace with `\u` escapes and add a CI guard that fails on raw BiDi/zero-width/BOM characters in `src/`, `test/`, `examples/`, `docs/` (Trojan Source). Assign with the next wave.
 - Board, later (from 18-15): operator metrics are internal (`gate.holdMetrics()`, `planMetrics()`, `holdEventMetrics()`); a public `handle.metrics()` is an API decision for the board.
 - 18-21 (from 18-15): the board-visible list's item 4 (new public exports) must list every addition from 18-11 to 18-18 summaries (e.g. `ApprovalQueue`, `HoldView`, dead-letter types, `verifyHoldWebhook`, `createApproverClient`, `runApprovalConnector`, `ApprovalConnector`, `ApproverClientError`), and item 6 (outbound webhooks) is switched on by `config.holdEvents.webhooks`.
 - Nit (from 18-15): 18-14's internal `webhookSubscriber` default name still includes the URL path; serve passes an origin-only default. Align when next touched.
+- Phase 20 (from 18-17): MRTR's 2025-stdio guard reads the SDK's deprecated `Server.getNegotiatedProtocolVersion()` (public in 2.4; MR-4 fails if it goes). Record the negotiated version in MCPack's own transports instead.
+- 18-21 upgrade notes / docs (from 18-17): `config.holdPrompt: 'none' | 'mrtr'` (default `'none'`); the MRTR form (one optional `continue` boolean, default true); a retry is a check-back and never approves; its state lasts as long as the hold (≤ 24 h); after the hold expires, the retry answers unknown hold while an explicit `hold_id` check-back says `expired` until cleanup. CI now runs `npm run check:invisible`.
