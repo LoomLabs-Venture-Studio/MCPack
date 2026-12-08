@@ -158,7 +158,25 @@ export function groupCount(source: string): number {
  *
  * @since v2.0 (Phase 18)
  */
-export type TargetRefusal = 'missing' | 'not_scalar' | 'not_array' | 'empty' | 'no_capture' | 'pattern' | 'parts' | 'too_long';
+export type TargetRefusal =
+  | 'missing'
+  | 'not_scalar'
+  | 'not_array'
+  | 'empty'
+  | 'too_many'
+  | 'no_capture'
+  | 'pattern'
+  | 'parts'
+  | 'too_long';
+
+/**
+ * Most elements of an `each` target (R1-A-5): every element is canonicalised
+ * and pattern-checked at stage 5, then keyed and read once per window, so a
+ * larger array is refused at stage 5 before any of that.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const MAX_TARGET_ELEMENTS = 256;
 
 /**
  * A canonical target: one key per target (one per element for `each`). A
@@ -203,7 +221,8 @@ function canonicalPart(
  * argument's value for a single target (an array for `each`), or the list of
  * part values for a composite target (as a plan's `targets` carry it). Steps
  * run in the fixed order, then capture, then the pattern must match in full.
- * An `each` value must be a non-empty array (R1-A-13).
+ * An `each` value must be a non-empty array (R1-A-13) of at most
+ * {@link MAX_TARGET_ELEMENTS} elements (R1-A-5).
  *
  * @since v2.0 (Phase 18)
  */
@@ -226,6 +245,7 @@ export function canonicaliseTarget(target: NormalisedTarget, value: unknown): Ta
     if (!Array.isArray(value)) return { ok: false, reason: 'not_array' };
     // An empty array names no target, so it could pass a plan that names targets (R1-A-13).
     if (value.length === 0) return { ok: false, reason: 'empty' };
+    if (value.length > MAX_TARGET_ELEMENTS) return { ok: false, reason: 'too_many' };
     values = value;
   }
   const keys: string[] = [];

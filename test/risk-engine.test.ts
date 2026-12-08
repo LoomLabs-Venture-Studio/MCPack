@@ -299,6 +299,14 @@ describe('rule engine', () => {
     expect(given.outcome).toBe('allow');
   });
 
+  it('R1-A-5: the threshold reads the largest window usage without spreading the target list', () => {
+    const target = Array.from({ length: 200_000 }, (_, i) => ({ hash: `hmac-sha256:k:${i}` as KeyedDigest, usedInWindow: i === 123_456 ? 999 : 0 }));
+    const d = engine.evaluateCall(call('delete_rows', { table: 'users', limit: 2, where: 'x' }, { target }), new AbortController().signal) as Decision;
+    expect(d).toMatchObject({ outcome: 'hold', rulesFired: [{ id: 'hold.threshold', severity: 'medium' }] });
+    const low = engine.evaluateCall(call('delete_rows', { table: 'users', limit: 1, where: 'x' }, { target }), new AbortController().signal) as Decision;
+    expect(low.outcome).toBe('allow');
+  });
+
   it('R1-A-2: conditions fail closed — null is absent, a wrong type matches, an empty array matches (D-18-40)', () => {
     const c = (op: NormalisedCondition['op'], value?: NormalisedCondition['value'], of: NormalisedCondition['of'] = 'value'): NormalisedCondition =>
       ({ id: 'c', arg: '/x', of, op, value, canonicalise: [] }) as NormalisedCondition;

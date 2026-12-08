@@ -333,7 +333,6 @@ const EACH_RULEBOOK: Rulebook = {
     send: {
       needsPlan: true, effect: 'send', measure: { arg: '/to', of: 'length', unit: 'recipients' },
       target: { arg: '/to', each: true, canonicalise: [], pattern: '^[a-z]+$' },
-      hold: { approvalThreshold: 1_000_000, approverRole: 'lead' },
     },
   },
   planApproverRole: 'lead',
@@ -391,6 +390,36 @@ describe('review round 1 (R1-A): stages', () => {
     const spaces = await f.call(PERSON, 'delete_rows', { table: 'users', limit: 5, where: `${' '.repeat(40_000)}x`, plan_handle: handle });
     expect(spaces).toMatchObject({ stage: 8, outcome: 'hold', rulesFired: ['rows.empty_where'] });
     expect(f.upstream.effects).toEqual([]);
+  });
+
+  it('R1-A-5: an each target of more than 256 elements is refused at stage 5, before any plan check or usage read (review PoC)', async () => {
+    const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
+    // The review's call: 200,000 unique elements and no plan took ~1.3 s of event-loop time before PLAN_REQUIRED.
+    const huge = Array.from({ length: 200_000 }, (_, i) => i.toString(26).replace(/[0-9]/g, (d) => 'qrstuvwxyz'[Number(d)]!));
+    expect(await f.call(PERSON, 'send', { to: huge })).toMatchObject({ stage: 5, outcome: 'deny', rulesFired: ['target.too_many'] });
+    const handle = (await f.declare(PERSON, { goal: 'g', tools: ['send'] })).plan_handle as string;
+    const names = (n: number): string[] => Array.from({ length: n }, (_, i) => 'a'.repeat(1 + (i % 7)) + String.fromCharCode(97 + Math.floor(i / 7) % 26).repeat(1 + Math.floor(i / 182)));
+    expect(await f.call(PERSON, 'send', { to: names(257), plan_handle: handle })).toMatchObject({ stage: 5, rulesFired: ['target.too_many'] });
+    expect(await f.call(PERSON, 'send', { to: names(256), plan_handle: handle })).toMatchObject({ stage: 9, outcome: 'allow' });
+    expect(f.upstream.effects).toHaveLength(1);
+  });
+
+  it('R1-A-5: usage is read only after the plan check passes; a target pattern is still refused at stage 5', async () => {
+    const usage = vi.fn(async () => ({ ok: true as const, view: {}, snapshot: undefined, capsHaveRoom: true }));
+    const { call } = build({ hooks: { usage } });
+    expect(await call('delete_rows', { table: 'users', limit: 1 })).toMatchObject({ stage: 6, rulesFired: ['plan.required'] });
+    expect(await call('delete_rows', { table: 'users', limit: 1, plan_handle: 'pln_other' })).toMatchObject({ stage: 6 });
+    expect(usage).not.toHaveBeenCalled();
+    expect(await call('delete_rows', { table: 'users', limit: 1, where: 'x', plan_handle: 'pln_live' })).toMatchObject({ stage: 9 });
+    expect(usage).toHaveBeenCalledTimes(1);
+    // A usage hook that refuses a target still answers with the generic refusal.
+    const refusing = build({ hooks: { usage: async () => ({ ok: false as const, rule: 'target.pattern' }) } });
+    expect(await refusing.call('delete_rows', { table: 'users', limit: 1, where: 'x', plan_handle: 'pln_live' })).toMatchObject({
+      stage: 5, outcome: 'deny', rulesFired: ['target.pattern'],
+    });
+    // With the real quotas, a target outside its pattern is refused at stage 5 without a plan.
+    const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
+    expect(await f.call(PERSON, 'send', { to: ['Ops'] })).toMatchObject({ stage: 5, rulesFired: ['target.pattern'] });
   });
 
   it('R1-A-13: an empty each-target array is refused at stage 5, so it cannot pass a plan that names targets (review B PoC)', async () => {
