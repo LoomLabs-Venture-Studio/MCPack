@@ -10,7 +10,8 @@ import type { StrictSchema } from '../src/canonical.js';
 import type { Principal } from '../src/contracts.js';
 import { encodeRequestState } from '../src/crypto/request-state.js';
 import { createHoldAdmission } from '../src/holds/admit.js';
-import { checkBackFromRequestState, createCheckBack, HOLD_TEXTS } from '../src/holds/check-back.js';
+import { createCheckBack, HOLD_TEXTS } from '../src/holds/check-back.js';
+import { holdIdOfState } from '../src/holds/mrtr.js';
 import { createHoldStore } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, HoldStore } from '../src/holds/hold-store.js';
 import { GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS } from '../src/pipeline/refusals.js';
@@ -241,14 +242,16 @@ describe('check-back (stage 3)', () => {
     const ring = testRing();
     const state = encodeRequestState(ring, id, ALICE, { now: f.now() });
     const input = { decisionId: 'dec_AAAAAAAAAAAAAAAAAAAAAA', role: 'agent', tool: 'push' };
-    const own = await checkBackFromRequestState(f.checkBack, ring, state, { ...input, principal: ALICE }, { now: f.now() });
-    expect(body(own)).toMatchObject({ status: 'held', hold_id: id });
-    const foreign = await checkBackFromRequestState(f.checkBack, ring, encodeRequestState(ring, id, BOB, { now: f.now() }), { ...input, principal: ALICE }, { now: f.now() });
+    // As the gate does it (18-17): the state decoded on the gate clock, then the check-back with that hold ID.
+    const viaState = (s: string, principal: typeof ALICE) =>
+      f.checkBack({ ...input, principal, holdId: holdIdOfState(ring, s, principal, f.now()) });
+    expect(body(await viaState(state, ALICE))).toMatchObject({ status: 'held', hold_id: id });
+    const foreign = await viaState(encodeRequestState(ring, id, BOB, { now: f.now() }), ALICE);
     expect(plain(textOf(foreign))).toBe(GENERIC_REFUSAL_TEXT);
-    const stolen = await checkBackFromRequestState(f.checkBack, ring, state, { ...input, principal: BOB }, { now: f.now() });
+    const stolen = await viaState(state, BOB);
     expect(plain(textOf(stolen))).toBe(GENERIC_REFUSAL_TEXT);
     const tampered = `${state.slice(0, -2)}AA`;
-    expect(plain(textOf(await checkBackFromRequestState(f.checkBack, ring, tampered, { ...input, principal: ALICE })))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(plain(textOf(await viaState(tampered, ALICE)))).toBe(GENERIC_REFUSAL_TEXT);
     expect(f.upstream.received).toHaveLength(0);
   });
 

@@ -243,7 +243,7 @@ describe('decodeUtf8Strict', () => {
 
   it('keeps a leading byte-order mark instead of silently dropping it', () => {
     const withBom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{}')]);
-    expect(decodeUtf8Strict(withBom)).toBe('﻿{}');
+    expect(decodeUtf8Strict(withBom)).toBe('\uFEFF{}');
   });
 });
 

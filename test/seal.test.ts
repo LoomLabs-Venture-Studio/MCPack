@@ -201,39 +201,42 @@ describe('digests', () => {
 describe('requestState codec', () => {
   const alice = { budgetKey: '["iss","t","alice","c"]' };
   const bob = { budgetKey: '["iss","t","bob","c"]' };
+  /** A gate-clock reading: every encode and decode takes one (R1-B-7). */
+  const NOW = Date.UTC(2030, 0, 2);
+  const at = { now: NOW };
 
   it('round-trips and carries only the hold_id', () => {
     const r = ring();
-    const s = encodeRequestState(r, 'hold_1', alice);
+    const s = encodeRequestState(r, 'hold_1', alice, at);
     expect(s).toMatch(/^rs1\.k1\./);
     expect(s).not.toContain('alice');
     const payload = JSON.parse(Buffer.from(s.split('.')[2] as string, 'base64url').toString());
     expect(Object.keys(payload).sort()).toEqual(['exp', 'hold_id']);
-    expect(decodeRequestState(r, s, alice)).toBe('hold_1');
+    expect(decodeRequestState(r, s, alice, at)).toBe('hold_1');
   });
 
   it('AV-1: a tampered requestState is refused', () => {
     const r = ring();
-    const s = encodeRequestState(r, 'hold_1', alice);
+    const s = encodeRequestState(r, 'hold_1', alice, at);
     const [p, id, payload, tag] = s.split('.') as [string, string, string, string];
-    const forged = Buffer.from(JSON.stringify({ hold_id: 'hold_2', exp: Date.now() + 1e6 })).toString('base64url');
-    expect(decodeRequestState(r, `${p}.${id}.${forged}.${tag}`, alice)).toBeUndefined();
-    expect(decodeRequestState(r, `${p}.${id}.${payload}.${tag.slice(0, -4)}AAAA`, alice)).toBeUndefined();
-    expect(decodeRequestState(r, `${p}.${id}.${payload}.AA`, alice)).toBeUndefined();
-    for (const junk of [undefined, 42, '', 'rs1..x.y', s + '.extra']) expect(decodeRequestState(r, junk, alice)).toBeUndefined();
+    const forged = Buffer.from(JSON.stringify({ hold_id: 'hold_2', exp: NOW + 1e6 })).toString('base64url');
+    expect(decodeRequestState(r, `${p}.${id}.${forged}.${tag}`, alice, at)).toBeUndefined();
+    expect(decodeRequestState(r, `${p}.${id}.${payload}.${tag.slice(0, -4)}AAAA`, alice, at)).toBeUndefined();
+    expect(decodeRequestState(r, `${p}.${id}.${payload}.AA`, alice, at)).toBeUndefined();
+    for (const junk of [undefined, 42, '', 'rs1..x.y', s + '.extra']) expect(decodeRequestState(r, junk, alice, at)).toBeUndefined();
   });
 
   it('AV-2: a requestState replayed by another principal is refused', () => {
     const r = ring();
-    expect(decodeRequestState(r, encodeRequestState(r, 'hold_1', alice), bob)).toBeUndefined();
+    expect(decodeRequestState(r, encodeRequestState(r, 'hold_1', alice, at), bob, at)).toBeUndefined();
   });
 
   it('AV-3: a requestState under a wrong or unknown key is refused; a retired key still decodes', () => {
     const old = k('rs-old');
-    const s = encodeRequestState(ring(old), 'hold_1', alice);
-    expect(decodeRequestState(ring(k('rs-old')), s, alice)).toBeUndefined(); // same ID, other bytes
-    expect(decodeRequestState(ring(k('rs-new')), s, alice)).toBeUndefined(); // unknown ID
-    expect(decodeRequestState(ring(k('rs-new'), [old]), s, alice)).toBe('hold_1');
+    const s = encodeRequestState(ring(old), 'hold_1', alice, at);
+    expect(decodeRequestState(ring(k('rs-old')), s, alice, at)).toBeUndefined(); // same ID, other bytes
+    expect(decodeRequestState(ring(k('rs-new')), s, alice, at)).toBeUndefined(); // unknown ID
+    expect(decodeRequestState(ring(k('rs-new'), [old]), s, alice, at)).toBe('hold_1');
   });
 
   it('expires after its lifetime', () => {
@@ -243,6 +246,35 @@ describe('requestState codec', () => {
     expect(decodeRequestState(r, s, alice, { now: 1000 + REQUEST_STATE_TTL_MS })).toBeUndefined();
     const short = encodeRequestState(r, 'hold_1', alice, { now: 0, ttlMs: 5 });
     expect(decodeRequestState(r, short, alice, { now: 5 })).toBeUndefined();
+  });
+
+  it('an explicit expiry (18-17): decodes until exactly expiresAt, whatever the default lifetime', () => {
+    const r = ring();
+    const day = 24 * 3600 * 1000;
+    const s = encodeRequestState(r, 'hold_1', alice, { now: NOW, expiresAt: NOW + day });
+    expect(JSON.parse(Buffer.from(s.split('.')[2] as string, 'base64url').toString()).exp).toBe(NOW + day);
+    expect(decodeRequestState(r, s, alice, { now: NOW + REQUEST_STATE_TTL_MS })).toBe('hold_1');
+    expect(decodeRequestState(r, s, alice, { now: NOW + day - 1 })).toBe('hold_1');
+    expect(decodeRequestState(r, s, alice, { now: NOW + day })).toBeUndefined();
+    // An expiry at or before now gives a state that never decodes.
+    expect(decodeRequestState(r, encodeRequestState(r, 'hold_1', alice, { now: NOW, expiresAt: NOW }), alice, at)).toBeUndefined();
+  });
+
+  it('R1-B-7: the clock is required on both sides (compile-time pins; never called)', () => {
+    const r = ring();
+    const pins = [
+      // @ts-expect-error now is required: no wall-clock default (R1-B-7)
+      () => encodeRequestState(r, 'hold_1', alice),
+      // @ts-expect-error now is required with an explicit expiry too
+      () => encodeRequestState(r, 'hold_1', alice, { expiresAt: NOW }),
+      // @ts-expect-error a lifetime and an explicit expiry together are refused
+      () => encodeRequestState(r, 'hold_1', alice, { now: NOW, ttlMs: 5, expiresAt: NOW }),
+      // @ts-expect-error now is required to decode
+      () => decodeRequestState(r, 'rs1.k1.x.y', alice),
+      // @ts-expect-error now is required to decode
+      () => decodeRequestState(r, 'rs1.k1.x.y', alice, {}),
+    ];
+    expect(pins).toHaveLength(5);
   });
 });
 

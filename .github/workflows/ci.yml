@@ -40,6 +40,12 @@ jobs:
       - name: Check docs/docs.md matches README.md
         run: cmp README.md docs/docs.md
 
+      # Trojan Source guard: no raw BiDi control, zero-width or format
+      # character, or BOM, in tracked src/, test/, examples/, docs/, scripts/
+      # and packages/*/{src,test}. Write them as \u escapes. Node only.
+      - name: Check sources for raw invisible characters
+        run: npm run check:invisible
+
       - name: Install
         run: npm ci
 

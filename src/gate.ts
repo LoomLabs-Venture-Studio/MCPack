@@ -24,6 +24,8 @@ import { createPlanStore } from './plans/plan-store.js';
 import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
+import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPromptState } from './holds/mrtr.js';
+import type { HoldPromptCall } from './holds/mrtr.js';
 import { createApprovalQueue } from './approvals/queue.js';
 import type { ApprovalQueue } from './approvals/queue.js';
 import type { ProofVerifier } from './approvals/dead-letter.js';
@@ -257,6 +259,15 @@ export interface GateOptions {
    * a getter answering undefined: no duty.
    */
   readonly holdEventStatus?: (() => HoldEventDeliveryStatus | undefined) | undefined;
+  /**
+   * `config.holdPrompt` (18-17; D-18-02): `'none'` (default) always answers a
+   * hold with `HeldResult`; `'mrtr'` prompts a client that can show it
+   * (`src/holds/mrtr.ts`) and runs a retry carrying the prompt's
+   * `requestState` as the check-back.
+   */
+  readonly holdPrompt?: 'none' | 'mrtr' | undefined;
+  /** The `requestState` key ring (18-17), read on every use like `contentKey`. Undefined: a random per-process key. */
+  readonly requestStateKey?: (() => LoadedKeyRing | undefined) | undefined;
 }
 
 /**
@@ -286,6 +297,8 @@ export interface Gate {
        * `mcpack/operation-id` makes a retry reconcile (ADR-003 §5.9).
        */
       readonly meta?: Readonly<Record<string, unknown>>;
+      /** Internal (18-17): the wire request's MRTR material, only with `holdPrompt: 'mrtr'`. */
+      readonly prompt?: HoldPromptCall;
     },
   ): Promise<CallToolResult>;
   listTools(): ToolDefinition[];
@@ -401,6 +414,10 @@ export function createGate(opts: GateOptions): Gate {
   // Holds and the check-back are live by default (18-10).
   let fallbackRequestRing: LoadedKeyRing | undefined;
   const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
+  // The MRTR hold prompt (18-17): off unless 'mrtr'; its requestState key, like the others.
+  const promptHolds = opts.holdPrompt === 'mrtr';
+  let fallbackStateRing: LoadedKeyRing | undefined;
+  const requestStateKey = (): LoadedKeyRing => opts.requestStateKey?.() ?? (fallbackStateRing ??= ephemeralRing());
   // A dead letter keeps its request for its tool's retention (ADR-003 §5.10; 18-12).
   const holdStore = createHoldStore({
     store,
@@ -595,6 +612,13 @@ export function createGate(opts: GateOptions): Gate {
   /**
    * The single call path for a direct call and for `call_tool`'s inner call:
    * stage 1's identity check, the name snapshot, then the pipeline.
+   *
+   * With the MRTR hold prompt (18-17), a request carrying a `requestState` is
+   * exactly the documented check-back, the tool with only `hold_id`, the hold
+   * ID decoded from the state on the gate clock (`''`, an unknown hold, when it
+   * names none); nothing else the request carries is read (MR-3). A fresh
+   * call held at stage 8 is recorded on `prompt`, with its hold's expiry, for
+   * the wire handler.
    */
   const callPath = async (
     principal: Principal | null | undefined,
@@ -602,21 +626,28 @@ export function createGate(opts: GateOptions): Gate {
     args: unknown,
     signal: AbortSignal,
     operationId?: string,
+    prompt?: HoldPromptCall,
   ): Promise<CallToolResult> => {
     const caller = isUsablePrincipal(principal) ? principal : undefined;
     const role = caller === undefined ? undefined : roleFor(caller);
     if (caller === undefined || RESERVED.has(name) || !toolNames.has(name)) return deny(name, role);
+    const retry = prompt !== undefined && prompt.requestState !== undefined;
     const outcome = await pipeline({
       decisionId: newDecisionId(),
       principal: caller,
       role,
       tool: name,
-      args,
+      args: retry ? { hold_id: holdIdOfState(requestStateKey(), prompt.requestState, caller, now()) } : args,
       signal,
       // Without MCPack's key, the pipeline uses the fresh decision ID.
       ...(operationId === undefined ? {} : { operationId }),
     });
-    return outcome.stage === 2 ? deny(name, role) : outcome.result;
+    if (outcome.stage === 2) return deny(name, role);
+    if (prompt !== undefined && !retry && outcome.stage === 8) {
+      const held = heldHoldOf(outcome.result);
+      if (held !== undefined) prompt.held = { ...held, principal: caller };
+    }
+    return outcome.result;
   };
 
   /** declare_intent, direct or through call_tool: the same path and the same answer. */
@@ -630,7 +661,7 @@ export function createGate(opts: GateOptions): Gate {
     name: string,
     args: unknown,
     signal: AbortSignal,
-    callOpts?: { readonly implicitHandle?: string; readonly meta?: Readonly<Record<string, unknown>> },
+    callOpts?: { readonly implicitHandle?: string; readonly meta?: Readonly<Record<string, unknown>>; readonly prompt?: HoldPromptCall },
   ): Promise<CallToolResult> => {
     const metaId = callOpts?.meta !== undefined && Object.hasOwn(callOpts.meta, OPERATION_META_KEY)
       ? callOpts.meta[OPERATION_META_KEY]
@@ -661,9 +692,9 @@ export function createGate(opts: GateOptions): Gate {
         innerArgs = { ...innerArgs };
         Reflect.deleteProperty(innerArgs, '__proto__');
       }
-      return callPath(principal, inner.name, innerArgs, signal, operationId);
+      return callPath(principal, inner.name, innerArgs, signal, operationId, callOpts?.prompt);
     }
-    return callPath(principal, name, args, signal, operationId);
+    return callPath(principal, name, args, signal, operationId, callOpts?.prompt);
   };
 
   const newServer = (principal: Principal | null | undefined, serverOpts?: { readonly implicitHandle?: string }): Server => {
@@ -681,12 +712,28 @@ export function createGate(opts: GateOptions): Gate {
     // without structuredContent (every denial, the shape error, the failure
     // text) pass unchanged. No user tool's outputSchema is ever advertised in
     // tools/list, so the advertised schema is undefined.
-    server.setRequestHandler('tools/call', async (request, ctx) =>
-      server.projectCallToolResult(
-        await callTool(principal, request.params.name, request.params.arguments, ctx.mcpReq.signal, { implicitHandle }),
-        undefined,
-      ),
-    );
+    //
+    // The MRTR hold prompt (18-17), only with holdPrompt 'mrtr': the request's
+    // requestState (raw: MCPack's codec verifies it, not an SDK verify hook,
+    // so a bad state gets the unknown-hold answer) goes to the call path; a
+    // fresh call held at stage 8 is answered with the prompt when this request
+    // can show it (MR-4), else with its HeldResult.
+    server.setRequestHandler('tools/call', async (request, ctx) => {
+      const prompt: HoldPromptCall | undefined = promptHolds ? { requestState: ctx.mcpReq.requestState() } : undefined;
+      const result = await callTool(
+        principal,
+        request.params.name,
+        request.params.arguments,
+        ctx.mcpReq.signal,
+        prompt === undefined ? { implicitHandle } : { implicitHandle, prompt },
+      );
+      const held = prompt?.held;
+      // getNegotiatedProtocolVersion is deprecated in SDK 2.4 but public and kept; the SDK's own seam reads the same value.
+      if (held !== undefined && canPromptHold(server.getNegotiatedProtocolVersion(), ctx.mcpReq.envelope)) {
+        return holdPromptResult(mintHoldPromptState(requestStateKey(), held.holdId, held.principal, now(), held.expiresAt));
+      }
+      return server.projectCallToolResult(result, undefined);
+    });
     return server;
   };
 

@@ -168,6 +168,7 @@ const CONFIG_KEYS = [
   'proofVerifiers',
   'developerApprover',
   'holdEvents',
+  'holdPrompt',
   'index',
   'session',
   'embeddings',
@@ -358,6 +359,7 @@ export function assemble(
   const proofVerifiers = readProofVerifiers(config.proofVerifiers, names, rulebook);
   const developer = readDeveloperApprover(config.developerApprover, roles, identity);
   const holdEvents = readHoldEvents(config.holdEvents, roles, config.keys !== undefined);
+  const holdPrompt = readHoldPrompt(config.holdPrompt);
 
   // Every refusal is above this line: the engine may call the embedding provider.
   const engine = new MCPackEngine(input.toolDefinitions, { ...config, roles });
@@ -370,7 +372,7 @@ export function assemble(
         ? staticRole
         : roleMapping(principal);
   // The content and request keys arrive with startAssembled; the gate reads them through this slot (18-08, 18-10).
-  const contentKeySlot: { ring?: LoadedKeyRing; request?: LoadedKeyRing } = {};
+  const contentKeySlot: KeySlot = {};
   // One store for the gate and the hold-event duty, which reads the outbox the gate writes (18-15).
   const store = input.store ?? createMemoryStateStore();
   const eventSlot: HoldEventSlot = { store, destroyed: false };
@@ -378,6 +380,9 @@ export function assemble(
     store,
     contentKey: () => contentKeySlot.ring,
     requestKey: () => contentKeySlot.request,
+    // The MRTR hold prompt and its requestState key (18-17).
+    holdPrompt,
+    requestStateKey: () => contentKeySlot.requestState,
     engine,
     roles,
     roleOf,
@@ -538,6 +543,13 @@ function readHoldEvents(value: unknown, roles: RoleConfig | undefined, keys: boo
   return Object.freeze({ webhooks: Object.freeze(webhooks), subscribers: Object.freeze(subscribers) });
 }
 
+/** `config.holdPrompt` (18-17): `'none'` (also when left out) or `'mrtr'`; anything else stops startup. */
+function readHoldPrompt(value: unknown): 'none' | 'mrtr' {
+  if (value === undefined || value === 'none') return 'none';
+  if (value === 'mrtr') return 'mrtr';
+  throw new Error(`MCPack: config.holdPrompt must be 'none' or 'mrtr', but it is ${describeValue(value)}.`);
+}
+
 /** `config.callerStatus`: a function, or undefined. */
 function readCallerStatus(value: unknown): CallerStatusCheck | undefined {
   if (value === undefined) return undefined;
@@ -646,8 +658,11 @@ function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined
   return configKeyProvider(keys as DeploymentKeysConfig);
 }
 
-/** Each assembled gate's content- and request-key slot, filled by {@link startAssembled}. */
-const CONTENT_KEY_SLOTS = new WeakMap<Gate, { ring?: LoadedKeyRing; request?: LoadedKeyRing }>();
+/** The key rings the gate reads after startup: content, request and requestState (18-17). */
+type KeySlot = { ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing };
+
+/** Each assembled gate's key slot, filled by {@link startAssembled}. */
+const CONTENT_KEY_SLOTS = new WeakMap<Gate, KeySlot>();
 
 /** The hold-event duty of one assembly: the gate's store, the duty once started, and whether the handle was destroyed. */
 interface HoldEventSlot {
@@ -715,6 +730,7 @@ export async function startAssembled(
   if (slot !== undefined) {
     slot.ring = keys.content;
     slot.request = keys.request;
+    slot.requestState = keys.requestState;
   }
   // Hold events start only now: webhooks sign with the webhook key and the duty reads under the content key.
   const events = HOLD_EVENT_SLOTS.get(assembled.gate);
