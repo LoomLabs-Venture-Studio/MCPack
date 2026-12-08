@@ -12,12 +12,12 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
-import { createGate } from '../src/gate.js';
+import { createGate, OPERATION_META_KEY } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { Principal } from '../src/contracts.js';
 import { open, sealAd, SealCounter, SealLimitError } from '../src/crypto/seal.js';
-import type { Decision } from '../src/engine/risk-engine.js';
+import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
 import { admitCallHold, createHoldAdmission, DEFAULT_HOLD_TTL_MS, heldText, holdFacts } from '../src/holds/admit.js';
 import { createCheckBack } from '../src/holds/check-back.js';
 import {
@@ -36,6 +36,7 @@ import type { CallHoldRecord, HoldStore, HoldStoreOptions, StoredRequest } from 
 import { EMPTY_DEPLOYMENT, EMPTY_USER, pruneDeployment } from '../src/plans/admission.js';
 import { personDigest, principalDigest } from '../src/plans/plan-store.js';
 import { GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
+import { OPERATION_RETENTION_MS } from '../src/pipeline/reserve.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { snapshotRoleConfig } from '../src/roles.js';
@@ -685,7 +686,9 @@ describe('holds through the gate, and the hold sweep', () => {
   });
 
   /** A real gate over a memory store with a rulebook (or none); fake timers must already be on. */
-  const gateFixture = (input: { rulebook?: boolean; holdSweepMs?: number; wrap?: (store: MemoryStateStore) => StateStore } = {}) => {
+  const gateFixture = (
+    input: { rulebook?: boolean; riskEngine?: RiskEngine; holdSweepMs?: number; wrap?: (store: MemoryStateStore) => StateStore } = {},
+  ) => {
     const effects: string[] = [];
     const { backend, toolDefinitions } = createBuildBackend([
       {
@@ -717,6 +720,7 @@ describe('holds through the gate, and the hold sweep', () => {
       serverInfo: { name: 'hold-test', version: '0.0.0' },
       schemas: new Map([['push', SCHEMAS.push!]]),
       ...(input.rulebook === false ? {} : { rulebook: rb, policyHash: policyHash(rb) }),
+      ...(input.riskEngine === undefined ? {} : { riskEngine: input.riskEngine }),
       store: input.wrap === undefined ? memory : input.wrap(memory),
       contentKey: () => content,
       requestKey: () => testRingFixed,
@@ -851,6 +855,31 @@ describe('holds through the gate, and the hold sweep', () => {
     g.gate.destroy();
     expect(gateFixture({ rulebook: false }).timersStarted).toBe(0);
     expect(gateFixture({ holdSweepMs: 0 }).timersStarted).toBe(0);
+  });
+
+  it('R1-C-6: with a risk engine and no rulebook the sweep runs too; holdMetrics reports the operations and windows it deleted', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+    const allow: RiskEngine = {
+      name: 'allow', version: '1',
+      evaluateCall: (ctx) => ({ outcome: 'allow', decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'allow', version: '1' }, scores: {}, rulesFired: [] }),
+    };
+    const g = gateFixture({ rulebook: false, riskEngine: allow });
+    expect(g.timersStarted).toBe(1);
+    // An operation MCPack named keeps its record for a reconcile; a spent usage window waits for the sweep.
+    const meta = { [OPERATION_META_KEY]: 'op-sweep' };
+    expect(textOf(await g.gate.callTool(ALICE, 'push', { ...PUSH, force: false }, new AbortController().signal, { meta }))).toBe('pushed');
+    expect(await g.records('op/')).toHaveLength(1);
+    expect((await g.memory.commit({ expect: { 'usage/spent': 0 }, put: { 'usage/spent': { v: 1, buckets: [], windowSeconds: 60 } } })).ok).toBe(true);
+    await g.tick();
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 1, operations: 0, windows: 1, errors: 0 });
+    expect(await g.records('usage/')).toHaveLength(0);
+    // Past the operation's retention, the next sweep deletes its record.
+    vi.setSystemTime(Date.now() + OPERATION_RETENTION_MS);
+    await g.tick();
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 2, operations: 1, windows: 1, errors: 0 });
+    expect(await g.records('op/')).toHaveLength(0);
+    // Neither a rulebook nor a risk engine: still no timer.
+    expect(gateFixture({ rulebook: false }).timersStarted).toBe(0);
   });
 
   it('R1-B-7: a hold store built without a clock reads the wall clock', () => {

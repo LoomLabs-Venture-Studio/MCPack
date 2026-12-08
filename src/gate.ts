@@ -210,9 +210,11 @@ export interface GateOptions {
   readonly requestKey?: (() => LoadedKeyRing | undefined) | undefined;
   /**
    * Internal: how often the hold sweep runs (expire pending holds, delete
-   * results past retention and tombstones past their end), in ms; default
-   * 60,000; 0 disables it. Only with a rulebook. Phase 19 moves sweeping onto
-   * the journal's compaction.
+   * results past retention and tombstones past their end, operation records
+   * past their retention and spent usage windows), in ms; default 60,000; 0
+   * disables it. Only with a rulebook or a risk engine: engine holds and
+   * MCPack-named operations exist without a rulebook too (R1-C-6). Phase 19
+   * moves sweeping onto the journal's compaction.
    */
   readonly holdSweepMs?: number | undefined;
   /** FU-12's burst setting for unused auto-approved plans; default 10 in one hour. */
@@ -273,6 +275,10 @@ export interface HoldMetrics {
   readonly expired: number;
   readonly results: number;
   readonly tombstones: number;
+  /** Operation records deleted past their retention (D-18-44). */
+  readonly operations: number;
+  /** Usage-window and rolling-cap records deleted once every bucket left the window. */
+  readonly windows: number;
 }
 
 /** Default interval of the hold sweep. */
@@ -367,12 +373,13 @@ export function createGate(opts: GateOptions): Gate {
     checkBack: createCheckBack(holdStore),
   };
 
-  // The hold sweep: one unref'd timer with a rulebook, one sweep at a time (Phase 19: the journal's compaction).
-  const sweepCounts = { sweeps: 0, skipped: 0, errors: 0, expired: 0, results: 0, tombstones: 0 };
+  // The hold sweep: one unref'd timer with a rulebook or a risk engine (whose holds and MCPack-named
+  // operations need it too; R1-C-6), one sweep at a time (Phase 19: the journal's compaction).
+  const sweepCounts = { sweeps: 0, skipped: 0, errors: 0, expired: 0, results: 0, tombstones: 0, operations: 0, windows: 0 };
   let sweeping = false;
   const sweepMs = opts.holdSweepMs ?? DEFAULT_HOLD_SWEEP_MS;
   const sweepTimer =
-    rulebook !== undefined && sweepMs > 0
+    (rulebook !== undefined || opts.riskEngine !== undefined) && sweepMs > 0
       ? setInterval(() => {
           if (sweeping) {
             sweepCounts.skipped += 1;
@@ -386,6 +393,8 @@ export function createGate(opts: GateOptions): Gate {
                 sweepCounts.expired += report.expired;
                 sweepCounts.results += report.results;
                 sweepCounts.tombstones += report.tombstones;
+                sweepCounts.operations += report.operations;
+                sweepCounts.windows += report.windows;
                 sweepCounts.errors += report.errors;
               },
               () => {
