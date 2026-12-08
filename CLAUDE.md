@@ -1,7 +1,7 @@
 # MCPack — Project Context
 
 ## What This Is
-MCPack is a TypeScript library (`@llvs/mcpack`) that gives MCP servers identity-verified, role-based access to their tools, with lazy, queryable tool discovery. It verifies the caller (a bearer token over HTTP, a configured static principal on stdio), maps the caller to a role, and checks every call against it. Instead of dumping every tool schema on connect, `tools/list` returns `search_tools` and `call_tool`; `search_tools` returns only the schemas the caller's role permits, ranked by relevance. Ships in two modes: **wrap** (put MCPack in front of an existing SDK 2.x server in one call) and **build** (construct a new server with RBAC built in). v1.0 shipped to npm on 2026-03-23 and v1.1 on 2026-04-27; v2.0 ("Secure MCP Gate": declared plans, a sealed rulebook, evidence records) is in progress on Phases 16 to 22, and its first phase (17, SDK 2.x port and identity foundation) is not yet released. Token-reduction figures and their dates are in the README; the v1.0 80.7% Stripe figure can't be reproduced (Stripe replaced that tool surface).
+MCPack is a TypeScript library (`@llvs/mcpack`) that gives MCP servers identity-verified, role-based access to their tools, with lazy, queryable tool discovery. It verifies the caller (a bearer token over HTTP, a configured static principal on stdio), maps the caller to a role, and checks every call against it. Instead of dumping every tool schema on connect, `tools/list` returns `search_tools` and `call_tool`; `search_tools` returns only the schemas the caller's role permits, ranked by relevance. Ships in two modes: **wrap** (put MCPack in front of an existing SDK 2.x server in one call) and **build** (construct a new server with RBAC built in). v1.0 shipped to npm on 2026-03-23 and v1.1 on 2026-04-27; v2.0 ("Secure MCP Gate": declared plans, a sealed rulebook, evidence records) is in progress on Phases 16 to 22, and its first phase (17, SDK 2.x port and identity foundation) merged to `main` on 2026-12-07 but is not yet released (npm still serves 1.1.1). Token-reduction figures and their dates are in the README; the v1.0 80.7% Stripe figure can't be reproduced (Stripe replaced that tool surface).
 
 **Site:** https://loomlabs-venture-studio.github.io/MCPack/
 **Repo:** LoomLabs-Venture-Studio/MCPack
@@ -13,7 +13,8 @@ MCPack is a TypeScript library (`@llvs/mcpack`) that gives MCP servers identity-
 - **Peer dependencies (MCP SDK 2.x):** `@modelcontextprotocol/server ^2.4.0` required; `@modelcontextprotocol/node ^2.1.2` (HTTP serving) and `@modelcontextprotocol/client ^2.4.0` (wrap mode) optional. No runtime dependencies. SDK 1.x is no longer a peer (it stays a dev dependency for cross-version client tests).
 - **Sibling packages:** `packages/mcpack-embeddings` (MiniLM `EmbeddingProvider`, published 1.1.0) and `packages/mcpack-oidc` (OIDC/JWKS bearer-token verifier, unreleased, no runtime dependencies)
 - **Testing:** Vitest 4.x with v8 coverage (99% statement floor in `vitest.config.ts`); harnesses via `npx tsx` (Stripe token reduction, latency, surface cost)
-- **Docs:** MkDocs Material, deployed to GitHub Pages via `.github/workflows/docs.yml`
+- **Docs:** MkDocs Material, deployed to GitHub Pages by `.github/workflows/docs.yml` when a GitHub release is published (or manual dispatch), not on push to `main`
+- **CI (`.github/workflows/ci.yml`, PRs and pushes to `main`, 8 jobs):** core on Node 22.13.0 and 22 (`cmp README.md docs/docs.md`, typecheck, typecheck:test, build, coverage, `npm audit`); core vs SDK 2.x floor and latest 2.x; SDK 1.x clients (1.0.0 and latest 1.x) vs core; `packages/mcpack-oidc` typecheck, typecheck:test, coverage; `packages/mcpack-embeddings`
 - **Package Manager:** npm (package-lock.json committed). `bun` available locally but the project ships via npm.
 - **Hosting:** npm registry (`@llvs/mcpack`) + GitHub Pages for docs. No application server — library only.
 
@@ -40,7 +41,7 @@ src/
 
 packages/mcpack-embeddings/  # @llvs/mcpack-embeddings
 packages/mcpack-oidc/        # @llvs/mcpack-oidc
-test/                        # 35 test files, about 2,100 tests (2026-12-07); support/ and harness/
+test/                        # 35 test files, 2,178 tests (2026-12-07); support/ and harness/
 spec/mcpack-spec-v1.md       # v1 protocol + architecture reference (predates 2.0)
 docs/                        # MkDocs site: index.md is the landing page; docs.md is a byte-for-byte copy of README.md (CI runs `cmp`; the docs deploy re-copies it), so README links to repo files are absolute GitHub URLs
 .planning/                   # GSD artifacts (phases, plans, ADRs in phases/16-…, state, retro)
@@ -67,11 +68,14 @@ docs/                        # MkDocs site: index.md is the landing page; docs.m
 npm ci                       # install deps (Node 22.13+; `nvm use`)
 npm run build                # tsc → dist/
 npm run typecheck            # tsc --noEmit
+npm run typecheck:test       # tsc -p tsconfig.test.json (typechecks tests)
 npm test                     # vitest run --reporter=verbose
 npm run test:coverage        # vitest + v8 coverage
 npm run test:watch           # vitest watch
 npm run harness              # npx tsx test/harness/stripe-harness.ts (needs STRIPE_SECRET_KEY)
-npm run latency              # gate latency harness (build mode); latency:wrap for wrap mode
+npm run latency              # gate latency harness, build mode (test/harness/latency-v2.ts)
+npm run latency:wrap         # same harness, wrap mode
+npm --prefix packages/mcpack-oidc run typecheck        # also typecheck:test, test, test:coverage
 ```
 No separate lint step — TypeScript `strict` + `verbatimModuleSyntax` is the lint layer.
 
@@ -84,10 +88,11 @@ No separate lint step — TypeScript `strict` + `verbatimModuleSyntax` is the li
 
 ## Known Issues
 - Open items and follow-ups live in `.planning/STATE.md` ("Accumulated Context"); read it before starting work.
-- **Phase 17 in progress:** 17-20 (board-operated real-client runs), 17-21 (CI, upgrade notes, docs) and 17-22 (close-out) remain. Breaking changes and known limits are in the CHANGELOG "Upgrade notes (2.0.0 in progress)" entry.
-- **CI/CD (Phase 999.1):** delivered by v1.1.1 (PR #4). GitHub Actions runs typecheck, tests with coverage and `npm audit` on every PR.
+- **v2.0 in progress.** Phase 17 merged (PR #1, `dfae37b`, CI green); `main` carries 2.0 code while npm serves 1.1.1, and `package.json` stays at 1.1.1 until the release. Breaking changes and known limits: CHANGELOG "Upgrade notes (2.0.0 in progress)".
+- **Next: Phase 18** (gate pipeline and declared plans), not yet planned.
+- 17-20 findings: (1) clients may skip `tools/list` (cached lists), so nothing may depend on it being called; (2) MRTR approvals are invisible to the model, so MCPack's audit log is the record; (3) Claude Code's MRTR form needs a required boolean toggled before Accept; (4) vague searches ("list available tools") return nothing.
+- Docs deploy only on a published GitHub release: publishing 2.0.0 must include one.
 - `npm audit --omit=dev` does not cover the SDK peers (they are also dev dependencies).
-- **v1.1.1** has been published on npm since 2026-12-06.
 - Lessons from the retros: check MCP SDK conventions upfront; audit peer deps against actual imports before a release; close each milestone when it ships.
 
 ## Environment Variables

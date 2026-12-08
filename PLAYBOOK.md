@@ -13,7 +13,7 @@ Before ANY code change:
 After EVERY code change:
 1. `npm run typecheck` — must pass
 2. `npm run build` — must pass (tsc emits to `dist/`)
-3. `npm test` — must pass, no regressions (100 tests baseline, 99.56% coverage)
+3. `npm test` — must pass, no regressions (2,178 tests baseline at Phase 17; 99% statement floor). Also `npm run typecheck:test`, and the `packages/mcpack-oidc` commands when touching that package
 4. If touching search/index/roles/session/core/wrap/build: `npm run test:coverage` — don't let statement coverage regress
 5. All green → commit
 6. Any red → fix before continuing
@@ -46,17 +46,17 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 ## Current Sprint (CTO Updates This Section)
 
-### Sprint 1: Phase 17 (SDK 2.x port and identity foundation) — IN PROGRESS (started 2026-12-06)
+### Sprint 2: Phase 18 (Gate pipeline and declared plans) — NOT STARTED, needs planning
 **Priority:** P0
-**Plan:** `.planning/phases/17-sdk-2-x-port-and-identity-foundation/` (23 plans in 10 waves)
-**Harness:** GSD v2
-**Branch:** `feat/17-sdk2-port`, draft PR #9 (the whole of Phase 17 lands there; merging needs board approval)
-**Acceptance criteria:** Phase 17's success criteria in `.planning/ROADMAP.md`, plus every plan's own acceptance criteria.
-**Progress:** 16 of 23 plans done: 17-01 to 17-14, 17-16 and 17-23 are merged into `feat/17-sdk2-port`. 17-15's harness is merged; its measurement is pending.
-**Next:** the 17-15 latency measurement on a quiet machine, then wave 7 QA (17-14, 17-16), then wave 8 (17-17, 17-19, 17-20).
-**Board items:** none pending now. Still ahead: 17-20 needs the board's Railway project and the board's machine (Claude Desktop, real sign-in), or an explicit waiver; merging PR #9 needs board approval. 17-19 needs a CTO decision on the default tool surface.
-**Notes:**
-- 2026-12-06: planning-files cleanup (board decision) — `.planning/` keeps only the current design.
+**Goal (ROADMAP.md):** Every `tools/call` goes through one deterministic decision pipeline; tools that need a plan run only inside an approved one; calls above the caps are held for a person and, once approved, run by the gate itself, at most once.
+**Plan:** none yet — run phase planning against `.planning/ROADMAP.md` Phase 18 success criteria.
+**Carried forward:**
+- 17-20 finding: clients may skip `tools/list` (cached tool lists); nothing may depend on it being called.
+- 17-20 finding: MRTR approvals are invisible to the model; MCPack's audit log, not the transcript, is the record of approvals.
+- 17-20 finding: Claude Code's MRTR form needs a required boolean toggled before Accept; shape the input request so one Accept is enough.
+- 17-20 finding: vague searches return nothing; consider a fallback when a search matches nothing (search backlog).
+- Phase 22 (STATE.md): bump `packages/mcpack-embeddings`' peer range to 2.0 and its Node floor; CHANGELOG link definitions; migration guide notes that class-instance tools must declare an index signature (`readonly [key: string]: unknown`).
+- Publishing 2.0.0 must include a GitHub release so the docs site deploys.
 
 ### Sprint 0: v2 kickoff — COMPLETE (2026-12-06) (board gate passed 2026-11-30)
 **Type:** Planning + hygiene patch + spike
@@ -326,6 +326,10 @@ Promote any of these to Phase 999.x backlog if they accumulate weight before v1.
 ---
 
 ## Recent Sprints (Log)
+
+### Phase 17 — SDK 2.x port and identity foundation ✓ (2026-12-07)
+- **Outcome:** 23/23 plans. SDK 2.x port (wrap mode as in-process proxy, shared assembly, `search_tools` + `call_tool` surface), verified identity and role mapping, `packages/mcpack-oidc`. Gate record in `17-PHASE-GATE.md` (2,178 root tests, 99.9% statements; oidc 416 tests, 100%; latency PASS).
+- **Merged:** PR #1 to `main` on 2026-12-07 as `dfae37b`; CI green on all 8 jobs. Not yet released to npm.
 
 ### Phase 9 — Tool Usage Analytics ✓ (2026-04-27)
 - **Type:** v1.1 milestone phase 4 of 5
