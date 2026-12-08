@@ -13,7 +13,7 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
-import { createGate } from '../src/gate.js';
+import { createGate, OPERATION_META_KEY } from '../src/gate.js';
 import { PLAN_HINT_TEXTS, GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
 import { createQuotas, QUOTA_TEXTS } from '../src/pipeline/reserve.js';
 import type { OperationRecord } from '../src/pipeline/reserve.js';
@@ -192,6 +192,46 @@ describe('reservations', () => {
     );
     expect(results.filter((r) => r.isError !== true)).toHaveLength(10);
     expect(effects).toHaveLength(10);
+  });
+
+  it('QU-4: through the default gate, MCPack\'s mcpack/operation-id reconciles a retry; without it every call is new', async () => {
+    const names = ['delete_rows'];
+    const effects: string[] = [];
+    const { backend, toolDefinitions } = createBuildBackend([
+      {
+        name: 'delete_rows',
+        inputSchema: SCHEMAS.delete_rows as BuildToolDefinition['inputSchema'],
+        handler: (args: Record<string, unknown>) => {
+          effects.push(JSON.stringify(args));
+          return `deleted ${effects.length}`;
+        },
+      },
+    ]);
+    const roles = snapshotRoleConfig({ agent: { tools: names }, lead: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+    const rb = normaliseRulebook(
+      { version: 1, tools: { delete_rows: RULEBOOK.tools.delete_rows! }, planApproverRole: 'lead', planCaps: { '*': { tools: { delete_rows: { calls: 10, measure: 1000 } }, maxExpiresInSeconds: 3600 } } },
+      { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined },
+    );
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    engines.push(engine);
+    // No hooks passed: the gate's own quotas are on by default.
+    const gate = createGate({
+      engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
+      serverInfo: { name: 'quota-test', version: '0.0.0' },
+      schemas: new Map([['delete_rows', SCHEMAS.delete_rows!]]), rulebook: rb, policyHash: policyHash(rb),
+    });
+    const signal = new AbortController().signal;
+    const handle = (JSON.parse(textOf(await gate.callTool(ALICE, 'declare_intent', { goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 3 } } }, signal))) as { plan_handle: string }).plan_handle;
+    const args = { table: 'logs', limit: 1, plan_handle: handle };
+    const meta = { [OPERATION_META_KEY]: 'op-gate' };
+    const first = await gate.callTool(ALICE, 'delete_rows', args, signal, { meta });
+    expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal, { meta }))).toBe(textOf(first));
+    expect(textOf(await gate.callTool(ALICE, 'call_tool', { name: 'delete_rows', arguments: args }, signal, { meta }))).toBe(textOf(first));
+    expect(effects).toHaveLength(1);
+    // Without the key each call is a new operation, reserved against the plan: 2 more fit, the next is over.
+    expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal))).toBe('deleted 2');
+    expect(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal, { meta: { other: 1 } }))).toBe('deleted 3');
+    expect(plain(textOf(await gate.callTool(ALICE, 'delete_rows', args, signal)))).toBe(OVER);
   });
 
   it('QU-2: plans each under the cap cannot together pass the per-person rolling cap, across plans and OAuth clients', async () => {
@@ -441,7 +481,7 @@ describe('reservation edges', () => {
     expect(plain(textOf(await f.call(ALICE, 'free', { q: big }, { operationId: 'op-big' })))).toBe(QUOTA_TEXTS.notKept);
   });
 
-  it('a tool without a rulebook entry reserves under the default timeout', async () => {
+  it('a tool without a rulebook entry records an operation MCPack named, with no handler timeout', async () => {
     const store = createMemoryStateStore();
     const ring = testRing();
     const quotas = createQuotas({ store, contentKey: () => ring, rulebook: undefined, policyHash: 'sha384:x' });

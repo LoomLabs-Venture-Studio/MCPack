@@ -155,7 +155,8 @@ export type Settlement =
  */
 export interface Reserved {
   readonly kind: 'reserved';
-  readonly timeoutMs: number;
+  /** Undefined: no handler timeout (a tool without a rulebook entry; the caller's timeout governs). */
+  readonly timeoutMs: number | undefined;
   settle(settlement: Settlement): Promise<CallToolResult | undefined>;
 }
 
@@ -477,9 +478,13 @@ async function dispatchReserved(
   if (signal.aborted) onAbort();
   else signal.addEventListener('abort', onAbort, { once: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = new Promise<'timeout'>((resolve) => {
-    timer = setTimeout(() => resolve('timeout'), reserved.timeoutMs);
-  });
+  const limit = reserved.timeoutMs;
+  const timedOut =
+    limit === undefined
+      ? new Promise<'timeout'>(() => undefined)
+      : new Promise<'timeout'>((resolve) => {
+          timer = setTimeout(() => resolve('timeout'), limit);
+        });
   const running: Promise<Settlement> = config.dispatch(staged, controller.signal).then(
     (result): Settlement => ({ kind: 'result', result }),
     (error: unknown): Settlement => ({ kind: 'error', error }),

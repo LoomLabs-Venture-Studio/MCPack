@@ -41,6 +41,7 @@ import type { Principal } from '../contracts.js';
 import { keyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
+import { planKeyOf, principalDigest } from '../plans/plan-store.js';
 import type { PlanRecord } from '../plans/plan-store.js';
 import { targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
@@ -50,8 +51,6 @@ import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } 
 import type { WindowRecord } from './rolling.js';
 import type { PipelineHooks, Reserved, ReserveOutcome, Settlement, StagedCall, UsageRead, UsageView } from './stages.js';
 
-/** Default handler timeout when a tool has no rulebook entry (ms). */
-export const DEFAULT_HANDLER_TIMEOUT_MS = 30_000;
 /** Largest result kept for a reconcile, as canonical JSON (bytes; G10). */
 export const KEPT_RESULT_BYTES = 8 * 1024;
 /** Compare-and-set attempts for a settlement or a release. */
@@ -64,11 +63,8 @@ export const QUOTA_TEXTS = Object.freeze({
   notKept: 'Completed. The result was too large to keep.',
 });
 
-// Labels of the keyed digests. The plan and principal labels are plan-store's
-// (18-08), so the reservation finds the same plan record and evidence keys
-// the same principal.
-const PLAN_LABEL = 'mcpack-plan-handle-v1';
-const PRINCIPAL_LABEL = 'mcpack-principal-v1';
+// Labels of the keyed digests. Plan keys and principal digests come from
+// plan-store (planKeyOf, principalDigest).
 const USAGE_LABEL = 'mcpack-usage-window-v1';
 const TARGET_LABEL = 'mcpack-target-v1';
 const ROLLING_LABEL = 'mcpack-rolling-cap-v1';
@@ -214,7 +210,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       ts: input.now,
       phase: input.phase,
       decisionId: input.decisionId,
-      principalKey: digest(ring, PRINCIPAL_LABEL, input.principal.budgetKey),
+      principalKey: principalDigest(ring, input.principal),
       tool: input.tool,
       argHash: input.argHash,
       outcome: input.outcome,
@@ -419,6 +415,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
 
   const reserve = async (call: StagedCall, raw?: unknown): Promise<ReserveOutcome> => {
     const rule = ruleOf(call.tool);
+    // A tool without a rulebook entry has nothing to reserve and no handler
+    // timeout; only an operation ID MCPack set is recorded, for reconcile.
+    if (rule === undefined && call.operationId === call.decisionId) return true;
     const snapshot = raw as Snapshot | undefined;
     const ring = snapshot?.ring ?? opts.contentKey();
     const argHash = digest(ring, CALL_ARGS_LABEL, call.canonicalArgs);
@@ -430,7 +429,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
 
     // The plan's usage.
     if (call.plan !== undefined && call.planHandle !== undefined) {
-      const planKey = `plan/${digest(ring, PLAN_LABEL, call.planHandle)}`;
+      const planKey = planKeyOf(ring, call.planHandle);
       const found = await store.get<PlanRecord>(planKey, { fresh: true });
       const plan = found?.value;
       const limit = plan?.limits[call.tool];
@@ -496,7 +495,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     }
     return {
       kind: 'reserved',
-      timeoutMs: rule?.handlerTimeoutMs ?? DEFAULT_HANDLER_TIMEOUT_MS,
+      timeoutMs: rule?.handlerTimeoutMs,
       settle: settler(ring, call, opKey, argHash, op.planId, rule?.sideEffects ?? 'once'),
     };
   };
@@ -547,7 +546,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const rule = ruleOf(call.tool);
     return {
       kind: 'reserved',
-      timeoutMs: rule?.handlerTimeoutMs ?? DEFAULT_HANDLER_TIMEOUT_MS,
+      timeoutMs: rule?.handlerTimeoutMs,
       settle: settler(ring, call, opKey, argHash, op.planId, rule?.sideEffects ?? 'once'),
     };
   };

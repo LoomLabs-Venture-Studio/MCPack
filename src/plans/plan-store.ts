@@ -187,6 +187,25 @@ function viewOf(record: PlanRecord): PlanView {
   });
 }
 
+/**
+ * The store key of a plan: its handle's keyed digest under the content key.
+ * Shared with the reservation (18-09).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function planKeyOf(ring: LoadedKeyRing, handle: string): string {
+  return `plan/${keyedDigest(ring, PLAN_LABEL, utf8(handle))}`;
+}
+
+/**
+ * The keyed digest of a principal's `budgetKey` that evidence records carry.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function principalDigest(ring: LoadedKeyRing, principal: Principal): KeyedDigest {
+  return keyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.budgetKey));
+}
+
 /** What a declare decides before admission. */
 type Draft =
   | { readonly ok: false; readonly rule: string }
@@ -228,8 +247,6 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   const ruleOf = (tool: string): NormalisedToolRule | undefined =>
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
 
-  const planKeyOf = (ring: LoadedKeyRing, handle: string): string =>
-    `plan/${keyedDigest(ring, PLAN_LABEL, utf8(handle))}`;
 
   // ─── Stage 6 (checks 1 to 5) ─────────────────────────────────────────────────
 
@@ -336,8 +353,6 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     return { ok: true, limits, targets, expiresAt: now + expiresIn * 1000, approvers, held, rulesFired: fired };
   };
 
-  const principalDigest = (ring: LoadedKeyRing, principal: Principal): KeyedDigest =>
-    keyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.budgetKey));
 
   const evidence = (
     ring: LoadedKeyRing,

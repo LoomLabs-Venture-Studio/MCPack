@@ -13,7 +13,7 @@ import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
 import { createGate } from '../src/gate.js';
 import type { PlanHoldRecord, PlanRecord } from '../src/plans/plan-store.js';
-import { PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
+import { GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
@@ -125,8 +125,8 @@ describe('plan targets', () => {
       expect(textOf(await call('void_invoice', { invoice_id: spelling, units: 1, plan_handle: handle }))).toBe('ran void_invoice');
     }
     expect(ran).toHaveLength(3);
-    // A target that does not match the pattern is "not in the plan" too (stage 6 refuses before anything runs).
-    expect(norm(textOf(await call('void_invoice', { invoice_id: 'xyz', units: 1, plan_handle: handle })))).toBe(NOT_IN_PLAN);
+    // A target that does not match the pattern is refused at stage 5 (SP-4, ADR-003 §3a): the generic refusal.
+    expect(norm(textOf(await call('void_invoice', { invoice_id: 'xyz', units: 1, plan_handle: handle })))).toBe(`${GENERIC_REFUSAL_TEXT} (decision dec_X)`);
     // A plan naming a target outside the pattern is denied.
     expect(norm(textOf(await declare({ goal: 'x', tools: ['void_invoice'], targets: { void_invoice: ['nope'] } })))).toBe(
       'Plan denied. (decision dec_X)',
