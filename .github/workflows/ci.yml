@@ -82,6 +82,37 @@ jobs:
         continue-on-error: true
         run: npm audit --audit-level=high
 
+  # PH-2's timing class (ADR-003 §1 rule (b), D-18-10), outside the coverage
+  # suite: 3 repeats of 1,000 calls per class (garbage, compacted, foreign)
+  # with an A/A control. Fails on a leak (exit 1) and on an invalid run whose
+  # A/A control tripped (exit 2): rerun it, never loosen the rule. The text
+  # and shape half of PH-2 stays in the blocking test suite. Pinned image so
+  # runs compare like with like.
+  ph2-timing:
+    name: ph2-timing (PH-2 timing class, Node 22)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: PH-2 timing (fails on a leak)
+        run: npx tsx test/harness/ph2-timing.ts
+
+      # The self-test: an injected 200 µs on the foreign path must be found.
+      - name: PH-2 timing self-test (must report a leak)
+        run: |
+          set +e
+          npx tsx test/harness/ph2-timing.ts --quick --inject-delay-us 200
+          code=$?
+          if [ "$code" -ne 1 ]; then echo "expected LEAK (exit 1), got exit $code"; exit 1; fi
+
   # MCPack's own SDK: the 2.x packages it declares as peers, at the declared
   # floor (server 2.4.0, client 2.4.0, node 2.1.2) and at the latest 2.x.
   sdk2-compat:
