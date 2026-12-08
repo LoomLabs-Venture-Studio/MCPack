@@ -33,6 +33,7 @@ import { createRunner } from './approvals/run.js';
 import type { RunContext } from './approvals/run.js';
 import type { CallerStatusCheck } from './approvals/caller-status.js';
 import { DEFAULT_APPROVER_RESOURCE } from './approvals/statement.js';
+import type { HoldEventDeliveryStatus } from './events/delivery.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
 import { createGateClock, createMemoryStateStore } from './state/memory-store.js';
@@ -253,6 +254,12 @@ export interface GateOptions {
   /** Internal: a proof verifier's timeout, default 5 s. */
   readonly proofVerifierTimeoutMs?: number | undefined;
   /**
+   * Internal: the hold-event delivery duty's status, read on every call
+   * (`src/serve.ts` starts the duty once the keys load; 18-15). Undefined, or
+   * a getter answering undefined: no duty.
+   */
+  readonly holdEventStatus?: (() => HoldEventDeliveryStatus | undefined) | undefined;
+  /**
    * `config.holdPrompt` (18-17; D-18-02): `'none'` (default) always answers a
    * hold with `HeldResult`; `'mrtr'` prompts a client that can show it
    * (`src/holds/mrtr.ts`) and runs a retry carrying the prompt's
@@ -300,6 +307,14 @@ export interface Gate {
   planMetrics(): PlanMetrics;
   /** Hold-sweep counters: sweeps run, ticks skipped while one ran, failures, and what the sweeps did. */
   holdMetrics(): HoldMetrics;
+  /**
+   * The hold-event delivery duty's status (`config.holdEvents`; 18-15): what
+   * it has read, and per subscriber what is queued, missed, acknowledged,
+   * delivered and failed. Undefined when no duty runs.
+   */
+  holdEventMetrics(): HoldEventDeliveryStatus | undefined;
+  /** Internal: the gate clock (ADR-001 §4.4), which the hold-event delivery duty reads too. */
+  now(): number;
   /**
    * The in-process approval contract (ADR-004 `ApprovalQueue`; 18-11): decide
    * a hold as a verified approver. Never exposed over MCP.
@@ -729,6 +744,8 @@ export function createGate(opts: GateOptions): Gate {
     engine,
     planMetrics: () => planStore.metrics(),
     holdMetrics: () => Object.freeze({ ...sweepCounts }),
+    holdEventMetrics: () => opts.holdEventStatus?.(),
+    now,
     approvals,
     runsIdle: () => runner.idle(),
     destroy: () => clearInterval(sweepTimer),
