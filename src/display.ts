@@ -5,7 +5,9 @@
  * characters, BiDi controls and other invisible format characters written as
  * visible `\u{…}` escapes, so two values that differ only by an invisible
  * character look different. `isMixedScript` flags look-alike targets that mix
- * Unicode scripts (a Cyrillic "о" in `prod-db`), which escaping can't catch.
+ * Unicode scripts (a Cyrillic "о" in `prod-db`), which escaping can't catch;
+ * `hasNonAscii` flags any character outside ASCII, which also catches a
+ * whole-word look-alike written in one other script (R1-A-11).
  *
  * @since v2.0 (Phase 18)
  */
@@ -14,11 +16,14 @@
  * Characters made visible: controls (Cc: C0, DEL, C1 incl. U+0085), format
  * characters (Cf: BiDi controls, zero-width characters, soft hyphen, BOM, tag
  * characters), line and paragraph separators, spaces other than U+0020,
- * lone surrogates, the combining grapheme joiner, variation selectors and the
- * Hangul fillers.
+ * lone surrogates, the combining grapheme joiner (U+034F), the Hangul fillers
+ * (U+115F, U+1160, U+3164, U+FFA0), the Khmer inherent vowels (U+17B4,
+ * U+17B5), the Mongolian free variation selectors (U+180B to U+180D, U+180F),
+ * the Braille blank (U+2800) and the variation selectors (U+FE00 to U+FE0F,
+ * U+E0100 to U+E01EF).
  */
 const INVISIBLE =
-  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}͏ᅟᅠㅤﾠ᠋-᠍︀-️\u{E0100}-\u{E01EF}]|(?! )\p{Zs}/gu;
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\u{034F}\u{115F}\u{1160}\u{17B4}\u{17B5}\u{180B}-\u{180D}\u{180F}\u{2800}\u{3164}\u{FFA0}\u{FE00}-\u{FE0F}\u{E0100}-\u{E01EF}]|(?! )\p{Zs}/gu;
 
 function hexEscape(ch: string): string {
   return `\\u{${(ch.codePointAt(0) as number).toString(16)}}`;
@@ -79,4 +84,16 @@ export function isMixedScript(s: string): boolean {
     if (seen.size > 1) return true;
   }
   return false;
+}
+
+/**
+ * True when `s` holds any character outside ASCII (U+0000 to U+007F). A
+ * target written entirely in another script (an all-Cyrillic look-alike of a
+ * Latin name) is not mixed-script, but it is non-ASCII, so an approver can
+ * be told to look twice (R1-A-11).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function hasNonAscii(s: string): boolean {
+  return /[^\u0000-\u007F]/.test(s);
 }
