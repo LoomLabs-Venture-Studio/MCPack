@@ -246,7 +246,9 @@ function sizeOf(value: unknown, of: 'value' | 'length' | 'bytes'): number | unde
  * The call's measure, read by the gate from the arguments, never from a
  * self-reported count: 1 for a tool without a measure, undefined when the
  * measure argument is absent or of the wrong kind (the call is refused,
- * D-18-34).
+ * D-18-34). A measure is a non-negative safe integer (D-18-39): a negative,
+ * fractional or unsafe number is undefined too, so it can never lower a
+ * plan's usage, a window or a rolling cap.
  *
  * @since v2.0 (Phase 18)
  */
@@ -254,7 +256,8 @@ export function readMeasure(rule: NormalisedToolRule, args: unknown): number | u
   if (rule.measure === undefined) return 1;
   const value = resolvePointer(args, rule.measure.arg);
   if (value === MISSING) return undefined;
-  return sizeOf(value, rule.measure.of);
+  const size = sizeOf(value, rule.measure.of);
+  return size !== undefined && Number.isSafeInteger(size) && size >= 0 ? size : undefined;
 }
 
 // ─── Conditions ─────────────────────────────────────────────────────────────────

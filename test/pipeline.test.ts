@@ -21,6 +21,9 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { ToolDefinition } from '../src/types.js';
 import { mcpack } from '../src/wrap.js';
+import { quotaFixture } from './support/counting-upstream.js';
+import type { QuotaFixture } from './support/counting-upstream.js';
+import { testPrincipal } from './support/gate-harness.js';
 
 const PRINCIPAL: Principal = Object.freeze({
   kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], budgetKey: 'b', userKey: 'u',
@@ -282,5 +285,69 @@ describe('D-18-37: argument checks for a tool without a rulebook entry', () => {
     const withHook = build({ hooks: { checkBack } });
     expect(textOf(await withHook.call('free', { hold_id: 'h' }))).toBe('status');
     expect(checkBack).toHaveBeenCalledWith(expect.objectContaining({ tool: 'free', holdId: 'h', role: 'owner' }));
+  });
+});
+
+// ─── Review round 1 (R1-A) ──────────────────────────────────────────────────────
+
+const R1_SCHEMAS: Record<string, StrictSchema> = {
+  credit: { type: 'object', properties: { account: { type: 'string' }, amount: { type: 'integer' } }, required: ['account', 'amount'] },
+  refund: { type: 'object', properties: { inv: { type: 'string' }, amount: { type: 'number' } }, required: ['inv', 'amount'] },
+  delete_rows: {
+    type: 'object',
+    properties: { table: { type: 'string' }, limit: { type: 'integer', minimum: 0 }, where: { anyOf: [{ type: 'string' }, { type: 'null' }] } as StrictSchema },
+    required: ['table', 'limit'],
+  },
+};
+const R1_RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    credit: {
+      needsPlan: false, effect: 'credit', measure: { arg: '/amount', unit: 'cents' },
+      target: { arg: '/account', canonicalise: [], pattern: '^acct_[a-z0-9]{1,32}$' },
+      hold: { approvalThreshold: 50_000, approverRole: 'lead' },
+    },
+    refund: { needsPlan: true, effect: 'refund', measure: { arg: '/amount', unit: 'cents' } },
+    delete_rows: {
+      needsPlan: true, effect: 'delete rows', measure: { arg: '/limit', unit: 'rows' },
+      hold: {
+        approvalThreshold: 1000, approverRole: 'lead',
+        when: [{ id: 'rows.no_where', arg: '/where', op: 'notExists' }, { id: 'rows.empty_where', arg: '/where', op: 'matches', value: '^\\s*$' }],
+      },
+      denyIf: [{ id: 'rows.system_table', arg: '/table', op: 'matches', value: '^(pg_|sys_)' }],
+    },
+  },
+  planApproverRole: 'lead',
+  planCaps: { '*': { tools: { refund: { calls: 10, measure: 100 }, delete_rows: { calls: 10, measure: 437 } }, maxExpiresInSeconds: 3600 } },
+};
+const PERSON = testPrincipal({ subject: 'person-a', clientId: 'oauth-a1' });
+const r1 = (): QuotaFixture => quotaFixture({ schemas: R1_SCHEMAS, rulebook: R1_RULEBOOK });
+
+describe('review round 1 (R1-A): stages', () => {
+  it('R1-A-1: a negative, fractional or unsafe measure is refused at stage 5, so it cannot lower plan usage (review PoC)', async () => {
+    const f = r1();
+    const plan = await f.declare(PERSON, { goal: 'g', tools: ['refund'], limits: { refund: { max_calls: 10, max_measure: 100 } } });
+    const h = plan.plan_handle as string;
+    expect((await f.call(PERSON, 'refund', { inv: 'a', amount: 100, plan_handle: h })).outcome).toBe('allow');
+    f.upstream.failNext(1);
+    for (const amount of [-10_000, -1, 1.5, -0.5]) {
+      const r = await f.call(PERSON, 'refund', { inv: 'a', amount, plan_handle: h });
+      expect(r, String(amount)).toMatchObject({ stage: 5, outcome: 'deny', rulesFired: ['measure.invalid'] });
+      expect(textOf(r).replace(DECISION, '')).toBe(GENERIC_REFUSAL_TEXT);
+    }
+    // The plan's usage is still 100 of 100: 10,000 more is over the limit.
+    expect(await f.call(PERSON, 'refund', { inv: 'a', amount: 10_000, plan_handle: h })).toMatchObject({ stage: 6, rulesFired: ['plan.over_limits'] });
+    expect(f.upstream.effects).toHaveLength(1);
+  });
+
+  it('R1-A-1: a negative measure cannot zero the cumulative window behind an approval threshold (review PoC)', async () => {
+    const f = r1();
+    expect((await f.call(PERSON, 'credit', { account: 'acct_x', amount: 40_000 })).outcome).toBe('allow');
+    f.upstream.failNext(1);
+    expect(await f.call(PERSON, 'credit', { account: 'acct_x', amount: -1_000_000 })).toMatchObject({ stage: 5, rulesFired: ['measure.invalid'] });
+    expect(await f.call(PERSON, 'credit', { account: 'acct_x', amount: 40_000 })).toMatchObject({ stage: 8, outcome: 'hold', rulesFired: ['hold.threshold'] });
+    expect(f.holds[0]!.call.measure + f.holds[0]!.call.usage!.target![0]!.usedInWindow).toBe(80_000);
+    // Zero is a measure like any other.
+    expect((await f.call(PERSON, 'credit', { account: 'acct_y', amount: 0 })).outcome).toBe('allow');
   });
 });

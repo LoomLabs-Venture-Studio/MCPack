@@ -750,4 +750,28 @@ describe('rulebook: review round 1 (R1-A)', () => {
     rb.tools.push.handlerTimeoutMs = 2 ** 31 - 1;
     expect(load(rb).rb.tools.push!.handlerTimeoutMs).toBe(2_147_483_647);
   });
+
+  it('R1-A-1: a measure is a non-negative safe integer; validation warns when the schema allows a negative one', () => {
+    const { rb, warnings } = load();
+    const del = rb.tools.delete_rows!;
+    for (const bad of [-1, -0.5, 1.5, 2 ** 53, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(readMeasure(del, { table: 't', limit: bad }), String(bad)).toBeUndefined();
+    }
+    expect(readMeasure(del, { table: 't', limit: 0 })).toBe(0);
+    expect(readMeasure(del, { table: 't', limit: Number.MAX_SAFE_INTEGER })).toBe(Number.MAX_SAFE_INTEGER);
+    // The draft's delete_rows and issue_credit declare no minimum: both get the warning; length and bytes never do.
+    const negative = warnings.filter((w) => w.includes('negative'));
+    expect(negative).toEqual([
+      'MCPack: config.rulebook.tools["delete_rows"].measure.arg /limit has no minimum of 0 or more in the inputSchema of tool "delete_rows"; a call with a negative measure is refused.',
+      'MCPack: config.rulebook.tools["issue_credit"].measure.arg /amount_cents has no minimum of 0 or more in the inputSchema of tool "issue_credit"; a call with a negative measure is refused.',
+    ]);
+    const bounded = TOOLS.map((t) =>
+      t.name === 'delete_rows' ? { ...t, inputSchema: obj({ table: str(), limit: { type: 'integer', minimum: 0 }, where: str() }, ['table', 'limit']) }
+        : t.name === 'issue_credit' ? { ...t, inputSchema: obj({ account_id: str(), amount_cents: { type: 'integer', exclusiveMinimum: 0 } }, ['account_id', 'amount_cents']) }
+          : t,
+    );
+    expect(load(EXAMPLE, { tools: bounded }).warnings.filter((w) => w.includes('negative'))).toEqual([]);
+    const loose = TOOLS.map((t) => (t.name === 'delete_rows' ? { ...t, inputSchema: obj({ table: str(), limit: { type: 'integer', minimum: -5 }, where: str() }, ['table', 'limit']) } : t));
+    expect(load(EXAMPLE, { tools: loose }).warnings.filter((w) => w.includes('negative'))).toHaveLength(2);
+  });
 });

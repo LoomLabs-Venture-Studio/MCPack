@@ -10,8 +10,8 @@
  *    in `src/holds/check-back.ts`); nothing below runs, nothing is reserved;
  * 4. static hard rules (`forbiddenFor`) → the generic refusal;
  * 5. arguments: `parseStrict` against the tool's schema, after the reserved
- *    arguments are stripped, and the measure argument present (D-18-34) →
- *    the generic refusal;
+ *    arguments are stripped, and the measure argument present (D-18-34) and
+ *    a non-negative safe integer (D-18-39) → the generic refusal;
  * 6. plan checks through {@link PlanLookup} for a tool that needs a plan →
  *    `PLAN_REQUIRED` without a handle, else one of the five fixed hints;
  * 7. argument-dependent hard rules (`denyIf`, through the rule-only engine),
@@ -38,7 +38,7 @@ import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
-import { readMeasure } from '../rulebook/target.js';
+import { MISSING, readMeasure, resolvePointer } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { genericRefusal, planHint, planRequired } from './refusals.js';
 import type { PlanHint } from './refusals.js';
@@ -374,7 +374,11 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     const parsed = rule === undefined ? parseLoose(schema, stripReserved(raw)) : parseStrict(schema, stripReserved(raw));
     if (!parsed.ok) return refuse(5, [`args.${parsed.reason}`]);
     const measure = rule === undefined ? 1 : readMeasure(rule, parsed.args);
-    if (measure === undefined) return refuse(5, ['measure.missing']);
+    if (measure === undefined) {
+      // Absent (D-18-34), or not a non-negative safe integer (D-18-39).
+      const absent = resolvePointer(parsed.args, rule!.measure!.arg) === MISSING;
+      return refuse(5, [absent ? 'measure.missing' : 'measure.invalid']);
+    }
     const canonicalArgs = canonicalise(parsed.args);
     const args = Object.freeze(JSON.parse(canonicalArgs) as Record<string, unknown>);
 

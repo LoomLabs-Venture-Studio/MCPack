@@ -465,6 +465,14 @@ function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinit
           'a call without it is refused.',
       );
     }
+    // D-18-39: a measure is a non-negative safe integer; say so when the schema lets a negative one through.
+    const atLeastZero = (bound: unknown): boolean => typeof bound === 'number' && bound >= 0;
+    if (of === 'value' && !atLeastZero(node.minimum) && !atLeastZero(node.exclusiveMinimum)) {
+      ctx.warn(
+        `MCPack: ${mpath}.arg ${pointer} has no minimum of 0 or more in the inputSchema of tool ${q(name)}; ` +
+          'a call with a negative measure is refused.',
+      );
+    }
     measure = rec({ arg: pointer, of, unit });
   }
 
