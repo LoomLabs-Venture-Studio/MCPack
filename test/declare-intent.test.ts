@@ -25,7 +25,7 @@ import { PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
-import { createMemoryStateStore } from '../src/state/memory-store.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { EvidenceRecord } from '../src/state/store.js';
 import { quotaFixture } from './support/counting-upstream.js';
@@ -111,7 +111,8 @@ afterEach(() => {
 
 /** The memory store behind a plain object, so a test can spy on its methods. */
 function spyableStore(): MemoryStateStore {
-  const inner = createMemoryStateStore();
+  // The gate runs on the store's gate clock (R1-B-7); reading Date.now late lets a test move it with fake timers.
+  const inner = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now(), monotonic: () => 0 }) });
   return {
     durability: inner.durability,
     sharing: inner.sharing,
@@ -801,6 +802,33 @@ describe('review round 1 (R1-B)', () => {
     // The owner still uses the plan; another principal's call with the handle is "not valid".
     expect(textOf(await call(AGENT, 'delete_rows', { table: 'orders', rows: 1, plan_handle: handle }))).toBe('ran delete_rows');
     expect(norm(textOf(await call(AGENT_OTHER, 'delete_rows', { table: 'orders', rows: 1, plan_handle: handle })))).toBe(hint('invalid'));
+  });
+
+  it('R1-B-7: the gate\'s plan store, quotas and pipeline run on the store\'s gate clock, not the wall clock', async () => {
+    let wall = Date.UTC(2031, 0, 1, 9);
+    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => wall, monotonic: () => 0 }) });
+    const roles = snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false });
+    const { backend, toolDefinitions } = createBuildBackend(
+      NAMES.map((name) => ({ name, inputSchema: SCHEMAS[name] as BuildToolDefinition['inputSchema'], handler: () => `ran ${name}` })),
+    );
+    const rb = normaliseRulebook(RULEBOOK, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    engines.push(engine);
+    const gate = createGate({
+      engine, roles, roleOf: (p) => ROLE_BY_SUBJECT.get(p.subject), backend, toolNames: new Set(NAMES),
+      serverInfo: { name: 'clock', version: '0' }, schemas: new Map(Object.entries(SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store,
+    });
+    const signal = new AbortController().signal;
+    const reply = bodyOf(await gate.callTool(AGENT, 'declare_intent', { goal: 'g', tools: ['delete_rows'], expires_in_seconds: 60 }, signal));
+    expect(reply.expires_at).toBe(new Date(wall + 60_000).toISOString());
+    const args = { table: 'orders', rows: 1, plan_handle: reply.plan_handle };
+    expect(textOf(await gate.callTool(AGENT, 'delete_rows', args, signal))).toBe('ran delete_rows');
+    const ops: { reservedAt: number }[] = await records(store, 'op/');
+    expect(ops.map((op) => op.reservedAt)).toEqual([wall]);
+    // Gate time passes the plan's expiry while the wall clock does not.
+    wall += 61_000;
+    expect(norm(textOf(await gate.callTool(AGENT, 'delete_rows', args, signal)))).toBe(hint('expired'));
+    gate.destroy();
   });
 
   it('R1-B-9: a measured tool whose cap has no measure is always plan-held, however little the plan asks for', async () => {

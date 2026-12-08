@@ -28,7 +28,7 @@ import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { DEFAULT_ADMISSION } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
-import { createMemoryStateStore } from '../src/state/memory-store.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { EvidenceRecord } from '../src/state/store.js';
 import { testPrincipal } from './support/gate-harness.js';
@@ -62,7 +62,8 @@ function fixture(rulebook: Rulebook = BASE, roleOf: (p: Principal) => string = (
   const rb = normaliseRulebook(rulebook, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
   const engine = new MCPackEngine(toolDefinitions, { roles });
   engines.push(engine);
-  const store = createMemoryStateStore();
+  // The gate runs on the store's gate clock (R1-B-7); reading Date.now late lets the tests move it with fake timers.
+  const store = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now(), monotonic: () => 0 }) });
   const gate: Gate = createGate({
     engine, roles, roleOf, backend, toolNames: new Set(NAMES), serverInfo: { name: 'admission-test', version: '0' },
     schemas: new Map(Object.entries(SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store, unusedBurst,

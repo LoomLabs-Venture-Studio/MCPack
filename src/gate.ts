@@ -26,7 +26,8 @@ import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore } from './holds/hold-store.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
-import { createMemoryStateStore } from './state/memory-store.js';
+import { createGateClock, createMemoryStateStore } from './state/memory-store.js';
+import type { GateClock } from './state/memory-store.js';
 import type { StateStore } from './state/store.js';
 import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
@@ -280,6 +281,16 @@ export const DEFAULT_HOLD_SWEEP_MS = 60_000;
 /** MCPack's internal `_meta` key for an operation ID (set by MCPack only, never read from the wire). */
 export const OPERATION_META_KEY = 'mcpack/operation-id';
 
+/**
+ * The gate's time (ADR-001 §4.4): the store's own gate clock when it has one,
+ * the clock its `notAfter` checks use, else a fresh one. Plans, quotas, holds
+ * and the pipeline all read it, never `Date.now`.
+ */
+function gateClockOf(store: StateStore): GateClock {
+  const clock = (store as { readonly clock?: Partial<GateClock> }).clock;
+  return typeof clock?.now === 'function' && typeof clock.observe === 'function' ? (clock as GateClock) : createGateClock();
+}
+
 /** A random per-process content key ring, for a gate without deployment keys. */
 function ephemeralRing(): LoadedKeyRing {
   const key = new Uint8Array(randomBytes(32));
@@ -324,11 +335,14 @@ export function createGate(opts: GateOptions): Gate {
   let fallbackRing: LoadedKeyRing | undefined;
   const contentKey = (): LoadedKeyRing => opts.contentKey?.() ?? (fallbackRing ??= ephemeralRing());
   const store = opts.store ?? createMemoryStateStore();
+  const clock = gateClockOf(store);
+  const now = (): number => clock.now();
   const quotas = createQuotas({
     store,
     contentKey,
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    now,
   });
   const planStore = createPlanStore({
     store,
@@ -339,11 +353,12 @@ export function createGate(opts: GateOptions): Gate {
     isVisible,
     toolNames,
     unusedBurst: opts.unusedBurst,
+    now,
   });
   // Holds and the check-back are live by default (18-10).
   let fallbackRequestRing: LoadedKeyRing | undefined;
   const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
-  const holdStore = createHoldStore({ store, contentKey, requestKey });
+  const holdStore = createHoldStore({ store, contentKey, requestKey, now });
   const holdHooks: PipelineHooks = {
     admitHold: createHoldAdmission(holdStore, { rulebook, policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH }),
     checkBack: createCheckBack(holdStore),
@@ -448,7 +463,7 @@ export function createGate(opts: GateOptions): Gate {
       role,
       tool: name,
       args,
-      now: Date.now(),
+      now: now(),
       signal,
       // Without MCPack's key, the pipeline uses the fresh decision ID.
       ...(operationId === undefined ? {} : { operationId }),
