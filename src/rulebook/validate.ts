@@ -18,7 +18,7 @@ import type { GateMode } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 import type { RoleConfig, ToolDefinition } from '../types.js';
-import { compileRegex, groupCount, orderSteps, pointerTokens, toPointer } from './target.js';
+import { compileRegex, groupCount, MAX_ROLLING_CAPS_PER_TOOL, orderSteps, pointerTokens, toPointer } from './target.js';
 import { CANONICALISE_ORDER, DEFAULT_ADMISSION } from './types.js';
 import type {
   AdmissionLimits,
@@ -644,6 +644,8 @@ function readRollingCaps(
   ctx: Ctx,
 ): RollingCap[] {
   const seen = new Set<string>();
+  // Each cap naming a tool adds a window to its operation record, which must fit (R1-C-10).
+  const perTool = new Map<string, number>();
   return readList(raw, path).map((item, i) => {
     const cpath = `${path}[${i}]`;
     const c = readObject(item, cpath, ['id', 'tools', 'windowSeconds', 'calls', 'measure', 'roles']);
@@ -659,6 +661,11 @@ function readRollingCaps(
         fail(tpath, `names ${q(tool as string)}, which has no entry in config.rulebook.tools.`);
       }
       if (capTools.indexOf(tool) !== j) fail(tpath, `repeats ${q(tool as string)}.`);
+      const count = (perTool.get(tool as string) ?? 0) + 1;
+      if (count > MAX_ROLLING_CAPS_PER_TOOL) {
+        fail(tpath, `names ${q(tool as string)} in a rolling cap again; at most ${MAX_ROLLING_CAPS_PER_TOOL} rolling caps may name one tool.`);
+      }
+      perTool.set(tool as string, count);
     });
     const measure = c.measure === undefined ? undefined : readInt(c.measure, `${cpath}.measure`);
     if (measure !== undefined) {

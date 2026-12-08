@@ -170,13 +170,34 @@ export type TargetRefusal =
   | 'too_long';
 
 /**
+ * Most rolling caps that may name one tool (R1-C-10). Each can add a window
+ * group of its own to the tool's operation record, so
+ * {@link MAX_TARGET_ELEMENTS} is computed with this many; validation refuses
+ * a rulebook with more.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const MAX_ROLLING_CAPS_PER_TOOL = 8;
+
+/**
  * Most elements of an `each` target (R1-A-5): every element is canonicalised
  * and pattern-checked at stage 5, then keyed and read once per window, so a
  * larger array is refused at stage 5 before any of that.
  *
+ * It is also the largest count whose operation record fits at stage 9, for
+ * any rule (R1-C-10). The record (`[key, record]` as JSON, at most
+ * `PERSISTED_LIMITS.recordBytes`, 16,384 bytes) is largest for a tool with a
+ * plan, an `approvalThreshold` (one window per target) and
+ * {@link MAX_ROLLING_CAPS_PER_TOOL} rolling caps of different widths, a
+ * 128-byte name (`toolNameBytes`), 32-character key IDs and 16-digit numbers:
+ * 1,119 bytes without windows, 267 for the first target's window group, 99 for
+ * each further target (one digest's hex) and 270 for each rolling cap's group.
+ * 1,119 + 267 + 99 × 129 + 270 × 8 = 16,317 bytes at 130 targets; 131 would
+ * take 16,416.
+ *
  * @since v2.0 (Phase 18)
  */
-export const MAX_TARGET_ELEMENTS = 256;
+export const MAX_TARGET_ELEMENTS = 130;
 
 /**
  * A canonical target: one key per target (one per element for `each`). A

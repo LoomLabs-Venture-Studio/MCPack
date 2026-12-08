@@ -7,7 +7,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ToolBackend } from '../src/backend.js';
 import type { KeyProvider } from '../src/keys/provider.js';
-import { canonicaliseTarget, evaluateCondition, forwardTarget, MISSING, readMeasure, resolvePointer, targetOfCall, toPointer, applySteps, groupCount } from '../src/rulebook/target.js';
+import { canonicaliseTarget, evaluateCondition, forwardTarget, MAX_ROLLING_CAPS_PER_TOOL, MAX_TARGET_ELEMENTS, MISSING, readMeasure, resolvePointer, targetOfCall, toPointer, applySteps, groupCount } from '../src/rulebook/target.js';
 import type { NormalisedRulebook, Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, planApproverFor, planCapFor, policyHash } from '../src/rulebook/validate.js';
 import type { RulebookContext } from '../src/rulebook/validate.js';
@@ -844,7 +844,7 @@ describe('rulebook: review round 1 (R1-A)', () => {
     expect(forwardTarget(credit, { account_id: { x: 1 } })).toEqual({ ok: true, args: { account_id: { x: 1 } } });
     expect(forwardTarget(email, { to: 'a@b' })).toEqual({ ok: true, args: { to: 'a@b' } });
     // An each array over the element cap is not canonicalised at all; targetOfCall refuses it.
-    const many = { to: Array.from({ length: 257 }, () => 'A@B.C') };
+    const many = { to: Array.from({ length: MAX_TARGET_ELEMENTS + 1 }, () => 'A@B.C') };
     expect(forwardTarget({ ...email, onVariant: 'forward' }, many)).toEqual({ ok: true, args: many });
     expect(forwardTarget(email, { to: [] })).toEqual({ ok: true, args: { to: [] } });
   });
@@ -932,5 +932,17 @@ describe('review round 1 (R1-C)', () => {
       'MCPack: config.rulebook.planCaps["ops-agent"].tools["delete_rows"] has no measure, but tool "delete_rows" has one; ' +
         'every plan naming it under this table is always held for approval (plan.no_measure_cap).',
     ]);
+  });
+
+  it('R1-C-10: at most MAX_ROLLING_CAPS_PER_TOOL rolling caps may name one tool; more is refused at load', () => {
+    const caps = (n: number, tools: string[]) => Array.from({ length: n }, (_, j) => ({ id: `c${j}`, tools, windowSeconds: 60 + j, calls: 10 }));
+    const at = clone();
+    at.rollingCaps = caps(MAX_ROLLING_CAPS_PER_TOOL, ['send_email', 'push']);
+    expect(load(at).rb.rollingCaps).toHaveLength(MAX_ROLLING_CAPS_PER_TOOL);
+    refuses(
+      (rb) => (rb.rollingCaps = [...caps(MAX_ROLLING_CAPS_PER_TOOL, ['push']), { id: 'extra', tools: ['send_email', 'push'], windowSeconds: 60, calls: 1 }]),
+      `config.rulebook.rollingCaps[${MAX_ROLLING_CAPS_PER_TOOL}].tools[1] names "push" in a rolling cap again; ` +
+        `at most ${MAX_ROLLING_CAPS_PER_TOOL} rolling caps may name one tool.`,
+    );
   });
 });

@@ -17,6 +17,7 @@ import { assertNoReservedArguments } from '../src/gate.js';
 import { NO_PLANS, NO_RULEBOOK_POLICY_HASH, createPipeline, parseLoose } from '../src/pipeline/stages.js';
 import type { PipelineHooks, PipelineOutcome, PlanLookup, StagedCall } from '../src/pipeline/stages.js';
 import { GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
+import { MAX_TARGET_ELEMENTS } from '../src/rulebook/target.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { ToolDefinition } from '../src/types.js';
@@ -392,15 +393,15 @@ describe('review round 1 (R1-A): stages', () => {
     expect(f.upstream.effects).toEqual([]);
   });
 
-  it('R1-A-5: an each target of more than 256 elements is refused at stage 5, before any plan check or usage read (review PoC)', async () => {
+  it('R1-A-5: an each target of more than MAX_TARGET_ELEMENTS elements is refused at stage 5, before any plan check or usage read (review PoC)', async () => {
     const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
     // The review's call: 200,000 unique elements and no plan took ~1.3 s of event-loop time before PLAN_REQUIRED.
     const huge = Array.from({ length: 200_000 }, (_, i) => i.toString(26).replace(/[0-9]/g, (d) => 'qrstuvwxyz'[Number(d)]!));
     expect(await f.call(PERSON, 'send', { to: huge })).toMatchObject({ stage: 5, outcome: 'deny', rulesFired: ['target.too_many'] });
     const handle = (await f.declare(PERSON, { goal: 'g', tools: ['send'] })).plan_handle as string;
     const names = (n: number): string[] => Array.from({ length: n }, (_, i) => 'a'.repeat(1 + (i % 7)) + String.fromCharCode(97 + Math.floor(i / 7) % 26).repeat(1 + Math.floor(i / 182)));
-    expect(await f.call(PERSON, 'send', { to: names(257), plan_handle: handle })).toMatchObject({ stage: 5, rulesFired: ['target.too_many'] });
-    expect(await f.call(PERSON, 'send', { to: names(256), plan_handle: handle })).toMatchObject({ stage: 9, outcome: 'allow' });
+    expect(await f.call(PERSON, 'send', { to: names(MAX_TARGET_ELEMENTS + 1), plan_handle: handle })).toMatchObject({ stage: 5, rulesFired: ['target.too_many'] });
+    expect(await f.call(PERSON, 'send', { to: names(MAX_TARGET_ELEMENTS), plan_handle: handle })).toMatchObject({ stage: 9, outcome: 'allow' });
     expect(f.upstream.effects).toHaveLength(1);
   });
 
