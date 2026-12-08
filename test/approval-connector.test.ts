@@ -763,15 +763,24 @@ describe('createApproverClient: the approver API v0 over the socket or loopback 
       if (mode === 'array') return void res.writeHead(200).end('[]');
       if (mode === 'post') return void res.writeHead(200).end(JSON.stringify({ ok: 'yes' }));
       if (mode === 'huge') {
+        // 17 MiB, 1 MiB at a time with a pause between chunks, as a slow runner streams it: the
+        // client's 16 MiB limit must decide, whatever the machine's speed, never its timeout.
         res.writeHead(200);
         const chunk = Buffer.alloc(1024 * 1024, 0x20);
-        for (let i = 0; i < 17; i += 1) res.write(chunk);
-        return void res.end();
+        let sent = 0;
+        const next = (): void => {
+          if (res.destroyed) return;
+          if (sent === 17) return void res.end();
+          sent += 1;
+          res.write(chunk);
+          setTimeout(next, 10);
+        };
+        return next();
       }
       if (mode === 'cut') {
+        // Dropped once the partial body is flushed: no timer to race.
         res.writeHead(200, { 'content-length': '100' });
-        res.write('{"holds":');
-        return void setTimeout(() => res.destroy(), 5);
+        return void res.write('{"holds":', () => res.destroy());
       }
       res.writeHead(200).end(JSON.stringify({ holds: [], items: [] }));
     });
@@ -782,7 +791,10 @@ describe('createApproverClient: the approver API v0 over the socket or loopback 
     });
     const { port } = server.address() as AddressInfo;
     const secretToken = 'secret-token-value';
-    const client = createApproverClient({ url: `http://127.0.0.1:${port}`, token: secretToken, timeoutMs: 50 });
+    // A generous timeout for every case but the timeout's own, so on a slow machine no other case can time out
+    // first; only `slow` (a server that never answers) uses the short one, and nothing else can end it.
+    const client = createApproverClient({ url: `http://127.0.0.1:${port}`, token: secretToken, timeoutMs: 10_000 });
+    const slowClient = createApproverClient({ url: `http://127.0.0.1:${port}`, token: secretToken, timeoutMs: 50 });
     const failure = async (fn: () => Promise<unknown>) => fn().then(() => undefined, (e: unknown) => e as ApproverClientError);
     expect(await client.listHolds()).toEqual({ holds: [], items: [] });
     const cases: [string, () => Promise<unknown>, Partial<ApproverClientError>][] = [
@@ -794,7 +806,7 @@ describe('createApproverClient: the approver API v0 over the socket or loopback 
       ['post', () => client.act('hold_1', {} as never), { code: 'http_error', status: 200 }],
       ['huge', () => client.listHolds(), { code: 'bad_response', message: 'MCPack: the approver API answer is too large.' }],
       ['cut', () => client.listHolds(), { code: 'network' }],
-      ['slow', () => client.listHolds(), { code: 'timeout', message: 'MCPack: the approver API did not answer within 50 ms.' }],
+      ['slow', () => slowClient.listHolds(), { code: 'timeout', message: 'MCPack: the approver API did not answer within 50 ms.' }],
     ];
     for (const [m, fn, expected] of cases) {
       mode = m;
