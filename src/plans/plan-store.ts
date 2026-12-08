@@ -19,6 +19,9 @@
  *   nothing, so its expiry isn't judged against any cap.
  * - A plan hold goes to the held tools' own `hold.approverRole`, else the
  *   role's `planApproverRole` override, else the top-level one.
+ * - Plans and plan holds name their principal and person only by keyed
+ *   digests under the content key, never the raw `budgetKey` or `userKey`
+ *   (ADR-001 §4.4; L-14).
  * - Targets are canonicalised by the tool's target rule before they are
  *   stored or compared; a composite target arrives as `string[]` and is
  *   stored as its canonical JSON array (D-18-35).
@@ -88,15 +91,16 @@ const MAX_USED_TRACKED = 100_000;
 
 /**
  * A stored plan (ADR-004 `Plan`, per tool after G1). `principalKey` is the
- * budget key; `userKey` the person key.
+ * keyed digest of the budget key ({@link principalDigest}); `userKey` that of
+ * the person key ({@link personDigest}).
  *
  * @since v2.0 (Phase 18)
  */
 export interface PlanRecord {
   readonly v: 1;
   readonly id: string;
-  readonly principalKey: string;
-  readonly userKey: string;
+  readonly principalKey: KeyedDigest;
+  readonly userKey: KeyedDigest;
   readonly role: string | null;
   readonly tools: readonly string[];
   readonly limits: Readonly<Record<string, Required<Limits>>>;
@@ -143,8 +147,9 @@ export interface PlanHoldRecord {
   readonly kind: 'plan';
   readonly status: 'pending';
   readonly planKey: string;
-  readonly principalKey: string;
-  readonly userKey: string;
+  /** Keyed digests, as on the plan. */
+  readonly principalKey: KeyedDigest;
+  readonly userKey: KeyedDigest;
   /** The first held tool's approver role; `approverRoles` lists every distinct one, in request order. */
   readonly approverRole: string;
   readonly approverRoles: readonly string[];
@@ -253,7 +258,17 @@ export function holdKeyOf(ring: LoadedKeyRing, holdId: string): string {
  * @since v2.0 (Phase 18)
  */
 export function userAdmissionKeyOf(ring: LoadedKeyRing, userKey: string): string {
-  return `admission/user/${keyedDigest(ring, USER_LABEL, utf8(userKey))}`;
+  return `admission/user/${personDigest(ring, userKey)}`;
+}
+
+/**
+ * The keyed digest of a person key (`userKey`) that plans and plan holds
+ * store instead of the key.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function personDigest(ring: LoadedKeyRing, userKey: string): KeyedDigest {
+  return keyedDigest(ring, USER_LABEL, utf8(userKey));
 }
 
 /**
@@ -311,12 +326,14 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   // ─── Stage 6 (checks 1 to 5) ─────────────────────────────────────────────────
 
   const check = async (query: PlanQuery): Promise<PlanStoreCheck> => {
-    // One path for every handle: the keyed hash and one read, whatever the
+    // One path for every handle: the keyed hashes and one read, whatever the
     // handle looks like; "not found" and "another principal's" refuse alike.
-    const key = planKeyOf(opts.contentKey(), query.handle);
+    const ring = opts.contentKey();
+    const key = planKeyOf(ring, query.handle);
+    const caller = principalDigest(ring, query.principal);
     const found = await store.get<PlanRecord>(key);
     const record = found?.value;
-    if (record === undefined || record.principalKey !== query.principal.budgetKey || record.status === 'closed') {
+    if (record === undefined || record.principalKey !== caller || record.status === 'closed') {
       return { ok: false, hint: 'invalid', rule: record === undefined ? 'plan.unknown' : 'plan.other_principal_or_closed' };
     }
     if (record.status === 'pending') return { ok: false, hint: 'pending', rule: 'plan.pending' };
@@ -523,8 +540,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const plan: PlanRecord = {
       v: 1,
       id: planId,
-      principalKey: principal.budgetKey,
-      userKey: principal.userKey,
+      principalKey: principalDigest(ring, principal),
+      userKey: personDigest(ring, principal.userKey),
       role: role ?? null,
       tools: [...request.tools],
       limits: planned.limits,
@@ -582,8 +599,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
           kind: 'plan',
           status: 'pending',
           planKey,
-          principalKey: principal.budgetKey,
-          userKey: principal.userKey,
+          principalKey: plan.principalKey,
+          userKey: plan.userKey,
           approverRole: planned.approvers[0]!,
           approverRoles: [...planned.approvers],
           createdAt: now,

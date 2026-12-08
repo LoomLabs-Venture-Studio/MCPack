@@ -346,12 +346,12 @@ describe('declare_intent: strict request validation', () => {
 describe('PH-2: unknown, compacted and foreign handles share one path', () => {
   it('PH-2: a garbage handle, a compacted plan\'s handle and another principal\'s live handle give byte-identical answers, with one store read each', async () => {
     const { declare, call, store, gate } = fixture();
-    const mine = bodyOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
-    const theirs = bodyOf(await declare(AGENT_OTHER, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
-    // Compact "mine" away: delete its plan record.
+    const mine = bodyOf(await declare(AGENT, { goal: 'mine', tools: ['delete_rows'] })).plan_handle as string;
+    const theirs = bodyOf(await declare(AGENT_OTHER, { goal: 'theirs', tools: ['delete_rows'] })).plan_handle as string;
+    // Compact "mine" away: delete its plan record (records name no raw principal, so find it by goal).
     const keys: string[] = [];
     for await (const [key, entry] of store.scan('plan/')) {
-      if ((entry.value as PlanRecord).principalKey === AGENT.budgetKey) keys.push(key);
+      if ((entry.value as PlanRecord).goal === 'mine') keys.push(key);
     }
     expect(keys).toHaveLength(1);
     expect((await store.commit({ put: { [keys[0]!]: null } })).ok).toBe(true);
@@ -783,6 +783,24 @@ describe('review round 1 (R1-B)', () => {
       }
       expect((await f.declare(AGENT, { goal: 'g', tools: ['read_rows'] })).status).toBe('approved');
     }
+  });
+
+  it('R1-B-6: plan and plan-hold records keep keyed digests of the budget and person keys, never the raw keys', async () => {
+    const { declare, call, store } = fixture();
+    const handle = bodyOf(await declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
+    await declare(AGENT, { goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 6 } } });
+    const stored = [...(await records<PlanRecord>(store, 'plan/')), ...(await records<PlanHoldRecord>(store, 'hold/'))];
+    expect(stored).toHaveLength(3);
+    for (const record of stored) {
+      const json = JSON.stringify(record);
+      for (const raw of [AGENT.budgetKey, AGENT.userKey]) expect(json).not.toContain(JSON.stringify(raw).slice(1, -1));
+      expect(json).not.toContain(AGENT.subject);
+      expect(record.principalKey).toMatch(/^hmac-sha384:/);
+      expect(record.userKey).toMatch(/^hmac-sha384:/);
+    }
+    // The owner still uses the plan; another principal's call with the handle is "not valid".
+    expect(textOf(await call(AGENT, 'delete_rows', { table: 'orders', rows: 1, plan_handle: handle }))).toBe('ran delete_rows');
+    expect(norm(textOf(await call(AGENT_OTHER, 'delete_rows', { table: 'orders', rows: 1, plan_handle: handle })))).toBe(hint('invalid'));
   });
 
   it('R1-B-9: a measured tool whose cap has no measure is always plan-held, however little the plan asks for', async () => {
