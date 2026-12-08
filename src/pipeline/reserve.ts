@@ -23,7 +23,9 @@
  *   tool error result of a `sideEffects: 'none'` tool is `failed` and
  *   released too. A result that arrives after the timeout settles the
  *   operation as `completed`; the settlements of one operation run in order,
- *   so it waits for the timeout's own write.
+ *   so it waits for the timeout's own write. A late success after an
+ *   operator release is charged again and recorded as
+ *   `settlement.contradicted` (ADR-003 decision 15).
  * - **Reconcile.** Every reservation records an operation under its
  *   operation ID (the one MCPack set on the request, else the decision ID),
  *   keyed with the caller's principal. A request carrying the same ID gets
@@ -94,8 +96,8 @@ const CALL_ARGS_LABEL = 'mcpack-call-args-v1';
 const OPERATOR_LABEL = 'mcpack-operator-v1';
 const IDEMPOTENCY_LABEL = 'mcpack-idempotency-key-v1';
 
-/** How a settlement changes the operation's usage: not at all, or taken back. */
-type UsageChange = 'keep' | 'release';
+/** How a settlement changes the operation's usage: not at all, taken back, or charged again. */
+type UsageChange = 'keep' | 'release' | 'charge';
 
 /**
  * One window an operation reserved in: the record's key, the bucket and the
@@ -195,8 +197,8 @@ export interface Quotas {
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
 
-/** The states a late result settles as completed. */
-const LATE_SETTLES: ReadonlySet<OperationRecord['status']> = new Set(['reserved', 'running', 'uncertain']);
+/** The states a late result settles as completed; `released` is charged again. */
+const LATE_SETTLES: ReadonlySet<OperationRecord['status']> = new Set(['reserved', 'running', 'uncertain', 'released']);
 
 /**
  * The idempotency key of an operation MCPack named (D-18-44; ADR-003 §5.4):
@@ -311,6 +313,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       readonly planId: string | null;
       readonly now: number;
       readonly facts?: Readonly<Record<string, string | number>>;
+      /** Rules fired after `rule`. */
+      readonly also?: readonly string[];
     },
   ): EvidenceRecord =>
     buildEvidenceRecord({
@@ -321,7 +325,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       tool: input.tool,
       argHash: input.argHash,
       outcome: input.outcome,
-      rulesFired: [input.rule],
+      rulesFired: [input.rule, ...(input.also ?? [])],
       planId: input.planId,
       holdId: null,
       policyHash: policy,
@@ -384,7 +388,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   /**
    * One compare-and-set: change the operation record and, as `usage` says
    * for the record it read, take its usage back from the plan and every
-   * window. The evidence record goes in the same batch.
+   * window, or charge it again. The evidence record goes in the same batch.
    */
   const update = async (
     opKey: string,
@@ -420,18 +424,23 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const expect: Record<string, number> = { [opKey]: got.version };
       const put: Record<string, unknown> = { [opKey]: next };
       const mode = usage(got.value);
-      if (mode === 'release') {
+      if (mode !== 'keep') {
+        // A charge again records what happened: past the plan's limit or a cap if need be (ADR-003 §5.4).
         const plan = got.value.charges.plan;
         if (plan !== null) {
           const found = await store.get<PlanRecord>(plan.key, { fresh: true });
           const used = found?.value.used[plan.tool];
           if (found !== undefined && used !== undefined) {
             expect[plan.key] = found.version;
+            const back = mode === 'release';
             put[plan.key] = {
               ...found.value,
               used: {
                 ...found.value.used,
-                [plan.tool]: { calls: Math.max(0, used.calls - 1), measure: Math.max(0, used.measure - plan.measure) },
+                [plan.tool]: {
+                  calls: back ? Math.max(0, used.calls - 1) : used.calls + 1,
+                  measure: back ? Math.max(0, used.measure - plan.measure) : used.measure + plan.measure,
+                },
               },
             };
           }
@@ -439,16 +448,18 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         // Only the windows the operation was charged to, in the buckets it was charged in (SP-3).
         for (const charge of got.value.charges.windows) {
           const found = await store.get<WindowRecord>(charge.key, { fresh: true });
-          if (found === undefined) continue;
-          expect[charge.key] = found.version;
-          put[charge.key] = addTo(
-            found.value,
+          if (found === undefined && mode === 'release') continue;
+          const window = addTo(
+            found?.value ?? EMPTY_WINDOW,
             charge.start,
             { calls: charge.calls, measure: charge.measure },
             now,
             charge.windowSeconds,
-            'release',
+            mode,
           );
+          if (found === undefined && window.buckets.length === 0) continue;
+          expect[charge.key] = found?.version ?? 0;
+          put[charge.key] = window;
         }
       }
       const committed = await store.commit(withRecords({ expect, put }, { evidence: [record(got.value, next)] }), { durable });
@@ -472,9 +483,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     sideEffects: NormalisedToolRule['sideEffects'],
   ): Reserved['settle'] => {
     const note =
-      (phase: EvidencePhase, outcome: Outcome, rule: string, now: number) =>
+      (phase: EvidencePhase, outcome: Outcome, rule: string, now: number, also?: readonly string[]) =>
       (): EvidenceRecord =>
-        evidence(ring, { phase, decisionId: call.decisionId, principal: call.principal, tool: call.tool, argHash, outcome, rule, planId, now });
+        evidence(ring, {
+          phase, decisionId: call.decisionId, principal: call.principal, tool: call.tool, argHash, outcome, rule, planId, now,
+          ...(also === undefined ? {} : { also }),
+        });
     // Only an operation ID MCPack set can be asked again, so only then is a result kept (D-18-44).
     const keeps = call.operationId !== call.decisionId;
     const kept = (result: CallToolResult): Promise<SealedBlob | null> =>
@@ -485,13 +499,16 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const now = clock();
       const settled = now + OPERATION_RETENTION_MS;
       if (settlement.kind === 'late') {
-        // A result after the timeout: the operation completed. It stays reserved.
+        // A result after the timeout: the operation completed. It stays
+        // reserved; after an operator release it is charged again, and the
+        // evidence says the release was contradicted (ADR-003 decision 15).
         const result = await kept(settlement.result);
         await update(
           opKey,
           (op) => (mine(op) && LATE_SETTLES.has(op.status) ? { ...op, status: 'completed', result, keepUntil: settled } : undefined),
-          () => 'keep',
-          note('completed', 'allow', 'quota.completed_late', now),
+          (op) => (op.status === 'released' ? 'charge' : 'keep'),
+          (before) =>
+            note('completed', 'allow', 'quota.completed_late', now, before.status === 'released' ? ['settlement.contradicted'] : undefined)(),
           now,
           false,
         );

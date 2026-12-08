@@ -957,5 +957,29 @@ describe('review round 1 (R1-B): operation-ID retries and late results', () => {
     expect(applied.size).toBe(3);
     gate.destroy();
   });
+
+  it('R1-B-13: a late success after an operator release is charged again and recorded as settlement.contradicted', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'], limits: { slow_job: { max_calls: 1 } } });
+    f.upstream.hang();
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-13' })))).toBe(QUOTA_TEXTS.uncertain);
+    expect(await f.quotas.release({ principal: ALICE, operationId: 'op-13', operator: 'ops-1' })).toBe(true);
+    expect((await planOf(f))[0]!.used.slow_job).toEqual({ calls: 0, measure: 0 });
+    const daily = async (): Promise<number> => {
+      for await (const [, entry] of f.memory.scan('rolling/')) return sumWindow(entry.value as never, f.now(), 86_400).calls;
+      return -1;
+    };
+    expect(await daily()).toBe(0);
+    f.upstream.release();
+    await quiesce();
+    expect((await opsOf(f))[0]!.status).toBe('completed');
+    // The charge is back, even though it takes the plan to its limit again.
+    expect((await planOf(f))[0]!.used.slow_job).toEqual({ calls: 1, measure: 1 });
+    expect(await daily()).toBe(1);
+    const late = (await evidenceOf(f)).filter((e) => e.rulesFired.includes('settlement.contradicted'));
+    expect(late).toHaveLength(1);
+    expect(late[0]).toMatchObject({ phase: 'completed', outcome: 'allow', rulesFired: ['quota.completed_late', 'settlement.contradicted'] });
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle })))).toBe(OVER);
+  });
 });
 
