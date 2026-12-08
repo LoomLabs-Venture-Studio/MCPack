@@ -146,7 +146,53 @@ Plans:
   4. Approvals follow the approver rule (tests AP-1 to AP-16); an approved hold runs at most once, started by the gate, with every plan check and the current rules re-run (hold tests H-1 to H-12, run-on-approval tests RA-1 to RA-13 in their single-copy form); the agent's check-back never runs or charges anything (CB-1 to CB-6); uncertain runs become dead letters that only an operator settles or re-dispatches (RD-1 to RD-16).
   5. The approver view shows the target in full with invisible characters escaped (VW-1 to VW-3, FU-09); hold events reach only their scoped subscribers and signed deliveries can't be replayed (EV-1, EV-2); admission limits hold under a flood (FL-1, FL-2).
   6. CI checks the non-durable decision path against ADR-002 line 1 on protocol 2026-07-28, and core still has zero runtime dependencies.
-**Plans**: TBD
+**Plans:** 21 plans in 12 waves (planned 2026-12-07). Plans marked ⏸ stop for a person: the board, or the CTO. Every plan from 18-06 on waits for the board's rulebook sign-off (18-04).
+
+Plans:
+**Wave 1**
+- [ ] 18-01-PLAN.md — (wave 1) Raw-byte scan and canonical arguments on stdio and HTTP
+- [ ] 18-02-PLAN.md — (wave 1) `StateStore` contract, in-memory store (tests only in enforce mode), same-batch evidence and outbox records
+- [ ] 18-03-PLAN.md — (wave 1) Deployment keys: config fields, key-file helper, pluggable `KeyProvider`
+- [ ] 18-04-PLAN.md — (wave 1) ⏸ Board signs off the public `rulebook` shape (`18-RULEBOOK-DRAFT.md`)
+
+**Wave 2**
+- [ ] 18-05-PLAN.md — (wave 2) Sealing, keyed digests, `requestState` codec, display escaping and mixed-script flag
+- [ ] 18-06-PLAN.md — (wave 2) Rulebook validation and policy hash; `RiskEngine` with a rule-only reference engine (needs 18-04)
+
+**Wave 3**
+- [ ] 18-07-PLAN.md — (wave 3) The decision pipeline, stages 1–7, for direct calls and `call_tool`
+
+**Wave 4**
+- [ ] 18-08-PLAN.md — (wave 4) `declare_intent` (listed and via `call_tool`), plans, secret caps, targets, admission limits
+
+**Wave 5**
+- [ ] 18-09-PLAN.md — (wave 5) Atomic reservations, rolling caps, cumulative thresholds, direct-call reconcile
+- [ ] 18-10-PLAN.md — (wave 5) Holds, `HeldResult` and the agent's check-back
+
+**Wave 6**
+- [ ] 18-11-PLAN.md — (wave 6) Run on approval: rule AR, `ApprovalQueue`, `CallerStatusCheck`
+- [ ] 18-17-PLAN.md — (wave 6) Optional MRTR hold prompt (one Accept)
+- [ ] 18-19-PLAN.md — (wave 6) Latency CI for ungated and plan-gated calls
+
+**Wave 7**
+- [ ] 18-12-PLAN.md — (wave 7) Dead letters: settle, re-dispatch, override role, `ProofVerifier`
+- [ ] 18-14-PLAN.md — (wave 7) Hold events: outbox delivery, scoped subscribers, signed webhooks
+- [ ] 18-18-PLAN.md — (wave 7) Proxy mode with exactly one upstream
+
+**Wave 8**
+- [ ] 18-13-PLAN.md — (wave 8) Approver API listener (Unix socket, POSIX-only) and `HoldView`
+
+**Wave 9**
+- [ ] 18-15-PLAN.md — (wave 9) Approval-connector interface, helper and reference webhook connector
+
+**Wave 10**
+- [ ] 18-16-PLAN.md — (wave 10) Developer CLI approver `mcpack-approve`
+
+**Wave 11**
+- [ ] 18-20-PLAN.md — (wave 11) ⏸ Board-operated real-client re-run: declare, hold, approve on Claude Code and Desktop
+
+**Wave 12**
+- [ ] 18-21-PLAN.md — (wave 12) ⏸ Close Phase 18: local gate, CI, phase-gate record
 
 ### Phase 19: Sealed policy, shared journal and evidence
 **Goal**: Every decision can be proven later; state and evidence survive crashes, restarts and several server copies; a slow or failed sink never blocks a call; and the durable path meets the latency budget.
