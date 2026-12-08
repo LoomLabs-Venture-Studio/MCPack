@@ -15,12 +15,13 @@ import type { StrictSchema } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
 import { createGate, OPERATION_META_KEY } from '../src/gate.js';
 import type { GateHandlerContext } from '../src/backend.js';
-import { PLAN_HINT_TEXTS, GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
+import { PLAN_HINT_TEXTS, GENERIC_REFUSAL_TEXT, newDecisionId } from '../src/pipeline/refusals.js';
 import { createQuotas, groupWindowCharges, OPERATION_RETENTION_MS, QUOTA_TEXTS, UNCERTAIN_RETENTION_MS, windowChargesOf } from '../src/pipeline/reserve.js';
 import type { OperationRecord, WindowCharge } from '../src/pipeline/reserve.js';
 import { addTo, bucketOf, bucketWidth, capHasRoom, EMPTY_WINDOW, prune, rollingCapsFor, sumWindow } from '../src/pipeline/rolling.js';
 import type { WindowRecord } from '../src/pipeline/rolling.js';
-import { createPipeline } from '../src/pipeline/stages.js';
+import { createPipeline, createReservationQueue, MAX_QUEUED_PER_PERSON, MAX_RESERVE_ATTEMPTS } from '../src/pipeline/stages.js';
+import type { PipelineHooks, PipelineOutcome, PlanLookup, ReservationQueue } from '../src/pipeline/stages.js';
 import type { PlanRecord } from '../src/plans/plan-store.js';
 import { createHoldStore } from '../src/holds/hold-store.js';
 import { snapshotRoleConfig } from '../src/roles.js';
@@ -30,8 +31,8 @@ import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { KeyedDigest } from '../src/crypto/digest.js';
-import type { EvidenceRecord } from '../src/state/store.js';
-import { quotaFixture, testRing, textOf } from './support/counting-upstream.js';
+import type { EvidenceRecord, StateStore } from '../src/state/store.js';
+import { HELD_TEXT, quotaFixture, testRing, textOf } from './support/counting-upstream.js';
 import type { QuotaFixture } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
 
@@ -1210,5 +1211,270 @@ describe('review round 1 (R1-C)', () => {
     expect(await measures('usage/')).toEqual(all(MAX_TARGET_ELEMENTS, 7));
     expect(await measures('rolling/')).toEqual(all(MAX_ROLLING_CAPS_PER_TOOL, 7));
     expect((await planOf(f))[0]!.used[WIDE]).toEqual({ calls: 1, measure: 7 });
+  });
+});
+
+// ─── P1-1: the per-person reservation queue (D-18-46) ───────────────────────────
+
+const NOTE_SCHEMA: StrictSchema = {
+  type: 'object',
+  properties: { amount: { type: 'integer', minimum: 0 }, currency: { type: 'string', maxLength: 16 }, note: { type: 'string', maxLength: 64 } },
+  required: ['amount', 'currency'],
+};
+/** The latency workload's rule (18-19): a plan, a measure, a target, a threshold window, a denyIf and a rolling cap. */
+const queueRulebook = (): Rulebook => ({
+  version: 1,
+  tools: {
+    record_note: {
+      needsPlan: true,
+      effect: 'record payment note',
+      measure: { arg: '/amount', unit: 'cents' },
+      target: { arg: '/currency', canonicalise: ['trim', 'casefold'], pattern: '^[a-z]{3}$' },
+      hold: { approvalThreshold: 1_000_000_000, windowSeconds: 3600, approverRole: 'lead' },
+      denyIf: [{ id: 'negative-amount', arg: '/amount', op: 'lt', value: 0 }],
+      sideEffects: 'once',
+    },
+    held_note: { needsPlan: false, effect: 'note', hold: { approvalThreshold: 0, windowSeconds: 3600, approverRole: 'lead' } },
+    free: { needsPlan: false },
+  },
+  planApproverRole: 'lead',
+  planCaps: { '*': { tools: { record_note: { calls: 1000, measure: 1_000_000 } }, maxExpiresInSeconds: 3600 } },
+  rollingCaps: [{ id: 'notes.hourly', tools: ['record_note'], windowSeconds: 3600, calls: 1000 }],
+});
+const QUEUE_SCHEMAS: Record<string, StrictSchema> = {
+  record_note: NOTE_SCHEMA,
+  held_note: { type: 'object', properties: { note: { type: 'string' } } },
+  free: { type: 'object', properties: { q: { type: 'string' } } },
+};
+const noteArgs = (i: number, handle: string): Record<string, unknown> => ({ amount: i, currency: 'usd', note: `n${i}`, plan_handle: handle });
+
+/** Calls in each window record under `prefix`. */
+async function windowCalls(store: StateStore, prefix: string, now: number): Promise<number[]> {
+  const out: number[] = [];
+  for await (const [, entry] of store.scan(prefix)) {
+    const window = entry.value as WindowRecord;
+    out.push(sumWindow(window, now, window.windowSeconds!).calls);
+  }
+  return out;
+}
+
+/** The fixture's plan store, quotas and upstream, behind a pipeline with a queue the test watches. */
+function queueFixture(hooks: PipelineHooks = {}, plans?: (f: QuotaFixture) => PlanLookup): {
+  readonly f: QuotaFixture;
+  readonly queue: ReservationQueue;
+  call(principal: typeof ALICE, tool: string, args: unknown): Promise<PipelineOutcome>;
+} {
+  const f = quotaFixture({ schemas: QUEUE_SCHEMAS, rulebook: queueRulebook() });
+  const queue = createReservationQueue();
+  const pipeline = createPipeline({
+    schemas: new Map(Object.entries(QUEUE_SCHEMAS)),
+    isVisible: () => true,
+    rulebook: f.rulebook,
+    policyHash: policyHash(f.rulebook),
+    plans: plans?.(f) ?? f.plans,
+    hooks: { ...f.quotas.hooks, ...hooks },
+    dispatch: (call, signal) => f.upstream.dispatch(call, signal),
+    queue,
+  });
+  const signal = new AbortController().signal;
+  return {
+    f,
+    queue,
+    call: (principal, tool, args) =>
+      pipeline({ decisionId: newDecisionId(), principal, role: 'agent', tool, args, now: f.now(), signal }),
+  };
+}
+
+/**
+ * The default gate (its own plan store, quotas, holds and pipeline) with the
+ * workload's rule, over a memory store that counts lost compare-and-sets.
+ */
+function queueGate(): {
+  readonly store: StateStore;
+  readonly effects: string[];
+  conflicts(): number;
+  declare(maxCalls: number): Promise<string>;
+  call(args: Record<string, unknown>): Promise<CallToolResult>;
+  plans(): Promise<PlanRecord[]>;
+  destroy(): void;
+} {
+  const names = Object.keys(QUEUE_SCHEMAS);
+  const effects: string[] = [];
+  const { backend, toolDefinitions } = createBuildBackend(
+    names.map((name) => ({
+      name,
+      inputSchema: QUEUE_SCHEMAS[name] as BuildToolDefinition['inputSchema'],
+      handler: async (args: Record<string, unknown>) => {
+        effects.push(JSON.stringify(args));
+        return 'noted';
+      },
+    })),
+  );
+  const roles = snapshotRoleConfig({ agent: { tools: names }, lead: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+  const rb = normaliseRulebook(queueRulebook(), { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
+  const engine = new MCPackEngine(toolDefinitions, { roles });
+  engines.push(engine);
+  const memory = createMemoryStateStore();
+  let conflicts = 0;
+  const store: StateStore = {
+    ...memory,
+    commit: async (batch, opts) => {
+      const result = await memory.commit(batch, opts);
+      if (!result.ok) conflicts += 1;
+      return result;
+    },
+  };
+  const gate = createGate({
+    engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
+    serverInfo: { name: 'queue-test', version: '0.0.0' },
+    schemas: new Map(Object.entries(QUEUE_SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store, holdSweepMs: 0,
+  });
+  const signal = new AbortController().signal;
+  return {
+    store,
+    effects,
+    conflicts: () => conflicts,
+    declare: async (maxCalls) => {
+      const reply = await gate.callTool(
+        ALICE, 'declare_intent',
+        { goal: 'notes', tools: ['record_note'], limits: { record_note: { max_calls: maxCalls } }, targets: { record_note: ['usd'] } },
+        signal,
+      );
+      return (JSON.parse(textOf(reply)) as { plan_handle: string }).plan_handle;
+    },
+    call: (args) => gate.callTool(ALICE, 'record_note', args, signal),
+    plans: async () => {
+      const out: PlanRecord[] = [];
+      for await (const [, entry] of store.scan('plan/')) out.push(entry.value as PlanRecord);
+      return out;
+    },
+    destroy: () => gate.destroy(),
+  };
+}
+
+describe('P1-1: the per-person reservation queue (D-18-46)', () => {
+  it('regression: 32 concurrent plan-gated calls by one person on one plan all run, none refused, none losing a compare-and-set; the usage is counted exactly 32 times', async () => {
+    const g = queueGate();
+    const handle = await g.declare(32);
+    const results = await Promise.all(Array.from({ length: 32 }, (_, i) => g.call(noteArgs(i, handle))));
+    expect(results.filter((r) => r.isError === true).map((r) => textOf(r))).toEqual([]);
+    expect(g.effects).toHaveLength(32);
+    // Without turns the k-th caller needed k attempts: 496 lost compare-and-sets.
+    expect(g.conflicts()).toBe(0);
+    expect((await g.plans())[0]!.used.record_note).toEqual({ calls: 32, measure: (31 * 32) / 2 });
+    expect(await windowCalls(g.store, 'usage/', Date.now())).toEqual([32]);
+    expect(await windowCalls(g.store, 'rolling/', Date.now())).toEqual([32]);
+    g.destroy();
+  });
+
+  it('regression: more concurrent calls by one person than MAX_RESERVE_ATTEMPTS all run; none is refused for contention', async () => {
+    const g = queueGate();
+    const count = MAX_RESERVE_ATTEMPTS + 32;
+    const handle = await g.declare(count);
+    // Without turns every caller past attempt 64 got the generic refusal (quota.contention).
+    const results = await Promise.all(Array.from({ length: count }, (_, i) => g.call(noteArgs(i, handle))));
+    expect(results.filter((r) => r.isError === true)).toHaveLength(0);
+    expect((await g.plans())[0]!.used.record_note!.calls).toBe(count);
+    expect(g.conflicts()).toBe(0);
+    g.destroy();
+  });
+
+  it('past MAX_QUEUED_PER_PERSON waiting calls, the next gets the generic refusal; other people and calls with nothing shared never wait', async () => {
+    const { f, queue, call } = queueFixture();
+    const handle = await handleOf(f, ALICE, { goal: 'notes', tools: ['record_note'], limits: { record_note: { max_calls: 300 } } });
+    const bobHandle = await handleOf(f, BOB, { goal: 'notes', tools: ['record_note'] });
+    // ALICE's first call holds her turn at its reservation commit.
+    const paused = f.store.pauseNextCommit();
+    const first = call(ALICE, 'record_note', noteArgs(0, handle));
+    await paused.reached;
+    expect(queue.size).toBe(1);
+    const waiting = Array.from({ length: MAX_QUEUED_PER_PERSON }, (_, i) => call(ALICE, 'record_note', noteArgs(i + 1, handle)));
+    const full = await call(ALICE, 'record_note', noteArgs(999, handle));
+    expect(full).toMatchObject({ stage: 6, outcome: 'deny', rulesFired: ['quota.queue_full'] });
+    expect(plain(textOf(full))).toBe(GENERIC_REFUSAL_TEXT);
+    // Another person, and a tool with nothing shared to reserve against, run meanwhile.
+    expect((await call(BOB, 'record_note', noteArgs(1, bobHandle))).outcome).toBe('allow');
+    expect((await call(ALICE, 'free', { q: 'x' })).outcome).toBe('allow');
+    expect(f.upstream.effects.map((e) => e.tool)).toEqual(['record_note', 'free']);
+    paused.go();
+    const outcomes = await Promise.all([first, ...waiting]);
+    expect(outcomes.filter((o) => o.outcome !== 'allow')).toEqual([]);
+    expect(queue.size).toBe(0);
+    const used = (await planOf(f)).map((p) => p.used.record_note!.calls).sort((a, b) => a - b);
+    expect(used).toEqual([1, MAX_QUEUED_PER_PERSON + 1]);
+  });
+
+  it("a slow tool's run, a hold, a refusal and a thrown error never hold the turn; the queue empties", async () => {
+    let admit!: () => void;
+    const admitted = new Promise<void>((resolve) => {
+      admit = resolve;
+    });
+    const { f, queue, call } = queueFixture(
+      {
+        // A hold admission that takes its time: stage 8 runs after the turn.
+        admitHold: async () => {
+          await admitted;
+          return { content: [{ type: 'text', text: HELD_TEXT }] };
+        },
+      },
+      (fixture) => ({
+        check: async (q) => {
+          if (q.handle === 'pln_throws') throw new Error('lookup broke');
+          return fixture.plans.check(q);
+        },
+      }),
+    );
+    const handle = await handleOf(f, ALICE, { goal: 'notes', tools: ['record_note'], limits: { record_note: { max_calls: 3 } } });
+
+    // A run that hangs: the same person's next call is reserved and dispatched meanwhile.
+    f.upstream.hang();
+    const slow = call(ALICE, 'record_note', noteArgs(1, handle));
+    while (f.upstream.received.length < 1) await Promise.resolve();
+    expect(queue.size).toBe(0);
+    const next = call(ALICE, 'record_note', noteArgs(2, handle));
+    while (f.upstream.received.length < 2) await Promise.resolve();
+    expect((await planOf(f))[0]!.used.record_note).toEqual({ calls: 2, measure: 3 });
+
+    // A held call waits for its admission outside the turn.
+    const holding = call(ALICE, 'held_note', { note: 'n' });
+    while (queue.size > 0 || f.upstream.received.length < 2) await Promise.resolve();
+    const third = call(ALICE, 'record_note', noteArgs(3, handle));
+    while (f.upstream.received.length < 3) await Promise.resolve();
+
+    // A refusal (over the plan's limits) and a thrown error end the turn.
+    expect(plain(textOf(await call(ALICE, 'record_note', noteArgs(4, handle))))).toBe(OVER);
+    expect(queue.size).toBe(0);
+    await expect(call(ALICE, 'record_note', noteArgs(5, 'pln_throws'))).rejects.toThrow('lookup broke');
+    expect(queue.size).toBe(0);
+
+    f.upstream.release();
+    admit();
+    expect((await Promise.all([slow, next, third])).map((o) => o.outcome)).toEqual(['allow', 'allow', 'allow']);
+    expect(await holding).toMatchObject({ stage: 8, outcome: 'hold' });
+    expect(queue.size).toBe(0);
+  });
+
+  it('the queue: turns in arrival order, a free turn at once, the person forgotten once every call has left', async () => {
+    const queue = createReservationQueue();
+    const order: string[] = [];
+    expect(queue.enter('p')).toBe(true);
+    expect(queue.enter('q')).toBe(true);
+    const second = queue.enter('p') as Promise<void>;
+    const third = queue.enter('p') as Promise<void>;
+    void second.then(() => order.push('second'));
+    void third.then(() => order.push('third'));
+    expect(queue.size).toBe(2);
+    queue.leave('q');
+    queue.leave('p');
+    await second;
+    expect(order).toEqual(['second']);
+    queue.leave('p');
+    await third;
+    expect(order).toEqual(['second', 'third']);
+    queue.leave('p');
+    expect(queue.size).toBe(0);
+    // A leave without a turn changes nothing.
+    queue.leave('nobody');
+    expect(queue.size).toBe(0);
   });
 });
