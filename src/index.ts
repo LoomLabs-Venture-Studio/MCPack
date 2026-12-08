@@ -100,6 +100,21 @@ export { verifyHoldWebhook } from './events/verify.js';
 export type { HoldWebhookHeaders, HoldWebhookRejection, VerifyHoldWebhookOptions, VerifyHoldWebhookResult } from './events/verify.js';
 export type { HoldEventSubscriber } from './events/delivery.js';
 export type { HoldEvent, HoldEventType } from './state/store.js';
+// Phase 18 — hold-event delivery in a served deployment (18-15; ADR-004 decision 11)
+export type { HoldEventsConfig, HoldEventWebhookConfig } from './types.js';
+
+// Phase 18 — approval connectors and the approver API client (18-15; D-18-05, ADR-004 decision 10)
+export { createApproverClient, ApproverClientError } from './approver/client.js';
+export type { ApproverClient, ApproverClientOptions, ApproverClientErrorCode } from './approver/client.js';
+export { runApprovalConnector } from './approver/connector.js';
+export type {
+  ApprovalConnector,
+  ApprovalConnectorContext,
+  ApprovalConnectorDecision,
+  ApprovalConnectorReceiver,
+  ApprovalConnectorReceiverOptions,
+  RunApprovalConnectorOptions,
+} from './approver/connector.js';
 
 // Phase 17 — identity configuration (17-05, 17-12)
 export type { IdentityConfig, TrustedIssuerConfig, StaticPrincipalConfig } from './identity/config.js';

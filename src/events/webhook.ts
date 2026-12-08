@@ -72,6 +72,27 @@ export function checkWebhookKey(entry: unknown, where: string): { readonly id: s
 }
 
 /**
+ * A webhook URL, parsed and checked: `https:`, or `http:` to a loopback host.
+ * A refusal never repeats the URL (it may carry credentials); it names
+ * `where` and, for a wrong scheme, the scheme only.
+ *
+ * @internal
+ */
+export function holdWebhookUrl(value: unknown, where: string): URL {
+  let url: URL;
+  try {
+    url = new URL(String(value));
+  } catch {
+    // The URL is never repeated: it may carry credentials.
+    throw new Error(`MCPack: ${where} is not a valid URL.`);
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOOPBACK.test(url.hostname))) {
+    throw new Error(`MCPack: ${where} must use https: (http: only to a loopback host), but it uses ${url.protocol}//.`);
+  }
+  return url;
+}
+
+/**
  * @since v2.0 (Phase 18)
  */
 export interface WebhookSubscriberOptions {
@@ -91,16 +112,7 @@ export interface WebhookSubscriberOptions {
  * @since v2.0 (Phase 18)
  */
 export function webhookSubscriber(options: WebhookSubscriberOptions): HoldEventSubscriber {
-  let url: URL;
-  try {
-    url = new URL(String(options.url));
-  } catch {
-    // The URL is never repeated: it may carry credentials.
-    throw new Error('MCPack: the hold-event webhook URL is not a valid URL.');
-  }
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOOPBACK.test(url.hostname))) {
-    throw new Error(`MCPack: the hold-event webhook URL must use https: (http: only to a loopback host), but it uses ${url.protocol}//.`);
-  }
+  const url = holdWebhookUrl(options.url, 'the hold-event webhook URL');
   const signing = checkWebhookKey(options.keyRing?.active, 'the hold-event webhook keyRing.active');
   if (typeof options.now !== 'function') throw new Error('MCPack: the hold-event webhook needs the gate clock (now).');
   const now = options.now;

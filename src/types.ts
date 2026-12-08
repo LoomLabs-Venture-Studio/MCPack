@@ -6,6 +6,7 @@ import type { ProofVerifier } from './approvals/dead-letter.js';
 import type { ApprovalQueue } from './approvals/queue.js';
 import type { IdentityConfig, StaticPrincipalConfig } from './identity/config.js';
 import type { DeploymentKeysConfig, KeyProvider } from './keys/provider.js';
+import type { HoldEventSubscriber } from './events/delivery.js';
 import type { RoleMappingRule } from './identity/role-mapping.js';
 import type { Rulebook } from './rulebook/types.js';
 import type { RiskEngine } from './engine/risk-engine.js';
@@ -131,6 +132,18 @@ export interface MCPackConfig {
    * @since v2.0 (Phase 18)
    */
   developerApprover?: DeveloperApproverConfig;
+  /**
+   * Hold-event delivery (ADR-004 decision 11): signed webhooks and in-process
+   * `HoldEventSubscriber`s, each scoped to a tenant and the approver or
+   * dead-letter roles whose holds it hears about. One delivery duty sends
+   * each subscriber the events in its scope, in order, at least once; it
+   * starts once the keys load and stops with `handle.destroy()`. Events are
+   * notifications only: deciding still takes the approver API. Needs `keys`
+   * (webhooks are signed with the `webhook` key).
+   *
+   * @since v2.0 (Phase 18)
+   */
+  holdEvents?: HoldEventsConfig;
   index?: IndexConfig;
   session?: SessionConfig;
   /**
@@ -167,6 +180,41 @@ export interface MCPackConfig {
 export interface DeveloperApproverConfig {
   principal: StaticPrincipalConfig;
   tokenFile: string;
+}
+
+/**
+ * Who hears about holds (ADR-004 decision 11). At least one webhook or
+ * subscriber; names are unique across both (a name keys the subscriber's
+ * stored delivery position).
+ *
+ * - `webhooks`: each delivery is POSTed as JSON and signed with the
+ *   deployment's `webhook` key (HMAC-SHA-256 of `<timestamp>.<body>`), so a
+ *   receiver can reject forgeries and replays with `verifyHoldWebhook`.
+ * - `subscribers`: in-process `HoldEventSubscriber`s, called directly.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface HoldEventsConfig {
+  webhooks?: readonly HoldEventWebhookConfig[];
+  subscribers?: readonly HoldEventSubscriber[];
+}
+
+/**
+ * One signed hold-event webhook.
+ *
+ * - `url`: `https:`, or `http:` to a loopback host only. Never repeated in a
+ *   refusal, a name or a metric: it may carry credentials.
+ * - `scope`: the canonical tenant, and the approver or dead-letter roles
+ *   (each one of `roles`) whose holds it hears about.
+ * - `name`: at most 128 characters; default `webhook <origin>` (the URL's
+ *   scheme, host and port only), so two webhooks to one origin need names.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface HoldEventWebhookConfig {
+  url: string | URL;
+  scope: { tenant: string; roles: readonly string[] };
+  name?: string;
 }
 
 /**

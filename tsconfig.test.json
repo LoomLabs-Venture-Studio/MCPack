@@ -1,12 +1,12 @@
-// Typechecks src/ and test/ together (npm run typecheck:test). The build
-// config, tsconfig.json, covers src/ only.
+// Typechecks src/, test/ and examples/ together (npm run typecheck:test). The
+// build config, tsconfig.json, covers src/ only.
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": true,
     "rootDir": "."
   },
-  "include": ["src", "test"],
+  "include": ["src", "test", "examples"],
   "exclude": [
     "node_modules",
     "dist",

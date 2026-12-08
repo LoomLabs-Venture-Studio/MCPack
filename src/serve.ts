@@ -44,7 +44,12 @@ import { MCPackStdioTransport } from './transport/stdio.js';
 import type { MCPackStdioTransportOptions } from './transport/stdio.js';
 import type { CallerStatusCheck } from './approvals/caller-status.js';
 import type { ProofVerifier } from './approvals/dead-letter.js';
+import { deadLetterRolesOf } from './approvals/dead-letter.js';
 import { POSIX_ONLY_MESSAGE, startApproverListener } from './approver/listener.js';
+import { checkScope, createHoldEventDelivery } from './events/delivery.js';
+import type { HoldEventDelivery, HoldEventSubscriber } from './events/delivery.js';
+import { holdWebhookUrl, webhookSubscriber } from './events/webhook.js';
+import { createMemoryStateStore } from './state/memory-store.js';
 import type {
   ApproverListenerOptions,
   HttpListenerOptions,
@@ -99,6 +104,22 @@ export interface Assembled {
   readonly riskEngine: RiskEngine | undefined;
   /** `config.developerApprover`: its static principal, role and token file, or undefined (18-13). */
   readonly developer: DeveloperApprover | undefined;
+  /** `config.holdEvents`, validated, or undefined (18-15). The duty starts in {@link startAssembled}. */
+  readonly holdEvents: HoldEventsSetup | undefined;
+  /** The hold-event delivery duty, set only on the assembly {@link startAssembled} returns, when `holdEvents` is set. */
+  readonly holdEventDelivery?: HoldEventDelivery | undefined;
+}
+
+/**
+ * `config.holdEvents` as assembled (18-15): each webhook's checked URL, scope
+ * and name, and each in-process subscriber with its name and scope read once.
+ * Built into the delivery duty once the keys load ({@link startAssembled}).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface HoldEventsSetup {
+  readonly webhooks: readonly { readonly name: string; readonly url: URL; readonly scope: HoldEventSubscriber['scope'] }[];
+  readonly subscribers: readonly HoldEventSubscriber[];
 }
 
 /**
@@ -146,6 +167,7 @@ const CONFIG_KEYS = [
   'callerStatus',
   'proofVerifiers',
   'developerApprover',
+  'holdEvents',
   'index',
   'session',
   'embeddings',
@@ -258,6 +280,9 @@ export function assertUniqueToolNames(names: readonly string[]): void {
  *    `config.proofVerifiers` (a function per tool that has a rulebook
  *    `deadLetter`), `config.developerApprover` (refused with
  *    `identity.resources.mcp`: never for an HTTP deployment in enforce mode);
+ *    `config.holdEvents` (18-15: webhooks and subscribers, scopes against
+ *    the roles, unique names, `config.keys` required; no refusal repeats a
+ *    URL);
  * 8. the engine (which may start the embedding build), then the gate, with
  *    the decision pipeline (18-07) built from the tool schemas, the rulebook
  *    and `config.riskEngine`, and the approval queue: statements name
@@ -332,6 +357,7 @@ export function assemble(
   const callerStatus = readCallerStatus(config.callerStatus);
   const proofVerifiers = readProofVerifiers(config.proofVerifiers, names, rulebook);
   const developer = readDeveloperApprover(config.developerApprover, roles, identity);
+  const holdEvents = readHoldEvents(config.holdEvents, roles, config.keys !== undefined);
 
   // Every refusal is above this line: the engine may call the embedding provider.
   const engine = new MCPackEngine(input.toolDefinitions, { ...config, roles });
@@ -345,8 +371,11 @@ export function assemble(
         : roleMapping(principal);
   // The content and request keys arrive with startAssembled; the gate reads them through this slot (18-08, 18-10).
   const contentKeySlot: { ring?: LoadedKeyRing; request?: LoadedKeyRing } = {};
+  // One store for the gate and the hold-event duty, which reads the outbox the gate writes (18-15).
+  const store = input.store ?? createMemoryStateStore();
+  const eventSlot: HoldEventSlot = { store, destroyed: false };
   const gate = createGate({
-    store: input.store,
+    store,
     contentKey: () => contentKeySlot.ring,
     requestKey: () => contentKeySlot.request,
     engine,
@@ -364,11 +393,17 @@ export function assemble(
     callerStatus,
     proofVerifiers,
     developerApprover: developer !== undefined,
+    // The hold-event duty's status, beside the gate's other operator metrics (18-15).
+    holdEventStatus: () => eventSlot.delivery?.status(),
   });
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
+  HOLD_EVENT_SLOTS.set(gate, eventSlot);
 
   const handle: MCPackHandle = Object.freeze({
     destroy: () => {
+      // Stop hold-event delivery for good (timers cleared, deliveries in flight aborted), and never start it later.
+      eventSlot.destroyed = true;
+      void eventSlot.delivery?.stop();
       gate.destroy();
       engine.destroy();
       void Promise.resolve()
@@ -396,7 +431,111 @@ export function assemble(
     policyHash: rulebookHash,
     riskEngine,
     developer,
+    holdEvents,
   });
+}
+
+/** A config value's kind for a refusal, never the value itself: a webhook URL may carry credentials. */
+function kindOf(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (Array.isArray(value)) return 'an array';
+  return typeof value === 'object' ? 'an object' : `a ${typeof value}`;
+}
+
+/** Subscriber names: what `createHoldEventDelivery` accepts (they key the stored delivery positions). */
+const HOLD_EVENT_NAME_MAX = 128;
+
+/**
+ * `config.holdEvents` (ADR-004 decision 11; 18-15): `webhooks` and
+ * `subscribers`, at least one in all, with `config.keys` (the webhook key
+ * signs; the content key finds each event's hold). Each scope is a canonical
+ * tenant and roles of `roles`; names are unique across both lists. No refusal
+ * repeats a URL or a value, only config paths.
+ */
+function readHoldEvents(value: unknown, roles: RoleConfig | undefined, keys: boolean): HoldEventsSetup | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(`MCPack: config.holdEvents must be an object { webhooks?, subscribers? }, but it is ${kindOf(value)}.`);
+  }
+  const options = readOptions(value, ['webhooks', 'subscribers'], 'config.holdEvents');
+  const list = (raw: unknown, label: string): readonly unknown[] => {
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw)) throw new Error(`MCPack: ${label} must be an array, but it is ${kindOf(raw)}.`);
+    return [...(raw as unknown[])];
+  };
+  const webhookEntries = list(options.webhooks, 'config.holdEvents.webhooks');
+  const subscriberEntries = list(options.subscribers, 'config.holdEvents.subscribers');
+  if (webhookEntries.length + subscriberEntries.length === 0) {
+    throw new Error('MCPack: config.holdEvents needs at least one webhook or subscriber.');
+  }
+  if (!keys) {
+    throw new Error(
+      webhookEntries.length > 0
+        ? "MCPack: config.holdEvents.webhooks need the deployment's webhook key, which signs every delivery: set config.keys."
+        : "MCPack: config.holdEvents needs config.keys: the delivery duty finds each event's hold under the content key.",
+    );
+  }
+  const names = new Map<string, string>();
+  const claim = (name: string, where: string): void => {
+    const other = names.get(name);
+    if (other !== undefined) {
+      throw new Error(
+        `MCPack: ${where} has the same name as ${other}; give each a distinct name (it keys the subscriber's delivery position).`,
+      );
+    }
+    names.set(name, where);
+  };
+  const nameOf = (raw: unknown, where: string): string => {
+    if (typeof raw !== 'string' || raw === '' || raw.length > HOLD_EVENT_NAME_MAX) {
+      throw new Error(`MCPack: ${where}.name must be a non-empty string of at most ${HOLD_EVENT_NAME_MAX} characters.`);
+    }
+    return raw;
+  };
+  const scopeOf = (raw: unknown, where: string): HoldEventSubscriber['scope'] => {
+    const scope = checkScope(raw, where);
+    for (const role of scope.roles) {
+      if (roles !== undefined && !Object.hasOwn(roles, role)) {
+        throw new Error(`MCPack: ${where}.scope.roles names ${JSON.stringify(role)}, which is not a role in config.roles.`);
+      }
+    }
+    return scope;
+  };
+
+  const webhooks = webhookEntries.map((entry, i) => {
+    const where = `config.holdEvents.webhooks[${i}]`;
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw new Error(`MCPack: ${where} must be an object { url, scope, name? }, but it is ${kindOf(entry)}.`);
+    }
+    const fields = readOptions(entry, ['url', 'scope', 'name'], where);
+    const url = holdWebhookUrl(fields.url, `${where}.url`);
+    const scope = scopeOf(fields.scope, where);
+    // The default name is the origin only: a path may carry a secret, and the name is stored and reported.
+    const name = fields.name === undefined ? `webhook ${url.origin}` : nameOf(fields.name, where);
+    claim(name, where);
+    return Object.freeze({ name, url, scope });
+  });
+
+  const subscribers = subscriberEntries.map((entry, i): HoldEventSubscriber => {
+    const where = `config.holdEvents.subscribers[${i}]`;
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw new Error(`MCPack: ${where} must be a HoldEventSubscriber { name, scope, deliver }, but it is ${kindOf(entry)}.`);
+    }
+    // Each field read once; the duty gets what was checked, whatever the object does later.
+    const subscriber = entry as HoldEventSubscriber;
+    const name = nameOf(subscriber.name, where);
+    const scope = scopeOf(subscriber.scope, where);
+    const deliver: unknown = subscriber.deliver;
+    if (typeof deliver !== 'function') throw new Error(`MCPack: ${where}.deliver must be a function.`);
+    claim(name, where);
+    return Object.freeze({
+      name,
+      scope,
+      deliver: (delivery: Parameters<HoldEventSubscriber['deliver']>[0], signal: AbortSignal) =>
+        (deliver as HoldEventSubscriber['deliver']).call(subscriber, delivery, signal),
+    });
+  });
+
+  return Object.freeze({ webhooks: Object.freeze(webhooks), subscribers: Object.freeze(subscribers) });
 }
 
 /** `config.callerStatus`: a function, or undefined. */
@@ -510,12 +649,51 @@ function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined
 /** Each assembled gate's content- and request-key slot, filled by {@link startAssembled}. */
 const CONTENT_KEY_SLOTS = new WeakMap<Gate, { ring?: LoadedKeyRing; request?: LoadedKeyRing }>();
 
+/** The hold-event duty of one assembly: the gate's store, the duty once started, and whether the handle was destroyed. */
+interface HoldEventSlot {
+  readonly store: StateStore;
+  delivery?: HoldEventDelivery;
+  destroyed: boolean;
+}
+
+/** Each assembled gate's hold-event slot, filled by {@link startAssembled}. */
+const HOLD_EVENT_SLOTS = new WeakMap<Gate, HoldEventSlot>();
+
+/**
+ * Build and start the hold-event delivery duty (ADR-004 decision 11; 18-15):
+ * each webhook signs with the deployment's `webhook` key ring (D-18-43: no
+ * other purpose's key) and stamps the gate clock; the duty reads the gate's
+ * store under the content key, with the gate clock, and adds each tool's
+ * dead-letter and override roles to a dead letter's audience.
+ */
+async function startHoldEvents(assembled: Assembled, keys: DeploymentKeys, slot: HoldEventSlot): Promise<HoldEventDelivery> {
+  const setup = assembled.holdEvents!;
+  const now = (): number => assembled.gate.now();
+  const subscribers: HoldEventSubscriber[] = [
+    ...setup.webhooks.map(({ name, url, scope }) => webhookSubscriber({ name, url, scope, keyRing: keys.webhook, now })),
+    ...setup.subscribers,
+  ];
+  const rulebook = assembled.rulebook;
+  const delivery = createHoldEventDelivery(slot.store, subscribers, {
+    contentKey: () => keys.content,
+    now,
+    deadLetterRoles: (tool) => deadLetterRolesOf(rulebook, tool),
+  });
+  slot.delivery = delivery;
+  await delivery.start();
+  return delivery;
+}
+
 /**
  * The async startup step (D-18-28): load the deployment keys once, before
  * anything is served, and return the assembly with them frozen on it. A
  * provider that throws, returns a bad ring or does not resolve within
  * `timeoutMs` (default 10 s) rejects startup; the gate (its hold-sweep timer)
  * and the engine are destroyed so no background work outlives the refusal. The caller closes its backend.
+ *
+ * With `config.holdEvents`, the hold-event delivery duty starts once the keys
+ * are in place (its first outbox read done) and stops with the handle's
+ * `destroy()`; its status is `gate.holdEventMetrics()` (18-15).
  *
  * @since v2.0 (Phase 18)
  */
@@ -538,7 +716,13 @@ export async function startAssembled(
     slot.ring = keys.content;
     slot.request = keys.request;
   }
-  return Object.freeze({ ...assembled, keys });
+  // Hold events start only now: webhooks sign with the webhook key and the duty reads under the content key.
+  const events = HOLD_EVENT_SLOTS.get(assembled.gate);
+  const holdEventDelivery =
+    assembled.holdEvents !== undefined && events !== undefined && !events.destroyed
+      ? await startHoldEvents(assembled, keys, events)
+      : undefined;
+  return Object.freeze({ ...assembled, keys, holdEventDelivery });
 }
 
 // ─── Serving ────────────────────────────────────────────────────────────────────

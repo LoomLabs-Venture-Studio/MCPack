@@ -231,12 +231,12 @@ describe('W6-L1: an unknown top-level config key is refused, before the embeddin
   const DEFS: ToolDefinition[] = [{ name: 'list_payments', inputSchema: { type: 'object' } }];
   const BUILD_ACCEPTS =
     '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "keys", "rulebook", "riskEngine", "callerStatus", ' +
-    '"proofVerifiers", "developerApprover", "index", "session", "embeddings", "name", "version", "tools"';
+    '"proofVerifiers", "developerApprover", "holdEvents", "index", "session", "embeddings", "name", "version", "tools"';
 
   it('pins the accepted keys: MCPackConfig\'s, plus name, version and tools (build) or tools (wrap)', () => {
     const declared = [
       'roles', 'allowAll', 'defaultRole', 'mode', 'identity', 'roleMapping', 'stdio', 'keys', 'rulebook', 'riskEngine',
-      'callerStatus', 'proofVerifiers', 'developerApprover', 'index', 'session', 'embeddings',
+      'callerStatus', 'proofVerifiers', 'developerApprover', 'holdEvents', 'index', 'session', 'embeddings',
     ];
     expect(BUILD_CONFIG_KEYS).toEqual([...declared, 'name', 'version', 'tools']);
     expect(WRAP_CONFIG_KEYS).toEqual([...declared, 'tools']);
