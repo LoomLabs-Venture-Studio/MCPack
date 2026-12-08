@@ -51,4 +51,17 @@ Result: PASS. Wrap mode is reported there, not judged.
 
 ## CI run
 
-PR #1 (draft, against `main`) already exists. CI result: to be filled in by the CTO after push.
+PR #1 (draft, against `main`). CTO private-content check on 2026-12-07: clean (term list, commit messages, no local paths). Pushed e82711e; CI run 47949512792 on that commit concluded **success**:
+
+| Job | Result |
+|---|---|
+| core (Node 22.13.0) | pass |
+| core (Node 22) | pass |
+| core vs SDK 2.x floor (Node 22) | pass |
+| core vs SDK 2.x latest 2.x (Node 22) | pass |
+| SDK 1.x clients floor 1.0.0 vs core (Node 22) | pass |
+| SDK 1.x clients latest 1.x vs core (Node 22) | pass |
+| mcpack-oidc (Node 22) | pass |
+| mcpack-embeddings (Node 22) | pass |
+
+This record commit is pushed with the next push. Nothing was merged; merging PR #1 needs the board.
