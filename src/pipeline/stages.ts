@@ -31,7 +31,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { canonicalise, parseStrict, RESERVED_ARGUMENTS, stripReserved } from '../canonical.js';
 import type { StrictReason, StrictResult, StrictSchema } from '../canonical.js';
 import type { Principal } from '../contracts.js';
-import type { Digest } from '../crypto/digest.js';
+import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
@@ -88,6 +88,18 @@ export const NO_PLANS: PlanLookup = Object.freeze({
 // ─── Hooks for stages 3, 8 and 9 ────────────────────────────────────────────────
 
 /**
+ * This person's usage that the engine and an approver see (ADR-003 §3a; G3,
+ * G8): one entry per canonical target (per element of an `each` target), or
+ * the (person, tool) window for a tool without a target.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface UsageView {
+  readonly target?: readonly { readonly hash: KeyedDigest; readonly usedInWindow: number }[];
+  readonly usedInWindow?: number;
+}
+
+/**
  * The call as it reaches a hook: arguments strictly parsed, reserved names
  * stripped, in canonical form.
  *
@@ -103,7 +115,64 @@ export interface StagedCall {
   readonly measure: number;
   readonly plan: PlanView | undefined;
   readonly now: number;
+  /** The caller's `plan_handle` when stage 6 accepted it; internal, never echoed. */
+  readonly planHandle?: string | undefined;
+  /** The operation ID: the one MCPack set on the request, else the decision ID. */
+  readonly operationId: string;
+  /** The usage stage 7 saw, when quotas are configured (hold facts, 18-10). */
+  readonly usage?: UsageView | undefined;
 }
+
+/**
+ * What the usage hook read before stage 6: the view for stage 7, an opaque
+ * snapshot the reservation commits against, and whether the rolling caps
+ * have room. `ok: false` is a target refused at stage 5 (ADR-003 §3a).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type UsageRead =
+  | { readonly ok: true; readonly view: UsageView; readonly snapshot: unknown; readonly capsHaveRoom: boolean }
+  | { readonly ok: false; readonly rule: string };
+
+/**
+ * How a dispatch ended, for the reservation to record: the tool's result, no
+ * answer within the handler timeout, a thrown error, or a result that came
+ * after the timeout.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type Settlement =
+  | { readonly kind: 'result'; readonly result: CallToolResult }
+  | { readonly kind: 'timeout' }
+  | { readonly kind: 'error'; readonly error: unknown }
+  | { readonly kind: 'late'; readonly result: CallToolResult };
+
+/**
+ * A reservation that was committed: dispatch within `timeoutMs`, then
+ * `settle`. `settle` returns the caller's answer (nothing for `late`).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface Reserved {
+  readonly kind: 'reserved';
+  readonly timeoutMs: number;
+  settle(settlement: Settlement): Promise<CallToolResult | undefined>;
+}
+
+/**
+ * Stage 9's answer: `true` (nothing to reserve) or `false` (the generic
+ * refusal), a refusal with its rule, `retry` (the batch conflicted: run
+ * stages 6 to 9 again on fresh state), a recorded outcome (an operation-ID
+ * retry), or a committed reservation.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type ReserveOutcome =
+  | boolean
+  | { readonly kind: 'refused'; readonly rule: string }
+  | { readonly kind: 'retry' }
+  | { readonly kind: 'recorded'; readonly result: CallToolResult }
+  | Reserved;
 
 /**
  * Stage hooks that later plans fill: the check-back (18-10), hold admission
@@ -123,8 +192,16 @@ export interface PipelineHooks {
   }): CallToolResult | Promise<CallToolResult>;
   /** Stage 8. Default: the generic refusal (no hold admission yet, so a hold fails closed). */
   admitHold?(call: StagedCall, decision: Decision): CallToolResult | Promise<CallToolResult>;
-  /** Stage 9. `false` refuses with the generic refusal. Default: nothing to reserve. */
-  reserve?(call: StagedCall): boolean | Promise<boolean>;
+  /**
+   * Direct-call reconcile (ADR-003 §5.9), after stage 5, only for a request
+   * carrying an operation ID: the recorded outcome, a claim to complete an
+   * uncertain one, a refusal, or undefined for an operation not seen before.
+   */
+  reconcile?(call: StagedCall): Promise<Exclude<ReserveOutcome, boolean | { readonly kind: 'retry' }> | undefined>;
+  /** Usage and targets for stages 5 to 7 (18-09). Default: none. */
+  usage?(call: StagedCall): Promise<UsageRead>;
+  /** Stage 9. Default: nothing to reserve. */
+  reserve?(call: StagedCall, snapshot?: unknown): ReserveOutcome | Promise<ReserveOutcome>;
 }
 
 // ─── Configuration and outcome ──────────────────────────────────────────────────
@@ -161,6 +238,11 @@ export interface PipelineInput {
   readonly tool: string;
   readonly args: unknown;
   readonly now: number;
+  /**
+   * The operation ID MCPack set on the request (an internal `_meta` key the
+   * caller can't set, RA-11); a retry carrying it reconciles (ADR-003 §5.9).
+   */
+  readonly operationId?: string | undefined;
   /** The request's abort signal, passed to dispatch. */
   readonly signal: AbortSignal;
 }
@@ -228,6 +310,23 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       result: genericRefusal(decisionId),
     });
 
+    /** Stage 9's end: refuse, return a recorded outcome, or dispatch (under the reservation's timeout). */
+    const finish = async (
+      reserved: Exclude<ReserveOutcome, { readonly kind: 'retry' }>,
+      staged: StagedCall,
+      fired: readonly string[],
+    ): Promise<PipelineOutcome> => {
+      if (reserved === false) return refuse(9, ['quota.reserve_failed']);
+      if (reserved === true) {
+        return { stage: 9, outcome: 'allow', rulesFired: fired, result: await config.dispatch(staged, input.signal) };
+      }
+      if (reserved.kind === 'refused') return refuse(9, [reserved.rule]);
+      if (reserved.kind === 'recorded') {
+        return { stage: 9, outcome: 'allow', rulesFired: ['quota.reconciled'], result: reserved.result };
+      }
+      return { stage: 9, outcome: 'allow', rulesFired: fired, result: await dispatchReserved(config, staged, input.signal, reserved) };
+    };
+
     // Stage 2: role.
     if (!config.isVisible(tool, role)) {
       return { stage: 2, outcome: 'deny', rulesFired: ['role.not_visible'], result: unknownTool(tool) };
@@ -264,64 +363,137 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     const canonicalArgs = canonicalise(parsed.args);
     const args = Object.freeze(JSON.parse(canonicalArgs) as Record<string, unknown>);
 
-    // Stage 6: plan checks.
-    let plan: PlanView | undefined;
-    if (rule?.needsPlan === true) {
-      if (handle === undefined) {
-        return { stage: 6, outcome: 'deny', rulesFired: ['plan.required'], result: planRequired(decisionId) };
-      }
-      const check: PlanCheck =
-        typeof handle === 'string'
-          ? await plans.check({ handle, principal, role, tool, args, measure, policyHash: policy, now })
-          : { ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' };
-      if (!check.ok) {
-        return { stage: 6, outcome: 'deny', rulesFired: [check.rule], result: planHint(check.hint, decisionId) };
-      }
-      plan = check.plan;
+    const operationId = input.operationId ?? decisionId;
+    const base: StagedCall = Object.freeze({
+      decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId,
+    });
+
+    // Direct-call reconcile (ADR-003 §5.9): a retry carrying an operation ID
+    // gets the recorded outcome, or completes the uncertain one, never a second reservation.
+    if (input.operationId !== undefined && hooks.reconcile !== undefined) {
+      const known = await hooks.reconcile(base);
+      if (known !== undefined) return finish(known, base, []);
     }
 
-    const staged: StagedCall = Object.freeze({ decisionId, principal, role, tool, args, canonicalArgs, measure, plan, now });
+    for (let attempt = 0; attempt < MAX_RESERVE_ATTEMPTS; attempt += 1) {
+      // Usage first: a target that fails its pattern is refused at stage 5 (SP-4).
+      const read = hooks.usage === undefined ? undefined : await hooks.usage(base);
+      if (read !== undefined && !read.ok) return refuse(5, [read.rule]);
 
-    // Stage 7: argument-dependent hard rules (the rule engine), then the configured engine.
-    let held: Decision | undefined;
-    const fired: string[] = [];
-    if (engines.length > 0) {
-      const ctx: CallContext = Object.freeze({
-        decisionId,
-        principal,
-        role,
-        tool: Object.freeze({
-          name: tool,
-          sensitive: rule?.target?.sensitive === true,
-          needsPlan: rule?.needsPlan === true,
-        }),
-        args,
-        canonicalArgs,
-        ...(plan === undefined ? {} : { plan }),
-        usedInWindow: 0,
-        policyHash: policy,
-        mode: 'enforce' as const,
-        now,
+      // Stage 6: plan checks.
+      let plan: PlanView | undefined;
+      const planHandle = typeof handle === 'string' ? handle : undefined;
+      if (rule?.needsPlan === true) {
+        if (handle === undefined) {
+          return { stage: 6, outcome: 'deny', rulesFired: ['plan.required'], result: planRequired(decisionId) };
+        }
+        const check: PlanCheck =
+          planHandle !== undefined
+            ? await plans.check({ handle: planHandle, principal, role, tool, args, measure, policyHash: policy, now })
+            : { ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' };
+        if (!check.ok) {
+          return { stage: 6, outcome: 'deny', rulesFired: [check.rule], result: planHint(check.hint, decisionId) };
+        }
+        plan = check.plan;
+      }
+      // Check 6: the per-person rolling caps have room.
+      if (read !== undefined && !read.capsHaveRoom) {
+        if (plan !== undefined) {
+          return { stage: 6, outcome: 'deny', rulesFired: ['quota.rolling_cap'], result: planHint('over_limits', decisionId) };
+        }
+        return refuse(9, ['quota.rolling_cap']);
+      }
+
+      const staged: StagedCall = Object.freeze({
+        ...base,
+        plan,
+        ...(plan === undefined ? {} : { planHandle }),
+        ...(read === undefined ? {} : { usage: read.view }),
       });
-      for (const engine of engines) {
-        const decision = await runEngine(engine, ctx, engineOptions);
-        for (const hit of decision.rulesFired) fired.push(hit.id);
-        if (decision.outcome === 'deny') return refuse(7, fired);
-        if (decision.outcome === 'hold') held ??= decision;
+
+      // Stage 7: argument-dependent hard rules (the rule engine), then the configured engine.
+      let held: Decision | undefined;
+      const fired: string[] = [];
+      if (engines.length > 0) {
+        const ctx: CallContext = Object.freeze({
+          decisionId,
+          principal,
+          role,
+          tool: Object.freeze({
+            name: tool,
+            sensitive: rule?.target?.sensitive === true,
+            needsPlan: rule?.needsPlan === true,
+          }),
+          args,
+          canonicalArgs,
+          ...(plan === undefined ? {} : { plan }),
+          ...(read?.view.target === undefined ? {} : { target: read.view.target }),
+          usedInWindow: read?.view.usedInWindow ?? 0,
+          policyHash: policy,
+          mode: 'enforce' as const,
+          now,
+        });
+        for (const engine of engines) {
+          const decision = await runEngine(engine, ctx, engineOptions);
+          for (const hit of decision.rulesFired) fired.push(hit.id);
+          if (decision.outcome === 'deny') return refuse(7, fired);
+          if (decision.outcome === 'hold') held ??= decision;
+        }
       }
-    }
 
-    // Stage 8: hold admission.
-    if (held !== undefined) {
-      const result =
-        hooks.admitHold === undefined ? genericRefusal(decisionId) : await hooks.admitHold(staged, held);
-      return { stage: 8, outcome: 'hold', rulesFired: fired, result };
-    }
+      // Stage 8: hold admission.
+      if (held !== undefined) {
+        const result =
+          hooks.admitHold === undefined ? genericRefusal(decisionId) : await hooks.admitHold(staged, held);
+        return { stage: 8, outcome: 'hold', rulesFired: fired, result };
+      }
 
-    // Stage 9: reservation, then dispatch.
-    if (hooks.reserve !== undefined && !(await hooks.reserve(staged))) return refuse(9, ['quota.reserve_failed']);
-    return { stage: 9, outcome: 'allow', rulesFired: fired, result: await config.dispatch(staged, input.signal) };
+      // Stage 9: reservation, then dispatch.
+      const reserved = hooks.reserve === undefined ? true : await hooks.reserve(staged, read?.snapshot);
+      if (typeof reserved === 'object' && reserved.kind === 'retry') continue;
+      return finish(reserved, staged, fired);
+    }
+    // Contention on the same counters past every attempt: nothing was reserved.
+    return refuse(9, ['quota.contention']);
   };
+}
+
+/** Compare-and-set attempts of stages 6 to 9 before the generic refusal. */
+export const MAX_RESERVE_ATTEMPTS = 64;
+
+/**
+ * Dispatch under a committed reservation: abort and settle as `timeout` once
+ * the handler timeout passes; a result that comes later still settles, as
+ * `late`. A thrown error settles as `error`.
+ */
+async function dispatchReserved(
+  config: PipelineConfig,
+  staged: StagedCall,
+  signal: AbortSignal,
+  reserved: Reserved,
+): Promise<CallToolResult> {
+  const controller = new AbortController();
+  const onAbort = (): void => controller.abort(signal.reason);
+  if (signal.aborted) onAbort();
+  else signal.addEventListener('abort', onAbort, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), reserved.timeoutMs);
+  });
+  const running: Promise<Settlement> = config.dispatch(staged, controller.signal).then(
+    (result): Settlement => ({ kind: 'result', result }),
+    (error: unknown): Settlement => ({ kind: 'error', error }),
+  );
+  const first = await Promise.race([running, timedOut]);
+  clearTimeout(timer);
+  signal.removeEventListener('abort', onAbort);
+  if (first === 'timeout') {
+    controller.abort();
+    // A result after the timeout still settles; settle never rejects.
+    void running.then((late) => (late.kind === 'result' ? reserved.settle({ kind: 'late', result: late.result }) : undefined));
+    return (await reserved.settle({ kind: 'timeout' }))!;
+  }
+  return (await reserved.settle(first))!;
 }
 
 type LooseSchema = StrictSchema & { readonly additionalProperties?: unknown };

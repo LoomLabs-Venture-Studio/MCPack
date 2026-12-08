@@ -1,0 +1,603 @@
+/**
+ * Reservations, rolling caps and direct-call reconcile (18-09; ADR-003 §4,
+ * §5.9; ADR-001 T-T1): QU-1 (100 concurrent calls against a quota of 10),
+ * QU-2 (the rolling cap across plans), QU-3 (a timeout stays reserved), QU-4
+ * (an operation-ID retry has one effect), QU-5 (a tool without a target keeps
+ * its window per person and tool), GN-7 (a bytes measure), T-T1 (expiry at
+ * commit). No sleeps synchronise anything: hanging calls are released by
+ * the test and commits are awaited through the store.
+ */
+import { afterEach, describe, expect, it } from 'vitest';
+import type { CallToolResult } from '@modelcontextprotocol/server';
+import { createBuildBackend } from '../src/backend.js';
+import type { BuildToolDefinition } from '../src/backend.js';
+import type { StrictSchema } from '../src/canonical.js';
+import { MCPackEngine } from '../src/core.js';
+import { createGate } from '../src/gate.js';
+import { PLAN_HINT_TEXTS, GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
+import { createQuotas, QUOTA_TEXTS } from '../src/pipeline/reserve.js';
+import type { OperationRecord } from '../src/pipeline/reserve.js';
+import { addTo, bucketOf, bucketWidth, capHasRoom, EMPTY_WINDOW, prune, rollingCapsFor, sumWindow } from '../src/pipeline/rolling.js';
+import { createPipeline } from '../src/pipeline/stages.js';
+import type { PlanRecord } from '../src/plans/plan-store.js';
+import { snapshotRoleConfig } from '../src/roles.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
+import { createMemoryStateStore } from '../src/state/memory-store.js';
+import type { EvidenceRecord } from '../src/state/store.js';
+import { quotaFixture, testRing, textOf } from './support/counting-upstream.js';
+import type { QuotaFixture } from './support/counting-upstream.js';
+import { testPrincipal } from './support/gate-harness.js';
+
+const ALICE = testPrincipal({ subject: 'person-a', clientId: 'oauth-a1' });
+const ALICE_2 = testPrincipal({ subject: 'person-a', clientId: 'oauth-a2' });
+const BOB = testPrincipal({ subject: 'person-b' });
+
+const SCHEMAS: Record<string, StrictSchema> = {
+  delete_rows: {
+    type: 'object',
+    properties: { table: { type: 'string' }, limit: { type: 'integer' } },
+    required: ['table', 'limit'],
+  },
+  write_file: {
+    type: 'object',
+    properties: { path: { type: 'string' }, content: { type: 'string' } },
+    required: ['path', 'content'],
+  },
+  slow_job: { type: 'object', properties: { job: { type: 'string' } }, required: ['job'] },
+  notify_team: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] },
+  read_report: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+  free: { type: 'object', properties: { q: { type: 'string' } } },
+};
+
+const RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    delete_rows: {
+      needsPlan: true,
+      effect: 'delete rows',
+      measure: { arg: '/limit', unit: 'rows' },
+      target: { arg: '/table', canonicalise: ['trim', 'casefold'], pattern: '^[a-z_][a-z0-9_]{0,62}$' },
+    },
+    write_file: {
+      needsPlan: true,
+      effect: 'write file',
+      measure: { arg: '/content', of: 'bytes', unit: 'bytes' },
+      target: { arg: '/path', canonicalise: ['trim', 'posixPath'], pattern: '^/workspace/.+' },
+    },
+    slow_job: { needsPlan: true, effect: 'run job', handlerTimeoutMs: 5 },
+    notify_team: {
+      needsPlan: false,
+      effect: 'notify',
+      hold: { approvalThreshold: 3, windowSeconds: 3600, approverRole: 'lead' },
+    },
+    read_report: { needsPlan: false, effect: 'read', sideEffects: 'none', handlerTimeoutMs: 5 },
+    free: { needsPlan: false },
+  },
+  planApproverRole: 'lead',
+  planCaps: {
+    '*': {
+      tools: {
+        delete_rows: { calls: 10, measure: 1000 },
+        write_file: { calls: 50, measure: 5_000_000 },
+        slow_job: { calls: 5 },
+      },
+      maxExpiresInSeconds: 3600,
+    },
+  },
+  rollingCaps: [
+    { id: 'rows.daily', tools: ['delete_rows'], windowSeconds: 86_400, measure: 1000 },
+    { id: 'bytes.hourly', tools: ['write_file'], windowSeconds: 3600, measure: 12 },
+    { id: 'reports.hourly', tools: ['read_report'], windowSeconds: 3600, calls: 2 },
+    { id: 'others.only', tools: ['free'], windowSeconds: 60, calls: 0, roles: ['lead'] },
+    { id: 'jobs.daily', tools: ['slow_job'], windowSeconds: 86_400, calls: 100 },
+  ],
+};
+
+const DEC = / \(decision dec_[A-Za-z0-9_-]{22}\)$/;
+const plain = (text: string): string => text.replace(DEC, '');
+const OVER = PLAN_HINT_TEXTS.over_limits;
+const EXPIRED = PLAN_HINT_TEXTS.expired;
+
+const fixture = (): QuotaFixture => quotaFixture({ schemas: SCHEMAS, rulebook: RULEBOOK });
+
+async function planOf(f: QuotaFixture): Promise<PlanRecord[]> {
+  const out: PlanRecord[] = [];
+  for await (const [, entry] of f.memory.scan('plan/')) out.push(entry.value as PlanRecord);
+  return out;
+}
+
+async function opsOf(f: QuotaFixture): Promise<OperationRecord[]> {
+  const out: OperationRecord[] = [];
+  for await (const [, entry] of f.memory.scan('op/')) out.push(entry.value as OperationRecord);
+  return out;
+}
+
+async function evidenceOf(f: QuotaFixture): Promise<EvidenceRecord[]> {
+  const out: EvidenceRecord[] = [];
+  for await (const [, entry] of f.memory.scan('evidence/')) out.push(entry.value as EvidenceRecord);
+  return out;
+}
+
+const handleOf = async (f: QuotaFixture, principal: typeof ALICE, args: unknown): Promise<string> => {
+  const reply = await f.declare(principal, args);
+  expect(reply.status).toBe('approved');
+  return reply.plan_handle as string;
+};
+
+const engines: MCPackEngine[] = [];
+afterEach(() => {
+  for (const engine of engines.splice(0)) engine.destroy();
+});
+
+describe('reservations', () => {
+  it('QU-1: 100 concurrent calls against a quota of 10 give exactly 10 allowed calls and 10 effects', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'tidy', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 10 } } });
+    const outcomes = await Promise.all(
+      Array.from({ length: 100 }, (_, i) => f.call(ALICE, 'delete_rows', { table: `t${i}`, limit: 1, plan_handle: handle })),
+    );
+    const allowed = outcomes.filter((o) => o.outcome === 'allow');
+    expect(allowed).toHaveLength(10);
+    expect(f.upstream.effects).toHaveLength(10);
+    // Every other call got the plan hint, and nothing else ran.
+    for (const o of outcomes.filter((x) => x.outcome !== 'allow')) expect(plain(textOf(o))).toBe(OVER);
+    expect((await planOf(f))[0]!.used.delete_rows).toEqual({ calls: 10, measure: 10 });
+    // One authorized evidence record per allowed call, durable before dispatch.
+    expect((await evidenceOf(f)).filter((e) => e.phase === 'authorized')).toHaveLength(10);
+    expect((await opsOf(f)).every((op) => op.status === 'completed')).toBe(true);
+  });
+
+  it('QU-1: through the gate, with the quotas as its stage hooks, 100 concurrent calls give 10 effects', async () => {
+    const names = ['delete_rows'];
+    const effects: string[] = [];
+    const { backend, toolDefinitions } = createBuildBackend([
+      {
+        name: 'delete_rows',
+        inputSchema: SCHEMAS.delete_rows as BuildToolDefinition['inputSchema'],
+        handler: (args: Record<string, unknown>) => {
+          effects.push(JSON.stringify(args));
+          return 'deleted';
+        },
+      },
+    ]);
+    const roles = snapshotRoleConfig({ agent: { tools: names }, lead: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+    const rb = normaliseRulebook(
+      { version: 1, tools: { delete_rows: RULEBOOK.tools.delete_rows! }, planApproverRole: 'lead', planCaps: { '*': { tools: { delete_rows: { calls: 10, measure: 1000 } }, maxExpiresInSeconds: 3600 } } },
+      { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined },
+    );
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    engines.push(engine);
+    const store = createMemoryStateStore();
+    const ring = testRing();
+    const quotas = createQuotas({ store, contentKey: () => ring, rulebook: rb, policyHash: policyHash(rb) });
+    const gate = createGate({
+      engine,
+      roles,
+      roleOf: () => 'agent',
+      backend,
+      toolNames: new Set(names),
+      serverInfo: { name: 'quota-test', version: '0.0.0' },
+      schemas: new Map([['delete_rows', SCHEMAS.delete_rows!]]),
+      rulebook: rb,
+      policyHash: policyHash(rb),
+      store,
+      contentKey: () => ring,
+      hooks: quotas.hooks,
+    });
+    const signal = new AbortController().signal;
+    const reply = JSON.parse(textOf(await gate.callTool(ALICE, 'declare_intent', { goal: 'g', tools: ['delete_rows'] }, signal))) as { plan_handle: string };
+    const results = await Promise.all(
+      Array.from({ length: 100 }, (_, i) => gate.callTool(ALICE, 'delete_rows', { table: `t${i}`, limit: 1, plan_handle: reply.plan_handle }, signal)),
+    );
+    expect(results.filter((r) => r.isError !== true)).toHaveLength(10);
+    expect(effects).toHaveLength(10);
+  });
+
+  it('QU-2: plans each under the cap cannot together pass the per-person rolling cap, across plans and OAuth clients', async () => {
+    const f = fixture();
+    const a = await handleOf(f, ALICE, { goal: 'a', tools: ['delete_rows'], limits: { delete_rows: { max_measure: 600 } } });
+    const b = await handleOf(f, ALICE, { goal: 'b', tools: ['delete_rows'], limits: { delete_rows: { max_measure: 600 } } });
+    const c = await handleOf(f, ALICE_2, { goal: 'c', tools: ['delete_rows'], limits: { delete_rows: { max_measure: 600 } } });
+    expect((await f.call(ALICE, 'delete_rows', { table: 'logs', limit: 600, plan_handle: a })).outcome).toBe('allow');
+    // Plan B has room (600 of 600), but the person's rolling cap (1000 a day) does not.
+    const refused = await f.call(ALICE, 'delete_rows', { table: 'logs', limit: 600, plan_handle: b });
+    expect(refused).toMatchObject({ stage: 6, rulesFired: ['quota.rolling_cap'] });
+    expect(plain(textOf(refused))).toBe(OVER);
+    // A second OAuth client of the same person shares the cap.
+    expect((await f.call(ALICE_2, 'delete_rows', { table: 'logs', limit: 600, plan_handle: c })).rulesFired).toEqual(['quota.rolling_cap']);
+    // Within the cap still runs; another person has their own.
+    expect((await f.call(ALICE_2, 'delete_rows', { table: 'logs', limit: 400, plan_handle: c })).outcome).toBe('allow');
+    const d = await handleOf(f, BOB, { goal: 'd', tools: ['delete_rows'], limits: { delete_rows: { max_measure: 600 } } });
+    expect((await f.call(BOB, 'delete_rows', { table: 'logs', limit: 600, plan_handle: d })).outcome).toBe('allow');
+    expect(f.upstream.effects).toHaveLength(3);
+    // The window rolls: a day later the cap has room again.
+    f.advance(86_400_000 + bucketWidth(86_400));
+    const e = await handleOf(f, ALICE, { goal: 'e', tools: ['delete_rows'], limits: { delete_rows: { max_measure: 600 } } });
+    expect((await f.call(ALICE, 'delete_rows', { table: 'logs', limit: 600, plan_handle: e })).outcome).toBe('allow');
+  });
+
+  it('QU-2: a rolling cap on a tool without a plan refuses with the generic refusal; a cap for other roles does not apply', async () => {
+    const f = fixture();
+    for (let i = 0; i < 2; i += 1) expect((await f.call(ALICE, 'read_report', { id: `r${i}` })).outcome).toBe('allow');
+    const third = await f.call(ALICE, 'read_report', { id: 'r3' });
+    expect(third).toMatchObject({ stage: 9, rulesFired: ['quota.rolling_cap'] });
+    expect(plain(textOf(third))).toBe(GENERIC_REFUSAL_TEXT);
+    // 'others.only' allows no calls, but only for role lead.
+    expect((await f.call(ALICE, 'free', { q: 'x' })).outcome).toBe('allow');
+  });
+
+  it('QU-3: an upstream timeout after success leaves the quota reserved; an operator release takes it back, recorded as evidence', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'one job', tools: ['slow_job'], limits: { slow_job: { max_calls: 1 } } });
+    f.upstream.loseNext(1);
+    const first = await f.call(ALICE, 'slow_job', { job: 'nightly', plan_handle: handle }, { operationId: 'op-qu3' });
+    expect(plain(textOf(first))).toBe(QUOTA_TEXTS.uncertain);
+    expect(first.result.isError).toBe(true);
+    expect(f.upstream.effects).toHaveLength(1);
+    expect((await opsOf(f))[0]!.status).toBe('uncertain');
+    expect((await planOf(f))[0]!.used.slow_job).toEqual({ calls: 1, measure: 1 });
+    // Still reserved: the plan has no room for another call.
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'nightly', plan_handle: handle })))).toBe(OVER);
+    expect((await evidenceOf(f)).some((e) => e.phase === 'uncertain' && e.rulesFired[0] === 'quota.uncertain_timeout')).toBe(true);
+
+    // Only an uncertain operation can be released; another principal's ID finds nothing.
+    expect(await f.quotas.release({ principal: BOB, operationId: 'op-qu3', operator: 'ops-1' })).toBe(false);
+    expect(await f.quotas.release({ principal: ALICE, operationId: 'op-qu3', operator: 'ops-1' })).toBe(true);
+    expect(await f.quotas.release({ principal: ALICE, operationId: 'op-qu3', operator: 'ops-1' })).toBe(false);
+    expect((await planOf(f))[0]!.used.slow_job).toEqual({ calls: 0, measure: 0 });
+    const released = (await evidenceOf(f)).find((e) => e.rulesFired[0] === 'quota.operator_release')!;
+    expect(released.facts?.operatorKey).toMatch(/^hmac-sha/);
+    expect(JSON.stringify(released)).not.toContain('ops-1');
+    // A retry of a released operation is refused and runs nothing.
+    const retry = await f.call(ALICE, 'slow_job', { job: 'nightly', plan_handle: handle }, { operationId: 'op-qu3' });
+    expect(retry.rulesFired).toEqual(['quota.operation_released']);
+    expect(f.upstream.effects).toHaveLength(1);
+    // The plan has room again.
+    expect((await f.call(ALICE, 'slow_job', { job: 'nightly', plan_handle: handle })).outcome).toBe('allow');
+  });
+
+  it('QU-3: a thrown error is uncertain for a tool with effects, and failed and released for sideEffects none', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'job', tools: ['slow_job'], limits: { slow_job: { max_calls: 1 } } });
+    f.upstream.throwNext(1);
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'x', plan_handle: handle })))).toBe(QUOTA_TEXTS.uncertain);
+    expect((await planOf(f))[0]!.used.slow_job.calls).toBe(1);
+
+    // read_report is sideEffects 'none': a timeout, a throw and an error result each fail and release.
+    f.upstream.loseNext(1);
+    expect(plain(textOf(await f.call(ALICE, 'read_report', { id: 'a' }, { operationId: 'op-read' })))).toBe(QUOTA_TEXTS.failed);
+    f.upstream.throwNext(1);
+    expect(plain(textOf(await f.call(ALICE, 'read_report', { id: 'b' })))).toBe(QUOTA_TEXTS.failed);
+    f.upstream.failNext(1);
+    expect(textOf(await f.call(ALICE, 'read_report', { id: 'c' }))).toBe('error read_report');
+    // All three were released: the rolling cap of 2 calls still has room for two.
+    expect((await f.call(ALICE, 'read_report', { id: 'd' })).outcome).toBe('allow');
+    expect((await f.call(ALICE, 'read_report', { id: 'e' })).outcome).toBe('allow');
+    expect((await f.call(ALICE, 'read_report', { id: 'f' })).rulesFired).toEqual(['quota.rolling_cap']);
+    // A retry of the failed read returns its recorded answer; nothing runs again.
+    const before = f.upstream.received.length;
+    expect(plain(textOf(await f.call(ALICE, 'read_report', { id: 'a' }, { operationId: 'op-read' })))).toBe(QUOTA_TEXTS.failed);
+    expect(f.upstream.received.length).toBe(before);
+  });
+
+  it('QU-4: a retry with the same operation ID returns the recorded outcome without a second effect or reservation', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['delete_rows'] });
+    const first = await f.call(ALICE, 'delete_rows', { table: 'logs', limit: 5, plan_handle: handle }, { operationId: 'op-1' });
+    const again = await f.call(ALICE, 'delete_rows', { table: 'logs', limit: 5, plan_handle: handle }, { operationId: 'op-1' });
+    expect(textOf(again)).toBe(textOf(first));
+    expect(again.rulesFired).toEqual(['quota.reconciled']);
+    expect(f.upstream.effects).toHaveLength(1);
+    expect((await planOf(f))[0]!.used.delete_rows).toEqual({ calls: 1, measure: 5 });
+    // The same ID with other arguments is refused; another principal's same ID is a new operation.
+    expect((await f.call(ALICE, 'delete_rows', { table: 'logs', limit: 6, plan_handle: handle }, { operationId: 'op-1' })).rulesFired).toEqual([
+      'quota.operation_mismatch',
+    ]);
+    const bob = await handleOf(f, BOB, { goal: 'g', tools: ['delete_rows'] });
+    expect((await f.call(BOB, 'delete_rows', { table: 'logs', limit: 5, plan_handle: bob }, { operationId: 'op-1' })).rulesFired).toEqual([]);
+    expect(f.upstream.effects).toHaveLength(2);
+  });
+
+  it('QU-4: after a timeout, the late result settles the operation and a retry returns it: one effect', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    f.upstream.hang();
+    const first = await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-late' });
+    expect(plain(textOf(first))).toBe(QUOTA_TEXTS.uncertain);
+    const settled = f.store.afterNextCommit();
+    f.upstream.release();
+    await settled;
+    expect((await opsOf(f))[0]!.status).toBe('completed');
+    const retry = await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-late' });
+    expect(textOf(retry)).toBe('ran slow_job {"job":"j"}');
+    expect(f.upstream.effects).toHaveLength(1);
+    expect((await planOf(f))[0]!.used.slow_job.calls).toBe(1);
+  });
+
+  it('QU-4: an uncertain operation with no reply is completed by the retry, which an idempotent upstream applies once', async () => {
+    const f = fixture();
+    f.upstream.dedupe = true;
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'], limits: { slow_job: { max_calls: 1 } } });
+    f.upstream.loseNext(1);
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' })))).toBe(
+      QUOTA_TEXTS.uncertain,
+    );
+    // The plan is used up, but the retry reserves nothing new: it completes the pending operation.
+    const retry = await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' });
+    expect(textOf(retry)).toBe('ran slow_job {"job":"j"}');
+    expect(f.upstream.received.map((c) => c.operationId)).toEqual(['op-lost', 'op-lost']);
+    expect(f.upstream.effects).toHaveLength(1);
+    expect((await planOf(f))[0]!.used.slow_job.calls).toBe(1);
+    expect((await opsOf(f))[0]).toMatchObject({ status: 'completed', attempt: 2 });
+    // A third request gets the recorded result.
+    expect(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' }))).toBe(textOf(retry));
+    expect(f.upstream.received).toHaveLength(2);
+  });
+
+  it('QU-4: a retry while the operation is still running is refused and runs nothing', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['delete_rows'] });
+    f.upstream.hang();
+    const running = f.call(ALICE, 'delete_rows', { table: 'logs', limit: 1, plan_handle: handle }, { operationId: 'op-busy' });
+    // Wait for the upstream to receive the call (the reservation committed first).
+    while (f.upstream.received.length === 0) await Promise.resolve();
+    const retry = await f.call(ALICE, 'delete_rows', { table: 'logs', limit: 1, plan_handle: handle }, { operationId: 'op-busy' });
+    expect(retry.rulesFired).toEqual(['quota.operation_in_flight']);
+    expect(plain(textOf(retry))).toBe(GENERIC_REFUSAL_TEXT);
+    f.upstream.release();
+    expect((await running).outcome).toBe('allow');
+    expect(f.upstream.effects).toHaveLength(1);
+  });
+
+  it('QU-4: an uncertain operation whose plan expired is not dispatched again', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'], expires_in_seconds: 60 });
+    f.upstream.loseNext(1);
+    await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
+    f.advance(60_000);
+    const retry = await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
+    expect(retry.rulesFired).toEqual(['plan.expired_at_commit']);
+    expect(f.upstream.received).toHaveLength(1);
+  });
+
+  it('QU-5: a tool without a target keeps its usage window per person and tool', async () => {
+    const f = fixture();
+    // Threshold 3 per hour, 1 per call: the 4th call by one person is held, whichever OAuth client sends it.
+    for (const who of [ALICE, ALICE_2, ALICE]) expect((await f.call(who, 'notify_team', { message: 'hi' })).outcome).toBe('allow');
+    const fourth = await f.call(ALICE_2, 'notify_team', { message: 'hi' });
+    expect(fourth.outcome).toBe('hold');
+    expect(f.holds[0]!.call.usage).toEqual({ usedInWindow: 3 });
+    // Another person's window is separate.
+    expect((await f.call(BOB, 'notify_team', { message: 'hi' })).outcome).toBe('allow');
+    // A held call reserved nothing; an hour later the window is empty again.
+    f.advance(3_600_000 + bucketWidth(3600));
+    expect((await f.call(ALICE, 'notify_team', { message: 'hi' })).outcome).toBe('allow');
+    expect(f.upstream.effects).toHaveLength(5);
+  });
+
+  it("GN-7: write_file's measure of:'bytes' counts 'é€' as 5 UTF-8 bytes against the plan and the rolling cap", async () => {
+    const f = fixture();
+    const a = await handleOf(f, ALICE, { goal: 'a', tools: ['write_file'], limits: { write_file: { max_measure: 9 } } });
+    expect((await f.call(ALICE, 'write_file', { path: '/workspace/a', content: 'é€', plan_handle: a })).outcome).toBe('allow');
+    expect((await planOf(f))[0]!.used.write_file).toEqual({ calls: 1, measure: 5 });
+    // 5 + 5 > 9: over the plan.
+    expect(plain(textOf(await f.call(ALICE, 'write_file', { path: '/workspace/a', content: 'é€', plan_handle: a })))).toBe(OVER);
+    // A second plan has room, but the rolling cap is 12 bytes an hour: 5 + 5 fits, 15 does not.
+    const b = await handleOf(f, ALICE, { goal: 'b', tools: ['write_file'], limits: { write_file: { max_measure: 100 } } });
+    expect((await f.call(ALICE, 'write_file', { path: '/workspace/b', content: 'é€', plan_handle: b })).outcome).toBe('allow');
+    const over = await f.call(ALICE, 'write_file', { path: '/workspace/b', content: 'é€', plan_handle: b });
+    expect(over.rulesFired).toEqual(['quota.rolling_cap']);
+    expect(f.upstream.effects).toHaveLength(2);
+  });
+
+  it('T-T1 (in-memory): a reservation held at the write lock across the plan expiry is refused by notAfter; nothing is dispatched', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['delete_rows'], expires_in_seconds: 60 });
+    const plan = (await planOf(f))[0]!;
+    const paused = f.store.pauseNextCommit();
+    const pending = f.call(ALICE, 'delete_rows', { table: 'logs', limit: 1, plan_handle: handle });
+    await paused.reached;
+    f.advance(plan.expiresAt - f.now() + 1);
+    paused.go();
+    const outcome = await pending;
+    expect(outcome).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: ['plan.expired_at_commit'] });
+    expect(plain(textOf(outcome))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(f.upstream.received).toEqual([]);
+    expect((await planOf(f))[0]!.used.delete_rows.calls).toBe(0);
+    expect(await opsOf(f)).toEqual([]);
+  });
+
+  it('T-T1 (in-memory): a call at exactly expiresAt counts as expired', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['delete_rows'], expires_in_seconds: 60 });
+    const plan = (await planOf(f))[0]!;
+    f.advance(plan.expiresAt - f.now());
+    expect(f.now()).toBe(plan.expiresAt);
+    expect(plain(textOf(await f.call(ALICE, 'delete_rows', { table: 'logs', limit: 1, plan_handle: handle })))).toBe(EXPIRED);
+    expect(f.upstream.received).toEqual([]);
+  });
+});
+
+describe('reservation edges', () => {
+  it('a store that fails the reservation batch gives the generic refusal and dispatches nothing', async () => {
+    const f = fixture();
+    const paused = f.store.pauseNextCommit();
+    const pending = f.call(ALICE, 'free', { q: 'x' });
+    await paused.reached;
+    await f.memory.close();
+    paused.go();
+    const outcome = await pending;
+    expect(outcome).toMatchObject({ stage: 9, rulesFired: ['quota.store_refused'] });
+    expect(plain(textOf(outcome))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(f.upstream.received).toEqual([]);
+  });
+
+  it('a result too large to keep is answered once, and a retry gets the fixed text', async () => {
+    const f = fixture();
+    const big = 'y'.repeat(9000);
+    const first = await f.call(ALICE, 'free', { q: big }, { operationId: 'op-big' });
+    expect(textOf(first)).toContain(big);
+    expect(plain(textOf(await f.call(ALICE, 'free', { q: big }, { operationId: 'op-big' })))).toBe(QUOTA_TEXTS.notKept);
+  });
+
+  it('a tool without a rulebook entry reserves under the default timeout', async () => {
+    const store = createMemoryStateStore();
+    const ring = testRing();
+    const quotas = createQuotas({ store, contentKey: () => ring, rulebook: undefined, policyHash: 'sha384:x' });
+    const dispatched: string[] = [];
+    const pipeline = createPipeline({
+      schemas: new Map(),
+      isVisible: () => true,
+      hooks: quotas.hooks,
+      dispatch: async (call) => {
+        dispatched.push(call.tool);
+        return { content: [{ type: 'text', text: 'ok' }] } as CallToolResult;
+      },
+    });
+    const outcome = await pipeline({
+      decisionId: 'dec_a', principal: ALICE, role: undefined, tool: 'anything', args: { a: 1 }, now: Date.now(),
+      signal: new AbortController().signal, operationId: 'op-x',
+    });
+    expect(textOf(outcome)).toBe('ok');
+    const again = await pipeline({
+      decisionId: 'dec_b', principal: ALICE, role: undefined, tool: 'anything', args: { a: 1 }, now: Date.now(),
+      signal: new AbortController().signal, operationId: 'op-x',
+    });
+    expect(again.rulesFired).toEqual(['quota.reconciled']);
+    expect(dispatched).toEqual(['anything']);
+  });
+
+  it('an aborted request aborts the dispatch signal', async () => {
+    const seen: boolean[] = [];
+    const f = quotaFixture({
+      schemas: SCHEMAS,
+      rulebook: RULEBOOK,
+    });
+    const controller = new AbortController();
+    controller.abort();
+    const pipeline = createPipeline({
+      schemas: new Map(Object.entries(SCHEMAS)),
+      isVisible: () => true,
+      rulebook: f.rulebook,
+      policyHash: policyHash(f.rulebook),
+      hooks: f.quotas.hooks,
+      dispatch: async (_call, signal) => {
+        seen.push(signal.aborted);
+        return { content: [{ type: 'text', text: 'ok' }] } as CallToolResult;
+      },
+    });
+    await pipeline({ decisionId: 'dec_c', principal: ALICE, role: 'agent', tool: 'free', args: {}, now: f.now(), signal: controller.signal });
+    expect(seen).toEqual([true]);
+  });
+
+  it('two concurrent calls with one new operation ID: one reserves, the other is refused', async () => {
+    const f = fixture();
+    const outcomes = await Promise.all([
+      f.call(ALICE, 'free', { q: 'a' }, { operationId: 'op-twin' }),
+      f.call(ALICE, 'free', { q: 'a' }, { operationId: 'op-twin' }),
+    ]);
+    expect(outcomes.map((o) => o.rulesFired.join()).sort()).toEqual(['', 'quota.operation_exists']);
+    expect(f.upstream.effects).toHaveLength(1);
+  });
+
+  it('a plan that changes between stage 6 and the reservation is checked again; past every attempt, the generic refusal', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['delete_rows'] });
+    const pipeline = createPipeline({
+      schemas: new Map(Object.entries(SCHEMAS)),
+      isVisible: () => true,
+      rulebook: f.rulebook,
+      policyHash: policyHash(f.rulebook),
+      // A lookup that always answers with a stale view of the plan.
+      plans: { check: async (q) => {
+        const real = await f.plans.check(q);
+        return real.ok ? { ok: true, plan: { ...real.plan, id: 'plan_stale' } } : real;
+      } },
+      hooks: f.quotas.hooks,
+      dispatch: (call, signal) => f.upstream.dispatch(call, signal),
+    });
+    const outcome = await pipeline({
+      decisionId: 'dec_s', principal: ALICE, role: 'agent', tool: 'delete_rows',
+      args: { table: 'logs', limit: 1, plan_handle: handle }, now: f.now(), signal: new AbortController().signal,
+    });
+    expect(outcome).toMatchObject({ stage: 9, rulesFired: ['quota.contention'] });
+    expect(f.upstream.received).toEqual([]);
+  });
+
+  it('a store failure while settling never loses the answer; a missing window record is skipped on release', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['delete_rows'] });
+    f.upstream.hang();
+    const pending = f.call(ALICE, 'delete_rows', { table: 'logs', limit: 1, plan_handle: handle });
+    while (f.upstream.received.length === 0) await Promise.resolve();
+    await f.memory.close();
+    f.upstream.release();
+    expect(textOf(await pending)).toBe('ran delete_rows {"limit":1,"table":"logs"}');
+
+    // Release after the usage window record was removed (as compaction may do).
+    const g = fixture();
+    const h = await handleOf(g, ALICE, { goal: 'g', tools: ['slow_job'] });
+    g.upstream.loseNext(1);
+    await g.call(ALICE, 'slow_job', { job: 'j', plan_handle: h }, { operationId: 'op-gone' });
+    const keys: string[] = [];
+    for await (const [key] of g.memory.scan('rolling/')) keys.push(key);
+    expect(keys).toHaveLength(1);
+    expect((await g.memory.commit({ put: { [keys[0]!]: null } })).ok).toBe(true);
+    expect(await g.quotas.release({ principal: ALICE, operationId: 'op-gone', operator: 'ops' })).toBe(true);
+  });
+
+  it('a reconcile whose claim the store refuses is refused and runs nothing', async () => {
+    const f = fixture();
+    f.upstream.loseNext(1);
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-claim' });
+    const paused = f.store.pauseNextCommit();
+    const pending = f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-claim' });
+    await paused.reached;
+    await f.memory.close();
+    paused.go();
+    expect((await pending).rulesFired).toEqual(['quota.operation_in_flight']);
+    expect(f.upstream.received).toHaveLength(1);
+  });
+
+  it('a result that has no JSON form is answered but not kept', async () => {
+    const store = createMemoryStateStore();
+    const ring = testRing();
+    const quotas = createQuotas({ store, contentKey: () => ring, rulebook: undefined, policyHash: 'sha384:x' });
+    const odd = { content: [{ type: 'text', text: 'odd' }], extra: 1n } as unknown as CallToolResult;
+    const pipeline = createPipeline({ schemas: new Map(), isVisible: () => true, hooks: quotas.hooks, dispatch: async () => odd });
+    const run = (decisionId: string) =>
+      pipeline({ decisionId, principal: ALICE, role: undefined, tool: 't', args: {}, now: Date.now(), signal: new AbortController().signal, operationId: 'op-odd' });
+    expect((await run('dec_1')).result).toBe(odd);
+    expect(textOf(await run('dec_2'))).toBe(`${QUOTA_TEXTS.notKept} (decision dec_2)`);
+  });
+
+  it('rolling windows: buckets, pruning, sums, releases and cap selection', () => {
+    expect(bucketWidth(60)).toBe(1000);
+    expect(bucketWidth(86_400)).toBe(1_350_000);
+    const t = 10_000_000;
+    const start = bucketOf(t, 3600);
+    let w = addTo(EMPTY_WINDOW, start, { calls: 1, measure: 5 }, t, 3600);
+    w = addTo(w, start, { calls: 1, measure: 2 }, t, 3600);
+    expect(sumWindow(w, t, 3600)).toEqual({ calls: 2, measure: 7 });
+    // A release never goes below zero, and a release into a missing bucket changes nothing.
+    expect(sumWindow(addTo(w, start, { calls: -5, measure: -50 }, t, 3600), t, 3600)).toEqual({ calls: 0, measure: 0 });
+    expect(addTo(w, start - 60_000, { calls: -1, measure: -1 }, t, 3600)).toEqual(w);
+    // A charge into a bucket that already left the window is dropped.
+    expect(addTo(EMPTY_WINDOW, 0, { calls: 1, measure: 1 }, t, 60)).toEqual(EMPTY_WINDOW);
+    // An earlier bucket sorts first.
+    const two = addTo(w, start - bucketWidth(3600), { calls: 1, measure: 1 }, t, 3600);
+    expect(two.buckets[0]![0]).toBeLessThan(two.buckets[1]![0]);
+    // After the window, the buckets are gone.
+    const later = t + 3_600_000 + bucketWidth(3600) * 2;
+    expect(sumWindow(w, later, 3600)).toEqual({ calls: 0, measure: 0 });
+    expect(prune(w, later, 3600).buckets).toEqual([]);
+    expect(prune(w, t, 3600)).toBe(w);
+    expect(rollingCapsFor(undefined, 'x', 'y')).toEqual([]);
+    const cap = { id: 'c', tools: ['x'], windowSeconds: 60, calls: 2, measure: 10, roles: ['r'] };
+    expect(capHasRoom(cap, { calls: 1, measure: 5 }, 5)).toBe(true);
+    expect(capHasRoom(cap, { calls: 2, measure: 0 }, 1)).toBe(false);
+    expect(capHasRoom(cap, { calls: 0, measure: 6 }, 5)).toBe(false);
+  });
+});
