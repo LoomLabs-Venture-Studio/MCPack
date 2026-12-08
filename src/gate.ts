@@ -431,7 +431,7 @@ export function createGate(opts: GateOptions): Gate {
       // deduplicate a retried run. A call without MCPack's operation ID has
       // none, so nothing the agent sends can carry one (RA-11).
       const named = call.operationId !== call.decisionId;
-      const ctx: GateHandlerContext & { readonly idempotencyKey?: string } = Object.freeze({
+      const ctx: GateHandlerContext = Object.freeze({
         toolName: call.tool,
         principal: call.principal,
         role: call.role,

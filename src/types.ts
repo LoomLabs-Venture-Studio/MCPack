@@ -128,10 +128,10 @@ export interface MCPackServerConfig extends MCPackConfig {
 }
 
 /**
- * What a build-mode tool handler receives besides its arguments: exactly
- * these four keys, frozen. The caller's verified (or static) principal and
- * its role, the tool's name, and the request's abort signal. Never a token,
- * never a transport session ID (D-17-19, R-1).
+ * What a build-mode tool handler receives besides its arguments, frozen: the
+ * caller's verified (or static) principal and its role, the tool's name, the
+ * request's abort signal and, on operations MCPack named, the idempotency
+ * key. Never a token, never a transport session ID (D-17-19, R-1).
  *
  * @since v2.0 (Phase 17); v1.1's `sessionId` is removed
  */
@@ -140,6 +140,17 @@ export interface MCPackHandlerContext {
   readonly principal: Principal;
   readonly role: string | undefined;
   readonly signal: AbortSignal;
+  /**
+   * Present only on an operation MCPack named (its own runs and retries, never
+   * a call as the agent sent it), and the same on every attempt of that
+   * operation, so a tool whose upstream accepts an idempotency key can pass
+   * it on and have a re-run deduplicated (ADR-003 §5.4, D-18-44). Nothing in
+   * the caller's request can set it. Wrap mode sends it to the wrapped server
+   * as `_meta['mcpack/idempotency-key']` instead.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly idempotencyKey?: string;
 }
 
 /**
