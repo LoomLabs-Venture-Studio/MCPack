@@ -31,6 +31,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { KeyedDigest } from '../src/crypto/digest.js';
 import type { LoadedKeyRing } from '../src/keys/provider.js';
 import type { EvidenceRecord, StateStore } from '../src/state/store.js';
@@ -1291,7 +1292,7 @@ function queueFixture(hooks: PipelineHooks = {}, plans?: (f: QuotaFixture) => Pl
  * The default gate (its own plan store, quotas, holds and pipeline) with the
  * workload's rule, over a memory store that counts lost compare-and-sets.
  */
-function queueGate(contentKey?: LoadedKeyRing): {
+function queueGate(opts: { readonly contentKey?: LoadedKeyRing; readonly wrap?: (memory: MemoryStateStore) => StateStore } = {}): {
   readonly store: StateStore;
   readonly effects: string[];
   conflicts(): number;
@@ -1317,11 +1318,12 @@ function queueGate(contentKey?: LoadedKeyRing): {
   const engine = new MCPackEngine(toolDefinitions, { roles });
   engines.push(engine);
   const memory = createMemoryStateStore();
+  const inner = opts.wrap?.(memory) ?? memory;
   let conflicts = 0;
   const store: StateStore = {
-    ...memory,
-    commit: async (batch, opts) => {
-      const result = await memory.commit(batch, opts);
+    ...inner,
+    commit: async (batch, commitOpts) => {
+      const result = await inner.commit(batch, commitOpts);
       if (!result.ok) conflicts += 1;
       return result;
     },
@@ -1330,7 +1332,7 @@ function queueGate(contentKey?: LoadedKeyRing): {
     engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
     serverInfo: { name: 'queue-test', version: '0.0.0' },
     schemas: new Map(Object.entries(QUEUE_SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store, holdSweepMs: 0,
-    ...(contentKey === undefined ? {} : { contentKey: () => contentKey }),
+    ...(opts.contentKey === undefined ? {} : { contentKey: () => opts.contentKey! }),
   });
   const signal = new AbortController().signal;
   return {
@@ -1503,7 +1505,7 @@ function countingRing(id = 'count'): { readonly ring: LoadedKeyRing; hmacs(): nu
 describe('P1-3: keyed digests once per call', () => {
   it('a plan-gated call computes each keyed digest once (6; was 10), the plan key again on every call', async () => {
     const { ring, hmacs } = countingRing();
-    const g = queueGate(ring);
+    const g = queueGate({ contentKey: ring });
     const handle = await g.declare(10);
     for (let i = 1; i <= 3; i += 1) {
       const before = hmacs();
@@ -1558,3 +1560,47 @@ describe('P1-3: keyed digests once per call', () => {
     expect(onceFor(memo, a, 'x', make)).toBe(4);
   });
 });
+
+// ─── P1-7: built once per call, not once per attempt ────────────────────────────
+
+describe('P1-7: the argument hash, operation key and authorized record once per call', () => {
+  it('a reservation that another writer makes conflict three times still computes 6 digests and builds one authorized record', async () => {
+    const { ring, hmacs } = countingRing();
+    const attempts: { opKeys: string[]; authorized: unknown }[] = [];
+    let interfere = 3;
+    // Another writer bumps the rolling-cap record just before each of the first three reservation commits.
+    const wrap = (memory: MemoryStateStore): StateStore => ({
+      ...memory,
+      commit: async (batch, commitOpts) => {
+        const keys = Object.keys(batch.put);
+        const opKeys = keys.filter((k) => k.startsWith('op/'));
+        const rolling = keys.find((k) => k.startsWith('rolling/'));
+        if (rolling !== undefined && opKeys.length > 0) {
+          attempts.push({ opKeys, authorized: batch.put[keys.find((k) => k.endsWith('/authorized'))!] });
+          if (interfere > 0) {
+            interfere -= 1;
+            const current = await memory.get(rolling);
+            expect((await memory.commit({ put: { [rolling]: current?.value ?? EMPTY_WINDOW } })).ok).toBe(true);
+          }
+        }
+        return memory.commit(batch, commitOpts);
+      },
+    });
+    const g = queueGate({ contentKey: ring, wrap });
+    const handle = await g.declare(10);
+    const before = hmacs();
+    expect((await g.call(noteArgs(1, handle))).isError).toBeFalsy();
+    expect(attempts).toHaveLength(4);
+    expect(g.conflicts()).toBe(3);
+    // Every attempt committed the same operation key and the very same authorized record.
+    expect(new Set(attempts.flatMap((a) => a.opKeys)).size).toBe(1);
+    expect(attempts.every((a) => a.authorized === attempts[0]!.authorized)).toBe(true);
+    expect(attempts[0]!.authorized).toMatchObject({ phase: 'authorized', rulesFired: ['quota.reserved'] });
+    // As many keyed digests as a call that never conflicted (was 6 plus 2 per extra attempt).
+    expect(hmacs() - before).toBe(6);
+    expect(g.effects).toHaveLength(1);
+    expect((await g.plans())[0]!.used.record_note!.calls).toBe(1);
+    g.destroy();
+  });
+});
+
