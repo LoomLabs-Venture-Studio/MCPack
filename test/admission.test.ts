@@ -100,23 +100,26 @@ async function evidenceRules(store: MemoryStateStore): Promise<string[]> {
 const withAdmission = (admission: NonNullable<Rulebook['admission']>): Rulebook => ({ ...BASE, admission });
 
 describe('admission limits', () => {
-  it('FL-1: one person\'s flood is bounded by the open-plan limit and the rate limit; refusals create nothing and name the limit', async () => {
+  it('FL-1: one person\'s flood is bounded by the open-plan limit and the rate limit; refusals create nothing, take rate tokens and name the limit', async () => {
     // Bound stated before the run: 4 open plans per person, a burst of 6.
     const OPEN = 4;
     const { declare, store, gate } = fixture(withAdmission({ openPlans: OPEN, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
+    vi.useFakeTimers({ toFake: ['Date'] });
     const me = testPrincipal({ subject: 'flood' });
     const answers: string[] = [];
     for (let i = 0; i < 50; i++) answers.push(statusOf(await declare(me, WITHIN)));
     expect(answers.filter((a) => a === 'approved')).toHaveLength(OPEN);
     expect(await count(store, 'plan/')).toBe(OPEN);
     expect(answers.slice(OPEN).every((a) => a === 'denied')).toBe(true);
+    // Refusals take tokens too (R1-B-15): the two left after the four plans go to open-limit refusals, then the
+    // rate refuses; only its first refusal is recorded.
     const rules = await evidenceRules(store);
-    expect(rules.filter((r) => r === 'plan.open_limit')).toHaveLength(46);
-    expect(gate.planMetrics().refusals['plan.open_limit']).toBe(46);
+    expect(rules.filter((r) => r === 'plan.open_limit')).toHaveLength(2);
+    expect(rules.filter((r) => r === 'plan.rate_limit')).toHaveLength(1);
+    expect(gate.planMetrics().refusals).toMatchObject({ 'plan.open_limit': 2, 'plan.rate_limit': 44 });
 
     // The rate limit: a fresh person with a high open limit gets the burst, then is refused.
     const rate = fixture(withAdmission({ openPlans: 100, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
-    vi.useFakeTimers({ toFake: ['Date'] });
     const t0 = Date.now();
     const out: string[] = [];
     for (let i = 0; i < 10; i++) out.push(statusOf(await rate.declare(me, WITHIN)));
@@ -388,5 +391,22 @@ describe('review round 1 (R1-B)', () => {
     expect(statusOf(await f.declare(me, WITHIN))).toBe('approved');
     expect(f.plans.metrics().unusedBursts).toBe(0);
     expect((await evidenceRules(f.store)).filter((r) => r === 'plan.unused_burst')).toEqual([]);
+  });
+
+  it('R1-B-15: refused declares take creation-rate tokens; past the rate a refusal writes no more evidence', async () => {
+    // Bound stated before the run: a burst of 6, so at most 6 refusals with a token plus one record for the dry spell.
+    const { declare, store, gate } = fixture(withAdmission({ openPlans: 100, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = Date.now();
+    const me = testPrincipal({ subject: 'refused-flood' });
+    for (let i = 0; i < 100; i++) expect(statusOf(await declare(me, { goal: 'g', tools: [] }))).toBe('denied');
+    expect((await evidenceRules(store)).filter((r) => r === 'plan.invalid_request')).toHaveLength(7);
+    expect(gate.planMetrics().refusals['plan.invalid_request']).toBe(100);
+    // The refusals used the bucket: a valid request is over the rate until a token refills.
+    expect(statusOf(await declare(me, WITHIN))).toBe('denied');
+    vi.setSystemTime(t0 + 1000);
+    expect(statusOf(await declare(me, WITHIN))).toBe('approved');
+    // Another person has their own bucket.
+    expect(statusOf(await declare(testPrincipal({ subject: 'someone-else' }), WITHIN))).toBe('approved');
   });
 });

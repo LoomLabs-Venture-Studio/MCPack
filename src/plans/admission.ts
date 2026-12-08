@@ -8,7 +8,8 @@
  * - open plans per person (pending or approved and unexpired), default 32;
  * - pending holds per person, a plan hold counting for at least 15 minutes
  *   whatever its plan's expiry, default 32;
- * - creation rate per person, 60 a minute in bursts of up to 20;
+ * - creation rate per person, 60 a minute in bursts of up to 20, taken by
+ *   every declare, approved or refused (R1-B-15);
  * - above-cap plan requests per person in 24 hours, the limit taken from the
  *   caller's role table, else the `'*'` table (FU-16), default 3. Only a plan
  *   held because it asks above its caps counts; an engine hold within the
@@ -16,7 +17,10 @@
  * - open plans and pending holds deployment-wide, default 10,000.
  *
  * Over a limit: the generic `Plan denied.`, nothing created, and evidence
- * naming the limit. FU-12: auto-approved plans that expire unused are
+ * naming the limit. A refusal takes a creation-rate token too; once none is
+ * left, the first refusal is recorded and later ones write nothing until a
+ * token is taken again, so refusals can't grow the evidence without bound.
+ * FU-12: auto-approved plans that expire unused are
  * counted per person; a burst of them over the configured count raises the
  * `plan.unused_burst` evidence rule and a metric.
  *
@@ -74,8 +78,11 @@ export interface UserAdmission {
   readonly open: readonly OpenPlanEntry[];
   /** For each pending plan hold, the instant it stops counting. */
   readonly holds: readonly number[];
-  /** Token bucket: tokens left at `at`. */
-  readonly rate: { readonly tokens: number; readonly at: number };
+  /**
+   * Token bucket: tokens left at `at`. `dry`: a refusal without a token was
+   * recorded; later ones write nothing until a token is taken again.
+   */
+  readonly rate: { readonly tokens: number; readonly at: number; readonly dry?: boolean };
   /** Instants of above-cap requests that created a hold. */
   readonly aboveCap: readonly number[];
   /** Expiry instants of auto-approved plans that expired unused (FU-12). */
@@ -178,6 +185,27 @@ function tokensAt(user: UserAdmission, limits: AdmissionLimits, now: number): nu
   if (user.rate.tokens < 0) return limits.burst;
   const refill = ((now - user.rate.at) * limits.perMinute) / 60_000;
   return Math.min(limits.burst, user.rate.tokens + Math.max(0, refill));
+}
+
+/**
+ * Take one creation-rate token for a declare, approved or refused (R1-B-15):
+ * the record with one token fewer, or undefined when none is left.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function takeToken(user: UserAdmission, limits: AdmissionLimits, now: number): UserAdmission | undefined {
+  const tokens = tokensAt(user, limits, now);
+  return tokens < 1 ? undefined : { ...user, rate: { tokens: tokens - 1, at: now } };
+}
+
+/**
+ * The record after a refusal without a token was recorded: later refusals
+ * write nothing until a token is taken again (R1-B-15).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function markDry(user: UserAdmission): UserAdmission {
+  return { ...user, rate: { ...user.rate, dry: true } };
 }
 
 /**

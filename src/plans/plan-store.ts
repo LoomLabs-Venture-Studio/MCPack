@@ -50,8 +50,10 @@ import {
   EMPTY_USER,
   isUnusedBurst,
   limitsFor,
+  markDry,
   pruneDeployment,
   pruneUser,
+  takeToken,
 } from './admission.js';
 import type { DeploymentAdmission, UnusedBurstSetting, UserAdmission } from './admission.js';
 import {
@@ -483,16 +485,37 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       facts: null,
     });
 
-  /** Record a denial: one evidence record, nothing else. Best effort: the answer is the same either way. */
+  /**
+   * Record a denial: it takes a creation-rate token from the person's record
+   * and writes one evidence record in the same batch (R1-B-15). With no token
+   * left, the first refusal is recorded and marks the record dry; later ones
+   * write nothing until a token is taken again. Best effort: the answer is
+   * the same either way.
+   */
   const deny = async (
     ring: LoadedKeyRing,
     base: { decisionId: string; principal: Principal; now: number; argHash: KeyedDigest | null },
     rule: string,
+    role: string | undefined,
   ): Promise<CallToolResult> => {
     refusals[rule] = (refusals[rule] ?? 0) + 1;
-    await store
-      .commit(withRecords({ put: {} }, { evidence: [evidence(ring, { ...base, outcome: 'deny', rulesFired: [rule] })] }))
-      .catch(() => undefined);
+    const limits = limitsFor(rulebook, role);
+    const userKey = userAdmissionKeyOf(ring, base.principal.userKey);
+    const record = evidence(ring, { ...base, outcome: 'deny', rulesFired: [rule] });
+    try {
+      for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+        const found = await store.get<UserAdmission>(userKey, { fresh: true });
+        const user = found?.value ?? EMPTY_USER;
+        const next = takeToken(user, limits, base.now) ?? (user.rate.dry === true ? undefined : markDry(user));
+        if (next === undefined) break;
+        const committed = await store.commit(
+          withRecords({ expect: { [userKey]: found?.version ?? 0 }, put: { [userKey]: next } }, { evidence: [record] }),
+        );
+        if (committed.ok || !committed.conflict.startsWith('version:')) break;
+      }
+    } catch {
+      // The store failed: the answer doesn't change.
+    }
     return planDenied(base.decisionId);
   };
 
@@ -502,10 +525,10 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const request = parsePlanRequest(args);
     const argHash = request === undefined ? null : keyedDigest(ring, ARGS_LABEL, utf8(canonicalise(request)));
     const base = { decisionId, principal, now, argHash };
-    if (request === undefined) return deny(ring, base, 'plan.invalid_request');
+    if (request === undefined) return deny(ring, base, 'plan.invalid_request', role);
 
     const planned = draft(request, role, now);
-    if (!planned.ok) return deny(ring, base, planned.rule);
+    if (!planned.ok) return deny(ring, base, planned.rule, role);
     let held = planned.held;
     const fired = [...planned.rulesFired];
 
@@ -528,12 +551,12 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       });
       const decision = await runEngine(opts.riskEngine, ctx);
       for (const hit of decision.rulesFired) fired.push(hit.id);
-      if (decision.outcome === 'deny') return deny(ring, base, 'plan.engine_deny');
+      if (decision.outcome === 'deny') return deny(ring, base, 'plan.engine_deny', role);
       if (decision.outcome === 'hold' && !held) {
         held = true;
         const approver =
           decision.hold?.approverRole ?? (rulebook === undefined ? undefined : planApproverFor(rulebook, role));
-        if (approver === undefined) return deny(ring, base, 'plan.no_approver');
+        if (approver === undefined) return deny(ring, base, 'plan.no_approver', role);
         (planned.approvers as string[]).push(approver);
       }
     }
@@ -589,16 +612,23 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const expect = { [userKey]: userRec?.version ?? 0, [DEPLOYMENT_KEY]: deployRec?.version ?? 0 };
       if (!result.ok) {
         refusals[result.rule] = (refusals[result.rule] ?? 0) + 1;
-        // Nothing created; the evidence names the limit. A burst found on the way is still recorded.
-        const batch: CommitBatch = extra.length > 0 ? { expect, put: { [userKey]: user } } : { put: {} };
+        // Nothing created; the refusal takes a creation-rate token and its
+        // evidence names the limit (R1-B-15). With no token left only the
+        // first refusal is recorded. A burst found on the way is still recorded.
+        const charged = takeToken(user, limits, now);
+        const quiet = charged === undefined && user.rate.dry === true;
+        const records = [...extra, ...(quiet ? [] : [evidence(ring, { ...base, outcome: 'deny', rulesFired: [result.rule] })])];
+        if (records.length === 0) return planDenied(decisionId);
+        const batch: CommitBatch = { expect: { [userKey]: userRec?.version ?? 0 }, put: { [userKey]: charged ?? markDry(user) } };
         const committed = await store
-          .commit(withRecords(batch, { evidence: [...extra, evidence(ring, { ...base, outcome: 'deny', rulesFired: [result.rule] })] }))
+          .commit(withRecords(batch, { evidence: records }))
           .catch(() => ({ ok: false as const, conflict: 'error' }));
-        if (!committed.ok && extra.length > 0) {
-          unusedBursts -= 1;
-          continue;
+        if (!committed.ok) {
+          if (extra.length > 0) unusedBursts -= 1;
+          if (committed.conflict.startsWith('version:')) continue;
+          return planDenied(decisionId);
         }
-        if (extra.length > 0) forgetPruned(userRec?.value, now);
+        forgetPruned(userRec?.value, now);
         return planDenied(decisionId);
       }
       const put: Record<string, unknown> = { [userKey]: result.user, [DEPLOYMENT_KEY]: result.deployment, [planKey]: plan };
@@ -646,7 +676,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       if (!committed.ok) {
         if (extra.length > 0) unusedBursts -= 1;
         if (committed.conflict.startsWith('version:')) continue;
-        return deny(ring, base, 'plan.store_refused');
+        return deny(ring, base, 'plan.store_refused', role);
       }
       forgetPruned(userRec?.value, now);
       if (held) {
@@ -656,7 +686,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       plansApproved += 1;
       return planResultToWire(approvedResult(request, handle, planned.expiresAt));
     }
-    return deny(ring, base, 'plan.store_contention');
+    return deny(ring, base, 'plan.store_contention', role);
   };
 
   return {
