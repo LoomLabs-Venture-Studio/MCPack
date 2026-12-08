@@ -60,7 +60,8 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] 18-11 run on approval (rule AR, ApprovalQueue, CallerStatusCheck, sealed results; D-18-42, D-18-49) merged 2026-12-08 after one review round (plan-hold cleanup).
 - [x] 18-14 hold events (scoped outbox delivery, signed webhooks, `verifyHoldWebhook`) merged 2026-12-08.
 - [x] 18-12 dead letters (settle done / not done, re-dispatch, dedicated override role, ProofVerifier) merged 2026-12-08 after one review round.
-- [ ] Approvals path: 18-13, 18-15 to 18-18.
+- [x] 18-13 approver API (own listener: Unix socket default, loopback opt-in; v0 routes and statuses; HoldView; `handle.approvals`; callerStatus, proofVerifiers, developerApprover config) merged 2026-12-08 after one review round.
+- [ ] Approvals path: 18-15 (with hold-event delivery wiring) and 18-17 next, in parallel; then 18-16 and 18-18.
 - [ ] 18-20 real-client run (board-operated); 18-21 close-out.
 **Carried forward:**
 - 17-20 finding: clients may skip `tools/list` (cached tool lists); nothing may depend on it being called.
