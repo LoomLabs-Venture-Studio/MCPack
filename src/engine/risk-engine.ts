@@ -170,25 +170,36 @@ function idOk(id: unknown): id is string {
   return typeof id === 'string' && id.length > 0 && Buffer.byteLength(id, 'utf8') <= PERSISTED_LIMITS.ruleIdBytes;
 }
 
-/** Validate and cap engine output. Throws EngineFault for anything malformed. */
+/** One rule hit, each field read once. */
+function readHit(hit: unknown): RuleHit {
+  if (typeof hit !== 'object' || hit === null) throw new EngineFault('bad rule id');
+  const { id, severity, detail } = hit as Partial<RuleHit>;
+  if (!idOk(id)) throw new EngineFault('bad rule id');
+  if (severity !== undefined && !SEVERITIES.includes(severity)) throw new EngineFault('bad severity');
+  if (detail !== undefined && typeof detail !== 'string') throw new EngineFault('bad detail');
+  return Object.freeze({ id, ...(severity ? { severity } : {}), ...(detail !== undefined ? { detail } : {}) });
+}
+
+/**
+ * Validate and cap engine output. Throws EngineFault for anything malformed.
+ * Every field is read exactly once into a local and only the locals are used,
+ * so an engine object with getters can't pass validation and then hand back
+ * something else (R1-A-10).
+ */
 function sanitise(raw: unknown, ctx: CallContext | PlanContext, engine: RiskEngine): Decision {
   if (typeof raw !== 'object' || raw === null) throw new EngineFault('not an object');
-  const d = raw as Partial<Decision>;
-  if (!OUTCOMES.includes(d.outcome as Outcome)) throw new EngineFault('bad outcome');
-  if (!Array.isArray(d.rulesFired)) throw new EngineFault('bad rulesFired');
-  const rules: RuleHit[] = d.rulesFired.map((hit: unknown) => {
-    const h = hit as Partial<RuleHit> | null;
-    if (typeof h !== 'object' || h === null || !idOk(h.id)) throw new EngineFault('bad rule id');
-    if (h.severity !== undefined && !SEVERITIES.includes(h.severity)) throw new EngineFault('bad severity');
-    if (h.detail !== undefined && typeof h.detail !== 'string') throw new EngineFault('bad detail');
-    return Object.freeze({ id: h.id, ...(h.severity ? { severity: h.severity } : {}), ...(h.detail !== undefined ? { detail: h.detail } : {}) });
-  });
-  const rawScores = d.scores;
+  const { outcome: rawOutcome, rulesFired: rawRules, scores: rawScores, hold: rawHold } = raw as Partial<Decision>;
+  if (!OUTCOMES.includes(rawOutcome as Outcome)) throw new EngineFault('bad outcome');
+  if (!Array.isArray(rawRules)) throw new EngineFault('bad rulesFired');
+  const rules: RuleHit[] = [];
+  const count = rawRules.length;
+  for (let i = 0; i < count; i += 1) rules.push(readHit(rawRules[i]));
   if (typeof rawScores !== 'object' || rawScores === null || Array.isArray(rawScores)) throw new EngineFault('bad scores');
-  const keys = Object.keys(rawScores).sort();
-  for (const key of keys) {
-    const v = (rawScores as Record<string, unknown>)[key];
+  const entries: [string, number][] = [];
+  for (const key of Object.keys(rawScores).sort()) {
+    const v: unknown = (rawScores as Record<string, unknown>)[key];
     if (!idOk(key) || typeof v !== 'number' || !Number.isFinite(v)) throw new EngineFault('bad score');
+    entries.push([key, v]);
   }
   // A critical hit is checked before truncation, so it is never dropped.
   const critical = rules.filter((r) => r.severity === 'critical');
@@ -197,15 +208,17 @@ function sanitise(raw: unknown, ctx: CallContext | PlanContext, engine: RiskEngi
     capped = [...critical, ...rules.filter((r) => r.severity !== 'critical')].slice(0, PERSISTED_LIMITS.rulesFired);
   }
   const scores: Record<string, number> = Object.create(null);
-  for (const key of keys.slice(0, PERSISTED_LIMITS.scores)) scores[key] = (rawScores as Record<string, number>)[key]!;
-  let outcome = d.outcome as Outcome;
+  for (const [key, v] of entries.slice(0, PERSISTED_LIMITS.scores)) scores[key] = v;
+  let outcome = rawOutcome as Outcome;
   let hold: Decision['hold'];
   if (outcome === 'allow' && critical.length > 0) outcome = 'deny';
   if (outcome === 'hold') {
-    const h = d.hold;
+    const { reason, approverRole } = (typeof rawHold === 'object' && rawHold !== null ? rawHold : {}) as Partial<
+      NonNullable<Decision['hold']>
+    >;
     hold = Object.freeze({
-      reason: typeof h?.reason === 'string' ? h.reason : 'engine',
-      ...(typeof h?.approverRole === 'string' ? { approverRole: h.approverRole } : {}),
+      reason: typeof reason === 'string' ? reason : 'engine',
+      ...(typeof approverRole === 'string' ? { approverRole } : {}),
     });
   }
   return Object.freeze({

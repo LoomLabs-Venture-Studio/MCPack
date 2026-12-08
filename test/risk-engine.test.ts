@@ -160,6 +160,38 @@ describe('runEngine: fail closed', () => {
     expect((await runEngine(stub(() => ok({ rulesFired: [{ id: 'é'.repeat(32) }] })), call('free', {}))).outcome).toBe('allow');
   });
 
+  it('R1-A-10: every field of the engine output is read once, so a getter cannot pass validation and then change', async () => {
+    // Counts every property read; the n-th read of a key returns values[key][n] (the last one after that).
+    const reads: Record<string, number> = {};
+    const shifting = <T extends object>(name: string, values: Record<string, readonly unknown[]>): T =>
+      new Proxy({} as T, {
+        get: (_t, key) => {
+          if (typeof key !== 'string' || !Object.hasOwn(values, key)) return undefined;
+          const n = (reads[`${name}.${key}`] = (reads[`${name}.${key}`] ?? 0) + 1);
+          const list = values[key]!;
+          return list[Math.min(n, list.length) - 1];
+        },
+        has: (_t, key) => typeof key === 'string' && Object.hasOwn(values, key),
+        ownKeys: () => Object.keys(values),
+        getOwnPropertyDescriptor: (_t, key) =>
+          typeof key === 'string' && Object.hasOwn(values, key) ? { enumerable: true, configurable: true } : undefined,
+      });
+    // deny on the first read, then undefined: before the fix, validation saw 'deny' and the pipeline got undefined (allow).
+    const flip = shifting<Decision>('d', { outcome: ['deny', undefined], rulesFired: [[]], scores: [{}] });
+    expect((await runEngine(stub(() => flip), call('free', {}))).outcome).toBe('deny');
+    // Every nested field too: rule hits, scores, the hold.
+    const hit = shifting<{ id: string }>('hit', { id: ['h.ok', 'x'.repeat(65)], severity: ['high', 'extreme'], detail: ['why', 7] });
+    const scores = shifting<Record<string, number>>('scores', { s: [1, Number.NaN] });
+    const hold = shifting<{ reason: string }>('hold', { reason: ['r', 7], approverRole: ['lead', 7] });
+    const held = shifting<Decision>('d2', { outcome: ['hold', 'allow'], rulesFired: [[hit], 'x'], scores: [scores, null], hold: [hold, null] });
+    for (const key of Object.keys(reads)) delete reads[key];
+    const d = await runEngine(stub(() => held), call('free', {}));
+    expect(d).toMatchObject({
+      outcome: 'hold', scores: { s: 1 }, rulesFired: [{ id: 'h.ok', severity: 'high', detail: 'why' }], hold: { reason: 'r', approverRole: 'lead' },
+    });
+    expect(Object.entries(reads).filter(([, n]) => n > 1)).toEqual([]);
+  });
+
   it('plans: evaluatePlan is run with the same guards; an engine without one allows', async () => {
     expect((await runEngine(engine, planCtx)).outcome).toBe('allow');
     const planDeny = stub(() => ok({}), { evaluatePlan: () => ok({ outcome: 'deny', rulesFired: [{ id: 'p' }] }) });
