@@ -10,6 +10,12 @@
  * - Caps per tool from the caller's role table, else `'*'` (D-18-33); a tool
  *   in neither is always plan-held. Missing limits take the cap's value,
  *   never shown on the wire (RT-08).
+ * - Caps stay secret (D-18-41): a call over a limit the agent didn't request
+ *   gets a check marked `generic`, so stage 6 answers the generic refusal, not
+ *   the over-limits hint; a plan that asks for no expiry gets the fixed public
+ *   {@link DEFAULT_PLAN_EXPIRES_SECONDS}, judged against the role's maximum
+ *   like a requested one; a plan naming only tools that need no plan gates
+ *   nothing, so its expiry isn't judged against any cap.
  * - A plan hold goes to the held tools' own `hold.approverRole`, else the
  *   role's `planApproverRole` override, else the top-level one.
  * - Targets are canonicalised by the tool's target rule before they are
@@ -57,7 +63,11 @@ import {
 export const PLAN_HANDLE_PREFIX = 'pln_';
 /** Hold ID prefix. */
 export const HOLD_ID_PREFIX = 'hold_';
-/** Expiry when no cap table gives one. */
+/**
+ * The expiry of a plan that asks for none: fixed and public, the same for
+ * every role, so the reply's `expires_at` reveals no cap (D-18-41). Also the
+ * maximum when no cap table gives one.
+ */
 export const DEFAULT_PLAN_EXPIRES_SECONDS = 3600;
 
 const PLAN_LABEL = 'mcpack-plan-handle-v1';
@@ -89,6 +99,8 @@ export interface PlanRecord {
   readonly role: string | null;
   readonly tools: readonly string[];
   readonly limits: Readonly<Record<string, Required<Limits>>>;
+  /** Per tool, which limits the agent requested; the others came from a cap or the default (D-18-41). */
+  readonly requested: Readonly<Record<string, RequestedLimits>>;
   readonly used: Readonly<Record<string, Required<Limits>>>;
   readonly targets: Readonly<Record<string, readonly string[]>>;
   readonly status: 'pending' | 'approved' | 'closed';
@@ -98,6 +110,27 @@ export interface PlanRecord {
   readonly goal: string;
   readonly holdKey?: string;
 }
+
+/**
+ * Which of a tool's plan limits the agent requested. For a tool without a
+ * measure, the measure limit is the calls limit, so it shares `calls`.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface RequestedLimits {
+  readonly calls: boolean;
+  readonly measure: boolean;
+}
+
+/**
+ * A failed plan check, which the plan store marks `generic` when the
+ * exceeded limit was cap-derived: the agent didn't request it, so stage 6
+ * answers the generic refusal instead of the over-limits hint (D-18-41;
+ * R1-A-7). Declared here until `PlanCheck` carries the field itself.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type PlanStoreCheck = PlanCheck | (Extract<PlanCheck, { readonly ok: false }> & { readonly generic?: true });
 
 /**
  * A stored plan hold, status `pending` until 18-11's approval path.
@@ -162,6 +195,7 @@ export interface PlanStoreOptions {
 
 /** @since v2.0 (Phase 18) */
 export interface PlanStore extends PlanLookup {
+  check(query: PlanQuery): Promise<PlanStoreCheck>;
   declare(input: {
     readonly decisionId: string;
     readonly principal: Principal;
@@ -236,6 +270,7 @@ type Draft =
   | {
       readonly ok: true;
       readonly limits: Record<string, Required<Limits>>;
+      readonly requested: Record<string, RequestedLimits>;
       readonly targets: Record<string, readonly string[]>;
       readonly expiresAt: number;
       /** The approver roles of the held tools; empty when within the caps. */
@@ -274,7 +309,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
   // ─── Stage 6 (checks 1 to 5) ─────────────────────────────────────────────────
 
-  const check = async (query: PlanQuery): Promise<PlanCheck> => {
+  const check = async (query: PlanQuery): Promise<PlanStoreCheck> => {
     // One path for every handle: the keyed hash and one read, whatever the
     // handle looks like; "not found" and "another principal's" refuse alike.
     const key = planKeyOf(opts.contentKey(), query.handle);
@@ -297,7 +332,14 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     }
     const limit = record.limits[query.tool]!;
     const used = record.used[query.tool]!;
-    if (used.calls + 1 > limit.calls || used.measure + query.measure > limit.measure) {
+    const overCalls = used.calls + 1 > limit.calls;
+    const overMeasure = used.measure + query.measure > limit.measure;
+    if (overCalls || overMeasure) {
+      // A limit the agent didn't request came from a cap: the hint would reveal it (D-18-41).
+      const asked = record.requested[query.tool];
+      if ((overCalls && asked?.calls !== true) || (overMeasure && asked?.measure !== true)) {
+        return { ok: false, hint: 'over_limits', rule: 'plan.over_cap_limit', generic: true };
+      }
       return { ok: false, hint: 'over_limits', rule: 'plan.over_limits' };
     }
     markUsed(key);
@@ -309,6 +351,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   /** The plan a request asks for, or the rule that denies it. */
   const draft = (request: PlanRequest, role: string | undefined, now: number): Draft => {
     const limits: Record<string, Required<Limits>> = {};
+    const requested: Record<string, RequestedLimits> = {};
     const targets: Record<string, readonly string[]> = {};
     const approvers: string[] = [];
     let held = false;
@@ -320,7 +363,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
           ? rulebook.planCaps[role]
           : rulebook.planCaps['*'];
     const maxExpires = table?.maxExpiresInSeconds ?? DEFAULT_PLAN_EXPIRES_SECONDS;
-    const expiresIn = request.expires_in_seconds ?? maxExpires;
+    // An omitted expiry is the fixed public default, judged like a requested one (D-18-41).
+    const expiresIn = request.expires_in_seconds ?? DEFAULT_PLAN_EXPIRES_SECONDS;
     const expiryAbove = expiresIn > maxExpires;
 
     for (const tool of request.tools) {
@@ -357,6 +401,11 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const calls = asked.max_calls ?? cap?.calls ?? UNLIMITED;
       const measure = rule?.measure === undefined ? calls : (asked.max_measure ?? cap?.measure ?? UNLIMITED);
       limits[tool] = Object.freeze({ calls, measure });
+      const askedCalls = asked.max_calls !== undefined;
+      requested[tool] = Object.freeze({
+        calls: askedCalls,
+        measure: rule?.measure === undefined ? askedCalls : asked.max_measure !== undefined,
+      });
       if (rule?.needsPlan !== true) continue;
       const above =
         expiryAbove ||
@@ -370,11 +419,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         if (!approvers.includes(approver)) approvers.push(approver);
       }
     }
-    if (expiryAbove && !held) {
-      // Over the expiry cap with no plan-gated tool: nobody to approve it.
-      return { ok: false, rule: 'plan.no_approver' };
-    }
-    return { ok: true, limits, targets, expiresAt: now + expiresIn * 1000, approvers, held, rulesFired: fired };
+    // A plan naming no tool that needs one gates nothing: its expiry is not
+    // judged against a cap, so its answer is the same whatever the caps (D-18-41).
+    return { ok: true, limits, requested, targets, expiresAt: now + expiresIn * 1000, approvers, held, rulesFired: fired };
   };
 
 
@@ -477,6 +524,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       role: role ?? null,
       tools: [...request.tools],
       limits: planned.limits,
+      requested: planned.requested,
       used,
       targets: planned.targets,
       status: held ? 'pending' : 'approved',

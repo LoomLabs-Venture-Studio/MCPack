@@ -20,7 +20,7 @@ import { createGate } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
 import { DECLARE_INTENT_DEFINITION, parsePlanRequest, PLAN_HELD_TEXT } from '../src/plans/declare.js';
 import type { PlanHoldRecord, PlanRecord } from '../src/plans/plan-store.js';
-import { createPlanStore } from '../src/plans/plan-store.js';
+import { createPlanStore, DEFAULT_PLAN_EXPIRES_SECONDS } from '../src/plans/plan-store.js';
 import { PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
@@ -28,6 +28,7 @@ import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { EvidenceRecord } from '../src/state/store.js';
+import { quotaFixture } from './support/counting-upstream.js';
 import { connectGate, testPrincipal } from './support/gate-harness.js';
 
 // ─── Fixture ────────────────────────────────────────────────────────────────────
@@ -248,9 +249,9 @@ describe('declare_intent: the surface', () => {
     expect(found.tools[0]!.schema.inputSchema.properties).not.toHaveProperty('plan_handle');
     const result = await client.callTool('declare_intent', { goal: 'g', tools: ['delete_rows'] });
     expect(bodyOf(result).status).toBe('approved');
-    // Over the default expiry with nothing to approve it: denied.
+    // Nothing is gated without a rulebook, so no expiry cap is judged (D-18-41): the same answer for any expiry.
     const long = await client.callTool('declare_intent', { goal: 'g', tools: ['delete_rows'], expires_in_seconds: 7200 });
-    expect(norm(textOf(long))).toBe(PLAN_DENIED);
+    expect(bodyOf(long).status).toBe('approved');
     await client.close();
   });
 });
@@ -715,5 +716,72 @@ describe('declare_intent: the configured engine and the store', () => {
     for await (const [key] of store.scan('plan/')) keys.push(key);
     expect(keys.map((k) => k.split(':')[1]).sort()).toEqual(['ephemeral', 'late']);
     expect(gate.planMetrics().plansApproved).toBe(2);
+  });
+});
+
+// ─── Review round 1, batch B (R1-B) ─────────────────────────────────────────────
+
+const R1_SCHEMAS: Record<string, StrictSchema> = {
+  delete_rows: { type: 'object', properties: { table: { type: 'string' }, limit: { type: 'integer' } }, required: ['table', 'limit'] },
+  read_rows: { type: 'object', properties: { table: { type: 'string' } } },
+  export_rows: { type: 'object', properties: { table: { type: 'string' }, limit: { type: 'integer' } }, required: ['table', 'limit'] },
+};
+
+const r1Rulebook = (maxExpiresInSeconds: number): Rulebook => ({
+  version: 1,
+  tools: {
+    delete_rows: { needsPlan: true, measure: { arg: '/limit', unit: 'rows' } },
+    read_rows: { needsPlan: false },
+    export_rows: { needsPlan: true, measure: { arg: '/limit', unit: 'rows' } },
+  },
+  planApproverRole: 'lead',
+  planCaps: { '*': { tools: { delete_rows: { calls: 10, measure: 1000 }, export_rows: { calls: 10 } }, maxExpiresInSeconds } },
+});
+
+describe('review round 1 (R1-B)', () => {
+  it('R1-B-2: a call over a limit the agent did not request gets a check marked generic; over a requested limit, the hint', async () => {
+    const f = quotaFixture({ schemas: R1_SCHEMAS, rulebook: r1Rulebook(3600) });
+    const policy = policyHash(f.rulebook);
+    const check = (handle: string, measure: number) =>
+      f.plans.check({
+        handle, principal: AGENT, role: 'agent', tool: 'delete_rows', args: { table: 't', limit: measure }, measure, policyHash: policy, now: f.now(),
+      });
+    const handleOf = async (request: unknown): Promise<string> => (await f.declare(AGENT, request)).plan_handle as string;
+    // No limits: both come from the cap, so going over either is generic.
+    const capOnly = await handleOf({ goal: 'g', tools: ['delete_rows'] });
+    expect(await check(capOnly, 1000)).toMatchObject({ ok: true });
+    expect(await check(capOnly, 1001)).toEqual({ ok: false, hint: 'over_limits', rule: 'plan.over_cap_limit', generic: true });
+    // A requested measure: the hint.
+    const asked = await handleOf({ goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_measure: 500 } } });
+    expect(await check(asked, 501)).toEqual({ ok: false, hint: 'over_limits', rule: 'plan.over_limits' });
+    // Calls requested, measure from the cap: over the measure is generic, over the calls the hint.
+    const calls = await handleOf({ goal: 'g', tools: ['delete_rows'], limits: { delete_rows: { max_calls: 1 } } });
+    expect(await check(calls, 1001)).toMatchObject({ ok: false, generic: true });
+    expect((await f.call(AGENT, 'delete_rows', { table: 't', limit: 1, plan_handle: calls })).outcome).toBe('allow');
+    expect(await check(calls, 1)).toEqual({ ok: false, hint: 'over_limits', rule: 'plan.over_limits' });
+    // Over a requested and a cap-derived limit at once: generic.
+    expect(await check(calls, 5000)).toMatchObject({ ok: false, generic: true });
+  });
+
+  it('R1-B-2: a plan that asks for no expiry gets the fixed default whatever the role maximum, judged against it like a requested one', async () => {
+    const long = quotaFixture({ schemas: R1_SCHEMAS, rulebook: r1Rulebook(7200) });
+    const before = long.now();
+    const reply = await long.declare(AGENT, { goal: 'g', tools: ['delete_rows'] });
+    expect(reply.status).toBe('approved');
+    expect(Date.parse(reply.expires_at as string) - before).toBe(DEFAULT_PLAN_EXPIRES_SECONDS * 1000);
+    // A role maximum below the default: the default is over it, so the plan is held (the above-cap budget).
+    const short = quotaFixture({ schemas: R1_SCHEMAS, rulebook: r1Rulebook(1800) });
+    expect((await short.declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).status).toBe('held');
+    expect((await short.declare(AGENT, { goal: 'g', tools: ['delete_rows'], expires_in_seconds: 1800 })).status).toBe('approved');
+  });
+
+  it('R1-B-2: a plan naming only tools that need no plan gets the same answer whatever the expiry caps', async () => {
+    for (const max of [600, 3600, 7200]) {
+      const f = quotaFixture({ schemas: R1_SCHEMAS, rulebook: r1Rulebook(max) });
+      for (const expires of [60, 3600, 7201]) {
+        expect((await f.declare(AGENT, { goal: 'g', tools: ['read_rows'], expires_in_seconds: expires })).status).toBe('approved');
+      }
+      expect((await f.declare(AGENT, { goal: 'g', tools: ['read_rows'] })).status).toBe('approved');
+    }
   });
 });
