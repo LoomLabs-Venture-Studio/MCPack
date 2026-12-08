@@ -12,8 +12,8 @@
  *   principal key, the plan ID and the content hash.
  *
  * Every seal takes a seal number from the request key's one counter,
- * `seal-counter:<keyId>` in the {@link StateStore} (read plus compare-and-set,
- * {@link stateSealCounterStore}). A hold's creation also accounts for one
+ * `seal-counter:<key check value>` in the {@link StateStore} (read plus
+ * compare-and-set, {@link stateSealCounterStore}). A hold's creation also accounts for one
  * result seal per possible execution (`PERSISTED_LIMITS.attempts`), so a
  * result can always be sealed.
  *
@@ -31,7 +31,7 @@ import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, sealAd, SEAL_BLOCK, SealCounter, sealCounterKey, SealLimitError } from '../crypto/seal.js';
 import type { SealBlock, SealCounterOptions, SealCounterStore, SealedBlob } from '../crypto/seal.js';
-import type { LoadedKeyRing } from '../keys/provider.js';
+import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { HOLD_ID_PREFIX, holdKeyOf, principalDigest } from '../plans/plan-store.js';
 import { buildEvidenceRecord, buildHoldEvent, withRecords } from '../state/records.js';
 import type { Facts, HoldStatus, StateStore } from '../state/store.js';
@@ -211,7 +211,7 @@ export interface DedupeEntry {
 
 /**
  * The seal counter's slice of a {@link StateStore}: one integer per key,
- * read fresh and written by compare-and-set (`seal-counter:<keyId>`).
+ * read fresh and written by compare-and-set (`seal-counter:<check value>`).
  * A missing key is version 0, as `CommitBatch.expect` reads it.
  *
  * @since v2.0 (Phase 18)
@@ -225,21 +225,6 @@ export function stateSealCounterStore(store: StateStore): SealCounterStore {
     async compareAndSet(key, expectedVersion, value) {
       const result = await store.commit({ expect: { [key]: expectedVersion ?? 0 }, put: { [key]: value } });
       return result.ok;
-    },
-  };
-}
-
-/** One sealed blob a hold already reserved: a block of `count` seals under `keyId`. */
-function reservedBlock(keyId: string, count: number): SealBlock {
-  let remaining = count;
-  return {
-    keyId,
-    get remaining() {
-      return remaining;
-    },
-    take() {
-      if (remaining <= 0) throw new SealLimitError(keyId);
-      remaining -= 1;
     },
   };
 }
@@ -411,25 +396,24 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
 
   /** One counter reservation at a time per copy, so concurrent holds share a block instead of contending. */
   let refill: Promise<void> | undefined;
-  const reserveBlock = async (keyId: string, count: number): Promise<void> => {
+  const reserveBlock = async (key: LoadedKey, count: number): Promise<void> => {
     try {
-      block = await counter.reserve(keyId, Math.max(blockSize, count));
+      block = await counter.reserve(key, Math.max(blockSize, count));
     } catch (error) {
       if (!(error instanceof SealLimitError) || count >= blockSize) throw error;
       // Fewer than a block left: take exactly what this hold needs.
-      block = await counter.reserve(keyId, count);
+      block = await counter.reserve(key, count);
     }
   };
   const takeSeals = async (count: number): Promise<SealBlock> => {
     for (;;) {
-      const keyId = opts.requestKey().active.id;
+      const key = opts.requestKey().active;
       const current = block;
-      if (current !== undefined && current.keyId === keyId && current.remaining >= count) {
-        for (let i = 0; i < count; i += 1) current.take();
-        return reservedBlock(keyId, count);
+      if (current !== undefined && current.keyId === key.id && current.checkValue === key.checkValue && current.remaining >= count) {
+        return current.split(count);
       }
       if (refill === undefined) {
-        refill = reserveBlock(keyId, count).finally(() => {
+        refill = reserveBlock(key, count).finally(() => {
           refill = undefined;
         });
       }
@@ -512,8 +496,9 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       const now = clock();
       const cut = truncateResult(result);
       // A seal accounted for at creation, unless the request key has rotated since.
-      const own = record.sealKeyId === opts.requestKey().active.id && record.resultSeals > 0;
-      const seals = own ? reservedBlock(record.sealKeyId, 1) : await takeSeals(1);
+      const active = opts.requestKey().active;
+      const own = record.sealKeyId === active.id && record.resultSeals > 0;
+      const seals = own ? counter.carried(active, 1) : await takeSeals(1);
       const sealed = seal(opts.requestKey(), utf8(JSON.stringify(cut.result)), sealAd('result', holdId, record.contentHash), seals);
       const next: CallHoldRecord = {
         ...record,
