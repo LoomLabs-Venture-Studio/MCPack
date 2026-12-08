@@ -133,6 +133,14 @@ export interface MCPackServerConfig extends MCPackConfig {
  * request's abort signal and, on operations MCPack named, the idempotency
  * key. Never a token, never a transport session ID (D-17-19, R-1).
  *
+ * **A held call run on approval** (ADR-003 §5.4) has no caller connection and
+ * no caller token: `principal` and `role` are the caller's as verified when
+ * the call was held, `trigger` is `'approval'`, and `holdId`, `executionId`,
+ * `attempt` and `decisionId` name the run; `idempotencyKey` is the hold's own
+ * key, the same on every run of the hold. Such a handler can't reach the
+ * client (no progress, sampling or elicitation) and gets no `_meta` of the
+ * original request. Nothing in a caller's request can set any of these.
+ *
  * @since v2.0 (Phase 17); v1.1's `sessionId` is removed
  */
 export interface MCPackHandlerContext {
@@ -151,6 +159,40 @@ export interface MCPackHandlerContext {
    * @since v2.0 (Phase 18)
    */
   readonly idempotencyKey?: string;
+  /**
+   * `'approval'` on a held call that MCPack runs because a person approved it
+   * (ADR-003 §5.4); absent on a call as the agent sent it.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly trigger?: 'approval';
+  /**
+   * On a run on approval: the hold's ID, as the agent's `HeldResult` named it.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly holdId?: string;
+  /**
+   * On a run on approval: this run's execution ID; wrap mode sends it as
+   * `_meta['mcpack/execution-id']`.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly executionId?: string;
+  /**
+   * On a run on approval: 1 for the first run of the hold, more for a run an
+   * operator started again (ADR-003 §5.10).
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly attempt?: number;
+  /**
+   * On a run on approval: the ID of the decision that started it, as its
+   * evidence records name it.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly decisionId?: string;
 }
 
 /**

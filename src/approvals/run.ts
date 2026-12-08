@@ -1,0 +1,538 @@
+/**
+ * Run on approval (ADR-003 §5.4; ADR-004 board item 11; D-18-19).
+ *
+ * An approved call hold is run by the gate itself, at most once, never by
+ * anything the agent sends. {@link Runner.attempt} is one pass of the checks
+ * and the start batch; the approval queue calls it after rule AR and starts
+ * again from check 1 whenever it answers `retry`.
+ *
+ * **The checks**, in order:
+ *
+ * 1. The hold is `pending` and not expired: rule AR, in the queue.
+ * 2. The stored request opens and has the hold's keyed content hash. A
+ *    request sealed under a key ID this copy lacks refuses the decision
+ *    (`request_key_unavailable`); one that doesn't open or doesn't match
+ *    refuses the run (`request_unreadable`).
+ * 3. {@link CallerStatusCheck}, if configured (`src/approvals/caller-status.ts`):
+ *    asked about the stored principal, the tool and the stored role, before
+ *    the caller's turn and outside any write; `false` refuses the run
+ *    (`caller_inactive`), a failure refuses the decision
+ *    (`caller_check_unavailable`); an answer is reused for 30 s of that
+ *    decision's retries.
+ * 4. The policy hash is the hold's; the hold's own plan (its sealed
+ *    `plan_handle`, never anything the agent sends) is approved, unexpired,
+ *    under the current policy (`plan_expired`, `policy_changed`).
+ * 5. The tool is visible to the role the current role mapping gives the
+ *    stored principal, and in the plan with its target (`tool_not_available`).
+ * 6. The plan's limits and the person's rolling caps have room
+ *    (`over_limits`); the reservation charges the hold's plan only. Caps stay
+ *    secret (D-18-41): the approver is told `over_limits`, but when a rolling
+ *    cap or a limit the agent didn't request refused it, the agent's
+ *    check-back gets the generic refusal, never the over-limits hint.
+ * 7. **The current rules still allow it** (`rules_changed`): the static hard
+ *    rule (`forbiddenFor`), then the rule engine and the configured
+ *    `RiskEngine`, on the stored request with the stored principal and role.
+ *    An `allow` passes. **FU-13, strict on purpose:** a `hold` passes only
+ *    when it is exactly the hold the approver answered, its fired rules, as a
+ *    set, and its approver role identical to those recorded when the hold was
+ *    created (`Hold.holdRules`, `Hold.approverRole`). A hold for one rule more
+ *    or one rule fewer, or for another role, is a reason no person has seen,
+ *    and refuses the run even though a person approved it; so does a deny.
+ *    An engine error or timeout refuses the decision instead
+ *    (`engine_unavailable`), and the hold stays pending.
+ *
+ * Checks 4 to 7 and the start batch run inside the caller's turn (D-18-46,
+ * `ReservationQueue`), at the head of the line, so the caller's own live
+ * calls never win them by contention; the turn ends before dispatch. **The
+ * start batch** commits, under one compare-and-set on the hold, the plan and
+ * every window it charges, with `notAfter` the earlier of the hold's and the
+ * plan's expiry: the grant, the hold's move to `executing` with a new
+ * execution, the reservation (an operation named by the execution ID), the
+ * `approval` and `authorized` records (both durable before the upstream sees
+ * the call, RA-5), and a `hold.decided` event. A conflict starts again from
+ * check 1.
+ *
+ * **The run** has no caller connection and no caller token: a build-mode
+ * handler gets the stored principal and role, `trigger: 'approval'`, the
+ * hold, execution and decision IDs, the attempt, and the hold's idempotency
+ * key (`mcpack-idk2-` plus 128 bits, made at hold time and kept sealed); wrap
+ * mode sends the key and the execution ID in the forwarded request's `_meta`.
+ *
+ * **After the call**, one durable batch settles the execution and its
+ * operation together, by the tool's `sideEffects` (D-18-29):
+ *
+ * | Outcome | `none` | `retryable`, `once` |
+ * |---|---|---|
+ * | a result | `completed`, stored | `completed`, stored |
+ * | a tool error result | `failed`, stored, usage released | `uncertain` (`tool_error`), stored for the operator, a dead letter |
+ * | no answer in the handler timeout | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`handler_timeout`), still reserved, a dead letter |
+ *
+ * A result that comes after the timeout settles that execution through the
+ * same compare-and-set (`running` or `uncertain`, same execution); it changes
+ * the hold only when that execution is the latest. Nothing ever runs a hold
+ * again by itself.
+ *
+ * @since v2.0 (Phase 18)
+ */
+import { randomBytes } from 'node:crypto';
+import type { CallToolResult } from '@modelcontextprotocol/server';
+import { canonicalise } from '../canonical.js';
+import type { Principal } from '../contracts.js';
+import type { Digest } from '../crypto/digest.js';
+import { open } from '../crypto/seal.js';
+import { createRuleEngine } from '../engine/rule-engine.js';
+import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
+import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
+import { matchesContentHash, requestKeyOf } from '../holds/hold-store.js';
+import type { BatchParts, CallHoldRecord, ExecutionRecord, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredRequest } from '../holds/hold-store.js';
+import { sealAd } from '../crypto/seal.js';
+import { operationKeyOf, OPERATION_RETENTION_MS, UNCERTAIN_RETENTION_MS } from '../pipeline/reserve.js';
+import type { OperationRecord, Quotas, UsageChange } from '../pipeline/reserve.js';
+import { CallMemo, dispatchReserved } from '../pipeline/stages.js';
+import type { PlanCheck, PlanLookup, ReservationQueue, Reserved, Settlement, StagedCall } from '../pipeline/stages.js';
+import { readMeasure } from '../rulebook/target.js';
+import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
+import { buildHoldEvent } from '../state/records.js';
+import type { ApprovalEvidence } from '../state/store.js';
+import type { CallerStatusAsk } from './caller-status.js';
+import type { ApprovalRefusal } from './rule-ar.js';
+
+/** Handler timeout of a run whose tool has no rulebook entry (a hold made by a configured engine). */
+export const DEFAULT_RUN_TIMEOUT_MS = 30_000;
+/** Past an execution's handler timeout plus this, the sweep marks it uncertain (its copy died). */
+export const RUN_DEADLINE_MARGIN_MS = 5_000;
+
+/** The fixed text stored for a `sideEffects: 'none'` run that never answered. */
+export const RUN_FAILED_TEXT = 'Failed: the tool did not answer. It declares no side effects, so nothing changed.';
+
+/**
+ * What a run's handler is told besides the call (ADR-003 §5.4; QA L12).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface RunContext {
+  readonly holdId: string;
+  readonly executionId: string;
+  readonly attempt: number;
+  /** `mcpack-idk2-` plus 128 bits, the same on every run of the hold; never shown to the agent. */
+  readonly idempotencyKey: string;
+  readonly decisionId: string;
+}
+
+/**
+ * What the runner is built from, once per gate.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface RunnerOptions {
+  readonly holds: HoldStore;
+  readonly quotas: Quotas;
+  readonly plans: PlanLookup;
+  readonly rulebook: NormalisedRulebook | undefined;
+  readonly policyHash: Digest;
+  readonly riskEngine?: RiskEngine | undefined;
+  readonly engineOptions?: RunEngineOptions | undefined;
+  /** Whether the role sees the tool (the gate's stage-2 check). */
+  isVisible(tool: string, role: string | undefined): boolean;
+  /** The current role mapping; must not throw (the gate's fails closed: a throw or a non-string is no role). */
+  roleOf(principal: Principal): string | undefined;
+  /** The pipeline's per-person turns (D-18-46): the same queue. */
+  readonly queue: ReservationQueue;
+  /** Send the run to the tool with the run's handler context. */
+  dispatch(call: StagedCall, run: RunContext, signal: AbortSignal): Promise<CallToolResult>;
+  /** Gate time. */
+  now(): number;
+}
+
+/**
+ * One pass of the run's checks for one decision.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface RunAttempt {
+  readonly holdId: string;
+  /** The hold as rule AR read it, fresh. */
+  readonly hold: ReadHold;
+  /** The decision's ID: its evidence records, and the handler's `decisionId`. */
+  readonly decisionId: string;
+  /** What the `authorized` record carries. */
+  readonly approval: ApprovalEvidence;
+  /** The decision as the hold records it. */
+  readonly decided: RecordedDecision;
+  /** The decision's own parts of the start batch: the grant, the `approval` record, and so on. */
+  readonly parts: BatchParts;
+  /** The caller-status hook for this decision (its answer reused across retries). */
+  readonly status: CallerStatusAsk;
+  /** Latest instant the start batch may commit; default the hold's expiry. A re-dispatch passes none: the plan's alone (18-12). */
+  readonly notAfter?: number | undefined;
+}
+
+/**
+ * The answer of one pass: check again from check 1; refuse the decision
+ * without a grant (the hold stays pending); refuse the run for good with a
+ * fixed reason (the decision is recorded); or the run started.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type RunVerdict =
+  | { readonly kind: 'retry' }
+  | { readonly kind: 'refuse'; readonly reason: ApprovalRefusal; readonly rule: string }
+  | {
+      readonly kind: 'final';
+      readonly refusal: HoldRefusal;
+      readonly rule: string;
+      /** A secret limit refused it (a cap-derived plan limit or a rolling cap): the agent's check-back gets the generic refusal (D-18-41). */
+      readonly generic?: true;
+    }
+  | { readonly kind: 'started'; readonly executionId: string };
+
+/** @since v2.0 (Phase 18) */
+export interface Runner {
+  attempt(input: RunAttempt): Promise<RunVerdict>;
+  /** Settlements still being written (tests wait for these). */
+  idle(): Promise<void>;
+}
+
+/**
+ * The refusal reason of a failed plan re-check (ADR-003 §5.4 checks 4 to 6):
+ * `over_limits` when the plan's limits are spent, else `plan_expired` (the
+ * plan is gone, closed, expired, or not the hold's). The plan's scope, its
+ * policy and the call are what they were when the hold was made, so no other
+ * hint can come back here.
+ */
+function planRefusal(check: Extract<PlanCheck, { ok: false }> | undefined): HoldRefusal {
+  return check?.hint === 'over_limits' ? 'over_limits' : 'plan_expired';
+}
+
+/** A promise outcome nobody waits for. */
+const ignore = (): undefined => undefined;
+
+/** Whether a decision is `runEngine`'s fail-closed answer to an engine error or timeout. */
+function engineFailed(decision: Decision): boolean {
+  const only = decision.rulesFired.length === 1 ? decision.rulesFired[0]!.id : undefined;
+  return only === 'engine.timeout' || only === 'engine.error';
+}
+
+/**
+ * Build the runner.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function createRunner(opts: RunnerOptions): Runner {
+  const { holds, quotas, plans, rulebook, policyHash, queue } = opts;
+  const ruleEngine = rulebook === undefined ? undefined : createRuleEngine(rulebook);
+  const engines: readonly RiskEngine[] = [ruleEngine, opts.riskEngine].filter((e): e is RiskEngine => e !== undefined);
+  const engineOptions = opts.engineOptions ?? {};
+  const ruleOf = (tool: string): NormalisedToolRule | undefined =>
+    rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
+  const running = new Set<Promise<unknown>>();
+
+  /** Check 2: the stored request, opened and matched against the hold's content hash. */
+  const openRequest = async (
+    holdId: string,
+    hold: ReadHold,
+  ): Promise<
+    { readonly kind: 'ok'; readonly stored: StoredRequest } | { readonly kind: 'key_unavailable' } | { readonly kind: 'unreadable' }
+  > => {
+    const found = await holds.store.get<string>(requestKeyOf(hold.key), { fresh: true });
+    if (found === undefined || typeof found.value !== 'string') return { kind: 'unreadable' };
+    const keyId = /^aes256gcm:([A-Za-z0-9_-]{1,32}):/.exec(found.value)?.[1];
+    if (keyId !== undefined && holds.requestKey().byId(keyId) === undefined) return { kind: 'key_unavailable' };
+    let stored: StoredRequest;
+    try {
+      stored = JSON.parse(Buffer.from(open(holds.requestKey(), found.value, sealAd('request', holdId, hold.record.contentHash))).toString('utf8')) as StoredRequest;
+    } catch {
+      // It doesn't open under its associated data (another hold's, or a result), or isn't a request.
+      return { kind: 'unreadable' };
+    }
+    const { record } = hold;
+    if (stored.tool !== record.tool || !matchesContentHash(holds.contentKey(), record.tool, canonicalise(stored.args), record.contentHash)) {
+      return { kind: 'unreadable' };
+    }
+    return { kind: 'ok', stored };
+  };
+
+  /** Checks 4 to 7 and the start batch, inside the caller's turn. */
+  const checkAndStart = async (
+    input: RunAttempt,
+    stored: StoredRequest,
+  ): Promise<RunVerdict | { readonly kind: 'go'; readonly staged: StagedCall; readonly run: RunContext; readonly execution: ExecutionRecord }> => {
+    const { holdId, hold } = input;
+    const { record } = hold;
+    const final = (refusal: HoldRefusal, rule: string, generic = false): RunVerdict =>
+      generic ? { kind: 'final', refusal, rule, generic: true } : { kind: 'final', refusal, rule };
+    const now = opts.now();
+    const rule = ruleOf(record.tool);
+    const role = stored.role ?? undefined;
+    const principal = stored.principal;
+    const canonicalArgs = canonicalise(stored.args);
+    const args = Object.freeze(JSON.parse(canonicalArgs) as Record<string, unknown>);
+
+    // Check 7, its static part: a hard rule that now forbids the stored role. (The measure was read
+    // from these arguments under this policy when the call was held; it reads the same.)
+    const measure = rule === undefined ? 1 : readMeasure(rule, args);
+    if (measure === undefined || (rule !== undefined && role !== undefined && rule.forbiddenFor.includes(role))) {
+      return final('rules_changed', 'rules.forbidden');
+    }
+
+    const ring = holds.contentKey();
+    const executionId = `exe_${randomBytes(16).toString('base64url')}`;
+    const own = record.executions.map((e) => e.opKey);
+    const base: StagedCall = Object.freeze({
+      decisionId: input.decisionId,
+      principal,
+      role,
+      tool: record.tool,
+      args,
+      canonicalArgs,
+      measure,
+      plan: undefined,
+      now,
+      operationId: executionId,
+      memo: new CallMemo(),
+      ...(own.length === 0 ? {} : { ownOperations: own }),
+    });
+
+    // Checks 4 to 6: the hold's own plan, by its sealed handle; nothing the agent sends picks it.
+    let plan: PlanView | undefined;
+    if (record.planId !== null) {
+      const handle = stored.planHandle;
+      const check =
+        handle === null
+          ? undefined
+          : await plans.check({ handle, principal, role, tool: record.tool, args, measure, policyHash, now, memo: base.memo });
+      if (check?.ok !== true || check.plan.id !== record.planId) {
+        const failed = check?.ok === false ? check : undefined;
+        return final(planRefusal(failed), failed?.rule ?? 'plan.not_the_holds', failed?.generic === true);
+      }
+      plan = check.plan;
+    }
+
+    // Check 6: usage and the rolling caps (the target reads as it did when the call was held).
+    const read = await quotas.hooks.usage(base);
+    if (!read.ok || !read.capsHaveRoom) {
+      return final(read.ok ? 'over_limits' : 'rules_changed', read.ok ? 'quota.rolling_cap' : read.rule, read.ok);
+    }
+    const staged: StagedCall = Object.freeze({
+      ...base,
+      plan,
+      ...(plan === undefined ? {} : { planHandle: stored.planHandle! }),
+      usage: read.view,
+    });
+
+    // Check 7: the rule engine, then the configured engine, on the stored request.
+    if (engines.length > 0) {
+      const ctx: CallContext = Object.freeze({
+        decisionId: input.decisionId,
+        principal,
+        role,
+        tool: Object.freeze({ name: record.tool, sensitive: rule?.target?.sensitive === true, needsPlan: rule?.needsPlan === true }),
+        args,
+        canonicalArgs,
+        ...(plan === undefined ? {} : { plan }),
+        ...(read.view.target === undefined ? {} : { target: read.view.target }),
+        usedInWindow: read.view.usedInWindow ?? 0,
+        policyHash,
+        mode: 'enforce' as const,
+        now,
+      });
+      let held: Decision | undefined;
+      for (const engine of engines) {
+        const decision =
+          engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
+        if (engineFailed(decision)) return { kind: 'refuse', reason: 'engine_unavailable', rule: 'approval.engine_unavailable' };
+        if (decision.outcome === 'deny') return final('rules_changed', 'rules.deny');
+        if (decision.outcome === 'hold') held ??= decision;
+      }
+      if (held !== undefined) {
+        // FU-13: only the very hold the approver answered passes.
+        const fired = new Set(held.rulesFired.map((hit) => hit.id));
+        const recorded = new Set(record.holdRules);
+        const sameRules = fired.size === recorded.size && [...fired].every((id) => recorded.has(id));
+        const role2 = held.hold?.approverRole ?? rule?.hold?.approverRole;
+        if (!sameRules || role2 !== record.approverRole) return final('rules_changed', 'rules.other_hold');
+      }
+    }
+
+    // The start batch: the hold moves to executing with a new execution, under one compare-and-set
+    // with the reservation and the decision's own parts.
+    const timeoutMs = rule?.handlerTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
+    const execution: ExecutionRecord = {
+      id: executionId,
+      attempt: record.executions.length + 1,
+      startedAt: now,
+      reservedAt: now,
+      deadline: now + timeoutMs + RUN_DEADLINE_MARGIN_MS,
+      outcome: 'running',
+      opKey: operationKeyOf(ring, principal, executionId),
+    };
+    const next: CallHoldRecord = { ...record, status: 'executing', decided: input.decided, executions: [...record.executions, execution] };
+    const outcome = await quotas.reserveRun(staged, read.snapshot, {
+      parts: {
+        expect: { ...input.parts.expect, [hold.key]: hold.version },
+        put: { ...input.parts.put, [hold.key]: next },
+        evidence: input.parts.evidence,
+        events: [
+          ...input.parts.events,
+          buildHoldEvent({
+            eventId: `evt_${randomBytes(16).toString('base64url')}`,
+            type: 'hold.decided',
+            holdId,
+            kind: 'call',
+            status: 'executing',
+            approverRole: record.approverRole,
+            at: now,
+          }),
+        ],
+      },
+      notAfter: input.notAfter ?? record.expiresAt,
+      holdId,
+      approval: input.approval,
+    });
+    if (typeof outcome !== 'object' || outcome.kind === 'retry') return { kind: 'retry' };
+    if (outcome.kind === 'refused') {
+      // Past an expiry at the lock: check again from check 1, which names it.
+      if (outcome.rule === 'plan.expired_at_commit') return { kind: 'retry' };
+      if (outcome.rule === 'record_too_large') return { kind: 'refuse', reason: 'record_too_large', rule: 'record_too_large' };
+      throw new Error('MCPack: the approval could not be recorded: the state store refused it.');
+    }
+    return {
+      kind: 'go',
+      staged,
+      execution,
+      run: Object.freeze({
+        holdId,
+        executionId,
+        attempt: execution.attempt,
+        idempotencyKey: stored.idempotencyKey,
+        decisionId: input.decisionId,
+      }),
+    };
+  };
+
+  /** Settle one execution and its operation in one durable batch, by the tool's `sideEffects`. */
+  const settle = async (
+    run: RunContext,
+    execution: ExecutionRecord,
+    sideEffects: NormalisedToolRule['sideEffects'],
+    settlement: Settlement,
+  ): Promise<CallToolResult | undefined> => {
+    const now = opts.now();
+    const none = sideEffects === 'none';
+    let outcome: 'completed' | 'failed' | 'uncertain';
+    let errorClass: ExecutionRecord['errorClass'];
+    let result: CallToolResult | undefined;
+    let usage: UsageChange = 'keep';
+    if (settlement.kind === 'result' || settlement.kind === 'late') {
+      result = settlement.result;
+      if (result.isError !== true) outcome = 'completed';
+      else if (none) {
+        outcome = 'failed';
+        usage = 'release';
+      } else {
+        outcome = 'uncertain';
+        errorClass = 'tool_error';
+      }
+    } else if (none) {
+      // A read that never answered changed nothing: failed, released, never a dead letter (GN-4).
+      outcome = 'failed';
+      usage = 'release';
+      result = { content: [{ type: 'text', text: `${RUN_FAILED_TEXT} (decision ${run.decisionId})` }], isError: true };
+    } else {
+      outcome = 'uncertain';
+      errorClass = settlement.kind === 'timeout' ? 'handler_timeout' : 'lost_reply';
+    }
+    const late = settlement.kind === 'late';
+    const opStatus: OperationRecord['status'] = outcome;
+    await quotas.settleOperation({
+      opKey: execution.opKey,
+      now,
+      // A late result settles only an operation still reserved, running or uncertain (not a released one).
+      change: (op) =>
+        late && outcome !== 'uncertain' && op.status !== 'uncertain' && op.status !== 'running' && op.status !== 'reserved'
+          ? undefined
+          : { ...op, status: opStatus, keepUntil: now + (outcome === 'uncertain' ? UNCERTAIN_RETENTION_MS : OPERATION_RETENTION_MS) },
+      usage: () => usage,
+      extra: () =>
+        holds.executionParts({
+          holdId: run.holdId,
+          executionId: run.executionId,
+          outcome,
+          ...(errorClass === undefined ? {} : { errorClass }),
+          ...(result === undefined ? {} : { result }),
+          decisionId: run.decisionId,
+          late,
+          now,
+        }),
+    });
+    return result;
+  };
+
+  /**
+   * Dispatch outside the turn, under the handler timeout; settle whatever
+   * comes. One execution's settlements run one at a time, in order, so a
+   * late result never reads the records before the timeout's own write.
+   */
+  const dispatch = (staged: StagedCall, run: RunContext, execution: ExecutionRecord): void => {
+    const rule = ruleOf(staged.tool);
+    const sideEffects = rule?.sideEffects ?? 'once';
+    let order: Promise<unknown> = Promise.resolve();
+    const reserved: Reserved = {
+      kind: 'reserved',
+      timeoutMs: rule?.handlerTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS,
+      settle: (settlement) => {
+        // settle never rejects (settleOperation catches), so the chain never breaks.
+        const done = order.then(() => settle(run, execution, sideEffects, settlement));
+        order = done;
+        const tracked = done.finally(() => running.delete(tracked));
+        running.add(tracked);
+        return done;
+      },
+    };
+    // The run has no caller: its own signal, aborted only by the handler timeout.
+    const started = dispatchReserved((call, signal) => opts.dispatch(call, run, signal), staged, new AbortController().signal, reserved);
+    const tracked = started.then(ignore, ignore);
+    running.add(tracked);
+    void tracked.finally(() => running.delete(tracked));
+  };
+
+  return {
+    async attempt(input) {
+      const { holdId, hold } = input;
+      // Check 2: the stored request.
+      const opened = await openRequest(holdId, hold);
+      if (opened.kind === 'key_unavailable') return { kind: 'refuse', reason: 'request_key_unavailable', rule: 'approval.request_key_unavailable' };
+      if (opened.kind === 'unreadable') return { kind: 'final', refusal: 'request_unreadable', rule: 'hold.request_unreadable' };
+      const { stored } = opened;
+      const { record } = hold;
+
+      // Check 3: the caller-status hook, outside the turn and any write.
+      const status = await input.status.ask(stored.principal, { tool: record.tool, role: stored.role ?? undefined });
+      if (status === 'unavailable') return { kind: 'refuse', reason: 'caller_check_unavailable', rule: 'caller.check_failed' };
+      if (status === 'inactive') return { kind: 'final', refusal: 'caller_inactive', rule: 'caller.inactive' };
+
+      // Check 4's policy, and check 5's visibility under the current role mapping.
+      if (record.policyHash !== policyHash) return { kind: 'final', refusal: 'policy_changed', rule: 'plan.policy_changed' };
+      if (!opts.isVisible(record.tool, opts.roleOf(stored.principal))) {
+        return { kind: 'final', refusal: 'tool_not_available', rule: 'role.not_visible' };
+      }
+
+      // Checks 4 to 7 and the start batch, in the caller's turn, at the head of the line (D-18-46).
+      const person = stored.principal.userKey;
+      const turn = queue.enter(person, { front: true });
+      if (turn !== true) await turn;
+      let verdict: Awaited<ReturnType<typeof checkAndStart>>;
+      try {
+        verdict = await checkAndStart(input, stored);
+      } finally {
+        queue.leave(person);
+      }
+      if (verdict.kind !== 'go') return verdict;
+      dispatch(verdict.staged, verdict.run, verdict.execution);
+      return { kind: 'started', executionId: verdict.execution.id };
+    },
+    async idle() {
+      while (running.size > 0) await Promise.all([...running]);
+    },
+  };
+}

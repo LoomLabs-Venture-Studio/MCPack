@@ -42,6 +42,14 @@
  *   nothing of its result. A settled operation is kept
  *   {@link OPERATION_RETENTION_MS}, an uncertain or unfinished one
  *   {@link UNCERTAIN_RETENTION_MS}; the hold sweep deletes it after.
+ * - **A hold's run** (18-11). Each execution of an approved hold is an
+ *   operation of its own, named by its execution ID. Its reservation commits
+ *   in the decision's batch (`reserve`'s `run` parts: the hold's move to
+ *   `executing`, the grant, the `approval` record), and its `authorized`
+ *   record carries the approval. Its settlement changes the operation and the
+ *   hold in one batch ({@link Quotas.settleOperation}). The cumulative
+ *   windows a re-dispatch's rules re-check leave out the hold's own earlier
+ *   executions (FU-11); its rolling caps still count them.
  *
  * Keys are keyed digests under the content key; no target, person or
  * operation ID is stored raw.
@@ -58,6 +66,7 @@ import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, SEAL_BLOCK, sealAd, SealCounter } from '../crypto/seal.js';
 import type { SealBlock, SealedBlob } from '../crypto/seal.js';
 import { stateSealCounterStore } from '../holds/hold-store.js';
+import type { BatchParts } from '../holds/hold-store.js';
 import { keyCheckValue } from '../keys/provider.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { planKeyOf, principalDigest } from '../plans/plan-store.js';
@@ -65,7 +74,7 @@ import type { PlanRecord } from '../plans/plan-store.js';
 import { targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { buildEvidenceRecord, withRecords } from '../state/records.js';
-import type { CommitBatch, EvidencePhase, EvidenceRecord, Outcome, StateStore } from '../state/store.js';
+import type { ApprovalEvidence, CommitBatch, EvidencePhase, EvidenceRecord, Outcome, StateStore } from '../state/store.js';
 import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } from './rolling.js';
 import type { WindowRecord } from './rolling.js';
 import { onceFor } from './stages.js';
@@ -97,8 +106,28 @@ const CALL_ARGS_LABEL = 'mcpack-call-args-v1';
 const OPERATOR_LABEL = 'mcpack-operator-v1';
 const IDEMPOTENCY_LABEL = 'mcpack-idempotency-key-v1';
 
-/** How a settlement changes the operation's usage: not at all, taken back, or charged again. */
-type UsageChange = 'keep' | 'release' | 'charge';
+/**
+ * How a settlement changes the operation's usage: not at all, taken back, or
+ * charged again.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type UsageChange = 'keep' | 'release' | 'charge';
+
+/**
+ * What an approved hold's run adds to its reservation batch (18-11): the
+ * decision's own parts (the hold's move to `executing`, the grant, the
+ * `approval` record and the `hold.decided` event), the earlier of the hold's
+ * and the plan's expiry, and the approval the `authorized` record carries.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface RunReservation {
+  readonly parts: BatchParts;
+  readonly notAfter: number;
+  readonly holdId: string;
+  readonly approval: ApprovalEvidence;
+}
 
 /**
  * One window an operation reserved in: the record's key, the bucket and the
@@ -238,6 +267,26 @@ export interface QuotaOptions {
 export interface Quotas {
   readonly hooks: Required<Pick<PipelineHooks, 'reconcile' | 'usage' | 'reserve'>>;
   /**
+   * Stage 9 for an approved hold's run (18-11): the reservation, committed in
+   * one batch with `run.parts`, under the earlier of `run.notAfter` and the
+   * plan's expiry. `retry` on a version conflict (the hold, the plan or a
+   * window moved: check again from the start).
+   */
+  reserveRun(call: StagedCall, snapshot: unknown, run: RunReservation): Promise<ReserveOutcome>;
+  /**
+   * Settle an operation (18-11, a hold's execution): one compare-and-set over
+   * the operation record, its usage (`usage` of the record read) and the
+   * parts `extra` adds, read fresh on every attempt. False when `change` or
+   * `extra` declines, or the batch can't commit.
+   */
+  settleOperation(input: {
+    readonly opKey: string;
+    change(op: OperationRecord): OperationRecord | undefined;
+    usage(before: OperationRecord): UsageChange;
+    extra(before: OperationRecord, next: OperationRecord): Promise<BatchParts | undefined>;
+    readonly now: number;
+  }): Promise<boolean>;
+  /**
    * Release an `uncertain` operation's usage (an operator action, recorded as
    * evidence with the operator's keyed digest). False when there is no such
    * operation or it isn't `uncertain`.
@@ -267,6 +316,17 @@ const LATE_SETTLES: ReadonlySet<OperationRecord['status']> = new Set(['reserved'
 export function idempotencyKeyOf(ring: LoadedKeyRing, principal: Principal, operationId: string): string {
   const hex = keyedDigest(ring, IDEMPOTENCY_LABEL, utf8(canonicalise([principal.budgetKey, operationId]))).split(':')[2]!;
   return `mcpack-idk1-${Buffer.from(hex.slice(0, 32), 'hex').toString('base64url')}`;
+}
+
+/**
+ * The store key of an operation record: a keyed digest of the principal's
+ * budget key and the operation ID under the content key. A hold's execution
+ * is the operation named by its execution ID (18-11).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function operationKeyOf(ring: LoadedKeyRing, principal: Principal, operationId: string): string {
+  return `op/${keyedDigest(ring, OPERATION_LABEL, utf8(canonicalise([principal.budgetKey, operationId])))}`;
 }
 
 /**
@@ -316,8 +376,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
   const digest = (ring: LoadedKeyRing, label: string, value: unknown): KeyedDigest =>
     keyedDigest(ring, label, utf8(typeof value === 'string' ? value : canonicalise(value)));
-  const opKeyOf = (ring: LoadedKeyRing, principal: Principal, operationId: string): string =>
-    `op/${digest(ring, OPERATION_LABEL, [principal.budgetKey, operationId])}`;
+  const opKeyOf = operationKeyOf;
   // A call's argument hash and operation key: once per call, through its memo, for the reconcile
   // and every attempt of the reservation (P1-7).
   const argHashOf = (ring: LoadedKeyRing, call: StagedCall): KeyedDigest =>
@@ -410,12 +469,25 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       if (!found.ok) return { ok: false, rule: `target.${found.reason}` };
       targets = [...new Set(found.keys)];
     }
+    // FU-11: a hold's run leaves its own earlier executions out of the cumulative windows its
+    // rules re-check, for the part of their charge still inside the window.
+    const own = call.ownOperations === undefined ? undefined : new Map<string, number>();
+    for (const opKey of call.ownOperations ?? []) {
+      const op = (await store.get<OperationRecord>(opKey, { fresh: true }))?.value;
+      if (op === undefined || op.status === 'released' || op.status === 'failed') continue;
+      for (const charge of windowChargesOf(op.charges.windows)) {
+        if (!charge.key.startsWith('usage/')) continue;
+        const live = sumWindow({ v: 1, buckets: [[charge.start, charge.calls, charge.measure]] }, call.now, charge.windowSeconds);
+        own!.set(charge.key, (own!.get(charge.key) ?? 0) + live.measure);
+      }
+    }
     const windows: { key: string; windowSeconds: number; version: number; record: WindowRecord }[] = [];
     const read = async (key: string, windowSeconds: number): Promise<number> => {
       const got = await store.get<WindowRecord>(key, { fresh: true });
       const record = got?.value ?? EMPTY_WINDOW;
       windows.push({ key, windowSeconds, version: got?.version ?? 0, record });
-      return sumWindow(record, call.now, windowSeconds).measure;
+      const used = sumWindow(record, call.now, windowSeconds).measure;
+      return own === undefined ? used : Math.max(0, used - (own.get(key) ?? 0));
     };
 
     // The cumulative window behind the approval threshold.
@@ -460,13 +532,14 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     opKey: string,
     change: (record: OperationRecord) => OperationRecord | undefined,
     usage: (before: OperationRecord) => UsageChange,
-    record: (before: OperationRecord, next: OperationRecord) => EvidenceRecord,
+    record: ((before: OperationRecord, next: OperationRecord) => EvidenceRecord) | undefined,
     now: number,
     durable: boolean,
+    extra?: (before: OperationRecord, next: OperationRecord) => Promise<BatchParts | undefined>,
   ): Promise<OperationRecord | undefined> => {
     // Best effort: a store failure here never loses the caller's answer.
     try {
-      return await attempts(opKey, change, usage, record, now, durable);
+      return await attempts(opKey, change, usage, record, now, durable, extra);
     } catch {
       return undefined;
     }
@@ -476,9 +549,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     opKey: string,
     change: (record: OperationRecord) => OperationRecord | undefined,
     usage: (before: OperationRecord) => UsageChange,
-    record: (before: OperationRecord, next: OperationRecord) => EvidenceRecord,
+    record: ((before: OperationRecord, next: OperationRecord) => EvidenceRecord) | undefined,
     now: number,
     durable: boolean,
+    extra?: (before: OperationRecord, next: OperationRecord) => Promise<BatchParts | undefined>,
   ): Promise<OperationRecord | undefined> => {
     for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt += 1) {
       const got = await store.get<OperationRecord>(opKey, { fresh: true });
@@ -487,8 +561,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       if (changed === undefined) return undefined;
       // A kept result that would push the record past its limit isn't kept.
       const next = changed.result === null || fitsRecord(opKey, changed) ? changed : { ...changed, result: null };
-      const expect: Record<string, number> = { [opKey]: got.version };
-      const put: Record<string, unknown> = { [opKey]: next };
+      const added = extra === undefined ? undefined : await extra(got.value, next);
+      if (extra !== undefined && added === undefined) return undefined;
+      const expect: Record<string, number> = { ...added?.expect, [opKey]: got.version };
+      const put: Record<string, unknown> = { ...added?.put, [opKey]: next };
       const mode = usage(got.value);
       if (mode !== 'keep') {
         // A charge again records what happened: past the plan's limit or a cap if need be (ADR-003 §5.4).
@@ -528,7 +604,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           put[charge.key] = window;
         }
       }
-      const committed = await store.commit(withRecords({ expect, put }, { evidence: [record(got.value, next)] }), { durable });
+      const evidence = [...(record === undefined ? [] : [record(got.value, next)]), ...(added?.evidence ?? [])];
+      const committed = await store.commit(withRecords({ expect, put }, { evidence, events: added?.events ?? [] }), { durable });
       if (committed.ok) return next;
       if (!committed.conflict.startsWith('version:')) return undefined;
     }
@@ -628,7 +705,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
 
   // ─── Stage 9 ─────────────────────────────────────────────────────────────────
 
-  const reserve = async (call: StagedCall, raw?: unknown): Promise<ReserveOutcome> => {
+  const reserve = async (call: StagedCall, raw?: unknown, run?: RunReservation): Promise<ReserveOutcome> => {
     const rule = ruleOf(call.tool);
     // A tool without a rulebook entry has nothing to reserve and no handler
     // timeout; only an operation ID MCPack set is recorded, for reconcile.
@@ -690,28 +767,52 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     };
     put[opKey] = op;
     // Once per call, whatever the attempt (P1-7); keyed by the plan it names.
-    const authorized = onceFor(call.memo, ring, `authorized\n${op.planId}`, () =>
-      evidence(ring, {
-        phase: 'authorized',
-        decisionId: call.decisionId,
-        principal: call.principal,
-        tool: call.tool,
-        argHash,
-        outcome: 'allow',
-        rule: 'quota.reserved',
-        planId: op.planId,
-        now: call.now,
-      }),
-    );
+    const authorized =
+      run === undefined
+        ? onceFor(call.memo, ring, `authorized\n${op.planId}`, () =>
+            evidence(ring, {
+              phase: 'authorized',
+              decisionId: call.decisionId,
+              principal: call.principal,
+              tool: call.tool,
+              argHash,
+              outcome: 'allow',
+              rule: 'quota.reserved',
+              planId: op.planId,
+              now: call.now,
+            }),
+          )
+        : // A hold's run: the record names the hold and carries the approval (ADR-004 decision 12).
+          buildEvidenceRecord({
+            ...evidence(ring, {
+              phase: 'authorized',
+              decisionId: call.decisionId,
+              principal: call.principal,
+              tool: call.tool,
+              argHash,
+              outcome: 'allow',
+              rule: 'hold.run',
+              planId: op.planId,
+              now: call.now,
+            }),
+            holdId: run.holdId,
+            approval: run.approval,
+          });
+    if (run !== undefined) {
+      Object.assign(expect, run.parts.expect, { [opKey]: 0 });
+      Object.assign(put, run.parts.put, { [opKey]: op });
+      notAfter = notAfter === undefined ? run.notAfter : Math.min(notAfter, run.notAfter);
+    }
     const batch: CommitBatch = notAfter === undefined ? { expect, put } : { expect, put, notAfter };
     // Durable before dispatch (ADR-003 §4): the default commit waits for it.
     const committed = await store
-      .commit(withRecords(batch, { evidence: [authorized] }))
+      .commit(withRecords(batch, run === undefined ? { evidence: [authorized] } : { evidence: [authorized, ...run.parts.evidence], events: run.parts.events }))
       .catch(() => ({ ok: false as const, conflict: 'error' }));
     if (!committed.ok) {
       if (committed.conflict === `version:${opKey}`) return { kind: 'refused', rule: 'quota.operation_exists' };
       if (committed.conflict.startsWith('version:')) return { kind: 'retry' };
       if (committed.conflict === 'notAfter') return { kind: 'refused', rule: 'plan.expired_at_commit' };
+      if (run !== undefined && committed.conflict === 'record_too_large') return { kind: 'refused', rule: 'record_too_large' };
       return { kind: 'refused', rule: 'quota.store_refused' };
     }
     return {
@@ -835,5 +936,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     return done !== undefined;
   };
 
-  return { hooks: Object.freeze({ reconcile, usage, reserve }), release };
+  const settleOperation: Quotas['settleOperation'] = async ({ opKey, change, usage: change2, extra, now }) =>
+    (await update(opKey, change, change2, undefined, now, true, extra)) !== undefined;
+
+  return {
+    hooks: Object.freeze({ reconcile, usage, reserve: (call: StagedCall, raw?: unknown) => reserve(call, raw) }),
+    reserveRun: (call, snapshot, run) => reserve(call, snapshot, run),
+    settleOperation,
+    release,
+  };
 }

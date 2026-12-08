@@ -68,6 +68,14 @@ export type {
   PlanView,
 } from './engine/risk-engine.js';
 
+// Phase 18 — approvals and the run on approval (18-11; ADR-004 ApprovalQueue, HoldStatement, SignedAction, CallerStatusCheck)
+export type { ApprovalQueue, ApprovalDecisionResponse } from './approvals/queue.js';
+export type { ApprovalDecisionRequest, ApprovalRefusal } from './approvals/rule-ar.js';
+export type { HoldStatement, PlanScope, SignedAction } from './approvals/statement.js';
+export type { CallerStatusCheck } from './approvals/caller-status.js';
+export type { HoldRefusal } from './holds/hold-store.js';
+export type { HoldStatus } from './state/store.js';
+
 // Phase 17 — identity configuration (17-05, 17-12)
 export type { IdentityConfig, TrustedIssuerConfig, StaticPrincipalConfig } from './identity/config.js';
 export type { RoleMappingRule } from './identity/role-mapping.js';
