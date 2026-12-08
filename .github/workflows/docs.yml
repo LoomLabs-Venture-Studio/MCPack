@@ -1,14 +1,13 @@
 name: Deploy Docs
 
+# The site documents the version on npm, so it deploys when a release is
+# published (from the release tag), not on every push to main. Until 2.0.0
+# is published, main carries 2.0 docs while npm serves 1.1.x (board,
+# 2026-12-07). A manual run deploys the branch it is started from.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'docs/**'
-      - 'overrides/**'
-      - 'mkdocs.yml'
-      - 'README.md'
+  release:
+    types: [published]
+  workflow_dispatch:
 
 permissions:
   contents: write

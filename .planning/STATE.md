@@ -229,4 +229,4 @@ Last session: 2026-12-07
 Stopped at: 17-21 complete and QA'd (waves 8 and 9 closed); PR #1 CI green on all 8 jobs
 Resume file: None
 
-**Next action when resuming:** board decides on merging PR #1 to `main` (and the landing-page/npm mismatch); then Phase 18. 17-20's four findings (clients may skip tools/list; MRTR approvals invisible to the model; MRTR form needs a toggle; vague searches return nothing) are in 17-20-SUMMARY for Phases 18–20. Merging PR #1 to `main` needs the board.
+**Next action when resuming:** board decides on merging PR #1 to `main`; then Phase 18. Landing-page/npm mismatch decided (board, 2026-12-07, option 2): the docs site deploys only when a GitHub release is published (or by manual run), so it stays on 1.1.x until 2.0.0 is released. Publishing 2.0.0 must include a GitHub release so the site updates. 17-20's four findings (clients may skip tools/list; MRTR approvals invisible to the model; MRTR form needs a toggle; vague searches return nothing) are in 17-20-SUMMARY for Phases 18–20. Merging PR #1 to `main` needs the board.
