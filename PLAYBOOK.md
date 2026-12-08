@@ -49,15 +49,16 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 ### Sprint 2: Phase 18 (Gate pipeline and declared plans) — IN PROGRESS
 **Priority:** P0
 **Goal (ROADMAP.md):** Every `tools/call` goes through one deterministic decision pipeline; tools that need a plan run only inside an approved one; calls above the caps are held for a person and, once approved, run by the gate itself, at most once.
-**Plan:** `.planning/phases/18-gate-pipeline-and-declared-plans/` (18-CONTEXT.md decisions D-18-01 to D-18-44; plans 18-01 to 18-22; rulebook draft 18-RULEBOOK-DRAFT.md). Branch `feat/18-gate-pipeline`, draft PR #3 (not for merge until 18-21 and the board).
-**Status (2026-12-07):**
+**Plan:** `.planning/phases/18-gate-pipeline-and-declared-plans/` (18-CONTEXT.md decisions D-18-01 to D-18-49; plans 18-01 to 18-22; rulebook draft 18-RULEBOOK-DRAFT.md). Branch `feat/18-gate-pipeline`, draft PR #3 (not for merge until 18-21 and the board).
+**Status (2026-12-08):**
 - [x] Plans 18-01 to 18-10 and 18-19 merged into the phase branch (pipeline, rulebook, keys, state store, plans, quotas, holds, latency harness and CI job).
 - [x] Independent two-reviewer audit; review round 1 fixes R1-A and R1-B merged (18-R1-review-fixes.md).
 - [x] R1-C: held-back R1-A changes and the follow-ups both batches reported (merged 2026-12-08).
 - [x] Performance plan P1 merged 2026-12-08 (fixes the quota.contention refusals; 18-P1-SUMMARY.md).
 - [x] Full board-method latency re-run after P1 (2026-12-08): passes the board's limits of the same day (ADR-002 decision 6: no plan 1 / 2 ms, plan 1.5 / 20 ms on the board machine; CI runner ceilings 50 / 150 ms).
 - [x] Harness and CI apply those limits (both variants blocking; CI ceilings), merged 2026-12-08.
-- [ ] Approvals path: 18-11 to 18-18.
+- [x] 18-11 run on approval (rule AR, ApprovalQueue, CallerStatusCheck, sealed results; D-18-42, D-18-49) merged 2026-12-08 after one review round (plan-hold cleanup).
+- [ ] Approvals path: 18-12 to 18-18.
 - [ ] 18-20 real-client run (board-operated); 18-21 close-out.
 **Carried forward:**
 - 17-20 finding: clients may skip `tools/list` (cached tool lists); nothing may depend on it being called.
