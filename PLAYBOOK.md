@@ -59,7 +59,8 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] Harness and CI apply those limits (both variants blocking; CI ceilings), merged 2026-12-08.
 - [x] 18-11 run on approval (rule AR, ApprovalQueue, CallerStatusCheck, sealed results; D-18-42, D-18-49) merged 2026-12-08 after one review round (plan-hold cleanup).
 - [x] 18-14 hold events (scoped outbox delivery, signed webhooks, `verifyHoldWebhook`) merged 2026-12-08.
-- [ ] Approvals path: 18-12, 18-13, 18-15 to 18-18.
+- [x] 18-12 dead letters (settle done / not done, re-dispatch, dedicated override role, ProofVerifier) merged 2026-12-08 after one review round.
+- [ ] Approvals path: 18-13, 18-15 to 18-18.
 - [ ] 18-20 real-client run (board-operated); 18-21 close-out.
 **Carried forward:**
 - 17-20 finding: clients may skip `tools/list` (cached tool lists); nothing may depend on it being called.
