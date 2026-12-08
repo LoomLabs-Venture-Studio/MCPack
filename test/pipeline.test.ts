@@ -365,6 +365,17 @@ describe('review round 1 (R1-A): stages', () => {
     expect((await f.call(PERSON, 'delete_rows', { table: 'users', limit: 5, where: 'id=1', plan_handle: handle })).outcome).toBe('allow');
   });
 
+  it('R1-A-6: a denyIf regex never runs on a string over 4 KiB: the condition matches and the call is refused', async () => {
+    const f = r1();
+    const handle = (await f.declare(PERSON, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
+    const long = await f.call(PERSON, 'delete_rows', { table: 'u'.repeat(4097), limit: 5, where: 'id=1', plan_handle: handle });
+    expect(long).toMatchObject({ stage: 7, outcome: 'deny', rulesFired: ['rows.system_table'] });
+    // The hold's '^\\s*$' on 40,000 spaces: held, not run.
+    const spaces = await f.call(PERSON, 'delete_rows', { table: 'users', limit: 5, where: `${' '.repeat(40_000)}x`, plan_handle: handle });
+    expect(spaces).toMatchObject({ stage: 8, outcome: 'hold', rulesFired: ['rows.empty_where'] });
+    expect(f.upstream.effects).toEqual([]);
+  });
+
   it('R1-A-12: strict parsing enforces the string-or-null type of where, so [], 0 and {} are refused at stage 5 (review PoC)', async () => {
     const f = r1();
     const handle = (await f.declare(PERSON, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;

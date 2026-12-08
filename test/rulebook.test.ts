@@ -743,6 +743,28 @@ describe('rulebook: startup (assemble)', () => {
 // ─── Review round 1 (R1-A) ──────────────────────────────────────────────────────
 
 describe('rulebook: review round 1 (R1-A)', () => {
+  it('R1-A-6: a string over 4 KiB is never tested by a rulebook regex; a target over it is refused, a condition on it matches', () => {
+    const { rb } = load();
+    const del = rb.tools.delete_rows!;
+    // The review's quadratic case: '\\s+$' on 40,000 spaces took ~0.4 s; now it isn't run, and the condition fails closed.
+    const spaces = `${' '.repeat(40_000)}x`;
+    const system = del.denyIf[0]!;
+    expect(evaluateCondition({ ...system, arg: '/where', value: '\\s+$' }, { table: 't', limit: 1, where: spaces })).toBe(true);
+    expect(evaluateCondition(del.hold!.when[1]!, { table: 't', limit: 1, where: spaces })).toBe(true);
+    expect(evaluateCondition(system, { table: 'u'.repeat(4097), limit: 1 })).toBe(true);
+    expect(evaluateCondition({ ...system, op: 'notMatches' }, { table: 'u'.repeat(4097), limit: 1 })).toBe(true);
+    // At the limit (4,096 UTF-8 bytes) the regex still decides; one byte over, it doesn't.
+    expect(evaluateCondition(system, { table: 'u'.repeat(4096), limit: 1 })).toBe(false);
+    expect(evaluateCondition(system, { table: 'é'.repeat(2048), limit: 1 })).toBe(false);
+    expect(evaluateCondition(system, { table: `${'é'.repeat(2048)}u`, limit: 1 })).toBe(true);
+    // Targets: the canonical value is checked before capture and pattern.
+    const path = rb.tools.delete_path!.target!;
+    expect(targetOfCall(path, { path: `/workspace/${'a'.repeat(4096 - 11)}` })).toMatchObject({ ok: true });
+    expect(targetOfCall(path, { path: `/workspace/${'a'.repeat(4096 - 10)}` })).toEqual({ ok: false, reason: 'too_long' });
+    expect(targetOfCall(rb.tools.send_email!.target!, { to: ['a@example.com', `${'b'.repeat(4096)}@example.com`] })).toEqual({ ok: false, reason: 'too_long' });
+    expect(targetOfCall(rb.tools.push!.target!, { repo: 'a/b', branch: 'x'.repeat(4097) })).toEqual({ ok: false, reason: 'too_long' });
+  });
+
   it('R1-A-8: handlerTimeoutMs is at most 2^31 − 1 ms (setTimeout fires at once above it)', () => {
     refuses((rb) => (rb.tools.push.handlerTimeoutMs = 2 ** 31), 'tools["push"].handlerTimeoutMs', 'from 1 to 2147483647');
     refuses((rb) => (rb.tools.push.handlerTimeoutMs = Number.MAX_SAFE_INTEGER), 'from 1 to 2147483647');

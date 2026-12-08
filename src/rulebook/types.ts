@@ -32,7 +32,8 @@ export type ConditionOp = 'gt' | 'lt' | 'eq' | 'in' | 'notIn' | 'matches' | 'not
  * An argument that is (part of) the tool's target is seen in its CANONICAL form (D-18-32).
  * A missing pointer makes every operator false except 'exists' (false) and 'notExists' (true) (D-18-34).
  * Conditions fail closed (D-18-40): `null` counts as missing; an operand of the wrong type for the operator
- * matches; any-element matching over an empty array matches.
+ * matches; any-element matching over an empty array matches. A regex never runs on a string over 4 KiB
+ * (UTF-8): `matches`/`notMatches` on one matches (R1-A-6).
  *
  * @since v2.0 (Phase 18)
  */
@@ -108,7 +109,7 @@ export interface TargetRule {
   readonly canonicalise: readonly CanonicaliseStep[];
   /** Regex with exactly one group, applied after canonicalise (not with a composite). */
   readonly capture?: string;
-  /** Full match; a list (one per part) exactly when arg is a list. */
+  /** Full match; a list (one per part) exactly when arg is a list. A canonical value over 4 KiB (UTF-8) is refused (R1-A-6). */
   readonly pattern: string | readonly string[];
   /** Plans naming this tool must name targets. */
   readonly sensitive?: boolean;

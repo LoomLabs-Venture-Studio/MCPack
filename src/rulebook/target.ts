@@ -111,6 +111,22 @@ export function applySteps(value: string, steps: readonly CanonicaliseStep[]): s
 const REGEX_CACHE = new Map<string, RegExp>();
 
 /**
+ * The longest string (UTF-8 bytes) a rulebook regex is ever run on (R1-A-6).
+ * Rulebook regexes run in V8's backtracking engine on values the caller
+ * controls, before the plan check, and a synchronous regex can't be timed
+ * out; a longer value fails closed instead: a target is refused, a condition
+ * matches.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const MAX_REGEX_INPUT_BYTES = 4096;
+
+/** Whether a string is too long for a rulebook regex (UTF-8 bytes are never fewer than UTF-16 units). */
+function tooLongForRegex(s: string): boolean {
+  return s.length > MAX_REGEX_INPUT_BYTES || Buffer.byteLength(s, 'utf8') > MAX_REGEX_INPUT_BYTES;
+}
+
+/**
  * Compile a rulebook regex (Unicode mode). `full` anchors it to match the
  * whole string. Throws a SyntaxError for a regex that doesn't compile.
  *
@@ -142,7 +158,7 @@ export function groupCount(source: string): number {
  *
  * @since v2.0 (Phase 18)
  */
-export type TargetRefusal = 'missing' | 'not_scalar' | 'not_array' | 'no_capture' | 'pattern' | 'parts';
+export type TargetRefusal = 'missing' | 'not_scalar' | 'not_array' | 'no_capture' | 'pattern' | 'parts' | 'too_long';
 
 /**
  * A canonical target: one key per target (one per element for `each`). A
@@ -173,6 +189,7 @@ function canonicalPart(
   const text = scalarText(value);
   if (text === undefined) return 'not_scalar';
   let canonical = applySteps(text, steps);
+  if (tooLongForRegex(canonical)) return 'too_long';
   if (capture !== undefined) {
     const m = compileRegex(capture).exec(canonical);
     if (m === null || m[1] === undefined) return 'no_capture';
@@ -197,7 +214,7 @@ export function canonicaliseTarget(target: NormalisedTarget, value: unknown): Ta
     const parts: string[] = [];
     for (let i = 0; i < patterns.length; i += 1) {
       const part = canonicalPart(value[i], target.canonicalise, patterns[i]!, undefined);
-      if (part === 'not_scalar' || part === 'pattern') return { ok: false, reason: part };
+      if (part === 'not_scalar' || part === 'pattern' || part === 'too_long') return { ok: false, reason: part };
       parts.push(part);
     }
     return { ok: true, keys: [canonicalise(parts)], parts };
@@ -208,7 +225,9 @@ export function canonicaliseTarget(target: NormalisedTarget, value: unknown): Ta
   const keys: string[] = [];
   for (const element of values) {
     const part = canonicalPart(element, target.canonicalise, pattern, target.capture);
-    if (part === 'not_scalar' || part === 'no_capture' || part === 'pattern') return { ok: false, reason: part };
+    if (part === 'not_scalar' || part === 'no_capture' || part === 'pattern' || part === 'too_long') {
+      return { ok: false, reason: part };
+    }
     keys.push(part);
   }
   return { ok: true, keys };
@@ -290,9 +309,13 @@ function typeFits(condition: NormalisedCondition, value: unknown): boolean {
   }
 }
 
-/** One scalar against one operator. A scalar of the wrong type matches (D-18-40). */
+/**
+ * One scalar against one operator. A scalar of the wrong type matches
+ * (D-18-40), and so does a string too long for a regex (R1-A-6).
+ */
 function testScalar(condition: NormalisedCondition, value: unknown): boolean {
   if (!typeFits(condition, value)) return true;
+  if ((condition.op === 'matches' || condition.op === 'notMatches') && tooLongForRegex(value as string)) return true;
   const expected = condition.value;
   switch (condition.op) {
     case 'gt':
