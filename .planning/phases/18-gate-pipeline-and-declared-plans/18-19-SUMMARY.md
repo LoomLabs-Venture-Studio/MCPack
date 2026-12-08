@@ -56,3 +56,24 @@ None.
 - test:coverage: 2,502 tests pass, 99.69% statements. The oidc package is unchanged: 416 tests, 100%.
 - `--gated --quick` exits 0. It isn't judged, because one repetition can't bound the CI.
 - The LC-1 to LC-3 greps pass. The privacy grep prints nothing.
+
+## Deviation after the plan (18-ci, 2026-12-08): LC-3's stub blocks instead of sleeping
+
+**What changed:**
+- **Stub:** `--stub-delay-ms` now blocks Gp′'s event loop with `Atomics.wait` for the given time on every call. Before, the handler slept on `setTimeout`.
+- **Test:** LC-3 still requires exit 1, an N=1 FAIL and an N=1 HL of at least 2.5 ms. Only a comment was added.
+- **Unchanged:** the workload, variants, repetitions, statistic, limits and the unstubbed path.
+
+**Why:**
+- LC-3 failed in all 35 test jobs of CI runs 71f66f1 through e64a8ea. Every failure was on the HL assertion: HL ranged from 1.23 to 2.47 ms. The exit code and the FAIL line were always right.
+- During a timer's sleep the event loop is idle, and V8 runs its young-generation GC there. A local probe (N=1, 1,000 calls) found all 71 of 71 GC pauses inside the stub's sleep. Only 3 of the 30 slowest calls overlapped a GC pause; without the stub, 30 of 30 did.
+- At N=1 the p99 is a call hit by a GC pause. With the timer stub, Gp′ lost that tail, while B1′ kept its own. `setTimeout(3)` also returned as early as 2.05 ms.
+- So the stub added about 3.5 ms at p50 but less at p99:
+  - Locally the HL was 3.02 ms. Pinned to 2 CPUs it was 2.63 ms, because B1′'s GC pauses grow.
+  - On the runners, GC pauses are longer: Gp′'s full-run p99 minus p50 is 2.05–2.33 ms there. The HL fell below 2.5 ms.
+- `Atomics.wait` runs no JavaScript and never returns early (minimum 3.07 ms for 3 ms). The stall is therefore in series with the GC pauses.
+- A `performance.now()` spin was tried and rejected. It allocates, so the GC ran inside the spin and was absorbed again.
+
+**After:**
+- Local LC-3 HL was 4.47, 4.28 and 4.25 ms. Pinned to 4 CPUs it was 4.32 ms; pinned to 2 CPUs, 4.20 ms.
+- Cost: the N=32 stub calls now run one after another. That adds about 4 s to each N=32 Gp′ run, and LC-3 takes about 75 s locally instead of about 51 s.

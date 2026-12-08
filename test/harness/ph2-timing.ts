@@ -28,6 +28,7 @@
  * 1,000). `--inject-delay-us N` busy-waits N µs on the store read of the
  * foreign handle's plan: the self-test, which must report LEAK.
  */
+import { randomBytes } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import { performance } from 'node:perf_hooks';
 import { createBuildBackend } from '../../src/backend.js';
@@ -35,6 +36,9 @@ import type { BuildToolDefinition } from '../../src/backend.js';
 import type { Principal } from '../../src/contracts.js';
 import { MCPackEngine } from '../../src/core.js';
 import { createGate } from '../../src/gate.js';
+import { keyCheckValue } from '../../src/keys/provider.js';
+import type { LoadedKey, LoadedKeyRing } from '../../src/keys/provider.js';
+import { planKeyOf, principalDigest } from '../../src/plans/plan-store.js';
 import type { PlanRecord } from '../../src/plans/plan-store.js';
 import { snapshotRoleConfig } from '../../src/roles.js';
 import { normaliseRulebook, policyHash } from '../../src/rulebook/validate.js';
@@ -117,6 +121,22 @@ const principal = (subject: string): Principal =>
     budgetKey: `ph2/${subject}`, userKey: `ph2/${subject}`,
   }) as Principal;
 
+/**
+ * A random per-process content key ring, built like the gate's own fallback
+ * for a gate without deployment keys, but held here so the fixture can
+ * compute the same keyed digests the plan store writes (R1-B-6).
+ */
+function contentRing(): LoadedKeyRing {
+  const key = new Uint8Array(randomBytes(32));
+  const active: LoadedKey = Object.freeze({ id: 'ephemeral', key, checkValue: keyCheckValue(key) });
+  return Object.freeze({ active, retired: Object.freeze([]), byId: (id: string) => (id === active.id ? active : undefined) });
+}
+
+/** A fixture that does not set up its handle classes: a clear stop, never a timing run. */
+function fixtureError(detail: string): Error {
+  return new Error(`PH-2 fixture: ${detail}. The handle classes are not what they claim to be; no timing was run.`);
+}
+
 async function main(): Promise<number> {
   const { values } = parseArgs({
     options: { quick: { type: 'boolean', default: false }, 'inject-delay-us': { type: 'string' } },
@@ -155,10 +175,11 @@ async function main(): Promise<number> {
     close: () => inner.close(),
   };
   const engine = new MCPackEngine(toolDefinitions, { roles });
+  const ring = contentRing();
   const gate = createGate({
     engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(['delete_rows']),
     serverInfo: { name: 'ph2', version: '0' }, schemas: new Map([['delete_rows', schema]]),
-    rulebook, policyHash: policyHash(rulebook), store,
+    rulebook, policyHash: policyHash(rulebook), store, contentKey: () => ring,
   });
   const me = principal('me');
   const other = principal('other');
@@ -169,10 +190,29 @@ async function main(): Promise<number> {
   };
   const foreign = await declare(other);
   const compacted = await declare(me);
-  for await (const [key, entry] of inner.scan('plan/')) {
-    const plan = entry.value as PlanRecord;
-    if (plan.principalKey === me.budgetKey) await inner.commit({ put: { [key]: null } });
-    else foreignKey = key;
+  // Plans store the keyed digest of the owner's budget key (R1-B-6), so tell
+  // the two plans apart by that digest under the gate's own content key.
+  const mine = principalDigest(ring, me);
+  const theirs = principalDigest(ring, other);
+  const plans: { key: string; plan: PlanRecord }[] = [];
+  for await (const [key, entry] of inner.scan('plan/')) plans.push({ key, plan: entry.value as PlanRecord });
+  const own = plans.filter((p) => p.plan.principalKey === mine);
+  const others = plans.filter((p) => p.plan.principalKey === theirs);
+  if (plans.length !== 2 || own.length !== 1 || others.length !== 1) {
+    throw fixtureError(
+      `expected 2 plans, one per principal; found ${plans.length} (${own.length} the caller's, ${others.length} the other principal's)`,
+    );
+  }
+  // Compacted: the caller's own handle whose plan is gone from the store.
+  await inner.commit({ put: { [own[0]!.key]: null } });
+  foreignKey = others[0]!.key;
+  // Guard: each class is what it claims to be, checked on the store itself.
+  if (planKeyOf(ring, compacted) !== own[0]!.key || (await inner.get(own[0]!.key)) !== undefined) {
+    throw fixtureError('the compacted handle does not name a deleted plan of the caller');
+  }
+  const foreignPlan = (await inner.get<PlanRecord>(foreignKey))?.value;
+  if (planKeyOf(ring, foreign) !== foreignKey || foreignPlan?.principalKey !== theirs || foreignPlan.status !== 'approved') {
+    throw fixtureError('the foreign handle does not name a live, approved plan of another principal');
   }
   const garbage = (): string => `pln_${Math.random().toString(36).slice(2).padEnd(32, 'x').slice(0, 32)}`;
 
