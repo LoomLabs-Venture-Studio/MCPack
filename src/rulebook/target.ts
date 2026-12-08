@@ -158,7 +158,7 @@ export function groupCount(source: string): number {
  *
  * @since v2.0 (Phase 18)
  */
-export type TargetRefusal = 'missing' | 'not_scalar' | 'not_array' | 'no_capture' | 'pattern' | 'parts' | 'too_long';
+export type TargetRefusal = 'missing' | 'not_scalar' | 'not_array' | 'empty' | 'no_capture' | 'pattern' | 'parts' | 'too_long';
 
 /**
  * A canonical target: one key per target (one per element for `each`). A
@@ -203,6 +203,7 @@ function canonicalPart(
  * argument's value for a single target (an array for `each`), or the list of
  * part values for a composite target (as a plan's `targets` carry it). Steps
  * run in the fixed order, then capture, then the pattern must match in full.
+ * An `each` value must be a non-empty array (R1-A-13).
  *
  * @since v2.0 (Phase 18)
  */
@@ -220,8 +221,13 @@ export function canonicaliseTarget(target: NormalisedTarget, value: unknown): Ta
     return { ok: true, keys: [canonicalise(parts)], parts };
   }
   const pattern = target.pattern as string;
-  const values: readonly unknown[] = target.each ? (Array.isArray(value) ? value : []) : [value];
-  if (target.each && !Array.isArray(value)) return { ok: false, reason: 'not_array' };
+  let values: readonly unknown[] = [value];
+  if (target.each) {
+    if (!Array.isArray(value)) return { ok: false, reason: 'not_array' };
+    // An empty array names no target, so it could pass a plan that names targets (R1-A-13).
+    if (value.length === 0) return { ok: false, reason: 'empty' };
+    values = value;
+  }
   const keys: string[] = [];
   for (const element of values) {
     const part = canonicalPart(element, target.canonicalise, pattern, target.capture);

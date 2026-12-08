@@ -323,6 +323,23 @@ const R1_RULEBOOK: Rulebook = {
 const PERSON = testPrincipal({ subject: 'person-a', clientId: 'oauth-a1' });
 const r1 = (): QuotaFixture => quotaFixture({ schemas: R1_SCHEMAS, rulebook: R1_RULEBOOK });
 
+/** A tool whose target is every element of an array (review PoCs for M4 and B-L1). */
+const EACH_SCHEMAS: Record<string, StrictSchema> = {
+  send: { type: 'object', properties: { to: { type: 'array', items: { type: 'string' } } }, required: ['to'] },
+};
+const EACH_RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    send: {
+      needsPlan: true, effect: 'send', measure: { arg: '/to', of: 'length', unit: 'recipients' },
+      target: { arg: '/to', each: true, canonicalise: [], pattern: '^[a-z]+$' },
+      hold: { approvalThreshold: 1_000_000, approverRole: 'lead' },
+    },
+  },
+  planApproverRole: 'lead',
+  planCaps: { '*': { tools: { send: { calls: 10, measure: 1_000 } }, maxExpiresInSeconds: 3600 } },
+};
+
 describe('review round 1 (R1-A): stages', () => {
   it('R1-A-1: a negative, fractional or unsafe measure is refused at stage 5, so it cannot lower plan usage (review PoC)', async () => {
     const f = r1();
@@ -374,6 +391,16 @@ describe('review round 1 (R1-A): stages', () => {
     const spaces = await f.call(PERSON, 'delete_rows', { table: 'users', limit: 5, where: `${' '.repeat(40_000)}x`, plan_handle: handle });
     expect(spaces).toMatchObject({ stage: 8, outcome: 'hold', rulesFired: ['rows.empty_where'] });
     expect(f.upstream.effects).toEqual([]);
+  });
+
+  it('R1-A-13: an empty each-target array is refused at stage 5, so it cannot pass a plan that names targets (review B PoC)', async () => {
+    const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
+    const handle = (await f.declare(PERSON, { goal: 'g', tools: ['send'], targets: { send: ['ops'] } })).plan_handle as string;
+    const empty = await f.call(PERSON, 'send', { to: [], plan_handle: handle });
+    expect(empty).toMatchObject({ stage: 5, outcome: 'deny', rulesFired: ['target.empty'] });
+    expect(textOf(empty).replace(DECISION, '')).toBe(GENERIC_REFUSAL_TEXT);
+    expect(f.upstream.effects).toEqual([]);
+    expect((await f.call(PERSON, 'send', { to: ['ops'], plan_handle: handle })).outcome).toBe('allow');
   });
 
   it('R1-A-12: strict parsing enforces the string-or-null type of where, so [], 0 and {} are refused at stage 5 (review PoC)', async () => {

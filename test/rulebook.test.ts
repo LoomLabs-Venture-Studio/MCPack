@@ -660,7 +660,7 @@ describe('rulebook: canonical targets and conditions', () => {
     expect(targetOfCall(target, { to: [' Bob@Example.COM', 'ann@ｅｘａｍｐｌｅ.org'] })).toEqual({
       ok: true, keys: ['example.com', 'example.org'],
     });
-    expect(targetOfCall(target, { to: [] })).toEqual({ ok: true, keys: [] });
+    expect(targetOfCall(target, { to: [] })).toEqual({ ok: false, reason: 'empty' }); // R1-A-13
     expect(targetOfCall(target, { to: ['no-at-sign'] })).toEqual({ ok: false, reason: 'no_capture' });
     expect(targetOfCall(target, { to: 'a@b.c' })).toEqual({ ok: false, reason: 'not_array' });
     expect(targetOfCall(target, { to: [{}] })).toEqual({ ok: false, reason: 'not_scalar' });
