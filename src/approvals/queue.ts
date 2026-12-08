@@ -32,6 +32,10 @@
  *   runs, listed, read and settled or re-dispatched by an operator with the
  *   tool's dead-letter role, under the same rule AR
  *   (`src/approvals/dead-letter.ts`).
+ * - **Views** (18-13; `list`, `get`): holds as an approver sees them
+ *   (`HoldView`, `src/approver/hold-view.ts`), only those in the approver's
+ *   tenant that the approver's role may decide (rule AR rules 1 to 3); every
+ *   other hold reads as unknown. No evidence is written for a read.
  *
  * Nothing the agent sends can reach any of this.
  *
@@ -65,10 +69,12 @@ import { callerStatusFor } from './caller-status.js';
 import type { CallerStatusAsk, CallerStatusCheck } from './caller-status.js';
 import { createDeadLetters } from './dead-letter.js';
 import type { DeadLetterAction, DeadLetterActionResponse, DeadLetterView, ProofVerifier } from './dead-letter.js';
-import { approverKeyOf, attestationRefusal, ruleAR } from './rule-ar.js';
+import { actorRules, approverKeyOf, attestationRefusal, ruleAR } from './rule-ar.js';
 import type { ApprovalDecisionRequest, ApprovalRefusal, DecidableHold } from './rule-ar.js';
 import type { Runner } from './run.js';
 import { actionDigestOf, signedAction } from './statement.js';
+import { readHoldView } from '../approver/hold-view.js';
+import type { HoldView, ViewedHold } from '../approver/hold-view.js';
 
 /**
  * The answer to a decision (ADR-004 `ApprovalDecisionResponse`). `ok: true`
@@ -102,15 +108,28 @@ export interface ApprovalGrant extends ApprovalEvidence {
 }
 
 /**
- * The in-process approval contract (ADR-004 `ApprovalQueue`). 18-11 ships
- * `decide` and 18-12 the dead-letter methods (`src/approvals/dead-letter.ts`);
- * the listing and lookup of holds (`list`, `get`, with `HoldView`) arrive
- * with the approver API (18-13). `approver` and `operator` are verified
- * principals from the identity resolver with endpoint `'approver'`.
+ * The in-process approval contract (ADR-004 `ApprovalQueue`), on the MCPack
+ * handle (`handle.approvals`) and behind the approver API; never exposed over
+ * MCP. `approver` and `operator` are verified principals from the identity
+ * resolver with endpoint `'approver'`. 18-11 shipped `decide`, 18-12 the
+ * dead-letter methods (`src/approvals/dead-letter.ts`) and 18-13 `list` and
+ * `get` (`HoldView`).
  *
  * @since v2.0 (Phase 18)
  */
 export interface ApprovalQueue {
+  /**
+   * Holds in the approver's tenant that the approver's role may decide, in
+   * pages (default 50, at most 100); `next` is the cursor of the next page.
+   * `status` keeps only holds in that status (a `HoldStatus`; anything else
+   * is a `TypeError`); without it, every hold until its tombstone ends.
+   */
+  list(
+    approver: Principal,
+    filter?: { readonly status?: HoldStatus; readonly cursor?: string; readonly limit?: number },
+  ): Promise<{ readonly holds: readonly HoldView[]; readonly next?: string }>;
+  /** One hold as this approver sees it; undefined to anyone who may not decide it, as for an unknown hold. */
+  get(approver: Principal, holdId: string): Promise<HoldView | undefined>;
   decide(approver: Principal, holdId: string, request: ApprovalDecisionRequest): Promise<ApprovalDecisionResponse>;
   /**
    * Uncertain holds in the operator's tenant that the operator's role (the
@@ -159,14 +178,30 @@ export interface ApprovalQueueOptions {
 
 /** Compare-and-set passes of one decision before it gives up: room for H-10's 100 forced conflicts. */
 export const DECIDE_ATTEMPTS = 128;
+/** Holds per page of `list` by default, and at most. */
+export const HOLD_PAGE = 50;
+export const HOLD_PAGE_MAX = 100;
+
+/** Every `HoldStatus`, for `list`'s filter. */
+export const HOLD_STATUSES: ReadonlySet<string> = new Set<HoldStatus>([
+  'pending',
+  'approved',
+  'executing',
+  'completed',
+  'failed',
+  'uncertain',
+  'not_done',
+  'refused',
+  'denied',
+  'expired',
+  'closed',
+]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** A stored hold of either kind, as read. */
-type AnyHold =
-  | { readonly kind: 'call'; readonly read: ReadHold }
-  | { readonly kind: 'plan'; readonly key: string; readonly version: number; readonly record: PlanHoldRecord };
+/** A stored hold of either kind, as read (the view reads the same shape). */
+type AnyHold = ViewedHold;
 
 /**
  * Build the approval queue.
@@ -606,7 +641,88 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     proofVerifierTimeoutMs: opts.proofVerifierTimeoutMs,
   });
 
-  return Object.freeze({ decide, deadLetters: dead.deadLetters, deadLetter: dead.deadLetter, act: dead.act });
+  // ─── Views (18-13) ───────────────────────────────────────────────────────────
+
+  /**
+   * Whether the approver may see the hold (rule AR rules 1 to 3: verified, the
+   * caller's tenant, one of the hold's roles), and if so whether an approval
+   * by them would be refused as a self-approval (rule 4).
+   */
+  const visibility = (
+    ring: LoadedKeyRing,
+    approver: Principal,
+    role: string | undefined,
+    hold: AnyHold,
+  ): { readonly selfApproval: boolean } | undefined => {
+    const d = decidable(hold);
+    const rules = (self: boolean) =>
+      actorRules({
+        ring,
+        actor: approver,
+        role,
+        roles: d.roles,
+        tenant: d.tenant,
+        callerKeys: d.callerKeys,
+        self,
+        developerApprover: opts.developerApprover === true,
+        selfApprovalRoles,
+        prefix: 'approval',
+      });
+    if (!rules(false).ok) return undefined;
+    const asApproval = rules(true);
+    return { selfApproval: !asApproval.ok && asApproval.reason === 'self_approval' };
+  };
+
+  const get: ApprovalQueue['get'] = async (approver, holdId) => {
+    if (typeof holdId !== 'string' || !isUsablePrincipal(approver)) return undefined;
+    const ring = holds.contentKey();
+    const hold = await readHold(ring, holdId, holds.now());
+    if (hold === undefined) return undefined;
+    const seen = visibility(ring, approver, roleFor(approver), hold);
+    return seen === undefined ? undefined : readHoldView({ holds, resource }, holdId, hold, seen.selfApproval);
+  };
+
+  const list: ApprovalQueue['list'] = async (approver, filter) => {
+    const status: unknown = isRecord(filter) ? filter.status : undefined;
+    if (status !== undefined && (typeof status !== 'string' || !HOLD_STATUSES.has(status))) {
+      throw new TypeError('MCPack: a hold list filter\'s status must be a hold status, such as "pending".');
+    }
+    if (!isUsablePrincipal(approver)) return { holds: [] };
+    const now = holds.now();
+    const ring = holds.contentKey();
+    const role = roleFor(approver);
+    const wanted = isRecord(filter) ? filter.limit : undefined;
+    const limit = typeof wanted === 'number' && Number.isInteger(wanted) && wanted > 0 ? Math.min(wanted, HOLD_PAGE_MAX) : HOLD_PAGE;
+    const cursor = isRecord(filter) && typeof filter.cursor === 'string' ? filter.cursor : undefined;
+    const views: HoldView[] = [];
+    let last: string | undefined;
+    for await (const [key, entry] of store.scan('hold/')) {
+      const position = key.slice('hold/'.length);
+      if (cursor !== undefined && position <= cursor) continue;
+      const record = entry.value as CallHoldRecord | PlanHoldRecord;
+      if (record.tombstoneUntil !== undefined && now >= record.tombstoneUntil) continue;
+      if (status !== undefined && record.status !== status) continue;
+      const hold: AnyHold =
+        record.kind === 'plan'
+          ? { kind: 'plan', key, version: entry.version, record }
+          : { kind: 'call', read: { key, version: entry.version, record } };
+      const seen = visibility(ring, approver, role, hold);
+      if (seen === undefined) continue;
+      if (views.length === limit) return { holds: views, next: last! };
+      let holdId: string;
+      try {
+        holdId = holds.holdIdOf(key, record);
+      } catch {
+        // Its ID is sealed under a request key this copy lacks: it can't be named here.
+        continue;
+      }
+      views.push(await readHoldView({ holds, resource }, holdId, hold, seen.selfApproval));
+      last = position;
+    }
+    return { holds: views };
+  };
+
+  return Object.freeze({ list, get, decide, deadLetters: dead.deadLetters, deadLetter: dead.deadLetter, act: dead.act });
 }
 
 const eventId = (): string => `evt_${randomBytes(16).toString('base64url')}`;
