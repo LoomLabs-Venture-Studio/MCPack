@@ -784,4 +784,13 @@ describe('review round 1 (R1-B)', () => {
       expect((await f.declare(AGENT, { goal: 'g', tools: ['read_rows'] })).status).toBe('approved');
     }
   });
+
+  it('R1-B-9: a measured tool whose cap has no measure is always plan-held, however little the plan asks for', async () => {
+    const f = quotaFixture({ schemas: R1_SCHEMAS, rulebook: r1Rulebook(3600) });
+    expect((await f.declare(AGENT, { goal: 'g', tools: ['export_rows'] })).status).toBe('held');
+    const small = { goal: 'g', tools: ['export_rows'], limits: { export_rows: { max_calls: 1, max_measure: 1 } } };
+    expect((await f.declare(AGENT, small)).status).toBe('held');
+    // A cap with a measure still approves within it.
+    expect((await f.declare(AGENT, { goal: 'g', tools: ['delete_rows'] })).status).toBe('approved');
+  });
 });

@@ -8,8 +8,9 @@
  *   handle, garbage, compacted or another principal's alike, and refuses all
  *   three with the same hint on the same path (PH-2).
  * - Caps per tool from the caller's role table, else `'*'` (D-18-33); a tool
- *   in neither is always plan-held. Missing limits take the cap's value,
- *   never shown on the wire (RT-08).
+ *   in neither, or a measured tool whose cap has no measure, is always
+ *   plan-held. Missing limits take the cap's value, never shown on the wire
+ *   (RT-08).
  * - Caps stay secret (D-18-41): a call over a limit the agent didn't request
  *   gets a check marked `generic`, so stage 6 answers the generic refusal, not
  *   the over-limits hint; a plan that asks for no expiry gets the fixed public
@@ -407,14 +408,17 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         measure: rule?.measure === undefined ? askedCalls : asked.max_measure !== undefined,
       });
       if (rule?.needsPlan !== true) continue;
+      // A measured tool whose cap has no measure has no limit to approve by rule: always held (ADR-003 §3).
+      const noMeasureCap = rule.measure !== undefined && cap !== undefined && cap.measure === undefined;
       const above =
         expiryAbove ||
         cap === undefined ||
+        noMeasureCap ||
         calls > cap.calls ||
         (rule.measure !== undefined && cap.measure !== undefined && measure > cap.measure);
       if (above) {
         held = true;
-        fired.push(cap === undefined ? 'plan.no_cap' : 'plan.above_cap');
+        fired.push(cap === undefined ? 'plan.no_cap' : noMeasureCap ? 'plan.no_measure_cap' : 'plan.above_cap');
         const approver = rule.hold?.approverRole ?? planApproverFor(rulebook!, role);
         if (!approvers.includes(approver)) approvers.push(approver);
       }
