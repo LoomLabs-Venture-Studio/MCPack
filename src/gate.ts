@@ -426,6 +426,8 @@ export function createGate(opts: GateOptions): Gate {
   };
 
   const pipeline = createPipeline({
+    // The gate clock: every stage reads the call's time from it, once per call (R1-A-14, R1-C-7).
+    now,
     schemas: opts.schemas ?? new Map(),
     isVisible,
     rulebook,
@@ -481,7 +483,6 @@ export function createGate(opts: GateOptions): Gate {
       role,
       tool: name,
       args,
-      now: now(),
       signal,
       // Without MCPack's key, the pipeline uses the fresh decision ID.
       ...(operationId === undefined ? {} : { operationId }),
