@@ -61,7 +61,8 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] 18-14 hold events (scoped outbox delivery, signed webhooks, `verifyHoldWebhook`) merged 2026-12-08.
 - [x] 18-12 dead letters (settle done / not done, re-dispatch, dedicated override role, ProofVerifier) merged 2026-12-08 after one review round.
 - [x] 18-13 approver API (own listener: Unix socket default, loopback opt-in; v0 routes and statuses; HoldView; `handle.approvals`; callerStatus, proofVerifiers, developerApprover config) merged 2026-12-08 after one review round.
-- [ ] Approvals path: 18-15 (with hold-event delivery wiring) and 18-17 next, in parallel; then 18-16 and 18-18.
+- [x] 18-15 approval connector (`ApprovalConnector`, `createApproverClient`, `runApprovalConnector`, reference webhook connector, `docs/approvals.md`) and hold-event delivery in served deployments (`config.holdEvents`) merged 2026-12-08.
+- [ ] 18-17 (MRTR prompt, source-hygiene guard) in review; then 18-16 and 18-18 in parallel.
 - [ ] 18-20 real-client run (board-operated); 18-21 close-out.
 **Carried forward:**
 - 17-20 finding: clients may skip `tools/list` (cached tool lists); nothing may depend on it being called.
