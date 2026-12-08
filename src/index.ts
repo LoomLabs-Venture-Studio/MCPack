@@ -27,6 +27,18 @@ export type {
   MCPackHttpListener,
 } from './types.js';
 
+// Phase 18 — deployment keys (18-03, D-18-03)
+export { configKeyProvider, fileKeyProvider } from './keys/index.js';
+export type {
+  KeyPurpose,
+  KeyRing,
+  KeyProvider,
+  KeyEntryConfig,
+  KeyRingConfig,
+  DeploymentKeysConfig,
+  FileKeyProviderOptions,
+} from './keys/index.js';
+
 // Phase 17 — identity configuration (17-05, 17-12)
 export type { IdentityConfig, TrustedIssuerConfig, StaticPrincipalConfig } from './identity/config.js';
 export type { RoleMappingRule } from './identity/role-mapping.js';

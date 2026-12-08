@@ -1,0 +1,297 @@
+import { describe, it, expect, afterAll, vi } from 'vitest';
+import { mkdtempSync, writeFileSync, chmodSync, symlinkSync, rmSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import {
+  configKeyProvider,
+  fileKeyProvider,
+  loadDeploymentKeys,
+  keyCheckValue,
+  KEY_PURPOSES,
+  type DeploymentKeysConfig,
+  type KeyProvider,
+  type KeyPurpose,
+  type KeyRing,
+} from '../src/keys/index.js';
+import * as publicApi from '../src/index.js';
+
+// ─── Helpers ────────────────────────────────────────────────────────────────
+
+const dir = mkdtempSync(join(tmpdir(), 'mcpack-keys-'));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+let fileNo = 0;
+function keyFile(content: string, mode = 0o600): string {
+  const path = join(dir, `keys-${fileNo++}.json`);
+  writeFileSync(path, content);
+  chmodSync(path, mode);
+  return path;
+}
+
+function fresh(): Uint8Array {
+  return Uint8Array.from(randomBytes(32));
+}
+
+function configKeys(): DeploymentKeysConfig {
+  return {
+    request: { active: { id: 'req-2', key: fresh() }, retired: [{ id: 'req-1', key: fresh() }] },
+    requestState: { active: { id: 'rs-1', key: Buffer.from(fresh()).toString('base64') } },
+    content: { active: { id: 'ct-1', key: Buffer.from(fresh()).toString('base64url') } },
+    webhook: { active: { id: 'wh-1', key: fresh() } },
+  };
+}
+
+function fileJson(): string {
+  const b64 = () => randomBytes(32).toString('base64url');
+  return JSON.stringify({
+    request: { active: { id: 'r1', key: b64() } },
+    requestState: { active: { id: 's1', key: b64() } },
+    content: { active: { id: 'c1', key: b64() }, retired: [{ id: 'c0', key: b64() }] },
+    webhook: { active: { id: 'w1', key: b64() } },
+  });
+}
+
+function ringProvider(make: (purpose: KeyPurpose) => unknown, name = 'test'): KeyProvider {
+  return { name, load: async (purpose) => make(purpose) as KeyRing };
+}
+
+const goodRing = (): KeyRing => ({ active: { id: 'k1', key: fresh() }, retired: [] });
+
+// ─── Tests ──────────────────────────────────────────────────────────────────
+
+describe('deployment keys (18-03)', () => {
+  it('KP-1: config provider loads all four purposes with active and retired keys', async () => {
+    const cfg = configKeys();
+    const keys = await loadDeploymentKeys(configKeyProvider(cfg));
+    expect(keys.provider).toBe('config');
+    for (const purpose of KEY_PURPOSES) {
+      expect(keys[purpose].active.key.length).toBe(32);
+      expect(keys[purpose].active.checkValue).toBe(keyCheckValue(keys[purpose].active.key));
+    }
+    expect(keys.request.active.id).toBe('req-2');
+    expect(keys.request.retired.map((k) => k.id)).toEqual(['req-1']);
+    expect(keys.request.byId('req-1')?.key).toEqual(cfg.request.retired?.[0]?.key);
+    expect(keys.request.byId('nope')).toBeUndefined();
+    expect(Buffer.from(keys.content.active.key).toString('base64url')).toBe(cfg.content.active.key);
+    expect(Object.isFrozen(keys)).toBe(true);
+    expect(Object.isFrozen(keys.request)).toBe(true);
+    expect(Object.isFrozen(keys.request.active)).toBe(true);
+    // Key bytes are copied: later changes by the caller have no effect.
+    (cfg.request.active.key as Uint8Array).fill(0);
+    expect(keys.request.active.key.some((b) => b !== 0)).toBe(true);
+    // Different keys, different check values; the check value is not the key.
+    expect(keys.request.active.checkValue).not.toBe(keys.webhook.active.checkValue);
+    expect(keys.request.active.checkValue).not.toContain(Buffer.from(keys.request.active.key).toString('base64url'));
+  });
+
+  it('KP-1: config provider refuses bad shapes', () => {
+    const cfg = configKeys() as unknown as Record<string, unknown>;
+    expect(() => configKeyProvider(null as never)).toThrow(/config.keys must be an object/);
+    expect(() => configKeyProvider([] as never)).toThrow(/config.keys must be an object/);
+    expect(() => configKeyProvider({ ...cfg, extra: {} } as never)).toThrow(/unknown purpose "extra"/);
+    expect(() => configKeyProvider({ ...cfg, webhook: undefined } as never)).toThrow(/config.keys.webhook must be an object/);
+    expect(() => configKeyProvider({ ...cfg, webhook: { active: 'x' } } as never)).toThrow(/active must be an object/);
+    expect(() => configKeyProvider({ ...cfg, webhook: { active: { id: 'bad id!', key: 'AA' } } } as never)).toThrow(
+      /webhook.active.id must match/,
+    );
+    expect(() => configKeyProvider({ ...cfg, webhook: { active: { id: 'w', key: 'a b' } } } as never)).toThrow(
+      /base64 or base64url text/,
+    );
+    expect(() => configKeyProvider({ ...cfg, webhook: { active: { id: 'w', key: 5 } } } as never)).toThrow(
+      /must be a base64 string or a Uint8Array, but it is a number/,
+    );
+    expect(() =>
+      configKeyProvider({ ...cfg, webhook: { active: { id: 'w', key: fresh() }, retired: {} } } as never),
+    ).toThrow(/retired must be an array/);
+  });
+
+  it('KP-2: key file with group or world bits is refused; 0600 is accepted', async () => {
+    const json = fileJson();
+    await expect(loadDeploymentKeys(fileKeyProvider({ path: keyFile(json, 0o640) }))).rejects.toThrow(
+      /failed to load/,
+    );
+    for (const mode of [0o640, 0o604, 0o660, 0o644]) {
+      const p = fileKeyProvider({ path: keyFile(json, mode) });
+      await expect(p.load('request', new AbortController().signal)).rejects.toThrow(
+        new RegExp(`group or others \\(mode ${mode.toString(8)}\\)`),
+      );
+    }
+    const keys = await loadDeploymentKeys(fileKeyProvider({ path: keyFile(json, 0o600) }));
+    expect(keys.provider).toBe('file');
+    expect(keys.content.retired.map((k) => k.id)).toEqual(['c0']);
+    expect(keys.webhook.active.id).toBe('w1');
+  });
+
+  it('KP-2: key file not owned by the process user is refused', async () => {
+    const spy = vi.spyOn(process, 'getuid').mockReturnValue(424242);
+    try {
+      const p = fileKeyProvider({ path: keyFile(fileJson()) });
+      await expect(p.load('request', new AbortController().signal)).rejects.toThrow(/not owned by the user/);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('KP-3: symlinked key file, directories and missing files are refused', async () => {
+    const target = keyFile(fileJson());
+    const link = join(dir, 'link.json');
+    symlinkSync(target, link);
+    const signal = new AbortController().signal;
+    await expect(fileKeyProvider({ path: link }).load('request', signal)).rejects.toThrow(/is a symlink/);
+    const sub = join(dir, 'sub');
+    mkdirSync(sub, { mode: 0o700 });
+    await expect(fileKeyProvider({ path: sub }).load('request', signal)).rejects.toThrow(/not a regular file/);
+    await expect(fileKeyProvider({ path: join(dir, 'missing.json') }).load('request', signal)).rejects.toThrow();
+  });
+
+  it('KP-3: file provider refuses bad options, bad JSON and Windows', async () => {
+    const signal = new AbortController().signal;
+    expect(() => fileKeyProvider({ path: '' })).toThrow(/needs \{ path \}/);
+    expect(() => fileKeyProvider(null as never)).toThrow(/needs \{ path \}/);
+    const secret = 'CANARY-not-json';
+    const bad = fileKeyProvider({ path: keyFile(`{"request": ${secret}`) });
+    const err = await bad.load('request', signal).catch((e: Error) => e);
+    expect(String(err)).toMatch(/not valid JSON/);
+    expect(String(err)).not.toContain(secret);
+    await expect(fileKeyProvider({ path: keyFile('[1]') }).load('request', signal)).rejects.toThrow(/JSON object/);
+    await expect(fileKeyProvider({ path: keyFile('{}') }).load('request', signal)).rejects.toThrow(
+      /key file request must be an object/,
+    );
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      expect(() => fileKeyProvider({ path: 'x' })).toThrow(/POSIX only/);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  it('KP-4: wrong key length, bad IDs and duplicate IDs are refused', async () => {
+    const short = configKeys();
+    short.webhook.active.key = new Uint8Array(16);
+    await expect(loadDeploymentKeys(configKeyProvider(short))).rejects.toThrow(
+      /webhook keys: active \(key ID "wh-1"\) must be 32 bytes, but it is 16 bytes/,
+    );
+    const long = configKeys();
+    long.request.retired = [{ id: 'old', key: Buffer.from(randomBytes(33)).toString('base64') }];
+    await expect(loadDeploymentKeys(configKeyProvider(long))).rejects.toThrow(/retired\[0\].*33 bytes/);
+    const dup = configKeys();
+    dup.request.retired = [{ id: 'req-2', key: fresh() }];
+    await expect(loadDeploymentKeys(configKeyProvider(dup))).rejects.toThrow(/"req-2" is used twice/);
+
+    const cases: Array<[unknown, RegExp]> = [
+      [null, /must be a key ring, but it is null/],
+      [{ active: goodRing().active }, /retired must be an array, but it is undefined/],
+      [{ active: 'x', retired: [] }, /active must be an object/],
+      [{ active: { id: '', key: fresh() }, retired: [] }, /id must match/],
+      [{ active: { id: 'k', key: 'text' }, retired: [] }, /key must be a Uint8Array, but it is a string/],
+      [{ active: { id: 'k', key: fresh() }, retired: [[]] }, /retired\[0\] must be an object.*an array/],
+    ];
+    for (const [ring, message] of cases) {
+      const p = ringProvider((purpose) => (purpose === 'content' ? ring : goodRing()));
+      await expect(loadDeploymentKeys(p)).rejects.toThrow(message);
+    }
+  });
+
+  it('KP-5: a provider that throws or never resolves refuses startup', async () => {
+    const throwing: KeyProvider = {
+      name: 'vault',
+      load: async () => {
+        throw new Error('backend down');
+      },
+    };
+    await expect(loadDeploymentKeys(throwing)).rejects.toThrow(
+      /key provider "vault" failed to load the request keys\.$/,
+    );
+
+    let seen: AbortSignal | undefined;
+    const hanging: KeyProvider = {
+      name: 'slow',
+      load: (_purpose, signal) => {
+        seen = signal;
+        return new Promise<KeyRing>(() => {});
+      },
+    };
+    await expect(loadDeploymentKeys(hanging, 20)).rejects.toThrow(/"slow" did not load the keys within 20 ms/);
+    expect(seen?.aborted).toBe(true);
+
+    await expect(loadDeploymentKeys(null as never)).rejects.toThrow(/must be a KeyProvider/);
+    await expect(loadDeploymentKeys({ name: 'x' } as never)).rejects.toThrow(/must be a KeyProvider/);
+    for (const t of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(loadDeploymentKeys(ringProvider(goodRing), t)).rejects.toThrow(/timeout must be a positive/);
+    }
+  });
+
+  it('KP-6: key bytes never appear in error text (canary scan)', async () => {
+    const canary = Buffer.alloc(32, 0x5a); // "ZZZZ…"
+    const forms = [canary.toString('base64'), canary.toString('base64url'), canary.toString('hex'), canary.toString('latin1')];
+    const errors: string[] = [];
+    const collect = async (run: () => unknown): Promise<void> => {
+      try {
+        await run();
+      } catch (e) {
+        errors.push(String(e), (e as Error).stack ?? '', JSON.stringify(e));
+      }
+    };
+    // A provider whose own error message carries the key.
+    await collect(() =>
+      loadDeploymentKeys({
+        name: 'leaky',
+        load: async () => {
+          throw new Error(`bad key ${forms.join(' ')}`);
+        },
+      }),
+    );
+    // Wrong-length canary keys, as text and as bytes, in config and a file.
+    const shortText = Buffer.alloc(31, 0x5a).toString('base64');
+    const cfg = configKeys();
+    cfg.webhook.active.key = shortText;
+    await collect(() => loadDeploymentKeys(configKeyProvider(cfg)));
+    const cfg2 = configKeys();
+    cfg2.content.active.key = Buffer.alloc(33, 0x5a);
+    await collect(() => loadDeploymentKeys(configKeyProvider(cfg2)));
+    const json = JSON.parse(fileJson()) as Record<string, { active: { key: string } }>;
+    json['request']!.active.key = shortText;
+    await collect(() => loadDeploymentKeys(fileKeyProvider({ path: keyFile(JSON.stringify(json)) })));
+    await collect(() => loadDeploymentKeys(fileKeyProvider({ path: keyFile(JSON.stringify(json), 0o644) })));
+    // A key with invalid characters.
+    const cfg3 = configKeys();
+    cfg3.request.active.key = `${forms[0]}!`;
+    await collect(() => configKeyProvider(cfg3));
+
+    expect(errors.length).toBeGreaterThanOrEqual(18);
+    const all = errors.join('\n');
+    for (const form of [...forms, shortText, Buffer.alloc(31, 0x5a).toString('base64url'), 'WlpaWlpa']) {
+      expect(all).not.toContain(form);
+    }
+    expect(all).not.toContain('ZZZZZZZZ');
+  });
+
+  it('KP-7: a custom async provider works and receives each purpose once', async () => {
+    const calls: KeyPurpose[] = [];
+    const store = new Map(KEY_PURPOSES.map((p) => [p, fresh()]));
+    const custom: KeyProvider = {
+      name: 'secret-manager',
+      load: async (purpose, signal) => {
+        expect(signal.aborted).toBe(false);
+        calls.push(purpose);
+        await new Promise((r) => setTimeout(r, 5));
+        return { active: { id: `${purpose}-v3`, key: store.get(purpose)! }, retired: [] };
+      },
+    };
+    const keys = await loadDeploymentKeys(custom, 1000);
+    expect(calls.sort()).toEqual([...KEY_PURPOSES].sort());
+    expect(keys.provider).toBe('secret-manager');
+    expect(keys.requestState.active.id).toBe('requestState-v3');
+    expect(keys.webhook.active.key).toEqual(store.get('webhook'));
+    expect(keys.webhook.active.key).not.toBe(store.get('webhook'));
+    const unnamed = await loadDeploymentKeys({ name: '', load: async () => goodRing() });
+    expect(unnamed.provider).toBe('unnamed');
+  });
+
+  it('KP-7: the public entry exports both providers', () => {
+    expect(publicApi.configKeyProvider).toBe(configKeyProvider);
+    expect(publicApi.fileKeyProvider).toBe(fileKeyProvider);
+  });
+});
