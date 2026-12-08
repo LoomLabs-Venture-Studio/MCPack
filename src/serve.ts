@@ -146,6 +146,7 @@ const CONFIG_KEYS = [
   'callerStatus',
   'proofVerifiers',
   'developerApprover',
+  'holdPrompt',
   'index',
   'session',
   'embeddings',
@@ -332,6 +333,7 @@ export function assemble(
   const callerStatus = readCallerStatus(config.callerStatus);
   const proofVerifiers = readProofVerifiers(config.proofVerifiers, names, rulebook);
   const developer = readDeveloperApprover(config.developerApprover, roles, identity);
+  const holdPrompt = readHoldPrompt(config.holdPrompt);
 
   // Every refusal is above this line: the engine may call the embedding provider.
   const engine = new MCPackEngine(input.toolDefinitions, { ...config, roles });
@@ -344,11 +346,14 @@ export function assemble(
         ? staticRole
         : roleMapping(principal);
   // The content and request keys arrive with startAssembled; the gate reads them through this slot (18-08, 18-10).
-  const contentKeySlot: { ring?: LoadedKeyRing; request?: LoadedKeyRing } = {};
+  const contentKeySlot: KeySlot = {};
   const gate = createGate({
     store: input.store,
     contentKey: () => contentKeySlot.ring,
     requestKey: () => contentKeySlot.request,
+    // The MRTR hold prompt and its requestState key (18-17).
+    holdPrompt,
+    requestStateKey: () => contentKeySlot.requestState,
     engine,
     roles,
     roleOf,
@@ -397,6 +402,13 @@ export function assemble(
     riskEngine,
     developer,
   });
+}
+
+/** `config.holdPrompt` (18-17): `'none'` (also when left out) or `'mrtr'`; anything else stops startup. */
+function readHoldPrompt(value: unknown): 'none' | 'mrtr' {
+  if (value === undefined || value === 'none') return 'none';
+  if (value === 'mrtr') return 'mrtr';
+  throw new Error(`MCPack: config.holdPrompt must be 'none' or 'mrtr', but it is ${describeValue(value)}.`);
 }
 
 /** `config.callerStatus`: a function, or undefined. */
@@ -507,8 +519,11 @@ function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined
   return configKeyProvider(keys as DeploymentKeysConfig);
 }
 
-/** Each assembled gate's content- and request-key slot, filled by {@link startAssembled}. */
-const CONTENT_KEY_SLOTS = new WeakMap<Gate, { ring?: LoadedKeyRing; request?: LoadedKeyRing }>();
+/** The key rings the gate reads after startup: content, request and requestState (18-17). */
+type KeySlot = { ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing };
+
+/** Each assembled gate's key slot, filled by {@link startAssembled}. */
+const CONTENT_KEY_SLOTS = new WeakMap<Gate, KeySlot>();
 
 /**
  * The async startup step (D-18-28): load the deployment keys once, before
@@ -537,6 +552,7 @@ export async function startAssembled(
   if (slot !== undefined) {
     slot.ring = keys.content;
     slot.request = keys.request;
+    slot.requestState = keys.requestState;
   }
   return Object.freeze({ ...assembled, keys });
 }

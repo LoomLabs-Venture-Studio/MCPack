@@ -325,7 +325,7 @@ describe('mcpack() refuses role/tool name collisions', () => {
 describe('W6-L1: mcpack() refuses an unknown top-level config key', () => {
   const WRAP_ACCEPTS =
     '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "keys", "rulebook", "riskEngine", "callerStatus", ' +
-    '"proofVerifiers", "developerApprover", "index", "session", "embeddings", "tools"';
+    '"proofVerifiers", "developerApprover", "holdPrompt", "index", "session", "embeddings", "tools"';
 
   it.each([
     ['rolez', { allowAll: true, rolez: { admin: '*' } }],

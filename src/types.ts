@@ -131,6 +131,20 @@ export interface MCPackConfig {
    * @since v2.0 (Phase 18)
    */
   developerApprover?: DeveloperApproverConfig;
+  /**
+   * How a held call is shown to the caller. `'none'` (the default): every
+   * client gets the `HeldResult` with its `hold_id`, and checks back by
+   * calling the tool again with only `hold_id`. `'mrtr'`: a client on
+   * protocol 2026-07-28 that declares form elicitation gets an in-client form
+   * instead (MRTR): a fixed message and one optional `continue` checkbox,
+   * checked by default, so one Accept is enough. The client's retry is a
+   * check-back. Its answer never approves anything; only an approver does.
+   * 2025-era clients, and clients without form elicitation, always get the
+   * `HeldResult`.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  holdPrompt?: 'none' | 'mrtr';
   index?: IndexConfig;
   session?: SessionConfig;
   /**
