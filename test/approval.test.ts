@@ -37,7 +37,7 @@ import {
   statementDigestOf,
 } from '../src/approvals/statement.js';
 import type { HoldStatementInput } from '../src/approvals/statement.js';
-import { callerKeysOf, grantKeyOf, holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
+import { callerKeysOf, createHoldStore, grantKeyOf, holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, DedupeEntry, StoredRequest } from '../src/holds/hold-store.js';
 import { snapshotIdentityConfig } from '../src/identity/config.js';
 import type { IdentityConfig, TrustedIssuerConfig } from '../src/identity/config.js';
@@ -909,7 +909,12 @@ describe('plan holds need every distinct approver role (D-18-42)', () => {
     const found = (await f.memory.get(planKey))!;
     await f.memory.commit({ expect: { [planKey]: found.version }, put: { [planKey]: null } });
     expect(await f.decide(BOB, third.hold_id as string, 'approve')).toEqual({ ok: false, reason: 'expired' });
-    expect(await f.decide(BOB, third.hold_id as string, 'deny')).toEqual({ ok: true, status: 'denied' });
+    // Review round 1: the hold expires in that batch, its sealed request deleted; it is decided now.
+    const thirdKey = holdKeyOf(f.content, third.hold_id as string);
+    expect((await f.record<PlanHoldRecord>(third.hold_id as string)).status).toBe('expired');
+    expect(await f.memory.get(requestKeyOf(thirdKey))).toBeUndefined();
+    expect((await f.evidence()).find((e) => e.phase === 'approval' && e.holdId === third.hold_id)!.rulesFired).toEqual(['approval.plan_gone']);
+    expect(await f.decide(BOB, third.hold_id as string, 'deny')).toEqual({ ok: false, reason: 'already_decided' });
   });
 
   it('D-18-42: a plan hold whose approval batch waits past the plan\'s expiry at the lock is refused by notAfter', async () => {
@@ -1234,5 +1239,150 @@ describe('decision edge cases', () => {
     let requests = 0;
     for await (const entry of store.scan('hold-request/')) if (entry !== undefined) requests += 1;
     expect(requests).toBe(0);
+  });
+});
+
+// ─── Review round 1: plan holds are cleaned up ───
+
+describe('plan holds are cleaned up (review round 1)', () => {
+  const sweeper = (f: ReturnType<typeof fixture>) =>
+    createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.request, now: () => f.now() });
+  const capped = (n: number, extra: Json = {}) => ({ limits: { issue_refund: { max_calls: n } }, ...extra });
+
+  it('R1-1: a plan hold approved, denied, or expired by a decision or by the sweep loses its sealed request in the batch that ends it', async () => {
+    // Four above-cap plans in a day: more than the default of 3 (FU-16).
+    const f = fixture({ rulebook: { ...RULEBOOK, planCaps: { '*': { ...RULEBOOK.planCaps['*']!, aboveCapPerDay: 10 } } } });
+    const request = (holdId: string) => f.memory.get(requestKeyOf(holdKeyOf(f.content, holdId)));
+    const approved = (await f.declare(ALICE, ['issue_refund'], capped(25))).hold_id as string;
+    const denied = (await f.declare(ALICE, ['issue_refund'], capped(26))).hold_id as string;
+    const lateDecided = (await f.declare(ALICE, ['issue_refund'], capped(27, { expires_in_seconds: 60 }))).hold_id as string;
+    const swept = (await f.declare(ALICE, ['issue_refund'], capped(28, { expires_in_seconds: 60 }))).hold_id as string;
+    for (const id of [approved, denied, lateDecided, swept]) expect(await request(id)).toBeDefined();
+
+    const t0 = f.now();
+    expect(await f.decide(BOB, approved, 'approve')).toEqual({ ok: true, status: 'approved' });
+    expect(await f.decide(BOB, denied, 'deny')).toEqual({ ok: true, status: 'denied' });
+    expect(await request(approved)).toBeUndefined();
+    expect(await request(denied)).toBeUndefined();
+    const done = await f.record<PlanHoldRecord>(approved);
+    // The tombstone ends at the later of 24 h after it ended and the plan's expiry plus 24 h.
+    expect(done).toMatchObject({ finishedAt: t0, tombstoneUntil: Math.max(t0, done.expiresAt) + 86_400_000 });
+
+    f.advance(60_000);
+    expect(await f.decide(BOB, lateDecided, 'approve')).toEqual({ ok: false, reason: 'expired' });
+    expect(await request(lateDecided)).toBeUndefined();
+    expect((await f.evidence()).filter((e) => e.phase === 'expired' && e.holdId === lateDecided)).toHaveLength(1);
+
+    // The sweep: the pending plan hold past its expiry becomes expired, with its evidence and event.
+    const report = await sweeper(f).sweep();
+    expect(report).toMatchObject({ expired: 1, errors: 0 });
+    const sweptRecord = await f.record<PlanHoldRecord>(swept);
+    expect(sweptRecord).toMatchObject({ status: 'expired', finishedAt: f.now() });
+    expect(await request(swept)).toBeUndefined();
+    expect((await f.evidence()).find((e) => e.phase === 'expired' && e.holdId === swept)).toMatchObject({
+      tool: 'declare_intent',
+      rulesFired: ['hold.expired'],
+      principalKey: principalDigest(f.content, ALICE),
+    });
+    expect((await f.events()).filter((e) => e.type === 'hold.expired' && e.holdId === swept)).toEqual([
+      expect.objectContaining({ kind: 'plan', status: 'expired', approverRoles: ['finance'] }),
+    ]);
+    // Expired, it still counts toward the pending holds until its original end (D-18-49).
+    const admission = (await f.memory.get<UserAdmission>(admissionKeyOfPerson(sweptRecord.userKey)))!.value;
+    expect(admission.holds).toContain(sweptRecord.countsUntil);
+    expect((await f.scan('hold-request/')).length).toBe(0);
+  });
+
+  it('R1-1: past its tombstone the sweep deletes a finished plan hold with its request and every grant; the hold ID is then unknown', async () => {
+    const f = fixture();
+    const both = { limits: { issue_refund: { max_calls: 25 }, export_customers: { max_calls: 25 } } };
+    const approved = (await f.declare(ALICE, ['issue_refund', 'export_customers'], both)).hold_id as string;
+    const deniedLate = (await f.declare(ALICE, ['issue_refund', 'export_customers'], both)).hold_id as string;
+    const swept = (await f.declare(ALICE, ['issue_refund'], capped(29, { expires_in_seconds: 60 }))).hold_id as string;
+    expect(await f.decide(BOB, approved, 'approve')).toEqual({ ok: true, status: 'pending' });
+    expect(await f.decide(CAROL, approved, 'approve')).toEqual({ ok: true, status: 'approved' });
+    expect(await f.decide(BOB, deniedLate, 'approve')).toEqual({ ok: true, status: 'pending' });
+    expect(await f.decide(CAROL, deniedLate, 'deny')).toEqual({ ok: true, status: 'denied' });
+    f.advance(60_000);
+    const sweep = sweeper(f);
+    expect((await sweep.sweep()).expired).toBe(1);
+    const keyOf = (id: string) => holdKeyOf(f.content, id);
+    expect(await f.memory.get(grantKeyOf(keyOf(approved), 0))).toBeDefined();
+    expect(await f.memory.get(grantKeyOf(keyOf(approved), 1))).toBeDefined();
+    expect(await f.memory.get(grantKeyOf(keyOf(deniedLate), 0))).toBeDefined();
+
+    const ends = await Promise.all([approved, deniedLate, swept].map(async (id) => (await f.record<PlanHoldRecord>(id)).tombstoneUntil!));
+    const last = Math.max(...ends);
+    f.advance(Math.min(...ends) - 1 - f.now());
+    expect((await sweep.sweep()).tombstones).toBe(0);
+    // Inside the tombstone a decision is already_decided; at its end, the hold reads as unknown.
+    expect(await f.decide(BOB, approved, 'deny')).toEqual({ ok: false, reason: 'already_decided' });
+    f.advance(last - f.now());
+    expect(await f.decide(BOB, approved, 'deny')).toEqual({ ok: false, reason: 'not_found' });
+    expect((await sweep.sweep()).tombstones).toBe(3);
+    for (const id of [approved, deniedLate, swept]) {
+      expect(await f.memory.get(keyOf(id))).toBeUndefined();
+      expect(await f.memory.get(requestKeyOf(keyOf(id)))).toBeUndefined();
+    }
+    expect((await f.scan('hold-grant/')).length).toBe(0);
+    expect((await f.scan('hold/')).length).toBe(0);
+  });
+
+  it('R1-1: once its plan holds are final, the store holds no raw field of the caller\'s principal and no requester salt; past the tombstone not even its tenant', async () => {
+    const caller = person('person-r', { clientId: 'agent-r-app', delegation: [{ subject: 'agent-r1', issuer: ISS }] });
+    const f = fixture();
+    f.roleMap['person-r'] = 'agent';
+    const ids = [
+      (await f.declare(caller, ['issue_refund'], capped(25))).hold_id as string,
+      (await f.declare(caller, ['issue_refund'], capped(26))).hold_id as string,
+      (await f.declare(caller, ['issue_refund'], capped(27, { expires_in_seconds: 60 }))).hold_id as string,
+    ];
+    const salts: string[] = [];
+    for (const id of ids) {
+      const record = await f.record<PlanHoldRecord>(id);
+      const sealed = (await f.memory.get<string>(requestKeyOf(holdKeyOf(f.content, id))))!.value;
+      const opened = JSON.parse(Buffer.from(open(f.request, sealed, sealAd('request', id, record.contentHash))).toString()) as PlanHoldRequest;
+      expect(opened.principal).toEqual(caller);
+      salts.push(opened.requesterSalt);
+    }
+    const raw = [caller.subject, caller.clientId!, 'agent-r1', ISS];
+    const text = async () => JSON.stringify(await f.scan(''));
+    // Pending: the principal is only inside the sealed request.
+    for (const value of [...raw, ...salts]) expect(await text()).not.toContain(value);
+    expect(await f.decide(BOB, ids[0]!, 'approve')).toEqual({ ok: true, status: 'approved' });
+    expect(await f.decide(BOB, ids[1]!, 'deny')).toEqual({ ok: true, status: 'denied' });
+    f.advance(60_000);
+    expect((await sweeper(f).sweep()).expired).toBe(1);
+    const final = await text();
+    for (const value of [...raw, ...salts]) expect(final).not.toContain(value);
+    expect((await f.scan('hold-request/')).length).toBe(0);
+    // The tenant stays on the hold record (ADR-004 Hold.tenant, rule AR rule 2) until the tombstone ends.
+    expect(final).toContain(TENANT);
+    const ends = await Promise.all(ids.map(async (id) => (await f.record<PlanHoldRecord>(id)).tombstoneUntil!));
+    f.advance(Math.max(...ends) - f.now());
+    expect((await sweeper(f).sweep()).tombstones).toBe(3);
+    expect(await text()).not.toContain(TENANT);
+  });
+
+  it('R1-1: the sweep skips and counts a plan hold it can\'t name (made without sealing), and leaves an unfinished one alone', async () => {
+    const { toolDefinitions } = createBuildBackend(
+      NAMES.map((name) => ({ name, inputSchema: SCHEMAS[name] as BuildToolDefinition['inputSchema'], handler: () => 'x' })),
+    );
+    const roles = snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false });
+    const rb = normaliseRulebook(RULEBOOK, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
+    let t = T0;
+    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+    const content = testRing();
+    const plans = createPlanStore({
+      store, contentKey: () => content, rulebook: rb, policyHash: policyHash(rb), isVisible: () => true, toolNames: new Set(NAMES), now: () => t,
+    });
+    const args = { goal: 'g', tools: ['issue_refund'], limits: { issue_refund: { max_calls: 25 } }, expires_in_seconds: 60 };
+    const reply = JSON.parse(textOf(await plans.declare({ decisionId: newDecisionId(), principal: ALICE, role: 'agent', args }))) as Json;
+    expect(reply.status).toBe('held');
+    const holds = createHoldStore({ store, contentKey: () => content, requestKey: () => testRing(), now: () => t });
+    expect(await holds.sweep()).toMatchObject({ expired: 0, errors: 0 });
+    t += 60_000;
+    expect(await holds.sweep()).toMatchObject({ expired: 0, errors: 1 });
+    expect((await store.get<PlanHoldRecord>(holdKeyOf(content, reply.hold_id as string)))!.value.status).toBe('pending');
   });
 });
