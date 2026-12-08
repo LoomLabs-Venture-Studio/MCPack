@@ -52,3 +52,4 @@ extra_css:
 nav:
   - Home: index.md
   - Documentation: docs.md
+  - Approvals: approvals.md
