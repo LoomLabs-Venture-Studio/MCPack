@@ -891,11 +891,11 @@ describe('createMCPackServer() applies the v2 role rules at startup', () => {
 // ─── createMCPackServer on SDK 2.x (17-13) ──────────────────────────────────────
 
 describe('createMCPackServer() on SDK 2.x', () => {
-  it('returns exactly { handle, serveStdio, createHttpListener }; there is no single server any more', async () => {
+  it('returns exactly { handle, serveStdio, createHttpListener, createApproverListener }; there is no single server any more', async () => {
     const result = await createMCPackServer(makeConfig({ allowAll: true }));
     servers.push({ handle: result.handle } as TestServer);
 
-    expect(Object.keys(result).sort()).toEqual(['createHttpListener', 'handle', 'serveStdio']);
+    expect(Object.keys(result).sort()).toEqual(['createApproverListener', 'createHttpListener', 'handle', 'serveStdio']);
     expect(result).not.toHaveProperty('server');
     expect(typeof result.serveStdio).toBe('function');
     expect(typeof result.createHttpListener).toBe('function');

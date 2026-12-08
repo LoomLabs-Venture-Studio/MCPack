@@ -25,6 +25,10 @@ export type {
   StdioServeOptions,
   HttpListenerOptions,
   MCPackHttpListener,
+  // Phase 18 — the approver API and the developer approver (18-13; ADR-004 decision 10)
+  ApproverListenerOptions,
+  MCPackApproverListener,
+  DeveloperApproverConfig,
 } from './types.js';
 
 // Phase 18 — deployment keys (18-03, D-18-03)
@@ -87,6 +91,9 @@ export type {
   ProofVerifier,
 } from './approvals/dead-letter.js';
 export type { Requester } from './approvals/statement.js';
+
+// Phase 18 — what an approver sees (18-13; ADR-004 HoldView)
+export type { HoldView } from './approver/hold-view.js';
 
 // Phase 18 — hold events and signed webhooks (18-14; ADR-004 decision 11, HoldEvent, HoldEventSubscriber)
 export { verifyHoldWebhook } from './events/verify.js';

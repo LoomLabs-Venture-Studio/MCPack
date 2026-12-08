@@ -42,12 +42,18 @@ import type { NormalisedRulebook } from './rulebook/types.js';
 import type { RiskEngine } from './engine/risk-engine.js';
 import { MCPackStdioTransport } from './transport/stdio.js';
 import type { MCPackStdioTransportOptions } from './transport/stdio.js';
+import type { CallerStatusCheck } from './approvals/caller-status.js';
+import type { ProofVerifier } from './approvals/dead-letter.js';
+import { POSIX_ONLY_MESSAGE, startApproverListener } from './approver/listener.js';
 import type {
+  ApproverListenerOptions,
   HttpListenerOptions,
+  MCPackApproverListener,
   MCPackConfig,
   MCPackHandle,
   MCPackHttpListener,
   MCPackServer,
+  RoleConfig,
   StdioServeOptions,
   ToolDefinition,
 } from './types.js';
@@ -91,6 +97,21 @@ export interface Assembled {
   readonly policyHash: Digest | undefined;
   /** `config.riskEngine`, shape-checked, or undefined. */
   readonly riskEngine: RiskEngine | undefined;
+  /** `config.developerApprover`: its static principal, role and token file, or undefined (18-13). */
+  readonly developer: DeveloperApprover | undefined;
+}
+
+/**
+ * The developer approver as assembled: the static approver principal (one
+ * frozen object, which the role mapping recognises), its role and the token
+ * file the approver listener reads.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface DeveloperApprover {
+  readonly principal: Principal;
+  readonly role: string;
+  readonly tokenFile: string;
 }
 
 // ─── Assembly ───────────────────────────────────────────────────────────────────
@@ -122,6 +143,9 @@ const CONFIG_KEYS = [
   'keys',
   'rulebook',
   'riskEngine',
+  'callerStatus',
+  'proofVerifiers',
+  'developerApprover',
   'index',
   'session',
   'embeddings',
@@ -230,9 +254,15 @@ export function assertUniqueToolNames(names: readonly string[]): void {
  *    (`identity.static`, else the `defaultRole` shorthand) validated against
  *    the roles; the role mapping; the identity runtime;
  * 6. `config.stdio`;
- * 7. the engine (which may start the embedding build), then the gate, with
+ * 7. the approvals (18-13): `config.callerStatus` (a function),
+ *    `config.proofVerifiers` (a function per tool that has a rulebook
+ *    `deadLetter`), `config.developerApprover` (refused with
+ *    `identity.resources.mcp`: never for an HTTP deployment in enforce mode);
+ * 8. the engine (which may start the embedding build), then the gate, with
  *    the decision pipeline (18-07) built from the tool schemas, the rulebook
- *    and `config.riskEngine`.
+ *    and `config.riskEngine`, and the approval queue: statements name
+ *    `identity.resources.approver` when it is set. The queue is the handle's
+ *    `approvals`.
  *
  * stdio serves the static principal. With `allowAll: true`, no identity
  * configuration and no `defaultRole`, it serves a built-in local principal
@@ -299,12 +329,20 @@ export function assemble(
     (roles === undefined && config.identity === undefined ? createStaticPrincipal(LOCAL_STATIC_CONFIG) : undefined);
 
   const rulebookHash = rulebook === undefined ? undefined : policyHash(rulebook);
+  const callerStatus = readCallerStatus(config.callerStatus);
+  const proofVerifiers = readProofVerifiers(config.proofVerifiers, names, rulebook);
+  const developer = readDeveloperApprover(config.developerApprover, roles, identity);
 
   // Every refusal is above this line: the engine may call the embedding provider.
   const engine = new MCPackEngine(input.toolDefinitions, { ...config, roles });
   const staticRole = runtime.staticRole;
+  // The developer approver is recognised by identity: only the approver listener hands out that object.
   const roleOf = (principal: Principal): string | undefined =>
-    principal.kind === 'static' ? staticRole : roleMapping(principal);
+    developer !== undefined && principal === developer.principal
+      ? developer.role
+      : principal.kind === 'static'
+        ? staticRole
+        : roleMapping(principal);
   // The content and request keys arrive with startAssembled; the gate reads them through this slot (18-08, 18-10).
   const contentKeySlot: { ring?: LoadedKeyRing; request?: LoadedKeyRing } = {};
   const gate = createGate({
@@ -321,6 +359,11 @@ export function assemble(
     rulebook,
     policyHash: rulebookHash,
     riskEngine,
+    // Approvals (18-11, 18-12, 18-13): what statements name, the hooks, the developer approver.
+    approverResource: identity.resources.approver,
+    callerStatus,
+    proofVerifiers,
+    developerApprover: developer !== undefined,
   });
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
 
@@ -334,6 +377,7 @@ export function assemble(
     },
     stats: () => engine.stats(),
     getAnalytics: (options?: Parameters<MCPackHandle['getAnalytics']>[0]) => engine.getAnalytics(options),
+    approvals: gate.approvals,
   });
 
   return Object.freeze({
@@ -351,7 +395,88 @@ export function assemble(
     rulebook,
     policyHash: rulebookHash,
     riskEngine,
+    developer,
   });
+}
+
+/** `config.callerStatus`: a function, or undefined. */
+function readCallerStatus(value: unknown): CallerStatusCheck | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'function') {
+    throw new Error(
+      `MCPack: config.callerStatus must be a function (principal, { tool, role }, signal) => Promise<boolean>, but it is ${describeValue(value)}.`,
+    );
+  }
+  return value as CallerStatusCheck;
+}
+
+/**
+ * `config.proofVerifiers`: an object with one function per tool, each tool in
+ * the tool list with a rulebook `deadLetter` (a proof verifier only settles
+ * that tool's dead letters). Copied into a frozen null-prototype object.
+ */
+function readProofVerifiers(
+  value: unknown,
+  names: readonly string[],
+  rulebook: NormalisedRulebook | undefined,
+): Readonly<Record<string, ProofVerifier>> | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(`MCPack: config.proofVerifiers must be an object with a ProofVerifier per tool, but it is ${describeValue(value)}.`);
+  }
+  const verifiers = Object.create(null) as Record<string, ProofVerifier>;
+  for (const tool of Object.keys(value)) {
+    const verifier = (value as Record<string, unknown>)[tool];
+    if (!names.includes(tool)) {
+      throw new Error(`MCPack: config.proofVerifiers names ${JSON.stringify(tool)}, which is not a tool.`);
+    }
+    if (rulebook === undefined || !Object.hasOwn(rulebook.tools, tool) || rulebook.tools[tool]!.deadLetter === undefined) {
+      throw new Error(
+        `MCPack: config.proofVerifiers[${JSON.stringify(tool)}] is set, but config.rulebook.tools[${JSON.stringify(tool)}] ` +
+          'has no deadLetter; a proof verifier only settles that tool\'s dead letters.',
+      );
+    }
+    if (typeof verifier !== 'function') {
+      throw new Error(`MCPack: config.proofVerifiers[${JSON.stringify(tool)}] must be a function, but it is ${describeValue(verifier)}.`);
+    }
+    verifiers[tool] = verifier as ProofVerifier;
+  }
+  return Object.freeze(verifiers);
+}
+
+/**
+ * `config.developerApprover` (ADR-004 decision 10; D-18-21): `principal`, a
+ * static principal configuration whose role is one of `roles`, and
+ * `tokenFile`, a non-empty path. Refused for a deployment that serves HTTP
+ * (`identity.resources.mcp` set): never for HTTP in enforce mode.
+ */
+function readDeveloperApprover(value: unknown, roles: RoleConfig | undefined, identity: IdentitySnapshot): DeveloperApprover | undefined {
+  if (value === undefined) return undefined;
+  const options = readOptions(value, ['principal', 'tokenFile'], 'config.developerApprover');
+  if (identity.resources.mcp !== undefined) {
+    throw new Error(
+      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP in enforce mode ' +
+        '(identity.resources.mcp is set); approvers there present verified tokens.',
+    );
+  }
+  const raw = options.principal;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error(
+      `MCPack: config.developerApprover.principal must be a static principal ({ issuer, subject, tenant, userKey, role }), but it is ${describeValue(raw)}.`,
+    );
+  }
+  // Each field read once, into a copy that is checked and used.
+  const config = { ...(raw as StaticPrincipalConfig) };
+  try {
+    validateStaticConfig(config, roles);
+  } catch (error: unknown) {
+    throw new Error(`MCPack: config.developerApprover.principal: ${(error as Error).message.replace(/^MCPack: /, '')}`);
+  }
+  const tokenFile = options.tokenFile;
+  if (typeof tokenFile !== 'string' || tokenFile === '') {
+    throw new Error(`MCPack: config.developerApprover.tokenFile must name the token file, but it is ${describeValue(tokenFile)}.`);
+  }
+  return Object.freeze({ principal: createStaticPrincipal(config), role: config.role, tokenFile });
 }
 
 /** `config.riskEngine`: an object with string `name` and `version` and an `evaluateCall` function. */
@@ -540,5 +665,25 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     });
   };
 
-  return Object.freeze({ handle: assembled.handle, serveStdio, createHttpListener });
+  const createApproverListener = async (opts?: ApproverListenerOptions): Promise<MCPackApproverListener> => {
+    if (process.platform === 'win32') throw new Error(POSIX_ONLY_MESSAGE);
+    const developer = assembled.developer;
+    const verifying = identity.verifier !== undefined && identity.resources.approver !== undefined;
+    if (!verifying && developer === undefined) {
+      throw new Error(
+        'MCPack: the approver API needs identity.verifier and identity.resources.approver (its own audience), or config.developerApprover.',
+      );
+    }
+    return startApproverListener({
+      queue: gate.approvals,
+      // Endpoint 'approver': the approver API's own audience, so an MCP token is refused (AP-6).
+      authenticate: verifying
+        ? (authorization) => runtime.authenticate('approver', authorization)
+        : () => Promise.reject(new Error('MCPack: no approver token verifier.')),
+      developer: developer === undefined ? undefined : { principal: developer.principal, tokenFile: developer.tokenFile },
+      options: opts,
+    });
+  };
+
+  return Object.freeze({ handle: assembled.handle, serveStdio, createHttpListener, createApproverListener });
 }
