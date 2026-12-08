@@ -242,6 +242,53 @@ export interface MCPackServerConfig extends MCPackConfig {
 }
 
 /**
+ * One upstream MCP server for proxy mode (D-18-09; ADR-002 §2): MCPack
+ * starts it as a child process and speaks MCP with it over its stdin and
+ * stdout.
+ *
+ * - `id`: names the upstream in evidence records and refusals. A lowercase
+ *   letter, then up to 63 lowercase letters, digits, `-` or `_`.
+ * - `transport`: `'stdio'`. HTTP upstreams arrive in a later release and are
+ *   refused.
+ * - `command` and `args`: run without a shell (`shell: false`), so nothing
+ *   in them is expanded or interpreted. `command` is looked up on `PATH`, or
+ *   is a path. On Windows, point it at an executable (`node.exe` and a
+ *   script, not an `npx` or other `.cmd` shim).
+ * - `env`: the names of variables to copy from MCPack's own environment
+ *   (D-18-30). The upstream gets `PATH` plus exactly these, and nothing else
+ *   is inherited: not `HOME`, `USER`, `SHELL`, `TERM` or `LOGNAME`, unless
+ *   listed. Names match `[A-Z_][A-Z0-9_]*`; a listed name that isn't set is
+ *   skipped. Name variables here, never values: a refusal never repeats an
+ *   entry.
+ * - `cwd`: the upstream's working directory; default MCPack's own.
+ *
+ * The upstream's stderr is MCPack's stderr (inherited), so its logs appear
+ * wherever MCPack's do; its stdout carries only MCP.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface UpstreamConfig {
+  id: string;
+  transport: 'stdio';
+  command: string;
+  args?: readonly string[];
+  env?: readonly string[];
+  cwd?: string;
+}
+
+/**
+ * Configuration for proxy mode (`createMCPackProxy`): the shared settings plus
+ * `upstreams`, which holds exactly one upstream in this release (several
+ * upstreams arrive in v2.x). The server's name, version and tools come from
+ * the upstream, so `name`, `version` and `tools` are refused.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface MCPackProxyConfig extends MCPackConfig {
+  upstreams: readonly UpstreamConfig[];
+}
+
+/**
  * What a build-mode tool handler receives besides its arguments, frozen: the
  * caller's verified (or static) principal and its role, the tool's name, the
  * request's abort signal and, on operations MCPack named, the idempotency

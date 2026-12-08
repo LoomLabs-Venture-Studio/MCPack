@@ -1,5 +1,7 @@
 export { mcpack } from './wrap.js';
 export { createMCPackServer } from './build.js';
+// Phase 18 — proxy mode with one stdio upstream (18-18; D-18-09, D-18-30)
+export { createMCPackProxy } from './proxy.js';
 
 export type {
   MCPackConfig,
@@ -29,6 +31,9 @@ export type {
   ApproverListenerOptions,
   MCPackApproverListener,
   DeveloperApproverConfig,
+  // Phase 18 — proxy mode (18-18; D-18-09, D-18-30)
+  MCPackProxyConfig,
+  UpstreamConfig,
 } from './types.js';
 
 // Phase 18 — deployment keys (18-03, D-18-03)
