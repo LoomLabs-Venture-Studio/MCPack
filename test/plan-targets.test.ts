@@ -39,7 +39,7 @@ const RULEBOOK: Rulebook = {
     void_invoice: {
       needsPlan: true,
       measure: { arg: 'units', unit: 'units' },
-      target: { arg: 'invoice_id', canonicalise: ['trim', 'nfkc', 'casefold', 'stripLeadingZeros'], pattern: 'inv-[0-9]+' },
+      target: { arg: 'invoice_id', canonicalise: ['trim', 'nfkc', 'casefold', 'stripLeadingZeros'], pattern: 'inv-[0-9]+', onVariant: 'forward' },
     },
     close_account: {
       needsPlan: true,

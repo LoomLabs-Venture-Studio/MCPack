@@ -82,7 +82,7 @@ const RULEBOOK: Rulebook = {
     },
     push_branch: {
       needsPlan: true,
-      target: { arg: ['repo', 'branch'], canonicalise: ['trim'], pattern: ['[a-z0-9-]+', '[A-Za-z0-9/._-]+'], sensitive: true },
+      target: { arg: ['repo', 'branch'], canonicalise: ['trim'], pattern: ['[a-z0-9-]+', '[A-Za-z0-9/._-]+'], sensitive: true, onVariant: 'forward' },
     },
     read_rows: { needsPlan: false },
     wipe: { needsPlan: true, forbiddenFor: ['agent'] },
@@ -583,7 +583,7 @@ describe('DI-10: composite targets on the wire are string[]', () => {
     expect(textOf(await call(AGENT, 'push_branch', { repo: ' repo-a', branch: 'main ', plan_handle: handle }))).toBe('ran push_branch');
     expect(norm(textOf(await call(AGENT, 'push_branch', { repo: 'repo-a', branch: 'dev', plan_handle: handle })))).toBe(hint('not_in_plan'));
     expect(norm(textOf(await call(AGENT, 'push_branch', { repo: 'main', branch: 'repo-a', plan_handle: handle })))).toBe(hint('not_in_plan'));
-    expect(ran).toEqual(['push_branch {"branch":"main ","repo":" repo-a"}']);
+    expect(ran).toEqual(['push_branch {"branch":"main","repo":"repo-a"}']);
   });
 });
 

@@ -261,7 +261,7 @@ describe('reservations', () => {
     // Plan B has room (600 of 600), but the person's rolling cap (1000 a day) does not.
     const refused = await f.call(ALICE, 'delete_rows', { table: 'logs', limit: 600, plan_handle: b });
     expect(refused).toMatchObject({ stage: 6, rulesFired: ['quota.rolling_cap'] });
-    expect(plain(textOf(refused))).toBe(OVER);
+    expect(plain(textOf(refused))).toBe(GENERIC_REFUSAL_TEXT);
     // A second OAuth client of the same person shares the cap.
     expect((await f.call(ALICE_2, 'delete_rows', { table: 'logs', limit: 600, plan_handle: c })).rulesFired).toEqual(['quota.rolling_cap']);
     // Within the cap still runs; another person has their own.
@@ -707,7 +707,7 @@ describe('review round 1 (R1-B)', () => {
   it('R1-B-1: a negative measure cannot reset the cumulative approval threshold', async () => {
     const f = reviewFixture();
     const outcomes: string[] = [];
-    for (const amount of [4500, -4500, 4500]) outcomes.push((await f.call(ALICE, 'refund', { invoice_id: 'INV-1', amount })).outcome);
+    for (const amount of [4500, -4500, 4500]) outcomes.push((await f.call(ALICE, 'refund', { invoice_id: 'inv-1', amount })).outcome);
     expect(outcomes).toEqual(['allow', 'deny', 'hold']);
     expect(f.upstream.effects).toHaveLength(1);
   });

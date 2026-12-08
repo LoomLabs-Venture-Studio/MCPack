@@ -84,7 +84,7 @@ const RULEBOOK: Rulebook = {
     push: {
       needsPlan: true,
       effect: 'git push',
-      target: { arg: ['/repo', '/branch'], canonicalise: ['trim', 'casefold'], pattern: ['^[a-z0-9._-]+/[a-z0-9._-]+$', '^[a-z0-9._/-]+$'] },
+      target: { arg: ['/repo', '/branch'], canonicalise: ['trim', 'casefold'], pattern: ['^[a-z0-9._-]+/[a-z0-9._-]+$', '^[a-z0-9._/-]+$'], onVariant: 'forward' },
       hold: {
         when: [
           { id: 'push.force', arg: '/force', op: 'eq', value: true },
@@ -110,7 +110,7 @@ const RULEBOOK: Rulebook = {
       needsPlan: true,
       effect: 'send email',
       measure: { arg: '/to', of: 'length', unit: 'recipients' },
-      target: { arg: '/to', each: true, canonicalise: ['trim', 'nfkc', 'casefold'], capture: '@([a-z0-9.-]+)$', pattern: '^[a-z0-9.-]{1,253}$' },
+      target: { arg: '/to', each: true, canonicalise: ['trim', 'nfkc', 'casefold'], capture: '[a-z0-9._%+-]*@([a-z0-9.-]+)', pattern: '^[a-z0-9.-]{1,253}$', onVariant: 'forward' },
       hold: { approvalThreshold: 50, when: [{ id: 'email.external', arg: '/to', op: 'notMatches', value: '@example\\.com$' }], approverRole: 'lead' },
     },
     write_file: {
