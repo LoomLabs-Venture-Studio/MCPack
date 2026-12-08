@@ -312,8 +312,16 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     if (usedPlans.size >= MAX_USED_TRACKED) usedPlans.delete(usedPlans.values().next().value as string);
     usedPlans.add(key);
   };
-  /** Whether an expired plan was used; forgets it, since it is never asked again. */
-  const wasUsed = (key: string): boolean => usedPlans.delete(key);
+  /** Whether an expired plan was used. Read inside the compare-and-set loop, so it forgets nothing. */
+  const wasUsed = (key: string): boolean => usedPlans.has(key);
+  /**
+   * Forget the used-plan marks of the plans a committed batch pruned from the
+   * person's record: they are never asked again. Only after the commit, so a
+   * retried batch still sees them (R1-B-11).
+   */
+  const forgetPruned = (before: UserAdmission | undefined, now: number): void => {
+    for (const entry of before?.open ?? []) if (entry.expiresAt <= now) usedPlans.delete(entry.key);
+  };
   const refusals: Record<string, number> = {};
   let unusedBursts = 0;
   let plansApproved = 0;
@@ -590,6 +598,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
           unusedBursts -= 1;
           continue;
         }
+        if (extra.length > 0) forgetPruned(userRec?.value, now);
         return planDenied(decisionId);
       }
       const put: Record<string, unknown> = { [userKey]: result.user, [DEPLOYMENT_KEY]: result.deployment, [planKey]: plan };
@@ -639,6 +648,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         if (committed.conflict.startsWith('version:')) continue;
         return deny(ring, base, 'plan.store_refused');
       }
+      forgetPruned(userRec?.value, now);
       if (held) {
         plansHeld += 1;
         return planResultToWire({ status: 'held', plan_handle: handle, hold_id: holdId!, message: PLAN_HELD_TEXT });

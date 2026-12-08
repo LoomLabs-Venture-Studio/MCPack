@@ -373,4 +373,20 @@ describe('review round 1 (R1-B)', () => {
     expect(above).toEqual(['held', 'held', 'held', 'denied']);
     expect(f.plans.metrics().refusals['plan.above_cap_limit']).toBe(1);
   });
+
+  it('R1-B-11: a used plan is still known as used when the declare that prunes it retries its batch', async () => {
+    const f = planStoreFixture({ unusedBurst: { count: 1, windowMs: 3600_000 } });
+    const me = testPrincipal({ subject: 'retrying' });
+    const handle = (JSON.parse(textOf(await f.declare(me, { ...WITHIN, expires_in_seconds: 1 }))) as { plan_handle: string }).plan_handle;
+    const used = await f.plans.check({
+      handle, principal: me, role: 'agent', tool: 'delete_rows', args: { table: 't', rows: 1 }, measure: 1, policyHash: f.policy, now: f.now(),
+    });
+    expect(used.ok).toBe(true);
+    f.advance(2000);
+    // The first batch of the next declare conflicts; its retry prunes the expired plan again.
+    f.conflictNext(1);
+    expect(statusOf(await f.declare(me, WITHIN))).toBe('approved');
+    expect(f.plans.metrics().unusedBursts).toBe(0);
+    expect((await evidenceRules(f.store)).filter((r) => r === 'plan.unused_burst')).toEqual([]);
+  });
 });
