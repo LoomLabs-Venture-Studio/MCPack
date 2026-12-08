@@ -109,7 +109,24 @@ export interface ListenerEnvironment {
   readonly tmpdir: string;
 }
 
-const currentEnvironment = (): ListenerEnvironment => ({ platform: process.platform, uid: process.getuid?.(), tmpdir: tmpdir() });
+/**
+ * This process's {@link ListenerEnvironment}: its platform, user ID and OS
+ * temp directory, read now.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const currentEnvironment = (): ListenerEnvironment => ({ platform: process.platform, uid: process.getuid?.(), tmpdir: tmpdir() });
+
+/**
+ * The approver socket's default path, `<os tmpdir>/mcpack-<uid>/approver.sock`:
+ * where the listener listens without `socketPath`, and where `mcpack-approve`
+ * connects without `--socket`.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function defaultApproverSocketPath(env: Pick<ListenerEnvironment, 'uid' | 'tmpdir'>): string {
+  return join(env.tmpdir, `mcpack-${env.uid ?? 'user'}`, 'approver.sock');
+}
 
 /**
  * What a listener serves.
@@ -193,7 +210,7 @@ function readListenerOptions(raw: unknown, env: ListenerEnvironment) {
     }
     place = { kind: 'tcp', host, port };
   } else {
-    const path = options.socketPath ?? join(env.tmpdir, `mcpack-${env.uid ?? 'user'}`, 'approver.sock');
+    const path = options.socketPath ?? defaultApproverSocketPath(env);
     if (typeof path !== 'string' || !isAbsolute(path)) {
       throw new Error(`MCPack: createApproverListener options.socketPath must be an absolute path, but it is ${describe(path)}.`);
     }
