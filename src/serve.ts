@@ -196,6 +196,27 @@ export const BUILD_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEY
  */
 export const WRAP_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEYS, 'tools']);
 
+/**
+ * The top-level keys proxy mode accepts: `MCPackConfig`'s, plus `upstreams`
+ * (18-18). Name and version come from the upstream, and there is no fallback
+ * tool list, so `name`, `version` and `tools` are refused rather than
+ * ignored.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const PROXY_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEYS, 'upstreams']);
+
+/**
+ * Refuse a top-level key outside `keys` with the text `assemble` gives, so an
+ * entry point can check its keys before it starts anything (proxy mode,
+ * before the upstream is spawned).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function assertConfigKeys(config: object, keys: readonly string[]): void {
+  readOptions(config, keys, 'config');
+}
+
 const STDIO_CONFIG_KEYS: readonly string[] = ['maxMessageBytes', 'implicitSession'];
 const STDIO_SERVE_KEYS: readonly string[] = ['input', 'output'];
 const HTTP_LISTENER_KEYS: readonly string[] = [
