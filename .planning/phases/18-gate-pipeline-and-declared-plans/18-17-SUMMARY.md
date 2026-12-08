@@ -8,7 +8,7 @@ decisions: [D-18-02, D-18-06, D-18-13, D-18-14]
 
 # 18-17 Summary: the optional MRTR hold prompt, the gate clock for requestState, and source hygiene
 
-Branch `feature/18-17-mrtr`, from `feat/18-gate-pipeline` at 380a364 (not moved during the work). Node 22.23.3.
+Branch `feature/18-17-mrtr`, from `feat/18-gate-pipeline` at 380a364; in review round 1 that branch, then at d2c544b (18-15 merged), was merged in (0776bdb). Node 22.23.3.
 
 | Commit | What |
 |---|---|
@@ -16,7 +16,13 @@ Branch `feature/18-17-mrtr`, from `feat/18-gate-pipeline` at 380a364 (not moved 
 | 2cc0fda | `chore(18-17): guard tracked sources against raw invisible characters` (Part B) |
 | e54a4bf | `feat(18-17): holdPrompt config and the MRTR hold prompt` |
 | a3dea76 | `test(18-17): MR-1 to MR-4, CB-3 and the gate clock for requestState` |
-| (this) | `docs(18-17): summary` |
+| b2eee1f | `docs(18-17): summary` |
+| d67ec53 | `fix(18-17): remove checkBackFromRequestState` (review round 1) |
+| c5f4833 | `fix(18-17): the requestState codec takes the clock and an explicit expiry` (review round 1) |
+| 12c2ba3 | `fix(18-17): the prompt's requestState lasts as long as its hold` (review round 1) |
+| fb08eca | `test(18-17): a prompt's state ends with a hold its plan cuts short` (review round 1) |
+| 0776bdb | `merge(18-17): feat/18-gate-pipeline at d2c544b (18-15) into 18-17` (review round 1) |
+| (this) | `docs(18-17): review round 1 in the summary` |
 
 Each commit, checked out alone, typechecks (source and tests) and passes the suite (checked for e54a4bf in a scratch worktree: 61 files, 2,829 tests); the `feat` commit dips below the coverage floor until its `test` commit follows.
 
@@ -80,7 +86,7 @@ Nothing MRTR needs is missing from the SDK; one accessor is deprecated (decision
 | MR-3 | A forged `{ approved: true, continue: true }` through the form, and forged raw retries (extra keys, `decision: 'approve'`, decline, cancel; `inputResponses` without a state) all produce zero effects: no run, the hold pending, evidence `held` only. |
 | MR-4 | Never prompted, always `HeldResult`: SDK 2.x in legacy mode declaring elicitation (stdio, HTTP), SDK 1.x declaring elicitation (stdio; HTTP where the 1.x version has a Streamable HTTP client), a 2026-07-28 client without elicitation or with URL elicitation only (stdio, HTTP), and a 2025 stdio connection forging the 2026 envelope keys in `_meta`. |
 | CB-3 | The retry and the `hold_id` check-back give the same answer (decision IDs aside) for pending, completed and denied, over both transports; the retry's arguments are not read. A state that names no hold of this caller (another principal's genuine state, across transports; tampered; unknown key ID; garbage; a state sent to another tool) gets the unknown-hold answer, the same as a garbage `hold_id`. A caller whose role can't see the tool gets `Unknown tool`, as with a check-back (stage 2 first). |
-| R1-B-7 | The state's `exp` is gate time + 10 minutes; one millisecond before, the retry is the check-back; at the TTL it is the unknown-hold answer; a new call on the same pending hold gets a fresh state from the gate clock. Unit: mint and read use the clock reading they are given. |
+| R1-B-7 | (Updated in review round 1.) The state's `exp` is its hold's expiry on the gate clock (24 h for a hold without a plan; the plan's 1 h when the plan cuts the hold short, over both transports); past the codec's 10 minutes the retry still checks back; one millisecond before the hold's expiry too; at it, the unknown-hold answer (a `hold_id` check-back then reads `expired`); a new call on the same pending hold gets a state that ends with the hold, not 24 h from now. Unit: the cap at 24 h from now, and mint and read use the clock reading they are given. |
 | Config | `holdPrompt` of `'MRTR'`, `true`, `1`, `null`, `{}` or `''` stops startup with the message; `'none'` and `'mrtr'` start. |
 
 Two mutation checks, reverted: dropping the instance-era check fails the forged-envelope MR-4 test and two unit rows; minting on `Date.now` instead of the gate clock fails ten tests.
@@ -105,7 +111,7 @@ Config-key pins updated: `test/serve.test.ts` (W6-L1 list and message) and `test
 
 Item 2 of the phase list, made concrete:
 - `MCPackConfig.holdPrompt?: 'none' | 'mrtr'`, default `'none'`.
-- The prompt: `InputRequiredResult` with `inputRequests.mcpack_hold` = form `elicitation/create`, a fixed message, `requestedSchema` `{ type: 'object', properties: { continue: { type: 'boolean', default: true } } }` (no `required`), and `requestState` in the 18-05 wire form `rs1.<keyId>.<payload>.<mac>`, minted on the gate clock, 10-minute lifetime.
+- The prompt: `InputRequiredResult` with `inputRequests.mcpack_hold` = form `elicitation/create`, a fixed message, `requestedSchema` `{ type: 'object', properties: { continue: { type: 'boolean', default: true } } }` (no `required`), and `requestState` in the 18-05 wire form `rs1.<keyId>.<payload>.<mac>`, minted on the gate clock, expiring with its hold (the hold's `expires_at`, at most 24 h from now; updated in review round 1). The codec takes `now` (required) and either `ttlMs` (default 10 minutes) or an explicit `expiresAt` (`RequestStateExpiry`).
 - Who is prompted: the instance serves 2026-07-28, the request's envelope names 2026-07-28, and its capabilities declare form elicitation. Everyone else gets `HeldResult`.
 - A retry carrying the `requestState` is the check-back with only `hold_id` (stages 2 and 3); its answer is never a prompt; `inputResponses` are never read.
 - ADR-003 §5.9 note: "MRTR is optional" holds; add that a still-pending retry answers `HeldResult` (the agent gets the `hold_id`), and the 2025-stdio envelope finding above.
@@ -119,7 +125,7 @@ Item 2 of the phase list, made concrete:
 ## Doc changes needed (README and docs untouched here)
 
 - Configuration reference: `holdPrompt` (values, default, who gets the form, that the answer never approves).
-- Holds / check-back section: the MRTR option, what the user and the agent see, the retry being a check-back, the 10-minute state lifetime, 2025 clients and clients without form elicitation always getting `HeldResult`, approval only by an approver (the MCPack log is the record, D-18-08).
+- Holds / check-back section: the MRTR option, what the user and the agent see, the retry being a check-back, the state lasting as long as its hold (answer the form any time before the hold expires), 2025 clients and clients without form elicitation always getting `HeldResult`, approval only by an approver (the MCPack log is the record, D-18-08).
 - 2.0 upgrade notes (18-21): `holdPrompt` is new and off by default.
 - Contributor notes: `npm run check:invisible`, and that invisible or BiDi characters in sources must be `\u` escapes (Trojan Source).
 
@@ -145,3 +151,44 @@ Item 2 of the phase list, made concrete:
 | `npx tsx test/harness/latency-v2.ts --gated --quick` | exit 0, not judged (one sample per cell): gated N=1 0.462 ms, N=32 24.757 ms; ungated N=1 0.161 ms, N=32 1.158 ms |
 
 **Latency, base vs. branch.** The machine was not idle (load average about 1.5; another engineer's work shares it), and the gated N=32 quick sample is above its 20 ms board limit. Four alternating quick runs of the base (380a364) and the branch head, back to back: gated N=32 base 23.5 / 24.3 / 22.7 / 32.6 ms, head 24.7 / 23.1 / 23.8 / 24.0 ms; gated N=1 base 0.30 / 0.44 / 0.34 / 0.37 ms, head 0.28 / 0.25 / 0.49 / 0.36 ms; ungated cells within noise. So the N=32 figure is the base's on this machine, not this plan's. With the default `'none'`, MRTR adds two conditionals to the wire handler and one to the call path; with `'mrtr'`, an unheld call adds one `requestState()` read and one small object. The board's judged 15-repetition run on an idle machine (18-21) is the measurement that counts.
+
+## Review round 1 (CTO review)
+
+The CTO approved the hygiene commits and the MRTR path, with three fixes. Decisions on the five open items:
+
+1. **Deprecated `getNegotiatedProtocolVersion()`: kept.** MR-4 fails loudly if an SDK upgrade drops it. Carried by the CTO to Phase 20: record the negotiated version in MCPack's own transports.
+2. **State lifetime: fixed (12c2ba3).** See below.
+3. **`checkBackFromRequestState`: removed (d67ec53).**
+4. **The codec's `Date.now` fallback: removed (c5f4833).**
+5. **A `requestState` on any era is a check-back under `'mrtr'`: accepted** as is.
+
+**d67ec53, `checkBackFromRequestState` removed.** It called the check-back hook directly and skipped stage 2. `src/holds/check-back.ts` loses it and its two imports. CB-5 (`test/check-back.test.ts`) now decodes the state the way the gate does (`holdIdOfState` on the fixture's gate clock) and asks the hook: the own state, another principal's genuine state, a stolen state and a tampered one, as before.
+
+**c5f4833, the codec takes the clock and an explicit expiry.** In `src/crypto/request-state.ts`, `encodeRequestState(ring, holdId, principal, options: RequestStateExpiry)` and `decodeRequestState(ring, state, principal, { now })` both require `now`; nothing in the file reads the wall clock (R1-B-7). `RequestStateExpiry` is `{ now, ttlMs? }` (default 10 minutes, for any other caller) or `{ now, expiresAt }` (exclusive). `test/seal.test.ts`: every call passes a fixed gate-clock reading; new tests for the explicit expiry (decodes until exactly `expiresAt`, past the 10-minute default; an expiry at or before `now` never decodes), plus five `@ts-expect-error` pins: no `now` to encode, no `now` with `expiresAt`, `ttlMs` and `expiresAt` together, no `now` to decode, and `{}` to decode. If any of these stops being an error, the test typecheck fails.
+
+**12c2ba3, the prompt's state lasts as long as its hold.** `heldHoldOf` (was `heldHoldId`) reads `hold_id` and `expires_at` from the stage-8 `HeldResult`. One without a readable expiry is not prompted. `mintHoldPromptState(ring, holdId, principal, now, holdExpiresAt)` mints with `expiresAt = min(holdExpiresAt, now + DEFAULT_HOLD_TTL_MS)` (24 h). The gate passes the hold's expiry through `HoldPromptCall.held`. Tests: past 10 minutes and up to a millisecond before the hold's expiry the retry checks back to the hold; at the expiry it gets the unknown-hold answer, the same as a garbage `hold_id`. A new call on the same pending hold gets a state that ends with the hold, not 24 h from that call. Mutation check: minting with the 10-minute default fails both lifetime tests.
+
+**fb08eca, a plan cuts the state short.** A plan-gated `deploy` tool in the test fixture whose hold ends with its 1-hour plan: the state's expiry is that hour, over stdio and HTTP; a retry at the hour gets the unknown-hold answer.
+
+**Note on CB-3 at the end.** Once the hold's expiry passes, the retry and an explicit `hold_id` check-back differ: the retry's state has expired, so it gets the unknown-hold answer; a `hold_id` check-back before the sweep reads `expired`. Until then they give the same answer. This follows the CTO's rule for fix 2.
+
+**0776bdb, merge of `feat/18-gate-pipeline` at d2c544b (18-15).** A normal merge commit, no rebase. The conflicts in `src/gate.ts`, `src/serve.ts`, `src/types.ts`, `test/serve.test.ts` and `test/wrap.test.ts` were all adjacent additions. Both sides kept, 18-15's first: `holdEvents` and `holdPrompt` in `CONFIG_KEYS`, `MCPackConfig` and the config-key pins; `holdEventStatus` beside `holdPrompt` and `requestStateKey` in `GateOptions`; `readHoldEvents` and `readHoldPrompt` both run at assembly; the key slot is `KeySlot` (with `requestState`) next to 18-15's shared store and `HoldEventSlot`. The suite passed on the merge result before it was committed (64 files, 2,943 tests).
+
+**Public API.** Unchanged by this round: `RequestStateExpiry`, `heldHoldOf` and `mintHoldPromptState` are internal (`src/index.ts` exports none of `src/crypto`, `src/holds/mrtr.ts` or `src/holds/check-back.ts`'s helpers).
+
+**ADR-004 change log addition (D-18-14).** The MRTR `requestState` expires with its hold (at most 24 h); the codec takes `now` and an optional explicit expiry (for the Phase 20 move of the codec types into `contracts.ts`).
+
+### Gates, round 1 (Node 22.23.3, merged head 0776bdb)
+
+| Gate | Result |
+|---|---|
+| `npm run typecheck`, `npm run typecheck:test`, `npm run build` | pass |
+| `cmp README.md docs/docs.md` | pass |
+| `npm run check:invisible` (whole tree, 18-15's files included) | pass: 182 files clean |
+| The plan's verify loop; `npx vitest run test/mrtr.test.ts` | pass; 52 passed |
+| `npm run test:coverage` | 64 files, 2,943 tests pass; statements 99.83%; `src/crypto` and `src/holds/mrtr.ts` 100% in every column |
+| `npm --prefix packages/mcpack-oidc run test:coverage` | 5 files, 416 tests pass; 100% statements |
+| `npx tsx test/harness/ph2-timing.ts` | exit 0, verdict PASS |
+| `npx tsx test/harness/latency-v2.ts --gated --quick` | exit 0, not judged: gated N=1 0.532 ms, N=32 22.917 ms; ungated N=1 0.1 ms, N=32 0.058 ms |
+
+Latency against the new base d2c544b, three alternating quick runs on the same machine (load about 1.1 to 1.35): gated N=32 base 22.6 / 22.9 / 24.5 ms, head 24.1 / 24.8 / 23.6 ms; gated N=1 base 0.39 / 0.30 / 0.49 ms, head 0.37 / 0.42 / 0.38 ms; ungated cells are single samples of 0.05 to 1.8 ms on both. Within noise. Nothing in this round touches an unheld call; the gated N=32 quick figure above 20 ms is the base's on this machine. The judged run is 18-21's.
