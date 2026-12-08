@@ -70,7 +70,7 @@ const ALICE = 'person-a';
 const BOB = 'person-b';
 const CAROL = 'person-c';
 const ROLE_OF: Readonly<Record<string, string>> = { [ALICE]: 'agent', [BOB]: 'lead', [CAROL]: 'lead' };
-const ROLES = { agent: { tools: ['push', 'note'] }, lead: { tools: ['note'] } };
+const ROLES = { agent: { tools: ['push', 'deploy', 'note'] }, lead: { tools: ['note'] } };
 
 /** The stdio caller: a static agent in the issuer's tenant (`'single'` tenant = the namespace, `local`). */
 const CALLER: StaticPrincipalConfig = { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: '["static","stdio"]', role: 'agent' };
@@ -84,10 +84,12 @@ const RULEBOOK: Rulebook = {
       effect: 'git push',
       hold: { when: [{ id: 'push.force', arg: '/force', op: 'eq', value: true }], approverRole: 'lead' },
     },
+    // Needs a plan, and every call is held: its hold ends no later than its plan.
+    deploy: { needsPlan: true, effect: 'deploy', hold: { approvalThreshold: 0, approverRole: 'lead' } },
     note: { needsPlan: false },
   },
   planApproverRole: 'lead',
-  planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3600 } },
+  planCaps: { '*': { tools: { deploy: { calls: 50 } }, maxExpiresInSeconds: 3600 } },
 };
 
 const PUSH = { repo: 'org/app', branch: 'main', force: true };
@@ -134,6 +136,14 @@ async function deployment(extra: Partial<MCPackConfig> = {}) {
       handler: (args: Record<string, unknown>) => {
         calls.push(args);
         return 'pushed';
+      },
+    },
+    {
+      name: 'deploy',
+      inputSchema: { type: 'object', properties: { env: { type: 'string' } }, required: ['env'] },
+      handler: (args: Record<string, unknown>) => {
+        calls.push(args);
+        return 'deployed';
       },
     },
     { name: 'note', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, handler: () => 'noted' },
@@ -695,5 +705,25 @@ describe('CB-3: a 2026-07-28 MRTR retry carrying the sealed requestState behaves
     const unknown = plainResult(await call(client, { hold_id: 'hold_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' }));
     expect(plainResult(await retry(client, state))).toBe(unknown);
     expect(body(await call(client, { hold_id: holdId })).status).toBe('expired');
+  });
+
+  it.each(TRANSPORTS)('state lifetime (%s): a hold that ends with its plan (1 h) gives a state that ends there too', async (transport) => {
+    const d = await deployment({ holdPrompt: 'mrtr' });
+    const { client } = sdk2({ manual: true });
+    await connect(d, transport, client);
+    const hour = 3600 * 1000;
+    const plan = body(await call(client, { goal: 'deploy the app', tools: ['deploy'], expires_in_seconds: 3600 }, 'declare_intent'));
+    expect(plan.status).toBe('approved');
+    const args = { env: 'prod', plan_handle: plan.plan_handle };
+    const state = prompted(await ask(client, args, 'deploy')).requestState;
+    const holdId = holdOf(state).hold_id;
+    expect(holdOf(state).exp).toBe(T0 + hour);
+    d.advance(REQUEST_STATE_TTL_MS + 1);
+    expect(body(await retry(client, state, undefined, args, 'deploy'))).toMatchObject({ status: 'held', hold_id: holdId });
+    d.advance(hour - REQUEST_STATE_TTL_MS - 2);
+    expect(body(await retry(client, state, undefined, args, 'deploy'))).toMatchObject({ status: 'held', hold_id: holdId });
+    d.advance(1);
+    expect(text(await retry(client, state, undefined, args, 'deploy'))).toMatch(/^Refused\. \(decision dec_[A-Za-z0-9_-]{22}\)$/);
+    expect(d.calls).toEqual([]);
   });
 });
