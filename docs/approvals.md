@@ -161,6 +161,7 @@ developerApprover: {
 - The token file must be a regular file (not a symlink), owned by the process user, mode `600` or stricter. It is read once when the approver listener starts; no error repeats it.
 - The developer approver is accepted only by the approver listener, which is always local (the socket, or opt-in loopback TCP). Startup refuses it for a deployment that serves HTTP (`identity.resources.mcp` set).
 - The principal's `role` must be one of `roles`, and its `tenant` the callers' for it to see their holds. Its approvals are recorded with `approverKind: 'static'`.
+- Decide with its token from a terminal with [`mcpack-approve`](#the-developer-cli-mcpack-approve).
 
 !!! warning "TM-64: the developer approver gives no protection against a local agent"
     Any process running as the same OS user can read the token file, including an agent that can run commands. Such an agent can approve its own holds. The same is true of any approver credential kept on that machine. Use the developer approver only where that is acceptable, and verified approver tokens everywhere else.
@@ -376,6 +377,121 @@ async function onButton(buttonId: string, presser: ChatUser): Promise<void> {
 ```
 
 The connector's token decides with the connector's approver role. If different people in the channel must approve with their own identities, give each decision that person's own approver token (`createApproverClient` per person) rather than one shared token, so MCPack's evidence names who approved.
+
+## The developer CLI: `mcpack-approve`
+
+`mcpack-approve` is a command that ships in the package. It lists, shows and decides holds through the approver API, with the same client as an approval connector (`createApproverClient`), so it sees and decides exactly what its token's approver may. There are two ways to use it, by the token in its token file:
+
+- **A verified approver token** (for example a JWT your identity provider issued for `identity.resources.approver`). The CLI is then an ordinary approver: the approver API verifies the token like any other, `roleMapping` gives its role, rule AR applies, and the evidence says `approverKind: 'verified'`. This works with any deployment that serves the approver API with `identity.verifier`, including one that serves HTTP. See [with a verified approver token](#with-a-verified-approver-token).
+- **The developer approver's static token**, for local development only. The deployment must enable [`developerApprover`](#developerapprover); the token is accepted only on the local socket (or opt-in loopback TCP), never for a deployment that serves HTTP, and the evidence says `approverKind: 'static'`. Mind TM-64 below. See [with the developer approver](#with-the-developer-approver).
+
+!!! warning "TM-64: an agent that can run commands can approve its own holds"
+    Any process running as your OS user can read the token file and run `mcpack-approve`, including an agent with shell access: it can list its own holds and approve them. That holds for the developer approver's static token, and for any approver credential kept on that machine. This is a documented, accepted residual risk (T-18-16-01, TM-64). It is why the static developer approver is off by default, is accepted only on the local socket (or opt-in loopback TCP) and only when `developerApprover` is configured, and is refused for any deployment that serves HTTP. Use it only where an agent approving its own calls is acceptable. Everywhere else, approvers keep their verified tokens where the agent can't reach them: another machine or OS account, or an approval screen.
+
+### Install and run
+
+```sh
+npm install @llvs/mcpack
+npx mcpack-approve --help
+```
+
+The package's `bin` entry installs it as `node_modules/.bin/mcpack-approve`. It needs nothing beyond the package and its required peer, and reads no environment variables. Like the approver listener it is POSIX only in this release: on Windows every command exits 1 with the listener's POSIX-only message.
+
+### With a verified approver token
+
+Write the approver's own token, issued for the approver API's audience (`identity.resources.approver`), to a file only you can read, and point the CLI at the deployment's approver listener:
+
+```sh
+# However your identity provider issues it; the file must be mode 600 or stricter.
+(umask 077 && my-idp-cli token --audience https://approver.example.com > approver.token)
+mcpack-approve list --status pending --socket /path/to/approver.sock --token-file approver.token
+```
+
+The token must be one RFC 6750 bearer token (letters, digits, `-._~+/`, then any `=` padding), at most 8,192 characters. An agent's token for the MCP endpoint is refused here (401): one token never serves both. Tokens expire: write a fresh one to the file when the API answers 401.
+
+### With the developer approver
+
+Enable the developer approver, start the approver listener on its default socket, and write the token file both sides read:
+
+```sh
+# One token of 256 random bits, in a file only you can read (mode 600 from the start).
+(umask 077 && node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))" > approver.token)
+```
+
+```ts
+const server = await createMCPackServer({
+  name: 'payments', version: '1.0.0', tools, roles, rulebook, keys,
+  identity: { static: { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: '["static","stdio"]', role: 'agent' } },
+  developerApprover: {
+    principal: { issuer: 'static', subject: 'dev-approver', tenant: 'local', userKey: '["static","dev-approver"]', role: 'finance' },
+    tokenFile: '/path/to/approver.token',
+  },
+});
+const listener = await server.createApproverListener(); // <os tmpdir>/mcpack-<uid>/approver.sock
+```
+
+Run `mcpack-approve` as the same OS user. Without `--socket` it connects to the listener's default path, `<os tmpdir>/mcpack-<uid>/approver.sock`, computed by the same rule; if the deployment runs with a different `TMPDIR`, or names its own `socketPath`, pass `--socket`.
+
+### Commands
+
+```sh
+mcpack-approve list --status pending --token-file approver.token
+mcpack-approve show hold_… --token-file approver.token
+mcpack-approve approve hold_… --digest sha384:… --token-file approver.token
+mcpack-approve deny hold_… --token-file approver.token
+```
+
+| Command | What it does |
+|---|---|
+| `list` | One line per hold this approver may decide: hold ID, status, tool, kind, who asked. Every status the API keeps unless `--status` says one. Prints the command for the next page when there is one. |
+| `show <hold>` | The hold's display fields (below) and its statement digest. |
+| `approve <hold>` | Fetches the hold's view, prints it, and approves it with that view's statement digest. |
+| `deny <hold>` | The same, denying it. |
+
+| Option | Meaning |
+|---|---|
+| `--token-file <path>` | Required. The file holding the approver token, verified or the developer approver's (rules below). |
+| `--socket <path>` | The approver socket. Default: the listener's default path. |
+| `--url <url>` | The approver API at `https:` (a TLS proxy in front of the listener), or `http:` on a loopback host (the listener's opt-in TCP), instead of the socket. The client's URL rule applies unchanged. |
+| `--status <status>` | `list` only: one `HoldStatus` (`pending`, `approved`, `executing`, `completed`, …). |
+| `--limit <n>` | `list` only: 1 to 100 holds per page (default 50). |
+| `--cursor <cursor>` | `list` only: the next page, as the previous `list` printed it. |
+| `--digest <digest>` | `approve` and `deny` only: the statement digest you reviewed with `show`. |
+| `-h`, `--help` | Print the usage and exit 0. |
+
+Options are strict: an unknown option, a repeated one, an empty value or one that doesn't apply to the command is a usage error. There is no option for the token itself and no `--reason`: the v0 decision route takes only the decision, its statement digest and an attestation.
+
+### Deciding what you reviewed
+
+`approve` and `deny` decide on the hold as it is when they run: they fetch its view, print it (`Approving:` or `Denying:` and the same lines as `show`), and send that view's statement digest. To make sure the decision binds to the statement you reviewed, pass the digest `show` printed:
+
+```sh
+mcpack-approve show hold_… --token-file approver.token        # review; note the statement digest
+mcpack-approve approve hold_… --digest sha384:… --token-file approver.token
+```
+
+If the hold's statement digest isn't the one given, nothing is decided and the command exits 1. After a decision, repeating the same decision prints the hold's current status (exit 0, nothing runs again); the other decision is refused with `already_decided`. An approval whose run is then refused at its checks (for example `caller_inactive`) exits 1 and says the call will not run.
+
+### What it prints
+
+Only the fields an approval screen may render: who asked (`requester`, with any delegation), the approver role, tenant and expiry, the facts MCPack computed, `requestDisplay` (exactly what will run), the plan's limits, usage and targets, the agent's own words (labelled as the agent's), the self-approval flag, the decision and run refusal once there are any, and the statement digest. It never prints `request` or `requesterExact`.
+
+Every string that comes from the API, including hold IDs, tool names, reasons and error text, is printed with its control characters (so no ANSI escape sequence), BiDi controls and invisible characters written as visible `\u{…}` escapes, with the character set of `requestDisplay`. The fields the API has already escaped read the same.
+
+### The token file and the socket
+
+- **The token file** passes the developer approver's file checks before it is read: a regular file, not a symlink, owned by you, mode `600` or stricter, at most 16 KiB. It must hold one bearer token (RFC 6750 characters, at most 8,192; surrounding whitespace such as the trailing newline is ignored): a verified approver token, or the developer approver's static token (43 to 512 base64url characters). The error texts name "the developer approver's token file" for both kinds. The token is never read from the command line or the environment (both are visible to other processes), and no output or error repeats it.
+- **The socket** is checked before the token file is even read, and again before each request: a socket (not a symlink) owned by you, in a directory that is not a symlink, is owned by you and has mode `700`. Anything else, or no socket at the path (the listener isn't running), exits 1 and nothing is sent.
+
+### Exit status
+
+| Code | Meaning |
+|---|---|
+| `0` | Done: listed or shown; the decision is recorded (and, for an approval, its run has started). Also a repeat of the decision you already made. |
+| `1` | Refused or failed: an unknown hold (or not yours), a `--digest` that isn't the hold's, a decision the API refused (`already_decided`, `self_approval`, `expired`, `stale_statement`, …), an approval whose run was refused at its checks, an unsafe socket or token file, the API refusing the token (401), the API unreachable or answering unexpectedly, or Windows. |
+| `2` | Usage error: no command or an unknown one, a missing or extra argument, an invalid hold ID, an unknown, repeated, empty or inapplicable option, a bad `--status` or `--limit`, `--socket` with `--url`, a `--url` the client refuses, or no `--token-file`. Nothing is sent. |
+
+Errors go to stderr, each line starting with `mcpack-approve: `.
 
 ## What MCPack records
 

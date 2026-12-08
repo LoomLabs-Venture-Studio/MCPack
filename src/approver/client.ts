@@ -142,7 +142,13 @@ export const DEFAULT_APPROVER_CLIENT_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 /** RFC 6750 `b64token`. */
 const BEARER = /^[A-Za-z0-9\-._~+/]+=*$/;
-const MAX_TOKEN_CHARS = 8_192;
+/**
+ * The longest bearer token the client sends, in characters (all ASCII, so
+ * also bytes): 8 KiB.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const MAX_TOKEN_CHARS = 8_192;
 const HOLD_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const LOOPBACK = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i;
 const OPTION_KEYS: readonly string[] = ['socketPath', 'url', 'token', 'timeoutMs'];
@@ -179,7 +185,14 @@ function codeOf(error: unknown): string {
   return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/.test(code) ? code : 'error';
 }
 
-function isBearer(value: unknown): value is string {
+/**
+ * Whether `value` is a bearer token the client sends: RFC 6750 `b64token`
+ * characters, at most {@link MAX_TOKEN_CHARS}. `mcpack-approve` checks its
+ * token file's contents with it.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function isBearer(value: unknown): value is string {
   return typeof value === 'string' && value.length <= MAX_TOKEN_CHARS && BEARER.test(value);
 }
 
@@ -206,9 +219,19 @@ function placeOfUrl(value: unknown): Place {
   return { kind: 'url', origin: url.origin, base: url.pathname.replace(/\/+$/, ''), tls: url.protocol === 'https:' };
 }
 
+/**
+ * Whether `value` is a hold ID the API's path takes: 1 to 128 characters of
+ * `[A-Za-z0-9_-]`. The client never sends anything else.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function isHoldId(value: unknown): value is string {
+  return typeof value === 'string' && HOLD_ID.test(value);
+}
+
 /** A hold ID as the API's path segment takes it; anything else is never sent. */
 function holdPath(holdId: unknown): string {
-  if (typeof holdId !== 'string' || !HOLD_ID.test(holdId)) {
+  if (!isHoldId(holdId)) {
     throw new TypeError('MCPack: a hold ID is 1 to 128 characters of [A-Za-z0-9_-].');
   }
   return holdId;
@@ -231,9 +254,14 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 /**
  * Refuse to send a token to a socket that isn't this user's own: a socket,
  * not a symlink, owned by `uid`, in a real directory owned by `uid` with no
- * group or other bits (ADR-004 decision 10).
+ * group or other bits (ADR-004 decision 10). Throws an
+ * {@link ApproverClientError} with code `unsafe_socket`. The client runs it
+ * before every request; `mcpack-approve` also runs it before it reads its
+ * token file.
+ *
+ * @since v2.0 (Phase 18)
  */
-async function checkSocket(path: string, uid: number | undefined): Promise<void> {
+export async function checkSocket(path: string, uid: number | undefined): Promise<void> {
   const unsafe = (what: string): never => {
     throw new ApproverClientError('unsafe_socket', `MCPack: the approver socket ${what}; no token was sent.`);
   };
