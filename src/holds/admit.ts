@@ -406,6 +406,7 @@ export function createHoldAdmission(
         sealedId,
         dedupeKey,
         sealKeyId: seals.keyId,
+        sealKeyCheck: seals.checkValue,
         resultSeals: seals.remaining,
       };
       if (

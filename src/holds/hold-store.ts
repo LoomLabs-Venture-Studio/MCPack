@@ -179,6 +179,12 @@ export interface CallHoldRecord {
   readonly dedupeKey: string;
   /** Result seals accounted for at creation under `sealKeyId`, not yet used. */
   readonly sealKeyId: string;
+  /**
+   * The check value of that request key's bytes. A carried seal is used only
+   * when the active request key has both this ID and this check value, so a
+   * key whose bytes changed under the same ID takes a fresh seal (R1-B-14, R1-C-5).
+   */
+  readonly sealKeyCheck: string;
   readonly resultSeals: number;
   readonly refusal?: HoldRefusal;
   readonly finishedAt?: number;
@@ -511,9 +517,10 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       const { key, version, record } = hold;
       const now = clock();
       const cut = truncateResult(result);
-      // A seal accounted for at creation, unless the request key has rotated since.
+      // A seal accounted for at creation, unless the request key has changed since: another ID, or
+      // other bytes under the same ID (its check value), takes a fresh seal (R1-C-5).
       const active = opts.requestKey().active;
-      const own = record.sealKeyId === active.id && record.resultSeals > 0;
+      const own = record.sealKeyId === active.id && record.sealKeyCheck === active.checkValue && record.resultSeals > 0;
       const seals = own ? counter.carried(active, 1) : await takeSeals(1);
       const sealed = seal(opts.requestKey(), utf8(JSON.stringify(cut.result)), sealAd('result', holdId, record.contentHash), seals);
       const next: CallHoldRecord = {

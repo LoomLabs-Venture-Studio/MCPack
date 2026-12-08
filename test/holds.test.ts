@@ -887,4 +887,29 @@ describe('review round 1 (R1-C)', () => {
     expect((await f.holdStore.sweep()).expired).toBe(1);
     expect((await evidenceOf(f, 'expired')).map((e) => e.principalKey)).toEqual([principalDigest(ring, ALICE)]);
   });
+
+  it('R1-C-5: a result sealed after the request key changed its bytes under the same key ID takes a fresh seal, not a carried one', async () => {
+    let ring = testRing();
+    const f = holdFixture({ store: { requestKey: () => ring } });
+    const plan = await f.plan(ALICE, ['push']);
+    const id = heldOf((await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan })).result).hold_id!;
+    const hold = (await f.holdStore.read(id))!;
+    // The record names the request key by ID and by check value.
+    expect(hold.record.sealKeyId).toBe(ring.active.id);
+    expect(hold.record.sealKeyCheck).toBe(ring.active.checkValue);
+    await f.memory.commit({ expect: { [hold.key]: hold.version }, put: { [hold.key]: { ...hold.record, status: 'executing' } } });
+    const before = ring.active;
+    // Other bytes under the same key ID.
+    const changed = testRing().active;
+    expect(changed.id).toBe(before.id);
+    expect(changed.checkValue).not.toBe(before.checkValue);
+    ring = Object.freeze({ active: changed, retired: Object.freeze([]), byId: (k: string) => (k === changed.id ? changed : undefined) });
+    const result = { content: [{ type: 'text' as const, text: 'ok' }] };
+    expect(await f.holdStore.recordResult({ holdId: id, result, status: 'completed', decisionId: 'dec_x' })).toBe(true);
+    // The seal came from a reservation under the new bytes' counter; the carried seals stay unused.
+    expect((await f.memory.get<number>(sealCounterKey(changed)))?.value).toBe(4096);
+    const after = (await f.holdStore.read(id))!;
+    expect(after.record.resultSeals).toBe(hold.record.resultSeals);
+    expect(await f.holdStore.readResult(id, after)).toEqual(result);
+  });
 });
