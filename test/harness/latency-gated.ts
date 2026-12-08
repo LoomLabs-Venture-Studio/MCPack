@@ -23,12 +23,15 @@
  * reverse on odd ones, so both pairs against B1′ alternate their order.
  * Verdict (board method, 17-LT-latency.md): paired p99 differences against
  * B1′, Hodges–Lehmann estimate, exact Wilcoxon 95% CI; PASS only if the CI's
- * upper bound is within the limit (1 ms at N=1, 2 ms at N=32). The harness
- * exits non-zero when a Gp′ verdict fails; G0′ − B1′ (W1) is reported with
- * its verdict. A quick run with too few repetitions for a bounded CI is not
- * judged and does not fail the exit code. `stubDelayMs` (`--stub-delay-ms`)
- * makes Gp′'s handler block the event loop that long per call: the
- * self-test (LC-3).
+ * upper bound is within the limit. The limits come from a profile
+ * (`--limits`, ADR-002 decision 6, board 2026-12-08): `board`, the default
+ * and the judged limits, G0′ 1 ms at N=1 and 2 ms at N=32, Gp′ 1.5 / 20 ms;
+ * `ci`, the ceilings on GitHub's runners, G0′ 50 ms and Gp′ 150 ms at both
+ * N. Gp′ − B1′ (Wg) and G0′ − B1′ (W1) both block: the harness exits
+ * non-zero when any verdict of either fails. A quick run with too few
+ * repetitions for a bounded CI is not judged and does not fail the exit
+ * code. `stubDelayMs` (`--stub-delay-ms`) makes Gp′'s handler block the
+ * event loop that long per call: the self-test (LC-3).
  *
  * @since v2.0 (Phase 18, plan 18-19)
  */
@@ -59,16 +62,61 @@ import type { ChildResult, Harness, IdentitySetup, RunConditions } from './laten
 import { pairedSummary } from './stats.js';
 import type { PairedSummary } from './stats.js';
 
-// ─── Names and limits ───────────────────────────────────────────────────────
+// ─── Names and limits (ADR-002 decision 6) ───────────────────────────────────
 
 /** The gated variant and its workload. */
 export const GATED_VARIANT = 'Gp';
 export const GATED_WORKLOAD = 'Wg';
 export type GatedModeVariant = 'B1' | 'G0' | typeof GATED_VARIANT;
-
-/** ADR-002 line 1 limits, never loosened. */
-export const GATED_LIMITS: Readonly<Record<number, number>> = Object.freeze({ 1: 1, 32: 2 });
+/** The variants judged against B1′ in gated mode; both block. */
+export type JudgedVariant = 'G0' | typeof GATED_VARIANT;
 export const GATED_CONC: readonly number[] = Object.freeze([1, 32]);
+
+/** One limits profile: per judged variant, per N, the limit in ms on the CI upper bound. */
+export type LimitsTable = Readonly<Record<JudgedVariant, Readonly<Record<number, number>>>>;
+export type LimitsProfile = 'board' | 'ci';
+export const LIMITS_DECISION = 'ADR-002 decision 6 (board, 2026-12-08; D-18-47, D-18-48)';
+
+/**
+ * Profile `board` (the default; ADR-002 decision 6, D-18-47): the judged
+ * limits, on the board's machine, judged at each phase close and release on
+ * Node 22.23.3. Calls without a plan (G0′) 1 ms at N=1 and 2 ms at N=32, as
+ * ADR-002 line 1; calls with a plan (Gp′) 1.5 ms at N=1 and 20 ms at N=32.
+ * Both block.
+ */
+export const BOARD_LIMITS: LimitsTable = Object.freeze({
+  G0: Object.freeze({ 1: 1, 32: 2 }),
+  [GATED_VARIANT]: Object.freeze({ 1: 1.5, 32: 20 }),
+});
+
+/**
+ * Profile `ci` (ADR-002 decision 6, D-18-48): ceilings on GitHub's CI
+ * runners, which measure 1.5 to 5 times the board machine, so CI cannot
+ * judge the product limits and blocks only past these. 50 ms without a plan
+ * (G0′) and 150 ms with a plan (Gp′), at both N=1 and N=32. Both block.
+ */
+export const CI_LIMITS: LimitsTable = Object.freeze({
+  G0: Object.freeze({ 1: 50, 32: 50 }),
+  [GATED_VARIANT]: Object.freeze({ 1: 150, 32: 150 }),
+});
+
+/** The limits profiles of `--limits` (ADR-002 decision 6); never loosened without a board decision. */
+export const LIMITS_PROFILES: Readonly<Record<LimitsProfile, LimitsTable>> = Object.freeze({ board: BOARD_LIMITS, ci: CI_LIMITS });
+export const DEFAULT_LIMITS_PROFILE: LimitsProfile = 'board';
+/** What each profile is, for the report. */
+export const LIMITS_PROFILE_ABOUT: Readonly<Record<LimitsProfile, string>> = Object.freeze({
+  board: "the judged limits, on the board's machine (D-18-47)",
+  ci: "ceilings on GitHub's CI runners, not the product limits (D-18-48)",
+});
+
+export const isLimitsProfile = (value: string): value is LimitsProfile => Object.hasOwn(LIMITS_PROFILES, value);
+
+/** The limit for one variant and N in a profile; throws if the profile has none. */
+export function gatedLimit(profile: LimitsProfile, variant: JudgedVariant, conc: number): number {
+  const limit = LIMITS_PROFILES[profile][variant][conc];
+  if (limit === undefined) throw new Error(`latency-gated: the ${profile} limits have no limit for ${variant} at N=${conc}`);
+  return limit;
+}
 
 // ─── The workload ───────────────────────────────────────────────────────────
 
@@ -270,11 +318,9 @@ export interface GatedVerdict {
  * repetition); PASS only if the exact 95% CI is bounded and its upper bound
  * is within the limit. The Hodges–Lehmann estimate is reported, never judged.
  */
-export function gatedVerdict(conc: number, baselineP99: readonly number[], treatmentP99: readonly number[], limitMs?: number): GatedVerdict {
-  const limit = limitMs ?? GATED_LIMITS[conc];
-  if (limit === undefined) throw new Error(`latency-gated: no limit for N=${conc}`);
-  const summary = pairedSummary(baselineP99, treatmentP99, limit, 0.05);
-  return { conc, limitMs: limit, summary, judged: summary.ci.bounded, pass: summary.pass };
+export function gatedVerdict(conc: number, baselineP99: readonly number[], treatmentP99: readonly number[], limitMs: number): GatedVerdict {
+  const summary = pairedSummary(baselineP99, treatmentP99, limitMs, 0.05);
+  return { conc, limitMs, summary, judged: summary.ci.bounded, pass: summary.pass };
 }
 
 /**
@@ -288,6 +334,32 @@ export function gatedExitCode(verdicts: readonly GatedVerdict[], quick: boolean)
     if (v.judged && !v.pass) return 1;
   }
   return 0;
+}
+
+export interface GatedJudgement {
+  readonly profile: LimitsProfile;
+  /** Per judged variant, one verdict per N of GATED_CONC, against that profile's limits. */
+  readonly verdicts: Readonly<Record<JudgedVariant, readonly GatedVerdict[]>>;
+  /** From every verdict of both variants: Gp′ and G0′ both block (ADR-002 decision 6). */
+  readonly exitCode: 0 | 1;
+}
+
+/**
+ * Gated mode's verdicts and exit code under one limits profile: Gp′ − B1′
+ * and G0′ − B1′ at every N of GATED_CONC, each against its own limit, and an
+ * exit code of 1 if any of them fails. `p99s` gives the run p99s of a
+ * variant at an N, by repetition.
+ */
+export function judgeGated(
+  profile: LimitsProfile,
+  p99s: (variant: GatedModeVariant, conc: number) => readonly number[],
+  quick: boolean,
+): GatedJudgement {
+  const judge = (variant: JudgedVariant): GatedVerdict[] =>
+    GATED_CONC.map((c) => gatedVerdict(c, p99s('B1', c), p99s(variant, c), gatedLimit(profile, variant, c)));
+  const gated = judge(GATED_VARIANT);
+  const ungated = judge('G0');
+  return { profile, verdicts: { [GATED_VARIANT]: gated, G0: ungated }, exitCode: gatedExitCode([...gated, ...ungated], quick) };
 }
 
 // ─── The child: one Gp′ run per process ─────────────────────────────────────
