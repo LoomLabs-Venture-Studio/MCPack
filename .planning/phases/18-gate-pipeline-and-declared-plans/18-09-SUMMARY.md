@@ -44,7 +44,7 @@ requirements: [REQ-v2-rolling-caps, REQ-v2-direct-call-reconcile, R-2]
 
 ## Tests
 
-- `test/reservation.test.ts` (25):
+- `test/reservation.test.ts` (26, including QU-4 through the default gate with `mcpack/operation-id`):
   - QU-1: 100 concurrent calls give exactly 10, at the pipeline and through `createGate` with the quotas as `hooks`.
   - QU-2: the rolling cap across plans and OAuth clients; the window rolls over; the generic refusal without a plan; a role-limited cap.
   - QU-3: a timeout stays reserved; operator release; a thrown error; `sideEffects: 'none'` timeout, throw and error result are failed and released.
@@ -56,19 +56,20 @@ requirements: [REQ-v2-rolling-caps, REQ-v2-direct-call-reconcile, R-2]
   - GN-2: not in the plan; 3 × 20 to one domain is held at 60; per-element windows.
   - GN-3.
 
-## Deviations
+## Decisions and deviations (CTO-approved 2026-12-07)
 
-1. **Not wired into the default gate.** `src/gate.ts` and `src/serve.ts` are outside this plan's files. The quotas work through the existing `GateOptions.hooks`, which QU-1's gate test shows. Making them the default takes two edits in `createGate`:
-   - build `createQuotas({ store, contentKey, rulebook, policyHash })` next to `createPlanStore`;
-   - pass `hooks: { ...quotas.hooks, ...opts.hooks }` to `createPipeline`.
-
-   The gate must also set `PipelineInput.operationId` from MCPack's internal `_meta` key. That key has no producer yet: the run on approval (18-11) and proxy (18-18) are the natural ones. Until this wiring lands, plan usage in the default gate is still checked per call only (18-08 deviation 8).
-2. **The SP-4 stage-5 refusal conflicts with PT-1 once wired.** The stage-5 refusal of a target outside its pattern needs the `usage` hook. With the hook on, `test/plan-targets.test.ts` PT-1's line `expect(norm(textOf(await call('void_invoice', { invoice_id: 'xyz', ... })))).toBe(NOT_IN_PLAN)` would get the generic refusal (stage 5) instead of the stage-6 hint. ADR-003 §3a says stage 5. That line should change when the wiring lands.
-3. **The plan key label is duplicated.** `reserve.ts` repeats plan-store's `mcpack-plan-handle-v1` and `mcpack-principal-v1` labels, because `plans/plan-store.ts` is outside this plan's files. Exporting `planKeyOf` from plan-store would remove the copy.
-4. **An `each` target charges each distinct element the call's full measure.** This matches the rule engine's "measure plus the largest element's window". Duplicate elements count once.
-5. **Bucketed windows.** A sum can overcount by at most one bucket width (1/64 of the window), and never undercount.
-6. **Rolling-cap refusals.** Without a plan, the refusal is the generic one at stage 9.
-7. **Operator release** is a library function (`Quotas.release`). No approver-API route exists yet; that belongs to 18-13 if wanted. Its evidence uses phase `completed` with rule `quota.operator_release`.
+1. **Live by default (CTO).** `src/gate.ts` builds `createQuotas` next to `createPlanStore` on the same store, content key and policy hash, and passes `hooks: { ...quotas.hooks, ...opts.hooks }`. A test can still replace any hook.
+2. **Operation ID (CTO).** `Gate.callTool` takes an internal `opts.meta`. Its `mcpack/operation-id` (`OPERATION_META_KEY`, a string of 1 to 128 characters) becomes `PipelineInput.operationId`, directly and through `call_tool`.
+   - The wire `tools/call` handler never passes the request's `_meta`, so a caller can't set the key (RA-11). MCPack's own runs (18-11, 18-18) will set it.
+   - Without the key, the pipeline uses the call's fresh, random decision ID. That is the requested fresh ID per call, and it skips a reconcile read that could never match.
+3. **Shared plan-store helpers (CTO).** `src/plans/plan-store.ts` exports `planKeyOf` and `principalDigest`, and `reserve.ts` uses them; the copied labels are gone.
+4. **PT-1 updated (CTO).** In `test/plan-targets.test.ts`, the `invoice_id: 'xyz'` case now expects the generic refusal: SP-4 and ADR-003 §3a refuse a target that fails its pattern at stage 5. PT-1's other cases are unchanged.
+5. **No handler timeout for tools without a rulebook entry.** Defaulting such tools to 30 s broke W7-M1 in `test/wrap.test.ts` ("adds no timeout; the caller's timeout governs"). So `handlerTimeoutMs` applies only to tools with a rulebook entry (default 30,000 ms there).
+   - A tool without an entry has nothing to reserve. It writes nothing unless MCPack gave an operation ID, so ungated calls keep their earlier behaviour and cost.
+6. **Per-element charging (accepted).** An `each` target charges each distinct element the call's full measure, matching the rule engine's "measure plus the largest element's window". Duplicate elements count once.
+7. **Bucketed windows (accepted).** There are 64 slots per window. A sum can overcount by at most one slot's width, never undercount.
+8. **Rolling caps without a plan (accepted).** Going over a rolling cap on a tool that needs no plan gets the generic refusal at stage 9. With a plan, the refusal is the `over_limits` hint at stage 6 (check 6).
+9. **Operator release (accepted).** `Quotas.release` is a library function for now; an approver-API route could come with 18-13. Its evidence uses phase `completed`, rule `quota.operator_release`, and only the operator's keyed digest.
 
 ## ADR-004 change log for Phase 20 (D-18-14)
 
@@ -81,9 +82,10 @@ requirements: [REQ-v2-rolling-caps, REQ-v2-direct-call-reconcile, R-2]
 ## Gates
 
 - typecheck, typecheck:test and build pass.
-- test:coverage: 2,495 tests pass, 99.69% statements. The oidc package is unchanged: 416 tests, 100%.
+- test:coverage: 2,496 tests pass, 99.69% statements. The oidc package is unchanged: 416 tests, 100%.
 - Every ID grep in the plan's verify command passes. The privacy grep prints nothing.
-- Latency (`npm run latency -- --quick`):
-  - N=1 added p99 is 0.126 ms; N=32 added p99 is 0.23 ms.
+- Latency (`npm run latency -- --quick`, reservations on by default):
+  - N=1 added p99 is 0.089 ms; N=32 added p99 is -0.272 ms (noise).
+  - W1/L1/G0@1 is 1.9 ms; W1/L1/G0@32 is 7.978 ms.
   - Quick runs don't count.
-  - The harness's gate doesn't run the quotas yet (deviation 1). 18-19 measures the gated workload with reservations.
+  - The harness's tools have no rulebook entries, so they take the no-reservation path (decision 5). 18-19 measures the plan-gated workload with reservations.
