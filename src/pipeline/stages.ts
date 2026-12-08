@@ -241,6 +241,13 @@ export interface PipelineConfig {
   readonly plans?: PlanLookup | undefined;
   readonly hooks?: PipelineHooks | undefined;
   readonly engineOptions?: RunEngineOptions | undefined;
+  /**
+   * The gate clock (ADR-001 §4.4: never goes backwards; the store's `notAfter`
+   * uses the same). When set, every stage takes the call's time from it, read
+   * once as the call enters the pipeline, and {@link PipelineInput.now} is
+   * ignored (R1-A-14).
+   */
+  now?(): number;
   /** Stage 9's dispatch, with the canonical arguments only. */
   dispatch(call: StagedCall, signal: AbortSignal): Promise<CallToolResult>;
 }
@@ -256,7 +263,11 @@ export interface PipelineInput {
   readonly role: string | undefined;
   readonly tool: string;
   readonly args: unknown;
-  readonly now: number;
+  /**
+   * The call's time, used only when the config has no gate clock
+   * ({@link PipelineConfig.now}; tests). With neither, the call throws.
+   */
+  readonly now?: number | undefined;
   /**
    * The operation ID MCPack set on the request (an internal `_meta` key the
    * caller can't set, RA-11); a retry carrying it reconciles (ADR-003 §5.9).
@@ -321,7 +332,10 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
 
   return async (input: PipelineInput): Promise<PipelineOutcome> => {
-    const { decisionId, principal, role, tool, now } = input;
+    const { decisionId, principal, role, tool } = input;
+    // The gate clock when configured, never the caller's wall time (R1-A-14).
+    const now = config.now !== undefined ? config.now() : input.now;
+    if (now === undefined) throw new TypeError('MCPack: the decision pipeline has no clock: set config.now (the gate clock).');
     const refuse = (stage: PipelineOutcome['stage'], rulesFired: readonly string[]): PipelineOutcome => ({
       stage,
       outcome: 'deny',

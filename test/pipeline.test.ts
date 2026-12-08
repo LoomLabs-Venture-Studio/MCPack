@@ -447,6 +447,36 @@ describe('review round 1 (R1-A): stages', () => {
     expect((await as('owner')).stage).toBe(9);
   });
 
+  it('R1-A-14: with the gate clock in its config, every stage takes the time from it, not from the caller', async () => {
+    const seen: [string, number][] = [];
+    const plans: PlanLookup = { check: (q) => (seen.push(['plan', q.now]), { ok: true, plan: PLAN_VIEW }) };
+    const engine: RiskEngine = {
+      name: 'clock', version: '1',
+      evaluateCall: (ctx) => (seen.push(['engine', ctx.now]), { outcome: 'allow', decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'clock', version: '1' }, scores: {}, rulesFired: [] }),
+    };
+    const hooks: PipelineHooks = {
+      usage: async (c) => (seen.push(['usage', c.now]), { ok: true, view: {}, snapshot: undefined, capsHaveRoom: true }),
+      reserve: (c) => (seen.push(['reserve', c.now]), true),
+    };
+    let gateTime = 1_000;
+    const config = { schemas: SCHEMAS, isVisible: () => true, rulebook: RB, policyHash: HASH, plans, hooks, riskEngine: engine, dispatch: async (c: StagedCall): Promise<CallToolResult> => (seen.push(['dispatch', c.now]), { content: [] }) };
+    const run = createPipeline({ ...config, now: () => gateTime });
+    const input = { decisionId: 'dec_0000000000000000000000', principal: PRINCIPAL, role: 'owner', tool: 'delete_rows', args: { table: 'u', limit: 1, where: 'x', plan_handle: 'pln_live' }, signal: new AbortController().signal };
+    // The wall time a caller passes is ignored when the gate clock is configured.
+    expect((await run({ ...input, now: 5 })).stage).toBe(9);
+    gateTime = 2_000;
+    expect((await run(input)).stage).toBe(9);
+    expect(seen).toEqual([
+      ['plan', 1_000], ['usage', 1_000], ['engine', 1_000], ['reserve', 1_000], ['dispatch', 1_000],
+      ['plan', 2_000], ['usage', 2_000], ['engine', 2_000], ['reserve', 2_000], ['dispatch', 2_000],
+    ]);
+    // Without a clock in the config the input's time is used (tests); with neither, the call fails closed.
+    seen.length = 0;
+    expect((await createPipeline(config)({ ...input, now: 7 })).stage).toBe(9);
+    expect(seen.every(([, t]) => t === 7)).toBe(true);
+    await expect(createPipeline(config)(input)).rejects.toThrow('MCPack: the decision pipeline has no clock');
+  });
+
   it('R1-A-13: an empty each-target array is refused at stage 5, so it cannot pass a plan that names targets (review B PoC)', async () => {
     const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
     const handle = (await f.declare(PERSON, { goal: 'g', tools: ['send'], targets: { send: ['ops'] } })).plan_handle as string;
