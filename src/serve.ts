@@ -13,7 +13,8 @@ import { serveStdio as sdkServeStdio } from '@modelcontextprotocol/server/stdio'
 import type { ToolBackend } from './backend.js';
 import type { Principal } from './contracts.js';
 import { MCPackEngine } from './core.js';
-import { assertNoReservedToolNames, createGate } from './gate.js';
+import { assertNoReservedArguments, assertNoReservedToolNames, createGate } from './gate.js';
+import type { StrictSchema } from './canonical.js';
 import type { Gate } from './gate.js';
 import { resolveGateMode, snapshotIdentityConfig } from './identity/config.js';
 import type { IdentitySnapshot, StaticPrincipalConfig } from './identity/config.js';
@@ -218,8 +219,9 @@ export function assertUniqueToolNames(names: readonly string[]): void {
  * 1. the gate mode (`'watch'` is refused, D-17-20), then the state store:
  *    enforce mode with a rulebook (`config.rulebook`, or `input.rulebook`)
  *    refuses the in-memory store outside tests (D-18-07, D-18-36);
- * 2. server name and version, a non-empty tool list with unique names, and no
- *    reserved names (D-17-08);
+ * 2. server name and version, a non-empty tool list with unique names, no
+ *    reserved names (D-17-08) and no schema declaring a reserved argument,
+ *    `plan_handle` or `hold_id` (D-18-17);
  * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate,
  *    then `config.rulebook` against the tools and roles (18-06; in enforce
  *    mode every tool needs an entry and `config.keys` must be set);
@@ -228,7 +230,9 @@ export function assertUniqueToolNames(names: readonly string[]): void {
  *    (`identity.static`, else the `defaultRole` shorthand) validated against
  *    the roles; the role mapping; the identity runtime;
  * 6. `config.stdio`;
- * 7. the engine (which may start the embedding build), then the gate.
+ * 7. the engine (which may start the embedding build), then the gate, with
+ *    the decision pipeline (18-07) built from the tool schemas, the rulebook
+ *    and `config.riskEngine`.
  *
  * stdio serves the static principal. With `allowAll: true`, no identity
  * configuration and no `defaultRole`, it serves a built-in local principal
@@ -263,6 +267,7 @@ export function assemble(
   const names = input.toolDefinitions.map((tool) => tool.name);
   assertUniqueToolNames(names);
   assertNoReservedToolNames(names);
+  assertNoReservedArguments(input.toolDefinitions);
 
   // One role snapshot, given to both the engine and the gate.
   const roles = snapshotRoleConfig(config.roles, names, { mode, allowAll: config.allowAll === true });
@@ -293,6 +298,8 @@ export function assemble(
     runtime.staticPrincipal ??
     (roles === undefined && config.identity === undefined ? createStaticPrincipal(LOCAL_STATIC_CONFIG) : undefined);
 
+  const rulebookHash = rulebook === undefined ? undefined : policyHash(rulebook);
+
   // Every refusal is above this line: the engine may call the embedding provider.
   const engine = new MCPackEngine(input.toolDefinitions, { ...config, roles });
   const staticRole = runtime.staticRole;
@@ -305,6 +312,10 @@ export function assemble(
     backend: input.backend,
     toolNames: new Set(names),
     serverInfo,
+    schemas: new Map(input.toolDefinitions.map((tool) => [tool.name, tool.inputSchema as StrictSchema])),
+    rulebook,
+    policyHash: rulebookHash,
+    riskEngine,
   });
 
   const handle: MCPackHandle = Object.freeze({
@@ -331,7 +342,7 @@ export function assemble(
     stdio,
     keyProvider,
     rulebook,
-    policyHash: rulebook === undefined ? undefined : policyHash(rulebook),
+    policyHash: rulebookHash,
     riskEngine,
   });
 }

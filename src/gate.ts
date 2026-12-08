@@ -8,6 +8,13 @@ import type { MCPackEngine } from './core.js';
 import { isUsablePrincipal } from './identity/resolver.js';
 import { isToolAllowed } from './roles.js';
 import type { RoleConfig, ToolCallResult, ToolDefinition } from './types.js';
+import type { StrictSchema } from './canonical.js';
+import type { Digest } from './crypto/digest.js';
+import type { RiskEngine } from './engine/risk-engine.js';
+import type { NormalisedRulebook } from './rulebook/types.js';
+import { createPipeline, reservedArgumentOf } from './pipeline/stages.js';
+import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
+import { newDecisionId } from './pipeline/refusals.js';
 
 // The gate uses the low-level `Server`, not `McpServer`: McpServer dispatches
 // only tools registered with it and answers any other name with its own error
@@ -109,6 +116,25 @@ export function assertNoReservedToolNames(names: Iterable<string>): void {
 }
 
 /**
+ * Refuse a tool whose input schema declares a reserved argument name,
+ * `plan_handle` or `hold_id` (ADR-003 §2, D-18-17): the gate strips both from
+ * every call, so the tool could never receive it. Startup check, for build,
+ * wrap and proxy tools alike.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function assertNoReservedArguments(definitions: readonly ToolDefinition[]): void {
+  for (const definition of definitions) {
+    const reserved = reservedArgumentOf(definition.inputSchema);
+    if (reserved !== undefined) {
+      throw new Error(
+        `MCPack: tool ${JSON.stringify(definition.name)} declares reserved argument ${JSON.stringify(reserved)}; rename it.`,
+      );
+    }
+  }
+}
+
+/**
  * The one place MCPack's structural `ToolDefinition` becomes the SDK's `Tool`
  * (the `tools/list` answer). Each definition is copied, so the SDK never holds
  * MCPack's frozen objects. The cast is safe for definitions MCPack builds
@@ -122,31 +148,6 @@ export function toSdkTools(definitions: readonly ToolDefinition[]): Tool[] {
 function toCallToolResult(result: ToolCallResult): CallToolResult {
   const content = result.content.map((item) => ({ type: 'text' as const, text: item.text }));
   return result.isError === true ? { content, isError: true } : { content };
-}
-
-/**
- * A copy of call arguments for the backend: `{}` for none, a structured clone
- * of a plain object, or `undefined` for anything else (not an object, or not
- * cloneable). The backend never sees the caller's object.
- *
- * The copy has no own top-level `"__proto__"` key. The SDK drops that key from
- * a direct call's arguments while it parses the request, but `call_tool`'s
- * inner arguments sit one level deeper and keep it; dropping it here gives
- * both paths the same arguments (CT-4). Nested keys are left alone on both
- * paths, as the SDK leaves them; refusing prototype keys is the raw-byte
- * scan's job (Phase 18, R-16).
- */
-function copyArguments(args: unknown): Record<string, unknown> | undefined {
-  if (args === undefined) return {};
-  if (!isPlainObject(args)) return undefined;
-  let copy: Record<string, unknown>;
-  try {
-    copy = structuredClone(args);
-  } catch {
-    return undefined;
-  }
-  Reflect.deleteProperty(copy, '__proto__');
-  return copy;
 }
 
 // ─── Gate ───────────────────────────────────────────────────────────────────────
@@ -170,6 +171,17 @@ export interface GateOptions {
   readonly backend: ToolBackend;
   readonly toolNames: ReadonlySet<string>;
   readonly serverInfo: { readonly name: string; readonly version: string };
+  /** Each tool's input schema for stage 5 (Phase 18); a tool without one accepts any object. */
+  readonly schemas?: ReadonlyMap<string, StrictSchema>;
+  /** The normalised rulebook and its policy hash (18-06). */
+  readonly rulebook?: NormalisedRulebook | undefined;
+  readonly policyHash?: Digest | undefined;
+  /** `config.riskEngine`, run at stage 7 after the rule-only engine. */
+  readonly riskEngine?: RiskEngine | undefined;
+  /** Stage 6's plan lookup; default: no plans (18-08 implements). */
+  readonly plans?: PlanLookup | undefined;
+  /** Hooks for stages 3, 8 and 9 (18-09, 18-10). */
+  readonly hooks?: PipelineHooks | undefined;
 }
 
 /**
@@ -241,7 +253,39 @@ export function createGate(opts: GateOptions): Gate {
     return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
   };
 
-  /** The single call path for a direct call and for `call_tool`'s inner call. */
+  const pipeline = createPipeline({
+    schemas: opts.schemas ?? new Map(),
+    isVisible: (tool, role) => isToolAllowed(tool, role, roles),
+    rulebook: opts.rulebook,
+    policyHash: opts.policyHash,
+    riskEngine: opts.riskEngine,
+    plans: opts.plans,
+    hooks: opts.hooks,
+    dispatch: async (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
+      const ctx: GateHandlerContext = Object.freeze({
+        toolName: call.tool,
+        principal: call.principal,
+        role: call.role,
+        signal,
+      });
+      let result: CallToolResult;
+      try {
+        // A fresh copy of the canonical arguments: the backend never holds the pipeline's frozen object.
+        result = await backend.call(call.tool, JSON.parse(call.canonicalArgs) as Record<string, unknown>, ctx);
+      } catch (error: unknown) {
+        return toolFailure(call.tool, error);
+      }
+      if (result.isError !== true) {
+        engine.analytics.record({ type: 'call', tool: call.tool, role: call.role ?? '', ts: Date.now() });
+      }
+      return result;
+    },
+  });
+
+  /**
+   * The single call path for a direct call and for `call_tool`'s inner call:
+   * stage 1's identity check, the name snapshot, then the pipeline.
+   */
   const callPath = async (
     principal: Principal | null | undefined,
     name: string,
@@ -250,22 +294,17 @@ export function createGate(opts: GateOptions): Gate {
   ): Promise<CallToolResult> => {
     const caller = isUsablePrincipal(principal) ? principal : undefined;
     const role = caller === undefined ? undefined : roleFor(caller);
-    if (caller === undefined || RESERVED.has(name) || !toolNames.has(name) || !isToolAllowed(name, role, roles)) {
-      return deny(name, role);
-    }
-    const copy = copyArguments(args);
-    if (copy === undefined) return toolFailure(name, new Error('arguments must be a JSON object'));
-    const ctx: GateHandlerContext = Object.freeze({ toolName: name, principal: caller, role, signal });
-    let result: CallToolResult;
-    try {
-      result = await backend.call(name, copy, ctx);
-    } catch (error: unknown) {
-      return toolFailure(name, error);
-    }
-    if (result.isError !== true) {
-      engine.analytics.record({ type: 'call', tool: name, role: role ?? '', ts: Date.now() });
-    }
-    return result;
+    if (caller === undefined || RESERVED.has(name) || !toolNames.has(name)) return deny(name, role);
+    const outcome = await pipeline({
+      decisionId: newDecisionId(),
+      principal: caller,
+      role,
+      tool: name,
+      args,
+      now: Date.now(),
+      signal,
+    });
+    return outcome.stage === 2 ? deny(name, role) : outcome.result;
   };
 
   const callTool = async (
@@ -287,7 +326,16 @@ export function createGate(opts: GateOptions): Gate {
     if (name === 'call_tool') {
       const inner = parseCallToolArguments(args);
       if (inner === undefined) return { content: [{ type: 'text', text: CALL_TOOL_SHAPE_ERROR }], isError: true };
-      return callPath(principal, inner.name, inner.arguments, signal);
+      // The SDK drops an own top-level "__proto__" key from a direct call's
+      // arguments while it parses the request; drop it here too, so both paths
+      // see the same arguments (CT-4). Deeper ones are refused at stage 5, and
+      // MCPack's transports refuse the key anywhere before the SDK (ADR-003 §5a).
+      let innerArgs = inner.arguments;
+      if (Object.hasOwn(innerArgs, '__proto__')) {
+        innerArgs = { ...innerArgs };
+        Reflect.deleteProperty(innerArgs, '__proto__');
+      }
+      return callPath(principal, inner.name, innerArgs, signal);
     }
     return callPath(principal, name, args, signal);
   };

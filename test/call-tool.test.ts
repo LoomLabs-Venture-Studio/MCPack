@@ -1,3 +1,4 @@
+import { canonicalise } from '../src/canonical.js';
 import { describe, it, expect, afterEach } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { MCPackEngine } from '../src/core.js';
@@ -150,9 +151,26 @@ async function both(
 }
 
 /** Results (parsed and on the wire, byte for byte), events and handler payloads are the same on both sides. */
+/** Decision IDs are random per call (18-07); compare answers with them normalised. */
+const DECISION_ID = /dec_[A-Za-z0-9_-]{22}/g;
+function normalised<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value).replace(DECISION_ID, 'dec_X')) as T;
+}
+
+/** A "__proto__", "constructor" or "prototype" key anywhere: refused for every tool (D-18-37). */
+function hasForbiddenKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasForbiddenKey);
+  if (typeof value !== 'object' || value === null) return false;
+  return Object.keys(value).some(
+    (key) => ['__proto__', 'constructor', 'prototype'].includes(key) || hasForbiddenKey((value as Record<string, unknown>)[key]),
+  );
+}
+
+const GENERIC_REFUSED = { content: [{ type: 'text', text: 'Refused. (decision dec_X)' }], isError: true };
+
 function expectSameBothWays(results: BothWays, direct: Side, viaCallTool: Side): void {
-  expect(results.viaCallTool).toEqual(results.direct);
-  expect(results.viaCallToolWire).toBe(results.directWire);
+  expect(normalised(results.viaCallTool)).toEqual(normalised(results.direct));
+  expect(normalised(results.viaCallToolWire)).toBe(normalised(results.directWire));
   expect(events(viaCallTool.engine)).toEqual(events(direct.engine));
   expect(viaCallTool.payloads).toEqual(direct.payloads);
 }
@@ -291,10 +309,10 @@ function categoryOf(name: string, visible: ReadonlySet<string>): Category {
   return visible.has(name) ? 'visible' : 'hidden';
 }
 
-async function runProperty(opts: { seed: number; cases: number; allowAll: boolean }): Promise<Record<Category, number>> {
+async function runProperty(opts: { seed: number; cases: number; allowAll: boolean }): Promise<Record<Category | 'refused', number>> {
   const next = mulberry32(opts.seed);
   const [direct, viaCallTool] = [await makeSide(opts), await makeSide(opts)];
-  const seen: Record<Category, number> = { visible: 0, hidden: 0, unknown: 0, reserved: 0 };
+  const seen: Record<Category | 'refused', number> = { visible: 0, hidden: 0, unknown: 0, reserved: 0, refused: 0 };
 
   for (let i = 0; i < opts.cases; i++) {
     const principal = PRINCIPALS[Math.floor(next() * PRINCIPALS.length)]!;
@@ -314,23 +332,28 @@ async function runProperty(opts: { seed: number; cases: number; allowAll: boolea
     const results = await both(direct, viaCallTool, principal, name, args);
 
     // The decision is right, not just the same: the oracle above, not the gate, says what runs.
-    // A top-level "__proto__" key never reaches a handler (the SDK drops it from a direct
-    // call's arguments; the gate drops it from call_tool's inner arguments).
+    // A prototype key at any depth is refused with the generic refusal (D-18-37); every
+    // other visible call reaches its handler with the canonical arguments.
+    // A top-level "__proto__" is dropped on both paths, as the SDK drops it from a direct call.
     const delivered = Object.fromEntries(Object.entries(args).filter(([key]) => key !== '__proto__'));
+    const refused = category === 'visible' && hasForbiddenKey(delivered);
+    if (refused) seen.refused += 1;
     const expected =
-      category === 'visible'
-        ? { content: [{ type: 'text', text: `ran ${name}: ${JSON.stringify(delivered)}` }] }
-        : unknownTool(name);
-    expect(results.direct, label).toEqual(expected);
-    expect(results.viaCallToolWire, label).toBe(results.directWire);
-    expect(results.viaCallTool, label).toEqual(results.direct);
+      category !== 'visible'
+        ? unknownTool(name)
+        : refused
+          ? GENERIC_REFUSED
+          : { content: [{ type: 'text', text: `ran ${name}: ${canonicalise(delivered)}` }] };
+    expect(normalised(results.direct), label).toEqual(expected);
+    expect(normalised(results.viaCallToolWire), label).toBe(normalised(results.directWire));
+    expect(normalised(results.viaCallTool), label).toEqual(normalised(results.direct));
   }
 
   // Whole histories: every event and every handler payload, in order.
   expect(events(viaCallTool.engine)).toEqual(events(direct.engine));
   expect(viaCallTool.payloads).toEqual(direct.payloads);
-  expect(direct.payloads).toHaveLength(seen.visible);
-  expect(events(direct.engine)).toHaveLength(opts.cases);
+  expect(direct.payloads).toHaveLength(seen.visible - seen.refused);
+  expect(events(direct.engine)).toHaveLength(opts.cases - seen.refused);
   return seen;
 }
 
@@ -338,7 +361,9 @@ describe('CT-4: generated calls behave identically directly and through call_too
   it('CT-4: 500 cases from seed 0x17110004 over two roles and an unmapped principal', async () => {
     const seen = await runProperty({ seed: 0x17110004, cases: 500, allowAll: false });
     // The generator really covered every category.
-    for (const count of Object.values(seen)) expect(count).toBeGreaterThan(20);
+    const { refused, ...categories } = seen;
+    for (const count of Object.values(categories)) expect(count).toBeGreaterThan(20);
+    expect(refused).toBeGreaterThan(0);
   }, 120_000);
 
   it('CT-4: 200 cases from seed 0x1711a11a with allowAll, where only the snapshot refuses', async () => {
@@ -378,15 +403,16 @@ describe("call_tool's own argument shape", () => {
     expectSameBothWays(results, direct, viaCallTool);
   });
 
-  it('CT-4: a top-level "__proto__" argument key reaches no handler, directly or through call_tool', async () => {
+  it('CT-4: a top-level "__proto__" argument key is dropped both ways; a nested one is refused both ways (D-18-37)', async () => {
     const [direct, viaCallTool] = [await makeSide(), await makeSide()];
-    const json = '{"__proto__": {"polluted": true}, "k": 1, "nested": {"__proto__": {"deep": true}}}';
-    const results = await both(direct, viaCallTool, ALICE, 'list_payments', JSON.parse(json) as Record<string, unknown>);
-    expect(results.direct).toEqual({
-      content: [{ type: 'text', text: 'ran list_payments: {"k":1,"nested":{"__proto__":{"deep":true}}}' }],
-    });
-    expectSameBothWays(results, direct, viaCallTool);
+    const top = await both(direct, viaCallTool, ALICE, 'list_payments', JSON.parse('{"__proto__": {"polluted": true}, "k": 1}') as Record<string, unknown>);
+    expect(top.direct).toEqual({ content: [{ type: 'text', text: 'ran list_payments: {"k":1}' }] });
+    expectSameBothWays(top, direct, viaCallTool);
     expect(Object.hasOwn(direct.payloads[0]!.args, '__proto__')).toBe(false);
+    const nested = await both(direct, viaCallTool, ALICE, 'list_payments', JSON.parse('{"k": 1, "nested": {"__proto__": {"deep": true}}}') as Record<string, unknown>);
+    expect(normalised(nested.direct)).toEqual(GENERIC_REFUSED);
+    expectSameBothWays(nested, direct, viaCallTool);
+    expect(direct.payloads).toHaveLength(1);
   });
 
   it('call_tool shape: call_tool sent with no arguments object gets the shape error', async () => {
