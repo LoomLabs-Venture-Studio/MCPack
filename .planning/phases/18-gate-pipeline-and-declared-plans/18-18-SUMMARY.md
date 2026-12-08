@@ -18,7 +18,10 @@ Branch `feature/18-18-proxy`, from `feat/18-gate-pipeline` at 92256c6. That bran
 | a68e339 | `feat(18-18): proxy mode with one stdio upstream, createMCPackProxy` |
 | a9c6ee9 | `test(18-18): proxy mode: PX-1 to PX-5, RA-11 (proxy), RD-11 (_meta)` |
 | b44c4e5 | `merge(18-18): bring in feat/18-gate-pipeline (18-16 merged)` |
-| (this) | `docs(18-18): summary` |
+| 79db48b | `docs(18-18): summary` |
+| 7fe9bf3 | `feat(18-18): IE-2 allows PROXY_CLIENT_INFO by name (review round 1)` |
+| ef015e7 | `test(18-18): no process outlives its proxy test (review round 1)` |
+| (this) | `docs(18-18): review round 1 in the summary` |
 
 Each commit, checked out alone in a scratch worktree, typechecks (source and tests).
 
@@ -174,7 +177,10 @@ Option (a) costs one file (about 360 lines with docs, 100% covered). It builds t
   - Exit by itself; a grandchild holding stdout (`onclose` after the grace; the grandchild is then killed by the test); `SIGTERM` stopping a child that ignores stdin end; EPIPE on send.
   - Spawn errors carry the code only.
 
-**Process hygiene.** Spawned-process tests have 30 s timeouts. Only the grace and escalation tests use short graces (100 to 200 ms), because their subject is that timeout. Every env change is restored in `afterEach`. Three back-to-back runs left no fixture or grandchild process alive.
+**Process hygiene.** Spawned-process tests have 30 s timeouts. Only the grace and escalation tests use short graces (100 to 200 ms), because their subject is that timeout. Every env change is restored in `afterEach`.
+- No process outlives its test (review round 1). After each test's cleanups, every fixture upstream that logged a start must have a PID that is gone; `destroy()` stops a child in the background.
+- The grandchild that holds a child's stdout writes its PID to a file in the test's temp dir. The test kills it and asserts it is gone; a cleanup registered before anything starts does the same if the test fails part way.
+- Three back-to-back runs left no fixture or grandchild process alive.
 
 ## Decisions and deviations (for the CTO)
 
@@ -189,14 +195,15 @@ Option (a) costs one file (about 360 lines with docs, 100% covered). It builds t
 4. **`transport` is required.** No default to `'stdio'`, so the entry reads the same when HTTP arrives.
 5. **The `id` format** is `^[a-z][a-z0-9_-]{0,63}$`. Neither ADR-002 nor ADR-004 names one. Lowercase only, so evidence never holds two spellings of one upstream.
 6. **The handshake refusal is one fixed text.** It doesn't distinguish "exited" from "answered with an error" and drops the SDK's error, which could carry the upstream's own error text. The upstream's stderr (inherited) is where its reason appears.
-7. **`PROXY_IMPLEMENTATION`, not `PROXY_CLIENT_INFO`.** IE-2's static guard flags any identifier containing `clientinfo` under `src/`, with an exact per-file allowance for `WRAP_CLIENT_INFO` only. The constant is MCPack's own outgoing identity, so it was renamed rather than the guard edited.
+7. **`PROXY_CLIENT_INFO` is on IE-2's allow-list** (review round 1). IE-2's static guard flags any identifier containing `clientinfo` under `src/`. The first version renamed the constant (`PROXY_IMPLEMENTATION`) to get past it, which hid the exception. It is `PROXY_CLIENT_INFO` again, and `HANDSHAKE_ALLOWED` in `test/guards.test.ts` names it for `src/proxy.ts`, beside `WRAP_CLIENT_INFO`. It is the name and version the proxy's client sends to the upstream, and the fallback server info; nothing reads it back.
 8. **stderr is always inherited.** There is no option, as the brief says "defaults to inherit". A `stderr: 'inherit' | 'ignore'` entry key is an easy later addition (carry).
 9. **RD-11's first run ends with a tool error, not a handler timeout.** The gate form uses a 50 ms timeout. The tool-error path (`once` gives an uncertain dead letter) reaches the same re-dispatch with no timing in the test.
 10. **Upstream lines that aren't JSON-RPC are skipped, not fatal,** as in the SDK. They are reported through the transport's `onerror`, which the SDK `Client` drops. A request whose reply was mangled waits like any unanswered request: the caller's timeout governs, or `handlerTimeoutMs` for a tool with a rulebook entry. An over-long message is fatal.
 
 ## ADR-004 change log for Phase 20 (D-18-14)
 
-- `EvidenceRecord.upstream?: string`: proxy mode only; the configured ID of the upstream that serves `tool`. Absent in build and wrap mode and on records about no upstream tool. Added when the record is committed.
+- `EvidenceRecord.upstream?: string`: optional, proxy mode only; the configured ID of the upstream that serves `tool`. Absent in build and wrap mode and on records about no upstream tool. Added when the record is committed (`withUpstreamEvidence`, accepted in review round 1).
+- **Phase 19 note:** the journal must hash an evidence record after the stamp. `withUpstreamEvidence` wraps the store, so the journal's `commit` receives the stamped record and assigns the chain fields and `hash` over it, `upstream` included. A journal that hashed records elsewhere, before `commit`, would leave `upstream` outside the hash.
 - Item 6 (`upstreams` config, D-18-09) and item 17 (`upstreams[].env: string[]`, D-18-30), now concrete:
   - `UpstreamConfig { id; transport: 'stdio'; command; args?; env?; cwd? }`;
   - `MCPackProxyConfig extends MCPackConfig { upstreams: readonly UpstreamConfig[] }` (exactly one in Phase 18);
@@ -214,7 +221,7 @@ Internal exports, not public: `PROXY_CONFIG_KEYS`, `assertConfigKeys`, `connectC
 
 No new dependency (root `package.json` unchanged), and no env var of MCPack's own. README and `docs/docs.md` are untouched (proxy docs are 18-21's).
 
-## Gates (Node 22.23.3, on the merged tree b44c4e5)
+## Gates (Node 22.23.3; first on the merged tree b44c4e5, then again after review round 1 at ef015e7)
 
 - `npm run typecheck`, `npm run typecheck:test`, `npm run build`, `cmp README.md docs/docs.md`, and `npm run check:invisible` (190 files clean): pass.
 - `npm run test:coverage`: 66 files, 3,049 tests pass; statements 99.84% (7,761/7,773). The branch was 99.83%; `proxy.ts` and `upstream-stdio.ts` have no uncovered statement or branch.
@@ -222,11 +229,32 @@ No new dependency (root `package.json` unchanged), and no env var of MCPack's ow
 - The plan's whole verify loop, with the PX-1, PX-2, PX-3, PX-5, PX-4, RA-11 and RD-11 greps: exit 0.
 - `npx tsx test/harness/ph2-timing.ts`: exit 0, PASS (3 repeats).
 - `npx tsx test/harness/latency-v2.ts --gated --quick`: exit 0, not judged (quick, one sample, shared machine).
-  - Gp′: N=1 0.335 ms, N=32 24.897 ms.
-  - G0′: N=1 0.206 ms, N=32 1.091 ms.
+  - Gp′: N=1 0.335 ms, N=32 24.897 ms (after review round 1: 0.691 / 23.142 ms).
+  - G0′: N=1 0.206 ms, N=32 1.091 ms (after review round 1: 0.368 / 1.509 ms).
   - The same quick run on the phase head without this plan (76a6ec1) gave Gp′ N=32 24.367 to 24.941 ms, so the N=32 figure is the machine.
   - The harness is build mode; this plan adds nothing to its hot path (the evidence wrapper exists only in proxy mode).
 - The privacy grep over `git ls-files` prints nothing, and commit messages were checked the same way. No absolute local paths.
+
+## Review round 1 (CTO)
+
+**Fixes.**
+1. **IE-2 (required).** `PROXY_IMPLEMENTATION` is renamed back to `PROXY_CLIENT_INFO`, and `HANDSHAKE_ALLOWED` in `test/guards.test.ts` gains `['src/proxy.ts', new Set(['PROXY_CLIENT_INFO'])]`, with a doc bullet beside `WRAP_CLIENT_INFO`'s: the name and version the proxy's client sends to the upstream, and the fallback server info; nothing reads it back. The constant's own doc says the same and points at the guard. Commit 7fe9bf3; `test/guards.test.ts` was edited for this entry only.
+2. **No process outlives its test (nit).** The grandchild test now learns the PID from a file in its own temp dir, kills the grandchild in the test and asserts it is gone, with a safety-net cleanup registered before anything starts. Every fixture upstream's PID must also be gone after its test's cleanups. Commit ef015e7.
+
+**Decisions answered.**
+- The upstream ID in evidence through `withUpstreamEvidence`: accepted. It is recorded above as an ADR-004 change-log item, with the Phase 19 note that the journal hashes the record after the stamp.
+- RA-11 and RD-11 through `createProxyBackend` + `assemble` with the test-only store: accepted (D-18-07, D-18-36).
+- No `tools` fallback, `transport` required, the id format, the fixed handshake refusal text, and inherited stderr: accepted.
+
+**Scratch worktree.** The scratchpad worktree detached at 92256c6 (later moved to 76a6ec1) was mine, for the coverage and latency baselines. It was removed with `git worktree remove` before the first summary commit; `git worktree list` shows only the main checkout and this branch's.
+
+**Gates after the fixes** (Node 22.23.3, ef015e7):
+- typecheck, typecheck:test, build, `cmp`, and `check:invisible` (190 files): pass.
+- test:coverage: 66 files, 3,049 tests, 99.84% statements (7,761/7,773); `proxy.ts` and `upstream-stdio.ts` have no uncovered statement or branch.
+- oidc: 416 tests, 100%.
+- The plan's verify loop and ID greps: exit 0.
+- `ph2-timing`: PASS. `latency-v2 --gated --quick`: exit 0, not judged.
+- Three runs of `test/proxy.test.ts`: 77 each, no leftover processes.
 
 ## Carry items
 
