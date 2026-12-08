@@ -912,3 +912,25 @@ describe('rulebook: review round 1 (R1-A)', () => {
     expect(load(EXAMPLE, { tools: loose }).warnings.filter((w) => w.includes('negative'))).toHaveLength(2);
   });
 });
+
+// ─── Review round 1, batch C (R1-C) ─────────────────────────────────────────────
+
+describe('review round 1 (R1-C)', () => {
+  it('R1-C-9: a measured needsPlan tool whose cap has no measure warns at load, in "*" or a role table: such plans are always held', () => {
+    const held = (warnings: string[]) => warnings.filter((w) => w.includes('always held'));
+    // The example: every measured tool's cap has a measure; push and deploy_service are calls-only but unmeasured.
+    expect(held(load().warnings)).toEqual([]);
+    const star = clone();
+    star.planCaps['*'].tools.delete_rows = { calls: 5 };
+    expect(held(load(star).warnings)).toEqual([
+      'MCPack: config.rulebook.planCaps["*"].tools["delete_rows"] has no measure, but tool "delete_rows" has one; ' +
+        'every plan naming it under this table is always held for approval (plan.no_measure_cap).',
+    ]);
+    const role = clone();
+    role.planCaps['ops-agent'].tools.delete_rows = { calls: 20 };
+    expect(held(load(role).warnings)).toEqual([
+      'MCPack: config.rulebook.planCaps["ops-agent"].tools["delete_rows"] has no measure, but tool "delete_rows" has one; ' +
+        'every plan naming it under this table is always held for approval (plan.no_measure_cap).',
+    ]);
+  });
+});

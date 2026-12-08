@@ -613,6 +613,13 @@ function readPlanCaps(
     if (t.measure !== undefined && rule.measure === undefined) {
       fail(`${tpath}.measure`, `is set, but tool ${q(tool)} has no measure.`);
     }
+    // R1-B-9: a missing measure cap means "always held", never an unlimited measure; say so at load (R1-C-9).
+    if (t.measure === undefined && rule.measure !== undefined) {
+      ctx.warn(
+        `MCPack: ${tpath} has no measure, but tool ${q(tool)} has one; ` +
+          'every plan naming it under this table is always held for approval (plan.no_measure_cap).',
+      );
+    }
     capTools[tool] = rec({
       calls: readInt(t.calls, `${tpath}.calls`),
       measure: t.measure === undefined ? undefined : readInt(t.measure, `${tpath}.measure`),
