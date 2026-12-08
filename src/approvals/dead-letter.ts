@@ -1,0 +1,833 @@
+/**
+ * Dead letters: uncertain runs kept for an operator (ADR-003 §5.10; ADR-004
+ * `DeadLetterView`, `DeadLetterAction`, `ProofVerifier`, decision 10; board
+ * decision 2026-12-05; red team RT-13, RT-21, RT-22; QA NEW-M5, LOW-7).
+ *
+ * A call hold whose latest run's outcome is unknown is a **dead letter**: it
+ * keeps its sealed request until its retention ends, and nothing ever runs it
+ * again by itself. An operator lists and reads dead letters and takes one of
+ * three explicit actions, each a single decision:
+ *
+ * - **Settle as done** (`settle_done`, an optional opaque `resultRef`): the
+ *   execution becomes `settled_done` and its reservation is committed; if it
+ *   is the latest, the hold becomes `completed`.
+ * - **Settle as not done** (`settle_not_done`): the execution becomes
+ *   `settled_not_done` and its reservation is released, into the windows it
+ *   was charged to, never the current one; if it is the latest, the hold
+ *   becomes `not_done`. It needs proof: a `proofRef` that the tool's
+ *   {@link ProofVerifier} confirms, asked outside any write with the run's
+ *   idempotency key. Without one (no verifier, `false`, a throw, no answer in
+ *   5 s, or the request gone with its key), it is an **override**: only the
+ *   tool's override role may make it, with a written reason of at most 500
+ *   characters; else `override_required`.
+ * - **Re-dispatch** (`redispatch`): the stored request runs once more under a
+ *   new execution and the same idempotency key, through the run on approval's
+ *   checks 2 to 7 (`src/approvals/run.ts`), with the plan's expiry alone as
+ *   the start batch's `notAfter`. It must name the latest execution, which
+ *   must be uncertain; at most `PERSISTED_LIMITS.attempts` executions
+ *   (`attempt_limit`); not after the retention ended (`request_deleted`). A
+ *   check that fails refuses the action with its reason (`ok: true`,
+ *   `refusal`) and the hold stays uncertain; the earlier execution keeps its
+ *   reservation until it is settled.
+ *
+ * **Who may see and act.** Rule AR's rules 1 to 4 (`actorRules`) with the
+ * tool's dead-letter roles in place of the approver role: a verified operator
+ * (a static one only with the developer approver), the caller's tenant, the
+ * tool's `deadLetter.role` or `deadLetter.overrideRole` (no inheritance;
+ * a tool without `deadLetter` has no operator, so its dead letters can only
+ * expire), and for an action no overlap with the caller (`self_approval`)
+ * unless the rulebook allows it for the role. Anyone else reads
+ * `not_found`. Then: the current statement digest (`stale_statement`), the
+ * named execution (`stale_execution` when the action may not act on it,
+ * `already_decided` when it is settled or finished). The first action wins by
+ * compare-and-set on the hold; the same action repeated by the same operator
+ * gets the current status. The action carries no request: any other key,
+ * arguments included, is a `TypeError`.
+ *
+ * **Records.** Every action, accepted or refused, writes a `dead_letter`
+ * evidence record with the operator's keyed digest, role and kind, the
+ * execution IDs, the statement digest, the `actionDigest` of its
+ * {@link SignedAction}, and the references, override and reason. A settle
+ * changes the hold, the execution's operation and its usage in one batch,
+ * with a `hold.completed` event when the hold's status changes; a
+ * re-dispatch's start batch carries its `dead_letter` and `authorized`
+ * records and a `hold.decided` event. Accepted actions are kept on the hold's
+ * action log (`hold-action/<d>`), outside the hold record, so a repeat can be
+ * told from another operator's action.
+ *
+ * **After the retention** the sweep deletes the request (`src/holds/hold-store.ts`);
+ * the view keeps the statement digest, the status and the history, and the
+ * hold can still be settled (an override, for not done), never re-dispatched.
+ *
+ * @since v2.0 (Phase 18)
+ */
+import { randomBytes } from 'node:crypto';
+import { PERSISTED_LIMITS } from '../contracts.js';
+import type { Principal } from '../contracts.js';
+import type { Digest, KeyedDigest } from '../crypto/digest.js';
+import { escapeForDisplay } from '../display.js';
+import type { PlanView } from '../engine/risk-engine.js';
+import { actionKeyOf, finalTimes, requestKeyOf, resultKeyOf } from '../holds/hold-store.js';
+import type {
+  BatchParts,
+  CallHoldRecord,
+  ExecutionErrorClass,
+  ExecutionRecord as StoredExecution,
+  HoldRefusal,
+  HoldStore,
+  ReadHold,
+  StoredRequest,
+} from '../holds/hold-store.js';
+import { isUsablePrincipal } from '../identity/resolver.js';
+import type { LoadedKeyRing } from '../keys/provider.js';
+import { planKeyOf, requesterOf } from '../plans/plan-store.js';
+import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
+import { newDecisionId } from '../pipeline/refusals.js';
+import type { Quotas } from '../pipeline/reserve.js';
+import type { NormalisedRulebook } from '../rulebook/types.js';
+import { buildEvidenceRecord, buildHoldEvent, UNCHAINED, withRecords } from '../state/records.js';
+import type { ApprovalEvidence, EvidenceRecord, HoldEvent, HoldStatus } from '../state/store.js';
+import { callerStatusFor } from './caller-status.js';
+import type { CallerStatusCheck } from './caller-status.js';
+import { actorRules, approverKeyOf, attestationRefusal } from './rule-ar.js';
+import type { ApprovalRefusal } from './rule-ar.js';
+import { openStoredRequest } from './run.js';
+import type { Runner } from './run.js';
+import { actionDigestOf, holdStatement, signedAction, statementDigestOf } from './statement.js';
+import type { HoldStatement, Requester } from './statement.js';
+
+export type { ExecutionErrorClass };
+
+/**
+ * One run of a call hold as an operator sees it (ADR-004 `ExecutionRecord`):
+ * the first run on approval (attempt 1) or a re-dispatch, each with its own
+ * reservation. `reservedAt` is ADR-004's `chargedAt` (renamed, D-18-31).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ExecutionRecord {
+  readonly id: string;
+  readonly attempt: number;
+  readonly startedAt: number;
+  /** When its reservation was made: the rolling-cap windows it counts in, and the only ones a release or re-charge of it touches. */
+  readonly reservedAt: number;
+  /** Past this with no outcome recorded, the execution becomes `uncertain`. */
+  readonly deadline: number;
+  readonly outcome: 'running' | 'completed' | 'failed' | 'uncertain' | 'settled_done' | 'settled_not_done';
+  /** Present when the outcome is or was `uncertain`. */
+  readonly errorClass?: ExecutionErrorClass;
+  readonly finishedAt?: number;
+  /**
+   * An operator settled it as not done, and then its late success arrived: it
+   * was charged again (`settlement.contradicted` in evidence; ADR-003 §5.4).
+   */
+  readonly contradicted?: true;
+}
+
+/**
+ * One dead letter as an operator with the tool's dead-letter role sees it
+ * (ADR-004 `DeadLetterView`): everything an external queue needs to re-run
+ * it. Served only to that role, in the operator's tenant; never in events.
+ *
+ * Differences from ADR-004 v0 (change log, D-18-14): `holdId` and `tool` are
+ * new (a view whose statement is gone still names its hold); `plan` is null
+ * for a hold on a tool that needs no plan, and once the retention ended (the
+ * plan's handle is kept only in the sealed request); executions carry
+ * `contradicted`.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface DeadLetterView {
+  readonly holdId: string;
+  readonly tool: string;
+  /** Absent once the dead-letter retention has ended, when it can no longer be rebuilt; `statementDigest` is still there. */
+  readonly statement?: HoldStatement;
+  /** Persisted on the hold, so an action can carry it after the retention ends (QA LOW-7). */
+  readonly statementDigest: Digest;
+  readonly status: HoldStatus;
+  /** Who asked, as verified when the hold was created: the `Requester` fields only. Absent once the retention ended. */
+  readonly caller?: Requester;
+  /** The caller's role as verified when the hold was created. Absent once the retention ended, or when it had none. */
+  readonly role?: string;
+  readonly plan: PlanView | null;
+  /** The canonical request the hold runs. Absent once the retention ended. */
+  readonly request?: { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
+  /** With `request`, recomputes `statement.requestDigest`. */
+  readonly requestSalt?: string;
+  /** With `caller`, recomputes `statement.requesterDigest`. */
+  readonly requesterSalt?: string;
+  readonly executions: readonly ExecutionRecord[];
+  readonly deadLetterUntil: number;
+  /**
+   * The same on every run of the hold: `mcpack-idk2-` plus 128 random bits.
+   * Never shown to the agent, in events or in evidence; only here. Absent
+   * once the retention ended, with the request.
+   */
+  readonly idempotencyKey?: string;
+}
+
+/**
+ * An operator's action on a dead letter (ADR-004 `DeadLetterAction`). Unknown
+ * keys are rejected: an action never carries a request or arguments.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface DeadLetterAction {
+  readonly action: 'settle_done' | 'settle_not_done' | 'redispatch';
+  /** The execution acted on; a re-dispatch must name the latest one, which must be `uncertain`. */
+  readonly executionId: string;
+  /** Must equal the hold's current statement digest. */
+  readonly statementDigest: Digest;
+  /** `settle_done` only: an opaque reference, for example an upstream transaction ID; `[A-Za-z0-9._:/-]`, 1 to 256 characters. Never verified. */
+  readonly resultRef?: string;
+  /** `settle_not_done` only: upstream proof the attempt had no effect, same format. It counts only if the tool's ProofVerifier confirms it. */
+  readonly proofRef?: string;
+  /** `settle_not_done` only, required for an override: at most 500 characters; recorded with invisible characters escaped. */
+  readonly reason?: string;
+  /** As in `ApprovalDecisionRequest`: opaque, base64url, at most 4 KiB. */
+  readonly attestation?: string;
+}
+
+/**
+ * Why a dead-letter action was not recorded (ADR-004 `DeadLetterRefusal`).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type DeadLetterRefusal = ApprovalRefusal | 'stale_execution' | 'request_deleted' | 'attempt_limit' | 'override_required';
+
+/**
+ * The answer to an action (ADR-004 `DeadLetterActionResponse`). `ok: true`:
+ * the action was recorded; a re-dispatch reports its new execution, or
+ * `refusal` when a check failed and the hold stays `uncertain`.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type DeadLetterActionResponse =
+  | { readonly ok: true; readonly status: HoldStatus; readonly newExecutionId?: string; readonly refusal?: HoldRefusal }
+  | { readonly ok: false; readonly reason: DeadLetterRefusal };
+
+/**
+ * Optional, per tool (ADR-004 `ProofVerifier`; QA NEW-M5): confirms that an
+ * operator's `proofRef` shows a run had no effect upstream, for example by
+ * looking up the run's idempotency key there. Only `true` counts as proof;
+ * `false`, a throw, or no answer before `signal` aborts (5 s) leaves settling
+ * as not done an override. Called outside any store write.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type ProofVerifier = (
+  input: { readonly tool: string; readonly proofRef: string; readonly idempotencyKey: string; readonly executionId: string },
+  signal: AbortSignal,
+) => Promise<boolean>;
+
+/** Default time a proof verifier has to answer (ADR-004 `ProofVerifier`). */
+export const PROOF_VERIFIER_TIMEOUT_MS = 5_000;
+/** Dead letters per page by default, and at most. */
+export const DEAD_LETTER_PAGE = 50;
+export const DEAD_LETTER_PAGE_MAX = 100;
+/** Compare-and-set passes of one action before it gives up, as for a decision. */
+export const DEAD_LETTER_ATTEMPTS = 128;
+
+/**
+ * What the dead-letter actions are built from, once per gate.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface DeadLetterOptions {
+  readonly holds: HoldStore;
+  readonly runner: Runner;
+  readonly quotas: Quotas;
+  /** The dead-letter and override roles are the tool's `deadLetter` (the current rulebook). */
+  readonly rulebook: NormalisedRulebook | undefined;
+  /** The operator's role: the deployment's role mapping; must not throw. */
+  roleOf(principal: Principal): string | undefined;
+  readonly resource: string;
+  readonly developerApprover?: boolean | undefined;
+  /** Roles the rulebook allows to act on their own calls (ADR-003 §5.2 rule 4's exception); the queue's set. */
+  readonly selfApprovalRoles: ReadonlySet<string>;
+  readonly callerStatus?: CallerStatusCheck | undefined;
+  readonly callerStatusTimeoutMs?: number | undefined;
+  /** A proof verifier per tool name. */
+  readonly proofVerifiers?: Readonly<Record<string, ProofVerifier>> | undefined;
+  readonly proofVerifierTimeoutMs?: number | undefined;
+}
+
+/**
+ * The dead-letter half of the approval queue (ADR-004 `ApprovalQueue`).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface DeadLetters {
+  deadLetters(
+    operator: Principal,
+    filter?: { readonly cursor?: string; readonly limit?: number },
+  ): Promise<{ readonly items: readonly DeadLetterView[]; readonly next?: string }>;
+  deadLetter(operator: Principal, holdId: string): Promise<DeadLetterView | undefined>;
+  act(operator: Principal, holdId: string, action: DeadLetterAction): Promise<DeadLetterActionResponse>;
+}
+
+/** One accepted action, on the hold's action log. */
+interface RecordedAction {
+  readonly action: DeadLetterAction['action'];
+  readonly executionId: string;
+  readonly newExecutionId?: string;
+  readonly operatorKey: KeyedDigest;
+  readonly operatorRole: string;
+  readonly at: number;
+}
+
+/** A hold's action log (`hold-action/<d>`). */
+interface ActionLog {
+  readonly v: 1;
+  readonly actions: readonly RecordedAction[];
+}
+
+/** A dead letter as read: a call hold that has been one, with its retention end. */
+interface DeadHold extends ReadHold {
+  readonly until: number;
+}
+
+/** An action as parsed: every field checked for its type and format. */
+interface ParsedAction {
+  readonly action: DeadLetterAction['action'];
+  readonly executionId: string;
+  readonly statementDigest: unknown;
+  readonly resultRef?: string;
+  readonly proofRef?: string;
+  readonly reason?: unknown;
+  readonly attestation?: unknown;
+}
+
+const COMMON_KEYS = ['action', 'executionId', 'statementDigest', 'attestation'] as const;
+const ACTION_KEYS: Readonly<Record<DeadLetterAction['action'], ReadonlySet<string>>> = Object.freeze({
+  settle_done: new Set<string>([...COMMON_KEYS, 'resultRef']),
+  settle_not_done: new Set<string>([...COMMON_KEYS, 'proofRef', 'reason']),
+  redispatch: new Set<string>(COMMON_KEYS),
+});
+/** A result or proof reference (ADR-004 `ApprovalEvidence.resultRef`): ASCII, so characters are bytes. */
+const REF = new RegExp(`^[A-Za-z0-9._:/-]{1,${PERSISTED_LIMITS.resultRefBytes}}$`);
+const SHAPE_ERROR =
+  'MCPack: a dead-letter action must be { action: "settle_done" | "settle_not_done" | "redispatch", executionId, statementDigest, ' +
+  'resultRef? (settle_done), proofRef? and reason? (settle_not_done), attestation? }, with nothing else.';
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** Parse an action; anything else, including a request or arguments, is a `TypeError`. */
+function parseAction(raw: unknown): ParsedAction {
+  if (!isRecord(raw)) throw new TypeError(SHAPE_ERROR);
+  const action = raw.action;
+  if (action !== 'settle_done' && action !== 'settle_not_done' && action !== 'redispatch') throw new TypeError(SHAPE_ERROR);
+  const allowed = ACTION_KEYS[action];
+  if (Reflect.ownKeys(raw).some((key) => typeof key !== 'string' || !allowed.has(key))) throw new TypeError(SHAPE_ERROR);
+  const ref = (value: unknown): string | undefined => {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'string' || !REF.test(value)) throw new TypeError(SHAPE_ERROR);
+    return value;
+  };
+  if (typeof raw.executionId !== 'string') throw new TypeError(SHAPE_ERROR);
+  const resultRef = ref(raw.resultRef);
+  const proofRef = ref(raw.proofRef);
+  if (raw.reason !== undefined && typeof raw.reason !== 'string') throw new TypeError(SHAPE_ERROR);
+  return {
+    action,
+    executionId: raw.executionId,
+    statementDigest: raw.statementDigest,
+    ...(resultRef === undefined ? {} : { resultRef }),
+    ...(proofRef === undefined ? {} : { proofRef }),
+    ...(raw.reason === undefined ? {} : { reason: raw.reason }),
+    ...(raw.attestation === undefined ? {} : { attestation: raw.attestation }),
+  };
+}
+
+/** An override's reason as recorded: 1 to 500 characters with something written, invisible characters escaped; else undefined. */
+function overrideReason(reason: unknown): string | undefined {
+  if (typeof reason !== 'string' || reason.trim() === '' || [...reason].length > PERSISTED_LIMITS.overrideReasonChars) return undefined;
+  return escapeForDisplay(reason);
+}
+
+/**
+ * Ask a proof verifier once, failing closed: only `true` is proof; `false`,
+ * anything else, a throw or no answer in time is not. Never throws.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export async function askProofVerifier(
+  verifier: ProofVerifier,
+  input: { readonly tool: string; readonly proofRef: string; readonly idempotencyKey: string; readonly executionId: string },
+  timeoutMs: number = PROOF_VERIFIER_TIMEOUT_MS,
+): Promise<boolean> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), timeoutMs);
+  });
+  try {
+    const answer = Promise.resolve().then(() => verifier(Object.freeze({ ...input }), controller.signal));
+    answer.catch(() => undefined);
+    const result = await Promise.race([answer, timeout]);
+    if (result === 'timeout') controller.abort();
+    return result === true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The public form of a stored execution: without its operation key, flagged when a late success contradicted "not done". */
+function publicExecution(execution: StoredExecution, contradicted: boolean): ExecutionRecord {
+  return Object.freeze({
+    id: execution.id,
+    attempt: execution.attempt,
+    startedAt: execution.startedAt,
+    reservedAt: execution.reservedAt,
+    deadline: execution.deadline,
+    outcome: execution.outcome,
+    ...(execution.errorClass === undefined ? {} : { errorClass: execution.errorClass }),
+    ...(execution.finishedAt === undefined ? {} : { finishedAt: execution.finishedAt }),
+    ...(contradicted ? { contradicted: true as const } : {}),
+  });
+}
+
+const eventId = (): string => `evt_${randomBytes(16).toString('base64url')}`;
+
+/**
+ * The roles that may act on a tool's dead letters: the rulebook's
+ * `deadLetter.role`, plus `deadLetter.overrideRole` when set; none for a tool
+ * without `deadLetter`, whose dead letters nobody may act on (fail closed).
+ * Hold-event delivery adds the same roles to a dead letter's audience (18-14).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function deadLetterRolesOf(rulebook: NormalisedRulebook | undefined, tool: string): readonly string[] {
+  const rule = rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool]!.deadLetter : undefined;
+  if (rule === undefined) return [];
+  return rule.overrideRole === undefined ? [rule.role] : [rule.role, rule.overrideRole];
+}
+
+/**
+ * Build the dead-letter actions.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
+  const { holds, runner, quotas, rulebook, resource } = opts;
+  const { store } = holds;
+  const { selfApprovalRoles } = opts;
+  const developerApprover = opts.developerApprover === true;
+
+  /** A tool's `deadLetter` rule, and the roles that may act on its dead letters. */
+  const deadLetterRule = (tool: string) =>
+    rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool]!.deadLetter : undefined;
+  const rolesOf = (tool: string): readonly string[] => deadLetterRolesOf(rulebook, tool);
+
+  /** A call hold that is or was a dead letter, unless unknown or past its tombstone. */
+  const readDeadLetter = async (holdId: string, now: number): Promise<DeadHold | undefined> => {
+    const read = await holds.read(holdId, { fresh: true });
+    const until = read?.record.deadLetterUntil;
+    if (read === undefined || until === undefined) return undefined;
+    if (read.record.tombstoneUntil !== undefined && now >= read.record.tombstoneUntil) return undefined;
+    return { ...read, until };
+  };
+
+  const readLog = async (holdKey: string): Promise<{ readonly version: number; readonly log: ActionLog }> => {
+    const found = await store.get<ActionLog>(actionKeyOf(holdKey), { fresh: true });
+    return { version: found?.version ?? 0, log: found?.value ?? { v: 1, actions: [] } };
+  };
+
+  /** The stored request, when it is still there and opens. */
+  const storedOf = async (holdId: string, read: ReadHold): Promise<StoredRequest | undefined> => {
+    const opened = await openStoredRequest(holds, holdId, read);
+    return opened.kind === 'ok' ? opened.stored : undefined;
+  };
+
+  /** Rule AR's rules 1 to 4 for an operator (rule 4 only for an action). */
+  const operatorRules = (ring: LoadedKeyRing, operator: Principal, role: string | undefined, record: CallHoldRecord, self: boolean) =>
+    actorRules({
+      ring,
+      actor: operator,
+      role,
+      roles: rolesOf(record.tool),
+      tenant: record.tenant,
+      callerKeys: record.callerKeys,
+      self,
+      developerApprover,
+      selfApprovalRoles,
+      prefix: 'dead_letter',
+    });
+
+  // ─── The view ────────────────────────────────────────────────────────────────
+
+  /** The hold's plan as an engine sees it, found by the plan handle in its sealed request. */
+  const planOf = async (ring: LoadedKeyRing, stored: StoredRequest, planId: string | null): Promise<PlanView | undefined> => {
+    if (stored.planHandle === null || planId === null) return undefined;
+    const plan = (await store.get<PlanRecord>(planKeyOf(ring, stored.planHandle), { fresh: true }))?.value;
+    if (plan?.id !== planId) return undefined;
+    return Object.freeze({ id: plan.id, tools: plan.tools, limits: plan.limits, used: plan.used, targets: plan.targets, expiresAt: plan.expiresAt });
+  };
+
+  const viewOf = async (ring: LoadedKeyRing, holdId: string, read: DeadHold): Promise<DeadLetterView> => {
+    const { record } = read;
+    const stored = await storedOf(holdId, read);
+    const plan = stored === undefined ? undefined : await planOf(ring, stored, record.planId);
+    // The statement, rebuilt as the approver saw it (src/approvals/statement.ts), only when it is the persisted one.
+    let statement: HoldStatement | undefined;
+    if (stored !== undefined && (record.planId === null || plan !== undefined)) {
+      const rebuilt = holdStatement({
+        resource,
+        holdId,
+        hold: record,
+        requestDigest: stored.requestDigest,
+        requesterDigest: stored.requesterDigest,
+        planScope: plan === undefined ? null : { tools: plan.tools, limits: plan.limits, targets: plan.targets, expiresAt: plan.expiresAt },
+      });
+      if (statementDigestOf(rebuilt) === record.statementDigest) statement = rebuilt;
+    }
+    const { log } = await readLog(read.key);
+    const notDone = new Set(log.actions.filter((a) => a.action === 'settle_not_done').map((a) => a.executionId));
+    return Object.freeze({
+      holdId,
+      tool: record.tool,
+      ...(statement === undefined ? {} : { statement }),
+      statementDigest: record.statementDigest,
+      status: record.status,
+      ...(stored === undefined
+        ? {}
+        : {
+            caller: requesterOf(stored.principal) as unknown as Requester,
+            ...(stored.role === null ? {} : { role: stored.role }),
+          }),
+      plan: plan ?? null,
+      ...(stored === undefined
+        ? {}
+        : {
+            request: Object.freeze({ tool: stored.tool, args: stored.args }),
+            requestSalt: stored.requestSalt,
+            requesterSalt: stored.requesterSalt,
+          }),
+      executions: Object.freeze(record.executions.map((e) => publicExecution(e, notDone.has(e.id) && e.outcome === 'completed'))),
+      deadLetterUntil: read.until,
+      ...(stored === undefined ? {} : { idempotencyKey: stored.idempotencyKey }),
+    });
+  };
+
+  const deadLetter: DeadLetters['deadLetter'] = async (operator, holdId) => {
+    if (typeof holdId !== 'string' || !isUsablePrincipal(operator)) return undefined;
+    const now = holds.now();
+    const ring = holds.contentKey();
+    const read = await readDeadLetter(holdId, now);
+    if (read === undefined || !operatorRules(ring, operator, opts.roleOf(operator), read.record, false).ok) return undefined;
+    return viewOf(ring, holdId, read);
+  };
+
+  const deadLetters: DeadLetters['deadLetters'] = async (operator, filter) => {
+    if (!isUsablePrincipal(operator)) return { items: [] };
+    const now = holds.now();
+    const ring = holds.contentKey();
+    const role = opts.roleOf(operator);
+    const wanted = isRecord(filter) ? filter.limit : undefined;
+    const limit = typeof wanted === 'number' && Number.isInteger(wanted) && wanted > 0 ? Math.min(wanted, DEAD_LETTER_PAGE_MAX) : DEAD_LETTER_PAGE;
+    const cursor = isRecord(filter) && typeof filter.cursor === 'string' ? filter.cursor : undefined;
+    const items: DeadLetterView[] = [];
+    let last: string | undefined;
+    for await (const [key, entry] of store.scan('hold/')) {
+      const position = key.slice('hold/'.length);
+      if (cursor !== undefined && position <= cursor) continue;
+      const record = entry.value as CallHoldRecord | PlanHoldRecord;
+      // Uncertain call holds in the operator's tenant that the operator's role may act on.
+      if (record.kind !== 'call' || record.status !== 'uncertain' || record.deadLetterUntil === undefined) continue;
+      if (record.tombstoneUntil !== undefined && now >= record.tombstoneUntil) continue;
+      if (!operatorRules(ring, operator, role, record, false).ok) continue;
+      if (items.length === limit) return { items, next: last! };
+      let holdId: string;
+      try {
+        holdId = holds.holdIdOf(key, record);
+      } catch {
+        // Its ID is sealed under a request key this copy lacks: it can't be named here.
+        continue;
+      }
+      items.push(await viewOf(ring, holdId, { key, version: entry.version, record, until: record.deadLetterUntil }));
+      last = position;
+    }
+    return { items };
+  };
+
+  // ─── Actions ─────────────────────────────────────────────────────────────────
+
+  type Context = {
+    readonly holdId: string;
+    readonly read: DeadHold | undefined;
+    readonly ring: LoadedKeyRing;
+    readonly operator: Principal;
+    readonly role: string | undefined;
+    readonly decisionId: string;
+    readonly now: number;
+    readonly action: ParsedAction;
+  };
+
+  /** The `dead_letter` evidence record of an action. */
+  const deadLetterRecord = (ctx: Context, outcome: 'allow' | 'deny', rules: readonly string[], approval: ApprovalEvidence): EvidenceRecord => {
+    const record = ctx.read?.record;
+    return buildEvidenceRecord({
+      ts: ctx.now,
+      phase: 'dead_letter',
+      decisionId: ctx.decisionId,
+      principalKey: record?.principalKey ?? approval.approverKey,
+      tool: record?.tool ?? '',
+      argHash: record?.contentHash ?? null,
+      outcome,
+      rulesFired: [...rules],
+      planId: record?.planId ?? null,
+      holdId: record === undefined ? null : ctx.holdId,
+      policyHash: record?.policyHash ?? UNCHAINED,
+      facts: null,
+      approval,
+    });
+  };
+
+  /** What a refused or accepted action records about the operator and the action. */
+  const evidenceOf = (ctx: Context, extra: Partial<ApprovalEvidence> & Pick<ApprovalEvidence, 'selfApproval' | 'actionDigest'>): ApprovalEvidence => {
+    const { action } = ctx;
+    return {
+      decision: action.action,
+      executionId: action.executionId,
+      ...(action.resultRef === undefined ? {} : { resultRef: action.resultRef }),
+      ...(action.proofRef === undefined ? {} : { proofRef: action.proofRef }),
+      approverKey: approverKeyOf(ctx.ring, ctx.operator),
+      approverRole: ctx.role ?? '',
+      approverKind: ctx.operator.kind,
+      statementDigest: ctx.read?.record.statementDigest ?? UNCHAINED,
+      ...extra,
+    };
+  };
+
+  /**
+   * A refused action: one `dead_letter` record naming the operator and the
+   * rule; the hold is unchanged. Best effort, as for a refused decision; an
+   * operator that is no usable principal has nothing to record.
+   */
+  const refused = async (
+    reason: DeadLetterRefusal,
+    rule: string,
+    ctx: Context,
+    extra: Partial<ApprovalEvidence> = {},
+  ): Promise<DeadLetterActionResponse> => {
+    if (isUsablePrincipal(ctx.operator)) {
+      const approval = evidenceOf(ctx, { selfApproval: false, actionDigest: UNCHAINED, ...extra });
+      await store.commit(withRecords({ put: {} }, { evidence: [deadLetterRecord(ctx, 'deny', [rule], approval)] })).catch(() => undefined);
+    }
+    return { ok: false, reason };
+  };
+
+  /** The named execution's refusal, if this action may not act on it. */
+  const executionRefusal = (record: CallHoldRecord, action: ParsedAction): 'stale_execution' | 'already_decided' | undefined => {
+    const at = record.executions.findIndex((e) => e.id === action.executionId);
+    const execution = record.executions[at];
+    // Unknown, or (for a re-dispatch) not the latest: not one it may act on.
+    if (execution === undefined || (action.action === 'redispatch' && at !== record.executions.length - 1)) return 'stale_execution';
+    if (execution.outcome === 'uncertain') return undefined;
+    return execution.outcome === 'running' ? 'stale_execution' : 'already_decided';
+  };
+
+  /** Whether the tool's verifier confirms the proof; false without a verifier or without the request (its key). */
+  const verifyProof = async (holdId: string, read: DeadHold, proofRef: string, executionId: string): Promise<boolean> => {
+    const tool = read.record.tool;
+    const verifiers = opts.proofVerifiers;
+    const verifier = verifiers !== undefined && Object.hasOwn(verifiers, tool) ? verifiers[tool] : undefined;
+    if (verifier === undefined) return false;
+    const stored = await storedOf(holdId, read);
+    if (stored === undefined) return false;
+    return askProofVerifier(verifier, { tool, proofRef, idempotencyKey: stored.idempotencyKey, executionId }, opts.proofVerifierTimeoutMs);
+  };
+
+  /**
+   * Settle one execution: the hold, the execution's operation and its usage,
+   * the action log and the records, in one compare-and-set batch. Undefined
+   * when the hold or the operation moved meanwhile: act again from a fresh read.
+   */
+  const settle = async (
+    ctx: Context & { readonly read: DeadHold },
+    log: { readonly version: number; readonly log: ActionLog },
+    recorded: RecordedAction,
+    approval: ApprovalEvidence,
+    rules: readonly string[],
+  ): Promise<DeadLetterActionResponse | undefined> => {
+    const { read, now } = ctx;
+    const { key, version, record } = read;
+    const done = ctx.action.action === 'settle_done';
+    const at = record.executions.findIndex((e) => e.id === ctx.action.executionId);
+    const execution = record.executions[at]!;
+    const latest = at === record.executions.length - 1;
+    let next: CallHoldRecord = {
+      ...record,
+      executions: record.executions.map((e, i) => (i === at ? { ...e, outcome: done ? 'settled_done' : 'settled_not_done', finishedAt: now } : e)),
+    };
+    const put: Record<string, unknown> = { [actionKeyOf(key)]: { v: 1, actions: [...log.log.actions, recorded] } satisfies ActionLog };
+    const events: HoldEvent[] = [];
+    if (latest) {
+      // The hold follows its latest execution: final, its request and any kept error result deleted;
+      // a check-back then gives the status.
+      const status = done ? 'completed' : 'not_done';
+      next = { ...next, status, ...finalTimes(record, now, holds.resultRetentionMs, holds.tombstoneMarginMs) };
+      put[requestKeyOf(key)] = null;
+      put[resultKeyOf(key)] = null;
+      events.push(buildHoldEvent({ eventId: eventId(), type: 'hold.completed', holdId: ctx.holdId, kind: 'call', status, approverRole: record.approverRole, at: now }));
+    }
+    put[key] = next;
+    const parts: BatchParts = {
+      expect: { [key]: version, [actionKeyOf(key)]: log.version },
+      put,
+      evidence: [deadLetterRecord(ctx, 'allow', rules, approval)],
+      events,
+    };
+    const op = await store.get(execution.opKey, { fresh: true });
+    if (op === undefined) {
+      // No operation to settle (none was kept): the hold alone.
+      const committed = await store.commit(withRecords({ expect: parts.expect, put }, parts));
+      if (committed.ok) return { ok: true, status: next.status };
+      if (committed.conflict.startsWith('version:')) return undefined;
+      throw new Error('MCPack: the action could not be recorded: the state store refused it.');
+    }
+    // An uncertain execution's operation is still reserved (they change together, and nothing but
+    // this action releases a hold's operation). Done commits the reservation; not done releases it
+    // into the windows it was charged to, never the current one (red team RT-13).
+    const ok = await quotas.settleOperation({
+      opKey: execution.opKey,
+      now,
+      change: (o) => ({ ...o, status: done ? 'completed' : 'released' }),
+      usage: () => (done ? 'keep' : 'release'),
+      extra: async () => ((await store.get(key, { fresh: true }))?.version === version ? parts : undefined),
+    });
+    return ok ? { ok: true, status: next.status } : undefined;
+  };
+
+  const act: DeadLetters['act'] = async (operator, holdId, raw) => {
+    const action = parseAction(raw);
+    const decisionId = newDecisionId();
+    // One caller-status answer per action, reused across its retries (ADR-003 §5.4).
+    const status = callerStatusFor(opts.callerStatus, () => holds.now(), { timeoutMs: opts.callerStatusTimeoutMs });
+    // A re-dispatch's new execution, named before its evidence is written.
+    const newExecutionId = action.action === 'redispatch' ? `exe_${randomBytes(16).toString('base64url')}` : undefined;
+    let proof: boolean | undefined;
+    for (let attempt = 0; attempt < DEAD_LETTER_ATTEMPTS; attempt += 1) {
+      const now = holds.now();
+      const ring = holds.contentKey();
+      const role = isUsablePrincipal(operator) ? opts.roleOf(operator) : undefined;
+      const read = typeof holdId === 'string' ? await readDeadLetter(holdId, now) : undefined;
+      const ctx: Context = { holdId: String(holdId), read, ring, operator, role, decisionId, now, action };
+      if (read === undefined) return refused('not_found', 'dead_letter.unknown_hold', ctx);
+      const { record } = read;
+      const actor = operatorRules(ring, operator, role, record, true);
+      if (!actor.ok) return refused(actor.reason, actor.rule, ctx);
+      const badAttestation = attestationRefusal(action.attestation);
+      if (badAttestation !== undefined) return refused(badAttestation, `dead_letter.${badAttestation}`, ctx);
+
+      // The first action wins; the same action by the same operator gets the current status.
+      const log = await readLog(read.key);
+      const operatorKey = approverKeyOf(ring, operator);
+      const repeat = log.log.actions.find(
+        (a) => a.action === action.action && a.executionId === action.executionId && a.operatorKey === operatorKey && a.operatorRole === actor.role,
+      );
+      if (repeat !== undefined) {
+        return { ok: true, status: record.status, ...(repeat.newExecutionId === undefined ? {} : { newExecutionId: repeat.newExecutionId }) };
+      }
+      const stale = executionRefusal(record, action);
+      if (stale !== undefined) return refused(stale, `dead_letter.${stale}`, ctx);
+      if (action.statementDigest !== record.statementDigest) return refused('stale_statement', 'dead_letter.stale_statement', ctx);
+
+      const signed = signedAction({
+        resource,
+        holdId: ctx.holdId,
+        statementDigest: record.statementDigest,
+        action: action.action,
+        executionId: action.executionId,
+        ...(action.resultRef === undefined ? {} : { resultRef: action.resultRef }),
+        notAfter: read.until,
+      });
+      const base = {
+        selfApproval: actor.selfApproval,
+        actionDigest: actionDigestOf(signed),
+        approverRole: actor.role,
+        ...(action.attestation === undefined ? {} : { attestation: action.attestation as string }),
+      };
+      const recorded: RecordedAction = {
+        action: action.action,
+        executionId: action.executionId,
+        ...(newExecutionId === undefined ? {} : { newExecutionId }),
+        operatorKey,
+        operatorRole: actor.role,
+        at: now,
+      };
+      const settleCtx = { ...ctx, read };
+
+      if (action.action === 'settle_done') {
+        const answer = await settle(settleCtx, log, recorded, evidenceOf(ctx, base), ['dead_letter.settled_done']);
+        if (answer !== undefined) return answer;
+        continue;
+      }
+
+      if (action.action === 'settle_not_done') {
+        // Proof counts only when the tool's verifier confirms it, asked once per action outside any write.
+        if (action.proofRef !== undefined) proof ??= await verifyProof(ctx.holdId, read, action.proofRef, action.executionId);
+        const verified = action.proofRef === undefined ? undefined : proof === true;
+        const proofFields = verified === undefined ? {} : { proofVerified: verified };
+        let rules = ['dead_letter.settled_not_done', 'dead_letter.proof_verified'];
+        let override = {};
+        if (verified !== true) {
+          // An override: only the tool's override role, only with a written reason.
+          const reason = overrideReason(action.reason);
+          if (deadLetterRule(record.tool)?.overrideRole !== actor.role || reason === undefined) {
+            return refused('override_required', 'dead_letter.override_required', ctx, proofFields);
+          }
+          rules = ['dead_letter.settled_not_done', 'dead_letter.override'];
+          override = { override: true, reason };
+        }
+        const answer = await settle(settleCtx, log, recorded, evidenceOf(ctx, { ...base, ...proofFields, ...override }), rules);
+        if (answer !== undefined) return answer;
+        continue;
+      }
+
+      // A re-dispatch: the stored request once more, under the run on approval's checks 2 to 7.
+      if (record.executions.length >= PERSISTED_LIMITS.attempts) return refused('attempt_limit', 'dead_letter.attempt_limit', ctx);
+      if ((await store.get(requestKeyOf(read.key), { fresh: true })) === undefined) {
+        return refused('request_deleted', 'dead_letter.request_deleted', ctx);
+      }
+      const approval = evidenceOf(ctx, { ...base, newExecutionId: newExecutionId! });
+      const verdict = await runner.attempt({
+        holdId: ctx.holdId,
+        hold: read,
+        decisionId,
+        approval,
+        parts: {
+          expect: { [actionKeyOf(read.key)]: log.version },
+          put: { [actionKeyOf(read.key)]: { v: 1, actions: [...log.log.actions, recorded] } satisfies ActionLog },
+          evidence: [deadLetterRecord(ctx, 'allow', ['dead_letter.redispatched'], approval)],
+          events: [],
+        },
+        status,
+        // The dead letter's own hold expiry has passed and doesn't bound it: the plan's alone (QA LOW-7).
+        notAfter: record.planExpiresAt ?? Number.MAX_SAFE_INTEGER,
+        executionId: newExecutionId,
+      });
+      switch (verdict.kind) {
+        case 'retry':
+          continue;
+        case 'refuse':
+          return refused(verdict.reason, verdict.rule, ctx, { actionDigest: base.actionDigest });
+        case 'started':
+          return { ok: true, status: 'executing', newExecutionId: verdict.executionId };
+        default: {
+          // A check failed: recorded, nothing runs, the hold stays uncertain.
+          const why = deadLetterRecord(ctx, 'deny', [`hold.${verdict.refusal}`, verdict.rule], evidenceOf(ctx, base));
+          const committed = await store.commit(withRecords({ put: {} }, { evidence: [why] }));
+          if (!committed.ok) throw new Error('MCPack: the action could not be recorded: the state store refused it.');
+          return { ok: true, status: record.status, refusal: verdict.refusal };
+        }
+      }
+    }
+    throw new Error('MCPack: the action could not be recorded: the hold kept changing; try again.');
+  };
+
+  return Object.freeze({ deadLetters, deadLetter, act });
+}

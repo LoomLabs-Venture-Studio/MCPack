@@ -69,8 +69,13 @@
  *
  * A result that comes after the timeout settles that execution through the
  * same compare-and-set (`running` or `uncertain`, same execution); it changes
- * the hold only when that execution is the latest. Nothing ever runs a hold
- * again by itself.
+ * the hold only when that execution is the latest. If an operator settled the
+ * execution first (18-12, `src/approvals/dead-letter.ts`), a late result goes
+ * to evidence only, except a success after "not done": that is charged again
+ * in the windows it was first charged to, even past a cap, and recorded as
+ * `settlement.contradicted` (ADR-003 §5.4; red team RT-13). Nothing ever runs
+ * a hold again by itself; an operator's re-dispatch is this same pass, with
+ * the plan's expiry alone as its `notAfter` (ADR-003 §5.10).
  *
  * @since v2.0 (Phase 18)
  */
@@ -86,7 +91,7 @@ import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } fr
 import { matchesContentHash, requestKeyOf } from '../holds/hold-store.js';
 import type { BatchParts, CallHoldRecord, ExecutionRecord, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredRequest } from '../holds/hold-store.js';
 import { sealAd } from '../crypto/seal.js';
-import { operationKeyOf, OPERATION_RETENTION_MS, UNCERTAIN_RETENTION_MS } from '../pipeline/reserve.js';
+import { operationKeyOf } from '../pipeline/reserve.js';
 import type { OperationRecord, Quotas, UsageChange } from '../pipeline/reserve.js';
 import { CallMemo, dispatchReserved } from '../pipeline/stages.js';
 import type { PlanCheck, PlanLookup, ReservationQueue, Reserved, Settlement, StagedCall } from '../pipeline/stages.js';
@@ -157,14 +162,16 @@ export interface RunAttempt {
   readonly decisionId: string;
   /** What the `authorized` record carries. */
   readonly approval: ApprovalEvidence;
-  /** The decision as the hold records it. */
-  readonly decided: RecordedDecision;
+  /** The decision as the hold records it; a re-dispatch passes none and the hold keeps its approval (18-12). */
+  readonly decided?: RecordedDecision | undefined;
   /** The decision's own parts of the start batch: the grant, the `approval` record, and so on. */
   readonly parts: BatchParts;
   /** The caller-status hook for this decision (its answer reused across retries). */
   readonly status: CallerStatusAsk;
-  /** Latest instant the start batch may commit; default the hold's expiry. A re-dispatch passes none: the plan's alone (18-12). */
+  /** Latest instant the start batch may commit; default the hold's expiry. A re-dispatch passes the plan's (18-12). */
   readonly notAfter?: number | undefined;
+  /** The new execution's ID; default a fresh one. A re-dispatch names it first, so its evidence can (18-12). */
+  readonly executionId?: string | undefined;
 }
 
 /**
@@ -214,6 +221,38 @@ function engineFailed(decision: Decision): boolean {
 }
 
 /**
+ * Check 2: a hold's stored request, opened under its associated data and
+ * matched against the hold's tool and keyed content hash. `key_unavailable`
+ * when it was sealed under a key ID this copy lacks; `unreadable` when it is
+ * gone, doesn't open, or doesn't match. The dead-letter view opens it the same
+ * way (18-12).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export async function openStoredRequest(
+  holds: HoldStore,
+  holdId: string,
+  hold: ReadHold,
+): Promise<{ readonly kind: 'ok'; readonly stored: StoredRequest } | { readonly kind: 'key_unavailable' } | { readonly kind: 'unreadable' }> {
+  const found = await holds.store.get<string>(requestKeyOf(hold.key), { fresh: true });
+  if (found === undefined || typeof found.value !== 'string') return { kind: 'unreadable' };
+  const keyId = /^aes256gcm:([A-Za-z0-9_-]{1,32}):/.exec(found.value)?.[1];
+  if (keyId !== undefined && holds.requestKey().byId(keyId) === undefined) return { kind: 'key_unavailable' };
+  let stored: StoredRequest;
+  try {
+    stored = JSON.parse(Buffer.from(open(holds.requestKey(), found.value, sealAd('request', holdId, hold.record.contentHash))).toString('utf8')) as StoredRequest;
+  } catch {
+    // It doesn't open under its associated data (another hold's, or a result), or isn't a request.
+    return { kind: 'unreadable' };
+  }
+  const { record } = hold;
+  if (stored.tool !== record.tool || !matchesContentHash(holds.contentKey(), record.tool, canonicalise(stored.args), record.contentHash)) {
+    return { kind: 'unreadable' };
+  }
+  return { kind: 'ok', stored };
+}
+
+/**
  * Build the runner.
  *
  * @since v2.0 (Phase 18)
@@ -226,31 +265,6 @@ export function createRunner(opts: RunnerOptions): Runner {
   const ruleOf = (tool: string): NormalisedToolRule | undefined =>
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
   const running = new Set<Promise<unknown>>();
-
-  /** Check 2: the stored request, opened and matched against the hold's content hash. */
-  const openRequest = async (
-    holdId: string,
-    hold: ReadHold,
-  ): Promise<
-    { readonly kind: 'ok'; readonly stored: StoredRequest } | { readonly kind: 'key_unavailable' } | { readonly kind: 'unreadable' }
-  > => {
-    const found = await holds.store.get<string>(requestKeyOf(hold.key), { fresh: true });
-    if (found === undefined || typeof found.value !== 'string') return { kind: 'unreadable' };
-    const keyId = /^aes256gcm:([A-Za-z0-9_-]{1,32}):/.exec(found.value)?.[1];
-    if (keyId !== undefined && holds.requestKey().byId(keyId) === undefined) return { kind: 'key_unavailable' };
-    let stored: StoredRequest;
-    try {
-      stored = JSON.parse(Buffer.from(open(holds.requestKey(), found.value, sealAd('request', holdId, hold.record.contentHash))).toString('utf8')) as StoredRequest;
-    } catch {
-      // It doesn't open under its associated data (another hold's, or a result), or isn't a request.
-      return { kind: 'unreadable' };
-    }
-    const { record } = hold;
-    if (stored.tool !== record.tool || !matchesContentHash(holds.contentKey(), record.tool, canonicalise(stored.args), record.contentHash)) {
-      return { kind: 'unreadable' };
-    }
-    return { kind: 'ok', stored };
-  };
 
   /** Checks 4 to 7 and the start batch, inside the caller's turn. */
   const checkAndStart = async (
@@ -276,7 +290,7 @@ export function createRunner(opts: RunnerOptions): Runner {
     }
 
     const ring = holds.contentKey();
-    const executionId = `exe_${randomBytes(16).toString('base64url')}`;
+    const executionId = input.executionId ?? `exe_${randomBytes(16).toString('base64url')}`;
     const own = record.executions.map((e) => e.opKey);
     const base: StagedCall = Object.freeze({
       decisionId: input.decisionId,
@@ -366,7 +380,12 @@ export function createRunner(opts: RunnerOptions): Runner {
       outcome: 'running',
       opKey: operationKeyOf(ring, principal, executionId),
     };
-    const next: CallHoldRecord = { ...record, status: 'executing', decided: input.decided, executions: [...record.executions, execution] };
+    const next: CallHoldRecord = {
+      ...record,
+      status: 'executing',
+      ...(input.decided === undefined ? {} : { decided: input.decided }),
+      executions: [...record.executions, execution],
+    };
     const outcome = await quotas.reserveRun(staged, read.snapshot, {
       parts: {
         expect: { ...input.parts.expect, [hold.key]: hold.version },
@@ -444,15 +463,19 @@ export function createRunner(opts: RunnerOptions): Runner {
     }
     const late = settlement.kind === 'late';
     const opStatus: OperationRecord['status'] = outcome;
+    // The operation lives as long as its hold (its `keepUntil` stays null, 18-12).
     await quotas.settleOperation({
       opKey: execution.opKey,
       now,
-      // A late result settles only an operation still reserved, running or uncertain (not a released one).
-      change: (op) =>
-        late && outcome !== 'uncertain' && op.status !== 'uncertain' && op.status !== 'running' && op.status !== 'reserved'
-          ? undefined
-          : { ...op, status: opStatus, keepUntil: now + (outcome === 'uncertain' ? UNCERTAIN_RETENTION_MS : OPERATION_RETENTION_MS) },
-      usage: () => usage,
+      change: (op) => {
+        if (!late || op.status === 'reserved' || op.status === 'running' || op.status === 'uncertain') return { ...op, status: opStatus };
+        // A `sideEffects: 'none'` run that failed: a late answer changes nothing (GN-4).
+        if (op.status === 'failed') return undefined;
+        // An operator settled it first (18-12). A late success after "not done" is charged again
+        // (RD-13); anything else leaves the operation as settled and goes to evidence only.
+        return op.status === 'released' && outcome === 'completed' ? { ...op, status: 'completed' } : op;
+      },
+      usage: (before) => (late && before.status === 'released' ? (outcome === 'completed' ? 'charge' : 'keep') : usage),
       extra: () =>
         holds.executionParts({
           holdId: run.holdId,
@@ -500,7 +523,7 @@ export function createRunner(opts: RunnerOptions): Runner {
     async attempt(input) {
       const { holdId, hold } = input;
       // Check 2: the stored request.
-      const opened = await openRequest(holdId, hold);
+      const opened = await openStoredRequest(holds, holdId, hold);
       if (opened.kind === 'key_unavailable') return { kind: 'refuse', reason: 'request_key_unavailable', rule: 'approval.request_key_unavailable' };
       if (opened.kind === 'unreadable') return { kind: 'final', refusal: 'request_unreadable', rule: 'hold.request_unreadable' };
       const { stored } = opened;

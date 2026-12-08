@@ -23,9 +23,10 @@ import { createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
 import { createPlanStore } from './plans/plan-store.js';
 import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
-import { createHoldStore } from './holds/hold-store.js';
+import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
 import { createApprovalQueue } from './approvals/queue.js';
 import type { ApprovalQueue } from './approvals/queue.js';
+import type { ProofVerifier } from './approvals/dead-letter.js';
 import { createRunner } from './approvals/run.js';
 import type { RunContext } from './approvals/run.js';
 import type { CallerStatusCheck } from './approvals/caller-status.js';
@@ -241,6 +242,14 @@ export interface GateOptions {
   readonly developerApprover?: boolean | undefined;
   /** Internal: roles the rulebook allows to approve their own calls (ADR-003 §5.2 rule 4). Default none. */
   readonly selfApprovalRoles?: ReadonlySet<string> | undefined;
+  /**
+   * A `ProofVerifier` per tool name (ADR-004; 18-12): confirms an operator's
+   * proof that a dead letter's run had no effect. Without one for a tool,
+   * settling its dead letters as not done is an override.
+   */
+  readonly proofVerifiers?: Readonly<Record<string, ProofVerifier>> | undefined;
+  /** Internal: a proof verifier's timeout, default 5 s. */
+  readonly proofVerifierTimeoutMs?: number | undefined;
 }
 
 /**
@@ -302,6 +311,8 @@ export interface HoldMetrics {
   readonly expired: number;
   /** Executing holds the sweep marked uncertain: their copy died past the run's deadline (18-11). */
   readonly uncertain: number;
+  /** Dead letters whose retention ended unsettled: their request deleted, the hold a tombstone (18-12). */
+  readonly deadLetters: number;
   readonly results: number;
   readonly tombstones: number;
   /** Operation records deleted past their retention (D-18-44). */
@@ -375,7 +386,14 @@ export function createGate(opts: GateOptions): Gate {
   // Holds and the check-back are live by default (18-10).
   let fallbackRequestRing: LoadedKeyRing | undefined;
   const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
-  const holdStore = createHoldStore({ store, contentKey, requestKey, now });
+  // A dead letter keeps its request for its tool's retention (ADR-003 §5.10; 18-12).
+  const holdStore = createHoldStore({
+    store,
+    contentKey,
+    requestKey,
+    now,
+    deadLetterMs: (tool) => deadLetterRetentionMs(rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined),
+  });
   // What hold statements and signed actions name (18-11).
   const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
   // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
@@ -411,7 +429,7 @@ export function createGate(opts: GateOptions): Gate {
 
   // The hold sweep: one unref'd timer with a rulebook or a risk engine (whose holds and MCPack-named
   // operations need it too; R1-C-6), one sweep at a time (Phase 19: the journal's compaction).
-  const sweepCounts = { sweeps: 0, skipped: 0, errors: 0, expired: 0, uncertain: 0, results: 0, tombstones: 0, operations: 0, windows: 0 };
+  const sweepCounts = { sweeps: 0, skipped: 0, errors: 0, expired: 0, uncertain: 0, deadLetters: 0, results: 0, tombstones: 0, operations: 0, windows: 0 };
   let sweeping = false;
   const sweepMs = opts.holdSweepMs ?? DEFAULT_HOLD_SWEEP_MS;
   const sweepTimer =
@@ -428,6 +446,7 @@ export function createGate(opts: GateOptions): Gate {
               (report) => {
                 sweepCounts.expired += report.expired;
                 sweepCounts.uncertain += report.uncertain;
+                sweepCounts.deadLetters += report.deadLetters;
                 sweepCounts.results += report.results;
                 sweepCounts.tombstones += report.tombstones;
                 sweepCounts.operations += report.operations;
@@ -551,6 +570,11 @@ export function createGate(opts: GateOptions): Gate {
     selfApprovalRoles: opts.selfApprovalRoles,
     callerStatus: opts.callerStatus,
     callerStatusTimeoutMs: opts.callerStatusTimeoutMs,
+    // Dead letters (18-12): settlements release or commit through the quotas.
+    quotas,
+    rulebook,
+    proofVerifiers: opts.proofVerifiers,
+    proofVerifierTimeoutMs: opts.proofVerifierTimeoutMs,
   });
 
   /**

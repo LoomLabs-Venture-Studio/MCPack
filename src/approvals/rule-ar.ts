@@ -47,6 +47,9 @@
  * The attestation is checked as a request field first: base64url only and at
  * most 4 KiB, never cut (ADR-004 decision 12).
  *
+ * Rules 1 to 4 are {@link actorRules}, which dead-letter actions use too
+ * (ADR-003 §5.10, with the dead-letter roles; 18-12).
+ *
  * @since v2.0 (Phase 18)
  */
 import { PERSISTED_LIMITS } from '../contracts.js';
@@ -175,6 +178,58 @@ export type RuleArVerdict =
   | { readonly ok: 'repeat' };
 
 /**
+ * Rule AR's rules 1 to 4 for one actor: an approver deciding a hold (ADR-003
+ * §5.2), or an operator acting on a dead letter (§5.10, the same rules with
+ * the dead-letter roles in place of the approver role). Rules 1 to 3 read as
+ * `not_found`; rule 4 applies only when `self` is set (an approval, and every
+ * dead-letter action; never a denial). Evidence rules are named under
+ * `prefix` (`approval.tenant`, `dead_letter.tenant`, ...). Pure.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function actorRules(input: {
+  readonly ring: LoadedKeyRing;
+  readonly actor: Principal;
+  readonly role: string | undefined;
+  /** The roles that may act (rule 3); no inheritance. */
+  readonly roles: readonly string[];
+  /** The caller's tenant as the hold records it. */
+  readonly tenant: string | undefined;
+  readonly callerKeys: CallerKeys;
+  /** Whether rule 4 (no self-approval, no self-action) applies. */
+  readonly self: boolean;
+  readonly developerApprover: boolean;
+  readonly selfApprovalRoles: ReadonlySet<string>;
+  readonly prefix: string;
+}):
+  | { readonly ok: true; readonly role: string; readonly selfApproval: boolean }
+  | { readonly ok: false; readonly reason: 'not_found' | 'self_approval'; readonly rule: string } {
+  const { actor, role, prefix } = input;
+  // 1. A verified actor; a static one only with the developer approver.
+  if (!isUsablePrincipal(actor) || (actor.kind !== 'verified' && !input.developerApprover)) {
+    return { ok: false, reason: 'not_found', rule: `${prefix}.not_verified` };
+  }
+  // 2. The same tenant, within its namespace.
+  if (actor.tenant === undefined || input.tenant === undefined || actor.tenant !== input.tenant) {
+    return { ok: false, reason: 'not_found', rule: `${prefix}.tenant` };
+  }
+  // 3. One of the roles that may act; no inheritance.
+  if (role === undefined || !input.roles.includes(role)) return { ok: false, reason: 'not_found', rule: `${prefix}.role` };
+  // 4. No self-approval or self-action, unless the rulebook allows it for the role.
+  let selfApproval = false;
+  if (input.self) {
+    const overlap = identityOverlap(callerKeysOf(input.ring, actor), input.callerKeys);
+    if (overlap !== 'none') {
+      if (!input.selfApprovalRoles.has(role)) {
+        return { ok: false, reason: 'self_approval', rule: `${prefix}.${overlap === 'ambiguous' ? 'identity_ambiguous' : 'self_approval'}` };
+      }
+      selfApproval = true;
+    }
+  }
+  return { ok: true, role, selfApproval };
+}
+
+/**
  * Apply rule AR rules 1 to 6 to one decision. Pure.
  *
  * @since v2.0 (Phase 18)
@@ -192,31 +247,25 @@ export function ruleAR(input: {
   /** Roles the rulebook allows to approve their own calls. */
   readonly selfApprovalRoles: ReadonlySet<string>;
 }): RuleArVerdict {
-  const { approver, approverRole, hold } = input;
+  const { approver, hold } = input;
   const refuse = (reason: ApprovalRefusal, rule: string): RuleArVerdict => ({ ok: false, reason, rule });
 
-  // 1. A verified approver.
-  if (!isUsablePrincipal(approver) || (approver.kind !== 'verified' && !input.developerApprover)) {
-    return refuse('not_found', 'approval.not_verified');
-  }
-  // 2. The same tenant, within its namespace.
-  if (approver.tenant === undefined || hold.tenant === undefined || approver.tenant !== hold.tenant) {
-    return refuse('not_found', 'approval.tenant');
-  }
-  // 3. The hold's approver role; no inheritance.
-  if (approverRole === undefined || !hold.roles.includes(approverRole)) return refuse('not_found', 'approval.role');
-
-  // 4. No self-approval (a denial of one's own call is accepted).
-  let selfApproval = false;
-  if (input.decision === 'approve') {
-    const overlap = identityOverlap(callerKeysOf(input.ring, approver), hold.callerKeys);
-    if (overlap !== 'none') {
-      if (!input.selfApprovalRoles.has(approverRole)) {
-        return refuse('self_approval', overlap === 'ambiguous' ? 'approval.identity_ambiguous' : 'approval.self_approval');
-      }
-      selfApproval = true;
-    }
-  }
+  // 1 to 4: a verified approver, the same tenant, the hold's role, and no self-approval
+  // (a denial of one's own call is accepted).
+  const actor = actorRules({
+    ring: input.ring,
+    actor: approver,
+    role: input.approverRole,
+    roles: hold.roles,
+    tenant: hold.tenant,
+    callerKeys: hold.callerKeys,
+    self: input.decision === 'approve',
+    developerApprover: input.developerApprover,
+    selfApprovalRoles: input.selfApprovalRoles,
+    prefix: 'approval',
+  });
+  if (!actor.ok) return actor;
+  const { role: approverRole, selfApproval } = actor;
 
   // 6, before 5: a decided hold answers already_decided (or, to a repeat, its status) even once expired.
   const key = approverKeyOf(input.ring, approver);

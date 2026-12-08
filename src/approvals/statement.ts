@@ -27,9 +27,26 @@
  */
 import { createHash } from 'node:crypto';
 import { canonicalise } from '../canonical.js';
+import type { DelegationHop } from '../contracts.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { Limits } from '../engine/risk-engine.js';
 import type { Facts } from '../state/store.js';
+
+/**
+ * Who asked, as verified when the hold was created (ADR-004 `Requester`):
+ * the identity fields of the caller's principal, never the whole principal
+ * or a token. Raw identity; the raw-data retention setting applies. Its
+ * salted digest is the statement's `requesterDigest`.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface Requester {
+  readonly kind: 'verified' | 'static';
+  readonly issuer: string;
+  readonly subject: string;
+  readonly clientId?: string;
+  readonly delegation: readonly DelegationHop[];
+}
 
 /**
  * The approver API's resource identifier when the deployment configures none

@@ -9,7 +9,20 @@
  * - `hold-result/<d>`: the sealed result (purpose `result`), kept for the
  *   result retention period (default 24 h) after the hold is final;
  * - `hold-dedupe/<k>`: the dedupe index entry, keyed by a keyed digest of the
- *   principal key, the plan ID and the content hash.
+ *   principal key, the plan ID and the content hash;
+ * - `hold-action/<d>`: a dead letter's operator actions (18-12,
+ *   `src/approvals/dead-letter.ts`), kept apart from the hold record so the
+ *   hold's worst-case size, checked when it is created, stays as it was.
+ *
+ * **Dead letters** (ADR-003 §5.10). An uncertain hold keeps its sealed request
+ * until `deadLetterUntil` (the tool's `deadLetter.retentionDays`, default 7
+ * days from when its latest execution became uncertain). Then the sweep
+ * deletes the request and any error result kept for the operator, writes a
+ * `dead_letter` evidence record (`dead_letter.expired`), and leaves the hold
+ * `uncertain` as a tombstone that can still be settled, until the later of 24
+ * hours after that and its plan's expiry plus the margin. No event: the
+ * hold's status doesn't change. The operation records of a hold's executions
+ * are kept as long as the hold, and deleted with its tombstone.
  *
  * Every seal takes a seal number from the request key's one counter,
  * `seal-counter:<key check value>` in the {@link StateStore} (read plus
@@ -84,8 +97,28 @@ export function grantKeyOf(holdKey: string, index: number): string {
   return `hold-grant/${holdKey.slice('hold/'.length)}/${index}`;
 }
 
+/**
+ * The store key of a dead letter's operator actions (18-12): who settled or
+ * re-dispatched which execution, so a repeated action by the same operator
+ * gets the current status (ADR-003 §5.10).
+ */
+export function actionKeyOf(holdKey: string): string {
+  return `hold-action/${holdKey.slice('hold/'.length)}`;
+}
+
 /** How long a dead letter keeps its sealed request by default (ADR-003 §5.10). */
 export const DEAD_LETTER_RETENTION_MS = 7 * 24 * 3600 * 1000;
+
+/**
+ * A tool's dead-letter retention in ms: its rule's `deadLetter.retentionDays`,
+ * else {@link DEAD_LETTER_RETENTION_MS} (ADR-003 §5.10).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function deadLetterRetentionMs(rule: { readonly deadLetter?: { readonly retentionDays?: number } } | undefined): number {
+  const days = rule?.deadLetter?.retentionDays;
+  return days === undefined ? DEAD_LETTER_RETENTION_MS : days * 24 * 3600 * 1000;
+}
 
 /** The input of a content hash: the tool and its canonical arguments. */
 const contentInput = (tool: string, canonicalArgs: string): Uint8Array => utf8(`${JSON.stringify(tool)},${canonicalArgs}`);
@@ -390,6 +423,8 @@ export interface HoldStoreOptions {
   /** Seal numbers one counter reservation takes (default 4,096). */
   readonly sealBlock?: number;
   readonly sealCounter?: SealCounterOptions;
+  /** A tool's dead-letter retention in ms (the rulebook's, {@link deadLetterRetentionMs}); default 7 days. */
+  deadLetterMs?(tool: string): number;
 }
 
 /** A hold as read: its store key and version, and the record. */
@@ -463,9 +498,11 @@ export interface HoldStore {
   /**
    * Expire pending holds past their expiry; mark an `executing` hold whose
    * latest execution is past its deadline `uncertain` (the executing copy
-   * died; ADR-003 §5.4); delete results past retention and tombstones past
-   * their end; delete operation records past their retention and spent usage
-   * windows.
+   * died; ADR-003 §5.4); end a dead letter's retention (its request deleted,
+   * the hold a tombstone; ADR-003 §5.10); delete results past retention and
+   * tombstones past their end, each with its executions' operation records;
+   * delete operation records past their retention and spent usage windows.
+   * Never runs or settles anything.
    */
   sweep(): Promise<SweepReport>;
 }
@@ -484,6 +521,15 @@ export interface HoldStore {
  * request; a late result of an earlier one settles that execution alone
  * (red team RT-21).
  *
+ * **A late result after an operator settled the execution** (ADR-003 §5.4;
+ * 18-12). After `settled_done`, or a late error after `settled_not_done`, it
+ * goes to evidence only: a `completed` record marked late, the hold
+ * unchanged. A late success after `settled_not_done` contradicts the
+ * settlement: the execution becomes `completed`, and the hold too with its
+ * result stored if the execution is the latest; the evidence carries
+ * `settlement.contradicted`, and the operation is charged again in the
+ * windows it was first charged to (the runner's settlement).
+ *
  * @since v2.0 (Phase 18)
  */
 export interface ExecutionSettlement {
@@ -496,7 +542,7 @@ export interface ExecutionSettlement {
   /** A result after the execution was marked uncertain. */
   readonly late: boolean;
   readonly now: number;
-  /** Dead-letter retention for an uncertain outcome (default {@link DEAD_LETTER_RETENTION_MS}). */
+  /** Dead-letter retention for an uncertain outcome (default: the store's `deadLetterMs` for the tool, else 7 days). */
   readonly deadLetterMs?: number;
 }
 
@@ -518,6 +564,8 @@ export interface SweepReport {
   readonly expired: number;
   /** Executing holds past their latest execution's deadline, marked uncertain (the executing copy died). */
   readonly uncertain: number;
+  /** Dead letters whose retention ended unsettled: their sealed request deleted, the hold a tombstone (18-12). */
+  readonly deadLetters: number;
   readonly results: number;
   readonly tombstones: number;
   /** Operation records deleted past their retention. */
@@ -633,7 +681,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
   const evidenceFor = (
     holdId: string,
     record: CallHoldRecord,
-    phase: 'completed' | 'expired' | 'uncertain',
+    phase: 'completed' | 'expired' | 'uncertain' | 'dead_letter',
     decisionId: string,
     now: number,
     rule: string,
@@ -647,7 +695,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       principalKey: record.principalKey,
       tool: record.tool,
       argHash: record.contentHash,
-      outcome: phase === 'expired' ? 'deny' : 'allow',
+      outcome: phase === 'expired' || phase === 'dead_letter' ? 'deny' : 'allow',
       rulesFired: [rule, ...also],
       planId: record.planId,
       holdId,
@@ -680,8 +728,28 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     const { key, version, record } = hold;
     const at = record.executions.findIndex((e) => e.id === executionId);
     const execution = record.executions[at];
-    if (execution === undefined || (execution.outcome !== 'running' && execution.outcome !== 'uncertain')) return undefined;
+    if (execution === undefined) return undefined;
     const latest = at === record.executions.length - 1;
+    const evidenceId = input.late ? `${input.decisionId}.late` : input.decisionId;
+    const errorRule = input.errorClass === undefined ? [] : [`hold.${input.errorClass}`];
+    const earlier = latest ? [] : ['hold.earlier_execution'];
+    let contradicted = false;
+    if (execution.outcome === 'settled_done' || execution.outcome === 'settled_not_done') {
+      // An operator settled it first (18-12): only a late result can arrive now.
+      if (!input.late) return undefined;
+      contradicted = execution.outcome === 'settled_not_done' && outcome === 'completed';
+      if (!contradicted) {
+        // Evidence only: a completed record marked late; the execution and the hold stay as settled.
+        return {
+          expect: { [key]: version },
+          put: {},
+          evidence: [evidenceFor(holdId, record, 'completed', evidenceId, now, `hold.${outcome}`, [...errorRule, `hold.after_${execution.outcome}`, ...earlier])],
+          events: [],
+        };
+      }
+    } else if (execution.outcome !== 'running' && execution.outcome !== 'uncertain') {
+      return undefined;
+    }
     const settled: ExecutionRecord = {
       ...execution,
       outcome,
@@ -695,7 +763,8 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     if (latest) {
       if (outcome === 'uncertain') {
         // A dead letter: the sealed request stays for the operator (ADR-003 §5.10).
-        next = { ...next, status: 'uncertain', deadLetterUntil: now + (input.deadLetterMs ?? DEAD_LETTER_RETENTION_MS) };
+        const keep = input.deadLetterMs ?? opts.deadLetterMs?.(record.tool) ?? DEAD_LETTER_RETENTION_MS;
+        next = { ...next, status: 'uncertain', deadLetterUntil: now + keep };
       } else {
         next = { ...next, status: outcome, ...finalTimes(record, now, retention, margin) };
         put[requestKeyOf(key)] = null;
@@ -719,14 +788,15 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     }
     put[key] = next;
     const phase = outcome === 'uncertain' ? 'uncertain' : 'completed';
-    const evidenceId = input.late ? `${input.decisionId}.late` : input.decisionId;
     return {
       expect: { [key]: version },
       put,
       evidence: [
         evidenceFor(holdId, record, phase, evidenceId, now, `hold.${outcome}`, [
-          ...(input.errorClass === undefined ? [] : [`hold.${input.errorClass}`]),
-          ...(latest ? [] : ['hold.earlier_execution']),
+          ...errorRule,
+          // A late success after an operator settled it as not done (ADR-003 §5.4; RD-13).
+          ...(contradicted ? ['settlement.contradicted'] : []),
+          ...earlier,
         ]),
       ],
       events,
@@ -853,6 +923,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       const now = clock();
       let expired = 0;
       let uncertain = 0;
+      let deadLetters = 0;
       let results = 0;
       let tombstones = 0;
       let errors = 0;
@@ -897,11 +968,34 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           if (parts !== undefined && (await store.commit(withRecords({ expect: parts.expect, put: parts.put }, parts))).ok) uncertain += 1;
           return;
         }
+        if (record.status === 'uncertain' && record.tombstoneUntil === undefined) {
+          // A dead letter keeps its request until its retention ends; then one batch deletes the
+          // request and any error result kept for the operator, and records it. The hold stays
+          // uncertain, a tombstone that can still be settled (ADR-003 §5.10). Nothing runs.
+          if (now < (record.deadLetterUntil ?? Number.POSITIVE_INFINITY)) return;
+          const holdId = holdIdOf(key, record);
+          const next: CallHoldRecord = { ...record, tombstoneUntil: finalTimes(record, now, retention, margin).tombstoneUntil };
+          const ok = await store.commit(
+            withRecords(
+              { expect: { [key]: version }, put: { [key]: next, [requestKeyOf(key)]: null, [resultKeyOf(key)]: null } },
+              { evidence: [evidenceFor(holdId, record, 'dead_letter', `swp_${randomBytes(16).toString('base64url')}`, now, 'dead_letter.expired')] },
+            ),
+          );
+          if (ok.ok) deadLetters += 1;
+          return;
+        }
         if (record.tombstoneUntil !== undefined && now >= record.tombstoneUntil) {
-          const ok = await store.commit({
-            expect: { [key]: version },
-            put: { [key]: null, [resultKeyOf(key)]: null, [requestKeyOf(key)]: null, [grantKeyOf(key, 0)]: null },
-          });
+          // The hold goes with everything it owns: its request, result, grant, the dead-letter
+          // actions, and its executions' operation records (kept as long as the hold, 18-12).
+          const put: Record<string, unknown> = {
+            [key]: null,
+            [resultKeyOf(key)]: null,
+            [requestKeyOf(key)]: null,
+            [grantKeyOf(key, 0)]: null,
+            [actionKeyOf(key)]: null,
+          };
+          for (const execution of record.executions) put[execution.opKey] = null;
+          const ok = await store.commit({ expect: { [key]: version }, put });
           if (ok.ok) tombstones += 1;
           return;
         }
@@ -965,7 +1059,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       }
       let windows = 0;
       for (const [key, version] of spent) if (await remove(key, version)) windows += 1;
-      return { expired, uncertain, results, tombstones, operations, windows, errors };
+      return { expired, uncertain, deadLetters, results, tombstones, operations, windows, errors };
     },
   };
 }

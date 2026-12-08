@@ -76,6 +76,18 @@ export type { CallerStatusCheck } from './approvals/caller-status.js';
 export type { HoldRefusal } from './holds/hold-store.js';
 export type { HoldStatus } from './state/store.js';
 
+// Phase 18 — dead letters (18-12; ADR-004 DeadLetterView, DeadLetterAction, ProofVerifier, ExecutionRecord, Requester)
+export type {
+  DeadLetterView,
+  DeadLetterAction,
+  DeadLetterActionResponse,
+  DeadLetterRefusal,
+  ExecutionRecord,
+  ExecutionErrorClass,
+  ProofVerifier,
+} from './approvals/dead-letter.js';
+export type { Requester } from './approvals/statement.js';
+
 // Phase 18 — hold events and signed webhooks (18-14; ADR-004 decision 11, HoldEvent, HoldEventSubscriber)
 export { verifyHoldWebhook } from './events/verify.js';
 export type { HoldWebhookHeaders, HoldWebhookRejection, VerifyHoldWebhookOptions, VerifyHoldWebhookResult } from './events/verify.js';

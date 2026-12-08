@@ -466,14 +466,16 @@ describe('hold-event scope', () => {
     expect(delivery.status()).toMatchObject({ unscoped: 3, readThroughSeq: 6 });
   });
 
-  it('a dead letter also reaches the tool\'s dead-letter role: from hold.uncertain on, by the hold record as the duty reads it', async () => {
+  it('a dead letter also reaches the tool\'s dead-letter and override roles: from hold.uncertain on, by the hold record as the duty reads it', async () => {
     const h = synthetic();
     const ops = recorder('operators', { tenant: T1, roles: ['ops'] });
+    const overrides = recorder('overrides', { tenant: T1, roles: ['ops-lead'] });
     const finance = recorder('finance', { tenant: T1, roles: ['finance'] });
-    const delivery = deliver(h.store, [ops.sub, finance.sub], {
+    const delivery = deliver(h.store, [ops.sub, overrides.sub, finance.sub], {
       contentKey: h.content,
       now: h.now,
-      deadLetterRole: (tool) => (tool === 'issue_refund' ? 'ops' : undefined),
+      // The dead-letter role and the override role (18-12 review round 1).
+      deadLetterRoles: (tool) => (tool === 'issue_refund' ? ['ops', 'ops-lead'] : []),
     });
     await delivery.start();
     const deadLetter = { deadLetterUntil: T0 + 86_400_000 };
@@ -495,6 +497,7 @@ describe('hold-event scope', () => {
       ['hold_1', 'hold.uncertain'],
       ['hold_1', 'hold.completed'],
     ]);
+    expect(overrides.events()).toEqual(ops.events());
     expect(finance.events().map((e) => e.type)).toEqual(['hold.created', 'hold.decided', 'hold.uncertain', 'hold.completed', 'hold.uncertain']);
     // Events read only once the hold is already a dead letter go to the role too: it owns the hold by then.
     await h.emit({ holdId: 'hold_3' });
@@ -505,6 +508,7 @@ describe('hold-event scope', () => {
       ['hold_3', 'hold.created'],
       ['hold_3', 'hold.uncertain'],
     ]);
+    expect(overrides.events()).toEqual(ops.events());
 
     // Without a dead-letter role hook, a dead letter goes to its approver roles only.
     const h2 = synthetic();

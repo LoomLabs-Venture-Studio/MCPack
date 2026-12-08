@@ -16,7 +16,9 @@
  *   its hold record, with the filter the approver API applies (rule AR rules 2
  *   and 3): the hold's tenant, and for a call hold its approver role and
  *   `alsoApprovedBy`, for a plan hold every role in `approverRoles` (D-18-42).
- *   For a dead letter the tool's dead-letter role is added (`deadLetterRole`).
+ *   For a dead letter the roles that act on the tool's dead letters are
+ *   added (`deadLetterRoles`): its dead-letter role, and its override role
+ *   when it has one (18-12 review round 1).
  *   An event whose hold has no tenant, or whose record is gone or past its
  *   tombstone, reaches no subscriber, and no subscriber's `missed` count
  *   changes. The tenant is never copied into the outbox: outbox entries
@@ -79,8 +81,13 @@ export interface HoldEventDeliveryOptions {
   readonly contentKey: () => LoadedKeyRing;
   /** The gate clock, in milliseconds: a hold past its tombstone is out of every scope. */
   readonly now: () => number;
-  /** The dead-letter role of a tool (the rulebook's `deadLetter.role`), added to a dead letter's roles. */
-  readonly deadLetterRole?: (tool: string) => string | undefined;
+  /**
+   * The roles that act on a tool's dead letters, added to a dead letter's
+   * roles: the rulebook's `deadLetter.role`, plus `deadLetter.overrideRole`
+   * when set (`deadLetterRolesOf` in `src/approvals/dead-letter.ts`); none for
+   * a tool without `deadLetter`.
+   */
+  readonly deadLetterRoles?: (tool: string) => readonly string[];
   /** Outbox read interval. Default 1,000 ms. */
   readonly pollIntervalMs?: number;
   /** First retry delay after a failed delivery, doubled per failure up to `retryMaxMs`. Default 1,000 ms. */
@@ -429,8 +436,7 @@ export function createHoldEventDelivery(
       roles.add(record.approverRole);
       for (const role of record.alsoApprovedBy ?? []) roles.add(role);
       if (event.status === 'uncertain' || record.deadLetterUntil !== undefined) {
-        const role = options.deadLetterRole?.(record.tool);
-        if (role !== undefined) roles.add(role);
+        for (const role of options.deadLetterRoles?.(record.tool) ?? []) roles.add(role);
       }
     }
     return { tenant: record.tenant, roles };
