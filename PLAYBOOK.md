@@ -46,10 +46,17 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 ## Current Sprint (CTO Updates This Section)
 
-### Sprint 2: Phase 18 (Gate pipeline and declared plans) — NOT STARTED, needs planning
+### Sprint 2: Phase 18 (Gate pipeline and declared plans) — IN PROGRESS
 **Priority:** P0
 **Goal (ROADMAP.md):** Every `tools/call` goes through one deterministic decision pipeline; tools that need a plan run only inside an approved one; calls above the caps are held for a person and, once approved, run by the gate itself, at most once.
-**Plan:** none yet — run phase planning against `.planning/ROADMAP.md` Phase 18 success criteria.
+**Plan:** `.planning/phases/18-gate-pipeline-and-declared-plans/` (18-CONTEXT.md decisions D-18-01 to D-18-44; plans 18-01 to 18-22; rulebook draft 18-RULEBOOK-DRAFT.md). Branch `feat/18-gate-pipeline`, draft PR #3 (not for merge until 18-21 and the board).
+**Status (2026-12-07):**
+- [x] Plans 18-01 to 18-10 and 18-19 merged into the phase branch (pipeline, rulebook, keys, state store, plans, quotas, holds, latency harness and CI job).
+- [x] Independent two-reviewer audit; review round 1 fixes R1-A and R1-B merged (18-R1-review-fixes.md).
+- [ ] R1-C: held-back R1-A changes and the follow-ups both batches reported.
+- [ ] Performance plan, then the full board-method latency re-run (18-19 failed: N=1 +1.416 ms, N=32 +76 ms; budgets are never loosened without the board).
+- [ ] Approvals path: 18-11 to 18-18.
+- [ ] 18-20 real-client run (board-operated); 18-21 close-out.
 **Carried forward:**
 - 17-20 finding: clients may skip `tools/list` (cached tool lists); nothing may depend on it being called.
 - 17-20 finding: MRTR approvals are invisible to the model; MCPack's audit log, not the transcript, is the record of approvals.

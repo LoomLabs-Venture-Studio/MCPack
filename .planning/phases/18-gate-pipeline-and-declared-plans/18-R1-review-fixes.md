@@ -50,3 +50,22 @@ Files: `src/pipeline/{reserve,rolling}.ts`, `src/plans/{declare,plan-store,admis
 **Owned by later plans:** D-18-42 (multi-approver plan holds) → 18-11. A raw-scan `denied` evidence record → Phase 19.
 
 **After R1:** a performance plan (profile, then make reservations on one plan take turns inside the process instead of retrying, and remove repeated hashing and canonicalisation), then the full latency re-run (ADR-002 line 1; 18-LC-latency.md).
+
+## R1-C: integration and follow-ups (after R1-A and R1-B merged)
+
+R1-A and R1-B merged into `feat/18-gate-pipeline` (15303f0, 804fa94). Four R1-A changes were finished but held back because they need files from the other batch; the other items below are the gaps both engineers reported outside their file lists. One engineer, in order, one commit per item, each with a regression test that fails before the fix.
+
+| ID | Item | Files |
+|---|---|---|
+| R1-C-1 | Land the held-back R1-A work: R1-A-3 (`onVariant`, SP-4), R1-A-4 (anchored `capture`, fixtures and the `send_email` example in 18-RULEBOOK-DRAFT.md), R1-A-7 rolling-cap half (QU-2 expects the generic refusal), R1-A-11 `nonAscii` fact. Patches in the local handover folder `r1a-pending/` | `src/rulebook/{target,types,validate}.ts`, `src/pipeline/stages.ts`, `src/holds/admit.ts`, tests |
+| R1-C-2 | R1-B-8 end to end: validation leaves `aboveCapPerDay` unset when a table omits it; `NormalisedPlanCaps.aboveCapPerDay` optional | `src/rulebook/{validate,types}.ts` |
+| R1-C-3 | R1-B-3 for wrap mode: `MCPackHandlerContext.idempotencyKey?` (public, additive); the wrap backend forwards it as `_meta['mcpack/idempotency-key']`; the gate's local type goes | `src/types.ts`, `src/backend.ts`, `src/gate.ts` |
+| R1-C-4 | R1-B-6 for call holds: `CallHoldRecord` keeps keyed digests, never the raw `budgetKey`/`userKey`; the check-back compares digests | `src/holds/{admit,check-back}.ts` |
+| R1-C-5 | R1-B-14 for holds: the hold record keeps the request key's check value with `sealKeyId`; a carried seal needs both to match | `src/holds/{admit,hold-store}.ts` |
+| R1-C-6 | The sweep also runs when a `riskEngine` is configured without a rulebook (engine holds and MCPack-named operations exist then too); `holdMetrics()` reports `operations` and `windows` | `src/gate.ts` |
+| R1-C-7 | R1-A-14 hand-off: the gate passes its clock to `createPipeline` (`config.now`) | `src/gate.ts` |
+| R1-C-8 | End to end: a call over a cap-derived plan limit gets the generic refusal through the real gate; `PlanStoreCheck` goes (now `PlanCheck` carries `generic`) | `src/plans/plan-store.ts`, tests |
+| R1-C-9 | Validation warning: a measured `needsPlan` tool whose cap has no `measure` is always held | `src/rulebook/validate.ts` |
+| R1-C-10 | Every `each` array stage 5 accepts must fit its operation record at stage 9: today more than about 80 targets with an `approvalThreshold` is refused at stage 9 (`quota.store_refused`, record over 16 KiB). Store the window charges compactly (grouped by window, each key once), and set `MAX_TARGET_ELEMENTS` to the largest value that fits the worst-case tool (keep it at 128 or more if possible). A test at the cap proves it | `src/pipeline/reserve.ts`, `src/rulebook/target.ts` |
+
+**Owned by later plans:** `requestState` callers pass the gate clock → 18-17.
