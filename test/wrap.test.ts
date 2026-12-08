@@ -135,10 +135,10 @@ async function expectDisconnected(server: Server | McpServer): Promise<void> {
 // ─── Tests ─────────────────────────────────────────────────────────────────────
 
 describe('mcpack() wrap mode', () => {
-  it('returns the serving surface { handle, serveStdio, createHttpListener }, as build mode does', async () => {
+  it('returns the serving surface { handle, serveStdio, createHttpListener, createApproverListener }, as build mode does', async () => {
     const surface = await wrap(createMockServer());
 
-    expect(Object.keys(surface).sort()).toEqual(['createHttpListener', 'handle', 'serveStdio']);
+    expect(Object.keys(surface).sort()).toEqual(['createApproverListener', 'createHttpListener', 'handle', 'serveStdio']);
     expect(typeof surface.handle.destroy).toBe('function');
     expect(typeof surface.handle.stats).toBe('function');
     expect(typeof surface.handle.getAnalytics).toBe('function');
@@ -324,8 +324,8 @@ describe('mcpack() refuses role/tool name collisions', () => {
 
 describe('W6-L1: mcpack() refuses an unknown top-level config key', () => {
   const WRAP_ACCEPTS =
-    '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "keys", "rulebook", "riskEngine", "index", "session", ' +
-    '"embeddings", "tools"';
+    '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "keys", "rulebook", "riskEngine", "callerStatus", ' +
+    '"proofVerifiers", "developerApprover", "index", "session", "embeddings", "tools"';
 
   it.each([
     ['rolez', { allowAll: true, rolez: { admin: '*' } }],

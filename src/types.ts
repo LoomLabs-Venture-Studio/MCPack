@@ -1,7 +1,10 @@
 import type { Server as HttpServer } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
 import type { GateMode, Principal, RoleMapping } from './contracts.js';
-import type { IdentityConfig } from './identity/config.js';
+import type { CallerStatusCheck } from './approvals/caller-status.js';
+import type { ProofVerifier } from './approvals/dead-letter.js';
+import type { ApprovalQueue } from './approvals/queue.js';
+import type { IdentityConfig, StaticPrincipalConfig } from './identity/config.js';
 import type { DeploymentKeysConfig, KeyProvider } from './keys/provider.js';
 import type { RoleMappingRule } from './identity/role-mapping.js';
 import type { Rulebook } from './rulebook/types.js';
@@ -96,6 +99,38 @@ export interface MCPackConfig {
    * @since v2.0 (Phase 18)
    */
   riskEngine?: RiskEngine;
+  /**
+   * The caller-status hook (ADR-004 `CallerStatusCheck`): asked before an
+   * approved hold runs, with the caller's principal as verified when the call
+   * was held, the tool and the caller's role. `false` refuses the run for good
+   * (`caller_inactive`); a throw or no answer within 5 s refuses that decision
+   * (`caller_check_unavailable`) and leaves the hold pending. Without it, a
+   * held call runs on approval without asking.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  callerStatus?: CallerStatusCheck;
+  /**
+   * A `ProofVerifier` per tool: confirms an operator's proof that a dead
+   * letter's run had no effect upstream. Each named tool must have a rulebook
+   * entry with `deadLetter`. Without one for a tool, settling its dead letters
+   * as not done is an override (the tool's override role, with a reason).
+   *
+   * @since v2.0 (Phase 18)
+   */
+  proofVerifiers?: Readonly<Record<string, ProofVerifier>>;
+  /**
+   * The developer approver (local development only): a static approver
+   * principal whose bearer token is read from `tokenFile` when the approver
+   * listener starts. Accepted only by the approver listener, which is always
+   * local (a Unix socket, or opt-in loopback TCP); refused at startup for a
+   * deployment that serves HTTP (`identity.resources.mcp` set). Its approvals
+   * are recorded with `approverKind: 'static'`. Any process running as the
+   * same OS user can read the token file.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  developerApprover?: DeveloperApproverConfig;
   index?: IndexConfig;
   session?: SessionConfig;
   /**
@@ -115,6 +150,23 @@ export interface MCPackConfig {
       keywordWeight: number;
     };
   };
+}
+
+/**
+ * The developer approver (ADR-004 decision 10; D-18-21).
+ *
+ * - `principal`: the static approver's identity. Its `role` is the approver
+ *   role it decides with and must be one of `roles`; its `tenant` must be the
+ *   callers' for it to see their holds.
+ * - `tokenFile`: a file holding one bearer token of 43 to 512 base64url
+ *   characters (256 bits or more); a regular file, not a symlink, owned by
+ *   the process user, mode 600 or stricter.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface DeveloperApproverConfig {
+  principal: StaticPrincipalConfig;
+  tokenFile: string;
 }
 
 /**
@@ -325,17 +377,29 @@ export interface MCPackHandle {
    * @since v1.1 (Phase 9)
    */
   getAnalytics(options?: AnalyticsOptions): AnalyticsSnapshot;
+  /**
+   * The in-process approval contract (ADR-004 `ApprovalQueue`, decision 6):
+   * list, read and decide holds, and list, read and act on dead letters, as a
+   * verified approver or operator. Like `getAnalytics`, it is reachable only
+   * from host-process code holding the handle, never over MCP; the approver
+   * API (`createApproverListener`) is a thin HTTP adapter over it.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly approvals: ApprovalQueue;
 }
 
 /**
  * What createMCPackServer() and mcpack() return: the lifecycle handle and the
- * two ways to serve. There is no single SDK server any more; each stdio
+ * ways to serve. There is no single SDK server any more; each stdio
  * connection and each HTTP request gets its own, built from the same engine.
  *
  * - `serveStdio(opts?)`: serve one stdio connection (default: the process's
  *   stdin and stdout) as the static principal.
  * - `createHttpListener(opts?)`: an HTTP listener whose callers present
  *   verified bearer tokens; created, not listening.
+ * - `createApproverListener(opts?)`: the approver API's own listener (v2.0,
+ *   Phase 18), listening once it resolves.
  *
  * @since v2.0 (Phase 17); v1.1's `server` is removed
  */
@@ -343,6 +407,15 @@ export interface MCPackServer {
   readonly handle: MCPackHandle;
   serveStdio(opts?: StdioServeOptions): Promise<{ close(): Promise<void> }>;
   createHttpListener(opts?: HttpListenerOptions): Promise<MCPackHttpListener>;
+  /**
+   * Start the approver API (ADR-004 decision 10): a Unix socket by default,
+   * or loopback TCP; POSIX only. Approvers present bearer tokens for
+   * `identity.resources.approver`, verified by `identity.verifier`, or the
+   * developer approver's token. Refused without either.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  createApproverListener(opts?: ApproverListenerOptions): Promise<MCPackApproverListener>;
 }
 
 // ─── Public Analytics Types (Phase 9 — additive) ──────────────────────────
@@ -475,6 +548,46 @@ export interface MCPackHttpListener {
   /** The OAuth Protected Resource Metadata URL (RFC 9728) named in the 401 challenge. */
   readonly resourceMetadataUrl: string;
   /** Stop listening, drop open connections and close the endpoint. */
+  close(): Promise<void>;
+}
+
+/**
+ * Options for `createApproverListener`.
+ *
+ * - `socketPath`: an absolute path for the Unix socket (default
+ *   `<os tmpdir>/mcpack-<uid>/approver.sock`). Its directory is created with
+ *   mode 0700 when missing; an existing one must be this user's with mode
+ *   0700. A leftover socket there is removed only when a connection to it
+ *   fails.
+ * - `tcp`: listen on loopback TCP instead (`host` 127.0.0.1 by default, `::1`
+ *   or `localhost`; `port` 0 by default, any free port). Any other host is
+ *   refused: put a TLS-terminating proxy in front of a loopback listener.
+ * - `allowedHosts`, `allowedOrigins` (TCP only): hostnames accepted in `Host`
+ *   and `Origin` (default: the loopback names).
+ * - `maxBodyBytes`: per-request body limit (default 64 KiB).
+ * - `requestTimeoutMs`, `headersTimeoutMs`: default 30,000 and 15,000 ms.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ApproverListenerOptions {
+  socketPath?: string;
+  tcp?: { host?: string; port?: number };
+  allowedHosts?: readonly string[];
+  allowedOrigins?: readonly string[];
+  maxBodyBytes?: number;
+  requestTimeoutMs?: number;
+  headersTimeoutMs?: number;
+}
+
+/**
+ * The approver API's listener, listening: where, and how to stop it.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface MCPackApproverListener {
+  /** The socket path, or the loopback address and port it is bound to. */
+  readonly address: { readonly socketPath: string } | { readonly host: string; readonly port: number };
+  /** Stop listening and drop open connections; the socket file is removed. */
   close(): Promise<void>;
 }
 
