@@ -195,7 +195,7 @@ function displayed(view: HoldView): string {
 }
 
 /** Raw invisible characters: BiDi override, C1 NEL, zero-width space. */
-const RAW_INVISIBLE = /[‮\u0085​]/u;
+const RAW_INVISIBLE = /[\u202e\u0085\u200b]/u;
 
 // ─── VW-1 ─────────────────────────────────────────────────────────────────────
 
@@ -213,7 +213,7 @@ describe('VW-1: the target in full and distinguishable; invisible characters mad
   it('VW-1: two targets that differ only by an invisible character are shown in full and distinguishably', async () => {
     const f = fixture();
     const plain = await f.held('transfer', { account: 'acct-42', amount: 5_000 });
-    const spoof = await f.held('transfer', { account: 'acct-4​2', amount: 5_000 });
+    const spoof = await f.held('transfer', { account: 'acct-4\u200b2', amount: 5_000 });
     const a = (await f.view(BOB, plain))!;
     const b = (await f.view(BOB, spoof))!;
     expect(a.statement!.facts.target).toBe('acct-42');
@@ -225,10 +225,10 @@ describe('VW-1: the target in full and distinguishable; invisible characters mad
 
   it('VW-1: BiDi and C1 characters in the arguments, the goal, the plan\'s targets, the requester and the facts appear as escapes in every display field', async () => {
     const f = fixture();
-    const caller = person('person-a', { subject: 'person-a', delegation: Object.freeze([{ subject: 'agent‮-1', issuer: ISS }]) });
-    const account = 'acct-‮99\u0085';
-    const holdId = await f.held('transfer', { account, amount: 250_000, memo: 'see ‮attached\u0085' }, caller, {
-      goal: 'refund $5 ‮only',
+    const caller = person('person-a', { subject: 'person-a', delegation: Object.freeze([{ subject: 'agent\u202e-1', issuer: ISS }]) });
+    const account = 'acct-\u202e99\u0085';
+    const holdId = await f.held('transfer', { account, amount: 250_000, memo: 'see \u202eattached\u0085' }, caller, {
+      goal: 'refund $5 \u202eonly',
       targets: { transfer: [account] },
     });
     const view = (await f.view(BOB, holdId))!;
@@ -242,7 +242,7 @@ describe('VW-1: the target in full and distinguishable; invisible characters mad
     expect(view.requestDisplay).toContain('acct-\\u{202e}99\\u{85}');
     expect(displayed(view)).not.toMatch(RAW_INVISIBLE);
     // The exact request stays exact, for recomputing requestDigest.
-    expect(view.request).toEqual({ tool: 'transfer', args: { account, amount: 250_000, memo: 'see ‮attached\u0085' } });
+    expect(view.request).toEqual({ tool: 'transfer', args: { account, amount: 250_000, memo: 'see \u202eattached\u0085' } });
     expect(jsonDigest({ salt: view.requestSalt, request: view.request })).toBe(view.statement!.requestDigest);
   });
 
@@ -476,7 +476,7 @@ describe('the statement an approver sees is the one rule AR checks', () => {
 
   it('a plan hold: the plan scope it grants, every required role, the requester, no request; the goal as the agent\'s', async () => {
     const f = fixture();
-    const reply = await f.plan(ALICE, ['transfer'], { goal: 'refund ‮batch', limits: { transfer: { max_calls: 25 } } });
+    const reply = await f.plan(ALICE, ['transfer'], { goal: 'refund \u202ebatch', limits: { transfer: { max_calls: 25 } } });
     expect(reply.status).toBe('held');
     const holdId = reply.hold_id as string;
     // A plan hold for a tool with its own approver role goes to that role (D-18-33).
