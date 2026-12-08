@@ -1,4 +1,3 @@
-import { canonicalise } from '../src/canonical.js';
 import { describe, it, expect, afterEach } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { MCPackEngine } from '../src/core.js';
@@ -347,7 +346,7 @@ async function runProperty(opts: { seed: number; cases: number; allowAll: boolea
 
     // The decision is right, not just the same: the oracle above, not the gate, says what runs.
     // A prototype key at any depth is refused with the generic refusal (D-18-37); every
-    // other visible call reaches its handler with the canonical arguments.
+    // other visible call reaches its handler with the arguments as sent, keys in the order sent (P1-5).
     // A top-level "__proto__" is dropped on both paths, as the SDK drops it from a direct call.
     const delivered = Object.fromEntries(Object.entries(args).filter(([key]) => key !== '__proto__'));
     const refused = category === 'visible' && hasForbiddenKey(delivered);
@@ -359,7 +358,7 @@ async function runProperty(opts: { seed: number; cases: number; allowAll: boolea
         ? unknownTool(name)
         : refused
           ? GENERIC_REFUSED
-          : { content: [{ type: 'text', text: `ran ${name}: ${canonicalise(delivered)}` }] };
+          : { content: [{ type: 'text', text: `ran ${name}: ${JSON.stringify(delivered)}` }] };
     expect(normalised(results.direct), label).toEqual(expected);
     expect(normalised(results.viaCallToolWire), label).toBe(normalised(results.directWire));
     expect(normalised(results.viaCallTool), label).toEqual(normalised(results.direct));

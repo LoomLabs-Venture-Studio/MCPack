@@ -22,7 +22,9 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { ToolDefinition } from '../src/types.js';
 import { mcpack } from '../src/wrap.js';
-import { quotaFixture } from './support/counting-upstream.js';
+import { quotaFixture, testRing } from './support/counting-upstream.js';
+import { createQuotas } from '../src/pipeline/reserve.js';
+import { createMemoryStateStore } from '../src/state/memory-store.js';
 import type { QuotaFixture } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
 
@@ -286,6 +288,78 @@ describe('D-18-37: argument checks for a tool without a rulebook entry', () => {
     const withHook = build({ hooks: { checkBack } });
     expect(textOf(await withHook.call('free', { hold_id: 'h' }))).toBe('status');
     expect(checkBack).toHaveBeenCalledWith(expect.objectContaining({ tool: 'free', holdId: 'h', role: 'owner' }));
+  });
+});
+
+// ─── P1-5: a tool without a rule that needs nothing but its dispatch ──────────────
+
+describe('P1-5: a tool without a rulebook entry, no engine and no operation ID goes straight to dispatch', () => {
+  const spies = () => ({
+    usage: vi.fn(async () => ({ ok: true as const, view: {}, snapshot: undefined, capsHaveRoom: true })),
+    reserve: vi.fn(() => true as const),
+    reconcile: vi.fn(async () => undefined),
+  });
+
+  it('one copy of the arguments as sent, keys in the order sent; canonical args still made; no hook runs', async () => {
+    const hooks = spies();
+    const { call, dispatched } = build({ rulebook: false, hooks });
+    const sent = { q: 'a', extra: { z: [1, { y: -0, x: 2 }], a: null }, plan_handle: 'pln_x' };
+    expect(await call('free', sent)).toMatchObject({ stage: 9, outcome: 'allow', rulesFired: [] });
+    const staged = dispatched[0]!;
+    expect(staged.argsAsSent).toBe(true);
+    expect(JSON.stringify(staged.args)).toBe('{"q":"a","extra":{"z":[1,{"y":0,"x":2}],"a":null}}');
+    expect(staged.canonicalArgs).toBe('{"extra":{"a":null,"z":[1,{"x":2,"y":0}]},"q":"a"}');
+    expect(Object.isFrozen(staged.args)).toBe(false);
+    expect(Object.getPrototypeOf(staged.args)).toBe(Object.prototype);
+    expect(staged.args.extra).not.toBe(sent.extra);
+    expect(staged).toMatchObject({ measure: 1, plan: undefined, operationId: staged.decisionId });
+    expect(hooks.usage).not.toHaveBeenCalled();
+    expect(hooks.reserve).not.toHaveBeenCalled();
+    expect(hooks.reconcile).not.toHaveBeenCalled();
+    // The always-on checks still refuse at stage 5, and nothing is dispatched.
+    expect(await call('free', { q: { constructor: 1 } })).toMatchObject({ stage: 5, rulesFired: ['args.forbidden_key'] });
+    expect(await call('free', { q: [Number.NaN] })).toMatchObject({ stage: 5, rulesFired: ['args.not_finite'] });
+    expect(dispatched).toHaveLength(1);
+  });
+
+  it('with an operation ID or an engine, the hooks and the engine see the frozen canonical arguments, as before', async () => {
+    const hooks = spies();
+    const seen: unknown[] = [];
+    const engine: RiskEngine = {
+      name: 'e', version: '1',
+      evaluateCall: (ctx) => {
+        seen.push([Object.keys(ctx.args), Object.isFrozen(ctx.args), ctx.canonicalArgs]);
+        return { outcome: 'allow', decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'e', version: '1' }, scores: {}, rulesFired: [] };
+      },
+    };
+    const withEngine = build({ rulebook: false, engine, hooks });
+    expect(await withEngine.call('free', { q: 'a', b: 1 })).toMatchObject({ stage: 9 });
+    expect(seen).toEqual([[['b', 'q'], true, '{"b":1,"q":"a"}']]);
+    expect(withEngine.dispatched[0]!.argsAsSent).toBeUndefined();
+    expect(Object.keys(withEngine.dispatched[0]!.args)).toEqual(['b', 'q']);
+    expect(hooks.reserve).toHaveBeenCalledTimes(1);
+
+    // An operation ID: canonical arguments for the operation record, whatever the key order.
+    const store = createMemoryStateStore();
+    const ring = testRing();
+    const quotas = createQuotas({ store, contentKey: () => ring, rulebook: undefined, policyHash: NO_RULEBOOK_POLICY_HASH });
+    const ran: StagedCall[] = [];
+    const run = createPipeline({
+      schemas: new Map([['free', {}]]), isVisible: () => true, hooks: quotas.hooks,
+      dispatch: async (c) => (ran.push(c), { content: [{ type: 'text', text: `ran ${c.canonicalArgs}` }] }),
+    });
+    const input = { principal: PRINCIPAL, role: 'owner', tool: 'free', now: Date.now(), signal: new AbortController().signal, operationId: 'op-p15' };
+    const first = await run({ ...input, decisionId: 'dec_p15first00000000000', args: { b: 1, a: 2 } });
+    expect(first).toMatchObject({ stage: 9, outcome: 'allow' });
+    expect(ran[0]!.argsAsSent).toBeUndefined();
+    expect(ran[0]!.canonicalArgs).toBe('{"a":2,"b":1}');
+    // The same operation with its keys in another order is the same call: the recorded outcome.
+    const again = await run({ ...input, decisionId: 'dec_p15again00000000000', args: { a: 2, b: 1 } });
+    expect(again.rulesFired).toEqual(['quota.reconciled']);
+    expect(ran).toHaveLength(1);
+    const records: string[] = [];
+    for await (const [key] of store.scan('evidence/')) records.push(key);
+    expect(records).toEqual(['evidence/dec_p15first00000000000/authorized', 'evidence/dec_p15first00000000000/completed']);
   });
 });
 

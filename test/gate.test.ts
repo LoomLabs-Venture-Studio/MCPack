@@ -8,6 +8,7 @@ import {
   CALL_TOOL_DEFINITION,
   assertNoReservedToolNames,
   createGate,
+  OPERATION_META_KEY,
   toSdkTools,
 } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
@@ -443,12 +444,20 @@ describe('gate: what a handler receives', () => {
     expect(({} as { polluted?: unknown; deep?: unknown }).polluted).toBeUndefined();
   });
 
-  it('handler-context: a tool without a rulebook entry keeps extra keys unless its schema is closed, and gets null-prototype canonical arguments (D-18-37)', async () => {
+  it('handler-context: a tool without a rulebook entry keeps extra keys unless its schema is closed, and gets its own copy of the arguments as sent (D-18-37, P1-5)', async () => {
     const { gate, recorded } = makeGate();
-    await gate.callTool(BOB, 'list_payments', { zeta: 1, alpha: { b: 2, a: 1 } }, signal());
+    const sent = { zeta: 1, alpha: { b: 2, a: 1 }, z: -0, plan_handle: 'pln_x' };
+    await gate.callTool(BOB, 'list_payments', sent, signal());
     expect(recorded).toHaveLength(1);
-    expect(JSON.stringify(recorded[0]!.args)).toBe('{"alpha":{"a":1,"b":2},"zeta":1}');
+    // Keys in the order sent (P1-5); values as the canonical form gives them (-0 is 0); reserved names stripped.
+    expect(JSON.stringify(recorded[0]!.args)).toBe('{"zeta":1,"alpha":{"b":2,"a":1},"z":0}');
+    expect(Object.is(recorded[0]!.args.z, 0)).toBe(true);
     expect(recorded[0]!.args).not.toHaveProperty('plan_handle');
+    // Plain objects, as a parse of the canonical form made them: a copy, never the caller's object.
+    expect(Object.getPrototypeOf(recorded[0]!.args)).toBe(Object.prototype);
+    expect(Object.getPrototypeOf(recorded[0]!.args.alpha)).toBe(Object.prototype);
+    expect(Object.isFrozen(recorded[0]!.args)).toBe(false);
+    expect(recorded[0]!.args.alpha).not.toBe(sent.alpha);
   });
 
   it('handler-context: no arguments become {}', async () => {
@@ -784,8 +793,9 @@ describe('review round 1 (R1-C)', () => {
     expect(config.now!()).toBe(wall);
     wall += 5_000;
     expect(config.now!()).toBe(wall);
-    // A call reads that clock, never the wall clock of the process.
-    await gate.callTool(BOB, 'list_payments', {}, signal());
+    // A call reads that clock, never the wall clock of the process. (An operation ID makes this
+    // call reach the reservation hook; a call that needs nothing but dispatch never does, P1-5.)
+    await gate.callTool(BOB, 'list_payments', {}, signal(), { meta: { [OPERATION_META_KEY]: 'op-clock' } });
     expect(seen).toEqual([wall]);
     gate.destroy();
   });

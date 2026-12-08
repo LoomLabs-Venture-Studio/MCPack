@@ -179,6 +179,15 @@ export interface StagedCall {
   readonly usage?: UsageView | undefined;
   /** This call's memo (P1-3): the same one for every stage and attempt. Internal. */
   readonly memo?: CallMemo | undefined;
+  /**
+   * P1-5: `args` is the one copy of the arguments as sent (keys in the order
+   * sent, not frozen, held by nothing else), and dispatch hands it to the tool
+   * as is. Set only on a call of a tool without a rulebook entry that no
+   * engine reads and no operation records, which goes straight to dispatch;
+   * on every other call `args` is the frozen canonical copy and dispatch
+   * gives the tool a fresh parse of `canonicalArgs`. Internal.
+   */
+  readonly argsAsSent?: true | undefined;
 }
 
 /**
@@ -517,10 +526,22 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     if (!isRecord(raw) || !isPlainPrototype(raw)) return refuse(5, ['args.not_object']);
     const handle = ownValue(raw, 'plan_handle');
     const schema = schemas.get(tool) ?? {};
+    // P1-5: a tool without a rulebook entry that no engine reads and no operation records needs
+    // nothing but its dispatch: one copy of the arguments as sent goes to the tool, with no
+    // canonical round trip and no hook.
+    if (rule === undefined && engines.length === 0 && input.operationId === undefined) {
+      const sent = parseSent(schema, raw, true);
+      if (!sent.ok) return refuse(5, [`args.${sent.reason}`]);
+      const staged: StagedCall = Object.freeze({
+        decisionId, principal, role, tool, args: sent.args, canonicalArgs: canonicalise(sent.args), argsAsSent: true,
+        measure: 1, plan: undefined, now, operationId: decisionId,
+      });
+      return { stage: 9, outcome: 'allow', rulesFired: [], result: await config.dispatch(staged, input.signal) };
+    }
     // D-18-37: full strict parsing for a tool with a rulebook entry; the
     // always-on checks only (prototype keys, own-property lookup, unknown keys
     // only where the schema says additionalProperties: false) otherwise.
-    const parsed = rule === undefined ? parseLoose(schema, stripReserved(raw)) : parseStrict(schema, stripReserved(raw));
+    const parsed = rule === undefined ? parseSent(schema, raw, false) : parseStrict(schema, stripReserved(raw));
     if (!parsed.ok) return refuse(5, [`args.${parsed.reason}`]);
     // D-18-38: a target sent in another spelling than its canonical form is refused, or forwarded canonical.
     const variant = rule?.target === undefined ? { ok: true as const, args: parsed.args } : forwardTarget(rule.target, parsed.args);
@@ -729,32 +750,50 @@ class LooseRefusal {
  * @since v2.0 (Phase 18)
  */
 export function parseLoose(schema: StrictSchema, raw: unknown): StrictResult {
+  return loose(schema, raw, false, undefined);
+}
+
+/**
+ * {@link parseLoose} over the arguments as sent, the reserved names left out
+ * at the top level, in one copy (P1-5). `forTool`: the copy goes to the tool
+ * as is, so it is built as `JSON.parse` builds the canonical form's copy:
+ * plain objects, and -0 as 0; only its keys keep the order sent. Otherwise
+ * null-prototype objects, as {@link parseLoose} makes.
+ */
+function parseSent(schema: StrictSchema, raw: Record<string, unknown>, forTool: boolean): StrictResult {
+  return loose(schema, raw, forTool, RESERVED_ARGUMENTS);
+}
+
+function loose(schema: StrictSchema, raw: unknown, forTool: boolean, skip: readonly string[] | undefined): StrictResult {
   try {
-    return { ok: true, args: looseValue(schema as LooseSchema, raw, 1) as Record<string, unknown> };
+    return { ok: true, args: looseValue(schema as LooseSchema, raw, 1, forTool, skip) as Record<string, unknown> };
   } catch (error) {
     if (error instanceof LooseRefusal) return { ok: false, reason: error.reason };
     throw error;
   }
 }
 
-function looseValue(schema: LooseSchema, value: unknown, depth: number): unknown {
+function looseValue(schema: LooseSchema, value: unknown, depth: number, forTool: boolean, skip?: readonly string[]): unknown {
   if (depth > MAX_DEPTH) throw new LooseRefusal('too_deep');
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new LooseRefusal('not_finite');
-    return value;
+    // The canonical form writes -0 as 0; the tool's copy says the same.
+    return forTool && value === 0 ? 0 : value;
   }
-  if (Array.isArray(value)) return value.map((item) => looseValue((schema.items ?? {}) as LooseSchema, item, depth + 1));
+  if (Array.isArray(value)) return value.map((item) => looseValue((schema.items ?? {}) as LooseSchema, item, depth + 1, forTool));
   if (typeof value !== 'object') throw new LooseRefusal('wrong_type');
   if (!isPlainPrototype(value)) throw new LooseRefusal('wrong_type');
   const properties = schema.properties;
   const closed = schema.additionalProperties === false;
-  const out = Object.create(null) as Record<string, unknown>;
+  // A forbidden key never reaches the copy, so a plain object takes no `__proto__` assignment.
+  const out = (forTool ? {} : Object.create(null)) as Record<string, unknown>;
   for (const key of Object.keys(value)) {
+    if (skip?.includes(key) === true) continue;
     if (FORBIDDEN_KEYS.has(key)) throw new LooseRefusal('forbidden_key');
     const known = properties !== undefined && Object.hasOwn(properties, key);
     if (!known && closed) throw new LooseRefusal('unknown_key');
-    out[key] = looseValue((known ? properties[key]! : {}) as LooseSchema, (value as Record<string, unknown>)[key], depth + 1);
+    out[key] = looseValue((known ? properties[key]! : {}) as LooseSchema, (value as Record<string, unknown>)[key], depth + 1, forTool);
   }
   return out;
 }
