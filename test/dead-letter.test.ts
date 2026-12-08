@@ -25,7 +25,7 @@ import { memorySealCounterStore, open, seal, SealCounter, sealAd } from '../src/
 import { createGate } from '../src/gate.js';
 import type { Gate, GateOptions } from '../src/gate.js';
 import type { CallerStatusCheck } from '../src/approvals/caller-status.js';
-import { askProofVerifier, DEAD_LETTER_PAGE, DEAD_LETTER_PAGE_MAX, PROOF_VERIFIER_TIMEOUT_MS } from '../src/approvals/dead-letter.js';
+import { askProofVerifier, DEAD_LETTER_PAGE, DEAD_LETTER_PAGE_MAX, deadLetterRolesOf, PROOF_VERIFIER_TIMEOUT_MS } from '../src/approvals/dead-letter.js';
 import type { DeadLetterAction, DeadLetterView, ProofVerifier } from '../src/approvals/dead-letter.js';
 import { approverKeyOf } from '../src/approvals/rule-ar.js';
 import { actionDigestOf, jsonDigest, signedAction, statementDigestOf } from '../src/approvals/statement.js';
@@ -580,6 +580,15 @@ describe('the dead-letter view', () => {
     await f.memory.commit({ expect: { [key]: found.version }, put: { [key]: { ...record, tombstoneUntil: f.now() } } });
     expect(await f.view(OPERATOR, ids[1]!)).toBeUndefined();
     expect((await f.gate.approvals.deadLetters(OPERATOR)).items.map((v) => v.holdId)).toEqual([ids[2]]);
+  });
+
+  it('deadLetterRolesOf: the dead-letter role, plus the override role when set; none for a tool without deadLetter, an unknown tool, or no rulebook', () => {
+    const f = fixture();
+    expect(deadLetterRolesOf(f.rulebook, 'issue_refund')).toEqual(['ops', 'ops-lead']);
+    expect(deadLetterRolesOf(f.rulebook, 'send_batch')).toEqual(['ops']);
+    expect(deadLetterRolesOf(f.rulebook, 'purge_cache')).toEqual([]);
+    expect(deadLetterRolesOf(f.rulebook, 'toString')).toEqual([]);
+    expect(deadLetterRolesOf(undefined, 'issue_refund')).toEqual([]);
   });
 
   it('the view omits the statement when the plan it names is gone, and the request when it no longer opens or matches', async () => {

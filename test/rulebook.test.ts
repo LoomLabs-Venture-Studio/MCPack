@@ -292,6 +292,15 @@ describe('rulebook: loading and normalising', () => {
     expect(load(rb, { roles }).rb.tools.deploy_service!.deadLetter).toEqual({ role: 'sre', overrideRole: 'release-manager', retentionDays: 7 });
   });
 
+  it('RB-7: an override role that is the tool\'s own dead-letter role is refused, naming the tool path (ADR-003 decision 15: a dedicated override role); a distinct one loads', () => {
+    refuses(
+      (rb) => (rb.tools.deploy_service.deadLetter.overrideRole = 'sre'),
+      'config.rulebook.tools["deploy_service"].deadLetter.overrideRole is "sre", the same role as deadLetter.role',
+      'dedicated role (ADR-003 decision 15)',
+    );
+    expect(load(clone()).rb.tools.deploy_service!.deadLetter).toEqual({ role: 'sre', overrideRole: 'release-manager' });
+  });
+
   const RULES: Array<[string, (rb: Loose) => void, string]> = [
     ['1 unknown key', (rb) => (rb.tools.push.color = 'red'), 'unknown key "color"'],
     ['1 version', (rb) => (rb.version = '1'), 'version must be 1'],
