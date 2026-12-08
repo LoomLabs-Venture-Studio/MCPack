@@ -15,7 +15,11 @@ Branch `feature/18-16-mcpack-approve`, from `feat/18-gate-pipeline` at 92256c6 (
 | f7963e2 | `feat(18-16): mcpack-approve, the developer command-line approver` |
 | 7d662f9 | `test(18-16): mcpack-approve (AP-12, CLI-1 to CLI-4)` |
 | e018f9a | `docs(18-16): mcpack-approve in the approvals page` |
-| (this) | `docs(18-16): summary` |
+| 7e34582 | `docs(18-16): summary` |
+| 5a45a26 | `feat(18-16): verified approver tokens in mcpack-approve` (review round 1) |
+| 909e2a6 | `test(18-16): verified approver tokens, malformed bearers, the token-file cap` (review round 1) |
+| 393ac9d | `docs(18-16): two ways to use mcpack-approve` (review round 1) |
+| (this) | `docs(18-16): review round 1 in the summary` |
 
 Each commit typechecks (source and tests). As in 18-13 and 18-15, the `feat` commit dips below the coverage floor until the `test` commit follows.
 
@@ -29,7 +33,7 @@ The steps, in order:
 1. **The arguments.** `node:util` `parseArgs`, strict, with `tokens` so that a repeated or empty option is a usage error. `--help`/`-h` prints `APPROVE_USAGE` and exits 0, whatever else is given. Then the command (`list`, `show`, `approve`, `deny`), its positional count, the hold ID (`isHoldId`, the client's rule), options that don't apply to the command, `--socket` with `--url`, a missing `--token-file`, `--status` (one of `HOLD_STATUSES`) and `--limit` (1 to `HOLD_PAGE_MAX`). Nothing is read or sent before all of this passes.
 2. **The platform.** On `win32`, the listener's `POSIX_ONLY_MESSAGE` (without its `MCPack: ` prefix), exit 1.
 3. **The socket** (unless `--url`): `--socket`, or `defaultApproverSocketPath(env)` (the listener's own rule, imported), resolved to an absolute path. `checkSocket` (the client's own check) runs **before the token file is even read**, and the client runs it again before each request.
-4. **The token**: `readDeveloperToken(--token-file, env.uid)`, the developer approver's own checks (regular file, not a symlink, own user, no group or other bits, one token of 43 to 512 base64url characters). Never from argv or the environment.
+4. **The token**: `readPrivateTokenFile(--token-file, env.uid)` (regular file, not a symlink, own user, no group or other bits, at most 16 KiB), then the client's `isBearer` (RFC 6750 `b64token`, at most 8,192 characters). That accepts a verified approver token or the developer approver's static token (review round 1; it was `readDeveloperToken` before). Never from argv or the environment.
 5. **The client**: `createApproverClient({ socketPath | url, token }, env)`. A refusal here can only be about `--url` (the client's rule, unchanged), so it's a usage error (2).
 6. **The command.**
    - `list`: one line per hold (ID, status, tool, kind, who asked), `No holds.` for none. When there's a next page, it prints `More: mcpack-approve list [--status …] [--limit …] --cursor …`.
@@ -104,7 +108,7 @@ The `developerApprover` config subsection links to the new section. README and `
 
 | Option | Commands | Meaning |
 |---|---|---|
-| `--token-file <path>` | all (required) | The token file, under `readDeveloperToken`'s checks. |
+| `--token-file <path>` | all (required) | The token file: `readPrivateTokenFile`'s checks, then one bearer token (verified, or the developer approver's). |
 | `--socket <path>` | all | The approver socket; default `<os tmpdir>/mcpack-<uid>/approver.sock` (`defaultApproverSocketPath`). |
 | `--url <url>` | all | Instead of the socket: the client's URL rule (`https:`, or `http:` to a loopback host). |
 | `--status <status>` | `list` | One `HoldStatus`. |
@@ -179,19 +183,17 @@ The deployments are served (`assemble` + `startAssembled` + `servingSurface`, en
 ## Deviations, and decisions for the CTO
 
 1. **No `--reason` on `deny`.** The v0 decision route takes only `decision`, `statementDigest` and `attestation`, and refuses any other key (400; 18-13, accepted; 18-15 deviation 1). `--reason` is an unknown option (usage error), as the docs say.
-2. **The token file takes the developer approver's token format only.** Reusing `readDeveloperToken` unchanged (as instructed) means 43 to 512 base64url characters, so a JWT (with dots) is refused. ADR-004 decision 10 says that with a verified token the CLI "is an ordinary approver". An opaque verified token in that format works, but a JWT does not.
-   - The docs say so and point verified approvers to connectors and `createApproverClient`.
-   - **CTO:** accept for Phase 18? Supporting JWTs means splitting `readDeveloperToken` into the file checks and the format check (a `listener.ts` refactor beyond "export a helper"), with the client's `b64token` rule for the CLI.
+2. **Resolved in review round 1: verified tokens work.** Round 0 reused `readDeveloperToken` unchanged, so only the developer approver's format (43 to 512 base64url characters) was accepted and JWTs were refused, against ADR-004 decision 10 ("with a verified token it is an ordinary approver").
+   - `readDeveloperToken` is now split into `readPrivateTokenFile` (the file checks, a 16 KiB cap, `trim`) and the developer format check, which the listener applies as before.
+   - The CLI reads through `readPrivateTokenFile` and checks the client's `isBearer` (at most 8,192 characters).
+   - Details are in "Review round 1" below.
 3. **The socket is checked before the token file is read**, not only before the token is sent.
    - This is stricter than decision 10's "before it sends a token". It needed `checkSocket` exported.
    - It is also what lets CLI-1's other-owner case test the socket check: with the `uid` stubbed, `readDeveloperToken`'s owner check would otherwise refuse first.
    - The client still checks before each request.
 4. **Helper exports:** `currentEnvironment` and `defaultApproverSocketPath` (`listener.ts`), `isHoldId` and `checkSocket` (`client.ts`). None is on the package entry.
-5. **`runApproveCli` is not on the package entry.**
-   - `src/index.ts` is outside this plan's files (and 18-18 is editing it).
-   - With `exports` limited to `"."`, only the bin reaches the CLI.
-   - **CTO:** export it (with `APPROVE_EXIT`) for embedding, in 18-21?
-6. **`list` without `--status` lists every status**, matching the v0 route's default, not only pending. The help and docs say so; `--status pending` gives the queue.
+5. **`runApproveCli` is not on the package entry.** With `exports` limited to `"."`, only the bin reaches the CLI. **Settled in review round 1:** it stays unexported. The bin is the interface, and library users have `createApproverClient`.
+6. **`list` without `--status` lists every status**, matching the v0 route's default, not only pending. The help and docs say so; `--status pending` gives the queue. **Settled in review round 1:** kept.
 7. **A repeat of the same decision exits 0.** The queue answers it idempotently with the current status (rule AR 6). The other decision on a decided hold is `already_decided` (exit 1).
 8. **An approval whose run is refused at its checks exits 1** ("the call will not run"), although the approval itself is recorded. A script then knows nothing ran. Re-running gives exit 0 (the repeat).
 9. **`approve` without `--digest` decides on the hold as it is now** (as the brief says), and prints what it decided. `--digest` is the way to bind to what `show` showed. The statement can't change while a hold is pending, so a mismatch means the digest is from another hold, or is stale or mistyped.
@@ -206,20 +208,21 @@ The deployments are served (`assemble` + `startAssembled` + `servingSurface`, en
 
 - **Decision 10, the developer command-line approver.**
   - `mcpack-approve` (a `bin` in core) with `list`, `show <hold>`, `approve <hold>`, `deny <hold>` and `--help`.
-  - The token comes only from `--token-file`, under the developer approver's file checks and format: 0600 or stricter, own user, a regular file, not a symlink, 43 to 512 base64url characters. Never from argv or the environment.
+  - The token comes only from `--token-file`, under the developer approver's file checks (0600 or stricter, own user, a regular file, not a symlink, at most 16 KiB). It is one RFC 6750 bearer token of at most 8,192 characters: a verified approver token, or the developer approver's static token. Never from argv or the environment.
   - The socket check (decision 10's rule) runs before the token file is read and before each request.
   - `approve`/`deny` decide with the statement digest of a view fetched in the same run; `--digest` pins a reviewed statement.
   - No decision reason (the v0 route has none).
   - Exit codes 0, 1 and 2.
   - POSIX only (change-log item 8).
   - Output escaped as `requestDisplay`.
-- **Decision 10, "with a verified token it is an ordinary approver":** in Phase 18 the CLI reads only the developer approver's token format, so JWT-format verified tokens are refused (deviation 2). Verified approvers use connectors and `createApproverClient`.
+- **Decision 10, "with a verified token it is an ordinary approver":** met. A verified approver token (a JWT included) in the token file makes the CLI an ordinary approver (`approverKind: 'verified'`), against any deployment serving the approver API with a verifier (review round 1).
+- **The developer approver's token file** is read under a 16 KiB cap (`TOKEN_FILE_MAX_BYTES`). A larger file is refused at listener start with its own message (review round 1).
 - No contract type changes.
 
 ## Public API and package additions
 
 - **`package.json` `bin.mcpack-approve`** (board-visible item 3, now concrete).
-- Internal module exports, not on the package entry: `runApproveCli`, `ApproveCliIo`, `APPROVE_EXIT`, `APPROVE_USAGE`, `forTerminal` (`src/approver/cli.ts`), plus the helpers in deviation 4.
+- Internal module exports, not on the package entry: `runApproveCli`, `ApproveCliIo`, `APPROVE_EXIT`, `APPROVE_USAGE`, `forTerminal` (`src/approver/cli.ts`), the helpers in deviation 4, and from review round 1 `readPrivateTokenFile` and `TOKEN_FILE_MAX_BYTES` (`listener.ts`), `isBearer` and `MAX_TOKEN_CHARS` (`client.ts`).
 - No new dependencies (root `dependencies` stay empty) and no environment variables. The CLI reads none.
 
 ## Carry items
@@ -228,7 +231,7 @@ The deployments are served (`assemble` + `startAssembled` + `servingSurface`, en
   - README and `docs/docs.md`: mention `mcpack-approve` and link to `docs/approvals.md#the-developer-cli-mcpack-approve`.
   - The 2.0 upgrade notes: the new `bin`.
   - The board-visible list: item 3 (the bin), with T-18-16-01 / TM-64.
-- **CTO decisions:** deviation 2 (JWT tokens), deviation 5 (export `runApproveCli`), deviation 6 (`list` default status).
+- **CTO decisions:** all three were taken in review round 1 (deviations 2, 5 and 6).
 - **Later option:** `--attestation` for `approve`/`deny`, if a developer setup wants to sign decisions (the route accepts one).
 
 ## Gates (Node 22.23.3, head e018f9a)
@@ -257,3 +260,89 @@ The deployments are served (`assemble` + `startAssembled` + `servingSurface`, en
 
   The machine was shared (load average 1.5 rising to 3.3, with 18-18 in parallel). Run 1's ungated N=32 figure is above the board's 2 ms line and run 2's isn't; earlier plans' quick runs vary the same way (0.22 to 2.96 ms). Nothing in this plan is on a call's path.
 - Privacy: the grep over tracked files, the new files and every commit message prints nothing. There are no absolute local paths, and no raw invisible or BiDi characters (the tests write them all as `\u` escapes).
+
+## Review round 1 (CTO review)
+
+Approved apart from one required fix. The CTO's decisions:
+
+1. **Verified-token support (deviation 2): required.** ADR-004 decision 10 was accepted as written: "With a verified token it is an ordinary approver."
+2. **Deviation 5:** `runApproveCli` stays unexported. The bin is the interface; library users have `createApproverClient`.
+3. **Deviation 6:** `list` keeps showing every status, as the API does.
+
+### What changed
+
+**`src/approver/listener.ts` (5a45a26).** `readDeveloperToken` is split in two:
+- **(a) `readPrivateTokenFile(path, uid?)`, exported.**
+  - The file checks, unchanged: `lstat`, then `O_NOFOLLOW` and the same checks on the descriptor (regular file, not a symlink, own user, no group or other bits).
+  - A size cap: `TOKEN_FILE_MAX_BYTES`, 16 KiB, exported. It is enforced by a bounded read of at most one byte past the cap, so a file that grows after the checks is still bounded.
+  - The same `.trim()`, which covers the trailing newline.
+  - The error texts are unchanged and never contain the contents. The one new text is `MCPack: the developer approver's token file is larger than 16384 bytes; it must hold one token.`
+- **(b) `readDeveloperToken`** is (a) plus the developer format check, `/^[A-Za-z0-9_-]{43,512}$/`, with the same message as before.
+- **The listener** still calls `readDeveloperToken` at start, so its behaviour is unchanged. The one difference is a token file over 16 KiB, which now gets the size message instead of the format message; it couldn't have held a valid developer token unless it was whitespace-padded.
+- `test/approver-api.test.ts` is untouched, and AP-12's server side passes (the three approver suites: 94 tests).
+
+**`src/approver/client.ts`.** `isBearer` (the RFC 6750 `b64token` rule, `BEARER`) and its bound `MAX_TOKEN_CHARS` are exported.
+
+**`src/approver/cli.ts`.** The token is `readPrivateTokenFile(--token-file, env.uid)`, then `isBearer`. Otherwise the CLI refuses with exit 1 and `the approver token file must hold one bearer token: RFC 6750 characters, at most 8192` (never the token). The usage text and module doc name both token kinds.
+
+**The bearer bound: 8,192 characters (8 KiB), the fallback.**
+- Neither the approver API nor the HTTP edge has a token-length bound of its own:
+  - the listener passes the `Authorization` header to the identity hook or the developer-token comparison;
+  - the SDK's `verifyBearerToken` only splits it;
+  - Node's default limit is 16 KiB for all headers together;
+  - `@llvs/mcpack-oidc`'s `maxTokenBytes` (default 16,384, configurable from 1,024 to 65,536) is a verifier setting, not the API's.
+- 8,192 is also the bound of `createApproverClient`, which the CLI sends through, so no larger token could be sent anyway.
+- `b64token` characters are ASCII, so 8,192 characters is 8,192 bytes.
+
+**`docs/approvals.md` (393ac9d).**
+- The section's opening now gives the two ways:
+  - **a verified approver token:** an ordinary approver, `roleMapping` and rule AR, `approverKind: 'verified'`, works with any deployment serving the approver API with a verifier, HTTP included;
+  - **the developer approver's static token:** local only, `developerApprover` required, never with HTTP serving, `approverKind: 'static'`, TM-64.
+- There are two new subsections, "With a verified approver token" (a token file, the bearer rule, MCP tokens refused, refreshing after a 401) and "With the developer approver" (the former "Pairing it with a deployment").
+- The TM-64 warning now also covers any approver credential kept on the machine.
+- The token-file bullet replaces "JWTs are refused" with the bearer rule and the 16 KiB cap, and notes that the error texts name "the developer approver's token file" for both kinds.
+
+### Tests (909e2a6): `test/cli-approve.test.ts`, 29 (26 before, plus 3)
+
+- **New: a verified approver token, end to end over the socket.**
+  - The deployment has no `developerApprover` (the test issuer and verifier, `resources.mcp` and `resources.approver`).
+  - ALICE's held refund is listed, shown (`requested by person-a via person-a-app (issuer …, verified)`) and approved with `--digest`, by BOB's JWT for the approver audience in a 0600 file.
+  - The call runs once, and the only `approval` evidence record has `approverKind: 'verified'` and role `finance`.
+  - ALICE's own MCP-audience JWT in a 0600 file gets 401 (exit 1) and runs nothing.
+- **CLI-2, changed:** 0644 is refused for a developer token and for a JWT, neither repeated, nothing sent. The symlink, directory and missing-file cases stay. The old `tooShortQ7` case moved: it is a valid bearer now.
+- **New: malformed bearers.** A space, a quote, two lines, an empty file, 8,193 characters, and a file exactly at the 16 KiB cap (so read, but too long a token): each exits 1 with the bearer message, never repeating it, and nothing is sent.
+  - A file over 16 KiB gets the size message.
+  - 8,192 characters is accepted and sent (the bound is inclusive).
+- **New: the split reader.**
+  - `readPrivateTokenFile` returns a JWT, which `readDeveloperToken` still refuses with its unchanged format message; a developer token passes.
+  - A file exactly at the cap is read, and one byte over is refused by both functions. Another owner is refused.
+- `tokenFile()` no longer records an empty value as a secret.
+
+### Deviations in this round
+
+1. **The round-1 `feat` commit (5a45a26) fails one round-0 test on its own:** CLI-2's `tooShortQ7` case, which the CLI now rightly sends as a bearer token. 909e2a6 replaces the case. The commit typechecks (source and tests). No amending, as instructed.
+2. **The reader's messages keep "the developer approver's token file"** for both kinds, as instructed ("the error texts stay as they are"). The docs say so.
+   - Nit, for later: an optional label argument, defaulting to today's text, would let the CLI say "the approver token file".
+
+### ADR-004 change log (D-18-14), this round
+
+- Decision 10's verified-token sentence is met (see the change-log section above).
+- The 16 KiB cap on the developer approver's token file.
+- No contract type changes.
+
+### Gates (Node 22.23.3, head 393ac9d)
+
+- `npm run typecheck`, `npm run typecheck:test` and `npm run build` pass. `cmp README.md docs/docs.md` reports no difference. `npm run check:invisible`: 185 files clean.
+- `npm run test:coverage`: 65 files, 2,972 tests pass (plus 3).
+  - Statements 99.83% (7,485 / 7,497), branches 98.74%, functions 99.66%, lines 100%.
+  - `cli.ts` is at 174/174 statements and 159/159 branches; the shim at 1/1; `client.ts` at 172/172 statements.
+  - The 12 uncovered statements are the same 12 as before, with `listener.ts`'s last-resort `catch` the only one in a file this plan touches.
+- `npm --prefix packages/mcpack-oidc run test:coverage`: 416 tests, 100% statements (unchanged).
+- The plan's whole verify loop exits 0 (pack listing, shebang, `--help`, the `package.json` check, AP-12 and CLI-1 to CLI-4 present).
+- `npx tsx test/harness/ph2-timing.ts` exits 0 (PASS, 3 repeats).
+- `npx tsx test/harness/latency-v2.ts --gated --quick` exits 0 (not judged; load average about 2.3):
+  - Gp′ − B1′ HL: 0.259 ms (N=1), 23.928 ms (N=32);
+  - G0′ − B1′ HL: 0.087 ms (N=1), 1.324 ms (N=32).
+
+  Nothing in this round is on a call's path: the token file is read once, at listener start or by the CLI.
+- Privacy: the grep over tracked files and every commit message prints nothing. There are no absolute local paths and no raw invisible or BiDi characters.
