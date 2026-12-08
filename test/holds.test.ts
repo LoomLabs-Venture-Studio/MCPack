@@ -382,7 +382,7 @@ describe('hold admission (stage 8)', () => {
     expect((await evidenceOf(f, 'denied')).map((e) => e.rulesFired)).toEqual([['hold.facts_unshowable']]);
     expect(await callHolds(f)).toHaveLength(0);
     // A target that fits is shown in full, with invisible characters escaped and mixed scripts flagged.
-    const ok = await f.call(ALICE, 'delete_path', { path: '/workspace/a‮b/pаth', recursive: true, plan_handle: plan });
+    const ok = await f.call(ALICE, 'delete_path', { path: '/workspace/a\u202Eb/pаth', recursive: true, plan_handle: plan });
     const [[, record]] = await callHolds(f);
     expect(heldOf(ok.result).status).toBe('held');
     expect(record.facts).toEqual({ effect: 'delete files', target: '/workspace/a\\u{202e}b/pаth', mixedScript: true, nonAscii: true, cumulative: 1 });
