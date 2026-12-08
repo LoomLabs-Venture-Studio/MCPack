@@ -88,6 +88,12 @@ export type {
 } from './approvals/dead-letter.js';
 export type { Requester } from './approvals/statement.js';
 
+// Phase 18 — hold events and signed webhooks (18-14; ADR-004 decision 11, HoldEvent, HoldEventSubscriber)
+export { verifyHoldWebhook } from './events/verify.js';
+export type { HoldWebhookHeaders, HoldWebhookRejection, VerifyHoldWebhookOptions, VerifyHoldWebhookResult } from './events/verify.js';
+export type { HoldEventSubscriber } from './events/delivery.js';
+export type { HoldEvent, HoldEventType } from './state/store.js';
+
 // Phase 17 — identity configuration (17-05, 17-12)
 export type { IdentityConfig, TrustedIssuerConfig, StaticPrincipalConfig } from './identity/config.js';
 export type { RoleMappingRule } from './identity/role-mapping.js';
