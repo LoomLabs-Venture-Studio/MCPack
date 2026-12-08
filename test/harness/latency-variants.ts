@@ -189,7 +189,7 @@ const CORPUS = buildSyntheticTools(50);
 /** G0′: MCPack build mode behind its edge, in process (L1) or over its Node edge (L2). */
 export async function makeMCPack(layer: 'L1' | 'L2', identity: IdentitySetup, via: 'direct' | 'call_tool'): Promise<Harness> {
   const tools = [...CORPUS, BENCH_TOOL].map((tool) => ({ ...tool, handler: async () => NOOP_TEXT }));
-  const mcpack = createMCPackServer({
+  const mcpack = await createMCPackServer({
     name: 'g0-mcpack',
     version: '2.0.0',
     tools,

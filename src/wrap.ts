@@ -1,6 +1,6 @@
 import { createWrapBackend, snapshotConfig, snapshotToolDefinitions } from './backend.js';
 import type { WrappableServer } from './backend.js';
-import { WRAP_CONFIG_KEYS, assemble, servingSurface } from './serve.js';
+import { WRAP_CONFIG_KEYS, assemble, servingSurface, startAssembled } from './serve.js';
 import type { MCPackConfig, MCPackServer, ToolDefinition } from './types.js';
 
 // ─── Entry Point ────────────────────────────────────────────────────────────────
@@ -42,6 +42,9 @@ import type { MCPackConfig, MCPackServer, ToolDefinition } from './types.js';
  *   an own key holding an array of tool definitions; a malformed one is
  *   refused even when the server lists its tools.
  *
+ * The deployment keys (`config.keys`) load once before anything is served;
+ * a failing or slow key provider rejects like a refused configuration.
+ *
  * A refused configuration rejects with `MCPack: …` and disconnects your
  * server again, so you can fix the configuration and wrap it once more. An
  * unknown top-level key is refused too, including `name` and `version`,
@@ -67,7 +70,8 @@ export async function mcpack(
   if (fallbackTools !== undefined) snapshot.tools = fallbackTools;
   const wrapped = await createWrapBackend(server, { fallbackTools });
   try {
-    return servingSurface(assemble(snapshot as MCPackConfig, { ...wrapped, configKeys: WRAP_CONFIG_KEYS }));
+    const assembled = assemble(snapshot as MCPackConfig, { ...wrapped, configKeys: WRAP_CONFIG_KEYS });
+    return servingSurface(await startAssembled(assembled));
   } catch (error: unknown) {
     await wrapped.backend.close?.();
     throw error;

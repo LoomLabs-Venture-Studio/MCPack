@@ -21,7 +21,7 @@ MCPack is a TypeScript library (`@llvs/mcpack`) that gives MCP servers identity-
 ## Architecture
 ```
 src/
-├── index.ts                 # public entry: mcpack(), createMCPackServer(), public types
+├── index.ts                 # public entry: mcpack(), createMCPackServer() (both async), public types
 ├── wrap.ts                  # wrap mode: in-process proxy (SDK client → in-memory transport → user's server)
 ├── build.ts                 # build mode: validate config, build the tool backend
 ├── serve.ts                 # shared assembly: config checks, role + identity snapshots, serveStdio / createHttpListener

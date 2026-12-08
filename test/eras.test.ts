@@ -114,7 +114,7 @@ function makeMcpServer(): McpServer {
 async function makeApp(mode: Mode, config: MCPackConfig): Promise<MCPackServer> {
   const app =
     mode === 'build'
-      ? createMCPackServer({
+      ? await createMCPackServer({
           name: 'eras-build',
           version: '1.0.0',
           tools: TOOLS.map(({ name, description }) => ({
@@ -406,7 +406,7 @@ describe('IE-2: identity comes from the token or the static principal, never fro
   let whoamiStdio: MCPackServer;
 
   beforeAll(async () => {
-    const app = createMCPackServer({
+    const app = await createMCPackServer({
       name: 'eras-whoami',
       version: '1.0.0',
       tools: [WHOAMI_TOOL],
@@ -416,7 +416,7 @@ describe('IE-2: identity comes from the token or the static principal, never fro
     });
     destroys.push(() => app.handle.destroy());
     whoamiUrl = await listen(app);
-    whoamiStdio = createMCPackServer({
+    whoamiStdio = await createMCPackServer({
       name: 'eras-whoami-stdio',
       version: '1.0.0',
       tools: [WHOAMI_TOOL],

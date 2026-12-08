@@ -261,7 +261,7 @@ describe('createMCPackServer() build mode', () => {
     expect(text(callResult)).toBe('Tool "error_tool" failed: connection refused');
   });
 
-  it('duplicate tool names are refused at setup, before the embedding provider is called', () => {
+  it('duplicate tool names are refused at setup, before the embedding provider is called', async () => {
     const provider = vi.fn(async (texts: string[]) => texts.map(() => [1, 0]));
 
     const tools: MCPackToolDefinition[] = [
@@ -279,7 +279,7 @@ describe('createMCPackServer() build mode', () => {
       },
     ];
 
-    expect(() => createMCPackServer(makeConfig({ tools, allowAll: true, embeddings: { provider } }))).toThrow(
+    await expect(createMCPackServer(makeConfig({ tools, allowAll: true, embeddings: { provider } }))).rejects.toThrow(
       'MCPack: tool name "dupe_tool" appears more than once. Tool names must be unique.',
     );
     expect(provider).not.toHaveBeenCalled();
@@ -389,19 +389,19 @@ describe('createMCPackServer() build mode', () => {
 // ─── Role configuration hardening (1.1.1) ──────────────────────────────────────
 
 describe('W7-L1: createMCPackServer() refuses a malformed config with MCPack: messages', () => {
-  it('W7-L1 (build): createMCPackServer(null) is refused', () => {
-    expect(() => createMCPackServer(null as never)).toThrow('MCPack: config must be an object, but it is null.');
+  it('W7-L1 (build): createMCPackServer(null) is refused', async () => {
+    await expect(createMCPackServer(null as never)).rejects.toThrow('MCPack: config must be an object, but it is null.');
   });
 
-  it('W7-L1 (build): a tool whose name is not a string is refused', () => {
+  it('W7-L1 (build): a tool whose name is not a string is refused', async () => {
     const tools = [{ name: 5, inputSchema: { type: 'object' }, handler: () => 'x' }] as never;
-    expect(() => createMCPackServer(makeConfig({ tools, allowAll: true }))).toThrow(
+    await expect(createMCPackServer(makeConfig({ tools, allowAll: true }))).rejects.toThrow(
       'MCPack: config.tools[0].name must be a string, but it is number 5.',
     );
   });
 
-  it('W7-L1 (build): tools that are not an array are refused', () => {
-    expect(() => createMCPackServer(makeConfig({ tools: 'abc' as never, allowAll: true }))).toThrow(
+  it('W7-L1 (build): tools that are not an array are refused', async () => {
+    await expect(createMCPackServer(makeConfig({ tools: 'abc' as never, allowAll: true }))).rejects.toThrow(
       'MCPack: config.tools must be an array of tool definitions, but it is the string "abc".',
     );
   });
@@ -421,10 +421,10 @@ describe('W8-L5: createMCPackServer() snapshots its config before checking it', 
     return config as unknown as MCPackServerConfig;
   }
 
-  it.each(['tools', 'name', 'roles', 'allowAll'])('W8-L5 (build): a config.%s getter that throws is refused with an MCPack: message', (key) => {
+  it.each(['tools', 'name', 'roles', 'allowAll'])('W8-L5 (build): a config.%s getter that throws is refused with an MCPack: message', async (key) => {
     let caught: unknown;
     try {
-      createMCPackServer(throwingKey(key));
+      await createMCPackServer(throwingKey(key));
     } catch (error: unknown) {
       caught = error;
     }
@@ -433,7 +433,7 @@ describe('W8-L5: createMCPackServer() snapshots its config before checking it', 
     expect(((caught as Error).cause as Error).message).toBe('boom');
   });
 
-  it("W8-L5 (build): a tool's name getter that throws is refused with an MCPack: message", () => {
+  it("W8-L5 (build): a tool's name getter that throws is refused with an MCPack: message", async () => {
     const tool = { ...MOCK_TOOLS[0]! };
     Object.defineProperty(tool, 'name', {
       enumerable: true,
@@ -441,41 +441,41 @@ describe('W8-L5: createMCPackServer() snapshots its config before checking it', 
         throw new Error('boom');
       },
     });
-    expect(() => createMCPackServer(makeConfig({ tools: [tool], allowAll: true }))).toThrow(
+    await expect(createMCPackServer(makeConfig({ tools: [tool], allowAll: true }))).rejects.toThrow(
       'MCPack: config.tools[0].name could not be read.',
     );
   });
 
-  it('W8-L5 (build): a config Proxy whose ownKeys trap throws is refused with an MCPack: message', () => {
+  it('W8-L5 (build): a config Proxy whose ownKeys trap throws is refused with an MCPack: message', async () => {
     const config = new Proxy(makeConfig({ allowAll: true }), {
       ownKeys() {
         throw new Error('boom');
       },
     });
-    expect(() => createMCPackServer(config)).toThrow('MCPack: config could not be read.');
+    await expect(createMCPackServer(config)).rejects.toThrow('MCPack: config could not be read.');
   });
 
-  it('W8-L5 (build): a tools Proxy whose own-key check throws is refused with an MCPack: message', () => {
+  it('W8-L5 (build): a tools Proxy whose own-key check throws is refused with an MCPack: message', async () => {
     const tools = new Proxy([...MOCK_TOOLS], {
       getOwnPropertyDescriptor() {
         throw new Error('boom');
       },
     });
-    expect(() => createMCPackServer(makeConfig({ tools, allowAll: true }))).toThrow('MCPack: config.tools[0] could not be read.');
+    await expect(createMCPackServer(makeConfig({ tools, allowAll: true }))).rejects.toThrow('MCPack: config.tools[0] could not be read.');
   });
 
-  it('W8-L5 (build): non-array tools whose length getter throws are refused as not an array', () => {
+  it('W8-L5 (build): non-array tools whose length getter throws are refused as not an array', async () => {
     const tools = {
       get length(): number {
         throw new Error('boom');
       },
     };
-    expect(() => createMCPackServer(makeConfig({ tools: tools as never, allowAll: true }))).toThrow(
+    await expect(createMCPackServer(makeConfig({ tools: tools as never, allowAll: true }))).rejects.toThrow(
       'MCPack: config.tools must be an array of tool definitions, but it is an object.',
     );
   });
 
-  it("W8-L5 (build): a tool's name getter is read once, so the check and the setup see the same value", () => {
+  it("W8-L5 (build): a tool's name getter is read once, so the check and the setup see the same value", async () => {
     let reads = 0;
     const tool = { ...MOCK_TOOLS[0]! };
     Object.defineProperty(tool, 'name', {
@@ -485,13 +485,13 @@ describe('W8-L5: createMCPackServer() snapshots its config before checking it', 
         return reads === 1 ? 'create_customer' : 5;
       },
     });
-    const surface = createMCPackServer(makeConfig({ tools: [tool, MOCK_TOOLS[1]!], allowAll: true }));
+    const surface = await createMCPackServer(makeConfig({ tools: [tool, MOCK_TOOLS[1]!], allowAll: true }));
     servers.push({ handle: surface.handle } as TestServer);
     expect(reads).toBe(1);
     expect(surface.handle.stats().tools).toBe(2);
   });
 
-  it('W8-L5 (build): each top-level key is read once', () => {
+  it('W8-L5 (build): each top-level key is read once', async () => {
     const reads: Record<string, number> = {};
     const config: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(makeConfig({ allowAll: true }))) {
@@ -503,35 +503,35 @@ describe('W8-L5: createMCPackServer() snapshots its config before checking it', 
         },
       });
     }
-    const surface = createMCPackServer(config as unknown as MCPackServerConfig);
+    const surface = await createMCPackServer(config as unknown as MCPackServerConfig);
     servers.push({ handle: surface.handle } as TestServer);
     expect(reads).toEqual({ name: 1, version: 1, tools: 1, allowAll: 1 });
   });
 
-  it('W8-L5 (build): inherited tools are not read, as in wrap mode', () => {
+  it('W8-L5 (build): inherited tools are not read, as in wrap mode', async () => {
     const config = Object.assign(Object.create({ tools: MOCK_TOOLS }) as MCPackServerConfig, {
       name: 'test-server',
       version: '1.0.0',
       allowAll: true,
     });
-    expect(() => createMCPackServer(config)).toThrow('MCPack: config.tools is empty. Provide at least one tool definition.');
+    await expect(createMCPackServer(config)).rejects.toThrow('MCPack: config.tools is empty. Provide at least one tool definition.');
   });
 
-  it('W8-L5 (build): an inherited allowAll is not read', () => {
+  it('W8-L5 (build): an inherited allowAll is not read', async () => {
     const config = Object.assign(Object.create({ allowAll: true }) as MCPackServerConfig, {
       name: 'test-server',
       version: '1.0.0',
       tools: MOCK_TOOLS,
     });
-    expect(() => createMCPackServer(config)).toThrow('MCPack: config.roles is missing, so no caller could see any tool.');
+    await expect(createMCPackServer(config)).rejects.toThrow('MCPack: config.roles is missing, so no caller could see any tool.');
   });
 
-  it('W8-L5 (build): a polluted Object.prototype.tools is not served', () => {
+  it('W8-L5 (build): a polluted Object.prototype.tools is not served', async () => {
     const proto = Object.prototype as Record<string, unknown>;
     proto.tools = MOCK_TOOLS;
     try {
       const config = { name: 'test-server', version: '1.0.0', allowAll: true } as unknown as MCPackServerConfig;
-      expect(() => createMCPackServer(config)).toThrow('MCPack: config.tools is empty. Provide at least one tool definition.');
+      await expect(createMCPackServer(config)).rejects.toThrow('MCPack: config.tools is empty. Provide at least one tool definition.');
     } finally {
       delete proto.tools;
     }
@@ -549,7 +549,7 @@ describe('W8-L5: createMCPackServer() snapshots its config before checking it', 
         return `echo:${String(args.note)}`;
       }
     }
-    const surface = createMCPackServer(makeConfig({ tools: [new EchoTool()], allowAll: true }));
+    const surface = await createMCPackServer(makeConfig({ tools: [new EchoTool()], allowAll: true }));
     servers.push({ handle: surface.handle } as TestServer);
     const pair = createStdioPair();
     const served = await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
@@ -891,8 +891,8 @@ describe('createMCPackServer() applies the v2 role rules at startup', () => {
 // ─── createMCPackServer on SDK 2.x (17-13) ──────────────────────────────────────
 
 describe('createMCPackServer() on SDK 2.x', () => {
-  it('returns exactly { handle, serveStdio, createHttpListener }; there is no single server any more', () => {
-    const result = createMCPackServer(makeConfig({ allowAll: true }));
+  it('returns exactly { handle, serveStdio, createHttpListener }; there is no single server any more', async () => {
+    const result = await createMCPackServer(makeConfig({ allowAll: true }));
     servers.push({ handle: result.handle } as TestServer);
 
     expect(Object.keys(result).sort()).toEqual(['createHttpListener', 'handle', 'serveStdio']);
@@ -906,8 +906,8 @@ describe('createMCPackServer() on SDK 2.x', () => {
     ['config.name', { name: '' }, 'MCPack: config.name is required'],
     ['config.version', { version: '' }, 'MCPack: config.version is required'],
     ['config.tools', { tools: [] }, 'MCPack: config.tools is empty. Provide at least one tool definition.'],
-  ])('refuses a missing %s with the v1.1.1 text', (_label, patch, message) => {
-    expect(() => createMCPackServer(makeConfig({ allowAll: true, ...patch }))).toThrow(message);
+  ])('refuses a missing %s with the v1.1.1 text', async (_label, patch, message) => {
+    await expect(createMCPackServer(makeConfig({ allowAll: true, ...patch }))).rejects.toThrow(message);
   });
 
   it('a handler typed with the public MCPackHandlerContext gets toolName, principal, role and signal over stdio, and no sessionId', async () => {
@@ -923,7 +923,7 @@ describe('createMCPackServer() on SDK 2.x', () => {
         },
       },
     ];
-    const result = createMCPackServer(makeConfig({ tools, roles: { admin: '*' }, defaultRole: 'admin' }));
+    const result = await createMCPackServer(makeConfig({ tools, roles: { admin: '*' }, defaultRole: 'admin' }));
     servers.push({ handle: result.handle } as TestServer);
     const pair = createStdioPair();
     const served = await result.serveStdio({ input: pair.serverInput, output: pair.serverOutput });

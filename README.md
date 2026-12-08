@@ -139,7 +139,7 @@ Build a new MCP server from scratch with RBAC baked in from the start.
 ```typescript
 import { createMCPackServer } from '@llvs/mcpack';
 
-const { handle, serveStdio, createHttpListener } = createMCPackServer({
+const { handle, serveStdio, createHttpListener } = await createMCPackServer({
   name: 'venture-server',
   version: '1.0.0',
   roles: {
@@ -186,7 +186,7 @@ roles: {
 - Access is denied by default. Leaving `roles` out, or setting `roles: {}`, makes setup throw unless you set `allowAll: true`, which lets every caller see and call every tool; `allowAll: true` together with roles is refused as ambiguous.
 - On stdio, every caller gets `defaultRole` (or `identity.static.role`), which must be one of your roles. Over HTTP, `roleMapping` maps each verified caller to a role; a caller no rule places sees no tools.
 - MCPack copies `roles` and `defaultRole` once at setup. Changing your config object afterwards has no effect; restart with the new configuration instead.
-- If a setup check fails, `mcpack()` rejects and `createMCPackServer()` throws, before anything is served. A rejected `mcpack()` disconnects your server from MCPack again, so you can fix the configuration and wrap it once more.
+- If a setup check fails, or the deployment keys (`keys`) fail to load within 10 s, `mcpack()` and `createMCPackServer()` reject before anything is served. A rejected `mcpack()` disconnects your server from MCPack again, so you can fix the configuration and wrap it once more.
 
 ## Session Tracking
 

@@ -230,11 +230,11 @@ describe('assemble: startup refusals, each before the embedding provider is call
 describe('W6-L1: an unknown top-level config key is refused, before the embedding provider is called', () => {
   const DEFS: ToolDefinition[] = [{ name: 'list_payments', inputSchema: { type: 'object' } }];
   const BUILD_ACCEPTS =
-    '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "index", "session", ' +
+    '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "keys", "index", "session", ' +
     '"embeddings", "name", "version", "tools"';
 
   it('pins the accepted keys: MCPackConfig\'s, plus name, version and tools (build) or tools (wrap)', () => {
-    const declared = ['roles', 'allowAll', 'defaultRole', 'mode', 'identity', 'roleMapping', 'stdio', 'index', 'session', 'embeddings'];
+    const declared = ['roles', 'allowAll', 'defaultRole', 'mode', 'identity', 'roleMapping', 'stdio', 'keys', 'index', 'session', 'embeddings'];
     expect(BUILD_CONFIG_KEYS).toEqual([...declared, 'name', 'version', 'tools']);
     expect(WRAP_CONFIG_KEYS).toEqual([...declared, 'tools']);
     expect(Object.isFrozen(BUILD_CONFIG_KEYS) && Object.isFrozen(WRAP_CONFIG_KEYS)).toBe(true);
@@ -254,13 +254,13 @@ describe('W6-L1: an unknown top-level config key is refused, before the embeddin
     expect(provider).not.toHaveBeenCalled();
   });
 
-  it('createMCPackServer refuses an unknown key too; the same config without it starts', () => {
+  it('createMCPackServer refuses an unknown key too; the same config without it starts', async () => {
     const tools = [{ name: 'list_payments', inputSchema: { type: 'object' as const }, handler: () => 'ok' }];
     const config = { name: 'w6', version: '1.0.0', tools, allowAll: true };
-    expect(() => createMCPackServer({ ...config, stdo: { maxMessageBytes: 1024 } } as never)).toThrow(
+    await expect(createMCPackServer({ ...config, stdo: { maxMessageBytes: 1024 } } as never)).rejects.toThrow(
       'MCPack: config has the unknown key "stdo"',
     );
-    const server = createMCPackServer(config);
+    const server = await createMCPackServer(config);
     expect(server.handle.stats().tools).toBe(1);
     server.handle.destroy();
   });

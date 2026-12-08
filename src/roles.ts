@@ -101,7 +101,7 @@ export function isToolAllowed(
  * Copy the role config once at setup, validate the copy and freeze it, with
  * the v2 role rules (ADR-004 decision 13).
  *
- * mcpack() and createMCPackServer() use the returned copy for every later
+ * mcpack() and createMCPackServer() (both async) use the returned copy for every later
  * check, in the engine and in the tools/call handlers, so changing the
  * caller's config object after setup has no effect. Only own enumerable keys
  * are copied, into an object with no prototype, and every list is copied.
