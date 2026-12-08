@@ -233,7 +233,8 @@ export interface NormalisedToolRule {
 export interface NormalisedPlanCaps {
   readonly tools: Readonly<Record<string, { readonly calls: number; readonly measure?: number }>>;
   readonly maxExpiresInSeconds: number;
-  readonly aboveCapPerDay: number;
+  /** `'*'`: default 3. A role table that leaves it out has none, and `limitsFor` takes `'*'`'s, else 3 (R1-B-8). */
+  readonly aboveCapPerDay?: number;
   readonly planApproverRole?: string;
 }
 

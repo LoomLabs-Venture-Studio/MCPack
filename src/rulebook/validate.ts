@@ -621,7 +621,10 @@ function readPlanCaps(
   return rec<NormalisedPlanCaps>({
     tools: Object.freeze(capTools),
     maxExpiresInSeconds: readInt(c.maxExpiresInSeconds, `${path}.maxExpiresInSeconds`, 1),
-    aboveCapPerDay: c.aboveCapPerDay === undefined ? 3 : readInt(c.aboveCapPerDay, `${path}.aboveCapPerDay`),
+    // A role table that omits it stays unset, so limitsFor falls back to '*' (R1-B-8, R1-C-2); '*' itself
+    // defaults to 3, so writing that default explicitly leaves the policy hash unchanged.
+    aboveCapPerDay:
+      c.aboveCapPerDay !== undefined ? readInt(c.aboveCapPerDay, `${path}.aboveCapPerDay`) : role === '*' ? 3 : undefined,
     planApproverRole:
       c.planApproverRole === undefined ? undefined : readRole(c.planApproverRole, `${path}.planApproverRole`, ctx),
   });
