@@ -196,6 +196,167 @@ describe('scanRawJson', () => {
   });
 });
 
+// ─── P1-8: the scan without a set per object or a decode per key ───────────────
+
+/** The scan as it was before P1-8, kept verbatim as the oracle. */
+function referenceScan(input: Uint8Array, maxDepth = DEFAULT_MAX_DEPTH): { ok: true } | { ok: false; reason: string } {
+  const forbidden = new Set(['__proto__', 'constructor', 'prototype']);
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+  const decodeKey = (raw: Uint8Array, escaped: boolean): string | undefined => {
+    const text = decoder.decode(raw);
+    if (!escaped) return text;
+    try {
+      return JSON.parse(`"${text}"`) as string;
+    } catch {
+      return undefined;
+    }
+  };
+  const stack: { readonly keys: Set<string> | null; expectKey: boolean }[] = [];
+  let i = 0;
+  while (i < input.length) {
+    const byte = input[i]!;
+    if (byte === 0x22) {
+      const start = i + 1;
+      let j = start;
+      let escaped = false;
+      while (j < input.length && input[j] !== 0x22) {
+        if (input[j] === 0x5c) {
+          escaped = true;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      if (j >= input.length) return { ok: true };
+      const top = stack[stack.length - 1];
+      if (top !== undefined && top.keys !== null && top.expectKey) {
+        top.expectKey = false;
+        const key = decodeKey(input.subarray(start, j), escaped);
+        if (key === undefined) return { ok: true };
+        if (forbidden.has(key)) return { ok: false, reason: 'forbidden_key' };
+        if (top.keys.has(key)) return { ok: false, reason: 'duplicate_key' };
+        top.keys.add(key);
+      }
+      i = j + 1;
+      continue;
+    }
+    if (byte === 0x7b || byte === 0x5b) {
+      if (stack.length >= maxDepth) return { ok: false, reason: 'too_deep' };
+      stack.push(byte === 0x7b ? { keys: new Set(), expectKey: true } : { keys: null, expectKey: false });
+    } else if (byte === 0x7d || byte === 0x5d) {
+      if (stack.pop() === undefined) return { ok: true };
+    } else if (byte === 0x2c) {
+      const top = stack[stack.length - 1];
+      if (top !== undefined && top.keys !== null) top.expectKey = true;
+    }
+    i += 1;
+  }
+  return { ok: true };
+}
+
+/** Keys as raw bytes: plain ASCII, escaped spellings, non-ASCII, invalid UTF-8, a BOM, a bad escape. */
+const KEY_BYTES: readonly Uint8Array[] = [
+  'a', 'b', 'k1', 'k2', 'name', 'amount', '__proto__', 'constructor', 'prototype', 'proto', 'x'.repeat(40), '',
+  '\\u0061', '\\u005f_proto__', 'n\\u0061me', 'construct\\u006fr', '\\"', '\\\\', '\\/', 'a\\/b', 'a/b',
+  'é', 'e\u0301', '😀', '\\ud83d\\ude00', '\\x',
+].map((key) => Buffer.from(key, 'utf8') as Uint8Array).concat([
+  Uint8Array.of(0xff), Uint8Array.of(0xfe), Uint8Array.of(0xc3), Uint8Array.of(0x61, 0xff), Uint8Array.of(0xef, 0xbb, 0xbf, 0x61),
+]);
+
+function scanCase(next: () => number): Uint8Array {
+  const parts: number[] = [];
+  const text = (t: string): void => {
+    for (const b of Buffer.from(t, 'utf8')) parts.push(b);
+  };
+  const key = (): void => {
+    parts.push(0x22);
+    for (const b of KEY_BYTES[Math.floor(next() * KEY_BYTES.length)]!) parts.push(b);
+    parts.push(0x22);
+  };
+  const value = (depth: number): void => {
+    const kind = Math.floor(next() * (depth > 0 ? 6 : 4));
+    if (kind === 0) text(String(Math.floor(next() * 1000)));
+    else if (kind === 1) key(); // a string value that looks like a key
+    else if (kind === 2) text(['true', 'null', '"v,{\\"}"'][Math.floor(next() * 3)]!);
+    else if (kind === 3) text(' ');
+    else if (kind === 4) object(depth - 1);
+    else {
+      parts.push(0x5b);
+      const n = Math.floor(next() * 4);
+      for (let k = 0; k < n; k += 1) {
+        if (k > 0) parts.push(0x2c);
+        value(depth - 1);
+      }
+      parts.push(0x5d);
+    }
+  };
+  const object = (depth: number): void => {
+    parts.push(0x7b);
+    // Up to 40 keys: past LINEAR_KEYS (16) an object keeps a set.
+    const n = next() < 0.3 ? Math.floor(next() * 40) : Math.floor(next() * 5);
+    for (let k = 0; k < n; k += 1) {
+      if (k > 0) parts.push(0x2c);
+      // Malformed: a container where a key belongs.
+      if (next() < 0.05) text(next() < 0.5 ? '{}' : '[{"a":1}]');
+      if (next() < 0.7) text(`"u${k}"`);
+      else key();
+      parts.push(0x3a);
+      value(depth);
+    }
+    parts.push(0x7d);
+  };
+  object(3);
+  // Malformed now and then: a byte dropped, doubled or swapped for a structural one.
+  if (next() < 0.3 && parts.length > 0) {
+    const at = Math.floor(next() * parts.length);
+    const op = Math.floor(next() * 3);
+    if (op === 0) parts.splice(at, 1);
+    else if (op === 1) parts.splice(at, 0, parts[at]!);
+    else parts[at] = [0x7b, 0x7d, 0x5b, 0x5d, 0x2c, 0x22, 0x5c][Math.floor(next() * 7)]!;
+  }
+  return Uint8Array.from(parts);
+}
+
+describe('P1-8: the scan without a set per object or a decode per key', () => {
+  it('answers exactly as the scan before it, on 20,000 generated messages, well-formed and malformed', () => {
+    let state = 0x18_08_0001 >>> 0;
+    const next = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const seen: Record<string, number> = {};
+    for (let n = 0; n < 20_000; n += 1) {
+      const input = scanCase(next);
+      const depth = n % 10 === 0 ? 2 : DEFAULT_MAX_DEPTH;
+      const want = referenceScan(input, depth);
+      expect(scanRawJson(input, { maxDepth: depth }), Buffer.from(input).toString('latin1')).toEqual(want);
+      const label = want.ok ? 'ok' : want.reason;
+      seen[label] = (seen[label] ?? 0) + 1;
+    }
+    // The generator covered every answer.
+    for (const label of ['ok', 'duplicate_key', 'forbidden_key', 'too_deep']) expect(seen[label]).toBeGreaterThan(100);
+  });
+
+  it('compares past 16 keys, across byte-compared and decoded keys, and keeps sibling objects apart', () => {
+    const keys = (n: number, prefix = 'k'): string => Array.from({ length: n }, (_, k) => `"${prefix}${k}":${k}`).join(',');
+    expect(scan(`{${keys(40)}}`)).toEqual({ ok: true });
+    expect(scan(`{${keys(40)},"k3":1}`)).toEqual({ ok: false, reason: 'duplicate_key' });
+    expect(scan(`{${keys(10)},"k\u0033":1}`)).toEqual({ ok: false, reason: 'duplicate_key' });
+    expect(scan(`{"é":1,${keys(5)},"\u00e9":2}`)).toEqual({ ok: false, reason: 'duplicate_key' });
+    expect(scan(`{"é":1,${keys(20)},"k19":2}`)).toEqual({ ok: false, reason: 'duplicate_key' });
+    expect(scan(`[{${keys(20)}},{${keys(20)}},{"a":{${keys(17)}},"k0":1}]`)).toEqual({ ok: true });
+    expect(scan(`{"a":{${keys(20)}},"b":{"é":1,${keys(3)}},${keys(17)}}`)).toEqual({ ok: true });
+    // Two invalid UTF-8 keys that decode alike are duplicates, as before.
+    expect(scanRawJson(Uint8Array.from([0x7b, 0x22, 0xff, 0x22, 0x3a, 0x31, 0x2c, 0x22, 0xfe, 0x22, 0x3a, 0x32, 0x7d]))).toEqual({ ok: false, reason: 'duplicate_key' });
+    // An object that never got its key keeps waiting for it after an inner value closes.
+    expect(scan('{{}"__proto__":1}')).toEqual({ ok: false, reason: 'forbidden_key' });
+    expect(scan('{"a":1,{}"a":2}')).toEqual({ ok: false, reason: 'duplicate_key' });
+  });
+});
+
 // ─── ADR-003 test 7 over both transports ───────────────────────────────────────
 
 const REFUSED_ARGS: ReadonlyArray<readonly [string, string]> = [
