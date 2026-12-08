@@ -61,11 +61,15 @@ export const HOLD_ID_PREFIX = 'hold_';
 export const DEFAULT_PLAN_EXPIRES_SECONDS = 3600;
 
 const PLAN_LABEL = 'mcpack-plan-handle-v1';
-const HOLD_LABEL = 'mcpack-hold-id-v1';
-const USER_LABEL = 'mcpack-user-key-v1';
+/** The label of a hold ID's keyed digest: plan holds and call holds (18-10) share it. */
+export const HOLD_LABEL = 'mcpack-hold-id-v1';
+/** The label of a person's admission-record key: plans, plan holds and call holds share it. */
+export const USER_LABEL = 'mcpack-user-key-v1';
 const PRINCIPAL_LABEL = 'mcpack-principal-v1';
 const ARGS_LABEL = 'mcpack-args-v1';
-const DEPLOYMENT_KEY = 'admission/deployment';
+/** The deployment-wide admission record (plans, plan holds and call holds). */
+export const DEPLOYMENT_ADMISSION_KEY = 'admission/deployment';
+const DEPLOYMENT_KEY = DEPLOYMENT_ADMISSION_KEY;
 /** Compare-and-set retries before a declare_intent gives up (Plan denied). */
 const CAS_ATTEMPTS = 8;
 /** Most used-plan keys kept for FU-12; the oldest is forgotten first. */
@@ -195,6 +199,26 @@ function viewOf(record: PlanRecord): PlanView {
  */
 export function planKeyOf(ring: LoadedKeyRing, handle: string): string {
   return `plan/${keyedDigest(ring, PLAN_LABEL, utf8(handle))}`;
+}
+
+/**
+ * The store key of a hold, plan or call: its ID's keyed digest under the
+ * content key. Shared with 18-10's call holds.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function holdKeyOf(ring: LoadedKeyRing, holdId: string): string {
+  return `hold/${keyedDigest(ring, HOLD_LABEL, utf8(holdId))}`;
+}
+
+/**
+ * The store key of a person's admission record (keyed by `userKey`), shared
+ * by plans, plan holds and call holds.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function userAdmissionKeyOf(ring: LoadedKeyRing, userKey: string): string {
+  return `admission/user/${keyedDigest(ring, USER_LABEL, utf8(userKey))}`;
 }
 
 /**
@@ -441,7 +465,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const handle = mint(PLAN_HANDLE_PREFIX);
     const planKey = planKeyOf(ring, handle);
     const holdId = held ? mint(HOLD_ID_PREFIX) : undefined;
-    const holdKey = holdId === undefined ? undefined : `hold/${keyedDigest(ring, HOLD_LABEL, utf8(holdId))}`;
+    const holdKey = holdId === undefined ? undefined : holdKeyOf(ring, holdId);
     const planId = `plan_${randomBytes(16).toString('base64url')}`;
     const used: Record<string, Required<Limits>> = {};
     for (const tool of request.tools) used[tool] = Object.freeze({ calls: 0, measure: 0 });
@@ -463,7 +487,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       ...(holdKey === undefined ? {} : { holdKey }),
     };
 
-    const userKey = `admission/user/${keyedDigest(ring, USER_LABEL, utf8(principal.userKey))}`;
+    const userKey = userAdmissionKeyOf(ring, principal.userKey);
     const limits = limitsFor(rulebook, role);
     for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
       const userRec = await store.get<UserAdmission>(userKey, { fresh: true });

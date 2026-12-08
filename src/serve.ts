@@ -305,11 +305,12 @@ export function assemble(
   const staticRole = runtime.staticRole;
   const roleOf = (principal: Principal): string | undefined =>
     principal.kind === 'static' ? staticRole : roleMapping(principal);
-  // The content key arrives with startAssembled; the gate reads it through this slot (18-08).
-  const contentKeySlot: { ring?: LoadedKeyRing } = {};
+  // The content and request keys arrive with startAssembled; the gate reads them through this slot (18-08, 18-10).
+  const contentKeySlot: { ring?: LoadedKeyRing; request?: LoadedKeyRing } = {};
   const gate = createGate({
     store: input.store,
     contentKey: () => contentKeySlot.ring,
+    requestKey: () => contentKeySlot.request,
     engine,
     roles,
     roleOf,
@@ -325,6 +326,7 @@ export function assemble(
 
   const handle: MCPackHandle = Object.freeze({
     destroy: () => {
+      gate.destroy();
       engine.destroy();
       void Promise.resolve()
         .then(() => input.backend.close?.())
@@ -380,15 +382,15 @@ function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined
   return configKeyProvider(keys as DeploymentKeysConfig);
 }
 
-/** Each assembled gate's content-key slot, filled by {@link startAssembled}. */
-const CONTENT_KEY_SLOTS = new WeakMap<Gate, { ring?: LoadedKeyRing }>();
+/** Each assembled gate's content- and request-key slot, filled by {@link startAssembled}. */
+const CONTENT_KEY_SLOTS = new WeakMap<Gate, { ring?: LoadedKeyRing; request?: LoadedKeyRing }>();
 
 /**
  * The async startup step (D-18-28): load the deployment keys once, before
  * anything is served, and return the assembly with them frozen on it. A
  * provider that throws, returns a bad ring or does not resolve within
- * `timeoutMs` (default 10 s) rejects startup; the engine is destroyed so no
- * background work outlives the refusal. The caller closes its backend.
+ * `timeoutMs` (default 10 s) rejects startup; the gate (its hold-sweep timer)
+ * and the engine are destroyed so no background work outlives the refusal. The caller closes its backend.
  *
  * @since v2.0 (Phase 18)
  */
@@ -401,11 +403,16 @@ export async function startAssembled(
   try {
     keys = await loadDeploymentKeys(assembled.keyProvider, options.keyLoadTimeoutMs ?? DEFAULT_KEY_LOAD_TIMEOUT_MS);
   } catch (error: unknown) {
+    // Stop the gate's timers (the hold sweep) and the engine's, so a retried startup accumulates nothing.
+    assembled.gate.destroy();
     assembled.engine.destroy();
     throw error;
   }
   const slot = CONTENT_KEY_SLOTS.get(assembled.gate);
-  if (slot !== undefined) slot.ring = keys.content;
+  if (slot !== undefined) {
+    slot.ring = keys.content;
+    slot.request = keys.request;
+  }
   return Object.freeze({ ...assembled, keys });
 }
 

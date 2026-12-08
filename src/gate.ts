@@ -21,6 +21,9 @@ import type { LoadedKey, LoadedKeyRing } from './keys/provider.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
 import { createQuotas } from './pipeline/reserve.js';
 import { createPlanStore } from './plans/plan-store.js';
+import { createHoldAdmission } from './holds/admit.js';
+import { createCheckBack } from './holds/check-back.js';
+import { createHoldStore } from './holds/hold-store.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
 import { createMemoryStateStore } from './state/memory-store.js';
@@ -199,6 +202,18 @@ export interface GateOptions {
    * random per-process key, enough for the in-memory store.
    */
   readonly contentKey?: (() => LoadedKeyRing | undefined) | undefined;
+  /**
+   * The request key ring (sealing held requests and results, 18-10), read on
+   * every use like `contentKey`. Undefined: a random per-process key.
+   */
+  readonly requestKey?: (() => LoadedKeyRing | undefined) | undefined;
+  /**
+   * Internal: how often the hold sweep runs (expire pending holds, delete
+   * results past retention and tombstones past their end), in ms; default
+   * 60,000; 0 disables it. Only with a rulebook. Phase 19 moves sweeping onto
+   * the journal's compaction.
+   */
+  readonly holdSweepMs?: number | undefined;
   /** FU-12's burst setting for unused auto-approved plans; default 10 in one hour. */
   readonly unusedBurst?: UnusedBurstSetting | undefined;
   /** Hooks for stages 3, 8 and 9 (18-09, 18-10). */
@@ -238,7 +253,29 @@ export interface Gate {
   readonly engine: MCPackEngine;
   /** Plan counters: refusals by rule (`plan.above_cap_limit`, ...), unused bursts (FU-12). */
   planMetrics(): PlanMetrics;
+  /** Hold-sweep counters: sweeps run, ticks skipped while one ran, failures, and what the sweeps did. */
+  holdMetrics(): HoldMetrics;
+  /** Stop the gate's timers (the hold sweep). Idempotent. */
+  destroy(): void;
 }
+
+/**
+ * Counters of the hold sweep (18-10). `errors` counts sweeps that failed and
+ * records a sweep skipped after a failure; nothing from the records is logged.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface HoldMetrics {
+  readonly sweeps: number;
+  readonly skipped: number;
+  readonly errors: number;
+  readonly expired: number;
+  readonly results: number;
+  readonly tombstones: number;
+}
+
+/** Default interval of the hold sweep. */
+export const DEFAULT_HOLD_SWEEP_MS = 60_000;
 
 /** MCPack's internal `_meta` key for an operation ID (set by MCPack only, never read from the wire). */
 export const OPERATION_META_KEY = 'mcpack/operation-id';
@@ -303,6 +340,47 @@ export function createGate(opts: GateOptions): Gate {
     toolNames,
     unusedBurst: opts.unusedBurst,
   });
+  // Holds and the check-back are live by default (18-10).
+  let fallbackRequestRing: LoadedKeyRing | undefined;
+  const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
+  const holdStore = createHoldStore({ store, contentKey, requestKey });
+  const holdHooks: PipelineHooks = {
+    admitHold: createHoldAdmission(holdStore, { rulebook, policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH }),
+    checkBack: createCheckBack(holdStore),
+  };
+
+  // The hold sweep: one unref'd timer with a rulebook, one sweep at a time (Phase 19: the journal's compaction).
+  const sweepCounts = { sweeps: 0, skipped: 0, errors: 0, expired: 0, results: 0, tombstones: 0 };
+  let sweeping = false;
+  const sweepMs = opts.holdSweepMs ?? DEFAULT_HOLD_SWEEP_MS;
+  const sweepTimer =
+    rulebook !== undefined && sweepMs > 0
+      ? setInterval(() => {
+          if (sweeping) {
+            sweepCounts.skipped += 1;
+            return;
+          }
+          sweeping = true;
+          void holdStore
+            .sweep()
+            .then(
+              (report) => {
+                sweepCounts.expired += report.expired;
+                sweepCounts.results += report.results;
+                sweepCounts.tombstones += report.tombstones;
+                sweepCounts.errors += report.errors;
+              },
+              () => {
+                sweepCounts.errors += 1;
+              },
+            )
+            .finally(() => {
+              sweepCounts.sweeps += 1;
+              sweeping = false;
+            });
+        }, sweepMs)
+      : undefined;
+  sweepTimer?.unref();
 
   /** The caller's role; a role mapping that throws or returns a non-string gives no role (fail closed). */
   const roleFor = (principal: Principal): string | undefined => {
@@ -327,8 +405,8 @@ export function createGate(opts: GateOptions): Gate {
     policyHash: opts.policyHash,
     riskEngine: opts.riskEngine,
     plans: opts.plans ?? planStore,
-    // Reservations are on by default (18-09); a test may replace any hook.
-    hooks: { ...quotas.hooks, ...opts.hooks },
+    // Reservations (18-09), holds and the check-back (18-10) are on by default; a test may replace any hook.
+    hooks: { ...quotas.hooks, ...holdHooks, ...opts.hooks },
     dispatch: async (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
       const ctx: GateHandlerContext = Object.freeze({
         toolName: call.tool,
@@ -449,5 +527,13 @@ export function createGate(opts: GateOptions): Gate {
     return server;
   };
 
-  return { newServer, callTool, listTools, engine, planMetrics: () => planStore.metrics() };
+  return {
+    newServer,
+    callTool,
+    listTools,
+    engine,
+    planMetrics: () => planStore.metrics(),
+    holdMetrics: () => Object.freeze({ ...sweepCounts }),
+    destroy: () => clearInterval(sweepTimer),
+  };
 }
