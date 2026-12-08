@@ -27,7 +27,7 @@ See: .planning/PROJECT.md (updated 2026-12-05)
 
 Phase: 18 of 16–22 (Gate pipeline and declared plans) — planning
 Plan: 1 of 22 complete (18-04, board rulebook sign-off, 2026-12-07). Phase 18 planned 2026-12-07 on `feat/18-gate-pipeline`: `18-CONTEXT.md` (D-18-01..22, board and CTO decisions of 2026-12-07), `18-RULEBOOK-DRAFT.md`, plans 18-01..18-22 in 14 waves, revised after the plan check and the board's rulebook answers (D-18-23..28).
-Next action: execute wave 1 (18-01, 18-02, 18-03). Open board item: PATH pass-through for 18-18 (see 18-CONTEXT "Board-visible items").
+Next action: execute wave 1 (18-01, 18-02, 18-03). Board decided 2026-12-07: generic rulebook additions (D-18-29), async startup (D-18-28), upstream env PATH plus listed vars (D-18-30).
 Note: enforce mode with plan-gated tools refuses to start outside tests until Phase 19's durable journal (D-18-07); no release from `main` between Phase 18 and Phase 19 can enforce.
 
 Phase 17 (complete):

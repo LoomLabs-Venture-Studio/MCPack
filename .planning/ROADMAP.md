@@ -169,7 +169,7 @@ Plans:
 - [ ] 18-08-PLAN.md — (wave 5) `declare_intent` (listed and via `call_tool`), plans, caps, targets, admission; PH-2 timing job
 
 **Wave 6**
-- [ ] 18-09-PLAN.md — (wave 6) Atomic reservations, rolling caps, cumulative thresholds, direct-call reconcile
+- [ ] 18-09-PLAN.md — (wave 6) Atomic quota reservations, rolling caps, cumulative thresholds, direct-call reconcile
 
 **Wave 7**
 - [ ] 18-10-PLAN.md — (wave 7) Holds, `HeldResult` and the agent's check-back
@@ -191,10 +191,10 @@ Plans:
 
 **Wave 12**
 - [ ] 18-16-PLAN.md — (wave 12) Developer CLI approver `mcpack-approve` (`src/bin`, published as `dist/bin`)
-- [ ] 18-18-PLAN.md — (wave 12) ⏸ Proxy mode, one stdio upstream (BLOCKED on the board's PATH pass-through decision)
+- [ ] 18-18-PLAN.md — (wave 12) Proxy mode, one stdio upstream (PATH plus listed env vars only)
 
 **Wave 13**
-- [ ] 18-20-PLAN.md — (wave 13) ⏸ Board-operated real-client re-run: declare, hold, approve on Claude Code and Desktop
+- [ ] 18-20-PLAN.md — (wave 13) ⏸ Board-operated real-client re-run (deploy/email scenario): declare, hold, approve on Claude Code and Desktop
 
 **Wave 14**
 - [ ] 18-21-PLAN.md — (wave 14) ⏸ Close Phase 18: local gate, latency re-measure, release guard, board-visible items, CI, phase-gate record

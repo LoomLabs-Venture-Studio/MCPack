@@ -1,10 +1,10 @@
 # Phase 18: Gate pipeline and declared plans - Context
 
 **Gathered:** 2026-12-07
-**Status:** Planned, plan-checked and revised (2026-12-07). The board signed off `18-RULEBOOK-DRAFT.md` on 2026-12-07 (plan 18-04, done). 18-18 is BLOCKED on the PATH pass-through decision (Board-visible items).
+**Status:** Planned, plan-checked and revised (2026-12-07). The board signed off `18-RULEBOOK-DRAFT.md` on 2026-12-07 (plan 18-04, done). Revised again 2026-12-07 for the board-approved genericity additions (D-18-29), async startup (D-18-28, approved) and upstream env (D-18-30).
 **Source:** the CTO's Phase 18 analysis (scope, locked decisions, open questions), the accepted Phase 16 design (ADR-001 to ADR-004), Phase 17's results (`17-20-SUMMARY.md`, `17-FU05-surface.md`), and the board's answers of 2026-12-07.
 
-**How to read the labels.** Decisions here are **D-18-01** onward. D-17-nn are Phase 17's (`17-CONTEXT.md`). R-n, TM-nn, RT-nn, FU-n as in `17-CONTEXT.md`. Test IDs from the ADRs (PH, SP, PT, H, RA, CB, RD, AP, AV, VW, EV, FL) are cited as they are. Phase 18's own test families: **RS** raw scan, **SS** state store, **KP** keys and key providers, **SE** sealing and digests, **RB** rulebook, **RE** risk engine, **PL** pipeline, **DI** `declare_intent`, **BU** budgets, **MR** MRTR, **PX** proxy, **AC** approval connector, **CLI** developer approver, **LC** latency CI.
+**How to read the labels.** Decisions here are **D-18-01** onward. D-17-nn are Phase 17's (`17-CONTEXT.md`). R-n, TM-nn, RT-nn, FU-n as in `17-CONTEXT.md`. Test IDs from the ADRs (PH, SP, PT, H, RA, CB, RD, AP, AV, VW, EV, FL) are cited as they are. Phase 18's own test families: **RS** raw scan, **SS** state store, **KP** keys and key providers, **SE** sealing and digests, **RB** rulebook, **RE** risk engine, **PL** pipeline, **DI** `declare_intent`, **QU** quotas, **GN** non-payment (generic) cases, **MR** MRTR, **PX** proxy, **AC** approval connector, **CLI** developer approver, **LC** latency CI.
 
 <domain>
 ## Phase Boundary
@@ -17,7 +17,7 @@
 - Holds, check-back, run on approval (single copy), dead letters, `CallerStatusCheck`, `ProofVerifier`.
 - The `StateStore` contract and an in-memory store; ADR-004-shaped evidence and outbox records written in the same batch.
 - Deployment keys: config fields, a key-file helper, a pluggable `KeyProvider`; AES-256-GCM sealing, HMAC codecs, salted digests.
-- The public `rulebook` config (signed off 2026-12-07; generic `measure`, every tool listed in enforce mode) and the `RiskEngine` interface with a rule-only reference engine.
+- The public `rulebook` config (signed off 2026-12-07; generic `measure` read by the gate from the arguments, JSON-Pointer argument paths, composite and per-element targets, shared conditions for deny and hold, `sideEffects`; every tool listed in enforce mode) and the `RiskEngine` interface with a rule-only reference engine.
 - The approver API (Unix socket), `HoldView`, attestation, signed hold-event webhooks, the approval-connector interface with a reference webhook connector, and the developer CLI `mcpack-approve`.
 - Optional MRTR hold prompt; proxy mode with exactly one upstream; latency CI; FU-06, FU-09..13, FU-16.
 
@@ -45,7 +45,7 @@
 | D-18-06 | **MRTR form shape** (17-20 finding 3): one optional boolean `continue`, `default: true`, not required. | CTO, 2026-12-07 |
 | D-18-07 | **Storage.** Phase 18 builds the `StateStore` contract and an in-memory store; all tests run against the interface. **Enforce mode with gated tools refuses to start outside tests until Phase 19's durable journal exists. No release cut from `main` between Phase 18 and Phase 19 can enforce.** | CTO, 2026-12-07 |
 | D-18-08 | **Evidence before Phase 19** (17-20 finding 2). ADR-004-shaped `EvidenceRecord`s (and hold-event outbox entries) are written in the same store batch as the state change. Chain, sink and keyed hashing of records come in Phase 19. MCPack's log, not the chat, is the record of approvals. | CTO, 2026-12-07 |
-| D-18-09 | **Proxy.** Minimal proxy to exactly one upstream through the SDK `Client`; config `upstreams: [{ id, ... }]`; a second entry is refused ("several upstreams arrive in v2.x"). **stdio upstreams only in Phase 18;** a Streamable HTTP upstream is refused and deferred to a later phase. No credential or env pass-through to a spawned upstream without board approval (PATH included; 18-18 BLOCKED on it). | CTO, 2026-12-07 |
+| D-18-09 | **Proxy.** Minimal proxy to exactly one upstream through the SDK `Client`; config `upstreams: [{ id, ... }]`; a second entry is refused ("several upstreams arrive in v2.x"). **stdio upstreams only in Phase 18;** a Streamable HTTP upstream is refused and deferred to a later phase. Upstream env per D-18-30. | CTO, 2026-12-07 |
 | D-18-10 | **Latency CI.** Measure W1 (ungated no-op) and a plan-gated call with an in-memory reservation, at N=1 and N=32, judged by the board's method (15 paired repetitions, Hodges–Lehmann 95% CI upper bound) on a pinned runner image. The blocking job uses that method on the gated workload. A miss is a human checkpoint escalated to the board; the bound is never loosened. 18-21 re-measures on the final pipeline. CI also checks zero runtime dependencies. PH-2's timing class runs in its own statistical job with an A/A control, outside the coverage suite; its text/shape check stays blocking. | CTO, 2026-12-07 |
 | D-18-11 | **Approver API POSIX-only in Phase 18.** On Windows, starting the approver listener fails with a clear error naming the deferral. | CTO, 2026-12-07 |
 | D-18-12 | **Follow-ups.** FU-13: document the strict fired-rule re-check (no code change). FU-09: a `mixedScript` fact on targets mixing Unicode scripts in `HoldView`. FU-12: a metric and evidence rule `plan.unused_burst` for bursts of unused auto-approved plans. FU-16: per-role `aboveCapPerDay` in the rulebook. FU-11: a re-dispatch excludes the hold's own executions from its cumulative re-check. FU-10: tests AV-1..3, CB-5. | CTO, 2026-12-07 |
@@ -64,20 +64,29 @@
 | D-18-25 | **Hard rules declarative only:** `forbiddenFor` and `denyIf` (five operators); anything richer in a `RiskEngine`. | board, 2026-12-07 |
 | D-18-26 | **One approval threshold per tool,** for the single call or the same-target cumulative sum in the window. | board, 2026-12-07 |
 | D-18-27 | **Generic rulebook.** `amount` → `measure` (`{ arg, unit }`, free unit label: rows, emails, GB, USD cents); caps use `calls` and optional `measure`; one measure per tool (multi-unit tools out of v2.0). | board, 2026-12-07 |
-| D-18-28 | **Async startup.** Keys load in one async startup step (plan 18-22); `createMCPackServer` becomes async (returns a Promise), `mcpack()` already is. Public API change, board-visible. | CTO, 2026-12-07 (plan check B2) |
+| D-18-28 | **Async startup.** Keys load in one async startup step (plan 18-22); `createMCPackServer` becomes async (returns a Promise), `mcpack()` already is. Public API change. **Approved by the board 2026-12-07;** recorded in the 2.0 upgrade notes (18-21). | board, 2026-12-07 |
+| D-18-29 | **Generic rulebook additions** (genericity review G1–G11, board-approved): per-tool plan limits on the wire; `ArgPath` (JSON Pointer) and `measure.of` value/length/bytes, so measures are read from arguments, never self-reported; `target.each`, multi-part `target.arg`, `target.capture`, `posixPath`; one `Condition` type for `denyIf` and `hold.when` (booleans, `notIn`/`notMatches`/`exists`, any-element match); `hold.targetPattern` removed; `approvalThreshold` optional; usage window per (person, tool) without a target; 8 KiB held-request limit and held-result truncation documented; `sideEffects: 'none' \| 'retryable' \| 'once'` replaces `effectFreeOnError` (`none`: a timeout fails, no dead letter). Declarative, hashable, one measure per tool. G12/G14 deferred; G13/G15 are RiskEngine/docs matters. | board, 2026-12-07 |
+| D-18-30 | **Upstream env.** A spawned stdio upstream gets `PATH` plus only the variable names the developer lists in `upstreams[0].env`; nothing else is inherited. Test PX-5: a secret in the parent env never reaches the upstream. | board, 2026-12-07 |
+| D-18-31 | **Vocabulary** (genericity review D): budget → quota, charge → reserve/usage, spend → use, amount → measure in Phase 18 docs, plans, test names (BU-* → QU-*) and new code. ADR texts are untouched until the Phase 20 revision. | board, 2026-12-07 |
 
 ### ADR-004 change log for Phase 20 (do not edit ADRs now)
 1. Decision 5 / `RESERVED_TOOLS`: `declare_intent` reachable through `call_tool` (D-18-01); `notifications/tools/list_changed`.
 2. New config `holdPrompt: 'none' | 'mrtr'` and the MRTR elicitation schema (D-18-02, D-18-06).
 3. New `KeyProvider`, `KeyRing`, `KeyPurpose` types; `keys` config (D-18-03).
-4. New `Rulebook`, `ToolRule` and related types (D-18-04, signed off). `PlanRequest.max_amount` / `Limits.amount` / `PlanView` read as the tool's `measure` (D-18-27); rename them at the revision.
+4. New `Rulebook`, `ToolRule`, `Condition`, `ArgPath` and related types (D-18-04, D-18-29).
 5. New `ApprovalConnector` interface and helper (D-18-05).
 6. `upstreams` config type for proxy mode (D-18-09).
 7. `mixedScript` fact name in `HoldView` facts (no type change; documented fact) and `plan.unused_burst` evidence rule (D-18-12).
 8. Named-pipe listener deferred (D-18-11); decision 10's wording needs a note.
 9. Any field the in-memory `StateStore` proves missing from `StateStore` / `CommitBatch` (recorded by plan 18-02, if any).
 10. `createMCPackServer` returns a Promise (D-18-28).
-11. `hold.targetPattern` in the signed-off rulebook example (holds only matching targets, e.g. production).
+11. ~~`hold.targetPattern`~~ removed before coding; replaced by `hold.when` (D-18-29, G6).
+12. **G1 (ADR-004):** `PlanRequest`, `Limits`, `PlanView`, `PlanContext.caps` and `PlanResult.approved` become per tool: `PlanRequest.limits?: { [tool]: { max_calls?, max_measure? } }` replaces `max_calls`/`max_amount`.
+13. **G3/G5 (ADR-003 §3a, ADR-004):** the target definition covers composite and per-element targets; cumulative counters are per element; `CallContext.target` becomes an array; `PlanRequest.targets` holds composite values (U+001F-joined).
+14. **G8 (ADR-003 §3a):** a tool without a target keeps its usage window per (person, tool).
+15. **G11 (ADR-003 §5.4, RA-3; ADR-004 `ExecutionErrorClass` docs):** failure handling reads `sideEffects`, not "declared effect-free"; `sideEffects: 'none'` never makes a dead letter.
+16. **Renames (genericity review D):** `PlanRequest.max_amount` → `max_measure`; `Limits.amount` → `measure` ("integer, in the tool's measure unit"); `CallContext.target.chargedInWindow` → `usedInWindow`; `ExecutionRecord.chargedAt` → `reservedAt`; `Principal.budgetKey` → `quotaKey`; ADR-003 §4 "Budgets" → "Quotas" (reserved, over-use); ADR-003 §3a normative sentence uses `table`/`service` instead of `amountArg`/`invoice_id` (red-team history kept); ADR-003 §5a fuzz example adds `{"force":false,"force":true}`; ADR-004 dec. 7 / dec. 10 "the amount with its unit" → "the measure with its unit"; RA-9 "amounts 0 to 20,000, a few invoice IDs" → "measures 0–20,000, a few target IDs"; the `declare_intent` schema description says "measure, in the tool's unit".
+17. **Upstream env** config `upstreams[].env: string[]` (D-18-30).
 
 ### Claude's Discretion
 - Module layout under `src/` (suggested: `src/pipeline/`, `src/state/`, `src/keys/`, `src/approver/`, `src/rulebook/`), as long as `gate.ts`, `core.ts`, `backend.ts` evolve rather than get rewritten.
@@ -90,7 +99,7 @@
 
 - `.planning/phases/16-sdk2-identity-spike/ADR-001-session-identity-and-state.md` — §1 person key; §2 handles; §4.1–4.6 store, records, size caps; §5 keys; §8 dec. 6 (in-memory store test-only)
 - `ADR-002-sdk-target-modes-latency.md` — §1 surface; §2 proxy; §3–§4 latency line 1
-- `ADR-003-plan-binding.md` — §1 pipeline and hints (PH-1..5); §2 reserved args; §3, §3a plans, caps, targets (SP, PT); §4 budgets; §5.1–5.10 holds (H, RA, CB, RD, FL); §5a raw scan; §6 refusal text
+- `ADR-003-plan-binding.md` — §1 pipeline and hints (PH-1..5); §2 reserved args; §3, §3a plans, caps, targets (SP, PT); §4 budgets ("quotas" in Phase 18 docs); §5.1–5.10 holds (H, RA, CB, RD, FL); §5a raw scan; §6 refusal text
 - `ADR-004-interface-contracts-v0.md` — decisions 3, 5, 6, 8, 10, 11, 12; contracts `RiskEngine`, `Plan`, `Hold`, `HoldView`, `HoldEvent`, `StateStore`, `EvidenceRecord`, `PERSISTED_LIMITS`; tests AP-1..16, VW-1..3, EV-1..2
 - `16-THREAT-MODEL.md` — §3 R-n list; `16-THRESHOLDS.md` — §4 benchmark
 - `.planning/phases/17-sdk-2-x-port-and-identity-foundation/17-CONTEXT.md`, `17-20-SUMMARY.md` (findings 1–4), `17-FU05-surface.md` (surface decision), `17-LT-latency.md`
@@ -116,8 +125,8 @@
 
 Each needs the board's explicit OK before release; 18-21's board checkpoint presents this list.
 
-1. **PATH pass-through to a spawned upstream** (18-18). Needs board approval; 18-18 is BLOCKED on it. If refused: empty environment, absolute command path required.
-2. **Async startup API change** (D-18-28): `createMCPackServer` returns a Promise (18-22).
+1. **Upstream env** (18-18). **Decided 2026-12-07 (D-18-30):** PATH plus explicitly listed variables only.
+2. **Async startup API change** (D-18-28): `createMCPackServer` returns a Promise (18-22). **Approved 2026-12-07;** in the 2.0 upgrade notes (18-21).
 3. **The `mcpack-approve` bin** in the published package (18-16).
 4. **New public exports:** `KeyProvider` (and config/file providers), `verifyHoldWebhook`, `ApprovalConnector` (and helper/client), `createMCPackProxy`, `Rulebook` types.
 5. **The approver Unix socket** (an authenticated listener; 18-13).
@@ -126,10 +135,10 @@ Each needs the board's explicit OK before release; 18-21's board checkpoint pres
 
 ## Risks
 
-1. **Latency headroom.** N=1 is 0.699 ms (CI upper 0.741) against 1 ms; Phase 18 adds a byte scan, canonicalisation, HMACs and CAS commits. 18-19 measures early (after budgets); a miss goes to the board.
+1. **Latency headroom.** N=1 is 0.699 ms (CI upper 0.741) against 1 ms; Phase 18 adds a byte scan, canonicalisation, HMACs and CAS commits. 18-19 measures early (after quotas); a miss goes to the board.
 2. **Scale.** About 120 named tests; 22 plans in 14 waves. Plans 18-11 and 18-12 carry the heaviest coverage load.
 3. **Phase 18→19 gap** (D-18-07). The `StateStore` contract must be right first time.
-4. **Board items on the critical path.** 18-04 is passed; 18-18 waits for the PATH decision; 18-21 waits for the board-visible list.
+4. **Board items on the critical path.** 18-04, the upstream env and async startup are decided; 18-21 still presents the board-visible list.
 5. **Timing test PH-2** is CI-flaky-prone; use ADR-003's pre-registered statistics and A/A control.
 6. **Restructuring `gate.ts`/`core.ts`** must keep CT-1..4, RR and SR tests green.
 7. **Stale client caches** (17-20 finding 1): covered by D-18-01 and checked by the board re-run 18-20.
