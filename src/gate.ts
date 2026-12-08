@@ -19,7 +19,7 @@ import { randomBytes } from 'node:crypto';
 import { keyCheckValue } from './keys/provider.js';
 import type { LoadedKey, LoadedKeyRing } from './keys/provider.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
-import { createQuotas } from './pipeline/reserve.js';
+import { createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
 import { createPlanStore } from './plans/plan-store.js';
 import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
@@ -426,11 +426,17 @@ export function createGate(opts: GateOptions): Gate {
     // Reservations (18-09), holds and the check-back (18-10) are on by default; a test may replace any hook.
     hooks: { ...quotas.hooks, ...holdHooks, ...opts.hooks },
     dispatch: async (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
-      const ctx: GateHandlerContext = Object.freeze({
+      // An operation MCPack named carries its idempotency key on every attempt
+      // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
+      // deduplicate a retried run. A call without MCPack's operation ID has
+      // none, so nothing the agent sends can carry one (RA-11).
+      const named = call.operationId !== call.decisionId;
+      const ctx: GateHandlerContext & { readonly idempotencyKey?: string } = Object.freeze({
         toolName: call.tool,
         principal: call.principal,
         role: call.role,
         signal,
+        ...(named ? { idempotencyKey: idempotencyKeyOf(contentKey(), call.principal, call.operationId) } : {}),
       });
       let result: CallToolResult;
       try {

@@ -14,6 +14,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
 import { createGate, OPERATION_META_KEY } from '../src/gate.js';
+import type { GateHandlerContext } from '../src/backend.js';
 import { PLAN_HINT_TEXTS, GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
 import { createQuotas, OPERATION_RETENTION_MS, QUOTA_TEXTS, UNCERTAIN_RETENTION_MS } from '../src/pipeline/reserve.js';
 import type { OperationRecord } from '../src/pipeline/reserve.js';
@@ -46,6 +47,7 @@ const SCHEMAS: Record<string, StrictSchema> = {
     required: ['path', 'content'],
   },
   slow_job: { type: 'object', properties: { job: { type: 'string' } }, required: ['job'] },
+  retry_job: { type: 'object', properties: { job: { type: 'string' } }, required: ['job'] },
   notify_team: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'] },
   read_report: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
   free: { type: 'object', properties: { q: { type: 'string' } } },
@@ -67,6 +69,7 @@ const RULEBOOK: Rulebook = {
       target: { arg: '/path', canonicalise: ['trim', 'posixPath'], pattern: '^/workspace/.+' },
     },
     slow_job: { needsPlan: true, effect: 'run job', handlerTimeoutMs: 5 },
+    retry_job: { needsPlan: true, effect: 'run job', handlerTimeoutMs: 5, sideEffects: 'retryable' },
     notify_team: {
       needsPlan: false,
       effect: 'notify',
@@ -82,6 +85,7 @@ const RULEBOOK: Rulebook = {
         delete_rows: { calls: 10, measure: 1000 },
         write_file: { calls: 50, measure: 5_000_000 },
         slow_job: { calls: 5 },
+        retry_job: { calls: 5 },
       },
       maxExpiresInSeconds: 3600,
     },
@@ -369,23 +373,23 @@ describe('reservations', () => {
     expect((await planOf(f))[0]!.used.slow_job.calls).toBe(1);
   });
 
-  it('QU-4: an uncertain operation with no reply is completed by the retry, which an idempotent upstream applies once', async () => {
+  it('QU-4: an uncertain retryable operation with no reply is completed by the retry, which an idempotent upstream applies once', async () => {
     const f = fixture();
     f.upstream.dedupe = true;
-    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'], limits: { slow_job: { max_calls: 1 } } });
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'], limits: { retry_job: { max_calls: 1 } } });
     f.upstream.loseNext(1);
-    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' })))).toBe(
+    expect(plain(textOf(await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' })))).toBe(
       QUOTA_TEXTS.uncertain,
     );
     // The plan is used up, but the retry reserves nothing new: it completes the pending operation.
-    const retry = await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' });
-    expect(textOf(retry)).toBe('ran slow_job {"job":"j"}');
+    const retry = await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' });
+    expect(textOf(retry)).toBe('ran retry_job {"job":"j"}');
     expect(f.upstream.received.map((c) => c.operationId)).toEqual(['op-lost', 'op-lost']);
     expect(f.upstream.effects).toHaveLength(1);
-    expect((await planOf(f))[0]!.used.slow_job.calls).toBe(1);
+    expect((await planOf(f))[0]!.used.retry_job.calls).toBe(1);
     expect((await opsOf(f))[0]).toMatchObject({ status: 'completed', attempt: 2 });
     // A third request gets the recorded result.
-    expect(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' }))).toBe(textOf(retry));
+    expect(textOf(await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-lost' }))).toBe(textOf(retry));
     expect(f.upstream.received).toHaveLength(2);
   });
 
@@ -406,12 +410,12 @@ describe('reservations', () => {
 
   it('QU-4: an uncertain operation whose plan expired is not dispatched again', async () => {
     const f = fixture();
-    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'], expires_in_seconds: 60 });
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'], expires_in_seconds: 60 });
     f.upstream.loseNext(1);
-    await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
+    await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
     f.advance(60_000);
-    const retry = await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
-    expect(retry.rulesFired).toEqual(['plan.expired_at_commit']);
+    const retry = await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-exp' });
+    expect(retry.rulesFired).toEqual(['plan.expired']);
     expect(f.upstream.received).toHaveLength(1);
   });
 
@@ -604,10 +608,10 @@ describe('reservation edges', () => {
   it('a reconcile whose claim the store refuses is refused and runs nothing', async () => {
     const f = fixture();
     f.upstream.loseNext(1);
-    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
-    await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-claim' });
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'] });
+    await f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-claim' });
     const paused = f.store.pauseNextCommit();
-    const pending = f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle }, { operationId: 'op-claim' });
+    const pending = f.call(ALICE, 'retry_job', { job: 'j', plan_handle: handle }, { operationId: 'op-claim' });
     await paused.reached;
     await f.memory.close();
     paused.go();
@@ -821,3 +825,137 @@ describe('review round 1 (R1-B): operation records', () => {
     expect((await f.memory.get('rolling/odd'))).toBeDefined();
   });
 });
+
+/** Let every pending store operation finish: macrotask turns, no timers. */
+const quiesce = async (): Promise<void> => {
+  for (let i = 0; i < 20; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+};
+
+describe('review round 1 (R1-B): operation-ID retries and late results', () => {
+  it('R1-B-3: an uncertain operation of a tool that is not retryable is not run again; the retry gets the uncertain answer', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    f.upstream.loseNext(1);
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'pay', plan_handle: handle }, { operationId: 'op-once' })))).toBe(QUOTA_TEXTS.uncertain);
+    const retry = await f.call(ALICE, 'slow_job', { job: 'pay', plan_handle: handle }, { operationId: 'op-once' });
+    expect(plain(textOf(retry))).toBe(QUOTA_TEXTS.uncertain);
+    expect(retry.rulesFired).toEqual(['quota.reconciled']);
+    expect(f.upstream.received).toHaveLength(1);
+    expect(f.upstream.effects).toHaveLength(1);
+    expect((await opsOf(f))[0]).toMatchObject({ status: 'uncertain', attempt: 1 });
+  });
+
+  it('R1-B-3: a retry re-checks the policy hash and the plan before it runs again', async () => {
+    // The policy the operation was reserved under is not the gate's any more.
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['retry_job'] });
+    f.upstream.loseNext(1);
+    await f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-policy' });
+    for await (const [key, entry] of f.memory.scan('op/')) {
+      await f.memory.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as OperationRecord), policyHash: 'sha384:other' } } });
+    }
+    const changed = await f.call(ALICE, 'retry_job', { job: 'a', plan_handle: handle }, { operationId: 'op-policy' });
+    expect(changed).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: ['quota.policy_changed'] });
+    expect(plain(textOf(changed))).toBe(GENERIC_REFUSAL_TEXT);
+    // The plan was closed after the operation was reserved.
+    const g = fixture();
+    const h = await handleOf(g, ALICE, { goal: 'g', tools: ['retry_job'] });
+    g.upstream.loseNext(1);
+    await g.call(ALICE, 'retry_job', { job: 'a', plan_handle: h }, { operationId: 'op-plan' });
+    for await (const [key, entry] of g.memory.scan('plan/')) {
+      await g.memory.commit({ expect: { [key]: entry.version }, put: { [key]: { ...(entry.value as PlanRecord), status: 'closed' } } });
+    }
+    const closed = await g.call(ALICE, 'retry_job', { job: 'a', plan_handle: h }, { operationId: 'op-plan' });
+    expect(closed).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: ['plan.not_usable'] });
+    expect(plain(textOf(closed))).toBe(GENERIC_REFUSAL_TEXT);
+    // Compacted away entirely: refused the same way.
+    for await (const [key] of g.memory.scan('plan/')) await g.memory.commit({ put: { [key]: null } });
+    expect((await g.call(ALICE, 'retry_job', { job: 'a', plan_handle: h }, { operationId: 'op-plan' })).rulesFired).toEqual(['plan.not_usable']);
+    expect([f.upstream.received.length, g.upstream.received.length]).toEqual([1, 1]);
+  });
+
+  it('R1-B-3: a late result that arrives while the timeout is still being recorded settles the operation as completed', async () => {
+    const f = fixture();
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    f.upstream.hang();
+    const running = f.call(ALICE, 'slow_job', { job: 'race', plan_handle: handle }, { operationId: 'op-race' });
+    while (f.upstream.received.length === 0) await Promise.resolve();
+    // Hold the timeout's write at the lock; the late result arrives meanwhile.
+    const paused = f.store.pauseNextCommit();
+    await paused.reached;
+    f.upstream.release();
+    await quiesce();
+    paused.go();
+    expect(plain(textOf(await running))).toBe(QUOTA_TEXTS.uncertain);
+    await quiesce();
+    expect((await opsOf(f))[0]!.status).toBe('completed');
+    expect((await evidenceOf(f)).some((e) => e.rulesFired.includes('quota.completed_late'))).toBe(true);
+    // The retry gets the late result.
+    expect(textOf(await f.call(ALICE, 'slow_job', { job: 'race', plan_handle: handle }, { operationId: 'op-race' }))).toBe(
+      'ran slow_job {"job":"race"}',
+    );
+  });
+
+  it('R1-B-3: through the gate, an operation MCPack named carries one idempotency key to the handler on every attempt; other calls carry none', async () => {
+    const names = ['pay', 'refund'];
+    const seen: { tool: string; key: string | undefined; keys: string[] }[] = [];
+    const applied = new Set<string>();
+    let hangFirst = true;
+    const handler = (tool: string) => (_args: Record<string, unknown>, ctx: GateHandlerContext) => {
+      const key = (ctx as GateHandlerContext & { readonly idempotencyKey?: string }).idempotencyKey;
+      seen.push({ tool, key, keys: Object.keys(ctx).sort() });
+      if (hangFirst) {
+        hangFirst = false;
+        return new Promise<string>(() => undefined);
+      }
+      // An upstream that deduplicates by the key applies each key once.
+      if (key !== undefined) applied.add(key);
+      return `${tool} ok`;
+    };
+    const schema = { type: 'object', properties: { to: { type: 'string' } }, required: ['to'] } as const;
+    const { backend, toolDefinitions } = createBuildBackend(
+      names.map((name) => ({ name, inputSchema: schema as BuildToolDefinition['inputSchema'], handler: handler(name) })),
+    );
+    const roles = snapshotRoleConfig({ agent: { tools: names }, lead: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+    const rb = normaliseRulebook(
+      {
+        version: 1,
+        tools: {
+          pay: { needsPlan: false, effect: 'pay', handlerTimeoutMs: 5, sideEffects: 'retryable' },
+          refund: { needsPlan: false, effect: 'refund' },
+        },
+        planApproverRole: 'lead',
+        planCaps: { '*': { tools: {}, maxExpiresInSeconds: 3600 } },
+      },
+      { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined },
+    );
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    engines.push(engine);
+    const gate = createGate({
+      engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
+      serverInfo: { name: 'idempotency', version: '0.0.0' },
+      schemas: new Map(names.map((n) => [n, schema as StrictSchema])), rulebook: rb, policyHash: policyHash(rb),
+    });
+    const signal = new AbortController().signal;
+    const meta = { [OPERATION_META_KEY]: 'op-pay-1' };
+    expect(plain(textOf(await gate.callTool(ALICE, 'pay', { to: 'shop' }, signal, { meta })))).toBe(QUOTA_TEXTS.uncertain);
+    expect(textOf(await gate.callTool(ALICE, 'pay', { to: 'shop' }, signal, { meta }))).toBe('pay ok');
+    expect(textOf(await gate.callTool(ALICE, 'call_tool', { name: 'refund', arguments: { to: 'shop' } }, signal, { meta: { [OPERATION_META_KEY]: 'op-refund' } }))).toBe('refund ok');
+    expect(textOf(await gate.callTool(ALICE, 'refund', { to: 'shop' }, signal))).toBe('refund ok');
+    expect(textOf(await gate.callTool(BOB, 'pay', { to: 'shop' }, signal, { meta }))).toBe('pay ok');
+    const [first, second, named, unnamed, other] = seen;
+    expect(first!.key).toMatch(/^mcpack-idk1-[A-Za-z0-9_-]{22}$/);
+    expect(second!.key).toBe(first!.key);
+    expect(named!.key).toMatch(/^mcpack-idk1-/);
+    expect(named!.key).not.toBe(first!.key);
+    // A call the agent sent without MCPack's operation ID has no key, and the context keeps its four keys.
+    expect(unnamed!.key).toBeUndefined();
+    expect(unnamed!.keys).toEqual(['principal', 'role', 'signal', 'toolName']);
+    // Another principal's same operation ID is another operation with another key.
+    expect(other!.key).not.toBe(first!.key);
+    expect(JSON.stringify(first!.key)).not.toContain('op-pay-1');
+    expect(applied.size).toBe(3);
+    gate.destroy();
+  });
+});
+

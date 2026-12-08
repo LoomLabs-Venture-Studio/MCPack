@@ -21,14 +21,20 @@
  *   within the tool's `handlerTimeoutMs`, or a thrown error: `uncertain`, still
  *   reserved (TM-16); for `sideEffects: 'none'`, `failed` and released. A
  *   tool error result of a `sideEffects: 'none'` tool is `failed` and
- *   released too. A result that arrives after the timeout settles an
- *   `uncertain` operation as `completed`.
+ *   released too. A result that arrives after the timeout settles the
+ *   operation as `completed`; the settlements of one operation run in order,
+ *   so it waits for the timeout's own write.
  * - **Reconcile.** Every reservation records an operation under its
  *   operation ID (the one MCPack set on the request, else the decision ID),
  *   keyed with the caller's principal. A request carrying the same ID gets
- *   the recorded outcome, or completes an `uncertain` one by dispatching it
- *   again with nothing reserved twice. An operator release takes an
- *   `uncertain` operation's usage back, recorded as evidence.
+ *   the recorded outcome. An `uncertain` one runs again only for a tool with
+ *   `sideEffects: 'retryable'`, only under the policy it was reserved under
+ *   and while its plan is still approved and unexpired, with nothing
+ *   reserved twice; any other gets the uncertain answer and waits for the
+ *   operator (D-18-44). Every attempt of an operation MCPack named carries
+ *   one idempotency key to the tool ({@link idempotencyKeyOf}). An operator
+ *   release takes an `uncertain` operation's usage back, recorded as
+ *   evidence.
  * - **Operation records** (D-18-44). A result is kept only when MCPack set
  *   the operation ID, sealed under the request key; a call without one keeps
  *   nothing of its result. A settled operation is kept
@@ -86,6 +92,10 @@ const ROLLING_LABEL = 'mcpack-rolling-cap-v1';
 const OPERATION_LABEL = 'mcpack-operation-v1';
 const CALL_ARGS_LABEL = 'mcpack-call-args-v1';
 const OPERATOR_LABEL = 'mcpack-operator-v1';
+const IDEMPOTENCY_LABEL = 'mcpack-idempotency-key-v1';
+
+/** How a settlement changes the operation's usage: not at all, or taken back. */
+type UsageChange = 'keep' | 'release';
 
 /**
  * One window an operation reserved in: the record's key, the bucket and the
@@ -113,6 +123,8 @@ export interface OperationRecord {
   readonly argHash: KeyedDigest;
   readonly decisionId: string;
   readonly planId: string | null;
+  /** The policy the reservation was made under: a retry under another one doesn't run. */
+  readonly policyHash: Digest;
   readonly attempt: number;
   /** The plan's expiry: a re-dispatch after it is refused. */
   readonly notAfter: number | null;
@@ -182,6 +194,23 @@ export interface Quotas {
 }
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
+
+/** The states a late result settles as completed. */
+const LATE_SETTLES: ReadonlySet<OperationRecord['status']> = new Set(['reserved', 'running', 'uncertain']);
+
+/**
+ * The idempotency key of an operation MCPack named (D-18-44; ADR-003 §5.4):
+ * the same for every attempt of one operation by one principal, so an
+ * upstream that supports idempotency keys can deduplicate a retried run. A
+ * keyed digest under the content key, so no one without the key can compute
+ * it from the operation ID; `mcpack-idk1-` plus 128 bits in base64url.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function idempotencyKeyOf(ring: LoadedKeyRing, principal: Principal, operationId: string): string {
+  const hex = keyedDigest(ring, IDEMPOTENCY_LABEL, utf8(canonicalise([principal.budgetKey, operationId]))).split(':')[2]!;
+  return `mcpack-idk1-${Buffer.from(hex.slice(0, 32), 'hex').toString('base64url')}`;
+}
 
 /**
  * A usable measure: a non-negative safe integer (D-18-39). Stage 5 refuses
@@ -353,21 +382,21 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   // ─── Settling ────────────────────────────────────────────────────────────────
 
   /**
-   * One compare-and-set: change the operation record and, when `release`,
-   * take its usage back from the plan and every window. The evidence record
-   * goes in the same batch.
+   * One compare-and-set: change the operation record and, as `usage` says
+   * for the record it read, take its usage back from the plan and every
+   * window. The evidence record goes in the same batch.
    */
   const update = async (
     opKey: string,
     change: (record: OperationRecord) => OperationRecord | undefined,
-    release: boolean,
-    record: (op: OperationRecord) => EvidenceRecord,
+    usage: (before: OperationRecord) => UsageChange,
+    record: (before: OperationRecord, next: OperationRecord) => EvidenceRecord,
     now: number,
     durable: boolean,
   ): Promise<OperationRecord | undefined> => {
     // Best effort: a store failure here never loses the caller's answer.
     try {
-      return await attempts(opKey, change, release, record, now, durable);
+      return await attempts(opKey, change, usage, record, now, durable);
     } catch {
       return undefined;
     }
@@ -376,8 +405,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   const attempts = async (
     opKey: string,
     change: (record: OperationRecord) => OperationRecord | undefined,
-    release: boolean,
-    record: (op: OperationRecord) => EvidenceRecord,
+    usage: (before: OperationRecord) => UsageChange,
+    record: (before: OperationRecord, next: OperationRecord) => EvidenceRecord,
     now: number,
     durable: boolean,
   ): Promise<OperationRecord | undefined> => {
@@ -390,7 +419,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const next = changed.result === null || fitsRecord(opKey, changed) ? changed : { ...changed, result: null };
       const expect: Record<string, number> = { [opKey]: got.version };
       const put: Record<string, unknown> = { [opKey]: next };
-      if (release) {
+      const mode = usage(got.value);
+      if (mode === 'release') {
         const plan = got.value.charges.plan;
         if (plan !== null) {
           const found = await store.get<PlanRecord>(plan.key, { fresh: true });
@@ -406,6 +436,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
             };
           }
         }
+        // Only the windows the operation was charged to, in the buckets it was charged in (SP-3).
         for (const charge of got.value.charges.windows) {
           const found = await store.get<WindowRecord>(charge.key, { fresh: true });
           if (found === undefined) continue;
@@ -420,14 +451,18 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           );
         }
       }
-      const committed = await store.commit(withRecords({ expect, put }, { evidence: [record(next)] }), { durable });
+      const committed = await store.commit(withRecords({ expect, put }, { evidence: [record(got.value, next)] }), { durable });
       if (committed.ok) return next;
       if (!committed.conflict.startsWith('version:')) return undefined;
     }
     return undefined;
   };
 
-  /** The settle function of a committed reservation (or a reconcile claim) for one operation. */
+  /**
+   * The settle function of a committed reservation (or a reconcile claim)
+   * for one operation. Its settlements run one at a time, in order, so a
+   * late result never reads the record before the timeout's own write.
+   */
   const settler = (
     ring: LoadedKeyRing,
     call: StagedCall,
@@ -444,17 +479,18 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const keeps = call.operationId !== call.decisionId;
     const kept = (result: CallToolResult): Promise<SealedBlob | null> =>
       keeps ? sealResult(opKey, argHash, result) : Promise.resolve(null);
-    return async (settlement: Settlement): Promise<CallToolResult | undefined> => {
+    const mine = (op: OperationRecord): boolean => op.decisionId === call.decisionId;
+
+    const settleOne = async (settlement: Settlement): Promise<CallToolResult | undefined> => {
       const now = clock();
       const settled = now + OPERATION_RETENTION_MS;
-      const mine = (op: OperationRecord): boolean => op.decisionId === call.decisionId;
       if (settlement.kind === 'late') {
-        // A result after the timeout settles the uncertain operation; it stays reserved.
+        // A result after the timeout: the operation completed. It stays reserved.
         const result = await kept(settlement.result);
         await update(
           opKey,
-          (op) => (mine(op) && op.status === 'uncertain' ? { ...op, status: 'completed', result, keepUntil: settled } : undefined),
-          false,
+          (op) => (mine(op) && LATE_SETTLES.has(op.status) ? { ...op, status: 'completed', result, keepUntil: settled } : undefined),
+          () => 'keep',
           note('completed', 'allow', 'quota.completed_late', now),
           now,
           false,
@@ -467,7 +503,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         await update(
           opKey,
           (op) => (mine(op) ? { ...op, status: failed ? 'failed' : 'completed', result, keepUntil: settled } : undefined),
-          failed,
+          () => (failed ? 'release' : 'keep'),
           note('completed', failed ? 'deny' : 'allow', failed ? 'quota.failed' : 'quota.completed', now),
           now,
           false,
@@ -477,26 +513,33 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       // No answer in time, or a thrown error.
       const rule = settlement.kind === 'timeout' ? 'timeout' : 'error';
       if (sideEffects === 'none') {
-        const answer = fixed(QUOTA_TEXTS.failed, call.decisionId);
         await update(
           opKey,
           (op) => (mine(op) ? { ...op, status: 'failed', result: null, keepUntil: settled } : undefined),
-          true,
+          () => 'release',
           note('completed', 'deny', `quota.failed_${rule}`, now),
           now,
           true,
         );
-        return answer;
+        return fixed(QUOTA_TEXTS.failed, call.decisionId);
       }
       await update(
         opKey,
         (op) => (mine(op) ? { ...op, status: 'uncertain', keepUntil: now + UNCERTAIN_RETENTION_MS } : undefined),
-        false,
+        () => 'keep',
         note('uncertain', 'allow', `quota.uncertain_${rule}`, now),
         now,
         true,
       );
       return fixed(QUOTA_TEXTS.uncertain, call.decisionId);
+    };
+
+    // settleOne never rejects (update and kept catch), so the chain never breaks.
+    let queue: Promise<unknown> = Promise.resolve();
+    return (settlement: Settlement): Promise<CallToolResult | undefined> => {
+      const run = queue.then(() => settleOne(settlement));
+      queue = run;
+      return run;
     };
   };
 
@@ -554,6 +597,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       argHash,
       decisionId: call.decisionId,
       planId: call.plan?.id ?? null,
+      policyHash: policy,
       attempt: 1,
       notAfter: notAfter ?? null,
       reservedAt: call.now,
@@ -596,56 +640,83 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   const reconcile: Quotas['hooks']['reconcile'] = async (call) => {
     const ring = opts.contentKey();
     const opKey = opKeyOf(ring, call.principal, call.operationId);
-    const found = await store.get<OperationRecord>(opKey, { fresh: true });
-    if (found === undefined) return undefined;
-    const op = found.value;
     const argHash = digest(ring, CALL_ARGS_LABEL, call.canonicalArgs);
-    if (op.tool !== call.tool || op.argHash !== argHash) return { kind: 'refused', rule: 'quota.operation_mismatch' };
-    switch (op.status) {
-      case 'completed':
-        return { kind: 'recorded', result: openResult(opKey, op) ?? fixed(QUOTA_TEXTS.notKept, call.decisionId) };
-      case 'failed':
-        return { kind: 'recorded', result: openResult(opKey, op) ?? fixed(QUOTA_TEXTS.failed, call.decisionId) };
-      case 'released':
-        return { kind: 'refused', rule: 'quota.operation_released' };
-      case 'reserved':
-      case 'running':
-        return { kind: 'refused', rule: 'quota.operation_in_flight' };
-      default:
-        break;
-    }
-    // Uncertain: claim it and dispatch again; nothing is reserved twice.
-    const claimed: OperationRecord = {
-      ...op,
-      status: 'running',
-      decisionId: call.decisionId,
-      attempt: op.attempt + 1,
-      keepUntil: call.now + UNCERTAIN_RETENTION_MS,
-    };
-    const authorized = evidence(ring, {
-      phase: 'authorized',
-      decisionId: call.decisionId,
-      principal: call.principal,
-      tool: call.tool,
-      argHash,
-      outcome: 'allow',
-      rule: 'quota.reconcile',
-      planId: op.planId,
-      now: call.now,
-    });
-    const batch: CommitBatch = { expect: { [opKey]: found.version }, put: { [opKey]: claimed } };
-    const committed = await store
-      .commit(withRecords(op.notAfter === null ? batch : { ...batch, notAfter: op.notAfter }, { evidence: [authorized] }))
-      .catch(() => ({ ok: false as const, conflict: 'error' }));
-    if (!committed.ok) {
-      return { kind: 'refused', rule: committed.conflict === 'notAfter' ? 'plan.expired_at_commit' : 'quota.operation_in_flight' };
-    }
     const rule = ruleOf(call.tool);
-    return {
-      kind: 'reserved',
-      timeoutMs: rule?.handlerTimeoutMs,
-      settle: settler(ring, call, opKey, argHash, op.planId, rule?.sideEffects ?? 'once'),
-    };
+    const refused = (name: string) => ({ kind: 'refused' as const, rule: name });
+    for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt += 1) {
+      const found = await store.get<OperationRecord>(opKey, { fresh: true });
+      if (found === undefined) return undefined;
+      const op = found.value;
+      if (op.tool !== call.tool || op.argHash !== argHash) return refused('quota.operation_mismatch');
+      switch (op.status) {
+        case 'completed':
+          return { kind: 'recorded', result: openResult(opKey, op) ?? fixed(QUOTA_TEXTS.notKept, call.decisionId) };
+        case 'failed':
+          return { kind: 'recorded', result: openResult(opKey, op) ?? fixed(QUOTA_TEXTS.failed, call.decisionId) };
+        case 'released':
+          return refused('quota.operation_released');
+        case 'reserved':
+        case 'running':
+          return refused('quota.operation_in_flight');
+        default:
+          break;
+      }
+      // Uncertain. Only a tool that is safe to run twice runs again (D-18-44);
+      // any other keeps its uncertain answer and waits for the operator.
+      if (rule?.sideEffects !== 'retryable') return { kind: 'recorded', result: fixed(QUOTA_TEXTS.uncertain, call.decisionId) };
+      // What the first attempt ran under must still hold: the policy, then the plan.
+      if (op.policyHash !== policy) return refused('quota.policy_changed');
+      const expect: Record<string, number> = { [opKey]: found.version };
+      const charge = op.charges.plan;
+      if (charge !== null) {
+        const planFound = await store.get<PlanRecord>(charge.key, { fresh: true });
+        const plan = planFound?.value;
+        if (
+          planFound === undefined || plan === undefined || plan.id !== op.planId || plan.status !== 'approved' ||
+          plan.policyHash !== policy || !plan.tools.includes(call.tool)
+        ) {
+          return refused('plan.not_usable');
+        }
+        if (call.now >= plan.expiresAt) return refused('plan.expired');
+        // The claim commits only against the plan as checked.
+        expect[charge.key] = planFound.version;
+      }
+      // Claim it and dispatch again; nothing is reserved twice.
+      const claimed: OperationRecord = {
+        ...op,
+        status: 'running',
+        decisionId: call.decisionId,
+        attempt: op.attempt + 1,
+        keepUntil: call.now + UNCERTAIN_RETENTION_MS,
+      };
+      const authorized = evidence(ring, {
+        phase: 'authorized',
+        decisionId: call.decisionId,
+        principal: call.principal,
+        tool: call.tool,
+        argHash,
+        outcome: 'allow',
+        rule: 'quota.reconcile',
+        planId: op.planId,
+        now: call.now,
+      });
+      const batch: CommitBatch = { expect, put: { [opKey]: claimed } };
+      const committed = await store
+        .commit(withRecords(op.notAfter === null ? batch : { ...batch, notAfter: op.notAfter }, { evidence: [authorized] }))
+        .catch(() => ({ ok: false as const, conflict: 'error' }));
+      if (committed.ok) {
+        return {
+          kind: 'reserved',
+          timeoutMs: rule.handlerTimeoutMs,
+          settle: settler(ring, call, opKey, argHash, op.planId, rule.sideEffects),
+        };
+      }
+      if (committed.conflict === 'notAfter') return refused('plan.expired_at_commit');
+      // The plan moved between the check and the claim: check again.
+      if (charge !== null && committed.conflict === `version:${charge.key}`) continue;
+      return refused('quota.operation_in_flight');
+    }
+    return refused('quota.contention');
   };
 
   // ─── Operator release ────────────────────────────────────────────────────────
@@ -656,8 +727,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const done = await update(
       opKey,
       (op) => (op.status === 'uncertain' ? { ...op, status: 'released', keepUntil: now + OPERATION_RETENTION_MS } : undefined),
-      true,
-      (op) =>
+      () => 'release',
+      (_before, op) =>
         evidence(ring, {
           phase: 'completed',
           decisionId: `${op.decisionId}.release`,
