@@ -380,10 +380,13 @@ The connector's token decides with the connector's approver role. If different p
 
 ## The developer CLI: `mcpack-approve`
 
-`mcpack-approve` is a command that ships in the package. It lists, shows and decides holds through the approver API, with the same client as an approval connector (`createApproverClient`), so it sees and decides exactly what its token's approver may. It is meant for local development, with the [developer approver](#developerapprover).
+`mcpack-approve` is a command that ships in the package. It lists, shows and decides holds through the approver API, with the same client as an approval connector (`createApproverClient`), so it sees and decides exactly what its token's approver may. There are two ways to use it, by the token in its token file:
+
+- **A verified approver token** (for example a JWT your identity provider issued for `identity.resources.approver`). The CLI is then an ordinary approver: the approver API verifies the token like any other, `roleMapping` gives its role, rule AR applies, and the evidence says `approverKind: 'verified'`. This works with any deployment that serves the approver API with `identity.verifier`, including one that serves HTTP. See [with a verified approver token](#with-a-verified-approver-token).
+- **The developer approver's static token**, for local development only. The deployment must enable [`developerApprover`](#developerapprover); the token is accepted only on the local socket (or opt-in loopback TCP), never for a deployment that serves HTTP, and the evidence says `approverKind: 'static'`. Mind TM-64 below. See [with the developer approver](#with-the-developer-approver).
 
 !!! warning "TM-64: an agent that can run commands can approve its own holds"
-    Any process running as your OS user can read the token file and run `mcpack-approve`, including an agent with shell access: it can list its own holds and approve them. This is a documented, accepted residual risk (T-18-16-01, TM-64). It is why the static developer approver is off by default, is accepted only on the local socket (or opt-in loopback TCP) and only when `developerApprover` is configured, and is refused for any deployment that serves HTTP. Use it only where an agent approving its own calls is acceptable. Everywhere else, approvers present verified tokens to an approval screen the agent can't reach.
+    Any process running as your OS user can read the token file and run `mcpack-approve`, including an agent with shell access: it can list its own holds and approve them. That holds for the developer approver's static token, and for any approver credential kept on that machine. This is a documented, accepted residual risk (T-18-16-01, TM-64). It is why the static developer approver is off by default, is accepted only on the local socket (or opt-in loopback TCP) and only when `developerApprover` is configured, and is refused for any deployment that serves HTTP. Use it only where an agent approving its own calls is acceptable. Everywhere else, approvers keep their verified tokens where the agent can't reach them: another machine or OS account, or an approval screen.
 
 ### Install and run
 
@@ -394,7 +397,19 @@ npx mcpack-approve --help
 
 The package's `bin` entry installs it as `node_modules/.bin/mcpack-approve`. It needs nothing beyond the package and its required peer, and reads no environment variables. Like the approver listener it is POSIX only in this release: on Windows every command exits 1 with the listener's POSIX-only message.
 
-### Pairing it with a deployment
+### With a verified approver token
+
+Write the approver's own token, issued for the approver API's audience (`identity.resources.approver`), to a file only you can read, and point the CLI at the deployment's approver listener:
+
+```sh
+# However your identity provider issues it; the file must be mode 600 or stricter.
+(umask 077 && my-idp-cli token --audience https://approver.example.com > approver.token)
+mcpack-approve list --status pending --socket /path/to/approver.sock --token-file approver.token
+```
+
+The token must be one RFC 6750 bearer token (letters, digits, `-._~+/`, then any `=` padding), at most 8,192 characters. An agent's token for the MCP endpoint is refused here (401): one token never serves both. Tokens expire: write a fresh one to the file when the API answers 401.
+
+### With the developer approver
 
 Enable the developer approver, start the approver listener on its default socket, and write the token file both sides read:
 
@@ -435,7 +450,7 @@ mcpack-approve deny hold_… --token-file approver.token
 
 | Option | Meaning |
 |---|---|
-| `--token-file <path>` | Required. The file holding the approver token (rules below). |
+| `--token-file <path>` | Required. The file holding the approver token, verified or the developer approver's (rules below). |
 | `--socket <path>` | The approver socket. Default: the listener's default path. |
 | `--url <url>` | The approver API at `https:` (a TLS proxy in front of the listener), or `http:` on a loopback host (the listener's opt-in TCP), instead of the socket. The client's URL rule applies unchanged. |
 | `--status <status>` | `list` only: one `HoldStatus` (`pending`, `approved`, `executing`, `completed`, …). |
@@ -465,7 +480,7 @@ Every string that comes from the API, including hold IDs, tool names, reasons an
 
 ### The token file and the socket
 
-- **The token file** passes the developer approver's own checks before it is read: a regular file, not a symlink, owned by you, mode `600` or stricter, holding one token of 43 to 512 base64url characters (256 bits or more). That is the developer approver's token format: a JWT (which contains dots) is refused, so approvers with verified tokens use an approval connector or `createApproverClient` instead. The token is never read from the command line or the environment (both are visible to other processes), and no output or error repeats it.
+- **The token file** passes the developer approver's file checks before it is read: a regular file, not a symlink, owned by you, mode `600` or stricter, at most 16 KiB. It must hold one bearer token (RFC 6750 characters, at most 8,192; surrounding whitespace such as the trailing newline is ignored): a verified approver token, or the developer approver's static token (43 to 512 base64url characters). The error texts name "the developer approver's token file" for both kinds. The token is never read from the command line or the environment (both are visible to other processes), and no output or error repeats it.
 - **The socket** is checked before the token file is even read, and again before each request: a socket (not a symlink) owned by you, in a directory that is not a symlink, is owned by you and has mode `700`. Anything else, or no socket at the path (the listener isn't running), exits 1 and nothing is sent.
 
 ### Exit status
