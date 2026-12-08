@@ -51,7 +51,7 @@ const RULEBOOK: Rulebook = {
       needsPlan: true,
       effect: 'send email',
       measure: { arg: '/to', of: 'length', unit: 'recipients' },
-      target: { arg: '/to', each: true, canonicalise: ['trim', 'nfkc', 'casefold'], capture: '@([a-z0-9.-]+)$', pattern: '^[a-z0-9.-]{1,253}$', onVariant: 'forward' },
+      target: { arg: '/to', each: true, canonicalise: ['trim', 'nfkc', 'casefold'], capture: '[a-z0-9._%+-]*@([a-z0-9.-]+)', pattern: '^[a-z0-9.-]{1,253}$', onVariant: 'forward' },
       hold: { approvalThreshold: 50, approverRole: 'lead' },
     },
     delete_rows: {

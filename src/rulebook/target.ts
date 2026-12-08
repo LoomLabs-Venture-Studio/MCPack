@@ -197,7 +197,12 @@ function scalarText(value: unknown): string | undefined {
   return undefined;
 }
 
-/** Canonicalise one single-part value: steps, then capture, then the full-match pattern. */
+/**
+ * Canonicalise one single-part value: steps, then capture, then the pattern.
+ * Both capture and pattern must match the whole canonical value (R1-A-4): a
+ * capture that searched would take `example.com` out of
+ * `x1@outside.net, x2@example.com`.
+ */
 function canonicalPart(
   value: unknown,
   steps: readonly CanonicaliseStep[],
@@ -209,7 +214,7 @@ function canonicalPart(
   let canonical = applySteps(text, steps);
   if (tooLongForRegex(canonical)) return 'too_long';
   if (capture !== undefined) {
-    const m = compileRegex(capture).exec(canonical);
+    const m = compileRegex(capture, true).exec(canonical);
     if (m === null || m[1] === undefined) return 'no_capture';
     canonical = m[1];
   }
@@ -220,9 +225,9 @@ function canonicalPart(
  * The canonical target of a value (ADR-003 §3a, D-18-35): `value` is the
  * argument's value for a single target (an array for `each`), or the list of
  * part values for a composite target (as a plan's `targets` carry it). Steps
- * run in the fixed order, then capture, then the pattern must match in full.
- * An `each` value must be a non-empty array (R1-A-13) of at most
- * {@link MAX_TARGET_ELEMENTS} elements (R1-A-5).
+ * run in the fixed order, then capture, then the pattern; capture and pattern
+ * both match in full. An `each` value must be a non-empty array (R1-A-13) of
+ * at most {@link MAX_TARGET_ELEMENTS} elements (R1-A-5).
  *
  * @since v2.0 (Phase 18)
  */

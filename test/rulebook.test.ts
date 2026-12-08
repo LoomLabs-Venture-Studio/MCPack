@@ -63,7 +63,7 @@ const ROLE_NAMES = [
 ];
 const ROLES: RoleConfig = Object.fromEntries(ROLE_NAMES.map((name) => [name, { tools: '*' as const }]));
 
-/** The draft's example rulebook, verbatim. */
+/** The draft's example rulebook, verbatim except send_email's capture, which matches the whole value (R1-A-4). */
 const EXAMPLE: Rulebook = {
   version: 1,
   tools: {
@@ -86,7 +86,7 @@ const EXAMPLE: Rulebook = {
       needsPlan: true, effect: 'send email',
       measure: { arg: '/to', of: 'length', unit: 'recipients' },
       target: { arg: '/to', each: true, canonicalise: ['trim', 'nfkc', 'casefold'],
-                capture: '@([a-z0-9.-]+)$', pattern: '^[a-z0-9.-]{1,253}$' },
+                capture: '[a-z0-9._%+-]*@([a-z0-9.-]+)', pattern: '^[a-z0-9.-]{1,253}$' },
       hold: { approvalThreshold: 50, when: [{ id: 'email.external', arg: '/to', op: 'notMatches', value: '@example\\.com$' }],
               approverRole: 'comms-lead' },
       denyIf: [{ id: 'email.too_many', arg: '/to', of: 'length', op: 'gt', value: 500 }],
@@ -847,6 +847,22 @@ describe('rulebook: review round 1 (R1-A)', () => {
     const many = { to: Array.from({ length: 257 }, () => 'A@B.C') };
     expect(forwardTarget({ ...email, onVariant: 'forward' }, many)).toEqual({ ok: true, args: many });
     expect(forwardTarget(email, { to: [] })).toEqual({ ok: true, args: { to: [] } });
+  });
+
+  it('R1-A-4: capture must match the whole canonical value, like pattern, so comma-joined recipients are refused (review PoC)', () => {
+    const joined = { to: ['x1@outside.net, x2@example.com'] };
+    // The draft's search-style capture now has to match from the start: it captures nothing.
+    const draft = clone();
+    draft.tools.send_email.target.capture = '@([a-z0-9.-]+)$';
+    expect(targetOfCall(load(draft).rb.tools.send_email!.target!, joined)).toEqual({ ok: false, reason: 'no_capture' });
+    expect(targetOfCall(load(draft).rb.tools.send_email!.target!, { to: ['x2@example.com'] })).toEqual({ ok: false, reason: 'no_capture' });
+    // A whole-value capture names the local part too.
+    const target = load().rb.tools.send_email!.target!;
+    expect(targetOfCall(target, joined)).toEqual({ ok: false, reason: 'no_capture' });
+    expect(targetOfCall(target, { to: ['x2@example.com', 'x3@partner.org'] })).toEqual({ ok: true, keys: ['example.com', 'partner.org'] });
+    expect(targetOfCall(target, { to: ['x2@example.com x'] })).toEqual({ ok: false, reason: 'no_capture' });
+    // A plan can still name a domain as '@example.com'.
+    expect(canonicaliseTarget({ ...target, each: false }, '@Example.com')).toEqual({ ok: true, keys: ['example.com'] });
   });
 
   it('R1-A-8: handlerTimeoutMs is at most 2^31 − 1 ms (setTimeout fires at once above it)', () => {

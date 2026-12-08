@@ -110,7 +110,11 @@ export interface TargetRule {
   readonly each?: boolean;
   /** Steps always run in the fixed order trim, nfkc, casefold, digitsOnly, stripLeadingZeros, posixPath, whatever the listed order. Per part for a composite. */
   readonly canonicalise: readonly CanonicaliseStep[];
-  /** Regex with exactly one group, applied after canonicalise (not with a composite). */
+  /**
+   * Regex with exactly one group, applied after canonicalise (not with a composite). Like `pattern`, it must
+   * match the whole canonical value (R1-A-4), e.g. `[a-z0-9._%+-]*@([a-z0-9.-]+)` for an email's domain
+   * (which also accepts a plan target written `@example.com`).
+   */
   readonly capture?: string;
   /** Full match; a list (one per part) exactly when arg is a list. A canonical value over 4 KiB (UTF-8) is refused (R1-A-6). */
   readonly pattern: string | readonly string[];
