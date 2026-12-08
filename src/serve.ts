@@ -389,8 +389,8 @@ const CONTENT_KEY_SLOTS = new WeakMap<Gate, { ring?: LoadedKeyRing; request?: Lo
  * The async startup step (D-18-28): load the deployment keys once, before
  * anything is served, and return the assembly with them frozen on it. A
  * provider that throws, returns a bad ring or does not resolve within
- * `timeoutMs` (default 10 s) rejects startup; the engine is destroyed so no
- * background work outlives the refusal. The caller closes its backend.
+ * `timeoutMs` (default 10 s) rejects startup; the gate (its hold-sweep timer)
+ * and the engine are destroyed so no background work outlives the refusal. The caller closes its backend.
  *
  * @since v2.0 (Phase 18)
  */
@@ -403,6 +403,8 @@ export async function startAssembled(
   try {
     keys = await loadDeploymentKeys(assembled.keyProvider, options.keyLoadTimeoutMs ?? DEFAULT_KEY_LOAD_TIMEOUT_MS);
   } catch (error: unknown) {
+    // Stop the gate's timers (the hold sweep) and the engine's, so a retried startup accumulates nothing.
+    assembled.gate.destroy();
     assembled.engine.destroy();
     throw error;
   }

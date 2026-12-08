@@ -13,6 +13,7 @@ import { createBuildBackend } from '../src/backend.js';
 import { DEFAULT_KEY_LOAD_TIMEOUT_MS } from '../src/keys/provider.js';
 import type { DeploymentKeysConfig, KeyProvider, KeyPurpose, KeyRing } from '../src/keys/provider.js';
 import { BUILD_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble, startAssembled } from '../src/serve.js';
+import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig, MCPackServer, MCPackServerConfig } from '../src/types.js';
 import { mcpack } from '../src/wrap.js';
 import { createStdioPair } from './support/line-transport.js';
@@ -182,6 +183,33 @@ describe('KP-5 end to end: a failing or slow key provider rejects startup', () =
       serverInfo: { name: 'keys-server', version: '1.0.0' },
     });
     await expect(startAssembled(assembled, { keyLoadTimeoutMs: 5 })).rejects.toThrow('within 5 ms');
+  });
+
+  it('KP-5: a failed startup destroys the gate, so its hold-sweep timer does not outlive the refusal', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const config = {
+      name: 'keys-server',
+      version: '1.0.0',
+      tools: TOOLS,
+      roles: { agent: { tools: ['echo'] }, lead: { tools: '*' } },
+      rulebook: { version: 1, tools: { echo: { needsPlan: false } }, planApproverRole: 'lead', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 60 } } },
+      keys: throwing,
+    } as unknown as MCPackConfig;
+    const assembled = assemble(config, {
+      ...createBuildBackend(TOOLS as never),
+      serverInfo: { name: 'keys-server', version: '1.0.0' },
+      store: createTestMemoryStateStore(),
+    });
+    const gateDestroy = vi.spyOn(assembled.gate, 'destroy');
+    // The sweep timer is running before the keys load.
+    expect(vi.getTimerCount()).toBeGreaterThanOrEqual(1);
+    await expect(startAssembled(assembled)).rejects.toThrow('failed to load');
+    expect(gateDestroy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    // A sweep tick after the refusal runs nothing.
+    const before = assembled.gate.holdMetrics();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(assembled.gate.holdMetrics()).toEqual(before);
   });
 
   it('T-18-22-01: key bytes never appear in a startup refusal (canary scan)', async () => {
