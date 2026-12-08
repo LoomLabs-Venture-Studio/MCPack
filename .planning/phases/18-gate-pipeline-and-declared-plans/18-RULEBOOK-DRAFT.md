@@ -57,7 +57,7 @@ export interface ToolRule {
     readonly each?: boolean;                             // arg is an array: every element is a target (not with a composite)
     /** Steps always run in the fixed order trim, nfkc, casefold, digitsOnly, stripLeadingZeros, posixPath, whatever the listed order. Per part for a composite. */
     readonly canonicalise: readonly CanonicaliseStep[];
-    readonly capture?: string;                           // regex with exactly one group, applied after canonicalise (not with a composite)
+    readonly capture?: string;                           // regex with exactly one group, applied after canonicalise; must match the whole value, like pattern (R1-A-4; not with a composite)
     readonly pattern: string | readonly string[];        // full match; a list (one per part) exactly when arg is a list
     readonly sensitive?: boolean;                        // plans naming this tool must name targets
     /**
@@ -138,7 +138,7 @@ rulebook: {
       needsPlan: true, effect: 'send email',
       measure: { arg: '/to', of: 'length', unit: 'recipients' },          // counted by the gate
       target: { arg: '/to', each: true, canonicalise: ['trim', 'nfkc', 'casefold'],
-                capture: '@([a-z0-9.-]+)$', pattern: '^[a-z0-9.-]{1,253}$' },   // target = recipient domain
+                capture: '[a-z0-9._%+-]*@([a-z0-9.-]+)', pattern: '^[a-z0-9.-]{1,253}$' },   // target = recipient domain (whole-value capture, R1-A-4)
       hold: { approvalThreshold: 50, when: [{ id: 'email.external', arg: '/to', op: 'notMatches', value: '@example\\.com$' }],
               approverRole: 'comms-lead' },
       denyIf: [{ id: 'email.too_many', arg: '/to', of: 'length', op: 'gt', value: 500 }],
