@@ -287,8 +287,14 @@ const HANDSHAKE_NEEDLES: readonly string[] = ['sessionid', 'clientinfo', 'getcli
  *
  * - `WRAP_CLIENT_INFO` in `src/backend.ts`: the name and version MCPack's own
  *   inner wrap client *sends* to the wrapped server. Nothing reads it back.
+ * - `PROXY_CLIENT_INFO` in `src/proxy.ts`: the name and version MCPack's proxy
+ *   client *sends* to the upstream, and the fallback server info when the
+ *   upstream gives none. Nothing reads it back.
  */
-const HANDSHAKE_ALLOWED: ReadonlyMap<string, ReadonlySet<string>> = new Map([['src/backend.ts', new Set(['WRAP_CLIENT_INFO'])]]);
+const HANDSHAKE_ALLOWED: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['src/backend.ts', new Set(['WRAP_CLIENT_INFO'])],
+  ['src/proxy.ts', new Set(['PROXY_CLIENT_INFO'])],
+]);
 
 /** Violations of IE-2 in one scan: identifiers and non-message strings only. */
 function handshakeViolations(path: string, scan: Scan): string[] {

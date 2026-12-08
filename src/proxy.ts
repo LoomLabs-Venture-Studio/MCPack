@@ -24,8 +24,12 @@ export const PROXY_PEER_MISSING =
  */
 export const HTTP_UPSTREAM_REFUSED = 'MCPack: HTTP upstreams arrive in a later release; use a stdio upstream.';
 
-/** The proxy's client name, and the server name and version when the upstream gives none. */
-const PROXY_IMPLEMENTATION = { name: 'mcpack-proxy', version: '0.0.0' } as const;
+/**
+ * The name and version the proxy's client sends to the upstream, and the
+ * server info when the upstream gives none. Sent only, never read back: the
+ * IE-2 guard allows this one name in this file (test/guards.test.ts).
+ */
+const PROXY_CLIENT_INFO = { name: 'mcpack-proxy', version: '0.0.0' } as const;
 
 /** The keys an upstream entry accepts. */
 const UPSTREAM_KEYS: readonly string[] = ['id', 'transport', 'command', 'args', 'env', 'cwd'];
@@ -250,12 +254,12 @@ export async function createProxyBackend(
     ...(upstream.cwd === undefined ? {} : { cwd: upstream.cwd }),
     ...opts.transport,
   });
-  const inner = new ClientClass({ ...PROXY_IMPLEMENTATION });
+  const inner = new ClientClass({ ...PROXY_CLIENT_INFO });
   let built: ClientBackend;
   try {
     built = await connectClientBackend(inner, transport, {
       noTools: `MCPack: no tools found on upstream ${JSON.stringify(upstream.id)}.`,
-      defaultServerInfo: PROXY_IMPLEMENTATION,
+      defaultServerInfo: PROXY_CLIENT_INFO,
       connectError: (error) => connectFailure(upstream.id, error),
     });
   } catch (error: unknown) {
