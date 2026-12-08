@@ -76,6 +76,18 @@ export type { CallerStatusCheck } from './approvals/caller-status.js';
 export type { HoldRefusal } from './holds/hold-store.js';
 export type { HoldStatus } from './state/store.js';
 
+// Phase 18 — dead letters (18-12; ADR-004 DeadLetterView, DeadLetterAction, ProofVerifier, ExecutionRecord, Requester)
+export type {
+  DeadLetterView,
+  DeadLetterAction,
+  DeadLetterActionResponse,
+  DeadLetterRefusal,
+  ExecutionRecord,
+  ExecutionErrorClass,
+  ProofVerifier,
+} from './approvals/dead-letter.js';
+export type { Requester } from './approvals/statement.js';
+
 // Phase 17 — identity configuration (17-05, 17-12)
 export type { IdentityConfig, TrustedIssuerConfig, StaticPrincipalConfig } from './identity/config.js';
 export type { RoleMappingRule } from './identity/role-mapping.js';

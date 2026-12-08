@@ -28,6 +28,10 @@
  *   the plan's expiry (L-13), and releases the hold from the pending-hold
  *   count (D-18-49). A denial by any required role denies the hold and
  *   closes the plan.
+ * - **Dead letters** (18-12; `deadLetters`, `deadLetter`, `act`): uncertain
+ *   runs, listed, read and settled or re-dispatched by an operator with the
+ *   tool's dead-letter role, under the same rule AR
+ *   (`src/approvals/dead-letter.ts`).
  *
  * Nothing the agent sends can reach any of this.
  *
@@ -55,8 +59,12 @@ import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
 import { buildEvidenceRecord, buildHoldEvent, UNCHAINED, withRecords } from '../state/records.js';
 import type { ApprovalEvidence, CommitBatch, EvidenceRecord, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
+import type { Quotas } from '../pipeline/reserve.js';
+import type { NormalisedRulebook } from '../rulebook/types.js';
 import { callerStatusFor } from './caller-status.js';
 import type { CallerStatusAsk, CallerStatusCheck } from './caller-status.js';
+import { createDeadLetters } from './dead-letter.js';
+import type { DeadLetterAction, DeadLetterActionResponse, DeadLetterView, ProofVerifier } from './dead-letter.js';
 import { approverKeyOf, attestationRefusal, ruleAR } from './rule-ar.js';
 import type { ApprovalDecisionRequest, ApprovalRefusal, DecidableHold } from './rule-ar.js';
 import type { Runner } from './run.js';
@@ -95,15 +103,28 @@ export interface ApprovalGrant extends ApprovalEvidence {
 
 /**
  * The in-process approval contract (ADR-004 `ApprovalQueue`). 18-11 ships
- * `decide`; the listing and lookup (`list`, `get`, with `HoldView`) arrive
- * with the approver API (18-13), and the dead-letter methods with 18-12.
- * `approver` is a verified principal from the identity resolver with
- * endpoint `'approver'`.
+ * `decide` and 18-12 the dead-letter methods (`src/approvals/dead-letter.ts`);
+ * the listing and lookup of holds (`list`, `get`, with `HoldView`) arrive
+ * with the approver API (18-13). `approver` and `operator` are verified
+ * principals from the identity resolver with endpoint `'approver'`.
  *
  * @since v2.0 (Phase 18)
  */
 export interface ApprovalQueue {
   decide(approver: Principal, holdId: string, request: ApprovalDecisionRequest): Promise<ApprovalDecisionResponse>;
+  /**
+   * Uncertain holds in the operator's tenant that the operator's role (the
+   * tool's dead-letter or override role) may act on, in pages (default 50,
+   * at most 100); `next` is the cursor of the next page.
+   */
+  deadLetters(
+    operator: Principal,
+    filter?: { readonly cursor?: string; readonly limit?: number },
+  ): Promise<{ readonly items: readonly DeadLetterView[]; readonly next?: string }>;
+  /** One hold that is or was a dead letter, until its tombstone ends; undefined to anyone who may not see it. */
+  deadLetter(operator: Principal, holdId: string): Promise<DeadLetterView | undefined>;
+  /** Settle a dead letter as done or not done, or re-dispatch it (ADR-003 §5.10). A malformed action is a `TypeError`. */
+  act(operator: Principal, holdId: string, action: DeadLetterAction): Promise<DeadLetterActionResponse>;
 }
 
 /**
@@ -126,6 +147,14 @@ export interface ApprovalQueueOptions {
   readonly callerStatus?: CallerStatusCheck | undefined;
   /** The hook's timeout (default 5 s). */
   readonly callerStatusTimeoutMs?: number | undefined;
+  /** The quotas a dead-letter settlement releases or commits (18-12). */
+  readonly quotas: Quotas;
+  /** The rulebook: each tool's dead-letter and override roles (18-12). */
+  readonly rulebook: NormalisedRulebook | undefined;
+  /** A `ProofVerifier` per tool name (ADR-004; 18-12). */
+  readonly proofVerifiers?: Readonly<Record<string, ProofVerifier>> | undefined;
+  /** A proof verifier's timeout (default 5 s). */
+  readonly proofVerifierTimeoutMs?: number | undefined;
 }
 
 /** Compare-and-set passes of one decision before it gives up: room for H-10's 100 forced conflicts. */
@@ -561,7 +590,23 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     return { ok: false, reason: 'expired' };
   };
 
-  return Object.freeze({ decide });
+  // Dead letters (18-12): the same rule AR, with each tool's dead-letter roles.
+  const dead = createDeadLetters({
+    holds,
+    runner,
+    quotas: opts.quotas,
+    rulebook: opts.rulebook,
+    roleOf: roleFor,
+    resource,
+    developerApprover: opts.developerApprover,
+    selfApprovalRoles,
+    callerStatus: opts.callerStatus,
+    callerStatusTimeoutMs: opts.callerStatusTimeoutMs,
+    proofVerifiers: opts.proofVerifiers,
+    proofVerifierTimeoutMs: opts.proofVerifierTimeoutMs,
+  });
+
+  return Object.freeze({ decide, deadLetters: dead.deadLetters, deadLetter: dead.deadLetter, act: dead.act });
 }
 
 const eventId = (): string => `evt_${randomBytes(16).toString('base64url')}`;

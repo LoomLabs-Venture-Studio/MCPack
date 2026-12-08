@@ -41,7 +41,10 @@
  *   the operation ID, sealed under the request key; a call without one keeps
  *   nothing of its result. A settled operation is kept
  *   {@link OPERATION_RETENTION_MS}, an uncertain or unfinished one
- *   {@link UNCERTAIN_RETENTION_MS}; the hold sweep deletes it after.
+ *   {@link UNCERTAIN_RETENTION_MS}; the hold sweep deletes it after. A held
+ *   call's execution has no retention of its own: it is kept as long as its
+ *   hold and deleted with the hold's tombstone (18-12), and only a
+ *   dead-letter action releases or commits it.
  * - **A hold's run** (18-11). Each execution of an approved hold is an
  *   operation of its own, named by its execution ID. Its reservation commits
  *   in the decision's batch (`reserve`'s `run` parts: the hold's move to
@@ -214,8 +217,14 @@ export interface OperationRecord {
   /** The plan's expiry: a re-dispatch after it is refused. */
   readonly notAfter: number | null;
   readonly reservedAt: number;
-  /** Until when the record is kept; the hold sweep deletes it after (D-18-44). */
-  readonly keepUntil: number;
+  /**
+   * Until when the record is kept; the hold sweep deletes it after (D-18-44).
+   * Null for an execution of a held call (18-12): kept as long as its hold,
+   * and deleted in the batch that deletes the hold's tombstone, so a dead
+   * letter's operation always outlives the dead letter and a settlement at
+   * any time it can be acted on finds the reservation to release or commit.
+   */
+  readonly keepUntil: number | null;
   readonly charges: {
     readonly plan: { readonly key: string; readonly tool: string; readonly measure: number } | null;
     /** Grouped: {@link windowChargesOf} gives one charge per window (R1-C-10). */
@@ -761,7 +770,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       attempt: 1,
       notAfter: notAfter ?? null,
       reservedAt: call.now,
-      keepUntil: call.now + UNCERTAIN_RETENTION_MS,
+      // A hold's execution lives as long as its hold (18-12); a direct call by retention.
+      keepUntil: run === undefined ? call.now + UNCERTAIN_RETENTION_MS : null,
       charges: { plan: planCharge, windows: groupWindowCharges(windows) },
       result: null,
     };
@@ -915,7 +925,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const opKey = opKeyOf(ring, principal, operationId);
     const done = await update(
       opKey,
-      (op) => (op.status === 'uncertain' ? { ...op, status: 'released', keepUntil: now + OPERATION_RETENTION_MS } : undefined),
+      // A held call's execution (kept with its hold) is settled only by a dead-letter action (18-12).
+      (op) =>
+        op.status === 'uncertain' && op.keepUntil !== null ? { ...op, status: 'released', keepUntil: now + OPERATION_RETENTION_MS } : undefined,
       () => 'release',
       (_before, op) =>
         evidence(ring, {
