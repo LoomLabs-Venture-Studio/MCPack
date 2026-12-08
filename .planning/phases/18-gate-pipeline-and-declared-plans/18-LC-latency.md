@@ -1,6 +1,6 @@
 # Phase 18: latency CI, ungated and plan-gated (LC, plan 18-19)
 
-**Status: FAIL on the gated workload (first run 2026-12-08 03:39 UTC; second run after P1 2026-12-08 13:18 UTC). Board checkpoint: escalated, awaiting the board's decision. The limits, repetitions and method are unchanged.**
+**Status: PASS under the board's decision of 2026-12-08 (ADR-002 decision 6): the second run, after P1, passes the plan-call limit (1.5 / 20 ms) and the no-plan limit (1 / 2 ms). The first run failed the original 1 / 2 ms on the gated workload. Repetitions and method are unchanged.**
 
 **First full run:** 2026-12-08, 03:39:05–03:56:00 UTC, full length (`quick: false`), 90 runs, every run on protocol `2026-07-28`.
 **Harness:** `npx tsx test/harness/latency-v2.ts --gated --reps 15` (gated mode writes no report file; the numbers below are copied from its stdout).
@@ -95,6 +95,7 @@ The harness exited 1.
 - At N=1 the probe found the p99 is mostly a young-generation GC pause that more of Gp′'s calls overlap, because it allocates about 222 KiB per call against B1′'s 137 KiB.
 - The probe's estimate of what passing would need: the gated path within about 0.03 ms of G0′'s CPU per call at N=1, and about 0.06 ms added CPU per call at N=32. P1 left it at about +0.2 ms (N=1) and about +0.37 ms (N=32).
 
-## Board decision
+## Board decision (2026-12-08; ADR-002 decision 6, D-18-47, D-18-48)
 
-Board 2026-12-08: decide after the numbers from this run. Pending. The CI `latency` job fails until the board decides.
+- **Board machine, judged limits:** G0′ (no plan) 1 ms at N=1 and 2 ms at N=32; Gp′ (plan) 1.5 ms at N=1 and 20 ms at N=32. Both block. Judged at each phase close and release on Node 22.23.3. The second run passes all four (upper bounds 0.763, 0.989, 1.291 and 15.255 ms).
+- **GitHub CI runners, ceilings:** 50 ms without a plan and 150 ms with a plan, at both N. The CI run of 2026-12-08 (e64a8ea) measured G0′ 1.509 / 3.238 ms and Gp′ 1.883 / 22.181 ms.
