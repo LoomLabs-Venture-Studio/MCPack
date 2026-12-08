@@ -1,0 +1,286 @@
+/**
+ * The decision pipeline (18-07; ADR-003 §1, D-18-15, D-18-17, D-18-34,
+ * D-18-37): determinism (PL-1), no engine evaluation after an earlier
+ * refusal (PL-2), canonical forwarding (PL-3), the startup refusal of
+ * reserved arguments (PL-4), a missing measure argument (PL-5), and the
+ * always-on argument checks for a tool without a rulebook entry.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import { Server } from '@modelcontextprotocol/server';
+import type { CallToolResult } from '@modelcontextprotocol/server';
+import { canonicalise } from '../src/canonical.js';
+import type { StrictSchema } from '../src/canonical.js';
+import type { Principal } from '../src/contracts.js';
+import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
+import { createMCPackServer } from '../src/build.js';
+import { assertNoReservedArguments } from '../src/gate.js';
+import { NO_PLANS, NO_RULEBOOK_POLICY_HASH, createPipeline, parseLoose } from '../src/pipeline/stages.js';
+import type { PipelineHooks, PipelineOutcome, PlanLookup, StagedCall } from '../src/pipeline/stages.js';
+import { GENERIC_REFUSAL_TEXT, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
+import type { ToolDefinition } from '../src/types.js';
+import { mcpack } from '../src/wrap.js';
+
+const PRINCIPAL: Principal = Object.freeze({
+  kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], budgetKey: 'b', userKey: 'u',
+}) as Principal;
+
+const s = { type: 'string', maxLength: 200 };
+const TOOLS: ToolDefinition[] = [
+  { name: 'free', inputSchema: { type: 'object', properties: { q: s } } },
+  {
+    name: 'delete_rows',
+    inputSchema: { type: 'object', properties: { table: s, limit: { type: 'integer' }, where: s }, required: ['table', 'limit'] },
+  },
+  { name: 'export_rows', inputSchema: { type: 'object', properties: { table: s, rows: { type: 'integer' } }, required: ['table'] } },
+  { name: 'drop_db', inputSchema: { type: 'object', properties: { name: s } } },
+  { name: 'hidden', inputSchema: { type: 'object', properties: {} } },
+];
+const ROLES = { owner: { tools: '*' as const }, lead: { tools: '*' as const }, viewer: { tools: '*' as const } };
+const RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    free: { needsPlan: false },
+    hidden: { needsPlan: false },
+    delete_rows: {
+      needsPlan: true, effect: 'delete rows',
+      measure: { arg: '/limit', unit: 'rows' },
+      hold: { approvalThreshold: 1_000, approverRole: 'owner', when: [{ id: 'rows.no_where', arg: '/where', op: 'notExists' }] },
+      denyIf: [{ id: 'rows.system_table', arg: '/table', op: 'matches', value: '^(pg_|sys_)' }],
+    },
+    export_rows: { needsPlan: false, effect: 'export', measure: { arg: '/rows', unit: 'rows' } },
+    drop_db: { needsPlan: true, effect: 'drop', forbiddenFor: ['viewer'] },
+  },
+  planApproverRole: 'lead',
+  planCaps: {},
+};
+const RB = normaliseRulebook(RULEBOOK, { tools: TOOLS, roles: ROLES, mode: 'enforce', keys: true, warn: () => undefined });
+const HASH = policyHash(RB);
+const SCHEMAS = new Map(TOOLS.map((t) => [t.name, t.inputSchema as StrictSchema]));
+const PLAN_VIEW = Object.freeze({ id: 'p', tools: ['delete_rows', 'drop_db'], limits: {}, used: {}, targets: {}, expiresAt: 10 });
+
+/** Handles: `pln_live` is usable; everything else is invalid. */
+const PLANS: PlanLookup = {
+  check: ({ handle }) =>
+    handle === 'pln_live' ? { ok: true, plan: PLAN_VIEW } : { ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' },
+};
+
+function counting(outcome: Decision['outcome']): RiskEngine & { calls: number } {
+  const engine = {
+    name: 'test', version: '1', calls: 0,
+    evaluateCall(ctx: { decisionId: string; policyHash: Decision['policyHash'] }): Decision {
+      engine.calls += 1;
+      return {
+        outcome, decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'test', version: '1' },
+        scores: {}, rulesFired: outcome === 'allow' ? [] : [{ id: `test.${outcome}` }],
+      };
+    },
+  };
+  return engine;
+}
+
+function build(opts: { engine?: RiskEngine; hooks?: PipelineHooks; rulebook?: boolean; plans?: PlanLookup } = {}) {
+  const dispatched: StagedCall[] = [];
+  const run = createPipeline({
+    schemas: SCHEMAS,
+    isVisible: (tool) => tool !== 'hidden',
+    rulebook: opts.rulebook === false ? undefined : RB,
+    policyHash: opts.rulebook === false ? undefined : HASH,
+    riskEngine: opts.engine,
+    plans: opts.plans ?? PLANS,
+    hooks: opts.hooks,
+    dispatch: async (call): Promise<CallToolResult> => {
+      dispatched.push(call);
+      return { content: [{ type: 'text', text: `ran ${call.tool}: ${call.canonicalArgs}` }] };
+    },
+  });
+  let n = 0;
+  const call = (tool: string, args: unknown, role = 'owner'): Promise<PipelineOutcome> =>
+    run({ decisionId: `dec_${String(n++).padStart(22, '0')}`, principal: PRINCIPAL, role, tool, args, now: 5, signal: new AbortController().signal });
+  return { call, dispatched };
+}
+
+const textOf = (outcome: PipelineOutcome): string => (outcome.result.content[0] as { text: string }).text;
+const DECISION = / \(decision dec_[A-Za-z0-9_-]{22}\)$/;
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+describe('the decision pipeline', () => {
+  it('PL-1: the same principal, arguments, policy, engine, plan state and clock give the same outcome and rules fired', async () => {
+    const next = mulberry32(0x18070001);
+    const pick = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)]!;
+    const a = build({ engine: counting('allow') });
+    const b = build({ engine: counting('allow') });
+    const outcomes = new Set<string>();
+    for (let i = 0; i < 600; i++) {
+      const tool = pick(['free', 'delete_rows', 'export_rows', 'drop_db', 'hidden']);
+      const args: Record<string, unknown> = {};
+      if (next() < 0.8) args.table = pick(['users', 'pg_roles', 'sys_x', 'orders']);
+      if (next() < 0.7) args.limit = pick([1, 999, 1_001, -3, 1.5, '7']);
+      if (next() < 0.4) args.where = 'id=1';
+      if (next() < 0.3) args.rows = pick([1, 50]);
+      if (next() < 0.7) args.plan_handle = pick(['pln_live', 'pln_live', 'pln_live', 'pln_garbage', 7]);
+      if (next() < 0.1) args.extra = true;
+      const role = pick(['owner', 'viewer']);
+      const [x, y] = [await a.call(tool, args, role), await b.call(tool, structuredClone(args), role)];
+      expect({ ...y, result: textOf(y).replace(DECISION, '') }).toEqual({ ...x, result: textOf(x).replace(DECISION, '') });
+      outcomes.add(`${x.stage}/${x.outcome}`);
+    }
+    // The generator reached every stage that can decide here.
+    expect([...outcomes].sort()).toEqual(['2/deny', '4/deny', '5/deny', '6/deny', '7/deny', '8/hold', '9/allow']);
+  });
+
+  it('PL-2: after any earlier refusal the engine records zero evaluations', async () => {
+    const engine = counting('allow');
+    const { call, dispatched } = build({ engine });
+    const cases: [string, unknown, string, number][] = [
+      ['hidden', {}, 'owner', 2],
+      ['delete_rows', { hold_id: 'hold_x', table: 'users', limit: 1 }, 'owner', 3],
+      ['drop_db', { plan_handle: 'pln_live', name: 'x' }, 'viewer', 4],
+      ['delete_rows', { table: 'users', limit: '1', plan_handle: 'pln_live' }, 'owner', 5],
+      ['delete_rows', { table: 'users', plan_handle: 'pln_live' }, 'owner', 5],
+      ['export_rows', { table: 'users' }, 'owner', 5],
+      ['delete_rows', { table: 'users', limit: 1 }, 'owner', 6],
+      ['delete_rows', { table: 'users', limit: 1, plan_handle: 'pln_other' }, 'owner', 6],
+      ['delete_rows', { table: 'users', limit: 1, plan_handle: 42 }, 'owner', 6],
+      ['delete_rows', { table: 'pg_roles', limit: 1, plan_handle: 'pln_live', where: 'x' }, 'owner', 7],
+    ];
+    for (const [tool, args, role, stage] of cases) {
+      const outcome = await call(tool, args, role);
+      expect(outcome.stage, tool).toBe(stage);
+      expect(outcome.outcome).toBe('deny');
+    }
+    expect(engine.calls).toBe(0);
+    expect(dispatched).toEqual([]);
+    // The rule engine's denyIf ran first at stage 7, so the configured engine never did; a passing call reaches it.
+    expect((await call('delete_rows', { table: 'users', limit: 1, plan_handle: 'pln_live', where: 'x' })).stage).toBe(9);
+    expect(engine.calls).toBe(1);
+  });
+
+  it('PL-3: the forwarded payload is the canonical form of the arguments without the reserved names, byte for byte', async () => {
+    const { call, dispatched } = build({ engine: counting('allow') });
+    const outcome = await call('delete_rows', { where: 'x', plan_handle: 'pln_live', limit: 3, table: 'users' });
+    expect(outcome.stage).toBe(9);
+    const sent = dispatched[0]!;
+    expect(sent.canonicalArgs).toBe('{"limit":3,"table":"users","where":"x"}');
+    expect(JSON.stringify(sent.args)).toBe(sent.canonicalArgs);
+    expect(canonicalise(sent.args)).toBe(sent.canonicalArgs);
+    expect(Object.isFrozen(sent.args)).toBe(true);
+    expect(textOf(outcome)).toBe('ran delete_rows: {"limit":3,"table":"users","where":"x"}');
+    // A tool without a plan: plan_handle and hold_id never reach it either.
+    await call('free', { q: 'a', plan_handle: 'pln_live' });
+    expect(dispatched[1]!.canonicalArgs).toBe('{"q":"a"}');
+  });
+
+  it('PL-5: a call missing its measure argument gets the generic refusal and nothing is reserved', async () => {
+    const reserve = vi.fn(() => true);
+    const { call, dispatched } = build({ hooks: { reserve } });
+    const outcome = await call('export_rows', { table: 'users' });
+    expect(outcome).toMatchObject({ stage: 5, outcome: 'deny', rulesFired: ['measure.missing'] });
+    expect(textOf(outcome).replace(DECISION, '')).toBe(GENERIC_REFUSAL_TEXT);
+    expect(reserve).not.toHaveBeenCalled();
+    expect(dispatched).toEqual([]);
+    // With the measure present, the reservation runs once and the call is dispatched.
+    expect((await call('export_rows', { table: 'users', rows: 4 })).stage).toBe(9);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    reserve.mockReturnValueOnce(false);
+    expect(await call('export_rows', { table: 'users', rows: 4 })).toMatchObject({ stage: 9, outcome: 'deny', rulesFired: ['quota.reserve_failed'] });
+  });
+
+  it('PL-4: startup refuses plan_handle and hold_id in a build tool schema and in a wrapped tool schema', async () => {
+    for (const name of ['plan_handle', 'hold_id']) {
+      const message = `MCPack: tool "t" declares reserved argument "${name}"; rename it.`;
+      await expect(
+        createMCPackServer({
+          name: 'x', version: '1', allowAll: true,
+          tools: [{ name: 't', description: 't', inputSchema: { type: 'object', properties: { [name]: { type: 'string' } } }, handler: async () => 'ok' }],
+        }),
+      ).rejects.toThrow(message);
+
+      const server = new Server({ name: 'w', version: '1' }, { capabilities: { tools: {} } });
+      const tools = [{ name: 't', description: 't', inputSchema: { type: 'object', properties: { [name]: { type: 'string' } } } }];
+      server.setRequestHandler('tools/list', async () => ({ tools: tools as never }));
+      server.setRequestHandler('tools/call', async () => ({ content: [] }));
+      await expect(mcpack(server, { allowAll: true })).rejects.toThrow(message);
+    }
+    // Not a declared property: fine (a description mentioning it, or a schema without properties).
+    expect(() =>
+      assertNoReservedArguments([
+        { name: 'a', inputSchema: { type: 'object', description: 'plan_handle' } },
+        { name: 'b', inputSchema: { type: 'object', properties: Object.create({ hold_id: {} }) as object } },
+      ]),
+    ).not.toThrow();
+  });
+});
+
+describe('D-18-37: argument checks for a tool without a rulebook entry', () => {
+  it('a loose schema accepts extra keys, while a prototype key at any depth is refused', async () => {
+    const { call, dispatched } = build({ rulebook: false });
+    expect((await call('free', { q: 'a', extra: { deep: [1] } })).stage).toBe(9);
+    expect(dispatched[0]!.canonicalArgs).toBe('{"extra":{"deep":[1]},"q":"a"}');
+    // required and types stay the tool's business without a rulebook entry.
+    expect((await call('delete_rows', { limit: 'many' })).stage).toBe(9);
+    for (const json of ['{"__proto__":{"x":1}}', '{"q":{"constructor":1}}', '{"q":[{"prototype":1}]}']) {
+      const outcome = await call('free', JSON.parse(json));
+      expect(outcome).toMatchObject({ stage: 5, rulesFired: ['args.forbidden_key'] });
+    }
+    expect(dispatched).toHaveLength(2);
+  });
+
+  it('a closed schema refuses unknown keys; own properties only; JSON values only', () => {
+    const closed = { type: 'object', additionalProperties: false, properties: { a: { type: 'object', additionalProperties: false, properties: {} } } };
+    expect(parseLoose(closed, { a: {} })).toMatchObject({ ok: true });
+    expect(parseLoose(closed, { b: 1 })).toEqual({ ok: false, reason: 'unknown_key' });
+    expect(parseLoose(closed, { a: { x: 1 } })).toEqual({ ok: false, reason: 'unknown_key' });
+    expect(parseLoose(closed, { toString: 1 })).toEqual({ ok: false, reason: 'unknown_key' });
+    expect(parseLoose({}, { d: new Date(0) })).toEqual({ ok: false, reason: 'wrong_type' });
+    expect(parseLoose({}, { f: () => 1 })).toEqual({ ok: false, reason: 'wrong_type' });
+    expect(parseLoose({}, { n: Number.NaN })).toEqual({ ok: false, reason: 'not_finite' });
+    let deep: unknown = 1;
+    for (let i = 0; i < 70; i++) deep = [deep];
+    expect(parseLoose({}, { deep })).toEqual({ ok: false, reason: 'too_deep' });
+    const ok = parseLoose({}, { a: [{ b: null }], c: true });
+    expect(ok.ok && Object.getPrototypeOf(ok.args)).toBeNull();
+    expect(() => parseLoose({}, { get boom(): never { throw new Error('getter'); } })).toThrow('getter');
+  });
+
+  it('without a rulebook the configured engine still runs, under the no-rulebook policy hash', async () => {
+    const seen: string[] = [];
+    const engine: RiskEngine = {
+      name: 'e', version: '1',
+      evaluateCall: (ctx) => {
+        seen.push(ctx.policyHash);
+        return { outcome: 'deny', decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'e', version: '1' }, scores: {}, rulesFired: [] };
+      },
+    };
+    const { call } = build({ rulebook: false, engine });
+    expect(await call('free', {})).toMatchObject({ stage: 7, outcome: 'deny' });
+    expect(seen).toEqual([NO_RULEBOOK_POLICY_HASH]);
+  });
+
+  it('defaults: no plans, a check-back and a hold both get the generic refusal; non-object arguments are refused', async () => {
+    const { call } = build({ plans: NO_PLANS, engine: counting('hold') });
+    const plain = (o: PipelineOutcome): string => textOf(o).replace(DECISION, '');
+    expect(plain(await call('delete_rows', { table: 'u', limit: 1 }))).toBe(PLAN_REQUIRED_TEXT);
+    expect(await call('delete_rows', { table: 'u', limit: 1, plan_handle: 'pln_live' })).toMatchObject({ stage: 6 });
+    expect(plain(await call('free', { hold_id: 'h' }))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(await call('free', {})).toMatchObject({ stage: 8, outcome: 'hold', rulesFired: ['test.hold'] });
+    expect(plain(await call('free', {}))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(await call('free', [1])).toMatchObject({ stage: 5, rulesFired: ['args.not_object'] });
+    expect(await call('free', undefined)).toMatchObject({ stage: 8 });
+    const checkBack = vi.fn(() => ({ content: [{ type: 'text' as const, text: 'status' }] }));
+    const withHook = build({ hooks: { checkBack } });
+    expect(textOf(await withHook.call('free', { hold_id: 'h' }))).toBe('status');
+    expect(checkBack).toHaveBeenCalledWith(expect.objectContaining({ tool: 'free', holdId: 'h', role: 'owner' }));
+  });
+});

@@ -108,6 +108,7 @@ function makeGate(opts: {
     backend: { call: backendCall },
     toolNames: new Set(opts.toolNames ?? names),
     serverInfo: { name: 'gate-test', version: '0.0.0' },
+    schemas: new Map(built.toolDefinitions.map((t) => [t.name, t.inputSchema])),
   });
   return { gate, engine, recorded, backendCall, toolDefinitions: built.toolDefinitions };
 }
@@ -131,6 +132,9 @@ async function rawConnect(server: Server, authInfo?: AuthInfo): Promise<Client> 
   clients.push({ close: () => client.close() } as GateClient);
   return client;
 }
+
+/** The generic refusal with its random decision ID. */
+const GENERIC = /^Refused\. \(decision dec_[A-Za-z0-9_-]{22}\)$/;
 
 function unknownTool(name: string): CallToolResult {
   return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
@@ -408,23 +412,34 @@ describe('gate: what a handler receives', () => {
     }
   });
 
-  it('handler-context: a top-level "__proto__" argument key is dropped, as the SDK drops it from a direct call; a nested one stays data', async () => {
+  it('handler-context: a "__proto__" or "constructor" key at any depth is refused before any handler runs (D-18-37)', async () => {
     const { gate, recorded } = makeGate();
-    const json = '{"__proto__": {"polluted": true}, "constructor": "c", "nested": {"__proto__": {"deep": true}}}';
-    await gate.callTool(BOB, 'list_payments', JSON.parse(json), signal());
-    await gate.callTool(BOB, 'call_tool', { name: 'list_payments', arguments: JSON.parse(json) }, signal());
-
-    expect(recorded).toHaveLength(2);
-    for (const { args } of recorded) {
-      expect(Reflect.ownKeys(args)).toEqual(['constructor', 'nested']);
-      expect(Object.getPrototypeOf(args)).toBe(Object.prototype);
-      expect(args.constructor).toBe('c');
-      const nested = args.nested as Record<string, unknown>;
-      expect(Object.hasOwn(nested, '__proto__')).toBe(true);
-      expect(Object.getPrototypeOf(nested)).toBe(Object.prototype);
+    for (const json of [
+      '{"constructor": "c"}',
+      '{"nested": {"__proto__": {"deep": true}}}',
+      '{"nested": [{"prototype": 1}]}',
+    ]) {
+      for (const result of [
+        await gate.callTool(BOB, 'list_payments', JSON.parse(json), signal()),
+        await gate.callTool(BOB, 'call_tool', { name: 'list_payments', arguments: JSON.parse(json) }, signal()),
+      ]) {
+        expect(result.isError).toBe(true);
+        expect((result.content[0] as { text: string }).text).toMatch(GENERIC);
+      }
     }
+    // An own top-level "__proto__" is refused here; call_tool drops it, as the SDK does for a direct call.
+    const own = await gate.callTool(BOB, 'list_payments', JSON.parse('{"__proto__": {"polluted": true}}'), signal());
+    expect((own.content[0] as { text: string }).text).toMatch(GENERIC);
+    expect(recorded).toHaveLength(0);
     expect(({} as { polluted?: unknown; deep?: unknown }).polluted).toBeUndefined();
-    expect(({} as { deep?: unknown }).deep).toBeUndefined();
+  });
+
+  it('handler-context: a tool without a rulebook entry keeps extra keys unless its schema is closed, and gets null-prototype canonical arguments (D-18-37)', async () => {
+    const { gate, recorded } = makeGate();
+    await gate.callTool(BOB, 'list_payments', { zeta: 1, alpha: { b: 2, a: 1 } }, signal());
+    expect(recorded).toHaveLength(1);
+    expect(JSON.stringify(recorded[0]!.args)).toBe('{"alpha":{"a":1,"b":2},"zeta":1}');
+    expect(recorded[0]!.args).not.toHaveProperty('plan_handle');
   });
 
   it('handler-context: no arguments become {}', async () => {
@@ -442,10 +457,9 @@ describe('gate: what a handler receives', () => {
     ['an object holding a function', { run: () => 1 }],
   ])('handler-context: arguments that are %s fail without running the handler', async (_label, args) => {
     const { gate, recorded, backendCall, engine } = makeGate();
-    expect(await gate.callTool(BOB, 'list_payments', args, signal())).toEqual({
-      content: [{ type: 'text', text: 'Tool "list_payments" failed: arguments must be a JSON object' }],
-      isError: true,
-    });
+    const refused = await gate.callTool(BOB, 'list_payments', args, signal());
+    expect(refused.isError).toBe(true);
+    expect((refused.content[0] as { text: string }).text).toMatch(GENERIC);
     expect(backendCall).not.toHaveBeenCalled();
     expect(recorded).toEqual([]);
     expect(engine.getAnalytics().calls).toEqual([]);
