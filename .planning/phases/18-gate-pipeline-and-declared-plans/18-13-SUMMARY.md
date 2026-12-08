@@ -16,7 +16,11 @@ Branch `feature/18-13-approver-api`, from `feat/18-gate-pipeline` at 36f429b. No
 | d0d6488 | `test(18-13): HoldView (VW-1, VW-2, FU-09, HV-1)` |
 | 79f08e8 | `feat(18-13): the approver API listener and routes; served-deployment wiring` |
 | 6b38160 | `test(18-13): approver API (AP-6, AP-10, AP-12, CN-1, CN-2)` |
-| (this) | `docs(18-13): summary` |
+| aba33cb | `docs(18-13): summary` |
+| a98cce4 | `fix(18-13): HoldView.requesterExact for recomputing requesterDigest` (review round 1) |
+| c1596f5 | `test(18-13): requesterExact recomputes requesterDigest; an ordinary requester has none` (review round 1) |
+| 4cde598 | `test(18-13): write invisible characters as \u escapes in the HoldView tests` (review round 1) |
+| (this) | `docs(18-13): review round 1 in the summary` |
 
 **Order.** Task 2's code comes first: the routes serve `HoldView` through the queue's `list` and `get`, so Task 1 depends on it. Each commit, checked out alone, typechecks (source and tests) and passes the suite; the two `feat` commits each dip below the coverage floor until their `test` commit follows.
 
@@ -35,7 +39,7 @@ Branch `feature/18-13-approver-api`, from `feat/18-gate-pipeline` at 36f429b. No
 - **`selfApproval`** is rule 4 asked as an approval: true when this approver would get `self_approval` (false when `selfApprovalRoles` allows the role).
 
 **Tests: `test/hold-view.test.ts` (18).**
-- `VW-1` (4): a 605-character target in full in the facts and `requestDisplay`, no truncated fact; `acct-42` against `acct-4​2`, distinguishable (`\u{200b}`) with different digests; U+202E and U+0085 in the arguments, the goal, the plan's targets, a delegation hop and the target all escaped in every display field, while `request` stays exact and recomputes `requestDigest`; a goal saying "5 cents" for 250,000 leaves `measure: 250000` and the goal only as `agentStatement`.
+- `VW-1` (4): a 605-character target in full in the facts and `requestDisplay`, no truncated fact; `acct-42` against `acct-4\u200b2`, distinguishable (`\u{200b}`) with different digests; U+202E and U+0085 in the arguments, the goal, the plan's targets, a delegation hop and the target all escaped in every display field, while `request` stays exact and recomputes `requestDigest`; a goal saying "5 cents" for 250,000 leaves `measure: 250000` and the goal only as `agentStatement`.
 - `VW-2` (3): `fitFacts` over 600 seeded cases (never bigger, at most 1 KiB or undefined, mandatory untouched, only values longer than their truncated form, the right hash and length, longest first, undefined only when even full truncation can't fit); the all-mandatory case; through hold admission, 24 targets around the 1 KiB line: held ones fit untruncated, the rest get the generic refusal with `hold.facts_unshowable`.
 - `FU-09` (1): `prod-db` (false, false), with a Cyrillic `о` (true, true), all-Cyrillic (false, true), and a composite with one mixed part.
 - `HV-1` (1): `target.repo` and `target.branch` as separate facts, no `target`; `org / app` + `main` against `org` + `app / main` differ in facts, digest and display, and nothing shows the joined form.
@@ -130,7 +134,8 @@ Branch `feature/18-13-approver-api`, from `feat/18-gate-pipeline` at 36f429b. No
   - `statement` is optional (absent once the sealed request is gone).
   - `plan` is nullable (no plan, or gone) and its targets are escaped.
   - `decided` is the latest decision (a plan hold's latest role).
-  - `requester` is escaped (deviation 4).
+  - `requester` is escaped: what a screen renders.
+  - New: `requesterExact`, the exact `Requester` fields. It is present only when escaping changed at least one field, with `requester`'s visibility (pending, statement verified). It is for recomputing `statement.requesterDigest` with `requesterSalt`, never for rendering. The digest stays over the exact identity (review round 1).
 - **`ApprovalQueue`.** `list` and `get` are implemented: `status` is optional (every status without it) and anything else is a `TypeError`; pages of 50, at most 100; the cursor is opaque. The queue is `MCPackHandle.approvals`.
 - **Decision 10, the listener.**
   - The default socket path, with the 0700 directory created or refused.
@@ -165,7 +170,7 @@ Branch `feature/18-13-approver-api`, from `feat/18-gate-pipeline` at 36f429b. No
 ## Carry items
 
 - **Hold-event delivery and webhooks in `serve.ts`:** the separate task (18-14's carry).
-- **CTO decisions:** deviations 2 (developer approver shape), 3 (direct TLS), 4 (`requesterOf` escaping, a `plan-store.ts` change), 7 (decision-body strictness).
+- **CTO decisions:** taken in review round 1 (below).
 - **18-16:** reuse the listener's token-file checks and default socket path; the CLI's own socket checks (owner, not a symlink, 0700 directory) before it sends a token.
 - **Phase 19:**
   - the listener as a single duty under duty locks across copies;
@@ -186,4 +191,58 @@ Branch `feature/18-13-approver-api`, from `feat/18-gate-pipeline` at 36f429b. No
   - Gp′ − B1′ HL: 0.397 ms (N=1), 22.387 ms (N=32).
   - G0′ − B1′ HL: 0.071 ms (N=1), 0.499 ms (N=32).
   - 18-12's quick runs were 0.349 to 0.538 and 22.257 to 23.005 ms. Nothing here is on a call's path.
+- The privacy grep over tracked files and every commit message prints nothing. There are no absolute local paths.
+
+## Review round 1 (CTO review)
+
+Approved apart from one fix. The CTO's decisions:
+
+1. **Developer approver shape** (`{ principal, tokenFile }`, refused whenever `identity.resources.mcp` is set): accepted. 18-16 builds `mcpack-approve` on it.
+2. **No direct TLS in Phase 18:** accepted; ADR-004 allows TLS "directly or through a proxy". Direct TLS is carried as a later option.
+3. **The requester digest gap:** fixed in `src/approver/hold-view.ts`, not by changing `requesterOf`. The digest stays over the exact identity, as ADR-004 defines it.
+4. **Unknown keys in a decision body → 400:** accepted.
+
+### What changed
+
+1. **`HoldView.requesterExact`** (a98cce4), mirroring `request` / `requestDisplay`.
+   - `requester` stays escaped: what a screen renders.
+   - `requesterExact` holds the exact `Requester` fields, as `requesterOf` gives them (the shape holds digest), frozen.
+   - It is present only when escaping changed at least one field (compared as canonical JSON). It has `requester`'s visibility: only while the hold is pending and its statement verified.
+   - It is documented as exact, for recomputing `statement.requesterDigest` with `requesterSalt`, and never for rendering. Without it, `requester` is exact and recomputes the digest itself.
+   - The view test's display helper leaves `requesterExact` out with the other exact parts, in the same commit, so the commit passes alone.
+2. **Raw invisible characters in the test source** (4cde598). Found while checking this round's files: nine lines of `test/hold-view.test.ts` held raw U+202E (BiDi override) and U+200B in string and regex literals since d0d6488, instead of `\u` escapes; the summary held one U+200B.
+   - The strings are the same at run time, so no test changed. The source no longer carries BiDi controls ("Trojan Source").
+   - A scan of every file this plan changed finds no other raw invisible character.
+
+### Tests (c1596f5)
+
+- **`test/hold-view.test.ts`, new.** `requesterExact: a requester that escaping changes also comes exact, and the exact form recomputes requesterDigest; an ordinary requester has none and recomputes it itself`.
+  - A caller whose subject and client ID hold U+200B: `requester` shows `\u{200b}`, and `requesterExact` equals `requesterOf(caller)`.
+  - `jsonDigest({ salt: requesterSalt, requester: requesterExact })` equals `statement.requesterDigest`; the escaped form's doesn't.
+  - Frozen, and never in the displayed fields.
+  - The same for a plan hold by that caller.
+  - An ordinary requester has no `requesterExact`, and `requester` recomputes the digest directly.
+  - Absent once the hold is decided.
+- **`test/hold-view.test.ts`, changed.**
+  - VW-1's U+202E delegation hop is exact in `requesterExact` and recomputes the digest.
+  - The pending-only, unreadable-part and ordinary-requester checks also assert that `requesterExact` is absent.
+
+### Gates (Node 22.23.3, head 4cde598)
+
+- `npm run typecheck`, `npm run typecheck:test` and `npm run build` pass. `cmp README.md docs/docs.md` reports no difference.
+- `npm run test:coverage`: 61 files, 2,829 tests pass (one new).
+  - Statements 99.82% (6,902 / 6,914), branches 98.63% (5,354 / 5,428), functions 99.64% (1,108 / 1,112), lines 100%.
+  - The same 12 uncovered statements as before: `listener.ts`'s last-resort `catch`, and 11 in files this plan doesn't touch.
+- `npm --prefix packages/mcpack-oidc run test:coverage`: 416 tests, 100% statements (unchanged).
+- Both verify loops pass; the two test files pass (53 tests).
+- `npx tsx test/harness/ph2-timing.ts` exits 0 (PASS, 3 repeats).
+- `npx tsx test/harness/latency-v2.ts --gated --quick`, two runs, both exit 0. Quick runs are not judged.
+
+  | Run | Gp′ − B1′ HL, N=1 | N=32 | G0′ − B1′ HL, N=1 | N=32 |
+  |---|---|---|---|---|
+  | 1 | 0.314 ms | 22.655 ms | 0.14 ms | 2.96 ms |
+  | 2 | 0.344 ms | 23.488 ms | 0.179 ms | 0.22 ms |
+
+  Run 1's ungated N=32 figure is above the board's 2 ms line; run 2 measures 0.22 ms, and the first round's run measured 0.499 ms. Quick runs are noisy at N=32 and not judged. Nothing in this round is on a call's path: `requesterExact` is built only when an approver reads a view.
+
 - The privacy grep over tracked files and every commit message prints nothing. There are no absolute local paths.
