@@ -16,11 +16,14 @@ import { createMCPackServer } from '../src/build.js';
 import { assertNoReservedArguments } from '../src/gate.js';
 import { NO_PLANS, NO_RULEBOOK_POLICY_HASH, createPipeline, parseLoose } from '../src/pipeline/stages.js';
 import type { PipelineHooks, PipelineOutcome, PlanLookup, StagedCall } from '../src/pipeline/stages.js';
-import { GENERIC_REFUSAL_TEXT, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
+import { GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import type { ToolDefinition } from '../src/types.js';
 import { mcpack } from '../src/wrap.js';
+import { quotaFixture } from './support/counting-upstream.js';
+import type { QuotaFixture } from './support/counting-upstream.js';
+import { testPrincipal } from './support/gate-harness.js';
 
 const PRINCIPAL: Principal = Object.freeze({
   kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], budgetKey: 'b', userKey: 'u',
@@ -282,5 +285,219 @@ describe('D-18-37: argument checks for a tool without a rulebook entry', () => {
     const withHook = build({ hooks: { checkBack } });
     expect(textOf(await withHook.call('free', { hold_id: 'h' }))).toBe('status');
     expect(checkBack).toHaveBeenCalledWith(expect.objectContaining({ tool: 'free', holdId: 'h', role: 'owner' }));
+  });
+});
+
+// ─── Review round 1 (R1-A) ──────────────────────────────────────────────────────
+
+const R1_SCHEMAS: Record<string, StrictSchema> = {
+  credit: { type: 'object', properties: { account: { type: 'string' }, amount: { type: 'integer' } }, required: ['account', 'amount'] },
+  refund: { type: 'object', properties: { inv: { type: 'string' }, amount: { type: 'number' } }, required: ['inv', 'amount'] },
+  delete_rows: {
+    type: 'object',
+    properties: { table: { type: 'string' }, limit: { type: 'integer', minimum: 0 }, where: { anyOf: [{ type: 'string' }, { type: 'null' }] } as StrictSchema },
+    required: ['table', 'limit'],
+  },
+};
+const R1_RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    credit: {
+      needsPlan: false, effect: 'credit', measure: { arg: '/amount', unit: 'cents' },
+      target: { arg: '/account', canonicalise: [], pattern: '^acct_[a-z0-9]{1,32}$' },
+      hold: { approvalThreshold: 50_000, approverRole: 'lead' },
+    },
+    refund: { needsPlan: true, effect: 'refund', measure: { arg: '/amount', unit: 'cents' } },
+    delete_rows: {
+      needsPlan: true, effect: 'delete rows', measure: { arg: '/limit', unit: 'rows' },
+      hold: {
+        approvalThreshold: 1000, approverRole: 'lead',
+        when: [{ id: 'rows.no_where', arg: '/where', op: 'notExists' }, { id: 'rows.empty_where', arg: '/where', op: 'matches', value: '^\\s*$' }],
+      },
+      denyIf: [{ id: 'rows.system_table', arg: '/table', op: 'matches', value: '^(pg_|sys_)' }],
+    },
+  },
+  planApproverRole: 'lead',
+  planCaps: { '*': { tools: { refund: { calls: 10, measure: 100 }, delete_rows: { calls: 10, measure: 437 } }, maxExpiresInSeconds: 3600 } },
+};
+const PERSON = testPrincipal({ subject: 'person-a', clientId: 'oauth-a1' });
+const r1 = (): QuotaFixture => quotaFixture({ schemas: R1_SCHEMAS, rulebook: R1_RULEBOOK });
+
+/** A tool whose target is every element of an array (review PoCs for M4 and B-L1). */
+const EACH_SCHEMAS: Record<string, StrictSchema> = {
+  send: { type: 'object', properties: { to: { type: 'array', items: { type: 'string' } } }, required: ['to'] },
+};
+const EACH_RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    send: {
+      needsPlan: true, effect: 'send', measure: { arg: '/to', of: 'length', unit: 'recipients' },
+      target: { arg: '/to', each: true, canonicalise: [], pattern: '^[a-z]+$' },
+    },
+  },
+  planApproverRole: 'lead',
+  planCaps: { '*': { tools: { send: { calls: 10, measure: 1_000 } }, maxExpiresInSeconds: 3600 } },
+};
+
+describe('review round 1 (R1-A): stages', () => {
+  it('R1-A-1: a negative, fractional or unsafe measure is refused at stage 5, so it cannot lower plan usage (review PoC)', async () => {
+    const f = r1();
+    const plan = await f.declare(PERSON, { goal: 'g', tools: ['refund'], limits: { refund: { max_calls: 10, max_measure: 100 } } });
+    const h = plan.plan_handle as string;
+    expect((await f.call(PERSON, 'refund', { inv: 'a', amount: 100, plan_handle: h })).outcome).toBe('allow');
+    f.upstream.failNext(1);
+    for (const amount of [-10_000, -1, 1.5, -0.5]) {
+      const r = await f.call(PERSON, 'refund', { inv: 'a', amount, plan_handle: h });
+      expect(r, String(amount)).toMatchObject({ stage: 5, outcome: 'deny', rulesFired: ['measure.invalid'] });
+      expect(textOf(r).replace(DECISION, '')).toBe(GENERIC_REFUSAL_TEXT);
+    }
+    // The plan's usage is still 100 of 100: 10,000 more is over the limit.
+    expect(await f.call(PERSON, 'refund', { inv: 'a', amount: 10_000, plan_handle: h })).toMatchObject({ stage: 6, rulesFired: ['plan.over_limits'] });
+    expect(f.upstream.effects).toHaveLength(1);
+  });
+
+  it('R1-A-1: a negative measure cannot zero the cumulative window behind an approval threshold (review PoC)', async () => {
+    const f = r1();
+    expect((await f.call(PERSON, 'credit', { account: 'acct_x', amount: 40_000 })).outcome).toBe('allow');
+    f.upstream.failNext(1);
+    expect(await f.call(PERSON, 'credit', { account: 'acct_x', amount: -1_000_000 })).toMatchObject({ stage: 5, rulesFired: ['measure.invalid'] });
+    expect(await f.call(PERSON, 'credit', { account: 'acct_x', amount: 40_000 })).toMatchObject({ stage: 8, outcome: 'hold', rulesFired: ['hold.threshold'] });
+    expect(f.holds[0]!.call.measure + f.holds[0]!.call.usage!.target![0]!.usedInWindow).toBe(80_000);
+    // Zero is a measure like any other.
+    expect((await f.call(PERSON, 'credit', { account: 'acct_y', amount: 0 })).outcome).toBe('allow');
+  });
+
+  it('R1-A-2: where null, [], 0 or {} no longer runs a delete without approval (review PoC, D-18-40)', async () => {
+    const f = r1();
+    const plan = await f.declare(PERSON, { goal: 'g', tools: ['delete_rows'] });
+    const handle = plan.plan_handle as string;
+    for (const where of [undefined, '', '  ', null, [], 0, {}]) {
+      const args: Record<string, unknown> = { table: 'users', limit: 5, plan_handle: handle };
+      if (where !== undefined) args.where = where;
+      const r = await f.call(PERSON, 'delete_rows', args);
+      expect([JSON.stringify(where), r.outcome]).not.toEqual([JSON.stringify(where), 'allow']);
+    }
+    expect(f.upstream.effects).toEqual([]);
+    expect((await f.call(PERSON, 'delete_rows', { table: 'users', limit: 5, where: 'id=1', plan_handle: handle })).outcome).toBe('allow');
+  });
+
+  it('R1-A-6: a denyIf regex never runs on a string over 4 KiB: the condition matches and the call is refused', async () => {
+    const f = r1();
+    const handle = (await f.declare(PERSON, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
+    const long = await f.call(PERSON, 'delete_rows', { table: 'u'.repeat(4097), limit: 5, where: 'id=1', plan_handle: handle });
+    expect(long).toMatchObject({ stage: 7, outcome: 'deny', rulesFired: ['rows.system_table'] });
+    // The hold's '^\\s*$' on 40,000 spaces: held, not run.
+    const spaces = await f.call(PERSON, 'delete_rows', { table: 'users', limit: 5, where: `${' '.repeat(40_000)}x`, plan_handle: handle });
+    expect(spaces).toMatchObject({ stage: 8, outcome: 'hold', rulesFired: ['rows.empty_where'] });
+    expect(f.upstream.effects).toEqual([]);
+  });
+
+  it('R1-A-5: an each target of more than 256 elements is refused at stage 5, before any plan check or usage read (review PoC)', async () => {
+    const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
+    // The review's call: 200,000 unique elements and no plan took ~1.3 s of event-loop time before PLAN_REQUIRED.
+    const huge = Array.from({ length: 200_000 }, (_, i) => i.toString(26).replace(/[0-9]/g, (d) => 'qrstuvwxyz'[Number(d)]!));
+    expect(await f.call(PERSON, 'send', { to: huge })).toMatchObject({ stage: 5, outcome: 'deny', rulesFired: ['target.too_many'] });
+    const handle = (await f.declare(PERSON, { goal: 'g', tools: ['send'] })).plan_handle as string;
+    const names = (n: number): string[] => Array.from({ length: n }, (_, i) => 'a'.repeat(1 + (i % 7)) + String.fromCharCode(97 + Math.floor(i / 7) % 26).repeat(1 + Math.floor(i / 182)));
+    expect(await f.call(PERSON, 'send', { to: names(257), plan_handle: handle })).toMatchObject({ stage: 5, rulesFired: ['target.too_many'] });
+    expect(await f.call(PERSON, 'send', { to: names(256), plan_handle: handle })).toMatchObject({ stage: 9, outcome: 'allow' });
+    expect(f.upstream.effects).toHaveLength(1);
+  });
+
+  it('R1-A-5: usage is read only after the plan check passes; a target pattern is still refused at stage 5', async () => {
+    const usage = vi.fn(async () => ({ ok: true as const, view: {}, snapshot: undefined, capsHaveRoom: true }));
+    const { call } = build({ hooks: { usage } });
+    expect(await call('delete_rows', { table: 'users', limit: 1 })).toMatchObject({ stage: 6, rulesFired: ['plan.required'] });
+    expect(await call('delete_rows', { table: 'users', limit: 1, plan_handle: 'pln_other' })).toMatchObject({ stage: 6 });
+    expect(usage).not.toHaveBeenCalled();
+    expect(await call('delete_rows', { table: 'users', limit: 1, where: 'x', plan_handle: 'pln_live' })).toMatchObject({ stage: 9 });
+    expect(usage).toHaveBeenCalledTimes(1);
+    // A usage hook that refuses a target still answers with the generic refusal.
+    const refusing = build({ hooks: { usage: async () => ({ ok: false as const, rule: 'target.pattern' }) } });
+    expect(await refusing.call('delete_rows', { table: 'users', limit: 1, where: 'x', plan_handle: 'pln_live' })).toMatchObject({
+      stage: 5, outcome: 'deny', rulesFired: ['target.pattern'],
+    });
+    // With the real quotas, a target outside its pattern is refused at stage 5 without a plan.
+    const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
+    expect(await f.call(PERSON, 'send', { to: ['Ops'] })).toMatchObject({ stage: 5, rulesFired: ['target.pattern'] });
+  });
+
+  it('R1-A-7: a failed plan check carrying generic: true gets the generic refusal, not its hint (D-18-41 contract with R1-B-2)', async () => {
+    const hint = (generic: boolean): PlanLookup => ({
+      check: () => ({ ok: false, hint: 'over_limits', rule: 'plan.over_limits', ...(generic ? { generic: true as const } : {}) }),
+    });
+    const capDerived = await build({ plans: hint(true) }).call('delete_rows', { table: 'u', limit: 1, where: 'x', plan_handle: 'p' });
+    expect(capDerived).toMatchObject({ stage: 6, outcome: 'deny', rulesFired: ['plan.over_limits'] });
+    expect(textOf(capDerived).replace(DECISION, '')).toBe(GENERIC_REFUSAL_TEXT);
+    // A limit the agent asked for keeps its hint.
+    const requested = await build({ plans: hint(false) }).call('delete_rows', { table: 'u', limit: 1, where: 'x', plan_handle: 'p' });
+    expect(textOf(requested).replace(DECISION, '')).toBe(PLAN_HINT_TEXTS.over_limits);
+  });
+
+  it('R1-A-9: a role that inherits a forbidden role is refused at stage 4', async () => {
+    const roles = { ...ROLES, 'viewer-plus': { inherits: ['viewer'], tools: '*' as const }, 'viewer-max': { inherits: ['viewer-plus'], tools: [] } };
+    const rulebook = normaliseRulebook(RULEBOOK, { tools: TOOLS, roles, mode: 'enforce', keys: true, warn: () => undefined });
+    const run = createPipeline({
+      schemas: SCHEMAS, isVisible: () => true, rulebook, policyHash: policyHash(rulebook), plans: PLANS,
+      dispatch: async (): Promise<CallToolResult> => ({ content: [] }),
+    });
+    const as = (role: string) =>
+      run({ decisionId: 'dec_0000000000000000000000', principal: PRINCIPAL, role, tool: 'drop_db', args: { name: 'x', plan_handle: 'pln_live' }, now: 5, signal: new AbortController().signal });
+    for (const role of ['viewer', 'viewer-plus', 'viewer-max']) expect([role, (await as(role)).stage]).toEqual([role, 4]);
+    expect((await as('owner')).stage).toBe(9);
+  });
+
+  it('R1-A-14: with the gate clock in its config, every stage takes the time from it, not from the caller', async () => {
+    const seen: [string, number][] = [];
+    const plans: PlanLookup = { check: (q) => (seen.push(['plan', q.now]), { ok: true, plan: PLAN_VIEW }) };
+    const engine: RiskEngine = {
+      name: 'clock', version: '1',
+      evaluateCall: (ctx) => (seen.push(['engine', ctx.now]), { outcome: 'allow', decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'clock', version: '1' }, scores: {}, rulesFired: [] }),
+    };
+    const hooks: PipelineHooks = {
+      usage: async (c) => (seen.push(['usage', c.now]), { ok: true, view: {}, snapshot: undefined, capsHaveRoom: true }),
+      reserve: (c) => (seen.push(['reserve', c.now]), true),
+    };
+    let gateTime = 1_000;
+    const config = { schemas: SCHEMAS, isVisible: () => true, rulebook: RB, policyHash: HASH, plans, hooks, riskEngine: engine, dispatch: async (c: StagedCall): Promise<CallToolResult> => (seen.push(['dispatch', c.now]), { content: [] }) };
+    const run = createPipeline({ ...config, now: () => gateTime });
+    const input = { decisionId: 'dec_0000000000000000000000', principal: PRINCIPAL, role: 'owner', tool: 'delete_rows', args: { table: 'u', limit: 1, where: 'x', plan_handle: 'pln_live' }, signal: new AbortController().signal };
+    // The wall time a caller passes is ignored when the gate clock is configured.
+    expect((await run({ ...input, now: 5 })).stage).toBe(9);
+    gateTime = 2_000;
+    expect((await run(input)).stage).toBe(9);
+    expect(seen).toEqual([
+      ['plan', 1_000], ['usage', 1_000], ['engine', 1_000], ['reserve', 1_000], ['dispatch', 1_000],
+      ['plan', 2_000], ['usage', 2_000], ['engine', 2_000], ['reserve', 2_000], ['dispatch', 2_000],
+    ]);
+    // Without a clock in the config the input's time is used (tests); with neither, the call fails closed.
+    seen.length = 0;
+    expect((await createPipeline(config)({ ...input, now: 7 })).stage).toBe(9);
+    expect(seen.every(([, t]) => t === 7)).toBe(true);
+    await expect(createPipeline(config)(input)).rejects.toThrow('MCPack: the decision pipeline has no clock');
+  });
+
+  it('R1-A-13: an empty each-target array is refused at stage 5, so it cannot pass a plan that names targets (review B PoC)', async () => {
+    const f = quotaFixture({ schemas: EACH_SCHEMAS, rulebook: EACH_RULEBOOK });
+    const handle = (await f.declare(PERSON, { goal: 'g', tools: ['send'], targets: { send: ['ops'] } })).plan_handle as string;
+    const empty = await f.call(PERSON, 'send', { to: [], plan_handle: handle });
+    expect(empty).toMatchObject({ stage: 5, outcome: 'deny', rulesFired: ['target.empty'] });
+    expect(textOf(empty).replace(DECISION, '')).toBe(GENERIC_REFUSAL_TEXT);
+    expect(f.upstream.effects).toEqual([]);
+    expect((await f.call(PERSON, 'send', { to: ['ops'], plan_handle: handle })).outcome).toBe('allow');
+  });
+
+  it('R1-A-12: strict parsing enforces the string-or-null type of where, so [], 0 and {} are refused at stage 5 (review PoC)', async () => {
+    const f = r1();
+    const handle = (await f.declare(PERSON, { goal: 'g', tools: ['delete_rows'] })).plan_handle as string;
+    for (const where of [[], 0, {}, false]) {
+      const r = await f.call(PERSON, 'delete_rows', { table: 'users', limit: 5, where, plan_handle: handle });
+      expect([JSON.stringify(where), r.stage, r.rulesFired]).toEqual([JSON.stringify(where), 5, ['args.wrong_type']]);
+    }
+    // null is allowed by the schema and counts as absent: the no-WHERE hold catches it.
+    expect(await f.call(PERSON, 'delete_rows', { table: 'users', limit: 5, where: null, plan_handle: handle })).toMatchObject({
+      stage: 8, outcome: 'hold', rulesFired: ['rows.no_where'],
+    });
+    expect(f.upstream.effects).toEqual([]);
   });
 });

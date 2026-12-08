@@ -346,7 +346,7 @@ describe('rulebook: loading and normalising', () => {
     refuses((rb) => (rb.tools.delete_rows.measure.arg = '/table'), 'is not number or integer');
     refuses((rb) => (rb.tools.delete_rows.measure.arg = '/a~2'), 'not a valid JSON Pointer');
     refuses((rb) => (rb.tools.update_contact.hold.when[0].arg = '/fields/nope'), 'does not resolve');
-    refuses((rb) => (rb.tools.delete_rows.handlerTimeoutMs = 0), 'handlerTimeoutMs must be a safe integer of at least 1');
+    refuses((rb) => (rb.tools.delete_rows.handlerTimeoutMs = 0), 'handlerTimeoutMs must be an integer from 1 to 2147483647');
     refuses((rb) => (rb.rollingCaps[0].id = 'email.daily', rb.rollingCaps[1].id = 'email.daily'), 'repeats the rolling cap ID');
     refuses((rb) => (rb.rollingCaps[0].tools = []), 'must name at least one tool');
     refuses((rb) => (rb.rollingCaps[0].tools = ['send_email', 'send_email']), 'tools[1] repeats "send_email"');
@@ -660,7 +660,7 @@ describe('rulebook: canonical targets and conditions', () => {
     expect(targetOfCall(target, { to: [' Bob@Example.COM', 'ann@ｅｘａｍｐｌｅ.org'] })).toEqual({
       ok: true, keys: ['example.com', 'example.org'],
     });
-    expect(targetOfCall(target, { to: [] })).toEqual({ ok: true, keys: [] });
+    expect(targetOfCall(target, { to: [] })).toEqual({ ok: false, reason: 'empty' }); // R1-A-13
     expect(targetOfCall(target, { to: ['no-at-sign'] })).toEqual({ ok: false, reason: 'no_capture' });
     expect(targetOfCall(target, { to: 'a@b.c' })).toEqual({ ok: false, reason: 'not_array' });
     expect(targetOfCall(target, { to: [{}] })).toEqual({ ok: false, reason: 'not_scalar' });
@@ -737,5 +737,98 @@ describe('rulebook: startup (assemble)', () => {
 
   it('with allowAll no role is known, so a rulebook naming roles is refused', () => {
     expect(() => assemble({ allowAll: true, keys, rulebook: EXAMPLE }, input())).toThrow('which is not a role in config.roles');
+  });
+});
+
+// ─── Review round 1 (R1-A) ──────────────────────────────────────────────────────
+
+describe('rulebook: review round 1 (R1-A)', () => {
+  it('R1-A-6: a string over 4 KiB is never tested by a rulebook regex; a target over it is refused, a condition on it matches', () => {
+    const { rb } = load();
+    const del = rb.tools.delete_rows!;
+    // The review's quadratic case: '\\s+$' on 40,000 spaces took ~0.4 s; now it isn't run, and the condition fails closed.
+    const spaces = `${' '.repeat(40_000)}x`;
+    const system = del.denyIf[0]!;
+    expect(evaluateCondition({ ...system, arg: '/where', value: '\\s+$' }, { table: 't', limit: 1, where: spaces })).toBe(true);
+    expect(evaluateCondition(del.hold!.when[1]!, { table: 't', limit: 1, where: spaces })).toBe(true);
+    expect(evaluateCondition(system, { table: 'u'.repeat(4097), limit: 1 })).toBe(true);
+    expect(evaluateCondition({ ...system, op: 'notMatches' }, { table: 'u'.repeat(4097), limit: 1 })).toBe(true);
+    // At the limit (4,096 UTF-8 bytes) the regex still decides; one byte over, it doesn't.
+    expect(evaluateCondition(system, { table: 'u'.repeat(4096), limit: 1 })).toBe(false);
+    expect(evaluateCondition(system, { table: 'é'.repeat(2048), limit: 1 })).toBe(false);
+    expect(evaluateCondition(system, { table: `${'é'.repeat(2048)}u`, limit: 1 })).toBe(true);
+    // Targets: the canonical value is checked before capture and pattern.
+    const path = rb.tools.delete_path!.target!;
+    expect(targetOfCall(path, { path: `/workspace/${'a'.repeat(4096 - 11)}` })).toMatchObject({ ok: true });
+    expect(targetOfCall(path, { path: `/workspace/${'a'.repeat(4096 - 10)}` })).toEqual({ ok: false, reason: 'too_long' });
+    expect(targetOfCall(rb.tools.send_email!.target!, { to: ['a@example.com', `${'b'.repeat(4096)}@example.com`] })).toEqual({ ok: false, reason: 'too_long' });
+    expect(targetOfCall(rb.tools.push!.target!, { repo: 'a/b', branch: 'x'.repeat(4097) })).toEqual({ ok: false, reason: 'too_long' });
+  });
+
+  it('R1-A-9: forbiddenFor applies to the listed role and to every role that inherits from it, directly or not', () => {
+    const roles: RoleConfig = {
+      ...ROLES,
+      'support-lead': { inherits: ['support-bot'], tools: [] },
+      'support-head': { inherits: ['support-lead', 'sre'], tools: [] },
+      'legacy-support': ['support-bot', 'search_docs'],
+      'loop-a': { inherits: ['loop-b'], tools: [] },
+      'loop-b': { inherits: ['loop-a'], tools: [] },
+    };
+    const { rb } = load(EXAMPLE, { roles });
+    expect(rb.tools.deploy_service!.forbiddenFor).toEqual(['support-bot', 'legacy-support', 'support-head', 'support-lead']);
+    expect(rb.tools.push!.forbiddenFor).toEqual([]);
+    // A role that inherits a forbidden role can't have a plan cap for the tool either.
+    const capped = clone();
+    capped.planCaps['support-lead'] = { tools: { deploy_service: { calls: 1 } }, maxExpiresInSeconds: 60 };
+    expect(() => load(capped, { roles })).toThrow('names "deploy_service", which is forbidden to role "support-lead".');
+    // The role list is part of the policy: a new inheriting role changes the hash.
+    expect(policyHash(rb)).not.toBe(policyHash(load(EXAMPLE, { roles: { ...roles, 'support-new': { inherits: ['support-bot'], tools: [] } } }).rb));
+  });
+
+  it('R1-A-8: handlerTimeoutMs is at most 2^31 − 1 ms (setTimeout fires at once above it)', () => {
+    refuses((rb) => (rb.tools.push.handlerTimeoutMs = 2 ** 31), 'tools["push"].handlerTimeoutMs', 'from 1 to 2147483647');
+    refuses((rb) => (rb.tools.push.handlerTimeoutMs = Number.MAX_SAFE_INTEGER), 'from 1 to 2147483647');
+    const rb = clone();
+    rb.tools.push.handlerTimeoutMs = 2 ** 31 - 1;
+    expect(load(rb).rb.tools.push!.handlerTimeoutMs).toBe(2_147_483_647);
+  });
+
+  it('R1-A-2: anyOf / oneOf argument types resolve to a type set, so a condition must fit it (D-18-40)', () => {
+    const nullable = (where: unknown) => TOOLS.map((t) => (t.name === 'delete_rows' ? { ...t, inputSchema: obj({ table: str(), limit: { type: 'integer', minimum: 0 }, where }, ['table', 'limit']) } : t));
+    const optional = nullable({ anyOf: [str(), { type: 'null' }] });
+    // The draft's delete_rows conditions fit a string-or-null where.
+    expect(() => load(EXAMPLE, { tools: optional })).not.toThrow();
+    expect(() => load(EXAMPLE, { tools: nullable({ oneOf: [str(), { type: 'null' }] }) })).not.toThrow();
+    const gt = clone();
+    gt.tools.delete_rows.hold.when[1] = { id: 'rows.big_where', arg: '/where', op: 'gt', value: 3 };
+    for (const where of [{ anyOf: [str(), { type: 'null' }] }, { oneOf: [{ type: ['string', 'null'] }, { type: 'boolean' }] }]) {
+      expect(() => load(gt, { tools: nullable(where) })).toThrow('is a number, but /where is not a number here');
+    }
+    // A branch without a type leaves the set unknown, as before: any value is accepted, and the condition fails closed at run time.
+    expect(() => load(gt, { tools: nullable({ anyOf: [str(), {}] }) })).not.toThrow();
+  });
+
+  it('R1-A-1: a measure is a non-negative safe integer; validation warns when the schema allows a negative one', () => {
+    const { rb, warnings } = load();
+    const del = rb.tools.delete_rows!;
+    for (const bad of [-1, -0.5, 1.5, 2 ** 53, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(readMeasure(del, { table: 't', limit: bad }), String(bad)).toBeUndefined();
+    }
+    expect(readMeasure(del, { table: 't', limit: 0 })).toBe(0);
+    expect(readMeasure(del, { table: 't', limit: Number.MAX_SAFE_INTEGER })).toBe(Number.MAX_SAFE_INTEGER);
+    // The draft's delete_rows and issue_credit declare no minimum: both get the warning; length and bytes never do.
+    const negative = warnings.filter((w) => w.includes('negative'));
+    expect(negative).toEqual([
+      'MCPack: config.rulebook.tools["delete_rows"].measure.arg /limit has no minimum of 0 or more in the inputSchema of tool "delete_rows"; a call with a negative measure is refused.',
+      'MCPack: config.rulebook.tools["issue_credit"].measure.arg /amount_cents has no minimum of 0 or more in the inputSchema of tool "issue_credit"; a call with a negative measure is refused.',
+    ]);
+    const bounded = TOOLS.map((t) =>
+      t.name === 'delete_rows' ? { ...t, inputSchema: obj({ table: str(), limit: { type: 'integer', minimum: 0 }, where: str() }, ['table', 'limit']) }
+        : t.name === 'issue_credit' ? { ...t, inputSchema: obj({ account_id: str(), amount_cents: { type: 'integer', exclusiveMinimum: 0 } }, ['account_id', 'amount_cents']) }
+          : t,
+    );
+    expect(load(EXAMPLE, { tools: bounded }).warnings.filter((w) => w.includes('negative'))).toEqual([]);
+    const loose = TOOLS.map((t) => (t.name === 'delete_rows' ? { ...t, inputSchema: obj({ table: str(), limit: { type: 'integer', minimum: -5 }, where: str() }, ['table', 'limit']) } : t));
+    expect(load(EXAMPLE, { tools: loose }).warnings.filter((w) => w.includes('negative'))).toHaveLength(2);
   });
 });

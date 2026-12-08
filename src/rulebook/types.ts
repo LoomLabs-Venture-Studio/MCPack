@@ -31,6 +31,9 @@ export type ConditionOp = 'gt' | 'lt' | 'eq' | 'in' | 'notIn' | 'matches' | 'not
  * Shared by denyIf and hold.when. On an array pointer with of:'value', the condition holds if ANY element matches.
  * An argument that is (part of) the tool's target is seen in its CANONICAL form (D-18-32).
  * A missing pointer makes every operator false except 'exists' (false) and 'notExists' (true) (D-18-34).
+ * Conditions fail closed (D-18-40): `null` counts as missing; an operand of the wrong type for the operator
+ * matches; any-element matching over an empty array matches. A regex never runs on a string over 4 KiB
+ * (UTF-8): `matches`/`notMatches` on one matches (R1-A-6).
  *
  * @since v2.0 (Phase 18)
  */
@@ -81,14 +84,17 @@ export interface ToolRule {
   readonly measure?: { readonly arg: ArgPath; readonly of?: 'value' | 'length' | 'bytes'; readonly unit: string };
   readonly target?: TargetRule;
   readonly hold?: HoldRule;
-  /** Static hard rule (stage 4). */
+  /**
+   * Static hard rule (stage 4). Applies to each listed role and to every role that inherits from one,
+   * directly or not (R1-A-9); the normalised list names them all.
+   */
   readonly forbiddenFor?: readonly string[];
   /** Argument hard rules (stage 7), generic refusal; at most 16. */
   readonly denyIf?: readonly Condition[];
   /** 'none' = a read: an error or timeout is `failed`, never a dead letter. 'retryable' = safe to re-dispatch. Default 'once'. */
   readonly sideEffects?: 'none' | 'retryable' | 'once';
   readonly deadLetter?: { readonly role: string; readonly overrideRole?: string; readonly retentionDays?: number };
-  /** Default 30000. */
+  /** Default 30000; from 1 to 2^31 − 1 (2147483647), the most `setTimeout` honours. */
   readonly handlerTimeoutMs?: number;
 }
 
@@ -100,13 +106,13 @@ export interface ToolRule {
 export interface TargetRule {
   /** A list is a composite target: stored and hashed as a canonical JSON array of parts; shown labelled per part (`repo: x`, `branch: y`). */
   readonly arg: ArgPath | readonly ArgPath[];
-  /** arg is an array: every element is a target (not with a composite). */
+  /** arg is an array: every element is a target (not with a composite). An empty array, or one of more than 256 elements, is refused (R1-A-13, R1-A-5). */
   readonly each?: boolean;
   /** Steps always run in the fixed order trim, nfkc, casefold, digitsOnly, stripLeadingZeros, posixPath, whatever the listed order. Per part for a composite. */
   readonly canonicalise: readonly CanonicaliseStep[];
   /** Regex with exactly one group, applied after canonicalise (not with a composite). */
   readonly capture?: string;
-  /** Full match; a list (one per part) exactly when arg is a list. */
+  /** Full match; a list (one per part) exactly when arg is a list. A canonical value over 4 KiB (UTF-8) is refused (R1-A-6). */
   readonly pattern: string | readonly string[];
   /** Plans naming this tool must name targets. */
   readonly sensitive?: boolean;

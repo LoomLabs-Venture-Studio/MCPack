@@ -111,6 +111,22 @@ export function applySteps(value: string, steps: readonly CanonicaliseStep[]): s
 const REGEX_CACHE = new Map<string, RegExp>();
 
 /**
+ * The longest string (UTF-8 bytes) a rulebook regex is ever run on (R1-A-6).
+ * Rulebook regexes run in V8's backtracking engine on values the caller
+ * controls, before the plan check, and a synchronous regex can't be timed
+ * out; a longer value fails closed instead: a target is refused, a condition
+ * matches.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const MAX_REGEX_INPUT_BYTES = 4096;
+
+/** Whether a string is too long for a rulebook regex (UTF-8 bytes are never fewer than UTF-16 units). */
+function tooLongForRegex(s: string): boolean {
+  return s.length > MAX_REGEX_INPUT_BYTES || Buffer.byteLength(s, 'utf8') > MAX_REGEX_INPUT_BYTES;
+}
+
+/**
  * Compile a rulebook regex (Unicode mode). `full` anchors it to match the
  * whole string. Throws a SyntaxError for a regex that doesn't compile.
  *
@@ -142,7 +158,25 @@ export function groupCount(source: string): number {
  *
  * @since v2.0 (Phase 18)
  */
-export type TargetRefusal = 'missing' | 'not_scalar' | 'not_array' | 'no_capture' | 'pattern' | 'parts';
+export type TargetRefusal =
+  | 'missing'
+  | 'not_scalar'
+  | 'not_array'
+  | 'empty'
+  | 'too_many'
+  | 'no_capture'
+  | 'pattern'
+  | 'parts'
+  | 'too_long';
+
+/**
+ * Most elements of an `each` target (R1-A-5): every element is canonicalised
+ * and pattern-checked at stage 5, then keyed and read once per window, so a
+ * larger array is refused at stage 5 before any of that.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const MAX_TARGET_ELEMENTS = 256;
 
 /**
  * A canonical target: one key per target (one per element for `each`). A
@@ -173,6 +207,7 @@ function canonicalPart(
   const text = scalarText(value);
   if (text === undefined) return 'not_scalar';
   let canonical = applySteps(text, steps);
+  if (tooLongForRegex(canonical)) return 'too_long';
   if (capture !== undefined) {
     const m = compileRegex(capture).exec(canonical);
     if (m === null || m[1] === undefined) return 'no_capture';
@@ -186,6 +221,8 @@ function canonicalPart(
  * argument's value for a single target (an array for `each`), or the list of
  * part values for a composite target (as a plan's `targets` carry it). Steps
  * run in the fixed order, then capture, then the pattern must match in full.
+ * An `each` value must be a non-empty array (R1-A-13) of at most
+ * {@link MAX_TARGET_ELEMENTS} elements (R1-A-5).
  *
  * @since v2.0 (Phase 18)
  */
@@ -197,18 +234,26 @@ export function canonicaliseTarget(target: NormalisedTarget, value: unknown): Ta
     const parts: string[] = [];
     for (let i = 0; i < patterns.length; i += 1) {
       const part = canonicalPart(value[i], target.canonicalise, patterns[i]!, undefined);
-      if (part === 'not_scalar' || part === 'pattern') return { ok: false, reason: part };
+      if (part === 'not_scalar' || part === 'pattern' || part === 'too_long') return { ok: false, reason: part };
       parts.push(part);
     }
     return { ok: true, keys: [canonicalise(parts)], parts };
   }
   const pattern = target.pattern as string;
-  const values: readonly unknown[] = target.each ? (Array.isArray(value) ? value : []) : [value];
-  if (target.each && !Array.isArray(value)) return { ok: false, reason: 'not_array' };
+  let values: readonly unknown[] = [value];
+  if (target.each) {
+    if (!Array.isArray(value)) return { ok: false, reason: 'not_array' };
+    // An empty array names no target, so it could pass a plan that names targets (R1-A-13).
+    if (value.length === 0) return { ok: false, reason: 'empty' };
+    if (value.length > MAX_TARGET_ELEMENTS) return { ok: false, reason: 'too_many' };
+    values = value;
+  }
   const keys: string[] = [];
   for (const element of values) {
     const part = canonicalPart(element, target.canonicalise, pattern, target.capture);
-    if (part === 'not_scalar' || part === 'no_capture' || part === 'pattern') return { ok: false, reason: part };
+    if (part === 'not_scalar' || part === 'no_capture' || part === 'pattern' || part === 'too_long') {
+      return { ok: false, reason: part };
+    }
     keys.push(part);
   }
   return { ok: true, keys };
@@ -246,7 +291,9 @@ function sizeOf(value: unknown, of: 'value' | 'length' | 'bytes'): number | unde
  * The call's measure, read by the gate from the arguments, never from a
  * self-reported count: 1 for a tool without a measure, undefined when the
  * measure argument is absent or of the wrong kind (the call is refused,
- * D-18-34).
+ * D-18-34). A measure is a non-negative safe integer (D-18-39): a negative,
+ * fractional or unsafe number is undefined too, so it can never lower a
+ * plan's usage, a window or a rolling cap.
  *
  * @since v2.0 (Phase 18)
  */
@@ -254,7 +301,8 @@ export function readMeasure(rule: NormalisedToolRule, args: unknown): number | u
   if (rule.measure === undefined) return 1;
   const value = resolvePointer(args, rule.measure.arg);
   if (value === MISSING) return undefined;
-  return sizeOf(value, rule.measure.of);
+  const size = sizeOf(value, rule.measure.of);
+  return size !== undefined && Number.isSafeInteger(size) && size >= 0 ? size : undefined;
 }
 
 // ─── Conditions ─────────────────────────────────────────────────────────────────
@@ -265,24 +313,51 @@ export function targetPointers(target: NormalisedTarget | undefined): readonly s
   return Array.isArray(target.arg) ? (target.arg as readonly string[]) : [target.arg as string];
 }
 
-/** One scalar against one operator. */
-function testScalar(condition: NormalisedCondition, value: unknown): boolean {
+/**
+ * Whether a scalar has the type its operator compares: a number for `gt` and
+ * `lt`, a string for `matches` and `notMatches`, the type of the value (or of
+ * one of the listed values) for `eq`, `in` and `notIn`.
+ */
+function typeFits(condition: NormalisedCondition, value: unknown): boolean {
   const expected = condition.value;
   switch (condition.op) {
     case 'gt':
-      return typeof value === 'number' && value > (expected as number);
     case 'lt':
-      return typeof value === 'number' && value < (expected as number);
-    case 'eq':
-      return isPrimitive(value) && value === expected;
-    case 'in':
-      return isPrimitive(value) && (expected as readonly unknown[]).includes(value);
-    case 'notIn':
-      return isPrimitive(value) && !(expected as readonly unknown[]).includes(value);
+      return typeof value === 'number';
     case 'matches':
-      return typeof value === 'string' && compileRegex(expected as string).test(value);
     case 'notMatches':
-      return typeof value === 'string' && !compileRegex(expected as string).test(value);
+      return typeof value === 'string';
+    case 'eq':
+      return isPrimitive(value) && typeof value === typeof expected;
+    default:
+      // in, notIn (exists and notExists are decided before any scalar is tested).
+      return isPrimitive(value) && (expected as readonly unknown[]).some((item) => typeof item === typeof value);
+  }
+}
+
+/**
+ * One scalar against one operator. A scalar of the wrong type matches
+ * (D-18-40), and so does a string too long for a regex (R1-A-6).
+ */
+function testScalar(condition: NormalisedCondition, value: unknown): boolean {
+  if (!typeFits(condition, value)) return true;
+  if ((condition.op === 'matches' || condition.op === 'notMatches') && tooLongForRegex(value as string)) return true;
+  const expected = condition.value;
+  switch (condition.op) {
+    case 'gt':
+      return (value as number) > (expected as number);
+    case 'lt':
+      return (value as number) < (expected as number);
+    case 'eq':
+      return value === expected;
+    case 'in':
+      return (expected as readonly unknown[]).includes(value);
+    case 'notIn':
+      return !(expected as readonly unknown[]).includes(value);
+    case 'matches':
+      return compileRegex(expected as string).test(value as string);
+    case 'notMatches':
+      return !compileRegex(expected as string).test(value as string);
     /* v8 ignore next 2 -- exists/notExists are decided before this switch */
     default:
       return false;
@@ -294,15 +369,20 @@ function isPrimitive(value: unknown): value is string | number | boolean {
 }
 
 /**
- * Evaluate one condition against the arguments (D-18-25, D-18-32, D-18-34):
+ * Evaluate one condition against the arguments (D-18-25, D-18-32, D-18-34,
+ * D-18-40). Every condition is a deny or hold condition, so it fails closed:
  *
- * - a missing pointer makes every operator false except `exists` (false) and
- *   `notExists` (true);
+ * - a missing pointer, or `null`, is absent: every operator is false except
+ *   `exists` (false) and `notExists` (true);
+ * - an operand of the wrong type for the operator (a number for `matches`, a
+ *   string for `gt`, an object for `eq`, no length or bytes for a size)
+ *   matches, so it denies or holds and never silently passes;
  * - an argument that is (part of) the tool's target is seen in its canonical
  *   form (the target's steps, before any capture), and any condition may add
  *   its own `canonicalise`;
  * - with `of: 'value'` on an array, the condition holds if ANY element
- *   matches; `of: 'length'`/`'bytes'` compare a size.
+ *   matches, and an empty array matches; `of: 'length'`/`'bytes'` compare a
+ *   size.
  *
  * @since v2.0 (Phase 18)
  */
@@ -312,9 +392,10 @@ export function evaluateCondition(
   target?: NormalisedTarget,
 ): boolean {
   const raw = resolvePointer(args, condition.arg);
-  if (condition.op === 'exists') return raw !== MISSING;
-  if (condition.op === 'notExists') return raw === MISSING;
-  if (raw === MISSING) return false;
+  const absent = raw === MISSING || raw === null;
+  if (condition.op === 'exists') return !absent;
+  if (condition.op === 'notExists') return absent;
+  if (absent) return false;
   const steps = targetPointers(target).includes(condition.arg)
     ? [...target!.canonicalise, ...condition.canonicalise]
     : condition.canonicalise;
@@ -323,8 +404,8 @@ export function evaluateCondition(
   const value = Array.isArray(raw) ? raw.map(canon) : canon(raw);
   if (condition.of !== 'value') {
     const size = sizeOf(value, condition.of);
-    return size !== undefined && testScalar(condition, size);
+    return size === undefined || testScalar(condition, size);
   }
-  if (Array.isArray(value)) return value.some((element) => testScalar(condition, element));
+  if (Array.isArray(value)) return value.length === 0 || value.some((element) => testScalar(condition, element));
   return testScalar(condition, value);
 }

@@ -3,22 +3,43 @@
 // Exported for the gate pipeline (plan 18-07); nothing calls these yet.
 
 /**
- * The subset of JSON Schema that {@link parseStrict} enforces. Keywords it doesn't
- * know are ignored, never loosened into "anything goes" for a value.
+ * The subset of JSON Schema that {@link parseStrict} enforces: `type`,
+ * `properties`, `required`, `items`, `enum`, `const`, the four numeric
+ * bounds, `pattern`, `maxLength` (in code points), `anyOf` and `oneOf`, and
+ * the boolean sub-schemas `true` (anything) and `false` (nothing) (D-18-40).
+ * Keywords it doesn't know are ignored, never loosened into "anything goes"
+ * for a value.
  *
  * @since v2.0 (Phase 18)
  */
 export interface StrictSchema {
   readonly type?: string | readonly string[];
-  readonly properties?: { readonly [key: string]: StrictSchema };
+  readonly properties?: { readonly [key: string]: StrictSchemaNode };
   readonly required?: readonly string[];
-  readonly items?: StrictSchema;
+  readonly items?: StrictSchemaNode;
   readonly enum?: readonly unknown[];
+  readonly const?: unknown;
   readonly minimum?: number;
   readonly maximum?: number;
   readonly exclusiveMinimum?: number;
   readonly exclusiveMaximum?: number;
+  /** An ECMAScript regex the string must match somewhere (JSON Schema search semantics). */
+  readonly pattern?: string;
+  /** Most code points in a string. */
+  readonly maxLength?: number;
+  /** The value must be accepted by at least one branch (as well as by the rest of this schema). */
+  readonly anyOf?: readonly StrictSchemaNode[];
+  /** The value must be accepted by exactly one branch (as well as by the rest of this schema). */
+  readonly oneOf?: readonly StrictSchemaNode[];
 }
+
+/**
+ * A sub-schema: an object, or the boolean schemas `true` (accepts anything)
+ * and `false` (accepts nothing).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export type StrictSchemaNode = StrictSchema | boolean;
 
 /**
  * Why {@link parseStrict} refused arguments. Internal: the caller sees one generic
@@ -36,6 +57,10 @@ export type StrictReason =
   | 'unsafe_integer'
   | 'out_of_range'
   | 'not_in_enum'
+  | 'not_const'
+  | 'pattern'
+  | 'too_long'
+  | 'false_schema'
   | 'too_deep';
 
 /**
@@ -83,6 +108,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
  *   range. `minimum`/`maximum` and their exclusive forms refuse negatives (or anything
  *   else) where the schema forbids them. `enum` compares with `Object.is` for
  *   primitives.
+ * - `const` compares canonical JSON; `pattern` must match a string; `maxLength`
+ *   counts code points; a `false` sub-schema refuses any value; `anyOf` needs one
+ *   branch and `oneOf` exactly one branch to accept the value (D-18-40).
  * - Nesting deeper than 64 levels is refused.
  *
  * Reserved arguments are not schema properties: strip them first ({@link stripReserved}).
@@ -99,6 +127,61 @@ export function parseStrict(schema: StrictSchema, raw: unknown): StrictResult {
   }
 }
 
+const PATTERN_CACHE = new Map<string, RegExp | null>();
+
+/** A schema `pattern`, compiled once: Unicode mode, else plain; null when it doesn't compile either way. */
+function schemaPattern(source: string): RegExp | null {
+  let re = PATTERN_CACHE.get(source);
+  if (re === undefined) {
+    re = null;
+    for (const flags of ['u', '']) {
+      try {
+        re = new RegExp(source, flags);
+        break;
+      } catch {
+        // Try the next flags; a pattern that never compiles refuses every value (fails closed).
+      }
+    }
+    PATTERN_CACHE.set(source, re);
+  }
+  return re;
+}
+
+/** Whether a string has more than `max` code points, without building an array of them. */
+function longerThan(value: string, max: number): boolean {
+  if (value.length <= max) return false;
+  let count = 0;
+  for (const _ of value) {
+    count += 1;
+    if (count > max) return true;
+  }
+  return false;
+}
+
+/** Whether two JSON values have the same canonical form. */
+function sameJson(a: unknown, b: unknown): boolean {
+  try {
+    return canonicalise(a) === canonicalise(b);
+  } catch {
+    return false;
+  }
+}
+
+/** How many branches accept the value (stops at `stopAt`). A branch's refusal is not an error. */
+function acceptingBranches(branches: readonly StrictSchemaNode[], value: unknown, depth: number, stopAt: number): number {
+  let accepted = 0;
+  for (const branch of branches) {
+    try {
+      parseValue(branch, value, depth);
+      accepted += 1;
+      if (accepted >= stopAt) break;
+    } catch (error) {
+      if (!(error instanceof Refusal)) throw error;
+    }
+  }
+  return accepted;
+}
+
 function typesOf(schema: StrictSchema): readonly string[] | undefined {
   if (schema.type === undefined) return undefined;
   return typeof schema.type === 'string' ? [schema.type] : schema.type;
@@ -111,8 +194,10 @@ function kindOf(value: unknown): string {
   return typeof value;
 }
 
-function parseValue(schema: StrictSchema, value: unknown, depth: number): unknown {
+function parseValue(node: StrictSchemaNode, value: unknown, depth: number): unknown {
   if (depth > MAX_DEPTH) throw new Refusal('too_deep');
+  if (node === false) throw new Refusal('false_schema');
+  const schema: StrictSchema = node === true ? {} : node;
   const kind = kindOf(value);
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new Refusal('not_finite');
@@ -127,6 +212,18 @@ function parseValue(schema: StrictSchema, value: unknown, depth: number): unknow
   if (!JSON_KINDS.has(kind)) throw new Refusal('wrong_type');
   if (schema.enum !== undefined && !schema.enum.some((option) => Object.is(option, value))) {
     throw new Refusal('not_in_enum');
+  }
+  if (Object.hasOwn(schema, 'const') && !sameJson(schema.const, value)) throw new Refusal('not_const');
+  // anyOf / oneOf only decide whether the value is accepted; the copy comes from the rest of this schema.
+  if (schema.anyOf !== undefined && acceptingBranches(schema.anyOf, value, depth, 1) === 0) {
+    throw new Refusal('wrong_type');
+  }
+  if (schema.oneOf !== undefined && acceptingBranches(schema.oneOf, value, depth, 2) !== 1) {
+    throw new Refusal('wrong_type');
+  }
+  if (typeof value === 'string') {
+    if (schema.maxLength !== undefined && longerThan(value, schema.maxLength)) throw new Refusal('too_long');
+    if (schema.pattern !== undefined && schemaPattern(schema.pattern)?.test(value) !== true) throw new Refusal('pattern');
   }
   if (typeof value === 'number') {
     if (schema.minimum !== undefined && value < schema.minimum) throw new Refusal('out_of_range');

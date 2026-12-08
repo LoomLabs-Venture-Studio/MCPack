@@ -121,13 +121,17 @@ function readBoolean(value: unknown, path: string): boolean {
   return value;
 }
 
-/** A safe integer ≥ `min` (negative, non-integer and unsafe numbers are refused, rule 8). */
-function readInt(value: unknown, path: string, min = 0): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min) {
-    fail(path, `must be a safe integer of at least ${min}, but it is ${describeValue(value)}.`);
+/** A safe integer ≥ `min`, and ≤ `max` when given (negative, non-integer and unsafe numbers are refused, rule 8). */
+function readInt(value: unknown, path: string, min = 0, max?: number): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || (max !== undefined && value > max)) {
+    const range = max === undefined ? `a safe integer of at least ${min}` : `an integer from ${min} to ${max}`;
+    fail(path, `must be ${range}, but it is ${describeValue(value)}.`);
   }
   return value;
 }
+
+/** The largest delay `setTimeout` honours; above it the timer fires at once (R1-A-8). */
+export const MAX_HANDLER_TIMEOUT_MS = 2 ** 31 - 1;
 
 function readEnum<T extends string>(value: unknown, path: string, allowed: readonly T[]): T {
   if (typeof value !== 'string' || !(allowed as readonly string[]).includes(value)) {
@@ -177,11 +181,24 @@ function rec<T>(entries: Record<string, unknown>): T {
 
 // ─── Schemas ────────────────────────────────────────────────────────────────────
 
-function schemaTypes(node: SchemaNode | undefined): readonly string[] | undefined {
+/**
+ * The JSON types a schema node allows: its `type`, or for `anyOf`/`oneOf` the
+ * union of every branch's types (D-18-40). Undefined when unknown (no type,
+ * or a branch without one).
+ */
+function schemaTypes(node: SchemaNode | undefined, depth = 0): readonly string[] | undefined {
   const type = node?.type;
   if (typeof type === 'string') return [type];
   if (Array.isArray(type)) return type.filter((t): t is string => typeof t === 'string');
-  return undefined;
+  const branches = node?.anyOf ?? node?.oneOf;
+  if (!Array.isArray(branches) || branches.length === 0 || depth >= 64) return undefined;
+  const union = new Set<string>();
+  for (const branch of branches) {
+    const types = isPlainObject(branch) ? schemaTypes(branch, depth + 1) : undefined;
+    if (types === undefined) return undefined;
+    for (const t of types) union.add(t);
+  }
+  return [...union];
 }
 
 function hasType(node: SchemaNode | undefined, ...wanted: string[]): boolean | undefined {
@@ -253,6 +270,33 @@ function readRole(value: unknown, path: string, ctx: Ctx): string {
     fail(path, `names ${q(role)}, which is not a role in config.roles.`);
   }
   return role;
+}
+
+/** The roles a role entry inherits: `{ inherits }`, or the role names in a v1 list. */
+function parentsOf(roles: RoleConfig, name: string): readonly string[] {
+  const entry: unknown = roles[name];
+  const list: unknown = Array.isArray(entry) ? entry : isPlainObject(entry) ? entry.inherits : undefined;
+  if (!Array.isArray(list)) return [];
+  return list.filter((parent): parent is string => typeof parent === 'string' && Object.hasOwn(roles, parent));
+}
+
+/**
+ * Every other role that inherits, directly or not, from one of `listed`,
+ * sorted (R1-A-9). Cycles are walked once.
+ */
+function inheritorsOf(listed: readonly string[], roles: RoleConfig | undefined): string[] {
+  if (roles === undefined) return [];
+  const forbidden = new Set(listed);
+  const inherits = (name: string, seen: Set<string>): boolean =>
+    parentsOf(roles, name).some((parent) => {
+      if (forbidden.has(parent)) return true;
+      if (seen.has(parent)) return false;
+      seen.add(parent);
+      return inherits(parent, seen);
+    });
+  return Object.keys(roles)
+    .filter((name) => !forbidden.has(name) && inherits(name, new Set([name])))
+    .sort();
 }
 
 function readRoles(value: unknown, path: string, ctx: Ctx): string[] {
@@ -461,6 +505,14 @@ function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinit
           'a call without it is refused.',
       );
     }
+    // D-18-39: a measure is a non-negative safe integer; say so when the schema lets a negative one through.
+    const atLeastZero = (bound: unknown): boolean => typeof bound === 'number' && bound >= 0;
+    if (of === 'value' && !atLeastZero(node.minimum) && !atLeastZero(node.exclusiveMinimum)) {
+      ctx.warn(
+        `MCPack: ${mpath}.arg ${pointer} has no minimum of 0 or more in the inputSchema of tool ${q(name)}; ` +
+          'a call with a negative measure is refused.',
+      );
+    }
     measure = rec({ arg: pointer, of, unit });
   }
 
@@ -492,9 +544,9 @@ function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinit
     }
   }
 
-  const forbiddenFor = Object.freeze(
-    r.forbiddenFor === undefined ? [] : readRoles(r.forbiddenFor, `${path}.forbiddenFor`, ctx),
-  );
+  // A role that inherits a forbidden role is forbidden too (R1-A-9): the listed roles, then their inheritors.
+  const listed = r.forbiddenFor === undefined ? [] : readRoles(r.forbiddenFor, `${path}.forbiddenFor`, ctx);
+  const forbiddenFor = Object.freeze([...listed, ...inheritorsOf(listed, ctx.roles)]);
   const denyIf = Object.freeze(r.denyIf === undefined ? [] : readConditions(r.denyIf, `${path}.denyIf`, def, target, ctx));
   const ids = [...(hold?.when ?? []), ...denyIf].map((c) => c.id);
   const dupId = ids.find((id, i) => ids.indexOf(id) !== i);
@@ -517,7 +569,9 @@ function readToolRule(name: string, raw: unknown, path: string, def: ToolDefinit
   }
 
   const handlerTimeoutMs =
-    r.handlerTimeoutMs === undefined ? 30_000 : readInt(r.handlerTimeoutMs, `${path}.handlerTimeoutMs`, 1);
+    r.handlerTimeoutMs === undefined
+      ? 30_000
+      : readInt(r.handlerTimeoutMs, `${path}.handlerTimeoutMs`, 1, MAX_HANDLER_TIMEOUT_MS);
 
   return rec<NormalisedToolRule>({
     needsPlan,

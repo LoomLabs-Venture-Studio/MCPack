@@ -171,3 +171,71 @@ describe('stripping', () => {
     expect(stripMcpackMeta(undefined)).toBeUndefined();
   });
 });
+
+// ─── Review round 1 (R1-A) ─────────────────────────────────────────────────────
+
+describe('parseStrict: review round 1 (R1-A)', () => {
+  const SCHEMA: StrictSchema = {
+    type: 'object',
+    properties: {
+      kind: { const: 'refund' },
+      nothing: { const: null },
+      shape: { const: { a: [1, 'x'] } },
+      code: { type: 'string', pattern: '^[A-Z]{3}$' },
+      loose: { type: 'string', pattern: 'b' },
+      note: { type: 'string', maxLength: 3 },
+      never: false,
+      anything: true,
+      none: { type: 'array', items: false },
+      where: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+      one: { oneOf: [{ type: 'integer' }, { type: 'string', maxLength: 2 }] },
+      ambiguous: { oneOf: [{ type: 'number' }, { type: 'integer' }] },
+      bounded: { type: 'integer', minimum: 0, maximum: 9 },
+    },
+  };
+  const parse = (raw: unknown) => parseStrict(SCHEMA, raw);
+
+  it('R1-A-12: const, pattern and maxLength are enforced; a false sub-schema refuses any value (D-18-40)', () => {
+    const accepted: Record<string, unknown>[] = [
+      { kind: 'refund' }, { nothing: null }, { shape: { a: [1, 'x'] } }, { code: 'ABC' }, { loose: 'abc' }, { note: 'héé' },
+      { note: '\u{1F600}\u{1F600}\u{1F600}' }, { anything: { deep: [1] } }, { none: [] }, { bounded: 0 }, { bounded: 9 },
+    ];
+    for (const raw of accepted) expect([raw, parse(raw).ok]).toEqual([raw, true]);
+    const refused: [Record<string, unknown>, string][] = [
+      [{ kind: 'charge' }, 'not_const'], [{ nothing: 0 }, 'not_const'], [{ shape: { a: [1] } }, 'not_const'],
+      [{ code: 'abc' }, 'pattern'], [{ code: 'ABCD' }, 'pattern'], [{ loose: 'a' }, 'pattern'],
+      [{ note: 'four' }, 'too_long'], [{ note: '\u{1F600}'.repeat(4) }, 'too_long'],
+      [{ never: 1 }, 'false_schema'], [{ never: null }, 'false_schema'], [{ none: [1] }, 'false_schema'],
+      [{ bounded: -1 }, 'out_of_range'], [{ bounded: 10 }, 'out_of_range'],
+    ];
+    for (const [raw, reason] of refused) expect([raw, parse(raw)]).toEqual([raw, { ok: false, reason }]);
+    // A pattern that only compiles without the u flag still applies; one that never compiles refuses every value.
+    expect(parseStrict({ properties: { s: { type: 'string', pattern: '^a\\-b$' } } }, { s: 'a-b' }).ok).toBe(true);
+    expect(parseStrict({ properties: { s: { type: 'string', pattern: '^a\\-b$' } } }, { s: 'ab' })).toEqual({ ok: false, reason: 'pattern' });
+    expect(parseStrict({ properties: { s: { type: 'string', pattern: '(' } } }, { s: '(' })).toEqual({ ok: false, reason: 'pattern' });
+    // pattern and maxLength apply to strings only.
+    expect(parseStrict({ properties: { s: { pattern: '^x$', maxLength: 0 } } }, { s: 5 }).ok).toBe(true);
+    // A const that is not JSON never matches.
+    expect(parseStrict({ properties: { c: { const: Number.NaN } } }, { c: 1 })).toEqual({ ok: false, reason: 'not_const' });
+    expect(parseStrict(false as unknown as StrictSchema, {})).toEqual({ ok: false, reason: 'false_schema' });
+    expect(parseStrict(true as unknown as StrictSchema, { x: 1 }).ok).toBe(true);
+  });
+
+  it('R1-A-12: anyOf needs one branch to accept the value, oneOf exactly one (D-18-40)', () => {
+    for (const where of ['', 'id=1', null]) expect(parse({ where }).ok).toBe(true);
+    for (const where of [[], 0, {}, false]) expect(parse({ where })).toEqual({ ok: false, reason: 'wrong_type' });
+    for (const one of [7, 'ab']) expect(parse({ one }).ok).toBe(true);
+    for (const one of ['abc', 1.5, null]) expect(parse({ one })).toEqual({ ok: false, reason: 'wrong_type' });
+    // 3 is both a number and an integer: two branches accept it, so oneOf refuses it.
+    expect(parse({ ambiguous: 3 })).toEqual({ ok: false, reason: 'wrong_type' });
+    expect(parse({ ambiguous: 3.5 }).ok).toBe(true);
+    // The copy is still built from null-prototype objects.
+    const objectOrNull: StrictSchema = { properties: { v: { anyOf: [{ type: 'object' }, { type: 'null' }] } } };
+    const deep = parseStrict(objectOrNull, { v: { a: { b: 1 } } });
+    expect(deep.ok && Object.getPrototypeOf(deep.args.v)).toBeNull();
+    // An unexpected error inside a branch is not swallowed.
+    const boom = {};
+    Object.defineProperty(boom, 'x', { enumerable: true, get: () => { throw new Error('boom'); } });
+    expect(() => parseStrict(objectOrNull, { v: boom })).toThrow('boom');
+  });
+});

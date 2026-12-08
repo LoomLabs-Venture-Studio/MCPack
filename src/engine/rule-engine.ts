@@ -57,9 +57,12 @@ export function createRuleEngine(rulebook: NormalisedRulebook): RiskEngine {
         .map((c) => ({ id: c.id, severity: 'high' }));
       const threshold = hold.approvalThreshold;
       if (threshold !== undefined) {
-        const used = ctx.target !== undefined && ctx.target.length > 0
-          ? Math.max(...ctx.target.map((t) => t.usedInWindow))
-          : (ctx.usedInWindow ?? 0);
+        // The largest window among the targets, in a loop: a spread of a long list would overflow the stack.
+        let used = ctx.usedInWindow ?? 0;
+        if (ctx.target !== undefined && ctx.target.length > 0) {
+          used = -Infinity;
+          for (const t of ctx.target) if (t.usedInWindow > used) used = t.usedInWindow;
+        }
         if (threshold === 0 || measure + used > threshold) hits.push({ id: 'hold.threshold', severity: 'medium' });
       }
       return hits.length > 0 ? decide(ctx, 'hold', hits, hold.approverRole) : decide(ctx, 'allow', []);

@@ -10,10 +10,13 @@
  *    in `src/holds/check-back.ts`); nothing below runs, nothing is reserved;
  * 4. static hard rules (`forbiddenFor`) → the generic refusal;
  * 5. arguments: `parseStrict` against the tool's schema, after the reserved
- *    arguments are stripped, and the measure argument present (D-18-34) →
- *    the generic refusal;
+ *    arguments are stripped, and the measure argument present (D-18-34) and
+ *    a non-negative safe integer (D-18-39), and the target's pure checks
+ *    (shape, at most 256 `each` elements, pattern; R1-A-5) → the generic
+ *    refusal;
  * 6. plan checks through {@link PlanLookup} for a tool that needs a plan →
  *    `PLAN_REQUIRED` without a handle, else one of the five fixed hints;
+ *    only then is usage read (keyed windows and rolling caps; R1-A-5);
  * 7. argument-dependent hard rules (`denyIf`, through the rule-only engine),
  *    then the configured `RiskEngine`, each through `runEngine` → the generic
  *    refusal for `deny`; stage 8 for `hold`;
@@ -38,7 +41,7 @@ import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
-import { readMeasure } from '../rulebook/target.js';
+import { MISSING, readMeasure, resolvePointer, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { genericRefusal, planHint, planRequired } from './refusals.js';
 import type { PlanHint } from './refusals.js';
@@ -65,13 +68,16 @@ export interface PlanQuery {
 
 /**
  * Plan checks 1 to 6 of ADR-003 §1: a usable plan, or one fixed hint and the
- * rule behind it (evidence only, never the wire).
+ * rule behind it (evidence only, never the wire). A failed check with
+ * `generic: true` is answered with the generic refusal instead of its hint:
+ * the plan store sets it when the exceeded limit came from a secret cap,
+ * not from the agent's request, so no answer depends on a cap (D-18-41).
  *
  * @since v2.0 (Phase 18)
  */
 export type PlanCheck =
   | { readonly ok: true; readonly plan: PlanView }
-  | { readonly ok: false; readonly hint: PlanHint; readonly rule: string };
+  | { readonly ok: false; readonly hint: PlanHint; readonly rule: string; readonly generic?: true };
 
 /** @since v2.0 (Phase 18) */
 export interface PlanLookup {
@@ -235,6 +241,13 @@ export interface PipelineConfig {
   readonly plans?: PlanLookup | undefined;
   readonly hooks?: PipelineHooks | undefined;
   readonly engineOptions?: RunEngineOptions | undefined;
+  /**
+   * The gate clock (ADR-001 §4.4: never goes backwards; the store's `notAfter`
+   * uses the same). When set, every stage takes the call's time from it, read
+   * once as the call enters the pipeline, and {@link PipelineInput.now} is
+   * ignored (R1-A-14).
+   */
+  now?(): number;
   /** Stage 9's dispatch, with the canonical arguments only. */
   dispatch(call: StagedCall, signal: AbortSignal): Promise<CallToolResult>;
 }
@@ -250,7 +263,11 @@ export interface PipelineInput {
   readonly role: string | undefined;
   readonly tool: string;
   readonly args: unknown;
-  readonly now: number;
+  /**
+   * The call's time, used only when the config has no gate clock
+   * ({@link PipelineConfig.now}; tests). With neither, the call throws.
+   */
+  readonly now?: number | undefined;
   /**
    * The operation ID MCPack set on the request (an internal `_meta` key the
    * caller can't set, RA-11); a retry carrying it reconciles (ADR-003 §5.9).
@@ -315,7 +332,10 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
 
   return async (input: PipelineInput): Promise<PipelineOutcome> => {
-    const { decisionId, principal, role, tool, now } = input;
+    const { decisionId, principal, role, tool } = input;
+    // The gate clock when configured, never the caller's wall time (R1-A-14).
+    const now = config.now !== undefined ? config.now() : input.now;
+    if (now === undefined) throw new TypeError('MCPack: the decision pipeline has no clock: set config.now (the gate clock).');
     const refuse = (stage: PipelineOutcome['stage'], rulesFired: readonly string[]): PipelineOutcome => ({
       stage,
       outcome: 'deny',
@@ -374,9 +394,19 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     const parsed = rule === undefined ? parseLoose(schema, stripReserved(raw)) : parseStrict(schema, stripReserved(raw));
     if (!parsed.ok) return refuse(5, [`args.${parsed.reason}`]);
     const measure = rule === undefined ? 1 : readMeasure(rule, parsed.args);
-    if (measure === undefined) return refuse(5, ['measure.missing']);
+    if (measure === undefined) {
+      // Absent (D-18-34), or not a non-negative safe integer (D-18-39).
+      const absent = resolvePointer(parsed.args, rule!.measure!.arg) === MISSING;
+      return refuse(5, [absent ? 'measure.missing' : 'measure.invalid']);
+    }
     const canonicalArgs = canonicalise(parsed.args);
     const args = Object.freeze(JSON.parse(canonicalArgs) as Record<string, unknown>);
+    // The target's pure checks (shape, at most 256 elements, pattern; SP-4) stay at stage 5; the
+    // keyed usage reads wait until the plan check has passed (R1-A-5).
+    if (rule?.target !== undefined) {
+      const found = targetOfCall(rule.target, args);
+      if (!found.ok) return refuse(5, [`target.${found.reason}`]);
+    }
 
     const operationId = input.operationId ?? decisionId;
     const base: StagedCall = Object.freeze({
@@ -391,10 +421,6 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     }
 
     for (let attempt = 0; attempt < MAX_RESERVE_ATTEMPTS; attempt += 1) {
-      // Usage first: a target that fails its pattern is refused at stage 5 (SP-4).
-      const read = hooks.usage === undefined ? undefined : await hooks.usage(base);
-      if (read !== undefined && !read.ok) return refuse(5, [read.rule]);
-
       // Stage 6: plan checks.
       let plan: PlanView | undefined;
       const planHandle = typeof handle === 'string' ? handle : undefined;
@@ -407,10 +433,15 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
             ? await plans.check({ handle: planHandle, principal, role, tool, args, measure, policyHash: policy, now })
             : { ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' };
         if (!check.ok) {
-          return { stage: 6, outcome: 'deny', rulesFired: [check.rule], result: planHint(check.hint, decisionId) };
+          // D-18-41: a cap-derived limit is never hinted at.
+          const result = check.generic === true ? genericRefusal(decisionId) : planHint(check.hint, decisionId);
+          return { stage: 6, outcome: 'deny', rulesFired: [check.rule], result };
         }
         plan = check.plan;
       }
+      // Usage, only once the plan check has passed (R1-A-5); a target it refuses is a stage-5 refusal.
+      const read = hooks.usage === undefined ? undefined : await hooks.usage(base);
+      if (read !== undefined && !read.ok) return refuse(5, [read.rule]);
       // Check 6: the per-person rolling caps have room.
       if (read !== undefined && !read.capsHaveRoom) {
         if (plan !== undefined) {
