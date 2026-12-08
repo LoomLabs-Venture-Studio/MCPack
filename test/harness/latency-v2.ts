@@ -102,16 +102,24 @@
  * Gated mode (`--gated`, 18-19, D-18-10; blocking in CI): B1′, G0′ and the
  * plan-gated Gp′ (test/harness/latency-gated.ts, which is also Gp′'s child)
  * at L1, N = 1 and 32, 15 repetitions; even repetitions run B1′, G0′, Gp′,
- * odd ones the reverse. Verdicts by the board method for Gp′ − B1′ (exit 1
- * on a FAIL) and G0′ − B1′ (W1, reported with its verdict). `--reps N`
+ * odd ones the reverse. Verdicts by the board method for Gp′ − B1′ and
+ * G0′ − B1′ (W1); both block, so a FAIL of either exits 1 (ADR-002
+ * decision 6, board 2026-12-08). `--limits board|ci` picks the limits
+ * profile (latency-gated.ts: BOARD_LIMITS, CI_LIMITS): `board`, the default,
+ * is the judged limits on the board's machine (G0′ 1 ms at N=1 and 2 ms at
+ * N=32, Gp′ 1.5 / 20 ms); `ci` is the ceilings on GitHub's runners (G0′
+ * 50 ms, Gp′ 150 ms, at both N), which the CI job uses. `--reps N`
  * overrides the repetitions (the CI job and the checkpoint use 15);
- * `--stub-delay-ms N` makes Gp′'s handler sleep N ms per call, the
- * self-test that must fail. Gated mode writes no report file (no gitignored
- * name is reserved for it): the summary, pairs included, goes to stdout.
+ * `--stub-delay-ms N` makes Gp′'s handler block the event loop for N ms per
+ * call (`Atomics.wait`, not a timer; see latency-gated.ts), the self-test
+ * that must fail. Gated mode writes no report file (no gitignored name is
+ * reserved for it): the summary, pairs included, goes to stdout. The
+ * default mode's line 1 limits (1 ms at N=1, 2 ms at N=32) are its own
+ * constants below, not a profile.
  *
  * Usage: npm run latency [-- --quick]
  *        npm run latency:wrap [-- --quick]
- *        npx tsx test/harness/latency-v2.ts --gated [--quick] [--reps N] [--stub-delay-ms N]
+ *        npx tsx test/harness/latency-v2.ts --gated [--quick] [--reps N] [--stub-delay-ms N] [--limits board|ci]
  *
  * @since v2.0 (Phase 17, plan 17-15)
  */
@@ -141,14 +149,27 @@ import type { ChildResult, RunSpec, Variant } from './latency-variants.js';
 import { judgedPlan, wrapPlan } from './latency-plan.js';
 import { childTimeoutMs, containsLocalPath, runLabel, validateChildResult } from './latency-child-check.js';
 import { pairedSummary } from './stats.js';
-import { GATED_CONC, GATED_VARIANT, gatedExitCode, gatedPlan, gatedVerdict } from './latency-gated.js';
-import type { GatedVerdict } from './latency-gated.js';
+import {
+  DEFAULT_LIMITS_PROFILE,
+  GATED_CONC,
+  GATED_VARIANT,
+  LIMITS_DECISION,
+  LIMITS_PROFILES,
+  LIMITS_PROFILE_ABOUT,
+  gatedLimit,
+  gatedPlan,
+  isLimitsProfile,
+  judgeGated,
+} from './latency-gated.js';
+import type { GatedVerdict, JudgedVariant, LimitsProfile } from './latency-gated.js';
 
 // ─── Settings ───────────────────────────────────────────────────────────────
 
 const ARGS = process.argv.slice(2);
 /** Gated mode's numeric options, `--reps N` and `--stub-delay-ms N`. */
 const NUMERIC: Record<string, number> = {};
+/** Gated mode's `--limits board|ci` (ADR-002 decision 6), if given. */
+let limitsArg: LimitsProfile | undefined;
 for (let i = 0; i < ARGS.length; i++) {
   const arg = ARGS[i]!;
   if (arg === '--reps' || arg === '--stub-delay-ms') {
@@ -157,20 +178,30 @@ for (let i = 0; i < ARGS.length; i++) {
       throw new Error(`latency-v2: ${arg} needs a whole number${arg === '--reps' ? ' of at least 1' : ''}`);
     }
     NUMERIC[arg] = value;
+  } else if (arg === '--limits') {
+    const value = ARGS[++i] ?? '';
+    if (!isLimitsProfile(value)) {
+      throw new Error(`latency-v2: --limits needs a profile, one of ${Object.keys(LIMITS_PROFILES).join(', ')}`);
+    }
+    limitsArg = value;
   } else if (arg !== '--quick' && arg !== '--wrap' && arg !== '--gated') {
     throw new Error(
-      `latency-v2: unknown argument ${JSON.stringify(arg)}; the options are --quick, --wrap, --gated, --reps N and --stub-delay-ms N`,
+      `latency-v2: unknown argument ${JSON.stringify(arg)}; the options are --quick, --wrap, --gated, --reps N, --stub-delay-ms N and --limits board|ci`,
     );
   }
 }
 const QUICK = ARGS.includes('--quick');
 /** Wrap mode: B1′, B1w′ and W0′ only; reported, not judged. */
 const WRAP = ARGS.includes('--wrap');
-/** Gated mode (18-19): B1′, G0′ and Gp′; Gp′'s verdict sets the exit code. */
+/** Gated mode (18-19): B1′, G0′ and Gp′; the verdicts of Gp′ and G0′ both set the exit code. */
 const GATED = ARGS.includes('--gated');
 if (WRAP && GATED) throw new Error('latency-v2: --wrap and --gated are separate modes');
-if (!GATED && Object.keys(NUMERIC).length > 0) throw new Error('latency-v2: --reps and --stub-delay-ms need --gated');
+if (!GATED && (Object.keys(NUMERIC).length > 0 || limitsArg !== undefined)) {
+  throw new Error('latency-v2: --reps, --stub-delay-ms and --limits need --gated');
+}
 const STUB_DELAY_MS = NUMERIC['--stub-delay-ms'] ?? 0;
+/** Gated mode's limits profile: `board` (the default, the judged limits) or `ci` (the runners' ceilings). */
+const LIMITS_PROFILE: LimitsProfile = limitsArg ?? DEFAULT_LIMITS_PROFILE;
 
 const METHOD = 'process-per-run, paired, alternating order, 15 reps, HL + exact Wilcoxon 95% CI (board 2026-12-07)';
 /** Repetitions of the judged cells (and of wrap mode). */
@@ -704,7 +735,7 @@ async function main(): Promise<void> {
 
 // ─── Gated mode (18-19) ─────────────────────────────────────────────────────
 
-/** Gated mode: B1′, G0′, Gp′ by the board method; returns the exit code (1 when a Gp′ verdict fails). */
+/** Gated mode: B1′, G0′, Gp′ by the board method; returns the exit code (1 when a verdict of Gp′ or G0′ fails). */
 async function gatedMain(execArgv: readonly string[]): Promise<number> {
   const plan = gatedPlan({ reps: REPS, conc: GATED_CONC });
   const session = {
@@ -713,6 +744,7 @@ async function gatedMain(execArgv: readonly string[]): Promise<number> {
     protocolRequired: PROTOCOL,
     quick: QUICK,
     method: METHOD,
+    limitsProfile: LIMITS_PROFILE,
     node: process.version,
     os: `${osType()} ${release()}`,
     arch: arch(),
@@ -763,10 +795,14 @@ async function gatedMain(execArgv: readonly string[]): Promise<number> {
       hodgesLehmannMs: r3(v.summary.hodgesLehmann),
       ci95: v.summary.ci.bounded ? { lower: r3(v.summary.ci.lower!), upper: r3(v.summary.ci.upper!) } : 'unbounded at this n',
       limitMs: v.limitMs,
+      blocking: true,
       verdict: !v.judged && QUICK ? 'not judged (quick run, CI unbounded)' : v.pass ? 'PASS' : 'FAIL',
     });
-    const gatedVerdicts = GATED_CONC.map((c) => gatedVerdict(c, p99s('B1', c), p99s(GATED_VARIANT, c)));
-    const ungatedVerdicts = GATED_CONC.map((c) => gatedVerdict(c, p99s('B1', c), p99s('G0', c)));
+    // Gp′ and G0′ both block (ADR-002 decision 6), each against its own limit in the chosen profile.
+    const judgement = judgeGated(LIMITS_PROFILE, p99s, QUICK);
+    const gatedVerdicts = judgement.verdicts[GATED_VARIANT];
+    const ungatedVerdicts = judgement.verdicts.G0;
+    const limitsMs = (variant: JudgedVariant) => Object.fromEntries(GATED_CONC.map((c) => [`N=${c}`, gatedLimit(LIMITS_PROFILE, variant, c)]));
     const cells = Object.fromEntries(
       ['B1', 'G0', GATED_VARIANT].flatMap((v) =>
         GATED_CONC.map((c) => {
@@ -775,7 +811,7 @@ async function gatedMain(execArgv: readonly string[]): Promise<number> {
         }),
       ),
     );
-    const exitCode = gatedExitCode(gatedVerdicts, QUICK);
+    const exitCode = judgement.exitCode;
     const out = {
       quick: QUICK,
       mode: 'gated',
@@ -783,7 +819,16 @@ async function gatedMain(execArgv: readonly string[]): Promise<number> {
       protocol: PROTOCOL,
       rule:
         'PASS only if the upper bound of the exact Wilcoxon 95% CI of the Hodges–Lehmann paired p99 difference ' +
-        '(variant − B1′, W1/Wg, L1) is ≤ 1 ms at N=1 and ≤ 2 ms at N=32; Gp′ blocks, G0′ is reported',
+        `(variant − B1′, W1/Wg, L1) is within the ${LIMITS_PROFILE} limit for that variant and N; ` +
+        'Gp′ and G0′ both block (a FAIL of either exits 1)',
+      limits: {
+        profile: LIMITS_PROFILE,
+        about: LIMITS_PROFILE_ABOUT[LIMITS_PROFILE],
+        decision: LIMITS_DECISION,
+        Gp_ms: limitsMs(GATED_VARIANT),
+        G0_ms: limitsMs('G0'),
+        blocking: ['Gp′', 'G0′'],
+      },
       ...(QUICK ? { note: 'quick run: smoke test only; its numbers do not count (F-15)' } : {}),
       session: { ...session, finishedAt: new Date().toISOString(), machineAtEnd: machineConditions(), runsWallMs: Math.round(performance.now() - tRuns) },
       cells,
@@ -801,8 +846,8 @@ async function gatedMain(execArgv: readonly string[]): Promise<number> {
           return `N=${v.conc}: HL ${d.hodgesLehmannMs} ms (${ci}; limit ${v.limitMs} ms) ${d.verdict}`;
         })
         .join('; ');
-    console.log(line('gated Gp′ − B1′ (blocking)', gatedVerdicts));
-    console.log(line('ungated W1 G0′ − B1′ (reported)', ungatedVerdicts));
+    console.log(line(`gated Gp′ − B1′ (blocking, ${LIMITS_PROFILE} limits)`, gatedVerdicts));
+    console.log(line(`ungated W1 G0′ − B1′ (blocking, ${LIMITS_PROFILE} limits)`, ungatedVerdicts));
     return exitCode;
   } finally {
     await issuers?.close();
