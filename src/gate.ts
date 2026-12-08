@@ -24,7 +24,7 @@ import { createPlanStore } from './plans/plan-store.js';
 import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
-import { canPromptHold, heldHoldId, holdIdOfState, holdPromptResult, mintHoldPromptState } from './holds/mrtr.js';
+import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPromptState } from './holds/mrtr.js';
 import type { HoldPromptCall } from './holds/mrtr.js';
 import { createApprovalQueue } from './approvals/queue.js';
 import type { ApprovalQueue } from './approvals/queue.js';
@@ -602,7 +602,8 @@ export function createGate(opts: GateOptions): Gate {
    * exactly the documented check-back, the tool with only `hold_id`, the hold
    * ID decoded from the state on the gate clock (`''`, an unknown hold, when it
    * names none); nothing else the request carries is read (MR-3). A fresh
-   * call held at stage 8 is recorded on `prompt` for the wire handler.
+   * call held at stage 8 is recorded on `prompt`, with its hold's expiry, for
+   * the wire handler.
    */
   const callPath = async (
     principal: Principal | null | undefined,
@@ -628,8 +629,8 @@ export function createGate(opts: GateOptions): Gate {
     });
     if (outcome.stage === 2) return deny(name, role);
     if (prompt !== undefined && !retry && outcome.stage === 8) {
-      const holdId = heldHoldId(outcome.result);
-      if (holdId !== undefined) prompt.held = { holdId, principal: caller };
+      const held = heldHoldOf(outcome.result);
+      if (held !== undefined) prompt.held = { ...held, principal: caller };
     }
     return outcome.result;
   };
@@ -714,7 +715,7 @@ export function createGate(opts: GateOptions): Gate {
       const held = prompt?.held;
       // getNegotiatedProtocolVersion is deprecated in SDK 2.4 but public and kept; the SDK's own seam reads the same value.
       if (held !== undefined && canPromptHold(server.getNegotiatedProtocolVersion(), ctx.mcpReq.envelope)) {
-        return holdPromptResult(mintHoldPromptState(requestStateKey(), held.holdId, held.principal, now()));
+        return holdPromptResult(mintHoldPromptState(requestStateKey(), held.holdId, held.principal, now(), held.expiresAt));
       }
       return server.projectCallToolResult(result, undefined);
     });

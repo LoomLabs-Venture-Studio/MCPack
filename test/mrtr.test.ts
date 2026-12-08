@@ -33,10 +33,10 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
 import { REQUEST_STATE_TTL_MS } from '../src/crypto/request-state.js';
-import { heldResult } from '../src/holds/admit.js';
+import { DEFAULT_HOLD_TTL_MS, heldResult } from '../src/holds/admit.js';
 import {
   canPromptHold,
-  heldHoldId,
+  heldHoldOf,
   HOLD_PROMPT_INPUT_KEY,
   HOLD_PROMPT_MESSAGE,
   HOLD_PROMPT_SCHEMA,
@@ -325,17 +325,21 @@ describe('src/holds/mrtr.ts', () => {
     expect(canPromptHold(negotiated, env)).toBe(expected);
   });
 
-  it('heldHoldId reads a HeldResult and nothing else', () => {
-    expect(heldHoldId(heldResult('hold_x', 'dec_y', T0))).toBe('hold_x');
-    expect(heldHoldId(genericRefusal('dec_y'))).toBeUndefined();
-    expect(heldHoldId({ content: [{ type: 'text', text: 'not json' }] })).toBeUndefined();
-    expect(heldHoldId({ content: [{ type: 'text', text: '{"status":"completed","hold_id":"hold_x"}' }] })).toBeUndefined();
-    expect(heldHoldId({ content: [{ type: 'text', text: '{"status":"held","hold_id":7}' }] })).toBeUndefined();
-    expect(heldHoldId({ content: [{ type: 'text', text: '[]' }] })).toBeUndefined();
+  it('heldHoldOf reads a HeldResult, its hold ID and expiry, and nothing else', () => {
+    expect(heldHoldOf(heldResult('hold_x', 'dec_y', T0))).toEqual({ holdId: 'hold_x', expiresAt: T0 });
+    expect(heldHoldOf(genericRefusal('dec_y'))).toBeUndefined();
+    expect(heldHoldOf({ content: [{ type: 'text', text: 'not json' }] })).toBeUndefined();
+    expect(heldHoldOf({ content: [{ type: 'text', text: '{"status":"completed","hold_id":"hold_x"}' }] })).toBeUndefined();
+    expect(heldHoldOf({ content: [{ type: 'text', text: '{"status":"held","hold_id":7}' }] })).toBeUndefined();
+    expect(heldHoldOf({ content: [{ type: 'text', text: '[]' }] })).toBeUndefined();
     const held = heldResult('hold_x', 'dec_y', T0);
-    expect(heldHoldId({ content: [...held.content, ...held.content] })).toBeUndefined();
-    expect(heldHoldId({ content: [{ type: 'image', data: 'AA==', mimeType: 'image/png' }] })).toBeUndefined();
-    expect(heldHoldId({ content: [] })).toBeUndefined();
+    expect(heldHoldOf({ content: [...held.content, ...held.content] })).toBeUndefined();
+    expect(heldHoldOf({ content: [{ type: 'image', data: 'AA==', mimeType: 'image/png' }] })).toBeUndefined();
+    expect(heldHoldOf({ content: [] })).toBeUndefined();
+    // No expiry, or one that doesn't parse: nothing to bound the state by, so nothing is prompted.
+    expect(heldHoldOf({ content: [{ type: 'text', text: '{"status":"held","hold_id":"hold_x"}' }] })).toBeUndefined();
+    expect(heldHoldOf({ content: [{ type: 'text', text: '{"status":"held","hold_id":"hold_x","expires_at":"soon"}' }] })).toBeUndefined();
+    expect(heldHoldOf({ content: [{ type: 'text', text: '{"status":"held","hold_id":"hold_x","expires_at":5}' }] })).toBeUndefined();
   });
 
   it('MR-2: the prompt is one form elicitation: the fixed message, one optional boolean continue (default true), no required; and the requestState', () => {
@@ -355,13 +359,17 @@ describe('src/holds/mrtr.ts', () => {
     expect(/^[\x20-\x7e]+$/.test(HOLD_PROMPT_MESSAGE)).toBe(true);
   });
 
-  it('R1-B-7: a state is minted and read on the clock reading it is given, never the wall clock', () => {
+  it('R1-B-7: a state lasts as long as its hold, at most the hold lifetime from now, and is read on the clock reading it is given', () => {
     const ring = testRing();
     const alice = testPrincipal({ subject: ALICE });
-    const state = mintHoldPromptState(ring, 'hold_x', alice, T0);
-    expect(holdOf(state).exp).toBe(T0 + REQUEST_STATE_TTL_MS);
-    expect(holdIdOfState(ring, state, alice, T0 + REQUEST_STATE_TTL_MS - 1)).toBe('hold_x');
-    expect(holdIdOfState(ring, state, alice, T0 + REQUEST_STATE_TTL_MS)).toBe('');
+    const hour = 3600 * 1000;
+    const state = mintHoldPromptState(ring, 'hold_x', alice, T0, T0 + hour);
+    expect(holdOf(state).exp).toBe(T0 + hour);
+    expect(holdIdOfState(ring, state, alice, T0 + REQUEST_STATE_TTL_MS)).toBe('hold_x');
+    expect(holdIdOfState(ring, state, alice, T0 + hour - 1)).toBe('hold_x');
+    expect(holdIdOfState(ring, state, alice, T0 + hour)).toBe('');
+    // Never past the hold lifetime (24 h) from now, whatever expiry it is given.
+    expect(holdOf(mintHoldPromptState(ring, 'hold_x', alice, T0, T0 + 48 * hour)).exp).toBe(T0 + DEFAULT_HOLD_TTL_MS);
     // Anything not issued to this principal names no hold: the empty ID, the unknown-hold path.
     expect(holdIdOfState(ring, state, testPrincipal({ subject: BOB }), T0)).toBe('');
     expect(holdIdOfState(ring, 42, alice, T0)).toBe('');
@@ -395,7 +403,7 @@ describe('MR-1: holdPrompt defaults to none: HeldResult only', () => {
       expect(body(result)).toMatchObject({ status: 'held', hold_id: expect.stringMatching(/^hold_/) });
       expect(asked).toEqual([]);
       // A requestState is not MRTR's here: the call goes the normal way (the same pending hold), and nothing runs.
-      const again = await retry(client, mintHoldPromptState(testRing(), 'hold_x', testPrincipal(), d.now()), { [HOLD_PROMPT_INPUT_KEY]: { action: 'accept', content: { approved: true } } });
+      const again = await retry(client, mintHoldPromptState(testRing(), 'hold_x', testPrincipal(), d.now(), d.now() + 60_000), { [HOLD_PROMPT_INPUT_KEY]: { action: 'accept', content: { approved: true } } });
       expect(body(again).hold_id).toBe(body(result).hold_id);
       expect(d.calls).toEqual([]);
     }
@@ -668,18 +676,24 @@ describe('CB-3: a 2026-07-28 MRTR retry carrying the sealed requestState behaves
     expect(plainResult(viaState)).toBe(plainResult(await call(carol, { hold_id: holdOf(state).hold_id })));
   });
 
-  it('R1-B-7: the state is minted and checked on the gate clock: it lasts 10 minutes of gate time', async () => {
+  it('R1-B-7: the state is minted and checked on the gate clock and lasts as long as its hold: past 10 minutes it still checks back; past the hold\'s expiry it is unknown', async () => {
     const d = await deployment({ holdPrompt: 'mrtr' });
     const { client } = sdk2({ manual: true });
     await connect(d, 'stdio', client);
     const state = prompted(await ask(client)).requestState;
-    expect(holdOf(state).exp).toBe(T0 + REQUEST_STATE_TTL_MS);
-    d.advance(REQUEST_STATE_TTL_MS - 1);
-    expect(body(await retry(client, state)).status).toBe('held');
+    const holdId = holdOf(state).hold_id;
+    // A hold without a plan lives the hold lifetime (24 h) from its creation, on the gate clock.
+    expect(holdOf(state).exp).toBe(T0 + DEFAULT_HOLD_TTL_MS);
+    d.advance(REQUEST_STATE_TTL_MS + 1);
+    expect(body(await retry(client, state))).toMatchObject({ status: 'held', hold_id: holdId });
+    // A new call on the same pending hold gets a new state that ends with the hold, not 24 h from now.
+    expect(holdOf(prompted(await ask(client)).requestState)).toEqual({ hold_id: holdId, exp: T0 + DEFAULT_HOLD_TTL_MS });
+    d.advance(T0 + DEFAULT_HOLD_TTL_MS - 1 - d.now());
+    expect(body(await retry(client, state))).toMatchObject({ status: 'held', hold_id: holdId });
     d.advance(1);
-    expect(text(await retry(client, state))).toMatch(/^Refused\. \(decision dec_/);
-    // A new call on the same pending hold gets a new state, from the gate clock again.
-    const again = prompted(await ask(client)).requestState;
-    expect(holdOf(again)).toEqual({ hold_id: holdOf(state).hold_id, exp: T0 + 2 * REQUEST_STATE_TTL_MS });
+    // Past the hold's expiry: the unknown-hold answer, the same as a garbage hold_id; the hold itself reads expired.
+    const unknown = plainResult(await call(client, { hold_id: 'hold_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' }));
+    expect(plainResult(await retry(client, state))).toBe(unknown);
+    expect(body(await call(client, { hold_id: holdId })).status).toBe('expired');
   });
 });

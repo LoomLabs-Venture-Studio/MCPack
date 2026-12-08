@@ -12,6 +12,11 @@
  * - a `requestState` from the 18-05 codec (`src/crypto/request-state.ts`):
  *   only the hold ID and an expiry, HMAC-sealed under the `requestState` key
  *   and bound to the caller's principal, minted on the gate clock (R1-B-7).
+ *   It lasts as long as its hold: its expiry is the hold's `expires_at`, at
+ *   most the hold lifetime (24 h) from now, so the person may answer the form
+ *   whenever they like while the hold can still be decided (CTO, 18-17
+ *   review). The agent never saw the `hold_id`, so a shorter state would
+ *   strand the retry.
  *
  * The client retries the same call with that `requestState`. The gate runs the
  * retry as exactly the documented check-back, the tool called with only
@@ -38,6 +43,7 @@ import type { CallToolResult, InputRequiredResult } from '@modelcontextprotocol/
 import type { Principal } from '../contracts.js';
 import { decodeRequestState, encodeRequestState } from '../crypto/request-state.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
+import { DEFAULT_HOLD_TTL_MS } from './admit.js';
 
 /**
  * The only protocol revision MCPack prompts on. A later revision is not
@@ -84,7 +90,7 @@ export interface HoldPromptCall {
   /** The request's `requestState` as the SDK lifted it from the params, unverified; undefined when it carried none. */
   readonly requestState: unknown;
   /** Set by the call path when the call was held at stage 8: the hold and the caller its state is bound to. */
-  held?: { readonly holdId: string; readonly principal: Principal };
+  held?: { readonly holdId: string; readonly expiresAt: number; readonly principal: Principal };
 }
 
 /** An own data property of a plain JSON object, else undefined. */
@@ -116,12 +122,13 @@ export function canPromptHold(negotiated: string | undefined, envelope: unknown)
 }
 
 /**
- * The hold ID of a stage-8 answer when it is a `HeldResult` (the gate's own
- * JSON text); undefined for anything else, such as an admission refusal.
+ * The hold ID and expiry (ms) of a stage-8 answer when it is a `HeldResult`
+ * (the gate's own JSON text, `hold_id` and `expires_at`); undefined for
+ * anything else, such as an admission refusal, so nothing is prompted.
  *
  * @since v2.0 (Phase 18)
  */
-export function heldHoldId(result: CallToolResult): string | undefined {
+export function heldHoldOf(result: CallToolResult): { readonly holdId: string; readonly expiresAt: number } | undefined {
   const first = result.content[0];
   if (result.isError === true || result.content.length !== 1 || first?.type !== 'text') return undefined;
   let body: unknown;
@@ -131,17 +138,28 @@ export function heldHoldId(result: CallToolResult): string | undefined {
     return undefined;
   }
   const holdId = own(body, 'hold_id');
-  return own(body, 'status') === 'held' && typeof holdId === 'string' ? holdId : undefined;
+  const expires = own(body, 'expires_at');
+  const expiresAt = typeof expires === 'string' ? Date.parse(expires) : Number.NaN;
+  if (own(body, 'status') !== 'held' || typeof holdId !== 'string' || !Number.isSafeInteger(expiresAt)) return undefined;
+  return { holdId, expiresAt };
 }
 
 /**
- * Mint the prompt's `requestState` for `holdId`, bound to `principal`, on the
- * gate clock's `now` (R1-B-7). Lifetime: the codec's 10 minutes.
+ * Mint the prompt's `requestState` for `holdId`, bound to `principal`. It
+ * expires with its hold: at `holdExpiresAt`, but never more than the hold
+ * lifetime (`DEFAULT_HOLD_TTL_MS`, 24 h) after the gate clock's `now`
+ * (R1-B-7).
  *
  * @since v2.0 (Phase 18)
  */
-export function mintHoldPromptState(ring: LoadedKeyRing, holdId: string, principal: Principal, now: number): string {
-  return encodeRequestState(ring, holdId, principal, { now });
+export function mintHoldPromptState(
+  ring: LoadedKeyRing,
+  holdId: string,
+  principal: Principal,
+  now: number,
+  holdExpiresAt: number,
+): string {
+  return encodeRequestState(ring, holdId, principal, { now, expiresAt: Math.min(holdExpiresAt, now + DEFAULT_HOLD_TTL_MS) });
 }
 
 /**
