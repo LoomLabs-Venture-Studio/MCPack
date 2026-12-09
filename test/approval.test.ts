@@ -1422,12 +1422,12 @@ describe('D-18-51: the gate clock alarm', () => {
       // The short plan expired at the gate's time; this call puts the high-water mark at T0 + 61 s.
       const expiredCall = { invoice_id: 'inv-7', amount: 5, plan_handle: short.plan_handle };
       expect(plain(textOf(await f.call(ALICE, 'issue_refund', expiredCall)))).toBe(PLAN_HINT_TEXTS.expired);
-      expect(f.gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0 });
+      expect(f.gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0, recordsLost: 0 });
 
       // The system clock steps back 60 s: the gate's time stays at the mark.
       f.advance(-60_000);
       expect(f.gate.now()).toBe(T0 + 61_000);
-      expect(f.gate.clockMetrics()).toEqual({ alarms: 1, active: true, stepMs: 60_000, largestStepMs: 60_000, refusals: 0, sweepsPaused: 0 });
+      expect(f.gate.clockMetrics()).toEqual({ alarms: 1, active: true, stepMs: 60_000, largestStepMs: 60_000, refusals: 0, sweepsPaused: 0, recordsLost: 0 });
       expect(warn.mock.calls).toEqual([
         [
           "MCPack: clock alarm: the system clock is 60000 ms behind the gate's time (the tolerance is 5000 ms). " +
@@ -1475,7 +1475,7 @@ describe('D-18-51: the gate clock alarm', () => {
       // The system clock catches up to within 5 s: the alarm clears; the gate's time is still the mark.
       f.advance(55_000);
       expect(f.gate.now()).toBe(T0 + 61_000);
-      expect(f.gate.clockMetrics()).toEqual({ alarms: 1, active: false, stepMs: 5_000, largestStepMs: 60_000, refusals: 5, sweepsPaused: 0 });
+      expect(f.gate.clockMetrics()).toEqual({ alarms: 1, active: false, stepMs: 5_000, largestStepMs: 60_000, refusals: 5, sweepsPaused: 0, recordsLost: 0 });
       expect(warn.mock.calls[1]).toEqual(["MCPack: clock alarm cleared: the system clock is within 5000 ms of the gate's time again."]);
       await settle();
       const records = await clockRecords(f);
@@ -1514,7 +1514,7 @@ describe('D-18-51: the gate clock alarm', () => {
       await f.idle();
       expect(textOf(await f.call(ALICE, 'issue_refund', { invoice_id: 'inv-43', amount: 5, plan_handle: handle }))).toBe('done issue_refund');
       expect((await f.declare(ALICE, ['issue_refund'])).status).toBe('approved');
-      expect(f.gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 3_000, largestStepMs: 3_000, refusals: 0, sweepsPaused: 0 });
+      expect(f.gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 3_000, largestStepMs: 3_000, refusals: 0, sweepsPaused: 0, recordsLost: 0 });
       f.advance(3_500);
       expect(f.gate.now()).toBe(T0 + 500);
       expect(f.gate.clockMetrics()).toMatchObject({ alarms: 0, stepMs: 0, largestStepMs: 3_000 });
@@ -1526,7 +1526,7 @@ describe('D-18-51: the gate clock alarm', () => {
     }
   });
 
-  it('its evidence record is best effort: a store that refuses the raise record leaves the warning, the metric and the refusals; the clear record is still written', async () => {
+  it('its evidence record is retried once with the next batch (D-19-18): a store that refuses the raise record leaves the warning, the metric and the refusals; the raise is written again, before the clear record', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       let refuseClock = true;
@@ -1557,7 +1557,9 @@ describe('D-18-51: the gate clock alarm', () => {
       f.advance(60_000);
       expect(f.gate.clockMetrics()).toMatchObject({ alarms: 1, active: false, refusals: 1 });
       await settle();
-      expect((await clockRecords(f)).map((e) => e.clock.event)).toEqual(['cleared']);
+      // D-19-18 (19-14): the refused raise rides the next batch, here the clear record's, and goes first.
+      expect((await clockRecords(f)).map((e) => e.clock.event)).toEqual(['raised', 'cleared']);
+      expect(f.gate.clockMetrics().recordsLost).toBe(0);
       expect(warn).toHaveBeenCalledTimes(2);
     } finally {
       warn.mockRestore();

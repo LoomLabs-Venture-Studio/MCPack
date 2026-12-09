@@ -21,10 +21,11 @@ import { callFacts, DEFAULT_EVIDENCE_PROFILE, rawArgs, withEvidenceProfile } fro
 import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
 import { D9_RULES, callArgHash, createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
-import { createPlanStore, principalDigest } from './plans/plan-store.js';
+import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
+import type { SweepReport } from './holds/hold-store.js';
 import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPromptState } from './holds/mrtr.js';
 import type { HoldPromptCall } from './holds/mrtr.js';
 import { createApprovalQueue } from './approvals/queue.js';
@@ -40,7 +41,7 @@ import type { UnusedBurstSetting } from './plans/admission.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
 import { buildCallerEvidence, buildClockEvidence, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
-import type { StateStore } from './state/store.js';
+import type { CommitBatch, GateEvidenceRecord, StateStore } from './state/store.js';
 import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
 // The gate uses the low-level `Server`, not `McpServer`: McpServer dispatches
@@ -346,6 +347,19 @@ export interface Gate {
   clockMetrics(): ClockMetrics;
   /** Internal: the gate clock (ADR-001 §4.4; D-18-51), which the hold-event delivery duty reads too. */
   now(): number;
+  /**
+   * Internal (19-14; FU-07; board Q8 (a)): a clock reset's expiry, run by the
+   * copy that processes an operator's reset request, before the reset. The
+   * hold sweep runs at `mark`, the old high-water mark, whatever the clock
+   * alarm: every hold past its expiry at `mark` expires with its normal
+   * `expired` records and events, and what the sweep deletes at `mark` is
+   * deleted. Every plan expiring in (`to`, `mark`] gets `to`, the time the gate
+   * resets to, so it stays expired ({@link expirePlansAtReset}). Every batch
+   * also expects `guard`, the request's version: once another copy processed
+   * the request, nothing more is written. Resolves with the plans and holds
+   * it expired.
+   */
+  expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: { readonly key: string; readonly version: number } }): Promise<number>;
   /** Internal (19-07): this gate's tool-call decisions, for `metrics().decisions` (§8). */
   decisionMetrics(): DecisionMetrics;
   /** Internal (19-07): what the gate counts for `metrics().records` (§8): shortened facts and `record_too_large` refusals. */
@@ -413,6 +427,12 @@ export interface ClockMetrics {
   readonly refusals: number;
   /** Hold-sweep ticks skipped while it was active: nothing expires or is decided then. */
   readonly sweepsPaused: number;
+  /**
+   * Internal (19-14; D-19-18), not in §8's `metrics().clock`: `raised` and
+   * `cleared` records the store refused twice, when written and once more
+   * with the next batch.
+   */
+  readonly recordsLost: number;
 }
 
 /**
@@ -456,13 +476,38 @@ export const DEFAULT_HOLD_SWEEP_MS = 60_000;
 export const OPERATION_META_KEY = 'mcpack/operation-id';
 
 /**
+ * `store`, with each batch passed through `change` as it is committed: the
+ * clock records' retry rides the next batch (D-19-18), and the clock reset's
+ * sweep guards every batch with the request's version (19-14). Keeps the
+ * store's gate clock, which the gate and `notAfter` read.
+ *
+ * Exported for tests only; never part of the public API.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function changingBatches(store: StateStore, change: (batch: CommitBatch) => CommitBatch): StateStore {
+  const changed: StateStore = {
+    durability: store.durability,
+    sharing: store.sharing,
+    open: () => store.open(),
+    get: (key, opts) => store.get(key, opts),
+    commit: (batch, opts) => store.commit(change(batch), opts),
+    scan: (prefix, opts) => store.scan(prefix, opts),
+    close: () => store.close(),
+  };
+  const clock: unknown = (store as { readonly clock?: unknown }).clock;
+  return clock === undefined ? changed : Object.assign(changed, { clock });
+}
+
+/**
  * The gate's time (ADR-001 §4.4; D-18-51): the store's own gate clock when it
  * has one, the clock its `notAfter` checks use, else a fresh one. Plans,
  * quotas, holds and the pipeline all read it, never `Date.now`. A store clock
  * without `alarm` (one written before D-18-51) is used as it is, with no
- * alarm: its own rule keeps its time from going backwards.
+ * alarm: its own rule keeps its time from going backwards. The gate never
+ * resets its clock: the file store does, on a clock reset record (19-14).
  */
-function gateClockOf(store: StateStore): GateClock {
+function gateClockOf(store: StateStore): Omit<GateClock, 'reset'> {
   const clock = (store as { readonly clock?: Partial<GateClock> }).clock;
   if (typeof clock?.now !== 'function' || typeof clock.observe !== 'function') return createGateClock();
   if (typeof clock.alarm === 'function') return clock as GateClock;
@@ -525,7 +570,7 @@ export function createGate(opts: GateOptions): Gate {
   const base = opts.store ?? createMemoryStateStore();
   // Without evidence, the store leaves every evidence record out and the view hears of decisions from the
   // gate (D-19-04). With it, analytics' calls and denials are read from the records this store commits (19-11, D-19-33).
-  const store = records
+  const composed = records
     ? engine.analyticsView.observe(
         withEvidenceProfile(
           mapEvidence(base, (record) => {
@@ -540,14 +585,49 @@ export function createGate(opts: GateOptions): Gate {
         ),
       )
     : withoutEvidence(base);
+  // D-19-18: a clock record whose write failed is retried once, with the next batch any module commits.
+  const store = records
+    ? changingBatches(composed, (batch) => {
+        retryClockRecords();
+        return batch;
+      })
+    : composed;
   const clock = gateClockOf(store);
   const policy = opts.policyHash ?? NO_RULEBOOK_POLICY_HASH;
   const ruleOf = (tool: string) => (rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined);
 
   // The clock alarm (D-18-51), watched on every read of the gate's time: one warning and one
   // 'clock' evidence record when it raises, and again when it clears; the counters are clockMetrics().
-  const clockState = { alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0 };
+  const clockState = { alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0, recordsLost: 0 };
+  // The records are written in order, best effort (no notAfter: they reserve and start nothing). D-19-18: a
+  // record whose write fails waits for the next batch any module commits and is written again then, once;
+  // a second failure is counted (recordsLost). A durable-wait timeout is no failure: the batch stays queued.
   let clockRecords: Promise<void> = Promise.resolve();
+  let clockRetries: GateEvidenceRecord[] = [];
+  const commitClock = async (record: GateEvidenceRecord): Promise<boolean> => {
+    try {
+      const result = await composed.commit(withRecords({ put: {} }, { evidence: [record] }));
+      return result.ok || result.conflict === 'durable_timeout';
+    } catch {
+      return false;
+    }
+  };
+  const retryPending = async (): Promise<void> => {
+    const due = clockRetries;
+    clockRetries = [];
+    for (const record of due) if (!(await commitClock(record))) clockState.recordsLost += 1;
+  };
+  /** The next batch is being committed: the records waiting for their retry are written with it. */
+  const retryClockRecords = (): void => {
+    if (clockRetries.length > 0) clockRecords = clockRecords.then(retryPending);
+  };
+  const writeClockRecord = (record: GateEvidenceRecord): void => {
+    clockRecords = clockRecords.then(async () => {
+      // Records waiting for their retry go first, so the journal keeps the alarm's order.
+      await retryPending();
+      if (!(await commitClock(record))) clockRetries.push(record);
+    });
+  };
   const clockChanged = (active: boolean, highWater: number, stepMs: number): void => {
     clockState.active = active;
     if (active) {
@@ -562,13 +642,7 @@ export function createGate(opts: GateOptions): Gate {
     // Without evidence (D-19-04), the warning is all.
     if (!records) return;
     const event = { event: active ? ('raised' as const) : ('cleared' as const), wall: highWater - stepMs, highWater, stepMs };
-    // Best effort and in order, like a refused decision's record. No notAfter: it reserves and starts nothing.
-    clockRecords = clockRecords
-      .then(async () => {
-        const record = buildClockEvidence({ clock: event, policyHash: policy });
-        await store.commit(withRecords({ put: {} }, { evidence: [record] }));
-      })
-      .catch(() => undefined);
+    writeClockRecord(buildClockEvidence({ clock: event, policyHash: policy }));
   };
   const now = (): number => {
     const t = clock.now();
@@ -593,14 +667,9 @@ export function createGate(opts: GateOptions): Gate {
   let fallbackStateRing: LoadedKeyRing | undefined;
   const requestStateKey = (): LoadedKeyRing => opts.requestStateKey?.() ?? (fallbackStateRing ??= ephemeralKeyRing());
   // A dead letter keeps its request for its tool's retention (ADR-003 §5.10; 18-12).
-  const holdStore = createHoldStore({
-    store,
-    contentKey,
-    principalKey,
-    requestKey,
-    now,
-    deadLetterMs: (tool) => deadLetterRetentionMs(rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined),
-  });
+  const deadLetterMs = (tool: string): number =>
+    deadLetterRetentionMs(rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined);
+  const holdStore = createHoldStore({ store, contentKey, principalKey, requestKey, now, deadLetterMs });
   // What hold statements and signed actions name (18-11).
   const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
   // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
@@ -643,6 +712,16 @@ export function createGate(opts: GateOptions): Gate {
   // operations need it too; R1-C-6), one sweep at a time (Phase 19: the journal's compaction).
   const sweepCounts = { sweeps: 0, skipped: 0, errors: 0, expired: 0, uncertain: 0, deadLetters: 0, results: 0, tombstones: 0, operations: 0, windows: 0 };
   let sweeping = false;
+  const countSweep = (report: SweepReport): void => {
+    sweepCounts.expired += report.expired;
+    sweepCounts.uncertain += report.uncertain;
+    sweepCounts.deadLetters += report.deadLetters;
+    sweepCounts.results += report.results;
+    sweepCounts.tombstones += report.tombstones;
+    sweepCounts.operations += report.operations;
+    sweepCounts.windows += report.windows;
+    sweepCounts.errors += report.errors;
+  };
   const sweepMs = opts.holdSweepMs ?? DEFAULT_HOLD_SWEEP_MS;
   const sweepTimer =
     (rulebook !== undefined || opts.riskEngine !== undefined) && sweepMs > 0
@@ -661,16 +740,7 @@ export function createGate(opts: GateOptions): Gate {
           void holdStore
             .sweep()
             .then(
-              (report) => {
-                sweepCounts.expired += report.expired;
-                sweepCounts.uncertain += report.uncertain;
-                sweepCounts.deadLetters += report.deadLetters;
-                sweepCounts.results += report.results;
-                sweepCounts.tombstones += report.tombstones;
-                sweepCounts.operations += report.operations;
-                sweepCounts.windows += report.windows;
-                sweepCounts.errors += report.errors;
-              },
+              (report) => countSweep(report),
               () => {
                 sweepCounts.errors += 1;
               },
@@ -1059,6 +1129,15 @@ export function createGate(opts: GateOptions): Gate {
       return Object.freeze({ ...clockState });
     },
     now,
+    async expireAtMark({ mark, to, guard }) {
+      // Every batch also expects the request's version, so a copy that lost the race writes nothing more (CL-4).
+      const guarded = changingBatches(store, (batch) => ({ ...batch, expect: { ...batch.expect, [guard.key]: guard.version } }));
+      // The hold sweep at the old mark, whatever the alarm: its normal expired records and events (FU-07).
+      const report = await createHoldStore({ store: guarded, contentKey, principalKey, requestKey, now: () => mark, deadLetterMs }).sweep();
+      sweepCounts.sweeps += 1;
+      countSweep(report);
+      return report.expired + (await expirePlansAtReset(guarded, { mark, to }));
+    },
     decisionMetrics: () => Object.freeze({ ...decisionCounts }),
     recordMetrics: () => Object.freeze({ ...recordCounts }),
     approvals: countedApprovals,
