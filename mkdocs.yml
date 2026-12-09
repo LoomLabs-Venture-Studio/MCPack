@@ -1,6 +1,6 @@
 site_name: MCPack
 site_url: https://loomlabs-venture-studio.github.io/mcpack
-site_description: Role-based access control and lazy, queryable tool discovery for MCP servers.
+site_description: "A gate for agent tool calls: identity-verified, role-based access to MCP tools, with lazy, role-filtered tool discovery."
 site_author: LoomLabs
 
 repo_url: https://github.com/LoomLabs-Venture-Studio/mcpack
@@ -9,6 +9,9 @@ repo_name: mcpack
 theme:
   name: material
   custom_dir: overrides
+  # The header is violet, so the logo is the mark on its dark tile.
+  logo: assets/brand/favicon.svg
+  favicon: assets/brand/favicon.svg
   palette:
     - scheme: slate
       primary: custom
