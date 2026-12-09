@@ -169,3 +169,30 @@ Scan results with the widened check:
 - `a2453f4` on its own fails the first round's unit test on the summary line, whose wording changed. `c73df91`, the next commit, updates that test.
 
 **Not done, as instructed:** no merge of the phase branch and no push. No planning doc was edited other than this summary.
+
+## Follow-up: the report was cut short (2026-12-09)
+
+**The failure.** CI on the phase branch failed "refuses all 260 variation selectors when not directly after an emoji, one per line". The child's stderr stopped after line 171 (`U+E0196 VARIATION SELECTOR-167`), and the summary line was missing; the exit code, 1, was right. The script wrote each hit with `console.error` and then called `process.exit(1)`. stdio pipes are asynchronous on POSIX, so writes still queued on a full pipe were dropped at exit. It showed under load, with many hits.
+
+Commits on `fix/19-invisible-flush` (from `feat/19-sealed-journal` at 268591c):
+- `15af05b` ci(19): check:invisible sets the exit code instead of calling process.exit, so the report is never cut short
+- `6c5a66a` test(19): check-invisible-chars delivers all 5,000 hits and the summary, even to a slow reader
+- this note
+
+**The fix.**
+- The report is joined and written with one `process.stderr.write`. The script then sets `process.exitCode = 1` and ends, and Node drains queued writes before it exits.
+- The clean line goes through `process.stdout.write`.
+- No `process.exit` is left in the script.
+- Why not `fs.writeSync(2, ...)`: Node puts stdio pipes in non-blocking mode, so a synchronous write to a full pipe can fail with EAGAIN.
+
+**Tests** (100 in the file):
+- **5,000 hits through `spawnSync`**, with `maxBuffer` raised to 64 MiB: every line and the summary arrive. Against the old script it failed 9 of 10 runs; whether it fails depends on the parent falling behind.
+- **The same 5,000 hits to a slow reader,** which leaves the pipe undrained until the child exits or 1.5 s pass. This is the deterministic one: the pipe fills, so the old script lost output in 10 of 10 runs. The fixed script waits for the reader. It costs about 1.5 s and has a 30 s timeout.
+
+**Gates (Node 22.23.3), chained with `&&`, all green:**
+- `npm run check:invisible`: 488 files clean;
+- `npm run typecheck:test`: clean;
+- the test file 20 times in a row: 100 of 100 each run;
+- `npm run test:coverage`: 82 files, 3,714 tests, 99.83% statements (10925/10943).
+
+**Noticed, not changed.** `scripts/release-guard.mjs` has the same pattern: `process.stderr.write` and then `process.exit(1)` (line 34), and `process.stdout.write` and then `process.exit(0)` (line 49). Each writes one short line, which goes out at once unless the pipe is already full, so the risk is small. That file is not part of this fix.
