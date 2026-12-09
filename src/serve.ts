@@ -1107,8 +1107,8 @@ function readJournalConfig(value: unknown): ResolvedJournalConfig | undefined {
   return Object.freeze({ dir, durableWaitTimeoutMs: wait, fsyncBudgetCeilingMs: ceiling, fsyncProbe: probe });
 }
 
-/** What startAssembled fills in for one journal. */
-interface JournalSlot {
+/** What startAssembled fills in for one journal. @since v2.0 (Phase 19) */
+export interface JournalSlot {
   store?: FileStateStore;
   locks?: LockProvider;
   probe?: FsyncProbeResult | null;
@@ -1135,26 +1135,28 @@ const COPY_STATES = new WeakMap<Gate, { startedAt: number }>();
  * file store's, so the gate reads the time recovery restored (D-19-18). Every
  * commit goes through D9 (19-09: {@link EvidenceBuffer.commit}).
  *
- * The gate never opens or closes it: the journal opens in
- * {@link startAssembled} and closes with {@link JournalSetup.close}. So it has
- * no `open` or `close` of its own (19-07's coverage note; removed in 19-09).
+ * Exported for tests only (19-09: the forwarders are covered there); never
+ * part of the public API.
+ *
+ * @since v2.0 (Phase 19)
  */
-function journalSlotStore(slot: JournalSlot, clock: GateClock, buffer: EvidenceBuffer): StateStore & { readonly clock: GateClock } {
+export function journalSlotStore(slot: JournalSlot, clock: GateClock, buffer: EvidenceBuffer): StateStore & { readonly clock: GateClock } {
   const real = (): FileStateStore => {
     if (slot.store === undefined) throw new Error("MCPack: internal: the journal isn't open yet.");
     return slot.store;
   };
-  const forwarding: Omit<StateStore, 'open' | 'close'> & { readonly clock: GateClock } = Object.freeze({
+  return Object.freeze({
     durability: 'durable' as const,
     sharing: 'host' as const,
     clock,
+    open: async () => real().open(),
     get: async <T>(key: string, opts?: { readonly fresh?: boolean }) => real().get<T>(key, opts),
     commit: async (batch: Parameters<StateStore['commit']>[0], opts?: Parameters<StateStore['commit']>[1]) => buffer.commit(real(), batch, opts),
     scan: async function* (prefix: string, opts?: Parameters<StateStore['scan']>[1]) {
       yield* real().scan(prefix, opts);
     },
+    close: async () => slot.store?.close(),
   });
-  return forwarding as StateStore & { readonly clock: GateClock };
 }
 
 /** Stop the evidence drain and close the sink (19-09), flush and close the journal's store, then release its locks; once. */
