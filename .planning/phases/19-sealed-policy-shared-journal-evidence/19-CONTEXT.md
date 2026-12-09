@@ -156,18 +156,21 @@ Numbering continues from `18-CONTEXT.md` (items 1–19).
 
 ## Board-visible items
 
-Each needs the board's explicit OK before release. The 19-18 board checkpoint presents this list.
+Each needs the board's explicit OK before release. Items 1–8 and 11–13 are signed with the format draft in 19-02; the 19-18 board checkpoint presents the whole list with its status. Updated 2026-12-09 after the board's answers and `19-FORMAT-DRAFT.md`.
 
-1. **New configuration:** `journal` (directory, durable-wait timeout, fsync ceiling), `evidence` (sink, buffer limit), `manifest` (file and pinned hash), with the deployment ID and generation in the manifest (19-02).
-2. **Inline rulebooks refused in enforce mode**, if Q3 (b) or (c): a breaking change from Phase 18's unreleased API.
-3. **The `mcpack` bin** (journal and manifest tools; D-19-31).
-4. **New public exports** (D-19-32), and `handle.metrics()` if Q9 (a).
-5. **Approver listener behaviour**: standby instead of failing, and a per-deployment default socket that `mcpack-approve` follows (D-19-22).
-6. **Default evidence files** under the journal directory when no sink is configured (D-19-24).
-7. **What the gate writes to disk**: the journal directory (`journal`, a kept file during compaction, `quarantine/`, `locks/`, `duties/`, `evidence/`, the approver socket), all owned by the gate's user. `node:sqlite` prints an ExperimentalWarning on Node 22's stderr (ADR-001 §4.3).
-8. **CI additions**: Docker, a test-only C shim compiled with gcc, sudo loop mounts, a macOS job, longer jobs (D-19-35). No npm dependency.
-9. **`mcpack.enforceReady` becomes `true`** (D-19-36). This proves the durable path only. Until Phase 21's separate-OS-user check exists, a build from `main` would enforce even where the agent runs as the gate's user, which ADR-001 decision 11 forbids. **Recommendation:** no publish between Phase 19 and Phase 21, and Phase 21 adds its own release-guard condition.
-10. **Deployment requirements the docs must state**: a local filesystem (network filesystems and tmpfs refused); copies' clocks within 5 s; storage guidance (local NVMe or provisioned low-latency disks; never a container's throwaway filesystem); copies of one deployment on one machine only.
+1. **New configuration** (`19-FORMAT-DRAFT.md` §6): `journal` (directory, durable-wait timeout 2 s, fsync ceiling 25 ms, probe), `evidence` (sink, buffer limit 256 MiB, checkpoint interval, sink timeout), `manifest` (file and pinned hash). The deployment ID, generation, evidence profile and code-hook versions live in the manifest.
+2. **Inline rulebooks refused in enforce mode** outside tests. This is decided (Q3 (b)); it is a breaking change from Phase 18's unreleased API.
+3. **The `mcpack` bin** (§9): `journal verify|restore|accept-truncation|clock-reset` and `manifest hash|check`, with stable exit codes. `mcpack-approve` gains `--journal`.
+4. **New public exports** (§10): the evidence union and the sink, checkpoint and hash types; `fileEvidenceSink`; `handle.metrics()` (Q9 (a), decided); `MCPackApproverListener.active`; `'journal_unavailable'` in the approval and dead-letter refusals. Two proposed additions are for the board to accept or drop: `verifyEvidenceChain` and `memoryCheckpointStore`.
+5. **Approver listener behaviour** (§6.4): standby instead of failing; a per-deployment default socket that `mcpack-approve` follows.
+6. **Default evidence files** under the journal directory when no sink is configured (§6.3); deleting old ones is the operator's job.
+7. **What the gate writes to disk** (§1): the journal directory and its subdirectories, all owned by the gate's user. `node:sqlite` prints an ExperimentalWarning on Node 22's stderr (ADR-001 §4.3).
+8. **CI additions**: Docker, a test-only C shim built with the runner's compiler, sudo loop mounts, a macOS job, a weekly soak job (D-19-35). No npm dependency.
+9. **`mcpack.enforceReady` becomes `true`** (D-19-36). This proves the durable path only. Until Phase 21's separate-OS-user check exists, a build from `main` would enforce even where the agent runs as the gate's user, which ADR-001 decision 11 forbids. **Recommendation, for the board at the 19-18 checkpoint:** the release guard also requires `mcpack.sameUserCheckReady`, false until Phase 21 sets it, so no build can be published in between.
+10. **Deployment requirements the docs must state**: a local filesystem (network filesystems and tmpfs refused); copies' clocks within 5 s; storage guidance (local NVMe or provisioned low-latency disks; never a container's throwaway filesystem); copies of one deployment on one machine only; native Windows through WSL (Q7 (a)).
+11. **A fifth key** (`keys.principal`, Q6b (a)): every deployment with keys must add one. Breaking for Phase 18 key files (unreleased).
+12. **Evidence and journal formats** (§2–§3): the journal file format, the two-level record hash other software will verify, the record union with `role`, and the checksum choice (CRC-32 recommended over the ADR's CRC32C).
+13. **`policyHash` in hex** (§7): every policy hash changes once, before any release.
 
 ## Open questions for the board
 

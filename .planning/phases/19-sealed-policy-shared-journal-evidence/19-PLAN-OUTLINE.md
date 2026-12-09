@@ -1,7 +1,7 @@
 # Phase 19: Plan outline (draft)
 
 **Date:** 2026-12-09
-**Status:** Draft, not board-reviewed. Plans are written as PLAN.md files only after the board answers the open questions in `19-CONTEXT.md` (Q1–Q9; Q10 only if T-M9 fails).
+**Status:** The board decided Q1–Q9 on 2026-12-09 (Q10 waits for T-M9). The PLAN.md files `19-01-PLAN.md` … `19-18-PLAN.md` are written and are authoritative: where a plan's files, tests or dependencies differ from §2 below, the plan wins. §4 and §7 are updated to match the plans; `19-PLAN-CHECK.md` records the check.
 **Reads with:** `19-RESEARCH.md` (the why), `19-CONTEXT.md` (decisions D-19-nn, open questions Qn).
 **Sizes:** S ≈ 1 engineer-day, M ≈ 2–3, L ≈ 4–6. ⏸ marks a plan that stops for a person: the CTO, or the board.
 **File paths** are proposals (layout is at Claude's discretion: 19-CONTEXT "Claude's Discretion").
@@ -26,6 +26,8 @@
 ---
 
 ## 2. Plans
+
+*Summary only. Moved while writing the PLAN.md files: the lock module (try-locks, RT-17 rules, self-check) to 19-03; the `LD_PRELOAD` fsync shim and T-D2 to 19-08; T-D1 to 19-09 only; `mcpack journal clock-reset` from 19-10 to 19-14; `handle.metrics()` created in 19-07, with sections registered by 19-09, 19-12 and 19-15; the multi-process suite (`npm run test:multi`, `journal-multi` CI job) created in 19-07. D-19-34 was done in Phase 18 as D-18-52, so no Phase 19 plan changes the store guard. See §7 for test ownership.*
 
 ### Wave 1
 
@@ -230,7 +232,7 @@
 - **Creates:** `src/journal/compaction.ts`, `src/journal/switch.ts`; `test/compaction.test.ts` (T-M4, T-C4 (d), FU-08, RA-9 after compaction with the kept file deleted, RA-13 across compaction, FL-2 snapshot bound, RD-9 byte scan); `test/switch.test.ts` (T-S3, T-M5 switch part, RD-10's restart, `kill -9`, compaction and switch forms; R-19 one-way; Q5 windows; CP-1 … CP-n); `test/soak.test.ts` (T-S1 soak, slow job).
 - **Changes:** `src/keys/provider.ts`, `src/plans/plan-store.ts` (closed plans dropped), `src/pipeline/reserve.ts`, `src/pipeline/rolling.ts`, `src/holds/hold-store.ts`.
 - **Covers:** R-14, R-19, R-30 (kept file), FU-08, TM-49, TM-54, TM-56; carry C7, C9, C10; D-19-20, D-19-27, D-19-28.
-- **Depends on:** 19-12, 19-13.
+- **Depends on:** 19-12, 19-13, 19-14.
 - **Autonomous.**
 
 ### Wave 7
@@ -252,7 +254,7 @@
 **19-17 ⏸ Real-client re-run: Claude Desktop's two copies sharing state** (M), detailed in §5
 - **Creates:** `test/harness/rc19-server.ts`, `test/harness/rc19-self-check.ts`, `19-RC-real-clients.md` (runbook with paste-ready commands), `19-17-SUMMARY.md`.
 - **Covers:** T-M8; carry C1, C2; H-6 on a real client.
-- **Depends on:** 19-12, 19-14.
+- **Depends on:** 19-12, 19-14, 19-15.
 - **Stops for:** the board, who operates it.
 
 ### Wave 8
@@ -279,16 +281,20 @@ The board's choice under Q10 may also be a native blocking-lock addon. Then 19-0
 
 ## 4. Parallel work (one engineer per worktree)
 
-| Wave | Engineers | Overlap risk and rule |
-|---|---|---|
-| 1 | 19-01, 19-03 (and the CTO on 19-02) | None: 19-01 lives in `test/harness/lock-handoff/`; 19-03 in `src/journal/` I/O files. 19-01's `writer.ts` is copied, not shared, into 19-07 |
-| 2 | 19-04, 19-05, 19-06 | 19-05 and 19-06 both touch `src/serve.ts` and `src/types.ts`. Merge 19-06 first; 19-05's changes there are small (raw-scan callback wiring). 19-04 touches only `src/journal/` and `src/evidence/verify.ts` |
-| 3 | 19-07, 19-10 | 19-10 reads 19-04's library and doesn't touch the store |
-| 4 | 19-08, 19-09, 19-11 | 19-08 and 19-09 both touch `src/journal/file-store.ts` (catch-up vs drain reads). Agree on the tail-read API in 19-07 and merge 19-08 first. 19-11 touches only analytics |
-| 5 | 19-12, 19-13, 19-14 | 19-12 and 19-13 both touch `src/evidence/drain.ts`: 19-13 adds a checkpoint hook to the single-process drain, and 19-12 wraps it as a duty. Merge 19-13 first. 19-14 touches `file-store.ts` lightly |
-| 7 | 19-16, 19-17 | Both use the board machine: the RC run first, then 19-16's quick check on an idle machine. CI parts run in any order |
+Same-wave plans that change the same file merge in the stated order; each plan's `<context>` repeats it.
 
-Each wave ends with a QA pass, as in Phases 17 and 18. Multi-process suites run in their own CI jobs, not in the coverage job.
+| Wave | Plans in parallel | Shared files | Merge order |
+|---|---|---|---|
+| 1 | 19-01, 19-02 (CTO and board), 19-03 | none | any |
+| 2 | 19-04, 19-05, 19-06 | `src/serve.ts`, `src/types.ts`, `src/wrap.ts` (19-05, 19-06) | 19-06, then 19-05; 19-04 independent |
+| 3 | 19-07, 19-10 | `package.json`, `docs/journal.md` | 19-07, then 19-10 |
+| 4 | 19-08, 19-09, 19-11 | `src/serve.ts`, `.github/workflows/ci.yml` (19-08, 19-09) | 19-08, then 19-09, then 19-11 |
+| 5 | 19-12, 19-13, 19-14 | `src/evidence/drain.ts` (19-12, 19-13); `src/serve.ts` (all three); `src/journal/file-store.ts` (19-13, 19-14) | 19-13, then 19-14, then 19-12 |
+| 6 | 19-15 | — | — |
+| 7 | 19-16, 19-17 | none; both use the board machine | RC run first, then 19-16's quick check on an idle machine |
+| 8 | 19-18 | — | — |
+
+Each wave ends with a QA pass, as in Phases 17 and 18. Multi-process suites (`test/multi-copy/*.multi.ts`) run through `npm run test:multi` in the `journal-multi` and `journal-macos` CI jobs, not in the coverage job.
 
 ---
 
@@ -341,91 +347,83 @@ Evidence check after each case: the sink file holds a contiguous evidence chain;
 
 ## 7. Coverage
 
+Updated to the PLAN.md files. "Owner" means the test or requirement is in that plan's acceptance criteria. Two owners are allowed only with the stated split (`19-PLAN-CHECK.md`). 19-18 records everything in `19-PHASE-GATE.md` but owns nothing.
+
 ### 7.1 Requirements (all 19)
 
-| ID | Plans |
-|---|---|
-| REQ-v2-sealed-rulebook | 19-02, 19-06 |
-| REQ-v2-deployment-manifest | 19-02, 19-06 |
-| REQ-v2-evidence-failure | 19-03, 19-07, 19-09 |
-| REQ-v2-analytics-view | 19-11 |
-| REQ-v2-latency-durable-ci | 19-01, 19-07, 19-16, 19-18 |
-| R-3 | 19-04, 19-10 |
-| R-10 | 19-05, 19-09, 19-13 |
-| R-12 | 19-01, 19-03, 19-08 |
-| R-13 | 19-03, 19-04, 19-07 |
-| R-14 | 19-04, 19-05, 19-15 |
-| R-17 | 19-05 |
-| R-18 | 19-04 |
-| R-19 | 19-04, 19-15 |
-| R-20 | 19-06, 19-08, 19-12 |
-| R-29 | 19-03, 19-16 |
-| R-30 | 19-13, 19-15 |
-| R-33 | 19-07, 19-14 |
-| FU-07 | 19-10, 19-14 |
-| FU-08 | 19-15 |
+| ID | Owner(s) | Split |
+|---|---|---|
+| REQ-v2-sealed-rulebook | 19-06 | — |
+| REQ-v2-deployment-manifest | 19-06 | — |
+| REQ-v2-evidence-failure | 19-09 | (19-07's FS-4 builds the durable-wait timeout it relies on) |
+| REQ-v2-analytics-view | 19-11 | — |
+| REQ-v2-latency-durable-ci | 19-16 | (judged run recorded in 19-18) |
+| R-3 | 19-04 | — |
+| R-10 | 19-05, 19-09 | record content and profile / sink path and durability before effect |
+| R-12 | 19-08 | (lock module built in 19-03) |
+| R-13 | 19-03 | — |
+| R-14 | 19-05, 19-15 | caller-field caps / compaction, streaming and size metrics |
+| R-17 | 19-05 | — |
+| R-18 | 19-04 | — |
+| R-19 | 19-04, 19-15 | self-describing hashes and verification / one-way switches |
+| R-20 | 19-08, 19-12 | shared state across copies / single duties |
+| R-29 | 19-03 | (CI part measured in 19-16) |
+| R-30 | 19-13, 19-15 | read-compare-extend / kept file until acknowledgement |
+| R-33 | 19-07, 19-14 | `notAfter` and high-water mark on the durable store / across copies |
+| FU-07 | 19-14 | — |
+| FU-08 | 19-15 | — |
 
 ### 7.2 ADR-001 §7 tests
 
-| Test | Plan | | Test | Plan |
+| Test | Owner(s) | | Test | Owner(s) |
 |---|---|---|---|---|
-| T-L1 | 19-08 | | T-R1 | 19-07 |
+| T-L1 | 19-08 | | T-R1 (= H-6) | 19-07 |
 | T-L2 | 19-08 | | T-R2 | 19-07 |
-| T-L3 | 19-08 | | T-S1 | 19-04 (2 GiB reopen), 19-15 (soak) |
-| T-L4 | 19-04 (detection), 19-08 (live) | | T-S2 | 19-05 |
-| T-D1 | 19-03, 19-09 | | T-S3 | 19-15 |
-| T-D2 | 19-03, 19-09, 19-08 (two copies) | | T-T1 | 19-07, 19-14 |
+| T-L3 | 19-08 | | T-S1 | 19-15 |
+| T-L4 | 19-04 | | T-S2 | 19-05 |
+| T-D1 | 19-09 | | T-S3 | 19-15 |
+| T-D2 | 19-08 | | T-T1 | 19-14 |
 | T-C1 | 19-04 | | T-T2 | 19-14 |
 | T-C2 | 19-04 | | T-K1 | 19-04 |
 | T-C3 | 19-04 | | T-I1 | 19-04 |
-| T-C4 (a, b, c, e, f) | 19-13 | | T-M1 | 19-08 |
-| T-C4 (d) | 19-15 | | T-M2 | 19-08, 19-12 |
-| T-C5 | 19-04 (message), 19-10 (commands) | | T-M3 | 19-08 |
-| T-C6 | 19-13, 19-15 | | T-M4 | 19-15 |
-| T-J1 | 19-04, 19-08 | | T-M5 | 19-08 (generations), 19-15 (switch) |
-| T-J3 | 19-08 | | T-M6 | 19-12 |
-| T-J2, T-J4, T-J5, T-J6 | **Phase 21** (not in 19) | | T-M7 | 19-08 |
+| T-C4 | 19-13 (a, b, c, e, f), 19-15 (d) | | T-M1 | 19-08 |
+| T-C5 | 19-10 | | T-M2 | 19-12 |
+| T-C6 | 19-15 | | T-M3 | 19-08 |
+| T-J1 | 19-08 | | T-M4 | 19-15 |
+| T-J3 | 19-08 | | T-M5 | 19-08 (generations), 19-15 (switch) |
+| T-J2, T-J4, T-J5, T-J6 | **Phase 21** | | T-M6 | 19-12 |
+| | | | T-M7 | 19-08 |
 | | | | T-M8 | 19-17 |
-| | | | T-M9 | 19-01, 19-16 |
-| | | | T-M10 | 19-06, 19-08, 19-12 |
+| | | | T-M9 | 19-01 (decision), 19-16 (CI confirmation) |
+| | | | T-M10 | 19-07 (startup refusal), 19-12 (stale reads) |
 
 ### 7.3 Phase 18 deferrals and ADR-003 restart and two-copy forms
 
-| Test | Phase 19 form | Plan |
-|---|---|---|
-| H-6 | A decided hold survives a clean restart and `kill -9` | 19-07, and 19-17 on a real client |
-| RA-1 | Cross-copy stale quota; expiry at commit across copies | 19-08 |
-| RA-4 | The executing copy killed after the starting batch | 19-07 |
-| RA-5 | `approval` and `authorized` durable before the upstream sees the call | 19-07 |
-| RA-9 | Byte scan per profile, journal and sink, after compaction | 19-05, 19-15 |
-| RA-12(b) | `kill -9` before the completion batch is durable; the cross-copy late result | 19-07, 19-08 |
-| RA-13 | Seal accounting with two copies, 100 restarts and compaction | 19-08, 19-15 |
-| AP-10 | Two approvers through two copies | 19-08 |
-| FL-2 | Compaction snapshot bound | 19-15 |
-| FL-3 | Decisions under a flood through two copies; events delivered or counted | 19-12 |
-| RD-7 | Two operators through two copies | 19-08 |
-| RD-8 | Restarts, `kill -9`, sweeps and a switch never start a run | 19-07, 19-15 |
-| RD-9 | Byte scan after the retention ends and compaction | 19-15 |
-| RD-10 | Restart, `kill -9`, compaction and switch forms | 19-15 |
-| EV-1, EV-2 | Under two copies with the delivery duty | 19-12 |
-| SS-1 … SS-6 | On the file store | 19-07 |
+| Test | Owner | Test | Owner |
+|---|---|---|---|
+| H-6 (= T-R1) | 19-07 (19-17 RC19-5 on a real client) | FL-2 (snapshot bound) | 19-15 |
+| RA-1 (cross-copy) | 19-08 | FL-3 | 19-12 |
+| RA-4 | 19-07 | RD-7 (two copies) | 19-08 |
+| RA-5 (file store) | 19-07 | RD-8 (full) | 19-15 |
+| RA-9 (full) | 19-15 (19-05's EVD-7 covers the profiles) | RD-9 | 19-15 |
+| RA-12(b) | 19-07 (19-08's MC-6 covers the cross-copy late result) | RD-10 (full) | 19-15 |
+| RA-13 (full) | 19-15 | EV-1, EV-2 (two copies) | 19-12 (DU-4) |
+| AP-10 (two copies) | 19-08 | SS-1 … SS-6 (file store) | 19-07 |
 
-### 7.4 Threat rows owned by Phase 19
+### 7.4 Board decisions of 2026-12-09
 
-| Threat | Plans |
+| Decision | Where |
 |---|---|
-| TM-40 (lost record) | 19-03, 19-07, 19-09 |
-| TM-41 (torn writes, corruption) | 19-04, 19-10 |
-| TM-42 (rewrite, truncation, dropped evidence) | 19-04, 19-13, 19-15 |
-| TM-43, TM-44 (personal data, guessing from hashes) | 19-05, 19-15 |
-| TM-45 (buffer full, disk failure) | 19-03, 19-09 |
-| TM-46 (two writers) | 19-01, 19-08 |
-| TM-47 (false durability, slow storage) | 19-03, 19-16 |
-| TM-48 (secrets next to data) | 19-06 (keys never in the manifest or journal), 19-15 |
-| TM-49 (size) | 19-04, 19-05, 19-15 |
-| TM-54 (hash downgrade or relabel) | 19-04, 19-15 |
-| TM-55, TM-56, TM-57 (copies) | 19-06, 19-08, 19-12 |
-| TM-72 (time) | 19-07, 19-14 |
+| Q1 (b) journal only with a rulebook or risk engine | 19-07 (FS-7, FS-8) |
+| Q2 (a) every call and refusal recorded before it takes effect | 19-05 (EVD-4 … EVD-6), 19-07 (dispatch after `durable`, FS-10) |
+| Q3 (b) manifest with a pinned hash, tool pins | 19-06 (SL-1 … SL-6), 19-10 (`manifest hash`, BIN-5) |
+| Q4 (a) each Phase 18 limit + 2 × fsync_p99 | 19-16 (LD-1), 19-18 (judged run) |
+| Q5 (a) carry running windows | 19-15 (CP-5) |
+| Q6a `role` / Q6b `principal` key | 19-05 (EVD-2, EVD-3), 19-11; 19-15 (CP-6) |
+| Q7 (a) Linux and macOS; Windows refused | 19-07 (FS-9); 19-08 (`journal-macos`) |
+| Q8 (a) operator clock reset | 19-14 (FU-07, CL-3, CL-4) |
+| Q9 (a) public `handle.metrics()` | 19-07 (FS-12), sections in 19-09, 19-12, 19-15 |
+| Q10 deferred to T-M9 | 19-01 Task 3; 19-08's branch note |
 
 ### 7.5 Success criteria
 
