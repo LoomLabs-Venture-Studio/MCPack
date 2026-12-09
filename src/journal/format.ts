@@ -54,7 +54,19 @@ export const MAX_FRAME_BYTES = 17_408;
 /** Highest sequence number: 2^53 − 1. @since v2.0 (Phase 19) */
 export const MAX_SEQ: number = Number.MAX_SAFE_INTEGER;
 
-/** Highest writer number (an unsigned 32-bit field). @since v2.0 (Phase 19) */
+/**
+ * Highest writer number (an unsigned 32-bit field).
+ *
+ * **Writer 0 is reserved for offline operator tools** (the `mcpack` bin's
+ * `journal accept-truncation`, 19-10, and `journal clock-reset`, 19-14).
+ * Their batches carry 0 in the header and write no `writer` record; copies
+ * number themselves from 1, so a `writer` record naming 0 is refused. The
+ * verifier never ties a batch's writer number to a `writer` record, so a
+ * writer-0 batch verifies like any other, and it never raises
+ * `JournalChain.maxWriter` above a copy's number.
+ *
+ * @since v2.0 (Phase 19)
+ */
 export const MAX_WRITER = 0xffff_ffff;
 
 /** The length prefix of each frame. @since v2.0 (Phase 19) */
@@ -74,6 +86,35 @@ export type EvidencePhaseName = EvidencePhase;
 /** Why a `checkpoint` record was written (§3.4). @since v2.0 (Phase 19) */
 export const CHECKPOINT_REASONS = ['first', 'switch', 'restatement'] as const;
 export type CheckpointReason = (typeof CHECKPOINT_REASONS)[number];
+
+/** A caller record's `outcome` (§3.2). */
+const OUTCOMES: readonly unknown[] = ['allow', 'deny', 'hold'];
+
+/** Why a `gap` record was written (§3.4). */
+const GAP_CAUSES: readonly unknown[] = ['torn_tail', 'accepted_truncation', 'unrecorded'];
+
+/** What a `clock` record reports (§3.4). */
+const CLOCK_EVENTS: readonly unknown[] = ['raised', 'cleared', 'reset'];
+
+/**
+ * The caller fields a gate record must not carry (§3.4: "No `principalKey`,
+ * `role`, tool, arguments, `outcome` or `rulesFired`"; D-19-41). The evidence
+ * profile and the upstream stamp tell a caller record by `principalKey`.
+ */
+const CALLER_FIELDS: readonly string[] = ['principalKey', 'role', 'tool', 'toolBytes', 'argHash', 'args', 'outcome', 'rulesFired'];
+
+/** A policy hash as §7 fixes it: SHA-384 in lowercase hex, whatever the setting's method. */
+const POLICY_HASH = /^sha384:[0-9a-f]{96}$/;
+
+/**
+ * Whether `value` is a policy hash as 19-FORMAT-DRAFT §7 fixes it: `sha384:`
+ * and 96 lowercase hex digits, whatever the hash setting's method.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function isPolicyHash(value: unknown): value is Digest {
+  return typeof value === 'string' && POLICY_HASH.test(value);
+}
 
 /** A key ID, as ADR-004 decision 9 fixes it. */
 const KEY_ID = /^[A-Za-z0-9_-]{1,32}$/;
@@ -132,8 +173,10 @@ export interface WriterRecord {
 
 /**
  * An evidence record as the journal chains it: the fields the chains need.
- * The rest of the union (§3) is carried as is; its shape is the evidence
- * module's to check.
+ * {@link checkRecordShape} also requires §3.1's other common fields (`ts`,
+ * `decisionId`, `policyHash`), a caller record's own fields and `ToolRef`
+ * (§3.2), and a gate record's phase field with no caller fields (§3.4).
+ * Optional fields are carried as is.
  *
  * @since v2.0 (Phase 19)
  */
@@ -430,6 +473,128 @@ function checkWriter(record: Record<string, unknown>): boolean {
   );
 }
 
+/** A non-negative safe integer (a byte length). */
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Why a required field is missing or ill-typed, or `null`. A property whose
+ * value is `undefined` counts as missing: canonical JSON leaves it out, so it
+ * never reaches the disk.
+ */
+function fieldProblem(record: Record<string, unknown>, subject: string, field: string, ok: (value: unknown) => boolean, rule: string): string | null {
+  const value = record[field];
+  if (value === undefined) return `${subject} has no ${field}`;
+  return ok(value) ? null : `${subject} has an invalid ${field}; ${rule}`;
+}
+
+/**
+ * §3.2's `ToolRef`: a name of at most 128 bytes without `toolBytes`; a hashed
+ * name (a keyed digest) with its byte length in `toolBytes`; or `null`, only on
+ * a `denied` record and without `toolBytes`. A reader tells a hashed name from
+ * a real one only by `toolBytes`, so a name that looks like a digest is a name.
+ */
+function toolRefProblem(record: Record<string, unknown>): string | null {
+  const tool = record['tool'];
+  if (tool === undefined) return 'its caller record has no tool';
+  if (record['toolBytes'] !== undefined) {
+    return parseKeyedDigest(tool) !== null && isCount(record['toolBytes'])
+      ? null
+      : "its caller record has a hashed tool that isn't a keyed digest with its byte length in toolBytes";
+  }
+  if (tool === null) return record['phase'] === 'denied' ? null : 'its caller record has tool null, which only a denied record may have';
+  if (typeof tool !== 'string') return 'its caller record has an invalid tool; it must be a name, a keyed digest with toolBytes, or null on a denied record';
+  if (Buffer.byteLength(tool, 'utf8') > PERSISTED_LIMITS.toolNameBytes) {
+    return `its caller record names a tool of more than ${PERSISTED_LIMITS.toolNameBytes} bytes in clear; a longer name is hashed, with toolBytes`;
+  }
+  return null;
+}
+
+/** A string, or null (`planId`, `holdId`). */
+function isStringOrNull(value: unknown): boolean {
+  return value === null || typeof value === 'string';
+}
+
+/** A rule ID as it can reach a record: a string of at most 64 bytes. */
+function isRuleId(value: unknown): boolean {
+  return typeof value === 'string' && Buffer.byteLength(value, 'utf8') <= PERSISTED_LIMITS.ruleIdBytes;
+}
+
+/**
+ * A caller record's required fields (§3.2), in its order: `principalKey`,
+ * `role`, `argHash`, `outcome`, `rulesFired`, `planId`, `holdId`, `facts`,
+ * then the `ToolRef`. Optional fields (`delegation`, `args`, `scores`,
+ * `engine`, `upstream`, `approval`) aren't checked here; tags are `chain.ts`'s.
+ *
+ * Every limit is one no real record can exceed: 19-05's builder throws on a
+ * role over 64 bytes and a clear name over 128, and keeps the first 16 rules;
+ * every rule ID is at most 64 bytes (rulebook IDs by `readId` in
+ * `src/rulebook/validate.ts`, a risk engine's by `idOk`, MCPack's own are
+ * short literals).
+ */
+function checkCaller(record: Record<string, unknown>): string | null {
+  const subject = 'its caller record';
+  return (
+    fieldProblem(record, subject, 'principalKey', (v) => parseKeyedDigest(v) !== null, 'it must be a keyed digest, hmac-<alg>:<key ID>:<hex>') ??
+    fieldProblem(
+      record,
+      subject,
+      'role',
+      (v) => v === null || (typeof v === 'string' && Buffer.byteLength(v, 'utf8') <= PERSISTED_LIMITS.roleBytes),
+      `it must be a string of at most ${PERSISTED_LIMITS.roleBytes} bytes, or null`,
+    ) ??
+    fieldProblem(record, subject, 'argHash', (v) => v === null || parseKeyedDigest(v) !== null, 'it must be a keyed digest, or null') ??
+    fieldProblem(record, subject, 'outcome', (v) => OUTCOMES.includes(v), 'it must be allow, deny or hold') ??
+    fieldProblem(
+      record,
+      subject,
+      'rulesFired',
+      (v) => Array.isArray(v) && v.length <= PERSISTED_LIMITS.rulesFired && v.every(isRuleId),
+      `it must be a list of at most ${PERSISTED_LIMITS.rulesFired} rule IDs of at most ${PERSISTED_LIMITS.ruleIdBytes} bytes`,
+    ) ??
+    fieldProblem(record, subject, 'planId', isStringOrNull, 'it must be a string, or null') ??
+    fieldProblem(record, subject, 'holdId', isStringOrNull, 'it must be a string, or null') ??
+    fieldProblem(record, subject, 'facts', (v) => v === null || isPlainObject(v), 'it must be an object, or null') ??
+    toolRefProblem(record)
+  );
+}
+
+/**
+ * A gate record (§3.4; D-19-41): no caller fields, and the field each phase
+ * is written with (`reason` and `nextHash`, `cause`, `unverifiable`, `clock`).
+ * Optional fields aren't checked.
+ */
+function checkGate(record: Record<string, unknown>): string | null {
+  for (const field of CALLER_FIELDS) {
+    if (record[field] !== undefined) return `its gate record carries the caller field ${field}; gate records name no caller (§3.4)`;
+  }
+  switch (record['phase']) {
+    case 'checkpoint':
+      if (!(CHECKPOINT_REASONS as readonly unknown[]).includes(record['reason'])) return 'its checkpoint has an unknown reason';
+      if (!isHashSetting(record['nextHash'])) return 'its checkpoint has an invalid nextHash (unknown method or key ID)';
+      return null;
+    case 'gap':
+      return GAP_CAUSES.includes(record['cause']) ? null : 'its gap record has a missing or unknown cause';
+    case 'alarm_gap': {
+      const range = record['unverifiable'];
+      return isPlainObject(range) && isSeq(range['fromSeq']) && isSeq(range['throughSeq'])
+        ? null
+        : 'its alarm_gap record has a missing or invalid unverifiable range';
+    }
+    default: {
+      // 'clock', the last of the 13 phases.
+      const clock = record['clock'];
+      return isPlainObject(clock) && CLOCK_EVENTS.includes(clock['event']) ? null : 'its clock record has a missing or invalid clock event';
+    }
+  }
+}
+
+/**
+ * An evidence record's shape: §3.1's common fields, each required with its
+ * type (a missing or ill-typed one is damage), then the caller fields (§3.2)
+ * or the gate fields (§3.4) by phase.
+ */
 function checkEvidence(record: unknown): string | null {
   if (!isPlainObject(record)) return 'its evidence record is not an object';
   if (record['v'] !== RECORD_VERSION) return 'its evidence record has an unknown v';
@@ -438,16 +603,21 @@ function checkEvidence(record: unknown): string | null {
   for (const field of ['prev', 'evidencePrev', 'hash']) {
     if (parseDigest(record[field]) === null) return `its evidence record has an invalid ${field}`;
   }
-  if (record['phase'] === 'checkpoint') {
-    if (!(CHECKPOINT_REASONS as readonly unknown[]).includes(record['reason'])) return 'its checkpoint has an unknown reason';
-    if (!isHashSetting(record['nextHash'])) return 'its checkpoint has an invalid nextHash (unknown method or key ID)';
-  }
-  return null;
+  const subject = 'its evidence record';
+  const common =
+    fieldProblem(record, subject, 'ts', isTime, 'it must be whole ms since the epoch') ??
+    fieldProblem(record, subject, 'decisionId', (v) => typeof v === 'string' && v.length > 0, 'it must be a non-empty string') ??
+    fieldProblem(record, subject, 'policyHash', isPolicyHash, '§7 fixes it as sha384: and 96 lowercase hex digits');
+  if (common !== null) return common;
+  return (CALLER_PHASES as readonly unknown[]).includes(record['phase']) ? checkCaller(record) : checkGate(record);
 }
 
 /**
  * The shape check of a parsed frame, also run on records the writer chains:
- * exactly §2.3's keys, with the types the chains rely on.
+ * exactly §2.3's keys, with the types the chains rely on; for an evidence
+ * record, every §3.1 common field with its type, then the caller (§3.2) or
+ * gate (§3.4) fields its phase requires. A missing or ill-typed field is a
+ * `shape` problem: damage when read, a writer bug when sealed.
  *
  * @since v2.0 (Phase 19)
  */
@@ -470,6 +640,8 @@ export function checkRecordShape(value: unknown): DecodedRecord {
     case 'writer':
       if (!hasExactKeys(value, WRITER_KEYS)) return shapeProblem('a writer record has other keys than §2.3 lists');
       if (!chainFieldsOk(value) || !checkWriter(value)) return shapeProblem('a writer record has an invalid field');
+      // Offline operator tools write under writer 0 and never write a writer record; copies number themselves from 1.
+      if (value['writer'] === 0) return shapeProblem('a writer record names writer 0, which is reserved for offline operator tools');
       break;
     case 'evidence': {
       if (!hasExactKeys(value, ENVELOPE_KEYS)) return shapeProblem('an evidence envelope has other keys than §2.3 lists');

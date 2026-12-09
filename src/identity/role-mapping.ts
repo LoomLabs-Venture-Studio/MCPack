@@ -5,11 +5,14 @@
  * Rules are configuration, snapshotted and validated at startup. The first
  * rule whose conditions all hold gives the role; a principal no rule places
  * gets no role, and so no tools (default deny). A rule's role must be one of
- * the configured roles and never an Object.prototype member name (RR-2); a
- * claim condition may name only an allowlisted claim.
+ * the configured roles, never an Object.prototype member name (RR-2) and never
+ * a name with a lone (unpaired) UTF-16 surrogate, which canonical JSON
+ * (RFC 8785) refuses in the evidence records the role goes into; a claim
+ * condition may name only an allowlisted claim.
  *
  * @since v2.0 (Phase 17)
  */
+import { hasLoneSurrogate } from '../canonical.js';
 import type { RoleMapping } from '../contracts.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 import type { RoleConfig } from '../types.js';
@@ -43,11 +46,13 @@ export interface RoleMappingRule {
  * - Undefined: a mapping that places nobody (default deny).
  * - Rules: copied, validated and frozen now; changing them later has no
  *   effect. They place verified principals only.
- * - A function: called as given; an answer that is not a configured role
- *   (or a throw) gives no role, with one warning per kind of failure.
+ * - A function: called as given; an answer that is not a configured role, a
+ *   role name with a lone UTF-16 surrogate, or a throw gives no role (it never
+ *   throws), with one warning per kind of failure.
  *
- * Startup refuses: a rule whose role is unknown or an Object.prototype member
- * name; a claim condition on a claim outside `allowlistedClaims`; unknown keys;
+ * Startup refuses: a rule whose role is unknown, an Object.prototype member
+ * name or a name with a lone UTF-16 surrogate; a claim condition on a claim
+ * outside `allowlistedClaims`; unknown keys;
  * empty conditions that would read as restrictions (`scopesAll: []`,
  * `scopesAny: []`, `claims: {}`); and rules or a function when `roles` is
  * undefined (allowAll), where a mapping would have no effect.
@@ -211,6 +216,13 @@ function snapshotRule(raw: unknown, where: string, roles: object, allowlisted: R
         'which MCPack refuses as a role-mapping target. Rename the role.',
     );
   }
+  if (hasLoneSurrogate(role)) {
+    // Named by its place, not its value.
+    throw new Error(
+      `MCPack: ${where}.role has a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses. ` +
+        'Rename the role.',
+    );
+  }
   if (!isConfiguredRole(roles, role)) {
     throw new Error(
       `MCPack: ${where}.role is ${JSON.stringify(role)}, which is not defined in config.roles. ` +
@@ -270,9 +282,13 @@ function grantedScopes(principal: object): ReadonlySet<string> {
   return granted;
 }
 
-/** A RoleMapping function used as given: only a configured role name is passed on. */
+/**
+ * A RoleMapping function used as given: only a configured role name with no
+ * lone surrogate is passed on. A role from the function may be built from
+ * claims at runtime; one with a lone surrogate gives no role (default deny).
+ */
 function wrapFunction(fn: RoleMapping, roles: object): RoleMapping {
-  const warned = { threw: false, answer: false };
+  const warned = { threw: false, answer: false, surrogate: false };
   const mapping: RoleMapping = (principal) => {
     let answer: unknown;
     try {
@@ -281,6 +297,16 @@ function wrapFunction(fn: RoleMapping, roles: object): RoleMapping {
       if (!warned.threw) {
         warned.threw = true;
         console.warn('MCPack: the roleMapping function threw, so the caller gets no role (no tools). Shown once.');
+      }
+      return undefined;
+    }
+    if (typeof answer === 'string' && hasLoneSurrogate(answer)) {
+      if (!warned.surrogate) {
+        warned.surrogate = true;
+        console.warn(
+          'MCPack: the roleMapping function returned a role name with a lone (unpaired) UTF-16 surrogate, ' +
+            'so the caller gets no role (no tools). Shown once.',
+        );
       }
       return undefined;
     }

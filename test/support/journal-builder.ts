@@ -13,6 +13,7 @@ import type { Digest, HashAlg, KeyedDigest } from '../../src/crypto/digest.js';
 import {
   JournalChain,
   prepareRecord,
+  recordHash,
   type ChainOptions,
   type ChainStart,
   type EvidenceBody,
@@ -198,6 +199,24 @@ export class JournalBuilder {
     const batch = this.raw(sealed, { writer, time });
     this.chain = next;
     return batch;
+  }
+
+  /**
+   * Chains one evidence record (`v` 0 unless given, no chain fields) by hand as the next batch: valid links and a valid
+   * hash, but none of the writer's checks, as a buggy writer or a forger with the method could put it on disk. The
+   * builder's chain doesn't move, so it is the journal's last batch.
+   */
+  forge(record: Record<string, unknown>, options: { readonly writer?: number; readonly time?: number } = {}): BuiltBatch {
+    const chained = {
+      v: 0,
+      ...record,
+      seq: this.chain.headSeq + 1,
+      prev: this.chain.head,
+      evidenceSeq: this.chain.evidenceSeq + 1,
+      evidencePrev: this.chain.evidenceHead,
+    };
+    const hash = recordHash({ v: 0, kind: 'evidence', record: chained } as unknown as JournalRecord, this.setting.alg);
+    return this.raw([{ v: 0, kind: 'evidence', record: { ...chained, hash } } as unknown as JournalRecord], options);
   }
 
   /** Frames already-chained records as the next batch, bypassing the chain (forged lines, forks, repeats). */

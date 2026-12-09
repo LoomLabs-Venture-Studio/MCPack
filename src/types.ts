@@ -11,6 +11,7 @@ import type { RoleMappingRule } from './identity/role-mapping.js';
 import type { Rulebook } from './rulebook/types.js';
 import type { RiskEngine } from './engine/risk-engine.js';
 import type { Digest } from './crypto/digest.js';
+import type { MCPackMetrics } from './metrics.js';
 
 // ─── Public Types ───────────────────────────────────────────────────────────
 
@@ -193,6 +194,45 @@ export interface MCPackConfig {
    * @since v2.0 (Phase 19)
    */
   manifest?: ManifestConfig;
+  /**
+   * The durable journal (`docs/journal.md`; 19-FORMAT-DRAFT §1, §6.1): where
+   * quotas, holds, approvals and evidence are kept, so they survive restarts
+   * and are shared by every copy of the deployment on one machine. Required in
+   * enforce mode with a rulebook or a risk engine (board Q1 (b)); a roles-only
+   * deployment may opt in. Needs `keys` and `manifest`. Not on native Windows
+   * (run the server inside WSL).
+   *
+   * @since v2.0 (Phase 19)
+   */
+  journal?: JournalConfig;
+}
+
+/**
+ * The journal's configuration (19-FORMAT-DRAFT §6.1). The rest (the reserved
+ * space, duty timings, compaction triggers, the 5 s clock tolerance) isn't
+ * configurable.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface JournalConfig {
+  /**
+   * Absolute path of the journal directory (§1). Created with mode 0700 when
+   * missing; an existing one must belong to the gate's user with mode 0700.
+   * On a local filesystem: network and virtual filesystems, tmpfs and ramfs
+   * are refused. Required in enforce mode with a rulebook or a risk engine
+   * (board Q1 (b)).
+   */
+  dir: string;
+  /**
+   * How long a gated call may wait for its records to reach the disk (lock
+   * wait, write and `fsync`) before the generic refusal (D9). Default 2,000
+   * ms; 100–60,000.
+   */
+  durableWaitTimeoutMs?: number;
+  /** Startup warning when 1 ms + 2 × the measured fsync p99 exceeds this. Default 25 ms; 1–10,000. */
+  fsyncBudgetCeilingMs?: number;
+  /** The startup fsync probe (at most 64 samples or 500 ms). Default `'startup'`; `'off'` also turns off the warning. */
+  fsyncProbe?: 'startup' | 'off';
 }
 
 /**
@@ -525,6 +565,17 @@ export interface MCPackHandle {
    * @since v2.0 (Phase 18)
    */
   readonly approvals: ApprovalQueue;
+  /**
+   * One frozen snapshot of this copy's operating numbers (board Q9 (a);
+   * 19-FORMAT-DRAFT §8): decisions, plans, holds, the clock, the journal,
+   * record sizes and hold-event delivery. Counts and timings only: no
+   * tokens, request contents, arguments, identities, pseudonyms or hold IDs.
+   * Sections are `null` when their feature isn't configured. Like
+   * `getAnalytics`, reachable only from host-process code holding the handle.
+   *
+   * @since v2.0 (Phase 19)
+   */
+  metrics(): MCPackMetrics;
 }
 
 /**

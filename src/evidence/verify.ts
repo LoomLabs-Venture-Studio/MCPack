@@ -100,7 +100,9 @@ export type EvidenceChainResult =
 
 /**
  * Verifies a sequence of evidence records, as a sink received them, on their
- * own (ADR-001 §4.4, red team RT-02): `evidenceSeq` contiguous, each
+ * own (ADR-001 §4.4, red team RT-02): each record's §3 shape (every §3.1
+ * field with its type; a caller record's own fields and `ToolRef`; a gate
+ * record's phase field and no caller fields), `evidenceSeq` contiguous, each
  * `evidencePrev` the previous record's `hash`, journal `seq`s increasing, each
  * `hash` recomputed under the setting for its record, every tag matching that
  * setting, and switches one-way (no weaker method, no retired key ID made

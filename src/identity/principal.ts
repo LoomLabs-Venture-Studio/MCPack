@@ -7,11 +7,15 @@
  * the wrong type or size refuses the token (FU-18, the prototype's P-18
  * defects). Every string that enters the principal (subject, hop subject and
  * issuer, tenant label, person value, client ID, allowlisted claim value) is
- * capped at VALUE_BYTES (QA W3-L2). Only own properties are read. The raw token never enters the
+ * capped at VALUE_BYTES (QA W3-L2), and it, or any scope, holding a lone
+ * (unpaired) UTF-16 surrogate refuses the token (19-FIX-identity-surrogates):
+ * these strings go into evidence records, and canonical JSON (RFC 8785) refuses
+ * one. Only own properties are read. The raw token never enters the
  * principal, and no claim value is ever logged.
  *
  * @since v2.0 (Phase 17)
  */
+import { hasLoneSurrogate } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { DelegationHop, Principal, VerifiedToken } from '../contracts.js';
 import { isClaimPersonSource } from './config.js';
@@ -28,9 +32,13 @@ import type { FrozenIssuer, IdentitySnapshot } from './config.js';
  * (RT-19), or a `resource` that disagrees with it; a `sub` that is not a
  * non-empty string of at most 256 UTF-8 bytes; an `act` chain deeper than 8
  * hops or with a malformed hop; a missing or empty tenant claim; a missing
- * person claim, or a PersonResolver that fails or gives no answer; and a hop
+ * person claim, or a PersonResolver that fails or gives no answer; a hop
  * issuer, tenant label, person value, client ID or allowlisted claim value
- * over 256 UTF-8 bytes (QA W3-L2).
+ * over 256 UTF-8 bytes (QA W3-L2); and a lone (unpaired) UTF-16 surrogate in
+ * the subject, a hop subject or issuer, the client ID, a scope, the tenant
+ * label, the person value or an allowlisted claim value. The issuer needs no
+ * check of its own: a trusted issuer URL is printable ASCII and matched
+ * exactly. A valid pair, such as an emoji, is accepted.
  *
  * `budgetKey` is built from issuer, tenant, subject and client ID, and
  * `userKey` from issuer and person value, so a refreshed token keeps both
@@ -71,9 +79,9 @@ export async function mapVerifiedToken(
   if (delegation === null) return null;
 
   const clientId = own(token, 'clientId');
-  if (typeof clientId !== 'string' || !isWithinLimit(clientId)) return null;
+  if (typeof clientId !== 'string' || !isIdentityValue(clientId)) return null;
   const scopes = ownStrings(own(token, 'scopes'));
-  if (scopes === undefined) return null;
+  if (scopes === undefined || scopes.some(hasLoneSurrogate)) return null;
   const expiresAt = own(token, 'expiresAt');
   if (expiresAt !== undefined && !(typeof expiresAt === 'number' && Number.isFinite(expiresAt))) return null;
 
@@ -144,9 +152,14 @@ function isWithinLimit(value: string): boolean {
   return Buffer.byteLength(value, 'utf8') <= VALUE_BYTES;
 }
 
-/** A non-empty string of at most VALUE_BYTES UTF-8 bytes. */
+/** At most VALUE_BYTES UTF-8 bytes, with no lone (unpaired) UTF-16 surrogate. */
+function isIdentityValue(value: string): boolean {
+  return isWithinLimit(value) && !hasLoneSurrogate(value);
+}
+
+/** A non-empty string of at most VALUE_BYTES UTF-8 bytes, with no lone surrogate. */
 function isBoundedName(value: unknown): value is string {
-  return typeof value === 'string' && value !== '' && isWithinLimit(value);
+  return typeof value === 'string' && value !== '' && isIdentityValue(value);
 }
 
 /** One audience string, or a one-element array of one, equal to `expected`. */
@@ -193,9 +206,10 @@ function canonicalTenant(config: FrozenIssuer, claims: object | undefined): stri
 /**
  * The person value (RT-03): the configured person claim, or the
  * PersonResolver's answer. Either must be a non-empty string of at most
- * VALUE_BYTES bytes. A resolver that throws, gives no non-empty string or gives
- * one over the limit refuses the token, with one warning that names no claim
- * value and not the answer (D-17-39 item 4, QA W3-L2).
+ * VALUE_BYTES bytes with no lone surrogate. A resolver that throws, gives no
+ * non-empty string, gives one over the limit or gives one with a lone surrogate
+ * refuses the token, with one warning that names no claim value and not the
+ * answer (D-17-39 item 4, QA W3-L2).
  */
 async function personValue(
   config: FrozenIssuer,
@@ -222,6 +236,10 @@ async function personValue(
     warnResolver(config, source.version, `gave a person key over ${VALUE_BYTES} bytes`);
     return undefined;
   }
+  if (hasLoneSurrogate(answer)) {
+    warnResolver(config, source.version, 'gave a person key with a lone (unpaired) UTF-16 surrogate');
+    return undefined;
+  }
   return answer;
 }
 
@@ -235,8 +253,9 @@ function warnResolver(config: FrozenIssuer, version: string, what: string): void
 
 /**
  * Allowlisted claims with string, number or boolean values, in a frozen object
- * with no prototype. An allowlisted string over VALUE_BYTES refuses the token
- * (undefined): it is never dropped or cut short (QA W3-L2).
+ * with no prototype. An allowlisted string over VALUE_BYTES, or with a lone
+ * surrogate, refuses the token (undefined): it is never dropped, cut short or
+ * repaired (QA W3-L2).
  */
 function allowlistedClaims(
   config: FrozenIssuer,
@@ -245,7 +264,7 @@ function allowlistedClaims(
   const picked: Record<string, string | number | boolean> = Object.create(null);
   for (const name of config.claims) {
     const value = claims === undefined ? undefined : own(claims, name);
-    if (typeof value === 'string' && !isWithinLimit(value)) return undefined;
+    if (typeof value === 'string' && !isIdentityValue(value)) return undefined;
     if (typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
       picked[name] = value;
     }

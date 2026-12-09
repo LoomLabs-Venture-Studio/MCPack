@@ -157,6 +157,34 @@ jobs:
       - name: Latency, gated and ungated (fails past the CI ceilings, 150 ms with a plan, 50 ms without)
         run: npx tsx test/harness/latency-v2.ts --gated --reps 15 --limits ci
 
+  # Phase 19's multi-process journal suites (19-07 on): test/multi-copy/*.multi.ts
+  # through `npm run test:multi` (vitest.multi.config.ts, 60 s per test). Real
+  # processes on the file store: clean restarts and kill -9 at named points
+  # (T-R1 = H-6, T-R2, RA-4, RA-5, RA-12(b)). Outside the coverage job: vitest
+  # doesn't count child processes, and the same logic is covered in process
+  # through injected FileOps (D-19-35). The children run dist/, so it builds
+  # first. Pinned image so runs compare like with like.
+  journal-multi:
+    name: journal-multi (restart and crash, Node 22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build (the child processes run dist/)
+        run: npm run build
+
+      - name: Multi-process journal tests
+        run: npm run test:multi
+
   # MCPack's own SDK: the 2.x packages it declares as peers, at the declared
   # floor (server 2.4.0, client 2.4.0, node 2.1.2) and at the latest 2.x.
   sdk2-compat:

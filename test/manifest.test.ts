@@ -499,12 +499,12 @@ describe('manifest: sealing in enforce mode (SL-1)', () => {
     expect(rolesOnly.policyHash).toBeUndefined();
   });
 
-  it('SL-1: through a public entry point the store guard still answers first, until the journal arrives (19-07)', async () => {
+  it('SL-1: through a public entry point without a journal, the journal requirement answers first (19-07)', async () => {
     await expect(build({ roles: ROLES, allowAll: undefined, keys, rulebook: RULEBOOK } as never)).rejects.toThrow(
-      'MCPack: the in-memory state store is for tests only; enforce mode needs the durable journal (Phase 19).',
+      'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.',
     );
     await expect(build({ roles: ROLES, allowAll: undefined, keys, manifest: sealed(doc({ rulebook: RULEBOOK })) } as never)).rejects.toThrow(
-      'MCPack: the in-memory state store is for tests only',
+      'MCPack: config.journal.dir is required',
     );
   });
 });

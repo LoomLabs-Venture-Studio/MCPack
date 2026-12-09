@@ -20,7 +20,7 @@ import type { LoadedKeyRing } from './keys/provider.js';
 import { callFacts, DEFAULT_EVIDENCE_PROFILE, rawArgs, withEvidenceProfile } from './evidence/profile.js';
 import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
-import { callArgHash, createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
+import { D9_RULES, callArgHash, createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
 import { createPlanStore, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
@@ -39,7 +39,7 @@ import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
-import { buildCallerEvidence, buildClockEvidence, commitDenied, toolRefOf, withRecords } from './state/records.js';
+import { buildCallerEvidence, buildClockEvidence, commitDenied, mapEvidence, toolRefOf, withRecords } from './state/records.js';
 import type { StateStore } from './state/store.js';
 import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
@@ -336,6 +336,10 @@ export interface Gate {
   clockMetrics(): ClockMetrics;
   /** Internal: the gate clock (ADR-001 §4.4; D-18-51), which the hold-event delivery duty reads too. */
   now(): number;
+  /** Internal (19-07): this gate's tool-call decisions, for `metrics().decisions` (§8). */
+  decisionMetrics(): DecisionMetrics;
+  /** Internal (19-07): what the gate counts for `metrics().records` (§8): shortened facts and `record_too_large` refusals. */
+  recordMetrics(): RecordMetrics;
   /**
    * The in-process approval contract (ADR-004 `ApprovalQueue`; 18-11): decide
    * a hold as a verified approver. Never exposed over MCP.
@@ -399,6 +403,40 @@ export interface ClockMetrics {
   readonly sweepsPaused: number;
 }
 
+/**
+ * Tool-call decisions (19-07; 19-FORMAT-DRAFT §8 `decisions`): every call
+ * through the call path, direct or through `call_tool`, counted once by its
+ * outcome. `refusedD9` and `refusedClock` are refusals also counted in
+ * `denied`: the journal couldn't record the call in time or failed (D9), or
+ * the clock alarm refused a plan-gated call.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface DecisionMetrics {
+  readonly allowed: number;
+  readonly denied: number;
+  readonly held: number;
+  readonly refusedD9: number;
+  readonly refusedClock: number;
+}
+
+/**
+ * The gate's part of `metrics().records` (19-07; §8; ADR-001 §4.6): fact
+ * values committed as a `TruncatedFact`, calls refused because their records
+ * wouldn't fit at hold time (stage 8) and at decision time (stage 9, and an
+ * approver's decision).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface RecordMetrics {
+  readonly truncatedFacts: number;
+  readonly recordTooLargeAtHold: number;
+  readonly recordTooLargeAtDecision: number;
+}
+
+/** Rules of a D9 refusal (`src/pipeline/reserve.ts`). */
+const D9_REFUSALS: ReadonlySet<string> = new Set(Object.values(D9_RULES));
+
 /** Default interval of the hold sweep. */
 export const DEFAULT_HOLD_SWEEP_MS = 60_000;
 
@@ -460,7 +498,20 @@ export function createGate(opts: GateOptions): Gate {
   const principalKey = (): LoadedKeyRing => opts.principalKey?.() ?? (fallbackPrincipalRing ??= ephemeralKeyRing());
   // Every evidence record any module writes passes the profile as the store commits it (19-05).
   const profile = opts.evidenceProfile ?? DEFAULT_EVIDENCE_PROFILE;
-  const store = withEvidenceProfile(opts.store ?? createMemoryStateStore(), profile);
+  // Metrics (19-07): the decisions, and what the records committed show (§8).
+  const decisionCounts = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0 };
+  const recordCounts = { truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 };
+  /** Calls in hold admission (stage 8), and the rule of the refusal admission recorded for each. */
+  const admitting = new Map<string, string | undefined>();
+  const observed = mapEvidence(opts.store ?? createMemoryStateStore(), (record) => {
+    if (!('principalKey' in record)) return record;
+    if (record.facts !== null) {
+      for (const value of Object.values(record.facts)) if (typeof value === 'object' && value !== null) recordCounts.truncatedFacts += 1;
+    }
+    if (record.phase === 'denied' && admitting.has(record.decisionId)) admitting.set(record.decisionId, record.rulesFired[0]);
+    return record;
+  });
+  const store = withEvidenceProfile(observed, profile);
   const clock = gateClockOf(store);
   const policy = opts.policyHash ?? NO_RULEBOOK_POLICY_HASH;
   const ruleOf = (tool: string) => (rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined);
@@ -675,6 +726,30 @@ export function createGate(opts: GateOptions): Gate {
     return result;
   };
 
+  /** Stage 8 with the hold admission watched: a refusal it records is a denial, not a hold (metrics). */
+  const withAdmissionWatch = (hooks: PipelineHooks): PipelineHooks => {
+    const admit = hooks.admitHold;
+    if (admit === undefined) return hooks;
+    return {
+      ...hooks,
+      admitHold: async (call, decision) => {
+        admitting.set(call.decisionId, undefined);
+        try {
+          return await admit(call, decision);
+        } finally {
+          const refused = admitting.get(call.decisionId);
+          admitting.delete(call.decisionId);
+          if (refused !== undefined) {
+            decisionCounts.denied += 1;
+            if (refused === 'record_too_large') recordCounts.recordTooLargeAtHold += 1;
+          } else {
+            decisionCounts.held += 1;
+          }
+        }
+      },
+    };
+  };
+
   // One person's turns (D-18-46), shared by the pipeline and the run on approval (18-11).
   const queue = createReservationQueue();
   const pipeline = createPipeline({
@@ -689,7 +764,7 @@ export function createGate(opts: GateOptions): Gate {
     plans: opts.plans ?? planStore,
     queue,
     // Reservations (18-09), holds and the check-back (18-10) are on by default; a test may replace any hook.
-    hooks: { ...quotas.hooks, ...holdHooks, ...opts.hooks },
+    hooks: withAdmissionWatch({ ...quotas.hooks, ...holdHooks, ...opts.hooks }),
     dispatch: (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
       // An operation MCPack named carries its idempotency key on every attempt
       // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
@@ -756,6 +831,16 @@ export function createGate(opts: GateOptions): Gate {
     clockRefuses,
   });
 
+  // An approver's decision refused because the run's records wouldn't fit: `record_too_large` at decision time (§8).
+  const countedApprovals: ApprovalQueue = Object.freeze({
+    ...approvals,
+    decide: async (...args: Parameters<ApprovalQueue['decide']>) => {
+      const response = await approvals.decide(...args);
+      if (!response.ok && response.reason === 'record_too_large') recordCounts.recordTooLargeAtDecision += 1;
+      return response;
+    },
+  });
+
   /**
    * The single call path for a direct call and for `call_tool`'s inner call:
    * stage 1's identity check, the name snapshot, then the pipeline.
@@ -778,9 +863,13 @@ export function createGate(opts: GateOptions): Gate {
     const caller = isUsablePrincipal(principal) ? principal : undefined;
     const role = caller === undefined ? undefined : roleFor(caller);
     // No usable principal: no caller to record (stage 1).
-    if (caller === undefined) return deny(name, role);
+    if (caller === undefined) {
+      decisionCounts.denied += 1;
+      return deny(name, role);
+    }
     const decisionId = newDecisionId();
     if (RESERVED.has(name) || !toolNames.has(name)) {
+      decisionCounts.denied += 1;
       await recordDenied({ principal: caller, role, decisionId, tool: name, known: false, rulesFired: ['role.unknown_tool'] });
       return deny(name, role);
     }
@@ -795,8 +884,13 @@ export function createGate(opts: GateOptions): Gate {
       // Without MCPack's key, the pipeline uses the fresh decision ID.
       ...(operationId === undefined ? {} : { operationId }),
     });
-    // Every refusal's record, before it is answered (stage 8 writes its own).
+    // Every refusal's record, before it is answered (stage 8 writes its own and is counted there).
+    if (outcome.outcome === 'allow') decisionCounts.allowed += 1;
     if (outcome.outcome === 'deny') {
+      decisionCounts.denied += 1;
+      if (outcome.rulesFired.some((rule) => D9_REFUSALS.has(rule))) decisionCounts.refusedD9 += 1;
+      if (outcome.rulesFired.includes('clock.unavailable')) decisionCounts.refusedClock += 1;
+      if (outcome.stage === 9 && outcome.rulesFired.includes('record_too_large')) recordCounts.recordTooLargeAtDecision += 1;
       await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call });
     }
     if (outcome.stage === 2) return deny(name, role);
@@ -837,6 +931,7 @@ export function createGate(opts: GateOptions): Gate {
     if (name === 'call_tool') {
       const inner = parseCallToolArguments(args);
       if (inner === undefined) {
+        decisionCounts.denied += 1;
         if (isUsablePrincipal(principal)) {
           await recordDenied({
             principal, role: roleFor(principal), decisionId: newDecisionId(), tool: 'call_tool', known: true, rulesFired: ['call_tool.shape'],
@@ -914,7 +1009,9 @@ export function createGate(opts: GateOptions): Gate {
       return Object.freeze({ ...clockState });
     },
     now,
-    approvals,
+    decisionMetrics: () => Object.freeze({ ...decisionCounts }),
+    recordMetrics: () => Object.freeze({ ...recordCounts }),
+    approvals: countedApprovals,
     runsIdle: () => runner.idle(),
     scanRefused: async (principal, reason) => {
       if (!isUsablePrincipal(principal)) return;

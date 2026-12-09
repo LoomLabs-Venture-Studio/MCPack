@@ -18,6 +18,7 @@ import {
   bodyDigestOf,
   CARRIED_KEY,
   digestOf,
+  evidenceTagMismatch,
   evidenceTags,
   hashInput,
   JournalChain,
@@ -33,6 +34,7 @@ import {
 } from '../src/journal/chain.js';
 import {
   canonicalJson,
+  checkRecordShape,
   decodeHeader,
   decodePayload,
   decodeRecord,
@@ -42,6 +44,7 @@ import {
   hasDuplicateKey,
   HEADER_BYTES,
   isHashSetting,
+  isPolicyHash,
   JournalLimitError,
   MAX_FRAME_BYTES,
   MAX_PAYLOAD_BYTES,
@@ -55,8 +58,9 @@ import {
   type StateRecord,
 } from '../src/journal/format.js';
 import { policyHash } from '../src/rulebook/validate.js';
-import { buildCallerEvidence, buildClockEvidence, buildGateEvidence, type CallerEvidenceInput } from '../src/state/records.js';
-import { CALLER_PHASES, GATE_PHASES, type EvidenceRecord, type HashSetting } from '../src/state/store.js';
+import { ephemeralKeyRing } from '../src/keys/provider.js';
+import { buildCallerEvidence, buildClockEvidence, buildGateEvidence, toolRefOf, type CallerEvidenceInput } from '../src/state/records.js';
+import { CALLER_PHASES, GATE_PHASES, type ApprovalEvidence, type EvidenceRecord, type HashSetting } from '../src/state/store.js';
 import {
   append,
   callRecord,
@@ -262,7 +266,8 @@ describe('JR-1: every record kind round-trips; each limit is refused at its edge
       expect(problem(canonicalJson({ ...writer, ...bad }))).toBe('shape: a writer record has an invalid field');
     }
     expect(problem(canonicalJson({ ...writer, extra: 1 }))).toMatch(/a writer record has other keys/);
-    const ev = { v: 0, seq: 1, phase: 'gap', prev: z, evidenceSeq: 1, evidencePrev: z, hash: z };
+    expect(problem(canonicalJson({ ...writer, writer: 0 }))).toBe('shape: a writer record names writer 0, which is reserved for offline operator tools');
+    const ev = { v: 0, seq: 1, ts: T0, phase: 'gap', decisionId: 'gap_1', policyHash: POLICY_HASH, cause: 'torn_tail', prev: z, evidenceSeq: 1, evidencePrev: z, hash: z };
     const envelope = (record: unknown, more: object = {}) => canonicalJson({ v: 0, kind: 'evidence', record, ...more });
     expect(problem(envelope(ev))).toBe('ok');
     expect(problem(envelope(ev, { seq: 1 }))).toMatch(/an evidence envelope has other keys/);
@@ -514,8 +519,11 @@ describe('JR-4: the method for each seq is computed from the checkpoint history'
   it('JR-4: an unknown method is rejected, in a tag and in nextHash', () => {
     const b = new JournalBuilder();
     b.add([firstCheckpoint()]);
-    expect(() => b.add([callRecord(SETTING, 'd', { extra: { argHash: `hmac-sha1:c1:${'a'.repeat(40)}` } })])).toThrow(/\(argHash\)/);
-    expect(() => b.add([callRecord(SETTING, 'd', { extra: { policyHash: `md5:${'a'.repeat(32)}` } })])).toThrow(/\(policyHash\)/);
+    // In a required field, an unknown method is a shape problem; in a field only the tag check reads, a tag problem.
+    expect(() => b.add([callRecord(SETTING, 'd', { extra: { argHash: `hmac-sha1:c1:${'a'.repeat(40)}` } })])).toThrow(/its caller record has an invalid argHash; it must be a keyed digest, or null/);
+    const approval = { approverKey: keyedTag('sha384', 'p1'), statementDigest: digestTag('sha384'), actionDigest: `sha1:${'a'.repeat(40)}` };
+    expect(() => b.add([callRecord(SETTING, 'd', { extra: { approval } })])).toThrow(/\(approval\.actionDigest\)/);
+    expect(() => b.add([callRecord(SETTING, 'd', { extra: { policyHash: `md5:${'a'.repeat(32)}` } })])).toThrow(/has an invalid policyHash; §7 fixes it as sha384:/);
     expect(() => b.add([switchCheckpoint({ ...SETTING, alg: 'sha3' as never })])).toThrow(/invalid nextHash \(unknown method or key ID\)/);
     expect(parseDigest(`sha1:${'a'.repeat(40)}`)).toBeNull();
     expect(parseKeyedDigest(`hmac-md5:k:${'a'.repeat(32)}`)).toBeNull();
@@ -641,10 +649,13 @@ describe('JR-4: the method for each seq is computed from the checkpoint history'
     const b = new JournalBuilder();
     b.add([firstCheckpoint(S512), callRecord(S512, 'dec_1')]);
     expect(evidenceOf((b.batches[0] as BuiltBatch).records[1] as JournalRecord)['policyHash']).toBe(POLICY_HASH);
-    // Any other form is refused: another method, Phase 18's base64url, upper case.
+    // Any other form is refused by the shape check: another method, Phase 18's base64url, upper case.
     for (const policyHash of [digestTag('sha512'), `sha384:${'S0'.repeat(32)}`, `sha384:${'AB'.repeat(48)}`, 7]) {
-      expect(() => b.add([callRecord(S512, 'dec_p', { extra: { policyHash } })])).toThrow('(policyHash)');
+      expect(() => b.add([callRecord(S512, 'dec_p', { extra: { policyHash } })])).toThrow('(its evidence record has an invalid policyHash; §7 fixes it as sha384: and 96 lowercase hex digits)');
     }
+    // The tag check requires it too, on its own (a record that skipped the shape check).
+    expect(evidenceTagMismatch({ principalKey: keyedTag('sha384', 'p1') }, SETTING)).toBe('policyHash');
+    expect(evidenceTagMismatch({ policyHash: POLICY_HASH, principalKey: keyedTag('sha384', 'p1') }, SETTING)).toBeNull();
     const tags = evidenceTags({
       principalKey: 'p', argHash: null, tool: 't', toolBytes: 300, facts: { a: 1, b: { truncated: true, hash: 'f' }, c: null },
       approval: { approverKey: 'a', statementDigest: 's', actionDigest: 'x' },
@@ -658,7 +669,7 @@ describe('JR-4: the method for each seq is computed from the checkpoint history'
     c.add([firstCheckpoint()]);
     expect(() => c.add([callRecord(SETTING, 'dec_ok', { extra: ok })])).not.toThrow();
     for (const [extra, field] of [
-      [{ toolBytes: 300 }, 'tool'],
+      [{ tool: keyedTag('sha384', 'c2'), toolBytes: 300 }, 'tool'], // a hashed name under another content key
       [{ facts: { b: { truncated: true, hash: keyedTag('sha384', 'c2'), bytes: 9 } } }, 'facts'],
       [{ approval: { ...ok.approval, approverKey: keyedTag('sha384', 'c1') } }, 'approval.approverKey'],
       [{ approval: { ...ok.approval, actionDigest: digestTag('sha256') } }, 'approval.actionDigest'],
@@ -990,8 +1001,8 @@ describe('verifyEvidenceChain: a sink verifies its own records', () => {
     const { all } = sinkRecords();
     const v = (records: unknown[], setting = S256) => verifyEvidenceChain(records, { setting });
     const first = all[0] as Record<string, unknown>;
-    const asCall = { ...first, phase: 'authorized' };
-    expect(v([{ ...asCall, hash: recordHash({ v: 0, kind: 'evidence', record: asCall } as unknown as JournalRecord, 'sha256') }])).toMatchObject({ problem: 'checkpoint', message: "evidence record 1 (input 0) is evidenceSeq 1 but not the deployment's first checkpoint." });
+    const asGap = { ...first, phase: 'gap', cause: 'torn_tail' };
+    expect(v([{ ...asGap, hash: recordHash({ v: 0, kind: 'evidence', record: asGap } as unknown as JournalRecord, 'sha256') }])).toMatchObject({ problem: 'checkpoint', message: "evidence record 1 (input 0) is evidenceSeq 1 but not the deployment's first checkpoint." });
     // A restatement mid-stream must restate the setting in force.
     const b = new JournalBuilder();
     b.add([firstCheckpoint(SETTING)]);
@@ -1023,5 +1034,301 @@ describe('verifyEvidenceChain: a sink verifies its own records', () => {
     expect(() => verifyEvidenceChain([], undefined as never)).toThrow(TypeError);
     expect(() => verifyEvidenceChain([], { setting: SETTING, after: { evidenceSeq: 0, hash: digestTag('sha384') } })).toThrow(/after must be/);
     expect(() => verifyEvidenceChain([], { setting: SETTING, after: { evidenceSeq: 1, hash: 'x' as Digest } })).toThrow(/after must be/);
+  });
+});
+
+// ── §3 evidence shape (fix: evidence records must carry §3.1's fields) ──────
+
+describe('§3 evidence shape: every common field required; caller and gate fields by phase', () => {
+  const D = digestTag('sha384', '9e');
+  /** A valid caller record body (no chain fields), as 19-05's builder makes one. */
+  const CALLER: Record<string, unknown> = {
+    v: 0, ts: T0, phase: 'authorized', decisionId: 'dec_s', policyHash: POLICY_HASH,
+    principalKey: keyedTag('sha384', 'p1', 'c3'), role: 'support-agent', tool: 'refund_payment',
+    argHash: keyedTag('sha384', 'c1', 'a1'), outcome: 'allow', rulesFired: [], planId: null, holdId: null, facts: { amount: 1 },
+  };
+  /** Valid gate record bodies, one per phase. */
+  const GATES: Record<string, Record<string, unknown>> = {
+    checkpoint: { v: 0, ts: T0, phase: 'checkpoint', decisionId: 'cp_s', policyHash: POLICY_HASH, reason: 'switch', nextHash: SETTING },
+    gap: { v: 0, ts: T0, phase: 'gap', decisionId: 'gap_s', policyHash: POLICY_HASH, cause: 'torn_tail' },
+    alarm_gap: { v: 0, ts: T0, phase: 'alarm_gap', decisionId: 'gap_a', policyHash: POLICY_HASH, unverifiable: { fromSeq: 3, throughSeq: 9 } },
+    clock: { v: 0, ts: T0, phase: 'clock', decisionId: 'clk_s', policyHash: POLICY_HASH, clock: { event: 'raised', wall: T0, highWater: T0 + 9000, stepMs: 9000 } },
+  };
+  const GAP = GATES['gap'] as Record<string, unknown>;
+
+  /** The shape check's verdict on `body` with valid chain fields added: 'ok', or its detail. */
+  const shapeOf = (body: Record<string, unknown>): string => {
+    const r = checkRecordShape({ v: 0, kind: 'evidence', record: { ...body, seq: 2, prev: D, evidenceSeq: 2, evidencePrev: D, hash: D } });
+    return r.ok ? 'ok' : r.detail;
+  };
+
+  /**
+   * `body` with `change` is refused everywhere, with `detail`: by the shape check, by the writer (a writer bug), by the
+   * reader when forged onto the disk with valid links and hash (damage at its seq), and by a sink's verifier.
+   */
+  const refusedEverywhere = (body: Record<string, unknown>, change: Record<string, unknown>, detail: string): void => {
+    const record = { ...body, ...change };
+    expect(shapeOf(record)).toBe(detail);
+    const w = new JournalBuilder();
+    w.add([firstCheckpoint()]);
+    expect(() => w.add([{ kind: 'evidence', record } as unknown as UnchainedRecord])).toThrow(`has an invalid record at seq 2 (${detail})`);
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint()]);
+    b.forge(record);
+    expect(verifyBytes(b.bytes()).problem).toEqual({ kind: 'shape', seq: 2, detail: `has an invalid record at seq 2 (${detail})` });
+    const sink = b.batches.flatMap((x) => x.records).map(evidenceOf);
+    expect(verifyEvidenceChain(sink, { setting: SETTING })).toMatchObject({ ok: false, index: 1, problem: 'shape', message: `record 1: ${detail}.` });
+  };
+
+  it('the valid bodies pass, for every phase', () => {
+    for (const phase of CALLER_PHASES) expect(shapeOf({ ...CALLER, phase })).toBe('ok');
+    for (const body of Object.values(GATES)) expect(shapeOf(body)).toBe('ok');
+    expect(isPolicyHash(POLICY_HASH)).toBe(true);
+    expect(isPolicyHash(policyHash(null))).toBe(true);
+  });
+
+  it('§3.1: a record missing ts, decisionId, policyHash, phase or v, or with one of the wrong type, is refused with its reason', () => {
+    const invalid = (field: string, rule: string) => `its evidence record has an invalid ${field}; ${rule}`;
+    const cases: [string, unknown[], string][] = [
+      ['ts', [undefined], 'its evidence record has no ts'],
+      ['ts', [-1, 1.5, 2 ** 53, `${T0}`, null, true], invalid('ts', 'it must be whole ms since the epoch')],
+      ['decisionId', [undefined], 'its evidence record has no decisionId'],
+      ['decisionId', ['', 7, null, ['dec_1']], invalid('decisionId', 'it must be a non-empty string')],
+      ['policyHash', [undefined], 'its evidence record has no policyHash'],
+      [
+        'policyHash',
+        [null, 7, digestTag('sha512'), digestTag('sha256'), `sha384:${'AB'.repeat(48)}`, `sha384:${'S0'.repeat(32)}`, `sha384:${'4b'.repeat(47)}`, keyedTag('sha384', 'c1')],
+        invalid('policyHash', '§7 fixes it as sha384: and 96 lowercase hex digits'),
+      ],
+      ['phase', [undefined, 'other', 7, null], 'its evidence record has an unknown phase'],
+      ['v', [undefined, 1, '0', null], 'its evidence record has an unknown v'],
+    ];
+    for (const body of [CALLER, GAP]) {
+      for (const [field, values, detail] of cases) {
+        for (const value of values) refusedEverywhere(body, { [field]: value }, detail);
+      }
+    }
+    // Every phase needs them, the deployment's first checkpoint included.
+    for (const phase of CALLER_PHASES) expect(shapeOf({ ...CALLER, phase, policyHash: undefined })).toBe('its evidence record has no policyHash');
+    for (const body of Object.values(GATES)) expect(shapeOf({ ...body, ts: undefined })).toBe('its evidence record has no ts');
+    const z = zeroDigest('sha384');
+    const { policyHash: _p, ...noPolicy } = evidenceOf(new JournalBuilder().add([firstCheckpoint()]).records[0] as JournalRecord);
+    const bytes = encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [encodeRecord(rehash({ v: 0, kind: 'evidence', record: { ...noPolicy, prev: z, evidencePrev: z } } as unknown as JournalRecord, 'sha384'))] });
+    expect(verifyBytes(bytes).problem).toEqual({ kind: 'shape', seq: 1, detail: 'has an invalid record at seq 1 (its evidence record has no policyHash)' });
+  });
+
+  it('§3.2: a caller record needs principalKey, role, argHash, outcome, rulesFired, planId, holdId and facts, with their types', () => {
+    const invalid = (field: string, rule: string) => `its caller record has an invalid ${field}; ${rule}`;
+    const cases: [string, unknown[], string][] = [
+      ['principalKey', [undefined], 'its caller record has no principalKey'],
+      ['principalKey', [null, 7, 'p1', digestTag('sha384'), `hmac-sha384:p1:${'c3'.repeat(47)}`, `hmac-md5:p1:${'c3'.repeat(16)}`], invalid('principalKey', 'it must be a keyed digest, hmac-<alg>:<key ID>:<hex>')],
+      ['role', [undefined], 'its caller record has no role'],
+      ['role', [7, ['admin'], 'r'.repeat(65), 'é'.repeat(33)], invalid('role', 'it must be a string of at most 64 bytes, or null')],
+      ['outcome', [undefined], 'its caller record has no outcome'],
+      ['outcome', [null, 'maybe', 'ALLOW', 1], invalid('outcome', 'it must be allow, deny or hold')],
+      ['rulesFired', [undefined], 'its caller record has no rulesFired'],
+      ['argHash', [undefined], 'its caller record has no argHash'],
+      ['argHash', [7, 'a1', digestTag('sha384'), `hmac-sha384:c1:${'a1'.repeat(47)}`, {}], invalid('argHash', 'it must be a keyed digest, or null')],
+      ['rulesFired', [undefined], 'its caller record has no rulesFired'],
+      [
+        'rulesFired',
+        [null, 'r1', [1], ['r1', null], Array.from({ length: 17 }, (_, i) => `r${i}`), ['r'.repeat(65)], ['r1', 'é'.repeat(33)]],
+        invalid('rulesFired', 'it must be a list of at most 16 rule IDs of at most 64 bytes'),
+      ],
+      ['planId', [undefined], 'its caller record has no planId'],
+      ['planId', [7, ['pln_1'], {}, false], invalid('planId', 'it must be a string, or null')],
+      ['holdId', [undefined], 'its caller record has no holdId'],
+      ['holdId', [7, ['hold_1'], {}, true], invalid('holdId', 'it must be a string, or null')],
+      ['facts', [undefined], 'its caller record has no facts'],
+      ['facts', [7, 'amount', [], [{ amount: 1 }], false], invalid('facts', 'it must be an object, or null')],
+    ];
+    for (const [field, values, detail] of cases) {
+      for (const value of values) refusedEverywhere(CALLER, { [field]: value }, detail);
+    }
+    for (const phase of CALLER_PHASES) {
+      for (const field of ['principalKey', 'role', 'argHash', 'outcome', 'rulesFired', 'planId', 'holdId', 'facts', 'tool']) {
+        expect(shapeOf({ ...CALLER, phase, [field]: undefined })).toBe(`its caller record has no ${field}`);
+      }
+    }
+    // The edges the builder allows pass.
+    for (const change of [
+      { role: null }, { role: '' }, { role: 'r'.repeat(64) }, { role: 'é'.repeat(32) },
+      { outcome: 'deny' }, { outcome: 'hold' }, { rulesFired: Array.from({ length: 16 }, (_, i) => `r${i}`) },
+      // A rule ID of exactly 64 bytes, as the rulebook (readId) and a risk engine (idOk) allow.
+      { rulesFired: ['r'.repeat(64), 'é'.repeat(32)] },
+      { argHash: null }, { planId: 'pln_1' }, { holdId: 'hold_1' }, { planId: '' }, { facts: null }, { facts: {} },
+    ]) {
+      expect(shapeOf({ ...CALLER, ...change })).toBe('ok');
+    }
+  });
+
+  it("§3.2: the ToolRef rules: a name of at most 128 bytes, a hashed name with toolBytes, null only on a denied record", () => {
+    const hashed = "its caller record has a hashed tool that isn't a keyed digest with its byte length in toolBytes";
+    refusedEverywhere(CALLER, { tool: undefined }, 'its caller record has no tool');
+    for (const tool of ['x'.repeat(129), 'é'.repeat(65)]) {
+      refusedEverywhere(CALLER, { tool }, 'its caller record names a tool of more than 128 bytes in clear; a longer name is hashed, with toolBytes');
+    }
+    for (const tool of [7, {}, ['refund_payment'], true]) {
+      refusedEverywhere(CALLER, { tool }, 'its caller record has an invalid tool; it must be a name, a keyed digest with toolBytes, or null on a denied record');
+    }
+    for (const phase of CALLER_PHASES.filter((p) => p !== 'denied')) {
+      expect(shapeOf({ ...CALLER, phase, tool: null })).toBe('its caller record has tool null, which only a denied record may have');
+    }
+    refusedEverywhere(CALLER, { tool: null }, 'its caller record has tool null, which only a denied record may have');
+    for (const change of [
+      { toolBytes: 300 }, // a clear name with toolBytes
+      { tool: null, toolBytes: 0, phase: 'denied' },
+      { tool: keyedTag('sha384', 'c1'), toolBytes: -1 },
+      { tool: keyedTag('sha384', 'c1'), toolBytes: 1.5 },
+      { tool: keyedTag('sha384', 'c1'), toolBytes: '300' },
+      { tool: keyedTag('sha384', 'c1'), toolBytes: null },
+      { tool: digestTag('sha384'), toolBytes: 300 },
+    ]) {
+      refusedEverywhere(CALLER, change, hashed);
+    }
+    // Accepted: the empty name (an approval on an unknown hold), exactly 128 bytes, a name that only looks like a digest,
+    // a hashed name of any length, and null on a denied record (a raw-scan refusal).
+    for (const change of [
+      { tool: '' }, { tool: 'x'.repeat(128) }, { tool: 'é'.repeat(64) }, { tool: keyedTag('sha384', 'c1') },
+      { tool: keyedTag('sha384', 'c1'), toolBytes: 0 }, { tool: keyedTag('sha384', 'c1'), toolBytes: Number.MAX_SAFE_INTEGER },
+      { tool: null, phase: 'denied' },
+    ]) {
+      expect(shapeOf({ ...CALLER, ...change })).toBe('ok');
+    }
+  });
+
+  it('§3.4: a gate record carrying a caller field is refused, whatever its phase; each phase needs its own field', () => {
+    const callerFields: Record<string, unknown[]> = {
+      principalKey: [keyedTag('sha384', 'p1')], role: ['support-agent', null], tool: ['refund_payment', null, ''], toolBytes: [300],
+      argHash: [keyedTag('sha384', 'c1'), null], args: [{ amount: 1 }, null], outcome: ['allow'], rulesFired: [[], ['r1']],
+    };
+    for (const body of Object.values(GATES)) {
+      for (const [field, values] of Object.entries(callerFields)) {
+        for (const value of values) {
+          expect(shapeOf({ ...body, [field]: value })).toBe(`its gate record carries the caller field ${field}; gate records name no caller (§3.4)`);
+        }
+      }
+    }
+    // Phase 18's clock record carried placeholders for them; read back, the reader refuses one.
+    refusedEverywhere(GATES['clock'] as Record<string, unknown>, { principalKey: keyedTag('sha384', 'p1'), tool: '', outcome: 'allow', rulesFired: [] }, 'its gate record carries the caller field principalKey; gate records name no caller (§3.4)');
+    refusedEverywhere(GAP, { role: null }, 'its gate record carries the caller field role; gate records name no caller (§3.4)');
+    // Each phase's own field.
+    for (const cause of [undefined, 'other', null]) refusedEverywhere(GAP, { cause }, 'its gap record has a missing or unknown cause');
+    for (const cause of ['torn_tail', 'accepted_truncation', 'unrecorded']) expect(shapeOf({ ...GAP, cause })).toBe('ok');
+    const alarm = GATES['alarm_gap'] as Record<string, unknown>;
+    for (const unverifiable of [undefined, null, [], { fromSeq: 0, throughSeq: 9 }, { fromSeq: 3 }, { fromSeq: 3, throughSeq: '9' }]) {
+      expect(shapeOf({ ...alarm, unverifiable })).toBe('its alarm_gap record has a missing or invalid unverifiable range');
+    }
+    const clock = GATES['clock'] as Record<string, unknown>;
+    for (const value of [undefined, null, 'raised', {}, { event: 'other' }]) {
+      expect(shapeOf({ ...clock, clock: value })).toBe('its clock record has a missing or invalid clock event');
+    }
+    for (const event of ['raised', 'cleared', 'reset']) expect(shapeOf({ ...clock, clock: { event, wall: T0, highWater: T0, stepMs: 0 } })).toBe('ok');
+    const checkpoint = GATES['checkpoint'] as Record<string, unknown>;
+    expect(shapeOf({ ...checkpoint, reason: undefined })).toBe('its checkpoint has an unknown reason');
+    expect(shapeOf({ ...checkpoint, nextHash: undefined })).toBe('its checkpoint has an invalid nextHash (unknown method or key ID)');
+  });
+
+  it("every record 19-05's builders make passes: chained, read back, and verified as a sink would", () => {
+    const content = ephemeralKeyRing();
+    const setting: HashSetting = { alg: 'sha384', contentKeyId: content.active.id, principalKeyId: 'p1' };
+    const policy = policyHash(null);
+    const approval: ApprovalEvidence = {
+      decision: 'approve', approverKey: keyedTag('sha384', 'p1', 'ab'), approverRole: 'finance-lead', approverKind: 'verified',
+      selfApproval: false, statementDigest: digestTag('sha384', '5d'), actionDigest: digestTag('sha384', 'ad'), attestation: 'c2lnbmVk',
+    };
+    const base: CallerEvidenceInput = {
+      ts: T0, phase: 'authorized', decisionId: 'dec_b', policyHash: policy, principalKey: keyedTag('sha384', 'p1', 'c3'),
+      role: 'support-agent', tool: 'refund_payment', argHash: keyedTag('sha384', content.active.id, 'a1'), outcome: 'allow',
+      rulesFired: [], planId: null, holdId: null, facts: { amount: 4200 },
+    };
+    const caller = (extra: Record<string, unknown>): EvidenceRecord => buildCallerEvidence({ ...base, ...extra } as CallerEvidenceInput);
+    const callers: EvidenceRecord[] = CALLER_PHASES.flatMap((phase) => [
+      caller({ phase, decisionId: `dec_${phase}` }),
+      caller({ phase, decisionId: `dec_${phase}_long`, ...toolRefOf(content, 't'.repeat(129)) }), // an over-long name, hashed
+      caller({ phase, decisionId: `dec_${phase}_unknown`, ...toolRefOf(content, 'unknown_tool', false) }), // an unknown name, hashed
+      caller({ phase, decisionId: `dec_${phase}_minimal`, role: null, argHash: null, facts: null }), // the minimal profile
+    ]);
+    const special: EvidenceRecord[] = [
+      // A raw-scan refusal: no tool, no arguments (gate.ts scanRefused).
+      caller({ phase: 'denied', decisionId: 'dec_scan', outcome: 'deny', tool: null, argHash: null, facts: null, role: null, rulesFired: ['raw_scan.duplicate_key'] }),
+      // An approval or dead-letter attempt on an unknown hold: tool '' (CTO-accepted convention).
+      caller({ phase: 'approval', decisionId: 'dec_unknown_hold', tool: '', role: null, outcome: 'deny', approval }),
+      caller({ phase: 'dead_letter', decisionId: 'dec_dl', holdId: 'hold_1', approval: { ...approval, decision: 'settle_done', executionId: 'ex_1', resultRef: 'txn:1' } }),
+      // Every optional field: the raw profile's args, delegation, scores, engine, upstream (wrap mode), an approval.
+      caller({
+        phase: 'authorized', decisionId: 'dec_full', args: { amount: 4200, memo: 'é€😀' }, delegation: ['["https://idp.example","agent-7"]'],
+        scores: { 'risk.amount': 0.42 }, engine: { name: 'rules', version: '1.0.0' }, upstream: 'wrap', planId: 'pln_1', holdId: 'hold_1', approval,
+        facts: { amount: 4200, memo: { truncated: true, hash: keyedTag('sha384', content.active.id, 'b2'), bytes: 2048 } },
+      }),
+      // The builder's limits: a 64-byte role, a 128-byte name, 17 rules kept as 16, a hashed empty name.
+      caller({ decisionId: 'dec_limits', role: 'r'.repeat(64), tool: 't'.repeat(128), rulesFired: Array.from({ length: 17 }, (_, i) => `rule.${i}`) }),
+      caller({ decisionId: 'dec_empty', ...toolRefOf(content, '', false) }),
+    ];
+    const gates: EvidenceRecord[] = [
+      buildGateEvidence({ ts: T0, phase: 'checkpoint', decisionId: 'cp_switch', policyHash: policy, reason: 'switch', nextHash: setting }),
+      buildGateEvidence({ ts: T0, phase: 'gap', decisionId: 'gap_t', policyHash: policy, cause: 'torn_tail', lastGoodSeq: 4, discardedBytes: 10, quarantineFile: 'quarantine/torn-5-1.bin' }),
+      buildGateEvidence({ ts: T0, phase: 'gap', decisionId: 'gap_a', policyHash: policy, cause: 'accepted_truncation', discarded: { fromSeq: 5, throughSeq: 9 }, quarantineFile: 'quarantine/accepted-4-1.bin' }),
+      buildGateEvidence({ ts: T0, phase: 'gap', decisionId: 'gap_u', policyHash: policy, cause: 'unrecorded', gapCount: 3 }),
+      buildGateEvidence({ ts: T0, phase: 'alarm_gap', decisionId: 'gap_k', policyHash: policy, unverifiable: { fromSeq: 2, throughSeq: 8 } }),
+      buildClockEvidence({ clock: { event: 'raised', wall: T0, highWater: T0 + 9000, stepMs: 9000 }, policyHash: policy }),
+      buildClockEvidence({ clock: { event: 'cleared', wall: T0 + 9000, highWater: T0 + 9000, stepMs: 0 }, policyHash: policy }),
+      buildClockEvidence({ clock: { event: 'reset', wall: T0, highWater: T0 + 60_000, stepMs: 60_000, expiredAtReset: 2 }, policyHash: policy }),
+    ];
+    const built = [...callers, ...special, ...gates];
+    expect(callers).toHaveLength(36);
+    for (const record of built) expect(shapeOf(record as unknown as Record<string, unknown>)).toBe('ok');
+    // Chained by the production writer path after the first checkpoint, read back and verified.
+    const first = buildGateEvidence({ ts: T0, phase: 'checkpoint', decisionId: 'cp_first', policyHash: policy, reason: 'first', nextHash: setting });
+    const b = new JournalBuilder();
+    b.add([{ kind: 'evidence', record: first } as UnchainedRecord]);
+    b.add(built.map((record) => ({ kind: 'evidence', record }) as UnchainedRecord));
+    const { problem, chain } = verifyBytes(b.bytes());
+    expect(problem).toBeNull();
+    expect(chain.evidenceSeq).toBe(built.length + 1);
+    const sink = b.batches.flatMap((x) => x.records).map(evidenceOf);
+    expect(verifyEvidenceChain(sink, { setting })).toMatchObject({ ok: true, records: built.length + 1 });
+    // A compaction snapshot's restatement passes too.
+    const restated = buildGateEvidence({ ts: T0, phase: 'checkpoint', decisionId: 'cp_restate', policyHash: policy, reason: 'restatement', nextHash: setting });
+    const snap = new JournalBuilder();
+    snap.add([{ kind: 'evidence', record: restated } as UnchainedRecord], { start: { seq: 100, prev: digestTag('sha384'), evidenceSeq: 40, evidencePrev: digestTag('sha384', 'ee') } });
+    expect(verifyBytes(snap.bytes()).problem).toBeNull();
+  });
+});
+
+// ── Writer 0 (reserved for offline operator tools) ───────────────────────────
+
+describe('writer 0: offline operator tools write batches with no writer record', () => {
+  it("a batch from writer 0 with no writer record verifies, and leaves maxWriter at the copies' highest", () => {
+    const b = smallJournal(2); // writer 1, with its writer record
+    b.add([gateRecord('gap', { cause: 'accepted_truncation', discarded: { fromSeq: 12, throughSeq: 19 }, quarantineFile: 'quarantine/accepted-11-1.bin' })], { writer: 0 });
+    b.add([gateRecord('clock', { clock: { event: 'reset', wall: T0, highWater: b.time, stepMs: b.time - T0, expiredAtReset: 0 } }, T0)], { writer: 0, time: T0 });
+    b.add([callRecord(SETTING, 'dec_after')], { time: T0 + 1 }); // the copy carries on after the reset
+    const records = b.batches.flatMap((x) => x.records);
+    expect(records.filter((r) => r.kind === 'writer').map((r) => (r as Extract<JournalRecord, { kind: 'writer' }>).writer)).toEqual([1]);
+    expect(b.batches.map((x) => x.writer)).toEqual([1, 1, 1, 0, 0, 1]);
+    const { problem, chain } = verifyBytes(b.bytes());
+    expect(problem).toBeNull();
+    expect(chain.maxWriter).toBe(1);
+    // A journal whose batches after the first are all writer 0 verifies too.
+    const offline = new JournalBuilder();
+    offline.add([firstCheckpoint(), writerRecord(1)]);
+    offline.add([gateRecord('gap', { cause: 'torn_tail', lastGoodSeq: 2, discardedBytes: 7 })], { writer: 0 });
+    expect(verifyBytes(offline.bytes())).toMatchObject({ problem: null, chain: { maxWriter: 1 } });
+  });
+
+  it('a writer record naming writer 0 is refused: offline tools never write one, and copies number themselves from 1', () => {
+    const reason = 'a writer record names writer 0, which is reserved for offline operator tools';
+    // The writer refuses to produce one, in the first batch or later.
+    expect(() => new JournalBuilder({ writer: 0 }).add([firstCheckpoint(), writerRecord(0)])).toThrow(`has an invalid record at seq 2 (${reason})`);
+    const b = smallJournal(1);
+    expect(() => b.add([writerRecord(0)], { writer: 0 })).toThrow(JournalChainError);
+    // Read back, a writer-0 record with a valid hash is damage at its seq.
+    const z = b.chain.head as Digest;
+    const forgedWriter = rehash({ v: 0, kind: 'writer', seq: b.chain.headSeq + 1, ts: T0, writer: 0, writerId: 'w0', generation: 7, fingerprint: digestTag('sha384', 'f1'), manifest: null, mode: 'enforce', mcpack: '2.0.0', node: '22.23.3', prev: z, hash: z }, 'sha384');
+    b.raw([forgedWriter], { writer: 0 });
+    expect(verifyBytes(b.bytes()).problem).toEqual({ kind: 'shape', seq: b.chain.headSeq + 1, detail: `has an invalid record at seq ${b.chain.headSeq + 1} (${reason})` });
+    // Writer 1 is the lowest a copy may record.
+    expect(() => new JournalBuilder().add([firstCheckpoint(), writerRecord(1)])).not.toThrow();
   });
 });

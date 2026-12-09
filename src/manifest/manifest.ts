@@ -314,6 +314,11 @@ export function parseManifest(bytes: Uint8Array, where: string): { readonly mani
   if (!scan.ok && scan.reason === 'too_deep') {
     throw new Error(`MCPack: the manifest file ${where} nests objects and arrays deeper than ${DEFAULT_MAX_DEPTH} levels.`);
   }
+  if (!scan.ok && scan.reason === 'lone_surrogate') {
+    throw new Error(
+      `MCPack: the manifest file ${where} has a string with a lone (unpaired) UTF-16 surrogate escape, which canonical JSON (RFC 8785) refuses.`,
+    );
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
