@@ -337,7 +337,7 @@ export function assemble(
 ): Assembled {
   readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
   const mode = resolveGateMode(config.mode);
-  assertStoreAllowed({ mode, rulebook: input.rulebook ?? config.rulebook, store: input.store });
+  assertStoreAllowed({ mode, rulebook: input.rulebook ?? config.rulebook, riskEngine: config.riskEngine, store: input.store });
   const serverInfo = { name: input.serverInfo.name, version: input.serverInfo.version };
   if (!serverInfo.name) throw new Error('MCPack: config.name is required');
   if (!serverInfo.version) throw new Error('MCPack: config.version is required');

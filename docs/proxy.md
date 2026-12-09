@@ -1,0 +1,120 @@
+# Proxy mode (v2.0)
+
+Proxy mode puts MCPack in front of an MCP server you start as a command: a server written in another language, one you installed from a registry, or any server you don't want to change. MCPack starts it as a child process, speaks MCP with it over its stdin and stdout, lists its tools once at startup, and serves them to your agents through the same gate as build and wrap mode: verified callers, roles, `search_tools`, `call_tool` and, with a rulebook, plans and holds.
+
+| Mode | Entry point | Your tools come from |
+|---|---|---|
+| Build | `createMCPackServer(config)` | Handlers you write in `config.tools` |
+| Wrap | `mcpack(server, config)` | An SDK 2.x `Server` or `McpServer` in your own process |
+| Proxy | `createMCPackProxy(config)` | A server MCPack starts as a command (`config.upstreams`) |
+
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). Proxy mode serves exactly one stdio upstream in this release. Enforce mode with a rulebook or a risk engine refuses to start outside MCPack's own tests until the durable state journal arrives in the next phase (see [With a rulebook](#with-a-rulebook)).
+
+## Configuration
+
+```ts
+import { createMCPackProxy } from '@llvs/mcpack';
+
+const { handle, serveStdio } = await createMCPackProxy({
+  roles: {
+    agent: { tools: ['list_issues', 'create_issue'] },
+    admin: '*',
+  },
+  defaultRole: 'agent',
+  upstreams: [{
+    id: 'tracker',            // names the upstream in evidence records and refusals
+    transport: 'stdio',       // required; the only transport in this release
+    command: 'node',          // run without a shell: looked up on PATH, or a path
+    args: ['tracker-server.js'],
+    env: ['TRACKER_TOKEN'],   // the NAMES of variables to copy from MCPack's environment
+    cwd: 'services/tracker',  // optional; default MCPack's own
+  }],
+});
+
+await serveStdio();
+```
+
+- Every other `MCPackConfig` key works as in build and wrap mode: `roles`, `allowAll`, `defaultRole`, `identity`, `roleMapping`, `stdio`, `keys`, `rulebook`, `riskEngine`, `holdEvents` and the rest.
+- `name`, `version` and `tools` are refused: the server's name and version come from the upstream's `initialize`, and its tools from its `tools/list`. There is no fallback tool list.
+- It returns what the other modes return: `{ handle, serveStdio, createHttpListener, createApproverListener }`.
+
+| Entry key | What it is |
+|---|---|
+| `id` | A lowercase letter, then up to 63 lowercase letters, digits, `-` or `_`. Evidence records about the upstream's tools carry it as `upstream`. |
+| `transport` | `'stdio'`. Required, so an entry reads the same when HTTP upstreams arrive. |
+| `command` | The program to run, without a shell. A name is looked up on `PATH`; otherwise give a path. |
+| `args` | Optional. Strings, passed exactly as written: nothing is expanded or interpreted. |
+| `env` | Optional. Names of variables to copy from MCPack's own environment (below). |
+| `cwd` | Optional. The upstream's working directory; default MCPack's own. |
+
+## The environment: name variables, never values
+
+The upstream gets **`PATH` plus exactly the variables you name in `env`**, copied from MCPack's own environment. Nothing else is inherited: not `HOME`, `USER`, `SHELL`, `TERM` or `LOGNAME`, unless you list them. So a secret in MCPack's environment reaches the upstream only if you name it.
+
+- A listed name that isn't set is skipped. `PATH` is skipped when MCPack has none.
+- Names match `[A-Z_][A-Z0-9_]*`. An entry written as `NAME=value` is refused, and no refusal repeats an entry, a command, an argument or a directory, because any of them may carry a secret.
+- **Lowercase names can't be listed** in this release (for example `http_proxy` or `no_proxy`).
+
+## How the upstream runs
+
+- **No shell.** The command starts with `shell: false`, so quoting, globs, `$VARS` and `&&` mean nothing.
+- **stderr is inherited.** The upstream's logs appear wherever MCPack's stderr goes; its stdout carries only MCP. There is no option to change this in this release.
+- **Startup.** MCPack runs the 2025-era `initialize` handshake (no protocol probe first, so servers that exit on an unexpected first request still start), then reads the tool list page by page and freezes it. Tools the upstream adds later are refused, and `notifications/tools/list_changed` is ignored, as in wrap mode. An upstream that serves only protocol 2026-07-28 is refused at the handshake. An upstream that never answers `initialize` holds startup for up to 60 s (the SDK's request timeout).
+- **Calls.** The upstream receives the gate's copy of the arguments (the validated canonical form for a tool with a rulebook entry) and nothing of the caller: no token, no caller `_meta`. Runs MCPack starts itself carry only MCPack's own `_meta` keys, `mcpack/idempotency-key` and `mcpack/execution-id`.
+- **Messages** are newline-delimited JSON-RPC of at most 10 MiB each. A longer one stops the upstream. A line that isn't JSON-RPC is skipped.
+- **Stopping.** A refusal after the upstream started stops it before `createMCPackProxy` rejects. `handle.destroy()` stops it too: its stdin is closed, then `SIGTERM` after 2 s, then `SIGKILL` after 2 s more. Only the upstream's own process is signalled: an upstream started through a wrapper that forks (a shell script, some launchers) can leave its child running. Start the server's real program directly.
+
+## No restart
+
+If the upstream exits after startup, MCPack doesn't restart it, and every call then fails as `Tool "<name>" failed: …` until you restart the deployment. For a stdio deployment, that means reconnecting or restarting the client, so it starts MCPack and the upstream again.
+
+## With a rulebook
+
+Proxy mode applies the same store guard as build and wrap mode. Plans, holds and approvals keep their state in a store; until the durable state journal arrives in the next phase, the only store is in memory, and a deployment with a `rulebook` or a `riskEngine` refuses to start outside MCPack's own tests:
+
+```
+MCPack: the in-memory state store is for tests only; enforce mode needs the durable journal (Phase 19).
+```
+
+Without either, proxy mode serves roles, identity, `search_tools` and `call_tool` exactly as build and wrap mode do.
+
+## Windows
+
+- `env` gives a Windows upstream only `PATH` unless you list more. Many Windows programs need `SYSTEMROOT` (Node's own networking and crypto do), and often `TEMP`, `TMP`, `USERPROFILE` and `APPDATA`: list the ones your upstream needs.
+- `.cmd` and `.bat` shims, such as `npx`, can't start without a shell (Node refuses them since CVE-2024-27980). Point `command` at `node.exe` and `args` at the server's script.
+- Windows looks up variable names without regard to case, so `PATH` also finds `Path`.
+- Proxy mode's environment tests run on Linux CI only. The approver listener (`createApproverListener`) is POSIX only in this release.
+
+## Refusals
+
+Checked before anything is started:
+
+| Case | Refusal |
+|---|---|
+| No `upstreams` | `MCPack: proxy mode needs config.upstreams, holding exactly one upstream: [{ id, transport: 'stdio', command }].` |
+| Not an array | `MCPack: config.upstreams must be an array holding exactly one upstream, but it is …` |
+| None, or more than one | `MCPack: config.upstreams must hold exactly one upstream, but it is empty; several upstreams arrive in v2.x.` (or `holds N`) |
+| `transport: 'http'` | `MCPack: HTTP upstreams arrive in a later release; use a stdio upstream.` |
+| Another transport | `MCPack: config.upstreams[0].transport must be 'stdio', but it is …` |
+| An unknown entry key | `MCPack: config.upstreams[0] has the unknown key "…"; it accepts "id", "transport", "command", "args", "env", "cwd".` |
+| A bad `id` | `MCPack: config.upstreams[0].id must be a lowercase letter followed by up to 63 lowercase letters, digits, "-" or "_".` |
+| An empty `command` | `MCPack: config.upstreams[0].command must be a non-empty string without NUL characters.` |
+| A bad `args` entry | `MCPack: config.upstreams[0].args[…] must be a string without NUL characters.` |
+| A bad `env` entry | `MCPack: config.upstreams[0].env[…] is not a variable name: names match [A-Z_][A-Z0-9_]*. List the names of variables to copy from MCPack's environment, never their values.` |
+| A bad `cwd` | `MCPack: config.upstreams[0].cwd must be a non-empty string without NUL characters when given.` |
+| `name`, `version`, `tools` or another unknown key | `MCPack: config has the unknown key "…"; it accepts …` |
+
+After the upstream started (it is stopped before the promise rejects):
+
+| Case | Refusal |
+|---|---|
+| It can't be started | `MCPack: upstream "<id>" could not be started (ENOENT).` (Node's error code only) |
+| It exits, closes its output or answers with an error before the handshake completes | `MCPack: upstream "<id>" did not complete the MCP initialize handshake: it exited, closed its output or refused.` Its own reason, if any, is on its stderr. |
+| It lists no tools | `MCPack: no tools found on upstream "<id>".` |
+| The usual setup checks fail against its tools | The same `MCPack: …` texts as build and wrap mode: reserved tool names, a tool schema declaring `plan_handle` or `hold_id`, roles, identity, the rulebook, the store guard, the keys. |
+
+## Not in this release
+
+- Several upstreams behind one MCPack (planned for v2.x), and HTTP upstreams.
+- Restarting an upstream that exits; signalling its whole process group.
+- An explicit startup timeout, an option to separate the upstream's stderr, and upstreams that serve only protocol 2026-07-28.

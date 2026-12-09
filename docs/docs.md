@@ -18,6 +18,81 @@ This page describes MCPack 2.0, which is in progress and not yet published; `npm
 - **Peer dependencies (MCP SDK 2.x):** `@modelcontextprotocol/server ^2.4.0` (required); `@modelcontextprotocol/node ^2.1.2` (optional, for HTTP serving) and `@modelcontextprotocol/client ^2.4.0` (optional, for wrap mode). The optional ones are loaded only when used.
 - MCPack 2.0 does not support `@modelcontextprotocol/sdk` 1.x. MCPack 1.1.x serves SDK 1.x servers; its SDK compatibility matrix is in the 1.1.1 CHANGELOG entry.
 
+## MCPack 2.0 (in progress): a gate for agent tool calls
+
+Roles decide which tools an agent may call. MCPack 2.0 also decides each call: whether it fits what the agent said it would do, whether it is too big to run without a person, and who that person is. Then, if approved, it runs the call itself, exactly once.
+
+> **Status: in progress, not on npm.** `npm install @llvs/mcpack` still installs 1.1.1. **Enforce mode needs the next phase (Phase 19):** plans, holds and approvals keep their state in a store, and until Phase 19's durable state journal the only store is in memory, so a deployment with a `rulebook` or a risk engine refuses to start outside MCPack's own tests. A release guard keeps 2.0 off npm until then. Without either, 2.0 already works as a role gate: verified callers, roles, `search_tools` and `call_tool`, in build, wrap and proxy mode.
+
+**What the gate does with each call:**
+
+- **One decision pipeline.** Every `tools/call`, direct or through `call_tool`, passes the same nine stages in a fixed order: raw-input and identity checks, the role, a check-back, hard rules, argument parsing, the plan, your rules and an optional risk engine, hold admission, and the quota reservation. The first stage that refuses decides. A refusal is a fixed text with a decision ID; it never names a rule or reveals a limit.
+- **Declared plans.** A tool can require a plan. The agent declares one with `declare_intent` (its goal, the tools, per-tool limits, optional targets, an expiry) and passes the returned `plan_handle` with each call. Within the rulebook's automatic caps the plan is approved by rule; above them a person decides. A call outside the plan's tools, targets or limits is refused, and no answer reveals a cap.
+- **Holds, decided by a person, run by MCPack.** A call above a threshold (alone, or added up per person and target over a window) or matching a hold condition is held: the agent gets a `hold_id`. An approver reviews exactly what will run, with the target in full and invisible characters made visible, and approves or denies it through the approver API. On approval MCPack re-checks the plan and the current rules, then runs the call itself, at most once; the agent checks back with the `hold_id` and gets the result. A run whose outcome is unknown becomes a dead letter that only an operator settles.
+- **A generic rulebook.** Per tool: whether it needs a plan; what it acts on (its target); what it uses (its measure, read by the gate from the arguments, in any unit: rows, recipients, cents); when to hold and who approves; what is always refused. Plus rolling caps per person across plans.
+- **Approvals where your team works.** Signed hold-event webhooks, a small approval-connector interface for chat or ticket tools, and the `mcpack-approve` command for a terminal.
+- **Proxy mode.** `createMCPackProxy` puts the gate in front of an MCP server you start as a command, in any language.
+
+```typescript
+import { createMCPackServer, fileKeyProvider } from '@llvs/mcpack';
+
+const packed = await createMCPackServer({
+  name: 'ops-server',
+  version: '1.0.0',
+  tools,                                         // get_deals, deploy_service, send_email
+  roles: {
+    agent: { tools: ['get_deals', 'deploy_service', 'send_email'] },
+    'release-manager': { tools: [] },            // approves; calls nothing itself
+  },
+  defaultRole: 'agent',
+  keys: fileKeyProvider({ path: 'mcpack-keys.json' }), // the deployment keys (mode 600)
+  rulebook: {
+    version: 1,
+    tools: {
+      get_deals: { needsPlan: false },           // harmless: one line
+      deploy_service: {
+        needsPlan: true,
+        effect: 'deploy',
+        target: {
+          arg: ['/service', '/env'],
+          canonicalise: ['trim', 'casefold'],
+          pattern: ['^[a-z0-9][a-z0-9-]{0,62}$', '^(dev|staging|prod)$'],
+        },
+        hold: { when: [{ id: 'deploy.prod', arg: '/env', op: 'eq', value: 'prod' }], approverRole: 'release-manager' },
+      },
+      send_email: {
+        needsPlan: true,
+        effect: 'send email',
+        measure: { arg: '/to', of: 'length', unit: 'recipients' }, // counted by the gate, never self-reported
+        hold: { approvalThreshold: 100, approverRole: 'release-manager' },
+      },
+    },
+    planApproverRole: 'release-manager',
+    planCaps: {
+      '*': { tools: { deploy_service: { calls: 5 }, send_email: { calls: 20, measure: 500 } }, maxExpiresInSeconds: 3600 },
+    },
+  },
+});
+```
+
+Here a deploy to `prod` waits for a release manager, and so does any email that takes one person past 100 recipients in a day. A staging deploy inside a declared plan runs at once. In enforce mode every tool needs an entry or startup refuses, so no tool escapes the rulebook by being left out.
+
+Approve from a terminal with the bundled CLI, which talks to the approver API like any other approval tool:
+
+```sh
+mcpack-approve list --status pending --token-file approver.token
+mcpack-approve show hold_… --token-file approver.token
+mcpack-approve approve hold_… --digest sha384:… --token-file approver.token
+```
+
+Read more:
+
+- [Approvals](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/approvals.md): the approver API, what an approval screen shows, dead letters, hold events and webhooks, approval connectors, and [`mcpack-approve`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/approvals.md#the-developer-cli-mcpack-approve).
+- [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md): one stdio upstream, the environment it gets, and its limits.
+- The [CHANGELOG](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/CHANGELOG.md) "Upgrade notes (2.0.0 in progress)": every new config key and export, the known limits, and what changes when you upgrade from 1.x.
+
+**Not in 2.0 yet:** the durable state journal shared by every copy of a deployment, the evidence chain and its sinks, and the sealed rulebook (Phase 19); watch-only mode (Phase 21). MCPack already writes evidence records for plans, reserved calls, holds and approvals, in the same store batch as each state change; until Phase 19 they live in that store, and nothing chains or exports them.
+
 ## What's New in v1.1 (Search & Observability)
 
 v1.1 is fully backward compatible: `v1.0 → v1.1 requires zero config changes`. The new features are opt-in; with no `embeddings` configured, the search code path is byte-identical to v1.0 keyword-only behavior.
@@ -86,12 +161,12 @@ await serveStdio();
 
 That's it. Your server now enforces role-based access at both layers:
 
-- **Discovery:** `tools/list` returns `search_tools` and `call_tool`. Agents search by keyword and only see tools their role permits, then call them directly or through `call_tool`.
+- **Discovery:** `tools/list` returns `search_tools`, `declare_intent` and `call_tool`. Agents search by keyword and only see tools their role permits, then call them directly or through `call_tool`. (`declare_intent` is for plans; without a rulebook no tool needs one.)
 - **Execution:** `tools/call` is blocked for out-of-role tools — even if the agent somehow knows the name. The error is deliberately opaque: `"Unknown tool: {name}"`. Restricted tools are invisible, not just blocked.
 
 ## How It Works
 
-**1. Agent connects.** `tools/list` returns two tools: `search_tools` and `call_tool`. No schema dump.
+**1. Agent connects.** `tools/list` returns three tools: `search_tools`, `declare_intent` and `call_tool`. No schema dump.
 
 **2. Agent searches.** Calls `search_tools` with a natural language query. MCPack returns matching schemas, filtered by role, ranked by relevance.
 
@@ -108,7 +183,7 @@ A `cofounder` searching "deals and payments" sees `get_deals`, `update_deal_stat
 
 **4. Execution is enforced.** If an `advisor` tries to call `update_deal_status` directly, MCPack returns `"Unknown tool: update_deal_status"` — not "access denied", not "insufficient permissions". The tool doesn't exist as far as that agent knows.
 
-## Two Modes
+## Three Modes
 
 ### Wrap Mode
 
@@ -164,11 +239,29 @@ const { handle, serveStdio, createHttpListener } = await createMCPackServer({
 await serveStdio();
 ```
 
-Both modes return the same `{ handle, serveStdio, createHttpListener }`. On stdio, every caller is the configured principal (here, `defaultRole`). Over HTTP, `createHttpListener()` serves callers that present a verified bearer token, configured through `identity` (for example with [`@llvs/mcpack-oidc`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/packages/mcpack-oidc/README.md)), and `roleMapping` gives each verified caller a role.
+Every mode returns the same `{ handle, serveStdio, createHttpListener, createApproverListener }`. On stdio, every caller is the configured principal (here, `defaultRole`). Over HTTP, `createHttpListener()` serves callers that present a verified bearer token, configured through `identity` (for example with [`@llvs/mcpack-oidc`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/packages/mcpack-oidc/README.md)), and `roleMapping` gives each verified caller a role.
 
 **Microsoft Entra ID:** Entra v2.0 access tokens carry a client ID, not a URL, as their audience, and MCPack refuses them. Give the API an App ID URI equal to the endpoint URL (`identity.resources.mcp`), request v1.0 access tokens, and use a tenant-specific issuer.
 
-Both modes use the same engine. Same RBAC enforcement. Same `search_tools` interface. Same session-aware behavior.
+### Proxy Mode
+
+Put MCPack in front of an MCP server you start as a command. MCPack runs it as a child process over stdio, with `PATH` plus only the environment variables you name, and serves its tools through the same gate.
+
+```typescript
+import { createMCPackProxy } from '@llvs/mcpack';
+
+const { serveStdio } = await createMCPackProxy({
+  roles: { agent: { tools: ['list_issues', 'create_issue'] }, admin: '*' },
+  defaultRole: 'agent',
+  upstreams: [{ id: 'tracker', transport: 'stdio', command: 'node', args: ['tracker-server.js'], env: ['TRACKER_TOKEN'] }],
+});
+
+await serveStdio();
+```
+
+One upstream per proxy in this release. See [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md) for the environment rule, Windows notes and limits.
+
+All three modes use the same engine. Same RBAC enforcement. Same `search_tools` interface. Same session-aware behavior.
 
 ## Role Resolution
 
@@ -228,7 +321,7 @@ Run it yourself: `STRIPE_SECRET_KEY=sk_test_... npm run harness`. `STRIPE_MCP_VE
 
 - **v1.0:** RBAC, keyword search, session tracking
 - **v1.1:** Semantic search, tool usage analytics
-- **v2.0 (in progress):** Secure MCP gate: verified callers, declared plans, a sealed rulebook and an evidence record for every decision
+- **v2.0 (in progress):** Secure MCP gate. Built: verified callers and roles on MCP SDK 2.x; the decision pipeline with declared plans, holds approved by a person and run once by MCPack, the approver API and proxy mode. Next: the durable state journal shared by every server copy, the evidence chain and a sealed rulebook (Phase 19), then adapter conformance, watch-only mode and the 2.0.0 release
 
 ## Specification
 

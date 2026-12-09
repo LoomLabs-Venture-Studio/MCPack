@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { ToolBackend } from '../src/backend.js';
+import { createMCPackServer } from '../src/build.js';
+import type { RiskEngine } from '../src/engine/risk-engine.js';
 import { assemble } from '../src/serve.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import { withRecords } from '../src/state/records.js';
@@ -292,7 +294,61 @@ describe('enforce-mode store guard', () => {
     assemble({ allowAll: true }, input).handle.destroy();
   });
 
-  it('SS-8: the test-only factory is unreachable through the package exports map', () => {
+  it('SS-7 (D-18-52): enforce mode with a risk engine and no rulebook refuses the memory store at startup; the test-only factory passes; watch mode is unaffected', async () => {
+    const engine: RiskEngine = {
+      name: 'always-allow',
+      version: '1',
+      evaluateCall: (ctx) => ({
+        outcome: 'allow', decisionId: ctx.decisionId, policyHash: ctx.policyHash,
+        engine: { name: 'always-allow', version: '1' }, scores: {}, rulesFired: [],
+      }),
+    };
+    // The guard itself: a risk engine alone is enough to guard.
+    expect(() => assertStoreAllowed({ mode: 'enforce', rulebook: undefined, riskEngine: engine, store: undefined })).toThrow(REFUSAL);
+    expect(() =>
+      assertStoreAllowed({ mode: 'enforce', rulebook: undefined, riskEngine: engine, store: createMemoryStateStore() }),
+    ).toThrow(REFUSAL);
+    expect(() => assertStoreAllowed({ mode: 'enforce', rulebook: undefined, riskEngine: engine, store: processShared })).toThrow(
+      REFUSAL,
+    );
+    expect(() =>
+      assertStoreAllowed({ mode: 'enforce', rulebook: undefined, riskEngine: engine, store: createTestMemoryStateStore() }),
+    ).not.toThrow();
+    expect(() => assertStoreAllowed({ mode: 'enforce', rulebook: undefined, riskEngine: engine, store: durable })).not.toThrow();
+    expect(() =>
+      assertStoreAllowed({ mode: 'watch', rulebook: undefined, riskEngine: engine, store: createMemoryStateStore() }),
+    ).not.toThrow();
+    expect(() =>
+      assertStoreAllowed({ mode: 'enforce', rulebook: undefined, riskEngine: undefined, store: createMemoryStateStore() }),
+    ).not.toThrow();
+
+    // At startup, through assemble(): config.riskEngine alone, on the default or the memory store, is refused
+    // before anything is built; a malformed engine is refused by the guard first (fail closed).
+    const backend: ToolBackend = { call: async () => ({ content: [] }) };
+    const input = {
+      backend,
+      toolDefinitions: [{ name: 'list_payments', description: 'List payments', inputSchema: { type: 'object' as const } }],
+      serverInfo: { name: 'ss-7-engine', version: '1.0.0' },
+    };
+    expect(() => assemble({ allowAll: true, riskEngine: engine }, input)).toThrow(REFUSAL);
+    expect(() => assemble({ allowAll: true, riskEngine: engine }, { ...input, store: createMemoryStateStore() })).toThrow(REFUSAL);
+    expect(() => assemble({ allowAll: true, riskEngine: null as unknown as RiskEngine }, input)).toThrow(REFUSAL);
+    const ok = assemble({ allowAll: true, riskEngine: engine }, { ...input, store: createTestMemoryStateStore() });
+    expect(ok.riskEngine).toBe(engine);
+    ok.handle.destroy();
+    // Watch mode doesn't exist at startup yet: it is refused on its own, before the guard.
+    expect(() => assemble({ allowAll: true, mode: 'watch', riskEngine: engine }, input)).toThrow(/watch-only mode is not available yet/);
+
+    // Through the public entry point: the deployment the 18-21 review found starts no more.
+    await expect(
+      createMCPackServer({
+        name: 'engine-only', version: '1.0.0', allowAll: true, riskEngine: engine,
+        tools: [{ name: 'ping', description: 'Ping', inputSchema: { type: 'object' }, handler: () => 'pong' }],
+      }),
+    ).rejects.toThrow(REFUSAL);
+  });
+
+  it('SS-8:the test-only factory is unreachable through the package exports map', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
       name: string;
       exports: Record<string, unknown>;

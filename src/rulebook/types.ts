@@ -106,7 +106,7 @@ export interface ToolRule {
 export interface TargetRule {
   /** A list is a composite target: stored and hashed as a canonical JSON array of parts; shown labelled per part (`repo: x`, `branch: y`). */
   readonly arg: ArgPath | readonly ArgPath[];
-  /** arg is an array: every element is a target (not with a composite). An empty array, or one of more than 256 elements, is refused (R1-A-13, R1-A-5). */
+  /** arg is an array: every element is a target (not with a composite). An empty array, or one of more than 130 elements (`MAX_TARGET_ELEMENTS`), is refused (R1-A-13, R1-A-5, R1-C-10). */
   readonly each?: boolean;
   /** Steps always run in the fixed order trim, nfkc, casefold, digitsOnly, stripLeadingZeros, posixPath, whatever the listed order. Per part for a composite. */
   readonly canonicalise: readonly CanonicaliseStep[];

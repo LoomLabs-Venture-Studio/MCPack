@@ -53,3 +53,4 @@ nav:
   - Home: index.md
   - Documentation: docs.md
   - Approvals: approvals.md
+  - Proxy mode: proxy.md
