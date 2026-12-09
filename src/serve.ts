@@ -54,6 +54,7 @@ import type { RiskEngine } from './engine/risk-engine.js';
 import { MCPackStdioTransport } from './transport/stdio.js';
 import type { MCPackStdioTransportOptions } from './transport/stdio.js';
 import type { CallerStatusCheck } from './approvals/caller-status.js';
+import type { ApprovalQueue } from './approvals/queue.js';
 import type { ProofVerifier } from './approvals/dead-letter.js';
 import { deadLetterRolesOf } from './approvals/dead-letter.js';
 import { POSIX_ONLY_MESSAGE, startApproverListener } from './approver/listener.js';
@@ -69,6 +70,7 @@ import { createFileOps } from './journal/fileops.js';
 import type { RawFs } from './journal/fileops.js';
 import { openJournalLocks } from './journal/locks.js';
 import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
+import { waitForLock } from './journal/wait.js';
 import { DEFAULT_FSYNC_BUDGET_CEILING_MS, probeFsync } from './journal/fsync-probe.js';
 import type { FsyncProbeResult } from './journal/fsync-probe.js';
 import { createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, JOURNAL_FILE } from './journal/file-store.js';
@@ -83,7 +85,7 @@ import { join } from 'node:path';
 import { readEvidenceConfig } from './evidence/sink.js';
 import type { EvidenceSink, ResolvedEvidenceConfig } from './evidence/sink.js';
 import { fileEvidenceSink } from './evidence/file-sink.js';
-import { EvidenceBuffer, guardApprovals } from './evidence/buffer.js';
+import { EVIDENCE_UNAVAILABLE, EvidenceBuffer, guardApprovals, isOrdinaryBatch } from './evidence/buffer.js';
 import { createEvidenceDrain, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
 // Checkpoints (19-13).
@@ -210,6 +212,13 @@ export interface JournalIo {
   readonly locks?: LockProvider & { selfCheck?(): Promise<void> };
   /** How long startup retries the shared presence lock; default 10 s. */
   readonly presenceWaitMs?: number;
+  /**
+   * A drained copy's exit (19-08; ADR-001 §4.7 item 10), once its runs in
+   * flight finished and the journal is closed; default `process.exit`.
+   */
+  readonly exit?: (code: number) => void;
+  /** How often a draining copy looks whether its tool calls in flight finished; default 50 ms. */
+  readonly drainPollMs?: number;
 }
 
 /**
@@ -674,6 +683,19 @@ export function assemble(
       ? baseStore
       : withUpstreamEvidence(baseStore, (tool) => (upstreamTools.has(tool) ? upstreamId : undefined));
   const eventSlot: HoldEventSlot = { store, destroyed: false };
+  // 19-08: with a journal, the tool calls in flight are counted, so a copy that drains finishes them first.
+  const backend: ToolBackend =
+    journalConfig === undefined
+      ? input.backend
+      : Object.freeze({
+          call: (name: string, args: Record<string, unknown>, ctx: Parameters<ToolBackend['call']>[2]) => {
+            journalSlot.inFlight = (journalSlot.inFlight ?? 0) + 1;
+            return input.backend.call(name, args, ctx).finally(() => {
+              journalSlot.inFlight = (journalSlot.inFlight ?? 1) - 1;
+            });
+          },
+          ...(input.backend.close === undefined ? {} : { close: () => input.backend.close!() }),
+        });
   const gate = createGate({
     store,
     contentKey: () => contentKeySlot.ring,
@@ -687,7 +709,7 @@ export function assemble(
     engine,
     roles,
     roleOf,
-    backend: input.backend,
+    backend,
     toolNames: new Set(names),
     serverInfo,
     schemas: new Map(input.toolDefinitions.map((tool) => [tool.name, tool.inputSchema as StrictSchema])),
@@ -703,13 +725,16 @@ export function assemble(
     // The hold-event duty's status, beside the gate's other operator metrics (18-15).
     holdEventStatus: () => eventSlot.delivery?.status(),
     ...(input.holdSweepMs === undefined ? {} : { holdSweepMs: input.holdSweepMs }),
-    // D9 (19-09): a call that would run or be held asks the buffer first.
-    ...(buffer === undefined ? {} : { hooks: { journal: () => buffer.verdict() } }),
+    // D9 (19-09): a call that would run or be held asks the buffer first; a draining copy (19-08) refuses it.
+    ...(buffer === undefined
+      ? {}
+      : { hooks: { journal: () => (journalSlot.draining === undefined ? buffer.verdict() : { rule: SUPERSEDED_RULE, watch: false }) } }),
   });
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
   HOLD_EVENT_SLOTS.set(gate, eventSlot);
-  // D9 (19-09; §11.2): approvers get journal_unavailable while the journal can't take a decision.
-  const approvals = buffer === undefined ? gate.approvals : guardApprovals(gate.approvals, buffer);
+  // D9 (19-09; §11.2): approvers get journal_unavailable while the journal can't take a decision, and
+  // while this copy drains (19-08: it decides no approval once a higher generation started).
+  const approvals = buffer === undefined ? gate.approvals : guardDraining(guardApprovals(gate.approvals, buffer), journalSlot);
 
   const journal: JournalSetup | undefined =
     journalConfig === undefined || journalClock === undefined || evidenceConfig === undefined || buffer === undefined
@@ -806,6 +831,23 @@ export function assemble(
     journal,
     metrics,
   });
+}
+
+/**
+ * The approval queue of a copy with a journal (19-08): `decide` and `act`
+ * answer `journal_unavailable` while it drains (ADR-001 §4.7 item 10: it
+ * stops deciding approvals), before anything is read or written. Reads pass
+ * through.
+ */
+function guardDraining(queue: ApprovalQueue, slot: JournalSlot): ApprovalQueue {
+  return Object.freeze({
+    list: (approver, filter) => queue.list(approver, filter),
+    get: (approver, holdId) => queue.get(approver, holdId),
+    decide: (approver, holdId, request) => (slot.draining === undefined ? queue.decide(approver, holdId, request) : Promise.resolve(DRAINING_APPROVAL)),
+    deadLetters: (operator, filter) => queue.deadLetters(operator, filter),
+    deadLetter: (operator, holdId) => queue.deadLetter(operator, holdId),
+    act: (operator, holdId, action) => (slot.draining === undefined ? queue.act(operator, holdId, action) : Promise.resolve(DRAINING_APPROVAL)),
+  } satisfies ApprovalQueue);
 }
 
 /**
@@ -1109,9 +1151,36 @@ export const PRESENCE_BUSY =
 /** The role-only startup notice (board Q1 (b)): logged once per process. @since v2.0 (Phase 19) */
 export const NO_JOURNAL_NOTICE = 'MCPack: no journal configured: decisions are not recorded.';
 
-/** How long startup retries the shared presence lock (a plain retry until 19-08's wait strategy). */
+/** How long startup waits for the shared presence lock, and how often it tries (19-08: `waitForLock`). */
 const PRESENCE_WAIT_MS = 10_000;
 const PRESENCE_RETRY_MS = 50;
+
+/**
+ * §11.2 "Copy draining" **[DOCUMENTED]** (19-08; ADR-001 §4.7 item 10):
+ * logged once when a copy reads a higher configuration generation.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function drainingLine(newer: number, mine: number, runs: number): string {
+  return (
+    `MCPack: generation ${newer} started; this copy (generation ${mine}) stops taking new calls, ` +
+    `finishes ${runs} ${runs === 1 ? 'run' : 'runs'} in flight, and exits.`
+  );
+}
+
+/** The rule a draining copy's refusals record (19-08): a higher generation decides now. @since v2.0 (Phase 19) */
+export const SUPERSEDED_RULE = 'journal.superseded';
+
+/**
+ * A drained copy's exit code (19-08): EX_TEMPFAIL, so a client or supervisor
+ * that restarts failed servers starts it again with the current configuration.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const SUPERSEDED_EXIT_CODE = 75;
+
+/** A decision or dead-letter action on a draining copy (§10 `journal_unavailable`; the approver API's 503). */
+const DRAINING_APPROVAL = Object.freeze({ ok: false as const, reason: 'journal_unavailable' as const });
 
 let noJournalNoticed = false;
 
@@ -1158,6 +1227,10 @@ export interface JournalSlot {
   setting?: HashSetting;
   anchored?: Checkpoint | null;
   anchorAppended?: { readonly count: number; readonly lastSeq: number | null };
+  /** Tool calls the gate dispatched that haven't answered yet (19-08: what a draining copy finishes). */
+  inFlight?: number;
+  /** Set once a higher configuration generation was read (19-08): the copy drains, then exits. */
+  draining?: { readonly generation: number; readonly done: Promise<void> };
 }
 
 /** Each assembled gate's journal slot. */
@@ -1191,7 +1264,11 @@ export function journalSlotStore(slot: JournalSlot, clock: GateClock, buffer: Ev
     clock,
     open: async () => real().open(),
     get: async <T>(key: string, opts?: { readonly fresh?: boolean }) => real().get<T>(key, opts),
-    commit: async (batch: Parameters<StateStore['commit']>[0], opts?: Parameters<StateStore['commit']>[1]) => buffer.commit(real(), batch, opts),
+    commit: async (batch: Parameters<StateStore['commit']>[0], opts?: Parameters<StateStore['commit']>[1]) => {
+      // A draining copy (19-08) starts nothing new: what lets a call run or holds it is refused, as under D9.
+      if (slot.draining !== undefined && isOrdinaryBatch(batch)) return Object.freeze({ ok: false as const, conflict: EVIDENCE_UNAVAILABLE });
+      return buffer.commit(real(), batch, opts);
+    },
     scan: async function* (prefix: string, opts?: Parameters<StateStore['scan']>[1]) {
       yield* real().scan(prefix, opts);
     },
@@ -1210,13 +1287,39 @@ function closeJournal(slot: JournalSlot): Promise<void> {
   return slot.closing;
 }
 
-/** The shared presence lock, for the copy's lifetime (ADR-001 §4.7); a plain retry until 19-08's strategy. */
+/** The shared presence lock, for the copy's lifetime (ADR-001 §4.7), waited for through `wait.ts` (19-08). */
 async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Promise<void> {
-  const start = Date.now();
-  while (!locks.tryShared('presence')) {
-    if (Date.now() - start >= waitMs) throw new Error(PRESENCE_BUSY);
-    await new Promise((resolve) => setTimeout(resolve, PRESENCE_RETRY_MS));
+  if (!(await waitForLock(() => locks.tryShared('presence'), { timeoutMs: waitMs, stepMs: PRESENCE_RETRY_MS }))) {
+    throw new Error(PRESENCE_BUSY);
   }
+}
+
+/**
+ * The generation drain (19-08; ADR-001 §4.7 item 10, T-M5): this copy read
+ * a `writer` record with a higher configuration generation. From now on it
+ * takes no new gated call (generic refusal, rule {@link SUPERSEDED_RULE}),
+ * writes nothing that lets a call run or holds it, and decides no approval or
+ * dead-letter action (`journal_unavailable`). It logs §11.2's line, finishes
+ * the tool calls it already dispatched and every run on approval's outcome,
+ * flushes and closes the journal, and exits ({@link SUPERSEDED_EXIT_CODE}):
+ * two rulebooks must not decide side by side.
+ */
+function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, generation: number): void {
+  if (slot.draining !== undefined) return;
+  const io = journal.io;
+  const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line));
+  log(drainingLine(generation, assembled.manifest?.manifest.deployment.generation ?? 0, slot.inFlight ?? 0));
+  const done = (async (): Promise<void> => {
+    try {
+      while ((slot.inFlight ?? 0) > 0) await new Promise((resolve) => setTimeout(resolve, io.drainPollMs ?? 50));
+      await assembled.gate.runsIdle();
+      assembled.handle.destroy();
+      await journal.close();
+    } finally {
+      (io.exit ?? ((code: number) => process.exit(code)))(SUPERSEDED_EXIT_CODE);
+    }
+  })();
+  slot.draining = { generation, done: done.catch(() => undefined) };
 }
 
 /**
@@ -1271,6 +1374,12 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
     policyHash: assembled.policyHash ?? policyHash(null),
     durableWaitTimeoutMs: config.durableWaitTimeoutMs,
     ...(anchor === undefined ? {} : { startupCheck: anchor }),
+    // Several copies (19-08): other copies' calls and denials reach this copy's analytics (19-11, D-19-33);
+    // a higher generation drains this copy; a tail catch-up repaired counts as a gap record (§8).
+    onCaughtUp: (records) => assembled.engine.analyticsView.applyJournal(records),
+    onSuperseded: (generation) => startDrain(assembled, journal, slot, generation),
+    onGap: () => journal.evidence.buffer.countStartupGap(),
+    ...(EVIDENCE_IO.get(assembled.gate)?.log === undefined ? {} : { log: EVIDENCE_IO.get(assembled.gate)!.log! }),
   });
   const report = await store.open();
   slot.store = store;
