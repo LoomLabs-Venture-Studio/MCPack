@@ -15,6 +15,10 @@
  *   holds the shared presence lock, and without `--yes` when stdin isn't a
  *   terminal; a terminal's "yes" goes ahead.
  * - BIN-4: usage errors exit 2; `--version` prints the package version.
+ * - BIN-5: `manifest hash` equals the hash `assemble` computes for the same
+ *   file, reformatted or not.
+ * - BIN-6: `manifest check` exits 3 with the path of the first error for each
+ *   SL-6 case; `--json` has the documented keys.
  *
  * Every run goes through `cli()`, which checks that no raw control, BiDi or
  * invisible character reaches stdout or stderr. Journals live under the OS
@@ -22,11 +26,13 @@
  * have 30 s.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { createBuildBackend, type BuildToolDefinition } from '../src/backend.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
 import { createFileOps, type FileOps } from '../src/journal/fileops.js';
 import { encodeBatch, encodeRecord, HEADER_BYTES, type BatchHeader, type EvidenceEnvelope, type JournalRecord } from '../src/journal/format.js';
@@ -42,6 +48,13 @@ import {
   runMcpackCli,
   type McpackCliIo,
 } from '../src/journal/tool.js';
+import { MANIFEST_CHECK_JSON_KEYS } from '../src/manifest/cli.js';
+import { manifestToolEntry, MANIFEST_MAX_BYTES } from '../src/manifest/manifest.js';
+import type { KeyProvider } from '../src/keys/provider.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { assemble } from '../src/serve.js';
+import { createMemoryStateStore } from '../src/state/memory-store.js';
+import type { StateStore } from '../src/state/store.js';
 import { faultFs } from './support/fault-fs.js';
 import {
   callRecord,
@@ -778,17 +791,20 @@ describe('BIN-3: every copy stopped, and a "yes"', () => {
 
 describe('BIN-4: usage errors, --help and --version', () => {
   it.each([
-    [[], 'a command is needed: journal verify, restore or accept-truncation'],
-    [['frob'], 'unknown command "frob"; the commands are journal verify, restore and accept-truncation'],
+    [[], 'a command is needed: journal verify, restore or accept-truncation; manifest hash or check'],
+    [['frob'], 'unknown command "frob"; the commands are journal and manifest'],
     [['journal'], 'journal needs a command: verify, restore or accept-truncation'],
+    [['manifest'], 'manifest needs a command: hash or check'],
     [['journal', 'clock'], 'unknown command "journal clock"; journal\'s commands are verify, restore or accept-truncation'],
     [['journal', 'verify'], 'journal verify takes one journal directory'],
     [['journal', 'verify', 'a', 'b'], 'journal verify takes one journal directory'],
+    [['manifest', 'hash'], 'manifest hash takes one manifest file'],
     [['journal', 'verify', ''], 'the journal directory must not be empty'],
     [['journal', 'verify', 'd', '--nope'], "Unknown option '--nope'"],
     [['journal', 'verify', 'd', '--json', '--json'], '--json is given more than once'],
     [['journal', 'restore', 'd', '--from', ''], '--from must not be empty'],
     [['journal', 'verify', 'd', '--yes'], '--yes does not apply to journal verify'],
+    [['manifest', 'hash', 'f', '--json'], '--json does not apply to manifest hash'],
     [['journal', 'restore', 'd', '--yes'], '--from is required: the backup directory whose journal to restore'],
     [['journal', 'accept-truncation', 'd', '--yes'], '--after-seq is required: the seq the refusal printed'],
     [['journal', 'accept-truncation', 'd', '--after-seq', '1'], '--discard-digest is required: the discard-list digest the refusal printed'],
@@ -809,7 +825,7 @@ describe('BIN-4: usage errors, --help and --version', () => {
     for (const argv of [['--help'], ['-h'], ['journal', 'verify', '--help'], ['--help', '--version']]) {
       expect(await cli(argv)).toEqual({ code: MCPACK_EXIT.ok, stdout: MCPACK_USAGE, stderr: '' });
     }
-    for (const command of ['journal verify', 'journal restore', 'journal accept-truncation']) {
+    for (const command of ['journal verify', 'journal restore', 'journal accept-truncation', 'manifest hash', 'manifest check']) {
       expect(MCPACK_USAGE).toContain(`  ${command} <`);
     }
     expect(MCPACK_USAGE).toContain('Exit status: 0 done or clean; 1 refused');
@@ -835,7 +851,7 @@ describe('BIN-4: usage errors, --help and --version', () => {
       process.argv = [argv[0]!, 'mcpack', 'frobnicate'];
       await import('../src/bin/mcpack.js');
       expect(process.exitCode).toBe(MCPACK_EXIT.usage);
-      expect(written(err)).toBe('mcpack: unknown command "frobnicate"; the commands are journal verify, restore and accept-truncation (see mcpack --help)\n');
+      expect(written(err)).toBe('mcpack: unknown command "frobnicate"; the commands are journal and manifest (see mcpack --help)\n');
       vi.resetModules();
       process.argv = [argv[0]!, 'mcpack', '--version'];
       await import('../src/bin/mcpack.js');
@@ -845,5 +861,257 @@ describe('BIN-4: usage errors, --help and --version', () => {
       process.argv = argv;
       process.exitCode = exitCode;
     }
+  });
+});
+
+// ── BIN-5 and BIN-6: the manifest ────────────────────────────────────────────
+
+const MANIFESTS = join(ROOT, 'manifests');
+mkdirSync(MANIFESTS);
+let manifests = 0;
+/** A manifest file: an object as indented JSON, or text as given. */
+function manifestFile(content: unknown): string {
+  const file = join(MANIFESTS, `manifest-${++manifests}.json`);
+  writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content, null, 2));
+  return file;
+}
+
+const TOOLS: BuildToolDefinition[] = [
+  {
+    name: 'list_invoices',
+    description: 'List invoices',
+    inputSchema: { type: 'object', properties: { customer: { type: 'string', maxLength: 64 } } },
+    handler: () => 'invoices',
+  },
+  {
+    name: 'refund_payment',
+    description: 'Refund a payment',
+    inputSchema: {
+      type: 'object',
+      properties: { invoice_id: { type: 'string', maxLength: 64 }, amount: { type: 'integer', minimum: 0 } },
+      required: ['invoice_id', 'amount'],
+    },
+    handler: () => 'refunded',
+  },
+];
+
+const pins = () => TOOLS.map((tool) => manifestToolEntry(tool, 'local'));
+
+const RULEBOOK: Rulebook = {
+  version: 1,
+  planApproverRole: 'finance-lead',
+  planCaps: {},
+  tools: {
+    list_invoices: { needsPlan: false },
+    refund_payment: { needsPlan: true, effect: 'refund', measure: { arg: '/amount', unit: 'USD cents' } },
+  },
+};
+
+function doc(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    mcpackManifest: 1,
+    deployment: { id: 'payments-prod', generation: 7 },
+    evidence: { profile: 'facts' },
+    hooks: {},
+    rulebook: null,
+    tools: pins(),
+    ...over,
+  };
+}
+
+const keys: KeyProvider = {
+  name: 'test',
+  load: async (purpose) => ({ active: { id: `${purpose}-1`, key: createHash('sha256').update(purpose).digest() }, retired: [] }),
+};
+const ROLES = { agent: { tools: '*' as const }, 'finance-lead': { tools: '*' as const } };
+
+/** A store that is neither memory nor process-shared and isn't the test store: what a deployment would run on. */
+function productionStore(): StateStore {
+  return { ...createMemoryStateStore(), durability: 'durable', sharing: 'host' };
+}
+
+describe('BIN-5: manifest hash', () => {
+  it('BIN-5: prints the hash assemble computes for the same file, reformatted or not', async () => {
+    const content = doc({ rulebook: RULEBOOK });
+    const file = manifestFile(content);
+    const run = await cli(['manifest', 'hash', file]);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    expect(run.stdout).toMatch(/^sha384:[0-9a-f]{96}\n$/);
+    const hash = run.stdout.trim();
+    // Reformatted: no whitespace, keys in another order.
+    const reordered = Object.fromEntries(Object.entries(content).reverse());
+    const other = manifestFile(JSON.stringify(reordered));
+    expect((await cli(['manifest', 'hash', other])).stdout).toBe(`${hash}\n`);
+    for (const path of [file, other]) {
+      const assembled = assemble({ roles: ROLES, keys, manifest: { file: path, hash: hash as never } }, {
+        ...createBuildBackend(TOOLS),
+        serverInfo: { name: 'payments', version: '1.0.0' },
+        store: productionStore(),
+      });
+      cleanups.push(() => assembled.handle.destroy());
+      expect(assembled.manifest!.hash).toBe(hash);
+    }
+  });
+
+  it('BIN-5: an invalid manifest exits 3 with its path; a missing one exits 4', async () => {
+    const bad = manifestFile(doc({ deployment: { id: 'p', generation: 0 } }));
+    const run = await cli(['manifest', 'hash', bad]);
+    expect(run.code).toBe(MCPACK_EXIT.invalid);
+    expect(run.stderr).toMatch(/^mcpack: manifest\.deployment\.generation must be a positive integer/);
+    const missing = join(MANIFESTS, 'missing.json');
+    expect(await cli(['manifest', 'hash', missing])).toEqual({
+      code: MCPACK_EXIT.io,
+      stdout: '',
+      stderr: `mcpack: the manifest file ${JSON.stringify(missing)} can't be read (ENOENT)\n`,
+    });
+  });
+});
+
+describe('BIN-6: manifest check', () => {
+  /** `check` exits 3, naming `path` first, with `fragment` in the message. */
+  async function refusedAt(content: unknown, path: string, fragment: string): Promise<void> {
+    const file = manifestFile(content);
+    const run = await cli(['manifest', 'check', file]);
+    expect(run.code).toBe(MCPACK_EXIT.invalid);
+    expect(run.stdout).toBe('');
+    expect(run.stderr.startsWith(`mcpack: ${path} `)).toBe(true);
+    expect(run.stderr).toContain(fragment);
+    expect(run.stderr.endsWith(`(in the manifest file ${JSON.stringify(file)}).\n`)).toBe(true);
+  }
+
+  const text = (): string => JSON.stringify(doc());
+  const { description: _description, ...partial } = pins()[0]!;
+  const entries = pins();
+
+  it.each([
+    // Unknown keys.
+    ['an unknown key at the top', doc({ extra: 1 }), 'manifest', 'has the unknown key "extra"'],
+    ['an unknown key in deployment', doc({ deployment: { id: 'p', generation: 1, name: 'x' } }), 'manifest.deployment', '"name"'],
+    ['an unknown key in evidence', doc({ evidence: { profile: 'facts', sink: 'file' } }), 'manifest.evidence', '"sink"'],
+    ['an unknown hook', doc({ hooks: { responseHook: '1' } }), 'manifest.hooks', '"responseHook"'],
+    ['an unknown key in a tool entry', doc({ tools: [{ ...pins()[0], title: 'x' }, pins()[1]] }), 'manifest.tools[0]', '"title"'],
+    // Missing keys.
+    ...['mcpackManifest', 'deployment', 'rulebook', 'tools'].map((key) => {
+      const content = doc();
+      delete content[key];
+      return [`a missing ${key}`, content, 'manifest', `is missing "${key}"`];
+    }),
+    ['a missing deployment ID', doc({ deployment: { generation: 1 } }), 'manifest.deployment', 'is missing "id"'],
+    ['a missing generation', doc({ deployment: { id: 'p' } }), 'manifest.deployment', 'is missing "generation"'],
+    ['a tool entry missing a field', doc({ tools: [partial] }), 'manifest.tools[0]', 'is missing "description"'],
+    // Duplicate keys, refused names.
+    ['a duplicate key at the top', text().replace('{"mcpackManifest":1,', '{"mcpackManifest":1,"mcpackManifest":1,'), 'manifest', 'has the key "mcpackManifest" twice'],
+    ['an escaped duplicate', text().replace('"deployment":{"id":"payments-prod",', '"deployment":{"id":"payments-prod","\\u0069d":"other",'), 'manifest.deployment', 'has the key "id" twice'],
+    [
+      'a duplicate in an array element',
+      text().replace(JSON.stringify(entries), `[${JSON.stringify(entries[0])},${JSON.stringify(entries[1]).replace('{"name":', '{"name":"x","name":')}]`),
+      'manifest.tools[1]',
+      'has the key "name" twice',
+    ],
+    ['__proto__', text().replace('{"mcpackManifest":1,', '{"__proto__":{},"mcpackManifest":1,'), 'manifest', 'has the key "__proto__", a name refused anywhere'],
+    ['constructor', text().replace('"hooks":{}', '"hooks":{"constructor":"1"}'), 'manifest.hooks', 'has the key "constructor", a name refused anywhere'],
+    ['prototype', text().replace('"rulebook":null', '"rulebook":{"tools":{"a":[{"prototype":1}]}}'), 'manifest.rulebook.tools.a[0]', 'has the key "prototype"'],
+    // Field rules.
+    ...(['', 'payments prod', 'a'.repeat(65), 'payments/prod', 7] as unknown[]).map((id) => [
+      `a deployment ID of ${JSON.stringify(id)}`,
+      doc({ deployment: { id, generation: 1 } }),
+      'manifest.deployment.id',
+      'must be 1 to 64 letters, digits',
+    ]),
+    ...([0, -1, 1.5, '7', 2 ** 53] as unknown[]).map((generation) => [
+      `a generation of ${JSON.stringify(generation)}`,
+      doc({ deployment: { id: 'p', generation } }),
+      'manifest.deployment.generation',
+      'must be a positive integer',
+    ]),
+    ['a format other than 1', doc({ mcpackManifest: 2 }), 'manifest.mcpackManifest', 'must be 1, but it is number 2'],
+    ['an unknown evidence profile', doc({ evidence: { profile: 'full' } }), 'manifest.evidence.profile', 'must be "minimal", "facts" or "raw"'],
+    ['an empty hook version', doc({ hooks: { roleMapping: '' } }), 'manifest.hooks.roleMapping', 'must be a version of 1 to 64'],
+    ['a hook version outside ASCII', doc({ hooks: { callerStatus: 'v1é' } }), 'manifest.hooks.callerStatus', 'printable ASCII'],
+    ['a rulebook that is a string', doc({ rulebook: 'rules.json' }), 'manifest.rulebook', 'must be a rulebook object, or null'],
+    ['tools that are not an array', doc({ tools: {} }), 'manifest.tools', 'must be an array of tool entries'],
+    ['an empty tool name', doc({ tools: [{ ...pins()[0], name: '' }] }), 'manifest.tools[0].name', 'must be a tool name'],
+    ['an upstream outside the ID rule', doc({ tools: [{ ...pins()[0], upstream: 'Payments' }] }), 'manifest.tools[0].upstream', '"wrap" (wrap mode)'],
+    ['a digest of another method', doc({ tools: [{ ...pins()[0], description: `sha256:${'0'.repeat(64)}` }] }), 'manifest.tools[0].description', 'must be a sha384 digest'],
+    ['the same tool twice', doc({ tools: [pins()[0], pins()[1], pins()[0]] }), 'manifest.tools[2]', 'pins tool "list_invoices" from upstream "local" again'],
+    ['a manifest that is an array', [doc()], 'manifest', 'must be an object, but it is an array'],
+  ] as [string, unknown, string, string][])('BIN-6: SL-6 case: %s exits 3 with its path', async (_label, content, path, fragment) => {
+    await refusedAt(content, path, fragment);
+  });
+
+  it('BIN-6: SL-6 cases without a JSON path: too large, not UTF-8, not JSON, too deep, a directory (3); a missing file (4)', async () => {
+    const run = async (file: string): Promise<Run> => cli(['manifest', 'check', file]);
+    const large = manifestFile(`{"pad":"${'x'.repeat(MANIFEST_MAX_BYTES)}"}`);
+    expect(await run(large)).toMatchObject({ code: MCPACK_EXIT.invalid, stderr: `mcpack: the manifest file ${JSON.stringify(large)} is larger than 4 MiB (4194304 bytes), the most a manifest may be.\n` });
+    const latin1 = join(MANIFESTS, 'latin1.json');
+    writeFileSync(latin1, Buffer.from([0x7b, 0x22, 0xe9, 0x22, 0x3a, 0x31, 0x7d]));
+    expect(await run(latin1)).toMatchObject({ code: MCPACK_EXIT.invalid, stderr: `mcpack: the manifest file ${JSON.stringify(latin1)} isn't valid UTF-8.\n` });
+    const notJson = manifestFile('{"mcpackManifest":1,');
+    expect((await run(notJson)).stderr).toContain(`mcpack: the manifest file ${JSON.stringify(notJson)} isn't valid JSON (`);
+    const deep = manifestFile(`{"rulebook":${'['.repeat(70)}${']'.repeat(70)}}`);
+    expect((await run(deep)).stderr).toBe(`mcpack: the manifest file ${JSON.stringify(deep)} nests objects and arrays deeper than 64 levels.\n`);
+    const folder = join(MANIFESTS, 'a-directory');
+    mkdirSync(folder);
+    expect(await run(folder)).toMatchObject({ code: MCPACK_EXIT.invalid, stderr: `mcpack: the manifest file ${JSON.stringify(folder)} isn't a regular file\n` });
+    const missing = join(MANIFESTS, 'nothing.json');
+    expect(await run(missing)).toMatchObject({ code: MCPACK_EXIT.io, stderr: `mcpack: the manifest file ${JSON.stringify(missing)} can't be read (ENOENT)\n` });
+  });
+
+  it.each([
+    ['an unknown rulebook key', { ...RULEBOOK, display: true }, 'manifest.rulebook', 'has the unknown key "display"; it accepts "version", "tools", "planCaps", "planApproverRole", "rollingCaps", "admission"'],
+    ['a version other than 1', { ...RULEBOOK, version: 2 }, 'manifest.rulebook.version', 'must be 1, but it is number 2'],
+    ['tools that are not an object', { ...RULEBOOK, tools: [] }, 'manifest.rulebook.tools', 'must be an object, but it is an array'],
+    ['a rule for a tool the manifest does not pin', { ...RULEBOOK, tools: { ...RULEBOOK.tools, delete_customer: { needsPlan: false } } }, 'manifest.rulebook.tools["delete_customer"]', 'is a rule for "delete_customer", which is not a tool the manifest pins'],
+    ['a rule named like an Object.prototype member', { ...RULEBOOK, tools: { toString: { needsPlan: false } } }, 'manifest.rulebook.tools["toString"]', 'is an Object.prototype member name and cannot be a tool name'],
+    ['a rule that is not an object', { ...RULEBOOK, tools: { list_invoices: true } }, 'manifest.rulebook.tools["list_invoices"]', 'must be an object, but it is boolean true'],
+    ['no plan approver role', { version: 1, tools: {} }, 'manifest.rulebook.planApproverRole', 'is missing; a plan hold for a tool without its own hold would have no approver'],
+    ['an empty plan approver role', { ...RULEBOOK, planApproverRole: '' }, 'manifest.rulebook.planApproverRole', 'must be a non-empty string'],
+    ['plan caps that are not an object', { ...RULEBOOK, planCaps: [] }, 'manifest.rulebook.planCaps', 'must be an object'],
+    ['rolling caps that are not an array', { ...RULEBOOK, rollingCaps: {} }, 'manifest.rulebook.rollingCaps', 'must be an array'],
+    ['admission that is not an object', { ...RULEBOOK, admission: 5 }, 'manifest.rulebook.admission', 'must be an object'],
+  ])('BIN-6: the rulebook\'s shape: %s exits 3 with its path', async (_label, rulebook, path, fragment) => {
+    await refusedAt(doc({ rulebook }), path, fragment);
+  });
+
+  it('BIN-6: a valid manifest: the summary, and --json with exactly the documented keys', async () => {
+    expect(documentedKeys('#### `manifest check --json`')).toEqual([...MANIFEST_CHECK_JSON_KEYS]);
+    const file = manifestFile(doc({ rulebook: RULEBOOK, hooks: { roleMapping: '2026-12-01', riskEngine: 'rules-1.4' }, evidence: { profile: 'raw' } }));
+    const hash = (await cli(['manifest', 'hash', file])).stdout.trim();
+    expect(await cli(['manifest', 'check', file])).toEqual({
+      code: MCPACK_EXIT.ok,
+      stdout: [
+        `manifest: ${hash}`,
+        'deployment: payments-prod, generation 7',
+        'evidence profile: raw',
+        'tools: 2 (local: 2)',
+        'rulebook: version 1, 2 tool rules, plan approver role "finance-lead"',
+        'hooks: roleMapping 2026-12-01, riskEngine rules-1.4',
+        'Startup also checks the rulebook against the served tools and the roles, and the pins against the tools served.',
+        '',
+      ].join('\n'),
+      stderr: '',
+    });
+    const json = await cli(['manifest', 'check', file, '--json']);
+    const parsed = JSON.parse(json.stdout) as Record<string, unknown>;
+    expect(Object.keys(parsed)).toEqual([...MANIFEST_CHECK_JSON_KEYS]);
+    expect(parsed).toEqual({
+      hash,
+      deployment: { id: 'payments-prod', generation: 7 },
+      profile: 'raw',
+      tools: 2,
+      rulebook: { version: 1, rules: 2 },
+      hooks: { roleMapping: '2026-12-01', riskEngine: 'rules-1.4' },
+    });
+  });
+
+  it('BIN-6: no rulebook, no hooks, no tools, one rule; a role with invisible characters is escaped', async () => {
+    const bare = await cli(['manifest', 'check', manifestFile(doc({ tools: [], evidence: undefined, hooks: undefined }))]);
+    expect(bare.stdout).toContain('evidence profile: facts\ntools: 0\nrulebook: none\nhooks: none\n');
+    const json = JSON.parse((await cli(['manifest', 'check', manifestFile(doc()), '--json'])).stdout) as Record<string, unknown>;
+    expect(json).toMatchObject({ rulebook: null, hooks: {}, tools: 2 });
+    const odd = { ...RULEBOOK, planApproverRole: 'lead\u202e\u001b[0m', tools: { list_invoices: { needsPlan: false } } };
+    const run = await cli(['manifest', 'check', manifestFile(doc({ rulebook: odd }))]);
+    // Quoted as JSON (ESC becomes \u001b there), then escaped for the terminal (U+202E becomes \u{202e}).
+    expect(run.stdout).toContain('rulebook: version 1, 1 tool rule, plan approver role "lead\\u{202e}\\u001b[0m"\n');
   });
 });
