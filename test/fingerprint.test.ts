@@ -88,7 +88,7 @@ function keyConfig(over: Partial<Record<KeyPurpose, { id: string; label: string;
     const { id, label, retired = [] } = over[purpose] ?? { id: `${purpose}-1`, label: purpose };
     return { active: { id, key: bytes(label) }, retired: retired.map((r) => ({ id: r, key: bytes(`${label}/${r}`) })) };
   };
-  return { request: ring('request'), requestState: ring('requestState'), content: ring('content'), webhook: ring('webhook') };
+  return { request: ring('request'), requestState: ring('requestState'), content: ring('content'), webhook: ring('webhook'), principal: ring('principal') };
 }
 
 let files = 0;
@@ -415,8 +415,8 @@ describe('configuration fingerprint: keys (FP-2)', () => {
     const input = fingerprintInput(base, keys);
     const refs = input.keys as Record<string, { active: { id: string; check: string }; retired: unknown[] } | null>;
     expect(refs.webhook).toEqual({ active: { id: 'webhook-1', check: keyCheckValue(bytes('webhook')) }, retired: [] });
-    // No principal key in this tree yet (19-05 adds the purpose): it is named, as null.
-    expect(refs.principal).toBeNull();
+    // The principal key (19-05): its ID and check value, like every purpose's.
+    expect(refs.principal).toEqual({ active: { id: 'principal-1', check: keyCheckValue(bytes('principal')) }, retired: [] });
 
     // A webhook key ID change, or other bytes behind the same ID, changes the fingerprint.
     const renamed = await started({ ...BASE, keys: keyConfig({ webhook: { id: 'webhook-2', label: 'webhook' } }) });

@@ -43,7 +43,7 @@ import { snapshotRoleConfig } from '../src/roles.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
-import type { CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
+import type { CommitBatch, CallerEvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import { quotaFixture, testRing, textOf } from './support/counting-upstream.js';
 import type { QuotaFixture } from './support/counting-upstream.js';
 import { deepContains } from './support/canary.js';
@@ -197,8 +197,8 @@ const heldOf = (result: CallToolResult | { result: CallToolResult }): Record<str
 const callHolds = async (f: HoldFixture): Promise<[string, CallHoldRecord][]> =>
   (await f.records('hold/')).filter(([, v]) => (v as { kind: string }).kind === 'call') as [string, CallHoldRecord][];
 
-const evidenceOf = async (f: HoldFixture, phase: string): Promise<EvidenceRecord[]> =>
-  (await f.records('evidence/')).map(([, v]) => v as EvidenceRecord).filter((r) => r.phase === phase);
+const evidenceOf = async (f: HoldFixture, phase: string): Promise<CallerEvidenceRecord[]> =>
+  (await f.records('evidence/')).map(([, v]) => v as CallerEvidenceRecord).filter((r) => r.phase === phase);
 
 const PUSH = { repo: 'org/app', branch: 'feature', force: true };
 
@@ -234,7 +234,7 @@ describe('hold admission (stage 8)', () => {
     expect(keys.filter((k) => k.startsWith('hold-request/'))).toHaveLength(1);
     expect(keys.filter((k) => k.startsWith('hold-dedupe/'))).toHaveLength(1);
     expect(keys.filter((k) => k.startsWith('admission/'))).toHaveLength(2);
-    const evidence = keys.filter((k) => k.startsWith('evidence/')).map((k) => batch.put[k] as EvidenceRecord);
+    const evidence = keys.filter((k) => k.startsWith('evidence/')).map((k) => batch.put[k] as CallerEvidenceRecord);
     expect(evidence.map((e) => e.phase)).toEqual(['held']);
     expect(evidence[0]).toMatchObject({ outcome: 'hold', holdId: body.hold_id, rulesFired: ['push.force'] });
     expect(evidence[0]!.facts).toEqual({
@@ -320,7 +320,7 @@ describe('hold admission (stage 8)', () => {
     const batches = commit.mock.calls.map(([b]) => b as CommitBatch);
     const both = batches.filter((b) => Object.hasOwn(b.put, old.key));
     expect(both).toHaveLength(1);
-    const phases = Object.values(both[0]!.put).filter((v) => (v as EvidenceRecord | null)?.phase !== undefined).map((v) => (v as EvidenceRecord).phase);
+    const phases = Object.values(both[0]!.put).filter((v) => (v as CallerEvidenceRecord | null)?.phase !== undefined).map((v) => (v as CallerEvidenceRecord).phase);
     expect(phases.sort()).toEqual(['expired', 'held']);
     const types = Object.values(both[0]!.put).filter((v) => (v as HoldEvent | null)?.type !== undefined).map((v) => (v as HoldEvent).type);
     expect(types.sort()).toEqual(['hold.created', 'hold.expired']);
@@ -801,7 +801,7 @@ describe('holds through the gate, and the hold sweep', () => {
     expect((await g.memory.get<CallHoldRecord>(holdKeyOf(g.content, pending)))!.value.status).toBe('expired');
     const events = (await g.records('outbox/')) as HoldEvent[];
     expect(events.filter((e) => e.type === 'hold.expired')).toEqual([expect.objectContaining({ holdId: pending, status: 'expired', kind: 'call' })]);
-    expect(((await g.records('evidence/')) as EvidenceRecord[]).filter((e) => e.phase === 'expired')).toHaveLength(1);
+    expect(((await g.records('evidence/')) as CallerEvidenceRecord[]).filter((e) => e.phase === 'expired')).toHaveLength(1);
     // The check-back now reads expired.
     expect((JSON.parse(textOf(await g.call('push', { hold_id: pending }))) as Record<string, string>).status).toBe('expired');
   });
@@ -929,7 +929,9 @@ describe('review round 1 (R1-C)', () => {
     const held = heldOf((await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan })).result);
     const [[, record]] = await callHolds(f);
     const ring = f.holdStore.contentKey();
-    expect(record.principalKey).toBe(principalDigest(ring, ALICE));
+    // The caller's pseudonym is keyed with the principal key (board Q6b; 19-05), the person key with the content key.
+    expect(record.principalKey).toBe(principalDigest(f.holdStore.principalKey(), ALICE));
+    expect(record.principalKey).not.toBe(principalDigest(ring, ALICE));
     expect(record.userKey).toBe(personDigest(ring, ALICE.userKey));
     // No stored hold record (call or plan hold) carries either raw key, anywhere in it.
     const holds = await f.records('hold/');
@@ -943,7 +945,7 @@ describe('review round 1 (R1-C)', () => {
     // The expiry evidence names the same keyed digest as every other record of this principal.
     f.advance(DEFAULT_HOLD_TTL_MS + 1);
     expect((await f.holdStore.sweep()).expired).toBe(1);
-    expect((await evidenceOf(f, 'expired')).map((e) => e.principalKey)).toEqual([principalDigest(ring, ALICE)]);
+    expect((await evidenceOf(f, 'expired')).map((e) => e.principalKey)).toEqual([principalDigest(f.holdStore.principalKey(), ALICE)]);
   });
 
   it('R1-C-5: a result sealed after the request key changed its bytes under the same key ID takes a fresh seal, not a carried one', async () => {

@@ -89,7 +89,7 @@ import type { Rulebook } from '../../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
 import type { ServingSurface } from '../../src/serve.js';
 import type { MemoryStateStore } from '../../src/state/memory-store.js';
-import type { EvidenceRecord } from '../../src/state/store.js';
+import type { CallerEvidenceRecord } from '../../src/state/store.js';
 import { createTestMemoryStateStore } from '../../src/state/test-only.js';
 import type { MCPackApproverListener, MCPackConfig } from '../../src/types.js';
 
@@ -370,7 +370,7 @@ interface PlanUsage {
 const isPlanUsage = (value: unknown): value is PlanUsage =>
   isObject(value) && typeof value.id === 'string' && Array.isArray(value.tools) && isObject(value.used);
 
-function evidenceLine(record: EvidenceRecord): string {
+function evidenceLine(record: CallerEvidenceRecord): string {
   const parts = [
     record.phase.padEnd(10),
     shown(record.tool, 128),
@@ -413,11 +413,12 @@ class EvidenceWatch {
   }
 
   private async scanOnce(): Promise<void> {
-    const fresh: EvidenceRecord[] = [];
+    const fresh: CallerEvidenceRecord[] = [];
     for await (const [key, entry] of this.store.scan('evidence/')) {
       if (this.seen.has(key)) continue;
       this.seen.add(key);
-      fresh.push(entry.value as EvidenceRecord);
+      // Caller records only: a gate record (the clock alarm's) has no caller (19-05).
+      if ('principalKey' in (entry.value as object)) fresh.push(entry.value as CallerEvidenceRecord);
     }
     fresh.sort((a, b) => a.ts - b.ts);
     const plans = new Set<string>();

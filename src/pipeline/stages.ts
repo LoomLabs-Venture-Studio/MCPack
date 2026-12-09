@@ -26,8 +26,14 @@
  * 8. hold admission (hook; 18-10's `createHoldAdmission` in
  *    `src/holds/admit.ts`, answering `HeldResult`; without the hook: the
  *    generic refusal, so a hold fails closed);
- * 9. reservation (hook, 18-09; default: nothing to reserve), then dispatch
- *    of the canonical arguments only.
+ * 9. reservation (hook, 18-09; default: nothing to reserve), with the call's
+ *    `authorized` evidence record, durable before dispatch even when there is
+ *    nothing to reserve (board Q2 (a); 19-05), then dispatch of the canonical
+ *    arguments only.
+ *
+ * Every refusal is answered after its `denied` record is committed: the gate
+ * writes it from the outcome (`call` carries the staged call once the
+ * arguments parsed), stage 8's hook writes its own (19-05).
  *
  * In one process, one person's calls of tools with a rulebook entry take
  * turns from stage 6 through stage 9's reservation commit (D-18-46; see
@@ -185,7 +191,8 @@ export interface StagedCall {
    * P1-5: `args` is the one copy of the arguments as sent (keys in the order
    * sent, not frozen, held by nothing else), and dispatch hands it to the tool
    * as is. Set only on a call of a tool without a rulebook entry that no
-   * engine reads and no operation records, which goes straight to dispatch;
+   * engine reads and no operation records, which goes straight to stage 9's
+   * commit of its `authorized` record (19-05), then dispatch;
    * on every other call `args` is the frozen canonical copy and dispatch
    * gives the tool a fresh parse of `canonicalArgs`. Internal.
    */
@@ -445,10 +452,21 @@ export interface PipelineOutcome {
   readonly outcome: 'allow' | 'deny' | 'hold';
   readonly rulesFired: readonly string[];
   readonly result: CallToolResult;
+  /**
+   * Internal (19-05): the call as staged, on a refusal that came once its
+   * arguments parsed (stage 6 on), so the gate's `denied` record can carry
+   * its argument hash and facts.
+   */
+  readonly call?: StagedCall | undefined;
 }
 
-/** The policy hash an engine sees when there is no rulebook: sha384 of `null`. */
-export const NO_RULEBOOK_POLICY_HASH: Digest = `sha384:${createHash('sha384').update('null').digest('base64url')}`;
+/**
+ * The policy hash an engine sees, and every evidence record names, when there
+ * is no rulebook: `sha384:` and the lowercase hex of SHA-384 over the
+ * canonical JSON `null`, as `policyHash(null)` computes it (19-FORMAT-DRAFT
+ * §7; D-19-05). Base64url before Phase 19.
+ */
+export const NO_RULEBOOK_POLICY_HASH: Digest = `sha384:${createHash('sha384').update(canonicalise(null), 'utf8').digest('hex')}`;
 
 const unknownTool = (name: string): CallToolResult => ({
   content: [{ type: 'text', text: `Unknown tool: ${name}` }],
@@ -497,11 +515,12 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     // The gate clock when configured, never the caller's wall time (R1-A-14).
     const now = config.now !== undefined ? config.now() : input.now;
     if (now === undefined) throw new TypeError('MCPack: the decision pipeline has no clock: set config.now (the gate clock).');
-    const refuse = (stage: PipelineOutcome['stage'], rulesFired: readonly string[]): PipelineOutcome => ({
+    const refuse = (stage: PipelineOutcome['stage'], rulesFired: readonly string[], call?: StagedCall): PipelineOutcome => ({
       stage,
       outcome: 'deny',
       rulesFired,
       result: genericRefusal(decisionId),
+      ...(call === undefined ? {} : { call }),
     });
 
     /** Stage 9's end: refuse, return a recorded outcome, or dispatch (under the reservation's timeout). */
@@ -510,11 +529,11 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       staged: StagedCall,
       fired: readonly string[],
     ): Promise<PipelineOutcome> => {
-      if (reserved === false) return refuse(9, ['quota.reserve_failed']);
+      if (reserved === false) return refuse(9, ['quota.reserve_failed'], staged);
       if (reserved === true) {
         return { stage: 9, outcome: 'allow', rulesFired: fired, result: await config.dispatch(staged, input.signal) };
       }
-      if (reserved.kind === 'refused') return refuse(9, [reserved.rule]);
+      if (reserved.kind === 'refused') return refuse(9, [reserved.rule], staged);
       if (reserved.kind === 'recorded') {
         return { stage: 9, outcome: 'allow', rulesFired: ['quota.reconciled'], result: reserved.result };
       }
@@ -555,8 +574,8 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     const handle = ownValue(raw, 'plan_handle');
     const schema = schemas.get(tool) ?? {};
     // P1-5: a tool without a rulebook entry that no engine reads and no operation records needs
-    // nothing but its dispatch: one copy of the arguments as sent goes to the tool, with no
-    // canonical round trip and no hook.
+    // nothing but stage 9's commit of its `authorized` record (board Q2 (a); 19-05) and its
+    // dispatch: one copy of the arguments as sent goes to the tool, with no canonical round trip.
     if (rule === undefined && engines.length === 0 && input.operationId === undefined) {
       const sent = parseSent(schema, raw, true);
       if (!sent.ok) return refuse(5, [`args.${sent.reason}`]);
@@ -564,7 +583,9 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
         decisionId, principal, role, tool, args: sent.args, canonicalArgs: canonicalise(sent.args), argsAsSent: true,
         measure: 1, plan: undefined, now, operationId: decisionId,
       });
-      return { stage: 9, outcome: 'allow', rulesFired: [], result: await config.dispatch(staged, input.signal) };
+      const reserved = hooks.reserve === undefined ? true : await hooks.reserve(staged);
+      // Nothing to reserve, so nothing to retry against.
+      return finish(typeof reserved === 'object' && reserved.kind === 'retry' ? false : reserved, staged, []);
     }
     // D-18-37: full strict parsing for a tool with a rulebook entry; the
     // always-on checks only (prototype keys, own-property lookup, unknown keys
@@ -589,18 +610,18 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       if (!found.ok) return refuse(5, [`target.${found.reason}`]);
     }
 
-    // D-18-51: while the clock alarm is active, a call that needs a plan is refused before
-    // anything reads or uses a plan, its reconcile included: it is retryable once the clock catches up.
-    if (rule?.needsPlan === true && config.clockRefuses?.() === true) {
-      return { stage: 6, outcome: 'deny', rulesFired: ['clock.unavailable'], result: clockUnavailable(decisionId) };
-    }
-
     const operationId = input.operationId ?? decisionId;
     // The call's memo: each keyed digest is computed once for every stage and attempt (P1-3).
     const memo = new CallMemo();
     const base: StagedCall = Object.freeze({
       decisionId, principal, role, tool, args, canonicalArgs, measure, plan: undefined, now, operationId, memo,
     });
+
+    // D-18-51: while the clock alarm is active, a call that needs a plan is refused before
+    // anything reads or uses a plan, its reconcile included: it is retryable once the clock catches up.
+    if (rule?.needsPlan === true && config.clockRefuses?.() === true) {
+      return { stage: 6, outcome: 'deny', rulesFired: ['clock.unavailable'], result: clockUnavailable(decisionId), call: base };
+    }
 
     // Direct-call reconcile (ADR-003 §5.9): a retry carrying an operation ID
     // gets the recorded outcome, or completes the uncertain one, never a second reservation.
@@ -614,7 +635,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     const person = rule !== undefined && sharesCounters(rule, tool, role) ? principal.userKey : undefined;
     if (person !== undefined) {
       const turn = queue.enter(person);
-      if (turn === false) return refuse(6, ['quota.queue_full']);
+      if (turn === false) return refuse(6, ['quota.queue_full'], base);
       if (turn !== true) await turn;
     }
     let staged: StagedCall = base;
@@ -628,7 +649,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
         const planHandle = typeof handle === 'string' ? handle : undefined;
         if (rule?.needsPlan === true) {
           if (handle === undefined) {
-            return { stage: 6, outcome: 'deny', rulesFired: ['plan.required'], result: planRequired(decisionId) };
+            return { stage: 6, outcome: 'deny', rulesFired: ['plan.required'], result: planRequired(decisionId), call: base };
           }
           const check: PlanCheck =
             planHandle !== undefined
@@ -637,16 +658,16 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
           if (!check.ok) {
             // D-18-41: a cap-derived limit is never hinted at.
             const result = check.generic === true ? genericRefusal(decisionId) : planHint(check.hint, decisionId);
-            return { stage: 6, outcome: 'deny', rulesFired: [check.rule], result };
+            return { stage: 6, outcome: 'deny', rulesFired: [check.rule], result, call: base };
           }
           plan = check.plan;
         }
         // Usage, only once the plan check has passed (R1-A-5); a target it refuses is a stage-5 refusal.
         const read = hooks.usage === undefined ? undefined : await hooks.usage(base);
-        if (read !== undefined && !read.ok) return refuse(5, [read.rule]);
+        if (read !== undefined && !read.ok) return refuse(5, [read.rule], base);
         // Check 6: the per-person rolling caps have room. Always the generic refusal: a rolling cap is
         // secret, and refused probes with different measures would bracket its room for free (D-18-41).
-        if (read !== undefined && !read.capsHaveRoom) return refuse(plan === undefined ? 9 : 6, ['quota.rolling_cap']);
+        if (read !== undefined && !read.capsHaveRoom) return refuse(plan === undefined ? 9 : 6, ['quota.rolling_cap'], base);
 
         staged = Object.freeze({
           ...base,
@@ -681,7 +702,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
             const decision =
               engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
             for (const hit of decision.rulesFired) fired.push(hit.id);
-            if (decision.outcome === 'deny') return refuse(7, fired);
+            if (decision.outcome === 'deny') return refuse(7, fired, staged);
             if (decision.outcome === 'hold') held ??= decision;
           }
         }
@@ -704,7 +725,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       return { stage: 8, outcome: 'hold', rulesFired: fired, result };
     }
     // Contention on the same counters past every attempt (writers in other processes): nothing was reserved.
-    if (reserved === undefined) return refuse(9, ['quota.contention']);
+    if (reserved === undefined) return refuse(9, ['quota.contention'], staged);
     // Stage 9's end: dispatch, outside the turn.
     return finish(reserved, staged, fired);
   };

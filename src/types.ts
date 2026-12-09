@@ -74,11 +74,13 @@ export interface MCPackConfig {
    */
   stdio?: { maxMessageBytes?: number; implicitSession?: boolean };
   /**
-   * The deployment keys (request, requestState, content, webhook): written as
-   * config fields, or a `KeyProvider` such as `fileKeyProvider(...)`. They are
-   * loaded once, during the async startup step, before anything is served; a
-   * provider that throws or does not resolve within 10 s refuses startup.
-   * Optional until a rulebook is configured.
+   * The deployment keys (request, requestState, content, webhook, principal):
+   * written as config fields, or a `KeyProvider` such as
+   * `fileKeyProvider(...)`. They are loaded once, during the async startup
+   * step, before anything is served; a provider that throws or does not
+   * resolve within 10 s refuses startup, and so do keys without `principal`,
+   * which keys the pseudonyms in evidence (19-05). Optional until a rulebook
+   * is configured.
    *
    * @since v2.0 (Phase 18)
    */

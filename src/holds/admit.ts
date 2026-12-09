@@ -66,11 +66,12 @@ import {
   requesterOf,
   userAdmissionKeyOf,
 } from '../plans/plan-store.js';
+import type { EvidenceProfile } from '../evidence/profile.js';
 import { genericRefusal } from '../pipeline/refusals.js';
 import type { StagedCall } from '../pipeline/stages.js';
 import { targetOfCall, pointerTokens } from '../rulebook/target.js';
-import { buildEvidenceRecord, buildHoldEvent, withRecords } from '../state/records.js';
-import type { EvidenceRecord, HoldEvent } from '../state/store.js';
+import { buildCallerEvidence, buildHoldEvent, commitDenied, toolRefOf, withRecords } from '../state/records.js';
+import type { EvidenceRecord, Facts, HoldEvent } from '../state/store.js';
 import {
   callerKeysOf,
   contentHashOf,
@@ -125,6 +126,8 @@ export interface HoldAdmissionOptions {
   readonly holdTtlMs?: number;
   /** The approver API's resource identifier, which hold statements name (default {@link DEFAULT_APPROVER_RESOURCE}). */
   readonly approverResource?: string;
+  /** What evidence records may disclose (19-05); default `'facts'`. Under `'raw'`, `held` and `denied` records carry the arguments. */
+  readonly evidenceProfile?: EvidenceProfile;
 }
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
@@ -182,15 +185,17 @@ const MAX_DIGEST: Digest = `sha512:${'0'.repeat(128)}`;
 const MAX_ID = 'x'.repeat(PERSISTED_LIMITS.ruleIdBytes);
 const MAX_RULES = Array.from({ length: PERSISTED_LIMITS.rulesFired }, () => MAX_ID);
 
-/** The worst-case `authorized` record of this call (ADR-003 §5.1; RA-10). */
+/** The worst-case `authorized` record of this call (ADR-003 §5.1; RA-10): its tool as the longer of a name and a hashed name, the longest role, the arguments as under `raw`. */
 function worstAuthorized(call: StagedCall, facts: Record<string, unknown>, policyHash: Digest): EvidenceRecord {
-  return buildEvidenceRecord({
+  return buildCallerEvidence({
     ts: Number.MAX_SAFE_INTEGER,
     phase: 'authorized',
     decisionId: `${call.decisionId}.authorized`,
     principalKey: MAX_KEYED,
+    role: 'r'.repeat(PERSISTED_LIMITS.roleBytes),
     delegation: call.principal.delegation.map((hop) => JSON.stringify([hop.issuer ?? null, hop.subject])),
-    tool: call.tool,
+    tool: MAX_KEYED,
+    toolBytes: Number.MAX_SAFE_INTEGER,
     argHash: MAX_KEYED,
     args: call.args,
     outcome: 'allow',
@@ -200,7 +205,7 @@ function worstAuthorized(call: StagedCall, facts: Record<string, unknown>, polic
     holdId: MAX_ID,
     policyHash,
     engine: { name: MAX_ID, version: MAX_ID },
-    facts: facts as EvidenceRecord['facts'],
+    facts: facts as Facts,
     approval: {
       decision: 'approve',
       executionId: MAX_ID,
@@ -236,6 +241,7 @@ function worstHold(record: CallHoldRecord): CallHoldRecord {
       opKey: `op/${MAX_KEYED}`,
     })),
     decided: { decision: 'approve', approverKey: MAX_KEYED, approverRole: 'r'.repeat(PERSISTED_LIMITS.roleBytes), at: Number.MAX_SAFE_INTEGER },
+    callerRole: 'r'.repeat(PERSISTED_LIMITS.roleBytes),
     deadLetterUntil: Number.MAX_SAFE_INTEGER,
     refusal: 'request_unreadable',
     genericAnswer: true,
@@ -296,6 +302,15 @@ export function createHoldAdmission(
   const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
   const ruleOf = (tool: string): NormalisedToolRule | undefined =>
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
+  const raw = opts.evidenceProfile === 'raw';
+  /** The caller fields of this call's records: the pseudonym (principal key), role, tool and, under `raw`, the arguments. */
+  const callerOf = (call: StagedCall) => ({
+    principalKey: principalDigest(holds.principalKey(), call.principal),
+    role: call.role ?? null,
+    ...toolRefOf(holds.contentKey(), call.tool),
+    // A fresh copy of the canonical arguments, never the object the tool receives.
+    ...(raw ? { args: JSON.parse(call.canonicalArgs) as unknown } : {}),
+  });
 
   /** The `denied` evidence record; best effort, the answer is the same either way. */
   const deny = async (
@@ -304,12 +319,11 @@ export function createHoldAdmission(
     facts: Record<string, string | number | boolean> | null,
   ): Promise<CallToolResult> => {
     const ring = holds.contentKey();
-    const record = buildEvidenceRecord({
+    const record = buildCallerEvidence({
       ts: call.now,
       phase: 'denied',
       decisionId: call.decisionId,
-      principalKey: principalDigest(ring, call.principal),
-      tool: call.tool,
+      ...callerOf(call),
       argHash: contentHashOf(ring, call.tool, call.canonicalArgs),
       outcome: 'deny',
       rulesFired: [rule],
@@ -318,7 +332,7 @@ export function createHoldAdmission(
       policyHash,
       facts,
     });
-    await store.commit(withRecords({ put: {} }, { evidence: [record] })).catch(() => undefined);
+    await commitDenied(store, record);
     return genericRefusal(call.decisionId);
   };
 
@@ -425,9 +439,10 @@ export function createHoldAdmission(
         v: 1,
         kind: 'call',
         status: 'pending',
-        // Keyed digests, never the raw keys (R1-B-6 for call holds; R1-C-4).
-        principalKey: principalDigest(ring, call.principal),
+        // Keyed digests, never the raw keys (R1-B-6 for call holds; R1-C-4); the pseudonym under the principal key.
+        principalKey: principalDigest(holds.principalKey(), call.principal),
         userKey: personDigest(ring, call.principal.userKey),
+        callerRole: call.role ?? null,
         tool: call.tool,
         contentHash,
         planId,
@@ -481,12 +496,11 @@ export function createHoldAdmission(
         events.push(parts.event);
       }
       evidence.push(
-        buildEvidenceRecord({
+        buildCallerEvidence({
           ts: now,
           phase: 'held',
           decisionId: call.decisionId,
-          principalKey: principalDigest(ring, call.principal),
-          tool: call.tool,
+          ...callerOf(call),
           argHash: contentHash,
           outcome: 'hold',
           rulesFired: holdRules,

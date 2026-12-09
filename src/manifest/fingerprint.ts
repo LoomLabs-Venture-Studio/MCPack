@@ -48,8 +48,9 @@ import { sha384Hex } from './manifest.js';
 import type { ToolSource } from './manifest.js';
 
 /**
- * The key purposes the fingerprint covers, in order. `principal` arrives with
- * the evidence keys (19-05); until then it is `null`.
+ * The key purposes the fingerprint covers, in order. A purpose without a
+ * loaded ring is named as `null`; every deployment with keys has all five
+ * since 19-05 made `principal` required.
  *
  * @since v2.0 (Phase 19)
  */

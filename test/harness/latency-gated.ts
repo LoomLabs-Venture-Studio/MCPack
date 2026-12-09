@@ -167,7 +167,7 @@ export function gatedArgs(i: number, planHandle: string): Record<string, unknown
 /** Fresh random deployment keys for one run (never written anywhere). */
 function runKeys(): DeploymentKeysConfig {
   const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
-  return { request: k('req-1'), requestState: k('rs-1'), content: k('ct-1'), webhook: k('wh-1') };
+  return { request: k('req-1'), requestState: k('rs-1'), content: k('ct-1'), webhook: k('wh-1'), principal: k('pr-1') };
 }
 
 /** An SDK 2.x client pinned to 2026-07-28, in process into `face` (L1), with the bearer token. */

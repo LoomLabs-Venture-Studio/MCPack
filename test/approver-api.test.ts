@@ -43,7 +43,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
-import type { CommitBatch, CommitResult, EvidenceRecord, StateStore } from '../src/state/store.js';
+import type { CommitBatch, CommitResult, CallerEvidenceRecord, StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { ApproverListenerOptions, MCPackApproverListener, MCPackConfig, MCPackServer } from '../src/types.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer, TestIssuer } from './support/identity-kit.js';
@@ -101,6 +101,7 @@ function configKeys(): DeploymentKeysConfig {
     requestState: { active: { id: 'rs-1', key: randomBytes(32) } },
     content: { active: { id: 'ct-1', key: randomBytes(32) } },
     webhook: { active: { id: 'wh-1', key: randomBytes(32) } },
+    principal: { active: { id: 'pr-1', key: randomBytes(32) } },
   };
 }
 
@@ -265,9 +266,9 @@ async function deployment(input: DeploymentInput = {}) {
       return holdId;
     },
     api: (method: string, target: string, opts: RequestOptions = {}) => api(listener!.address, method, target, opts),
-    async evidence(): Promise<EvidenceRecord[]> {
-      const out: EvidenceRecord[] = [];
-      for await (const [, entry] of memory.scan('evidence/')) out.push(entry.value as EvidenceRecord);
+    async evidence(): Promise<CallerEvidenceRecord[]> {
+      const out: CallerEvidenceRecord[] = [];
+      for await (const [, entry] of memory.scan('evidence/')) if ('principalKey' in (entry.value as object)) out.push(entry.value as CallerEvidenceRecord);
       return out;
     },
   };

@@ -62,6 +62,8 @@ import type { HoldEventDelivery, HoldEventSubscriber } from './events/delivery.j
 import { holdWebhookUrl, webhookSubscriber } from './events/webhook.js';
 import { createMemoryStateStore } from './state/memory-store.js';
 import { withUpstreamEvidence } from './state/records.js';
+import { DEFAULT_EVIDENCE_PROFILE } from './evidence/profile.js';
+import type { EvidenceProfile } from './evidence/profile.js';
 import type {
   ApproverListenerOptions,
   HttpListenerOptions,
@@ -121,6 +123,8 @@ export interface Assembled {
   readonly developer: DeveloperApprover | undefined;
   /** `config.holdEvents`, validated, or undefined (18-15). The duty starts in {@link startAssembled}. */
   readonly holdEvents: HoldEventsSetup | undefined;
+  /** What evidence records disclose (ADR-004 decision 7; 19-05): the manifest's `evidence.profile`, else `'facts'`. */
+  readonly evidenceProfile: EvidenceProfile;
   /** The hold-event delivery duty, set only on the assembly {@link startAssembled} returns, when `holdEvents` is set. */
   readonly holdEventDelivery?: HoldEventDelivery | undefined;
   /** The sealed manifest (19-06): loaded, its hash checked, its tools matched with the served ones; undefined without `config.manifest`. */
@@ -453,6 +457,8 @@ export function assemble(
   const developer = readDeveloperApprover(config.developerApprover, roles, identity);
   const holdEvents = readHoldEvents(config.holdEvents, roles, config.keys !== undefined);
   const holdPrompt = readHoldPrompt(config.holdPrompt);
+  // What evidence records disclose (ADR-004 decision 7): the manifest's profile, else the default (19-05).
+  const evidenceProfile: EvidenceProfile = sealed?.manifest.evidence.profile ?? DEFAULT_EVIDENCE_PROFILE;
   // Without keys, the fingerprint is known now; with keys, startAssembled computes it once they load (19-06).
   const fingerprint =
     keyProvider === undefined
@@ -476,8 +482,9 @@ export function assemble(
   const contentKeySlot: KeySlot = {};
   // One store for the gate and the hold-event duty, which reads the outbox the gate writes (18-15).
   const baseStore = input.store ?? createMemoryStateStore();
-  // Proxy mode (18-18): every evidence record about one of the upstream's tools names the upstream.
-  const upstreamId = input.upstream?.id;
+  // Proxy and wrap mode (18-18; D-19-39): every evidence record about one of the upstream's tools names the upstream.
+  // Proxy mode: the upstream's ID; wrap mode: 'wrap' (D-19-39); build mode: none, though the manifest pins 'local'.
+  const upstreamId = input.upstream?.id ?? input.toolUpstream;
   const upstreamTools = new Set(names);
   const store =
     upstreamId === undefined
@@ -487,6 +494,8 @@ export function assemble(
   const gate = createGate({
     store,
     contentKey: () => contentKeySlot.ring,
+    principalKey: () => contentKeySlot.principal,
+    evidenceProfile,
     requestKey: () => contentKeySlot.request,
     // The MRTR hold prompt and its requestState key (18-17).
     holdPrompt,
@@ -550,6 +559,7 @@ export function assemble(
     roles,
     toolSource,
     fingerprint,
+    evidenceProfile,
   });
 }
 
@@ -812,8 +822,8 @@ function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined
   return configKeyProvider(keys as DeploymentKeysConfig);
 }
 
-/** The key rings the gate reads after startup: content, request and requestState (18-17). */
-type KeySlot = { ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing };
+/** The key rings the gate reads after startup: content, request, requestState (18-17) and principal (19-05). */
+type KeySlot = { ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing; principal?: LoadedKeyRing };
 
 /** Each assembled gate's key slot, filled by {@link startAssembled}. */
 const CONTENT_KEY_SLOTS = new WeakMap<Gate, KeySlot>();
@@ -887,6 +897,7 @@ export async function startAssembled(
     slot.ring = keys.content;
     slot.request = keys.request;
     slot.requestState = keys.requestState;
+    slot.principal = keys.principal;
   }
   // Hold events start only now: webhooks sign with the webhook key and the duty reads under the content key.
   const events = HOLD_EVENT_SLOTS.get(assembled.gate);
@@ -962,7 +973,8 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     const transport = new ConnectionStdioTransport(
       input,
       output,
-      { maxMessageBytes: stdio.maxMessageBytes, scan: noopScan },
+      // A message the scan refuses is recorded as the stdio principal's tool-less denial (19-05; carry C6).
+      { maxMessageBytes: stdio.maxMessageBytes, scan: noopScan, onScanRefused: (reason) => gate.scanRefused(principal, reason) },
       release,
     );
     if (stdio.implicitSession) implicitHandle = engine.mintSessionHandle(principal.budgetKey, { pinned: true });
@@ -993,6 +1005,8 @@ export function servingSurface(assembled: Assembled): ServingSurface {
       resourceUrl: resource,
       authorizationServers: identity.authorizationServers,
       scan: noopScan,
+      // A body the scan refuses is recorded as the verified caller's tool-less denial (19-05; carry C6).
+      onScanRefused: (principal, reason) => gate.scanRefused(principal, reason),
       allowedHosts: options.allowedHosts as readonly string[] | undefined,
       allowedOrigins: options.allowedOrigins as readonly string[] | undefined,
       maxBodyBytes: options.maxBodyBytes as number | undefined,

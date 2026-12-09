@@ -85,7 +85,7 @@ import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
 import type { Quotas } from '../pipeline/reserve.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
-import { buildEvidenceRecord, buildHoldEvent, UNCHAINED, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
 import type { ApprovalEvidence, EvidenceRecord, HoldEvent, HoldStatus } from '../state/store.js';
 import { callerStatusFor } from './caller-status.js';
 import type { CallerStatusCheck } from './caller-status.js';
@@ -571,19 +571,21 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
   /** The `dead_letter` evidence record of an action. */
   const deadLetterRecord = (ctx: Context, outcome: 'allow' | 'deny', rules: readonly string[], approval: ApprovalEvidence): EvidenceRecord => {
     const record = ctx.read?.record;
-    return buildEvidenceRecord({
+    return buildCallerEvidence({
       ts: ctx.now,
       phase: 'dead_letter',
       decisionId: ctx.decisionId,
+      // The hold's caller and role as stored with it (board Q6a); for an action on no known dead letter, the operator's own pseudonym and no role.
       principalKey: record?.principalKey ?? approval.approverKey,
-      tool: record?.tool ?? '',
+      role: record?.callerRole ?? null,
+      ...(record === undefined ? { tool: '' } : toolRefOf(ctx.ring, record.tool)),
       argHash: record?.contentHash ?? null,
       outcome,
       rulesFired: [...rules],
       planId: record?.planId ?? null,
       holdId: record === undefined ? null : ctx.holdId,
       policyHash: record?.policyHash ?? UNCHAINED,
-      facts: null,
+      facts: record?.facts ?? null,
       approval,
     });
   };
@@ -596,7 +598,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       executionId: action.executionId,
       ...(action.resultRef === undefined ? {} : { resultRef: action.resultRef }),
       ...(action.proofRef === undefined ? {} : { proofRef: action.proofRef }),
-      approverKey: approverKeyOf(ctx.ring, ctx.operator),
+      approverKey: approverKeyOf(holds.principalKey(), ctx.operator),
       approverRole: ctx.role ?? '',
       approverKind: ctx.operator.kind,
       statementDigest: ctx.read?.record.statementDigest ?? UNCHAINED,
@@ -732,7 +734,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
 
       // The first action wins; the same action by the same operator gets the current status.
       const log = await readLog(read.key);
-      const operatorKey = approverKeyOf(ring, operator);
+      const operatorKey = approverKeyOf(holds.principalKey(), operator);
       const repeat = log.log.actions.find(
         (a) => a.action === action.action && a.executionId === action.executionId && a.operatorKey === operatorKey && a.operatorRole === actor.role,
       );

@@ -70,7 +70,7 @@ export async function mcpack(
   if (fallbackTools !== undefined) snapshot.tools = fallbackTools;
   const wrapped = await createWrapBackend(server, { fallbackTools });
   try {
-    // The manifest pins the wrapped server's tools under upstream 'wrap' (19-06).
+    // The manifest pins the wrapped server's tools under upstream 'wrap' (19-06), and evidence records name it (D-19-39).
     const assembled = assemble(snapshot as MCPackConfig, { ...wrapped, configKeys: WRAP_CONFIG_KEYS, toolUpstream: 'wrap' });
     return servingSurface(await startAssembled(assembled));
   } catch (error: unknown) {
