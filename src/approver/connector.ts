@@ -148,6 +148,8 @@ const RETRYABLE: ReadonlySet<ApprovalRefusal> = new Set<ApprovalRefusal>([
   'request_key_unavailable',
   'caller_check_unavailable',
   'engine_unavailable',
+  // D-18-51: the gate's clock alarm; it decides again once the clock catches up.
+  'clock_unavailable',
 ]);
 
 // ─── The helper ─────────────────────────────────────────────────────────────────

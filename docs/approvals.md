@@ -312,7 +312,7 @@ createServer(receiver.listener).listen(8080, '127.0.0.1'); // behind a TLS proxy
 - **Any other event** goes to `onEvent`.
 - **`missed`** makes it list the pending holds and present those it hasn't.
 
-It answers 204 once the delivery is handled, 401 to a delivery that fails verification, 405 to anything but POST, 413 to a body over `maxBodyBytes` (default 1 MiB), and 500 when handling fails (the API unreachable, the connector throwing, or a decision the gate can't take yet: `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`). After a 500 the sender retries and the hold is presented again. `present` should return promptly: the sender gives up on a delivery after 30 s. For a person who answers later, return `undefined` and keep `ctx.decide`. `receiver.receive({ headers, body })` does the same for a body your framework already read.
+It answers 204 once the delivery is handled, 401 to a delivery that fails verification, 405 to anything but POST, 413 to a body over `maxBodyBytes` (default 1 MiB), and 500 when handling fails (the API unreachable, the connector throwing, or a decision the gate can't take yet: `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`, `clock_unavailable`). After a 500 the sender retries and the hold is presented again. A decision refused with `clock_unavailable` (503: the server's clock went backwards) is retried like the other temporary refusals, and the hold stays pending until it is decided. `present` should return promptly: the sender gives up on a delivery after 30 s. For a person who answers later, return `undefined` and keep `ctx.decide`. `receiver.receive({ headers, body })` does the same for a body your framework already read.
 
 ### The approver client
 
