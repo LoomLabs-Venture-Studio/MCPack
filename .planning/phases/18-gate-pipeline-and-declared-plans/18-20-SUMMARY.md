@@ -16,7 +16,7 @@ Branch `feature/18-20-rc-server`, from `feat/18-gate-pipeline` at 49bc69d. Node 
 | ccd0c70 | `test(18-20): RC test server for the board's real-client run` |
 | c6b25a9 | `test(18-20): self-check for the RC test server` |
 | 1fe384e | `docs(18-20): runbook for the board's real-client run (RC-1 to RC-4)` |
-| (this) | `docs(18-20): summary for Task 1; board run pending` |
+| 418b0d8 | `docs(18-20): summary for Task 1; board run pending` |
 
 No `src/` change, no new dependency, no env var, no deployment. `tsconfig.test.json` already includes `test/`, so both scripts are typechecked by `npm run typecheck:test` without a config change.
 
@@ -200,6 +200,37 @@ Where it differs from a real stale client:
    - The RC server copes (fast stop, 5 s wait). For core, a carry item: document it, or give the listener a short wait for a leftover that is still closing.
 3. **One RC server at a time.** The default socket means only one RC server can run. The runbook says to keep `mcpack-rc18` on one client at a time.
 4. **Branch.** The board runs from a checkout carrying these commits: this branch, or `feat/18-gate-pipeline` once merged.
+
+## Follow-up during the board's run: `--private-socket` (branch `fix/18-20-rc-socket`, from 9616534)
+
+**Finding (RC-2, Claude Desktop).** Desktop starts the same configured stdio server twice and keeps both running:
+- its older launcher's instance comes first and gets the default approver socket, but no chat uses it;
+- about a second later, the instance from Desktop's `LocalMcpServerManager` pool starts. That pool serves chats and Cowork/Code sessions.
+
+The second instance got "another process is listening on the approver socket", waited the 5 s and stopped. Desktop showed "Failed", and the chat saw no tools. The harness behaved as designed, but one default socket per server doesn't fit a client that keeps two instances.
+
+This is the same class of problem as the era-probe note above, now confirmed on a real client: a stdio deployment using the default approver socket can't run twice at once. A carry for core: the default socket should be per instance, or the docs should say to give each instance its own `socketPath`.
+
+**The fix (harness only, no `src/` change).**
+- `--private-socket` puts the listener's `socketPath` at `<private dir>/approver.sock`, inside the server's own 0700 directory. So every instance has its own socket, and none touches the default one.
+- `mcpack-approve`'s checks pass on that path: a socket of this user, not a symlink, in a 0700 directory of this user (self-check E10).
+- The `socket:` stderr line and the `ready:` log line show the path, and the stderr `approve with:` hint adds `--socket "<path>"`.
+- Without the flag nothing changes.
+- The runbook's Desktop entry (6.2) uses the flag.
+  - Section 3 finds the active instance as the one whose log has a `call` line; section 4 approves with `--socket "$RC18/approver.sock"`.
+  - A "Failed" badge for Cowork/Code sessions is noted as harmless with the flag.
+
+**Self-check run E.**
+- Two `--private-socket` instances start at once, on 2025-era clients, as Desktop runs them. Each has its socket in its own private directory, and the default socket is untouched.
+- The stderr hint and the log name the private socket.
+- A hold is made through instance B. Instance A's socket doesn't list it.
+- The hold is approved through B's socket with `runApproveCli --socket` (and the built bin), and runs once on B. Nothing runs on A.
+- Both stop cleanly.
+
+| Commit | What |
+|---|---|
+| (see branch) | `test(18-20): --private-socket, one approver socket per instance (Claude Desktop runs two)` |
+| (see branch) | `docs(18-20): Desktop entry uses --private-socket; finding in the summary` |
 
 ## ADR-004 change log for Phase 20 (D-18-14)
 

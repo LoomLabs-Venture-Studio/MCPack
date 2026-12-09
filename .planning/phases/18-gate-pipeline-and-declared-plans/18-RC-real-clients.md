@@ -47,9 +47,11 @@ The cases are RC-1 (Claude Code, held calls answered with a `hold_id`), RC-2 (Cl
 - **Options.**
   - `--mrtr` turns on the MRTR hold form (RC-3).
   - `--phase17-list` serves Phase 17's `tools/list` (only `search_tools` and `call_tool`, exactly Phase 17's definitions) and never sends `tools/list_changed`. This is what a client with a cached Phase 17 list holds (RC-4).
+  - `--private-socket` puts the approver socket in the server's own private directory (`$RC18/approver.sock`) instead of the default, so several instances never contend. `mcpack-approve` then needs `--socket "$RC18/approver.sock"`. The Desktop entry uses it (6.2).
   - `--help` prints the help.
-- **One server at a time.** Only one RC server can hold the approver socket, so give only one client the `mcpack-rc18` entry at a time.
+- **One server per socket.** Without `--private-socket`, only one RC server can hold the default approver socket, so give only one client the `mcpack-rc18` entry at a time.
   - A client may start the server twice in a row: a short-lived process to probe the protocol, then the real one. This is expected. The probe removes its own directory.
+  - **Claude Desktop starts the same configured server twice and keeps both running** (seen in RC-2): an older launcher's instance, which no chat uses, and the instance its server pool uses for chats. Hence `--private-socket` on Desktop: each instance gets its own socket, directory and log.
 
 **The run log** (`rc18.log`) has one line per event, with UTC times:
 
@@ -116,6 +118,16 @@ tail -n +1 -f "$RC18/rc18.log"      # leave this running in its own terminal dur
 - `ls -dt` lists the newest directory first. Each server start makes a new one.
 - If several are listed while no RC server is running, the older ones are left over from a crash. Remove them (section 10).
 
+**Claude Desktop: find the instance the chat uses.** Desktop runs two instances, each with its own directory. Once the agent has made its first call (step 3 of the prompt at the latest), the active one is the instance whose log has a `call` line:
+
+```bash
+LOG=$(grep -l 'Z  call ' "${TMPDIR:-/tmp}"/mcpack-rc18-*/rc18.log | xargs -r ls -t | head -n 1)
+RC18=${LOG%/rc18.log}; echo "${RC18:-no instance has served a call yet}"
+tail -n +1 -f "$RC18/rc18.log"
+```
+
+The other instance's log shows no calls; ignore it. With `--private-socket`, approve through the active instance's own socket (section 4).
+
 **What the server prints.** The same paths are in its stderr lines:
 ```
 rc18-server: private dir: …
@@ -155,7 +167,15 @@ What each command prints:
   - the statement digest.
 - **`approve`** prints the same view, then `Approved hold <hold_id>; its status is now executing.` MCPack runs the call at once, by itself.
 
-**The socket.** These commands use the default socket, as the server does. If `list` says the socket is missing or unsafe, check that the client (so the server) is still running, then add `--socket <path>` with the server's `socket:` path.
+**The socket.**
+- **Claude Code** (no `--private-socket`): these commands use the default socket, as the server does.
+- **Claude Desktop** (`--private-socket`): add `--socket "$RC18/approver.sock"` to every command, with `$RC18` the active instance (section 3):
+  ```bash
+  node dist/bin/mcpack-approve.js list --token-file "$RC18/approver.token" --socket "$RC18/approver.sock"
+  node dist/bin/mcpack-approve.js approve <hold_id> --token-file "$RC18/approver.token" --socket "$RC18/approver.sock"
+  ```
+  The server's stderr `approve with:` line shows the same.
+- If `list` says the socket is missing or unsafe, check that the client (so the server) is still running and that `--socket` names the server's `socket:` path.
 
 ## 5. The prompt
 
@@ -218,21 +238,23 @@ claude
          "command": "wsl.exe",
          "args": [
            "-e", "bash", "-c",
-           "cd <repo> && . ~/.nvm/nvm.sh >/dev/null && nvm use 22.23.3 >/dev/null && exec npx tsx test/harness/rc18-server.ts"
+           "cd <repo> && . ~/.nvm/nvm.sh >/dev/null && nvm use 22.23.3 >/dev/null && exec npx tsx test/harness/rc18-server.ts --private-socket"
          ]
        }
      }
    }
    ```
    - With a named distribution: `"args": ["-d", "<distro>", "-e", "bash", "-c", "…"]`.
+   - `--private-socket` is required on Desktop: Desktop starts two instances of the entry and keeps both, and without it the second can't get the default socket, stops, and the chat sees no tools.
 3. **Restart Desktop.** Fully quit it (system tray icon → Quit) and reopen it. Settings → Developer shows `mcpack-rc18` as running.
-   - Desktop starts the server when it opens and keeps it running while it is open. So quit and reopen Desktop before each case, for a fresh server with empty state.
+   - Desktop starts the server when it opens and keeps it running while it is open. So quit and reopen Desktop before each case, for fresh servers with empty state.
+   - A "Failed" badge on `mcpack-rc18` for Cowork or Code sessions in Desktop can appear; with `--private-socket` it is harmless. What counts is that the chat sees the tools and the active instance's log (section 3) shows the calls.
 4. **The RC-4 variant (`--phase17-list`).** Add ` --phase17-list` at the end of the last string:
    ```json
-   "cd <repo> && . ~/.nvm/nvm.sh >/dev/null && nvm use 22.23.3 >/dev/null && exec npx tsx test/harness/rc18-server.ts --phase17-list"
+   "cd <repo> && . ~/.nvm/nvm.sh >/dev/null && nvm use 22.23.3 >/dev/null && exec npx tsx test/harness/rc18-server.ts --private-socket --phase17-list"
    ```
 
-**One client at a time.** Don't leave `mcpack-rc18` in Claude Code while Desktop runs it, or the reverse: the second server can't get the approver socket and stops. Remove the Claude Code entry (`claude mcp remove mcpack-rc18`) before the Desktop cases, and close Desktop (or remove its entry) before Claude Code cases.
+**One client at a time.** Desktop's instances (`--private-socket`) don't contend with Claude Code's server for the socket, but run one client's cases at a time so you read the right log. Remove the Claude Code entry (`claude mcp remove mcpack-rc18`) before the Desktop cases, and close Desktop (or remove its entry) before Claude Code cases.
 
 ## 7. The cases
 
@@ -366,7 +388,7 @@ Failures become fix items before 18-21. Record no tokens, hold IDs, plan handles
 | Symptom | Likely cause | What to do |
 |---|---|---|
 | The client says the server failed to start or disconnected | Wrong `<repo>`, Node 22.23.3 not installed in nvm, tsx not cached and no network, or another RC server holds the socket | Run the section 6 command in a WSL terminal (or the PowerShell smoke test) and read its stderr; for Desktop, read `mcp-server-mcpack-rc18.log` |
-| `rc18-server: could not start: … another process is listening on the approver socket …` | Another RC server is running: the other client, or a test you left open | Close the other client or remove its entry; `pgrep -af 'harness/rc18-server'`; restart |
+| `rc18-server: could not start: … another process is listening on the approver socket …` | Another RC server holds the default socket: the other client, a test you left open, or Desktop's second instance without `--private-socket` | On Desktop, use the `--private-socket` entry (6.2). Otherwise close the other client or remove its entry; `pgrep -af 'harness/rc18-server'`; restart |
 | `mcpack-approve` says the socket is missing or not safe | The server stopped (the client closed or restarted), or `TMPDIR` differs between the client and your terminal | Keep the client open while approving; pass `--socket` with the server's `socket:` path |
 | `ls` finds no `mcpack-rc18-*` directory | The server isn't running, or it runs with another `TMPDIR` | Check that the client shows the server connected; for Desktop, read the `private dir:` line in its log |
 | Accept in the form says "This field is required" | 17-20 finding 3 is not fixed on this client | RC-3 is FAIL; record the form exactly |
