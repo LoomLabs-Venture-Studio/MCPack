@@ -1,6 +1,6 @@
 # 18-RC: real clients through declare → hold → approve (plan 18-20)
 
-**Status:** server, self-check and runbook ready (Task 1). **Board run: pending** (Task 2): the board runs RC-1 to RC-4 and fills in the results table (section 9).
+**Status:** board run done 2026-12-09: RC-1, RC-2 and RC-3 PASS, RC-4 WAIVED (D-18-50). Results in section 9; findings in `18-20-SUMMARY.md`.
 
 **Who and where.** The board runs every case on its own machine: Claude Code in WSL, and Claude Desktop on Windows starting the server inside WSL. Nothing is deployed anywhere. The server is a local stdio process with no-op tools: nothing is deployed or sent, and every key and token is generated per run and removed when the server stops.
 
@@ -365,9 +365,9 @@ Failures become fix items before 18-21. Record no tokens, hold IDs, plan handles
 
 | Case | Client and version | Model | Protocol | Date | Result | Notes |
 |---|---|---|---|---|---|---|
-| RC-1 | Claude Code | | | | PENDING | |
-| RC-2 | Claude Desktop | | | | PENDING | |
-| RC-3 | Claude Code (`--mrtr`) | | | | PENDING | |
+| RC-1 | Claude Code 2.1.337 | Opus 5.5 (xhigh) | 2026-07-28 | 2026-12-09 | PASS | S1–S4 from the log; prod held by `deploy.prod`, approved with `mcpack-approve` (`release-manager`, static, not self), ran once on approval; check-back got the stored result; no third run. The agent checked back 3 times before the approval and was told "held" each time (one check-back was prompted before `approve` was run). The email needed its own plan (expected). |
+| RC-2 | Claude Desktop (Windows, Microsoft Store build; server in WSL) | not recorded | 2025-11-25 | 2026-12-09 | PASS | S1–S4 from the log; one run on approval, stored result on check-back, no third run. Desktop starts the configured server twice and keeps both (an older launcher and the `LocalMcpServerManager` pool that serves chats): on the default socket the pool's instance could not start, so the run used `--private-socket` (18-20 follow-up, e6a97e0). Desktop's config lives in `%LOCALAPPDATA%\Claude-Data\<package>\` for this build. Client reported as `local-agent-mode-mcpack-rc18 1.0.0`. |
+| RC-3 | Claude Code 2.1.337 (`--mrtr`) | Opus 5.5 (xhigh) | 2026-07-28 | 2026-12-09 | PASS | The form showed MCPack's HELD text with one `continue` field preset to Yes and no toggle; one Accept after the approval; exactly one MRTR retry carrying the requestState got `ok: Deployed web … to prod`; ran once on approval. The agent then said prod "wasn't held" and the hold path was not tested (17-20 finding 2): the log is the record. |
 | RC-4 | Claude Desktop (`--phase17-list`) | n/a | n/a | 2026-12-08 | WAIVED | Board, D-18-50: a stale Phase 17 list only arises when an existing deployment upgrades to 2.0, and there is no evidence of such deployments; upgrade notes tell users to refresh clients. Fix only if users report breakage. |
 
 ## 10. Teardown

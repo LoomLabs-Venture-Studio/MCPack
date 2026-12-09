@@ -2,12 +2,12 @@
 phase: 18-gate-pipeline-and-declared-plans
 plan: 20
 status: task-1-complete
-board_run: pending
+board_run: done 2026-12-09 (RC-1, RC-2, RC-3 PASS; RC-4 WAIVED, D-18-50)
 requirements: []
 decisions: [D-18-01, D-18-02, D-18-06, D-18-07, D-18-08, D-18-11, D-18-13, D-18-21, D-18-36]
 ---
 
-# 18-20 Summary: the real-client test server and runbook (Task 1); board run pending
+# 18-20 Summary: the real-client test server and runbook (Task 1) and the board run (Task 2)
 
 Branch `feature/18-20-rc-server`, from `feat/18-gate-pipeline` at 49bc69d. Node 22.23.3. This summary covers Task 1 only. Task 2, the board's run, is pending (last section).
 
@@ -254,20 +254,24 @@ None. 18-20 adds no type, config key or public API. It uses existing internals (
   - the brief's absolute-path grep (home directories, mounted Windows drives, macOS temp, nvm install directories) finds nothing in the new files or the messages;
   - neutral values only (`example.com`).
 
-## Board run: pending (Task 2)
+## Board run (Task 2): done 2026-12-09
 
-**What the board does.** It runs RC-1 to RC-4 by `18-RC-real-clients.md` on its machine:
-- the self-check first;
-- Claude Code in WSL;
-- Claude Desktop on Windows, starting the server through `wsl.exe`.
+The board ran the cases from `18-RC-real-clients.md` on its machine; the CTO prepared the checkout (self-check 72/72), scored each case from the server's run log and recorded the results (section 9 of the runbook). Task 2's verify counts 4.
 
-**What it records.** In the runbook's results table (section 9): PASS, FAIL or WAIVED, client versions, model, protocol and notes. Failures become fix items before 18-21.
+| Case | Client | Protocol | Result |
+|---|---|---|---|
+| RC-1 | Claude Code 2.1.337, M-B | 2026-07-28 | **PASS** |
+| RC-2 | Claude Desktop (Windows, server in WSL), M-B, `--private-socket` | 2025-11-25 | **PASS** |
+| RC-3 | Claude Code 2.1.337, `--mrtr`, one Accept | 2026-07-28 | **PASS** |
+| RC-4 | stale Phase 17 list | — | **WAIVED** (board, D-18-50) |
 
-**Task 2's verify** (`grep -cE '^\| RC-[1-4] .*(PASS|FAIL|WAIVED)' … | grep -q 4`) fails until then.
+In every passing case: staging ran once under a declared plan; prod was held by `deploy.prod`, approved with `mcpack-approve` by `release-manager` (static, not a self-approval) and run once by MCPack on approval; the agent's check-back (or the MRTR retry) got the stored result; no third run; `send_email` counted 2 recipients from `to`.
 
-| Case | Client | Result |
-|---|---|---|
-| RC-1 | Claude Code, M-B | pending |
-| RC-2 | Claude Desktop, M-B | pending |
-| RC-3 | Claude Code, `--mrtr` (one Accept) | pending |
-| RC-4 | Claude Desktop, `--phase17-list` (declare through `call_tool`) | pending |
+### Findings (fix items or decisions before 18-21 unless noted)
+
+1. **Fractional-millisecond timestamps (bug).** `createGateClock` (`src/state/memory-store.ts`) adds `performance.now()` elapsed time without rounding, so `expiresAt` and record timestamps carry fractions (`1796783316489.1995`). `mcpack-approve` then prints the raw number, and signed statements and evidence carry non-integer times. Fix: whole milliseconds (floor), plus a test. Before 18-21.
+2. **Gate clock runs ahead of real time on this host.** The gate's time is the larger of the system clock and the last floor plus monotonic elapsed time (ADR-001, RT-20). On WSL2 the monotonic clock ran fast against the (correct) system clock in bursts (1.24× over one 15 s window, 1.00× later), so the gate's time drifted ahead: about 44 s after 8 minutes, 61 s after 10 minutes. It fails closed (plans and holds expire early), but the lead only grows, evidence times land in the future, and the "step is logged and reported as a metric" part of RT-20 is not visible. Decide before 18-21: at least the metric/log; possibly a bound on the lead.
+3. **MRTR hides the hold from the model (17-20 finding 2, seen again).** In RC-3 the agent told the user prod "wasn't held" and that the hold path was not tested. Option for the board (later): a short line in the result of a call that ran after approval ("held for approval and approved before it ran").
+4. **Claude Desktop runs two instances of one configured stdio server** (an older launcher and the `LocalMcpServerManager` pool that serves chats and Cowork/Code sessions). On one default approver socket the second instance cannot start, and with per-process memory stores each instance has its own holds. Phase 19 requirement: a shared durable store and the listener's duty lock across copies (ADR-004 decision 10); until then a stdio deployment with an approver listener should expect this. The RC server works around it with `--private-socket`.
+5. **Runbook usability.** A placeholder `<hold_id>` pasted into bash is read as a redirection; the first approve attempt failed harmlessly. Future runbooks give commands with the real values filled in, or use a variable.
+6. **This Desktop build keeps its config in `%LOCALAPPDATA%\Claude-Data\<package>\claude_desktop_config.json`**, not `%APPDATA%\Claude`; Settings → Developer → Edit config opens the right file.
