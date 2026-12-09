@@ -160,6 +160,22 @@ export interface JournalWriterOptions {
   readonly beforeWrite?: () => Promise<readonly PreparedRecord[]>;
   /** The records {@link beforeWrite} asked for were written. */
   readonly onPrepended?: (records: readonly JournalRecord[], at: WrittenAt) => void;
+  /**
+   * Whether another copy is active (19-08: catch-up applied one of its
+   * batches lately). With {@link WriteLock.contended}, it makes a copy that
+   * wants the lock again right after releasing it yield one handoff window:
+   * a busy copy's own tries rarely meet a busy lock, so they alone can't tell
+   * it that an idle copy waits.
+   */
+  readonly othersActive?: () => boolean;
+  /**
+   * Before each flush asks for the lock (19-08): a fresh catch-up, without
+   * the lock, of what other copies wrote meanwhile, so the catch-up under the
+   * lock reads only the batches written since. Validating a busy copy's
+   * backlog inside the lock made every copy's hold, and so every wait, long.
+   * Never rejects.
+   */
+  readonly beforeLock?: () => Promise<void>;
 }
 
 /** Whether two key sets share a key; the shared key, or undefined. */
@@ -219,6 +235,10 @@ export class JournalWriter {
   #halted = false;
   #writing = false;
   #releasedAt: number | undefined;
+  /** A flush holds the write lock it took (not startup's, which the store took): released right after `fsync`. */
+  #flushHolds = false;
+  #acquiredAt = 0;
+  #lockWait = 0;
 
   constructor(options: JournalWriterOptions) {
     this.#o = options;
@@ -386,10 +406,12 @@ export class JournalWriter {
         (first || all || this.#queue.some((entry) => entry.durable))
       ) {
         first = false;
+        await this.#o.beforeLock?.();
         const waitStart = this.#timer();
-        // Fairness (19-08): right after releasing, a contended copy lets a waiting copy go first.
+        // Fairness (19-08): right after releasing, a copy that another copy may be waiting for lets it go first.
         const window = this.#lock.handoffWindowMs;
-        if (this.#lock.contended && this.#releasedAt !== undefined && waitStart - this.#releasedAt < window) {
+        const waiterLikely = this.#lock.contended || this.#o.othersActive?.() === true;
+        if (waiterLikely && this.#releasedAt !== undefined && waitStart - this.#releasedAt < window) {
           await yieldHandoff(window, this.#timer);
         }
         let acquired: boolean;
@@ -403,8 +425,9 @@ export class JournalWriter {
         if (!acquired) return;
         // Failed while waiting (a fresh read refused the journal): keep the lock (ADR-001 §4.4).
         if (this.#failure !== null) return;
-        const acquiredAt = this.#timer();
-        const lockWait = acquiredAt - waitStart;
+        this.#acquiredAt = this.#timer();
+        this.#lockWait = this.#acquiredAt - waitStart;
+        this.#flushHolds = true;
         try {
           let prepend: readonly PreparedRecord[];
           try {
@@ -418,13 +441,10 @@ export class JournalWriter {
           await this.#write(this.#take(), prepend);
         } finally {
           this.#writing = false;
-          // The failed state keeps the lock (ADR-001 §4.4, QA M3).
-          if (this.#failure === null) {
-            this.#lock.release();
-            this.#releasedAt = this.#timer();
-          }
+          // Written batches released the lock already (#releaseFlushLock); the failed state keeps it (ADR-001 §4.4, QA M3).
+          if (this.#failure === null) this.#releaseFlushLock();
+          this.#flushHolds = false;
         }
-        if (this.#failure === null) this.#o.observer?.flushed(lockWait, this.#timer() - acquiredAt);
       }
     };
     const flushing = run().finally(() => {
@@ -433,6 +453,20 @@ export class JournalWriter {
     });
     this.#flushing = flushing;
     return flushing;
+  }
+
+  /**
+   * Releases the lock a flush took, once: right after `fsync`, before the
+   * batch's callers resume (19-01's order: release, then resolve), so the work
+   * their continuations do never lengthens the hold another copy waits out.
+   */
+  #releaseFlushLock(): void {
+    if (!this.#flushHolds) return;
+    this.#flushHolds = false;
+    this.#writing = false;
+    this.#lock.release();
+    this.#releasedAt = this.#timer();
+    this.#o.observer?.flushed(this.#lockWait, this.#releasedAt - this.#acquiredAt);
   }
 
   /** The next flush's batches: decisions first, as many as fit one journal batch; at least one when any is queued. */
@@ -511,6 +545,7 @@ export class JournalWriter {
     const batchOffset = cursor.offset;
     cursor.chain = next;
     cursor.offset += bytes.length;
+    this.#releaseFlushLock();
     if (prepend.length > 0) this.#o.onPrepended?.(records.slice(0, prepend.length), { batchOffset, firstIndex: 0, time });
     let index = prepend.length;
     for (const entry of live) {

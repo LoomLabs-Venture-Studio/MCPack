@@ -127,6 +127,14 @@ export const JOURNAL_FILE = 'journal';
 /** The durable-wait timeout's default (§6.1; D-19-11). @since v2.0 (Phase 19) */
 export const DEFAULT_DURABLE_WAIT_TIMEOUT_MS = 2_000;
 
+/**
+ * How long after catch-up last applied another copy's batch this copy counts
+ * it as active, for the writer's fairness yield (19-08).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const OTHERS_ACTIVE_MS = 5_000;
+
 /** How long startup waits for the write lock before refusing. @since v2.0 (Phase 19) */
 export const STARTUP_LOCK_TIMEOUT_MS = 10_000;
 
@@ -903,6 +911,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
    * nor new to the analytics view.
    */
   let knownHead = 0;
+  /** When catch-up last applied a batch another copy wrote (the fairness yield's second signal). */
+  let othersAt = Number.NEGATIVE_INFINITY;
 
   /** A `writer` record another copy wrote: a higher generation is reported once; this copy's own number is refused (T-J3). */
   const noteWriterRecord = (record: WriterRecord): void => {
@@ -928,6 +938,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     }
     clock.observe(batch.header.time);
     noteBatch(batch.offset, batch.header.firstSeq, batch.header.count);
+    if (unseen) othersAt = timer();
     batch.records.forEach((record, index) => {
       if (unseen && record.kind === 'writer') noteWriterRecord(record as WriterRecord);
       applyRecorded(record, batch.offset, index);
@@ -1145,6 +1156,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           },
         },
         beforeWrite,
+        othersActive: () => timer() - othersAt < OTHERS_ACTIVE_MS,
+        beforeLock: () => catchUp(),
         onPrepended(records, at) {
           records.forEach((record, i) => applyRecorded(record, at.batchOffset, at.firstIndex + i));
           noteBatch(at.batchOffset, seqOf(records[0]!) - at.firstIndex, at.firstIndex + records.length);
