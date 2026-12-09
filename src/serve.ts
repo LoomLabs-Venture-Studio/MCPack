@@ -39,6 +39,7 @@ import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing }
 import type { Digest } from './crypto/digest.js';
 import { normaliseRulebook, policyHash } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
+import { configFingerprint } from './manifest/fingerprint.js';
 import {
   RULEBOOK_BESIDE_MANIFEST,
   UNSEALED_RISK_ENGINE,
@@ -128,6 +129,12 @@ export interface Assembled {
   readonly roles: RoleConfig | undefined;
   /** Where the served tools come from (19-06): `'local'`, `'wrap'`, or the proxy upstream with its route. */
   readonly toolSource: ToolSource;
+  /**
+   * The configuration fingerprint (ADR-001 §4.7 item 10; 19-06), for the
+   * `writer` record (19-07). Set by {@link assemble} for a deployment without
+   * keys, and by {@link startAssembled} once the keys load.
+   */
+  readonly fingerprint?: Digest | undefined;
 }
 
 /**
@@ -446,6 +453,14 @@ export function assemble(
   const developer = readDeveloperApprover(config.developerApprover, roles, identity);
   const holdEvents = readHoldEvents(config.holdEvents, roles, config.keys !== undefined);
   const holdPrompt = readHoldPrompt(config.holdPrompt);
+  // Without keys, the fingerprint is known now; with keys, startAssembled computes it once they load (19-06).
+  const fingerprint =
+    keyProvider === undefined
+      ? configFingerprint(
+          { config, roles, identity, manifest: sealed, policyHash: rulebookHash, developer, rulebook, riskEngine, toolSource },
+          undefined,
+        )
+      : undefined;
 
   // Every refusal is above this line: the engine may call the embedding provider.
   const engine = new MCPackEngine(input.toolDefinitions, { ...config, roles });
@@ -534,6 +549,7 @@ export function assemble(
     manifest: sealed,
     roles,
     toolSource,
+    fingerprint,
   });
 }
 
@@ -864,6 +880,8 @@ export async function startAssembled(
     assembled.engine.destroy();
     throw error;
   }
+  // The fingerprint with the key IDs and check values (19-06), before any duty starts.
+  const fingerprint = configFingerprint(assembled, keys);
   const slot = CONTENT_KEY_SLOTS.get(assembled.gate);
   if (slot !== undefined) {
     slot.ring = keys.content;
@@ -876,7 +894,7 @@ export async function startAssembled(
     assembled.holdEvents !== undefined && events !== undefined && !events.destroyed
       ? await startHoldEvents(assembled, keys, events)
       : undefined;
-  return Object.freeze({ ...assembled, keys, holdEventDelivery });
+  return Object.freeze({ ...assembled, keys, holdEventDelivery, fingerprint });
 }
 
 // ─── Serving ────────────────────────────────────────────────────────────────────
