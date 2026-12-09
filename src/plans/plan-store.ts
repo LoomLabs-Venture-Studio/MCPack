@@ -369,6 +369,49 @@ export function admissionKeyOfPerson(person: KeyedDigest): string {
 }
 
 /**
+ * A clock reset's plan expiry (19-14; FU-07; board Q8 (a)), run before the
+ * reset by the copy that processes it. Plans expire when they are read
+ * (`now >= expiresAt`), with no record of their own, so a plan that had
+ * expired at the old high-water mark `mark` would come back to life once the
+ * gate's time drops to `to`. Every plan (not closed) whose `expiresAt` is in
+ * (`to`, `mark`] gets `expiresAt: to`, so it stays expired; the gate's time
+ * after the reset is never below `to`. The admission records' open-plan
+ * entries and pending-hold instants in that range move to `to` too, so a
+ * person's open plans and pending holds are counted as they were at the
+ * mark. Each write expects the version read; one that conflicts is left.
+ * Resolves with the plans changed.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function expirePlansAtReset(store: StateStore, range: { readonly mark: number; readonly to: number }): Promise<number> {
+  const { mark, to } = range;
+  const inRange = (at: unknown): at is number => typeof at === 'number' && at > to && at <= mark;
+  const writes: [string, number, unknown][] = [];
+  for await (const [key, entry] of store.scan('plan/')) {
+    const plan = entry.value as Partial<PlanRecord>;
+    if (plan.status !== 'closed' && inRange(plan.expiresAt)) writes.push([key, entry.version, { ...plan, expiresAt: to }]);
+  }
+  const plans = writes.length;
+  for await (const [key, entry] of store.scan('admission/user/')) {
+    const user = entry.value as Partial<UserAdmission>;
+    const open = Array.isArray(user.open) ? user.open : [];
+    const holds = Array.isArray(user.holds) ? user.holds : [];
+    if (!open.some((o) => inRange(o.expiresAt)) && !holds.some(inRange)) continue;
+    writes.push([
+      key,
+      entry.version,
+      { ...user, open: open.map((o) => (inRange(o.expiresAt) ? { ...o, expiresAt: to } : o)), holds: holds.map((at) => (inRange(at) ? to : at)) },
+    ]);
+  }
+  let changed = 0;
+  for (const [index, [key, version, value]] of writes.entries()) {
+    const committed = await store.commit({ expect: { [key]: version }, put: { [key]: value } });
+    if (committed.ok && index < plans) changed += 1;
+  }
+  return changed;
+}
+
+/**
  * The keyed digest of a person key (`userKey`) that plans and plan holds
  * store instead of the key.
  *

@@ -23,7 +23,12 @@
  * `runsIdle`, `metrics`, `stamps` (each flush's moments, epoch ms), `close`;
  * for 19-12's duties: `metricsAll`, `listen`, `listener`, `unlisten`,
  * `callOp` (an operation ID), `reads` (the authority reads), `decideTimed`,
- * `floodStart`, `floodStop`. Kill points (`arm`): `before-effect`
+ * `floodStart`, `floodStop`; and for the clock tests (19-14): `setClock` (the
+ * copy's system clock: an offset from the real one, or pinned at a time),
+ * `clock` (the gate's time and `metrics().clock`) and `plan` (a plan record's
+ * version, status and expiry). A copy's system clock is injected
+ * ({@link StartOptions.wallOffsetMs}); the real one is never changed. Kill
+ * points (`arm`): `before-effect`
  * (`SIGKILL` from inside the tool), `hang` (never answers), `late` (answers
  * once `release` is sent). {@link CopyProcess.signal} sends `SIGKILL`,
  * `SIGSTOP` or `SIGCONT` from outside.
@@ -102,6 +107,8 @@ export interface StartOptions {
   readonly variant?: 'a' | 'b';
   /** Extra environment for the child (`LD_PRELOAD` for the fsync shim). */
   readonly env?: Readonly<Record<string, string>>;
+  /** The copy's system clock, as an offset from the real one in ms (19-14; `setClock` moves it). Default 0. */
+  readonly wallOffsetMs?: number;
 }
 
 /** A deployment's directory and settings, shared by every copy started on it. */
@@ -129,6 +136,10 @@ import { createInterface } from 'node:readline';
 const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const generation = Number(process.argv[3]);
 const variant = process.argv[4];
+// The copy's system clock (19-14): the real one plus an offset, or pinned at a time; never a real clock change.
+let wallOffset = Number(process.argv[5] ?? '0');
+let wallAt = null;
+const wall = () => wallAt ?? Date.now() + wallOffset;
 const load = (path) => import(new URL(path, cfg.dist).href);
 const { assemble, servingSurface, startAssembled } = await load('serve.js');
 const { createBuildBackend } = await load('backend.js');
@@ -225,7 +236,7 @@ try {
     },
     {
       ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, holdSweepMs: cfg.holdSweepMs,
-      journalIo: { allowTmpfsForTests: true, flushStamps, exit: (code) => setTimeout(() => process.exit(code), cfg.exitDelayMs) },
+      journalIo: { allowTmpfsForTests: true, flushStamps, wall, exit: (code) => setTimeout(() => process.exit(code), cfg.exitDelayMs) },
     },
   );
   started = await startAssembled(assembled);
@@ -259,8 +270,8 @@ const ops = {
   release: async () => { const r = release; release = null; r?.(); return r !== null; },
   call: ({ tool, args }) => call(tool, args),
   burst: ({ tool, args, n }) => Promise.all(Array.from({ length: n }, () => call(tool, args))),
-  declare: async ({ tool, calls }) => JSON.parse((await call('declare_intent', {
-    goal: 'copies', tools: [tool], limits: { [tool]: { max_calls: calls, max_measure: 1000000 } }, expires_in_seconds: 3600,
+  declare: async ({ tool, calls, seconds }) => JSON.parse((await call('declare_intent', {
+    goal: 'copies', tools: [tool], limits: { [tool]: { max_calls: calls, max_measure: 1000000 } }, expires_in_seconds: seconds ?? 3600,
   })).text),
   approve: async ({ holdId, as }) => {
     const who = principal(as);
@@ -339,6 +350,16 @@ const ops = {
     const { calls, refused } = flood;
     flood = null;
     return { calls, refused };
+  },
+  setClock: async ({ offsetMs, at }) => {
+    if (offsetMs !== undefined) wallOffset = offsetMs;
+    wallAt = at ?? null;
+    return started.gate.now();
+  },
+  clock: async () => ({ now: started.gate.now(), ...started.handle.metrics().clock }),
+  plan: async ({ handle }) => {
+    const found = await store.get(planKeyOf(content, handle), { fresh: true });
+    return found === undefined ? null : { version: found.version, status: found.value.status, expiresAt: found.value.expiresAt };
   },
   stamps: async () => stamps,
   close: async () => {
@@ -534,7 +555,7 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
     async start(start = {}) {
       const child = spawn(
         process.execPath,
-        ['--disable-warning=ExperimentalWarning', scripts.copy, configFile, String(start.generation ?? 1), start.variant ?? 'a'],
+        ['--disable-warning=ExperimentalWarning', scripts.copy, configFile, String(start.generation ?? 1), start.variant ?? 'a', String(start.wallOffsetMs ?? 0)],
         { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...start.env } },
       );
       return CopyProcess.attach(child);

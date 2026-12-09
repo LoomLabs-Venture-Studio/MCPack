@@ -32,13 +32,23 @@
  *   to keep (the first batch is damaged), so a backup or a new history is
  *   the way out ({@link NOTHING_TO_KEEP}).
  *
+ * - `journal clock-reset <dir> [--yes]` (19-14; FU-07; board Q8 (a)): after
+ *   a forward clock step left the journal's high-water mark ahead of the
+ *   system clock, records a reset request (the state key
+ *   `mcpack/clock-reset`) after the journal's last batch. The next copy to
+ *   start expires every plan and hold that had expired at the old mark, then
+ *   writes the `clock` reset record; from that record on every copy's gate
+ *   time is the system clock again. Refused (exit 1) when the system clock
+ *   isn't behind the mark ({@link NOTHING_TO_RESET}) or the journal ends in
+ *   an incomplete batch; exit 3 for a damaged journal.
+ *
  * **Writer 0** ({@link OFFLINE_WRITER}) **[DOCUMENTED]** is reserved for
  * offline operator tools: the batches they write carry it, with no `writer`
  * record. Copies number themselves from 1.
  * - `manifest hash <file>` and `manifest check <file> [--json]`
  *   (`src/manifest/cli.ts`).
  *
- * **Every copy stopped.** `restore` and `accept-truncation` check the journal
+ * **Every copy stopped.** `restore`, `accept-truncation` and `clock-reset` check the journal
  * directory as the gate does (this user's, mode 0700), take the presence lock
  * exclusively, and refuse (exit 1) while any copy holds it. They need `--yes`,
  * or a "yes" typed on a terminal; without either they refuse before reading
@@ -72,6 +82,7 @@ import { createFileOps, type FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, encodeBatch, encodeRecord, HEADER_BYTES, MAX_SEQ, parseDigest, type JournalRecord } from './format.js';
 import { openJournalLocks } from './locks.js';
 import { discardListAfter, inspectJournal, type DiscardedBatch, type DiscardList, type JournalDamage, type JournalReport } from './recover.js';
+import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from './file-store.js';
 
 // ── Exit codes and usage ─────────────────────────────────────────────────────
 
@@ -113,6 +124,11 @@ Commands:
       refusal listed it: refused unless the list's digest is <digest>. The
       bytes are kept in quarantine/ and a gap record names the range. Every
       copy must be stopped.
+  journal clock-reset <dir> [--yes]
+      After the system clock jumped ahead and back, every copy holds the
+      gate's time at the jump. Record a reset: the next copy to start expires
+      every plan and hold that had expired by then, and from then on every
+      copy's gate time is the system clock again. Every copy must be stopped.
   manifest hash <file>
       Validate the manifest's structure and print its hash, the value for
       config.manifest.hash.
@@ -124,12 +140,13 @@ Options:
   --json        verify, manifest check: print JSON
   --checkpoints <file>
                 verify: the checkpoints.jsonl to compare the journal with
-  --yes         restore, accept-truncation: don't ask for confirmation
+  --yes         restore, accept-truncation, clock-reset: don't ask for
+                confirmation
   -h, --help    Print this help
   --version     Print the version
 
 Exit status: 0 done or clean; 1 refused (a copy is running, the digest
-doesn't match, or no confirmation); 2 usage error; 3 damage, mismatch
+doesn't match, nothing to reset, or no confirmation); 2 usage error; 3 damage, mismatch
 (a checkpoint the journal diverges from) or invalid input; 4 I/O or
 permission error.
 `;
@@ -268,12 +285,13 @@ const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>(
       run: (dir, v, ctx) => journalAcceptTruncation(dir, v['after-seq']!, v['discard-digest']!, v.yes === true, ctx),
     },
   ],
+  ['journal clock-reset', { operand: 'journal directory', options: ['yes'], required: new Map(), run: (dir, v, ctx) => journalClockReset(dir, v.yes === true, ctx) }],
   ['manifest hash', { operand: 'manifest file', options: [], required: new Map(), run: async (file, values, ctx) => manifestOutput(manifestHash(file), values.json === true, ctx) }],
   ['manifest check', { operand: 'manifest file', options: ['json'], required: new Map(), run: async (file, v, ctx) => manifestOutput(manifestCheck(file), v.json === true, ctx) }],
 ]);
 
 const GROUPS: ReadonlyMap<string, string> = new Map([
-  ['journal', 'verify, restore or accept-truncation'],
+  ['journal', 'verify, restore, accept-truncation or clock-reset'],
   ['manifest', 'hash or check'],
 ]);
 
@@ -335,7 +353,7 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
     given.add(name);
   }
   const [group, command, ...operands] = parsed.positionals;
-  if (group === undefined) return usage('a command is needed: journal verify, restore or accept-truncation; manifest hash or check');
+  if (group === undefined) return usage('a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash or check');
   const commands = GROUPS.get(group);
   if (commands === undefined) return usage(`unknown command "${group}"; the commands are journal and manifest`);
   if (command === undefined) return usage(`${group} needs a command: ${commands}`);
@@ -489,15 +507,23 @@ async function copyRange(ops: FileOps, fd: number, start: number, end: number, t
  * Reads and verifies the journal's batches in `[0, end)`, which must be
  * whole batches already verified under the presence lock, into a chain.
  * Also returns the last `policyHash` an evidence record carries (the rulebook
- * in force at the end; §3.1), or null when none does.
+ * in force at the end; §3.1), or null when none does, and the gate's
+ * high-water mark a copy restores from these batches (`mark`, null when there
+ * are none): the highest header time, except that a `clock` reset record
+ * lowers it to the reset's time (19-14; D-19-18).
  *
  * @since v2.0 (Phase 19)
  */
-export async function readChain(ops: FileOps, fd: number, end: number): Promise<{ readonly chain: JournalChain; readonly policyHash: Digest | null }> {
+export async function readChain(
+  ops: FileOps,
+  fd: number,
+  end: number,
+): Promise<{ readonly chain: JournalChain; readonly policyHash: Digest | null; readonly mark: number | null }> {
   const chain = JournalChain.empty();
   const header = Buffer.alloc(HEADER_BYTES);
   let payload = Buffer.alloc(0);
   let policyHash: Digest | null = null;
+  let mark: number | null = null;
   for (let at = 0; at < end; ) {
     await ops.readAt(fd, header, at);
     const decoded = decodeHeader(header);
@@ -513,6 +539,8 @@ export async function readChain(ops: FileOps, fd: number, end: number): Promise<
           const found = record.kind === 'evidence' ? (record.record as unknown as { readonly policyHash?: unknown }).policyHash : undefined;
           if (typeof found === 'string') policyHash = found as Digest;
         }
+        // As a copy's gate clock reads the journal: observe the header time, then apply a reset.
+        mark = clockResetIn(check.records) ?? Math.max(mark ?? decoded.header.time, decoded.header.time);
         at += HEADER_BYTES + length;
         continue;
       }
@@ -520,26 +548,36 @@ export async function readChain(ops: FileOps, fd: number, end: number): Promise<
     /* v8 ignore next -- the caller verified this prefix under the same exclusive presence lock */
     throw new Error('MCPack: internal: the journal changed while it was read; nothing was changed.');
   }
-  return { chain, policyHash };
+  return { chain, policyHash, mark };
 }
 
 /**
  * The writer number reserved for offline operator tools **[DOCUMENTED]**
- * (`mcpack journal accept-truncation` here, `clock-reset` in 19-14): their
- * batches carry it in the header, with no `writer` record. Copies number
- * themselves from 1, so no copy ever writes under it.
+ * (`mcpack journal accept-truncation` and `clock-reset`): their batches carry
+ * it in the header, with no `writer` record. Copies number themselves from 1,
+ * so no copy ever writes under it.
  *
  * @since v2.0 (Phase 19)
  */
 export const OFFLINE_WRITER = 0;
 
 /**
+ * The gate time an offline batch carries (D-18-51, D-19-18): the system clock
+ * `now`, never below `mark`, the journal's high-water mark ({@link readChain}),
+ * which a clock reset lowers.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function offlineTime(now: number, mark: number | null): number {
+  return Math.max(Math.floor(now), mark ?? 0);
+}
+
+/**
  * Writes `records` as one batch at byte `at` of the open journal, chained
  * after `chain` (whose prefix ends at `at`), then `fsync`s it, cuts the file
  * after it, `fsync`s again and `fsync`s the directory. Everything after `at`
- * is replaced. The batch's header carries the gate time (the system clock,
- * never below the journal's highest header time, D-18-51) and
- * {@link OFFLINE_WRITER}.
+ * is replaced. The batch's header carries `time`, the gate time
+ * ({@link offlineTime}), and {@link OFFLINE_WRITER}.
  *
  * @since v2.0 (Phase 19)
  */
@@ -550,9 +588,8 @@ export async function appendOfflineBatch(
   chain: JournalChain,
   records: readonly UnchainedRecord[],
   at: number,
-  now: number,
+  time: number,
 ): Promise<{ readonly records: readonly JournalRecord[]; readonly next: JournalChain; readonly bytes: number; readonly time: number; readonly writer: number }> {
-  const time = Math.max(now, chain.maxTime ?? 0);
   const writer = OFFLINE_WRITER;
   const alg = chain.setting!.alg;
   const sealed = chain.seal(
@@ -1078,8 +1115,10 @@ async function acceptLocked(root: string, afterSeq: number, given: string, yes: 
   return withFd(ops, fd, async () => {
     // afterSeq is at least 1, so the kept prefix holds the file's first checkpoint, and every evidence record
     // carries the policy hash in force (§3.1, required by the shape check): policyHash isn't null.
-    const { chain, policyHash } = await readChain(ops, fd, truncateAt);
+    const { chain, policyHash, mark } = await readChain(ops, fd, truncateAt);
     const stamp = ctx.now();
+    // The gate time: never below the kept prefix's high-water mark, which a clock reset lowers (19-14).
+    const time = offlineTime(stamp, mark);
     const quarantineFile = `quarantine/accepted-${afterSeq}-${stamp}.bin`;
     const discardedBytes = list.fileBytes - truncateAt;
     const throughSeq = list.batches.length === 0 ? null : Math.max(...list.batches.map((b) => b.lastSeq));
@@ -1097,7 +1136,7 @@ async function acceptLocked(root: string, afterSeq: number, given: string, yes: 
     await copyRange(ops, fd, truncateAt, list.fileBytes, join(root, quarantineFile));
     // 4. The gap record at the cut point, then the cut (appendOfflineBatch writes, fsyncs, cuts, fsyncs).
     const gap = buildGateEvidence({
-      ts: Math.max(stamp, chain.maxTime ?? 0),
+      ts: time,
       phase: 'gap',
       decisionId: `gap_${randomBytes(16).toString('base64url')}`,
       policyHash: policyHash!,
@@ -1107,10 +1146,98 @@ async function acceptLocked(root: string, afterSeq: number, given: string, yes: 
       ...(throughSeq === null ? {} : { discarded: { fromSeq: afterSeq + 1, throughSeq } }),
       quarantineFile,
     });
-    const written = await appendOfflineBatch(ops, path, fd, chain, [{ kind: 'evidence', record: gap as EvidenceBody }], truncateAt, stamp);
+    const written = await appendOfflineBatch(ops, path, fd, chain, [{ kind: 'evidence', record: gap as EvidenceBody }], truncateAt, time);
     ctx.out(
       `Accepted: the journal ends at seq ${written.next.headSeq} (the gap record, under the offline tools' writer ${written.writer}); ` +
         `the discarded bytes are in ${quarantineFile}. Start the gate again.`,
+    );
+    return MCPACK_EXIT.ok;
+  });
+}
+
+// ── journal clock-reset ──────────────────────────────────────────────────────
+
+/**
+ * The refusal when the system clock isn't behind the journal's high-water
+ * mark (exit 1): the gate's time is already the system clock.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const NOTHING_TO_RESET = "the system clock isn't behind the gate's time, so there is nothing to reset; nothing was changed";
+
+/** A gate time as the operator reads it: ISO 8601 and the milliseconds. */
+const timeText = (ms: number): string => `${new Date(ms).toISOString()} (${ms})`;
+
+async function journalClockReset(dir: string, yes: boolean, ctx: Ctx): Promise<number> {
+  if (!yes && !canAsk(ctx)) return ctx.fail(noConfirmation('clock-reset'), MCPACK_EXIT.refused);
+  const root = resolve(dir);
+  const missing = await requireDir(root, ctx);
+  if (missing !== null) return missing;
+  const path = join(root, JOURNAL_FILE);
+  if (!(await exists(ctx.ops, path))) return ctx.fail(`there is no journal at ${path}`, MCPACK_EXIT.io);
+  const result = await withCopiesStopped(root, ctx.ops, () => clockResetLocked(root, yes, ctx));
+  return result === 'busy' ? ctx.fail(COPY_RUNNING, MCPACK_EXIT.refused) : result;
+}
+
+/**
+ * The reset request itself, with every copy stopped (19-14; FU-07; board Q8
+ * (a)). Only the request is written here: the next copy to start, which holds
+ * the keys, expires what had expired at the old mark and writes the `clock`
+ * reset record (19-FORMAT-DRAFT §9).
+ */
+async function clockResetLocked(root: string, yes: boolean, ctx: Ctx): Promise<number> {
+  const { ops } = ctx;
+  const path = join(root, JOURNAL_FILE);
+
+  // 1. The request goes after the journal's last batch, so the journal must verify to its end.
+  const report = await inspectJournal(path, ops);
+  if (report.damage !== null) {
+    return ctx.fail(
+      `the journal is damaged at byte offset ${report.damage.offset}: ${report.damage.description}. Recover it first ` +
+        `(mcpack journal verify ${shellWord(root)} prints the options); nothing was changed`,
+      MCPACK_EXIT.invalid,
+    );
+  }
+  if (report.tornTail !== null) {
+    return ctx.fail(
+      `the journal ends in an incomplete batch (${plural(report.tornTail.bytes, 'byte', 'bytes')} at byte offset ${report.tornTail.offset}), ` +
+        'which the next start repairs: start one copy and stop it, then run this again; nothing was changed',
+      MCPACK_EXIT.refused,
+    );
+  }
+  if (report.batches === 0) return ctx.fail('the journal is empty, so there is no gate time to reset; nothing was changed', MCPACK_EXIT.refused);
+
+  const fd = await ops.open(path, 'r+');
+  return withFd(ops, fd, async () => {
+    const { chain, mark } = await readChain(ops, fd, report.bytes);
+    const highWater = mark!;
+    const wall = Math.floor(ctx.now());
+    const step = highWater - wall;
+
+    // 2. The plan: the gate's time every copy restores, and the system clock.
+    ctx.out(`The gate's time (the journal's high-water mark): ${timeText(highWater)}.`);
+    ctx.out(`The system clock: ${timeText(wall)}${step > 0 ? `, ${n(step)} ms behind` : ''}.`);
+    if (step <= 0) return ctx.fail(NOTHING_TO_RESET, MCPACK_EXIT.refused);
+    ctx.out(
+      `The next copy to start expires every plan and hold that had expired by ${new Date(highWater).toISOString()}, records the reset, ` +
+        "and from then on every copy's gate time is the system clock again.",
+    );
+    if (!yes && !(await confirm(ctx, 'Record the clock reset?'))) return ctx.fail('not confirmed; nothing was changed', MCPACK_EXIT.refused);
+
+    // 3. The request, one state record under the offline tools' writer 0, at the gate time (the old mark).
+    const request: ClockResetRequest = { v: 1, requestedAt: wall, highWater, processed: null };
+    const written = await appendOfflineBatch(
+      ops,
+      path,
+      fd,
+      chain,
+      [{ kind: 'state', key: CLOCK_RESET_KEY, value: request }],
+      report.bytes,
+      offlineTime(wall, mark),
+    );
+    ctx.out(
+      `Recorded: a clock reset request at seq ${written.next.headSeq} (under the offline tools' writer ${written.writer}). ` +
+        'Start the gate again: the first copy to start performs the reset.',
     );
     return MCPACK_EXIT.ok;
   });

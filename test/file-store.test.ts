@@ -7,7 +7,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
 import { createFileOps, JournalFailedError } from '../src/journal/fileops.js';
@@ -155,6 +155,31 @@ function latch(): { wait: Promise<void>; open(): void } {
   return { wait, open };
 }
 
+/**
+ * Holds every fsync until `release()`. `entered` resolves once a flush waits in one: that flush took its
+ * batches before writing them, so whatever is queued from then on rides the next flush. (A number of
+ * ticks is no such point: a flush takes its batches only after catch-up and the write lock, and the
+ * lock's worker answers in its own time. On a slow machine a batch queued after the ticks joined the
+ * held flush.)
+ */
+function holdFsyncs(fault: ReturnType<typeof faultFs>): { readonly entered: Promise<void>; release(): void } {
+  const gate = latch();
+  const entered = latch();
+  let holding = true;
+  fault.before('fsync', () => {
+    if (!holding) return undefined;
+    entered.open();
+    return gate.wait;
+  });
+  return {
+    entered: entered.wait,
+    release: () => {
+      holding = false;
+      gate.open();
+    },
+  };
+}
+
 const flushTicks = async (n = 20): Promise<void> => {
   for (let i = 0; i < n; i += 1) await new Promise((resolve) => setImmediate(resolve));
 };
@@ -252,8 +277,8 @@ describe('FS-2: deferral under load', () => {
             if (r.ok) break;
             expect(r.conflict).toBe('version:budget');
           }
-          // Upstream jitter, then the deferred completion (durable: false).
-          await new Promise((resolve) => setTimeout(resolve, Math.floor(Math.random() * 4)));
+          // Upstream jitter (a fixed pattern, so a run can be repeated), then the deferred completion (durable: false).
+          await new Promise((resolve) => setTimeout(resolve, (w * 3 + i) % 4));
           const completed = callRecord(id, 'completed');
           expect(await store.commit(withRecords({ put: { [`op/${id}`]: { status: 'completed' } } }, { evidence: [completed] }), { durable: false })).toEqual({ ok: true });
         }
@@ -284,14 +309,12 @@ describe('FS-3: decisions first', () => {
   const admission = (key: string) => ({ expect: { [key]: 0 }, put: { [key]: { status: 'pending' } } });
 
   it('FS-3: decisions are written ahead of queued admissions, never ahead of one they read', async () => {
-    const gate = latch();
     const fault = faultFs();
     const { store, dir } = await opened({ raw: fault.raw });
-    let holding = true;
-    fault.before('fsync', () => (holding ? gate.wait : undefined));
+    const fsyncs = holdFsyncs(fault);
     // A flush in flight, then admissions and decisions queued behind it.
     const inFlight = store.commit(admission('hold/in-flight'));
-    await flushTicks();
+    await fsyncs.entered;
     const queued = [
       store.commit(admission('hold/a1')),
       store.commit(admission('hold/a2')),
@@ -300,8 +323,7 @@ describe('FS-3: decisions first', () => {
       store.commit(decision('dec_d2', 'hold/a2')),
       store.commit(admission('hold/a3')),
     ];
-    holding = false;
-    gate.open();
+    fsyncs.release();
     expect(await inFlight).toEqual({ ok: true });
     const results = await Promise.all(queued);
     expect(results.every((r) => r.ok)).toBe(true);
@@ -434,14 +456,12 @@ describe('FS-6: the clock', () => {
 
 describe('the writer', () => {
   it('refuses at append a batch whose notAfter the gate time reached, and the queued batches that read it (the cascade)', async () => {
-    const gate = latch();
     const fault = faultFs();
     const clock = manualClock(1_000_000);
     const { store } = await opened({ raw: fault.raw, clock: clock.clock });
-    let hold = true;
-    fault.before('fsync', () => (hold ? gate.wait : undefined));
+    const fsyncs = holdFsyncs(fault);
     const blocker = store.commit({ put: { blocker: 1 } });
-    await flushTicks();
+    await fsyncs.entered;
     const expiring = store.commitQueued({ expect: { plan: 0 }, put: { plan: 1 }, notAfter: 1_000_500 });
     expect(await expiring.queued).toEqual({ ok: true });
     const token = (await store.get('plan'))!.version;
@@ -450,8 +470,7 @@ describe('the writer', () => {
     expect(await dependent.queued).toEqual({ ok: true });
     // Time passes notAfter before the next flush appends.
     clock.set(1_000_500);
-    hold = false;
-    gate.open();
+    fsyncs.release();
     await blocker;
     expect(await expiring.durable).toEqual({ ok: false, conflict: 'notAfter' });
     expect(await dependent.durable).toEqual({ ok: false, conflict: 'version:plan' });
@@ -484,23 +503,24 @@ describe('the writer', () => {
     const fault = faultFs();
     const { store } = await opened({ raw: fault.raw, durableWaitTimeoutMs: 50 });
     fault.before('fsync', () => gate.wait);
-    const onLate = vi.fn();
+    let landedLate!: () => void;
+    const late = new Promise<void>((resolve) => (landedLate = resolve));
+    const onLate = vi.fn(() => landedLate());
     const result = await store.commit({ put: { slow: 1 } }, { onLate });
     expect(result).toEqual({ ok: false, conflict: 'durable_timeout' });
     expect(store.journalMetrics().durableTimeouts).toBe(1);
     gate.open();
-    await vi.waitFor(() => expect(onLate).toHaveBeenCalledTimes(1));
+    await late;
+    expect(onLate).toHaveBeenCalledTimes(1);
     expect((await store.get('slow'))?.value).toBe(1);
   });
 
   it('a record the journal refuses at sealing fails its batch and the batches that read it; the rest of the flush is written', async () => {
-    const gate = latch();
     const fault = faultFs();
     const { store } = await opened({ raw: fault.raw });
-    let hold = true;
-    fault.before('fsync', () => (hold ? gate.wait : undefined));
+    const fsyncs = holdFsyncs(fault);
     const blocker = store.commit({ put: { blocker: 1 } });
-    await flushTicks();
+    await fsyncs.entered;
     const head = store.headSeq;
     // The carried list's shape is the chain's to check (19-04): a writer-side refusal.
     const bad = store.commitQueued({ put: { 'mcpack/carried': 'not a list' } });
@@ -508,8 +528,7 @@ describe('the writer', () => {
     const token = (await store.get('mcpack/carried'))!.version;
     const after = store.commitQueued({ expect: { 'mcpack/carried': token }, put: { 'mcpack/carried': null } });
     const unrelated = store.commitQueued({ put: { unrelated: 1 } });
-    hold = false;
-    gate.open();
+    fsyncs.release();
     await blocker;
     expect(await bad.durable).toEqual({ ok: false, conflict: 'record_invalid' });
     expect(await after.durable).toEqual({ ok: false, conflict: 'version:mcpack/carried' });
@@ -528,10 +547,14 @@ describe('the writer', () => {
     await store.close();
     expect((await recordsOn(dir)).some((r) => r.kind === 'state' && r.key === 'late')).toBe(true);
 
-    const idle = await opened({ idleFlushMs: 5 });
+    let flushed!: () => void;
+    const idleFlush = new Promise<void>((resolve) => (flushed = resolve));
+    const idle = await opened({ idleFlushMs: 5, flushStamps: () => flushed() });
     const before = idle.store.headSeq;
     await idle.store.commit({ put: { late: 2 } }, { durable: false });
-    await vi.waitFor(() => expect(idle.store.headSeq).toBeGreaterThan(before));
+    // Nothing else starts a flush: the idle timer's flush writes it.
+    await idleFlush;
+    expect(idle.store.headSeq).toBeGreaterThan(before);
   });
 
   it('a batch past the journal limits is refused whole', async () => {
@@ -684,7 +707,11 @@ describe('the writer alone', () => {
     const fd = await fileOps.open(path, 'r+');
     cleanups.push(() => fileOps.close(fd).catch(() => undefined));
     const locks = memoryLocks();
-    const writer = new JournalWriter({ fd, fileOps, locks, chain: recovered.chain, writer: 9, offset: recovered.bytes, clock: createGateClock() });
+    // Like a copy at recovery, its clock starts at the journal's highest batch time (a wall clock stepped back
+    // would stamp a batch below the last one's, which the chain refuses).
+    const clock = createGateClock();
+    if (recovered.maxTime !== null) clock.observe(recovered.maxTime);
+    const writer = new JournalWriter({ fd, fileOps, locks, chain: recovered.chain, writer: 9, offset: recovered.bytes, clock });
     return { writer, locks };
   }
 
@@ -1010,10 +1037,21 @@ describe('the turn and the durable wait', () => {
       const fault = faultFs();
       const started = await d.start({ io: { raw: fault.raw } });
       const handle = await declarePlan(started);
-      // A disk that takes 3 ms per fsync, so group commit is visible on any machine.
-      fault.before('fsync', () => new Promise((resolve) => setTimeout(resolve, 3)));
+      const store = started.journal!.store()!;
+      const reserved = async (): Promise<number> => {
+        let n = 0;
+        for await (const [, entry] of store.scan('plan/')) n += (entry.value as { used: Record<string, { calls: number }> }).used['record_payment']?.calls ?? 0;
+        return n;
+      };
+      // The disk holds every fsync until all 32 reservations are queued, so they share the flushes that follow
+      // on any machine. (A 3 ms fsync left that to the machine: on a CPU slow enough that the calls reach the
+      // journal more than a flush apart, each gets its own.)
       const before = fault.calls.fsync;
-      const results = await Promise.all(Array.from({ length: 32 }, (_, i) => pay(started, handle, i)));
+      const fsyncs = holdFsyncs(fault);
+      const running = Promise.all(Array.from({ length: 32 }, (_, i) => pay(started, handle, i)));
+      while ((await reserved()) < 32) await new Promise((resolve) => setImmediate(resolve));
+      fsyncs.release();
+      const results = await running;
       const used = fault.calls.fsync - before;
       expect(results.map((r) => r.isError === true)).toEqual(Array(32).fill(false));
       expect(d.calls.count).toBe(32);
@@ -1030,8 +1068,13 @@ describe('the turn and the durable wait', () => {
   it('FS-4: a stalled fsync past the timeout gives the generic refusal with no dispatch; when the batch lands, its reservation is charged as uncertain', async () => {
     const d = await deployment();
     const fault = faultFs();
+    // The plan first, under the default durable wait (a slow disk could make its commit miss 100 ms); then the
+    // same journal with the 100 ms wait, so only the stalled commit can miss it.
+    const setup = await d.start();
+    const handle = await declarePlan(setup);
+    setup.handle.destroy();
+    await setup.journal!.close();
     const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw } });
-    const handle = await declarePlan(started);
     const stall = latch();
     let stalled = true;
     fault.before('fsync', () => (stalled ? stall.wait : undefined));
@@ -1054,7 +1097,11 @@ describe('the turn and the durable wait', () => {
     const plans: { used: Record<string, { calls: number }> }[] = [];
     for await (const [, entry] of store.scan('plan/')) plans.push(entry.value as never);
     expect(plans.some((plan) => plan.used['record_payment']?.calls === 1)).toBe(true);
-    const phases = (await store.readAfter(0)).filter((r) => r.kind === 'evidence').map((r) => (r.kind === 'evidence' ? r.record.phase : ''));
+    // The uncertain status shows as soon as its batch is queued, before it is on disk: close drains every
+    // queued batch (durable: false ones too), then the journal file holds the records.
+    started.handle.destroy();
+    await started.journal!.close();
+    const phases = (await recordsOn(d.journalDir)).filter((r) => r.kind === 'evidence').map((r) => (r.kind === 'evidence' ? r.record.phase : ''));
     expect(phases).toEqual(expect.arrayContaining(['authorized', 'denied', 'uncertain']));
     expect(d.calls.count).toBe(0);
   });
@@ -1077,30 +1124,33 @@ describe('the turn and the durable wait', () => {
   });
 
   it('a batch that fails at the flush reruns stages 6 to 9 (the cascade), and the call goes through', async () => {
+    // The gate's clock reads Date.now when the deployment starts: faking Date alone gives it a clock the
+    // test moves, while timers, the disk and the lock's worker keep real time.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => void vi.useRealTimers());
     const d = await deployment();
     const fault = faultFs();
     const started = await d.start({ io: { raw: fault.raw } });
     const handle = await declarePlan(started);
     const store = started.journal!.store()!;
     // Hold the flush, queue a batch on the plan that will expire at append, then the call behind it.
-    const gate = latch();
-    let held = true;
-    fault.before('fsync', () => (held ? gate.wait : undefined));
+    const fsyncs = holdFsyncs(fault);
     const blocker = store.commit({ put: { 'test/blocker': 1 } });
-    await flushTicks();
+    await fsyncs.entered;
     let planKey = '';
     for await (const [key] of store.scan('plan/')) planKey = key;
     const plan = (await store.get(planKey))!;
-    // Room enough that it is always accepted when queued, however loaded the machine; then the flush is held
-    // until the gate's time has passed it, so the append refuses it.
-    const notAfter = started.gate.now() + 250;
+    // The gate's time stands still until the test moves it: accepted when queued, whatever the machine.
+    const notAfter = started.gate.now() + 1;
     const doomed = store.commitQueued({ expect: { [planKey]: plan.version }, put: { [planKey]: plan.value }, notAfter });
     expect(await doomed.queued).toEqual({ ok: true });
+    const doomedVersion = (await store.get(planKey))!.version;
     const call = pay(started, handle);
-    await flushTicks(50);
-    while (started.gate.now() < notAfter) await new Promise((resolve) => setTimeout(resolve, 10));
-    held = false;
-    gate.open();
+    // The call's reservation is queued behind the doomed batch (it read its write) once the plan shows it.
+    while ((await store.get(planKey))!.version === doomedVersion) await new Promise((resolve) => setImmediate(resolve));
+    // The gate's time reaches notAfter before the next flush stamps its batches: the append refuses it.
+    vi.setSystemTime(notAfter);
+    fsyncs.release();
     await blocker;
     expect(await doomed.durable).toEqual({ ok: false, conflict: 'notAfter' });
     const result = await call;
@@ -1119,8 +1169,14 @@ describe('reconcile and assembly edges', () => {
       ...PAY_RULEBOOK,
       tools: { ...PAY_RULEBOOK.tools, record_payment: { ...PAY_RULEBOOK.tools['record_payment']!, sideEffects: 'retryable' } },
     } as Rulebook;
+    // The plan is declared first, under the default durable wait: on a slow disk (a loaded CI runner) its commit
+    // could otherwise miss this test's 100 ms wait and the plan be refused. Then the same journal reopens with the
+    // 100 ms wait and the fault hook, so only the commits this test stalls on purpose can miss it.
+    const setup = await d.start({ config: { manifest: d.manifest(1, { rulebook: retryable }) } });
+    const handle = await declarePlan(setup);
+    setup.handle.destroy();
+    await setup.journal!.close();
     const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw }, config: { manifest: d.manifest(1, { rulebook: retryable }) } });
-    const handle = await declarePlan(started);
     const store = started.journal!.store()!;
     const retry = () =>
       started.gate.callTool(started.stdioPrincipal, 'record_payment', { amount: 1, currency: 'usd', note: 'retry', plan_handle: handle }, signal(), {

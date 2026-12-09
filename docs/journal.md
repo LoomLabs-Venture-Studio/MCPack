@@ -6,9 +6,9 @@ With a journal:
 
 - **Restarts lose nothing.** A spent quota stays spent and a used approval stays used after a clean restart or a crash (`kill -9`, power loss).
 - **Every decision is on disk before it takes effect.** A call's `authorized` record is durable before the tool runs, and a refusal's `denied` record before the refusal is sent (board decision Q2 (a)).
-- **The gate's clock never goes backwards**, across restarts too: startup restores the highest time the journal has seen.
+- **The gate's clock never goes backwards**, across restarts and across copies: startup restores the highest time the journal has seen, and every copy reads the times the others write (see [the gate's clock](#the-gates-clock)).
 
-> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). This page describes the journal for one running copy of a deployment. Several copies sharing one journal, the evidence sink, compaction and `mcpack journal clock-reset` arrive later in this phase.
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). This page describes the journal for one running copy of a deployment. Several copies sharing one journal, the evidence sink and compaction arrive later in this phase.
 
 ## When you need one
 
@@ -96,10 +96,11 @@ In this order, refusing with an `MCPack: …` message at the first problem:
 2. creates or checks the directory and its subdirectories;
 3. opens the lock files and takes the shared presence lock, then checks in a child process that the locks hold;
 4. measures `fsync` (unless `fsyncProbe: 'off'`);
-5. reads the journal from the start, batch by batch, verifying every checksum and both hash chains, and restores the gate's clock to the highest time it holds;
+5. reads the journal from the start, batch by batch, verifying every checksum and both hash chains, and restores the gate's clock to the highest time it holds (since the last clock reset, if there was one);
 6. repairs a torn last batch (a crash during a write), copying the cut bytes to `quarantine/` and recording a `gap` record; **any other damage refuses startup** and prints both ways to recover (see [Recovering a damaged journal](#recovering-a-damaged-journal));
 7. compares this copy's configuration generation and fingerprint with the journal's (below);
-8. appends this copy's `writer` record, then serves.
+8. appends this copy's `writer` record;
+9. performs a clock reset an operator requested, if one is waiting (see [Recovering from a clock jump](#recovering-from-a-clock-jump)), then serves.
 
 ### Configuration generations
 
@@ -118,6 +119,21 @@ A refused copy appends nothing to the journal.
 
 - **A slow disk:** a call whose records aren't on disk within `durableWaitTimeoutMs` gets the generic refusal (`Refused. (decision dec_…)`) and doesn't run. If its records reach the disk later after all, what it reserved stays charged, marked uncertain, for an operator to release. These refusals count in `metrics().decisions.refusedD9` and `metrics().journal.durableTimeouts`.
 - **A write or `fsync` error** puts the journal in the failed state: nothing more is written or acknowledged, gated calls are refused, and `metrics().journal.state` is `'failed'`. `fsync` is never retried, because after a failed `fsync` the data's state is unknown. Restart the gate once the disk is fixed; recovery checks the journal before serving again.
+
+## The gate's clock
+
+Plans, holds, quotas and rolling caps run on the gate's time, never on the raw system clock. The gate's time is the system clock in whole milliseconds, but never earlier than the highest time the gate has seen (its high-water mark). Every batch in the journal carries the gate's time of the copy that wrote it, and every copy reads every batch's time: at startup, so the mark survives a restart, and whenever it catches up on the batches other copies wrote. A copy writes a batch only after catching up, so batch times in the journal never go down.
+
+**Keep the system clocks of every copy within 5 s of each other** (time sync, such as NTP or chrony; copies on one machine share its clock unless a container or VM keeps its own). A copy whose system clock is more than 5 s behind the gate's time is in the **clock alarm**:
+
+- it logs `MCPack: clock alarm: the system clock is 61234 ms behind the gate's time (the tolerance is 5000 ms). Approval decisions, dead-letter actions, plan-gated calls and declare_intent are refused until it catches up; holds stay pending.` and writes a `clock` evidence record (`event: 'raised'`);
+- plan-gated calls and `declare_intent` get `CLOCK_UNAVAILABLE: The server's clock is being checked. Try this call again later.`, and approval decisions and dead-letter actions are refused with `clock_unavailable` (the approver API answers 503); nothing expires while it lasts, and holds stay pending. Tools without a plan, check-backs and views still answer;
+- `metrics().clock` shows `active: true`, and how far behind in `stepMs`;
+- once the system clock is within 5 s again, it logs `MCPack: clock alarm cleared: the system clock is within 5000 ms of the gate's time again.`, writes a `clock` record (`event: 'cleared'`), and everything works again.
+
+So a copy whose clock runs more than 5 s ahead puts the other copies in the alarm as soon as they read its batches, and the alarm clears when their clocks catch up. A system clock that steps back (by an hour, say) doesn't take the gate's time back with it: expired plans and holds stay expired, and the alarm lasts until the system clock reaches the gate's time again. A `clock` record whose write fails is written again once, with the next batch.
+
+A clock that jumps ahead can't be told from real time while it lasts; recover from one with `mcpack journal clock-reset` (below).
 
 ## Messages
 
@@ -182,11 +198,38 @@ Copy both values from the refusal (or from `verify`). The command recomputes the
 1. copies every byte after the cut point to `quarantine/accepted-<after seq>-<unix ms>.bin` and `fsync`s it;
 2. writes a `gap` evidence record at the cut point (`cause: 'accepted_truncation'`, `lastGoodSeq`, `discardedBytes`, `discarded: { fromSeq, throughSeq }` and `quarantineFile`), `fsync`s it, and only then cuts the file after it. An interruption between the two leaves a journal the next start refuses again (run the new refusal's command), never one that looks clean without its gap record.
 
-The gap record's batch carries writer number 0 and the gate's time (the system clock, never below the journal's highest batch time). Its `policyHash` is the last one recorded before the cut.
+The gap record's batch carries writer number 0 and the gate's time (the system clock, never below the time the journal holds: its highest batch time, or a clock reset's time after one). Its `policyHash` is the last one recorded before the cut.
 
 **Writer 0 is reserved for offline operator tools.** Every batch the gate writes carries the writer number of the copy that wrote it, and a `writer` record names that copy; copies number themselves from 1. Batches the `mcpack` command writes carry 0, with no `writer` record, so a reader can tell them apart from any copy's.
 
 **When the first batch is damaged** (for example, after a CRLF conversion), a truncation would keep nothing: the refusal and `verify` say Option 2 isn't available and offer a new history instead, and `accept-truncation` refuses `--after-seq 0` (exit 1). Restore a backup, or, to start a new history, stop every copy and move the journal directory away.
+
+## Recovering from a clock jump
+
+A system clock that jumps **ahead** (a misconfigured time server sets it a day forward, say) looks like real time while it lasts: plans and holds expire early, which refuses more, never less. But records written then carry the future time, and the gate's time never goes back, so once the clock is fixed every copy holds the gate's time at the future time and stays in the clock alarm until the system clock gets there: up to the size of the jump.
+
+To recover in minutes instead (board decision Q8 (a)):
+
+1. Stop every copy of the deployment (for a desktop client, quit it).
+2. With the clock fixed, run `mcpack journal clock-reset <dir>`. It prints the gate's time and the system clock, asks for "yes" (or takes `--yes`), and records a reset request in the journal (a batch under writer 0). It refuses (exit 1) while any copy runs, when the system clock isn't behind the gate's time, and when the journal ends in an incomplete batch (start one copy and stop it to repair the tail, then run it again); a damaged journal exits 3.
+3. Start the gate again. Before it serves, the first copy to start:
+   - expires, at the old gate time, every plan and hold that had expired by then: holds get their usual `expired` evidence records and `hold.expired` events, and plans are set to expire at the reset, so nothing comes back to life when the gate's time goes back;
+   - writes a `clock` evidence record, `{ event: 'reset', wall, highWater, stepMs, expiredAtReset }`, and logs `MCPack: clock reset: the gate's time was 2026-12-10T09:00:00.000Z, 79200000 ms ahead of the system clock (2026-12-09T11:00:00.000Z). 3 plans and holds that had expired by then stay expired; the gate's time is the system clock again.`;
+   - from then on runs on the system clock. Every other copy does the same where it reads the record: at startup, or while catching up. When two copies start at once, one of them performs the reset and the other reads it.
+
+`mcpack journal verify` accepts a batch time lower than the one before it only in the batch holding a reset record and in the batch right after it.
+
+**A limit of 2.0: plans and holds created during the jump keep their later expiry.** A plan declared while the clock was a day ahead was given an expiry a day ahead too, and a reset doesn't shorten it: after the reset it stays usable for up to the size of the jump longer than its requested lifetime. The same goes for a hold made then. So the copy that performs the reset lists every such plan and hold that is still open, by count and ID only:
+
+```
+MCPack: warning: 2 plans and 1 hold still open were created during the clock jump (after 2026-12-09T11:00:00.000Z), so they expire later than their lifetime allowed, by up to 79200000 ms: plans plan_x0R…, plan_Qm9…; holds hold_b2F…. An approver can deny a hold that shouldn't stay open (mcpack-approve deny <hold>). Approved plans stay usable until they expire.
+```
+
+At most 20 IDs of each kind are listed, then how many more. Review them: deny the holds that shouldn't stay open (denying a plan's hold also closes that plan). An approved plan can't be closed by an operator in 2.0: it is used up or expires.
+
+Also left as they were: rolling caps, usage windows and per-person counters that started during the jump keep counting until the system clock passes them, so they refuse more, not less. `expiredAtReset` counts what the copy that wrote the record expired; when two copies start at once, the other may have expired some first.
+
+If the copy can't complete the reset (the journal refuses its record or fails), it doesn't start: `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal refused it: …), so the gate won't start. Check the journal with mcpack journal verify <dir>, then start again.`
 
 ## The `mcpack` command
 
@@ -197,23 +240,24 @@ The gap record's batch carries writer number 0 and the gate's time (the system c
 | `mcpack journal verify <dir> [--json] [--checkpoints <file>]` | No | Checks framing, checksums, both hash chains, the hash-setting history and header times; prints the summary, or the first damage with its discard list and both options. With `--checkpoints`, also compares the journal with a `checkpoints.jsonl` and prints the first checkpoint it diverges from (see [evidence](evidence.md#checkpointsjsonl)) |
 | `mcpack journal restore <dir> --from <backup dir> [--yes]` | Yes | Option 1 above |
 | `mcpack journal accept-truncation <dir> --after-seq <n> --discard-digest <digest> [--yes]` | Yes | Option 2 above |
+| `mcpack journal clock-reset <dir> [--yes]` | Yes | Records a clock reset request, which the next copy to start performs (see [Recovering from a clock jump](#recovering-from-a-clock-jump)) |
 | `mcpack manifest hash <file>` | — | Validates the manifest's structure as the gate reads it and prints its hash, the value for `config.manifest.hash` |
 | `mcpack manifest check <file> [--json]` | — | As `hash`, plus the rulebook's checks that need no tool schemas; prints the hash, deployment ID, generation, evidence profile and counts |
 | `mcpack --help`, `mcpack --version` | — | — |
 
-Without `--yes`, `restore` and `accept-truncation` ask for "yes" on the terminal; with no terminal (a script, a pipe) they refuse before reading anything.
+Without `--yes`, `restore`, `accept-truncation` and `clock-reset` ask for "yes" on the terminal; with no terminal (a script, a pipe) they refuse before reading anything.
 
 **Exit codes:**
 
 | Code | Meaning |
 |---|---|
 | 0 | Done, or verified clean |
-| 1 | Refused: another copy is running, the discard digest doesn't match, or `--yes` is missing with no terminal to confirm on (also: a declined confirmation, `--after-seq 0`, an `--after-seq` that isn't a verified batch end, nothing after `--after-seq`) |
+| 1 | Refused: another copy is running, the discard digest doesn't match, or `--yes` is missing with no terminal to confirm on (also: a declined confirmation, `--after-seq 0`, an `--after-seq` that isn't a verified batch end, nothing after `--after-seq`; `clock-reset` with nothing to reset, an empty journal, or an incomplete last batch) |
 | 2 | Usage error |
-| 3 | Damage, mismatch or invalid input found (`verify`, including a checkpoint the journal diverges from, `restore`'s backup, `manifest hash` and `check`) |
+| 3 | Damage, mismatch or invalid input found (`verify`, including a checkpoint the journal diverges from, `restore`'s backup, `clock-reset` on a damaged journal, `manifest hash` and `check`) |
 | 4 | I/O or permission error (a missing journal or file included) |
 
-Every line printed is escaped for the terminal: control, BiDi and invisible characters from a journal, a manifest or an argument appear as `\u{…}`. `--json` output is ASCII, other characters written as JSON `\u` escapes. On Node 22, `restore` and `accept-truncation` may print Node's `ExperimentalWarning` for SQLite, which MCPack's locks use; it is harmless.
+Every line printed is escaped for the terminal: control, BiDi and invisible characters from a journal, a manifest or an argument appear as `\u{…}`. `--json` output is ASCII, other characters written as JSON `\u` escapes. On Node 22, `restore`, `accept-truncation` and `clock-reset` may print Node's `ExperimentalWarning` for SQLite, which MCPack's locks use; it is harmless.
 
 ### `journal verify`
 

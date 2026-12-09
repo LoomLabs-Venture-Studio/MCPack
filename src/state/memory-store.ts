@@ -75,6 +75,17 @@ export interface GateClock {
    * no clock: read the time first.
    */
   alarm(): ClockStep | undefined;
+  /**
+   * Lower the high-water mark to `to` (floored to a whole millisecond), then
+   * read the system clock: the gate's time is the system clock again, never
+   * below `to`. The one way the gate's time goes down, used only for a
+   * `clock` reset record (19-14; FU-07; board Q8 (a)): the file store calls
+   * it when it writes one or reads one, so every copy resets at the same
+   * point of the journal.
+   *
+   * @since v2.0 (Phase 19)
+   */
+  reset(to: number): void;
 }
 
 /**
@@ -108,6 +119,11 @@ export function createGateClock(source: { readonly wall?: () => number } = {}): 
     },
     alarm(): ClockStep | undefined {
       return behind === 0 ? undefined : Object.freeze({ stepMs: behind, active: behind > CLOCK_TOLERANCE_MS });
+    },
+    reset(to: number): void {
+      // A clock reset record (19-14): the mark drops to the reset's time, and the system clock takes over from there.
+      if (Number.isFinite(to)) highWater = Math.floor(to);
+      now();
     },
   });
 }
