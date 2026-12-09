@@ -113,6 +113,7 @@ describe('lone surrogates: the raw scan', () => {
   it('a bad escape or a cut string after a surrogate is the parser\'s to refuse; a high one before anything but \\u is lone', () => {
     const cases: ReadonlyArray<readonly [string, boolean]> = [
       ['{"t":"\\ud8"}', true], // not four hex digits: no surrogate at all
+      ['{"t":"\\ud8', true], // the message ends inside the four hex digits
       ['{"t":"\\ud800\\u"}', true], // a bad escape follows
       ['{"t":"\\ud800\\udcz0"}', true],
       ['{"t":"\\ud800', true], // the string ends with the message
