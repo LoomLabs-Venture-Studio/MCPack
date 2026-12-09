@@ -12,6 +12,7 @@ import type { Rulebook } from './rulebook/types.js';
 import type { RiskEngine } from './engine/risk-engine.js';
 import type { Digest } from './crypto/digest.js';
 import type { MCPackMetrics } from './metrics.js';
+import type { EvidenceSink } from './evidence/sink.js';
 
 // ─── Public Types ───────────────────────────────────────────────────────────
 
@@ -205,6 +206,37 @@ export interface MCPackConfig {
    * @since v2.0 (Phase 19)
    */
   journal?: JournalConfig;
+  /**
+   * Where evidence goes, and how much the journal keeps for a sink that is
+   * down (19-FORMAT-DRAFT §6.1; D9). Needs `journal`. Without it, a
+   * deployment with a journal sends its evidence to
+   * `fileEvidenceSink({ dir: '<journal.dir>/evidence' })` with the defaults.
+   *
+   * @since v2.0 (Phase 19)
+   */
+  evidence?: EvidenceConfig;
+}
+
+/**
+ * Where evidence goes (19-FORMAT-DRAFT §6.1). Every record is written to the
+ * journal first; the drain sends it to the sink and records what the sink
+ * acknowledged. The evidence the sink hasn't acknowledged is the **buffer**.
+ * When it comes within 1 MiB of `bufferLimitBytes`, when the journal's
+ * filesystem has under 64 MiB free, or when the journal has failed, enforce
+ * mode refuses gated calls with the generic refusal (D9); refusals are still
+ * recorded. Those reserves aren't configurable.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface EvidenceConfig {
+  /** Where evidence goes. Default: `fileEvidenceSink({ dir: '<journal.dir>/evidence' })`. */
+  sink?: EvidenceSink;
+  /** The D9 buffer: evidence bytes in the journal the sink hasn't acknowledged. Default 268,435,456 (256 MiB); 16 MiB–64 GiB. */
+  bufferLimitBytes?: number;
+  /** How often the drain appends a checkpoint after acknowledged evidence. Default 5,000 ms; 1,000–600,000. */
+  checkpointIntervalMs?: number;
+  /** A sink write or checkpoint call taking longer than this counts as a failure and is retried. Default 10,000 ms; 100–600,000. */
+  sinkTimeoutMs?: number;
 }
 
 /**

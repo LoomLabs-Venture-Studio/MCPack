@@ -25,8 +25,12 @@
  * **Answers.** Lists and views come back as the API sent them. `getHold` and
  * `getDeadLetter` give undefined for 404 (unknown, or not this approver's).
  * `decide` and `act` give the API's answer for 200 and for every refusal
- * (`{ ok: false, reason }`, whatever its status). Anything else, and any
- * transport failure, throws an {@link ApproverClientError}.
+ * (`{ ok: false, reason }`, whatever its status). D9's fixed answer, HTTP 503
+ * `{"error":"journal_unavailable"}` (19-FORMAT-DRAFT §11.2; 19-09), is the
+ * refusal it stands for, `{ ok: false, reason: 'journal_unavailable' }`: the
+ * gate's journal can't take a decision now, the hold stays pending, and the
+ * same decision can be sent again later. Anything else, and any transport
+ * failure, throws an {@link ApproverClientError}.
  *
  * @since v2.0 (Phase 18)
  */
@@ -163,6 +167,9 @@ const API_ERRORS: ReadonlySet<string> = new Set([
   'too_large',
   'unavailable',
 ]);
+
+/** D9's fixed 503 body (`src/approver/routes.ts`, §11.2), answered as the refusal it stands for (19-09). */
+const JOURNAL_UNAVAILABLE = Object.freeze({ ok: false as const, reason: 'journal_unavailable' as const });
 
 /**
  * What the process looks like, read when a client is created; tests replace
@@ -429,6 +436,8 @@ export function createApproverClient(
     const { status, json } = await send('POST', path, body);
     if (isObject(json) && json['ok'] === false && typeof json['reason'] === 'string') return json;
     if (status === 200 && isObject(json) && json['ok'] === true) return json;
+    // D9 (§11.2): the fixed 503 is a refusal to retry, never a generic http_error.
+    if (status === 503 && isObject(json) && json['error'] === 'journal_unavailable') return JOURNAL_UNAVAILABLE;
     throw failed(status, json);
   };
 

@@ -35,6 +35,13 @@
  * writes it from the outcome (`call` carries the staged call once the
  * arguments parsed), stage 8's hook writes its own (19-05).
  *
+ * **D9** (19-09): a call that got past stage 7 asks
+ * {@link PipelineHooks.journal} once before stage 8 or stage 9. While the
+ * journal can't take a decision (the evidence buffer at its limit, the disk
+ * nearly full, the journal failed), the call gets the generic refusal at the
+ * stage it reached, and nothing is held, reserved or dispatched; D9's
+ * internal watch branch dispatches it unrecorded instead.
+ *
  * In one process, one person's calls of tools with a rulebook entry take
  * turns from stage 6 through stage 9's reservation commit (D-18-46; see
  * {@link ReservationQueue}); the turn ends before stage 8 and before dispatch.
@@ -312,6 +319,21 @@ export interface PipelineHooks {
   usage?(call: StagedCall): Promise<UsageRead>;
   /** Stage 9. Default: nothing to reserve. */
   reserve?(call: StagedCall, snapshot?: unknown): ReserveOutcome | Promise<ReserveOutcome>;
+  /**
+   * D9 (19-09; 19-FORMAT-DRAFT §11.2; `src/evidence/buffer.ts`): whether the
+   * journal can take a decision that lets this call run or holds it. Asked
+   * once, by a call that got past stage 7, before stage 8's admission or
+   * stage 9's reservation; a call refused earlier is never asked (its
+   * refusal record uses the journal's reserve). Undefined: go on. Otherwise
+   * `rule` names the cause, and:
+   * - `watch: false` (enforce mode): the generic refusal under `rule`;
+   *   nothing is reserved, held or dispatched;
+   * - `watch: true` (D9's internal watch branch, D-19-25): the call is
+   *   dispatched with nothing reserved and nothing recorded.
+   *
+   * Default: never (no journal).
+   */
+  journal?(): { readonly rule: string; readonly watch: boolean } | undefined;
 }
 
 // ─── The per-person reservation queue (D-18-46) ─────────────────────────────────
@@ -599,6 +621,9 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
         decisionId, principal, role, tool, args: sent.args, canonicalArgs: canonicalise(sent.args), argsAsSent: true,
         measure: 1, plan: undefined, now, operationId: decisionId,
       });
+      // D9 (19-09): a call the journal can't record isn't reserved; the watch branch dispatches it unrecorded.
+      const blocked = hooks.journal?.();
+      if (blocked !== undefined) return blocked.watch ? finish(true, staged, []) : refuse(9, [blocked.rule], staged);
       const reserved = hooks.reserve === undefined ? true : await hooks.reserve(staged);
       // Nothing to reserve, so nothing to retry against.
       return finish(typeof reserved === 'object' && reserved.kind === 'retry' ? false : reserved, staged, []);
@@ -655,6 +680,8 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     let fired: string[] = [];
     let held: Decision | undefined;
     let attempt = 0;
+    // D9 (19-09): the journal's answer when it can't record the call.
+    let blocked: { readonly rule: string; readonly watch: boolean } | undefined;
     for (;;) {
       if (person !== undefined) {
         const turn = queue.enter(person);
@@ -729,6 +756,10 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
           // Stage 8 runs after the turn: a hold reserves nothing.
           if (held !== undefined) break;
 
+          // D9 (19-09): nothing is reserved for a call the journal can't record.
+          blocked = hooks.journal?.();
+          if (blocked !== undefined) break;
+
           // Stage 9: the reservation commit; a conflict runs stages 6 to 9 again on fresh state.
           const outcome = hooks.reserve === undefined ? true : await hooks.reserve(staged, read?.snapshot);
           if (typeof outcome === 'object' && outcome.kind === 'retry') continue;
@@ -739,11 +770,14 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
         if (person !== undefined) queue.leave(person);
       }
 
-      // Stage 8: hold admission.
+      // Stage 8: hold admission, unless the journal can't record the hold (D9, 19-09).
       if (held !== undefined) {
+        const d9 = hooks.journal?.();
+        if (d9 !== undefined) return d9.watch ? finish(true, staged, fired) : refuse(8, [d9.rule], staged);
         const result = hooks.admitHold === undefined ? genericRefusal(decisionId) : await hooks.admitHold(staged, held);
         return { stage: 8, outcome: 'hold', rulesFired: fired, result };
       }
+      if (blocked !== undefined) return blocked.watch ? finish(true, staged, fired) : refuse(9, [blocked.rule], staged);
       // Contention on the same counters past every attempt (writers in other processes): nothing was reserved.
       if (reserved === undefined) return refuse(9, ['quota.contention'], staged);
       // D-19-09: the reservation was only queued; dispatch waits for the disk, outside the turn.

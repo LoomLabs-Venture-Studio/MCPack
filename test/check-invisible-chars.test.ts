@@ -13,7 +13,7 @@
  * so this file holds no raw character for a file-writing tool to decode or
  * the check to flag.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -43,8 +43,32 @@ interface Run {
 }
 
 function runScript(cwd: string, files: string[]): Run {
-  const run = spawnSync(process.execPath, [SCRIPT, ...files], { cwd, encoding: 'utf8' });
+  const run = spawnSync(process.execPath, [SCRIPT, ...files], { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   return { status: run.status, stdout: run.stdout, stderr: run.stderr };
+}
+
+/**
+ * Run the script on `file` with a reader that does not drain the child's
+ * pipes until the child has exited or `waitMs` have passed. The pipe fills,
+ * so a script that exits with writes still queued loses them every time.
+ */
+async function runWithSlowReader(file: string, waitMs: number): Promise<Run> {
+  const child = spawn(process.execPath, [SCRIPT, file], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const closed = new Promise<number | null>((resolve) => child.once('close', (code) => resolve(code)));
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    new Promise((resolve) => child.once('exit', resolve)),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, waitMs);
+    }),
+  ]);
+  clearTimeout(timer);
+  const stdout: Buffer[] = [];
+  const stderr: Buffer[] = [];
+  child.stdout.on('data', (chunk: Buffer) => stdout.push(chunk));
+  child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
+  const status = await closed;
+  return { status, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') };
 }
 
 /** Write `content` to a temporary file and check it. */
@@ -415,4 +439,23 @@ describe('check-invisible-chars: scope', () => {
     // The exception covers the tracked-file scan only: named as an argument, the record is checked.
     expect(hitLines(runScript(repo, [REDTEAM]), 1)).toEqual([`${REDTEAM}:1:14 U+200B ZERO WIDTH SPACE`]);
   });
+});
+
+describe('check-invisible-chars: output is never cut short', () => {
+  const COUNT = 5000;
+  const content = Array.from({ length: COUNT }, () => `x${ch(0x200b)}y`).join('\n');
+  const expected = (file: string): string[] =>
+    Array.from({ length: COUNT }, (_, index) => `${file}:${index + 1}:2 U+200B ZERO WIDTH SPACE`);
+
+  it('writes all 5,000 hits and the summary line', () => {
+    const run = checkOne(content);
+    expect(hitLines(run, 1)).toEqual(expected(run.file));
+  });
+
+  it('writes all 5,000 hits and the summary line to a reader that drains the pipe only after the child exits', async () => {
+    const file = join(tempDir(), 'sample.ts');
+    writeFileSync(file, content);
+    const run = await runWithSlowReader(file, 1500);
+    expect(hitLines(run, 1)).toEqual(expected(file));
+  }, 30_000);
 });

@@ -150,6 +150,8 @@ const RETRYABLE: ReadonlySet<ApprovalRefusal> = new Set<ApprovalRefusal>([
   'engine_unavailable',
   // D-18-51: the gate's clock alarm; it decides again once the clock catches up.
   'clock_unavailable',
+  // D9 (19-09): the gate's journal can't take a decision now (buffer at its limit, disk nearly full, journal failed).
+  'journal_unavailable',
 ]);
 
 // ─── The helper ─────────────────────────────────────────────────────────────────

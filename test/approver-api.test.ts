@@ -803,6 +803,7 @@ describe('CN-2: HTTP statuses (ADR-004 decision 10)', () => {
       caller_check_unavailable: 503,
       clock_unavailable: 503,
       engine_unavailable: 503,
+      journal_unavailable: 503,
       attestation_invalid: 400,
     };
     expect(REFUSAL_STATUS).toEqual(expected);
@@ -837,7 +838,9 @@ describe('CN-2: HTTP statuses (ADR-004 decision 10)', () => {
       const answering = { decide: async () => ({ ok: false, reason }), act: async () => ({ ok: false, reason }) } as unknown as ApprovalQueue;
       for (const route of [routes[2]!, routes[5]!]) {
         const answer = await runRoute(answering, principal, route, {});
-        expect([reason, answer.status, JSON.parse(answer.body)]).toEqual([reason, REFUSAL_STATUS[reason], { ok: false, reason }]);
+        // D9 (19-09): 19-FORMAT-DRAFT §11.2's fixed body.
+        const body = reason === 'journal_unavailable' ? { error: 'journal_unavailable' } : { ok: false, reason };
+        expect([reason, answer.status, JSON.parse(answer.body)]).toEqual([reason, REFUSAL_STATUS[reason], body]);
       }
     }
     // A POST route without a parsed body is 400 (the listener never sends one).

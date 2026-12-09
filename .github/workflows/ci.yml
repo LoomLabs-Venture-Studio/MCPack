@@ -182,6 +182,19 @@ jobs:
       - name: Build (the child processes run dist/)
         run: npm run build
 
+      # T-D1's full-volume case (19-09, D9): a 32 MiB ext4, loop-mounted where
+      # test/multi-copy/d9-faults.multi.ts looks for it. Its RLIMIT_FSIZE case
+      # needs nothing here (the test runs the child under bash's ulimit -f).
+      - name: Loop-mounted 32 MiB ext4 for the full-volume test (T-D1)
+        run: |
+          truncate -s 32M "$RUNNER_TEMP/mcpack-d9.img"
+          mkfs.ext4 -q -m 0 -F "$RUNNER_TEMP/mcpack-d9.img"
+          sudo mkdir -p /mnt/mcpack-d9
+          sudo mount -o loop "$RUNNER_TEMP/mcpack-d9.img" /mnt/mcpack-d9
+          sudo chown "$(id -u):$(id -g)" /mnt/mcpack-d9
+          chmod 0700 /mnt/mcpack-d9
+          df -h /mnt/mcpack-d9
+
       - name: Multi-process journal tests
         run: npm run test:multi
 

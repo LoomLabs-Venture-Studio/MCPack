@@ -1,0 +1,921 @@
+/**
+ * Evidence sinks, the reference file sink and the drain (plan 19-09 Task 1;
+ * ADR-004 decision 7 `EvidenceSink`; D-19-24; 19-FORMAT-DRAFT §6.1, §6.3,
+ * §8, §10): SK-1 … SK-4, the `config.evidence` refusals, the file sink's
+ * files and local checkpoint store, and the drain's edges.
+ */
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import * as fsp from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createBuildBackend } from '../src/backend.js';
+import type { BuildToolDefinition } from '../src/backend.js';
+import { createMCPackServer } from '../src/build.js';
+import { EvidenceBuffer } from '../src/evidence/buffer.js';
+import { createEvidenceDrain, DRAIN_BATCH_BYTES, readPosition, SINK_POSITION_KEY } from '../src/evidence/drain.js';
+import type { DrainStore } from '../src/evidence/drain.js';
+import { CHECKPOINTS_FILE, createFileEvidenceSink, DEFAULT_MAX_FILE_BYTES, evidenceFileName, fileEvidenceSink } from '../src/evidence/file-sink.js';
+import type { FileSinkIo } from '../src/evidence/file-sink.js';
+import {
+  DEFAULT_BUFFER_LIMIT_BYTES,
+  DEFAULT_CHECKPOINT_INTERVAL_MS,
+  DEFAULT_SINK_TIMEOUT_MS,
+  EVIDENCE_NEEDS_JOURNAL,
+  readEvidenceConfig,
+} from '../src/evidence/sink.js';
+import type { Checkpoint, EvidenceSink } from '../src/evidence/sink.js';
+import { verifyEvidenceChain } from '../src/evidence/verify.js';
+import { JournalFailedError } from '../src/journal/fileops.js';
+import type { JournalRecord } from '../src/journal/format.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { assemble, startAssembled } from '../src/serve.js';
+import type { Assembled, EvidenceIo } from '../src/serve.js';
+import type { DeploymentKeysConfig } from '../src/keys/provider.js';
+import type { CommitBatch, EvidenceRecord, HashSetting, Versioned } from '../src/state/store.js';
+import type { EvidenceConfig, MCPackConfig } from '../src/types.js';
+import * as publicApi from '../src/index.js';
+
+const dirs: string[] = [];
+const cleanups: (() => Promise<void> | void)[] = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+  vi.restoreAllMocks();
+});
+
+async function tempDir(prefix = 'mcpack-sink-'): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+// ─── A served deployment over a journal ────────────────────────────────────────
+
+const RULEBOOK = {
+  version: 1,
+  tools: { ping: { needsPlan: false } },
+  planApproverRole: 'approver',
+  planCaps: {},
+} as Rulebook;
+
+function tools(calls: { count: number }): BuildToolDefinition[] {
+  return [
+    {
+      name: 'ping',
+      description: 'Ping',
+      inputSchema: { type: 'object', properties: { n: { type: 'integer', minimum: 0 } } },
+      handler: () => {
+        calls.count += 1;
+        return 'pong';
+      },
+    },
+  ] as BuildToolDefinition[];
+}
+
+function deploymentKeys(): DeploymentKeysConfig {
+  const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
+  return { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1'), principal: k('p1') };
+}
+
+const SETTING: HashSetting = { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' };
+
+interface Deployment {
+  readonly root: string;
+  readonly journalDir: string;
+  readonly calls: { count: number };
+  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo }): Promise<Assembled>;
+}
+
+async function deployment(): Promise<Deployment> {
+  const root = await tempDir('mcpack-sink-served-');
+  const calls = { count: 0 };
+  const keys = deploymentKeys();
+  const file = join(root, 'manifest.json');
+  writeFileSync(
+    file,
+    JSON.stringify({
+      mcpackManifest: 1, deployment: { id: 'sink-test', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook: RULEBOOK,
+      tools: tools(calls).map((tool) => manifestToolEntry(tool, 'local')),
+    }),
+  );
+  const d: Deployment = {
+    root,
+    journalDir: join(root, 'journal'),
+    calls,
+    async start(over = {}) {
+      const config: MCPackConfig = {
+        roles: { agent: { tools: '*' }, approver: { tools: '*' } },
+        defaultRole: 'agent',
+        keys,
+        manifest: { file, hash: loadManifest(file).hash },
+        journal: { dir: d.journalDir, fsyncProbe: 'off' },
+        ...(over.evidence === undefined ? {} : { evidence: over.evidence }),
+      };
+      const assembled = assemble(config, {
+        ...createBuildBackend(tools(calls)),
+        serverInfo: { name: 'sink-test', version: '1.0.0' },
+        journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' },
+        evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, ...over.io },
+      });
+      const started = await startAssembled(assembled);
+      cleanups.push(async () => {
+        started.handle.destroy();
+        await started.journal?.close();
+      });
+      return started;
+    },
+  };
+  return d;
+}
+
+const signal = (): AbortSignal => new AbortController().signal;
+
+const ping = (started: Assembled, n = 0) => started.gate.callTool(started.stdioPrincipal, 'ping', { n }, signal());
+
+/** Every evidence record in the journal, chained, in order. */
+async function journalEvidence(started: Assembled): Promise<EvidenceRecord[]> {
+  const records = await started.journal!.store()!.readAfter(0, { limit: 1_000_000 });
+  return records.filter((r): r is Extract<JournalRecord, { kind: 'evidence' }> => r.kind === 'evidence').map((r) => r.record as unknown as EvidenceRecord);
+}
+
+const evidence = (started: Assembled) => started.handle.metrics().evidence!;
+
+/** Wait until the drain has read the journal's evidence up to its end. */
+async function measured(started: Assembled): Promise<number> {
+  let head = 0;
+  await vi.waitFor(async () => {
+    const all = await journalEvidence(started);
+    head = all[all.length - 1]!.evidenceSeq;
+    expect(evidence(started).headEvidenceSeq).toBe(head);
+  }, { timeout: 30_000, interval: 10 });
+  return head;
+}
+
+/** Wait until the sink has acknowledged everything in the journal. */
+async function drained(started: Assembled): Promise<number> {
+  let head = 0;
+  await vi.waitFor(async () => {
+    const all = await journalEvidence(started);
+    head = all[all.length - 1]!.evidenceSeq;
+    expect(evidence(started).ackedThroughEvidenceSeq).toBe(head);
+  }, { timeout: 30_000, interval: 10 });
+  return head;
+}
+
+/** The file sink's records, in file and line order. */
+function sinkRecords(dir: string): EvidenceRecord[] {
+  return readdirSync(dir)
+    .filter((name) => name.startsWith('evidence-'))
+    .sort()
+    .flatMap((name) => readFileSync(join(dir, name), 'utf8').split('\n').filter((line) => line !== ''))
+    .map((line) => JSON.parse(line) as EvidenceRecord);
+}
+
+/** A sink that records what it gets and answers as told. */
+function fakeSink(answer: (batch: readonly EvidenceRecord[], signal: AbortSignal) => Promise<{ ackedThroughSeq: number }> = async (b) => ({ ackedThroughSeq: b[b.length - 1]!.evidenceSeq })) {
+  const seen: number[][] = [];
+  const sink: EvidenceSink & { seen: number[][] } = {
+    name: 'fake',
+    seen,
+    write: async (batch, s) => {
+      seen.push(batch.map((r) => r.evidenceSeq));
+      return answer(batch, s);
+    },
+    close: async () => undefined,
+  };
+  return sink;
+}
+
+// ─── SK-1 … SK-4 ───────────────────────────────────────────────────────────────
+
+describe('SK-1: a replay after a crash between the sink write and the acknowledgement duplicates nothing', () => {
+  it('SK-1 (file sink): the restarted drain sends again from the stored position; the file sink skips what it holds', async () => {
+    const d = await deployment();
+    const sinkDir = join(d.journalDir, 'evidence');
+    // First run: the sink writes, but every acknowledgement "crashes" before it is recorded.
+    const first = await d.start({ io: { beforeAck: async () => Promise.reject(new Error('crash before the acknowledgement')) } });
+    for (let i = 0; i < 5; i += 1) await ping(first, i);
+    await vi.waitFor(() => expect(sinkRecords(sinkDir).length).toBe(evidence(first).headEvidenceSeq), { timeout: 30_000, interval: 10 });
+    expect(evidence(first).ackedThroughEvidenceSeq).toBe(0);
+    first.handle.destroy();
+    await first.journal!.close();
+
+    // Restart: nothing recorded, so everything is sent again; the sink holds it already.
+    const second = await d.start();
+    const head = await drained(second);
+    const held = sinkRecords(sinkDir).map((r) => r.evidenceSeq);
+    expect(held).toEqual(Array.from({ length: head }, (_, i) => i + 1));
+    expect(new Set(held).size).toBe(held.length);
+  });
+
+  it('SK-1 (fake sink): after a restart the sink is sent only evidenceSeqs past the recorded acknowledgement', async () => {
+    const d = await deployment();
+    const sink = fakeSink();
+    const first = await d.start({ evidence: { sink } });
+    await ping(first, 0);
+    const acked = await drained(first);
+    // From now on the sink takes the records, and the copy crashes before recording it.
+    const crash = { on: true };
+    const second = sink;
+    first.handle.destroy();
+    await first.journal!.close();
+    const again = await d.start({ evidence: { sink: second }, io: { beforeAck: async () => (crash.on ? Promise.reject(new Error('crash')) : undefined) } });
+    for (let i = 1; i < 4; i += 1) await ping(again, i);
+    await vi.waitFor(() => expect(second.seen.flat()).toContain(evidence(again).headEvidenceSeq), { timeout: 30_000, interval: 10 });
+    expect(evidence(again).ackedThroughEvidenceSeq).toBe(acked);
+    again.handle.destroy();
+    await again.journal!.close();
+
+    const after = fakeSink();
+    const third = await d.start({ evidence: { sink: after } });
+    const head = await drained(third);
+    const replayed = after.seen.flat();
+    expect(Math.min(...replayed)).toBe(acked + 1);
+    expect(replayed.every((seq) => seq > acked)).toBe(true);
+    expect(Math.max(...replayed)).toBe(head);
+  });
+});
+
+describe('SK-2: a sink that times out or throws is retried; acknowledgements never move back', () => {
+  it('SK-2: throws, a timeout, a lower acknowledgement, one past the batch and a non-number are retried; the position only goes up', async () => {
+    const d = await deployment();
+    const answers: ((batch: readonly EvidenceRecord[], s: AbortSignal) => Promise<{ ackedThroughSeq: number }>)[] = [
+      async () => Promise.reject(new Error('sink down')),
+      // Never answers: the drain gives up after sinkTimeoutMs and aborts the signal.
+      (_b, s) => new Promise((_, reject) => s.addEventListener('abort', () => reject(s.reason as Error))),
+      async () => ({ ackedThroughSeq: 0 }),
+      async () => ({ ackedThroughSeq: 'x' as unknown as number }),
+      async (b) => ({ ackedThroughSeq: b[b.length - 1]!.evidenceSeq + 1_000 }),
+    ];
+    const sink = fakeSink((batch, s) => (answers.shift() ?? (async (b) => ({ ackedThroughSeq: b[b.length - 1]!.evidenceSeq })))(batch, s));
+    const started = await d.start({ evidence: { sink, sinkTimeoutMs: 100 } });
+    const positions: number[] = [];
+    const watch = setInterval(() => positions.push(evidence(started).ackedThroughEvidenceSeq), 2);
+    cleanups.push(() => clearInterval(watch));
+    await ping(started, 0);
+    const head = await drained(started);
+    await ping(started, 1);
+    const later = await drained(started);
+    clearInterval(watch);
+    // Four failures, then an acknowledgement past the batch counted as its last record.
+    expect(evidence(started).sinkFailures).toBe(4);
+    expect(evidence(started).sinkWrites).toBeGreaterThanOrEqual(2);
+    expect(later).toBeGreaterThan(head);
+    for (let i = 1; i < positions.length; i += 1) expect(positions[i]!).toBeGreaterThanOrEqual(positions[i - 1]!);
+    expect(evidence(started).lastAckAt).not.toBeNull();
+  });
+});
+
+describe('SK-3: with the sink down, decisions continue and the buffer grows by exactly the unacknowledged bytes', () => {
+  it('SK-3: every call runs; bufferBytes equals the canonical JSON bytes of the evidence after the acknowledged position', async () => {
+    const d = await deployment();
+    const down = fakeSink(async () => Promise.reject(new Error('sink down')));
+    const started = await d.start({ evidence: { sink: down } });
+    await measured(started);
+    const before = evidence(started).bufferBytes;
+    for (let i = 0; i < 20; i += 1) expect((await ping(started, i)).isError).not.toBe(true);
+    expect(d.calls.count).toBe(20);
+    // Completions ride the next flush: compare once the meter has read the journal's end and nothing more lands.
+    let head = 0;
+    await vi.waitFor(async () => {
+      head = await measured(started);
+      const all = await journalEvidence(started);
+      expect(all.filter((r) => r.phase === 'completed')).toHaveLength(20);
+      expect(all[all.length - 1]!.evidenceSeq).toBe(head);
+      const acked = evidence(started).ackedThroughEvidenceSeq;
+      expect(acked).toBe(0);
+      const unacked = all.filter((r) => r.evidenceSeq > acked).reduce((sum, r) => sum + Buffer.byteLength(JSON.stringify(r), 'utf8'), 0);
+      expect(evidence(started).bufferBytes).toBe(unacked);
+    }, { timeout: 30_000, interval: 10 });
+    expect(evidence(started).bufferBytes).toBeGreaterThan(before);
+    expect(evidence(started).headEvidenceSeq).toBe(head);
+    expect(evidence(started).sinkFailures).toBeGreaterThan(0);
+    expect(evidence(started).atLimit).toBe(false);
+  });
+});
+
+describe('SK-4: the file sink rotates, fsyncs before it acknowledges, and its records verify', () => {
+  it('SK-4: rotation at maxFileBytes; every record verifies with verifyEvidenceChain', async () => {
+    const d = await deployment();
+    const dir = join(d.root, 'sink');
+    const started = await d.start({ evidence: { sink: fileEvidenceSink({ dir, maxFileBytes: 4_096 }) } });
+    for (let i = 0; i < 12; i += 1) await ping(started, i);
+    const head = await drained(started);
+    const files = readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort();
+    expect(files.length).toBeGreaterThan(2);
+    for (const name of files) {
+      const size = statSync(join(dir, name)).size;
+      const lines = readFileSync(join(dir, name), 'utf8').split('\n').filter((l) => l !== '');
+      // Past maxFileBytes only when one line alone is.
+      expect(size <= 4_096 || lines.length === 1).toBe(true);
+      expect(name).toBe(evidenceFileName((JSON.parse(lines[0]!) as EvidenceRecord).evidenceSeq));
+    }
+    const records = sinkRecords(dir);
+    expect(records.map((r) => r.evidenceSeq)).toEqual(Array.from({ length: head }, (_, i) => i + 1));
+    const verified = verifyEvidenceChain(records, { setting: SETTING });
+    expect(verified).toMatchObject({ ok: true, records: head });
+    // The directory and files are private.
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+  });
+
+  it('SK-4: each file is written and fsynced before write resolves', async () => {
+    const dir = join(await tempDir(), 'sink');
+    const log: string[] = [];
+    const recording: FileSinkIo = {
+      mkdir: (path, options) => fsp.mkdir(path, options),
+      readdir: (path) => fsp.readdir(path),
+      readFile: (path, encoding) => fsp.readFile(path, encoding),
+      open: async (path, flags, mode) => wrapHandle(await fsp.open(path, flags, mode), path.endsWith('sink') ? 'dir' : path.slice(-10), log),
+    };
+    const sink = createFileEvidenceSink({ dir, maxFileBytes: 300 }, recording);
+    const acked = await sink.write([fakeRecord(1, 200), fakeRecord(2, 200), fakeRecord(3, 10)], signal());
+    log.push('acked');
+    expect(acked.ackedThroughSeq).toBe(3);
+    // File 1 written and synced before file 2 is opened; the new files' directory synced; then the acknowledgement.
+    const first = log.indexOf(`sync ${evidenceFileName(1).slice(-10)}`);
+    const second = log.indexOf(`sync ${evidenceFileName(2).slice(-10)}`);
+    expect(log.indexOf(`write ${evidenceFileName(1).slice(-10)}`)).toBeLessThan(first);
+    expect(first).toBeLessThan(log.indexOf(`open ${evidenceFileName(2).slice(-10)}`));
+    expect(second).toBeLessThan(log.indexOf('sync dir'));
+    expect(log.indexOf('sync dir')).toBeLessThan(log.indexOf('acked'));
+    await sink.close();
+  });
+});
+
+/** A record stand-in for the file sink alone (it reads only evidenceSeq). */
+function fakeRecord(evidenceSeq: number, pad = 0): EvidenceRecord {
+  return { evidenceSeq, seq: evidenceSeq * 2, pad: 'x'.repeat(pad) } as unknown as EvidenceRecord;
+}
+
+/** A FileHandle member, its methods bound to the handle. */
+function bound(target: FileHandle, prop: string | symbol): unknown {
+  const value = Reflect.get(target, prop) as unknown;
+  return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+}
+
+function wrapHandle(handle: FileHandle, label: string, log: string[]): FileHandle {
+  log.push(`open ${label}`);
+  return new Proxy(handle, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver) as unknown;
+      if (prop === 'write' || prop === 'sync') {
+        return async (...args: unknown[]) => {
+          const result = await (value as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+          log.push(`${String(prop)} ${label}`);
+          return result;
+        };
+      }
+      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+    },
+  });
+}
+
+// ─── The file sink ─────────────────────────────────────────────────────────────
+
+describe('fileEvidenceSink (§6.3)', () => {
+  it('skips records at or below what it holds, across a reopen', async () => {
+    const dir = join(await tempDir(), 'sink');
+    const sink = fileEvidenceSink({ dir });
+    expect(await sink.write([fakeRecord(1), fakeRecord(2)], signal())).toEqual({ ackedThroughSeq: 2 });
+    expect(await sink.write([fakeRecord(1), fakeRecord(2), fakeRecord(3)], signal())).toEqual({ ackedThroughSeq: 3 });
+    expect(await sink.write([fakeRecord(2)], signal())).toEqual({ ackedThroughSeq: 3 });
+    await sink.close();
+    const reopened = fileEvidenceSink({ dir });
+    expect(await reopened.write([fakeRecord(3), fakeRecord(4)], signal())).toEqual({ ackedThroughSeq: 4 });
+    await reopened.close();
+    expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3, 4]);
+    expect(readdirSync(dir)).toEqual([evidenceFileName(1)]);
+  });
+
+  it('cuts a torn last line (an unacknowledged write) when it opens', async () => {
+    const dir = join(await tempDir(), 'sink');
+    const sink = fileEvidenceSink({ dir });
+    await sink.write([fakeRecord(1), fakeRecord(2)], signal());
+    await sink.close();
+    const file = join(dir, evidenceFileName(1));
+    writeFileSync(file, `${readFileSync(file, 'utf8')}{"evidenceSeq":3,"tor`);
+    const reopened = fileEvidenceSink({ dir });
+    expect(await reopened.write([fakeRecord(3)], signal())).toEqual({ ackedThroughSeq: 3 });
+    await reopened.close();
+    expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3]);
+  });
+
+  it('an empty newest file holds nothing; a file that is one torn line is emptied', async () => {
+    const dir = join(await tempDir(), 'sink');
+    mkdirSync(dir, { mode: 0o700 });
+    writeFileSync(join(dir, evidenceFileName(1)), '');
+    const sink = fileEvidenceSink({ dir });
+    expect(await sink.write([fakeRecord(1)], signal())).toEqual({ ackedThroughSeq: 1 });
+    await sink.close();
+
+    const other = join(await tempDir(), 'sink');
+    mkdirSync(other, { mode: 0o700 });
+    writeFileSync(join(other, evidenceFileName(5)), '{"evidenceSeq":5,"torn');
+    const torn = fileEvidenceSink({ dir: other });
+    expect(await torn.write([fakeRecord(4), fakeRecord(5)], signal())).toEqual({ ackedThroughSeq: 5 });
+    await torn.close();
+    expect(sinkRecords(other).map((r) => r.evidenceSeq)).toEqual([5]);
+  });
+
+  it('a batch that does not continue what it holds starts a new file', async () => {
+    const dir = join(await tempDir(), 'sink');
+    const sink = fileEvidenceSink({ dir });
+    await sink.write([fakeRecord(1)], signal());
+    expect(await sink.write([fakeRecord(5), fakeRecord(6)], signal())).toEqual({ ackedThroughSeq: 6 });
+    await sink.close();
+    expect(readdirSync(dir).sort()).toEqual([evidenceFileName(1), evidenceFileName(5)]);
+  });
+
+  it('refuses damaged newest files instead of guessing', async () => {
+    const noEnd = join(await tempDir(), 'sink');
+    mkdirSync(noEnd, { mode: 0o700 });
+    writeFileSync(join(noEnd, evidenceFileName(1)), 'x'.repeat(70_000));
+    await expect(fileEvidenceSink({ dir: noEnd }).write([fakeRecord(1)], signal())).rejects.toThrow('has no line end in its last 65536 bytes');
+
+    const long = join(await tempDir(), 'sink');
+    mkdirSync(long, { mode: 0o700 });
+    writeFileSync(join(long, evidenceFileName(1)), `${'y'.repeat(70_000)}\n`);
+    await expect(fileEvidenceSink({ dir: long }).write([fakeRecord(1)], signal())).rejects.toThrow('has a line over 65536 bytes');
+
+    const noSeq = join(await tempDir(), 'sink');
+    mkdirSync(noSeq, { mode: 0o700 });
+    writeFileSync(join(noSeq, evidenceFileName(1)), '{"seq":1}\n');
+    await expect(fileEvidenceSink({ dir: noSeq }).write([fakeRecord(1)], signal())).rejects.toThrow('has no evidenceSeq');
+  });
+
+  it('a failed write is retried from a fresh open; an aborted signal refuses at once', async () => {
+    const dir = join(await tempDir(), 'sink');
+    let fail = true;
+    const io: FileSinkIo = {
+      mkdir: (path, options) => fsp.mkdir(path, options),
+      readdir: (path) => fsp.readdir(path),
+      readFile: (path, encoding) => fsp.readFile(path, encoding),
+      open: async (path, flags, mode) => {
+        const handle = await fsp.open(path, flags, mode);
+        if (!path.endsWith('.jsonl') || !fail) return handle;
+        fail = false;
+        return new Proxy(handle, {
+          get: (target, prop) => (prop === 'sync' ? async () => Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' })) : bound(target, prop)),
+        });
+      },
+    };
+    const sink = createFileEvidenceSink({ dir }, io);
+    await expect(sink.write([fakeRecord(1)], signal())).rejects.toThrow('EIO');
+    expect(await sink.write([fakeRecord(1), fakeRecord(2)], signal())).toEqual({ ackedThroughSeq: 2 });
+    const aborted = new AbortController();
+    aborted.abort(new Error('stopped'));
+    await expect(sink.write([fakeRecord(3)], aborted.signal)).rejects.toThrow('stopped');
+    await sink.close();
+    expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2]);
+  });
+
+  it('a directory that cannot be fsynced (EINVAL) is skipped; other errors are not', async () => {
+    const make = (code: string): FileSinkIo => ({
+      mkdir: (path, options) => fsp.mkdir(path, options),
+      readdir: (path) => fsp.readdir(path),
+      readFile: (path, encoding) => fsp.readFile(path, encoding),
+      open: async (path, flags, mode) => {
+        const handle = await fsp.open(path, flags, mode);
+        if (path.endsWith('.jsonl')) return handle;
+        return new Proxy(handle, {
+          get: (target, prop) => (prop === 'sync' ? async () => Promise.reject(Object.assign(new Error(code), { code })) : bound(target, prop)),
+        });
+      },
+    });
+    const ok = createFileEvidenceSink({ dir: join(await tempDir(), 'a') }, make('EINVAL'));
+    expect(await ok.write([fakeRecord(1)], signal())).toEqual({ ackedThroughSeq: 1 });
+    await ok.close();
+    const bad = createFileEvidenceSink({ dir: join(await tempDir(), 'b') }, make('EIO'));
+    await expect(bad.write([fakeRecord(1)], signal())).rejects.toThrow('EIO');
+    await bad.close();
+  });
+
+  it('closing survives a handle that fails to close', async () => {
+    const dir = join(await tempDir(), 'sink');
+    const io: FileSinkIo = {
+      mkdir: (path, options) => fsp.mkdir(path, options),
+      readdir: (path) => fsp.readdir(path),
+      readFile: (path, encoding) => fsp.readFile(path, encoding),
+      open: async (path, flags, mode) => {
+        const handle = await fsp.open(path, flags, mode);
+        if (!path.endsWith('.jsonl')) return handle;
+        return new Proxy(handle, {
+          get: (target, prop) => (prop === 'close' ? async () => (await target.close(), Promise.reject(new Error('close failed'))) : bound(target, prop)),
+        });
+      },
+    };
+    const sink = createFileEvidenceSink({ dir }, io);
+    await sink.write([fakeRecord(1)], signal());
+    await expect(sink.close()).resolves.toBeUndefined();
+  });
+
+  it('validates its options', () => {
+    expect(() => fileEvidenceSink(undefined as never)).toThrow('MCPack: fileEvidenceSink needs options { dir, maxFileBytes? }, but they are undefined.');
+    expect(() => fileEvidenceSink({ dir: 'relative' })).toThrow(`MCPack: fileEvidenceSink's dir must be an absolute path, but it is "relative".`);
+    expect(() => fileEvidenceSink({ dir: 7 as never })).toThrow("MCPack: fileEvidenceSink's dir must be an absolute path, but it is number 7.");
+    expect(() => fileEvidenceSink({ dir: '/tmp/x', maxFileBytes: 0 })).toThrow("MCPack: fileEvidenceSink's maxFileBytes must be a positive whole number of bytes, but it is number 0.");
+    expect(DEFAULT_MAX_FILE_BYTES).toBe(64 * 1024 * 1024);
+    expect(fileEvidenceSink({ dir: '/tmp/x' }).name).toBe('file');
+  });
+
+  it('keeps a local checkpoint store in checkpoints.jsonl, compare-and-append', async () => {
+    const dir = join(await tempDir(), 'sink');
+    const store = fileEvidenceSink({ dir }).checkpoints!;
+    expect(store.location).toBe('local');
+    expect(await store.latest(signal())).toBeNull();
+    const head = `sha384:${'a'.repeat(96)}` as const;
+    const first: Checkpoint = { v: 0, deployment: 'd', seq: 10, head, evidenceSeq: 4, evidenceHead: head, policyHash: head, setting: SETTING, ts: 1, prev: null };
+    expect(await store.append({ ...first, prev: head }, signal())).toEqual({ ok: false, reason: 'conflict' });
+    expect(await store.append(first, signal())).toEqual({ ok: true });
+    expect(await store.append(first, signal())).toEqual({ ok: true });
+    expect(await store.latest(signal())).toEqual(first);
+    const { canonicalJson } = await import('../src/journal/format.js');
+    const { createHash } = await import('node:crypto');
+    const prev = `sha384:${createHash('sha384').update(canonicalJson(first)).digest('hex')}` as const;
+    const second: Checkpoint = { ...first, seq: 20, evidenceSeq: 9, prev };
+    expect(await store.append({ ...second, seq: 10 }, signal())).toEqual({ ok: false, reason: 'conflict' });
+    expect(await store.append({ ...second, evidenceSeq: 3 }, signal())).toEqual({ ok: false, reason: 'conflict' });
+    expect(await store.append({ ...second, prev: null }, signal())).toEqual({ ok: false, reason: 'conflict' });
+    expect(await store.append(second, signal())).toEqual({ ok: true });
+    expect(await store.latest(signal())).toEqual(second);
+    expect(readFileSync(join(dir, CHECKPOINTS_FILE), 'utf8').split('\n').filter((l) => l !== '')).toHaveLength(2);
+    writeFileSync(join(dir, CHECKPOINTS_FILE), '\n');
+    expect(await store.latest(signal())).toBeNull();
+  });
+
+  it('an unreadable checkpoint file is an error, not an empty store', async () => {
+    const dir = join(await tempDir(), 'sink');
+    mkdirSync(join(dir, CHECKPOINTS_FILE), { recursive: true });
+    await expect(fileEvidenceSink({ dir }).checkpoints!.latest(signal())).rejects.toThrow();
+  });
+});
+
+// ─── The drain over a stand-in store ───────────────────────────────────────────
+
+/** A journal stand-in: records in seq order, and a state map with versions. */
+function standInStore(count: number, pad = 0) {
+  const records: JournalRecord[] = [];
+  let seq = 0;
+  const addEvidence = (n: number): void => {
+    for (let i = 0; i < n; i += 1) {
+      seq += 1;
+      records.push({ kind: 'state', seq, key: `k${seq}`, value: 1 } as unknown as JournalRecord);
+      seq += 1;
+      const evidenceSeq = records.filter((r) => r.kind === 'evidence').length + 1;
+      records.push({ v: 0, kind: 'evidence', record: { evidenceSeq, seq, pad: 'p'.repeat(pad) } } as unknown as JournalRecord);
+    }
+  };
+  addEvidence(count);
+  const state = new Map<string, Versioned<unknown>>();
+  let version = 0;
+  const store: DrainStore & { addEvidence(n: number): void; state: typeof state; failCommit?: () => unknown; failRead?: () => unknown } = {
+    state,
+    addEvidence,
+    get headSeq() {
+      return seq;
+    },
+    async readAfter(after, opts = {}) {
+      if (store.failRead !== undefined) throw store.failRead();
+      return records.filter((r) => (r.kind === 'evidence' ? r.record.seq : (r as { seq: number }).seq) > after).slice(0, opts.limit ?? 1024);
+    },
+    async get<T>(key: string) {
+      return state.get(key) as Versioned<T> | undefined;
+    },
+    async commit(batch: CommitBatch) {
+      if (store.failCommit !== undefined) throw store.failCommit();
+      for (const [key, expected] of Object.entries(batch.expect ?? {})) {
+        if ((state.get(key)?.version ?? 0) !== expected) return { ok: false as const, conflict: `version:${key}` };
+      }
+      for (const [key, value] of Object.entries(batch.put)) state.set(key, { version: (version += 1), value });
+      return { ok: true as const };
+    },
+  };
+  return store;
+}
+
+function drainOf(store: ReturnType<typeof standInStore>, sink: EvidenceSink, over: Partial<Parameters<typeof createEvidenceDrain>[0]> = {}) {
+  const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
+  const drain = createEvidenceDrain({ store, sink, buffer, sinkTimeoutMs: 1_000, gateNow: () => 1, delayMs: 1, pollMs: 10, sendIntervalMs: 0, backoffMs: { min: 2, max: 8 }, ...over });
+  cleanups.push(() => drain.stop());
+  return { buffer, drain };
+}
+
+async function startBuffer(buffer: EvidenceBuffer, store: ReturnType<typeof standInStore>): Promise<void> {
+  await buffer.start({ store, freeBytes: async () => 1 << 30, gateNow: () => 1, policyHash: `sha384:${'0'.repeat(96)}`, ackedEvidenceSeq: readPosition(store.state.get(SINK_POSITION_KEY)).evidenceSeq });
+}
+
+describe('the drain', () => {
+  it('sends at most 1 MiB per write, in order, and reads past the window again from the journal', async () => {
+    const store = standInStore(150, 20_000);
+    const sink = fakeSink();
+    const sizes: number[] = [];
+    const measuring = fakeSink(async (batch) => {
+      sizes.push(batch.reduce((sum, r) => sum + Buffer.byteLength(JSON.stringify(r)), 0));
+      return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+    });
+    const { buffer, drain } = drainOf(store, measuring);
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(150), { timeout: 30_000, interval: 5 });
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(DRAIN_BATCH_BYTES);
+    expect(measuring.seen.flat()).toEqual(Array.from({ length: 150 }, (_, i) => i + 1));
+    expect(buffer.bytes).toBe(0);
+    expect(readPosition(store.state.get(SINK_POSITION_KEY))).toEqual({ evidenceSeq: 150, seq: 300 });
+    void sink;
+  });
+
+  it('a partial acknowledgement sends the rest again; notify wakes it for new records', async () => {
+    const store = standInStore(4);
+    const sink = fakeSink(async (batch) => ({ ackedThroughSeq: batch[0]!.evidenceSeq }));
+    const { buffer, drain } = drainOf(store, sink);
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(4), { timeout: 30_000, interval: 5 });
+    expect(sink.seen[0]).toEqual([1, 2, 3, 4]);
+    expect(sink.seen[1]).toEqual([2, 3, 4]);
+    store.addEvidence(2);
+    drain.notify();
+    drain.notify();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(6), { timeout: 30_000, interval: 5 });
+    expect(drain.status()).toMatchObject({ sinkFailures: 0, position: { evidenceSeq: 6, seq: 12 } });
+  });
+
+  it('a position another writer moved further is adopted; a refused or failing record is retried', async () => {
+    const store = standInStore(3);
+    store.state.set(SINK_POSITION_KEY, { version: 0, value: { v: 0, evidenceSeq: 'bad', seq: 0 } });
+    const sink = fakeSink();
+    let refuse = 2;
+    const commit = store.commit.bind(store);
+    store.commit = async (batch, opts) => {
+      if (refuse > 0) {
+        refuse -= 1;
+        // Someone recorded a position further on meanwhile, the first time; a plain conflict the second.
+        if (refuse === 1) store.state.set(SINK_POSITION_KEY, { version: 99, value: { v: 0, evidenceSeq: 3, seq: 6 } });
+        return { ok: false as const, conflict: 'version:x' };
+      }
+      return commit(batch, opts);
+    };
+    const { buffer, drain } = drainOf(store, sink);
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(3), { timeout: 30_000, interval: 5 });
+
+    // The journal failing under the acknowledgement marks D9's failed state.
+    const failing = standInStore(2);
+    failing.failCommit = () => new JournalFailedError({ op: 'fsync', code: 'EIO' } as never);
+    const second = drainOf(failing, fakeSink());
+    await startBuffer(second.buffer, failing);
+    await second.drain.start();
+    await vi.waitFor(() => expect(second.buffer.cause()).toBe('failed'), { timeout: 30_000, interval: 5 });
+  });
+
+  it('a read that fails is retried; a journal that failed marks D9 failed', async () => {
+    const store = standInStore(2);
+    const sink = fakeSink();
+    const { buffer, drain } = drainOf(store, sink);
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(2), { timeout: 30_000, interval: 5 });
+    store.failRead = () => new Error('read failed');
+    store.addEvidence(1);
+    drain.notify();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    store.failRead = undefined;
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(3), { timeout: 30_000, interval: 5 });
+    store.failRead = () => new JournalFailedError({ op: 'read', code: 'EIO' } as never);
+    store.addEvidence(1);
+    drain.notify();
+    await vi.waitFor(() => expect(buffer.cause()).toBe('failed'), { timeout: 30_000, interval: 5 });
+  });
+
+  it('stop aborts a write in flight and waits for it; nothing runs after', async () => {
+    const store = standInStore(1);
+    let aborted: unknown;
+    const sink = fakeSink((_b, s) => new Promise((_, reject) => s.addEventListener('abort', () => {
+      aborted = s.reason;
+      reject(s.reason as Error);
+    })));
+    const { buffer, drain } = drainOf(store, sink, { sinkTimeoutMs: 60_000 });
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(sink.seen.length).toBe(1), { timeout: 30_000, interval: 5 });
+    await drain.stop();
+    expect(String(aborted)).toContain('the evidence drain stopped');
+    drain.notify();
+    await drain.stop();
+    expect(buffer.ackedEvidenceSeq).toBe(0);
+  });
+
+  it('paces sink writes: at most one per interval, unless half a batch or more is waiting', async () => {
+    const store = standInStore(1);
+    const at: number[] = [];
+    const sink = fakeSink(async (batch) => (at.push(performance.now()), { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }));
+    const { buffer, drain } = drainOf(store, sink, { sendIntervalMs: 300 });
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(1), { timeout: 30_000, interval: 5 });
+    store.addEvidence(1);
+    drain.notify();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(2), { timeout: 30_000, interval: 5 });
+    expect(at[1]! - at[0]!).toBeGreaterThanOrEqual(250);
+    // Half a batch waiting goes at once.
+    const big = standInStore(30, 20_000);
+    const bigSink = fakeSink(async (batch) => (at.push(performance.now()), { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }));
+    const second = drainOf(big, bigSink, { sendIntervalMs: 60_000 });
+    await startBuffer(second.buffer, big);
+    await second.drain.start();
+    await vi.waitFor(() => expect(second.buffer.ackedEvidenceSeq).toBe(30), { timeout: 30_000, interval: 5 });
+    big.addEvidence(30);
+    second.drain.notify();
+    await vi.waitFor(() => expect(second.buffer.ackedEvidenceSeq).toBe(60), { timeout: 30_000, interval: 5 });
+    await drain.stop();
+  });
+
+  it('reads in pages, yielding between them; a stale stored seq reads again only what is past the position', async () => {
+    const store = standInStore(600);
+    // The position says evidence 2, but resumes reading at seq 0: evidence 1 and 2 are skipped, never sent.
+    store.state.set(SINK_POSITION_KEY, { version: 1, value: { v: 0, evidenceSeq: 2, seq: 0 } });
+    const sink = fakeSink();
+    const { buffer, drain } = drainOf(store, sink);
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(600), { timeout: 30_000, interval: 5 });
+    expect(Math.min(...sink.seen.flat())).toBe(3);
+  });
+
+  it('refilling stops at records the drain has not measured yet; a stale seq is skipped there too', async () => {
+    const store = standInStore(80, 20_000);
+    store.state.set(SINK_POSITION_KEY, { version: 1, value: { v: 0, evidenceSeq: 1, seq: 0 } });
+    let first = true;
+    const sink = fakeSink(async (batch) => {
+      // Records land while the first batch is out: the refill after it meets them before they are measured.
+      if (first) {
+        first = false;
+        store.addEvidence(5);
+      }
+      return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+    });
+    const { buffer, drain } = drainOf(store, sink);
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(85), { timeout: 30_000, interval: 5 });
+    expect(sink.seen.flat()).toEqual(Array.from({ length: 84 }, (_, i) => i + 2));
+  });
+
+  it('records at or below the position, if a store gives them again, are skipped when refilling', async () => {
+    const store = standInStore(80, 20_000);
+    const readAfter = store.readAfter.bind(store);
+    const firstEvidence = (await readAfter(0, { limit: 2 }))[1]!;
+    store.readAfter = async (after, opts) => [firstEvidence, ...(await readAfter(after, opts))];
+    const sink = fakeSink();
+    const { buffer, drain } = drainOf(store, sink);
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(80), { timeout: 30_000, interval: 5 });
+    expect(sink.seen.flat()).toEqual(Array.from({ length: 80 }, (_, i) => i + 1));
+  });
+
+  it('stopping during the acknowledgement records nothing', async () => {
+    const store = standInStore(1);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const { buffer, drain } = drainOf(store, fakeSink(), { beforeAck: () => gate });
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 30_000, interval: 5 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const stopping = drain.stop();
+    release();
+    await stopping;
+    expect(store.state.get(SINK_POSITION_KEY)).toBeUndefined();
+  });
+});
+
+// ─── config.evidence (§6.1) ────────────────────────────────────────────────────
+
+describe('config.evidence (§6.1)', () => {
+  it('defaults, and refusals for each key', () => {
+    expect(readEvidenceConfig(undefined, false)).toBeUndefined();
+    expect(readEvidenceConfig(undefined, true)).toEqual({
+      sink: undefined, bufferLimitBytes: DEFAULT_BUFFER_LIMIT_BYTES, checkpointIntervalMs: DEFAULT_CHECKPOINT_INTERVAL_MS, sinkTimeoutMs: DEFAULT_SINK_TIMEOUT_MS,
+    });
+    expect([DEFAULT_BUFFER_LIMIT_BYTES, DEFAULT_CHECKPOINT_INTERVAL_MS, DEFAULT_SINK_TIMEOUT_MS]).toEqual([268_435_456, 5_000, 10_000]);
+    expect(() => readEvidenceConfig({}, false)).toThrow(EVIDENCE_NEEDS_JOURNAL);
+    expect(() => readEvidenceConfig([], true)).toThrow('MCPack: config.evidence must be an object { sink?, bufferLimitBytes?, checkpointIntervalMs?, sinkTimeoutMs? }, but it is');
+    expect(() => readEvidenceConfig(null, true)).toThrow('MCPack: config.evidence must be an object');
+    expect(() => readEvidenceConfig({ bufferLimit: 1 }, true)).toThrow(
+      'MCPack: config.evidence has the unknown key "bufferLimit"; it accepts "sink", "bufferLimitBytes", "checkpointIntervalMs", "sinkTimeoutMs".',
+    );
+    expect(() => readEvidenceConfig({ bufferLimitBytes: 16_777_215 }, true)).toThrow(
+      'MCPack: config.evidence.bufferLimitBytes must be a whole number of bytes from 16777216 to 68719476736, but it is number 16777215.',
+    );
+    expect(() => readEvidenceConfig({ bufferLimitBytes: 68_719_476_737 }, true)).toThrow('config.evidence.bufferLimitBytes');
+    expect(() => readEvidenceConfig({ bufferLimitBytes: '1' }, true)).toThrow('config.evidence.bufferLimitBytes');
+    expect(() => readEvidenceConfig({ checkpointIntervalMs: 999 }, true)).toThrow(
+      'MCPack: config.evidence.checkpointIntervalMs must be a whole number of milliseconds from 1000 to 600000, but it is number 999.',
+    );
+    expect(() => readEvidenceConfig({ sinkTimeoutMs: 99 }, true)).toThrow(
+      'MCPack: config.evidence.sinkTimeoutMs must be a whole number of milliseconds from 100 to 600000, but it is number 99.',
+    );
+    expect(readEvidenceConfig({ bufferLimitBytes: 16_777_216, checkpointIntervalMs: 1_000, sinkTimeoutMs: 600_000 }, true)).toMatchObject({
+      bufferLimitBytes: 16_777_216, checkpointIntervalMs: 1_000, sinkTimeoutMs: 600_000,
+    });
+  });
+
+  it('a configured sink: each field read once into an adapter; shapes refused', async () => {
+    const calls: string[] = [];
+    const store = {
+      location: 'remote' as const,
+      append: async function (this: unknown) {
+        calls.push(this === store ? 'append on store' : 'append');
+        return { ok: true as const };
+      },
+      latest: async () => null,
+    };
+    const sink = {
+      name: 'mine',
+      checkpoints: store,
+      write: async function (this: unknown, batch: readonly EvidenceRecord[]) {
+        calls.push(this === sink ? 'write on sink' : 'write');
+        return { ackedThroughSeq: batch.length };
+      },
+      close: async () => {
+        calls.push('close');
+      },
+    };
+    const read = readEvidenceConfig({ sink }, true)!.sink!;
+    sink.write = async () => ({ ackedThroughSeq: -1 });
+    expect(read).not.toBe(sink);
+    expect(Object.isFrozen(read)).toBe(true);
+    expect(await read.write([fakeRecord(1)], signal())).toEqual({ ackedThroughSeq: 1 });
+    expect(await read.checkpoints!.append({} as Checkpoint, signal())).toEqual({ ok: true });
+    expect(await read.checkpoints!.latest(signal())).toBeNull();
+    expect(read.checkpoints!.location).toBe('remote');
+    await read.close();
+    expect(calls).toEqual(['write on sink', 'append on store', 'close']);
+    expect(readEvidenceConfig({ sink: { name: 'x', write: async () => ({ ackedThroughSeq: 0 }), close: async () => undefined } }, true)!.sink!.checkpoints).toBeUndefined();
+
+    const shape = 'MCPack: config.evidence.sink must be an EvidenceSink { name, write, close, checkpoints? }';
+    expect(() => readEvidenceConfig({ sink: 'file' }, true)).toThrow(`${shape}, but it is`);
+    expect(() => readEvidenceConfig({ sink: { name: '', write() {}, close() {} } }, true)).toThrow(
+      'MCPack: config.evidence.sink.name must be a non-empty string of at most 128 characters.',
+    );
+    expect(() => readEvidenceConfig({ sink: { name: 'x'.repeat(129), write() {}, close() {} } }, true)).toThrow('sink.name');
+    expect(() => readEvidenceConfig({ sink: { name: 'x', write: 1, close() {} } }, true)).toThrow(`${shape}: write and close must be functions.`);
+    expect(() => readEvidenceConfig({ sink: { name: 'x', write() {} } }, true)).toThrow('write and close must be functions');
+    const cpShape = "MCPack: config.evidence.sink.checkpoints must be a CheckpointStore { location: 'local' | 'remote', append, latest }";
+    expect(() => readEvidenceConfig({ sink: { name: 'x', write() {}, close() {}, checkpoints: 3 } }, true)).toThrow(`${cpShape}, but it is number 3.`);
+    expect(() => readEvidenceConfig({ sink: { name: 'x', write() {}, close() {}, checkpoints: { location: 'cloud', append() {}, latest() {} } } }, true)).toThrow(`${cpShape}.`);
+    expect(() => readEvidenceConfig({ sink: { name: 'x', write() {}, close() {}, checkpoints: { location: 'local', append() {} } } }, true)).toThrow(`${cpShape}.`);
+  });
+
+  it('a served deployment refuses evidence without a journal, and a bad key, at startup', async () => {
+    const calls = { count: 0 };
+    await expect(createMCPackServer({ name: 'x', version: '1', tools: tools(calls), allowAll: true, evidence: {} } as never)).rejects.toThrow(EVIDENCE_NEEDS_JOURNAL);
+    const d = await deployment();
+    await expect(d.start({ evidence: { sinkTimeoutMs: 5 } })).rejects.toThrow('config.evidence.sinkTimeoutMs');
+  });
+
+  it('a startup whose free-space reading fails is refused; the same configuration starts again', async () => {
+    const d = await deployment();
+    await expect(d.start({ io: { freeBytes: async () => Promise.reject(new Error('statfs failed')) } })).rejects.toThrow('statfs failed');
+    const started = await d.start();
+    expect(evidence(started)).toMatchObject({ profile: 'facts', bufferLimitBytes: DEFAULT_BUFFER_LIMIT_BYTES, atLimit: false, checkpoints: 0, checkpointFailures: 0, lastCheckpointSeq: null, gapRecords: 0, unrecorded: 0 });
+  });
+
+  it('a repaired torn tail counts in gapRecords; a sink whose close fails still lets the journal close', async () => {
+    const d = await deployment();
+    const sink = { ...fakeSink(), close: async () => Promise.reject(new Error('close failed')) };
+    const first = await d.start({ evidence: { sink } });
+    await ping(first);
+    expect(first.journal!.evidence.drain()).toBeDefined();
+    first.handle.destroy();
+    await first.journal!.close();
+    // A torn tail: NUL bytes after the last batch, repaired (quarantined, with a gap record) at the next start.
+    const { appendFileSync } = await import('node:fs');
+    appendFileSync(join(d.journalDir, 'journal'), Buffer.alloc(64));
+    const second = await d.start();
+    expect(evidence(second).gapRecords).toBe(1);
+    const gaps = (await journalEvidence(second)).filter((r) => r.phase === 'gap');
+    expect(gaps).toHaveLength(1);
+    expect(gaps[0]).toMatchObject({ cause: 'torn_tail' });
+  });
+
+  it('the default sink writes under <journal.dir>/evidence (§1, §6.3), and the §10 names are exported', async () => {
+    const d = await deployment();
+    const started = await d.start();
+    await ping(started);
+    const head = await drained(started);
+    expect(sinkRecords(join(d.journalDir, 'evidence')).map((r) => r.evidenceSeq)).toEqual(Array.from({ length: head }, (_, i) => i + 1));
+    expect(statSync(join(d.journalDir, 'evidence')).mode & 0o777).toBe(0o700);
+    expect(typeof publicApi.fileEvidenceSink).toBe('function');
+    expect(typeof publicApi.verifyEvidenceChain).toBe('function');
+    expect('memoryCheckpointStore' in publicApi).toBe(false);
+  });
+});
