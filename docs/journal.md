@@ -60,6 +60,8 @@ The gap record's batch carries the next writer number after the journal's highes
 | `mcpack journal verify <dir> [--json]` | No | Checks framing, checksums, both hash chains, the hash-setting history and header times; prints the summary, or the first damage with its discard list and both options |
 | `mcpack journal restore <dir> --from <backup dir> [--yes]` | Yes | Option 1 above |
 | `mcpack journal accept-truncation <dir> --after-seq <n> --discard-digest <digest> [--yes]` | Yes | Option 2 above |
+| `mcpack manifest hash <file>` | — | Validates the manifest's structure as the gate reads it and prints its hash, the value for `config.manifest.hash` |
+| `mcpack manifest check <file> [--json]` | — | As `hash`, plus the rulebook's checks that need no tool schemas; prints the hash, deployment ID, generation, evidence profile and counts |
 | `mcpack --help`, `mcpack --version` | — | — |
 
 Without `--yes`, `restore` and `accept-truncation` ask for "yes" on the terminal; with no terminal (a script, a pipe) they refuse before reading anything.
@@ -71,10 +73,10 @@ Without `--yes`, `restore` and `accept-truncation` ask for "yes" on the terminal
 | 0 | Done, or verified clean |
 | 1 | Refused: another copy is running, the discard digest doesn't match, or `--yes` is missing with no terminal to confirm on (also: a declined confirmation, an `--after-seq` that isn't a verified batch end, nothing after `--after-seq`) |
 | 2 | Usage error |
-| 3 | Damage, mismatch or invalid input found (`verify`, `restore`'s backup) |
+| 3 | Damage, mismatch or invalid input found (`verify`, `restore`'s backup, `manifest hash` and `check`) |
 | 4 | I/O or permission error (a missing journal or file included) |
 
-Every line printed is escaped for the terminal: control, BiDi and invisible characters from a journal or an argument appear as `\u{…}`. `--json` output is ASCII, other characters written as JSON `\u` escapes. On Node 22, `restore` and `accept-truncation` may print Node's `ExperimentalWarning` for SQLite, which MCPack's locks use; it is harmless.
+Every line printed is escaped for the terminal: control, BiDi and invisible characters from a journal, a manifest or an argument appear as `\u{…}`. `--json` output is ASCII, other characters written as JSON `\u` escapes. On Node 22, `restore` and `accept-truncation` may print Node's `ExperimentalWarning` for SQLite, which MCPack's locks use; it is harmless.
 
 ### `journal verify`
 
@@ -109,3 +111,35 @@ After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, 
 | `settings` | The hash-setting history: the file's first setting, then each switch from the seq it applies (`reason` is `first`, `restatement` or `switch`) |
 | `tail` | `{ offset, bytes, afterSeq }` of an incomplete last batch, or `null` |
 | `damage` | `null`, or the first damage: `offset`, `kind`, `batch` (`{ firstSeq, lastSeq, writer }` or `null`), `afterSeq`, `description`, `discardDigest`, and `discard`, the discard list as its digest covers it (`v`, `journal`, `afterSeq`, `truncateAt`, `fileBytes`, and `batches`, each with `offset`, `bytes`, `firstSeq`, `lastSeq`, `writer`, `time`, `payloadCrc`, `calls`, `holds`, `approvals`, `quotaChanges`) |
+
+### `manifest hash` and `manifest check`
+
+```
+$ mcpack manifest hash /etc/mcpack/payments/manifest.json
+sha384:4b1d0c…e92a
+$ mcpack manifest check /etc/mcpack/payments/manifest.json
+manifest: sha384:4b1d0c…e92a
+deployment: payments-prod, generation 7
+evidence profile: facts
+tools: 2 (payments: 2)
+rulebook: version 1, 1 tool rule, plan approver role "finance-lead"
+hooks: roleMapping 2026-12-01, riskEngine rules-1.4
+Startup also checks the rulebook against the served tools and the roles, and the pins against the tools served.
+```
+
+An invalid manifest exits 3 with the JSON path of the first problem (`mcpack: manifest.deployment.generation must be a positive integer, …`); a missing or unreadable file exits 4. `check`'s rulebook checks are the ones that need neither the tools' input schemas nor the roles: only known keys, `version` 1, every `tools` entry an object for a tool the manifest pins, `planApproverRole` a non-empty string, and the types of `planCaps`, `rollingCaps` and `admission`. Startup checks the rest.
+
+#### `manifest check --json`
+
+```json
+{
+  "hash": "sha384:4b1d0c77e92a",
+  "deployment": { "id": "payments-prod", "generation": 7 },
+  "profile": "facts",
+  "tools": 2,
+  "rulebook": { "version": 1, "rules": 1 },
+  "hooks": { "roleMapping": "2026-12-01", "riskEngine": "rules-1.4" }
+}
+```
+
+`rulebook` is `null` without a rulebook; `hooks` holds the version of each code hook the manifest names.
