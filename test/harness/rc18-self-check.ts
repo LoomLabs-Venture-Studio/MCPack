@@ -30,6 +30,10 @@
  *   to the launcher process (npx), so the signal must reach the server.
  * - D (contrast): the default surface to a 2025-era client lists
  *   declare_intent and does send tools/list_changed.
+ * - E (--private-socket): two instances at once, as Claude Desktop runs
+ *   them; each has its own socket in its private directory and neither
+ *   touches the default one; a hold made through instance B is approved
+ *   through B's socket (`--socket`) and runs once.
  *
  * Exit 0 only when every check passes and no RC server process, private
  * directory or socket is left behind. Timeouts are generous (60 s per
@@ -197,6 +201,8 @@ interface Paths {
 
 interface Session {
   readonly name: string;
+  /** Started with --private-socket: mcpack-approve needs --socket with its path. */
+  readonly privateSocket: boolean;
   readonly client: Client;
   readonly transport: StdioClientTransport;
   readonly paths: Paths;
@@ -263,7 +269,8 @@ async function open(name: string, options: SessionOptions): Promise<Session> {
     },
   );
   const elicitations: unknown[] = [];
-  const session = { name, client, transport, stderr, elicitations, listChanged: 0, closed: false } as Omit<Session, 'paths'> & {
+  const privateSocket = (options.flags ?? []).includes('--private-socket');
+  const session = { name, privateSocket, client, transport, stderr, elicitations, listChanged: 0, closed: false } as Omit<Session, 'paths'> & {
     paths?: Paths;
   };
   if (options.elicit !== undefined) {
@@ -338,20 +345,24 @@ async function checkBackUntilRun(s: Session, holdId: string): Promise<CallToolRe
   return last;
 }
 
+/** The token file, plus `--socket` for a session with a private socket (the default socket otherwise). */
+const cliAuth = (s: Session): string[] => ['--token-file', s.paths.tokenFile, ...(s.privateSocket ? ['--socket', s.paths.socket] : [])];
+
 /** Approve `holdId` with the in-process CLI (list, show, approve) and the built bin (list). */
 async function approveWithCli(id: string, s: Session, holdId: string): Promise<void> {
-  const listed = await approveCli(['list', '--status', 'pending', '--token-file', s.paths.tokenFile]);
-  check(`${id}a`, listed.code === 0 && listed.stdout.includes(`${holdId}  pending  deploy_service (call hold)  by rc18-agent`), 'mcpack-approve list (default socket) shows the hold, pending', JSON.stringify(listed));
-  const bin = approveBin(['list', '--status', 'pending', '--token-file', s.paths.tokenFile]);
+  const where = s.privateSocket ? '--socket (private)' : 'default socket';
+  const listed = await approveCli(['list', '--status', 'pending', ...cliAuth(s)]);
+  check(`${id}a`, listed.code === 0 && listed.stdout.includes(`${holdId}  pending  deploy_service (call hold)  by rc18-agent`), `mcpack-approve list (${where}) shows the hold, pending`, JSON.stringify(listed));
+  const bin = approveBin(['list', '--status', 'pending', ...cliAuth(s)]);
   check(`${id}b`, bin.code === 0 && bin.stdout.includes(holdId), `node ${BIN} list shows the hold (run npm run build first)`, JSON.stringify(bin));
-  const shown = await approveCli(['show', holdId, '--token-file', s.paths.tokenFile]);
+  const shown = await approveCli(['show', holdId, ...cliAuth(s)]);
   check(
     `${id}c`,
     shown.code === 0 && /target\.env: prod/.test(shown.stdout) && /approver role:\s+release-manager/.test(shown.stdout) && /deploy_service: calls \d+ of \d+/.test(shown.stdout),
     'mcpack-approve show: target env prod, approver role release-manager, the plan\'s usage',
     JSON.stringify(shown),
   );
-  const approved = await approveCli(['approve', holdId, '--token-file', s.paths.tokenFile]);
+  const approved = await approveCli(['approve', holdId, ...cliAuth(s)]);
   must(`${id}d`, approved.code === 0 && approved.stdout.includes(`Approved hold ${holdId}`), 'mcpack-approve approve', JSON.stringify(approved));
 }
 
@@ -365,10 +376,10 @@ function checkFiles(id: string, s: Session): void {
       modeOf(s.paths.log) === 0o600 &&
       modeOf(dirname(s.paths.socket)) === 0o700 &&
       s.paths.privateDir.startsWith(join(tmpdir(), DIR_PREFIX)) &&
-      s.paths.socket === defaultApproverSocketPath(currentEnvironment()) &&
+      s.paths.socket === (s.privateSocket ? join(s.paths.privateDir, 'approver.sock') : defaultApproverSocketPath(currentEnvironment())) &&
       token.length >= 43 &&
       !s.stderr.some((line) => line.includes(token)),
-    'private dir 0700, token file 0600, log 0600, socket dir 0700, default socket path, token never on stderr',
+    `private dir 0700, token file 0600, log 0600, socket dir 0700, ${s.privateSocket ? 'socket in the private dir' : 'default socket path'}, token never on stderr`,
   );
 }
 
@@ -551,11 +562,61 @@ async function runD(): Promise<void> {
   await dispose(s);
 }
 
+// ─── Run E: --private-socket, two instances at once (Claude Desktop) ──────────
+
+async function runE(): Promise<void> {
+  process.stdout.write('\nRun E: --private-socket, two instances at once (as Claude Desktop runs them), 2025-era clients\n');
+  const defaultSocket = defaultApproverSocketPath(currentEnvironment());
+  const defaultBefore = existsSync(defaultSocket);
+  const [a, b] = await Promise.all([
+    open('E-a', { flags: ['--private-socket'], era: 'legacy' }),
+    open('E-b', { flags: ['--private-socket'], era: 'legacy' }),
+  ]);
+  check(
+    'E1',
+    a.paths.socket === join(a.paths.privateDir, 'approver.sock') && b.paths.socket === join(b.paths.privateDir, 'approver.sock') && a.paths.socket !== b.paths.socket,
+    'both instances start, each with its socket in its own private directory',
+    `${a.paths.socket} | ${b.paths.socket}`,
+  );
+  checkFiles('E2', a);
+  checkFiles('E3', b);
+  check('E4', existsSync(defaultSocket) === defaultBefore, 'neither instance touches the default socket');
+  check(
+    'E5',
+    [a, b].every((s) => s.stderr.some((line) => line.startsWith('rc18-server: approve with: ') && line.endsWith(`--socket "${s.paths.socket}"`))),
+    'the approve hint on stderr names --socket with the private path',
+  );
+  check('E6', /server\s+ready: socket \S+ \(private to this instance; mcpack-approve needs --socket\)/.test(logOf(b)), 'the log names the private socket');
+
+  const plan = bodyOf(await viaCallTool(b, 'declare_intent', { goal: 'deploy web to prod', tools: ['deploy_service'] }));
+  must('E7', plan.status === 'approved' && typeof plan.plan_handle === 'string', 'instance B: declare_intent approved', JSON.stringify(plan));
+  const held = bodyOf(await viaCallTool(b, 'deploy_service', { ...PROD, plan_handle: plan.plan_handle }));
+  must('E8', held.status === 'held' && typeof held.hold_id === 'string', 'instance B: deploy prod held', JSON.stringify(held));
+  const holdId = held.hold_id as string;
+  const onA = await approveCli(['list', ...cliAuth(a)]);
+  check('E9', onA.code === 0 && !onA.stdout.includes(holdId), "instance A's socket doesn't list B's hold", JSON.stringify(onA));
+  await approveWithCli('E10', b, holdId);
+  const ran = await checkBackUntilRun(b, holdId);
+  check('E11', textOf(ran).startsWith('Deployed web (image web:1.4) to prod'), 'instance B: check back after approval, prod ran', textOf(ran));
+  check(
+    'E12',
+    (await logShows(b, /totals\s+deploy_service ran 1 time\(s\) \(prod 1\), 1 of them on approval/)) && !/deploy_service #2/.test(logOf(b)),
+    'instance B ran it exactly once, on approval',
+  );
+  check('E13', !/run\s+deploy_service/.test(logOf(a)), 'nothing ran on instance A');
+
+  await Promise.all([a.client.close(), b.client.close()]);
+  await checkStopped('E14', a, 'instance A, stdin closed');
+  await checkStopped('E15', b, 'instance B, stdin closed');
+  await dispose(a);
+  await dispose(b);
+}
+
 // ─── Main ──────────────────────────────────────────────────────────────────────
 
 async function main(): Promise<number> {
   if (process.argv.includes('--help') || process.argv.includes('-h')) {
-    process.stdout.write('Usage: npx tsx test/harness/rc18-self-check.ts\n\nRuns the RC server end to end (runs A to D); exit 0 only when every check passes.\n');
+    process.stdout.write('Usage: npx tsx test/harness/rc18-self-check.ts\n\nRuns the RC server end to end (runs A to E); exit 0 only when every check passes.\n');
     return 0;
   }
   if (process.platform === 'win32') {
@@ -572,7 +633,7 @@ async function main(): Promise<number> {
   const socketDirBefore = existsSync(dirname(socket));
   process.stdout.write(`rc18 self-check: node ${process.version}; server ${SERVER}; approver socket ${socket}\n`);
 
-  const runs: [string, () => Promise<void>][] = [['A', runA], ['B', runB], ['C', runC], ['D', runD]];
+  const runs: [string, () => Promise<void>][] = [['A', runA], ['B', runB], ['C', runC], ['D', runD], ['E', runE]];
   for (const [name, run] of runs) {
     try {
       await run();

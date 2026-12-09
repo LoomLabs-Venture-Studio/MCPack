@@ -26,7 +26,10 @@
  * listener's default Unix socket (`<os tmpdir>/mcpack-<uid>/approver.sock`).
  * Only one RC server can hold that socket: start one client at a time. A
  * start waits up to 5 s for a server that is stopping to free it (a client
- * may probe the protocol era on a short-lived process first).
+ * may probe the protocol era on a short-lived process first). With
+ * `--private-socket` the socket is `approver.sock` in the server's own
+ * private directory instead, so several instances never contend: Claude
+ * Desktop starts the same configured server twice and keeps both.
  *
  * At start it creates a private directory (0700) under the OS temp directory,
  * named `mcpack-rc18-*`, holding the developer approver's token file (0600)
@@ -48,6 +51,9 @@
  *                    a client's cached Phase 17 list, so the client can reach
  *                    declare_intent only through call_tool (RC-4, 17-20
  *                    finding 1; the gate itself still accepts it directly)
+ *   --private-socket the approver socket is `<private dir>/approver.sock`, not
+ *                    the default: every instance has its own (Claude Desktop
+ *                    runs two); approve with `--socket <that path>`
  *   -h, --help       print this help
  *
  * Holds last until their plan expires (plans default to 1 hour; MCPack's
@@ -105,24 +111,29 @@ Options:
   --phase17-list   serve Phase 17's tools/list (search_tools and call_tool
                    only) and never send tools/list_changed: a client's cached
                    Phase 17 list (RC-4)
+  --private-socket put the approver socket in this server's private directory
+                   instead of the default, so several instances never contend
+                   (Claude Desktop runs two); approve with --socket <path>
   -h, --help       print this help
 
 On start it prints to stderr the private directory, the developer approver's
 token file, the approver socket and the run log. Approve with:
   node dist/bin/mcpack-approve.js list --token-file <token file>
-It stops when stdin closes or on SIGTERM, SIGINT or SIGHUP, and removes its
-private directory. Only one RC server can run at a time (one socket).
+(adding --socket <socket> with --private-socket). It stops when stdin closes
+or on SIGTERM, SIGINT or SIGHUP, and removes its private directory. Without
+--private-socket only one RC server can run at a time (one default socket).
 `;
 
 interface Settings {
   readonly mrtr: boolean;
   readonly phase17List: boolean;
+  readonly privateSocket: boolean;
 }
 
 class UsageError extends Error {}
 
 function readSettings(argv: readonly string[]): Settings | 'help' {
-  let values: { mrtr?: boolean; 'phase17-list'?: boolean; help?: boolean };
+  let values: { mrtr?: boolean; 'phase17-list'?: boolean; 'private-socket'?: boolean; help?: boolean };
   try {
     ({ values } = parseArgs({
       args: [...argv],
@@ -131,6 +142,7 @@ function readSettings(argv: readonly string[]): Settings | 'help' {
       options: {
         mrtr: { type: 'boolean' },
         'phase17-list': { type: 'boolean' },
+        'private-socket': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
     }));
@@ -138,7 +150,11 @@ function readSettings(argv: readonly string[]): Settings | 'help' {
     throw new UsageError((error as Error).message);
   }
   if (values.help === true) return 'help';
-  return { mrtr: values.mrtr === true, phase17List: values['phase17-list'] === true };
+  return {
+    mrtr: values.mrtr === true,
+    phase17List: values['phase17-list'] === true,
+    privateSocket: values['private-socket'] === true,
+  };
 }
 
 // ─── The deployment ────────────────────────────────────────────────────────────
@@ -667,7 +683,9 @@ const within = (promise: Promise<unknown> | undefined, ms: number): Promise<unkn
 /** How long a start waits for the approver socket held by a server that is stopping (a client's probe process). */
 const SOCKET_WAIT_MS = 5_000;
 
-async function listenOnDefaultSocket(surface: ServingSurface, log: RunLog): Promise<MCPackApproverListener> {
+/** The approver listener: on `socketPath` (--private-socket), else on the default socket, waiting for a stopping server. */
+async function listen(surface: ServingSurface, log: RunLog, socketPath: string | undefined): Promise<MCPackApproverListener> {
+  if (socketPath !== undefined) return surface.createApproverListener({ socketPath });
   const deadline = Date.now() + SOCKET_WAIT_MS;
   let waiting = false;
   for (;;) {
@@ -678,7 +696,7 @@ async function listenOnDefaultSocket(surface: ServingSurface, log: RunLog): Prom
       if (!busy || Date.now() >= deadline) {
         if (busy) {
           throw new Error(
-            `${(error as Error).message} Only one RC server can run at a time: close the other client (or wait for its server to stop) and try again.`,
+            `${(error as Error).message} Only one RC server can run at a time on the default socket: close the other client (or wait for its server to stop) and try again, or start each with --private-socket.`,
           );
         }
         throw error;
@@ -726,9 +744,10 @@ async function main(): Promise<number> {
   writeFileSync(tokenFile, `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600, flag: 'wx' });
   const log = new RunLog(join(privateDir, 'rc18.log'));
   const counts = new Counts();
-  const socketPath = defaultApproverSocketPath(currentEnvironment());
+  // --private-socket: inside the private 0700 directory, so no other instance contends for it.
+  const socketPath = run.privateSocket ? join(privateDir, 'approver.sock') : defaultApproverSocketPath(currentEnvironment());
   const socketDir = dirname(socketPath);
-  const createdSocketDir = !existsSync(socketDir);
+  const createdSocketDir = !run.privateSocket && !existsSync(socketDir);
 
   let stopping = false;
   let finish: (code: number) => void = () => undefined;
@@ -776,7 +795,7 @@ async function main(): Promise<number> {
     log.line('server', `MCPack RC test server (plan 18-20) started: node ${process.version}, pid ${process.pid}`);
     log.line(
       'server',
-      `surface ${run.phase17List ? 'phase 17 list (search_tools, call_tool)' : 'phase 18 (search_tools, declare_intent, call_tool)'}; hold prompt ${run.mrtr ? 'mrtr' : 'none (hold_id, check back)'}`,
+      `surface ${run.phase17List ? 'phase 17 list (search_tools, call_tool)' : 'phase 18 (search_tools, declare_intent, call_tool)'}; hold prompt ${run.mrtr ? 'mrtr' : 'none (hold_id, check back)'}; socket ${run.privateSocket ? 'private (in this directory)' : 'default'}`,
     );
     log.line('server', 'this log is the record of what ran; the model may say nothing was held (17-20 finding 2). Times are UTC.');
 
@@ -835,7 +854,7 @@ async function main(): Promise<number> {
     const delivery = assembled.holdEventDelivery;
     if (delivery !== undefined) poll = () => delivery.poll();
     if (stopping) return finished;
-    listener = await listenOnDefaultSocket(surface, log);
+    listener = await listen(surface, log, run.privateSocket ? socketPath : undefined);
     const address = listener.address as { socketPath?: string };
     if (stopping) return finished;
 
@@ -858,11 +877,15 @@ async function main(): Promise<number> {
     say('store: test-only in-memory store, enforce mode; holds last until their plan expires (1 hour by default)');
     say(`private dir: ${privateDir}`);
     say(`token file: ${tokenFile}`);
-    say(`socket: ${address.socketPath ?? socketPath}`);
+    const socket = address.socketPath ?? socketPath;
+    say(`socket: ${socket}`);
+    if (run.privateSocket) say('the socket is private to this instance: mcpack-approve needs --socket with that path');
     say(`log: ${log.path}`);
-    say(`approve with: node dist/bin/mcpack-approve.js list --token-file ${tokenFile}`);
+    say(
+      `approve with: node dist/bin/mcpack-approve.js list --token-file ${tokenFile}${run.privateSocket ? ` --socket "${socket}"` : ''}`,
+    );
     say('ready');
-    log.line('server', `ready: socket ${address.socketPath ?? socketPath}`);
+    log.line('server', `ready: socket ${socket}${run.privateSocket ? ' (private to this instance; mcpack-approve needs --socket)' : ''}`);
   } catch (error: unknown) {
     say(`could not start: ${(error as Error)?.message ?? String(error)}`);
     await stop('start failed', 1);
