@@ -20,7 +20,10 @@
  *
  * Commands (JSON lines on stdin): `call`, `burst`, `declare`, `approve`,
  * `act`, `hold`, `request`, `holdKey`, `planKey`, `arm`, `release`, `catchUp`,
- * `runsIdle`, `metrics`, `stamps` (each flush's moments, epoch ms), `close`. Kill points (`arm`): `before-effect`
+ * `runsIdle`, `metrics`, `stamps` (each flush's moments, epoch ms), `close`;
+ * for 19-12's duties: `metricsAll`, `listen`, `listener`, `unlisten`,
+ * `callOp` (an operation ID), `reads` (the authority reads), `decideTimed`,
+ * `floodStart`, `floodStop`. Kill points (`arm`): `before-effect`
  * (`SIGKILL` from inside the tool), `hang` (never answers), `late` (answers
  * once `release` is sent). {@link CopyProcess.signal} sends `SIGKILL`,
  * `SIGSTOP` or `SIGCONT` from outside.
@@ -75,6 +78,20 @@ export interface CopyOptions {
   readonly holdSweepMs?: number;
   /** `journal.fsyncProbe`. Default `'off'`. */
   readonly fsyncProbe?: 'startup' | 'off';
+  /** The manifest's deployment ID (19-12: the per-deployment socket). Default `copies`. */
+  readonly deploymentId?: string;
+  /**
+   * `config.holdEvents` (19-12): in-process subscribers in tenant `local`,
+   * each appending its deliveries to `events-<name>.jsonl` under the root,
+   * and optionally a webhook (scope `finance`) to `webhookUrl`.
+   */
+  readonly events?: { readonly subscribers: readonly { readonly name: string; readonly roles: readonly string[] }[]; readonly webhookUrl?: string };
+  /** Enable the developer approver (role `finance`) with a token file the deployment writes (19-12). */
+  readonly developerApprover?: boolean;
+  /** A drained copy exits this much later, so its last answers reach the test (19-12). Default 0. */
+  readonly exitDelayMs?: number;
+  /** The rulebook's admission limits (19-12: FL-3 makes more holds a minute than the default allows). */
+  readonly admission?: { readonly openPlans: number; readonly pendingHolds: number; readonly perMinute: number; readonly burst: number; readonly deploymentWide: number };
 }
 
 /** @since v2.0 (Phase 19) */
@@ -93,6 +110,10 @@ export interface CopyDeployment {
   readonly journalDir: string;
   readonly journalPath: string;
   readonly effectsFile: string;
+  /** The webhook key, base64url (19-12: the receiver verifies deliveries). */
+  readonly webhookKey: string;
+  /** The developer approver's token file, with `developerApprover`. */
+  readonly tokenFile: string | undefined;
   /** Every line the counting upstream logged, across copies. */
   upstream(): UpstreamLine[];
   /** `effect` lines of `tool`. */
@@ -109,7 +130,7 @@ const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const generation = Number(process.argv[3]);
 const variant = process.argv[4];
 const load = (path) => import(new URL(path, cfg.dist).href);
-const { assemble, startAssembled } = await load('serve.js');
+const { assemble, servingSurface, startAssembled } = await load('serve.js');
 const { createBuildBackend } = await load('backend.js');
 const { loadManifest, manifestToolEntry } = await load('manifest/manifest.js');
 const { holdKeyOf, requestKeyOf } = await load('holds/hold-store.js');
@@ -140,6 +161,7 @@ const tools = [
 ];
 const rulebook = {
   version: 1,
+  ...(cfg.admission === undefined ? {} : { admission: cfg.admission }),
   planApproverRole: 'finance',
   planCaps: { '*': { tools: { pay: { calls: 100000, measure: 1000000000 }, refund: { calls: 100000, measure: 1000000000 } }, maxExpiresInSeconds: 86400 } },
   rollingCaps: [{ id: 'tip.cap', tools: ['tip'], windowSeconds: 3600, calls: cfg.tipCap }],
@@ -157,7 +179,7 @@ const rulebook = {
 const manifestFile = cfg.root + '/manifest-' + generation + '-' + variant + '.json';
 const temp = manifestFile + '.' + process.pid;
 writeFileSync(temp, JSON.stringify({
-  mcpackManifest: 1, deployment: { id: 'copies', generation }, evidence: { profile: 'facts' },
+  mcpackManifest: 1, deployment: { id: cfg.deploymentId, generation }, evidence: { profile: 'facts' },
   hooks: { roleMapping: variant === 'a' ? '1' : '2' }, rulebook,
   tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
 }));
@@ -171,6 +193,23 @@ const flushStamps = (w, a, r) => {
   stamps.push([origin + w, origin + a, origin + r]);
   if (stamps.length > 200000) stamps.shift();
 };
+// 19-12: hold-event subscribers that log what they receive, one file per subscriber.
+const subscriberOf = ({ name, roles }) => ({
+  name,
+  scope: { tenant: 'local', roles },
+  deliver: async ({ events, missed }) => {
+    appendFileSync(cfg.root + '/events-' + name + '.jsonl', JSON.stringify({ pid: process.pid, missed, events: events.map((e) => ({ eventId: e.eventId, seq: e.seq, holdId: e.holdId, type: e.type })) }) + '\n');
+    return { ackedThroughSeq: events.length === 0 ? 0 : events[events.length - 1].seq };
+  },
+});
+const holdEvents = cfg.events === undefined ? undefined : {
+  subscribers: cfg.events.subscribers.map(subscriberOf),
+  ...(cfg.events.webhookUrl === undefined ? {} : { webhooks: [{ name: 'hook', url: cfg.events.webhookUrl, scope: { tenant: 'local', roles: ['finance'] } }] }),
+};
+const developerApprover = cfg.tokenFile === undefined ? undefined : {
+  principal: { issuer: 'dev', subject: 'fin-dev', tenant: 'local', userKey: 'dev|fin-dev', role: 'finance' },
+  tokenFile: cfg.tokenFile,
+};
 let started;
 try {
   const assembled = assemble(
@@ -181,8 +220,13 @@ try {
       keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
       manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
       journal: { dir: cfg.journalDir, fsyncProbe: cfg.fsyncProbe, durableWaitTimeoutMs: cfg.durableWaitTimeoutMs },
+      ...(holdEvents === undefined ? {} : { holdEvents }),
+      ...(developerApprover === undefined ? {} : { developerApprover }),
     },
-    { ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, journalIo: { allowTmpfsForTests: true, flushStamps }, holdSweepMs: cfg.holdSweepMs },
+    {
+      ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, holdSweepMs: cfg.holdSweepMs,
+      journalIo: { allowTmpfsForTests: true, flushStamps, exit: (code) => setTimeout(() => process.exit(code), cfg.exitDelayMs) },
+    },
   );
   started = await startAssembled(assembled);
 } catch (error) {
@@ -199,6 +243,17 @@ const call = async (tool, args) => {
   return { isError: result.isError === true, text: text(result) };
 };
 const holdRecord = async (holdId) => (await store.get(holdKeyOf(content, holdId), { fresh: true }))?.value;
+const surface = servingSurface(started);
+let listener;
+const settled = async (run) => {
+  try {
+    return { ok: true, value: await run() };
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? error) };
+  }
+};
+const listenerState = () => (listener === undefined ? null : { active: listener.active, address: listener.address });
+let flood = null;
 const ops = {
   arm: async ({ point }) => { arm = point ?? null; },
   release: async () => { const r = release; release = null; r?.(); return r !== null; },
@@ -227,6 +282,57 @@ const ops = {
   catchUp: () => store.catchUp(),
   runsIdle: () => started.gate.runsIdle(),
   metrics: async () => started.handle.metrics().journal,
+  metricsAll: async () => started.handle.metrics(),
+  listen: async ({ socketPath }) => {
+    listener = await surface.createApproverListener(socketPath === undefined ? undefined : { socketPath });
+    return listenerState();
+  },
+  listener: async () => listenerState(),
+  unlisten: async () => {
+    await listener?.close();
+    listener = undefined;
+    return true;
+  },
+  callOp: async ({ tool, args, operationId }) => {
+    const result = await started.gate.callTool(caller, tool, args, signal, { meta: { 'mcpack/operation-id': operationId } });
+    return { isError: result.isError === true, text: text(result) };
+  },
+  // The reads that carry authority (ADR-001 §4.7 items 2, 10): approver list, dead-letter view, a check-back, search_tools.
+  reads: async ({ holdId }) => Promise.all([
+    settled(async () => (await started.handle.approvals.list(principal('fin1'))).holds.length),
+    settled(async () => (await started.handle.approvals.deadLetters(principal('op1'))).items.length),
+    settled(() => call('refund', { hold_id: holdId })),
+    settled(() => call('search_tools', { query: 'refund' })),
+  ]),
+  decideTimed: async ({ holdId, as }) => {
+    const who = principal(as);
+    const view = await started.handle.approvals.get(who, holdId);
+    if (view === undefined) return { ms: null, result: { ok: false, reason: 'not_visible' } };
+    const t0 = performance.now();
+    const result = await started.handle.approvals.decide(who, holdId, { decision: 'approve', statementDigest: view.statementDigest });
+    return { ms: performance.now() - t0, result };
+  },
+  floodStart: async ({ tool, args, concurrency }) => {
+    const state = { running: true, calls: 0, refused: 0 };
+    const lane = async () => {
+      while (state.running) {
+        const r = await call(tool, args);
+        state.calls += 1;
+        if (r.isError) state.refused += 1;
+      }
+    };
+    state.done = Promise.all(Array.from({ length: concurrency }, lane));
+    flood = state;
+    return true;
+  },
+  floodStop: async () => {
+    if (flood === null) return null;
+    flood.running = false;
+    await flood.done;
+    const { calls, refused } = flood;
+    flood = null;
+    return { calls, refused };
+  },
   stamps: async () => stamps,
   close: async () => {
     started.handle.destroy();
@@ -379,6 +485,9 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
   const scripts = writeScripts(root);
   const keys = Object.fromEntries(['r1', 's1', 'c1', 'w1', 'p1'].map((id) => [id, randomBytes(32).toString('base64url')]));
   const journalDir = join(root, 'journal');
+  // 19-12: the developer approver's token file, private (mode 600).
+  const tokenFile = options.developerApprover === true ? join(root, 'approver.token') : undefined;
+  if (tokenFile !== undefined) writeFileSync(tokenFile, `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
   const configFile = join(root, 'copies.json');
   writeFileSync(
     configFile,
@@ -393,6 +502,11 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
       durableWaitTimeoutMs: options.durableWaitTimeoutMs ?? 2_000,
       holdSweepMs: options.holdSweepMs ?? 200,
       fsyncProbe: options.fsyncProbe ?? 'off',
+      deploymentId: options.deploymentId ?? 'copies',
+      events: options.events,
+      tokenFile,
+      exitDelayMs: options.exitDelayMs ?? 0,
+      admission: options.admission,
     }),
   );
   const deployment: CopyDeployment = {
@@ -400,6 +514,8 @@ export function copyDeployment(root: string, options: CopyOptions = {}): CopyDep
     journalDir,
     journalPath: join(journalDir, 'journal'),
     effectsFile: join(root, 'effects.jsonl'),
+    webhookKey: keys['w1']!,
+    tokenFile,
     upstream() {
       if (!existsSync(deployment.effectsFile)) return [];
       return readFileSync(deployment.effectsFile, 'utf8')
