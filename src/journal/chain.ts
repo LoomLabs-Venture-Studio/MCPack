@@ -609,7 +609,11 @@ export class JournalChain {
     return this.#s.maxTime;
   }
 
-  /** The highest writer number in a batch header. */
+  /**
+   * The highest writer number in a batch header. Writer 0, reserved for
+   * offline operator tools, needs no `writer` record and never raises it
+   * above a copy's number (copies number themselves from 1; `MAX_WRITER`).
+   */
   get maxWriter(): number | null {
     return this.#s.maxWriter;
   }

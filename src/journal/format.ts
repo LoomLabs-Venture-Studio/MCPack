@@ -54,7 +54,18 @@ export const MAX_FRAME_BYTES = 17_408;
 /** Highest sequence number: 2^53 − 1. @since v2.0 (Phase 19) */
 export const MAX_SEQ: number = Number.MAX_SAFE_INTEGER;
 
-/** Highest writer number (an unsigned 32-bit field). @since v2.0 (Phase 19) */
+/**
+ * Highest writer number (an unsigned 32-bit field).
+ *
+ * **Writer 0 is reserved for offline operator tools** (the `mcpack` bin's
+ * `journal accept-truncation`, 19-10, and `journal clock-reset`, 19-14).
+ * Their batches carry 0 in the header and write no `writer` record; copies
+ * number themselves from 1. The verifier never ties a batch's writer number
+ * to a `writer` record, so a writer-0 batch verifies like any other, and it
+ * never raises `JournalChain.maxWriter` above a copy's number.
+ *
+ * @since v2.0 (Phase 19)
+ */
 export const MAX_WRITER = 0xffff_ffff;
 
 /** The length prefix of each frame. @since v2.0 (Phase 19) */
