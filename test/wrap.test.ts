@@ -270,7 +270,8 @@ describe('mcpack() wrap mode', () => {
 
     expect(result.isError).toBe(true);
     expect(firstText(result)).toMatch(/^Tool "create_customer" failed: /);
-    expect(surface.handle.getAnalytics().calls).toEqual([]);
+    // A completed allowed call, whatever the tool answered (19-11).
+    expect(surface.handle.getAnalytics().calls.map((c) => c.tool)).toEqual(['create_customer']);
   });
 
   it('a defaultRole that is not defined in roles config is refused at setup', async () => {
@@ -748,7 +749,9 @@ describe('mcpack() denies a tool named like a role at call time', () => {
     const denied = await session.call('billing');
     expect(denied.isError).toBe(true);
     expect(firstText(denied)).toBe('Unknown tool: billing');
-    expect(surface.handle.getAnalytics().denials.map((d) => d.tool)).toEqual(['billing']);
+    // Outside the snapshot, so recorded, and counted, as its keyed hash (19-11).
+    const denials = surface.handle.getAnalytics().denials.map((d) => d.tool);
+    expect(denials).toEqual([expect.stringMatching(/^hmac-sha384:[^:]+:[0-9a-f]{96}$/)]);
 
     expect(await session.text('delete_account')).toBe('original:delete_account');
   });
@@ -986,7 +989,8 @@ describe('mcpack() gets build mode\'s startup rules', () => {
     const fixed = { content: [{ type: 'text', text: 'Tool "rows" failed: the tool returned an invalid result' }], isError: true };
     expect(await session.call('rows')).toEqual(fixed);
     expect(await session.call('call_tool', { name: 'rows', arguments: {} })).toEqual(fixed);
-    expect(surface.handle.getAnalytics().calls).toEqual([]);
+    // Completed calls all the same (19-11).
+    expect(surface.handle.getAnalytics().calls.map((c) => c.tool)).toEqual(['rows', 'rows']);
   });
 });
 

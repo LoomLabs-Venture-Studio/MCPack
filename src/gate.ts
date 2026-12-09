@@ -466,7 +466,8 @@ function gateClockOf(store: StateStore): GateClock {
  * Every tool call, direct or through `call_tool`, goes through one call path
  * with one refusal condition: no usable principal, a reserved name, a name
  * outside the snapshot, or a name the caller's role can't see. Each refusal
- * records one `denial` event and returns exactly `Unknown tool: <name>`.
+ * returns exactly `Unknown tool: <name>`; each with a caller writes one
+ * `denied` record, which analytics count as a denial (19-11).
  *
  * A usable principal is what the identity hook itself accepts
  * (`isUsablePrincipal`): `undefined`, `null` (the IdentityResolver's refusal
@@ -511,7 +512,8 @@ export function createGate(opts: GateOptions): Gate {
     if (record.phase === 'denied' && admitting.has(record.decisionId)) admitting.set(record.decisionId, record.rulesFired[0]);
     return record;
   });
-  const store = withEvidenceProfile(observed, profile);
+  // Analytics' calls and denials are read from the records this store commits (19-11, D-19-33).
+  const store = engine.analyticsView.observe(withEvidenceProfile(observed, profile));
   const clock = gateClockOf(store);
   const policy = opts.policyHash ?? NO_RULEBOOK_POLICY_HASH;
   const ruleOf = (tool: string) => (rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined);
@@ -601,15 +603,13 @@ export function createGate(opts: GateOptions): Gate {
     clockRefuses,
     holds: { resource, sealRequest: (holdId, contentHash, plaintext) => holdStore.sealRequest(holdId, contentHash, plaintext) },
   });
-  const holdHooks: PipelineHooks = {
-    admitHold: createHoldAdmission(holdStore, {
-      rulebook,
-      policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
-      approverResource: resource,
-      evidenceProfile: profile,
-    }),
-    checkBack: createCheckBack(holdStore),
-  };
+  const admitHold = createHoldAdmission(holdStore, {
+    rulebook,
+    policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    approverResource: resource,
+    evidenceProfile: profile,
+  });
+  const holdHooks: PipelineHooks = { admitHold, checkBack: createCheckBack(holdStore) };
 
   // The hold sweep: one unref'd timer with a rulebook or a risk engine (whose holds and MCPack-named
   // operations need it too; R1-C-6), one sweep at a time (Phase 19: the journal's compaction).
@@ -665,11 +665,12 @@ export function createGate(opts: GateOptions): Gate {
     }
   };
 
-  /** The one refusal: one `denial` event and the opaque answer. */
-  const deny = (name: string, role: string | undefined): CallToolResult => {
-    engine.analytics.record({ type: 'denial', tool: name, role: role ?? '', ts: Date.now() });
-    return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
-  };
+  /**
+   * The opaque refusal. Analytics count a denial from its `denied` record
+   * (19-11), so a request with no usable principal, which has no caller to
+   * record, is no denial there.
+   */
+  const deny = (name: string): CallToolResult => ({ content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true });
 
   /**
    * The `denied` record of a refusal the gate answers (board Q2 (a); 19-05):
@@ -709,46 +710,40 @@ export function createGate(opts: GateOptions): Gate {
     await commitDenied(store, record);
   };
 
-  /** Send an allowed call to the backend with its frozen handler context; a throw becomes the tool's failure. */
+  /**
+   * Send an allowed call to the backend with its frozen handler context; a throw becomes the tool's failure.
+   * Analytics count the call from its `completed` record (19-11), whatever the tool answered.
+   */
   const toBackend = async (call: StagedCall, ctx: GateHandlerContext): Promise<CallToolResult> => {
-    let result: CallToolResult;
     try {
       // A fresh copy of the arguments: the backend never holds the pipeline's frozen object. A call
       // that went straight to dispatch already has its own copy, as sent (P1-5).
       const args = call.argsAsSent === true ? (call.args as Record<string, unknown>) : (JSON.parse(call.canonicalArgs) as Record<string, unknown>);
-      result = await backend.call(call.tool, args, ctx);
+      return await backend.call(call.tool, args, ctx);
     } catch (error: unknown) {
       return toolFailure(call.tool, error);
     }
-    if (result.isError !== true) {
-      engine.analytics.record({ type: 'call', tool: call.tool, role: call.role ?? '', ts: Date.now() });
-    }
-    return result;
   };
 
-  /** Stage 8 with the hold admission watched: a refusal it records is a denial, not a hold (metrics). */
-  const withAdmissionWatch = (hooks: PipelineHooks): PipelineHooks => {
-    const admit = hooks.admitHold;
-    if (admit === undefined) return hooks;
-    return {
-      ...hooks,
-      admitHold: async (call, decision) => {
-        admitting.set(call.decisionId, undefined);
-        try {
-          return await admit(call, decision);
-        } finally {
-          const refused = admitting.get(call.decisionId);
-          admitting.delete(call.decisionId);
-          if (refused !== undefined) {
-            decisionCounts.denied += 1;
-            if (refused === 'record_too_large') recordCounts.recordTooLargeAtHold += 1;
-          } else {
-            decisionCounts.held += 1;
-          }
+  /** Stage 8 as `admit`, watched: a refusal it records is a denial, not a hold (metrics). */
+  const withAdmissionWatch = (hooks: PipelineHooks, admit: NonNullable<PipelineHooks['admitHold']>): PipelineHooks => ({
+    ...hooks,
+    admitHold: async (call, decision) => {
+      admitting.set(call.decisionId, undefined);
+      try {
+        return await admit(call, decision);
+      } finally {
+        const refused = admitting.get(call.decisionId);
+        admitting.delete(call.decisionId);
+        if (refused !== undefined) {
+          decisionCounts.denied += 1;
+          if (refused === 'record_too_large') recordCounts.recordTooLargeAtHold += 1;
+        } else {
+          decisionCounts.held += 1;
         }
-      },
-    };
-  };
+      }
+    },
+  });
 
   // One person's turns (D-18-46), shared by the pipeline and the run on approval (18-11).
   const queue = createReservationQueue();
@@ -764,7 +759,8 @@ export function createGate(opts: GateOptions): Gate {
     plans: opts.plans ?? planStore,
     queue,
     // Reservations (18-09), holds and the check-back (18-10) are on by default; a test may replace any hook.
-    hooks: withAdmissionWatch({ ...quotas.hooks, ...holdHooks, ...opts.hooks }),
+    // Stage 8 always has one: an admitHold given as undefined keeps the gate's own.
+    hooks: withAdmissionWatch({ ...quotas.hooks, ...holdHooks, ...opts.hooks }, opts.hooks?.admitHold ?? admitHold),
     dispatch: (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
       // An operation MCPack named carries its idempotency key on every attempt
       // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
@@ -865,13 +861,13 @@ export function createGate(opts: GateOptions): Gate {
     // No usable principal: no caller to record (stage 1).
     if (caller === undefined) {
       decisionCounts.denied += 1;
-      return deny(name, role);
+      return deny(name);
     }
     const decisionId = newDecisionId();
     if (RESERVED.has(name) || !toolNames.has(name)) {
       decisionCounts.denied += 1;
       await recordDenied({ principal: caller, role, decisionId, tool: name, known: false, rulesFired: ['role.unknown_tool'] });
-      return deny(name, role);
+      return deny(name);
     }
     const retry = prompt !== undefined && prompt.requestState !== undefined;
     const outcome = await pipeline({
@@ -893,7 +889,7 @@ export function createGate(opts: GateOptions): Gate {
       if (outcome.stage === 9 && outcome.rulesFired.includes('record_too_large')) recordCounts.recordTooLargeAtDecision += 1;
       await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call });
     }
-    if (outcome.stage === 2) return deny(name, role);
+    if (outcome.stage === 2) return deny(name);
     if (prompt !== undefined && !retry && outcome.stage === 8) {
       const held = heldHoldOf(outcome.result);
       if (held !== undefined) prompt.held = { ...held, principal: caller };
@@ -903,7 +899,7 @@ export function createGate(opts: GateOptions): Gate {
 
   /** declare_intent, direct or through call_tool: the same path and the same answer. */
   const declareIntent = (principal: Principal | null | undefined, args: unknown): Promise<CallToolResult> => {
-    if (!isUsablePrincipal(principal)) return Promise.resolve(deny('declare_intent', undefined));
+    if (!isUsablePrincipal(principal)) return Promise.resolve(deny('declare_intent'));
     return planStore.declare({ decisionId: newDecisionId(), principal, role: roleFor(principal), args });
   };
 
@@ -919,7 +915,7 @@ export function createGate(opts: GateOptions): Gate {
       : undefined;
     const operationId = typeof metaId === 'string' && metaId.length > 0 && metaId.length <= 128 ? metaId : undefined;
     if (name === 'search_tools') {
-      if (!isUsablePrincipal(principal)) return deny(name, undefined);
+      if (!isUsablePrincipal(principal)) return deny(name);
       const result = await engine.searchTools(args, {
         role: roleFor(principal),
         owner: principal.budgetKey,

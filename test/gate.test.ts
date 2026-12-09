@@ -235,10 +235,11 @@ describe('gate: names outside the startup snapshot', () => {
       unknownTool('unlisted_tool'),
     );
     expect(backendCall).not.toHaveBeenCalled();
-    expect(engine.getAnalytics().denials.map((d) => [d.tool, d.role])).toEqual([
-      ['unlisted_tool', ''],
-      ['unlisted_tool', ''],
-    ]);
+    // A name outside the snapshot is recorded, and so counted, as its keyed hash (19-11).
+    const denials = engine.getAnalytics().denials;
+    expect(denials.map((d) => d.role)).toEqual(['', '']);
+    expect(denials[0]!.tool).toMatch(/^hmac-sha384:[^:]+:[0-9a-f]{96}$/);
+    expect(denials[1]!.tool).toBe(denials[0]!.tool);
   });
 
   it('IE-7 (gate): a tool the backend serves but the snapshot lacks is refused, even for a "*" role', async () => {
@@ -511,11 +512,8 @@ describe('gate: what a handler receives', () => {
         await client.callTool({ name: 'call_tool', arguments: { name: 'list_payments', arguments: {} } }),
       ).toEqual(unknownTool('list_payments'));
       expect(fixture.backendCall).not.toHaveBeenCalled();
-      expect(fixture.engine.getAnalytics().denials.map((d) => [d.tool, d.role])).toEqual([
-        ['list_payments', ''],
-        ['search_tools', ''],
-        ['list_payments', ''],
-      ]);
+      // No caller to record, so no denial (19-11).
+      expect(fixture.engine.getAnalytics().denials).toEqual([]);
       expect(fixture.engine.getAnalytics().searches).toEqual([]);
     }
   });
@@ -541,7 +539,7 @@ describe('build backend', () => {
     expect(normalizeResult(FULL)).toBe(FULL);
   });
 
-  it('backend: handler results reach the client normalized, and only results without isError record a call event', async () => {
+  it('backend: handler results reach the client normalized, and every completed call is a call event, an isError result included (19-11)', async () => {
     const results: Record<string, unknown> = {
       full: FULL,
       plain: 'plain text',
@@ -561,7 +559,7 @@ describe('build backend', () => {
     expect(await client.callTool('object')).toEqual(text('{"payments":[]}'));
     expect(await client.callTool('nothing')).toEqual(text(''));
     expect(await client.callTool('clean_error')).toEqual(results.clean_error);
-    expect(engine.getAnalytics().calls.map((c) => c.tool)).toEqual(['full', 'plain', 'object', 'nothing']);
+    expect(engine.getAnalytics().calls.map((c) => c.tool)).toEqual(['full', 'plain', 'object', 'nothing', 'clean_error']);
   });
 
   it.each([
@@ -570,7 +568,7 @@ describe('build backend', () => {
     ['a string', 'boom', 'Tool "fails" failed: Unknown error'],
     ['null', null, 'Tool "fails" failed: Unknown error'],
     ['an object whose message is not a string', { message: 42 }, 'Tool "fails" failed: Unknown error'],
-  ])('backend: a handler that throws %s gives the failure text and no call event', async (_label, thrown, message) => {
+  ])('backend: a handler that throws %s gives the failure text, and is a completed call (19-11)', async (_label, thrown, message) => {
     const { gate, engine } = makeGate({
       allowAll: true,
       tools: () => [
@@ -588,10 +586,10 @@ describe('build backend', () => {
     expect(await client.callTool('fails')).toEqual(expected);
     expect(await client.callTool('call_tool', { name: 'fails', arguments: {} })).toEqual(expected);
     expect(toolFailure('fails', thrown)).toEqual(expected);
-    expect(engine.getAnalytics().calls).toEqual([]);
+    expect(engine.getAnalytics().calls.map((c) => c.tool)).toEqual(['fails', 'fails']);
   });
 
-  it('backend: a backend that rejects gives the failure text and no call event', async () => {
+  it('backend: a backend that rejects gives the failure text, and is a completed call (19-11)', async () => {
     const backend: ToolBackend = {
       call: async () => {
         throw new Error('upstream unavailable');
@@ -602,7 +600,7 @@ describe('build backend', () => {
       content: [{ type: 'text', text: 'Tool "list_payments" failed: upstream unavailable' }],
       isError: true,
     });
-    expect(engine.getAnalytics().calls).toEqual([]);
+    expect(engine.getAnalytics().calls.map((c) => c.tool)).toEqual(['list_payments']);
   });
 
   it('backend: duplicate tool names warn once per duplicate and the last definition wins', async () => {
@@ -700,11 +698,8 @@ describe('gate: a caller without a usable principal is refused (QA W5-L1)', () =
       );
       expect(fixture.backendCall).not.toHaveBeenCalled();
       const analytics = fixture.engine.getAnalytics();
-      expect(analytics.denials.map((d) => [d.tool, d.role])).toEqual([
-        ['list_payments', ''],
-        ['list_payments', ''],
-        ['search_tools', ''],
-      ]);
+      // No caller to record, so no denial (19-11).
+      expect(analytics.denials).toEqual([]);
       expect(analytics.searches).toEqual([]);
     }
   });
@@ -748,7 +743,8 @@ describe('build backend: a thrown value whose message cannot be read gives Unkno
     expect(await client.callTool('fails')).toEqual(UNKNOWN);
     expect(await client.callTool('call_tool', { name: 'fails', arguments: {} })).toEqual(UNKNOWN);
     expect(toolFailure('fails', make())).toEqual(UNKNOWN);
-    expect(engine.getAnalytics().calls).toEqual([]);
+    // A completed call all the same (19-11).
+    expect(engine.getAnalytics().calls.map((c) => c.tool)).toEqual(['fails', 'fails']);
   });
 
   it.each(unreadable())('W5-L2: a backend that rejects with %s gets Unknown error from the gate', async (_label, make) => {

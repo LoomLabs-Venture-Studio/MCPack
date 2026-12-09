@@ -496,7 +496,8 @@ describe('backends: a result that is not a valid tool result becomes a fixed too
     expect(client.lastResultJson()).not.toContain('CANARY_KEY');
     expect(await client.callTool('good')).toEqual({ content: [{ type: 'text', text: 'fine' }] });
     expect(client.lastResultJson()).toBe('{"content":[{"type":"text","text":"fine"}]}');
-    expect(assembled.handle.getAnalytics().calls.map((c) => c.tool)).toEqual(['good']);
+    // Both are completed calls (19-11): evidence keeps no result status.
+    expect(assembled.handle.getAnalytics().calls.map((c) => c.tool)).toEqual(['bad', 'good']);
   });
 
   it.each(invalidShapes('CANARY_O1_WRAP'))("O1 (wrap): a wrapped server returning %s gets the fixed error, not the SDK's validator output", async (_label, value) => {
