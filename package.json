@@ -22,6 +22,9 @@
   "engines": {
     "node": ">=22.13.0"
   },
+  "mcpack": {
+    "enforceReady": false
+  },
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
@@ -35,7 +38,7 @@
     "perf-bench": "npx tsx test/harness/perf-bench.ts",
     "latency": "npx tsx test/harness/latency-v2.ts",
     "latency:wrap": "npx tsx test/harness/latency-v2.ts --wrap",
-    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+    "prepublishOnly": "node scripts/release-guard.mjs && npm run typecheck && npm run build && npm test"
   },
   "peerDependencies": {
     "@modelcontextprotocol/client": "^2.4.0",
