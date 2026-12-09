@@ -303,9 +303,17 @@ export function startupLockRefusal(ms: number): string {
  */
 export type CatchUpFailureCode = 'JOURNAL_DAMAGED' | 'JOURNAL_SHRANK' | 'OWN_WRITER' | 'SETTING_CHANGED' | 'JOURNAL_UNREADABLE';
 
-/** The operator line when catch-up stops this copy (19-08) **[DOCUMENTED]**. @since v2.0 (Phase 19) */
-export function catchUpFailedLine(detail: string): string {
-  return `MCPack: this copy stopped writing the journal and refuses gated calls until it restarts: ${detail.replace(/^MCPack: /, '')}`;
+/**
+ * The operator line when catch-up stops this copy (19-08) **[DOCUMENTED]**:
+ * which copy (its writer number in the journal) detected what.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function catchUpFailedLine(writer: number | null, detail: string): string {
+  return (
+    `MCPack: this copy (writer ${writer ?? 'unknown'}, pid ${process.pid}) stopped writing the journal and refuses gated calls ` +
+    `until it restarts: ${detail.replace(/^MCPack: /, '')}`
+  );
 }
 
 /** A catch-up failure as the failed state's error (catch-up.ts errors keep their code). */
@@ -313,7 +321,8 @@ function catchUpFailure(error: unknown): JournalFailedError {
   if (error instanceof JournalFailedError) return error;
   const code = (error as { code?: unknown } | null)?.code;
   const known: CatchUpFailureCode = code === 'JOURNAL_DAMAGED' || code === 'JOURNAL_SHRANK' ? code : 'JOURNAL_UNREADABLE';
-  const message = error instanceof Error ? error.message : String(error);
+  const detail = error instanceof Error ? error.message : String(error);
+  const message = known === 'JOURNAL_UNREADABLE' ? `reading the journal failed (${detail}).` : detail;
   // `write`: the copy can't write behind what it read (JournalFailure names no catch-up step).
   const failure: JournalFailure = { op: 'write', code: known, message };
   return new JournalFailedError(failure, { cause: error });
@@ -957,7 +966,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     const failure = catchUpFailure(error);
     if (!stopLogged) {
       stopLogged = true;
-      log(catchUpFailedLine(failure.failure.message));
+      log(catchUpFailedLine(writerNumber, failure.failure.message));
     }
     return failure;
   };

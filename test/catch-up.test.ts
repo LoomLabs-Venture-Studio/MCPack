@@ -348,6 +348,37 @@ describe('catch-up between copies (MC-1 … MC-4)', () => {
   });
 });
 
+describe('a replaced file never trips the failed state', () => {
+  it("compaction's rename (a new inode holding this copy's own batches) is reloaded, under the lock and in a fresh read, without a failed state, a log line or a record counted twice", async () => {
+    const { a, b, path } = await pair();
+    // Both copies have batches of their own in the file.
+    expect(await a.store.commit({ put: { a1: 1 } })).toEqual(OK);
+    expect(await b.store.commit({ put: { b1: 1 } })).toEqual(OK);
+    for (let round = 0; round < 3; round += 1) {
+      copyFileSync(path, `${path}.new`);
+      renameSync(`${path}.new`, path);
+      // B, with a batch queued against its own earlier write, meets the new file under the lock; A in a fresh read.
+      b.locks.paused = true;
+      const queued = b.store.commitQueued({ expect: { b1: (await b.store.get('b1'))!.version }, put: { b1: round + 2 } });
+      expect((await a.store.get<number>('b1', { fresh: true }))?.value).toBe(round + 1);
+      b.locks.paused = false;
+      expect(await queued.durable).toEqual(expect.objectContaining({ ok: true }));
+      expect(await a.store.commit({ put: { [`a${round + 2}`]: 1 } })).toEqual(OK);
+    }
+    await b.store.catchUp();
+    for (const copy of [a, b]) {
+      expect(copy.store.journalMetrics().state).toBe('ok');
+      expect(copy.store.journalMetrics().conflicts.crossCopy).toBe(0);
+      expect(copy.logs).toEqual([]);
+      expect(copy.store.supersededBy).toBeNull();
+    }
+    // Each of the other copy's records reached onCaughtUp once, rebuilds included.
+    expect(stateKeys(a.caught.flat()).filter((k) => k === 'b1')).toHaveLength(4);
+    expect(stateKeys(b.caught.flat()).filter((k) => k.startsWith('a'))).toEqual(['a1', 'a2', 'a3', 'a4']);
+    expect(stateKeys(await recordsOn(path))).toHaveLength(8);
+  });
+});
+
 // ─── The failed state from catch-up ─────────────────────────────────────────
 
 describe('catch-up puts a copy in the failed state', () => {
@@ -364,7 +395,9 @@ describe('catch-up puts a copy in the failed state', () => {
     const error = await a.store.commit({ put: { z: 1 } }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(JournalFailedError);
     expect((error as JournalFailedError).failure.code).toBe('JOURNAL_DAMAGED');
-    expect(a.logs).toEqual([expect.stringContaining(catchUpFailedLine('').trim())]);
+    expect(a.logs).toEqual([catchUpFailedLine(a.store.writerNumber, (error as JournalFailedError).failure.message)]);
+    expect(a.logs[0]).toContain(`writer ${a.store.writerNumber}, pid ${process.pid}`);
+    expect(a.logs[0]).toContain('catch-up found the journal damaged');
     // The failed copy takes the write lock and keeps it, so no copy writes behind the forgery.
     await vi.waitFor(() => expect(a.locks.held('write')).toBe('exclusive'));
     // Under the lock, a copy that writes next refuses it as well (recovery's check).

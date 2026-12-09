@@ -212,10 +212,11 @@ jobs:
 
   # Several copies on macOS (19-08; board Q7 (a)): the lock exclusion and the
   # shared quotas on APFS. The Linux-only cases (Docker, the fsync shim, the
-  # loop mount) stay in journal-multi.
+  # loop mount) stay in journal-multi. macos-15, as 19-01's T-M9 session:
+  # GitHub no longer offers macos-14.
   journal-macos:
     name: journal-macos (several copies on APFS, Node 22)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
