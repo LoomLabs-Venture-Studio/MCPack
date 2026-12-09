@@ -51,6 +51,8 @@ import type { HoldEventDelivery, HoldEventSubscriber } from './events/delivery.j
 import { holdWebhookUrl, webhookSubscriber } from './events/webhook.js';
 import { createMemoryStateStore } from './state/memory-store.js';
 import { withUpstreamEvidence } from './state/records.js';
+import { readEvidenceProfile } from './evidence/profile.js';
+import type { EvidenceProfile } from './evidence/profile.js';
 import type {
   ApproverListenerOptions,
   HttpListenerOptions,
@@ -107,6 +109,8 @@ export interface Assembled {
   readonly developer: DeveloperApprover | undefined;
   /** `config.holdEvents`, validated, or undefined (18-15). The duty starts in {@link startAssembled}. */
   readonly holdEvents: HoldEventsSetup | undefined;
+  /** What evidence records disclose (ADR-004 decision 7; 19-05): the internal assembly option until the manifest names it (19-06). */
+  readonly evidenceProfile: EvidenceProfile;
   /** The hold-event delivery duty, set only on the assembly {@link startAssembled} returns, when `holdEvents` is set. */
   readonly holdEventDelivery?: HoldEventDelivery | undefined;
 }
@@ -331,8 +335,13 @@ export function assemble(
     readonly store?: StateStore;
     /** A rulebook for the store guard only (tests); `config.rulebook` is validated and also guarded. */
     readonly rulebook?: unknown;
-    /** Proxy mode (18-18): the upstream every tool comes from. Evidence records about its tools name it. */
+    /** Proxy mode (18-18): the upstream every tool comes from; wrap mode passes `'wrap'` (D-19-39). Evidence records about its tools name it. */
     readonly upstream?: { readonly id: string };
+    /**
+     * Internal (19-05): what evidence records disclose, `'minimal'`, `'facts'`
+     * or `'raw'`; default `'facts'`. The manifest names it once 19-06 lands.
+     */
+    readonly evidenceProfile?: EvidenceProfile;
   },
 ): Assembled {
   readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
@@ -384,6 +393,7 @@ export function assemble(
   const developer = readDeveloperApprover(config.developerApprover, roles, identity);
   const holdEvents = readHoldEvents(config.holdEvents, roles, config.keys !== undefined);
   const holdPrompt = readHoldPrompt(config.holdPrompt);
+  const evidenceProfile = readEvidenceProfile(input.evidenceProfile, 'the evidence profile');
 
   // Every refusal is above this line: the engine may call the embedding provider.
   const engine = new MCPackEngine(input.toolDefinitions, { ...config, roles });
@@ -399,7 +409,7 @@ export function assemble(
   const contentKeySlot: KeySlot = {};
   // One store for the gate and the hold-event duty, which reads the outbox the gate writes (18-15).
   const baseStore = input.store ?? createMemoryStateStore();
-  // Proxy mode (18-18): every evidence record about one of the upstream's tools names the upstream.
+  // Proxy and wrap mode (18-18; D-19-39): every evidence record about one of the upstream's tools names the upstream.
   const upstreamId = input.upstream?.id;
   const upstreamTools = new Set(names);
   const store =
@@ -410,6 +420,8 @@ export function assemble(
   const gate = createGate({
     store,
     contentKey: () => contentKeySlot.ring,
+    principalKey: () => contentKeySlot.principal,
+    evidenceProfile,
     requestKey: () => contentKeySlot.request,
     // The MRTR hold prompt and its requestState key (18-17).
     holdPrompt,
@@ -468,6 +480,7 @@ export function assemble(
     riskEngine,
     developer,
     holdEvents,
+    evidenceProfile,
   });
 }
 
@@ -689,8 +702,8 @@ function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined
   return configKeyProvider(keys as DeploymentKeysConfig);
 }
 
-/** The key rings the gate reads after startup: content, request and requestState (18-17). */
-type KeySlot = { ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing };
+/** The key rings the gate reads after startup: content, request, requestState (18-17) and principal (19-05). */
+type KeySlot = { ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing; principal?: LoadedKeyRing };
 
 /** Each assembled gate's key slot, filled by {@link startAssembled}. */
 const CONTENT_KEY_SLOTS = new WeakMap<Gate, KeySlot>();
@@ -762,6 +775,7 @@ export async function startAssembled(
     slot.ring = keys.content;
     slot.request = keys.request;
     slot.requestState = keys.requestState;
+    slot.principal = keys.principal;
   }
   // Hold events start only now: webhooks sign with the webhook key and the duty reads under the content key.
   const events = HOLD_EVENT_SLOTS.get(assembled.gate);
@@ -837,7 +851,8 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     const transport = new ConnectionStdioTransport(
       input,
       output,
-      { maxMessageBytes: stdio.maxMessageBytes, scan: noopScan },
+      // A message the scan refuses is recorded as the stdio principal's tool-less denial (19-05; carry C6).
+      { maxMessageBytes: stdio.maxMessageBytes, scan: noopScan, onScanRefused: (reason) => gate.scanRefused(principal, reason) },
       release,
     );
     if (stdio.implicitSession) implicitHandle = engine.mintSessionHandle(principal.budgetKey, { pinned: true });
@@ -868,6 +883,8 @@ export function servingSurface(assembled: Assembled): ServingSurface {
       resourceUrl: resource,
       authorizationServers: identity.authorizationServers,
       scan: noopScan,
+      // A body the scan refuses is recorded as the verified caller's tool-less denial (19-05; carry C6).
+      onScanRefused: (principal, reason) => gate.scanRefused(principal, reason),
       allowedHosts: options.allowedHosts as readonly string[] | undefined,
       allowedOrigins: options.allowedOrigins as readonly string[] | undefined,
       maxBodyBytes: options.maxBodyBytes as number | undefined,

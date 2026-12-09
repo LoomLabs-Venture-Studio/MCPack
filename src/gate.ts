@@ -15,12 +15,13 @@ import type { NormalisedRulebook } from './rulebook/types.js';
 import { createPipeline, createReservationQueue, reservedArgumentOf } from './pipeline/stages.js';
 import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
 import { newDecisionId } from './pipeline/refusals.js';
-import { randomBytes } from 'node:crypto';
-import { keyCheckValue } from './keys/provider.js';
-import type { LoadedKey, LoadedKeyRing } from './keys/provider.js';
+import { ephemeralKeyRing } from './keys/provider.js';
+import type { LoadedKeyRing } from './keys/provider.js';
+import { callFacts, DEFAULT_EVIDENCE_PROFILE, rawArgs, withEvidenceProfile } from './evidence/profile.js';
+import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
-import { createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
-import { createPlanStore } from './plans/plan-store.js';
+import { callArgHash, createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
+import { createPlanStore, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
@@ -38,7 +39,7 @@ import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
-import { buildClockEvidence, withRecords } from './state/records.js';
+import { buildCallerEvidence, buildClockEvidence, commitDenied, toolRefOf, withRecords } from './state/records.js';
 import type { StateStore } from './state/store.js';
 import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
@@ -215,6 +216,18 @@ export interface GateOptions {
    */
   readonly contentKey?: (() => LoadedKeyRing | undefined) | undefined;
   /**
+   * The principal key ring (board Q6b; 19-FORMAT-DRAFT §4), read on every
+   * use like `contentKey`: every pseudonym in evidence (`principalKey`,
+   * `approval.approverKey`) and the caller's pseudonym on plans and holds.
+   * Undefined: a random per-process key.
+   */
+  readonly principalKey?: (() => LoadedKeyRing | undefined) | undefined;
+  /**
+   * Internal (19-05): what evidence records may disclose (ADR-004 decision
+   * 7), applied to every record the gate's store commits; default `'facts'`.
+   */
+  readonly evidenceProfile?: EvidenceProfile | undefined;
+  /**
    * The request key ring (sealing held requests and results, 18-10), read on
    * every use like `contentKey`. Undefined: a random per-process key.
    */
@@ -330,6 +343,14 @@ export interface Gate {
   readonly approvals: ApprovalQueue;
   /** Internal: resolves once every run on approval in flight has written its outcome (tests). */
   runsIdle(): Promise<void>;
+  /**
+   * Internal (19-05; carry C6): record a message the ingress scan refused
+   * before it was parsed (`reason`: the raw scan's, or `'hook'` for the
+   * deployment's scan hook) as a tool-less `denied` record of `principal`,
+   * the static or verified caller. Resolves once it is committed or failed;
+   * never rejects. Nothing for a caller that is no usable principal.
+   */
+  scanRefused(principal: Principal | null | undefined, reason: string): Promise<void>;
   /** Stop the gate's timers (the hold sweep). Idempotent. */
   destroy(): void;
 }
@@ -399,13 +420,6 @@ function gateClockOf(store: StateStore): GateClock {
   return Object.freeze({ now: () => now.call(clock), observe: (ts: number) => observe.call(clock, ts), alarm: () => undefined });
 }
 
-/** A random per-process content key ring, for a gate without deployment keys. */
-function ephemeralRing(): LoadedKeyRing {
-  const key = new Uint8Array(randomBytes(32));
-  const active: LoadedKey = Object.freeze({ id: 'ephemeral', key, checkValue: keyCheckValue(key) });
-  return Object.freeze({ active, retired: Object.freeze([]), byId: (id: string) => (id === active.id ? active : undefined) });
-}
-
 /**
  * Build the gate. Everything heavy (engine, roles, backend, the name
  * snapshot) is captured here once; `newServer` only constructs a `Server` and
@@ -441,10 +455,15 @@ export function createGate(opts: GateOptions): Gate {
     engine.advertisePlanHandle(Object.keys(rulebook.tools).filter((tool) => rulebook.tools[tool]!.needsPlan));
   }
   let fallbackRing: LoadedKeyRing | undefined;
-  const contentKey = (): LoadedKeyRing => opts.contentKey?.() ?? (fallbackRing ??= ephemeralRing());
-  const store = opts.store ?? createMemoryStateStore();
+  const contentKey = (): LoadedKeyRing => opts.contentKey?.() ?? (fallbackRing ??= ephemeralKeyRing());
+  let fallbackPrincipalRing: LoadedKeyRing | undefined;
+  const principalKey = (): LoadedKeyRing => opts.principalKey?.() ?? (fallbackPrincipalRing ??= ephemeralKeyRing());
+  // Every evidence record any module writes passes the profile as the store commits it (19-05).
+  const profile = opts.evidenceProfile ?? DEFAULT_EVIDENCE_PROFILE;
+  const store = withEvidenceProfile(opts.store ?? createMemoryStateStore(), profile);
   const clock = gateClockOf(store);
   const policy = opts.policyHash ?? NO_RULEBOOK_POLICY_HASH;
+  const ruleOf = (tool: string) => (rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined);
 
   // The clock alarm (D-18-51), watched on every read of the gate's time: one warning and one
   // 'clock' evidence record when it raises, and again when it clears; the counters are clockMetrics().
@@ -465,7 +484,7 @@ export function createGate(opts: GateOptions): Gate {
     // Best effort and in order, like a refused decision's record. No notAfter: it reserves and starts nothing.
     clockRecords = clockRecords
       .then(async () => {
-        const record = buildClockEvidence({ clock: event, keyId: contentKey().active.id, policyHash: policy });
+        const record = buildClockEvidence({ clock: event, policyHash: policy });
         await store.commit(withRecords({ put: {} }, { evidence: [record] }));
       })
       .catch(() => undefined);
@@ -487,15 +506,16 @@ export function createGate(opts: GateOptions): Gate {
   };
   // Holds and the check-back are live by default (18-10).
   let fallbackRequestRing: LoadedKeyRing | undefined;
-  const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
+  const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralKeyRing());
   // The MRTR hold prompt (18-17): off unless 'mrtr'; its requestState key, like the others.
   const promptHolds = opts.holdPrompt === 'mrtr';
   let fallbackStateRing: LoadedKeyRing | undefined;
-  const requestStateKey = (): LoadedKeyRing => opts.requestStateKey?.() ?? (fallbackStateRing ??= ephemeralRing());
+  const requestStateKey = (): LoadedKeyRing => opts.requestStateKey?.() ?? (fallbackStateRing ??= ephemeralKeyRing());
   // A dead letter keeps its request for its tool's retention (ADR-003 §5.10; 18-12).
   const holdStore = createHoldStore({
     store,
     contentKey,
+    principalKey,
     requestKey,
     now,
     deadLetterMs: (tool) => deadLetterRetentionMs(rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined),
@@ -506,6 +526,9 @@ export function createGate(opts: GateOptions): Gate {
   const quotas = createQuotas({
     store,
     contentKey,
+    principalKey,
+    // The declared facts of a call's records, bounded (`src/evidence/profile.ts`).
+    evidence: { profile, facts: (call) => callFacts(ruleOf(call.tool), call, contentKey()) },
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     now,
@@ -515,6 +538,8 @@ export function createGate(opts: GateOptions): Gate {
   const planStore = createPlanStore({
     store,
     contentKey,
+    principalKey,
+    evidenceProfile: profile,
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     riskEngine: opts.riskEngine,
@@ -530,6 +555,7 @@ export function createGate(opts: GateOptions): Gate {
       rulebook,
       policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
       approverResource: resource,
+      evidenceProfile: profile,
     }),
     checkBack: createCheckBack(holdStore),
   };
@@ -592,6 +618,44 @@ export function createGate(opts: GateOptions): Gate {
   const deny = (name: string, role: string | undefined): CallToolResult => {
     engine.analytics.record({ type: 'denial', tool: name, role: role ?? '', ts: Date.now() });
     return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
+  };
+
+  /**
+   * The `denied` record of a refusal the gate answers (board Q2 (a); 19-05):
+   * the caller's pseudonym and role; the tool, a name outside the snapshot
+   * as its keyed hash (`known: false`), or none for a message refused before
+   * it parsed; and once the arguments parsed, their hash, the declared facts
+   * and, under `raw`, a copy. Committed, durable, before the refusal is sent;
+   * a store that refuses it changes nothing about the answer.
+   */
+  const recordDenied = async (input: {
+    readonly principal: Principal;
+    readonly role: string | undefined;
+    readonly decisionId: string;
+    readonly tool: string | null;
+    readonly known: boolean;
+    readonly rulesFired: readonly string[];
+    readonly call?: StagedCall | undefined;
+  }): Promise<void> => {
+    const ring = contentKey();
+    const { call } = input;
+    const record = buildCallerEvidence({
+      ts: call?.now ?? now(),
+      phase: 'denied',
+      decisionId: input.decisionId,
+      principalKey: principalDigest(principalKey(), input.principal),
+      role: input.role ?? null,
+      ...(input.tool === null ? { tool: null } : toolRefOf(ring, input.tool, input.known)),
+      argHash: call === undefined ? null : callArgHash(ring, call),
+      ...(call !== undefined && profile === 'raw' ? { args: rawArgs(call) } : {}),
+      outcome: 'deny',
+      rulesFired: input.rulesFired,
+      planId: call?.plan?.id ?? null,
+      holdId: null,
+      policyHash: policy,
+      facts: call === undefined || profile === 'minimal' ? null : callFacts(ruleOf(call.tool), call, ring),
+    });
+    await commitDenied(store, record);
   };
 
   /** Send an allowed call to the backend with its frozen handler context; a throw becomes the tool's failure. */
@@ -713,10 +777,16 @@ export function createGate(opts: GateOptions): Gate {
   ): Promise<CallToolResult> => {
     const caller = isUsablePrincipal(principal) ? principal : undefined;
     const role = caller === undefined ? undefined : roleFor(caller);
-    if (caller === undefined || RESERVED.has(name) || !toolNames.has(name)) return deny(name, role);
+    // No usable principal: no caller to record (stage 1).
+    if (caller === undefined) return deny(name, role);
+    const decisionId = newDecisionId();
+    if (RESERVED.has(name) || !toolNames.has(name)) {
+      await recordDenied({ principal: caller, role, decisionId, tool: name, known: false, rulesFired: ['role.unknown_tool'] });
+      return deny(name, role);
+    }
     const retry = prompt !== undefined && prompt.requestState !== undefined;
     const outcome = await pipeline({
-      decisionId: newDecisionId(),
+      decisionId,
       principal: caller,
       role,
       tool: name,
@@ -725,6 +795,10 @@ export function createGate(opts: GateOptions): Gate {
       // Without MCPack's key, the pipeline uses the fresh decision ID.
       ...(operationId === undefined ? {} : { operationId }),
     });
+    // Every refusal's record, before it is answered (stage 8 writes its own).
+    if (outcome.outcome === 'deny') {
+      await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call });
+    }
     if (outcome.stage === 2) return deny(name, role);
     if (prompt !== undefined && !retry && outcome.stage === 8) {
       const held = heldHoldOf(outcome.result);
@@ -762,7 +836,14 @@ export function createGate(opts: GateOptions): Gate {
     if (name === 'declare_intent') return declareIntent(principal, args);
     if (name === 'call_tool') {
       const inner = parseCallToolArguments(args);
-      if (inner === undefined) return { content: [{ type: 'text', text: CALL_TOOL_SHAPE_ERROR }], isError: true };
+      if (inner === undefined) {
+        if (isUsablePrincipal(principal)) {
+          await recordDenied({
+            principal, role: roleFor(principal), decisionId: newDecisionId(), tool: 'call_tool', known: true, rulesFired: ['call_tool.shape'],
+          });
+        }
+        return { content: [{ type: 'text', text: CALL_TOOL_SHAPE_ERROR }], isError: true };
+      }
       // declare_intent is the one standard tool reachable as an inner name, with
       // the same validation and result as a direct call (D-18-01).
       if (inner.name === 'declare_intent') return declareIntent(principal, inner.arguments);
@@ -835,6 +916,12 @@ export function createGate(opts: GateOptions): Gate {
     now,
     approvals,
     runsIdle: () => runner.idle(),
+    scanRefused: async (principal, reason) => {
+      if (!isUsablePrincipal(principal)) return;
+      await recordDenied({
+        principal, role: roleFor(principal), decisionId: newDecisionId(), tool: null, known: false, rulesFired: [`raw_scan.${reason}`],
+      });
+    },
     destroy: () => clearInterval(sweepTimer),
   };
 }

@@ -53,11 +53,12 @@ import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, sealAd, SEAL_BLOCK, SealCounter, sealCounterKey, SealLimitError } from '../crypto/seal.js';
 import type { SealBlock, SealCounterOptions, SealCounterStore, SealedBlob } from '../crypto/seal.js';
+import { ephemeralKeyRing } from '../keys/provider.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { HOLD_ID_PREFIX, holdKeyOf, planHoldEvent, principalDigest } from '../plans/plan-store.js';
 import type { PlanHoldRecord } from '../plans/plan-store.js';
-import { buildEvidenceRecord, buildHoldEvent, withRecords } from '../state/records.js';
-import type { EvidenceRecord, Facts, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
+import { buildCallerEvidence, buildHoldEvent, toolRefOf, withRecords } from '../state/records.js';
+import type { CallerEvidenceRecord, EvidenceRecord, Facts, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
 import type { OperationRecord } from '../pipeline/reserve.js';
 import { isSpent } from '../pipeline/rolling.js';
 import type { WindowRecord } from '../pipeline/rolling.js';
@@ -254,6 +255,8 @@ export interface CallHoldRecord {
   readonly principalKey: KeyedDigest;
   /** The keyed digest of the caller's `userKey` (`personDigest`); never the raw key (R1-C-4). */
   readonly userKey: KeyedDigest;
+  /** The caller's role when the call was held, null for none: the `role` of every evidence record about the hold, approvals and dead-letter actions included (board Q6a; 19-FORMAT-DRAFT §3.2). */
+  readonly callerRole: string | null;
   readonly tool: string;
   readonly contentHash: KeyedDigest;
   readonly planId: string | null;
@@ -414,6 +417,12 @@ export interface HoldStoreOptions {
   readonly store: StateStore;
   /** The content key ring (hold keys, content hashes, caller keys); read on every use. */
   contentKey(): LoadedKeyRing;
+  /**
+   * The principal key ring (board Q6b; 19-FORMAT-DRAFT §4): the caller's
+   * pseudonym on holds and in evidence, and the approver's; read on every
+   * use. Default: a random per-store key (tests).
+   */
+  principalKey?(): LoadedKeyRing;
   /** The request key ring (sealing); read on every use. */
   requestKey(): LoadedKeyRing;
   /** Gate time; default `Date.now`. */
@@ -442,6 +451,8 @@ export interface ReadHold {
 export interface HoldStore {
   readonly store: StateStore;
   contentKey(): LoadedKeyRing;
+  /** The principal key ring: the caller's and the approver's pseudonyms (19-05). */
+  principalKey(): LoadedKeyRing;
   requestKey(): LoadedKeyRing;
   now(): number;
   readonly resultRetentionMs: number;
@@ -579,7 +590,7 @@ export interface SweepReport {
 export interface ExpireParts {
   readonly expect: Readonly<Record<string, number>>;
   readonly put: Readonly<Record<string, unknown>>;
-  readonly evidence: ReturnType<typeof buildEvidenceRecord>;
+  readonly evidence: CallerEvidenceRecord;
   readonly event: ReturnType<typeof buildHoldEvent>;
 }
 
@@ -636,6 +647,8 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
   const blockSize = opts.sealBlock ?? SEAL_BLOCK;
   const counter = new SealCounter(stateSealCounterStore(store), opts.sealCounter);
   let block: SealBlock | undefined;
+  let ownPrincipalRing: LoadedKeyRing | undefined;
+  const principalKey = (): LoadedKeyRing => opts.principalKey?.() ?? (ownPrincipalRing ??= ephemeralKeyRing());
 
   const readByKey = async (key: string, o: { readonly fresh?: boolean } = {}): Promise<ReadHold | undefined> => {
     const found = await store.get<CallHoldRecord | { readonly kind: 'plan' }>(key, o);
@@ -686,21 +699,23 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     now: number,
     rule: string,
     also: readonly string[] = [],
-  ): ReturnType<typeof buildEvidenceRecord> =>
-    buildEvidenceRecord({
+  ): CallerEvidenceRecord =>
+    buildCallerEvidence({
       ts: now,
       phase,
       decisionId: `${decisionId}.${phase}`,
-      // The record keeps the principal's keyed digest, as every evidence record carries it.
+      // The hold keeps the caller's keyed digest and role, as every evidence record about it carries them.
       principalKey: record.principalKey,
-      tool: record.tool,
+      role: record.callerRole ?? null,
+      ...toolRefOf(opts.contentKey(), record.tool),
       argHash: record.contentHash,
       outcome: phase === 'expired' || phase === 'dead_letter' ? 'deny' : 'allow',
       rulesFired: [rule, ...also],
       planId: record.planId,
       holdId,
       policyHash: record.policyHash,
-      facts: null,
+      // The hold's own facts; the evidence profile decides whether they are written (19-05).
+      facts: record.facts,
     });
 
   /**
@@ -812,11 +827,12 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       expect: { [key]: version },
       put: { [key]: next, [requestKeyOf(key)]: null },
       evidence: [
-        buildEvidenceRecord({
+        buildCallerEvidence({
           ts: now,
           phase: 'expired',
           decisionId: `${decisionId}.expired`,
           principalKey: record.principalKey,
+          role: record.callerRole ?? null,
           tool: record.tool,
           argHash: record.contentHash,
           outcome: 'deny',
@@ -858,6 +874,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
   return {
     store,
     contentKey: () => opts.contentKey(),
+    principalKey,
     requestKey: () => opts.requestKey(),
     now: clock,
     resultRetentionMs: retention,

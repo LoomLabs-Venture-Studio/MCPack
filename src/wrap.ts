@@ -6,6 +6,14 @@ import type { MCPackConfig, MCPackServer, ToolDefinition } from './types.js';
 // ─── Entry Point ────────────────────────────────────────────────────────────────
 
 /**
+ * The upstream ID evidence records carry in wrap mode (D-19-39; 19-FORMAT-DRAFT
+ * §3.2): every forwarded call names its upstream, as in proxy mode.
+ *
+ * Internal (19-05).
+ */
+const WRAP_UPSTREAM = Object.freeze({ id: 'wrap' });
+
+/**
  * Wrap an existing MCP server with MCPack's lazy tool discovery and role
  * checks, as an in-process proxy on SDK 2.x (D-17-06).
  *
@@ -70,7 +78,8 @@ export async function mcpack(
   if (fallbackTools !== undefined) snapshot.tools = fallbackTools;
   const wrapped = await createWrapBackend(server, { fallbackTools });
   try {
-    const assembled = assemble(snapshot as MCPackConfig, { ...wrapped, configKeys: WRAP_CONFIG_KEYS });
+    // Every evidence record about a wrapped tool names its upstream as 'wrap' (D-19-39).
+    const assembled = assemble(snapshot as MCPackConfig, { ...wrapped, configKeys: WRAP_CONFIG_KEYS, upstream: WRAP_UPSTREAM });
     return servingSurface(await startAssembled(assembled));
   } catch (error: unknown) {
     await wrapped.backend.close?.();

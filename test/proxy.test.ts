@@ -30,8 +30,8 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { PROXY_CONFIG_KEYS, assemble, servingSurface, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
-import { withRecords, buildEvidenceRecord, withUpstreamEvidence, UNCHAINED } from '../src/state/records.js';
-import type { CommitBatch, EvidenceRecord, StateStore } from '../src/state/store.js';
+import { withRecords, buildCallerEvidence, withUpstreamEvidence, UNCHAINED } from '../src/state/records.js';
+import type { CommitBatch, CallerEvidenceRecord, StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import { UpstreamStartError, UpstreamStdioTransport } from '../src/transport/upstream-stdio.js';
 import type { UpstreamStdioOptions } from '../src/transport/upstream-stdio.js';
@@ -507,6 +507,7 @@ const keys = (): MCPackConfig['keys'] => ({
   requestState: { active: { id: 'rs-1', key: randomBytes(32) } },
   content: { active: { id: 'ct-1', key: randomBytes(32) } },
   webhook: { active: { id: 'wh-1', key: randomBytes(32) } },
+  principal: { active: { id: 'pr-1', key: randomBytes(32) } },
 });
 
 /** A caller's `_meta` forging MCPack's keys, and one other key. */
@@ -522,7 +523,7 @@ interface Enforced {
   readonly session: Session;
   readonly store: StateStore;
   approve(holdId: string): Promise<void>;
-  evidence(): Promise<EvidenceRecord[]>;
+  evidence(): Promise<CallerEvidenceRecord[]>;
 }
 
 /**
@@ -561,8 +562,8 @@ async function enforced(up: Upstream): Promise<Enforced> {
       await assembled.gate.runsIdle();
     },
     async evidence() {
-      const out: EvidenceRecord[] = [];
-      for await (const [, entry] of store.scan('evidence/')) out.push(entry.value as EvidenceRecord);
+      const out: CallerEvidenceRecord[] = [];
+      for await (const [, entry] of store.scan('evidence/')) if ('principalKey' in (entry.value as object)) out.push(entry.value as CallerEvidenceRecord);
       return out;
     },
   };
@@ -666,12 +667,13 @@ describe('the upstream ID is recorded in evidence', () => {
     expect(withUpstreamEvidence(bare, () => 'x')).not.toHaveProperty('clock');
     expect([store.durability, store.sharing]).toEqual([memory.durability, memory.sharing]);
     await store.open();
-    const record = (tool: string, decisionId: string): EvidenceRecord =>
-      buildEvidenceRecord({
+    const record = (tool: string, decisionId: string): CallerEvidenceRecord =>
+      buildCallerEvidence({
         ts: 1,
         phase: 'authorized',
         decisionId,
         principalKey: UNCHAINED as never,
+        role: null,
         tool,
         argHash: null,
         outcome: 'allow',
@@ -684,8 +686,8 @@ describe('the upstream ID is recorded in evidence', () => {
     expect(await store.commit(withRecords({ put: { 'other/key': { tool: 'echo' } } }, { evidence: [record('echo', 'd1'), record('declare_intent', 'd2')] }))).toEqual({
       ok: true,
     });
-    expect((await store.get<EvidenceRecord>('evidence/d1/authorized'))!.value.upstream).toBe('payments');
-    expect((await store.get<EvidenceRecord>('evidence/d2/authorized'))!.value).not.toHaveProperty('upstream');
+    expect((await store.get<CallerEvidenceRecord>('evidence/d1/authorized'))!.value.upstream).toBe('payments');
+    expect((await store.get<CallerEvidenceRecord>('evidence/d2/authorized'))!.value).not.toHaveProperty('upstream');
     expect((await store.get<Json>('other/key'))!.value).toEqual({ tool: 'echo' });
     const keysSeen: string[] = [];
     for await (const [key] of store.scan('evidence/')) keysSeen.push(key);

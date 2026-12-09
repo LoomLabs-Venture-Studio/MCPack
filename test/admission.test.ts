@@ -32,7 +32,7 @@ import { DEFAULT_ADMISSION } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
-import type { EvidenceRecord } from '../src/state/store.js';
+import type { CallerEvidenceRecord } from '../src/state/store.js';
 import { testRing } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
 
@@ -93,7 +93,7 @@ async function count(store: MemoryStateStore, prefix: string): Promise<number> {
 
 async function evidenceRules(store: MemoryStateStore): Promise<string[]> {
   const rules: string[] = [];
-  for await (const [, entry] of store.scan('evidence/')) rules.push(...(entry.value as EvidenceRecord).rulesFired);
+  for await (const [, entry] of store.scan('evidence/')) rules.push(...(entry.value as CallerEvidenceRecord).rulesFired);
   return rules;
 }
 

@@ -12,6 +12,7 @@ import {
 } from './ingress.js';
 import type { IngressScan } from './ingress.js';
 import { scanRawJson } from './raw-scan.js';
+import type { RawScanReason } from './raw-scan.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
@@ -38,6 +39,14 @@ export interface MCPackStdioTransportOptions {
   maxMessageBytes?: number;
   /** Raw-byte hook called once per message before parsing. Default {@link noopScan}. */
   scan?: IngressScan;
+  /**
+   * Internal (19-05; carry C6): called once per message the scan refused, with
+   * the raw scan's reason or `'hook'`, never with the bytes. When it returns a
+   * promise, the message's error line is written once it settles, so its
+   * `denied` evidence record is committed before the refusal is sent; error
+   * lines keep their order. Default: none.
+   */
+  onScanRefused?: (reason: RawScanReason | 'hook') => void | Promise<void>;
 }
 
 // ─── MCPackStdioTransport ──────────────────────────────────────────────────────
@@ -60,7 +69,8 @@ export interface MCPackStdioTransportOptions {
  * - strips a trailing `\r` and skips empty lines silently;
  * - calls the scan hook with the message's exact bytes (without the line terminator);
  *   only a result whose `ok` is exactly `true` passes, and anything else gets
- *   {@link INVALID_REQUEST_BODY};
+ *   {@link INVALID_REQUEST_BODY}, after `onScanRefused`'s record when it returns a
+ *   promise (19-05);
  * - decodes strict UTF-8 and parses JSON ({@link PARSE_ERROR_BODY} on failure), refuses
  *   a JSON array ({@link BATCH_REFUSED_BODY}), and validates the JSON-RPC shape with the
  *   SDK's `parseJSONRPCMessage` ({@link INVALID_REQUEST_BODY} on failure).
@@ -78,6 +88,9 @@ export class MCPackStdioTransport implements Transport {
 
   private readonly maxMessageBytes: number;
   private readonly scan: IngressScan;
+  private readonly onScanRefused: MCPackStdioTransportOptions['onScanRefused'];
+  /** Error lines that wait for a scan refusal's record, in order. */
+  private refusals: Promise<void> = Promise.resolve();
   /** The current message's bytes are `line[0, size)`. */
   private line: Buffer = NO_BYTES;
   private size = 0;
@@ -98,6 +111,7 @@ export class MCPackStdioTransport implements Transport {
     }
     this.maxMessageBytes = max;
     this.scan = opts?.scan ?? noopScan;
+    this.onScanRefused = opts?.onScanRefused;
   }
 
   /**
@@ -212,7 +226,8 @@ export class MCPackStdioTransport implements Transport {
   }
 
   private handleMessage(raw: Buffer): void {
-    if (!this.passesScan(raw)) return this.writeFixed(INVALID_REQUEST_BODY);
+    const refused = this.scanRefusal(raw);
+    if (refused !== undefined) return this.refuseScanned(refused);
     const text = decodeUtf8Strict(raw);
     if (text === undefined) return this.writeFixed(PARSE_ERROR_BODY);
     let value: unknown;
@@ -235,16 +250,34 @@ export class MCPackStdioTransport implements Transport {
     }
   }
 
-  /** Only `ok === true` passes; a scan hook that throws fails closed too. */
-  private passesScan(raw: Buffer): boolean {
+  /** Why the scan refused the message, or undefined when it passes. Only `ok === true` passes; a scan hook that throws fails closed too. */
+  private scanRefusal(raw: Buffer): RawScanReason | 'hook' | undefined {
     // The built-in raw scan (ADR-003 §5a) always runs first; the hook can only add refusals.
-    if (!scanRawJson(raw).ok) return false;
+    const scanned = scanRawJson(raw);
+    if (!scanned.ok) return scanned.reason;
     try {
-      return this.scan(raw, 'stdio').ok === true;
+      return this.scan(raw, 'stdio').ok === true ? undefined : 'hook';
     } catch (error) {
       this.reportError(error);
-      return false;
+      return 'hook';
     }
+  }
+
+  /** The fixed refusal of a scanned message, after its record when one is written (19-05). */
+  private refuseScanned(reason: RawScanReason | 'hook'): void {
+    let recorded: void | Promise<void> = undefined;
+    try {
+      recorded = this.onScanRefused?.(reason);
+    } catch (error) {
+      this.reportError(error);
+    }
+    if (!(recorded instanceof Promise)) return this.writeFixed(INVALID_REQUEST_BODY);
+    this.refusals = this.refusals
+      .then(() => recorded)
+      .catch((error: unknown) => this.reportError(error))
+      .then(() => {
+        if (!this.closed) this.writeFixed(INVALID_REQUEST_BODY);
+      });
   }
 
   private discard(): void {

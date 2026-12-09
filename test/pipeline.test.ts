@@ -6,6 +6,7 @@
  * always-on argument checks for a tool without a rulebook entry.
  */
 import { describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { canonicalise } from '../src/canonical.js';
@@ -274,6 +275,14 @@ describe('D-18-37: argument checks for a tool without a rulebook entry', () => {
     expect(seen).toEqual([NO_RULEBOOK_POLICY_HASH]);
   });
 
+  it('D-19-05: with no rulebook the policy hash is sha384 of the canonical JSON null in lowercase hex, as every other policy hash (19-05)', () => {
+    expect(NO_RULEBOOK_POLICY_HASH).toMatch(/^sha384:[0-9a-f]{96}$/);
+    expect(NO_RULEBOOK_POLICY_HASH).toBe(`sha384:${createHash('sha384').update('null', 'utf8').digest('hex')}`);
+    expect(NO_RULEBOOK_POLICY_HASH).toBe(
+      'sha384:dbfcd0052a030664b0d73921cb85d3dc6b300f453095ecb454ae39bd92132db7844ad7a53069fe72e3b8e66d5a103aa3',
+    );
+  });
+
   it('defaults: no plans, a check-back and a hold both get the generic refusal; non-object arguments are refused', async () => {
     const { call } = build({ plans: NO_PLANS, engine: counting('hold') });
     const plain = (o: PipelineOutcome): string => textOf(o).replace(DECISION, '');
@@ -293,14 +302,14 @@ describe('D-18-37: argument checks for a tool without a rulebook entry', () => {
 
 // ─── P1-5: a tool without a rule that needs nothing but its dispatch ──────────────
 
-describe('P1-5: a tool without a rulebook entry, no engine and no operation ID goes straight to dispatch', () => {
+describe('P1-5: a tool without a rulebook entry, no engine and no operation ID goes straight to stage 9 and dispatch', () => {
   const spies = () => ({
     usage: vi.fn(async () => ({ ok: true as const, view: {}, snapshot: undefined, capsHaveRoom: true })),
     reserve: vi.fn(() => true as const),
     reconcile: vi.fn(async () => undefined),
   });
 
-  it('one copy of the arguments as sent, keys in the order sent; canonical args still made; no hook runs', async () => {
+  it('one copy of the arguments as sent, keys in the order sent; canonical args still made; only stage 9\'s hook runs (its authorized record, board Q2 (a))', async () => {
     const hooks = spies();
     const { call, dispatched } = build({ rulebook: false, hooks });
     const sent = { q: 'a', extra: { z: [1, { y: -0, x: 2 }], a: null }, plan_handle: 'pln_x' };
@@ -314,7 +323,9 @@ describe('P1-5: a tool without a rulebook entry, no engine and no operation ID g
     expect(staged.args.extra).not.toBe(sent.extra);
     expect(staged).toMatchObject({ measure: 1, plan: undefined, operationId: staged.decisionId });
     expect(hooks.usage).not.toHaveBeenCalled();
-    expect(hooks.reserve).not.toHaveBeenCalled();
+    // 19-05: stage 9 commits the call's authorized record before dispatch, with the same staged call.
+    expect(hooks.reserve).toHaveBeenCalledTimes(1);
+    expect(hooks.reserve.mock.calls[0]).toEqual([staged]);
     expect(hooks.reconcile).not.toHaveBeenCalled();
     // The always-on checks still refuse at stage 5, and nothing is dispatched.
     expect(await call('free', { q: { constructor: 1 } })).toMatchObject({ stage: 5, rulesFired: ['args.forbidden_key'] });

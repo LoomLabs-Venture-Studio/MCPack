@@ -39,6 +39,7 @@ function configKeys(): DeploymentKeysConfig {
     requestState: { active: { id: 'rs-1', key: Buffer.from(fresh()).toString('base64') } },
     content: { active: { id: 'ct-1', key: Buffer.from(fresh()).toString('base64url') } },
     webhook: { active: { id: 'wh-1', key: fresh() } },
+    principal: { active: { id: 'pr-1', key: fresh() } },
   };
 }
 
@@ -49,6 +50,7 @@ function fileJson(): string {
     requestState: { active: { id: 's1', key: b64() } },
     content: { active: { id: 'c1', key: b64() } },
     webhook: { active: { id: 'w1', key: b64() } },
+    principal: { active: { id: 'p1', key: b64() } },
   });
 }
 
@@ -61,7 +63,7 @@ const goodRing = (): KeyRing => ({ active: { id: 'k1', key: fresh() }, retired: 
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 describe('deployment keys (18-03)', () => {
-  it('KP-1: config provider loads all four purposes with active and retired keys', async () => {
+  it('KP-1: config provider loads all five purposes with active and retired keys', async () => {
     const cfg = configKeys();
     const keys = await loadDeploymentKeys(configKeyProvider(cfg));
     expect(keys.provider).toBe('config');
@@ -293,6 +295,47 @@ describe('deployment keys (18-03)', () => {
   it('KP-7: the public entry exports both providers', () => {
     expect(publicApi.configKeyProvider).toBe(configKeyProvider);
     expect(publicApi.fileKeyProvider).toBe(fileKeyProvider);
+  });
+});
+
+// ─── EVD-3: the fifth purpose, principal (19-05) ───────────────────────────────
+
+describe('EVD-3: the principal key (board Q6b; 19-FORMAT-DRAFT §4, §11.1)', () => {
+  const REFUSAL = 'MCPack: config.keys needs a principal key (keys.principal): it keys the pseudonyms in evidence.';
+  const withoutPrincipal = (): DeploymentKeysConfig => {
+    const { principal: _principal, ...four } = configKeys();
+    return four as DeploymentKeysConfig;
+  };
+
+  it('EVD-3: keys without a principal key are refused at startup, as config fields, a Phase 18 key file, a provider, and through the public entry', async () => {
+    expect(KEY_PURPOSES).toEqual(['request', 'requestState', 'content', 'webhook', 'principal']);
+    expect(() => configKeyProvider(withoutPrincipal())).toThrow(REFUSAL);
+    // A Phase 18 key file names four purposes: refused with the same text, not the provider's generic one.
+    const phase18 = JSON.parse(fileJson()) as Record<string, unknown>;
+    delete phase18.principal;
+    await expect(loadDeploymentKeys(fileKeyProvider({ path: keyFile(JSON.stringify(phase18)) }))).rejects.toThrow(REFUSAL);
+    // A provider that has no principal ring.
+    const vault: KeyProvider = { name: 'vault', load: async (purpose) => (purpose === 'principal' ? undefined : goodRing()) as KeyRing };
+    await expect(loadDeploymentKeys(vault)).rejects.toThrow(REFUSAL);
+    await expect(loadDeploymentKeys({ name: 'vault', load: async (p) => (p === 'principal' ? null : goodRing()) as unknown as KeyRing })).rejects.toThrow(REFUSAL);
+    // Through the public entry, at startup.
+    await expect(
+      publicApi.createMCPackServer({
+        name: 'k', version: '1', allowAll: true, keys: withoutPrincipal(),
+        tools: [{ name: 'echo', inputSchema: { type: 'object', properties: {} }, handler: () => 'ok' }],
+      }),
+    ).rejects.toThrow(REFUSAL);
+  });
+
+  it('EVD-3: a key file with the principal key loads; it must not share bytes with another purpose', async () => {
+    const keys = await loadDeploymentKeys(fileKeyProvider({ path: keyFile(fileJson()) }));
+    expect(keys.principal.active.id).toBe('p1');
+    expect(keys.principal.active.checkValue).not.toBe(keys.content.active.checkValue);
+    const cfg = configKeys();
+    const shared = { ...cfg, principal: { active: { id: 'pr-1', key: cfg.webhook.active.key } } };
+    await expect(loadDeploymentKeys(configKeyProvider(shared))).rejects.toThrow(
+      'MCPack: key provider "config": the webhook and principal keys must use different key bytes, but keys "wh-1" and "pr-1" are the same. Give each purpose its own key.',
+    );
   });
 });
 

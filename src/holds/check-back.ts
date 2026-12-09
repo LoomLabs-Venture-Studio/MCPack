@@ -115,7 +115,7 @@ export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Pr
     const now = holds.now();
     // One path for every ID: the keyed digests and the reads, whatever it looks like.
     const id = typeof input.holdId === 'string' ? input.holdId : '';
-    const caller = principalDigest(holds.contentKey(), input.principal);
+    const caller = principalDigest(holds.principalKey(), input.principal);
     let hold = own(input, caller, await holds.read(id), now);
     if (hold === undefined) hold = own(input, caller, await holds.read(id, { fresh: true }), now);
     if (hold === undefined) return genericRefusal(decisionId);

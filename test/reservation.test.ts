@@ -35,7 +35,7 @@ import { createGateClock, createMemoryStateStore } from '../src/state/memory-sto
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { KeyedDigest } from '../src/crypto/digest.js';
 import type { LoadedKeyRing } from '../src/keys/provider.js';
-import type { EvidenceRecord, StateStore } from '../src/state/store.js';
+import type { CallerEvidenceRecord, StateStore } from '../src/state/store.js';
 import { HELD_TEXT, quotaFixture, testRing, textOf } from './support/counting-upstream.js';
 import type { QuotaFixture } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
@@ -127,9 +127,9 @@ async function opsOf(f: QuotaFixture): Promise<OperationRecord[]> {
   return out;
 }
 
-async function evidenceOf(f: QuotaFixture): Promise<EvidenceRecord[]> {
-  const out: EvidenceRecord[] = [];
-  for await (const [, entry] of f.memory.scan('evidence/')) out.push(entry.value as EvidenceRecord);
+async function evidenceOf(f: QuotaFixture): Promise<CallerEvidenceRecord[]> {
+  const out: CallerEvidenceRecord[] = [];
+  for await (const [, entry] of f.memory.scan('evidence/')) if ('principalKey' in (entry.value as object)) out.push(entry.value as CallerEvidenceRecord);
   return out;
 }
 
