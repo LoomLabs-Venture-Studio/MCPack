@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * `mcpack`: the offline operator command for an MCPack deployment's journal
- * (19-FORMAT-DRAFT §9; D-19-31). A thin shim over
+ * and manifest (19-FORMAT-DRAFT §9; D-19-31). A thin shim over
  * {@link runMcpackCli}: the arguments after the program name in, the exit
  * code out (`process.exitCode`, so output is flushed before the process
  * ends). stdin is passed for confirmations, asked only on a terminal. See

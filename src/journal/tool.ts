@@ -27,6 +27,8 @@
  *   after it. Writing the gap before cutting means a crash in between leaves
  *   a journal the next start refuses again, never one that verifies clean
  *   without its gap.
+ * - `manifest hash <file>` and `manifest check <file> [--json]`
+ *   (`src/manifest/cli.ts`).
  *
  * **Every copy stopped.** `restore` and `accept-truncation` check the journal
  * directory as the gate does (this user's, mode 0700), take the presence lock
@@ -40,7 +42,7 @@
  *
  * **Terminal safety.** Every line printed goes through {@link forTerminal}
  * (as `mcpack-approve` prints), so no control, BiDi or invisible character
- * from a journal or an argument reaches the terminal; `--json`
+ * from a journal, a manifest or an argument reaches the terminal; `--json`
  * output is ASCII, every other character written as a JSON `\u` escape.
  *
  * @since v2.0 (Phase 19)
@@ -52,6 +54,7 @@ import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import type { Digest } from '../crypto/digest.js';
 import { escapeForDisplay } from '../display.js';
+import { manifestCheck, manifestHash, type ManifestOutcome } from '../manifest/cli.js';
 import { buildGateEvidence } from '../state/records.js';
 import { JournalChain, prepareRecord, type EvidenceBody, type UnchainedRecord } from './chain.js';
 import { createFileDurably, linkDurably, prepareJournalDir, renameDurably } from './dir.js';
@@ -80,8 +83,8 @@ export const MCPACK_EXIT = Object.freeze({ ok: 0, refused: 1, usage: 2, invalid:
  */
 export const MCPACK_USAGE = `Usage: mcpack <command> [options]
 
-Offline tools for an MCPack deployment's journal (see docs/journal.md).
-<dir> is the deployment's journal.dir.
+Offline tools for an MCPack deployment's journal and manifest (see
+docs/journal.md and docs/manifest.md). <dir> is the deployment's journal.dir.
 
 Commands:
   journal verify <dir> [--json]
@@ -98,9 +101,15 @@ Commands:
       refusal listed it: refused unless the list's digest is <digest>. The
       bytes are kept in quarantine/ and a gap record names the range. Every
       copy must be stopped.
+  manifest hash <file>
+      Validate the manifest's structure and print its hash, the value for
+      config.manifest.hash.
+  manifest check <file> [--json]
+      As hash, plus the rulebook's checks that need no tool schemas; prints
+      the hash, the deployment ID and generation, and the counts.
 
 Options:
-  --json        verify: print JSON
+  --json        verify, manifest check: print JSON
   --yes         restore, accept-truncation: don't ask for confirmation
   -h, --help    Print this help
   --version     Print the version
@@ -240,9 +249,14 @@ const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>(
       run: (dir, v, ctx) => journalAcceptTruncation(dir, v['after-seq']!, v['discard-digest']!, v.yes === true, ctx),
     },
   ],
+  ['manifest hash', { operand: 'manifest file', options: [], required: new Map(), run: async (file, values, ctx) => manifestOutput(manifestHash(file), values.json === true, ctx) }],
+  ['manifest check', { operand: 'manifest file', options: ['json'], required: new Map(), run: async (file, v, ctx) => manifestOutput(manifestCheck(file), v.json === true, ctx) }],
 ]);
 
-const GROUPS: ReadonlyMap<string, string> = new Map([['journal', 'verify, restore or accept-truncation']]);
+const GROUPS: ReadonlyMap<string, string> = new Map([
+  ['journal', 'verify, restore or accept-truncation'],
+  ['manifest', 'hash or check'],
+]);
 
 /**
  * Run `mcpack` with `argv` (the arguments after the program name). Resolves
@@ -302,9 +316,9 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
     given.add(name);
   }
   const [group, command, ...operands] = parsed.positionals;
-  if (group === undefined) return usage('a command is needed: journal verify, restore or accept-truncation');
+  if (group === undefined) return usage('a command is needed: journal verify, restore or accept-truncation; manifest hash or check');
   const commands = GROUPS.get(group);
-  if (commands === undefined) return usage(`unknown command "${group}"; the commands are journal verify, restore and accept-truncation`);
+  if (commands === undefined) return usage(`unknown command "${group}"; the commands are journal and manifest`);
   if (command === undefined) return usage(`${group} needs a command: ${commands}`);
   const name = `${group} ${command}`;
   const spec = COMMANDS.get(name);
@@ -326,6 +340,14 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
     return usage('--discard-digest must be the digest the refusal printed: sha384: and 96 lowercase hex digits');
   }
   return spec.run(operand, values, ctx);
+}
+
+/** A manifest command's outcome, printed; `invalid` is 3 and `io` is 4. */
+function manifestOutput(outcome: ManifestOutcome, json: boolean, ctx: Ctx): number {
+  if (outcome.status !== 'ok') return ctx.fail(outcome.message, outcome.status === 'invalid' ? MCPACK_EXIT.invalid : MCPACK_EXIT.io);
+  if (json) ctx.io.stdout.write(`${asciiJson(outcome.json)}\n`);
+  else for (const line of outcome.text) ctx.out(line);
+  return MCPACK_EXIT.ok;
 }
 
 // ── Offline access (shared with 19-14's clock-reset) ─────────────────────────
