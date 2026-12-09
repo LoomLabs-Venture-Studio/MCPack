@@ -30,7 +30,16 @@ All on Node 22.23.3, at the branch head before the judged latency run.
 
 ## Judged latency (board method, D-18-47)
 
-PENDING: run last, on an idle machine (see `18-LC-latency.md`, third full run).
+Run last, after every other gate passed, with no vitest or tsx process running: `npx tsx test/harness/latency-v2.ts --gated --reps 15`, Node 22.23.3, tree `0cfec6e`, 2026-12-09 06:43–06:52 UTC, 90 runs on protocol 2026-07-28, 1-minute load 0.41 at the start (highest sampled during the run 1.35). Details in [18-LC-latency.md](18-LC-latency.md), third full run.
+
+| Workload | N | HL (ms) | 95% CI (ms) | Limit (D-18-47) | Verdict | Pre-close, 973d772 |
+|---|---|---|---|---|---|---|
+| With a plan (Gp′ − B1′) | N=1 | 1.241 | 1.206–1.267 | 1.5 ms | PASS | 1.288 |
+| With a plan (Gp′ − B1′) | N=32 | 15.372 | 15.006–15.760 | 20 ms | PASS | 15.882 |
+| Without a plan (G0′ − B1′) | N=1 | 0.730 | 0.695–0.751 | 1 ms | PASS | 0.757 |
+| Without a plan (G0′ − B1′) | N=32 | 0.713 | 0.232–1.024 | 2 ms | PASS | 0.901 |
+
+Result: PASS, all four. Against the pre-close run, the clock change is neutral or faster: lower in every cell read as estimates; read as upper bounds, lower in three cells and 0.12 ms higher in the no-plan N=32 cell, whose interval is wide in every run and which sits at about half its limit.
 
 ## Release guard
 
