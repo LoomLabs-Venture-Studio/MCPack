@@ -39,11 +39,12 @@ import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { createPipeline } from '../src/pipeline/stages.js';
 import type { PipelineHooks } from '../src/pipeline/stages.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, startAssembled } from '../src/serve.js';
+import { assemble, journalSlotStore, startAssembled } from '../src/serve.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { CommitBatch, EvidenceRecord, StateStore } from '../src/state/store.js';
 import type { EvidenceConfig, JournalConfig, MCPackConfig } from '../src/types.js';
 import { faultFs } from './support/fault-fs.js';
+import { createGateClock } from '../src/state/memory-store.js';
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -512,6 +513,37 @@ describe('the buffer', () => {
     expect(watch.cause()).toBe('failed');
     watch.countStartupGap();
     expect(watch.metrics('raw', { sinkWrites: 0, sinkFailures: 0, lastAckAt: null }).gapRecords).toBe(2);
+  });
+});
+
+describe("the gate's store (serve.ts journalSlotStore)", () => {
+  it('refuses before the journal opens; then forwards open, get, scan and close to it, and commits through D9', async () => {
+    const slot: Parameters<typeof journalSlotStore>[0] = {};
+    const clock = createGateClock();
+    const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
+    const store = journalSlotStore(slot, clock, buffer);
+    expect([store.durability, store.sharing, store.clock]).toEqual(['durable', 'host', clock]);
+    await expect(store.open()).rejects.toThrow("MCPack: internal: the journal isn't open yet.");
+    await expect(store.close()).resolves.toBeUndefined();
+    const seen: string[] = [];
+    slot.store = {
+      open: async () => (seen.push('open'), { records: 0 }),
+      get: async (key: string) => (seen.push(`get ${key}`), undefined),
+      commit: async () => (seen.push('commit'), { ok: true }),
+      scan: async function* (prefix: string) {
+        seen.push(`scan ${prefix}`);
+        yield ['k', { version: 1, value: 1 }];
+      },
+      close: async () => void seen.push('close'),
+    } as never;
+    expect(await store.open()).toEqual({ records: 0 });
+    expect(await store.get('k')).toBeUndefined();
+    expect(await store.commit({ put: { k: 1 } })).toEqual({ ok: true });
+    const scanned: unknown[] = [];
+    for await (const entry of store.scan('k')) scanned.push(entry);
+    expect(scanned).toEqual([['k', { version: 1, value: 1 }]]);
+    await store.close();
+    expect(seen).toEqual(['open', 'get k', 'commit', 'scan k', 'close']);
   });
 });
 
