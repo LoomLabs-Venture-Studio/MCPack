@@ -806,11 +806,11 @@ describe('BIN-3: every copy stopped, and a "yes"', () => {
 
 describe('BIN-4: usage errors, --help and --version', () => {
   it.each([
-    [[], 'a command is needed: journal verify, restore or accept-truncation; manifest hash or check'],
+    [[], 'a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash or check'],
     [['frob'], 'unknown command "frob"; the commands are journal and manifest'],
-    [['journal'], 'journal needs a command: verify, restore or accept-truncation'],
+    [['journal'], 'journal needs a command: verify, restore, accept-truncation or clock-reset'],
     [['manifest'], 'manifest needs a command: hash or check'],
-    [['journal', 'clock'], 'unknown command "journal clock"; journal\'s commands are verify, restore or accept-truncation'],
+    [['journal', 'clock'], 'unknown command "journal clock"; journal\'s commands are verify, restore, accept-truncation or clock-reset'],
     [['journal', 'verify'], 'journal verify takes one journal directory'],
     [['journal', 'verify', 'a', 'b'], 'journal verify takes one journal directory'],
     [['manifest', 'hash'], 'manifest hash takes one manifest file'],

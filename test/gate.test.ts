@@ -815,7 +815,7 @@ describe('review round 1 (R1-C)', () => {
     expect(gate.now()).toBe(wall);
     wall -= 60_000;
     expect(gate.now()).toBe(wall);
-    expect(gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0 });
+    expect(gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0, recordsLost: 0 });
     // declare_intent, which the alarm would refuse, answers as it does without one.
     const declared = await gate.callTool(BOB, 'declare_intent', { goal: 'g', tools: ['list_payments'] }, signal());
     expect((declared.content[0] as { text: string }).text).not.toMatch(/CLOCK_UNAVAILABLE/);

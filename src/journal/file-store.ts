@@ -79,6 +79,16 @@
  * generation, read while catching up, is reported once
  * ({@link FileStoreOptions.onSuperseded}); the assembly drains the copy.
  *
+ * **The gate's time across copies** (D-19-18; 19-14). Recovery and every
+ * catch-up `observe` each batch header time, so a copy's gate time is never
+ * below any time a copy wrote, and the writer stamps a header only after
+ * catching up under the lock, so header times never decrease. A `clock`
+ * reset record (an operator's `mcpack journal clock-reset`, FU-07) lowers the
+ * gate clock to the reset's time ({@link GateClock.reset}) wherever the store
+ * meets it: at recovery, in catch-up, and when this copy's own batch holding
+ * it is written. Its batch carries the old mark; the batch after it may carry
+ * a lower time, which the verifier accepts only there (§2.1).
+ *
  * @since v2.0 (Phase 19)
  */
 import { randomBytes } from 'node:crypto';
@@ -142,6 +152,78 @@ export const STARTUP_LOCK_TIMEOUT_MS = 10_000;
 
 /** Records whose size passed this share of the record limit count in `metrics().records.nearCap` (ADR-001 §4.6). */
 const NEAR_CAP = 0.8 * PERSISTED_LIMITS.recordBytes;
+
+/**
+ * The state key of an operator's clock reset request (19-14; FU-07; board Q8
+ * (a); 19-FORMAT-DRAFT §2.3, MCPack's own `mcpack/` keys, **[INTERNAL]**):
+ * `mcpack journal clock-reset` writes it, with every copy stopped, and the
+ * next copy to start processes it.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const CLOCK_RESET_KEY = 'mcpack/clock-reset';
+
+/**
+ * The value under {@link CLOCK_RESET_KEY} **[INTERNAL]**.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface ClockResetRequest {
+  readonly v: 1;
+  /** The system clock when the operator ran the command, whole ms since the epoch. */
+  readonly requestedAt: number;
+  /** The journal's high-water mark then: the gate's time every copy restored. */
+  readonly highWater: number;
+  /** Null until a copy processed it: then when (the reset's system-clock time) and its `clock` record's decision ID. */
+  readonly processed: { readonly at: number; readonly decisionId: string } | null;
+}
+
+/**
+ * Whether `value` is a {@link ClockResetRequest} no copy has processed yet.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function isPendingClockReset(value: unknown): value is ClockResetRequest {
+  return (
+    isObject(value) &&
+    value['v'] === 1 &&
+    Number.isSafeInteger(value['requestedAt']) &&
+    Number.isSafeInteger(value['highWater']) &&
+    value['processed'] === null
+  );
+}
+
+/**
+ * The system-clock time a `clock` reset record in `values` resets the gate's
+ * time to (its `wall`; the last one, if a batch held several), or undefined
+ * when none does (19-14). `values` are evidence records as committed or as
+ * read from the journal.
+ */
+function resetWallOf(values: Iterable<unknown>): number | undefined {
+  let wall: number | undefined;
+  for (const value of values) {
+    if (!isObject(value) || value['phase'] !== 'clock') continue;
+    const clock = value['clock'];
+    if (isObject(clock) && clock['event'] === 'reset' && typeof clock['wall'] === 'number') wall = clock['wall'];
+  }
+  return wall;
+}
+
+/** The evidence records of a batch read from the journal. */
+function* evidenceOf(records: readonly JournalRecord[]): Iterable<unknown> {
+  for (const record of records) if (record.kind === 'evidence') yield record.record;
+}
+
+/**
+ * The time a batch's `clock` reset record resets the gate's time to (its
+ * `wall`), or undefined when the batch holds none (19-14). Recovery, catch-up
+ * and the offline tools (`readChain`) read the journal's time with it.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function clockResetIn(records: readonly JournalRecord[]): number | undefined {
+  return resetWallOf(evidenceOf(records));
+}
 
 /**
  * Gate records the journal writes itself (a deployment's first checkpoint, a
@@ -669,6 +751,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const done = (batch: QueuedBatch, records: readonly JournalRecord[], at: WrittenAt): void => {
     clearTimeout(batch.timer);
     removePending(batch);
+    let resetTo: number | undefined;
     for (let i = 0; i < records.length; i += 1) {
       const record = records[i]!;
       const slot = batch.slots[i]!;
@@ -677,13 +760,16 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         if (slot.write.value === null) view.delete(slot.key);
         else view.set(slot.key, { version: seq, alias: slot.write.token, value: slot.write.value });
       } else if (slot.kind === 'evidence') {
-        if (!JOURNAL_PHASES.has(String((slot.value as Record<string, unknown>)['phase']))) {
-          evidence.set(slot.key, { seq, batchOffset: at.batchOffset, index: at.firstIndex + i });
-        }
+        const phase = String((slot.value as Record<string, unknown>)['phase']);
+        if (!JOURNAL_PHASES.has(phase)) evidence.set(slot.key, { seq, batchOffset: at.batchOffset, index: at.firstIndex + i });
+        if (phase === 'clock') resetTo = resetWallOf([slot.value]) ?? resetTo;
       } else {
         outbox.set(slot.key, { version: seq, value: slot.value });
       }
     }
+    // A clock reset this copy wrote (19-14): from this batch on the gate's time is the system clock again. The
+    // writer calls done before it stamps its next batch, so no later batch of this copy carries the old mark.
+    if (resetTo !== undefined) clock.reset(resetTo);
     const last = seqOf(records[records.length - 1]!);
     headSeq = last;
     noteBatch(at.batchOffset, seqOf(records[0]!) - at.firstIndex, at.firstIndex + records.length);
@@ -952,7 +1038,11 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           "and this copy didn't write it: another process writes in its name.",
       );
     }
+    // D-19-18: every header time another copy wrote raises the gate's high-water mark; a clock reset record
+    // (19-14) then lowers it to the reset's time, as on the copy that wrote it.
     clock.observe(batch.header.time);
+    const resetTo = clockResetIn(batch.records);
+    if (resetTo !== undefined) clock.reset(resetTo);
     noteBatch(batch.offset, batch.header.firstSeq, batch.header.count);
     if (unseen) othersAt = clock.now();
     batch.records.forEach((record, index) => {
@@ -1137,7 +1227,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       let fingerprintAtMax: string | null = null;
       let maxWriter = 0;
       const onBatch = (batch: RecoveredBatch): void => {
+        // D-19-18: the high-water mark restored from every header time; a clock reset record lowers it (19-14).
         clock.observe(batch.header.time);
+        const resetTo = clockResetIn(batch.records);
+        if (resetTo !== undefined) clock.reset(resetTo);
         noteBatch(batch.offset, batch.header.firstSeq, batch.header.count);
         batch.records.forEach((record, index) => {
           applyRecorded(record, batch.offset, index);
