@@ -295,7 +295,11 @@ function distinct(batches: readonly DiscardedBatch[], pick: (b: DiscardedBatch) 
 }
 
 /**
- * The damaged-journal refusal, word for word as §11.1 gives it.
+ * The damaged-journal refusal, word for word as §11.1 gives it. When the
+ * first batch is damaged (`afterSeq` 0), a truncation would keep nothing and
+ * `mcpack journal accept-truncation` refuses `--after-seq 0` (19-10), so
+ * Option 2 gives the advice `mcpack journal verify` prints instead: a new
+ * history. Option 1 is the same in both.
  *
  * @since v2.0 (Phase 19)
  */
@@ -327,8 +331,15 @@ export function damagedJournalMessage(journalPath: string, damage: JournalDamage
     `    Discard-list digest: ${digest}`,
     '  Option 1, restore from a backup, then start again:',
     `    mcpack journal restore ${dir} --from BACKUP_DIR`,
-    '  Option 2, accept exactly the listed truncation, then start again:',
-    `    mcpack journal accept-truncation ${dir} --after-seq ${damage.afterSeq} --discard-digest ${digest}`,
+    ...(damage.afterSeq === 0
+      ? [
+          "  Option 2, accepting a truncation, isn't available: the first batch is damaged, so nothing valid remains to keep.",
+          '    To start a new history instead, stop every copy and move the journal directory away.',
+        ]
+      : [
+          '  Option 2, accept exactly the listed truncation, then start again:',
+          `    mcpack journal accept-truncation ${dir} --after-seq ${damage.afterSeq} --discard-digest ${digest}`,
+        ]),
   ].join('\n');
 }
 
