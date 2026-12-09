@@ -26,7 +26,9 @@
  *   discarded seq range) at the cut point, `fsync`s it, then cuts the file
  *   after it. Writing the gap before cutting means a crash in between leaves
  *   a journal the next start refuses again, never one that verifies clean
- *   without its gap.
+ *   without its gap. `--after-seq 0` is refused: nothing valid would remain
+ *   to keep (the first batch is damaged), so a backup or a new history is
+ *   the way out ({@link NOTHING_TO_KEEP}).
  * - `manifest hash <file>` and `manifest check <file> [--json]`
  *   (`src/manifest/cli.ts`).
  *
@@ -674,12 +676,23 @@ function batchLines(list: DiscardList): string[] {
   return lines;
 }
 
-/** Both recovery options, with real values (§11.1). */
+/**
+ * Both recovery options, with real values (§11.1). When the first batch is
+ * damaged (`afterSeq` 0) a truncation would keep nothing, so the second
+ * option is a new history instead.
+ */
 function optionLines(root: string, afterSeq: number, digest: Digest): string[] {
   const dir = shellWord(root);
+  const restore = ['Option 1, restore from a backup, then start again:', `  mcpack journal restore ${dir} --from BACKUP_DIR`];
+  if (afterSeq === 0) {
+    return [
+      ...restore,
+      "Option 2, accepting a truncation, isn't available: the first batch is damaged, so nothing valid remains to keep.",
+      '  To start a new history instead, stop every copy and move the journal directory away.',
+    ];
+  }
   return [
-    'Option 1, restore from a backup, then start again:',
-    `  mcpack journal restore ${dir} --from BACKUP_DIR`,
+    ...restore,
     'Option 2, accept exactly the listed truncation, then start again:',
     `  mcpack journal accept-truncation ${dir} --after-seq ${afterSeq} --discard-digest ${digest}`,
   ];
@@ -806,7 +819,19 @@ async function restoreLocked(root: string, backup: string, yes: boolean, ctx: Ct
 
 // ── journal accept-truncation ────────────────────────────────────────────────
 
+/**
+ * The refusal of `accept-truncation --after-seq 0` (exit 1): the refusal
+ * prints 0 when the journal's first batch is damaged, and a truncation there
+ * would keep nothing.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const NOTHING_TO_KEEP =
+  '--after-seq 0 keeps nothing: when the journal\'s first batch is damaged, nothing valid remains to keep. Restore a backup with ' +
+  'mcpack journal restore, or stop every copy and move the journal directory away to start a new history; nothing was changed';
+
 async function journalAcceptTruncation(dir: string, afterSeqText: string, given: string, yes: boolean, ctx: Ctx): Promise<number> {
+  if (Number(afterSeqText) === 0) return ctx.fail(NOTHING_TO_KEEP, MCPACK_EXIT.refused);
   if (!yes && !canAsk(ctx)) return ctx.fail(noConfirmation('accept-truncation'), MCPACK_EXIT.refused);
   const root = resolve(dir);
   const missing = await requireDir(root, ctx);
@@ -844,8 +869,9 @@ async function acceptLocked(root: string, afterSeq: number, given: string, yes: 
 
   const fd = await ops.open(path, 'r+');
   return withFd(ops, fd, async () => {
+    // afterSeq is at least 1, so the kept prefix holds the file's first checkpoint.
     const { chain, policyHash } = await readChain(ops, fd, truncateAt);
-    if (chain.headSeq > 0 && policyHash === null) {
+    if (policyHash === null) {
       return ctx.fail(
         `no evidence record up to seq ${afterSeq} carries a policyHash, so no gap record can be written for the truncation; nothing was changed`,
         MCPACK_EXIT.invalid,
@@ -860,23 +886,13 @@ async function acceptLocked(root: string, afterSeq: number, given: string, yes: 
     for (const line of discardLines(list)) ctx.out(line);
     ctx.out(`  ${plural(discardedBytes, 'byte', 'bytes')} after seq ${afterSeq}, from byte offset ${truncateAt}. IDs: mcpack journal verify ${shellWord(root)}`);
     ctx.out(
-      chain.headSeq === 0
-        ? `The bytes are kept in ${quarantineFile}, and the journal is left empty: the next start begins the deployment's history again at seq 1.`
-        : `The bytes are kept in ${quarantineFile}, and a gap record at seq ${afterSeq + 1} names ` +
-            `${throughSeq === null ? 'the discarded bytes' : `seq ${seqRange(afterSeq + 1, throughSeq)}`}.`,
+      `The bytes are kept in ${quarantineFile}, and a gap record at seq ${afterSeq + 1} names ` +
+        `${throughSeq === null ? 'the discarded bytes' : `seq ${seqRange(afterSeq + 1, throughSeq)}`}.`,
     );
     if (!yes && !(await confirm(ctx, 'Accept the truncation?'))) return ctx.fail('not confirmed; nothing was changed', MCPACK_EXIT.refused);
 
     // 3. Quarantine first, so the bytes are safe before anything is cut.
     await copyRange(ops, fd, truncateAt, list.fileBytes, join(root, quarantineFile));
-    if (chain.headSeq === 0) {
-      // Nothing left to chain a gap record to: the file's first record must be a checkpoint (§2.4).
-      await ops.ftruncate(fd, 0);
-      await ops.fsync(fd);
-      await ops.fsyncDir(root);
-      ctx.out(`Accepted: the journal is empty; the discarded bytes are in ${quarantineFile}. Start the gate again.`);
-      return MCPACK_EXIT.ok;
-    }
     // 4. The gap record at the cut point, then the cut (appendOfflineBatch writes, fsyncs, cuts, fsyncs).
     const gap = buildGateEvidence({
       ts: Math.max(stamp, chain.maxTime ?? 0),
