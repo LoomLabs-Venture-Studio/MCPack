@@ -708,7 +708,7 @@ describe('holds through the gate, and the hold sweep', () => {
     );
     const engine = new MCPackEngine(toolDefinitions, { roles });
     engines.push(engine);
-    const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now(), monotonic: () => 0 }) });
+    const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now() }) });
     const content = testRing();
     const timersBefore = vi.getTimerCount();
     const gate = createGate({

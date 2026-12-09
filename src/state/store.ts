@@ -179,7 +179,7 @@ export interface CommitBatch {
   readonly expect?: Readonly<Record<string, number>>;
   /** key -> new value, or null to delete. */
   readonly put: Readonly<Record<string, unknown | null>>;
-  /** If set, the store refuses the batch (conflict 'notAfter') when the gate's time is at or past this as the batch is appended under the write lock. The gate's time never goes backwards: the larger of the system clock and the highest record timestamp read, plus monotonic time since (ADR-001 §4.4). Same units as the records' `expiresAt`. Every batch that reserves budget, starts a run or activates a plan carries it (ADR-003 §4, §5.4). */
+  /** If set, the store refuses the batch (conflict 'notAfter') when the gate's time is at or past this as the batch is appended under the write lock. The gate's time never goes backwards: the system clock, never below the highest time the gate has used or read (D-18-51, which replaces ADR-001 §4.4's monotonic carry). Same units as the records' `expiresAt`. Every batch that reserves budget, starts a run or activates a plan carries it (ADR-003 §4, §5.4). */
   readonly notAfter?: number;
 }
 

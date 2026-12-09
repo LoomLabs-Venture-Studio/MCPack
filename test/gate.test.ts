@@ -772,7 +772,7 @@ describe('build backend: a thrown value whose message cannot be read gives Unkno
 describe('review round 1 (R1-C)', () => {
   it('R1-C-7: the gate hands its clock to the pipeline as config.now, so every stage reads the gate clock', async () => {
     let wall = Date.UTC(2026, 11, 7, 12);
-    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => wall, monotonic: () => 0 }) });
+    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => wall }) });
     const built = createBuildBackend([makeTool('list_payments', 'List all payments for a customer', [])]);
     const names = built.toolDefinitions.map((t) => t.name);
     const roles = snapshotRoleConfig(ROLES, names, { mode: 'enforce', allowAll: false });

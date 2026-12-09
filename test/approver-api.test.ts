@@ -184,7 +184,7 @@ async function deployment(input: DeploymentInput = {}) {
     { name: 'note', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, handler: () => 'noted' },
   ];
   let t = Date.UTC(2026, 11, 8, 9);
-  const memory = createTestMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+  const memory = createTestMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const store = input.failing === true ? failingStore(memory) : memory;
   const config: MCPackConfig = {
     roles: ROLES,

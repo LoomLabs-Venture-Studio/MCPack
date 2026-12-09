@@ -149,7 +149,7 @@ async function deployment(extra: Partial<MCPackConfig> = {}) {
     { name: 'note', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, handler: () => 'noted' },
   ];
   let t = T0;
-  const memory = createTestMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+  const memory = createTestMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const config: MCPackConfig = {
     roles: ROLES,
     rulebook: RULEBOOK,

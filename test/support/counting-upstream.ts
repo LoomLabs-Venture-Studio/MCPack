@@ -203,7 +203,7 @@ export function quotaFixture(input: {
   readonly hooks?: PipelineHooks;
 }): QuotaFixture {
   let time = Date.UTC(2026, 11, 7, 12);
-  const clock = createGateClock({ wall: () => time, monotonic: () => 0 });
+  const clock = createGateClock({ wall: () => time });
   const memory = createMemoryStateStore({ clock });
   const store = pausable(memory);
   const ring = testRing();

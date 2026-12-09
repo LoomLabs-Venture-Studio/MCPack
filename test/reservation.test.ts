@@ -1115,7 +1115,7 @@ describe('review round 1 (R1-C)', () => {
     const rb = normaliseRulebook(worstRulebook(), { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
     const engine = new MCPackEngine(toolDefinitions, { roles });
     engines.push(engine);
-    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.UTC(2026, 11, 7, 12), monotonic: () => 0 }) });
+    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.UTC(2026, 11, 7, 12) }) });
     const gate = createGate({
       engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names),
       serverInfo: { name: 'worst-case', version: '0.0.0' },

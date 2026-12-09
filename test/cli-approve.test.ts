@@ -170,7 +170,7 @@ interface DeploymentInput {
   readonly extra?: Partial<MCPackConfig>;
   /** The approver listener's options (default: a socket in a fresh directory); false: none. */
   readonly listener?: ApproverListenerOptions | false;
-  /** The store's gate clock (default: the system clock fixed at T0, no monotonic time). */
+  /** The store's gate clock (default: the system clock fixed at T0). */
   readonly clock?: GateClock;
 }
 
@@ -192,7 +192,7 @@ async function deployment(input: DeploymentInput = {}) {
     },
     { name: 'note', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, handler: () => 'noted' },
   ];
-  const memory = createTestMemoryStateStore({ clock: input.clock ?? createGateClock({ wall: () => T0, monotonic: () => 0 }) });
+  const memory = createTestMemoryStateStore({ clock: input.clock ?? createGateClock({ wall: () => T0 }) });
   const config: MCPackConfig = {
     roles: ROLES,
     rulebook: RULEBOOK,
@@ -364,12 +364,13 @@ describe('AP-12 (client side): mcpack-approve over the developer approver\'s soc
     expect((await cli(['list', '--status', 'pending', ...args])).stdout).toBe('No holds.\n');
   });
 
-  it('18-20 finding 1: with the default gate clock running ahead of the system clock, hold, plan and evidence times are whole milliseconds and show prints ISO times', async () => {
-    // The default clock (Date.now, performance.now). A record timestamp 60 s ahead puts the
-    // gate's time ahead of the system clock, as on the board's host, so every time the
-    // gate writes comes from the floor plus performance.now elapsed time.
-    const clock = createGateClock();
-    clock.observe(Date.now() + 60_000);
+  it('18-20 finding 1: with a fractional system clock and the gate\'s time ahead of it, hold, plan and evidence times are whole milliseconds and show prints ISO times', async () => {
+    // A system clock that reads fractions (as performance.now did), and a fractional record
+    // timestamp 4 s ahead of it, so the gate's time is ahead of the system clock as on the
+    // board's host, within the 5 s tolerance (D-18-51): no alarm, and every time the gate
+    // writes comes from the high-water mark or the floored system clock.
+    const clock = createGateClock({ wall: () => performance.timeOrigin + performance.now() });
+    clock.observe(Date.now() + 4_000.5);
     const { d, args, developer } = await developerDeployment({}, clock);
     const holdId = await d.held(d.assembled.runtime.staticPrincipal!);
     const view = (await d.surface.handle.approvals.get(developer, holdId))!;

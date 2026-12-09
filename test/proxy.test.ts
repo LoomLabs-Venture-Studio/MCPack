@@ -646,7 +646,7 @@ describe('the upstream ID is recorded in evidence', () => {
   }, SPAWN_TIMEOUT);
 
   it('withUpstreamEvidence stamps only evidence records whose tool the upstream serves, and keeps the store\'s clock', async () => {
-    const clock = createGateClock({ wall: () => 1_000, monotonic: () => 0 });
+    const clock = createGateClock({ wall: () => 1_000 });
     const memory = createMemoryStateStore({ clock });
     const store = withUpstreamEvidence(memory, (tool) => (tool === 'echo' ? 'payments' : undefined));
     expect((store as unknown as { clock: unknown }).clock).toBe(clock);

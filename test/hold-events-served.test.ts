@@ -179,7 +179,7 @@ async function deployment(input: DeploymentInput = {}) {
     return hang ? new Promise(() => undefined) : 'refunded';
   });
   let t = T0;
-  const memory = createTestMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+  const memory = createTestMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const tokenDir = await fsp.mkdtemp(join(tmpdir(), 'mcpack-he-'));
   cleanups.push(() => fsp.rm(tokenDir, { recursive: true, force: true }));
   const tokenFile = join(tokenDir, 'approver.token');

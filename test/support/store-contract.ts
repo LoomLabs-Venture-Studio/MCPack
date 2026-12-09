@@ -16,7 +16,7 @@ export type MakeStore = (ctx: { readonly clock: GateClock }) => StateStore | Pro
 /** A clock the test moves by hand. */
 export function manualClock(start = 1_000_000): { clock: GateClock; set(ms: number): void } {
   let wall = start;
-  return { clock: createGateClock({ wall: () => wall, monotonic: () => 0 }), set: (ms) => (wall = ms) };
+  return { clock: createGateClock({ wall: () => wall }), set: (ms) => (wall = ms) };
 }
 
 export function sampleEvidence(decisionId: string) {

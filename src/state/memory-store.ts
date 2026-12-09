@@ -9,7 +9,7 @@
  *   that is deleted and written again never gets an old version back (no ABA).
  *   `expect: 0` means the key must not exist.
  * - `notAfter` is checked against the gate's time ({@link createGateClock}),
- *   which never goes backwards (ADR-001 §4.4).
+ *   which never goes backwards (ADR-001 §4.4; D-18-51).
  * - Records over `PERSISTED_LIMITS.recordBytes` and batches over
  *   `batchBytes` are refused before anything is applied (ADR-001 §4.6).
  * - `durable: false` (post-dispatch records) is applied in order like any
@@ -33,48 +33,81 @@ import type { CommitBatch, CommitResult, RecoveryReport, StateStore, Versioned }
 // ─── The gate's time ────────────────────────────────────────────────────────────
 
 /**
- * The gate's time (ADR-001 §4.4; red team RT-20): the larger of the system
- * clock and the highest record timestamp observed, plus the monotonic time
- * elapsed since. It never goes backwards, and it is in whole milliseconds.
+ * How far the system clock may fall behind the gate's high-water mark before
+ * the clock alarm is raised (D-18-51): 5 s. Within it the gate's time holds
+ * at the mark and nothing is refused. Not configurable.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const CLOCK_TOLERANCE_MS = 5_000;
+
+/**
+ * The system clock behind the gate's high-water mark, as of the clock's last
+ * reading (D-18-51). `active` is the clock alarm: more than
+ * {@link CLOCK_TOLERANCE_MS} behind.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ClockStep {
+  /** Whole milliseconds the system clock was behind the high-water mark; more than 0. */
+  readonly stepMs: number;
+  /** More than {@link CLOCK_TOLERANCE_MS} behind: the clock alarm is active. */
+  readonly active: boolean;
+}
+
+/**
+ * The gate's time (D-18-51, which replaces ADR-001 RT-20's monotonic carry):
+ * the system clock, never below a high-water mark, the highest time the
+ * clock has returned or read through {@link GateClock.observe}. There is no
+ * monotonic term, so a fast monotonic clock can't move it. It never goes
+ * backwards, and it is in whole milliseconds.
  *
  * @since v2.0 (Phase 18)
  */
 export interface GateClock {
   /** The gate's time: whole milliseconds since the epoch. */
   now(): number;
-  /** Raise the floor to a record timestamp read from the store, rounded up to a whole millisecond. */
+  /** Raise the high-water mark to a record timestamp read from the store, rounded up to a whole millisecond. */
   observe(ts: number): void;
+  /**
+   * How far the system clock was behind the high-water mark at the last
+   * {@link now} or {@link observe}; undefined when it was not behind. Reads
+   * no clock: read the time first.
+   */
+  alarm(): ClockStep | undefined;
 }
 
 /**
- * @param source - the system clock and a monotonic clock, both in
- *   milliseconds; default `Date.now` and `performance.now`. The system
- *   clock gives whole milliseconds, as `Date.now` does.
+ * @param source - the system clock in whole milliseconds; default
+ *   `Date.now`. A fractional reading is floored.
  * @since v2.0 (Phase 18)
  */
-export function createGateClock(
-  source: { readonly wall?: () => number; readonly monotonic?: () => number } = {},
-): GateClock {
+export function createGateClock(source: { readonly wall?: () => number } = {}): GateClock {
   const wall = source.wall ?? Date.now;
-  const monotonic = source.monotonic ?? (() => performance.now());
-  let floor = wall();
-  let floorAt = monotonic();
-  let last = floor;
+  let highWater = Math.floor(wall());
+  /** How far the system clock was behind the high-water mark at the last reading; 0 when it was not. */
+  let behind = 0;
   const now = (): number => {
-    // The monotonic clock is fractional, so its term is floored: every time the
-    // gate writes (expiresAt, record timestamps, notAfter) is a whole millisecond.
-    last = Math.max(wall(), Math.floor(floor + (monotonic() - floorAt)), last);
-    return last;
+    const reading = Math.floor(wall());
+    if (reading >= highWater) {
+      highWater = reading;
+      behind = 0;
+    } else {
+      // Behind: the gate's time holds at the mark, so time never goes backwards and nothing un-expires.
+      behind = highWater - reading;
+    }
+    return highWater;
   };
   return Object.freeze({
     now,
     observe(ts: number): void {
-      if (Number.isFinite(ts) && ts > now()) {
-        // Rounded up, so the gate's time stays at or above a fractional timestamp read from elsewhere.
-        floor = Math.ceil(ts);
-        floorAt = monotonic();
-        last = floor;
-      }
+      // Rounded up, so the gate's time stays at or above a fractional timestamp read from elsewhere.
+      if (Number.isFinite(ts)) highWater = Math.max(highWater, Math.ceil(ts));
+      // A record from the future puts the system clock behind the new mark.
+      now();
+    },
+    alarm(): ClockStep | undefined {
+      return behind === 0 ? undefined : Object.freeze({ stepMs: behind, active: behind > CLOCK_TOLERANCE_MS });
     },
   });
 }

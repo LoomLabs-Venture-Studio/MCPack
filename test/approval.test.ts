@@ -160,7 +160,7 @@ function fixture(input: FixtureInput = {}) {
   const engine = new MCPackEngine(toolDefinitions, { roles });
   engines.push(engine);
   let t = T0;
-  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const content = testRing();
   const request = testRing();
   const roleMap: Record<string, string> = { 'person-a': 'agent', 'person-b': 'finance', 'person-c': 'lead', 'person-d': 'controller' };
@@ -1371,7 +1371,7 @@ describe('plan holds are cleaned up (review round 1)', () => {
     const roles = snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false });
     const rb = normaliseRulebook(RULEBOOK, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
     let t = T0;
-    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
     const content = testRing();
     const plans = createPlanStore({
       store, contentKey: () => content, rulebook: rb, policyHash: policyHash(rb), isVisible: () => true, toolNames: new Set(NAMES), now: () => t,

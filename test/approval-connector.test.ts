@@ -184,7 +184,7 @@ async function world(input: WorldInput = {}) {
     },
     { name: 'note', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, handler: () => 'noted' },
   ];
-  const memory = createTestMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+  const memory = createTestMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const keys: DeploymentKeysConfig = {
     request: { active: { id: 'req-1', key: randomBytes(32) } },
     requestState: { active: { id: 'rs-1', key: randomBytes(32) } },
