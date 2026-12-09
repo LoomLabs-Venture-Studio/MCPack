@@ -393,6 +393,72 @@ describe('the clock alarm through a connector (D-18-51)', () => {
   });
 });
 
+describe('a journal that can\'t take a decision, through a connector (D9; 19-09)', () => {
+  it('the API\'s 503 journal_unavailable is the client\'s journal_unavailable refusal: the delivery fails so it is retried; the hold stays pending; the retry approves it once', async () => {
+    const key = randomBytes(32);
+    const view = {
+      holdId: 'hold_1', kind: 'call', tool: 'issue_refund', status: 'pending', statementDigest: `sha384:${'a'.repeat(96)}`, plan: null, selfApproval: false,
+    };
+    // A stand-in approver API: the journal can't take a decision until `full` is cleared (19-FORMAT-DRAFT §11.2's answer).
+    let full = true;
+    const decisions: string[] = [];
+    const server: Server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      req.resume();
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'GET') return void res.writeHead(200).end(JSON.stringify(view));
+      decisions.push(req.url!);
+      if (full) return void res.writeHead(503).end('{"error":"journal_unavailable"}');
+      return void res.writeHead(200).end(JSON.stringify({ ok: true, status: 'executing' }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(async () => {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    });
+    const client = createApproverClient({ url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, token: 'approver-token', timeoutMs: 10_000 });
+
+    // The client answers the refusal, not an http_error: for a decision and for a dead-letter action.
+    const request = { decision: 'approve' as const, statementDigest: view.statementDigest as never };
+    expect(await client.decide('hold_1', request)).toEqual({ ok: false, reason: 'journal_unavailable' });
+    expect(await client.act('hold_1', { action: 'mark_done' } as never)).toEqual({ ok: false, reason: 'journal_unavailable' });
+
+    let now = T0;
+    const sign = (events: readonly HoldEvent[]) => {
+      const body = Buffer.from(JSON.stringify({ events, missed: 0 }), 'utf8');
+      const timestamp = Math.floor(now / 1000);
+      return {
+        body,
+        headers: {
+          [HOLD_WEBHOOK_HEADERS.timestamp]: String(timestamp),
+          [HOLD_WEBHOOK_HEADERS.keyId]: 'wh-1',
+          [HOLD_WEBHOOK_HEADERS.signature]: holdWebhookSignature(key, timestamp, body),
+        },
+      };
+    };
+    const shown: string[] = [];
+    const r = runApprovalConnector({
+      connector: { present: async (v) => (shown.push(v.holdId), { decision: 'approve' }) },
+      client,
+      receiver: { keyRing: { active: { id: 'wh-1', key }, retired: [] }, now: () => now },
+    });
+    const created: HoldEvent[] = [{ v: 0, eventId: 'evt_1', type: 'hold.created', holdId: 'hold_1', kind: 'call', status: 'pending', approverRole: 'finance', seq: 1, at: T0 }];
+
+    // The journal can't take it: the delivery is answered 500, so the sender retries it.
+    expect(await r.receive(sign(created))).toBe(500);
+    // The retry, once the journal can: presented again, approved once.
+    full = false;
+    now += 1_000;
+    expect(await r.receive(sign(created))).toBe(204);
+    expect(shown).toEqual(['hold_1', 'hold_1']);
+    expect(decisions.filter((url) => url.endsWith('/decision'))).toHaveLength(3);
+    // Delivered again later: already processed, nothing presented or decided again.
+    now += 1_000;
+    expect(await r.receive(sign(created))).toBe(204);
+    expect(shown).toHaveLength(2);
+    expect(decisions.filter((url) => url.endsWith('/decision'))).toHaveLength(3);
+  });
+});
+
 describe('a forged webhook is ignored (AC-3)', () => {
   it('AC-3: forged, altered, unsigned, replayed and stale deliveries naming a real pending hold are refused (401) and change nothing; the genuine one still works', async () => {
     const w = await world();
