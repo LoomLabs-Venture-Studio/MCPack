@@ -36,6 +36,7 @@ import {
   checkpointStoreWentBack,
   compareJournalFile,
   createCheckpointer,
+  divergenceDescription,
   emptyCheckpointStore,
   enableCheckpointsMismatch,
   evidenceBehindCheckpointStore,
@@ -545,6 +546,31 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     expect(store.held[2]).toMatchObject({ evidenceSeq: last.evidenceSeq, head: last.hash, evidenceHead: last.hash, policyHash: last.policyHash, setting: SETTING, prev: checkpointDigest(store.held[1]!) });
   });
 
+  it('served: the store moving on while the gate serves is compared with the journal file, adopted, and the shutdown checkpoint extends it', async () => {
+    const d = await deployment();
+    const store = memoryCheckpointStore();
+    const started = await d.start({ evidence: { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } });
+    await ping(started);
+    const first = await drained(started);
+    await vi.waitFor(() => expect(store.held.map((c) => c.seq)).toEqual([1, first.seq]), { timeout: 30_000, interval: 10 });
+    await ping(started);
+    await ping(started);
+    const last = await drained(started);
+    // Another writer anchors a record of this journal between the two before the shutdown checkpoint is judged.
+    const between = (await journalEvidence(started)).find((r) => r.seq > first.seq && r.seq < last.seq)!;
+    let moved: Checkpoint | undefined;
+    store.beforeAppend = () => {
+      if (moved !== undefined) return;
+      const top = store.held[store.held.length - 1]!;
+      moved = { ...top, seq: between.seq, head: between.hash, evidenceSeq: between.evidenceSeq, evidenceHead: between.hash, policyHash: between.policyHash, ts: 1, prev: checkpointDigest(top) };
+      store.held.push(moved);
+    };
+    await stop(started);
+    expect(store.held.map((c) => c.seq)).toEqual([1, first.seq, between.seq, last.seq]);
+    expect(store.held[3]!.prev).toBe(checkpointDigest(moved!));
+    expect(store.log.filter((l) => l === 'latest')).toHaveLength(2);
+  });
+
   /** A clock and timers the test moves by hand. */
   function manualTime() {
     let t = 0;
@@ -926,6 +952,7 @@ describe('checkpoints: validation, the store read, the matcher and the file form
     const m2 = new CheckpointMatcher([{ ...good, seq: 10 }, { ...good, seq: 51, head: hashOf(snap[1]!) as Checkpoint['head'], evidenceSeq: 15 }]);
     for (const x of snap) m2.observe(x);
     expect(m2.divergenceOf(0)).toMatchObject({ kind: 'before_journal', found: 50, message: checkpointBeforeJournal(50, { ...good, seq: 10 }) });
+    expect(divergenceDescription(m2.divergenceOf(0)!)).toBe("the checkpoint's seq 10 is before the journal's first record (seq 50)");
     expect(m2.divergenceOf(1)).toBeNull();
   });
 
