@@ -28,7 +28,7 @@ import type { JournalRecord } from '../src/journal/format.js';
 import { openJournalLocks, probeChildEnv, probeExclusiveInChild } from '../src/journal/locks.js';
 import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
 import { inspectJournal, recover } from '../src/journal/recover.js';
-import { createWriteLock, inProcessWriteLock, waitForLock, yieldHandoff } from '../src/journal/wait.js';
+import { busyTriesForTests, createWriteLock, inProcessWriteLock, waitForLock, yieldHandoff } from '../src/journal/wait.js';
 import type { WriteLock } from '../src/journal/wait.js';
 import { JournalWriter } from '../src/journal/writer.js';
 import type { WriterEntry } from '../src/journal/writer.js';
@@ -77,6 +77,11 @@ async function tempRoot(prefix: string): Promise<string> {
 
 async function journalDir(): Promise<string> {
   return prepareJournalDir(join(await tempRoot('mcpack-cu-'), 'journal-dir'), { fileOps: createFileOps() });
+}
+
+/** Resolves once the I-worker's acquisition in progress met a busy lock: it tried while another process held it. */
+async function triedWhileHeld(lock: WriteLock): Promise<void> {
+  while ((busyTriesForTests(lock) ?? 0) < 1) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 const ticks = async (n = 5): Promise<void> => {
@@ -738,6 +743,8 @@ describe('waiting for locks', () => {
     await lock.close();
     expect(await lock.acquire()).toBe(false);
     expect(lock.strategy).toBe('in-process');
+    // The I-worker's test seam answers only for an I-worker lock.
+    expect(busyTriesForTests(lock)).toBeUndefined();
   });
 
   it("I-worker (D-19-45): the write lock's one connection lives in the worker; the lock module refuses any other opener (RT-17 rule 1)", async () => {
@@ -805,11 +812,13 @@ describe('waiting for locks', () => {
     expect(await lock.acquire({ timeoutMs: 30 })).toBe(false);
     const controller = new AbortController();
     const aborted = lock.acquire({ signal: controller.signal });
-    setTimeout(() => controller.abort(), 20);
+    await triedWhileHeld(lock);
+    controller.abort();
     expect(await aborted).toBe(false);
     // Abandoned, the worker stops trying: once the other process lets go, this one holds nothing.
     const waiting = lock.acquire();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // The worker tried while the other process held the lock (the test seam), so the acquisition is contended.
+    await triedWhileHeld(lock);
     await other.release();
     expect(await waiting).toBe(true);
     expect(lock.contended).toBe(true);
@@ -818,7 +827,7 @@ describe('waiting for locks', () => {
     // Close while an acquisition waits: it answers false, and the worker leaves no lock.
     const again = await holdInChild(file);
     const pending = lock.acquire();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await triedWhileHeld(lock);
     await lock.close();
     expect(await pending).toBe(false);
     await again.release();
