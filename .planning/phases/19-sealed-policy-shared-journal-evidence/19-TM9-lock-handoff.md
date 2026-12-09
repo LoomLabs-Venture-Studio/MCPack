@@ -251,6 +251,72 @@ For (ii):
 
 The pre-registration commit is named at the top of Results.
 
+## Amendment 1: v2 decision rule (board option A, 2026-12-09)
+
+**Registered:** 2026-12-09, after the v1 registration (commit c233345) and before any judged run.
+**Board decision:** the board chose option A on 2026-12-09. v1 stays exactly as written above, and its result is reported for every judged run; the decision is made with this v2 rule.
+**Change rule:** under v1's change rule, v2 is a new registration. It changes no word of v1.
+
+### A1.1 Why v1 can't decide
+
+- **What v1 measures.** v1's WA quantity is the whole lock wait, from flush-ready to acquisition (§6), against half of fsync_p99.
+- **Why that fails every strategy.** With two saturated copies, a copy's next batch is ready microseconds after its own release, just as the other copy begins its hold (catch-up, write, `fsync`). So every flush waits about one whole hold, whatever the wait strategy. Even a perfect blocking lock fails v1's WA, so v1 always ends in "board (Q10)".
+- **That wait is already budgeted.** ADR-002 §3: "The budget's 2 × fsync_p99 already allows one such wait".
+- **The ADR's line is about what the wait adds.** ADR-001 §4.7 item 11 puts the half-fsync line on what the wait adds on top of that hold: "the sleep can add most of an fsync on top … If the wait adds more than half of fsync_p99 at p99". 19-RESEARCH §4.2 and §4.5, and v1, measured the whole wait instead.
+
+### A1.2 Disclosure: v2 was written after two quick runs
+
+v2 was written after two unofficial quick runs, on the board machine on 2026-12-09, while other worktrees were active. They used `--quick`: one repetition, short runs, never judged.
+
+Here is what they showed for WA (two copies × 16, L1). Each cell gives run 1 and run 2, in ms. "Handoff" there followed v1 §6: from the latest release by another copy.
+
+| Variant | Lock wait p99 | Hold p99 | Handoff p99 | v1 line (F / 2) |
+|---|---|---|---|---|
+| I-bell | 7.24 and 6.24 | 7.77 and 6.76 | 0.21 and 0.48 | 3.85 and 4.22 |
+| I-worker | 7.50 and 7.32 | 7.88 and 7.87 | 0.40 and 0.38 | 3.85 and 4.22 |
+| I-poll | 94 and 55 | 7.14 and 7.29 | 0.94 and 0.78, with p99 overtakes of 15 and 12 | 3.85 and 4.22 |
+| I-spin | 73 and 51 | 7.98 and 8.48 | 6.42 and 1.30, with p99 overtakes of 12 and 9 | 3.85 and 4.22 |
+
+In short: a handoff of 0.2–0.5 ms for I-bell and I-worker, a v1 line of about 4 ms, and a total wait of about 7 ms. The same quick runs also covered WB and the reported cells.
+
+### A1.3 The v2 measure: handoff delay
+
+- **Which flushes count.** A flush of copy X qualifies when X was waiting while another copy released the lock: at least one release by another copy falls after X's flush became ready and before X acquired.
+- **The delay.** X's acquisition, stamped as in §6 (when X's writer resumes holding the lock), minus the first such release. The release is the holder's `releasing` stamp, taken just before it unlocks. Both stamps come from the machine's one monotonic clock (§6).
+- **What it excludes.** The hold X found in progress (the holder's flush and `fsync`), which ADR-002's budget covers.
+- **What it includes.** Everything after the holder's release: the strategy's reaction time and, when another copy overtakes X, that copy's whole hold. So starvation lengthens the delay.
+- **Flushes that don't qualify.** A flush that found the lock free, or saw no other copy release while it waited, has no handoff delay.
+- **Per run:** the p99 (floor-index, §8) of the handoff delays.
+  - WA pools both copies' counted flushes, as v1's WA does.
+  - WB uses copy B's counted flushes (the lightly loaded copy), as v1's WB does.
+  - A run in which no counted flush qualifies scores 0, because nothing was added. The count is reported.
+
+### A1.4 Pass line and statistics
+
+- **Same as v1.** The sessions, runs, workloads (WA and WB at L1), 15 repetitions, F (§7) and statistics (§8) are all v1's.
+- **WA-v2 and WB-v2,** for each variant of (i) and each platform: PASS if all 15 runs are complete and the Hodges–Lehmann 95% interval's upper bound of the per-run p99 handoff delay is at most **F / 2**, half of fsync_p99.
+- **Passing a platform.** A variant passes v2 on a platform when it passes both WA-v2 and WB-v2 there.
+- **v1's other WB conditions** (added p99, overtakes, longest call) are reported with v1's result. They are not part of v2.
+
+### A1.5 The decision under v2
+
+- **Row 1.** Selection and tie-break are v1's (§9): (i) with the first variant in the simplicity order (I-poll, I-spin, I-bell, I-worker) that passes v2 on both required platforms (linux-ci, board-machine). The Decision line reads `(i) with <variant>`.
+- **If no variant passes:** D-19-40 / Q10 applies as written.
+  - **Option 1, pre-authorized.** The board pre-authorized option 1 (accept a measured absolute line) when the handoff p99 is under 1 ms. It applies if a variant's upper bound of the per-run p99 handoff delay is under 1 ms on WA and on WB, on both required platforms, with all runs complete. Then the first such variant in the simplicity order is taken under option 1. The Decision line reads `board (Q10)`, with the pre-authorized decision recorded under it.
+  - **Otherwise:** the line reads `board (Q10)`, and the decision stops for the board.
+- **macOS** is run once and reported, as in v1.
+
+### A1.6 Reporting
+
+- **Both rules, every session.** Every judged session reports v1's rows (§13) and v2's rows, and v1's decision next to v2's.
+- **v2 row format:** `| WA-v2 | <platform> | <variant> | <upper bound of p99 handoff delay, ms> | <F / 2, ms> | PASS or FAIL |`, and the same with `WB-v2`.
+- **The harness change.** The change that computes v2 (`rule.ts`, `run.ts`) lands after this amendment and before any judged run. It changes no waiting behaviour, workload or v1 statistic.
+
+### A1.7 The CI sessions
+
+- **A temporary push trigger.** The CI sessions run on a temporary push trigger, scoped to this plan's branch (CTO, 2026-12-09). The reason: GitHub offers `workflow_dispatch` only for a workflow that is on the default branch.
+- **Removed before the plan closes.** The trigger is removed in a commit before the plan closes, so the workflow is again manual-dispatch only.
+
 ## Results
 
 Empty until the first judged session (19-01 Task 3).
