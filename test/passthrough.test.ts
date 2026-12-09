@@ -179,7 +179,7 @@ async function callUpstream(received: unknown): Promise<void> {
   await response.text();
 }
 
-function buildApp(config: MCPackConfig): MCPackServer {
+function buildApp(config: MCPackConfig): Promise<MCPackServer> {
   return createMCPackServer({
     name: 'passthrough-build',
     version: '1.0.0',
@@ -223,7 +223,7 @@ function wrappedServer(): McpServer {
 }
 
 async function makeApp(mode: Mode, config: MCPackConfig): Promise<MCPackServer> {
-  const app = mode === 'build' ? buildApp(config) : await mcpack(wrappedServer(), config);
+  const app = mode === 'build' ? await buildApp(config) : await mcpack(wrappedServer(), config);
   destroys.push(() => app.handle.destroy());
   return app;
 }

@@ -46,10 +46,28 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 ## Current Sprint (CTO Updates This Section)
 
-### Sprint 2: Phase 18 (Gate pipeline and declared plans) — NOT STARTED, needs planning
+### Sprint 2: Phase 18 (Gate pipeline and declared plans) — DONE (merged 2026-12-09, PR #3)
 **Priority:** P0
 **Goal (ROADMAP.md):** Every `tools/call` goes through one deterministic decision pipeline; tools that need a plan run only inside an approved one; calls above the caps are held for a person and, once approved, run by the gate itself, at most once.
-**Plan:** none yet — run phase planning against `.planning/ROADMAP.md` Phase 18 success criteria.
+**Plan:** `.planning/phases/18-gate-pipeline-and-declared-plans/` (18-CONTEXT.md decisions D-18-01 to D-18-49; plans 18-01 to 18-22; rulebook draft 18-RULEBOOK-DRAFT.md). Branch `feat/18-gate-pipeline`, draft PR #3 (not for merge until 18-21 and the board).
+**Status (2026-12-08):**
+- [x] Plans 18-01 to 18-10 and 18-19 merged into the phase branch (pipeline, rulebook, keys, state store, plans, quotas, holds, latency harness and CI job).
+- [x] Independent two-reviewer audit; review round 1 fixes R1-A and R1-B merged (18-R1-review-fixes.md).
+- [x] R1-C: held-back R1-A changes and the follow-ups both batches reported (merged 2026-12-08).
+- [x] Performance plan P1 merged 2026-12-08 (fixes the quota.contention refusals; 18-P1-SUMMARY.md).
+- [x] Full board-method latency re-run after P1 (2026-12-08): passes the board's limits of the same day (ADR-002 decision 6: no plan 1 / 2 ms, plan 1.5 / 20 ms on the board machine; CI runner ceilings 50 / 150 ms).
+- [x] Harness and CI apply those limits (both variants blocking; CI ceilings), merged 2026-12-08.
+- [x] 18-11 run on approval (rule AR, ApprovalQueue, CallerStatusCheck, sealed results; D-18-42, D-18-49) merged 2026-12-08 after one review round (plan-hold cleanup).
+- [x] 18-14 hold events (scoped outbox delivery, signed webhooks, `verifyHoldWebhook`) merged 2026-12-08.
+- [x] 18-12 dead letters (settle done / not done, re-dispatch, dedicated override role, ProofVerifier) merged 2026-12-08 after one review round.
+- [x] 18-13 approver API (own listener: Unix socket default, loopback opt-in; v0 routes and statuses; HoldView; `handle.approvals`; callerStatus, proofVerifiers, developerApprover config) merged 2026-12-08 after one review round.
+- [x] 18-15 approval connector (`ApprovalConnector`, `createApproverClient`, `runApprovalConnector`, reference webhook connector, `docs/approvals.md`) and hold-event delivery in served deployments (`config.holdEvents`) merged 2026-12-08.
+- [x] 18-17 opt-in MRTR hold prompt (`holdPrompt`), requestState on the gate clock with the hold's lifetime, and the CI guard against raw invisible characters, merged 2026-12-08 after one review round.
+- [x] 18-16 (`mcpack-approve`): merged 2026-12-08 (verified or static token; review round 1 added verified-token support per ADR-004 decision 10).
+- [x] 18-18 (stdio upstream proxy, `createMCPackProxy`): merged 2026-12-08 after one review round (own stdio transport so the upstream gets exactly PATH plus listed names, D-18-30).
+- [x] 18-20 real-client run, 2026-12-09: RC-1 (Claude Code), RC-2 (Claude Desktop, `--private-socket`) and RC-3 (Claude Code, MRTR, one Accept) PASS; RC-4 WAIVED (D-18-50). Findings: fractional-ms gate clock (fixed 2026-12-09), gate clock drift on WSL2 (D-18-51: system clock + high-water mark + 5 s backward-step alarm, merged 2026-12-09), MRTR hides holds from the model (board, later), Desktop runs two server instances (Phase 19).
+- [x] 18-21 close-out, 2026-12-09: judged latency PASS on all four limits (plan 1.241 / 15.372 ms, no plan 0.730 / 0.713 ms), release guard, upgrade notes and docs, phase-gate record; D-18-52 (store guard covers a risk engine). Board approved items 3–7 and the merge; PR #3 merged to `main`.
+- [ ] Next: Phase 19 (sealed policy, shared journal and evidence). Planning draft on `plan/19-planning` (research, draft context with 10 board questions, 18-plan outline); CTO review, then board questions.
 **Carried forward:**
 - 17-20 finding: clients may skip `tools/list` (cached tool lists); nothing may depend on it being called.
 - 17-20 finding: MRTR approvals are invisible to the model; MCPack's audit log, not the transcript, is the record of approvals.

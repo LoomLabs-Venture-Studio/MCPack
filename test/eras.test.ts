@@ -69,7 +69,7 @@ const ROLES: MCPackConfig['roles'] = {
 const OWN: Readonly<Record<'alpha' | 'beta', readonly string[]>> = { alpha: ['a1', 'a2'], beta: ['b1'] };
 const FOREIGN: Readonly<Record<'alpha' | 'beta', readonly string[]>> = { alpha: ['b1'], beta: ['a1', 'a2'] };
 
-const SURFACE = ['search_tools', 'call_tool'];
+const SURFACE = ['search_tools', 'declare_intent', 'call_tool'];
 const QUERY = { query: 'widget report ledger', limit: 10 };
 
 function staticPrincipal(subject: string, role: string): StaticPrincipalConfig {
@@ -114,7 +114,7 @@ function makeMcpServer(): McpServer {
 async function makeApp(mode: Mode, config: MCPackConfig): Promise<MCPackServer> {
   const app =
     mode === 'build'
-      ? createMCPackServer({
+      ? await createMCPackServer({
           name: 'eras-build',
           version: '1.0.0',
           tools: TOOLS.map(({ name, description }) => ({
@@ -406,7 +406,7 @@ describe('IE-2: identity comes from the token or the static principal, never fro
   let whoamiStdio: MCPackServer;
 
   beforeAll(async () => {
-    const app = createMCPackServer({
+    const app = await createMCPackServer({
       name: 'eras-whoami',
       version: '1.0.0',
       tools: [WHOAMI_TOOL],
@@ -416,7 +416,7 @@ describe('IE-2: identity comes from the token or the static principal, never fro
     });
     destroys.push(() => app.handle.destroy());
     whoamiUrl = await listen(app);
-    whoamiStdio = createMCPackServer({
+    whoamiStdio = await createMCPackServer({
       name: 'eras-whoami-stdio',
       version: '1.0.0',
       tools: [WHOAMI_TOOL],

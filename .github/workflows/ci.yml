@@ -40,6 +40,12 @@ jobs:
       - name: Check docs/docs.md matches README.md
         run: cmp README.md docs/docs.md
 
+      # Trojan Source guard: no raw BiDi control, zero-width or format
+      # character, or BOM, in tracked src/, test/, examples/, docs/, scripts/
+      # and packages/*/{src,test}. Write them as \u escapes. Node only.
+      - name: Check sources for raw invisible characters
+        run: npm run check:invisible
+
       - name: Install
         run: npm ci
 
@@ -55,6 +61,11 @@ jobs:
 
       - name: Tests with coverage (fails below 99% statements, see vitest.config.ts)
         run: npm run test:coverage
+
+      # SC6 (18-19): @llvs/mcpack ships with zero runtime dependencies; the SDK
+      # 2.x packages are peers. Exits with the number of runtime dependencies.
+      - name: zero-runtime-deps
+        run: node -e "process.exit(Object.keys(require('./package.json').dependencies||{}).length)"
 
       # Blocking: the dependencies that ship to users. @llvs/mcpack has no
       # runtime dependencies. The SDK 2.x packages are peers the host installs;
@@ -81,6 +92,70 @@ jobs:
       - name: Audit full tree incl. SDK peers (non-blocking on high)
         continue-on-error: true
         run: npm audit --audit-level=high
+
+  # PH-2's timing class (ADR-003 §1 rule (b), D-18-10), outside the coverage
+  # suite: 3 repeats of 1,000 calls per class (garbage, compacted, foreign)
+  # with an A/A control. Fails on a leak (exit 1) and on an invalid run whose
+  # A/A control tripped (exit 2): rerun it, never loosen the rule. The text
+  # and shape half of PH-2 stays in the blocking test suite. Pinned image so
+  # runs compare like with like.
+  ph2-timing:
+    name: ph2-timing (PH-2 timing class, Node 22)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: PH-2 timing (fails on a leak)
+        run: npx tsx test/harness/ph2-timing.ts
+
+      # The self-test: an injected 200 µs on the foreign path must be found.
+      - name: PH-2 timing self-test (must report a leak)
+        run: |
+          set +e
+          npx tsx test/harness/ph2-timing.ts --quick --inject-delay-us 200
+          code=$?
+          if [ "$code" -ne 1 ]; then echo "expected LEAK (exit 1), got exit $code"; exit 1; fi
+
+  # Latency of the non-durable path (18-19, D-18-10), blocking. The board's
+  # method (17-LT-latency.md): every run its own process; B1′ (bare SDK 2.x),
+  # G0′ (MCPack, ungated W1) and Gp′ (MCPack, a plan-gated call: plan lookup,
+  # rule engine and an in-memory reservation) at L1, N = 1 and 32, on protocol
+  # 2026-07-28; 15 paired repetitions with alternating order; Hodges–Lehmann
+  # estimate with an exact Wilcoxon 95% CI. Runs the harness's `ci` limits
+  # profile (ADR-002 decision 6, board 2026-12-08; D-18-48): fails when the
+  # CI's upper bound exceeds a ceiling, 150 ms for Gp′ − B1′ or 50 ms for
+  # G0′ − B1′, at N=1 or N=32; both block. The runners measure 1.5 to 5 times
+  # the board machine, so the judged limits (`board`, the default: G0′ 1 ms
+  # at N=1 and 2 ms at N=32, Gp′ 1.5 / 20 ms) are run on the board's machine
+  # at each phase close and release. A ceiling is never loosened without a
+  # board decision. Pinned image so runs compare like with like. The
+  # self-test (a 3 ms stub must fail under `board`) is LC-3 in the core job's
+  # test suite.
+  latency:
+    name: latency (gated, board method, Node 22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Latency, gated and ungated (fails past the CI ceilings, 150 ms with a plan, 50 ms without)
+        run: npx tsx test/harness/latency-v2.ts --gated --reps 15 --limits ci
 
   # MCPack's own SDK: the 2.x packages it declares as peers, at the declared
   # floor (server 2.4.0, client 2.4.0, node 2.1.2) and at the latest 2.x.

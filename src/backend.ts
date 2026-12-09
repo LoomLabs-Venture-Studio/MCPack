@@ -10,13 +10,32 @@ import type { MCPackHandlerContext, ToolDefinition } from './types.js';
 
 /**
  * What a tool handler receives besides its arguments: the public
- * {@link MCPackHandlerContext}. Exactly these four keys: no token, no
+ * {@link MCPackHandlerContext}. Four keys, plus `idempotencyKey` on an
+ * operation MCPack named, and the run's fields on a held call run on approval
+ * (`trigger`, `holdId`, `executionId`, `attempt`, `decisionId`): no token, no
  * `AuthInfo`, no transport session ID and no request `_meta` (D-17-19,
  * threat TM-02). The gate builds and freezes it.
  *
  * @since v2.0 (Phase 17)
  */
 export type GateHandlerContext = MCPackHandlerContext;
+
+/**
+ * The `_meta` key under which wrap mode sends an operation's idempotency key
+ * to the wrapped server (ADR-003 §5.4). Only MCPack sets it: the gate never
+ * forwards the caller's `_meta` (RA-11).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const IDEMPOTENCY_META_KEY = 'mcpack/idempotency-key';
+
+/**
+ * The `_meta` key under which wrap mode sends a held call's execution ID on a
+ * run on approval (ADR-003 §5.4). Only MCPack sets it (RA-11).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const EXECUTION_META_KEY = 'mcpack/execution-id';
 
 /**
  * Where the gate sends a call it has allowed. Build mode dispatches to the
@@ -71,7 +90,7 @@ function keyLabel(base: string, key: string): string {
  * `MCPack: <label> could not be read.`, never the raw error (QA W8-L5); the
  * raw error is kept as the `cause`.
  */
-function readOnce(source: object, key: PropertyKey, label: string): unknown {
+export function readOnce(source: object, key: PropertyKey, label: string): unknown {
   try {
     return (source as Record<PropertyKey, unknown>)[key];
   } catch (error: unknown) {
@@ -80,7 +99,7 @@ function readOnce(source: object, key: PropertyKey, label: string): unknown {
 }
 
 /** The own enumerable string keys of `source`; a Proxy trap that throws becomes `MCPack: <label> could not be read.` */
-function ownKeysOnce(source: object, label: string): string[] {
+export function ownKeysOnce(source: object, label: string): string[] {
   try {
     return Object.keys(source);
   } catch (error: unknown) {
@@ -409,78 +428,116 @@ async function listAllTools(inner: Client): Promise<ToolDefinition[]> {
 }
 
 /**
- * The wrap-mode backend: an in-process proxy to the user's server (D-17-06).
+ * What a client-side backend gives `assemble`: the backend, the frozen tool
+ * snapshot, and the server's name and version (wrap and proxy mode).
  *
- * 1. Load `@modelcontextprotocol/client` (an optional peer) with a dynamic
- *    import; if it is missing, throw {@link WRAP_PEER_MISSING}.
- * 2. Connect `server` to one end of an in-memory transport pair and an
- *    inner SDK client to the other.
- * 3. Read the tools page by page and freeze them as the startup snapshot.
- *    `fallbackTools` stand in when page 1 fails or lists nothing (v1.1.1);
- *    with neither, throw "no tools found". `notifications/tools/list_changed`
- *    is ignored: the snapshot never changes, and the gate refuses any name
- *    outside it (D-17-36).
- * 4. Forward an allowed call as `callTool({ name, arguments })` with a
- *    structured clone of the arguments and nothing else: no `_meta`, no auth
- *    info, no token (D-17-19). The inner client carries no authorization.
- *    The request carries the gate's abort signal, so a caller's cancellation
- *    reaches the wrapped handler, and {@link WRAP_CALL_TIMEOUT_MS}, so
- *    MCPack adds no timeout of its own (QA W7-M1).
- *    A valid result is returned unchanged (`isError` and `structuredContent`
- *    included). An invalid one, whether the wrapped server's SDK refused it
- *    or the client returned it, becomes the fixed invalid-result failure (QA
- *    O1); any other rejection becomes `Tool "<name>" failed: <message>`.
- *
- * Any failure during setup closes the inner client, which disconnects the
- * user's server again.
- *
- * @since v2.0 (Phase 17)
+ * @since v2.0 (Phase 18)
  */
-export async function createWrapBackend(
-  server: WrappableServer,
-  opts: { fallbackTools?: readonly ToolDefinition[]; importClient?: () => Promise<unknown> } = {},
-): Promise<{
+export interface ClientBackend {
   backend: ToolBackend;
   toolDefinitions: readonly ToolDefinition[];
   serverInfo: { name: string; version: string };
-}> {
-  const importClient = opts.importClient ?? ((): Promise<unknown> => import('@modelcontextprotocol/client'));
+}
+
+/**
+ * Load `@modelcontextprotocol/client` (an optional peer) with a dynamic
+ * import and return its `Client` class; if the package is missing or has no
+ * `Client`, throw `missing` (wrap and proxy mode each name themselves).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export async function loadClientClass(importClient: (() => Promise<unknown>) | undefined, missing: string): Promise<typeof Client> {
+  const load = importClient ?? ((): Promise<unknown> => import('@modelcontextprotocol/client'));
   let loaded: unknown;
   try {
-    loaded = await importClient();
+    loaded = await load();
   } catch {
-    throw new Error(WRAP_PEER_MISSING);
+    throw new Error(missing);
   }
   const ClientClass = (loaded as { Client?: unknown } | null | undefined)?.Client;
-  if (typeof ClientClass !== 'function') throw new Error(WRAP_PEER_MISSING);
+  if (typeof ClientClass !== 'function') throw new Error(missing);
+  return ClientClass as typeof Client;
+}
 
-  const [toUser, toGate] = InMemoryTransport.createLinkedPair();
-  await server.connect(toUser);
-  const inner = new (ClientClass as typeof Client)({ ...WRAP_CLIENT_INFO });
+/**
+ * The client half that wrap mode and proxy mode (18-18) share: connect
+ * `inner` over `transport`, snapshot the server's tools and forward allowed
+ * calls through it.
+ *
+ * 1. Connect. A rejection goes through `opts.connectError` when given (proxy
+ *    mode names its upstream), else it is thrown as is.
+ * 2. Read the tools page by page and freeze them as the startup snapshot.
+ *    `fallbackTools` stand in when page 1 fails or lists nothing (v1.1.1);
+ *    with neither, throw `opts.noTools`. `notifications/tools/list_changed`
+ *    is ignored: the snapshot never changes, and the gate refuses any name
+ *    outside it (D-17-36).
+ * 3. The server's name and version, else `opts.defaultServerInfo`.
+ * 4. Forward an allowed call as `callTool({ name, arguments })` with a
+ *    structured clone of the arguments and nothing of the caller: no caller
+ *    `_meta`, no auth info, no token (D-17-19). The inner client carries no
+ *    authorization. The only `_meta` keys it may carry are MCPack's own: the
+ *    context's `idempotencyKey`, on an operation MCPack named, as
+ *    {@link IDEMPOTENCY_META_KEY}, and on a run on approval its
+ *    `executionId` as {@link EXECUTION_META_KEY} (ADR-003 §5.4); any other
+ *    call has no `_meta`.
+ *    The request carries the gate's abort signal, so a caller's cancellation
+ *    reaches the server's handler, and {@link WRAP_CALL_TIMEOUT_MS}, so
+ *    MCPack adds no timeout of its own (QA W7-M1).
+ *    A valid result is returned unchanged (`isError` and `structuredContent`
+ *    included). An invalid one, whether the server's SDK refused it or the
+ *    client returned it, becomes the fixed invalid-result failure (QA O1);
+ *    any other rejection becomes `Tool "<name>" failed: <message>`.
+ *
+ * Any failure during setup closes `inner` (and so its transport). The
+ * backend's `close` closes `inner`.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export async function connectClientBackend(
+  inner: Client,
+  transport: Transport,
+  opts: {
+    readonly fallbackTools?: readonly ToolDefinition[] | undefined;
+    readonly noTools: string;
+    readonly defaultServerInfo: { readonly name: string; readonly version: string };
+    readonly connectError?: (error: unknown) => Error;
+  },
+): Promise<ClientBackend> {
   try {
-    await inner.connect(toGate);
+    try {
+      await inner.connect(transport);
+    } catch (error: unknown) {
+      throw opts.connectError === undefined ? error : opts.connectError(error);
+    }
     // The snapshot never changes; a list_changed notification does nothing.
     inner.setNotificationHandler('notifications/tools/list_changed', () => undefined);
 
     const listed = await listAllTools(inner);
     const tools = listed.length > 0 ? listed : [...(opts.fallbackTools ?? [])];
-    if (tools.length === 0) {
-      throw new Error('MCPack: no tools found on server. Ensure tools are registered before calling mcpack()');
-    }
+    if (tools.length === 0) throw new Error(opts.noTools);
     const toolDefinitions = Object.freeze(tools.map(frozenCopy));
 
     const version = inner.getServerVersion();
     const serverInfo =
       typeof version?.name === 'string' && typeof version.version === 'string' && version.name !== '' && version.version !== ''
         ? { name: version.name, version: version.version }
-        : { name: 'mcpack-wrap', version: '0.0.0' };
+        : { name: opts.defaultServerInfo.name, version: opts.defaultServerInfo.version };
 
     const backend: ToolBackend = {
       async call(name, args, ctx) {
         let result: unknown;
+        const key = ctx.idempotencyKey;
+        const execution = ctx.executionId;
+        const meta: Record<string, string> = {};
+        if (typeof key === 'string') meta[IDEMPOTENCY_META_KEY] = key;
+        if (typeof execution === 'string') meta[EXECUTION_META_KEY] = execution;
         try {
           result = await inner.callTool(
-            { name, arguments: structuredClone(args) },
+            {
+              name,
+              arguments: structuredClone(args),
+              ...(Object.keys(meta).length === 0 ? {} : { _meta: meta }),
+            },
             { signal: ctx.signal, timeout: WRAP_CALL_TIMEOUT_MS },
           );
         } catch (error: unknown) {
@@ -495,4 +552,40 @@ export async function createWrapBackend(
     await inner.close().catch(() => undefined);
     throw error;
   }
+}
+
+/** Wrap mode's refusal when the wrapped server lists no tools and there is no fallback (v1.1.1 text). */
+const WRAP_NO_TOOLS = 'MCPack: no tools found on server. Ensure tools are registered before calling mcpack()';
+
+/**
+ * The wrap-mode backend: an in-process proxy to the user's server (D-17-06).
+ *
+ * 1. Load `@modelcontextprotocol/client` (an optional peer) with a dynamic
+ *    import; if it is missing, throw {@link WRAP_PEER_MISSING}.
+ * 2. Connect `server` to one end of an in-memory transport pair and an
+ *    inner SDK client to the other.
+ * 3. The rest is {@link connectClientBackend}, shared with proxy mode: the
+ *    paged tools snapshot (`fallbackTools` stand in when page 1 fails or
+ *    lists nothing; with neither, throw "no tools found"), the server's name
+ *    and version (default `mcpack-wrap` `0.0.0`), and forwarding with only
+ *    MCPack's own `_meta`, no timeout of MCPack's own and checked results.
+ *
+ * Any failure during setup closes the inner client, which disconnects the
+ * user's server again.
+ *
+ * @since v2.0 (Phase 17)
+ */
+export async function createWrapBackend(
+  server: WrappableServer,
+  opts: { fallbackTools?: readonly ToolDefinition[]; importClient?: () => Promise<unknown> } = {},
+): Promise<ClientBackend> {
+  const ClientClass = await loadClientClass(opts.importClient, WRAP_PEER_MISSING);
+  const [toUser, toGate] = InMemoryTransport.createLinkedPair();
+  await server.connect(toUser);
+  const inner = new ClientClass({ ...WRAP_CLIENT_INFO });
+  return connectClientBackend(inner, toGate, {
+    fallbackTools: opts.fallbackTools,
+    noTools: WRAP_NO_TOOLS,
+    defaultServerInfo: WRAP_CLIENT_INFO,
+  });
 }

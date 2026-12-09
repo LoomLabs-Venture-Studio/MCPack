@@ -11,6 +11,9 @@
       "import": "./dist/index.js"
     }
   },
+  "bin": {
+    "mcpack-approve": "dist/bin/mcpack-approve.js"
+  },
   "files": [
     "dist",
     "LICENSE",
@@ -19,10 +22,14 @@
   "engines": {
     "node": ">=22.13.0"
   },
+  "mcpack": {
+    "enforceReady": false
+  },
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "typecheck:test": "tsc -p tsconfig.test.json",
+    "check:invisible": "node scripts/check-invisible-chars.mjs",
     "test": "vitest run --reporter=verbose",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
@@ -31,7 +38,7 @@
     "perf-bench": "npx tsx test/harness/perf-bench.ts",
     "latency": "npx tsx test/harness/latency-v2.ts",
     "latency:wrap": "npx tsx test/harness/latency-v2.ts --wrap",
-    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+    "prepublishOnly": "node scripts/release-guard.mjs && npm run typecheck && npm run build && npm test"
   },
   "peerDependencies": {
     "@modelcontextprotocol/client": "^2.4.0",

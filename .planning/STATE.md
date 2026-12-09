@@ -2,16 +2,16 @@
 gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
-status: phase-complete
-stopped_at: Phase 17 complete; PR #1 merged to main (dfae37b); Phase 18 not yet planned
-last_updated: "2026-12-08T00:30:00.000Z"
-last_activity: 2026-12-07 -- 17-20 and 17-22 done; Phase 17 merged to main
+status: verifying
+stopped_at: Phase 18 complete and merged to main (PR #3, board-approved 2026-12-09); Phase 19 planning draft on plan/19-planning awaiting CTO review and board questions
+last_updated: "2026-12-09T08:00:00.000Z"
+last_activity: 2026-12-09 -- Phase 18 approved by the board; PR #3 merged to main
 progress:
   total_phases: 7
-  completed_phases: 1
-  total_plans: 23
-  completed_plans: 23
-  percent: 14
+  completed_phases: 3
+  total_plans: 45
+  completed_plans: 44
+  percent: 29
 ---
 
 # Project State
@@ -21,17 +21,26 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-05)
 
 **Core value:** Every tool call an agent makes through MCPack is decided against who is calling, what the agent declared it would do, and a sealed rulebook, and every decision can be proven afterwards.
-**Current focus:** Phase 17 — SDK 2.x port and identity foundation
+**Current focus:** Phase 18 close-out (board merge of PR #3), then Phase 19 — Sealed policy, shared journal and evidence
 
 ## Current Position
 
-Phase: 17 of 16–22 (SDK 2.x port and identity foundation)
+Phase: 18 of 16–22 (Gate pipeline and declared plans) — **complete, merged to `main` (PR #3, board-approved 2026-12-09)**
+Plan: 21 of 22 complete; 18-21 Task 1 done 2026-12-09 (branch `feature/18-21-close-out`, from `feat/18-gate-pipeline` at 65e0cbd). Task 2 is the CTO's: private-content check, push, draft PR #3 against `main`, CI, the board-visible items (`18-PHASE-GATE.md`), board merge approval.
+Record: `phases/18-gate-pipeline-and-declared-plans/18-PHASE-GATE.md` (success criteria 1–6, all 35 requirement IDs, the ADR-004 change log for Phase 20, the real-client results, the judged latency run, the board-visible items, a CI-run section for the CTO).
+**Next: Phase 19** (sealed policy, shared journal and evidence), not yet planned. Phase 19 sets `package.json`'s `"mcpack": { "enforceReady": true }` with the durable journal, and updates `test/release-guard.test.ts`.
+Note: enforce mode with a rulebook or a risk engine refuses to start outside tests until Phase 19's durable journal (D-18-07, D-18-36, D-18-52); no release from `main` between Phase 18 and Phase 19 can enforce, and the release guard (`scripts/release-guard.mjs`, run first in `prepublishOnly`) refuses to publish while `enforceReady` is false.
+
+Phase 18 (complete, merged to `main` 2026-12-09, PR #3):
+Plans 18-01..18-20 and 18-22 merged into `feat/18-gate-pipeline` (2026-12-07 to 2026-12-09), with review round 1 (R1-A, R1-B, R1-C), performance plan P1, the whole-millisecond clock fix and D-18-51's clock alarm. 18-20 real clients (2026-12-09): RC-1 (Claude Code), RC-2 (Claude Desktop, `--private-socket`), RC-3 (Claude Code, MRTR, one Accept) PASS; RC-4 WAIVED (D-18-50). Decisions D-18-01..51 in `18-CONTEXT.md`.
+
+Phase 17 (complete):
 Plan: 23 of 23 complete. 17-22 (2026-12-07): full local gate green (root 99.9% statements, oidc 100%), CI green on all 8 jobs, record in 17-PHASE-GATE.md. 17-15 PASS under the board's sounder method (run 6, 2026-12-07): N=1 added p99 0.699 ms (95% CI 0.638–0.741; limit 1 ms), N=32 0.416 ms (CI −0.051–0.916; limit 2 ms); wrap mode reported, not judged, 1.177 ms at N=1 (no budget, board). 17-21 complete (2026-12-07): CI on Node 22.13.0/22, SDK 2.x and SDK 1.x clients, the oidc job; CHANGELOG upgrade notes; docs without removed APIs; first CI run on PR #1 passed all 8 jobs. QA waves 8 and 9 closed. 17-20 complete (2026-12-07): FU-01 PASS 2 of 3 (Claude Desktop), FU-02 PASS (Claude Code renewal), FU-03 PASS (MRTR), FU-04 waived. Next: 17-22
 Status: Phase 17 complete and merged to `main` (PR #1, squash `dfae37b`, 2026-12-07; board-approved). The D-17-02 dependency checkpoint passed (board, 2026-12-05)
 QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
 Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
 
-Progress: [█░░░░░░] 1 of 7 phases
+Progress: [███░░░░] 3 of 7 phases (Phase 18 merged 2026-12-09)
 
 ## Performance Metrics
 
@@ -46,7 +55,54 @@ Progress: [█░░░░░░] 1 of 7 phases
 
 **v2.0:** Phase 16 (spike) complete 2026-12-05. Phase 17: plan 17-01 complete 2026-12-06 (3 tasks, 3 files). v1.1.1 baseline on Node 22: 403 tests, 99.82% statement coverage. Wave 2 (17-02, 17-03, 17-04) complete 2026-12-06: 752 tests, 99.88% statement coverage. Wave 3 (17-05, 17-06, 17-08, 17-23) complete 2026-12-06: 1,198 root tests, 99.93% statement coverage (only `src/wrap.ts:41` uncovered); `packages/mcpack-oidc` 158 tests, 100% statement coverage; on SDK floor 1.0.0, 1,197 pass and 1 skips (the SDK 1.x HTTP client case). Wave 4 (17-07, 17-09) and the wave 3 QA fixes (W3-M1, W3-L1) complete 2026-12-06: 1,430 root tests, 99.94% statement coverage (only `src/wrap.ts:41` uncovered); `packages/mcpack-oidc` 352 tests, 100% statement coverage; on SDK floor 1.0.0, 1,429 pass and 1 skips (the same case). Wave 5 (17-10, 17-11, 17-12) and the wave 4 QA fixes (W4-L1, W4-L2, W4-L3) complete 2026-12-06: 1,720 root tests, 99.95% statement coverage (only `src/wrap.ts:41` uncovered); `packages/mcpack-oidc` 356 tests, 100% statement coverage; on SDK floor 1.0.0, 1,719 pass and 1 skips (the same case). Wave 6 (17-13) with the wave 5 QA fixes (W5-L1, W5-L2) complete 2026-12-06: 1,814 root tests, 99.95% statement coverage (only `src/wrap.ts:41` uncovered); `packages/mcpack-oidc` 356 tests, 100% statement coverage; on SDK floor 1.0.0, 1,813 pass and 1 skips (the same case). Wave 7 (17-14, 17-16, and 17-15's harness) complete 2026-12-06: 1,916 root tests, 99.9% statement coverage (2 of 2,144 statements uncovered, both defensive `.catch` bodies: `src/backend.ts:333` and `src/transport/http-edge.ts:751`; the old `src/wrap.ts:41` is gone); `packages/mcpack-oidc` 356 tests, 100% statement coverage; on SDK floor 1.0.0, 1,915 pass and 1 skips (the same case).
 
+**v2.0 Phase 18 (2026-12-09, 18-21 local gate, Node 22.23.3):** 67 root test files, 3,079 tests, statements 99.83% (7,816/7,829), branches 98.76%, functions 99.6%, lines 100%; `packages/mcpack-oidc` 416 tests, 100% statements; `npm audit --omit=dev` 0 vulnerabilities; core has zero runtime dependencies. Judged latency (board method, D-18-47; `18-LC-latency.md` third full run, tree 0cfec6e): with a plan HL 1.241 ms (CI upper 1.267; limit 1.5) at N=1 and 15.372 ms (15.760; limit 20) at N=32; without a plan 0.730 ms (0.751; limit 1) and 0.713 ms (1.024; limit 2). All four PASS.
+
 ## Accumulated Context
+
+### Open items from Phase 18 (moved from `18-CARRY.md` by 18-21, 2026-12-09)
+
+Grouped by when they are due. The source of each is in brackets; details in that plan's summary.
+
+**Phase 19 (sealed policy, shared journal and evidence):**
+- Set `package.json` `"mcpack": { "enforceReady": true }` with the durable journal, and update `test/release-guard.test.ts` (18-21).
+- `denied` evidence record for raw-scan-refused `tools/call` messages: needs a refusal callback in both transports and a placeholder principal (18-07, CTO).
+- Durable-store sweeps and compaction: the memory store's sweep scans and sorts every key each 60 s; plan records (`plan/`) are never deleted; outbox entries are never pruned and each delivery poll scans the whole outbox (no read-after-version in `StateStore`); `deadLetters()` and the approver `list` scan every `hold/` key per page (18-08, 18-09, 18-11, 18-12, 18-13, 18-14).
+- Duty locks across copies: the hold-event delivery duty, the approver listener (one per deployment; ADR-004 decision 10), the journal assigning `seq`, webhook key IDs and check values in the configuration fingerprint. Events read after their hold's tombstone reach no one (counted `unscoped`) (18-13, 18-14).
+- **Clients that start a stdio server twice** (18-20 RC-2, replaces the earlier era-probe note): Claude Desktop keeps two instances of one configured stdio server running (an older launcher and the `LocalMcpServerManager` pool that serves chats); SDK 2.x clients that negotiate the protocol can also start it twice in quick succession. On the default approver socket only one can listen, and per-process memory stores split holds between instances. Requirement: a shared durable store and the listener duty lock across copies. The CHANGELOG known limits warn stdio deployments with an approver listener until then.
+- RD-10's restart, `kill -9`, compaction and key-switch forms and the two-copy forms of RD-*; H-6, RA-4, AP-10 (two copies), RA-12(b), FL-3, RA-1's cross-copy part on the file store (18-12, 18-PHASE-GATE).
+- `EvidenceRecord.upstream` is stamped at commit by `withUpstreamEvidence`: the journal must hash each evidence record after that stamp (18-18).
+- Gate time (D-18-51): restore the high-water mark from the journal at start (`observe` the journal's highest time); every store read must `observe`; copies sharing a store keep clocks within 5 s (document as a deployment requirement); the file store's clock implements `alarm()` (or reuses `createGateClock`); decide whether the journal retries the best-effort alarm record (`18-CLOCK-SUMMARY.md`). `gateClockOf` in `src/gate.ts` uses a store's own `clock` when it has one, so the durable store's clock must also return whole milliseconds (whole-ms fix).
+- The raw-data retention cap on `deadLetter.retentionDays` (18-12).
+- ~~Store-guard scope (found in 18-21): a `riskEngine` without a rulebook started in enforce mode and held calls in process memory.~~ Fixed in 18-21 review round 1 (CTO decision D-18-52): the guard refuses enforce mode on the memory store when a rulebook or a risk engine is present (test SS-7 (D-18-52)).
+
+**Phase 20 (adapter conformance; ADR-004 revised to v1):**
+- The ADR-004 change log for Phase 20 (`18-CONTEXT.md` items 1–19 and each Phase 18 summary's change-log section; listed in `18-PHASE-GATE.md`), including moving `HashAlg`, `Digest`, `KeyedDigest`, `SealedBlob` (`src/crypto/`) and the store types (`src/state/store.ts`) into `contracts.ts` (18-02, 18-03, 18-05).
+- ADR-001's gate-time rule (RT-20) rewritten for D-18-51: system clock, high-water mark, 5 s backward-step alarm; no monotonic carry; backward steps only, since forward steps can't be detected without a reference.
+- MRTR's 2025-stdio guard reads the SDK's deprecated `Server.getNegotiatedProtocolVersion()` (public in 2.4; MR-4 fails if it goes): record the negotiated version in MCPack's own transports (18-17).
+- Vague-search fallback (17-20 finding 4).
+
+**Later (no phase yet):**
+- A startup warning for a rulebook tool whose name is over 128 bytes (documented as a known limit; needs a `src/` change) (18-09 / R1-C-10).
+- Gate with neither rulebook nor risk engine has no sweep; nothing sets MCPack's operation ID there today. Reconcile (operation-ID retry) stays outside the per-person queue and can lose its 16 attempts under heavy concurrency. Revisit when something sets the operation ID (18-09, 18-11).
+- Approver listener: direct TLS (Phase 18 ships proxy-only) (18-13).
+- `mcpack-approve`: an `--attestation` option for `approve` and `deny` (18-16).
+- Proxy mode: upstream auto-restart (policy, back-off, in-flight calls, restart evidence); killing the upstream's process group; MCPack-side protocol negotiation for 2026-07-28-only upstreams; an explicit upstream startup timeout (today the SDK's 60 s); a metric for dropped upstream diagnostics; an entry-level `stderr` option; HTTP upstreams; several upstreams (v2.1: tool-name collisions, the upstream in hold events) (18-18).
+- Only if users report breakage (D-18-50): extend the `PLAN_REQUIRED` answer with the `call_tool` route and `declare_intent`'s argument shape (revealing no caps), then rerun RC-4 (`--phase17-list`).
+- **MCP tasks for held calls**, so agents learn approval outcomes without being prompted (board request 2026-12-08). Research note `.planning/MCP-TASKS-FOR-HOLDS.md` (no code change; protocol 2026-07-28 moved tasks to the `io.modelcontextprotocol/tasks` extension; SDK 2.4 has no runtime for it). **The CTO checks its revisit triggers at each phase close:** a Claude Code or Claude Desktop release advertising the tasks extension; an `@modelcontextprotocol/*` 2.x release with a tasks runtime; the start of Phase 20; user reports that agents don't learn approval outcomes. Due for the CTO's check at the Phase 18 close (18-21 Task 2).
+
+**Board, later:**
+- Self-approval per role: ADR-003 §5.2 rule 4 lets the rulebook allow it; 18-11 has only an internal, default-off gate option (`selfApprovalRoles`), and the signed-off rulebook has no field. Exposing it loosens security (18-11).
+- Whether a tool's `deadLetter.overrideRole` must also differ from every approver role and every other tool's dead-letter role; 18-12 enforces only "not the tool's own dead-letter role" (18-12).
+- A public `handle.metrics()` for the operator counters (`holdMetrics`, `planMetrics`, `holdEventMetrics`, `clockMetrics`, all internal on the gate today) (18-15, D-18-51).
+- After an MRTR approval the model never sees the hold, and in RC-3 told the user prod "wasn't held": option, a short line in the result of a call that ran after approval (18-20).
+- Lowercase variable names (`http_proxy`, `no_proxy`) can't be listed in a proxy upstream's `env` under `[A-Z_][A-Z0-9_]*`; documented; take to the board if users need them (18-18).
+
+**Nits (fix when next touched):**
+- `dispatchReserved`: a dispatch that throws synchronously leaves the abort listener on the caller's signal (a once-listener, collected with the signal) (18-09).
+- Front-of-line runs (`enter(person, { front: true })`) are LIFO among themselves; the sweep's `copy_died` and a live copy's timeout write can both settle one execution as uncertain (two `hold.uncertain` events) (18-11).
+- 18-14's internal `webhookSubscriber` default name still includes the URL path; serve passes an origin-only default (18-15).
+- `readPrivateTokenFile`'s error texts say "the developer approver's token file" when the CLI reads a verified approver token; add a label argument (18-16).
+- ~~`TargetRule.each`'s TSDoc in `src/rulebook/types.ts` said "more than 256 elements"~~ Fixed in 18-21 review round 1: it says 130 (`MAX_TARGET_ELEMENTS`, R1-C-10).
 
 ### Decisions
 
@@ -100,10 +156,13 @@ Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explai
 ### Pending Todos
 
 - ~~Board question: audit the SDK peers~~ Decided (board, 2026-12-07): CI fails on critical advisories in the full tree (SDK peers included); high stays a warning
-- Before PR #1 merges to `main` (the docs site deploys from `main`): the landing page shows the 2.0 API while `npm i @llvs/mcpack` still installs 1.1.x; reconcile, or merge only at the 2.0 release
+- ~~Before PR #1 merges to `main` (the docs site deploys from `main`): the landing page shows the 2.0 API while `npm i @llvs/mcpack` still installs 1.1.x; reconcile, or merge only at the 2.0 release~~ Decided (board, 2026-12-07, option 2): the docs site deploys only on a published GitHub release
+- Board: merge PR #3 (Phase 18) after the CTO's push and green CI (18-21 Task 2); present the board-visible items in `18-PHASE-GATE.md`
+- CTO: `18-21-SUMMARY.md` after Task 2 (the plan's output). (The ROADMAP's Phase 18 plan boxes and Progress row, and the Phase 17 requirement boxes that `17-PHASE-GATE.md` records as met, were updated in 18-21 review round 1; the Phase 17 items it doesn't record are listed in `REQUIREMENTS.md`'s notes.)
+- Plan Phase 19 (sealed policy, shared journal and evidence), taking in the Phase 18 open items above
 - Phase 22: bump packages/mcpack-embeddings' peer range to 2.0 and its Node floor; CHANGELOG link definitions; the migration guide notes that class-instance tools must declare `readonly [key: string]: unknown`
 
-- Plan Phase 18 (gate pipeline and declared plans), taking in the 17-20 findings
+- ~~Plan Phase 18 (gate pipeline and declared plans), taking in the 17-20 findings~~ Done: planned 2026-12-07, executed 2026-12-07 to 2026-12-09
 - ~~Plan 17-15~~ Done 2026-12-07: PASS on the second run (see `17-15-SUMMARY.md`)
 - ~~Wrap-mode latency cells in the harness (board, 2026-12-07)~~ Done: measured in their own process (`npm run latency:wrap`); 1.177 ms at N=1 and 1.535 ms at N=32 added p99, reported not judged; board: document, no budget
 - ~~QA: re-verify the W3-M1 and W3-L1 fixes, and run wave 4 QA (17-07, 17-09)~~ Done: wave 4 QA passed and confirmed both fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged.
@@ -225,8 +284,12 @@ Carried forward from the 17-15 fix and its QA (CTO, 2026-12-07):
 
 ## Session Continuity
 
-Last session: 2026-12-07
-Stopped at: 17-21 complete and QA'd (waves 8 and 9 closed); PR #1 CI green on all 8 jobs
+Last session: 2026-12-09
+Stopped at: 18-21 Task 1 complete on `feature/18-21-close-out` (local gate green on Node 22.23.3, judged latency run, release guard, upgrade notes and docs, `18-PHASE-GATE.md`); nothing pushed
 Resume file: None
+
+**Next action when resuming (Phase 18):** the CTO runs the private-content check, pushes, and updates draft PR #3; CI on all jobs (including `latency` and `ph2-timing`) is recorded in `18-PHASE-GATE.md` "CI run"; the board reviews the board-visible items and approves the merge to `main`. Then plan Phase 19.
+
+Earlier (Phase 17):
 
 **Next action when resuming:** board decides on merging PR #1 to `main`; then Phase 18. Landing-page/npm mismatch decided (board, 2026-12-07, option 2): the docs site deploys only when a GitHub release is published (or by manual run), so it stays on 1.1.x until 2.0.0 is released. Publishing 2.0.0 must include a GitHub release so the site updates. 17-20's four findings (clients may skip tools/list; MRTR approvals invisible to the model; MRTR form needs a toggle; vague searches return nothing) are in 17-20-SUMMARY for Phases 18–20. Merging PR #1 to `main` needs the board.

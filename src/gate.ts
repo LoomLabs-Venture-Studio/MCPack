@@ -8,6 +8,39 @@ import type { MCPackEngine } from './core.js';
 import { isUsablePrincipal } from './identity/resolver.js';
 import { isToolAllowed } from './roles.js';
 import type { RoleConfig, ToolCallResult, ToolDefinition } from './types.js';
+import type { StrictSchema } from './canonical.js';
+import type { Digest } from './crypto/digest.js';
+import type { RiskEngine } from './engine/risk-engine.js';
+import type { NormalisedRulebook } from './rulebook/types.js';
+import { createPipeline, createReservationQueue, reservedArgumentOf } from './pipeline/stages.js';
+import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
+import { newDecisionId } from './pipeline/refusals.js';
+import { randomBytes } from 'node:crypto';
+import { keyCheckValue } from './keys/provider.js';
+import type { LoadedKey, LoadedKeyRing } from './keys/provider.js';
+import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
+import { createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
+import { createPlanStore } from './plans/plan-store.js';
+import { createHoldAdmission } from './holds/admit.js';
+import { createCheckBack } from './holds/check-back.js';
+import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
+import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPromptState } from './holds/mrtr.js';
+import type { HoldPromptCall } from './holds/mrtr.js';
+import { createApprovalQueue } from './approvals/queue.js';
+import type { ApprovalQueue } from './approvals/queue.js';
+import type { ProofVerifier } from './approvals/dead-letter.js';
+import { createRunner } from './approvals/run.js';
+import type { RunContext } from './approvals/run.js';
+import type { CallerStatusCheck } from './approvals/caller-status.js';
+import { DEFAULT_APPROVER_RESOURCE } from './approvals/statement.js';
+import type { HoldEventDeliveryStatus } from './events/delivery.js';
+import type { PlanMetrics } from './plans/plan-store.js';
+import type { UnusedBurstSetting } from './plans/admission.js';
+import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
+import type { GateClock } from './state/memory-store.js';
+import { buildClockEvidence, withRecords } from './state/records.js';
+import type { StateStore } from './state/store.js';
+import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
 // The gate uses the low-level `Server`, not `McpServer`: McpServer dispatches
 // only tools registered with it and answers any other name with its own error
@@ -109,6 +142,25 @@ export function assertNoReservedToolNames(names: Iterable<string>): void {
 }
 
 /**
+ * Refuse a tool whose input schema declares a reserved argument name,
+ * `plan_handle` or `hold_id` (ADR-003 §2, D-18-17): the gate strips both from
+ * every call, so the tool could never receive it. Startup check, for build,
+ * wrap and proxy tools alike.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function assertNoReservedArguments(definitions: readonly ToolDefinition[]): void {
+  for (const definition of definitions) {
+    const reserved = reservedArgumentOf(definition.inputSchema);
+    if (reserved !== undefined) {
+      throw new Error(
+        `MCPack: tool ${JSON.stringify(definition.name)} declares reserved argument ${JSON.stringify(reserved)}; rename it.`,
+      );
+    }
+  }
+}
+
+/**
  * The one place MCPack's structural `ToolDefinition` becomes the SDK's `Tool`
  * (the `tools/list` answer). Each definition is copied, so the SDK never holds
  * MCPack's frozen objects. The cast is safe for definitions MCPack builds
@@ -122,31 +174,6 @@ export function toSdkTools(definitions: readonly ToolDefinition[]): Tool[] {
 function toCallToolResult(result: ToolCallResult): CallToolResult {
   const content = result.content.map((item) => ({ type: 'text' as const, text: item.text }));
   return result.isError === true ? { content, isError: true } : { content };
-}
-
-/**
- * A copy of call arguments for the backend: `{}` for none, a structured clone
- * of a plain object, or `undefined` for anything else (not an object, or not
- * cloneable). The backend never sees the caller's object.
- *
- * The copy has no own top-level `"__proto__"` key. The SDK drops that key from
- * a direct call's arguments while it parses the request, but `call_tool`'s
- * inner arguments sit one level deeper and keep it; dropping it here gives
- * both paths the same arguments (CT-4). Nested keys are left alone on both
- * paths, as the SDK leaves them; refusing prototype keys is the raw-byte
- * scan's job (Phase 18, R-16).
- */
-function copyArguments(args: unknown): Record<string, unknown> | undefined {
-  if (args === undefined) return {};
-  if (!isPlainObject(args)) return undefined;
-  let copy: Record<string, unknown>;
-  try {
-    copy = structuredClone(args);
-  } catch {
-    return undefined;
-  }
-  Reflect.deleteProperty(copy, '__proto__');
-  return copy;
 }
 
 // ─── Gate ───────────────────────────────────────────────────────────────────────
@@ -170,6 +197,78 @@ export interface GateOptions {
   readonly backend: ToolBackend;
   readonly toolNames: ReadonlySet<string>;
   readonly serverInfo: { readonly name: string; readonly version: string };
+  /** Each tool's input schema for stage 5 (Phase 18); a tool without one accepts any object. */
+  readonly schemas?: ReadonlyMap<string, StrictSchema>;
+  /** The normalised rulebook and its policy hash (18-06). */
+  readonly rulebook?: NormalisedRulebook | undefined;
+  readonly policyHash?: Digest | undefined;
+  /** `config.riskEngine`, run at stage 7 after the rule-only engine. */
+  readonly riskEngine?: RiskEngine | undefined;
+  /** Stage 6's plan lookup; default: the gate's own plan store (18-08). A test may inject another. */
+  readonly plans?: PlanLookup | undefined;
+  /** The state store for plans, plan holds and admission counters; default a fresh in-memory store. */
+  readonly store?: StateStore | undefined;
+  /**
+   * The content key ring (D-18-16), read on every use, so it may resolve after
+   * startup loads the keys. Undefined (or a getter answering undefined): a
+   * random per-process key, enough for the in-memory store.
+   */
+  readonly contentKey?: (() => LoadedKeyRing | undefined) | undefined;
+  /**
+   * The request key ring (sealing held requests and results, 18-10), read on
+   * every use like `contentKey`. Undefined: a random per-process key.
+   */
+  readonly requestKey?: (() => LoadedKeyRing | undefined) | undefined;
+  /**
+   * Internal: how often the hold sweep runs (expire pending holds, delete
+   * results past retention and tombstones past their end, operation records
+   * past their retention and spent usage windows), in ms; default 60,000; 0
+   * disables it. Only with a rulebook or a risk engine: engine holds and
+   * MCPack-named operations exist without a rulebook too (R1-C-6). Phase 19
+   * moves sweeping onto the journal's compaction.
+   */
+  readonly holdSweepMs?: number | undefined;
+  /** FU-12's burst setting for unused auto-approved plans; default 10 in one hour. */
+  readonly unusedBurst?: UnusedBurstSetting | undefined;
+  /** Hooks for stages 3, 8 and 9 (18-09, 18-10). */
+  readonly hooks?: PipelineHooks | undefined;
+  /**
+   * The approver API's resource identifier (`identity.resources.approver`),
+   * which hold statements and signed actions name (18-11). Default
+   * `urn:mcpack:approver`.
+   */
+  readonly approverResource?: string | undefined;
+  /** The caller-status hook (ADR-004 `CallerStatusCheck`), asked before an approved hold runs (18-11). */
+  readonly callerStatus?: CallerStatusCheck | undefined;
+  /** Internal: the caller-status hook's timeout, default 5 s. */
+  readonly callerStatusTimeoutMs?: number | undefined;
+  /** Accept a static approver principal (the developer approver, ADR-004 decision 10; 18-16). Default false. */
+  readonly developerApprover?: boolean | undefined;
+  /** Internal: roles the rulebook allows to approve their own calls (ADR-003 §5.2 rule 4). Default none. */
+  readonly selfApprovalRoles?: ReadonlySet<string> | undefined;
+  /**
+   * A `ProofVerifier` per tool name (ADR-004; 18-12): confirms an operator's
+   * proof that a dead letter's run had no effect. Without one for a tool,
+   * settling its dead letters as not done is an override.
+   */
+  readonly proofVerifiers?: Readonly<Record<string, ProofVerifier>> | undefined;
+  /** Internal: a proof verifier's timeout, default 5 s. */
+  readonly proofVerifierTimeoutMs?: number | undefined;
+  /**
+   * Internal: the hold-event delivery duty's status, read on every call
+   * (`src/serve.ts` starts the duty once the keys load; 18-15). Undefined, or
+   * a getter answering undefined: no duty.
+   */
+  readonly holdEventStatus?: (() => HoldEventDeliveryStatus | undefined) | undefined;
+  /**
+   * `config.holdPrompt` (18-17; D-18-02): `'none'` (default) always answers a
+   * hold with `HeldResult`; `'mrtr'` prompts a client that can show it
+   * (`src/holds/mrtr.ts`) and runs a retry carrying the prompt's
+   * `requestState` as the check-back.
+   */
+  readonly holdPrompt?: 'none' | 'mrtr' | undefined;
+  /** The `requestState` key ring (18-17), read on every use like `contentKey`. Undefined: a random per-process key. */
+  readonly requestStateKey?: (() => LoadedKeyRing | undefined) | undefined;
 }
 
 /**
@@ -191,10 +290,120 @@ export interface Gate {
     name: string,
     args: unknown,
     signal: AbortSignal,
-    opts?: { readonly implicitHandle?: string },
+    opts?: {
+      readonly implicitHandle?: string;
+      /**
+       * MCPack's own `_meta` for this call, never the caller's: the wire
+       * handler doesn't pass the request's `_meta` here (RA-11).
+       * `mcpack/operation-id` makes a retry reconcile (ADR-003 §5.9).
+       */
+      readonly meta?: Readonly<Record<string, unknown>>;
+      /** Internal (18-17): the wire request's MRTR material, only with `holdPrompt: 'mrtr'`. */
+      readonly prompt?: HoldPromptCall;
+    },
   ): Promise<CallToolResult>;
   listTools(): ToolDefinition[];
   readonly engine: MCPackEngine;
+  /** Plan counters: refusals by rule (`plan.above_cap_limit`, ...), unused bursts (FU-12). */
+  planMetrics(): PlanMetrics;
+  /** Hold-sweep counters: sweeps run, ticks skipped while one ran, failures, and what the sweeps did. */
+  holdMetrics(): HoldMetrics;
+  /**
+   * The hold-event delivery duty's status (`config.holdEvents`; 18-15): what
+   * it has read, and per subscriber what is queued, missed, acknowledged,
+   * delivered and failed. Undefined when no duty runs.
+   */
+  holdEventMetrics(): HoldEventDeliveryStatus | undefined;
+  /**
+   * The clock alarm (D-18-51): alarms raised, whether one is active, how far
+   * the system clock is behind the gate's time now and at most, the actions
+   * refused and the hold sweeps paused while one was active. Reads the gate's
+   * time first, so the state is current.
+   */
+  clockMetrics(): ClockMetrics;
+  /** Internal: the gate clock (ADR-001 §4.4; D-18-51), which the hold-event delivery duty reads too. */
+  now(): number;
+  /**
+   * The in-process approval contract (ADR-004 `ApprovalQueue`; 18-11): decide
+   * a hold as a verified approver. Never exposed over MCP.
+   */
+  readonly approvals: ApprovalQueue;
+  /** Internal: resolves once every run on approval in flight has written its outcome (tests). */
+  runsIdle(): Promise<void>;
+  /** Stop the gate's timers (the hold sweep). Idempotent. */
+  destroy(): void;
+}
+
+/**
+ * Counters of the hold sweep (18-10). `errors` counts sweeps that failed and
+ * records a sweep skipped after a failure; nothing from the records is logged.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface HoldMetrics {
+  readonly sweeps: number;
+  readonly skipped: number;
+  readonly errors: number;
+  readonly expired: number;
+  /** Executing holds the sweep marked uncertain: their copy died past the run's deadline (18-11). */
+  readonly uncertain: number;
+  /** Dead letters whose retention ended unsettled: their request deleted, the hold a tombstone (18-12). */
+  readonly deadLetters: number;
+  readonly results: number;
+  readonly tombstones: number;
+  /** Operation records deleted past their retention (D-18-44). */
+  readonly operations: number;
+  /** Usage-window and rolling-cap records deleted once every bucket left the window. */
+  readonly windows: number;
+}
+
+/**
+ * The clock alarm's counters (D-18-51), beside the other operator metrics.
+ * Nothing from a record or a caller is in them.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ClockMetrics {
+  /** Alarms raised since the gate started: the system clock fell more than 5 s behind the gate's time. */
+  readonly alarms: number;
+  /** Whether the alarm is active now. */
+  readonly active: boolean;
+  /** How far the system clock is behind the gate's time now, in ms; 0 when it isn't. */
+  readonly stepMs: number;
+  /** The largest backward step seen, within the 5 s tolerance or beyond it, in ms. */
+  readonly largestStepMs: number;
+  /** Approval decisions, dead-letter actions, plan-gated calls and `declare_intent` calls refused while it was active. */
+  readonly refusals: number;
+  /** Hold-sweep ticks skipped while it was active: nothing expires or is decided then. */
+  readonly sweepsPaused: number;
+}
+
+/** Default interval of the hold sweep. */
+export const DEFAULT_HOLD_SWEEP_MS = 60_000;
+
+/** MCPack's internal `_meta` key for an operation ID (set by MCPack only, never read from the wire). */
+export const OPERATION_META_KEY = 'mcpack/operation-id';
+
+/**
+ * The gate's time (ADR-001 §4.4; D-18-51): the store's own gate clock when it
+ * has one, the clock its `notAfter` checks use, else a fresh one. Plans,
+ * quotas, holds and the pipeline all read it, never `Date.now`. A store clock
+ * without `alarm` (one written before D-18-51) is used as it is, with no
+ * alarm: its own rule keeps its time from going backwards.
+ */
+function gateClockOf(store: StateStore): GateClock {
+  const clock = (store as { readonly clock?: Partial<GateClock> }).clock;
+  if (typeof clock?.now !== 'function' || typeof clock.observe !== 'function') return createGateClock();
+  if (typeof clock.alarm === 'function') return clock as GateClock;
+  const { now, observe } = clock as Pick<GateClock, 'now' | 'observe'>;
+  return Object.freeze({ now: () => now.call(clock), observe: (ts: number) => observe.call(clock, ts), alarm: () => undefined });
+}
+
+/** A random per-process content key ring, for a gate without deployment keys. */
+function ephemeralRing(): LoadedKeyRing {
+  const key = new Uint8Array(randomBytes(32));
+  const active: LoadedKey = Object.freeze({ id: 'ephemeral', key, checkValue: keyCheckValue(key) });
+  return Object.freeze({ active, retired: Object.freeze([]), byId: (id: string) => (id === active.id ? active : undefined) });
 }
 
 /**
@@ -223,7 +432,151 @@ export function createGate(opts: GateOptions): Gate {
   assertNoReservedToolNames(toolNames);
   const serverInfo = { name: opts.serverInfo.name, version: opts.serverInfo.version };
 
-  const listTools = (): ToolDefinition[] => [engine.searchToolDefinition, CALL_TOOL_DEFINITION];
+  const listTools = (): ToolDefinition[] => [engine.searchToolDefinition, DECLARE_INTENT_DEFINITION, CALL_TOOL_DEFINITION];
+  const isVisible = (tool: string, role: string | undefined): boolean => isToolAllowed(tool, role, roles);
+
+  // search_tools advertises plan_handle on the tools that need a plan (ADR-003 §6, D-18-17).
+  const rulebook = opts.rulebook;
+  if (rulebook !== undefined) {
+    engine.advertisePlanHandle(Object.keys(rulebook.tools).filter((tool) => rulebook.tools[tool]!.needsPlan));
+  }
+  let fallbackRing: LoadedKeyRing | undefined;
+  const contentKey = (): LoadedKeyRing => opts.contentKey?.() ?? (fallbackRing ??= ephemeralRing());
+  const store = opts.store ?? createMemoryStateStore();
+  const clock = gateClockOf(store);
+  const policy = opts.policyHash ?? NO_RULEBOOK_POLICY_HASH;
+
+  // The clock alarm (D-18-51), watched on every read of the gate's time: one warning and one
+  // 'clock' evidence record when it raises, and again when it clears; the counters are clockMetrics().
+  const clockState = { alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0 };
+  let clockRecords: Promise<void> = Promise.resolve();
+  const clockChanged = (active: boolean, highWater: number, stepMs: number): void => {
+    clockState.active = active;
+    if (active) {
+      clockState.alarms += 1;
+      console.warn(
+        `MCPack: clock alarm: the system clock is ${stepMs} ms behind the gate's time (the tolerance is ${CLOCK_TOLERANCE_MS} ms). ` +
+          'Approval decisions, dead-letter actions, plan-gated calls and declare_intent are refused until it catches up; holds stay pending.',
+      );
+    } else {
+      console.warn(`MCPack: clock alarm cleared: the system clock is within ${CLOCK_TOLERANCE_MS} ms of the gate's time again.`);
+    }
+    const event = { event: active ? ('raised' as const) : ('cleared' as const), wall: highWater - stepMs, highWater, stepMs };
+    // Best effort and in order, like a refused decision's record. No notAfter: it reserves and starts nothing.
+    clockRecords = clockRecords
+      .then(async () => {
+        const record = buildClockEvidence({ clock: event, keyId: contentKey().active.id, policyHash: policy });
+        await store.commit(withRecords({ put: {} }, { evidence: [record] }));
+      })
+      .catch(() => undefined);
+  };
+  const now = (): number => {
+    const t = clock.now();
+    const step = clock.alarm();
+    const stepMs = step?.stepMs ?? 0;
+    clockState.stepMs = stepMs;
+    if (stepMs > clockState.largestStepMs) clockState.largestStepMs = stepMs;
+    if ((step?.active === true) !== clockState.active) clockChanged(!clockState.active, t, stepMs);
+    return t;
+  };
+  /** Whether the alarm refuses a time-sensitive action now (as of the action's own read of the time); counted. */
+  const clockRefuses = (): boolean => {
+    if (!clockState.active) return false;
+    clockState.refusals += 1;
+    return true;
+  };
+  // Holds and the check-back are live by default (18-10).
+  let fallbackRequestRing: LoadedKeyRing | undefined;
+  const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
+  // The MRTR hold prompt (18-17): off unless 'mrtr'; its requestState key, like the others.
+  const promptHolds = opts.holdPrompt === 'mrtr';
+  let fallbackStateRing: LoadedKeyRing | undefined;
+  const requestStateKey = (): LoadedKeyRing => opts.requestStateKey?.() ?? (fallbackStateRing ??= ephemeralRing());
+  // A dead letter keeps its request for its tool's retention (ADR-003 §5.10; 18-12).
+  const holdStore = createHoldStore({
+    store,
+    contentKey,
+    requestKey,
+    now,
+    deadLetterMs: (tool) => deadLetterRetentionMs(rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined),
+  });
+  // What hold statements and signed actions name (18-11).
+  const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
+  // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
+  const quotas = createQuotas({
+    store,
+    contentKey,
+    rulebook,
+    policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    now,
+    requestKey,
+    takeSeals: (count) => holdStore.takeSeals(count),
+  });
+  const planStore = createPlanStore({
+    store,
+    contentKey,
+    rulebook,
+    policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    riskEngine: opts.riskEngine,
+    isVisible,
+    toolNames,
+    unusedBurst: opts.unusedBurst,
+    now,
+    clockRefuses,
+    holds: { resource, sealRequest: (holdId, contentHash, plaintext) => holdStore.sealRequest(holdId, contentHash, plaintext) },
+  });
+  const holdHooks: PipelineHooks = {
+    admitHold: createHoldAdmission(holdStore, {
+      rulebook,
+      policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+      approverResource: resource,
+    }),
+    checkBack: createCheckBack(holdStore),
+  };
+
+  // The hold sweep: one unref'd timer with a rulebook or a risk engine (whose holds and MCPack-named
+  // operations need it too; R1-C-6), one sweep at a time (Phase 19: the journal's compaction).
+  const sweepCounts = { sweeps: 0, skipped: 0, errors: 0, expired: 0, uncertain: 0, deadLetters: 0, results: 0, tombstones: 0, operations: 0, windows: 0 };
+  let sweeping = false;
+  const sweepMs = opts.holdSweepMs ?? DEFAULT_HOLD_SWEEP_MS;
+  const sweepTimer =
+    (rulebook !== undefined || opts.riskEngine !== undefined) && sweepMs > 0
+      ? setInterval(() => {
+          if (sweeping) {
+            sweepCounts.skipped += 1;
+            return;
+          }
+          // D-18-51: nothing expires or is decided while the clock alarm is active; the first tick after it clears sweeps.
+          now();
+          if (clockState.active) {
+            clockState.sweepsPaused += 1;
+            return;
+          }
+          sweeping = true;
+          void holdStore
+            .sweep()
+            .then(
+              (report) => {
+                sweepCounts.expired += report.expired;
+                sweepCounts.uncertain += report.uncertain;
+                sweepCounts.deadLetters += report.deadLetters;
+                sweepCounts.results += report.results;
+                sweepCounts.tombstones += report.tombstones;
+                sweepCounts.operations += report.operations;
+                sweepCounts.windows += report.windows;
+                sweepCounts.errors += report.errors;
+              },
+              () => {
+                sweepCounts.errors += 1;
+              },
+            )
+            .finally(() => {
+              sweepCounts.sweeps += 1;
+              sweeping = false;
+            });
+        }, sweepMs)
+      : undefined;
+  sweepTimer?.unref();
 
   /** The caller's role; a role mapping that throws or returns a non-string gives no role (fail closed). */
   const roleFor = (principal: Principal): string | undefined => {
@@ -241,31 +594,149 @@ export function createGate(opts: GateOptions): Gate {
     return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
   };
 
-  /** The single call path for a direct call and for `call_tool`'s inner call. */
+  /** Send an allowed call to the backend with its frozen handler context; a throw becomes the tool's failure. */
+  const toBackend = async (call: StagedCall, ctx: GateHandlerContext): Promise<CallToolResult> => {
+    let result: CallToolResult;
+    try {
+      // A fresh copy of the arguments: the backend never holds the pipeline's frozen object. A call
+      // that went straight to dispatch already has its own copy, as sent (P1-5).
+      const args = call.argsAsSent === true ? (call.args as Record<string, unknown>) : (JSON.parse(call.canonicalArgs) as Record<string, unknown>);
+      result = await backend.call(call.tool, args, ctx);
+    } catch (error: unknown) {
+      return toolFailure(call.tool, error);
+    }
+    if (result.isError !== true) {
+      engine.analytics.record({ type: 'call', tool: call.tool, role: call.role ?? '', ts: Date.now() });
+    }
+    return result;
+  };
+
+  // One person's turns (D-18-46), shared by the pipeline and the run on approval (18-11).
+  const queue = createReservationQueue();
+  const pipeline = createPipeline({
+    // The gate clock: every stage reads the call's time from it, once per call (R1-A-14, R1-C-7).
+    now,
+    clockRefuses,
+    schemas: opts.schemas ?? new Map(),
+    isVisible,
+    rulebook,
+    policyHash: opts.policyHash,
+    riskEngine: opts.riskEngine,
+    plans: opts.plans ?? planStore,
+    queue,
+    // Reservations (18-09), holds and the check-back (18-10) are on by default; a test may replace any hook.
+    hooks: { ...quotas.hooks, ...holdHooks, ...opts.hooks },
+    dispatch: (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
+      // An operation MCPack named carries its idempotency key on every attempt
+      // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
+      // deduplicate a retried run. A call without MCPack's operation ID has
+      // none, so nothing the agent sends can carry one (RA-11).
+      const named = call.operationId !== call.decisionId;
+      return toBackend(
+        call,
+        Object.freeze({
+          toolName: call.tool,
+          principal: call.principal,
+          role: call.role,
+          signal,
+          ...(named ? { idempotencyKey: idempotencyKeyOf(contentKey(), call.principal, call.operationId) } : {}),
+        }),
+      );
+    },
+  });
+
+  // The run on approval (18-11): checks 2 to 7 and the start batch, then the gate runs the stored
+  // request itself with the hold's idempotency key, under the caller's stored principal and role.
+  const runner = createRunner({
+    holds: holdStore,
+    quotas,
+    plans: opts.plans ?? planStore,
+    rulebook,
+    policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    riskEngine: opts.riskEngine,
+    isVisible,
+    roleOf: (principal) => roleFor(principal),
+    queue,
+    now,
+    dispatch: (call: StagedCall, run: RunContext, signal: AbortSignal): Promise<CallToolResult> =>
+      toBackend(
+        call,
+        Object.freeze({
+          toolName: call.tool,
+          principal: call.principal,
+          role: call.role,
+          signal,
+          idempotencyKey: run.idempotencyKey,
+          trigger: 'approval' as const,
+          holdId: run.holdId,
+          executionId: run.executionId,
+          attempt: run.attempt,
+          decisionId: run.decisionId,
+        }),
+      ),
+  });
+  const approvals = createApprovalQueue({
+    holds: holdStore,
+    runner,
+    roleOf: (principal) => roleFor(principal),
+    resource,
+    developerApprover: opts.developerApprover,
+    selfApprovalRoles: opts.selfApprovalRoles,
+    callerStatus: opts.callerStatus,
+    callerStatusTimeoutMs: opts.callerStatusTimeoutMs,
+    // Dead letters (18-12): settlements release or commit through the quotas.
+    quotas,
+    rulebook,
+    proofVerifiers: opts.proofVerifiers,
+    proofVerifierTimeoutMs: opts.proofVerifierTimeoutMs,
+    clockRefuses,
+  });
+
+  /**
+   * The single call path for a direct call and for `call_tool`'s inner call:
+   * stage 1's identity check, the name snapshot, then the pipeline.
+   *
+   * With the MRTR hold prompt (18-17), a request carrying a `requestState` is
+   * exactly the documented check-back, the tool with only `hold_id`, the hold
+   * ID decoded from the state on the gate clock (`''`, an unknown hold, when it
+   * names none); nothing else the request carries is read (MR-3). A fresh
+   * call held at stage 8 is recorded on `prompt`, with its hold's expiry, for
+   * the wire handler.
+   */
   const callPath = async (
     principal: Principal | null | undefined,
     name: string,
     args: unknown,
     signal: AbortSignal,
+    operationId?: string,
+    prompt?: HoldPromptCall,
   ): Promise<CallToolResult> => {
     const caller = isUsablePrincipal(principal) ? principal : undefined;
     const role = caller === undefined ? undefined : roleFor(caller);
-    if (caller === undefined || RESERVED.has(name) || !toolNames.has(name) || !isToolAllowed(name, role, roles)) {
-      return deny(name, role);
+    if (caller === undefined || RESERVED.has(name) || !toolNames.has(name)) return deny(name, role);
+    const retry = prompt !== undefined && prompt.requestState !== undefined;
+    const outcome = await pipeline({
+      decisionId: newDecisionId(),
+      principal: caller,
+      role,
+      tool: name,
+      args: retry ? { hold_id: holdIdOfState(requestStateKey(), prompt.requestState, caller, now()) } : args,
+      signal,
+      // Without MCPack's key, the pipeline uses the fresh decision ID.
+      ...(operationId === undefined ? {} : { operationId }),
+    });
+    if (outcome.stage === 2) return deny(name, role);
+    if (prompt !== undefined && !retry && outcome.stage === 8) {
+      const held = heldHoldOf(outcome.result);
+      if (held !== undefined) prompt.held = { ...held, principal: caller };
     }
-    const copy = copyArguments(args);
-    if (copy === undefined) return toolFailure(name, new Error('arguments must be a JSON object'));
-    const ctx: GateHandlerContext = Object.freeze({ toolName: name, principal: caller, role, signal });
-    let result: CallToolResult;
-    try {
-      result = await backend.call(name, copy, ctx);
-    } catch (error: unknown) {
-      return toolFailure(name, error);
-    }
-    if (result.isError !== true) {
-      engine.analytics.record({ type: 'call', tool: name, role: role ?? '', ts: Date.now() });
-    }
-    return result;
+    return outcome.result;
+  };
+
+  /** declare_intent, direct or through call_tool: the same path and the same answer. */
+  const declareIntent = (principal: Principal | null | undefined, args: unknown): Promise<CallToolResult> => {
+    if (!isUsablePrincipal(principal)) return Promise.resolve(deny('declare_intent', undefined));
+    return planStore.declare({ decisionId: newDecisionId(), principal, role: roleFor(principal), args });
   };
 
   const callTool = async (
@@ -273,8 +744,12 @@ export function createGate(opts: GateOptions): Gate {
     name: string,
     args: unknown,
     signal: AbortSignal,
-    callOpts?: { readonly implicitHandle?: string },
+    callOpts?: { readonly implicitHandle?: string; readonly meta?: Readonly<Record<string, unknown>>; readonly prompt?: HoldPromptCall },
   ): Promise<CallToolResult> => {
+    const metaId = callOpts?.meta !== undefined && Object.hasOwn(callOpts.meta, OPERATION_META_KEY)
+      ? callOpts.meta[OPERATION_META_KEY]
+      : undefined;
+    const operationId = typeof metaId === 'string' && metaId.length > 0 && metaId.length <= 128 ? metaId : undefined;
     if (name === 'search_tools') {
       if (!isUsablePrincipal(principal)) return deny(name, undefined);
       const result = await engine.searchTools(args, {
@@ -284,17 +759,35 @@ export function createGate(opts: GateOptions): Gate {
       });
       return toCallToolResult(result);
     }
+    if (name === 'declare_intent') return declareIntent(principal, args);
     if (name === 'call_tool') {
       const inner = parseCallToolArguments(args);
       if (inner === undefined) return { content: [{ type: 'text', text: CALL_TOOL_SHAPE_ERROR }], isError: true };
-      return callPath(principal, inner.name, inner.arguments, signal);
+      // declare_intent is the one standard tool reachable as an inner name, with
+      // the same validation and result as a direct call (D-18-01).
+      if (inner.name === 'declare_intent') return declareIntent(principal, inner.arguments);
+      // The SDK drops an own top-level "__proto__" key from a direct call's
+      // arguments while it parses the request; drop it here too, so both paths
+      // see the same arguments (CT-4). Deeper ones are refused at stage 5, and
+      // MCPack's transports refuse the key anywhere before the SDK (ADR-003 §5a).
+      let innerArgs = inner.arguments;
+      if (Object.hasOwn(innerArgs, '__proto__')) {
+        innerArgs = { ...innerArgs };
+        Reflect.deleteProperty(innerArgs, '__proto__');
+      }
+      return callPath(principal, inner.name, innerArgs, signal, operationId, callOpts?.prompt);
     }
-    return callPath(principal, name, args, signal);
+    return callPath(principal, name, args, signal, operationId, callOpts?.prompt);
   };
 
   const newServer = (principal: Principal | null | undefined, serverOpts?: { readonly implicitHandle?: string }): Server => {
     const implicitHandle = serverOpts?.implicitHandle;
-    const server = new Server({ ...serverInfo }, { capabilities: { tools: {} } });
+    const server = new Server({ ...serverInfo }, { capabilities: { tools: { listChanged: true } } });
+    // The standard surface changed with declare_intent (D-18-01): tell a client
+    // that may have cached the old list, where the connection allows a push.
+    server.oninitialized = () => {
+      server.sendToolListChanged().catch(() => undefined);
+    };
     server.setRequestHandler('tools/list', () => ({ tools: toSdkTools(listTools()) }));
     // The SDK asks low-level tools/call handlers to project their results for
     // the connection's era (SEP-2106): a non-object structuredContent gains a
@@ -302,14 +795,46 @@ export function createGate(opts: GateOptions): Gate {
     // without structuredContent (every denial, the shape error, the failure
     // text) pass unchanged. No user tool's outputSchema is ever advertised in
     // tools/list, so the advertised schema is undefined.
-    server.setRequestHandler('tools/call', async (request, ctx) =>
-      server.projectCallToolResult(
-        await callTool(principal, request.params.name, request.params.arguments, ctx.mcpReq.signal, { implicitHandle }),
-        undefined,
-      ),
-    );
+    //
+    // The MRTR hold prompt (18-17), only with holdPrompt 'mrtr': the request's
+    // requestState (raw: MCPack's codec verifies it, not an SDK verify hook,
+    // so a bad state gets the unknown-hold answer) goes to the call path; a
+    // fresh call held at stage 8 is answered with the prompt when this request
+    // can show it (MR-4), else with its HeldResult.
+    server.setRequestHandler('tools/call', async (request, ctx) => {
+      const prompt: HoldPromptCall | undefined = promptHolds ? { requestState: ctx.mcpReq.requestState() } : undefined;
+      const result = await callTool(
+        principal,
+        request.params.name,
+        request.params.arguments,
+        ctx.mcpReq.signal,
+        prompt === undefined ? { implicitHandle } : { implicitHandle, prompt },
+      );
+      const held = prompt?.held;
+      // getNegotiatedProtocolVersion is deprecated in SDK 2.4 but public and kept; the SDK's own seam reads the same value.
+      if (held !== undefined && canPromptHold(server.getNegotiatedProtocolVersion(), ctx.mcpReq.envelope)) {
+        return holdPromptResult(mintHoldPromptState(requestStateKey(), held.holdId, held.principal, now(), held.expiresAt));
+      }
+      return server.projectCallToolResult(result, undefined);
+    });
     return server;
   };
 
-  return { newServer, callTool, listTools, engine };
+  return {
+    newServer,
+    callTool,
+    listTools,
+    engine,
+    planMetrics: () => planStore.metrics(),
+    holdMetrics: () => Object.freeze({ ...sweepCounts }),
+    holdEventMetrics: () => opts.holdEventStatus?.(),
+    clockMetrics: () => {
+      now();
+      return Object.freeze({ ...clockState });
+    },
+    now,
+    approvals,
+    runsIdle: () => runner.idle(),
+    destroy: () => clearInterval(sweepTimer),
+  };
 }

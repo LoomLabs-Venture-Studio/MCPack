@@ -84,9 +84,9 @@ When `embeddings` is unset, the implicit weights are `semanticWeight: 0.0 / keyw
 
 ## Build lifecycle
 
-Semantic vectors are computed **asynchronously after construction**. `mcpack()` and `createMCPackServer()` return without waiting for them; the index build runs in the background.
+Semantic vectors are computed **asynchronously after construction**. `mcpack()` and `createMCPackServer()` resolve without waiting for them (they wait only for startup checks and the deployment keys); the index build runs in the background.
 
-- `tools/list` returns within v1.0 noise floor regardless of build state. It always returns the fixed `search_tools` and `call_tool` definitions and never waits on the in-flight build (v1.1's `handleToolsList()` is removed in 2.0; the invariant is unchanged). Plan 10-01's `tools/list` no-regression microbench measured a median delta of `0.000 ms` (≤ 5 ms threshold) — the in-flight build does not slow `tools/list` calls.
+- `tools/list` returns within v1.0 noise floor regardless of build state. It always returns the fixed `search_tools`, `declare_intent` and `call_tool` definitions and never waits on the in-flight build (v1.1's `handleToolsList()` is removed in 2.0; the invariant is unchanged). Plan 10-01's `tools/list` no-regression microbench measured a median delta of `0.000 ms` (≤ 5 ms threshold) — the in-flight build does not slow `tools/list` calls.
 - The returned `handle` has no readiness method. Earlier versions of this page named `handle.isIndexReady()` and `handle.hasVectors()`; those are internal engine methods, not part of `MCPackHandle`. Until the build finishes, searches use the keyword fallback below.
 
 ## Build-pending fallback

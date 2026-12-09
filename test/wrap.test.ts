@@ -135,10 +135,10 @@ async function expectDisconnected(server: Server | McpServer): Promise<void> {
 // ─── Tests ─────────────────────────────────────────────────────────────────────
 
 describe('mcpack() wrap mode', () => {
-  it('returns the serving surface { handle, serveStdio, createHttpListener }, as build mode does', async () => {
+  it('returns the serving surface { handle, serveStdio, createHttpListener, createApproverListener }, as build mode does', async () => {
     const surface = await wrap(createMockServer());
 
-    expect(Object.keys(surface).sort()).toEqual(['createHttpListener', 'handle', 'serveStdio']);
+    expect(Object.keys(surface).sort()).toEqual(['createApproverListener', 'createHttpListener', 'handle', 'serveStdio']);
     expect(typeof surface.handle.destroy).toBe('function');
     expect(typeof surface.handle.stats).toBe('function');
     expect(typeof surface.handle.getAnalytics).toBe('function');
@@ -148,7 +148,7 @@ describe('mcpack() wrap mode', () => {
     const { session } = await wrapAndConnect();
     const tools = (await session.client.listTools()).tools;
 
-    expect(tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+    expect(tools.map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     expect(tools[0]!.inputSchema.properties).toHaveProperty('query');
     expect(tools[0]!.inputSchema.properties).toHaveProperty('limit');
   });
@@ -324,8 +324,8 @@ describe('mcpack() refuses role/tool name collisions', () => {
 
 describe('W6-L1: mcpack() refuses an unknown top-level config key', () => {
   const WRAP_ACCEPTS =
-    '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "index", "session", ' +
-    '"embeddings", "tools"';
+    '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "keys", "rulebook", "riskEngine", "callerStatus", ' +
+    '"proofVerifiers", "developerApprover", "holdEvents", "holdPrompt", "index", "session", "embeddings", "tools"';
 
   it.each([
     ['rolez', { allowAll: true, rolez: { admin: '*' } }],
@@ -1099,8 +1099,8 @@ describe('W7-M1: wrap mode forwards cancellation and adds no timeout, like build
   }
 
   /** The same tool in build mode. */
-  function builtSlow(p: Probe): MCPackServer {
-    const surface = createMCPackServer({
+  async function builtSlow(p: Probe): Promise<MCPackServer> {
+    const surface = await createMCPackServer({
       name: 'slow-build',
       version: '1.0.0',
       allowAll: true,

@@ -13,7 +13,8 @@ import { serveStdio as sdkServeStdio } from '@modelcontextprotocol/server/stdio'
 import type { ToolBackend } from './backend.js';
 import type { Principal } from './contracts.js';
 import { MCPackEngine } from './core.js';
-import { assertNoReservedToolNames, createGate } from './gate.js';
+import { assertNoReservedArguments, assertNoReservedToolNames, createGate } from './gate.js';
+import type { StrictSchema } from './canonical.js';
 import type { Gate } from './gate.js';
 import { resolveGateMode, snapshotIdentityConfig } from './identity/config.js';
 import type { IdentitySnapshot, StaticPrincipalConfig } from './identity/config.js';
@@ -27,17 +28,38 @@ import {
   validateStaticConfig,
 } from './identity/static.js';
 import { describeValue, snapshotRoleConfig } from './roles.js';
+import type { StateStore } from './state/store.js';
+import { assertStoreAllowed } from './state/test-only.js';
 import { principalFromAuthInfo } from './transport/auth-info.js';
 import { createHttpEdge, createHttpServer } from './transport/http-edge.js';
 import { noopScan } from './transport/ingress.js';
+import { configKeyProvider } from './keys/config-provider.js';
+import { DEFAULT_KEY_LOAD_TIMEOUT_MS, loadDeploymentKeys } from './keys/provider.js';
+import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing } from './keys/provider.js';
+import type { Digest } from './crypto/digest.js';
+import { normaliseRulebook, policyHash } from './rulebook/validate.js';
+import type { NormalisedRulebook } from './rulebook/types.js';
+import type { RiskEngine } from './engine/risk-engine.js';
 import { MCPackStdioTransport } from './transport/stdio.js';
 import type { MCPackStdioTransportOptions } from './transport/stdio.js';
+import type { CallerStatusCheck } from './approvals/caller-status.js';
+import type { ProofVerifier } from './approvals/dead-letter.js';
+import { deadLetterRolesOf } from './approvals/dead-letter.js';
+import { POSIX_ONLY_MESSAGE, startApproverListener } from './approver/listener.js';
+import { checkScope, createHoldEventDelivery } from './events/delivery.js';
+import type { HoldEventDelivery, HoldEventSubscriber } from './events/delivery.js';
+import { holdWebhookUrl, webhookSubscriber } from './events/webhook.js';
+import { createMemoryStateStore } from './state/memory-store.js';
+import { withUpstreamEvidence } from './state/records.js';
 import type {
+  ApproverListenerOptions,
   HttpListenerOptions,
+  MCPackApproverListener,
   MCPackConfig,
   MCPackHandle,
   MCPackHttpListener,
   MCPackServer,
+  RoleConfig,
   StdioServeOptions,
   ToolDefinition,
 } from './types.js';
@@ -71,6 +93,47 @@ export interface Assembled {
   readonly identity: IdentitySnapshot;
   readonly stdioPrincipal: Principal | undefined;
   readonly stdio: { readonly maxMessageBytes: number | undefined; readonly implicitSession: boolean };
+  /** The key provider from `config.keys`, or undefined without keys. Loaded by {@link startAssembled}. */
+  readonly keyProvider: KeyProvider | undefined;
+  /** The deployment keys, set only on the assembly {@link startAssembled} returns. */
+  readonly keys?: DeploymentKeys | undefined;
+  /** The validated, normalised `config.rulebook`, or undefined without one (18-06). */
+  readonly rulebook: NormalisedRulebook | undefined;
+  /** {@link policyHash} of {@link rulebook}, or undefined without one. */
+  readonly policyHash: Digest | undefined;
+  /** `config.riskEngine`, shape-checked, or undefined. */
+  readonly riskEngine: RiskEngine | undefined;
+  /** `config.developerApprover`: its static principal, role and token file, or undefined (18-13). */
+  readonly developer: DeveloperApprover | undefined;
+  /** `config.holdEvents`, validated, or undefined (18-15). The duty starts in {@link startAssembled}. */
+  readonly holdEvents: HoldEventsSetup | undefined;
+  /** The hold-event delivery duty, set only on the assembly {@link startAssembled} returns, when `holdEvents` is set. */
+  readonly holdEventDelivery?: HoldEventDelivery | undefined;
+}
+
+/**
+ * `config.holdEvents` as assembled (18-15): each webhook's checked URL, scope
+ * and name, and each in-process subscriber with its name and scope read once.
+ * Built into the delivery duty once the keys load ({@link startAssembled}).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface HoldEventsSetup {
+  readonly webhooks: readonly { readonly name: string; readonly url: URL; readonly scope: HoldEventSubscriber['scope'] }[];
+  readonly subscribers: readonly HoldEventSubscriber[];
+}
+
+/**
+ * The developer approver as assembled: the static approver principal (one
+ * frozen object, which the role mapping recognises), its role and the token
+ * file the approver listener reads.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface DeveloperApprover {
+  readonly principal: Principal;
+  readonly role: string;
+  readonly tokenFile: string;
 }
 
 // ─── Assembly ───────────────────────────────────────────────────────────────────
@@ -99,6 +162,14 @@ const CONFIG_KEYS = [
   'identity',
   'roleMapping',
   'stdio',
+  'keys',
+  'rulebook',
+  'riskEngine',
+  'callerStatus',
+  'proofVerifiers',
+  'developerApprover',
+  'holdEvents',
+  'holdPrompt',
   'index',
   'session',
   'embeddings',
@@ -124,6 +195,27 @@ export const BUILD_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEY
  * @since v2.0 (Phase 17)
  */
 export const WRAP_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEYS, 'tools']);
+
+/**
+ * The top-level keys proxy mode accepts: `MCPackConfig`'s, plus `upstreams`
+ * (18-18). Name and version come from the upstream, and there is no fallback
+ * tool list, so `name`, `version` and `tools` are refused rather than
+ * ignored.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export const PROXY_CONFIG_KEYS: readonly string[] = Object.freeze([...CONFIG_KEYS, 'upstreams']);
+
+/**
+ * Refuse a top-level key outside `keys` with the text `assemble` gives, so an
+ * entry point can check its keys before it starts anything (proxy mode,
+ * before the upstream is spawned).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function assertConfigKeys(config: object, keys: readonly string[]): void {
+  readOptions(config, keys, 'config');
+}
 
 const STDIO_CONFIG_KEYS: readonly string[] = ['maxMessageBytes', 'implicitSession'];
 const STDIO_SERVE_KEYS: readonly string[] = ['input', 'output'];
@@ -193,16 +285,32 @@ export function assertUniqueToolNames(names: readonly string[]): void {
  * 0. the top-level keys: anything outside `input.configKeys` (default
  *    {@link BUILD_CONFIG_KEYS}) is refused, so a misspelled key never falls
  *    back to a default silently (W6-L1);
- * 1. the gate mode (`'watch'` is refused, D-17-20);
- * 2. server name and version, a non-empty tool list with unique names, and no
- *    reserved names (D-17-08);
- * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate;
+ * 1. the gate mode (`'watch'` is refused, D-17-20), then the state store:
+ *    enforce mode with a rulebook (`config.rulebook`, or `input.rulebook`)
+ *    refuses the in-memory store outside tests (D-18-07, D-18-36);
+ * 2. server name and version, a non-empty tool list with unique names, no
+ *    reserved names (D-17-08) and no schema declaring a reserved argument,
+ *    `plan_handle` or `hold_id` (D-18-17);
+ * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate,
+ *    then `config.rulebook` against the tools and roles (18-06; in enforce
+ *    mode every tool needs an entry and `config.keys` must be set);
  * 4. `defaultRole` together with `identity` (ambiguous; refused);
  * 5. the identity snapshot; the static principal configuration
  *    (`identity.static`, else the `defaultRole` shorthand) validated against
  *    the roles; the role mapping; the identity runtime;
  * 6. `config.stdio`;
- * 7. the engine (which may start the embedding build), then the gate.
+ * 7. the approvals (18-13): `config.callerStatus` (a function),
+ *    `config.proofVerifiers` (a function per tool that has a rulebook
+ *    `deadLetter`), `config.developerApprover` (refused with
+ *    `identity.resources.mcp`: never for an HTTP deployment in enforce mode);
+ *    `config.holdEvents` (18-15: webhooks and subscribers, scopes against
+ *    the roles, unique names, `config.keys` required; no refusal repeats a
+ *    URL);
+ * 8. the engine (which may start the embedding build), then the gate, with
+ *    the decision pipeline (18-07) built from the tool schemas, the rulebook
+ *    and `config.riskEngine`, and the approval queue: statements name
+ *    `identity.resources.approver` when it is set. The queue is the handle's
+ *    `approvals`.
  *
  * stdio serves the static principal. With `allowAll: true`, no identity
  * configuration and no `defaultRole`, it serves a built-in local principal
@@ -219,10 +327,17 @@ export function assemble(
     readonly serverInfo: { readonly name: string; readonly version: string };
     /** The top-level config keys this entry point accepts; default {@link BUILD_CONFIG_KEYS}. */
     readonly configKeys?: readonly string[];
+    /** The state store; default the in-memory store until Phase 19's durable journal. */
+    readonly store?: StateStore;
+    /** A rulebook for the store guard only (tests); `config.rulebook` is validated and also guarded. */
+    readonly rulebook?: unknown;
+    /** Proxy mode (18-18): the upstream every tool comes from. Evidence records about its tools name it. */
+    readonly upstream?: { readonly id: string };
   },
 ): Assembled {
   readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
   const mode = resolveGateMode(config.mode);
+  assertStoreAllowed({ mode, rulebook: input.rulebook ?? config.rulebook, riskEngine: config.riskEngine, store: input.store });
   const serverInfo = { name: input.serverInfo.name, version: input.serverInfo.version };
   if (!serverInfo.name) throw new Error('MCPack: config.name is required');
   if (!serverInfo.version) throw new Error('MCPack: config.version is required');
@@ -232,9 +347,19 @@ export function assemble(
   const names = input.toolDefinitions.map((tool) => tool.name);
   assertUniqueToolNames(names);
   assertNoReservedToolNames(names);
+  assertNoReservedArguments(input.toolDefinitions);
 
   // One role snapshot, given to both the engine and the gate.
   const roles = snapshotRoleConfig(config.roles, names, { mode, allowAll: config.allowAll === true });
+  const rulebook =
+    config.rulebook === undefined
+      ? undefined
+      : normaliseRulebook(config.rulebook, {
+          tools: input.toolDefinitions,
+          roles,
+          mode,
+          keys: config.keys !== undefined,
+        });
 
   if (config.defaultRole !== undefined && config.identity !== undefined) {
     throw new Error('MCPack: use identity.static.role instead of defaultRole when identity is configured.');
@@ -247,26 +372,75 @@ export function assemble(
   const roleMapping = createRoleMapping(config.roleMapping, { roles, allowlistedClaims });
   const runtime = createIdentityRuntime(identity, { mode, staticConfig });
   const stdio = readStdioConfig(config.stdio);
+  const riskEngine = readRiskEngine(config.riskEngine);
+  const keyProvider = resolveKeyProvider(config.keys);
   const stdioPrincipal =
     runtime.staticPrincipal ??
     (roles === undefined && config.identity === undefined ? createStaticPrincipal(LOCAL_STATIC_CONFIG) : undefined);
 
+  const rulebookHash = rulebook === undefined ? undefined : policyHash(rulebook);
+  const callerStatus = readCallerStatus(config.callerStatus);
+  const proofVerifiers = readProofVerifiers(config.proofVerifiers, names, rulebook);
+  const developer = readDeveloperApprover(config.developerApprover, roles, identity);
+  const holdEvents = readHoldEvents(config.holdEvents, roles, config.keys !== undefined);
+  const holdPrompt = readHoldPrompt(config.holdPrompt);
+
   // Every refusal is above this line: the engine may call the embedding provider.
   const engine = new MCPackEngine(input.toolDefinitions, { ...config, roles });
   const staticRole = runtime.staticRole;
+  // The developer approver is recognised by identity: only the approver listener hands out that object.
   const roleOf = (principal: Principal): string | undefined =>
-    principal.kind === 'static' ? staticRole : roleMapping(principal);
+    developer !== undefined && principal === developer.principal
+      ? developer.role
+      : principal.kind === 'static'
+        ? staticRole
+        : roleMapping(principal);
+  // The content and request keys arrive with startAssembled; the gate reads them through this slot (18-08, 18-10).
+  const contentKeySlot: KeySlot = {};
+  // One store for the gate and the hold-event duty, which reads the outbox the gate writes (18-15).
+  const baseStore = input.store ?? createMemoryStateStore();
+  // Proxy mode (18-18): every evidence record about one of the upstream's tools names the upstream.
+  const upstreamId = input.upstream?.id;
+  const upstreamTools = new Set(names);
+  const store =
+    upstreamId === undefined
+      ? baseStore
+      : withUpstreamEvidence(baseStore, (tool) => (upstreamTools.has(tool) ? upstreamId : undefined));
+  const eventSlot: HoldEventSlot = { store, destroyed: false };
   const gate = createGate({
+    store,
+    contentKey: () => contentKeySlot.ring,
+    requestKey: () => contentKeySlot.request,
+    // The MRTR hold prompt and its requestState key (18-17).
+    holdPrompt,
+    requestStateKey: () => contentKeySlot.requestState,
     engine,
     roles,
     roleOf,
     backend: input.backend,
     toolNames: new Set(names),
     serverInfo,
+    schemas: new Map(input.toolDefinitions.map((tool) => [tool.name, tool.inputSchema as StrictSchema])),
+    rulebook,
+    policyHash: rulebookHash,
+    riskEngine,
+    // Approvals (18-11, 18-12, 18-13): what statements name, the hooks, the developer approver.
+    approverResource: identity.resources.approver,
+    callerStatus,
+    proofVerifiers,
+    developerApprover: developer !== undefined,
+    // The hold-event duty's status, beside the gate's other operator metrics (18-15).
+    holdEventStatus: () => eventSlot.delivery?.status(),
   });
+  CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
+  HOLD_EVENT_SLOTS.set(gate, eventSlot);
 
   const handle: MCPackHandle = Object.freeze({
     destroy: () => {
+      // Stop hold-event delivery for good (timers cleared, deliveries in flight aborted), and never start it later.
+      eventSlot.destroyed = true;
+      void eventSlot.delivery?.stop();
+      gate.destroy();
       engine.destroy();
       void Promise.resolve()
         .then(() => input.backend.close?.())
@@ -274,6 +448,7 @@ export function assemble(
     },
     stats: () => engine.stats(),
     getAnalytics: (options?: Parameters<MCPackHandle['getAnalytics']>[0]) => engine.getAnalytics(options),
+    approvals: gate.approvals,
   });
 
   return Object.freeze({
@@ -287,7 +462,314 @@ export function assemble(
     identity,
     stdioPrincipal,
     stdio,
+    keyProvider,
+    rulebook,
+    policyHash: rulebookHash,
+    riskEngine,
+    developer,
+    holdEvents,
   });
+}
+
+/** A config value's kind for a refusal, never the value itself: a webhook URL may carry credentials. */
+function kindOf(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (Array.isArray(value)) return 'an array';
+  return typeof value === 'object' ? 'an object' : `a ${typeof value}`;
+}
+
+/** Subscriber names: what `createHoldEventDelivery` accepts (they key the stored delivery positions). */
+const HOLD_EVENT_NAME_MAX = 128;
+
+/**
+ * `config.holdEvents` (ADR-004 decision 11; 18-15): `webhooks` and
+ * `subscribers`, at least one in all, with `config.keys` (the webhook key
+ * signs; the content key finds each event's hold). Each scope is a canonical
+ * tenant and roles of `roles`; names are unique across both lists. No refusal
+ * repeats a URL or a value, only config paths.
+ */
+function readHoldEvents(value: unknown, roles: RoleConfig | undefined, keys: boolean): HoldEventsSetup | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(`MCPack: config.holdEvents must be an object { webhooks?, subscribers? }, but it is ${kindOf(value)}.`);
+  }
+  const options = readOptions(value, ['webhooks', 'subscribers'], 'config.holdEvents');
+  const list = (raw: unknown, label: string): readonly unknown[] => {
+    if (raw === undefined) return [];
+    if (!Array.isArray(raw)) throw new Error(`MCPack: ${label} must be an array, but it is ${kindOf(raw)}.`);
+    return [...(raw as unknown[])];
+  };
+  const webhookEntries = list(options.webhooks, 'config.holdEvents.webhooks');
+  const subscriberEntries = list(options.subscribers, 'config.holdEvents.subscribers');
+  if (webhookEntries.length + subscriberEntries.length === 0) {
+    throw new Error('MCPack: config.holdEvents needs at least one webhook or subscriber.');
+  }
+  if (!keys) {
+    throw new Error(
+      webhookEntries.length > 0
+        ? "MCPack: config.holdEvents.webhooks need the deployment's webhook key, which signs every delivery: set config.keys."
+        : "MCPack: config.holdEvents needs config.keys: the delivery duty finds each event's hold under the content key.",
+    );
+  }
+  const names = new Map<string, string>();
+  const claim = (name: string, where: string): void => {
+    const other = names.get(name);
+    if (other !== undefined) {
+      throw new Error(
+        `MCPack: ${where} has the same name as ${other}; give each a distinct name (it keys the subscriber's delivery position).`,
+      );
+    }
+    names.set(name, where);
+  };
+  const nameOf = (raw: unknown, where: string): string => {
+    if (typeof raw !== 'string' || raw === '' || raw.length > HOLD_EVENT_NAME_MAX) {
+      throw new Error(`MCPack: ${where}.name must be a non-empty string of at most ${HOLD_EVENT_NAME_MAX} characters.`);
+    }
+    return raw;
+  };
+  const scopeOf = (raw: unknown, where: string): HoldEventSubscriber['scope'] => {
+    const scope = checkScope(raw, where);
+    for (const role of scope.roles) {
+      if (roles !== undefined && !Object.hasOwn(roles, role)) {
+        throw new Error(`MCPack: ${where}.scope.roles names ${JSON.stringify(role)}, which is not a role in config.roles.`);
+      }
+    }
+    return scope;
+  };
+
+  const webhooks = webhookEntries.map((entry, i) => {
+    const where = `config.holdEvents.webhooks[${i}]`;
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw new Error(`MCPack: ${where} must be an object { url, scope, name? }, but it is ${kindOf(entry)}.`);
+    }
+    const fields = readOptions(entry, ['url', 'scope', 'name'], where);
+    const url = holdWebhookUrl(fields.url, `${where}.url`);
+    const scope = scopeOf(fields.scope, where);
+    // The default name is the origin only: a path may carry a secret, and the name is stored and reported.
+    const name = fields.name === undefined ? `webhook ${url.origin}` : nameOf(fields.name, where);
+    claim(name, where);
+    return Object.freeze({ name, url, scope });
+  });
+
+  const subscribers = subscriberEntries.map((entry, i): HoldEventSubscriber => {
+    const where = `config.holdEvents.subscribers[${i}]`;
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw new Error(`MCPack: ${where} must be a HoldEventSubscriber { name, scope, deliver }, but it is ${kindOf(entry)}.`);
+    }
+    // Each field read once; the duty gets what was checked, whatever the object does later.
+    const subscriber = entry as HoldEventSubscriber;
+    const name = nameOf(subscriber.name, where);
+    const scope = scopeOf(subscriber.scope, where);
+    const deliver: unknown = subscriber.deliver;
+    if (typeof deliver !== 'function') throw new Error(`MCPack: ${where}.deliver must be a function.`);
+    claim(name, where);
+    return Object.freeze({
+      name,
+      scope,
+      deliver: (delivery: Parameters<HoldEventSubscriber['deliver']>[0], signal: AbortSignal) =>
+        (deliver as HoldEventSubscriber['deliver']).call(subscriber, delivery, signal),
+    });
+  });
+
+  return Object.freeze({ webhooks: Object.freeze(webhooks), subscribers: Object.freeze(subscribers) });
+}
+
+/** `config.holdPrompt` (18-17): `'none'` (also when left out) or `'mrtr'`; anything else stops startup. */
+function readHoldPrompt(value: unknown): 'none' | 'mrtr' {
+  if (value === undefined || value === 'none') return 'none';
+  if (value === 'mrtr') return 'mrtr';
+  throw new Error(`MCPack: config.holdPrompt must be 'none' or 'mrtr', but it is ${describeValue(value)}.`);
+}
+
+/** `config.callerStatus`: a function, or undefined. */
+function readCallerStatus(value: unknown): CallerStatusCheck | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'function') {
+    throw new Error(
+      `MCPack: config.callerStatus must be a function (principal, { tool, role }, signal) => Promise<boolean>, but it is ${describeValue(value)}.`,
+    );
+  }
+  return value as CallerStatusCheck;
+}
+
+/**
+ * `config.proofVerifiers`: an object with one function per tool, each tool in
+ * the tool list with a rulebook `deadLetter` (a proof verifier only settles
+ * that tool's dead letters). Copied into a frozen null-prototype object.
+ */
+function readProofVerifiers(
+  value: unknown,
+  names: readonly string[],
+  rulebook: NormalisedRulebook | undefined,
+): Readonly<Record<string, ProofVerifier>> | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(`MCPack: config.proofVerifiers must be an object with a ProofVerifier per tool, but it is ${describeValue(value)}.`);
+  }
+  const verifiers = Object.create(null) as Record<string, ProofVerifier>;
+  for (const tool of Object.keys(value)) {
+    const verifier = (value as Record<string, unknown>)[tool];
+    if (!names.includes(tool)) {
+      throw new Error(`MCPack: config.proofVerifiers names ${JSON.stringify(tool)}, which is not a tool.`);
+    }
+    if (rulebook === undefined || !Object.hasOwn(rulebook.tools, tool) || rulebook.tools[tool]!.deadLetter === undefined) {
+      throw new Error(
+        `MCPack: config.proofVerifiers[${JSON.stringify(tool)}] is set, but config.rulebook.tools[${JSON.stringify(tool)}] ` +
+          'has no deadLetter; a proof verifier only settles that tool\'s dead letters.',
+      );
+    }
+    if (typeof verifier !== 'function') {
+      throw new Error(`MCPack: config.proofVerifiers[${JSON.stringify(tool)}] must be a function, but it is ${describeValue(verifier)}.`);
+    }
+    verifiers[tool] = verifier as ProofVerifier;
+  }
+  return Object.freeze(verifiers);
+}
+
+/**
+ * `config.developerApprover` (ADR-004 decision 10; D-18-21): `principal`, a
+ * static principal configuration whose role is one of `roles`, and
+ * `tokenFile`, a non-empty path. Refused for a deployment that serves HTTP
+ * (`identity.resources.mcp` set): never for HTTP in enforce mode.
+ */
+function readDeveloperApprover(value: unknown, roles: RoleConfig | undefined, identity: IdentitySnapshot): DeveloperApprover | undefined {
+  if (value === undefined) return undefined;
+  const options = readOptions(value, ['principal', 'tokenFile'], 'config.developerApprover');
+  if (identity.resources.mcp !== undefined) {
+    throw new Error(
+      'MCPack: config.developerApprover is never enabled for a deployment that serves HTTP in enforce mode ' +
+        '(identity.resources.mcp is set); approvers there present verified tokens.',
+    );
+  }
+  const raw = options.principal;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error(
+      `MCPack: config.developerApprover.principal must be a static principal ({ issuer, subject, tenant, userKey, role }), but it is ${describeValue(raw)}.`,
+    );
+  }
+  // Each field read once, into a copy that is checked and used.
+  const config = { ...(raw as StaticPrincipalConfig) };
+  try {
+    validateStaticConfig(config, roles);
+  } catch (error: unknown) {
+    throw new Error(`MCPack: config.developerApprover.principal: ${(error as Error).message.replace(/^MCPack: /, '')}`);
+  }
+  const tokenFile = options.tokenFile;
+  if (typeof tokenFile !== 'string' || tokenFile === '') {
+    throw new Error(`MCPack: config.developerApprover.tokenFile must name the token file, but it is ${describeValue(tokenFile)}.`);
+  }
+  return Object.freeze({ principal: createStaticPrincipal(config), role: config.role, tokenFile });
+}
+
+/** `config.riskEngine`: an object with string `name` and `version` and an `evaluateCall` function. */
+function readRiskEngine(value: unknown): RiskEngine | undefined {
+  if (value === undefined) return undefined;
+  const engine = value as Partial<RiskEngine> | null;
+  if (
+    typeof engine !== 'object' ||
+    engine === null ||
+    typeof engine.name !== 'string' ||
+    typeof engine.version !== 'string' ||
+    typeof engine.evaluateCall !== 'function' ||
+    (engine.evaluatePlan !== undefined && typeof engine.evaluatePlan !== 'function')
+  ) {
+    throw new Error(
+      'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.',
+    );
+  }
+  return engine as RiskEngine;
+}
+
+/** `config.keys` as a provider: a `KeyProvider` as given, config fields through `configKeyProvider`. */
+function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined): KeyProvider | undefined {
+  if (keys === undefined) return undefined;
+  if (typeof keys === 'object' && keys !== null && typeof (keys as Partial<KeyProvider>).load === 'function') {
+    return keys as KeyProvider;
+  }
+  return configKeyProvider(keys as DeploymentKeysConfig);
+}
+
+/** The key rings the gate reads after startup: content, request and requestState (18-17). */
+type KeySlot = { ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing };
+
+/** Each assembled gate's key slot, filled by {@link startAssembled}. */
+const CONTENT_KEY_SLOTS = new WeakMap<Gate, KeySlot>();
+
+/** The hold-event duty of one assembly: the gate's store, the duty once started, and whether the handle was destroyed. */
+interface HoldEventSlot {
+  readonly store: StateStore;
+  delivery?: HoldEventDelivery;
+  destroyed: boolean;
+}
+
+/** Each assembled gate's hold-event slot, filled by {@link startAssembled}. */
+const HOLD_EVENT_SLOTS = new WeakMap<Gate, HoldEventSlot>();
+
+/**
+ * Build and start the hold-event delivery duty (ADR-004 decision 11; 18-15):
+ * each webhook signs with the deployment's `webhook` key ring (D-18-43: no
+ * other purpose's key) and stamps the gate clock; the duty reads the gate's
+ * store under the content key, with the gate clock, and adds each tool's
+ * dead-letter and override roles to a dead letter's audience.
+ */
+async function startHoldEvents(assembled: Assembled, keys: DeploymentKeys, slot: HoldEventSlot): Promise<HoldEventDelivery> {
+  const setup = assembled.holdEvents!;
+  const now = (): number => assembled.gate.now();
+  const subscribers: HoldEventSubscriber[] = [
+    ...setup.webhooks.map(({ name, url, scope }) => webhookSubscriber({ name, url, scope, keyRing: keys.webhook, now })),
+    ...setup.subscribers,
+  ];
+  const rulebook = assembled.rulebook;
+  const delivery = createHoldEventDelivery(slot.store, subscribers, {
+    contentKey: () => keys.content,
+    now,
+    deadLetterRoles: (tool) => deadLetterRolesOf(rulebook, tool),
+  });
+  slot.delivery = delivery;
+  await delivery.start();
+  return delivery;
+}
+
+/**
+ * The async startup step (D-18-28): load the deployment keys once, before
+ * anything is served, and return the assembly with them frozen on it. A
+ * provider that throws, returns a bad ring or does not resolve within
+ * `timeoutMs` (default 10 s) rejects startup; the gate (its hold-sweep timer)
+ * and the engine are destroyed so no background work outlives the refusal. The caller closes its backend.
+ *
+ * With `config.holdEvents`, the hold-event delivery duty starts once the keys
+ * are in place (its first outbox read done) and stops with the handle's
+ * `destroy()`; its status is `gate.holdEventMetrics()` (18-15).
+ *
+ * @since v2.0 (Phase 18)
+ */
+export async function startAssembled(
+  assembled: Assembled,
+  options: { readonly keyLoadTimeoutMs?: number } = {},
+): Promise<Assembled> {
+  if (assembled.keyProvider === undefined) return assembled;
+  let keys: DeploymentKeys;
+  try {
+    keys = await loadDeploymentKeys(assembled.keyProvider, options.keyLoadTimeoutMs ?? DEFAULT_KEY_LOAD_TIMEOUT_MS);
+  } catch (error: unknown) {
+    // Stop the gate's timers (the hold sweep) and the engine's, so a retried startup accumulates nothing.
+    assembled.gate.destroy();
+    assembled.engine.destroy();
+    throw error;
+  }
+  const slot = CONTENT_KEY_SLOTS.get(assembled.gate);
+  if (slot !== undefined) {
+    slot.ring = keys.content;
+    slot.request = keys.request;
+    slot.requestState = keys.requestState;
+  }
+  // Hold events start only now: webhooks sign with the webhook key and the duty reads under the content key.
+  const events = HOLD_EVENT_SLOTS.get(assembled.gate);
+  const holdEventDelivery =
+    assembled.holdEvents !== undefined && events !== undefined && !events.destroyed
+      ? await startHoldEvents(assembled, keys, events)
+      : undefined;
+  return Object.freeze({ ...assembled, keys, holdEventDelivery });
 }
 
 // ─── Serving ────────────────────────────────────────────────────────────────────
@@ -414,5 +896,25 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     });
   };
 
-  return Object.freeze({ handle: assembled.handle, serveStdio, createHttpListener });
+  const createApproverListener = async (opts?: ApproverListenerOptions): Promise<MCPackApproverListener> => {
+    if (process.platform === 'win32') throw new Error(POSIX_ONLY_MESSAGE);
+    const developer = assembled.developer;
+    const verifying = identity.verifier !== undefined && identity.resources.approver !== undefined;
+    if (!verifying && developer === undefined) {
+      throw new Error(
+        'MCPack: the approver API needs identity.verifier and identity.resources.approver (its own audience), or config.developerApprover.',
+      );
+    }
+    return startApproverListener({
+      queue: gate.approvals,
+      // Endpoint 'approver': the approver API's own audience, so an MCP token is refused (AP-6).
+      authenticate: verifying
+        ? (authorization) => runtime.authenticate('approver', authorization)
+        : () => Promise.reject(new Error('MCPack: no approver token verifier.')),
+      developer: developer === undefined ? undefined : { principal: developer.principal, tokenFile: developer.tokenFile },
+      options: opts,
+    });
+  };
+
+  return Object.freeze({ handle: assembled.handle, serveStdio, createHttpListener, createApproverListener });
 }

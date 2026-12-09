@@ -169,7 +169,7 @@ async function startMcp(settings: Settings, mcpUrl: string, port: number, asIssu
     inputSchema: { type: 'object' as const, properties: { query: { type: 'string' } } },
     handler: () => `No ${what} found. (FU-02 test tool: it returns fixed text and does nothing.)`,
   });
-  const server = createMCPackServer({
+  const server = await createMCPackServer({
     name: 'mcpack-fu02',
     version: '1.0.0',
     tools: [noop('fu02_search_invoices', 'invoices'), noop('fu02_search_refunds', 'refunds')],

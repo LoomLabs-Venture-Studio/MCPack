@@ -1,8 +1,15 @@
 import type { Server as HttpServer } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
 import type { GateMode, Principal, RoleMapping } from './contracts.js';
-import type { IdentityConfig } from './identity/config.js';
+import type { CallerStatusCheck } from './approvals/caller-status.js';
+import type { ProofVerifier } from './approvals/dead-letter.js';
+import type { ApprovalQueue } from './approvals/queue.js';
+import type { IdentityConfig, StaticPrincipalConfig } from './identity/config.js';
+import type { DeploymentKeysConfig, KeyProvider } from './keys/provider.js';
+import type { HoldEventSubscriber } from './events/delivery.js';
 import type { RoleMappingRule } from './identity/role-mapping.js';
+import type { Rulebook } from './rulebook/types.js';
+import type { RiskEngine } from './engine/risk-engine.js';
 
 // ─── Public Types ───────────────────────────────────────────────────────────
 
@@ -65,6 +72,92 @@ export interface MCPackConfig {
    * @since v2.0 (Phase 17)
    */
   stdio?: { maxMessageBytes?: number; implicitSession?: boolean };
+  /**
+   * The deployment keys (request, requestState, content, webhook): written as
+   * config fields, or a `KeyProvider` such as `fileKeyProvider(...)`. They are
+   * loaded once, during the async startup step, before anything is served; a
+   * provider that throws or does not resolve within 10 s refuses startup.
+   * Optional until a rulebook is configured.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  keys?: DeploymentKeysConfig | KeyProvider;
+  /**
+   * Per tool: what needs a plan, what is held, who approves and what limits
+   * apply (`18-RULEBOOK-DRAFT.md`). Validated at startup against the tools and
+   * roles; a refusal names the path. In enforce mode every tool needs an entry
+   * (`{ needsPlan: false }` for a harmless one) and `keys` must be set.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  rulebook?: Rulebook;
+  /**
+   * A pluggable risk engine, consulted after the hard rules and plan checks
+   * (ADR-004 decision 3). Core fails closed when it throws or times out, and
+   * a `critical` rule never maps to allow. Default: the rule-only reference
+   * engine over `rulebook`.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  riskEngine?: RiskEngine;
+  /**
+   * The caller-status hook (ADR-004 `CallerStatusCheck`): asked before an
+   * approved hold runs, with the caller's principal as verified when the call
+   * was held, the tool and the caller's role. `false` refuses the run for good
+   * (`caller_inactive`); a throw or no answer within 5 s refuses that decision
+   * (`caller_check_unavailable`) and leaves the hold pending. Without it, a
+   * held call runs on approval without asking.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  callerStatus?: CallerStatusCheck;
+  /**
+   * A `ProofVerifier` per tool: confirms an operator's proof that a dead
+   * letter's run had no effect upstream. Each named tool must have a rulebook
+   * entry with `deadLetter`. Without one for a tool, settling its dead letters
+   * as not done is an override (the tool's override role, with a reason).
+   *
+   * @since v2.0 (Phase 18)
+   */
+  proofVerifiers?: Readonly<Record<string, ProofVerifier>>;
+  /**
+   * The developer approver (local development only): a static approver
+   * principal whose bearer token is read from `tokenFile` when the approver
+   * listener starts. Accepted only by the approver listener, which is always
+   * local (a Unix socket, or opt-in loopback TCP); refused at startup for a
+   * deployment that serves HTTP (`identity.resources.mcp` set). Its approvals
+   * are recorded with `approverKind: 'static'`. Any process running as the
+   * same OS user can read the token file.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  developerApprover?: DeveloperApproverConfig;
+  /**
+   * Hold-event delivery (ADR-004 decision 11): signed webhooks and in-process
+   * `HoldEventSubscriber`s, each scoped to a tenant and the approver or
+   * dead-letter roles whose holds it hears about. One delivery duty sends
+   * each subscriber the events in its scope, in order, at least once; it
+   * starts once the keys load and stops with `handle.destroy()`. Events are
+   * notifications only: deciding still takes the approver API. Needs `keys`
+   * (webhooks are signed with the `webhook` key).
+   *
+   * @since v2.0 (Phase 18)
+   */
+  holdEvents?: HoldEventsConfig;
+  /**
+   * How a held call is shown to the caller. `'none'` (the default): every
+   * client gets the `HeldResult` with its `hold_id`, and checks back by
+   * calling the tool again with only `hold_id`. `'mrtr'`: a client on
+   * protocol 2026-07-28 that declares form elicitation gets an in-client form
+   * instead (MRTR): a fixed message and one optional `continue` checkbox,
+   * checked by default, so one Accept is enough. The client's retry is a
+   * check-back. Its answer never approves anything; only an approver does.
+   * 2025-era clients, and clients without form elicitation, always get the
+   * `HeldResult`.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  holdPrompt?: 'none' | 'mrtr';
   index?: IndexConfig;
   session?: SessionConfig;
   /**
@@ -87,6 +180,58 @@ export interface MCPackConfig {
 }
 
 /**
+ * The developer approver (ADR-004 decision 10; D-18-21).
+ *
+ * - `principal`: the static approver's identity. Its `role` is the approver
+ *   role it decides with and must be one of `roles`; its `tenant` must be the
+ *   callers' for it to see their holds.
+ * - `tokenFile`: a file holding one bearer token of 43 to 512 base64url
+ *   characters (256 bits or more); a regular file, not a symlink, owned by
+ *   the process user, mode 600 or stricter.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface DeveloperApproverConfig {
+  principal: StaticPrincipalConfig;
+  tokenFile: string;
+}
+
+/**
+ * Who hears about holds (ADR-004 decision 11). At least one webhook or
+ * subscriber; names are unique across both (a name keys the subscriber's
+ * stored delivery position).
+ *
+ * - `webhooks`: each delivery is POSTed as JSON and signed with the
+ *   deployment's `webhook` key (HMAC-SHA-256 of `<timestamp>.<body>`), so a
+ *   receiver can reject forgeries and replays with `verifyHoldWebhook`.
+ * - `subscribers`: in-process `HoldEventSubscriber`s, called directly.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface HoldEventsConfig {
+  webhooks?: readonly HoldEventWebhookConfig[];
+  subscribers?: readonly HoldEventSubscriber[];
+}
+
+/**
+ * One signed hold-event webhook.
+ *
+ * - `url`: `https:`, or `http:` to a loopback host only. Never repeated in a
+ *   refusal, a name or a metric: it may carry credentials.
+ * - `scope`: the canonical tenant, and the approver or dead-letter roles
+ *   (each one of `roles`) whose holds it hears about.
+ * - `name`: at most 128 characters; default `webhook <origin>` (the URL's
+ *   scheme, host and port only), so two webhooks to one origin need names.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface HoldEventWebhookConfig {
+  url: string | URL;
+  scope: { tenant: string; roles: readonly string[] };
+  name?: string;
+}
+
+/**
  * Configuration for MCPack build mode.
  * Extends MCPackConfig with server identity and tool definitions.
  */
@@ -97,10 +242,65 @@ export interface MCPackServerConfig extends MCPackConfig {
 }
 
 /**
- * What a build-mode tool handler receives besides its arguments: exactly
- * these four keys, frozen. The caller's verified (or static) principal and
- * its role, the tool's name, and the request's abort signal. Never a token,
- * never a transport session ID (D-17-19, R-1).
+ * One upstream MCP server for proxy mode (D-18-09; ADR-002 §2): MCPack
+ * starts it as a child process and speaks MCP with it over its stdin and
+ * stdout.
+ *
+ * - `id`: names the upstream in evidence records and refusals. A lowercase
+ *   letter, then up to 63 lowercase letters, digits, `-` or `_`.
+ * - `transport`: `'stdio'`. HTTP upstreams arrive in a later release and are
+ *   refused.
+ * - `command` and `args`: run without a shell (`shell: false`), so nothing
+ *   in them is expanded or interpreted. `command` is looked up on `PATH`, or
+ *   is a path. On Windows, point it at an executable (`node.exe` and a
+ *   script, not an `npx` or other `.cmd` shim).
+ * - `env`: the names of variables to copy from MCPack's own environment
+ *   (D-18-30). The upstream gets `PATH` plus exactly these, and nothing else
+ *   is inherited: not `HOME`, `USER`, `SHELL`, `TERM` or `LOGNAME`, unless
+ *   listed. Names match `[A-Z_][A-Z0-9_]*`; a listed name that isn't set is
+ *   skipped. Name variables here, never values: a refusal never repeats an
+ *   entry.
+ * - `cwd`: the upstream's working directory; default MCPack's own.
+ *
+ * The upstream's stderr is MCPack's stderr (inherited), so its logs appear
+ * wherever MCPack's do; its stdout carries only MCP.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface UpstreamConfig {
+  id: string;
+  transport: 'stdio';
+  command: string;
+  args?: readonly string[];
+  env?: readonly string[];
+  cwd?: string;
+}
+
+/**
+ * Configuration for proxy mode (`createMCPackProxy`): the shared settings plus
+ * `upstreams`, which holds exactly one upstream in this release (several
+ * upstreams arrive in v2.x). The server's name, version and tools come from
+ * the upstream, so `name`, `version` and `tools` are refused.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface MCPackProxyConfig extends MCPackConfig {
+  upstreams: readonly UpstreamConfig[];
+}
+
+/**
+ * What a build-mode tool handler receives besides its arguments, frozen: the
+ * caller's verified (or static) principal and its role, the tool's name, the
+ * request's abort signal and, on operations MCPack named, the idempotency
+ * key. Never a token, never a transport session ID (D-17-19, R-1).
+ *
+ * **A held call run on approval** (ADR-003 §5.4) has no caller connection and
+ * no caller token: `principal` and `role` are the caller's as verified when
+ * the call was held, `trigger` is `'approval'`, and `holdId`, `executionId`,
+ * `attempt` and `decisionId` name the run; `idempotencyKey` is the hold's own
+ * key, the same on every run of the hold. Such a handler can't reach the
+ * client (no progress, sampling or elicitation) and gets no `_meta` of the
+ * original request. Nothing in a caller's request can set any of these.
  *
  * @since v2.0 (Phase 17); v1.1's `sessionId` is removed
  */
@@ -109,6 +309,51 @@ export interface MCPackHandlerContext {
   readonly principal: Principal;
   readonly role: string | undefined;
   readonly signal: AbortSignal;
+  /**
+   * Present only on an operation MCPack named (its own runs and retries, never
+   * a call as the agent sent it), and the same on every attempt of that
+   * operation, so a tool whose upstream accepts an idempotency key can pass
+   * it on and have a re-run deduplicated (ADR-003 §5.4, D-18-44). Nothing in
+   * the caller's request can set it. Wrap mode sends it to the wrapped server
+   * as `_meta['mcpack/idempotency-key']` instead.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly idempotencyKey?: string;
+  /**
+   * `'approval'` on a held call that MCPack runs because a person approved it
+   * (ADR-003 §5.4); absent on a call as the agent sent it.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly trigger?: 'approval';
+  /**
+   * On a run on approval: the hold's ID, as the agent's `HeldResult` named it.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly holdId?: string;
+  /**
+   * On a run on approval: this run's execution ID; wrap mode sends it as
+   * `_meta['mcpack/execution-id']`.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly executionId?: string;
+  /**
+   * On a run on approval: 1 for the first run of the hold, more for a run an
+   * operator started again (ADR-003 §5.10).
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly attempt?: number;
+  /**
+   * On a run on approval: the ID of the decision that started it, as its
+   * evidence records name it.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly decisionId?: string;
 }
 
 /**
@@ -241,17 +486,29 @@ export interface MCPackHandle {
    * @since v1.1 (Phase 9)
    */
   getAnalytics(options?: AnalyticsOptions): AnalyticsSnapshot;
+  /**
+   * The in-process approval contract (ADR-004 `ApprovalQueue`, decision 6):
+   * list, read and decide holds, and list, read and act on dead letters, as a
+   * verified approver or operator. Like `getAnalytics`, it is reachable only
+   * from host-process code holding the handle, never over MCP; the approver
+   * API (`createApproverListener`) is a thin HTTP adapter over it.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  readonly approvals: ApprovalQueue;
 }
 
 /**
  * What createMCPackServer() and mcpack() return: the lifecycle handle and the
- * two ways to serve. There is no single SDK server any more; each stdio
+ * ways to serve. There is no single SDK server any more; each stdio
  * connection and each HTTP request gets its own, built from the same engine.
  *
  * - `serveStdio(opts?)`: serve one stdio connection (default: the process's
  *   stdin and stdout) as the static principal.
  * - `createHttpListener(opts?)`: an HTTP listener whose callers present
  *   verified bearer tokens; created, not listening.
+ * - `createApproverListener(opts?)`: the approver API's own listener (v2.0,
+ *   Phase 18), listening once it resolves.
  *
  * @since v2.0 (Phase 17); v1.1's `server` is removed
  */
@@ -259,6 +516,15 @@ export interface MCPackServer {
   readonly handle: MCPackHandle;
   serveStdio(opts?: StdioServeOptions): Promise<{ close(): Promise<void> }>;
   createHttpListener(opts?: HttpListenerOptions): Promise<MCPackHttpListener>;
+  /**
+   * Start the approver API (ADR-004 decision 10): a Unix socket by default,
+   * or loopback TCP; POSIX only. Approvers present bearer tokens for
+   * `identity.resources.approver`, verified by `identity.verifier`, or the
+   * developer approver's token. Refused without either.
+   *
+   * @since v2.0 (Phase 18)
+   */
+  createApproverListener(opts?: ApproverListenerOptions): Promise<MCPackApproverListener>;
 }
 
 // ─── Public Analytics Types (Phase 9 — additive) ──────────────────────────
@@ -391,6 +657,46 @@ export interface MCPackHttpListener {
   /** The OAuth Protected Resource Metadata URL (RFC 9728) named in the 401 challenge. */
   readonly resourceMetadataUrl: string;
   /** Stop listening, drop open connections and close the endpoint. */
+  close(): Promise<void>;
+}
+
+/**
+ * Options for `createApproverListener`.
+ *
+ * - `socketPath`: an absolute path for the Unix socket (default
+ *   `<os tmpdir>/mcpack-<uid>/approver.sock`). Its directory is created with
+ *   mode 0700 when missing; an existing one must be this user's with mode
+ *   0700. A leftover socket there is removed only when a connection to it
+ *   fails.
+ * - `tcp`: listen on loopback TCP instead (`host` 127.0.0.1 by default, `::1`
+ *   or `localhost`; `port` 0 by default, any free port). Any other host is
+ *   refused: put a TLS-terminating proxy in front of a loopback listener.
+ * - `allowedHosts`, `allowedOrigins` (TCP only): hostnames accepted in `Host`
+ *   and `Origin` (default: the loopback names).
+ * - `maxBodyBytes`: per-request body limit (default 64 KiB).
+ * - `requestTimeoutMs`, `headersTimeoutMs`: default 30,000 and 15,000 ms.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ApproverListenerOptions {
+  socketPath?: string;
+  tcp?: { host?: string; port?: number };
+  allowedHosts?: readonly string[];
+  allowedOrigins?: readonly string[];
+  maxBodyBytes?: number;
+  requestTimeoutMs?: number;
+  headersTimeoutMs?: number;
+}
+
+/**
+ * The approver API's listener, listening: where, and how to stop it.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface MCPackApproverListener {
+  /** The socket path, or the loopback address and port it is bound to. */
+  readonly address: { readonly socketPath: string } | { readonly host: string; readonly port: number };
+  /** Stop listening and drop open connections; the socket file is removed. */
   close(): Promise<void>;
 }
 

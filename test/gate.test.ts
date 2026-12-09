@@ -8,6 +8,7 @@ import {
   CALL_TOOL_DEFINITION,
   assertNoReservedToolNames,
   createGate,
+  OPERATION_META_KEY,
   toSdkTools,
 } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
@@ -16,6 +17,10 @@ import type { BuildToolDefinition, GateHandlerContext, ToolBackend } from '../sr
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Principal } from '../src/contracts.js';
 import type { RoleConfig, ToolDefinition } from '../src/types.js';
+import { createPipeline } from '../src/pipeline/stages.js';
+import type { StagedCall } from '../src/pipeline/stages.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import type { GateClock } from '../src/state/memory-store.js';
 import { connectGate, testPrincipal } from './support/gate-harness.js';
 import type { GateClient } from './support/gate-harness.js';
 import { deepContains, newCanary } from './support/canary.js';
@@ -24,6 +29,12 @@ import { deepContains, newCanary } from './support/canary.js';
 vi.mock('../src/index-builder.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/index-builder.js')>();
   return { ...actual, buildIndex: vi.fn(actual.buildIndex) };
+});
+
+// R1-C-7 reads the configuration the gate gives the real pipeline.
+vi.mock('../src/pipeline/stages.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/pipeline/stages.js')>();
+  return { ...actual, createPipeline: vi.fn(actual.createPipeline) };
 });
 
 // ─── Test Helpers ──────────────────────────────────────────────────────────────
@@ -108,6 +119,7 @@ function makeGate(opts: {
     backend: { call: backendCall },
     toolNames: new Set(opts.toolNames ?? names),
     serverInfo: { name: 'gate-test', version: '0.0.0' },
+    schemas: new Map(built.toolDefinitions.map((t) => [t.name, t.inputSchema])),
   });
   return { gate, engine, recorded, backendCall, toolDefinitions: built.toolDefinitions };
 }
@@ -132,6 +144,9 @@ async function rawConnect(server: Server, authInfo?: AuthInfo): Promise<Client> 
   return client;
 }
 
+/** The generic refusal with its random decision ID. */
+const GENERIC = /^Refused\. \(decision dec_[A-Za-z0-9_-]{22}\)$/;
+
 function unknownTool(name: string): CallToolResult {
   return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
 }
@@ -153,7 +168,7 @@ afterEach(async () => {
 // ─── IE-11: the standard surface ────────────────────────────────────────────────
 
 describe('gate: the standard tool surface', () => {
-  it('IE-11: tools/list is exactly search_tools and call_tool for a mapped, an unmapped and an allowAll caller', async () => {
+  it('IE-11: tools/list is exactly search_tools, declare_intent and call_tool for a mapped, an unmapped and an allowAll caller', async () => {
     const { gate } = makeGate();
     const { gate: allowAllGate } = makeGate({ allowAll: true });
 
@@ -163,11 +178,11 @@ describe('gate: the standard tool surface', () => {
       await (await connect(allowAllGate, MALLORY)).listTools(),
     ];
     for (const tools of lists) {
-      expect(tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+      expect(tools.map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
       expect(tools).toEqual(lists[0]);
     }
-    expect(lists[0]![1]).toEqual(CALL_TOOL_DEFINITION);
-    expect(gate.listTools().map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+    expect(lists[0]![2]).toEqual(CALL_TOOL_DEFINITION);
+    expect(gate.listTools().map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
   });
 
   it('IE-11: the call_tool definition is frozen, and tools/list hands the SDK copies', () => {
@@ -408,23 +423,42 @@ describe('gate: what a handler receives', () => {
     }
   });
 
-  it('handler-context: a top-level "__proto__" argument key is dropped, as the SDK drops it from a direct call; a nested one stays data', async () => {
+  it('handler-context: a "__proto__" or "constructor" key at any depth is refused before any handler runs (D-18-37)', async () => {
     const { gate, recorded } = makeGate();
-    const json = '{"__proto__": {"polluted": true}, "constructor": "c", "nested": {"__proto__": {"deep": true}}}';
-    await gate.callTool(BOB, 'list_payments', JSON.parse(json), signal());
-    await gate.callTool(BOB, 'call_tool', { name: 'list_payments', arguments: JSON.parse(json) }, signal());
-
-    expect(recorded).toHaveLength(2);
-    for (const { args } of recorded) {
-      expect(Reflect.ownKeys(args)).toEqual(['constructor', 'nested']);
-      expect(Object.getPrototypeOf(args)).toBe(Object.prototype);
-      expect(args.constructor).toBe('c');
-      const nested = args.nested as Record<string, unknown>;
-      expect(Object.hasOwn(nested, '__proto__')).toBe(true);
-      expect(Object.getPrototypeOf(nested)).toBe(Object.prototype);
+    for (const json of [
+      '{"constructor": "c"}',
+      '{"nested": {"__proto__": {"deep": true}}}',
+      '{"nested": [{"prototype": 1}]}',
+    ]) {
+      for (const result of [
+        await gate.callTool(BOB, 'list_payments', JSON.parse(json), signal()),
+        await gate.callTool(BOB, 'call_tool', { name: 'list_payments', arguments: JSON.parse(json) }, signal()),
+      ]) {
+        expect(result.isError).toBe(true);
+        expect((result.content[0] as { text: string }).text).toMatch(GENERIC);
+      }
     }
+    // An own top-level "__proto__" is refused here; call_tool drops it, as the SDK does for a direct call.
+    const own = await gate.callTool(BOB, 'list_payments', JSON.parse('{"__proto__": {"polluted": true}}'), signal());
+    expect((own.content[0] as { text: string }).text).toMatch(GENERIC);
+    expect(recorded).toHaveLength(0);
     expect(({} as { polluted?: unknown; deep?: unknown }).polluted).toBeUndefined();
-    expect(({} as { deep?: unknown }).deep).toBeUndefined();
+  });
+
+  it('handler-context: a tool without a rulebook entry keeps extra keys unless its schema is closed, and gets its own copy of the arguments as sent (D-18-37, P1-5)', async () => {
+    const { gate, recorded } = makeGate();
+    const sent = { zeta: 1, alpha: { b: 2, a: 1 }, z: -0, plan_handle: 'pln_x' };
+    await gate.callTool(BOB, 'list_payments', sent, signal());
+    expect(recorded).toHaveLength(1);
+    // Keys in the order sent (P1-5); values as the canonical form gives them (-0 is 0); reserved names stripped.
+    expect(JSON.stringify(recorded[0]!.args)).toBe('{"zeta":1,"alpha":{"b":2,"a":1},"z":0}');
+    expect(Object.is(recorded[0]!.args.z, 0)).toBe(true);
+    expect(recorded[0]!.args).not.toHaveProperty('plan_handle');
+    // Plain objects, as a parse of the canonical form made them: a copy, never the caller's object.
+    expect(Object.getPrototypeOf(recorded[0]!.args)).toBe(Object.prototype);
+    expect(Object.getPrototypeOf(recorded[0]!.args.alpha)).toBe(Object.prototype);
+    expect(Object.isFrozen(recorded[0]!.args)).toBe(false);
+    expect(recorded[0]!.args.alpha).not.toBe(sent.alpha);
   });
 
   it('handler-context: no arguments become {}', async () => {
@@ -442,10 +476,9 @@ describe('gate: what a handler receives', () => {
     ['an object holding a function', { run: () => 1 }],
   ])('handler-context: arguments that are %s fail without running the handler', async (_label, args) => {
     const { gate, recorded, backendCall, engine } = makeGate();
-    expect(await gate.callTool(BOB, 'list_payments', args, signal())).toEqual({
-      content: [{ type: 'text', text: 'Tool "list_payments" failed: arguments must be a JSON object' }],
-      isError: true,
-    });
+    const refused = await gate.callTool(BOB, 'list_payments', args, signal());
+    expect(refused.isError).toBe(true);
+    expect((refused.content[0] as { text: string }).text).toMatch(GENERIC);
     expect(backendCall).not.toHaveBeenCalled();
     expect(recorded).toEqual([]);
     expect(engine.getAnalytics().calls).toEqual([]);
@@ -469,7 +502,7 @@ describe('gate: what a handler receives', () => {
   it('handler-context: without a principal every name is refused, search_tools included, even with allowAll', async () => {
     for (const fixture of [makeGate(), makeGate({ allowAll: true })]) {
       const client = await rawConnect(fixture.gate.newServer(undefined));
-      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+      expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
       expect(await client.callTool({ name: 'list_payments', arguments: {} })).toEqual(unknownTool('list_payments'));
       expect(await client.callTool({ name: 'search_tools', arguments: { query: 'payments' } })).toEqual(
         unknownTool('search_tools'),
@@ -732,5 +765,65 @@ describe('build backend: a thrown value whose message cannot be read gives Unkno
     const once = Object.defineProperty({}, 'message', { get: () => (++reads === 1 ? 'first read' : 'second read') });
     expect(toolFailure('t', once)).toEqual({ content: [{ type: 'text', text: 'Tool "t" failed: first read' }], isError: true });
     expect(reads).toBe(1);
+  });
+});
+
+// ─── Review round 1, batch C (R1-C) ─────────────────────────────────────────────
+
+describe('review round 1 (R1-C)', () => {
+  it('R1-C-7: the gate hands its clock to the pipeline as config.now, so every stage reads the gate clock', async () => {
+    let wall = Date.UTC(2026, 11, 7, 12);
+    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => wall }) });
+    const built = createBuildBackend([makeTool('list_payments', 'List all payments for a customer', [])]);
+    const names = built.toolDefinitions.map((t) => t.name);
+    const roles = snapshotRoleConfig(ROLES, names, { mode: 'enforce', allowAll: false });
+    const engine = new MCPackEngine(built.toolDefinitions, { roles });
+    engines.push(engine);
+    const seen: number[] = [];
+    vi.mocked(createPipeline).mockClear();
+    const gate = createGate({
+      engine, roles, roleOf: ROLE_OF, backend: built.backend, toolNames: new Set(names),
+      serverInfo: { name: 'gate-clock', version: '0.0.0' },
+      schemas: new Map(built.toolDefinitions.map((t) => [t.name, t.inputSchema])),
+      store,
+      hooks: { reserve: (call: StagedCall) => (seen.push(call.now), true) },
+    });
+    expect(createPipeline).toHaveBeenCalledTimes(1);
+    const config = vi.mocked(createPipeline).mock.calls[0]![0];
+    expect(typeof config.now).toBe('function');
+    expect(config.now!()).toBe(wall);
+    wall += 5_000;
+    expect(config.now!()).toBe(wall);
+    // A call reads that clock, never the wall clock of the process. (An operation ID makes this
+    // call reach the reservation hook; a call that needs nothing but dispatch never does, P1-5.)
+    await gate.callTool(BOB, 'list_payments', {}, signal(), { meta: { [OPERATION_META_KEY]: 'op-clock' } });
+    expect(seen).toEqual([wall]);
+    gate.destroy();
+  });
+
+  it('D-18-51: a store clock without alarm() (one written before D-18-51) still drives the gate, which reports no alarm', async () => {
+    let wall = Date.UTC(2026, 11, 8, 12);
+    const legacy = { now: () => wall, observe: (_ts: number) => undefined };
+    const store = createMemoryStateStore({ clock: legacy as unknown as GateClock });
+    const built = createBuildBackend([makeTool('list_payments', 'List all payments for a customer', [])]);
+    const names = built.toolDefinitions.map((t) => t.name);
+    const roles = snapshotRoleConfig(ROLES, names, { mode: 'enforce', allowAll: false });
+    const engine = new MCPackEngine(built.toolDefinitions, { roles });
+    engines.push(engine);
+    const gate = createGate({
+      engine, roles, roleOf: ROLE_OF, backend: built.backend, toolNames: new Set(names),
+      serverInfo: { name: 'gate-clock', version: '0.0.0' },
+      schemas: new Map(built.toolDefinitions.map((t) => [t.name, t.inputSchema])),
+      store,
+    });
+    expect(gate.now()).toBe(wall);
+    wall -= 60_000;
+    expect(gate.now()).toBe(wall);
+    expect(gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0 });
+    // declare_intent, which the alarm would refuse, answers as it does without one.
+    const declared = await gate.callTool(BOB, 'declare_intent', { goal: 'g', tools: ['list_payments'] }, signal());
+    expect((declared.content[0] as { text: string }).text).not.toMatch(/CLOCK_UNAVAILABLE/);
+    expect(gate.clockMetrics().refusals).toBe(0);
+    gate.destroy();
   });
 });

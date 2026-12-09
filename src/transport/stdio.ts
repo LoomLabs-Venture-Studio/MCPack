@@ -11,6 +11,7 @@ import {
   noopScan,
 } from './ingress.js';
 import type { IngressScan } from './ingress.js';
+import { scanRawJson } from './raw-scan.js';
 
 // ─── Constants ─────────────────────────────────────────────────────────────────
 
@@ -236,6 +237,8 @@ export class MCPackStdioTransport implements Transport {
 
   /** Only `ok === true` passes; a scan hook that throws fails closed too. */
   private passesScan(raw: Buffer): boolean {
+    // The built-in raw scan (ADR-003 §5a) always runs first; the hook can only add refusals.
+    if (!scanRawJson(raw).ok) return false;
     try {
       return this.scan(raw, 'stdio').ok === true;
     } catch (error) {

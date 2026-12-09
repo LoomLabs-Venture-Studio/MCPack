@@ -12,7 +12,7 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition, GateHandlerContext, ToolBackend } from '../src/backend.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
 import { createMCPackServer } from '../src/build.js';
-import { BUILD_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble, servingSurface } from '../src/serve.js';
+import { BUILD_CONFIG_KEYS, PROXY_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble, servingSurface } from '../src/serve.js';
 import type { ServingSurface } from '../src/serve.js';
 import type { MCPackConfig, ToolDefinition } from '../src/types.js';
 import { deepContains } from './support/canary.js';
@@ -230,14 +230,18 @@ describe('assemble: startup refusals, each before the embedding provider is call
 describe('W6-L1: an unknown top-level config key is refused, before the embedding provider is called', () => {
   const DEFS: ToolDefinition[] = [{ name: 'list_payments', inputSchema: { type: 'object' } }];
   const BUILD_ACCEPTS =
-    '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "index", "session", ' +
-    '"embeddings", "name", "version", "tools"';
+    '"roles", "allowAll", "defaultRole", "mode", "identity", "roleMapping", "stdio", "keys", "rulebook", "riskEngine", "callerStatus", ' +
+    '"proofVerifiers", "developerApprover", "holdEvents", "holdPrompt", "index", "session", "embeddings", "name", "version", "tools"';
 
-  it('pins the accepted keys: MCPackConfig\'s, plus name, version and tools (build) or tools (wrap)', () => {
-    const declared = ['roles', 'allowAll', 'defaultRole', 'mode', 'identity', 'roleMapping', 'stdio', 'index', 'session', 'embeddings'];
+  it('pins the accepted keys: MCPackConfig\'s, plus name, version and tools (build), tools (wrap) or upstreams (proxy)', () => {
+    const declared = [
+      'roles', 'allowAll', 'defaultRole', 'mode', 'identity', 'roleMapping', 'stdio', 'keys', 'rulebook', 'riskEngine',
+      'callerStatus', 'proofVerifiers', 'developerApprover', 'holdEvents', 'holdPrompt', 'index', 'session', 'embeddings',
+    ];
     expect(BUILD_CONFIG_KEYS).toEqual([...declared, 'name', 'version', 'tools']);
     expect(WRAP_CONFIG_KEYS).toEqual([...declared, 'tools']);
-    expect(Object.isFrozen(BUILD_CONFIG_KEYS) && Object.isFrozen(WRAP_CONFIG_KEYS)).toBe(true);
+    expect(PROXY_CONFIG_KEYS).toEqual([...declared, 'upstreams']);
+    expect(Object.isFrozen(BUILD_CONFIG_KEYS) && Object.isFrozen(WRAP_CONFIG_KEYS) && Object.isFrozen(PROXY_CONFIG_KEYS)).toBe(true);
   });
 
   it.each([
@@ -254,13 +258,13 @@ describe('W6-L1: an unknown top-level config key is refused, before the embeddin
     expect(provider).not.toHaveBeenCalled();
   });
 
-  it('createMCPackServer refuses an unknown key too; the same config without it starts', () => {
+  it('createMCPackServer refuses an unknown key too; the same config without it starts', async () => {
     const tools = [{ name: 'list_payments', inputSchema: { type: 'object' as const }, handler: () => 'ok' }];
     const config = { name: 'w6', version: '1.0.0', tools, allowAll: true };
-    expect(() => createMCPackServer({ ...config, stdo: { maxMessageBytes: 1024 } } as never)).toThrow(
+    await expect(createMCPackServer({ ...config, stdo: { maxMessageBytes: 1024 } } as never)).rejects.toThrow(
       'MCPack: config has the unknown key "stdo"',
     );
-    const server = createMCPackServer(config);
+    const server = await createMCPackServer(config);
     expect(server.handle.stats().tools).toBe(1);
     server.handle.destroy();
   });
@@ -325,7 +329,7 @@ describe('serveStdio', () => {
     const session = await connectStdio(surface, kind);
     if (kind !== 'sdk1') expect(session.negotiated()).toBe(era);
 
-    expect(await session.listToolNames()).toEqual(['search_tools', 'call_tool']);
+    expect(await session.listToolNames()).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     const found = await session.search({ query: 'payments customer account' });
     expect(found.tools.map((t) => t.name)).toEqual(['list_payments']);
     expect(found.total_available).toBe(1);
@@ -526,7 +530,7 @@ describe('createHttpListener', () => {
     await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
     cleanups.push(() => client.close());
 
-    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_tools', 'call_tool']);
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
     expect(await client.callTool({ name: 'list_payments', arguments: {} })).toMatchObject({
       content: [{ type: 'text', text: 'ran list_payments' }],
     });
@@ -770,7 +774,8 @@ describe("tools/call results are projected for the connection's era", () => {
     for (const [name, args] of CALLS) {
       const before = await unprojected.call(name, args);
       const after = await projected.call(name, args);
-      expect(after.wire, `${name} ${JSON.stringify(args)}`).toBe(before.wire);
+      const norm = (s: string) => s.replace(/dec_[A-Za-z0-9_-]{22}/g, 'dec_X');
+      expect(norm(after.wire), `${name} ${JSON.stringify(args)}`).toBe(norm(before.wire));
       sent.push(after.wire);
     }
     // The comparison covered a denial, the shape error, the failure text, plain text and a search.

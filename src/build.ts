@@ -1,6 +1,6 @@
 import { createBuildBackend, snapshotConfig, snapshotToolDefinitions } from './backend.js';
 import type { BuildToolDefinition } from './backend.js';
-import { assemble, assertUniqueToolNames, servingSurface } from './serve.js';
+import { assemble, assertUniqueToolNames, servingSurface, startAssembled } from './serve.js';
 import type { MCPackConfig, MCPackServer, MCPackServerConfig } from './types.js';
 
 /**
@@ -25,7 +25,7 @@ function isEmptyNonArray(value: unknown): boolean {
  *
  * Everything is validated and built once, here: the roles, the identity
  * configuration, the engine and its index, and the gate. Every
- * misconfiguration throws `MCPack: …` before the engine exists, so before any
+ * misconfiguration rejects with `MCPack: …` before the engine exists, so before any
  * embedding call. Serving builds one SDK server per stdio connection or HTTP
  * request around that engine.
  *
@@ -34,9 +34,13 @@ function isEmptyNonArray(value: unknown): boolean {
  * never its token.
  *
  * @param config - Server identity, tool definitions with handlers, roles and identity
- * @returns `{ handle, serveStdio, createHttpListener }`
+ * Async since v2.0 (D-18-28): the deployment keys (`config.keys`) load once
+ * before anything is served, and a refused configuration or a failing or slow
+ * key provider rejects the returned Promise.
+ *
+ * @returns a Promise of `{ handle, serveStdio, createHttpListener }`
  */
-export function createMCPackServer(config: MCPackServerConfig): MCPackServer {
+export async function createMCPackServer(config: MCPackServerConfig): Promise<MCPackServer> {
   // Not an object (null, an array…): refused before any key is read (QA W7-L1).
   // Then each own key is read once into a copy, which is all that is checked
   // and used: no inherited key, no second read of a getter (QA W8-L5).
@@ -61,10 +65,9 @@ export function createMCPackServer(config: MCPackServerConfig): MCPackServer {
   // Refused here, before the build backend would let the last duplicate win.
   assertUniqueToolNames(tools.map((tool) => tool.name));
 
-  return servingSurface(
-    assemble(snapshot as MCPackConfig, {
-      ...createBuildBackend(tools),
-      serverInfo: { name: snapshot.name as string, version: snapshot.version as string },
-    }),
-  );
+  const assembled = assemble(snapshot as MCPackConfig, {
+    ...createBuildBackend(tools),
+    serverInfo: { name: snapshot.name as string, version: snapshot.version as string },
+  });
+  return servingSurface(await startAssembled(assembled));
 }

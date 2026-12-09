@@ -1123,7 +1123,7 @@ describe('IG-6: content type and body checks, all before the SDK', () => {
   it('IG-6: whitespace-only and BOM-prefixed bodies are parse errors', async () => {
     const h = await startEdge();
     expect((await send(h.port, { body: '   ' })).body).toBe(PARSE_ERROR_BODY);
-    expect((await send(h.port, { body: `﻿${CALL_BODY}` })).body).toBe(PARSE_ERROR_BODY);
+    expect((await send(h.port, { body: `\uFEFF${CALL_BODY}` })).body).toBe(PARSE_ERROR_BODY);
     expectAuthenticatedNotBuilt(h);
   });
 });

@@ -1,0 +1,1000 @@
+/**
+ * Proxy mode with one stdio upstream (18-18; D-18-09, D-18-30; ADR-002 §2):
+ * PX-1 to PX-5, RA-11 in its proxy form, RD-11's `_meta` in its proxy form
+ * (the gate form is in dead-letter.test.ts), the upstream ID in evidence,
+ * startup failures, the upstream's lifecycle, and MCPack's own upstream
+ * transport.
+ *
+ * The upstream is test/support/proxy-upstream.mjs, a plain stdio MCP server
+ * run with `process.execPath`; it logs what it receives to a file the test
+ * reads. Every spawned upstream is stopped by the end of its test, and the
+ * tests that start one check its PID is gone. Every env change is restored
+ * after each test.
+ *
+ * Spawned-process tests get 30 s timeouts (slow CI runners); only the
+ * close-escalation tests, whose subject is a timeout, use short grace periods.
+ */
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/client';
+import type { CallToolResult, JSONRPCMessage, Transport } from '@modelcontextprotocol/server';
+import { createMCPackProxy } from '../src/index.js';
+import { connectClientBackend, EXECUTION_META_KEY, IDEMPOTENCY_META_KEY } from '../src/backend.js';
+import type { Principal } from '../src/contracts.js';
+import { createProxyBackend, HTTP_UPSTREAM_REFUSED, PROXY_PEER_MISSING, readUpstreams, upstreamEnv } from '../src/proxy.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { PROXY_CONFIG_KEYS, assemble, servingSurface, startAssembled } from '../src/serve.js';
+import type { Assembled } from '../src/serve.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import { withRecords, buildEvidenceRecord, withUpstreamEvidence, UNCHAINED } from '../src/state/records.js';
+import type { CommitBatch, EvidenceRecord, StateStore } from '../src/state/store.js';
+import { createTestMemoryStateStore } from '../src/state/test-only.js';
+import { UpstreamStartError, UpstreamStdioTransport } from '../src/transport/upstream-stdio.js';
+import type { UpstreamStdioOptions } from '../src/transport/upstream-stdio.js';
+import type { MCPackConfig, MCPackProxyConfig, MCPackServer, UpstreamConfig } from '../src/types.js';
+import { testPrincipal } from './support/gate-harness.js';
+import { createStdioPair } from './support/line-transport.js';
+
+// ─── Fixtures ──────────────────────────────────────────────────────────────────
+
+const FIXTURE = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
+const SDK_FIXTURE = fileURLToPath(new URL('./support/proxy-sdk-upstream.mjs', import.meta.url));
+/** Spawned-process tests: generous, for slow CI runners. */
+const SPAWN_TIMEOUT = 30_000;
+
+type Json = Record<string, unknown>;
+
+interface LogEvent {
+  readonly event: 'start' | 'call' | 'sigterm' | 'stdin-end';
+  readonly pid?: number;
+  readonly name?: string;
+  readonly arguments?: Json;
+  readonly argumentsJson?: string;
+  readonly meta?: Record<string, string> | null;
+}
+
+/** Logs of the spawned upstreams. Made at load time: some test tables are built before any hook runs. */
+const dir = mkdtempSync(join(tmpdir(), 'mcpack-proxy-'));
+afterAll(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const cleanups: Array<() => Promise<unknown> | unknown> = [];
+const savedEnv = new Map<string, string | undefined>();
+/** Every upstream log of this test: each upstream that started must be gone once its test's cleanups ran. */
+const upstreamLogs: string[] = [];
+
+/** Set (or, with `undefined`, delete) one variable of this process's env until the test ends. */
+function setEnv(name: string, value: string | undefined): void {
+  if (!savedEnv.has(name)) savedEnv.set(name, process.env[name]);
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  for (const [name, value] of savedEnv) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  savedEnv.clear();
+  vi.restoreAllMocks();
+  // destroy() stops an upstream in the background: no upstream may outlive its test.
+  for (const log of upstreamLogs.splice(0)) {
+    for (const event of events(log)) if (event.event === 'start') await expectGone(event.pid!);
+  }
+});
+
+interface Upstream {
+  readonly config: UpstreamConfig;
+  readonly log: string;
+}
+
+/** An upstream entry running the fixture, logging to its own file. */
+function upstream(opts: { mode?: string; failFirst?: string; env?: string[]; id?: string } = {}): Upstream {
+  const log = join(dir, `${randomBytes(6).toString('hex')}.log`);
+  upstreamLogs.push(log);
+  const args = [FIXTURE, `--log=${log}`];
+  if (opts.mode !== undefined) args.push(`--mode=${opts.mode}`);
+  if (opts.failFirst !== undefined) args.push(`--fail-first=${opts.failFirst}`);
+  return {
+    log,
+    config: {
+      id: opts.id ?? 'payments',
+      transport: 'stdio',
+      command: process.execPath,
+      args,
+      ...(opts.env === undefined ? {} : { env: opts.env }),
+    },
+  };
+}
+
+function events(log: string): LogEvent[] {
+  if (!existsSync(log)) return [];
+  return readFileSync(log, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as LogEvent);
+}
+
+function pidOf(log: string): number {
+  const start = events(log).find((event) => event.event === 'start');
+  expect(start?.pid).toBeTypeOf('number');
+  return start!.pid!;
+}
+
+function callsTo(log: string, name: string): LogEvent[] {
+  return events(log).filter((event) => event.event === 'call' && event.name === name);
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: unknown) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** `destroy()` stops the child in the background: wait for its PID to go. */
+async function expectGone(pid: number): Promise<void> {
+  await vi.waitFor(() => expect(alive(pid)).toBe(false), { timeout: 20_000, interval: 25 });
+}
+
+/** createMCPackProxy, destroyed after the test. */
+async function proxy(config: MCPackProxyConfig): Promise<MCPackServer> {
+  const surface = await createMCPackProxy(config);
+  cleanups.push(() => surface.handle.destroy());
+  return surface;
+}
+
+function textOf(result: CallToolResult): string {
+  const first = result.content[0];
+  return first?.type === 'text' ? first.text : '';
+}
+
+interface Session {
+  readonly client: Client;
+  call(name: string, args?: Json, meta?: Json): Promise<CallToolResult>;
+  json(name: string, args?: Json, meta?: Json): Promise<Json>;
+}
+
+/** One stdio connection through serveStdio, for an SDK 2.x client. */
+async function connect(surface: MCPackServer): Promise<Session> {
+  const pair = createStdioPair();
+  const served = await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+  const client = new Client({ name: 'proxy-test', version: '1.0.0' });
+  await client.connect(pair.client);
+  cleanups.push(async () => {
+    await client.close();
+    await served.close();
+  });
+  const call = (name: string, args: Json = {}, meta?: Json): Promise<CallToolResult> =>
+    client.callTool({ name, arguments: args, ...(meta === undefined ? {} : { _meta: meta }) }) as Promise<CallToolResult>;
+  return { client, call, json: async (name, args, meta) => JSON.parse(textOf(await call(name, args, meta))) as Json };
+}
+
+const ROLES = {
+  agent: { tools: ['echo', 'env_report', 'die', 'issue_refund'] },
+  other: { tools: ['note'] },
+  finance: { tools: ['note'] },
+  ops: { tools: ['note'] },
+  lead: { tools: ['note'] },
+};
+
+/** A deployment with the fixture's tools, the agent role on stdio. */
+function config(up: Upstream, extra: Partial<MCPackProxyConfig> = {}): MCPackProxyConfig {
+  return { roles: ROLES, defaultRole: 'agent', upstreams: [up.config], ...extra };
+}
+
+// ─── PX-1 ──────────────────────────────────────────────────────────────────────
+
+describe('PX-1: one stdio upstream works end to end', () => {
+  it('PX-1: through serveStdio the upstream\'s tools are found and called with the role applied; an out-of-role tool is Unknown tool, directly and through call_tool', async () => {
+    const up = upstream();
+    const surface = await proxy(config(up));
+    const session = await connect(surface);
+
+    // The server name and version come from the upstream.
+    expect(session.client.getServerVersion()).toMatchObject({ name: 'proxy-upstream', version: '1.2.3' });
+    expect((await session.client.listTools()).tools.map((tool) => tool.name)).toEqual(['search_tools', 'declare_intent', 'call_tool']);
+    const found = (await session.json('search_tools', { query: 'echo request' })) as { tools: { name: string }[] };
+    expect(found.tools.map((tool) => tool.name)).toContain('echo');
+    const everything = (await session.json('search_tools', { query: 'note write' })) as { tools: { name: string }[] };
+    expect(everything.tools.map((tool) => tool.name)).not.toContain('note');
+
+    expect(JSON.parse(textOf(await session.call('echo', { text: 'hello' })))).toEqual({ arguments: { text: 'hello' }, meta: null });
+    expect(textOf(await session.call('call_tool', { name: 'echo', arguments: { text: 'again' } }))).toContain('"again"');
+
+    for (const result of [await session.call('note', { text: 'x' }), await session.call('call_tool', { name: 'note', arguments: {} })]) {
+      expect(result).toEqual({ content: [{ type: 'text', text: 'Unknown tool: note' }], isError: true });
+    }
+    // The upstream saw the two allowed calls and never the refused ones.
+    expect(callsTo(up.log, 'echo').map((call) => call.arguments)).toEqual([{ text: 'hello' }, { text: 'again' }]);
+    expect(callsTo(up.log, 'note')).toEqual([]);
+    expect(surface.handle.stats().tools).toBe(5);
+  }, SPAWN_TIMEOUT);
+
+  it('PX-1: a real SDK 2.x stdio server works as the upstream', async () => {
+    const log = join(dir, 'sdk.log');
+    upstreamLogs.push(log);
+    const surface = await proxy({
+      allowAll: true,
+      upstreams: [{ id: 'sdk', transport: 'stdio', command: process.execPath, args: [SDK_FIXTURE, `--log=${log}`] }],
+    });
+    const session = await connect(surface);
+    expect(session.client.getServerVersion()).toMatchObject({ name: 'sdk-upstream', version: '2.0.0' });
+    expect(textOf(await session.call('greet', { who: 'proxy' }))).toBe('hello proxy');
+    const pid = pidOf(log);
+    surface.handle.destroy();
+    await expectGone(pid);
+  }, SPAWN_TIMEOUT);
+
+  it('PX-1: name, version and tools are refused like any unknown key, before anything is started', async () => {
+    for (const key of ['name', 'version', 'tools'] as const) {
+      const up = upstream();
+      await expect(createMCPackProxy({ ...config(up), [key]: key === 'tools' ? [] : 'x' } as MCPackProxyConfig)).rejects.toThrow(
+        `MCPack: config has the unknown key "${key}"`,
+      );
+      expect(existsSync(up.log)).toBe(false);
+    }
+  }, SPAWN_TIMEOUT);
+
+  it('PX-1: the proxy key set is MCPackConfig\'s keys plus upstreams', () => {
+    expect(PROXY_CONFIG_KEYS).toContain('upstreams');
+    expect(PROXY_CONFIG_KEYS).not.toContain('tools');
+    expect(PROXY_CONFIG_KEYS).not.toContain('name');
+    expect(Object.isFrozen(PROXY_CONFIG_KEYS)).toBe(true);
+  });
+});
+
+// ─── PX-2 ──────────────────────────────────────────────────────────────────────
+
+describe('PX-2: exactly one upstream', () => {
+  it('PX-2: a second upstream is refused with the v2.x message, and so is an empty array; nothing is started', async () => {
+    const one = upstream();
+    const two = upstream({ id: 'second' });
+    await expect(createMCPackProxy({ allowAll: true, upstreams: [one.config, two.config] })).rejects.toThrow(
+      'MCPack: config.upstreams must hold exactly one upstream, but it holds 2; several upstreams arrive in v2.x.',
+    );
+    await expect(createMCPackProxy({ allowAll: true, upstreams: [] })).rejects.toThrow(
+      'MCPack: config.upstreams must hold exactly one upstream, but it is empty; several upstreams arrive in v2.x.',
+    );
+    expect(existsSync(one.log) || existsSync(two.log)).toBe(false);
+  });
+
+  it('PX-2: a missing or non-array upstreams is refused', async () => {
+    await expect(createMCPackProxy({ allowAll: true } as MCPackProxyConfig)).rejects.toThrow(
+      "MCPack: proxy mode needs config.upstreams, holding exactly one upstream: [{ id, transport: 'stdio', command }].",
+    );
+    await expect(createMCPackProxy({ allowAll: true, upstreams: upstream().config } as unknown as MCPackProxyConfig)).rejects.toThrow(
+      'MCPack: config.upstreams must be an array holding exactly one upstream, but it is an object.',
+    );
+  });
+});
+
+// ─── PX-3 ──────────────────────────────────────────────────────────────────────
+
+const ENV_REPORT = async (session: Session): Promise<{ keys: string[]; env: Record<string, string> }> =>
+  (await session.json('env_report')) as { keys: string[]; env: Record<string, string> };
+
+describe('PX-3: the upstream gets PATH plus only the listed names (D-18-30)', () => {
+  it('PX-3: the child\'s environment is exactly PATH plus the listed names that are set; HOME, USER, SHELL, TERM and LOGNAME stay out; a listed name that is unset is skipped', async () => {
+    for (const name of ['HOME', 'USER', 'SHELL', 'TERM', 'LOGNAME']) setEnv(name, `parent-${name.toLowerCase()}`);
+    setEnv('MCPACK_PX_LISTED', 'listed-value');
+    setEnv('MCPACK_PX_OTHER', 'other-value');
+    setEnv('MCPACK_PX_UNSET', undefined);
+    const up = upstream({ env: ['MCPACK_PX_LISTED', 'MCPACK_PX_UNSET', 'MCPACK_PX_LISTED'] });
+    const report = await ENV_REPORT(await connect(await proxy(config(up))));
+    expect(report.keys).toEqual(['MCPACK_PX_LISTED', 'PATH']);
+    expect(report.env).toEqual({ MCPACK_PX_LISTED: 'listed-value', PATH: process.env.PATH });
+  }, SPAWN_TIMEOUT);
+
+  it('PX-3: HOME, USER, SHELL, TERM and LOGNAME reach the upstream only when listed', async () => {
+    setEnv('HOME', 'parent-home');
+    setEnv('TERM', 'parent-term');
+    setEnv('USER', 'parent-user');
+    const up = upstream({ env: ['HOME', 'TERM'] });
+    const report = await ENV_REPORT(await connect(await proxy(config(up))));
+    expect(report.keys).toEqual(['HOME', 'PATH', 'TERM']);
+    expect(report.env).toMatchObject({ HOME: 'parent-home', TERM: 'parent-term' });
+  }, SPAWN_TIMEOUT);
+
+  it('PX-3: without PATH in MCPack\'s environment, the upstream has none either', async () => {
+    setEnv('PATH', undefined);
+    const report = await ENV_REPORT(await connect(await proxy(config(upstream()))));
+    expect(report.keys).toEqual([]);
+  }, SPAWN_TIMEOUT);
+
+  it.each([
+    ['lowercase', 'lower_case'],
+    ['a leading digit', '1ABC'],
+    ['a dash', 'A-B'],
+    ['a value written into the name', 'PX_TOKEN=px-fake-secret-value'],
+    ['an empty name', ''],
+    ['a non-ASCII letter', 'CAFÉ'],
+    ['a number', 42],
+    ['null', null],
+  ])('PX-3: an invalid env name (%s) is refused at startup without repeating it; nothing is started', async (_label, name) => {
+    const up = upstream({ env: ['MCPACK_PX_LISTED', name as string] });
+    const refusal = createMCPackProxy(config(up));
+    await expect(refusal).rejects.toThrow(
+      "MCPack: config.upstreams[0].env[1] is not a variable name: names match [A-Z_][A-Z0-9_]*. List the names of variables to copy from MCPack's environment, never their values.",
+    );
+    const message = String(await refusal.catch((error: unknown) => (error as Error).message));
+    if (typeof name === 'string' && name !== '') expect(message).not.toContain(name);
+    expect(existsSync(up.log)).toBe(false);
+  });
+
+  it('PX-3: env that is not an array is refused', () => {
+    expect(() => readUpstreams([{ ...upstream().config, env: 'HOME' }])).toThrow(
+      'MCPack: config.upstreams[0].env must be an array of variable names, but it is a string.',
+    );
+  });
+
+  it('PX-3: upstreamEnv copies PATH and the listed names that are set, and nothing else', () => {
+    const parent = { PATH: '/bin', HOME: '/root', LISTED: 'yes', EMPTY: '' };
+    expect(upstreamEnv(['LISTED', 'EMPTY', 'MISSING'], parent)).toEqual({ PATH: '/bin', LISTED: 'yes', EMPTY: '' });
+    expect(upstreamEnv([], {})).toEqual({});
+  });
+});
+
+// ─── PX-5 ──────────────────────────────────────────────────────────────────────
+
+describe('PX-5: a secret in MCPack\'s environment never reaches the upstream unless listed', () => {
+  it('PX-5: a canary under a new name and under HOME is absent from the upstream\'s whole environment, then present only under the listed name', async () => {
+    const canary = `px5-canary-${randomBytes(8).toString('hex')}`;
+    setEnv('MCPACK_PX5_SECRET', canary);
+    setEnv('HOME', `${canary}-home`);
+
+    const unlisted = await ENV_REPORT(await connect(await proxy(config(upstream({ env: [] })))));
+    expect(JSON.stringify(unlisted)).not.toContain(canary);
+
+    const secretOnly = await ENV_REPORT(await connect(await proxy(config(upstream({ env: ['MCPACK_PX5_SECRET'] })))));
+    expect(secretOnly.env.MCPACK_PX5_SECRET).toBe(canary);
+    expect(secretOnly.keys).toEqual(['MCPACK_PX5_SECRET', 'PATH']);
+    expect(JSON.stringify(secretOnly)).not.toContain(`${canary}-home`);
+
+    const homeOnly = await ENV_REPORT(await connect(await proxy(config(upstream({ env: ['HOME'] })))));
+    expect(homeOnly.env.HOME).toBe(`${canary}-home`);
+    expect(homeOnly.keys).toEqual(['HOME', 'PATH']);
+    expect(homeOnly.env.MCPACK_PX5_SECRET).toBeUndefined();
+  }, SPAWN_TIMEOUT);
+
+  it('PX-5: a startup refusal after the upstream started never repeats a listed value or an argument', async () => {
+    const canary = `px5-canary-${randomBytes(8).toString('hex')}`;
+    setEnv('MCPACK_PX5_SECRET', canary);
+    const up = upstream({ mode: 'no-tools', env: ['MCPACK_PX5_SECRET'] });
+    const entry = { ...up.config, args: [...(up.config.args ?? []), `--token=${canary}`] };
+    const error = (await createMCPackProxy({ allowAll: true, upstreams: [entry] }).catch((caught: unknown) => caught)) as Error;
+    expect(error.message).toBe('MCPack: no tools found on upstream "payments".');
+    expect(`${error.message} ${String(error.stack)} ${String(error.cause)}`).not.toContain(canary);
+    expect(alive(pidOf(up.log))).toBe(false);
+  }, SPAWN_TIMEOUT);
+});
+
+// ─── PX-4 ──────────────────────────────────────────────────────────────────────
+
+describe('PX-4: HTTP upstreams are refused in this release', () => {
+  it('PX-4: an HTTP upstream is refused with the exact message, before anything else about its entry; nothing is started', async () => {
+    const http = { id: 'remote', transport: 'http', url: 'https://mcp.example.com/mcp' };
+    await expect(createMCPackProxy({ allowAll: true, upstreams: [http] } as unknown as MCPackProxyConfig)).rejects.toThrow(
+      new Error(HTTP_UPSTREAM_REFUSED),
+    );
+    expect(HTTP_UPSTREAM_REFUSED).toBe('MCPack: HTTP upstreams arrive in a later release; use a stdio upstream.');
+    // Even without an ID, or with keys only an HTTP upstream would have.
+    expect(() => readUpstreams([{ transport: 'http' }])).toThrow(new Error(HTTP_UPSTREAM_REFUSED));
+    expect(() => readUpstreams([{ transport: 'http', headers: {}, id: 'Bad ID' }])).toThrow(new Error(HTTP_UPSTREAM_REFUSED));
+  });
+
+  it.each([
+    ['sse', "the string \"sse\""],
+    [undefined, 'undefined'],
+    [1, 'number 1'],
+  ])('PX-4: any other transport (%s) is refused: stdio only', (transport, described) => {
+    expect(() => readUpstreams([{ ...upstream().config, transport }])).toThrow(
+      `MCPack: config.upstreams[0].transport must be 'stdio', but it is ${described}.`,
+    );
+  });
+});
+
+// ─── Upstream entry validation ─────────────────────────────────────────────────
+
+describe('the upstream entry is validated before anything is started', () => {
+  const base = (): Json => ({ ...upstream().config });
+  const ID_RULE = 'MCPack: config.upstreams[0].id must be a lowercase letter followed by up to 63 lowercase letters, digits, "-" or "_".';
+  const COMMAND_RULE = 'MCPack: config.upstreams[0].command must be a non-empty string without NUL characters.';
+
+  it.each([
+    ['an entry that is not an object', ['x'], 'MCPack: config.upstreams[0] must be an upstream object, but it is a string.'],
+    ['a hole', [, ] as unknown[], 'MCPack: config.upstreams[0] must be an upstream object, but it is undefined.'],
+    ['an array entry', [[]], 'MCPack: config.upstreams[0] must be an upstream object, but it is an array.'],
+    ['an unknown key', [{ ...base(), stderr: 'pipe' }], 'MCPack: config.upstreams[0] has the unknown key "stderr"; it accepts "id", "transport", "command", "args", "env", "cwd".'],
+    ['a missing id', [{ ...base(), id: undefined }], ID_RULE],
+    ['an uppercase id', [{ ...base(), id: 'Payments' }], ID_RULE],
+    ['an id starting with a digit', [{ ...base(), id: '1pay' }], ID_RULE],
+    ['an id of 65 characters', [{ ...base(), id: `p${'a'.repeat(64)}` }], ID_RULE],
+    ['an id with a dot', [{ ...base(), id: 'pay.ments' }], ID_RULE],
+    ['a missing command', [{ ...base(), command: undefined }], COMMAND_RULE],
+    ['an empty command', [{ ...base(), command: '' }], COMMAND_RULE],
+    ['a command with a NUL', [{ ...base(), command: 'node\u0000x' }], COMMAND_RULE],
+    ['args that are a string', [{ ...base(), args: '--x' }], 'MCPack: config.upstreams[0].args must be an array of strings, but it is a string.'],
+    ['an argument that is a number', [{ ...base(), args: ['a', 2] }], 'MCPack: config.upstreams[0].args[1] must be a string without NUL characters.'],
+    ['an argument with a NUL', [{ ...base(), args: ['a\u0000b'] }], 'MCPack: config.upstreams[0].args[0] must be a string without NUL characters.'],
+    ['an argument hole', [{ ...base(), args: [, 'x'] }], 'MCPack: config.upstreams[0].args[0] must be a string without NUL characters.'],
+    ['an empty cwd', [{ ...base(), cwd: '' }], 'MCPack: config.upstreams[0].cwd must be a non-empty string without NUL characters when given.'],
+    ['a cwd that is a number', [{ ...base(), cwd: 7 }], 'MCPack: config.upstreams[0].cwd must be a non-empty string without NUL characters when given.'],
+    ['a cwd with a NUL', [{ ...base(), cwd: 'a\u0000' }], 'MCPack: config.upstreams[0].cwd must be a non-empty string without NUL characters when given.'],
+  ])('refuses %s', (_label, upstreams, message) => {
+    expect(() => readUpstreams(upstreams)).toThrow(message);
+  });
+
+  it('never repeats a command or an argument in a refusal', () => {
+    const secret = 'px-fake-secret-value';
+    for (const entry of [{ ...base(), args: [`--token=${secret}`, 3] }, { ...base(), command: `${secret}\u0000` }, { ...base(), cwd: `${secret}\u0000` }]) {
+      expect(() => readUpstreams([entry])).toThrow();
+      expect(() => readUpstreams([entry])).not.toThrow(secret);
+    }
+  });
+
+  it('reads each key once; a getter that throws is refused as unreadable', () => {
+    let reads = 0;
+    const entry = { ...base() };
+    Object.defineProperty(entry, 'command', {
+      enumerable: true,
+      get: () => {
+        reads += 1;
+        return process.execPath;
+      },
+    });
+    expect(readUpstreams([entry]).command).toBe(process.execPath);
+    expect(reads).toBe(1);
+    const throwing = { ...base() };
+    Object.defineProperty(throwing, 'args', { enumerable: true, get: () => { throw new Error('boom'); } });
+    expect(() => readUpstreams([throwing])).toThrow('MCPack: config.upstreams[0]["args"] could not be read.');
+    const trap = new Proxy([base()], { getOwnPropertyDescriptor: () => { throw new Error('trap'); } });
+    expect(() => readUpstreams(trap)).toThrow('MCPack: config.upstreams[0] could not be read.');
+  });
+
+  it('returns a frozen copy, with duplicate env names kept once and cwd only when given', () => {
+    const read = readUpstreams([{ ...base(), env: ['A', 'B', 'A'], cwd: dir }]);
+    expect(read.env).toEqual(['A', 'B']);
+    expect(read.cwd).toBe(dir);
+    expect(Object.isFrozen(read) && Object.isFrozen(read.args) && Object.isFrozen(read.env)).toBe(true);
+    expect('cwd' in readUpstreams([base()])).toBe(false);
+    expect(readUpstreams([{ ...base(), args: undefined }]).args).toEqual([]);
+  });
+});
+
+// ─── RA-11 (proxy) and RD-11 (_meta) ───────────────────────────────────────────
+
+const ISS = 'https://issuer.example.com';
+const person = (subject: string): Principal =>
+  testPrincipal({ kind: 'verified', issuer: ISS, subject, clientId: `${subject}-app`, tenant: 'local' });
+/** BOB approves (finance); OPERATOR acts on dead letters (ops). The caller is stdio's static principal (agent). */
+const BOB = person('person-b');
+const OPERATOR = person('person-d');
+const ROLE_OF: Record<string, string> = { 'person-b': 'finance', 'person-d': 'ops' };
+
+/** `issue_refund` is held from 10,000, its target canonicalised and forwarded in canonical form (D-18-38). */
+const RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    issue_refund: {
+      needsPlan: false,
+      effect: 'refund',
+      measure: { arg: '/amount', unit: 'USD cents' },
+      target: { arg: '/invoice_id', canonicalise: ['trim', 'casefold'], pattern: '^inv-[0-9]+$', onVariant: 'forward' },
+      hold: { approvalThreshold: 10_000, approverRole: 'finance' },
+      sideEffects: 'once',
+      deadLetter: { role: 'ops' },
+    },
+    echo: { needsPlan: false },
+    env_report: { needsPlan: false },
+    die: { needsPlan: false },
+    note: { needsPlan: false },
+  },
+  planApproverRole: 'lead',
+  planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } },
+};
+
+const keys = (): MCPackConfig['keys'] => ({
+  request: { active: { id: 'req-1', key: randomBytes(32) } },
+  requestState: { active: { id: 'rs-1', key: randomBytes(32) } },
+  content: { active: { id: 'ct-1', key: randomBytes(32) } },
+  webhook: { active: { id: 'wh-1', key: randomBytes(32) } },
+});
+
+/** A caller's `_meta` forging MCPack's keys, and one other key. */
+const FORGED = {
+  [IDEMPOTENCY_META_KEY]: 'mcpack-idk2-forged',
+  [EXECUTION_META_KEY]: 'exe_forged',
+  'mcpack/operation-id': 'op-forged',
+  'example.com/trace': 'caller-trace',
+};
+
+interface Enforced {
+  readonly assembled: Assembled;
+  readonly session: Session;
+  readonly store: StateStore;
+  approve(holdId: string): Promise<void>;
+  evidence(): Promise<EvidenceRecord[]>;
+}
+
+/**
+ * Enforce mode with the rulebook, through the proxy backend and `assemble`
+ * with the test-only store (D-18-07, D-18-36), served over stdio.
+ */
+async function enforced(up: Upstream): Promise<Enforced> {
+  const store = createTestMemoryStateStore();
+  const proxied = await createProxyBackend(readUpstreams([up.config]));
+  cleanups.push(() => proxied.backend.close?.());
+  const assembled = await startAssembled(
+    assemble(
+      { roles: ROLES, defaultRole: 'agent', roleMapping: (principal) => ROLE_OF[principal.subject], rulebook: RULEBOOK, keys: keys() },
+      {
+        backend: proxied.backend,
+        toolDefinitions: proxied.toolDefinitions,
+        serverInfo: proxied.serverInfo,
+        configKeys: PROXY_CONFIG_KEYS,
+        upstream: proxied.upstream,
+        store,
+      },
+    ),
+  );
+  const surface = servingSurface(assembled);
+  cleanups.push(() => surface.handle.destroy());
+  const session = await connect(surface);
+  return {
+    assembled,
+    session,
+    store,
+    async approve(holdId) {
+      const view = await assembled.gate.approvals.get(BOB, holdId);
+      expect(await assembled.gate.approvals.decide(BOB, holdId, { decision: 'approve', statementDigest: view!.statementDigest })).toMatchObject({
+        ok: true,
+      });
+      await assembled.gate.runsIdle();
+    },
+    async evidence() {
+      const out: EvidenceRecord[] = [];
+      for await (const [, entry] of store.scan('evidence/')) out.push(entry.value as EvidenceRecord);
+      return out;
+    },
+  };
+}
+
+/** The canonical JSON the gate forwards: keys sorted, the target canonicalised. */
+const canonical = (invoice: string, amount: number): string => JSON.stringify({ amount, invoice_id: invoice });
+
+describe('RA-11 (proxy): canonical arguments and MCPack\'s own _meta only', () => {
+  it('RA-11 (proxy): the upstream receives exactly the canonical arguments, directly and through call_tool, and none of the caller\'s _meta', async () => {
+    const up = upstream();
+    const d = await enforced(up);
+    expect(textOf(await d.session.call('issue_refund', { amount: 500, invoice_id: '  INV-7 ' }, FORGED))).toBe('refunded inv-7 500');
+    expect(textOf(await d.session.call('call_tool', { name: 'issue_refund', arguments: { invoice_id: 'Inv-8', amount: 600 } }, FORGED))).toBe(
+      'refunded inv-8 600',
+    );
+    const seen = callsTo(up.log, 'issue_refund');
+    expect(seen.map((call) => call.argumentsJson)).toEqual([canonical('inv-7', 500), canonical('inv-8', 600)]);
+    // A direct call MCPack didn't name has no _meta at all: nothing of the caller's, no key of MCPack's.
+    expect(seen.map((call) => call.meta)).toEqual([null, null]);
+    expect(JSON.stringify(events(up.log))).not.toMatch(/forged|caller-trace/);
+  }, SPAWN_TIMEOUT);
+
+  it('RA-11 (proxy): on a run on approval the upstream\'s _meta holds only MCPack\'s idempotency key (mcpack-idk2-…) and execution ID, never the caller\'s forged ones', async () => {
+    const up = upstream();
+    const d = await enforced(up);
+    const held = await d.session.json('issue_refund', { invoice_id: ' INV-9', amount: 20_000 }, FORGED);
+    expect(held.status).toBe('held');
+    expect(callsTo(up.log, 'issue_refund')).toEqual([]);
+    await d.approve(held.hold_id as string);
+
+    const [run] = callsTo(up.log, 'issue_refund');
+    expect(Object.keys(run!.meta!).sort()).toEqual([EXECUTION_META_KEY, IDEMPOTENCY_META_KEY].sort());
+    expect(run!.meta![IDEMPOTENCY_META_KEY]).toMatch(/^mcpack-idk2-[A-Za-z0-9_-]+$/);
+    expect(run!.meta![EXECUTION_META_KEY]).toMatch(/^exe_/);
+    expect(run!.argumentsJson).toBe(canonical('inv-9', 20_000));
+    expect(JSON.stringify(events(up.log))).not.toMatch(/forged|caller-trace/);
+    // The check-back returns the upstream's answer.
+    expect(textOf(await d.session.call('issue_refund', { hold_id: held.hold_id }))).toContain('refunded inv-9 20000');
+  }, SPAWN_TIMEOUT);
+});
+
+describe('RD-11 (_meta), proxy form', () => {
+  it('RD-11 (_meta): the first run and a re-dispatch send the hold\'s one idempotency key and each execution\'s own ID in _meta, never in the arguments', async () => {
+    const up = upstream({ failFirst: 'issue_refund' });
+    const d = await enforced(up);
+    const held = await d.session.json('issue_refund', { invoice_id: 'inv-42', amount: 20_000 });
+    const holdId = held.hold_id as string;
+    await d.approve(holdId);
+
+    // The first run's tool error leaves an uncertain dead letter (sideEffects 'once').
+    const view = (await d.assembled.gate.approvals.deadLetter(OPERATOR, holdId))!;
+    expect(view.status).toBe('uncertain');
+    const first = view.executions.at(-1)!.id;
+    const acted = await d.assembled.gate.approvals.act(OPERATOR, holdId, { action: 'redispatch', executionId: first, statementDigest: view.statementDigest });
+    expect(acted).toMatchObject({ ok: true });
+    await d.assembled.gate.runsIdle();
+
+    const seen = callsTo(up.log, 'issue_refund');
+    expect(seen.map((call) => call.meta![EXECUTION_META_KEY])).toEqual([first, (acted as { newExecutionId: string }).newExecutionId]);
+    expect(new Set(seen.map((call) => call.meta![IDEMPOTENCY_META_KEY]))).toEqual(new Set([view.idempotencyKey]));
+    expect(view.idempotencyKey).toMatch(/^mcpack-idk2-/);
+    expect(seen.map((call) => call.argumentsJson)).toEqual([canonical('inv-42', 20_000), canonical('inv-42', 20_000)]);
+    expect(seen[0]!.argumentsJson).not.toContain(view.idempotencyKey!);
+  }, SPAWN_TIMEOUT);
+});
+
+// ─── The upstream ID in evidence ───────────────────────────────────────────────
+
+describe('the upstream ID is recorded in evidence', () => {
+  it('every evidence record about one of the upstream\'s tools names the upstream, approval and run records included', async () => {
+    const up = upstream();
+    const d = await enforced(up);
+    await d.session.call('issue_refund', { invoice_id: 'inv-1', amount: 100 });
+    const held = await d.session.json('issue_refund', { invoice_id: 'inv-2', amount: 20_000 });
+    await d.approve(held.hold_id as string);
+    const records = (await d.evidence()).filter((record) => record.tool === 'issue_refund');
+    expect(records.map((record) => record.phase)).toEqual(expect.arrayContaining(['authorized', 'approval', 'completed']));
+    expect(records.every((record) => record.upstream === 'payments')).toBe(true);
+    expect(records.every((record) => Object.isFrozen(record))).toBe(true);
+  }, SPAWN_TIMEOUT);
+
+  it('withUpstreamEvidence stamps only evidence records whose tool the upstream serves, and keeps the store\'s clock', async () => {
+    const clock = createGateClock({ wall: () => 1_000 });
+    const memory = createMemoryStateStore({ clock });
+    const store = withUpstreamEvidence(memory, (tool) => (tool === 'echo' ? 'payments' : undefined));
+    expect((store as unknown as { clock: unknown }).clock).toBe(clock);
+    const received: CommitBatch[] = [];
+    const bare: StateStore = {
+      durability: 'durable',
+      sharing: 'host',
+      open: () => memory.open(),
+      get: (key, opts) => memory.get(key, opts),
+      commit: (batch, opts) => {
+        received.push(batch);
+        return memory.commit(batch, opts);
+      },
+      scan: (prefix, opts) => memory.scan(prefix, opts),
+      close: () => memory.close(),
+    };
+    expect(withUpstreamEvidence(bare, () => 'x')).not.toHaveProperty('clock');
+    expect([store.durability, store.sharing]).toEqual([memory.durability, memory.sharing]);
+    await store.open();
+    const record = (tool: string, decisionId: string): EvidenceRecord =>
+      buildEvidenceRecord({
+        ts: 1,
+        phase: 'authorized',
+        decisionId,
+        principalKey: UNCHAINED as never,
+        tool,
+        argHash: null,
+        outcome: 'allow',
+        rulesFired: [],
+        planId: null,
+        holdId: null,
+        policyHash: UNCHAINED,
+        facts: null,
+      });
+    expect(await store.commit(withRecords({ put: { 'other/key': { tool: 'echo' } } }, { evidence: [record('echo', 'd1'), record('declare_intent', 'd2')] }))).toEqual({
+      ok: true,
+    });
+    expect((await store.get<EvidenceRecord>('evidence/d1/authorized'))!.value.upstream).toBe('payments');
+    expect((await store.get<EvidenceRecord>('evidence/d2/authorized'))!.value).not.toHaveProperty('upstream');
+    expect((await store.get<Json>('other/key'))!.value).toEqual({ tool: 'echo' });
+    const keysSeen: string[] = [];
+    for await (const [key] of store.scan('evidence/')) keysSeen.push(key);
+    expect(keysSeen.sort()).toEqual(['evidence/d1/authorized', 'evidence/d2/authorized']);
+    // A batch without an upstream record goes through as it is.
+    const plain = { put: { 'evidence/d3/denied': null, 'x/y': 1 } };
+    await withUpstreamEvidence(bare, () => 'x').commit(plain);
+    expect(received).toEqual([plain]);
+    expect(received[0]).toBe(plain);
+    await store.close();
+  });
+});
+
+// ─── Startup failures ──────────────────────────────────────────────────────────
+
+describe('startup failures stop the upstream and echo nothing it was started with', () => {
+  it('a command that cannot be started is refused with the upstream ID and the error code only', async () => {
+    const error = (await createMCPackProxy({
+      allowAll: true,
+      upstreams: [{ id: 'payments', transport: 'stdio', command: 'mcpack-px-no-such-command', args: ['--token=px-fake-secret-value'] }],
+    }).catch((caught: unknown) => caught)) as Error;
+    expect(error.message).toBe('MCPack: upstream "payments" could not be started (ENOENT).');
+    expect(`${error.message} ${String(error.cause)}`).not.toMatch(/px-fake-secret-value|mcpack-px-no-such-command/);
+  }, SPAWN_TIMEOUT);
+
+  it('a missing working directory is refused as a start failure', async () => {
+    const up = upstream();
+    await expect(createMCPackProxy({ allowAll: true, upstreams: [{ ...up.config, cwd: join(dir, 'missing') }] })).rejects.toThrow(
+      'MCPack: upstream "payments" could not be started (ENOENT).',
+    );
+    expect(existsSync(up.log)).toBe(false);
+  }, SPAWN_TIMEOUT);
+
+  it.each(['exit-early', 'exit-on-initialize', 'error-on-initialize'])(
+    'an upstream that fails the handshake (%s) is refused, and its process is gone when the promise rejects',
+    async (mode) => {
+      const up = upstream({ mode });
+      await expect(createMCPackProxy({ allowAll: true, upstreams: [up.config] })).rejects.toThrow(
+        'MCPack: upstream "payments" did not complete the MCP initialize handshake: it exited, closed its output or refused.',
+      );
+      expect(alive(pidOf(up.log))).toBe(false);
+    },
+    SPAWN_TIMEOUT,
+  );
+
+  it.each([
+    ['no tools', 'no-tools', { allowAll: true }, 'MCPack: no tools found on upstream "payments".'],
+    ['a tool declaring a reserved argument', 'reserved-argument', { allowAll: true }, 'MCPack: tool "pay" declares reserved argument "plan_handle"; rename it.'],
+    ['a tool with a reserved name', 'reserved-name', { allowAll: true }, 'call_tool'],
+    ['a defaultRole that is not a role', 'normal', { roles: ROLES, defaultRole: 'auditor' }, '"auditor"'],
+    [
+      'enforce mode with a rulebook on the in-memory store (D-18-07)',
+      'normal',
+      { roles: ROLES, defaultRole: 'agent', rulebook: RULEBOOK, keys: keys() },
+      'MCPack: the in-memory state store is for tests only; enforce mode needs the durable journal (Phase 19).',
+    ],
+  ])('a refusal after the upstream started (%s) stops it before the promise rejects', async (_label, mode, extra, message) => {
+    const up = upstream({ mode });
+    await expect(createMCPackProxy({ ...(extra as MCPackConfig), upstreams: [up.config] })).rejects.toThrow(message);
+    expect(alive(pidOf(up.log))).toBe(false);
+  }, SPAWN_TIMEOUT);
+
+  it('a start failure without an error code names only the upstream', async () => {
+    await expect(createProxyBackend({ id: 'payments', command: 'node\u0000', args: [], env: [] })).rejects.toThrow(
+      new Error('MCPack: upstream "payments" could not be started.'),
+    );
+  });
+
+  it('the shared client half rethrows a connect failure as it is when no mapper is given (wrap mode)', async () => {
+    const failing: Transport = {
+      start: () => Promise.reject(new Error('transport refused')),
+      send: async () => undefined,
+      close: async () => undefined,
+    };
+    await expect(
+      connectClientBackend(new Client({ name: 'proxy-test', version: '1.0.0' }), failing, {
+        noTools: 'none',
+        defaultServerInfo: { name: 'x', version: '1' },
+      }),
+    ).rejects.toThrow('transport refused');
+  });
+
+  it('without the client package, proxy mode is refused before anything is started', async () => {
+    const up = upstream();
+    await expect(createProxyBackend(readUpstreams([up.config]), { importClient: () => Promise.reject(new Error('missing')) })).rejects.toThrow(
+      PROXY_PEER_MISSING,
+    );
+    await expect(createProxyBackend(readUpstreams([up.config]), { importClient: async () => ({}) })).rejects.toThrow(PROXY_PEER_MISSING);
+    expect(existsSync(up.log)).toBe(false);
+  });
+});
+
+// ─── Lifecycle ─────────────────────────────────────────────────────────────────
+
+describe('the upstream\'s lifecycle', () => {
+  it('destroy() stops the upstream: its PID is gone', async () => {
+    const up = upstream();
+    const surface = await proxy(config(up));
+    const session = await connect(surface);
+    expect(textOf(await session.call('echo', { text: 'x' }))).toContain('"x"');
+    const pid = pidOf(up.log);
+    expect(alive(pid)).toBe(true);
+    surface.handle.destroy();
+    await expectGone(pid);
+    // It was asked to stop by the end of its stdin, not killed.
+    await vi.waitFor(() => expect(events(up.log).map((event) => event.event)).toContain('stdin-end'));
+    expect(events(up.log).map((event) => event.event)).not.toContain('sigterm');
+  }, SPAWN_TIMEOUT);
+
+  it('an upstream that dies mid-run fails the call in flight and every later call as Tool "<name>" failed; it is not restarted, and the gate stays up', async () => {
+    const up = upstream();
+    const surface = await proxy(config(up));
+    const session = await connect(surface);
+    const pid = pidOf(up.log);
+    const died = await session.call('die');
+    expect(died.isError).toBe(true);
+    expect(textOf(died)).toMatch(/^Tool "die" failed: /);
+    await expectGone(pid);
+    const later = await session.call('echo', { text: 'after' });
+    expect(later.isError).toBe(true);
+    expect(textOf(later)).toMatch(/^Tool "echo" failed: /);
+    expect(((await session.json('search_tools', { query: 'echo' })) as { tools: unknown[] }).tools.length).toBeGreaterThan(0);
+    expect(events(up.log).filter((event) => event.event === 'start')).toHaveLength(1);
+  }, SPAWN_TIMEOUT);
+
+  it('an upstream that ignores the end of its stdin and SIGTERM is killed; close resolves once its PID is gone (short grace periods: the subject is the escalation)', async () => {
+    const up = upstream({ mode: 'stubborn' });
+    const proxied = await createProxyBackend(readUpstreams([up.config]), { transport: { closeGraceMs: 150, termGraceMs: 150 } });
+    const pid = pidOf(up.log);
+    expect(proxied.transport.pid).toBe(pid);
+    await proxied.backend.close?.();
+    expect(alive(pid)).toBe(false);
+    expect(proxied.transport.pid).toBeUndefined();
+    expect(events(up.log).map((event) => event.event)).toEqual(expect.arrayContaining(['stdin-end', 'sigterm']));
+  }, SPAWN_TIMEOUT);
+});
+
+// ─── MCPack's upstream transport ───────────────────────────────────────────────
+
+describe('UpstreamStdioTransport', () => {
+  const node = (script: string, extra: Partial<UpstreamStdioOptions> = {}): UpstreamStdioTransport => {
+    const transport = new UpstreamStdioTransport({ command: process.execPath, args: ['-e', script], env: upstreamEnv([]), ...extra });
+    cleanups.push(() => transport.close());
+    return transport;
+  };
+  const watch = (transport: UpstreamStdioTransport) => {
+    const seen = { messages: [] as JSONRPCMessage[], errors: [] as string[], closes: 0 };
+    transport.onmessage = (message) => void seen.messages.push(message);
+    transport.onerror = (error) => void seen.errors.push(error.message);
+    transport.onclose = () => void (seen.closes += 1);
+    return seen;
+  };
+  const method = (message: JSONRPCMessage): string => (message as { method: string }).method;
+  const KEEP_ALIVE = 'process.stdin.resume(); process.stdin.on("end", () => process.exit(0));';
+
+  it('frames messages across reads, with CRLF and empty lines; a 40 KB message grows the buffer; lines that are not UTF-8, JSON or JSON-RPC are skipped with fixed errors that never repeat them', async () => {
+    const big = 'a'.repeat(40_000);
+    const transport = node(
+      `${KEEP_ALIVE}
+       const w = (s) => process.stdout.write(s);
+       w('{"jsonrpc":"2.0","met');
+       setTimeout(() => {
+         w('hod":"a"}\\r\\n\\n');
+         w(Buffer.from([0xff, 0xfe, 0x0a]));
+         w('not json px-line-secret\\n');
+         w('{"no":"rpc","px":"px-line-secret"}\\n');
+         w('[1]\\n');
+         w('{"jsonrpc":"2.0","method":"big","params":{"s":"${big}"}}\\n{"jsonrpc":"2.0","method":"b"}\\n');
+       }, 20);`,
+    );
+    const seen = watch(transport);
+    await transport.start();
+    await vi.waitFor(() => expect(seen.messages.map(method)).toEqual(['a', 'big', 'b']), { timeout: 20_000 });
+    expect(seen.errors).toEqual([
+      'MCPack: the upstream sent a line that is not UTF-8; it was skipped.',
+      'MCPack: the upstream sent a line that is not JSON; it was skipped.',
+      'MCPack: the upstream sent a line that is not a JSON-RPC message; it was skipped.',
+      'MCPack: the upstream sent a line that is not a JSON-RPC message; it was skipped.',
+    ]);
+    expect(seen.errors.join(' ')).not.toContain('px-line-secret');
+    const pid = transport.pid!;
+    await transport.close();
+    expect(alive(pid)).toBe(false);
+    expect(seen.closes).toBe(1);
+  }, SPAWN_TIMEOUT);
+
+  it('a message over the limit closes the transport and stops the child; nothing it sends while closing is read (short grace: the child ignores the end of its stdin)', async () => {
+    const transport = node(
+      `process.stdin.resume();
+       const w = (s) => process.stdout.write(s);
+       w('{"jsonrpc":"2.0","method":"ok"}\\n' + 'x'.repeat(100) + '\\n{"jsonrpc":"2.0","method":"after"}\\n');
+       setInterval(() => w('{"jsonrpc":"2.0","method":"late"}\\n'), 10);`,
+      { maxMessageBytes: 64, closeGraceMs: 200, termGraceMs: 5_000 },
+    );
+    const seen = watch(transport);
+    await transport.start();
+    const pid = transport.pid!;
+    await vi.waitFor(() => expect(seen.closes).toBe(1), { timeout: 20_000 });
+    expect(seen.messages.map(method)).toEqual(['ok']);
+    expect(seen.errors).toEqual(['MCPack: the upstream sent a message over 64 bytes; closing it.']);
+    expect(alive(pid)).toBe(false);
+    await expect(transport.send({ jsonrpc: '2.0', method: 'x' })).rejects.toThrow('MCPack: the upstream is not connected.');
+  }, SPAWN_TIMEOUT);
+
+  it('sends one line per message; an onmessage that throws is reported, not thrown', async () => {
+    const transport = node('process.stdin.pipe(process.stdout);');
+    const seen = watch(transport);
+    transport.onmessage = (message) => {
+      seen.messages.push(message);
+      // Not an Error: reported as one, with its text.
+      throw 'handler failed';
+    };
+    await expect(transport.send({ jsonrpc: '2.0', method: 'early' })).rejects.toThrow('MCPack: the upstream is not connected.');
+    await transport.start();
+    await transport.send({ jsonrpc: '2.0', method: 'ping', id: 1 });
+    await vi.waitFor(() => expect(seen.messages).toEqual([{ jsonrpc: '2.0', method: 'ping', id: 1 }]), { timeout: 20_000 });
+    expect(seen.errors).toEqual(['handler failed']);
+    await expect(transport.start()).rejects.toThrow('MCPack: the upstream transport was already started.');
+  }, SPAWN_TIMEOUT);
+
+  it('a child that exits by itself closes the transport once; close() then resolves; a child holding no one else\'s output ends at once', async () => {
+    const transport = node('process.exit(0);');
+    const seen = watch(transport);
+    await transport.start();
+    await vi.waitFor(() => expect(seen.closes).toBe(1), { timeout: 20_000 });
+    expect(transport.pid).toBeUndefined();
+    await transport.close();
+    await transport.close();
+    expect(seen.closes).toBe(1);
+  }, SPAWN_TIMEOUT);
+
+  it('when another process still holds the child\'s output after it exits, onclose comes after the grace (short: the subject is the grace); the test then kills that process', async () => {
+    // The grandchild's PID goes to a file in this test's temp dir before the child exits, so the
+    // test can always find it; a cleanup registered before anything starts kills it if the test fails.
+    const pidFile = join(dir, `grandchild-${randomBytes(6).toString('hex')}.pid`);
+    const grandchildOf = (): number | undefined => (existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : undefined);
+    cleanups.push(async () => {
+      const pid = grandchildOf();
+      if (pid === undefined) return;
+      if (alive(pid)) process.kill(pid, 'SIGKILL');
+      await expectGone(pid);
+    });
+    const transport = node(
+      `const g = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: ['ignore', 'inherit', 'ignore'] });
+       require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(g.pid));
+       process.exit(0);`,
+      { closeGraceMs: 200 },
+    );
+    const seen = watch(transport);
+    await transport.start();
+    await vi.waitFor(() => expect(seen.closes).toBe(1), { timeout: 20_000 });
+    const grandchild = grandchildOf()!;
+    // It still held the child's output when the transport gave up waiting for it.
+    expect(alive(grandchild)).toBe(true);
+    process.kill(grandchild, 'SIGKILL');
+    await expectGone(grandchild);
+  }, SPAWN_TIMEOUT);
+
+  it('SIGTERM stops a child that ignores the end of its stdin (short grace: the subject is the escalation)', async () => {
+    const transport = node('process.stdin.resume(); setInterval(() => {}, 1000);', { closeGraceMs: 100, termGraceMs: 5_000 });
+    await transport.start();
+    const pid = transport.pid!;
+    const started = Date.now();
+    await transport.close();
+    expect(alive(pid)).toBe(false);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  }, SPAWN_TIMEOUT);
+
+  it('a command that cannot be spawned rejects with UpstreamStartError carrying the code only', async () => {
+    const transport = node('', { command: 'mcpack-px-no-such-command', args: ['--token=px-fake-secret-value'] });
+    const seen = watch(transport);
+    const error = (await transport.start().catch((caught: unknown) => caught)) as UpstreamStartError;
+    expect(error).toBeInstanceOf(UpstreamStartError);
+    expect(error.code).toBe('ENOENT');
+    expect(error.message).toBe('MCPack: the upstream could not be started (ENOENT).');
+    expect(error.cause).toBeUndefined();
+    expect(seen.closes).toBe(1);
+    await transport.close();
+    expect(seen.closes).toBe(1);
+
+    const invalid = node('', { command: 'node\u0000' });
+    const thrown = (await invalid.start().catch((caught: unknown) => caught)) as UpstreamStartError;
+    expect(thrown).toBeInstanceOf(UpstreamStartError);
+    expect(thrown.code).toBeUndefined();
+    expect(thrown.message).toBe('MCPack: the upstream could not be started.');
+  });
+
+  it('a write to a child that closed its stdin rejects the send and is reported, never thrown', async () => {
+    const transport = node('require("node:fs").closeSync(0); setInterval(() => {}, 1000);', { closeGraceMs: 100 });
+    const seen = watch(transport);
+    await transport.start();
+    const pid = transport.pid!;
+    await vi.waitFor(
+      async () => {
+        await expect(transport.send({ jsonrpc: '2.0', method: 'ping', id: 1 })).rejects.toThrow();
+      },
+      { timeout: 20_000 },
+    );
+    expect(seen.errors.length).toBeGreaterThan(0);
+    await transport.close();
+    expect(alive(pid)).toBe(false);
+  }, SPAWN_TIMEOUT);
+
+  it('close before start ends it for good: onclose once, and start is refused', async () => {
+    const transport = node(KEEP_ALIVE);
+    const seen = watch(transport);
+    await transport.close();
+    expect(seen.closes).toBe(1);
+    await expect(transport.start()).rejects.toThrow('MCPack: the upstream transport is closed.');
+    expect(transport.pid).toBeUndefined();
+  });
+});

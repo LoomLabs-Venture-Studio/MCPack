@@ -54,8 +54,8 @@ Never started. The board decided on 2026-11-30 that v2.0 is a secure MCP gate an
 **Phase numbering:** Phases continue from 16. The numbers 17 to 22 are the ones the accepted ADRs use when they assign work and tests, so they are fixed.
 
 - [x] **Phase 16: SDK 2.x and identity spike** - The 11 open questions answered with evidence; four ADRs, the threat model and the spike report accepted by the board (completed 2026-12-05)
-- [ ] **Phase 17: SDK 2.x port and identity foundation** - MCPack on SDK 2.x for both protocol eras; callers verified through one identity hook; `call_tool` in the standard surface; principal-bound handles
-- [ ] **Phase 18: Gate pipeline and declared plans** - Every call decided by one pipeline; `declare_intent` plans with budgets and targets; holds that run on approval at most once; approver API, hold events and dead letters
+- [x] **Phase 17: SDK 2.x port and identity foundation** - MCPack on SDK 2.x for both protocol eras; callers verified through one identity hook; `call_tool` in the standard surface; principal-bound handles (merged to `main` 2026-12-07, PR #1)
+- [x] **Phase 18: Gate pipeline and declared plans** - Every call decided by one pipeline; `declare_intent` plans with budgets and targets; holds that run on approval at most once; approver API, hold events and dead letters (complete pending board merge, 2026-12-09) (merged to `main` 2026-12-09, PR #3)
 - [ ] **Phase 19: Sealed policy, shared journal and evidence** - Sealed rulebook; the durable journal shared by every server copy; evidence records, sinks and checkpoints; the durable latency budget met
 - [ ] **Phase 20: Adapter conformance and end-to-end example** - Anyone can prove their own engine and sink behave; a credential-free end-to-end example in CI; ADR-004 revised once
 - [ ] **Phase 21: Response hook and watch-only mode** - Responses can only raise risk; watch-only mode; enforce mode requires a separate OS user; ADR-004 frozen
@@ -146,7 +146,58 @@ Plans:
   4. Approvals follow the approver rule (tests AP-1 to AP-16); an approved hold runs at most once, started by the gate, with every plan check and the current rules re-run (hold tests H-1 to H-12, run-on-approval tests RA-1 to RA-13 in their single-copy form); the agent's check-back never runs or charges anything (CB-1 to CB-6); uncertain runs become dead letters that only an operator settles or re-dispatches (RD-1 to RD-16).
   5. The approver view shows the target in full with invisible characters escaped (VW-1 to VW-3, FU-09); hold events reach only their scoped subscribers and signed deliveries can't be replayed (EV-1, EV-2); admission limits hold under a flood (FL-1, FL-2).
   6. CI checks the non-durable decision path against ADR-002 line 1 on protocol 2026-07-28, and core still has zero runtime dependencies.
-**Plans**: TBD
+**Plans:** 22 plans in 14 waves (planned 2026-12-07; revised after the plan check and the board's rulebook sign-off the same day). Plans marked ⏸ stop for a person: the board, or the CTO.
+
+Plans:
+**Wave 1**
+- [x] 18-01-PLAN.md — (wave 1) Raw-byte scan and canonical arguments on stdio and HTTP
+- [x] 18-02-PLAN.md — (wave 1) `StateStore` contract, in-memory store (tests only in enforce mode), same-batch evidence and outbox records
+- [x] 18-03-PLAN.md — (wave 1) Deployment keys: config fields, key-file helper, pluggable `KeyProvider`
+- [x] 18-04-PLAN.md — (wave 1) ⏸ Board sign-off of the `rulebook` shape (done 2026-12-07)
+
+**Wave 2**
+- [x] 18-05-PLAN.md — (wave 2) Sealing, keyed digests, `requestState` codec, display escaping and mixed-script flag
+- [x] 18-22-PLAN.md — (wave 2) Keys in the config, async startup (`createMCPackServer` returns a Promise), end-to-end key refusal
+
+**Wave 3**
+- [x] 18-06-PLAN.md — (wave 3) Rulebook validation and policy hash; `RiskEngine` with a rule-only reference engine
+
+**Wave 4**
+- [x] 18-07-PLAN.md — (wave 4) The decision pipeline, stages 1–7; startup refusal of reserved arguments
+
+**Wave 5**
+- [x] 18-08-PLAN.md — (wave 5) `declare_intent` (listed and via `call_tool`), plans, caps, targets, admission; PH-2 timing job
+
+**Wave 6**
+- [x] 18-09-PLAN.md — (wave 6) Atomic quota reservations, rolling caps, cumulative thresholds, direct-call reconcile
+
+**Wave 7**
+- [x] 18-10-PLAN.md — (wave 7) Holds, `HeldResult` and the agent's check-back
+- [x] 18-19-PLAN.md — (wave 7) ⏸ Latency CI (ungated and plan-gated) and zero-deps CI check; a miss stops for the board
+
+**Wave 8**
+- [x] 18-11-PLAN.md — (wave 8) Run on approval: rule AR, `ApprovalQueue`, `CallerStatusCheck`
+
+**Wave 9**
+- [x] 18-12-PLAN.md — (wave 9) Dead letters: settle, re-dispatch, override role, `ProofVerifier`
+- [x] 18-14-PLAN.md — (wave 9) Hold events: outbox delivery, scoped subscribers, signed webhooks
+- [x] 18-17-PLAN.md — (wave 9) Optional MRTR hold prompt (one Accept)
+
+**Wave 10**
+- [x] 18-13-PLAN.md — (wave 10) Approver API listener (Unix socket, POSIX-only) and `HoldView`
+
+**Wave 11**
+- [x] 18-15-PLAN.md — (wave 11) Approval-connector interface, helper and reference webhook connector
+
+**Wave 12**
+- [x] 18-16-PLAN.md — (wave 12) Developer CLI approver `mcpack-approve` (`src/bin`, published as `dist/bin`)
+- [x] 18-18-PLAN.md — (wave 12) Proxy mode, one stdio upstream (PATH plus listed env vars only)
+
+**Wave 13**
+- [x] 18-20-PLAN.md — (wave 13) ⏸ Board-operated real-client re-run (deploy/email scenario): declare, hold, approve on Claude Code and Desktop
+
+**Wave 14**
+- [x] 18-21-PLAN.md — (wave 14) ⏸ Close Phase 18: local gate, latency re-measure, release guard, board-visible items, CI, phase-gate record
 
 ### Phase 19: Sealed policy, shared journal and evidence
 **Goal**: Every decision can be proven later; state and evidence survive crashes, restarts and several server copies; a slow or failed sink never blocks a call; and the durable path meets the latency budget.
@@ -247,8 +298,8 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 6–10 | v1.1 | 11/11 | Complete | 2026-04-27 |
 | 11–15 | v1.2 | — | Superseded | - |
 | 16. SDK 2.x and identity spike | v2.0 | spike | Complete | 2026-12-05 |
-| 17. SDK 2.x port and identity foundation | v2.0 | 23/23 | Complete; awaiting board merge of PR #1 | - |
-| 18. Gate pipeline and declared plans | v2.0 | 0/TBD | Not started | - |
+| 17. SDK 2.x port and identity foundation | v2.0 | 23/23 | Complete; merged to `main` (PR #1) | 2026-12-07 |
+| 18. Gate pipeline and declared plans | v2.0 | 22/22 | Complete; merged to `main` (PR #3) | 2026-12-09 |
 | 19. Sealed policy, shared journal and evidence | v2.0 | 0/TBD | Not started | - |
 | 20. Adapter conformance and end-to-end example | v2.0 | 0/TBD | Not started | - |
 | 21. Response hook and watch-only mode | v2.0 | 0/TBD | Not started | - |

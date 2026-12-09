@@ -1,5 +1,7 @@
 export { mcpack } from './wrap.js';
 export { createMCPackServer } from './build.js';
+// Phase 18 — proxy mode with one stdio upstream (18-18; D-18-09, D-18-30)
+export { createMCPackProxy } from './proxy.js';
 
 export type {
   MCPackConfig,
@@ -25,7 +27,99 @@ export type {
   StdioServeOptions,
   HttpListenerOptions,
   MCPackHttpListener,
+  // Phase 18 — the approver API and the developer approver (18-13; ADR-004 decision 10)
+  ApproverListenerOptions,
+  MCPackApproverListener,
+  DeveloperApproverConfig,
+  // Phase 18 — proxy mode (18-18; D-18-09, D-18-30)
+  MCPackProxyConfig,
+  UpstreamConfig,
 } from './types.js';
+
+// Phase 18 — deployment keys (18-03, D-18-03)
+export { configKeyProvider, fileKeyProvider } from './keys/index.js';
+export type {
+  KeyPurpose,
+  KeyRing,
+  KeyProvider,
+  KeyEntryConfig,
+  KeyRingConfig,
+  DeploymentKeysConfig,
+  FileKeyProviderOptions,
+} from './keys/index.js';
+
+// Phase 18 — the rulebook (18-06, D-18-04, D-18-29)
+export type {
+  ArgPath,
+  CanonicaliseStep,
+  ConditionOp,
+  Condition,
+  Rulebook,
+  ToolRule,
+  TargetRule,
+  HoldRule,
+  PlanCaps,
+  RollingCap,
+  AdmissionLimits,
+} from './rulebook/types.js';
+
+// Phase 18 — the pluggable risk engine (18-06, ADR-004 decision 3)
+export type {
+  RiskEngine,
+  Decision,
+  Outcome,
+  Severity,
+  RuleHit,
+  Limits,
+  CallContext,
+  PlanContext,
+  PlanRequest,
+  PlanView,
+} from './engine/risk-engine.js';
+
+// Phase 18 — approvals and the run on approval (18-11; ADR-004 ApprovalQueue, HoldStatement, SignedAction, CallerStatusCheck)
+export type { ApprovalQueue, ApprovalDecisionResponse } from './approvals/queue.js';
+export type { ApprovalDecisionRequest, ApprovalRefusal } from './approvals/rule-ar.js';
+export type { HoldStatement, PlanScope, SignedAction } from './approvals/statement.js';
+export type { CallerStatusCheck } from './approvals/caller-status.js';
+export type { HoldRefusal } from './holds/hold-store.js';
+export type { HoldStatus } from './state/store.js';
+
+// Phase 18 — dead letters (18-12; ADR-004 DeadLetterView, DeadLetterAction, ProofVerifier, ExecutionRecord, Requester)
+export type {
+  DeadLetterView,
+  DeadLetterAction,
+  DeadLetterActionResponse,
+  DeadLetterRefusal,
+  ExecutionRecord,
+  ExecutionErrorClass,
+  ProofVerifier,
+} from './approvals/dead-letter.js';
+export type { Requester } from './approvals/statement.js';
+
+// Phase 18 — what an approver sees (18-13; ADR-004 HoldView)
+export type { HoldView } from './approver/hold-view.js';
+
+// Phase 18 — hold events and signed webhooks (18-14; ADR-004 decision 11, HoldEvent, HoldEventSubscriber)
+export { verifyHoldWebhook } from './events/verify.js';
+export type { HoldWebhookHeaders, HoldWebhookRejection, VerifyHoldWebhookOptions, VerifyHoldWebhookResult } from './events/verify.js';
+export type { HoldEventSubscriber } from './events/delivery.js';
+export type { HoldEvent, HoldEventType } from './state/store.js';
+// Phase 18 — hold-event delivery in a served deployment (18-15; ADR-004 decision 11)
+export type { HoldEventsConfig, HoldEventWebhookConfig } from './types.js';
+
+// Phase 18 — approval connectors and the approver API client (18-15; D-18-05, ADR-004 decision 10)
+export { createApproverClient, ApproverClientError } from './approver/client.js';
+export type { ApproverClient, ApproverClientOptions, ApproverClientErrorCode } from './approver/client.js';
+export { runApprovalConnector } from './approver/connector.js';
+export type {
+  ApprovalConnector,
+  ApprovalConnectorContext,
+  ApprovalConnectorDecision,
+  ApprovalConnectorReceiver,
+  ApprovalConnectorReceiverOptions,
+  RunApprovalConnectorOptions,
+} from './approver/connector.js';
 
 // Phase 17 — identity configuration (17-05, 17-12)
 export type { IdentityConfig, TrustedIssuerConfig, StaticPrincipalConfig } from './identity/config.js';
