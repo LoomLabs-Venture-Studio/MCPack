@@ -20,6 +20,11 @@ MCPack doesn't ship an approval screen. It ships the pieces a screen is built on
 
 Nothing the agent sends can pick the plan, start the run or approve the hold.
 
+![Sequence of a held call between the agent, MCPack, an approver and the tool. The agent calls a tool; MCPack holds it, answers HELD with a hold_id and sends a signed hold event to the approver's tool. The approver reads exactly what will run with their own token, then approves or denies with the statement digest; a denied or expired hold never runs. On approval MCPack checks the stored request, the caller, the plan, the role, the limits and the current rules again, then runs the stored request itself, once, with the hold's idempotency key. The agent checks back with only the hold_id and gets the stored result. A run whose outcome is unknown becomes a dead letter that an operator settles.](assets/diagrams/hold-approval-dark.svg#only-dark)
+![Sequence of a held call between the agent, MCPack, an approver and the tool. The agent calls a tool; MCPack holds it, answers HELD with a hold_id and sends a signed hold event to the approver's tool. The approver reads exactly what will run with their own token, then approves or denies with the statement digest; a denied or expired hold never runs. On approval MCPack checks the stored request, the caller, the plan, the role, the limits and the current rules again, then runs the stored request itself, once, with the hold's idempotency key. The agent checks back with only the hold_id and gets the stored result. A run whose outcome is unknown becomes a dead letter that an operator settles.](assets/diagrams/hold-approval-light.svg#only-light)
+
+*A held call: the agent gets a `hold_id`, a person decides, and MCPack runs the approved call itself, at most once.*
+
 ## The approver API
 
 ### Starting the listener

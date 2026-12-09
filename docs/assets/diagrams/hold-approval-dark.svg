@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="1222" viewBox="0 0 960 1222" role="img" aria-labelledby="t d" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif'>
+<title id="t">MCPack holds: a held call is decided by a person and run by MCPack</title>
+<desc id="d">Sequence between the agent, the MCPack gate, an approver and the tool. 1: the agent calls a tool. Stage 7 says hold, and stage 8 stores the hold with a hold.created event. 2: MCPack answers the agent HELD with a hold_id, and sends a signed hold event to the approval tool; the event is only a notice and approves nothing. 3: the approval tool reads the hold from the approver API with its own token and gets exactly what will run: the target in full, invisible characters made visible. Nobody approves their own call. 4: the person approves or denies, with the statement digest. Denied, or expired undecided: nothing runs. 5: on approval MCPack checks again the stored request, the caller, the plan, the role, the limits and the current rules, then runs the stored request itself, once, with the hold's idempotency key. The result is kept for 24 hours, up to 8 KiB. 6: the agent checks back with only the hold_id and gets the stored result; the call never runs a second time. If the outcome is unknown, the hold becomes a dead letter that an operator settles. Approvers decide through the approver API, signed hold-event webhooks, approval connectors or the mcpack-approve command.</desc>
+<style>.m{font-family:"JetBrains Mono", ui-monospace, Menlo, Consolas, monospace}</style>
+<defs><marker id="ah-line" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#4A5670"/></marker><marker id="ah-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#8B5CF6"/></marker><marker id="ah-orange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#F97316"/></marker><marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#10B981"/></marker><marker id="ah-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#EF4444"/></marker><marker id="ah-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#8592A8"/></marker></defs>
+<rect x="0.5" y="0.5" width="959" height="1221" rx="14" fill="#060A12" stroke="#1A2030"/>
+<text x="40" y="58" font-size="26" fill="#F0F4F8" font-weight="650">Holds: decided by a person, run by MCPack</text>
+<text x="40" y="92" font-size="16" fill="#C8D0DC">A held call waits for a person. Nothing the agent sends can approve it or start its run.</text>
+<rect x="32.0" y="124" width="168" height="62" rx="10" fill="#121824" stroke="#2A3448" stroke-width="1"/>
+<text x="116" y="151" font-size="17" fill="#F0F4F8" font-weight="650" text-anchor="middle">Agent</text>
+<text x="116" y="173" font-size="14" fill="#C8D0DC" text-anchor="middle">its MCP client</text>
+<path d="M116,186 L116,1036" fill="none" stroke="#4A5670" stroke-width="1.2" stroke-linejoin="round" stroke-dasharray="4 5"/>
+<rect x="268.0" y="124" width="216" height="62" rx="10" fill="#1B1933" stroke="#8B5CF6" stroke-width="1"/>
+<text x="376" y="151" font-size="17" fill="#A78BFA" font-weight="650" text-anchor="middle">MCPack gate</text>
+<text x="376" y="173" font-size="14" fill="#C8D0DC" text-anchor="middle">stores, re-checks, runs</text>
+<path d="M376,186 L376,1036" fill="none" stroke="#4A5670" stroke-width="1.2" stroke-linejoin="round" stroke-dasharray="4 5"/>
+<rect x="532.0" y="124" width="216" height="62" rx="10" fill="#121824" stroke="#2A3448" stroke-width="1"/>
+<text x="640" y="151" font-size="17" fill="#F0F4F8" font-weight="650" text-anchor="middle">Approver</text>
+<text x="640" y="173" font-size="14" fill="#C8D0DC" text-anchor="middle">a person's approval tool</text>
+<path d="M640,186 L640,1036" fill="none" stroke="#4A5670" stroke-width="1.2" stroke-linejoin="round" stroke-dasharray="4 5"/>
+<rect x="784.0" y="124" width="156" height="62" rx="10" fill="#121824" stroke="#2A3448" stroke-width="1"/>
+<text x="862" y="151" font-size="17" fill="#F0F4F8" font-weight="650" text-anchor="middle">The tool</text>
+<text x="862" y="173" font-size="14" fill="#C8D0DC" text-anchor="middle">handler or server</text>
+<path d="M862,186 L862,1036" fill="none" stroke="#4A5670" stroke-width="1.2" stroke-linejoin="round" stroke-dasharray="4 5"/>
+<path d="M122,240 L370,240" fill="none" stroke="#4A5670" stroke-width="1.7" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<text x="246.0" y="230" font-size="15" fill="#C8D0DC" text-anchor="middle" stroke="#060A12" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan fill="#A78BFA">1  </tspan>calls the tool</text>
+<rect x="218.0" y="258" width="316" height="62" rx="8" fill="#0C1018" stroke="#2A3448" stroke-width="1"/>
+<text x="234.0" y="284" font-size="15" fill="#C8D0DC">Stage 7 says hold. Stage 8 stores</text>
+<text x="234.0" y="305" font-size="15" fill="#C8D0DC">the hold and a <tspan class="m" font-size="14.5">hold.created</tspan> event.</text>
+<path d="M370,358 L122,358" fill="none" stroke="#F97316" stroke-width="1.7" stroke-linejoin="round" marker-end="url(#ah-orange)"/>
+<text x="246.0" y="348" font-size="15" fill="#C8D0DC" text-anchor="middle" stroke="#060A12" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan fill="#A78BFA">2  </tspan><tspan class="m" font-size="14.5" fill="#FB923C">HELD</tspan> and a <tspan class="m" font-size="14.5" fill="#FB923C">hold_id</tspan></text>
+<path d="M382,358 L634,358" fill="none" stroke="#4A5670" stroke-width="1.7" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<text x="508.0" y="348" font-size="15" fill="#C8D0DC" text-anchor="middle" stroke="#060A12" stroke-width="6" stroke-linejoin="round" paint-order="stroke">signed hold event</text>
+<text x="508.0" y="380" font-size="14" fill="#C8D0DC" text-anchor="middle" stroke="#060A12" stroke-width="6" stroke-linejoin="round" paint-order="stroke">a notice; it approves nothing</text>
+<path d="M634,436 L382,436" fill="none" stroke="#4A5670" stroke-width="1.7" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<text x="508.0" y="426" font-size="15" fill="#C8D0DC" text-anchor="middle" stroke="#060A12" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan fill="#A78BFA">3  </tspan>reads it with its own token</text>
+<path d="M382,490 L634,490" fill="none" stroke="#4A5670" stroke-width="1.7" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<text x="508.0" y="480" font-size="15" fill="#C8D0DC" text-anchor="middle" stroke="#060A12" stroke-width="6" stroke-linejoin="round" paint-order="stroke">exactly what will run</text>
+<rect x="509.0" y="508" width="262" height="83" rx="8" fill="#0C1018" stroke="#2A3448" stroke-width="1"/>
+<text x="525.0" y="534" font-size="15" fill="#C8D0DC">Target in full; invisible</text>
+<text x="525.0" y="555" font-size="15" fill="#C8D0DC">characters made visible.</text>
+<text x="525.0" y="576" font-size="15" fill="#C8D0DC">Nobody approves own calls.</text>
+<path d="M634,628 L382,628" fill="none" stroke="#4A5670" stroke-width="1.7" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<text x="508.0" y="618" font-size="15" fill="#C8D0DC" text-anchor="middle" stroke="#060A12" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan fill="#A78BFA">4  </tspan>approve or deny, with digest</text>
+<text x="362" y="656" font-size="15" fill="#F87171" text-anchor="end">Denied, or expired undecided:</text>
+<text x="362" y="677" font-size="15" fill="#F87171" text-anchor="end">nothing runs.</text>
+<rect x="226.0" y="696" width="300" height="104" rx="8" fill="#1B1933" stroke="#8B5CF6" stroke-width="1"/>
+<text x="242.0" y="722" font-size="15" fill="#C8D0DC">Approved: MCPack checks again</text>
+<text x="242.0" y="743" font-size="15" fill="#C8D0DC">the stored request, the caller,</text>
+<text x="242.0" y="764" font-size="15" fill="#C8D0DC">the plan, the role, the limits</text>
+<text x="242.0" y="785" font-size="15" fill="#C8D0DC">and the current rules.</text>
+<rect x="634" y="816" width="12" height="62" rx="0" fill="#060A12"/>
+<path d="M382,844 L856,844" fill="none" stroke="#10B981" stroke-width="1.7" stroke-linejoin="round" marker-end="url(#ah-green)"/>
+<text x="619.0" y="834" font-size="15" fill="#C8D0DC" text-anchor="middle" stroke="#060A12" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan fill="#A78BFA">5  </tspan>runs the stored request itself, once</text>
+<text x="619.0" y="866" font-size="14" fill="#C8D0DC" text-anchor="middle" stroke="#060A12" stroke-width="6" stroke-linejoin="round" paint-order="stroke">with the hold's idempotency key</text>
+<rect x="634" y="886" width="12" height="31" rx="0" fill="#060A12"/>
+<path d="M856,914 L382,914" fill="none" stroke="#4A5670" stroke-width="1.7" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<text x="619.0" y="904" font-size="15" fill="#C8D0DC" text-anchor="middle" stroke="#060A12" stroke-width="6" stroke-linejoin="round" paint-order="stroke">its result, kept 24 h (up to 8 KiB)</text>
+<path d="M122,974 L370,974" fill="none" stroke="#4A5670" stroke-width="1.7" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<text x="246.0" y="964" font-size="15" fill="#C8D0DC" text-anchor="middle" stroke="#060A12" stroke-width="6" stroke-linejoin="round" paint-order="stroke"><tspan fill="#A78BFA">6  </tspan>checks back with only <tspan class="m" font-size="14.5">hold_id</tspan></text>
+<path d="M370,1028 L122,1028" fill="none" stroke="#10B981" stroke-width="1.7" stroke-linejoin="round" marker-end="url(#ah-green)"/>
+<text x="246.0" y="1018" font-size="15" fill="#34D399" text-anchor="middle" stroke="#060A12" stroke-width="6" stroke-linejoin="round" paint-order="stroke">the stored result; no second run</text>
+<rect x="40" y="1064" width="430" height="138" rx="10" fill="#27161D" stroke="#EF4444" stroke-width="1"/>
+<text x="58" y="1094" font-size="17" fill="#F87171" font-weight="650">If the outcome is unknown</text>
+<text x="58" y="1120" font-size="15" fill="#C8D0DC">A run that timed out, or whose process died,</text>
+<text x="58" y="1141" font-size="15" fill="#C8D0DC">becomes a dead letter. MCPack never runs it</text>
+<text x="58" y="1162" font-size="15" fill="#C8D0DC">again by itself; an operator settles it as</text>
+<text x="58" y="1183" font-size="15" fill="#C8D0DC">done or not done, or runs it again.</text>
+<rect x="490" y="1064" width="430" height="138" rx="10" fill="#1B1933" stroke="#8B5CF6" stroke-width="1"/>
+<text x="508" y="1094" font-size="17" fill="#A78BFA" font-weight="650">Where approvers decide</text>
+<circle cx="513" cy="1115" r="2.5" fill="#8B5CF6"/>
+<text x="524" y="1120" font-size="15" fill="#C8D0DC">The approver API, on a Unix socket by default</text>
+<circle cx="513" cy="1136" r="2.5" fill="#8B5CF6"/>
+<text x="524" y="1141" font-size="15" fill="#C8D0DC">Signed webhooks for hold events</text>
+<circle cx="513" cy="1157" r="2.5" fill="#8B5CF6"/>
+<text x="524" y="1162" font-size="15" fill="#C8D0DC">Approval connectors for chat or tickets</text>
+<circle cx="513" cy="1178" r="2.5" fill="#8B5CF6"/>
+<text x="524" y="1183" font-size="15" fill="#C8D0DC">The <tspan class="m" font-size="14.5">mcpack-approve</tspan> terminal command</text>
+</svg>

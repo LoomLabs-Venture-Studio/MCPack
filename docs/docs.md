@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/LoomLabs-Venture-Studio/MCPack/main/docs/assets/brand/banner-dark.svg">
+  <img src="https://raw.githubusercontent.com/LoomLabs-Venture-Studio/MCPack/main/docs/assets/brand/banner-light.svg" alt="MCPack: a gate for agent tool calls. Identity-verified, role-based access to MCP tools.">
+</picture>
+
 # MCPack
 
 Identity-verified, role-based access to MCP tools. MCPack checks who is calling (a verified bearer token over HTTP, a configured principal on stdio), maps the caller to a role, and lets agents see and call only the tools that role permits. Agents find those tools through one `search_tools` tool instead of receiving every schema on connect.
@@ -26,12 +31,19 @@ Roles decide which tools an agent may call. MCPack 2.0 also decides each call: w
 
 **What the gate does with each call:**
 
-- **One decision pipeline.** Every `tools/call`, direct or through `call_tool`, passes the same nine stages in a fixed order: raw-input and identity checks, the role, a check-back, hard rules, argument parsing, the plan, your rules and an optional risk engine, hold admission, and the quota reservation. The first stage that refuses decides. A refusal is a fixed text with a decision ID; it never names a rule or reveals a limit.
+- **One decision pipeline.** Every `tools/call`, direct or through `call_tool`, passes the same nine stages in a fixed order: raw-input and identity checks, the role, a check-back, hard rules, argument parsing, the plan, your rules and an optional risk engine, hold admission, and the quota reservation. The first stage that refuses decides. A call MCPack can't tie to a caller, or for a tool outside the caller's role, gets `Unknown tool: <name>`; a refusal at any later stage is a fixed text with a decision ID. Neither names a rule or reveals a limit.
 - **Declared plans.** A tool can require a plan. The agent declares one with `declare_intent` (its goal, the tools, per-tool limits, optional targets, an expiry) and passes the returned `plan_handle` with each call. Within the rulebook's automatic caps the plan is approved by rule; above them a person decides. A call outside the plan's tools, targets or limits is refused, and no answer reveals a cap.
 - **Holds, decided by a person, run by MCPack.** A call above a threshold (alone, or added up per person and target over a window) or matching a hold condition is held: the agent gets a `hold_id`. An approver reviews exactly what will run, with the target in full and invisible characters made visible, and approves or denies it through the approver API. On approval MCPack re-checks the plan and the current rules, then runs the call itself, at most once; the agent checks back with the `hold_id` and gets the result. A run whose outcome is unknown becomes a dead letter that only an operator settles.
 - **A generic rulebook.** Per tool: whether it needs a plan; what it acts on (its target); what it uses (its measure, read by the gate from the arguments, in any unit: rows, recipients, cents); when to hold and who approves; what is always refused. Plus rolling caps per person across plans.
 - **Approvals where your team works.** Signed hold-event webhooks, a small approval-connector interface for chat or ticket tools, and the `mcpack-approve` command for a terminal.
 - **Proxy mode.** `createMCPackProxy` puts the gate in front of an MCP server you start as a command, in any language.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/LoomLabs-Venture-Studio/MCPack/main/docs/assets/diagrams/gate-pipeline-dark.svg">
+  <img alt="The gate's decision pipeline. A tool call, direct or through call_tool, passes nine stages in order: 1 raw input and identity, 2 role, 3 check-back (a call carrying hold_id only reads its hold), 4 hard rules, 5 argument parsing, 6 plan, 7 your rules then the optional risk engine, 8 hold admission, 9 quota reservation then dispatch. The first stage that refuses decides. The call then runs and the agent gets the tool's result, or it is held and the agent gets a hold_id, or it is refused with a fixed text and a decision ID that never names the rule." src="https://raw.githubusercontent.com/LoomLabs-Venture-Studio/MCPack/main/docs/assets/diagrams/gate-pipeline-light.svg">
+</picture>
+
+*Every tool call passes the same nine stages; the first stage that refuses decides whether it runs, is held or is refused.*
 
 ```typescript
 import { createMCPackServer, fileKeyProvider } from '@llvs/mcpack';
@@ -76,6 +88,13 @@ const packed = await createMCPackServer({
 ```
 
 Here a deploy to `prod` waits for a release manager, and so does any email that takes one person past 100 recipients in a day. A staging deploy inside a declared plan runs at once. In enforce mode every tool needs an entry or startup refuses, so no tool escapes the rulebook by being left out.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/LoomLabs-Venture-Studio/MCPack/main/docs/assets/diagrams/hold-approval-dark.svg">
+  <img alt="Sequence of a held call between the agent, MCPack, an approver and the tool. The agent calls a tool; MCPack holds it, answers HELD with a hold_id and sends a signed hold event to the approver's tool. The approver reads exactly what will run with their own token, then approves or denies with the statement digest; a denied or expired hold never runs. On approval MCPack checks the stored request, the caller, the plan, the role, the limits and the current rules again, then runs the stored request itself, once, with the hold's idempotency key. The agent checks back with only the hold_id and gets the stored result. A run whose outcome is unknown becomes a dead letter that an operator settles." src="https://raw.githubusercontent.com/LoomLabs-Venture-Studio/MCPack/main/docs/assets/diagrams/hold-approval-light.svg">
+</picture>
+
+*A held call: the agent gets a `hold_id`, a person decides, and MCPack runs the approved call itself, at most once.*
 
 Approve from a terminal with the bundled CLI, which talks to the approver API like any other approval tool:
 
@@ -184,6 +203,13 @@ A `cofounder` searching "deals and payments" sees `get_deals`, `update_deal_stat
 **4. Execution is enforced.** If an `advisor` tries to call `update_deal_status` directly, MCPack returns `"Unknown tool: update_deal_status"` — not "access denied", not "insufficient permissions". The tool doesn't exist as far as that agent knows.
 
 ## Three Modes
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/LoomLabs-Venture-Studio/MCPack/main/docs/assets/diagrams/modes-dark.svg">
+  <img alt="Build, wrap and proxy mode side by side. In each, the agent's MCP client connects to the MCPack gate over stdio, or over HTTP with a bearer token, and the gate sits in front of the tools. Build mode, createMCPackServer: your tool handlers, in the same Node.js process. Wrap mode, mcpack(server, config): your existing SDK 2.x server, in the same process, over an in-memory MCP transport. Proxy mode, createMCPackProxy: any MCP server, in any language, started as a child process and reached over stdin and stdout." src="https://raw.githubusercontent.com/LoomLabs-Venture-Studio/MCPack/main/docs/assets/diagrams/modes-light.svg">
+</picture>
+
+*Build, wrap and proxy mode put the same gate between the agent's MCP client and your tools.*
 
 ### Wrap Mode
 
