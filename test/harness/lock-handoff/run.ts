@@ -801,68 +801,175 @@ async function runOne(planned: PlannedRun, seq: number, ctx: SessionContext): Pr
 
 // ─── Self-check: the lock across processes ──────────────────────────────────
 
-const LOCK_PROBE = `
+/**
+ * The probe each self-check child runs (plain CommonJS, so it needs no
+ * loader). It never throws: every command gets one line back, which the
+ * parent judges.
+ * - At start it tries the lock once and says `got`, `busy` or `error …`.
+ * - `again` tries once more.
+ * - `commit` releases a lock it holds (`released`), or says
+ *   `no-transaction` when it holds none.
+ * The probe tracks what it holds itself, rather than asking
+ * `db.isTransaction`, which Node 22.13 lacks.
+ */
+export const LOCK_PROBE = `
 const { DatabaseSync } = require('node:sqlite');
-const [path, role] = process.argv.slice(1);
-const db = new DatabaseSync(path); db.exec('PRAGMA busy_timeout = 0');
-const tryIt = () => { try { db.exec('BEGIN EXCLUSIVE'); return 'got'; } catch (e) { if (e.errcode === 5) return 'busy'; throw e; } };
-const lines = require('node:readline').createInterface({ input: process.stdin });
 const say = (s) => process.stdout.write(s + '\\n');
-say(tryIt());
-lines.on('line', (l) => {
-  if (l === 'commit') { db.exec('COMMIT'); say('released'); }
-  else if (l === 'again') say(tryIt());
-  else if (l === 'exit') process.exit(0);
+const why = (e) => String((e && e.message) || e).split('\\n')[0];
+let db;
+let held = false;
+try {
+  db = new DatabaseSync(process.argv[1]);
+  db.exec('PRAGMA busy_timeout = 0');
+} catch (e) {
+  say('error ' + why(e));
+  process.exit(1);
+}
+const attempt = () => {
+  if (held) return 'got';
+  try { db.exec('BEGIN EXCLUSIVE'); held = true; return 'got'; }
+  catch (e) { return e && e.errcode === 5 ? 'busy' : 'error ' + why(e); }
+};
+say(attempt());
+require('node:readline').createInterface({ input: process.stdin }).on('line', (l) => {
+  if (l === 'again') say(attempt());
+  else if (l === 'commit') {
+    if (!held) { say('no-transaction'); return; }
+    try { db.exec('COMMIT'); held = false; say('released'); } catch (e) { say('error ' + why(e)); }
+  } else if (l === 'exit') process.exit(0);
+  else say('error unknown command ' + JSON.stringify(l));
 });
 `;
 
-/** RT-17-style check in child processes: a held lock blocks another process, and a failed attempt leaves no lock behind. */
-async function lockSelfCheck(dir: string): Promise<string[]> {
+/** How long a probe has to answer one line. Generous: it answers in milliseconds; this only stops a hang. */
+export const PROBE_ANSWER_MS = 15_000;
+
+/** One probe child: `next()` resolves with its next line, or rejects on its death, an error, or no answer in time. */
+export interface Probe {
+  readonly name: string;
+  send(line: string): void;
+  next(): Promise<string>;
+  kill(): void;
+}
+
+export function startProbe(name: string, lockPath: string, answerMs = PROBE_ANSWER_MS, script = LOCK_PROBE): Probe {
+  const proc = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', script, lockPath], {
+    env: childEnv(),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const lines: string[] = [];
+  const waiting: { resolve: (line: string) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }[] = [];
+  let dead: Error | null = null;
+  let stderr = '';
+  let buf = '';
+  const die = (why: string): void => {
+    if (dead) return;
+    const last = stderr.trim().split('\n').filter(Boolean).at(-1);
+    dead = new Error(`${name} ${why}${last ? ` (${last.slice(0, 200)})` : ''}`);
+    for (const w of waiting.splice(0)) {
+      clearTimeout(w.timer);
+      w.reject(dead);
+    }
+  };
+  proc.stdout!.setEncoding('utf8');
+  proc.stdout!.on('data', (chunk: string) => {
+    buf += chunk;
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      const w = waiting.shift();
+      if (w) {
+        clearTimeout(w.timer);
+        w.resolve(line);
+      } else lines.push(line);
+    }
+  });
+  proc.stderr!.setEncoding('utf8');
+  proc.stderr!.on('data', (chunk: string) => {
+    if (stderr.length < 4096) stderr += chunk;
+  });
+  proc.stdin!.on('error', () => undefined);
+  proc.on('error', (err) => die(`could not start: ${err.message}`));
+  proc.on('exit', (code, signal) => die(`exited (${signal ?? code}) before answering`));
+  return {
+    name,
+    send: (line) => {
+      if (!dead) proc.stdin!.write(`${line}\n`);
+    },
+    next: () => {
+      if (lines.length > 0) return Promise.resolve(lines.shift()!);
+      if (dead) return Promise.reject(dead);
+      return new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const i = waiting.findIndex((w) => w.timer === timer);
+          if (i >= 0) waiting.splice(i, 1);
+          reject(new Error(`${name} gave no answer within ${answerMs} ms`));
+        }, answerMs);
+        waiting.push({ resolve, reject, timer });
+      });
+    },
+    kill: () => {
+      proc.kill('SIGKILL');
+    },
+  };
+}
+
+/**
+ * RT-17-style check in child processes, in a fixed order (no start-up race):
+ * 1. a holder takes the free lock;
+ * 2. only then two more processes start, and both are refused;
+ * 3. the holder releases;
+ * 4. one refused process takes the lock while the other's failed attempt
+ *    still has its connection open, which shows a failed attempt leaves no
+ *    lock behind;
+ * 5. that one releases, and the other takes the lock on its open connection.
+ * `commit` only goes to a process that reported `got`. A probe that dies,
+ * errs or doesn't answer in time is a failure with its reason, never a wait.
+ * `script` replaces the probe only in tests.
+ */
+export async function lockSelfCheck(dir: string, answerMs = PROBE_ANSWER_MS, script = LOCK_PROBE): Promise<string[]> {
   const path = join(dir, 'self-check.lock');
   initLockDatabase(path);
-  const start = (): { next: () => Promise<string>; send: (s: string) => void; proc: ChildProcess } => {
-    const proc = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', LOCK_PROBE, path, 'x'], { stdio: ['pipe', 'pipe', 'inherit'] });
-    const queue: string[] = [];
-    const waiting: ((s: string) => void)[] = [];
-    let buf = '';
-    proc.stdout!.setEncoding('utf8');
-    proc.stdout!.on('data', (chunk: string) => {
-      buf += chunk;
-      let nl: number;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl);
-        buf = buf.slice(nl + 1);
-        const w = waiting.shift();
-        if (w) w(line);
-        else queue.push(line);
-      }
-    });
-    return {
-      proc,
-      send: (s) => proc.stdin!.write(`${s}\n`),
-      next: () => (queue.length > 0 ? Promise.resolve(queue.shift()!) : new Promise((done) => waiting.push(done))),
-    };
-  };
   const failures: string[] = [];
-  const holder = start();
-  const waiter = start();
-  const third = start();
+  const started: Probe[] = [];
+  const start = (name: string): Probe => {
+    const p = startProbe(name, path, answerMs, script);
+    started.push(p);
+    return p;
+  };
+  /** Sends `line` (if any) to `p` and checks its answer; records a failure and returns false otherwise. */
+  const expectAnswer = async (p: Probe, line: string | null, want: string, step: string): Promise<boolean> => {
+    if (line !== null) p.send(line);
+    let got: string;
+    try {
+      got = await p.next();
+    } catch (err) {
+      failures.push(`lock self-check: ${step}: ${(err as Error).message}`);
+      return false;
+    }
+    if (got === want) return true;
+    failures.push(`lock self-check: ${step}: ${p.name} answered ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`);
+    return false;
+  };
   try {
-    if ((await holder.next()) !== 'got') failures.push('lock self-check: the first process could not take the lock');
-    if ((await waiter.next()) !== 'busy') failures.push('lock self-check: a second process took a lock another process held');
-    if ((await third.next()) !== 'busy') failures.push('lock self-check: a third process took a lock another process held');
-    holder.send('commit');
-    await holder.next();
-    third.send('again');
-    if ((await third.next()) !== 'got') failures.push('lock self-check: after release, a failed attempt (still open) kept the lock from others');
-    third.send('commit');
-    await third.next();
-    waiter.send('again');
-    if ((await waiter.next()) !== 'got') failures.push('lock self-check: a waiter could not take the free lock on its open connection');
+    const holder = start('holder');
+    if (!(await expectAnswer(holder, null, 'got', 'a process takes the free lock'))) return failures;
+    const waiter = start('waiter');
+    const third = start('third');
+    const waiterRefused = await expectAnswer(waiter, null, 'busy', 'a second process is refused while the lock is held');
+    const thirdRefused = await expectAnswer(third, null, 'busy', 'a third process is refused while the lock is held');
+    if (!(await expectAnswer(holder, 'commit', 'released', 'the holder releases the lock'))) return failures;
+    if (!waiterRefused || !thirdRefused) return failures;
+    if (!(await expectAnswer(third, 'again', 'got', 'after the release, a process takes the lock while a failed attempt still has its connection open'))) {
+      return failures;
+    }
+    if (!(await expectAnswer(third, 'commit', 'released', 'the third process releases the lock'))) return failures;
+    await expectAnswer(waiter, 'again', 'got', 'a refused process takes the free lock on its open connection');
+    return failures;
   } finally {
-    for (const p of [holder, waiter, third]) p.proc.kill('SIGKILL');
+    for (const p of started) p.kill();
   }
-  return failures;
 }
 
 // ─── Environment ────────────────────────────────────────────────────────────
