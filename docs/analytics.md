@@ -129,7 +129,7 @@ if (cofounderDead.length > 0) {
 
 `getAnalytics()` is unreachable via the MCP wire. Verified across both wrap and build modes by Phase 9's Pr5 invariant tests (`tools/call getAnalytics → "Unknown tool: getAnalytics"`):
 
-- `getAnalytics` does not appear in `tools/list` — `tools/list` returns exactly MCPack's two standard tools, `search_tools` and `call_tool`.
+- `getAnalytics` does not appear in `tools/list` — `tools/list` returns exactly MCPack's three standard tools, `search_tools`, `declare_intent` and `call_tool`.
 - `tools/call` with name `getAnalytics`, directly or through `call_tool`, routes to the unknown-tool handler — same opaque-denial path as any other unknown name.
 - The host-process method on `MCPackHandle` is the only entry point. Code that holds the handle reference can call it; code that only has the MCP wire cannot.
 
