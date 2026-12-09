@@ -22,6 +22,13 @@ name: T-M9 lock handoff
 # never judged.
 
 on:
+  # TEMPORARY (plan 19-01, CTO 2026-12-09; 19-TM9-lock-handoff.md A1.7): the
+  # judged CI sessions run on a push to this plan's branch only, because
+  # workflow_dispatch needs the file on the default branch. Removed by the
+  # commit that closes 19-01, which leaves manual dispatch only.
+  push:
+    branches:
+      - feature/19-01-lock-handoff
   workflow_dispatch:
     inputs:
       quick:
