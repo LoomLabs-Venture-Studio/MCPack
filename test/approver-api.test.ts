@@ -15,7 +15,7 @@
  * socket (or loopback TCP) with `node:http`. Sockets live in `mkdtemp`
  * directories under the OS temp directory, removed after each test.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import { request } from 'node:http';
@@ -654,6 +654,45 @@ describe('routes (ADR-004 decision 10, wire v0)', () => {
     expect(((await d.api('GET', `/v0/holds/${holdId}`, { token: token(BOB) })).body as HoldView).status).toBe('completed');
     const approval = (await d.evidence()).find((e) => e.phase === 'approval' && e.outcome === 'allow')!;
     expect(approval.approval).toMatchObject({ approverKind: 'verified', approverRole: 'finance', attestation: 'c2lnbmVk' });
+  });
+
+  it('D-18-51: during the clock alarm a decision and a dead-letter action answer 503 { ok: false, reason: clock_unavailable } with no detail; the hold stays pending; both work once the clock catches up', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const d = await deployment();
+      const dead = await d.deadLetter();
+      d.calls.length = 0;
+      const erin = token(ERIN);
+      const deadView = (await d.api('GET', `/v0/dead-letters/${dead}`, { token: erin })).body as { statementDigest: string; executions: { id: string }[] };
+      const settle = { action: 'settle_done', executionId: deadView.executions[0]!.id, statementDigest: deadView.statementDigest, resultRef: 'txn-42' };
+      const holdId = await d.held(undefined, 'inv-43');
+      const decision = { decision: 'deny', statementDigest: await digestOf(d, holdId) };
+
+      d.advance(-60_000);
+      const refused = await d.api('POST', `/v0/holds/${holdId}/decision`, { token: token(BOB), body: decision });
+      expect([refused.status, refused.body]).toEqual([503, { ok: false, reason: 'clock_unavailable' }]);
+      const action = await d.api('POST', `/v0/dead-letters/${dead}/action`, { token: erin, body: settle });
+      expect([action.status, action.body]).toEqual([503, { ok: false, reason: 'clock_unavailable' }]);
+      expect(((await d.api('GET', `/v0/holds/${holdId}`, { token: token(BOB) })).body as HoldView).status).toBe('pending');
+      expect(((await d.api('GET', `/v0/dead-letters/${dead}`, { token: erin })).body as { status: string }).status).toBe('uncertain');
+      const records = (await d.evidence()).filter((e) => e.rulesFired.some((rule) => rule.endsWith('.clock_unavailable')));
+      expect(records.map((e) => [e.phase, e.outcome, e.rulesFired, e.holdId])).toEqual(
+        expect.arrayContaining([
+          ['approval', 'deny', ['approval.clock_unavailable'], null],
+          ['dead_letter', 'deny', ['dead_letter.clock_unavailable'], null],
+        ]),
+      );
+      expect(records).toHaveLength(2);
+
+      d.advance(60_000);
+      expect((await d.api('POST', `/v0/holds/${holdId}/decision`, { token: token(BOB), body: decision })).body).toEqual({ ok: true, status: 'denied' });
+      expect((await d.api('POST', `/v0/dead-letters/${dead}/action`, { token: erin, body: settle })).body).toEqual({ ok: true, status: 'completed' });
+      expect(d.calls).toEqual([]);
+      // One warning when the alarm raised and one when it cleared (the fixture's startup warning aside).
+      expect(warn.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith('MCPack: clock alarm'))).toHaveLength(2);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('refuses unknown paths (404), wrong methods (405 with Allow), other media types (415), oversize bodies (413) and malformed requests (400)', async () => {

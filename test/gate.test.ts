@@ -20,6 +20,7 @@ import type { RoleConfig, ToolDefinition } from '../src/types.js';
 import { createPipeline } from '../src/pipeline/stages.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import type { GateClock } from '../src/state/memory-store.js';
 import { connectGate, testPrincipal } from './support/gate-harness.js';
 import type { GateClient } from './support/gate-harness.js';
 import { deepContains, newCanary } from './support/canary.js';
@@ -797,6 +798,32 @@ describe('review round 1 (R1-C)', () => {
     // call reach the reservation hook; a call that needs nothing but dispatch never does, P1-5.)
     await gate.callTool(BOB, 'list_payments', {}, signal(), { meta: { [OPERATION_META_KEY]: 'op-clock' } });
     expect(seen).toEqual([wall]);
+    gate.destroy();
+  });
+
+  it('D-18-51: a store clock without alarm() (one written before D-18-51) still drives the gate, which reports no alarm', async () => {
+    let wall = Date.UTC(2026, 11, 8, 12);
+    const legacy = { now: () => wall, observe: (_ts: number) => undefined };
+    const store = createMemoryStateStore({ clock: legacy as unknown as GateClock });
+    const built = createBuildBackend([makeTool('list_payments', 'List all payments for a customer', [])]);
+    const names = built.toolDefinitions.map((t) => t.name);
+    const roles = snapshotRoleConfig(ROLES, names, { mode: 'enforce', allowAll: false });
+    const engine = new MCPackEngine(built.toolDefinitions, { roles });
+    engines.push(engine);
+    const gate = createGate({
+      engine, roles, roleOf: ROLE_OF, backend: built.backend, toolNames: new Set(names),
+      serverInfo: { name: 'gate-clock', version: '0.0.0' },
+      schemas: new Map(built.toolDefinitions.map((t) => [t.name, t.inputSchema])),
+      store,
+    });
+    expect(gate.now()).toBe(wall);
+    wall -= 60_000;
+    expect(gate.now()).toBe(wall);
+    expect(gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0 });
+    // declare_intent, which the alarm would refuse, answers as it does without one.
+    const declared = await gate.callTool(BOB, 'declare_intent', { goal: 'g', tools: ['list_payments'] }, signal());
+    expect((declared.content[0] as { text: string }).text).not.toMatch(/CLOCK_UNAVAILABLE/);
+    expect(gate.clockMetrics().refusals).toBe(0);
     gate.destroy();
   });
 });

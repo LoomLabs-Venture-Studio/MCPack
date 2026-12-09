@@ -845,6 +845,35 @@ describe('holds through the gate, and the hold sweep', () => {
     for (const spy of logged) expect(spy).not.toHaveBeenCalled();
   });
 
+  it('D-18-51: the sweep pauses while the clock alarm is active: a hold past its expiry stays pending; the first tick after the alarm clears expires it', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const g = gateFixture();
+      const plan = await g.plan({ expires_in_seconds: 600 });
+      const pending = (JSON.parse(textOf(await g.call('push', { ...PUSH, plan_handle: plan }))) as Record<string, string>).hold_id!;
+      const key = holdKeyOf(g.content, pending);
+      const expiresAt = (await g.memory.get<CallHoldRecord>(key))!.value.expiresAt;
+      // Past the hold's expiry at the gate's time, then the system clock steps back 180 s (timers don't run).
+      vi.setSystemTime(expiresAt + 1_000);
+      expect(g.gate.now()).toBe(expiresAt + 1_000);
+      vi.setSystemTime(expiresAt + 1_000 - 180_000);
+      // Two ticks while the system clock is 120 s and then 60 s behind: paused, nothing swept.
+      for (let i = 0; i < 2; i += 1) await vi.advanceTimersByTimeAsync(60_000);
+      expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 0, skipped: 0 });
+      expect(g.gate.clockMetrics()).toMatchObject({ alarms: 1, active: true, sweepsPaused: 2 });
+      expect((await g.memory.get<CallHoldRecord>(key))!.value.status).toBe('pending');
+      // The next tick finds the system clock back at the mark: the alarm clears and the sweep runs.
+      await g.tick();
+      expect(g.gate.clockMetrics()).toMatchObject({ alarms: 1, active: false, sweepsPaused: 2 });
+      expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 1, expired: 1, errors: 0 });
+      expect((await g.memory.get<CallHoldRecord>(key))!.value.status).toBe('expired');
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('destroy() clears the timer; with no rulebook, or holdSweepMs 0, no timer starts', () => {
     vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
     const g = gateFixture();
