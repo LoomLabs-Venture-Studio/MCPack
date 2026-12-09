@@ -56,6 +56,11 @@ hide:
   </div>
 </div>
 
+![The gate's decision pipeline. A tool call, direct or through call_tool, passes nine stages in order: 1 raw input and identity, 2 role, 3 check-back (a call carrying hold_id only reads its hold), 4 hard rules, 5 argument parsing, 6 plan, 7 your rules then the optional risk engine, 8 hold admission, 9 quota reservation then dispatch. The first stage that refuses decides. The call then runs and the agent gets the tool's result, or it is held and the agent gets a hold_id, or it is refused with a fixed text and a decision ID that never names the rule.](assets/diagrams/gate-pipeline-dark.svg#only-dark)
+![The gate's decision pipeline. A tool call, direct or through call_tool, passes nine stages in order: 1 raw input and identity, 2 role, 3 check-back (a call carrying hold_id only reads its hold), 4 hard rules, 5 argument parsing, 6 plan, 7 your rules then the optional risk engine, 8 hold admission, 9 quota reservation then dispatch. The first stage that refuses decides. The call then runs and the agent gets the tool's result, or it is held and the agent gets a hold_id, or it is refused with a fixed text and a decision ID that never names the rule.](assets/diagrams/gate-pipeline-light.svg#only-light)
+
+*MCPack 2.0 (in progress): every tool call passes the same nine stages; the first stage that refuses decides whether it runs, is held or is refused.*
+
 ---
 
 ## Token Reduction: A Side Effect Worth Measuring
