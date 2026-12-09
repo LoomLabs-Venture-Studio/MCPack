@@ -35,19 +35,21 @@ import type { CommitBatch, CommitResult, RecoveryReport, StateStore, Versioned }
 /**
  * The gate's time (ADR-001 §4.4; red team RT-20): the larger of the system
  * clock and the highest record timestamp observed, plus the monotonic time
- * elapsed since. It never goes backwards.
+ * elapsed since. It never goes backwards, and it is in whole milliseconds.
  *
  * @since v2.0 (Phase 18)
  */
 export interface GateClock {
+  /** The gate's time: whole milliseconds since the epoch. */
   now(): number;
-  /** Raise the floor to a record timestamp read from the store. */
+  /** Raise the floor to a record timestamp read from the store, rounded up to a whole millisecond. */
   observe(ts: number): void;
 }
 
 /**
  * @param source - the system clock and a monotonic clock, both in
- *   milliseconds; default `Date.now` and `performance.now`.
+ *   milliseconds; default `Date.now` and `performance.now`. The system
+ *   clock gives whole milliseconds, as `Date.now` does.
  * @since v2.0 (Phase 18)
  */
 export function createGateClock(
@@ -59,16 +61,19 @@ export function createGateClock(
   let floorAt = monotonic();
   let last = floor;
   const now = (): number => {
-    last = Math.max(wall(), floor + (monotonic() - floorAt), last);
+    // The monotonic clock is fractional, so its term is floored: every time the
+    // gate writes (expiresAt, record timestamps, notAfter) is a whole millisecond.
+    last = Math.max(wall(), Math.floor(floor + (monotonic() - floorAt)), last);
     return last;
   };
   return Object.freeze({
     now,
     observe(ts: number): void {
       if (Number.isFinite(ts) && ts > now()) {
-        floor = ts;
+        // Rounded up, so the gate's time stays at or above a fractional timestamp read from elsewhere.
+        floor = Math.ceil(ts);
         floorAt = monotonic();
-        last = ts;
+        last = floor;
       }
     },
   });

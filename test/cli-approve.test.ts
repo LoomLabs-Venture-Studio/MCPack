@@ -35,6 +35,7 @@ import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
+import type { GateClock } from '../src/state/memory-store.js';
 import type { EvidenceRecord } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { ApproverListenerOptions, MCPackApproverListener, MCPackConfig } from '../src/types.js';
@@ -169,6 +170,8 @@ interface DeploymentInput {
   readonly extra?: Partial<MCPackConfig>;
   /** The approver listener's options (default: a socket in a fresh directory); false: none. */
   readonly listener?: ApproverListenerOptions | false;
+  /** The store's gate clock (default: the system clock fixed at T0, no monotonic time). */
+  readonly clock?: GateClock;
 }
 
 /** A served deployment (enforce mode, rulebook, test memory store) and its approver listener. */
@@ -189,7 +192,7 @@ async function deployment(input: DeploymentInput = {}) {
     },
     { name: 'note', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, handler: () => 'noted' },
   ];
-  const memory = createTestMemoryStateStore({ clock: createGateClock({ wall: () => T0, monotonic: () => 0 }) });
+  const memory = createTestMemoryStateStore({ clock: input.clock ?? createGateClock({ wall: () => T0, monotonic: () => 0 }) });
   const config: MCPackConfig = {
     roles: ROLES,
     rulebook: RULEBOOK,
@@ -238,9 +241,12 @@ async function deployment(input: DeploymentInput = {}) {
 }
 
 /** A deployment with the developer approver, and the CLI arguments that reach it. */
-async function developerDeployment(extra: Partial<MCPackConfig> = {}) {
+async function developerDeployment(extra: Partial<MCPackConfig> = {}, clock?: GateClock) {
   const file = await tokenFile();
-  const d = await deployment({ extra: { developerApprover: { principal: DEVELOPER, tokenFile: file.path }, ...extra } });
+  const d = await deployment({
+    extra: { developerApprover: { principal: DEVELOPER, tokenFile: file.path }, ...extra },
+    ...(clock === undefined ? {} : { clock }),
+  });
   return { d, file, args: [...d.socket(), '--token-file', file.path], developer: d.assembled.developer!.principal };
 }
 
@@ -356,6 +362,34 @@ describe('AP-12 (client side): mcpack-approve over the developer approver\'s soc
     expect(after.stdout).not.toContain('requested by');
     expect((await cli(['list', ...args])).stdout).toBe(`${holdId}  completed  issue_refund (call hold)\n`);
     expect((await cli(['list', '--status', 'pending', ...args])).stdout).toBe('No holds.\n');
+  });
+
+  it('18-20 finding 1: with the default gate clock running ahead of the system clock, hold, plan and evidence times are whole milliseconds and show prints ISO times', async () => {
+    // The default clock (Date.now, performance.now). A record timestamp 60 s ahead puts the
+    // gate's time ahead of the system clock, as on the board's host, so every time the
+    // gate writes comes from the floor plus performance.now elapsed time.
+    const clock = createGateClock();
+    clock.observe(Date.now() + 60_000);
+    const { d, args, developer } = await developerDeployment({}, clock);
+    const holdId = await d.held(d.assembled.runtime.staticPrincipal!);
+    const view = (await d.surface.handle.approvals.get(developer, holdId))!;
+    expect(Number.isSafeInteger(view.statement!.expiresAt)).toBe(true);
+    expect(Number.isSafeInteger(view.plan!.expiresAt)).toBe(true);
+
+    const ISO = String.raw`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z`;
+    const shown = await cli(['show', holdId, ...args]);
+    expect(shown.code).toBe(0);
+    expect(shown.stdout).toMatch(new RegExp(`\n {2}expires: {11}${ISO}\n`));
+    expect(shown.stdout).toMatch(new RegExp(`\n {2}plan: {14}expires ${ISO}\n`));
+    expect(shown.stdout).toContain(`  expires:           ${new Date(view.statement!.expiresAt).toISOString()}\n`);
+
+    expect((await cli(['approve', holdId, '--digest', digestIn(shown.stdout), ...args])).code).toBe(APPROVE_EXIT.ok);
+    await d.assembled.gate.runsIdle();
+    expect(d.calls).toEqual([{ invoice_id: 'inv-42', amount: 20_000 }]);
+    expect((await cli(['show', holdId, ...args])).stdout).toMatch(new RegExp(`\n {2}decided: {11}approve by finance at ${ISO}\n`));
+    const evidence = await d.evidence();
+    expect(evidence.length).toBeGreaterThan(0);
+    for (const record of evidence) expect(Number.isSafeInteger(record.ts)).toBe(true);
   });
 
   it('a verified approver token (a JWT for the approver API\'s audience) in a 0600 file: an ordinary approver, against a deployment without developerApprover; evidence says verified; the call runs once', async () => {
