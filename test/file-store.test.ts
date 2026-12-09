@@ -1119,8 +1119,14 @@ describe('reconcile and assembly edges', () => {
       ...PAY_RULEBOOK,
       tools: { ...PAY_RULEBOOK.tools, record_payment: { ...PAY_RULEBOOK.tools['record_payment']!, sideEffects: 'retryable' } },
     } as Rulebook;
+    // The plan is declared first, under the default durable wait: on a slow disk (a loaded CI runner) its commit
+    // could otherwise miss this test's 100 ms wait and the plan be refused. Then the same journal reopens with the
+    // 100 ms wait and the fault hook, so only the commits this test stalls on purpose can miss it.
+    const setup = await d.start({ config: { manifest: d.manifest(1, { rulebook: retryable }) } });
+    const handle = await declarePlan(setup);
+    setup.handle.destroy();
+    await setup.journal!.close();
     const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw }, config: { manifest: d.manifest(1, { rulebook: retryable }) } });
-    const handle = await declarePlan(started);
     const store = started.journal!.store()!;
     const retry = () =>
       started.gate.callTool(started.stdioPrincipal, 'record_payment', { amount: 1, currency: 'usd', note: 'retry', plan_handle: handle }, signal(), {
