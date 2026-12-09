@@ -28,7 +28,7 @@
  */
 import { PERSISTED_LIMITS } from '../contracts.js';
 import { HASH_ALGS, type Digest, type HashAlg } from '../crypto/digest.js';
-import type { HashSetting } from '../state/store.js';
+import { CALLER_PHASES, GATE_PHASES, type EvidencePhase, type HashSetting } from '../state/store.js';
 import { batchChecksum } from './checksum.js';
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -67,23 +67,9 @@ export const RECORD_VERSION = 0;
 export const RECORD_KINDS = ['state', 'event', 'writer', 'evidence'] as const;
 export type RecordKind = (typeof RECORD_KINDS)[number];
 
-/** The 13 evidence phases (§3): caller records, then gate records. @since v2.0 (Phase 19) */
-export const EVIDENCE_PHASES = [
-  'authorized',
-  'completed',
-  'denied',
-  'held',
-  'uncertain',
-  'expired',
-  'plan',
-  'approval',
-  'dead_letter',
-  'gap',
-  'alarm_gap',
-  'checkpoint',
-  'clock',
-] as const;
-export type EvidencePhaseName = (typeof EVIDENCE_PHASES)[number];
+/** The 13 evidence phases (§3), from the evidence record union: caller records, then gate records. @since v2.0 (Phase 19) */
+export const EVIDENCE_PHASES = [...CALLER_PHASES, ...GATE_PHASES] as const;
+export type EvidencePhaseName = EvidencePhase;
 
 /** Why a `checkpoint` record was written (§3.4). @since v2.0 (Phase 19) */
 export const CHECKPOINT_REASONS = ['first', 'switch', 'restatement'] as const;

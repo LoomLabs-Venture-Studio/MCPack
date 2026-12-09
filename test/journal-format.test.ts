@@ -38,6 +38,7 @@ import {
   decodeRecord,
   encodeBatch,
   encodeRecord,
+  EVIDENCE_PHASES,
   hasDuplicateKey,
   HEADER_BYTES,
   isHashSetting,
@@ -53,7 +54,9 @@ import {
   type JournalRecord,
   type StateRecord,
 } from '../src/journal/format.js';
-import type { HashSetting } from '../src/state/store.js';
+import { policyHash } from '../src/rulebook/validate.js';
+import { buildCallerEvidence, buildClockEvidence, buildGateEvidence, type CallerEvidenceInput } from '../src/state/records.js';
+import { CALLER_PHASES, GATE_PHASES, type EvidenceRecord, type HashSetting } from '../src/state/store.js';
 import {
   append,
   callRecord,
@@ -638,6 +641,10 @@ describe('JR-4: the method for each seq is computed from the checkpoint history'
     const b = new JournalBuilder();
     b.add([firstCheckpoint(S512), callRecord(S512, 'dec_1')]);
     expect(evidenceOf((b.batches[0] as BuiltBatch).records[1] as JournalRecord)['policyHash']).toBe(POLICY_HASH);
+    // Any other form is refused: another method, Phase 18's base64url, upper case.
+    for (const policyHash of [digestTag('sha512'), `sha384:${'S0'.repeat(32)}`, `sha384:${'AB'.repeat(48)}`, 7]) {
+      expect(() => b.add([callRecord(S512, 'dec_p', { extra: { policyHash } })])).toThrow('(policyHash)');
+    }
     const tags = evidenceTags({
       principalKey: 'p', argHash: null, tool: 't', toolBytes: 300, facts: { a: 1, b: { truncated: true, hash: 'f' }, c: null },
       approval: { approverKey: 'a', statementDigest: 's', actionDigest: 'x' },
@@ -855,6 +862,7 @@ describe('batches: seq continuity, header time, record numbering, atomicity', ()
     expect(other.records).toEqual(records);
     const call = callRecord(SETTING, 'dec_x');
     expect(before.seal([prepareRecord(call, 'sha256')], { time: T0, writer: 1 }).records).toEqual(before.seal([prepareRecord(call, 'sha384')], { time: T0, writer: 1 }).records);
+    expect(prepareRecord({ kind: 'state', key: 'k', value: 1, seq: 9, prev: 'x', hash: 'y' } as UnchainedRecord, 'sha384').body).toEqual(Object.assign(Object.create(null), { v: 0, kind: 'state', key: 'k', value: 1 }));
     expect(JournalChain.empty()).toMatchObject({ headSeq: 0, head: null, evidenceSeq: 0, evidenceHead: null, setting: null, history: [], batches: 0, records: 0, lastTime: null, maxTime: null, maxWriter: null });
     // An invalid record shape is a writer bug, refused before it reaches the disk.
     expect(() => before.seal([prepareRecord({ kind: 'evidence', record: { v: 0, phase: 'nope' } } as unknown as UnchainedRecord, 'sha384')], { time: T0, writer: 1 })).toThrow(/has an invalid record at seq 2 \(its evidence record has an unknown phase\)/);
@@ -885,6 +893,44 @@ describe('batches: seq continuity, header time, record numbering, atomicity', ()
     expect(verifyBytes(encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [shape] })).problem).toEqual({
       kind: 'shape', seq: 1, detail: 'has an invalid record at seq 1 (the record has an unknown v)',
     });
+  });
+});
+
+// ── 19-05's evidence records ─────────────────────────────────────────────────
+
+describe("19-05's evidence record union chains and verifies as built", () => {
+  it('caller and gate records from the evidence builders, with the hex policy hash, round-trip and verify', () => {
+    expect(EVIDENCE_PHASES).toEqual([...CALLER_PHASES, ...GATE_PHASES]);
+    expect(EVIDENCE_PHASES).toHaveLength(13);
+    const policy = policyHash(null);
+    expect(policy).toMatch(/^sha384:[0-9a-f]{96}$/);
+    const caller = (extra: Partial<CallerEvidenceInput>): EvidenceRecord =>
+      buildCallerEvidence({
+        ts: T0, phase: 'authorized', decisionId: 'dec_b', policyHash: policy,
+        principalKey: keyedTag('sha384', 'p1', 'c3'), role: 'support-agent', argHash: keyedTag('sha384', 'c1', 'a1'),
+        outcome: 'allow', rulesFired: ['r1'], planId: null, holdId: null, facts: { amount: 1, memo: { truncated: true, hash: keyedTag('sha384', 'c1', 'b2'), bytes: 300 } },
+        tool: 'refund_payment', upstream: 'wrap',
+        ...extra,
+      } as CallerEvidenceInput);
+    const records: EvidenceRecord[] = [
+      buildGateEvidence({ ts: T0, phase: 'checkpoint', decisionId: 'cp_1', policyHash: policy, reason: 'first', nextHash: SETTING }),
+      caller({}),
+      caller({ decisionId: 'dec_hashed', tool: keyedTag('sha384', 'c1', 'e5'), toolBytes: 300 } as Partial<CallerEvidenceInput>),
+      caller({ decisionId: 'dec_scan', phase: 'denied', outcome: 'deny', tool: null, argHash: null, facts: null, role: null } as Partial<CallerEvidenceInput>),
+      buildClockEvidence({ clock: { event: 'raised', wall: T0, highWater: T0 + 9000, stepMs: 9000 }, policyHash: policy }),
+      buildGateEvidence({ ts: T0, phase: 'gap', decisionId: 'gap_1', policyHash: policy, cause: 'torn_tail', lastGoodSeq: 4, discardedBytes: 10, quarantineFile: 'quarantine/torn-5-1.bin' }),
+    ];
+    const b = new JournalBuilder();
+    b.add(records.map((record) => ({ kind: 'evidence', record }) as UnchainedRecord));
+    const { problem, chain } = verifyBytes(b.bytes());
+    expect(problem).toBeNull();
+    expect(chain.evidenceSeq).toBe(6);
+    // The sink's view: the records alone.
+    const sink = (b.batches[0] as BuiltBatch).records.map(evidenceOf);
+    expect(sink.map((r) => [r.phase, r.seq, r.evidenceSeq])).toEqual(records.map((r, i) => [r.phase, i + 1, i + 1]));
+    expect(verifyEvidenceChain(sink, { setting: SETTING })).toMatchObject({ ok: true, records: 6 });
+    // A pseudonym under the content key instead of the principal key is refused (board Q6b).
+    expect(() => b.add([{ kind: 'evidence', record: caller({ principalKey: keyedTag('sha384', 'c1', 'c3') }) }])).toThrow('(principalKey)');
   });
 });
 
