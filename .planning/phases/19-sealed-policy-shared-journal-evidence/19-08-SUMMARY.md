@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 08
-status: complete except MC-5 (fails as written; numbers and a proposal under "MC-5"); for CTO review
+status: complete (CTO review 2 applied: MC-5 re-specified and passing; every gate passes in one chain)
 requirements: [R-12, R-20]
 ---
 # 19-08 Summary: several copies of one deployment share one journal
@@ -16,7 +16,9 @@ Real processes show it:
 
 T-L1 ran 200 trials for each of a clean start, `SIGKILL` and separate pid namespaces (Docker).
 
-**MC-5 fails as written.** An idle copy's p99 lock wait is 34–72 ms against an fsync p99 of 13–19 ms on the board machine. The idle copy is not starved: overtakes are at p99 1 and the handoff p50 is 0.25 ms. The saturated copy's holds are longer than its fsync. See "MC-5".
+**MC-5, re-specified by the CTO** to the board's decisions (D-19-43, D-19-45), passes. An idle copy beside a saturated one is never starved by WB's rules (p99 overtakes ≤ 1, no wait over 2,000 ms), and it completes every call. Its waits are reported as 19-16's two-copy baseline. A copy writing alone never yields.
+
+**A gap record a crash lost** (a copy cut a torn tail and died before writing its gap) is now written by the next copy to write.
 
 ADR-001 §4.3, §4.4, §4.5 "With several copies", §4.7 items 1–7, 9 and 10, §4.8, §7, §8 decisions 1 and 5; ADR-003 §5.2 AP-10, §5.8 RA-1 and RA-12, §5.10 RD-7; ADR-004 decision 8; D-19-01, D-19-02, D-19-09, D-19-17, D-19-43 … D-19-45; R-12, R-20; Phase 18 deferrals AP-10 (two copies) and RA-1 (cross-copy).
 
@@ -35,9 +37,12 @@ ADR-001 §4.3, §4.4, §4.5 "With several copies", §4.7 items 1–7, 9 and 10, 
 | `89584a6` feat | the write lock waits with I-worker (D-19-45) |
 | `c4e20a5` merge | `feat/19-sealed-journal` at 6637829 (19-01, D-19-45), `--no-ff`, no conflicts |
 | `d561b74` fix | I-worker in real copies: the loop stays alive while it waits or closes; the WAL check runs under the lock |
-| `6ce835a` fix | copies starting at once both finish the startup fsync probe (**outside 19-08's files**, for CTO acceptance) |
+| `6ce835a` fix | copies starting at once both finish the startup fsync probe (**outside 19-08's files**; CTO-accepted in review 2) |
 | `e34916e` fix | a flush releases right after `fsync`, catches up before the lock, and yields when another copy is active |
-| (this) docs | this summary |
+| `619a4b8` docs | this summary, first version (MC-5 failing as written) |
+| `af4c483` fix | CTO review 2: a lost gap record is written under the lock; the yield window on the gate clock; a lone copy never yields; flush stamps |
+| `b476e88` test | MC-5 re-specified (CTO; D-19-43, D-19-45): no starvation and progress asserted, waits reported |
+| (this) docs | this summary, after CTO review 2 |
 
 ## What was built
 
@@ -67,7 +72,10 @@ ADR-001 §4.3, §4.4, §4.5 "With several copies", §4.7 items 1–7, 9 and 10, 
   - the fast path is one synchronous `stat`.
 - **A plain `get` that misses catches up first** (CTO-accepted as the general fix). A stale hit only makes a later commit conflict, but a stale miss refused: stage 6 refused a plan another copy had just approved. Cost: one synchronous `stat` per miss when nothing is new.
 - **The trusted read path** for `readAfter` and evidence `get` (19-09 carry): the batch checksum is checked again, then UTF-8, `JSON.parse` and the envelope check (`v`, `kind`, an evidence record object). The frames are this journal's own, which this process wrote or validated when it read them. Measured on 855-byte evidence frames: **9.19 µs per record with full `decodeRecord`, 1.26 µs trusted (−86%)**.
-- **`onCaughtUp`** feeds the analytics view; **`onGap`** counts a gap written by catch-up; **`OTHERS_ACTIVE_MS`** (5 s) is the second fairness signal.
+- **`onCaughtUp`** feeds the analytics view; **`onGap`** counts a gap written by catch-up.
+- **`OTHERS_ACTIVE_MS`** (5 s, on the gate clock) is the second fairness signal. A copy that has never caught up on another copy's batch is alone and never yields.
+- **A gap record a crash lost** (CTO review 2, item 4). A copy that cut a dead writer's torn tail into quarantine and died before writing the `gap` left the journal ending where the cut was. Under the lock, after catch-up, a copy now `stat`s the quarantine folder (one synchronous `stat` a flush). Only when its modification time changed does it list the folder, through 19-07's `lostGap`. A `torn-<head + 1>-*.bin` with the journal ending at `head` gets its `gap` written first in this copy's batch. A tail this catch-up repaired itself has its own gap and isn't checked again. A listing error costs no write (looked at again next flush). This closes 19-07's residual (19-04's double fault with several copies).
+- **`flushStamps`** (internal; `journalIo.flushStamps` in `serve.ts`; the writer observer's `stamped`): each flush's moments (ready to wait, lock taken, lock released), for MC-5's overtakes.
 - **The write lock** is made at `open` (I-worker starts its thread then), closed again by a refused open (so a retried open makes its own), and awaited at `close`. `close` waits for a busy lock no longer than `closeTimeoutMs` (default: the durable-wait timeout). This settles the 19-07 carry "drain/close can wait forever".
 
 **`src/journal/writer.ts`**
@@ -95,7 +103,7 @@ ADR-001 §4.3, §4.4, §4.5 "With several copies", §4.7 items 1–7, 9 and 10, 
   - `journalIo.exit` and `drainPollMs` are internal seams.
 - **Presence** through `waitForLock`. **Analytics:** `onCaughtUp` feeds `engine.analyticsView.applyJournal` (19-11 carry). **The gap count:** catch-up's repaired tails count in `metrics().evidence.gapRecords`.
 
-**`src/journal/fsync-probe.ts`** (19-03's file, **outside this plan's files**): the probe ignores `ENOENT` when it removes its scratch file. Two copies starting at once (MC-5's start; Claude Desktop starts two) share `fsync-probe.tmp`; one removed it first, and the other refused to start. A per-copy name would change the signed layout, so it keeps the name. It's a separate commit, `6ce835a`, so it can be dropped.
+**`src/journal/fsync-probe.ts`** (19-03's file, **outside this plan's files**): the probe ignores `ENOENT` when it removes its scratch file. Two copies starting at once (MC-5's start; Claude Desktop starts two) share `fsync-probe.tmp`; one removed it first, and the other refused to start. A per-copy name would change the signed layout, so it keeps the name. A separate commit, `6ce835a`, **CTO-accepted** in review 2.
 
 **Docs** (19-11 carry): `docs/analytics.md` and the CHANGELOG upgrade note now say calls and denials cover every copy, from the copy's start, as of its last catch-up. They no longer say "per copy, for now".
 
@@ -130,7 +138,7 @@ Source: 19-01's harness, `test/harness/lock-handoff/strategies.ts` (`WorkerLock`
 
 ## Tests
 
-**In process: `test/catch-up.test.ts`** (31 tests). Several copies are file stores on one directory with shared `FileOps` and a lock table.
+**In process: `test/catch-up.test.ts`** (33 tests). Several copies are file stores on one directory with shared `FileOps` and a lock table.
 - **MC-1:** a stale hit passes at queue time, conflicts at the flush (`crossCopy` 1, `version` 0) and lands on retry. Versions agree across copies.
 - **MC-2:** a stale batch fails, and so do the later ones that read it or share its keys (through `k1` and then `k2`); an earlier batch sharing a key and an independent one land; they retry.
 - **MC-3:** a fresh read sees another copy's write, and a plain hit may be behind. A torn tail is untouched by fresh reads (size the same, nothing quarantined), then repaired by the next writer under the lock, gap first.
@@ -147,6 +155,7 @@ Source: 19-01's harness, `test/harness/lock-handoff/strategies.ts` (`WorkerLock`
   - failing while the flush waits for the lock;
   - `onQueued` on a failed store;
   - the default log.
+- **A lone copy never yields** (CTO review 2, item 3), with a 300 ms window: its back-to-back flushes take the lock again within 100 ms of releasing it; once another copy wrote within `OTHERS_ACTIVE_MS`, each back-to-back flush yields ≥ 250 ms. **A lost gap record** is written by the next copy to write, once, gap first.
 - Generations reported once (and never without a generation); the fresh reader's stop conditions; a queued fresh read finding nothing; outbox and deleted keys re-validated; the trusted read's envelope refusals; close bounded; the trusted read equals a full decode; the fairness yield.
 - **I-worker:** RT-17; busy, timeout, abort, give-back, contended; close mid-wait; close right after release (×20); WAL refused; a store over real lock files. Also the in-process lock, `waitForLock`, `yieldHandoff`, the Electron environment, and four concurrent startup probes.
 - **Two served copies:** analytics across copies, and a gap counted in a served copy. T-M5 in process: refusals and `journal_unavailable`, dead-letter reads passing through, a still higher generation starting no second drain, exit after the run in flight.
@@ -158,11 +167,11 @@ Source: 19-01's harness, `test/harness/lock-handoff/strategies.ts` (`WorkerLock`
 | Suite | Tests | Result (local, Node 22.23.3) |
 |---|---|---|
 | `exclusion` | T-L1 clean start, `SIGKILL`, containers (200 trials each); the RT-17 pitfalls; T-L2; T-L3 | all pass; 1m18s without the container case, the container case 37 s (6 `node:22` containers) |
-| `shared-quota` | T-M1 (2 copies, 6 copies); MC-5 | T-M1 passes; **MC-5 fails** |
+| `shared-quota` | T-M1 (2 copies, 6 copies); MC-5 (re-specified) | all pass |
 | `approvals` | AP-10, RA-1 (cross-copy), RD-7 (two copies), MC-6 | all pass |
 | `generations` | T-M5 upgrade drain, rollback, flapping | all pass |
 | `faults` | T-M3, T-M7, T-J1 (hold, plan), T-J3 and its residual, T-D2 (the shim) | all pass |
-| `npm run test:multi` (all 7 files) | 30 | 28 passed, 1 failed (MC-5), 1 skipped (19-09's T-D1 full volume: no loop mount here); 1m57s |
+| `npm run test:multi` (all 7 files) | 30 | 29 passed, 1 skipped (19-09's T-D1 full volume: no loop mount here); 2m04s |
 
 Notes:
 - **AP-10:** the loser records an `approval` record with outcome `deny`, rule `approval.already_decided`. One record allows.
@@ -171,46 +180,45 @@ Notes:
 
 ## MC-5
 
-As written, MC-5 asserts that the idle copy's p99 lock wait, beside a saturated copy, is at most one fsync_p99 (the startup probe's). On the board machine (WSL2 ext4, 8 CPUs) it fails in every run.
+**Re-specified by the CTO (review 2, item 1).** As the plan wrote it, MC-5 was WB's v1 bound: the idle copy's p99 lock wait within one fsync_p99. The board has since decided that the two-busy-copies cost is measured and reported, not judged (D-19-45), and that whole-wait measures aren't the test (D-19-43). MC-5 now:
+- **asserts no starvation**, by WB's pre-registered rules (19-TM9 §9): p99 overtakes ≤ 1 (the busy copy's acquisitions while an idle flush waited, T-M9 §6, from both copies' flush stamps, floor-index percentiles as §8), and no wait, and no call, over 2,000 ms;
+- **asserts progress**: the idle copy's 100 calls, one every 100 ms, all complete;
+- **reports, not asserts**, the idle copy's median and p99 wait, the holder's p50 and p99 hold, and fsync_p99 (the idle copy's startup probe), printed in the test output.
 
-| Run | Idle p99 lock wait | fsync p99 (probe) |
-|---|---|---|
-| final gate chain | 34.1 ms | 18.8 ms |
-| `test:multi` after it | 51.1 ms | 16.3 ms |
-| with the flush timestamps below | 72.7 ms | 13.2 ms |
+**This machine's numbers** (the board machine, WSL2 ext4, 8 CPUs, Node 22.23.3), the baseline for 19-16's reported two-copy cell:
 
-**What the idle copy waits for**, from one run with every flush stamped on one clock (a temporary build, not committed):
+| Run | Idle flushes | Idle wait p50 / p99 / max | Overtakes p99 / max | Longest idle call | Holder's hold p50 / p99 (flushes) | fsync p99 (probe) |
+|---|---|---|---|---|---|---|
+| final chain, Task 2's suites | 203 | 4.76 / 37.98 / 54.24 ms | 1 / 1 | 163.8 ms | 11.08 / 47.05 ms (699) | 15.19 ms (52 samples) |
+| final chain, all of `test:multi` | 202 | 4.42 / 65.23 / 87.23 ms | 1 / 1 | 133.5 ms | 10.31 / 47.99 ms (718) | 16.57 ms (51 samples) |
+| a run before the chain | 203 | 4.47 / 41.27 / 743.03 ms | 1 / 1 | 762.4 ms | 10.08 / 48.09 ms (759) | 13.10 ms (56 samples) |
 
-| Quantity | p50 | p99 | max |
-|---|---|---|---|
-| Idle copy's lock wait | 3.8 ms | 72.7 ms | 74.9 ms |
-| Overtakes (busy-copy acquisitions while the idle copy waited) | 0 | **1** | 1 |
-| Handoff delay (busy copy's release → idle copy's acquisition, waits that saw a release; n = 149) | **0.25 ms** | 27.7 ms (the one-overtake case: it holds the overtaking hold) | 27.8 ms |
-| Busy copy's hold (acquire → release) | 8.4 ms | **51.5 ms** | |
+**What the numbers say:**
+- **The idle copy is never starved.** It is overtaken at most once, in every run.
+- **Its p99 wait is the holder's hold.** A saturated copy runs 32 concurrent calls back to back, so its event loop is CPU-bound, and each await inside a hold (catch-up, the append, `fsync`'s callback) waits behind that JS. Hold p99 is about 3× fsync p99.
+- **One run had a single 743 ms wait.** The others' maximum was under 90 ms; I have no cause for that one (a GC pause or a scheduling stall on the busy copy are guesses). It is within WB's 2,000 ms line.
+- **Under the plan's original line** (whole wait ≤ fsync_p99) MC-5 failed every run: 34–73 ms against 13–19 ms.
+- From one earlier run with flush stamps: the handoff (busy copy's release to the idle copy's acquisition, n = 149) was 0.25 ms at p50, and 27.7 ms at p99, which is the one-overtake case and includes the overtaking hold.
+- **History:** before the fairness fixes (`e34916e`), the idle copy's p99 wait was 61 ms. Releasing before the callers resume took the busy copy's hold p99 from 43 to 30 ms in that run.
 
-- **Fairness holds.** Overtakes are at most one (WB's starvation line, v1: p99 ≤ 1), and the median handoff is 0.25 ms. Before the fairness fixes, the idle copy's p99 wait was 61 ms.
-- **The holds don't.** A saturated copy runs 32 concurrent calls back to back, so its event loop is CPU-bound, and each await inside a hold (catch-up, the append, `fsync`'s callback) waits behind that JS. Hold p99 is 3–4× fsync p99. Releasing before the callers resume took the busy copy's hold p99 from 43 to 30 ms, and the catch-up before the lock moved the backlog's validation out of it. It is still far above `fsync`.
-- **MC-5 measures the whole wait, including the holder's flush in progress.** That is the measure D-19-43 replaced for T-M9: a waiter arriving mid-hold waits out the rest of it.
-- **Proposal, for the CTO:** judge MC-5 like T-M9 v2. Overtakes p99 ≤ 1, and handoff p99 ≤ F/2 over the waits that weren't overtaken (or the v2 handoff with its own line), with the copies' flush stamps exposed for the test. Record the whole-wait numbers for 19-16. I left MC-5's assertion as the plan wrote it, failing, until you decide.
+## The gates (Node 22.23.3, the tree at b476e88, one `&&` chain)
 
-## The gates (Node 22.23.3, the tree at e34916e, one `&&` chain)
-
-The chain ran Task 1's verify, typecheck, `typecheck:test`, build, `cmp`, `check:invisible`, coverage, oidc, ph2-timing, rc18 and the latency quick run, then Task 2's verify and `npm run test:multi`. **It stopped at Task 2's `test:multi`, on MC-5 only**, as it would on any failure. Everything before it passed.
+One chain, in this order: Task 1's verify; typecheck, `typecheck:test`, build, `cmp`, `check:invisible`; coverage; oidc; ph2-timing; rc18; the latency quick run; Task 2's verify; `npm run test:multi`. **Exit 0** (21:22–21:29 UTC). The ph2-timing and latency steps passed on their first run; no rerun was needed.
 
 | Gate | Result |
 |---|---|
-| Task 1 verify (typecheck, `typecheck:test`, build, `vitest run test/catch-up.test.ts`, coverage, oidc, the MC-1 … MC-4 greps) | pass: 31 tests; the rest below |
-| `npm run test:coverage` | 89 files, **3,910 tests passed, 99.67% statements** (12,687 / 12,728) |
+| Task 1 verify (typecheck, `typecheck:test`, build, `vitest run test/catch-up.test.ts`, coverage, oidc, the MC-1 … MC-4 greps) | pass; `catch-up` 33 tests |
+| `npm run test:coverage` (run twice, by Task 1's and Task 2's verify) | 89 files, **3,912 tests passed, 99.66% statements** (12,700 / 12,743) |
 | oidc `test:coverage` | 416 passed, 100% statements, unchanged |
-| `cmp README.md docs/docs.md`; `check:invisible` | pass; 529 files clean |
-| `npx tsx test/harness/ph2-timing.ts` | PASS (1,000 calls per class, 3 repeats), first run |
+| `cmp README.md docs/docs.md`; `check:invisible` | pass; 530 files clean |
+| `npx tsx test/harness/ph2-timing.ts` | PASS (1,000 calls per class, 3 repeats) |
 | `npx tsx test/harness/rc18-self-check.ts` | 90 passed, 0 failed |
-| `npx tsx test/harness/latency-v2.ts --gated --quick` | exit 0, first run (not judged). Gp′ − B1′ HL: N=1 0.398 ms, N=32 23.0 ms. G0′ − B1′: 0.200 ms, 0.464 ms. It runs on the memory store, so it doesn't see the journal |
-| Task 2 verify | **stops at `test:multi`: 22 passed, 1 failed (MC-5)** across the five suites. The coverage, oidc and greps that follow it in Task 2's command passed in Task 1's run (the same commands); the greps for T-L1 … MC-6, AP-10, RA-1, RD-7, `journal-macos` and `fsync-eio` are satisfied by the files |
-| `npm run test:multi` (run after, for the record) | 28 passed, 1 failed (MC-5), 1 skipped (19-09's T-D1 full volume, no loop mount) |
+| `npx tsx test/harness/latency-v2.ts --gated --quick` | exit 0 (not judged). Gp′ − B1′ HL: N=1 0.53 ms, N=32 22.4 ms. G0′ − B1′: 0.107 ms, −0.221 ms. It runs on the memory store, so it doesn't see the journal |
+| Task 2 verify (typecheck, `typecheck:test`, build, `test:multi` on the five suites, coverage, oidc, the `journal-macos`/`fsync-eio` and T-L1 … MC-6, AP-10, RA-1, RD-7 greps) | pass; the five suites 23/23 in 2m05s |
+| `npm run test:multi` (all 7 files) | 29 passed, 1 skipped (19-09's T-D1 full volume: no loop mount here), 2m04s |
 | Privacy grep (tracked files and every commit message), absolute paths, code points | no hits |
 
-**Coverage of the changed files:** `catch-up.ts` 92.8%, `file-store.ts` 99.1%, `writer.ts` 96.7%, `wait.ts` 98.0%, `locks.ts` 99.1%, `serve.ts` 99.1% statements. The rest are defensive or child-process paths:
+**Coverage of the changed files:** `catch-up.ts` 92.8%, `file-store.ts` 98.9%, `writer.ts` 96.7%, `wait.ts` 98.0%, `locks.ts` 99.1%, `fsync-probe.ts` 100%, `serve.ts` 99.1% statements. The rest are defensive or child-process paths:
 - a catch-up error that isn't damage, reached through the locked path now that the catch-up before the lock usually meets it first;
 - the I-worker abandon race;
 - `process.exit`'s default seam;
@@ -222,8 +230,8 @@ The chain ran Task 1's verify, typecheck, `typecheck:test`, build, `cmp`, `check
 
 | Job | Change | Time |
 |---|---|---|
-| `journal-multi` | 5 new suites; the shim build (about 1 s); `docker pull node:22` (about 20–40 s on a runner); timeout 20 → 40 min | `test:multi` took 1m57s here (it was about 14 s plus 19-09's D9 suite before), so the job should typically run **about 3–5 min** on `ubuntu-24.04`: faster disks, 4 vCPUs. The first CI runs will show the real figure |
-| `journal-macos` | new, `macos-15` (GitHub refused `macos-14`, as 19-01 found), runs in parallel | about 1.5 min install and build plus `exclusion` and `shared-quota` (T-L1's 400 non-container trials, T-M1, MC-5): **about 4–7 min**, estimated |
+| `journal-multi` | 5 new suites; the shim build (about 1 s); `docker pull node:22` (about 20–40 s on a runner); timeout 20 → 40 min | `test:multi` took 2m04s here (it was about 14 s plus 19-09's D9 suite before), so the job should typically run **about 3–5 min** on `ubuntu-24.04`: faster disks, 4 vCPUs. The first CI runs will show the real figure |
+| `journal-macos` | new, `macos-15` (GitHub refused `macos-14`, as 19-01 found), runs in parallel | about 1.5 min install and build plus `exclusion` and `shared-quota` (T-L1's 400 non-container trials, T-M1, MC-5, about 15 s of load): **about 4–7 min**, estimated |
 
 Both jobs are in the existing workflow's concurrency group, on the existing runner types.
 
@@ -233,12 +241,12 @@ Both jobs are in the existing workflow's concurrency group, on the existing runn
    - the cascade fails only later queued batches touching an overlapping key;
    - nothing outside changes but `conflicts.crossCopy`: the same retries, refusal texts and evidence as same-copy conflicts.
 2. **A plain `get` that misses catches up** (**CTO-accepted** as the general fix). A behaviour change: one synchronous `stat` per miss when nothing is new. 19-16 judges its cost.
-3. **The catch-up before the lock, and the release before the callers resume** (`e34916e`). Neither is in the plan's text. Both came from MC-5's measurements, and both keep ADR-001 §4.4: the lock is still held through `fsync`, and catch-up under the lock still covers everything written up to the append.
-4. **The fairness yield's second signal** ("another copy active in the last 5 s"). The plan names the doorbell or a busy try. I-worker has no doorbell, and a busy copy's tries rarely meet a busy lock, so with a busy try alone the idle copy was overtaken repeatedly (p99 wait 61 ms).
+3. **The catch-up before the lock, and the release before the callers resume** (`e34916e`; **CTO-accepted**). Neither is in the plan's text. Both came from MC-5's measurements, and both keep ADR-001 §4.4: the lock is still held through `fsync`, and catch-up under the lock still covers everything written up to the append.
+4. **The fairness yield's second signal** ("another copy active in the last 5 s", on the gate clock; **CTO-accepted on condition that a lone copy never yields**, which a test now shows). The plan names the doorbell or a busy try. I-worker has no doorbell, and a busy copy's tries rarely meet a busy lock, so with a busy try alone the idle copy was overtaken repeatedly (p99 wait 61 ms).
 5. **`journal-macos` on `macos-15`**, not `macos-14`, which GitHub refused (19-01, 410f587).
 6. **T-L1's containers:** six `node:22` containers, one worker each, instead of two containers. Each worker has its own pid namespace, which is a stricter form of the same test.
-7. **`src/journal/fsync-probe.ts` changed** (19-03's file): concurrent startup probes. A separate commit, **for CTO acceptance**.
-8. **MC-5** fails as written (above).
+7. **`src/journal/fsync-probe.ts` changed** (19-03's file): concurrent startup probes. A separate commit, `6ce835a`, **CTO-accepted**: the filename is unchanged, so the signed layout is untouched, and Desktop's two copies need it.
+8. **MC-5 re-specified** (**CTO decision**). The plan's whole-wait line (the idle copy's p99 wait ≤ fsync_p99) is v1's WB bound. The board has since decided that the two-busy-copies cost is reported, not judged (D-19-45), and that whole-wait measures aren't the test (D-19-43). MC-5 now asserts WB's no-starvation rules and progress, and reports the waits (above). Under the old line it failed every run.
 9. **A copy that fails in a fresh read takes the write lock and keeps it** (**CTO-accepted**, fail closed). With the catch-up before the lock, damage is usually found there, before the lock; the copy then takes it.
 
 ## Carry items, resolved
@@ -253,7 +261,7 @@ Both jobs are in the existing workflow's concurrency group, on the existing runn
   - `drain`/`close` are bounded;
   - fresh reads are real;
   - T-M10's running form is the drain;
-  - **the lost-gap check** stays a residual. A crash between a catch-up's truncation and its gap write, with another copy writing next, loses that `gap` record: the next writer can't tell. A `readdir` per flush would catch it; 19-15 or the phase gate can decide.
+  - **the lost-gap check, with several copies:** closed in `af4c483` (CTO review 2, item 4). The next copy to write finds quarantined bytes with no matching `gap` record and writes it; tested in process.
 
 ## CTO decisions recorded
 
@@ -267,6 +275,13 @@ Both jobs are in the existing workflow's concurrency group, on the existing runn
 8. **D-19-45:** I-worker as in 19-01's harness. Single-copy limits unchanged; the two-copy cost is measured and reported in 19-16, not judged.
 9. **The miss catch-up and the RA-1 test fix** (a per-call hold condition): accepted.
 
+**Review 2:**
+1. **MC-5 re-specified** to the board's decisions: it asserts no starvation (WB's pre-registered rules: p99 overtakes ≤ 1, no wait over 2,000 ms) and progress (every idle call completes), and reports the idle copy's p99 and median wait, the holder's p99 hold and fsync_p99 as 19-16's baseline. Recorded as deviation 8.
+2. **`6ce835a` accepted**: the filename is unchanged, so the signed layout is untouched; Desktop's two copies need it.
+3. **The three measured choices accepted** (release right after `fsync`, the catch-up before the lock, the second fairness signal), on one condition: a lone copy never yields. The test is "a lone copy never yields; once another copy wrote within OTHERS_ACTIVE_MS (gate clock), back-to-back flushes yield one window" in `test/catch-up.test.ts`. The 5 s window is measured on the gate clock.
+4. **The lost gap record:** fixed in 19-08's files (`file-store.ts`), not carried. A copy taking the lock finds quarantined bytes with no matching `gap` record and writes it, once; tested.
+5. **New carry for 19-16** (Phase 20 if not needed sooner): append, `fsync` and release in the worker (below).
+
 ## Board-visible additions (for 19-18)
 
 - **Process exit code 75** (EX_TEMPFAIL) for a copy that drained after a higher generation started, so a supervisor restarts it with the current configuration.
@@ -279,9 +294,13 @@ Both jobs are in the existing workflow's concurrency group, on the existing runn
 - **19-15:**
   - **A legitimate hash-method or key switch must never trip "changed hash setting"** (`SETTING_CHANGED` in catch-up; CTO item 2). Today catch-up refuses any setting change under a running copy, as ADR-001 §4.7 item 10 says for a copy that isn't alone.
   - The snapshot rebuild path exists: a new inode is reopened, the view rebuilt, and queued `expect`s re-validated. Versions a snapshot restates under new seqs will fail queued batches once, by design.
-  - The lost-gap residual (above).
-- **19-16:**
-  - **A two-copy cell (WA- and WB-like) with I-worker on linux-ci and the board machine, reported, not judged (D-19-45).**
+  - The lost-gap check watches `quarantine/`'s modification time; compaction's own files there (if any) only cost one listing.
+- **19-16 (Phase 20 for the worker idea if not needed sooner):**
+  - **A two-copy cell (WA- and WB-like) with I-worker on linux-ci and the board machine, reported, not judged (D-19-45).** MC-5's numbers above are this machine's baseline.
+  - **Append, `fsync` and release in the worker** (CTO review 2, item 5).
+    - *The idea:* the holder's p99 hold (47–51 ms beside a 13–17 ms fsync p99 here) comes from its busy event loop: each await in the hold, and the release after `fsync`, waits behind the copy's JS. If the worker that owns the lock's connection also did the positional write and the `fsync` on the journal descriptor, and released right after, a hold would be catch-up + write + `fsync`, independent of the main loop. The main thread would hand it the sealed batch bytes and the offset, and learn the outcome through the shared memory it already uses.
+    - *Expected gain:* hold p99 close to fsync p99 plus the write (here about 15–20 ms instead of about 48 ms), and the idle copy's p99 wait with it; nothing for a lone copy.
+    - *Risk:* catch-up still runs on the main thread under the lock (validation and the view), so a busy loop still delays the start of the hold. Moving catch-up too means moving the view or its validation off the main thread, which is a larger change. Also: two threads touching the journal descriptor (the main thread reads, the worker writes), the failed state (an `fsync` error in the worker must stop the copy, keeping the lock), and the store's done callbacks ordering.
   - Under saturation, a copy's hold is 3–4× its fsync p99 (MC-5's numbers): the event loop is CPU-bound and every await in the hold waits behind it.
   - Catch-up validation is about 9 µs per record of another copy's writes (full `decodeRecord` inside `acceptBatch`), now mostly before the lock.
   - The miss catch-up's `stat`. The trusted read's effect on the drain.
@@ -307,13 +326,14 @@ Numbering continues after 19-13's 71 (the phase gate renumbers the known collisi
 - **73. ADR-001 §4.4 write path:** the lock is released right after `fsync`, before the batch's callers resume; ADR-002 §3 step order.
 - **74. D-19-09's cross-copy cascade:** reported as `version:<key>`, counted as `conflicts.crossCopy`; only later queued batches sharing a key fail.
 - **75. ADR-001 §4.4/§4.8, the failed state from catch-up:** codes `JOURNAL_DAMAGED`, `JOURNAL_SHRANK`, `OWN_WRITER`, `SETTING_CHANGED`, `JOURNAL_UNREADABLE`. A copy that finds it without the lock takes the lock and keeps it. The own-writer check applies only past the head the copy knew.
-- **76. ADR-001 §4.3 "No blocking wait" / §4.7 item 11:** I-worker (D-19-45). The write lock's connection lives in a worker thread (`handOver`); a 0.2 ms fairness window when a busy try was met or another copy was active in the last 5 s.
+- **76. ADR-001 §4.3 "No blocking wait" / §4.7 item 11:** I-worker (D-19-45). The write lock's connection lives in a worker thread (`handOver`); a 0.2 ms fairness window when a busy try was met or another copy was active in the last 5 s on the gate clock; a lone copy never yields.
 - **77. ADR-001 §4.7 item 10, the drain:** exit 75, rule `journal.superseded`, `journal_unavailable` for decisions, reads pass through.
 - **78. ADR-001 §4.5:** concurrent startup probes share `fsync-probe.tmp`; a probe ignores `ENOENT` when it removes the file.
+- **79. ADR-001 §4.5 / 19-04's double fault with several copies:** a copy taking the write lock writes the `gap` record of quarantined bytes the journal has none for (the journal ends right before `torn-<head + 1>-*.bin`).
+- **80. ADR-001 §7 T-M9 / WB applied to MC-5:** an idle copy beside a saturated one is judged by overtakes (p99 ≤ 1) and a 2,000 ms ceiling, not by its whole wait (D-19-43, D-19-45).
 
 ## What the CTO must decide
 
-1. **MC-5:** keep the plan's whole-wait line (it fails here), or judge it like T-M9 v2 (overtakes and handoff, numbers above). I can implement the latter, with the copies' flush stamps exposed to the test.
-2. **`6ce835a`** (`fsync-probe.ts`, outside this plan's files): accept or drop. Without it, two copies starting at once with the default probe can refuse to start.
-3. **Deviations 3 and 4** (the catch-up before the lock, release before the callers resume, the second fairness signal): accept as built.
-4. **The lost-gap residual** (above): leave it, or add a quarantine check to catch-up.
+Nothing open from 19-08's side: review 2 settled MC-5, `6ce835a`, the measured choices and the lost gap. For the phase gate:
+- the ADR change-log numbering collisions (19-07, 19-10; 19-08 continues at 72);
+- whether 19-16 or Phase 20 takes the worker-side append, `fsync` and release (above).
