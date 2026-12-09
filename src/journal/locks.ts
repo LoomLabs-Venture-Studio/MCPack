@@ -31,6 +31,11 @@
  *    WAL mode, whose locks work differently, is refused.
  * 3. The switch retry re-reads the journal's setting: that loop is 19-14's.
  *
+ * How a copy waits for a busy lock is `wait.ts`'s (19-08, the strategy T-M9
+ * chose): this module only tries. With I-worker (D-19-45) the write lock's one
+ * connection lives in a worker thread: {@link JournalLocks.handOver} gives it
+ * the file and stops this module from ever opening it.
+ *
  * **Self-check** (ADR-001 §4.3): with the shared presence lock held, a child
  * process tries to take it exclusively and must be refused; otherwise the
  * filesystem doesn't honour the locks, and startup refuses (§11.1).
@@ -99,6 +104,16 @@ export interface LockProvider {
 export interface JournalLocks extends LockProvider {
   /** The lock directory. */
   readonly dir: string;
+  /**
+   * Hands the write lock's file to its one other opener in this process, the
+   * wait strategy's worker thread (19-08, I-worker; D-19-45), and resolves
+   * its path. RT-17 rule 1 still holds: from then on this module never opens
+   * that file (`tryExclusive('write')` and `tryShared('write')` throw,
+   * `held('write')` is null, `release('write')` does nothing), so the
+   * worker's connection is the only one. Refused while this module holds the
+   * lock, a second time, and after close.
+   */
+  handOver(name: 'write'): string;
   /**
    * The startup self-check: needs the shared presence lock held. Rejects
    * with the §11.1 text when a child process could take it exclusively.
@@ -215,6 +230,7 @@ export async function openJournalLocks(journalDir: string, options: JournalLocks
 
   const probe = options.probe ?? ((file: string) => probeExclusiveInChild(file));
   const connections = new Map<LockName, Connection>();
+  const handed = new Set<LockName>();
   let closed = false;
 
   const fileOf = (name: LockName): string => join(dir, `${name}.lock`);
@@ -229,6 +245,9 @@ export async function openJournalLocks(journalDir: string, options: JournalLocks
   const attempt = (name: LockName, mode: LockMode): boolean => {
     if (closed) throw new Error("MCPack: the journal's lock files are closed.");
     if (!(LOCK_NAMES as readonly string[]).includes(name)) throw new Error(`MCPack: internal: unknown journal lock "${name}".`);
+    if (handed.has(name)) {
+      throw new Error(`MCPack: internal: the ${name} lock was handed to its worker thread; a second opener would silently drop its lock (red team RT-17).`);
+    }
     const existing = connections.get(name);
     if (existing !== undefined && existing.mode !== null) {
       throw new Error(`MCPack: internal: this process already holds the ${name} lock (${existing.mode}); release it first.`);
@@ -258,6 +277,20 @@ export async function openJournalLocks(journalDir: string, options: JournalLocks
     },
 
     held: (name) => connections.get(name)?.mode ?? null,
+
+    handOver(name) {
+      if (closed) throw new Error("MCPack: the journal's lock files are closed.");
+      if (handed.has(name)) throw new Error(`MCPack: internal: the ${name} lock was already handed over.`);
+      const existing = connections.get(name);
+      if (existing !== undefined) {
+        if (existing.mode !== null) throw new Error(`MCPack: internal: this process holds the ${name} lock (${existing.mode}); release it before handing it over.`);
+        // Holding no lock on it, so closing it drops nothing; the worker's connection is then the only one.
+        existing.db.close();
+        connections.delete(name);
+      }
+      handed.add(name);
+      return fileOf(name);
+    },
 
     close() {
       if (closed) return;
@@ -318,19 +351,42 @@ process.stdout.write(answer);
 `;
 
 /**
- * Asks a child process to take `lockFile` exclusively, once, without waiting
- * (the self-check's other process). Rejects when the child gives no answer
- * within `timeoutMs` (default 10 s) or reports an error.
+ * The self-check child's environment (19-08; the 19-03 carry, CTO decision
+ * 5). In an Electron host, such as a desktop extension's utility process,
+ * `process.execPath` is Electron, which runs a script as Node only with
+ * `ELECTRON_RUN_AS_NODE=1`; without it the self-check failed closed there.
+ * Elsewhere `undefined`: the child inherits this process's environment.
  *
  * @since v2.0 (Phase 19)
  */
-export function probeExclusiveInChild(lockFile: string, options: { readonly timeoutMs?: number } = {}): Promise<LockProbeAnswer> {
+export function probeChildEnv(
+  versions: NodeJS.ProcessVersions = process.versions,
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv | undefined {
+  if (typeof versions['electron'] !== 'string') return undefined;
+  return { ...env, ELECTRON_RUN_AS_NODE: '1' };
+}
+
+/**
+ * Asks a child process to take `lockFile` exclusively, once, without waiting
+ * (the self-check's other process). Rejects when the child gives no answer
+ * within `timeoutMs` (default 10 s) or reports an error. In an Electron host
+ * the child runs as Node ({@link probeChildEnv}); `versions` and `env` are
+ * the host's, for tests.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function probeExclusiveInChild(
+  lockFile: string,
+  options: { readonly timeoutMs?: number; readonly versions?: NodeJS.ProcessVersions; readonly env?: NodeJS.ProcessEnv } = {},
+): Promise<LockProbeAnswer> {
   const timeoutMs = options.timeoutMs ?? 10_000;
+  const env = probeChildEnv(options.versions, options.env);
   return new Promise<LockProbeAnswer>((resolve, reject) => {
     execFile(
       process.execPath,
       ['--disable-warning=ExperimentalWarning', '-e', PROBE_SOURCE, lockFile],
-      { timeout: timeoutMs, encoding: 'utf8', windowsHide: true },
+      { timeout: timeoutMs, encoding: 'utf8', windowsHide: true, ...(env === undefined ? {} : { env }) },
       (err, stdout) => {
         if (err === null && (stdout === 'blocked' || stdout === 'acquired')) {
           resolve(stdout);

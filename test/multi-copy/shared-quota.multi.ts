@@ -1,0 +1,139 @@
+/**
+ * Shared quotas and caps across real copies (plan 19-08 Task 2; ADR-001 §7
+ * T-M1; WB's bound from T-M9 as MC-5).
+ *
+ * T-M1: 2 and 6 copies send concurrent gated calls against one plan with a
+ * quota of 10, and against one rolling cap: exactly 10 effects and exactly
+ * the cap; every CAS is checked under the write lock after catch-up, so no
+ * copy spends what another already spent. MC-5, re-specified by the CTO to
+ * the board's decisions (D-19-43, D-19-45): an idle copy beside a saturated
+ * one is never starved, by WB's pre-registered rules (p99 overtakes at most
+ * 1, no wait over 2,000 ms), and completes every call; its waits, the
+ * holder's hold and fsync_p99 are reported, not judged (19-16's baseline).
+ */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createFileOps } from '../../src/journal/fileops.js';
+import { inspectJournal } from '../../src/journal/recover.js';
+import type { MCPackMetrics } from '../../src/metrics.js';
+import { copyDeployment } from '../support/copy-runner.js';
+import type { CallAnswer, CopyProcess } from '../support/copy-runner.js';
+
+const roots: string[] = [];
+const procs: CopyProcess[] = [];
+
+afterEach(async () => {
+  for (const proc of procs.splice(0)) await proc.kill().catch(() => undefined);
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function root(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'mcpack-mc-q-'));
+  roots.push(dir);
+  return dir;
+}
+
+async function verifies(journalPath: string): Promise<void> {
+  const report = await inspectJournal(journalPath, createFileOps());
+  expect(report.damage, report.message ?? '').toBeNull();
+  expect(report.tornTail).toBeNull();
+}
+
+describe('shared quotas and caps', () => {
+  for (const n of [2, 6]) {
+    it(
+      `T-M1: ${n} copies, one plan with quota 10 and one rolling cap of 7: exactly 10 and 7 effects, and the journal verifies`,
+      async () => {
+        const d = copyDeployment(root(), { tipCap: 7 });
+        const copies = await d.startMany(n);
+        procs.push(...copies);
+        const plan = await copies[0]!.request<{ status: string; plan_handle: string }>('declare', { tool: 'pay', calls: 10 });
+        expect(plan.status).toBe('approved');
+        // Every copy at once, more calls than the quota and the cap allow.
+        const per = Math.ceil(24 / n);
+        const [pays, tips] = await Promise.all([
+          Promise.all(copies.map((c) => c.request<CallAnswer[]>('burst', { tool: 'pay', args: { amount: 1, plan_handle: plan.plan_handle }, n: per }))),
+          Promise.all(copies.map((c) => c.request<CallAnswer[]>('burst', { tool: 'tip', args: { amount: 1 }, n: per }))),
+        ]);
+        expect(pays.flat().filter((a) => !a.isError)).toHaveLength(10);
+        expect(tips.flat().filter((a) => !a.isError)).toHaveLength(7);
+        expect(d.effects('pay')).toHaveLength(10);
+        expect(d.effects('tip')).toHaveLength(7);
+        // The refused ones got the plan's or the cap's refusal, nothing else.
+        for (const answer of [...pays.flat(), ...tips.flat()].filter((a) => a.isError)) expect(answer.text).toMatch(/^Refused/);
+        await Promise.all(copies.map((c) => c.close()));
+        await verifies(d.journalPath);
+      },
+      120_000,
+    );
+  }
+
+  it(
+    "MC-5: an idle copy beside a saturated one is never starved (WB's rules: p99 overtakes <= 1, no wait over 2,000 ms) and completes every call; its waits are reported, not judged",
+    async () => {
+      const d = copyDeployment(root(), { fsyncProbe: 'startup' });
+      const [busy, idle] = await d.startMany(2);
+      procs.push(busy!, idle!);
+      const now = (): number => performance.timeOrigin + performance.now();
+      let saturating = true;
+      const load = (async () => {
+        while (saturating) await busy!.request('burst', { tool: 'note', args: {}, n: 32 });
+      })();
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      // One call every 100 ms on the idle copy, for about 10 s; every one completes.
+      const from = now();
+      const calls: number[] = [];
+      for (let i = 0; i < 100; i += 1) {
+        const start = now();
+        const answer = await idle!.request<CallAnswer>('call', { tool: 'note', args: {} });
+        calls.push(now() - start);
+        expect(answer.isError).toBe(false);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      const to = now();
+      saturating = false;
+      await load;
+      const [busyStamps, idleStamps] = await Promise.all([
+        busy!.request<[number, number, number][]>('stamps'),
+        idle!.request<[number, number, number][]>('stamps'),
+      ]);
+      const journal = await idle!.request<NonNullable<MCPackMetrics['journal']>>('metrics');
+      // T-M9 §6 and §8: overtakes are the busy copy's acquisitions while an idle flush waited; floor-index percentiles.
+      const counted = idleStamps.filter(([ready]) => ready >= from && ready <= to);
+      const acquisitions = busyStamps.map(([, acquired]) => acquired).sort((x, y) => x - y);
+      const atOrBelow = (t: number): number => {
+        let lo = 0;
+        let hi = acquisitions.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (acquisitions[mid]! <= t) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo;
+      };
+      const overtakes = counted.map(([ready, acquired]) => atOrBelow(acquired) - atOrBelow(ready));
+      const waits = counted.map(([ready, acquired]) => acquired - ready);
+      const holds = busyStamps.filter(([ready]) => ready >= from && ready <= to).map(([, acquired, released]) => released - acquired);
+      const pct = (xs: readonly number[], q: number): number => {
+        const sorted = [...xs].sort((x, y) => x - y);
+        return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] ?? 0;
+      };
+      const ms = (x: number): string => x.toFixed(2);
+      process.stdout.write(
+        `MC-5 (reported, not judged; D-19-45): idle flushes ${counted.length}; idle wait p50 ${ms(pct(waits, 0.5))} ms, ` +
+          `p99 ${ms(pct(waits, 0.99))} ms, max ${ms(Math.max(...waits))} ms; overtakes p99 ${pct(overtakes, 0.99)}, max ${Math.max(...overtakes)}; ` +
+          `longest idle call ${ms(Math.max(...calls))} ms; holder's hold p50 ${ms(pct(holds, 0.5))} ms, p99 ${ms(pct(holds, 0.99))} ms ` +
+          `(${holds.length} flushes); fsync p99 ${ms(journal.fsyncProbe!.p99Ms)} ms (startup probe, ${journal.fsyncProbe!.samples} samples)\n`,
+      );
+      expect(counted.length).toBeGreaterThanOrEqual(100);
+      expect(holds.length).toBeGreaterThan(counted.length);
+      // WB's pre-registered rules (19-TM9 §9): no starvation.
+      expect(pct(overtakes, 0.99)).toBeLessThanOrEqual(1);
+      expect(Math.max(...waits)).toBeLessThanOrEqual(2_000);
+      expect(Math.max(...calls)).toBeLessThanOrEqual(2_000);
+    },
+    120_000,
+  );
+});

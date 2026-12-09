@@ -1,0 +1,528 @@
+/**
+ * Several served copies of one deployment, each in its own child process, on
+ * one journal directory (plan 19-08 Task 2; ADR-001 §7 T-L1 … T-L3, T-M1,
+ * T-M3, T-M5, T-M7, T-J1, T-J3, T-D2; ADR-003 §5.2 AP-10, §5.8 RA-1, §5.10
+ * RD-7).
+ *
+ * **Copies** ({@link CopyDeployment.start}) run the built package (`dist/`:
+ * `npm run build` first), in build mode, with fixed deployment keys and a
+ * manifest per configuration generation. Tools, all on a counting upstream
+ * that appends `seen` then `effect` lines to `effects.jsonl`:
+ * - `pay` needs a plan (quotas come from the plan the test declares);
+ * - `tip` needs none, under the rolling cap `tip.cap` ({@link CopyOptions.tipCap} calls an hour);
+ * - `refund` needs a plan and holds for the `finance` role from amount 100
+ *   (a per-call condition, so earlier calls never make a small one held);
+ *   its dead letters are the `ops` role's;
+ * - `note` has no limits (the saturating load of MC-5).
+ * Callers: the stdio principal (role `agent`); approvers and operators are
+ * verified principals named by subject (`fin…` → `finance`, `op…` → `ops`,
+ * through a code role mapping the manifest versions).
+ *
+ * Commands (JSON lines on stdin): `call`, `burst`, `declare`, `approve`,
+ * `act`, `hold`, `request`, `holdKey`, `planKey`, `arm`, `release`, `catchUp`,
+ * `runsIdle`, `metrics`, `stamps` (each flush's moments, epoch ms), `close`. Kill points (`arm`): `before-effect`
+ * (`SIGKILL` from inside the tool), `hang` (never answers), `late` (answers
+ * once `release` is sent). {@link CopyProcess.signal} sends `SIGKILL`,
+ * `SIGSTOP` or `SIGCONT` from outside.
+ *
+ * **Lock helpers** ({@link startLockHelper}) are bare processes for the lock
+ * tests: they take and hold journal locks, run T-L1's write trials through
+ * the file store, and act as the dead or rogue writer (a torn tail, a forged
+ * line, a batch under another copy's writer number).
+ *
+ * Test-only; never imported from `src/`.
+ * @since v2.0 (Phase 19)
+ */
+import { spawn } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+/** The repository's built package. */
+export const DIST = fileURLToPath(new URL('../../dist/', import.meta.url));
+
+/** The repository root (its `dist/` and `node_modules/`). */
+export const REPO = fileURLToPath(new URL('../../', import.meta.url));
+
+/** One line of the counting upstream's log. */
+export interface UpstreamLine {
+  readonly kind: 'seen' | 'effect';
+  readonly pid: number;
+  readonly tool: string;
+  readonly holdId: string | null;
+  readonly executionId: string | null;
+  readonly amount: number | null;
+}
+
+/** A tool call's answer, as the child reports it. */
+export interface CallAnswer {
+  readonly isError: boolean;
+  readonly text: string;
+}
+
+/** @since v2.0 (Phase 19) */
+export interface CopyOptions {
+  /** `tip`'s rolling cap: calls an hour across every copy. Default 7. */
+  readonly tipCap?: number;
+  /** `refund`'s handler timeout (a run past it is uncertain). Default 3,000 ms. */
+  readonly handlerTimeoutMs?: number;
+  /** `journal.durableWaitTimeoutMs`. Default 2,000 ms. */
+  readonly durableWaitTimeoutMs?: number;
+  /** The hold sweep's interval. Default 200 ms. */
+  readonly holdSweepMs?: number;
+  /** `journal.fsyncProbe`. Default `'off'`. */
+  readonly fsyncProbe?: 'startup' | 'off';
+}
+
+/** @since v2.0 (Phase 19) */
+export interface StartOptions {
+  /** The manifest's configuration generation. Default 1. */
+  readonly generation?: number;
+  /** Another configuration under the same generation (the role mapping's version differs): `'b'`. Default `'a'`. */
+  readonly variant?: 'a' | 'b';
+  /** Extra environment for the child (`LD_PRELOAD` for the fsync shim). */
+  readonly env?: Readonly<Record<string, string>>;
+}
+
+/** A deployment's directory and settings, shared by every copy started on it. */
+export interface CopyDeployment {
+  readonly root: string;
+  readonly journalDir: string;
+  readonly journalPath: string;
+  readonly effectsFile: string;
+  /** Every line the counting upstream logged, across copies. */
+  upstream(): UpstreamLine[];
+  /** `effect` lines of `tool`. */
+  effects(tool: string): UpstreamLine[];
+  start(options?: StartOptions): Promise<CopyProcess>;
+  /** `n` copies started at once. */
+  startMany(n: number, options?: StartOptions): Promise<CopyProcess[]>;
+}
+
+const COPY_CHILD = String.raw`
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const generation = Number(process.argv[3]);
+const variant = process.argv[4];
+const load = (path) => import(new URL(path, cfg.dist).href);
+const { assemble, startAssembled } = await load('serve.js');
+const { createBuildBackend } = await load('backend.js');
+const { loadManifest, manifestToolEntry } = await load('manifest/manifest.js');
+const { holdKeyOf, requestKeyOf } = await load('holds/hold-store.js');
+const { planKeyOf } = await load('plans/plan-store.js');
+
+let arm = null;
+let release = null;
+const effect = (line) => appendFileSync(cfg.effectsFile, JSON.stringify({ pid: process.pid, ...line }) + '\n');
+const handler = (tool) => async (args, ctx) => {
+  const line = { tool, holdId: ctx.holdId ?? null, executionId: ctx.executionId ?? null, amount: typeof args.amount === 'number' ? args.amount : null };
+  effect({ kind: 'seen', ...line });
+  const point = arm;
+  if (point === 'before-effect') process.kill(process.pid, 'SIGKILL');
+  if (point === 'hang') return new Promise(() => {});
+  if (point === 'late') {
+    arm = null;
+    await new Promise((resolve) => (release = resolve));
+  }
+  effect({ kind: 'effect', ...line });
+  return 'done ' + tool;
+};
+const amount = { type: 'integer', minimum: 0 };
+const tools = [
+  { name: 'pay', description: 'Pay a note', inputSchema: { type: 'object', properties: { amount }, required: ['amount'] }, handler: handler('pay') },
+  { name: 'tip', description: 'Tip', inputSchema: { type: 'object', properties: { amount }, required: ['amount'] }, handler: handler('tip') },
+  { name: 'refund', description: 'Refund', inputSchema: { type: 'object', properties: { amount }, required: ['amount'] }, handler: handler('refund') },
+  { name: 'note', description: 'Note', inputSchema: { type: 'object' }, handler: async () => 'noted' },
+];
+const rulebook = {
+  version: 1,
+  planApproverRole: 'finance',
+  planCaps: { '*': { tools: { pay: { calls: 100000, measure: 1000000000 }, refund: { calls: 100000, measure: 1000000000 } }, maxExpiresInSeconds: 86400 } },
+  rollingCaps: [{ id: 'tip.cap', tools: ['tip'], windowSeconds: 3600, calls: cfg.tipCap }],
+  tools: {
+    pay: { needsPlan: true, measure: { arg: '/amount', unit: 'cents' }, sideEffects: 'once', handlerTimeoutMs: cfg.handlerTimeoutMs },
+    tip: { needsPlan: false, sideEffects: 'once', handlerTimeoutMs: cfg.handlerTimeoutMs },
+    refund: {
+      needsPlan: true, effect: 'refund', measure: { arg: '/amount', unit: 'cents' },
+      hold: { when: [{ id: 'refund.large', arg: '/amount', op: 'gt', value: 99 }], approverRole: 'finance' }, sideEffects: 'once', deadLetter: { role: 'ops' },
+      handlerTimeoutMs: cfg.handlerTimeoutMs,
+    },
+    note: { needsPlan: false },
+  },
+};
+const manifestFile = cfg.root + '/manifest-' + generation + '-' + variant + '.json';
+const temp = manifestFile + '.' + process.pid;
+writeFileSync(temp, JSON.stringify({
+  mcpackManifest: 1, deployment: { id: 'copies', generation }, evidence: { profile: 'facts' },
+  hooks: { roleMapping: variant === 'a' ? '1' : '2' }, rulebook,
+  tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
+}));
+renameSync(temp, manifestFile);
+const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
+const principal = (subject) => Object.freeze({ kind: 'verified', issuer: 'copies', subject, tenant: 'local', delegation: Object.freeze([]), scopes: Object.freeze([]), budgetKey: 'copies|' + subject, userKey: 'copies|' + subject });
+// Each flush's moments (ready to wait, lock taken, lock released) as epoch ms: comparable across copies (MC-5).
+const stamps = [];
+const origin = performance.timeOrigin;
+const flushStamps = (w, a, r) => {
+  stamps.push([origin + w, origin + a, origin + r]);
+  if (stamps.length > 200000) stamps.shift();
+};
+let started;
+try {
+  const assembled = assemble(
+    {
+      roles: { agent: { tools: '*' }, finance: { tools: '*' }, ops: { tools: '*' } },
+      defaultRole: 'agent',
+      roleMapping: (p) => (p.subject.startsWith('fin') ? 'finance' : p.subject.startsWith('op') ? 'ops' : undefined),
+      keys: { request: keyOf('r1'), requestState: keyOf('s1'), content: keyOf('c1'), webhook: keyOf('w1'), principal: keyOf('p1') },
+      manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
+      journal: { dir: cfg.journalDir, fsyncProbe: cfg.fsyncProbe, durableWaitTimeoutMs: cfg.durableWaitTimeoutMs },
+    },
+    { ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, journalIo: { allowTmpfsForTests: true, flushStamps }, holdSweepMs: cfg.holdSweepMs },
+  );
+  started = await startAssembled(assembled);
+} catch (error) {
+  process.stderr.write(String(error?.message ?? error) + '\n');
+  process.exit(1);
+}
+const caller = started.stdioPrincipal;
+const store = started.journal.store();
+const content = started.keys.content;
+const signal = new AbortController().signal;
+const text = (result) => (result.content ?? []).map((c) => c.text ?? '').join('');
+const call = async (tool, args) => {
+  const result = await started.gate.callTool(caller, tool, args, signal);
+  return { isError: result.isError === true, text: text(result) };
+};
+const holdRecord = async (holdId) => (await store.get(holdKeyOf(content, holdId), { fresh: true }))?.value;
+const ops = {
+  arm: async ({ point }) => { arm = point ?? null; },
+  release: async () => { const r = release; release = null; r?.(); return r !== null; },
+  call: ({ tool, args }) => call(tool, args),
+  burst: ({ tool, args, n }) => Promise.all(Array.from({ length: n }, () => call(tool, args))),
+  declare: async ({ tool, calls }) => JSON.parse((await call('declare_intent', {
+    goal: 'copies', tools: [tool], limits: { [tool]: { max_calls: calls, max_measure: 1000000 } }, expires_in_seconds: 3600,
+  })).text),
+  approve: async ({ holdId, as }) => {
+    const who = principal(as);
+    const view = await started.handle.approvals.get(who, holdId);
+    if (view === undefined) return { ok: false, reason: 'not_visible' };
+    return started.handle.approvals.decide(who, holdId, { decision: 'approve', statementDigest: view.statementDigest });
+  },
+  act: async ({ holdId, as, action }) => {
+    const record = await holdRecord(holdId);
+    return started.handle.approvals.act(principal(as), holdId, { action, executionId: record.executions.at(-1).id, statementDigest: record.statementDigest });
+  },
+  hold: async ({ holdId }) => {
+    const record = await holdRecord(holdId);
+    return record === undefined ? null : { status: record.status, executions: record.executions.map((e) => ({ id: e.id, outcome: e.outcome })) };
+  },
+  request: async ({ holdId }) => (await store.get(requestKeyOf(holdKeyOf(content, holdId)), { fresh: true })) !== undefined,
+  holdKey: async ({ holdId }) => holdKeyOf(content, holdId),
+  planKey: async ({ handle }) => planKeyOf(content, handle),
+  catchUp: () => store.catchUp(),
+  runsIdle: () => started.gate.runsIdle(),
+  metrics: async () => started.handle.metrics().journal,
+  stamps: async () => stamps,
+  close: async () => {
+    started.handle.destroy();
+    await started.journal.close();
+    return true;
+  },
+};
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
+createInterface({ input: process.stdin }).on('line', async (line) => {
+  const { id, op, ...args } = JSON.parse(line);
+  try {
+    const value = await ops[op](args);
+    send({ id, ok: true, value: value ?? null });
+    if (op === 'close') process.exit(0);
+  } catch (error) {
+    send({ id, ok: false, error: String(error?.message ?? error) });
+  }
+});
+send({ ready: true, writer: store.writerNumber, pid: process.pid });
+`;
+
+const LOCK_HELPER = String.raw`
+import { appendFileSync, readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const dist = process.argv[2];
+const load = (path) => import(new URL(path, dist).href);
+const { openJournalLocks } = await load('journal/locks.js');
+const { prepareJournalDir } = await load('journal/dir.js');
+const { createFileOps } = await load('journal/fileops.js');
+const { createFileStateStore, JOURNAL_FILE } = await load('journal/file-store.js');
+const { inspectJournal, recover } = await load('journal/recover.js');
+const { encodeBatch, encodeRecord } = await load('journal/format.js');
+const { JournalWriter } = await load('journal/writer.js');
+const { prepareRecord } = await load('journal/chain.js');
+const { createGateClock } = await load('state/memory-store.js');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const open = new Map();
+const locksOf = (dir) => {
+  const locks = open.get(dir);
+  if (locks === undefined) throw new Error('no locks open for ' + dir);
+  return locks;
+};
+const take = async (dir, name, mode) => {
+  const locks = locksOf(dir);
+  for (;;) {
+    if (mode === 'shared' ? locks.tryShared(name) : locks.tryExclusive(name)) return true;
+    await sleep(1);
+  }
+};
+const SETTING = { alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'k1' };
+const IDENTITY = { generation: null, fingerprint: 'sha384:' + 'f'.repeat(96), manifest: null, mode: 'enforce' };
+const POLICY = 'sha384:' + 'b'.repeat(96);
+const ops = {
+  open: async ({ dir }) => {
+    const root = await prepareJournalDir(dir, { fileOps: createFileOps() });
+    open.set(dir, await openJournalLocks(root, { probe: async () => 'blocked' }));
+    return true;
+  },
+  reopen: async ({ dir }) => {
+    try {
+      await openJournalLocks(dir, { probe: async () => 'blocked' });
+      return 'opened';
+    } catch (error) {
+      return String(error.message);
+    }
+  },
+  hold: ({ dir, name, mode }) => take(dir, name, mode),
+  release: async ({ dir, name }) => { locksOf(dir).release(name); return true; },
+  // T-L1: open the store on dir (a fresh one, from a clean start), write batches, close.
+  trial: async ({ dir, batches }) => {
+    const fileOps = createFileOps();
+    const root = await prepareJournalDir(dir, { fileOps });
+    const locks = await openJournalLocks(root, { probe: async () => 'blocked' });
+    const store = createFileStateStore({ dir: root, fileOps, locks, setting: SETTING, identity: IDENTITY, policyHash: POLICY, durableWaitTimeoutMs: 30000 });
+    try {
+      await store.open();
+      const writer = store.writerNumber;
+      const results = await Promise.all(Array.from({ length: batches }, (_, i) => store.commit({ put: { ['w/' + writer + '/' + i]: i } })));
+      if (results.some((r) => !r.ok)) throw new Error('a trial batch failed: ' + JSON.stringify(results));
+      return writer;
+    } finally {
+      await store.close();
+      locks.close();
+    }
+  },
+  // A dead writer's torn tail: with the write lock held, part of the next batch.
+  tear: async ({ dir }) => {
+    const path = dir + '/' + JOURNAL_FILE;
+    const report = await inspectJournal(path, createFileOps());
+    const whole = encodeBatch({ writer: 99, firstSeq: report.headSeq + 1, time: Date.now(), frames: [Buffer.from('{"v":0,"torn":true}')] });
+    appendFileSync(path, whole.subarray(0, whole.length - 5));
+    return report.headSeq;
+  },
+  // A forged line: checksums valid, chain link wrong (T-J1).
+  forge: async ({ dir, key, value }) => {
+    const path = dir + '/' + JOURNAL_FILE;
+    const report = await inspectJournal(path, createFileOps());
+    const seq = report.headSeq + 1;
+    const record = { v: 0, kind: 'state', seq, prev: 'sha384:' + '0'.repeat(96), hash: 'sha384:' + '1'.repeat(96), key, value };
+    appendFileSync(path, encodeBatch({ writer: 99, firstSeq: seq, time: Date.now(), frames: [encodeRecord(record)] }));
+    return seq;
+  },
+  // A correctly chained batch under another writer's number (T-J3), state records only.
+  impersonate: async ({ dir, writer, records }) => {
+    const path = dir + '/' + JOURNAL_FILE;
+    const fileOps = createFileOps();
+    const recovered = await recover(path, fileOps);
+    const fd = await fileOps.open(path, 'r+');
+    const w = new JournalWriter({ fd, fileOps, locks: locksOf(dir), chain: recovered.chain, writer, offset: recovered.bytes, clock: createGateClock() });
+    let outcome = 'pending';
+    await w.writeLocked([{
+      records: records.map((r) => prepareRecord(r, 'sha384')), keys: new Set(), durable: true, decides: false, notAfter: undefined, bytes: 0,
+      done: () => { outcome = 'done'; }, fail: (f) => { outcome = f.kind === 'conflict' ? f.conflict : String(f.error?.message ?? f.error); },
+    }]);
+    await fileOps.close(fd);
+    return outcome;
+  },
+  close: async () => { for (const locks of open.values()) locks.close(); return true; },
+};
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\n');
+createInterface({ input: process.stdin }).on('line', async (line) => {
+  const { id, op, ...args } = JSON.parse(line);
+  try {
+    send({ id, ok: true, value: (await ops[op](args)) ?? null });
+    if (op === 'close') process.exit(0);
+  } catch (error) {
+    send({ id, ok: false, error: String(error?.message ?? error) });
+  }
+});
+send({ ready: true, pid: process.pid });
+`;
+
+/** Writes the copy and helper scripts once per root. */
+function writeScripts(root: string): { readonly copy: string; readonly helper: string } {
+  const copy = join(root, 'copy.mjs');
+  const helper = join(root, 'lock-helper.mjs');
+  if (!existsSync(copy)) writeFileSync(copy, COPY_CHILD);
+  if (!existsSync(helper)) writeFileSync(helper, LOCK_HELPER);
+  return { copy, helper };
+}
+
+/**
+ * A deployment directory under `root` with fixed keys, ready for copies.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function copyDeployment(root: string, options: CopyOptions = {}): CopyDeployment {
+  if (!existsSync(join(DIST, 'serve.js'))) throw new Error('copy-runner: no dist/ build; run npm run build first.');
+  const scripts = writeScripts(root);
+  const keys = Object.fromEntries(['r1', 's1', 'c1', 'w1', 'p1'].map((id) => [id, randomBytes(32).toString('base64url')]));
+  const journalDir = join(root, 'journal');
+  const configFile = join(root, 'copies.json');
+  writeFileSync(
+    configFile,
+    JSON.stringify({
+      dist: pathToFileURL(DIST).href,
+      root,
+      journalDir,
+      effectsFile: join(root, 'effects.jsonl'),
+      keys,
+      tipCap: options.tipCap ?? 7,
+      handlerTimeoutMs: options.handlerTimeoutMs ?? 3_000,
+      durableWaitTimeoutMs: options.durableWaitTimeoutMs ?? 2_000,
+      holdSweepMs: options.holdSweepMs ?? 200,
+      fsyncProbe: options.fsyncProbe ?? 'off',
+    }),
+  );
+  const deployment: CopyDeployment = {
+    root,
+    journalDir,
+    journalPath: join(journalDir, 'journal'),
+    effectsFile: join(root, 'effects.jsonl'),
+    upstream() {
+      if (!existsSync(deployment.effectsFile)) return [];
+      return readFileSync(deployment.effectsFile, 'utf8')
+        .split('\n')
+        .filter((line) => line !== '')
+        .map((line) => JSON.parse(line) as UpstreamLine);
+    },
+    effects: (tool) => deployment.upstream().filter((line) => line.kind === 'effect' && line.tool === tool),
+    async start(start = {}) {
+      const child = spawn(
+        process.execPath,
+        ['--disable-warning=ExperimentalWarning', scripts.copy, configFile, String(start.generation ?? 1), start.variant ?? 'a'],
+        { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...start.env } },
+      );
+      return CopyProcess.attach(child);
+    },
+    startMany: (n, start = {}) => Promise.all(Array.from({ length: n }, () => deployment.start(start))),
+  };
+  return deployment;
+}
+
+/**
+ * A lock helper process (module comment), with `dist` as the built package.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function startLockHelper(root: string, launch?: (script: string, dist: string) => ChildProcessWithoutNullStreams): Promise<CopyProcess> {
+  const { helper } = writeScripts(root);
+  const dist = pathToFileURL(DIST).href;
+  const child =
+    launch?.(helper, dist) ?? spawn(process.execPath, ['--disable-warning=ExperimentalWarning', helper, dist], { stdio: ['pipe', 'pipe', 'pipe'] });
+  return CopyProcess.attach(child);
+}
+
+/**
+ * One child process: a copy or a lock helper.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export class CopyProcess {
+  readonly #child: ChildProcessWithoutNullStreams;
+  readonly #pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+  #next = 0;
+  #stderr = '';
+  /** Resolves when the child exits, with its signal or exit code. */
+  readonly exited: Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>;
+  /** The writer number a copy's journal store opened with (0 for a helper). */
+  writer = 0;
+  pid = 0;
+
+  private constructor(child: ChildProcessWithoutNullStreams) {
+    this.#child = child;
+    this.exited = new Promise((resolve) => {
+      child.on('exit', (code, signal) => {
+        for (const pending of this.#pending.values()) pending.reject(new Error(`copy-runner: the child exited (${signal ?? code}) before answering`));
+        this.#pending.clear();
+        resolve({ code, signal });
+      });
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      this.#stderr += chunk.toString('utf8');
+    });
+  }
+
+  /** Waits for the child's ready line; rejects with its stderr when it exits first (a refused start). */
+  static async attach(child: ChildProcessWithoutNullStreams): Promise<CopyProcess> {
+    const proc = new CopyProcess(child);
+    const lines = createInterface({ input: child.stdout });
+    await new Promise<void>((resolve, reject) => {
+      const early = (): void => reject(new Error(`copy-runner: the child exited before it was ready:\n${proc.#stderr}`));
+      child.once('exit', early);
+      lines.on('line', (line) => {
+        let message: { ready?: true; writer?: number; pid?: number; id?: number; ok?: boolean; value?: unknown; error?: string };
+        try {
+          message = JSON.parse(line) as typeof message;
+        } catch {
+          return;
+        }
+        if (message.ready === true) {
+          proc.writer = message.writer ?? 0;
+          proc.pid = message.pid ?? child.pid ?? 0;
+          child.off('exit', early);
+          resolve();
+          return;
+        }
+        const pending = proc.#pending.get(message.id!);
+        if (pending === undefined) return;
+        proc.#pending.delete(message.id!);
+        if (message.ok === true) pending.resolve(message.value);
+        else pending.reject(new Error(message.error));
+      });
+    });
+    return proc;
+  }
+
+  /** Sends one command and waits for its answer. Rejects if the child exits first. */
+  request<T>(op: string, args: Record<string, unknown> = {}): Promise<T> {
+    const id = (this.#next += 1);
+    return new Promise<T>((resolve, reject) => {
+      this.#pending.set(id, { resolve: resolve as (value: unknown) => void, reject });
+      this.#child.stdin.write(`${JSON.stringify({ id, op, ...args })}\n`);
+    });
+  }
+
+  /** `SIGKILL`, `SIGSTOP` or `SIGCONT`. */
+  signal(signal: 'SIGKILL' | 'SIGSTOP' | 'SIGCONT'): void {
+    this.#child.kill(signal);
+  }
+
+  /** `kill -9`, and wait for the exit. */
+  async kill(): Promise<void> {
+    this.#child.kill('SIGKILL');
+    await this.exited;
+  }
+
+  /** A clean shutdown: queued records flushed, the journal and its locks closed, exit 0. */
+  async close(): Promise<void> {
+    await this.request('close');
+    await this.exited;
+  }
+
+  /** What the child wrote to stderr. */
+  get stderr(): string {
+    return this.#stderr;
+  }
+}

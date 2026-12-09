@@ -68,13 +68,13 @@ The empty-string role `""` represents "undefined role" — a caller that has no 
 
 | Event | Source | Scope |
 |---|---|---|
-| `call` | a `completed` evidence record with outcome `allow` | the copy that wrote the record (for now; see below) |
-| `denial` | a `denied` evidence record that names a tool (exceptions below) | the copy that wrote the record (for now; see below) |
+| `call` | a `completed` evidence record with outcome `allow` | every copy of the deployment (see below) |
+| `denial` | a `denied` evidence record that names a tool (exceptions below) | every copy of the deployment (see below) |
 | `search`, `miss` | the engine, at `search_tools` | the copy that served the search |
 
 The gate takes the evidence records it commits into the view once the store reports them written (or when a record that missed its durable wait lands after all). Nothing is written for analytics: no extra record, no I/O on a call's path.
 
-**Per copy, for now.** Each copy counts the records it writes itself, so with several copies of a deployment each reports its own calls and denials. The goal (D-19-33) is that a copy also counts the records the other copies write to a shared journal, as it reads them while catching up, so that its calls and denials cover the whole deployment from its own start. That comes with the journal's multi-copy catch-up (plan 19-08); until it lands, calls and denials are per copy, like searches and misses.
+**Across copies.** With several copies of a deployment on one journal, a copy counts the records it writes itself and the records the other copies write, as it reads them while catching up (D-19-33): before each batch it writes, and on every fresh read (the approval queue and the quota checks make them). So its calls and denials cover the whole deployment from the copy's own start, as of its last catch-up; `getAnalytics()` doesn't catch up by itself, so a copy that has served nothing for a while can lag. Records written before a copy started aren't counted, as in 1.1, where a restart started from zero. Searches and misses stay per copy.
 
 An event carries only `tool`, `role` and `ts`. The evidence record's other fields (the caller's pseudonym, the argument hash, facts, arguments, decision, plan and hold IDs) never reach the snapshot.
 

@@ -120,7 +120,10 @@ export async function probeFsync(dir: string, options: FsyncProbeOptions): Promi
   }
   try {
     await ops.close(fd);
-    await ops.unlink(path);
+    // Another copy starting at the same moment probes the same scratch file, and may remove it first (19-08).
+    await ops.unlink(path).catch((err: unknown) => {
+      if ((err as { code?: unknown } | null)?.code !== 'ENOENT') throw err;
+    });
   } catch (err) {
     // The probe's own error, if any, is the one to report.
     failure ??= { err };

@@ -1,6 +1,7 @@
 /**
  * The journal writer of one copy: one ordered queue and one flush in flight
- * (ADR-001 §4.4; ADR-002 §3 steps 1–2; D-19-10; plan 19-07).
+ * (ADR-001 §4.4, §4.7; ADR-002 §3 steps 1–2; D-19-09, D-19-10; plans 19-07,
+ * 19-08).
  *
  * - **Group commit.** Every queued batch waits for the next flush; a flush
  *   takes the queue, writes it as one journal batch and `fsync`s once. The
@@ -20,15 +21,23 @@
  *   next flush), so a crash can leave at most one torn batch, at the end
  *   (ADR-001 §4.5): two batches written before one `fsync` could persist out
  *   of order.
- * - **Each flush:** take the write lock (a plain retry until 19-08 adds the
- *   wait strategy T-M9 picks; {@link LockProvider} is the seam), stamp the
- *   gate's time, refuse batches whose `notAfter` it reached (and the queued
- *   batches that read their writes: the cascade), seal (seqs, both chains;
- *   19-04), append through `FileOps`, `fsync`, release.
- * - **The failed state.** Any write or `fsync` error fails the batch, every
- *   queued batch and every later one, and the copy **keeps the write lock**
- *   (ADR-001 §4.4, QA M3): no copy may append behind bytes whose writer never
- *   confirmed them. Leaving it means a restart with recovery.
+ * - **Each flush** (19-08): take the write lock with the wait strategy
+ *   ({@link WriteLock}; after yielding one handoff window when another copy
+ *   waits, the fairness rule), catch up on other copies' batches
+ *   ({@link JournalWriterOptions.beforeWrite}: the store validates and
+ *   applies them, and fails the queued batches they made stale), take the
+ *   queue, stamp the gate's time (after catch-up observed every header, so
+ *   header times never go down, D-19-18), refuse batches whose `notAfter` it
+ *   reached (and the queued batches that read their writes: the cascade),
+ *   seal (seqs, both chains; 19-04), append through `FileOps`, `fsync`,
+ *   release.
+ * - **The failed state.** Any write or `fsync` error, or a catch-up that
+ *   refuses the journal, fails the batch, every queued batch and every later
+ *   one, and the copy **keeps the write lock** (ADR-001 §4.4, QA M3): no copy
+ *   may append behind bytes whose writer never confirmed them. A failure found
+ *   without the lock (a fresh read) takes the lock and keeps it
+ *   ({@link JournalWriter.failFrom}). Leaving it means a restart with
+ *   recovery.
  *
  * The writer knows records, not state: what a batch means to the state view
  * is the store's ({@link WriterEntry.done}).
@@ -36,7 +45,8 @@
  * @since v2.0 (Phase 19)
  */
 import type { GateClock } from '../state/memory-store.js';
-import { type JournalChain, type PreparedRecord } from './chain.js';
+import type { JournalChain, PreparedRecord } from './chain.js';
+import type { JournalCursor } from './catch-up.js';
 import type { FileOps } from './fileops.js';
 import {
   encodeBatch,
@@ -47,12 +57,11 @@ import {
   type JournalRecord,
 } from './format.js';
 import type { LockProvider } from './locks.js';
+import { inProcessWriteLock, yieldHandoff } from './wait.js';
+import type { WriteLock } from './wait.js';
 
 /** How long `durable: false` records wait for a durable batch before a flush of their own (ADR-002 §3 step 1). @since v2.0 (Phase 19) */
 export const IDLE_FLUSH_MS = 20;
-
-/** The write lock's plain retry interval, until 19-08's wait strategy. @since v2.0 (Phase 19) */
-export const WRITE_LOCK_RETRY_MS = 1;
 
 /**
  * An upper bound on what chaining adds to a record's canonical body: `seq`,
@@ -66,13 +75,15 @@ export const CHAIN_OVERHEAD_BYTES = 512;
 /**
  * What a flush did with a queued batch: its records were written and
  * `fsync`ed (`done`), or it failed (`fail`) with a conflict (its `notAfter`,
- * a batch it read failed, or a writer error before anything was written) or
- * with the journal's failure.
+ * a batch it read failed, another copy's batch made it stale, or a writer
+ * error before anything was written) or with the journal's failure.
+ * `crossCopy` marks a conflict another copy's batch caused (19-08), counted
+ * as `metrics().journal.conflicts.crossCopy`.
  *
  * @since v2.0 (Phase 19)
  */
 export type EntryFailure =
-  | { readonly kind: 'conflict'; readonly conflict: string }
+  | { readonly kind: 'conflict'; readonly conflict: string; readonly crossCopy?: boolean }
   | { readonly kind: 'failed'; readonly error: unknown };
 
 /**
@@ -116,27 +127,57 @@ export interface WriterEntry {
  * @since v2.0 (Phase 19)
  */
 export interface WriterObserver {
-  /** One flush: its lock wait and the time from the first byte written to the `fsync`'s return, in ms. */
+  /** One flush: its lock wait (the fairness yield included) and its hold (from taking the lock to releasing it), in ms. */
   flushed(lockWaitMs: number, flushMs: number): void;
+  /** The same flush's moments on the writer's clock: ready to wait, the lock taken, the lock released (tests, MC-5). */
+  stamped?(waitStart: number, acquired: number, released: number): void;
 }
 
 /** @since v2.0 (Phase 19) */
 export interface JournalWriterOptions {
-  readonly fd: number;
   readonly fileOps: FileOps;
-  readonly locks: LockProvider;
-  readonly chain: JournalChain;
+  /** The journal file as this copy follows it (19-08), shared with catch-up. */
+  readonly cursor?: JournalCursor;
+  /** 19-07's form, without a cursor: the descriptor, where the next batch goes, and the chain before it. */
+  readonly fd?: number;
+  readonly offset?: number;
+  readonly chain?: JournalChain;
+  /** The write lock, with the wait strategy (19-08). */
+  readonly lock?: WriteLock;
+  /** 19-07's form: the try-locks, polled in process ({@link inProcessWriteLock}). */
+  readonly locks?: LockProvider;
   /** This copy's writer number, in every batch header. */
   readonly writer: number;
-  /** Where the next batch goes: the journal's length. */
-  readonly offset: number;
   /** The gate's time, stamped in every header (D-19-18). */
   readonly clock: GateClock;
   readonly idleFlushMs?: number;
-  readonly lockRetryMs?: number;
   /** A millisecond clock for the measurements; default `performance.now`. */
   readonly timer?: () => number;
   readonly observer?: WriterObserver;
+  /**
+   * Under the write lock, before each flush takes the queue (19-08: catch-up).
+   * Resolves with records to write first in the batch (a repaired tail's
+   * `gap`). Throwing enters the failed state, keeping the lock.
+   */
+  readonly beforeWrite?: () => Promise<readonly PreparedRecord[]>;
+  /** The records {@link beforeWrite} asked for were written. */
+  readonly onPrepended?: (records: readonly JournalRecord[], at: WrittenAt) => void;
+  /**
+   * Whether another copy is active (19-08: catch-up applied one of its
+   * batches lately). With {@link WriteLock.contended}, it makes a copy that
+   * wants the lock again right after releasing it yield one handoff window:
+   * a busy copy's own tries rarely meet a busy lock, so they alone can't tell
+   * it that an idle copy waits.
+   */
+  readonly othersActive?: () => boolean;
+  /**
+   * Before each flush asks for the lock (19-08): a fresh catch-up, without
+   * the lock, of what other copies wrote meanwhile, so the catch-up under the
+   * lock reads only the batches written since. Validating a busy copy's
+   * backlog inside the lock made every copy's hold, and so every wait, long.
+   * Never rejects.
+   */
+  readonly beforeLock?: () => Promise<void>;
 }
 
 /** Whether two key sets share a key; the shared key, or undefined. */
@@ -173,7 +214,8 @@ export function decisionsFirst<T extends Pick<WriterEntry, 'decides' | 'keys'>>(
   return out;
 }
 
-const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+/** Why the queue was given up when {@link JournalWriter.drain}'s bound passed. */
+const DRAIN_BOUND_ERROR = 'MCPack: the journal closed before these records were written: the write lock stayed busy.';
 
 /**
  * The writer of one copy (module comment).
@@ -183,38 +225,53 @@ const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 export class JournalWriter {
   readonly #o: JournalWriterOptions;
   readonly #idleMs: number;
-  readonly #retryMs: number;
   readonly #timer: () => number;
-  #chain: JournalChain;
-  #offset: number;
+  readonly #cursor: JournalCursor;
+  readonly #lock: WriteLock;
+  readonly #abort = new AbortController();
   #queue: WriterEntry[] = [];
   #flushing: Promise<void> | null = null;
   #idle: ReturnType<typeof setTimeout> | undefined;
   #failure: { readonly error: unknown } | null = null;
   #stopped = false;
+  #halted = false;
+  #writing = false;
+  #releasedAt: number | undefined;
+  /** A flush holds the write lock it took (not startup's, which the store took): released right after `fsync`. */
+  #flushHolds = false;
+  #acquiredAt = 0;
+  #lockWait = 0;
 
   constructor(options: JournalWriterOptions) {
     this.#o = options;
-    this.#chain = options.chain;
-    this.#offset = options.offset;
+    this.#cursor = options.cursor ?? { fd: options.fd!, identity: { dev: -1, ino: -1 }, offset: options.offset!, chain: options.chain! };
+    this.#lock = options.lock ?? inProcessWriteLock(options.locks!);
     this.#idleMs = options.idleFlushMs ?? IDLE_FLUSH_MS;
-    this.#retryMs = options.lockRetryMs ?? WRITE_LOCK_RETRY_MS;
     this.#timer = options.timer ?? (() => performance.now());
   }
 
-  /** The chain after the last batch written. */
+  /** The chain after the last batch written or caught up on. */
   get chain(): JournalChain {
-    return this.#chain;
+    return this.#cursor.chain;
   }
 
-  /** The journal's length: where the next batch goes. */
+  /** The journal's length as this copy knows it: where the next batch goes. */
   get offset(): number {
-    return this.#offset;
+    return this.#cursor.offset;
   }
 
   /** The error that put the copy in the failed state, or null. */
   get failure(): { readonly error: unknown } | null {
     return this.#failure;
+  }
+
+  /**
+   * Whether a flush is past its catch-up and holds the write lock: no other
+   * copy can append now, and this copy's own batch may be in flight, so a
+   * fresh read has nothing to read (19-08).
+   */
+  get writing(): boolean {
+    return this.#writing;
   }
 
   /** Queue a batch. In the failed state it fails at once. */
@@ -248,29 +305,83 @@ export class JournalWriter {
   }
 
   /**
+   * A cross-copy conflict (D-19-09; 19-08): each queued batch in `stale`
+   * failed its `expect` on the key named, against another copy's batch. It
+   * fails, and so does every later queued batch of this copy that touches a
+   * key a failed batch touched, each as `version:<key>` marked `crossCopy`:
+   * their callers read again and retry (stages 6–9 for a reservation).
+   */
+  crossCopy(stale: ReadonlyMap<WriterEntry, string>): void {
+    const gone = new Set<string>();
+    const kept: WriterEntry[] = [];
+    for (const entry of this.#queue) {
+      const shared = stale.get(entry) ?? (gone.size === 0 ? undefined : sharedKey(entry.keys, gone));
+      if (shared === undefined) {
+        kept.push(entry);
+        continue;
+      }
+      for (const key of entry.keys) gone.add(key);
+      entry.fail({ kind: 'conflict', conflict: `version:${shared}`, crossCopy: true });
+    }
+    this.#queue = kept;
+  }
+
+  /**
+   * The failed state from outside a flush (19-08: catch-up refused the
+   * journal in a fresh read). Every queued batch fails now, and the copy
+   * takes the write lock and keeps it, as a copy whose write failed does, so
+   * the deployment fails closed until a restart.
+   */
+  failFrom(error: unknown): void {
+    if (this.#failure !== null) return;
+    this.#enterFailed(error, []);
+    // A flush waiting for the lock keeps it once it has it; otherwise take it here.
+    if (this.#flushing === null && !this.#halted) void this.#lock.acquire({ signal: this.#abort.signal }).catch(() => undefined);
+  }
+
+  /**
    * Write `entries` now as one batch, with the write lock already held by the
    * caller (startup, under the lock recovery took). Resolves once they are
    * written and `fsync`ed or failed.
    */
   async writeLocked(entries: readonly WriterEntry[]): Promise<void> {
-    await this.#write(entries);
+    await this.#write(entries, []);
   }
 
   /**
    * Flush everything queued, `durable: false` batches included, and stop:
-   * later batches fail. Resolves once the last flush is done.
+   * later batches fail. Resolves once the last flush is done. With
+   * `timeoutMs`, a write lock that stays busy (another process holds it, or
+   * is stopped) is waited for no longer: what is still queued then fails,
+   * never written (19-07 carry: close never waits forever).
    */
-  async drain(): Promise<void> {
+  async drain(options: { readonly timeoutMs?: number } = {}): Promise<void> {
     clearTimeout(this.#idle);
     this.#idle = undefined;
-    while (this.#flushing !== null || (this.#queue.length > 0 && this.#failure === null)) {
-      await (this.#flushing ?? this.#flush(true));
+    const bound = options.timeoutMs === undefined ? undefined : setTimeout(() => this.#halt(), options.timeoutMs);
+    try {
+      while (!this.#halted && (this.#flushing !== null || (this.#queue.length > 0 && this.#failure === null))) {
+        await (this.#flushing ?? this.#flush(true));
+      }
+      await this.#flushing;
+    } finally {
+      clearTimeout(bound);
     }
     this.#stopped = true;
+    this.#halt();
+    const left = this.#queue;
+    this.#queue = [];
+    for (const entry of left) entry.fail({ kind: 'failed', error: new Error(DRAIN_BOUND_ERROR) });
+  }
+
+  /** Stop waiting for the lock: the acquisition in flight, if any, resolves `false`. */
+  #halt(): void {
+    this.#halted = true;
+    this.#abort.abort();
   }
 
   #schedule(): void {
-    if (this.#flushing !== null || this.#failure !== null || this.#queue.length === 0) return;
+    if (this.#flushing !== null || this.#failure !== null || this.#halted || this.#queue.length === 0) return;
     if (this.#queue.some((entry) => entry.durable)) {
       clearTimeout(this.#idle);
       this.#idle = undefined;
@@ -280,7 +391,7 @@ export class JournalWriter {
     if (this.#idle === undefined) {
       this.#idle = setTimeout(() => {
         this.#idle = undefined;
-        if (this.#flushing === null && this.#queue.length > 0 && this.#failure === null) void this.#flush(true);
+        if (this.#flushing === null && this.#queue.length > 0 && this.#failure === null && !this.#halted) void this.#flush(true);
       }, this.#idleMs);
       this.#idle.unref();
     }
@@ -290,20 +401,52 @@ export class JournalWriter {
   #flush(all: boolean): Promise<void> {
     const run = async (): Promise<void> => {
       let first = true;
-      while (this.#failure === null && this.#queue.length > 0 && (first || all || this.#queue.some((entry) => entry.durable))) {
+      while (
+        this.#failure === null &&
+        !this.#halted &&
+        this.#queue.length > 0 &&
+        (first || all || this.#queue.some((entry) => entry.durable))
+      ) {
         first = false;
+        await this.#o.beforeLock?.();
         const waitStart = this.#timer();
-        await this.#lock();
-        const lockWait = this.#timer() - waitStart;
-        const flushStart = this.#timer();
-        try {
-          // Taken under the lock, so batches queued while it waited ride this flush.
-          await this.#write(this.#take());
-        } finally {
-          // The failed state keeps the lock (ADR-001 §4.4, QA M3).
-          if (this.#failure === null) this.#o.locks.release('write');
+        // Fairness (19-08): right after releasing, a copy that another copy may be waiting for lets it go first.
+        const window = this.#lock.handoffWindowMs;
+        const waiterLikely = this.#lock.contended || this.#o.othersActive?.() === true;
+        if (waiterLikely && this.#releasedAt !== undefined && waitStart - this.#releasedAt < window) {
+          await yieldHandoff(window, this.#timer);
         }
-        if (this.#failure === null) this.#o.observer?.flushed(lockWait, this.#timer() - flushStart);
+        let acquired: boolean;
+        try {
+          acquired = await this.#lock.acquire({ signal: this.#abort.signal });
+        } catch (error: unknown) {
+          // The lock can't be used (its worker failed): nothing can be written, so the failed state.
+          this.#enterFailed(error, []);
+          return;
+        }
+        if (!acquired) return;
+        // Failed while waiting (a fresh read refused the journal): keep the lock (ADR-001 §4.4).
+        if (this.#failure !== null) return;
+        this.#acquiredAt = this.#timer();
+        this.#lockWait = this.#acquiredAt - waitStart;
+        this.#flushHolds = true;
+        try {
+          let prepend: readonly PreparedRecord[];
+          try {
+            prepend = (await this.#o.beforeWrite?.()) ?? [];
+          } catch (error: unknown) {
+            this.#enterFailed(error, []);
+            return;
+          }
+          this.#writing = true;
+          // Taken under the lock and after catch-up, so batches queued while it waited ride this flush.
+          await this.#write(this.#take(), prepend);
+        } finally {
+          this.#writing = false;
+          // Written batches released the lock already (#releaseFlushLock); the failed state keeps it (ADR-001 §4.4, QA M3).
+          if (this.#failure === null) this.#releaseFlushLock();
+          this.#flushHolds = false;
+        }
       }
     };
     const flushing = run().finally(() => {
@@ -315,14 +458,21 @@ export class JournalWriter {
   }
 
   /**
-   * The write lock, retried until free. With one copy (19-07) only this
-   * copy's own flushes take it; 19-08's wait strategy replaces the retry.
+   * Releases the lock a flush took, once: right after `fsync`, before the
+   * batch's callers resume (19-01's order: release, then resolve), so the work
+   * their continuations do never lengthens the hold another copy waits out.
    */
-  async #lock(): Promise<void> {
-    while (!this.#o.locks.tryExclusive('write')) await delay(this.#retryMs);
+  #releaseFlushLock(): void {
+    if (!this.#flushHolds) return;
+    this.#flushHolds = false;
+    this.#writing = false;
+    this.#lock.release();
+    this.#releasedAt = this.#timer();
+    this.#o.observer?.flushed(this.#lockWait, this.#releasedAt - this.#acquiredAt);
+    this.#o.observer?.stamped?.(this.#acquiredAt - this.#lockWait, this.#acquiredAt, this.#releasedAt);
   }
 
-  /** The next flush's batches: decisions first, as many as fit one journal batch; at least one. */
+  /** The next flush's batches: decisions first, as many as fit one journal batch; at least one when any is queued. */
   #take(): WriterEntry[] {
     const ordered = decisionsFirst(this.#queue);
     let records = 0;
@@ -338,8 +488,8 @@ export class JournalWriter {
     return ordered.slice(0, n);
   }
 
-  /** Under the write lock: stamp, refuse what expired, seal, append, `fsync`. */
-  async #write(take: readonly WriterEntry[]): Promise<void> {
+  /** Under the write lock: stamp, refuse what expired, seal, append, `fsync`. `prepend` goes first (a repaired tail's gap). */
+  async #write(take: readonly WriterEntry[], prepend: readonly PreparedRecord[]): Promise<void> {
     const time = this.#o.clock.now();
     const live: WriterEntry[] = [];
     const gone = new Set<string>();
@@ -358,17 +508,22 @@ export class JournalWriter {
       live.push(entry);
     }
     if (gone.size > 0) this.cascade(gone);
-    if (live.length === 0) return;
+    if (live.length === 0 && prepend.length === 0) return;
 
-    let built = this.#build(live, time);
+    let built = this.#build(prepend, live, time);
     if (built === undefined) {
+      if (prepend.length > 0 && this.#build(prepend, [], time) === undefined) {
+        // The journal's own records refused: a bug, and nothing can be written after them.
+        this.#enterFailed(new Error("MCPack: internal: the journal refused its own records (a repaired tail's gap)."), live);
+        return;
+      }
       // A record the journal would refuse got past the store's checks. Find the batches it refuses, one at a
       // time; they fail (nothing of theirs is written), and so do the batches that read them.
       const kept: WriterEntry[] = [];
       const refused = new Set<string>();
       for (const entry of live) {
         const shared = refused.size === 0 ? undefined : sharedKey(entry.keys, refused);
-        if (shared === undefined && this.#build([...kept, entry], time) !== undefined) {
+        if (shared === undefined && this.#build(prepend, [...kept, entry], time) !== undefined) {
           kept.push(entry);
           continue;
         }
@@ -377,22 +532,25 @@ export class JournalWriter {
       }
       this.cascade(refused);
       live.splice(0, live.length, ...kept);
-      if (live.length === 0) return;
-      built = this.#build(live, time)!;
+      if (live.length === 0 && prepend.length === 0) return;
+      built = this.#build(prepend, live, time)!;
     }
     const { records, next, bytes } = built;
 
+    const cursor = this.#cursor;
     try {
-      await this.#o.fileOps.appendAt(this.#o.fd, bytes, this.#offset);
-      await this.#o.fileOps.fsync(this.#o.fd);
+      await this.#o.fileOps.appendAt(cursor.fd, bytes, cursor.offset);
+      await this.#o.fileOps.fsync(cursor.fd);
     } catch (error: unknown) {
       this.#enterFailed(error, live);
       return;
     }
-    const batchOffset = this.#offset;
-    this.#chain = next;
-    this.#offset += bytes.length;
-    let index = 0;
+    const batchOffset = cursor.offset;
+    cursor.chain = next;
+    cursor.offset += bytes.length;
+    this.#releaseFlushLock();
+    if (prepend.length > 0) this.#o.onPrepended?.(records.slice(0, prepend.length), { batchOffset, firstIndex: 0, time });
+    let index = prepend.length;
     for (const entry of live) {
       const n = entry.records.length;
       entry.done(records.slice(index, index + n), { batchOffset, firstIndex: index, time });
@@ -400,18 +558,17 @@ export class JournalWriter {
     }
   }
 
-  /** The batch `entries` make at `time`: sealed and encoded, or undefined when the journal would refuse it. */
+  /** The batch `prepend` and `entries` make at `time`: sealed and encoded, or undefined when the journal would refuse it. */
   #build(
+    prepend: readonly PreparedRecord[],
     entries: readonly WriterEntry[],
     time: number,
   ): { readonly records: readonly JournalRecord[]; readonly next: JournalChain; readonly bytes: Uint8Array } | undefined {
+    const chain = this.#cursor.chain;
     try {
-      const sealed = this.#chain.seal(
-        entries.flatMap((entry) => entry.records),
-        { time, writer: this.#o.writer },
-      );
+      const sealed = chain.seal([...prepend, ...entries.flatMap((entry) => entry.records)], { time, writer: this.#o.writer });
       const frames = sealed.records.map((record) => encodeRecord(record));
-      const bytes = encodeBatch({ writer: this.#o.writer, firstSeq: this.#chain.headSeq + 1, time, frames });
+      const bytes = encodeBatch({ writer: this.#o.writer, firstSeq: chain.headSeq + 1, time, frames });
       return { records: sealed.records, next: sealed.next, bytes };
     } catch {
       return undefined;

@@ -1,0 +1,1280 @@
+/**
+ * Several copies of one deployment in one process (plan 19-08 Task 1): two or
+ * more file stores on one journal directory, with shared `FileOps` and an
+ * in-process lock table standing in for the OS locks (D-19-35). MC-1 … MC-4,
+ * the failed-state rules of catch-up (T-J1, T-J3 in process), generations,
+ * fresh reads, the bounded close, the fairness yield, the Electron self-check
+ * environment, the trusted read path, and two served copies (analytics across
+ * copies, the generation drain).
+ */
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { createBuildBackend } from '../src/backend.js';
+import type { BuildToolDefinition } from '../src/backend.js';
+import { prepareRecord } from '../src/journal/chain.js';
+import { prepareJournalDir } from '../src/journal/dir.js';
+import { probeFsync } from '../src/journal/fsync-probe.js';
+import { catchUpFailedLine, createFileStateStore, JOURNAL_FILE, OTHERS_ACTIVE_MS } from '../src/journal/file-store.js';
+import type { FileStateStore, FileStoreOptions, WriterIdentity } from '../src/journal/file-store.js';
+import { createFileOps, JournalFailedError } from '../src/journal/fileops.js';
+import type { FileOps } from '../src/journal/fileops.js';
+import { decodeRecord, encodeBatch, encodeRecord } from '../src/journal/format.js';
+import type { JournalRecord } from '../src/journal/format.js';
+import { openJournalLocks, probeChildEnv, probeExclusiveInChild } from '../src/journal/locks.js';
+import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
+import { inspectJournal, recover } from '../src/journal/recover.js';
+import { createWriteLock, inProcessWriteLock, waitForLock, yieldHandoff } from '../src/journal/wait.js';
+import type { WriteLock } from '../src/journal/wait.js';
+import { JournalWriter } from '../src/journal/writer.js';
+import type { WriterEntry } from '../src/journal/writer.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { assemble, drainingLine, journalSlotStore, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
+import type { Assembled, JournalIo, JournalSlot } from '../src/serve.js';
+import { createGateClock } from '../src/state/memory-store.js';
+import type { HashSetting } from '../src/state/store.js';
+import type { DeploymentKeysConfig } from '../src/keys/provider.js';
+import type { MCPackConfig } from '../src/types.js';
+import { EVIDENCE_UNAVAILABLE, EvidenceBuffer } from '../src/evidence/buffer.js';
+import { EVIDENCE_PREFIX, evidenceKey, outboxKey, withRecords } from '../src/state/records.js';
+import { faultFs } from './support/fault-fs.js';
+import { sampleEvent, sampleEvidence } from './support/store-contract.js';
+import { switchCheckpoint, writerRecord } from './support/journal-builder.js';
+
+// ─── Fixtures ────────────────────────────────────────────────────────────────
+
+const SETTING: HashSetting = Object.freeze({ alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'k1' });
+const POLICY = `sha384:${'b'.repeat(96)}` as const;
+const OK = { ok: true };
+
+/** One fingerprint per generation: copies of one generation share it. */
+function identityOf(generation: number): WriterIdentity {
+  return { generation, fingerprint: `sha384:${generation.toString(16).padStart(2, '0').repeat(48)}`, manifest: `sha384:${'e'.repeat(96)}`, mode: 'enforce' };
+}
+
+const dirs: string[] = [];
+const cleanups: (() => Promise<void> | void)[] = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+afterAll(async () => {
+  for (const dir of dirs) await rm(dir, { recursive: true, force: true });
+});
+
+async function tempRoot(prefix: string): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  dirs.push(root);
+  return root;
+}
+
+async function journalDir(): Promise<string> {
+  return prepareJournalDir(join(await tempRoot('mcpack-cu-'), 'journal-dir'), { fileOps: createFileOps() });
+}
+
+const ticks = async (n = 5): Promise<void> => {
+  for (let i = 0; i < n; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+};
+
+/** A lock provider of the in-process lock table; `paused` makes its write lock look held by another process. */
+interface TableLocks extends LockProvider {
+  paused: boolean;
+}
+
+/** OS locks between in-process copies: an exclusive lock excludes every other holder, a shared one only an exclusive one. */
+function lockTable(): { provider(): TableLocks } {
+  const holders = new Map<LockName, Map<TableLocks, LockMode>>();
+  const on = (name: LockName): Map<TableLocks, LockMode> => {
+    let map = holders.get(name);
+    if (map === undefined) holders.set(name, (map = new Map()));
+    return map;
+  };
+  return {
+    provider() {
+      const p: TableLocks = {
+        paused: false,
+        tryExclusive(name) {
+          const map = on(name);
+          if (map.has(p)) throw new Error(`already held: ${name}`);
+          if ((name === 'write' && p.paused) || map.size > 0) return false;
+          map.set(p, 'exclusive');
+          return true;
+        },
+        tryShared(name) {
+          const map = on(name);
+          if (map.has(p)) throw new Error(`already held: ${name}`);
+          if ([...map.values()].includes('exclusive')) return false;
+          map.set(p, 'shared');
+          return true;
+        },
+        release(name) {
+          on(name).delete(p);
+        },
+        held: (name) => on(name).get(p) ?? null,
+        close() {
+          for (const map of holders.values()) map.delete(p);
+        },
+      };
+      return p;
+    },
+  };
+}
+
+interface Copy {
+  readonly store: FileStateStore;
+  readonly locks: TableLocks;
+  /** Each batch catch-up handed to `onCaughtUp`. */
+  readonly caught: JournalRecord[][];
+  readonly superseded: number[];
+  readonly logs: string[];
+  gaps: number;
+}
+
+interface Copies {
+  readonly dir: string;
+  readonly path: string;
+  readonly fileOps: FileOps;
+  readonly table: ReturnType<typeof lockTable>;
+  open(generation?: number, extra?: Partial<FileStoreOptions>): Promise<Copy>;
+}
+
+/** A journal directory shared by in-process copies (one `FileOps`, one lock table). */
+async function shared(): Promise<Copies> {
+  const dir = await journalDir();
+  const fileOps = createFileOps();
+  const table = lockTable();
+  return {
+    dir,
+    path: join(dir, JOURNAL_FILE),
+    fileOps,
+    table,
+    async open(generation = 1, extra = {}) {
+      const locks = table.provider();
+      const copy: Copy = { store: undefined as unknown as FileStateStore, locks, caught: [], superseded: [], logs: [], gaps: 0 };
+      const store = createFileStateStore({
+        dir,
+        fileOps,
+        locks,
+        setting: SETTING,
+        identity: identityOf(generation),
+        policyHash: POLICY,
+        onCaughtUp: (records) => void copy.caught.push([...records]),
+        onSuperseded: (g) => void copy.superseded.push(g),
+        onGap: () => void (copy.gaps += 1),
+        log: (line) => void copy.logs.push(line),
+        ...extra,
+      });
+      cleanups.push(() => store.close());
+      await store.open();
+      (copy as { store: FileStateStore }).store = store;
+      return copy;
+    },
+  };
+}
+
+async function pair(): Promise<Copies & { a: Copy; b: Copy }> {
+  const s = await shared();
+  const a = await s.open();
+  const b = await s.open();
+  return { ...s, a, b };
+}
+
+/** Every record on disk, fully decoded and verified. */
+async function recordsOn(path: string): Promise<JournalRecord[]> {
+  const out: JournalRecord[] = [];
+  const report = await inspectJournal(path, createFileOps(), { onBatch: (batch) => void out.push(...batch.records) });
+  expect(report.damage).toBeNull();
+  expect(report.tornTail).toBeNull();
+  return out;
+}
+
+const stateKeys = (records: readonly JournalRecord[]): string[] => records.flatMap((r) => (r.kind === 'state' ? [r.key] : []));
+
+/** A batch appended outside any store: `frames` under `writer`, at the journal's next seq. */
+async function appendForged(path: string, writer: number, frames: (seq: number) => Uint8Array[]): Promise<void> {
+  const report = await inspectJournal(path, createFileOps());
+  const seq = report.headSeq + 1;
+  appendFileSync(path, encodeBatch({ writer, firstSeq: seq, time: Date.now(), frames: frames(seq) }));
+}
+
+/** A correctly chained batch written by another process under `writer`'s number (T-J3's forger). */
+async function writeChained(copies: Copies, writer: number, records: Parameters<typeof prepareRecord>[0][]): Promise<void> {
+  const recovered = await recover(copies.path, createFileOps());
+  const fileOps = createFileOps();
+  const fd = await fileOps.open(copies.path, 'r+');
+  const locks = copies.table.provider();
+  expect(locks.tryExclusive('write')).toBe(true);
+  const forger = new JournalWriter({ fd, fileOps, locks, chain: recovered.chain, writer, offset: recovered.bytes, clock: createGateClock() });
+  let outcome = 'pending';
+  const entry: WriterEntry = {
+    records: records.map((r) => prepareRecord(r, 'sha384')),
+    keys: new Set(),
+    durable: true,
+    decides: false,
+    notAfter: undefined,
+    bytes: 0,
+    done: () => void (outcome = 'done'),
+    fail: (failure) => void (outcome = failure.kind === 'conflict' ? failure.conflict : 'failed'),
+  };
+  await forger.writeLocked([entry]);
+  locks.release('write');
+  await fileOps.close(fd);
+  expect(outcome).toBe('done');
+}
+
+/** A child process holding `file` exclusively until `release()`. */
+async function holdInChild(file: string): Promise<{ release: () => Promise<void> }> {
+  const source = `
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(process.argv[1]);
+db.exec('PRAGMA busy_timeout = 0');
+db.exec('BEGIN EXCLUSIVE');
+process.stdout.write('held\\n');
+process.stdin.resume();
+process.stdin.on('end', () => { db.exec('ROLLBACK'); db.close(); process.exit(0); });
+`;
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', source, file], { stdio: ['pipe', 'pipe', 'inherit'] });
+  cleanups.push(() => void child.kill('SIGKILL'));
+  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.once('data', () => resolve());
+    child.once('exit', () => reject(new Error('the holder exited')));
+  });
+  return {
+    release: async () => {
+      child.stdin.end();
+      await exited;
+    },
+  };
+}
+
+// ─── MC-1 … MC-4 ──────────────────────────────────────────────────────────────
+
+describe('catch-up between copies (MC-1 … MC-4)', () => {
+  it("MC-1: catch-up applies another writer's batches before checking expect, and a stale read only conflicts", async () => {
+    const { a, b, path } = await pair();
+    expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
+    // A read that misses catches up first: a stale miss would refuse what another copy just made.
+    const first = await b.store.get<number>('k');
+    expect(first?.value).toBe(1);
+    expect(await a.store.commit({ expect: { k: first!.version }, put: { k: 2 } })).toEqual(OK);
+    // A read that finds the key may be one catch-up behind (ADR-001 §4.7 item 2).
+    const old = await b.store.get<number>('k');
+    expect(old).toEqual(first);
+    // B's stale view passes at queue time; its flush catches up first, so the expect fails, and only that.
+    const stale = b.store.commitQueued({ expect: { k: old!.version }, put: { k: 100 } });
+    expect(await stale.queued).toEqual(OK);
+    expect(await stale.durable).toEqual({ ok: false, conflict: 'version:k' });
+    expect(b.store.journalMetrics().conflicts.crossCopy).toBe(1);
+    expect(b.store.journalMetrics().conflicts.version).toBe(0);
+    // That flush caught B up: a retry against what it now sees lands.
+    const seen = await b.store.get<number>('k');
+    expect(seen?.value).toBe(2);
+    expect(await b.store.commit({ expect: { k: seen!.version }, put: { k: 3 } })).toEqual(OK);
+    // A sees B's write once it catches up; no update was lost, and the journal verifies.
+    expect((await a.store.get<number>('k', { fresh: true }))?.value).toBe(3);
+    const records = await recordsOn(path);
+    expect(stateKeys(records)).toEqual(['k', 'k', 'k']);
+    expect(records.filter((r) => r.kind === 'state').map((r) => (r as { value: unknown }).value)).toEqual([1, 2, 3]);
+    // Versions are seqs, so they agree across copies (D-19-17).
+    expect((await a.store.get('k'))?.version).toBe((await b.store.get('k'))?.version);
+  });
+
+  it('MC-2: the cascade fails the stale batch and exactly the later queued batches that share its keys; they retry', async () => {
+    const { a, b } = await pair();
+    expect(await a.store.commit({ put: { k1: 'a0', k2: 'a0', k3: 'a0' } })).toEqual(OK);
+    await b.store.catchUp();
+    const v1 = (await b.store.get('k1'))!.version;
+    const v3 = (await b.store.get('k3'))!.version;
+    // B's flushes wait (another process holds the write lock) while B queues.
+    b.locks.paused = true;
+    const q0 = b.store.commitQueued({ put: { k2: 'b-early' } }); // before the stale batch: never failed
+    const q1 = b.store.commitQueued({ expect: { k1: v1 }, put: { k1: 'b1' } }); // stale once A writes k1
+    const q2 = b.store.commitQueued({ expect: { k1: (await b.store.get('k1'))!.version }, put: { k1: 'b2', k2: 'b2' } }); // read q1
+    const q3 = b.store.commitQueued({ expect: { k3: v3 }, put: { k3: 'b3' } }); // independent
+    const q4 = b.store.commitQueued({ expect: { k2: (await b.store.get('k2'))!.version }, put: { k2: 'b4' } }); // read q2
+    await ticks();
+    expect(await a.store.commit({ expect: { k1: v1 }, put: { k1: 'a1' } })).toEqual(OK);
+    b.locks.paused = false;
+    expect(await Promise.all([q0.durable, q1.durable, q2.durable, q3.durable, q4.durable])).toEqual([
+      expect.objectContaining({ ok: true }),
+      { ok: false, conflict: 'version:k1' },
+      { ok: false, conflict: 'version:k1' },
+      expect.objectContaining({ ok: true }),
+      { ok: false, conflict: 'version:k2' },
+    ]);
+    expect(b.store.journalMetrics().conflicts.crossCopy).toBe(3);
+    // The callers read again (B caught up under the lock) and retry.
+    const k1 = await b.store.get<string>('k1');
+    expect(k1?.value).toBe('a1');
+    expect(await b.store.commit({ expect: { k1: k1!.version }, put: { k1: 'b1' } })).toEqual(OK);
+    const k2 = await b.store.get<string>('k2');
+    expect(k2?.value).toBe('b-early');
+    expect(await b.store.commit({ expect: { k2: k2!.version }, put: { k2: 'b4' } })).toEqual(OK);
+    expect((await a.store.get<string>('k1', { fresh: true }))?.value).toBe('b1');
+    expect((await a.store.get<string>('k3'))?.value).toBe('b3');
+  });
+
+  it('MC-3: a fresh read sees a batch another copy just wrote, and never repairs a torn tail', async () => {
+    const { a, b, dir, path } = await pair();
+    expect(await a.store.commit({ put: { x: 1 } })).toEqual(OK);
+    expect((await b.store.get<number>('x'))?.value).toBe(1);
+    expect(await a.store.commit({ put: { x: 2 } })).toEqual(OK);
+    // A plain read that finds the key may be behind; a fresh one isn't.
+    expect((await b.store.get<number>('x'))?.value).toBe(1);
+    expect((await b.store.get<number>('x', { fresh: true }))?.value).toBe(2);
+    expect(await a.store.commit({ put: { 'p/1': 'one', 'p/2': 'two' } })).toEqual(OK);
+    const scanned: string[] = [];
+    for await (const [key] of b.store.scan('p/', { fresh: true })) scanned.push(key);
+    expect(scanned).toEqual(['p/1', 'p/2']);
+    // Only A's batches reach B's onCaughtUp, never B's own.
+    expect(b.caught.flat().every((r) => r.kind !== 'writer' || (r as { writer: number }).writer !== b.store.writerNumber)).toBe(true);
+
+    // A writer killed mid-batch leaves part of a batch at the end.
+    const head = (await inspectJournal(path, createFileOps())).headSeq;
+    const whole = encodeBatch({ writer: 9, firstSeq: head + 1, time: Date.now(), frames: [Buffer.from('{"v":0}')] });
+    const torn = whole.subarray(0, whole.length - 3);
+    appendFileSync(path, torn);
+    const size = statSync(path).size;
+    expect((await b.store.get<number>('x', { fresh: true }))?.value).toBe(2);
+    expect(statSync(path).size).toBe(size);
+    const quarantine = (): string[] => (existsSync(join(dir, 'quarantine')) ? readdirSync(join(dir, 'quarantine')) : []);
+    expect(quarantine()).toEqual([]);
+    expect(b.store.journalMetrics().state).toBe('ok');
+
+    // The next writer, under the lock, repairs it: quarantined, cut, and its gap written first.
+    expect(await b.store.commit({ put: { y: 2 } })).toEqual(OK);
+    expect(quarantine()).toEqual([expect.stringMatching(new RegExp(`^torn-${head + 1}-\\d+\\.bin$`))]);
+    expect(b.gaps).toBe(1);
+    const records = await recordsOn(path);
+    const gapAt = records.findIndex((r) => r.kind === 'evidence' && r.record.phase === 'gap');
+    expect(gapAt).toBeGreaterThan(0);
+    expect(records[gapAt + 1]).toMatchObject({ kind: 'state', key: 'y' });
+    expect((await a.store.get<number>('y', { fresh: true }))?.value).toBe(2);
+  });
+
+  it('MC-4: a replaced journal file (new inode) is detected and reloaded before the next write', async () => {
+    const { a, b, path } = await pair();
+    expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
+    const before = statSync(path).ino;
+    // Compaction's rename in miniature (19-15 writes the real snapshot): the same bytes under a new inode.
+    copyFileSync(path, `${path}.new`);
+    renameSync(`${path}.new`, path);
+    expect(statSync(path).ino).not.toBe(before);
+    // B's next write reopens the new file and rebuilds its view from it, then appends there.
+    expect(await b.store.commit({ put: { m: 2 } })).toEqual(OK);
+    expect((await b.store.get<number>('k'))?.value).toBe(1);
+    expect(stateKeys(await recordsOn(path))).toEqual(['k', 'm']);
+    // A still holds the replaced file's descriptor; a fresh read notices and reloads too.
+    expect((await a.store.get<number>('m', { fresh: true }))?.value).toBe(2);
+    expect(await a.store.commit({ put: { n: 3 } })).toEqual(OK);
+    expect(stateKeys(await recordsOn(path))).toEqual(['k', 'm', 'n']);
+    expect(a.store.journalMetrics().state).toBe('ok');
+    // A queued batch is checked again against the rebuilt view.
+    a.locks.paused = true;
+    const queued = a.store.commitQueued({ expect: { n: (await a.store.get('n'))!.version }, put: { n: 4 } });
+    copyFileSync(path, `${path}.new`);
+    renameSync(`${path}.new`, path);
+    a.locks.paused = false;
+    expect(await queued.durable).toEqual(expect.objectContaining({ ok: true }));
+  });
+});
+
+describe('a replaced file never trips the failed state', () => {
+  it("compaction's rename (a new inode holding this copy's own batches) is reloaded, under the lock and in a fresh read, without a failed state, a log line or a record counted twice", async () => {
+    const { a, b, path } = await pair();
+    // Both copies have batches of their own in the file.
+    expect(await a.store.commit({ put: { a1: 1 } })).toEqual(OK);
+    expect(await b.store.commit({ put: { b1: 1 } })).toEqual(OK);
+    for (let round = 0; round < 3; round += 1) {
+      copyFileSync(path, `${path}.new`);
+      renameSync(`${path}.new`, path);
+      // B, with a batch queued against its own earlier write, meets the new file under the lock; A in a fresh read.
+      b.locks.paused = true;
+      const queued = b.store.commitQueued({ expect: { b1: (await b.store.get('b1'))!.version }, put: { b1: round + 2 } });
+      expect((await a.store.get<number>('b1', { fresh: true }))?.value).toBe(round + 1);
+      b.locks.paused = false;
+      expect(await queued.durable).toEqual(expect.objectContaining({ ok: true }));
+      expect(await a.store.commit({ put: { [`a${round + 2}`]: 1 } })).toEqual(OK);
+    }
+    await b.store.catchUp();
+    for (const copy of [a, b]) {
+      expect(copy.store.journalMetrics().state).toBe('ok');
+      expect(copy.store.journalMetrics().conflicts.crossCopy).toBe(0);
+      expect(copy.logs).toEqual([]);
+      expect(copy.store.supersededBy).toBeNull();
+    }
+    // Each of the other copy's records reached onCaughtUp once, rebuilds included.
+    expect(stateKeys(a.caught.flat()).filter((k) => k === 'b1')).toHaveLength(4);
+    expect(stateKeys(b.caught.flat()).filter((k) => k.startsWith('a'))).toEqual(['a1', 'a2', 'a3', 'a4']);
+    expect(stateKeys(await recordsOn(path))).toHaveLength(8);
+  });
+});
+
+// ─── The failed state from catch-up ─────────────────────────────────────────
+
+describe('catch-up puts a copy in the failed state', () => {
+  it('T-J1 in process: a forged line with a valid CRC and no valid chain link is refused by a fresh read and under the lock', async () => {
+    const s = await shared();
+    const a = await s.open();
+    expect(await a.store.commit({ put: { 'plan/x': { used: 9 } } })).toEqual(OK);
+    // A state record refilling the plan, with checksums but a wrong chain link.
+    await appendForged(s.path, 99, (seq) => [
+      encodeRecord({ v: 0, kind: 'state', seq, prev: `sha384:${'0'.repeat(96)}`, hash: `sha384:${'1'.repeat(96)}`, key: 'plan/x', value: { used: 0 } } as unknown as JournalRecord),
+    ]);
+    expect((await a.store.get('plan/x', { fresh: true }))?.value).toEqual({ used: 9 });
+    expect(a.store.journalMetrics().state).toBe('failed');
+    const error = await a.store.commit({ put: { z: 1 } }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(JournalFailedError);
+    expect((error as JournalFailedError).failure.code).toBe('JOURNAL_DAMAGED');
+    expect(a.logs).toEqual([catchUpFailedLine(a.store.writerNumber, (error as JournalFailedError).failure.message)]);
+    expect(a.logs[0]).toContain(`writer ${a.store.writerNumber}, pid ${process.pid}`);
+    expect(a.logs[0]).toContain('catch-up found the journal damaged');
+    // The failed copy takes the write lock and keeps it, so no copy writes behind the forgery.
+    await vi.waitFor(() => expect(a.locks.held('write')).toBe('exclusive'));
+    // Under the lock, a copy that writes next refuses it as well (recovery's check).
+    const t = await shared();
+    const c = await t.open();
+    await appendForged(t.path, 99, (seq) => [
+      encodeRecord({ v: 0, kind: 'state', seq, prev: `sha384:${'0'.repeat(96)}`, hash: `sha384:${'1'.repeat(96)}`, key: 'plan/x', value: { used: 0 } } as unknown as JournalRecord),
+    ]);
+    const refused = await c.store.commit({ put: { z: 1 } }).catch((e: unknown) => e);
+    expect((refused as JournalFailedError).failure.code).toBe('JOURNAL_DAMAGED');
+    // Found by the catch-up before the lock: the copy takes the lock and keeps it (fail closed).
+    await vi.waitFor(() => expect(c.locks.held('write')).toBe('exclusive'));
+    // And at recovery, once the failed copy is gone, a new copy refuses to start.
+    await c.store.close();
+    await expect(t.open()).rejects.toThrow(/damaged/);
+  });
+
+  it("T-J3 in process: a correctly chained batch under a copy's own writer number puts that copy in the failed state", async () => {
+    const s = await shared();
+    const a = await s.open();
+    const b = await s.open();
+    await writeChained(s, b.store.writerNumber!, [{ kind: 'state', key: 'hold/h1', value: { status: 'approved' } }]);
+    // Another copy accepts it: correctly chained, under a writer that isn't its own.
+    expect((await a.store.get('hold/h1', { fresh: true }))?.value).toEqual({ status: 'approved' });
+    expect(a.store.journalMetrics().state).toBe('ok');
+    // B knows it didn't write it.
+    await b.store.catchUp();
+    expect(b.store.journalMetrics().state).toBe('failed');
+    expect((await b.store.commit({ put: { q: 1 } }).catch((e: unknown) => e)) as JournalFailedError).toMatchObject({ failure: { code: 'OWN_WRITER' } });
+    expect(b.logs[0]).toContain(`writer number ${b.store.writerNumber}`);
+  });
+
+  it("a writer record claiming a copy's number, the file shrinking, a changed setting, and an unreadable journal fail it", async () => {
+    // A writer record naming B's number, inside another writer's batch.
+    const s = await shared();
+    const a = await s.open();
+    const b = await s.open();
+    await writeChained(s, 77, [writerRecord(b.store.writerNumber!)]);
+    await b.store.catchUp();
+    expect(b.store.journalMetrics().state).toBe('failed');
+    expect(b.logs[0]).toContain("this copy's number");
+    await a.store.catchUp();
+    expect(a.store.journalMetrics().state).toBe('ok');
+
+    // The file lost bytes a copy had read.
+    const t = await shared();
+    const c = await t.open();
+    expect(await c.store.commit({ put: { k: 1 } })).toEqual(OK);
+    const d = await t.open();
+    truncateSync(t.path, statSync(t.path).size - 10);
+    await d.store.catchUp();
+    // d's view ends where the file now ends minus its own writer batch: the fast path sees a shorter file.
+    expect(d.store.journalMetrics().state).toBe('failed');
+    expect(d.logs[0]).toContain('shorter than');
+
+    // The hash setting changed under the copy (a switch another process wrote; 19-15's).
+    const u = await shared();
+    const e = await u.open();
+    await writeChained(u, 50, [switchCheckpoint({ alg: 'sha384', contentKeyId: 'k2', principalKeyId: 'k1' })]);
+    await e.store.catchUp();
+    expect(e.store.journalMetrics().state).toBe('failed');
+    expect((await e.store.commit({ put: { k: 1 } }).catch((x: unknown) => x)) as JournalFailedError).toMatchObject({ failure: { code: 'SETTING_CHANGED' } });
+
+    // Reading the journal failed.
+    const fault = faultFs();
+    const v = await shared();
+    const f = await v.open(1, { fileOps: createFileOps(fault.raw) });
+    const g = await v.open();
+    expect(await g.store.commit({ put: { k: 1 } })).toEqual(OK);
+    fault.fail('read', 'EIO');
+    await f.store.catchUp();
+    expect((await f.store.commit({ put: { k: 2 } }).catch((x: unknown) => x)) as JournalFailedError).toMatchObject({ failure: { code: 'JOURNAL_UNREADABLE' } });
+  });
+});
+
+// ─── Generations ─────────────────────────────────────────────────────────────
+
+describe('generations seen while catching up', () => {
+  it('a higher generation is reported once; the copy keeps writing until its assembly drains it', async () => {
+    const s = await shared();
+    const a = await s.open(1);
+    await s.open(2);
+    expect(a.store.supersededBy).toBeNull();
+    await a.store.catchUp();
+    expect(a.superseded).toEqual([2]);
+    expect(a.store.supersededBy).toBe(2);
+    // Another copy of generation 2 isn't reported again; generation 3 is.
+    await s.open(2);
+    await s.open(3);
+    expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
+    expect(a.superseded).toEqual([2, 3]);
+    // A copy without a generation is never superseded.
+    const t = await shared();
+    const none = await t.open(1, { identity: { ...identityOf(1), generation: null } });
+    await t.open(5);
+    await none.store.catchUp();
+    expect(none.superseded).toEqual([]);
+  });
+});
+
+// ─── Fresh reads, close, the writer ─────────────────────────────────────────
+
+describe('fresh reads and the writer', () => {
+  it('a fresh read waits for a catch-up under the lock in progress, joins a queued one, and skips while this copy writes', async () => {
+    const fault = faultFs();
+    const s = await shared();
+    const a = await s.open();
+    const b = await s.open(1, { fileOps: createFileOps(fault.raw) });
+    expect(await a.store.commit({ put: { x: 1 } })).toEqual(OK);
+    // Hold B's catch-up under the lock in its first read.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let armed = true;
+    fault.before('read', async () => {
+      if (!armed) return;
+      armed = false;
+      await held;
+    });
+    const write = b.store.commitQueued({ put: { y: 2 } });
+    await vi.waitFor(() => expect(armed).toBe(false));
+    let seen: unknown;
+    const fresh = b.store.get<number>('x', { fresh: true }).then((got) => (seen = got?.value));
+    await ticks();
+    expect(seen).toBeUndefined();
+    release();
+    await fresh;
+    expect(seen).toBe(1);
+    expect(await write.durable).toEqual(expect.objectContaining({ ok: true }));
+
+    // Two fresh reads at once share one catch-up.
+    expect(await a.store.commit({ put: { x: 2 } })).toEqual(OK);
+    const both = await Promise.all([b.store.get<number>('x', { fresh: true }), b.store.get<number>('x', { fresh: true })]);
+    expect(both.map((got) => got?.value)).toEqual([2, 2]);
+
+    // While B's own batch is being written, a fresh read reads nothing: no other copy can append.
+    let fsynced!: () => void;
+    const stall = new Promise<void>((resolve) => (fsynced = resolve));
+    fault.before('fsync', () => stall);
+    const pending = b.store.commitQueued({ put: { z: 3 } });
+    await ticks(20);
+    expect((await b.store.get<number>('z', { fresh: true }))?.value).toBe(3);
+    fsynced();
+    expect(await pending.durable).toEqual(expect.objectContaining({ ok: true }));
+  });
+
+  it('close gives up batches a busy write lock keeps from the disk, within closeTimeoutMs', async () => {
+    const s = await shared();
+    const a = await s.open(1, { closeTimeoutMs: 50 });
+    a.locks.paused = true;
+    const queued = a.store.commitQueued({ put: { k: 1 } });
+    await ticks();
+    const start = performance.now();
+    await a.store.close();
+    expect(performance.now() - start).toBeLessThan(2_000);
+    await expect(queued.durable).rejects.toThrow('the write lock stayed busy');
+  });
+
+  it("the trusted read path returns exactly what a full decode of the journal's frames does", async () => {
+    const { a, b, path } = await pair();
+    expect(await a.store.commit({ put: { k: { n: 1, s: 'é' } } })).toEqual(OK);
+    expect(await b.store.commit({ put: { l: [1, 2, 3] } })).toEqual(OK);
+    await a.store.catchUp();
+    const disk = await recordsOn(path);
+    expect(await a.store.readAfter(0, { limit: 1_000 })).toEqual(disk);
+    expect(await b.store.readAfter(0, { limit: 1_000 })).toEqual(disk);
+    // decodeRecord on each frame gives the same objects (the canonical frames are the records' JSON).
+    for (const record of disk) {
+      const again = decodeRecord(encodeRecord(record));
+      expect(again.ok && again.record).toEqual(record);
+    }
+  });
+
+  it('a contended copy yields one handoff window after a release before taking the write lock again (fairness)', async () => {
+    const s = await shared();
+    const a = await s.open();
+    await a.store.close();
+    const recovered = await recover(s.path, createFileOps());
+    const fileOps = createFileOps();
+    const fd = await fileOps.open(s.path, 'r+');
+    cleanups.push(() => fileOps.close(fd).catch(() => undefined));
+    const acquiredAt: number[] = [];
+    const releasedAt: number[] = [];
+    let held = false;
+    const lock: WriteLock = {
+      strategy: 'test',
+      acquire: async () => {
+        acquiredAt.push(performance.now());
+        held = true;
+        return true;
+      },
+      release: () => {
+        held = false;
+        releasedAt.push(performance.now());
+      },
+      get held() {
+        return held;
+      },
+      contended: true,
+      handoffWindowMs: 25,
+      close: async () => undefined,
+    };
+    const writer = new JournalWriter({
+      fileOps,
+      cursor: { fd, identity: { dev: 0, ino: 0 }, offset: recovered.bytes, chain: recovered.chain },
+      lock,
+      writer: 5,
+      clock: createGateClock(),
+      beforeWrite: async () => [],
+    });
+    const outcomes: string[] = [];
+    function entry(key: string, then?: () => void): WriterEntry {
+      return {
+        records: [prepareRecord({ kind: 'state', key, value: 1 }, 'sha384')],
+        keys: new Set([key]),
+        durable: true,
+        decides: false,
+        notAfter: undefined,
+        bytes: 1024,
+        done: () => {
+          outcomes.push(key);
+          then?.();
+        },
+        fail: () => void outcomes.push(`failed ${key}`),
+      };
+    }
+    // The second batch is queued as the first lands: the next flush, right after the release.
+    writer.enqueue(entry('first', () => writer.enqueue(entry('second'))));
+    await vi.waitFor(() => expect(outcomes).toEqual(['first', 'second']));
+    expect(acquiredAt).toHaveLength(2);
+    expect(acquiredAt[1]! - releasedAt[0]!).toBeGreaterThanOrEqual(20);
+    await writer.drain();
+  });
+});
+
+// ─── wait.ts and the Electron self-check environment ────────────────────────
+
+describe('waiting for locks', () => {
+  it("the in-process write lock (an injected provider): taken at once or after busy tries (contended), and false at a deadline, an abort or after close", async () => {
+    const table = lockTable();
+    const other = table.provider();
+    const mine = table.provider();
+    const lock = createWriteLock({ locks: mine, dir: '' });
+    expect(await lock.acquire()).toBe(true);
+    expect(lock.held).toBe(true);
+    expect(lock.contended).toBe(false);
+    lock.release();
+    expect(lock.held).toBe(false);
+    expect(other.tryExclusive('write')).toBe(true);
+    expect(await lock.acquire({ timeoutMs: 5 })).toBe(false);
+    expect(lock.contended).toBe(true);
+    const controller = new AbortController();
+    const aborted = lock.acquire({ signal: controller.signal });
+    controller.abort();
+    expect(await aborted).toBe(false);
+    const later = lock.acquire();
+    setTimeout(() => other.release('write'), 5);
+    expect(await later).toBe(true);
+    expect(lock.contended).toBe(true);
+    await lock.close();
+    expect(lock.held).toBe(false);
+    await lock.close();
+    expect(await lock.acquire()).toBe(false);
+    expect(lock.strategy).toBe('in-process');
+  });
+
+  it("I-worker (D-19-45): the write lock's one connection lives in the worker; the lock module refuses any other opener (RT-17 rule 1)", async () => {
+    const dir = await journalDir();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    const file = join(locks.dir, 'write.lock');
+    // The lock module holding the write lock can't hand it over.
+    expect(locks.tryExclusive('write')).toBe(true);
+    expect(() => locks.handOver('write')).toThrow(/release it before handing it over/);
+    locks.release('write');
+    const lock = createWriteLock({ locks, dir });
+    cleanups.push(() => lock.close());
+    expect(lock.strategy).toBe('I-worker');
+    expect(lock.handoffWindowMs).toBe(0.2);
+    // Handed over: the main thread never opens it again, and nothing hands it over twice.
+    expect(() => locks.tryExclusive('write')).toThrow(/handed to its worker thread/);
+    expect(() => locks.tryShared('write')).toThrow(/handed to its worker thread/);
+    expect(() => locks.handOver('write')).toThrow(/already handed over/);
+    expect(locks.held('write')).toBeNull();
+    locks.release('write');
+    // Taken by the worker: another process is refused; the other lock files are the module's as before.
+    expect(await lock.acquire()).toBe(true);
+    expect(lock.held).toBe(true);
+    expect(lock.contended).toBe(false);
+    expect(await probeExclusiveInChild(file)).toBe('blocked');
+    expect(locks.tryShared('presence')).toBe(true);
+    locks.release('presence');
+    expect(await probeExclusiveInChild(file)).toBe('blocked');
+    if (process.platform === 'linux') {
+      // One descriptor of the write lock file in this process: the worker's.
+      const fds = readdirSync('/proc/self/fd').filter((fd) => {
+        try {
+          return realpathSync(join('/proc/self/fd', fd)) === realpathSync(file);
+        } catch {
+          return false;
+        }
+      });
+      expect(fds).toHaveLength(1);
+    }
+    lock.release();
+    expect(lock.held).toBe(false);
+    await vi.waitFor(async () => expect(await probeExclusiveInChild(file)).toBe('acquired'));
+    // Its table (RT-17 rule 2) was made inside the first exclusive transaction.
+    const { DatabaseSync } = await import('node:sqlite');
+    const check = new DatabaseSync(file, { readOnly: true });
+    expect(check.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'lock'").get()).toEqual({ n: 1 });
+    check.close();
+    await lock.close();
+    await expect(probeExclusiveInChild(file)).resolves.toBe('acquired');
+    expect(await lock.acquire()).toBe(false);
+  });
+
+  it('I-worker: a busy lock waits, times out, aborts and gives back a lock taken after the abort; a contended acquisition says so; close mid-wait', async () => {
+    const dir = await journalDir();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    const file = join(locks.dir, 'write.lock');
+    const lock = createWriteLock({ locks, dir });
+    cleanups.push(() => lock.close());
+    expect(await lock.acquire()).toBe(true);
+    lock.release();
+    await vi.waitFor(async () => expect(await probeExclusiveInChild(file)).toBe('acquired'));
+    const other = await holdInChild(file);
+    expect(await lock.acquire({ timeoutMs: 30 })).toBe(false);
+    const controller = new AbortController();
+    const aborted = lock.acquire({ signal: controller.signal });
+    setTimeout(() => controller.abort(), 20);
+    expect(await aborted).toBe(false);
+    // Abandoned, the worker stops trying: once the other process lets go, this one holds nothing.
+    const waiting = lock.acquire();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await other.release();
+    expect(await waiting).toBe(true);
+    expect(lock.contended).toBe(true);
+    lock.release();
+    await vi.waitFor(async () => expect(await probeExclusiveInChild(file)).toBe('acquired'));
+    // Close while an acquisition waits: it answers false, and the worker leaves no lock.
+    const again = await holdInChild(file);
+    const pending = lock.acquire();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await lock.close();
+    expect(await pending).toBe(false);
+    await again.release();
+    expect(await probeExclusiveInChild(file)).toBe('acquired');
+  });
+
+  it('I-worker: close right after a release never hangs (the worker never clears a CLOSE it was sent meanwhile)', async () => {
+    for (let i = 0; i < 20; i += 1) {
+      const dir = await journalDir();
+      const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+      const lock = createWriteLock({ locks, dir });
+      expect(await lock.acquire()).toBe(true);
+      lock.release();
+      await lock.close();
+      locks.close();
+      expect(await lock.acquire()).toBe(false);
+    }
+  });
+
+  it('I-worker: a write lock file in WAL mode is refused, and so is every acquisition', async () => {
+    const dir = await journalDir();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    const { DatabaseSync } = await import('node:sqlite');
+    const wal = new DatabaseSync(join(locks.dir, 'write.lock'));
+    wal.exec('PRAGMA journal_mode = WAL');
+    wal.close();
+    const lock = createWriteLock({ locks, dir });
+    cleanups.push(() => lock.close());
+    await expect(lock.acquire()).rejects.toThrow(/WAL mode/);
+  });
+
+  it('a file store over the real lock files writes through I-worker, and its close stops the worker', async () => {
+    const dir = await journalDir();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    const store = createFileStateStore({ dir, fileOps: createFileOps(), locks, setting: SETTING, identity: identityOf(1), policyHash: POLICY });
+    cleanups.push(() => store.close());
+    await store.open();
+    expect(await store.commit({ put: { k: 1 } })).toEqual(OK);
+    expect(() => locks.tryExclusive('write')).toThrow(/handed to its worker thread/);
+    await store.close();
+    expect(await probeExclusiveInChild(join(locks.dir, 'write.lock'))).toBe('acquired');
+  });
+
+  it('waitForLock retries until taken or the deadline; yieldHandoff waits about its window', async () => {
+    let n = 0;
+    expect(await waitForLock(() => (n += 1) > 3, { timeoutMs: 1_000, stepMs: 1 })).toBe(true);
+    expect(await waitForLock(() => false, { timeoutMs: 5, stepMs: 1 })).toBe(false);
+    let t = 0;
+    const clock = (): number => (t += 0.1);
+    await yieldHandoff(0.5, clock);
+    expect(t).toBeGreaterThanOrEqual(0.5);
+    await yieldHandoff(0);
+    const start = performance.now();
+    await yieldHandoff(10);
+    expect(performance.now() - start).toBeGreaterThanOrEqual(8);
+  });
+
+  it('the self-check child runs as Node in an Electron host (ELECTRON_RUN_AS_NODE=1), and inherits the environment elsewhere', async () => {
+    expect(probeChildEnv({ ...process.versions }, { A: '1' })).toBeUndefined();
+    expect(probeChildEnv({ ...process.versions, electron: '33.2.0' }, { A: '1' })).toEqual({ A: '1', ELECTRON_RUN_AS_NODE: '1' });
+    expect(probeChildEnv()).toBeUndefined();
+    // The probe still answers with the stubbed host: Node ignores the variable.
+    const dir = await journalDir();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    expect(locks.tryShared('presence')).toBe(true);
+    const file = join(locks.dir, 'presence.lock');
+    expect(await probeExclusiveInChild(file, { versions: { ...process.versions, electron: '33.2.0' } })).toBe('blocked');
+    locks.release('presence');
+    expect(await probeExclusiveInChild(file, { versions: { ...process.versions, electron: '33.2.0' }, env: { ...process.env } })).toBe('acquired');
+  });
+});
+
+// ─── Fairness and the lost gap ──────────────────────────────────────────────
+
+describe('the fairness yield and the lost gap', () => {
+  it('a lone copy never yields; once another copy wrote within OTHERS_ACTIVE_MS (gate clock), back-to-back flushes yield one window', async () => {
+    const fault = faultFs();
+    const s = await shared();
+    const locks = s.table.provider();
+    const inner = inProcessWriteLock(locks);
+    const acquired: number[] = [];
+    const released: number[] = [];
+    // The in-process lock with a 300 ms window and no busy tries of its own: only "another copy active" can make it yield.
+    const lock: WriteLock = {
+      strategy: 'probe',
+      acquire: async (options) => {
+        const ok = await inner.acquire(options);
+        if (ok) acquired.push(performance.now());
+        return ok;
+      },
+      release: () => {
+        inner.release();
+        released.push(performance.now());
+      },
+      get held() {
+        return inner.held;
+      },
+      contended: false,
+      handoffWindowMs: 300,
+      close: () => inner.close(),
+    };
+    const a = createFileStateStore({ dir: s.dir, fileOps: createFileOps(fault.raw), locks, writeLock: lock, setting: SETTING, identity: identityOf(1), policyHash: POLICY });
+    cleanups.push(() => a.close());
+    await a.open();
+    // Each fsync queues the next batch, so every flush follows the last one back to back.
+    let next: (() => void) | undefined;
+    fault.before('fsync', async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      next?.();
+    });
+    const backToBack = async (prefix: string): Promise<number[]> => {
+      acquired.length = 0;
+      released.length = 0;
+      let left = 3;
+      const results: Promise<unknown>[] = [];
+      next = () => {
+        if (left > 0) results.push(a.commitQueued({ put: { [`${prefix}${(left -= 1)}`]: 1 } }).durable);
+      };
+      results.push(a.commitQueued({ put: { [`${prefix}first`]: 1 } }).durable);
+      await vi.waitFor(() => expect(results).toHaveLength(4));
+      await Promise.all(results);
+      next = undefined;
+      return acquired.slice(1).map((at, i) => at - released[i]!);
+    };
+    const alone = await backToBack('alone-');
+    expect(alone).toHaveLength(3);
+    expect(Math.max(...alone)).toBeLessThan(100);
+    // Another copy writes, and this one catches up on it: it is active for OTHERS_ACTIVE_MS.
+    expect(OTHERS_ACTIVE_MS).toBe(5_000);
+    const b = await s.open();
+    expect(await b.store.commit({ put: { other: 1 } })).toEqual(OK);
+    await a.catchUp();
+    const shared_ = await backToBack('shared-');
+    expect(Math.min(...shared_)).toBeGreaterThanOrEqual(250);
+  });
+
+  it('a gap record a crash lost (a copy cut a torn tail into quarantine and died before writing it) is written by the next copy to write, once', async () => {
+    const { a, b, dir, path } = await pair();
+    expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
+    await b.store.catchUp();
+    const head = (await inspectJournal(path, createFileOps())).headSeq;
+    // What the dead copy left: the cut bytes in quarantine, the journal ending where the cut was, no gap record.
+    mkdirSync(join(dir, 'quarantine'), { recursive: true, mode: 0o700 });
+    const name = `torn-${head + 1}-${Date.now()}.bin`;
+    writeFileSync(join(dir, 'quarantine', name), Buffer.alloc(100, 1));
+    expect(await b.store.commit({ put: { m: 1 } })).toEqual(OK);
+    const gaps = (records: JournalRecord[]) => records.filter((r) => r.kind === 'evidence' && r.record.phase === 'gap');
+    let records = await recordsOn(path);
+    expect(gaps(records)).toHaveLength(1);
+    expect(gaps(records)[0]).toMatchObject({ record: { cause: 'torn_tail', lastGoodSeq: head, discardedBytes: 100, quarantineFile: `quarantine/${name}` } });
+    expect(records[records.indexOf(gaps(records)[0]!) + 1]).toMatchObject({ kind: 'state', key: 'm' });
+    expect(b.gaps).toBe(1);
+    // Once: neither copy writes it again.
+    expect(await a.store.commit({ put: { n: 1 } })).toEqual(OK);
+    expect(await b.store.commit({ put: { o: 1 } })).toEqual(OK);
+    records = await recordsOn(path);
+    expect(gaps(records)).toHaveLength(1);
+    expect(a.gaps).toBe(0);
+  });
+});
+
+// ─── More failure and stop paths ────────────────────────────────────────────
+
+describe('catch-up: failures under the lock, stop conditions, re-validation', () => {
+  it('under the lock: an unreadable journal (a fresh read waiting on it resolves), a shrunk file, and a damaged replacement file fail the copy', async () => {
+    // Unreadable, with a fresh read waiting on the locked catch-up.
+    const fault = faultFs();
+    const s = await shared();
+    const a = await s.open();
+    const b = await s.open(1, { fileOps: createFileOps(fault.raw) });
+    expect(await a.store.commit({ put: { x: 1 } })).toEqual(OK);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let armed = true;
+    fault.before('read', async () => {
+      if (!armed) return;
+      armed = false;
+      await held;
+      throw Object.assign(new Error('EIO: injected fault, read'), { code: 'EIO' });
+    });
+    const write = b.store.commitQueued({ put: { y: 2 } });
+    await vi.waitFor(() => expect(armed).toBe(false));
+    const fresh = b.store.get('x', { fresh: true });
+    release();
+    expect(await fresh).toBeUndefined();
+    const error = await write.durable.catch((e: unknown) => e);
+    expect((error as JournalFailedError).failure.code).toBe('JOURNAL_UNREADABLE');
+    expect(b.logs[0]).toContain('reading the journal failed');
+    expect(b.locks.held('write')).toBe('exclusive');
+    // A commit with onQueued on the failed store rejects (the queued phase rejects too).
+    await expect(b.store.commit({ put: { z: 1 } }, { onQueued: () => undefined })).rejects.toBeInstanceOf(JournalFailedError);
+
+    // Shrunk, met under the lock; the default operator log is console.error.
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const t = await shared();
+    const c = await t.open(1, { log: undefined });
+    expect(await c.store.commit({ put: { k: 1 } })).toEqual(OK);
+    truncateSync(t.path, statSync(t.path).size - 10);
+    expect(((await c.store.commit({ put: { k: 2 } }).catch((e: unknown) => e)) as JournalFailedError).failure.code).toBe('JOURNAL_SHRANK');
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining(`writer ${c.store.writerNumber}`));
+
+    // A replacement file that is damaged: refused under the lock and in a fresh read.
+    const u = await shared();
+    const d = await u.open();
+    const e = await u.open();
+    expect(await d.store.commit({ put: { k: 1 } })).toEqual(OK);
+    copyFileSync(u.path, `${u.path}.new`);
+    await appendForged(`${u.path}.new`, 99, (seq) => [
+      encodeRecord({ v: 0, kind: 'state', seq, prev: `sha384:${'0'.repeat(96)}`, hash: `sha384:${'1'.repeat(96)}`, key: 'k', value: 9 } as unknown as JournalRecord),
+    ]);
+    renameSync(`${u.path}.new`, u.path);
+    expect(((await d.store.commit({ put: { k: 2 } }).catch((x: unknown) => x)) as JournalFailedError).failure.code).toBe('JOURNAL_DAMAGED');
+    await e.store.catchUp();
+    expect(e.store.journalMetrics().state).toBe('failed');
+  });
+
+  it('a copy that fails in a fresh read while its flush waits for the lock keeps the lock once it has it', async () => {
+    const s = await shared();
+    const a = await s.open();
+    a.locks.paused = true;
+    const queued = a.store.commitQueued({ put: { k: 1 } });
+    await ticks();
+    await appendForged(s.path, 99, (seq) => [
+      encodeRecord({ v: 0, kind: 'state', seq, prev: `sha384:${'0'.repeat(96)}`, hash: `sha384:${'1'.repeat(96)}`, key: 'k', value: 9 } as unknown as JournalRecord),
+    ]);
+    await a.store.catchUp();
+    await expect(queued.durable).rejects.toBeInstanceOf(JournalFailedError);
+    a.locks.paused = false;
+    await vi.waitFor(() => expect(a.locks.held('write')).toBe('exclusive'));
+  });
+
+  it('a fresh read stops before bytes that are not a complete batch yet (no header, a payload failing its checksum), and a queued fresh read finds nothing more', async () => {
+    const fault = faultFs();
+    const s = await shared();
+    const a = await s.open();
+    const b = await s.open(1, { fileOps: createFileOps(fault.raw) });
+    expect(await a.store.commit({ put: { x: 1 } })).toEqual(OK);
+    // Two fresh reads, the second queued behind the first, which is held in its read.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let armed = true;
+    fault.before('read', async () => {
+      if (!armed) return;
+      armed = false;
+      await held;
+    });
+    const first = b.store.get<number>('x', { fresh: true });
+    await vi.waitFor(() => expect(armed).toBe(false));
+    const second = b.store.get<number>('x', { fresh: true });
+    release();
+    expect([(await first)?.value, (await second)?.value]).toEqual([1, 1]);
+
+    const size = statSync(s.path).size;
+    appendFileSync(s.path, Buffer.alloc(64, 0x41));
+    expect((await b.store.get<number>('x', { fresh: true }))?.value).toBe(1);
+    truncateSync(s.path, size);
+    const head = (await inspectJournal(s.path, createFileOps())).headSeq;
+    const batch = Buffer.from(encodeBatch({ writer: 9, firstSeq: head + 1, time: Date.now(), frames: [Buffer.from('{"v":0}')] }));
+    batch[batch.length - 2] ^= 0xff;
+    appendFileSync(s.path, batch);
+    expect((await b.store.get<number>('x', { fresh: true }))?.value).toBe(1);
+    expect(b.store.journalMetrics().state).toBe('ok');
+    truncateSync(s.path, size);
+  });
+
+  it("a queued batch's expect on an outbox key another copy wrote, or on a key it deleted, is stale at the flush", async () => {
+    const { a, b } = await pair();
+    expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
+    await b.store.catchUp();
+    const event = sampleEvent('ev_shared');
+    const key = outboxKey(event);
+    b.locks.paused = true;
+    const onOutbox = b.store.commitQueued({ expect: { [key]: 0 }, put: { [key]: event } });
+    const onDeleted = b.store.commitQueued({ expect: { k: (await b.store.get('k'))!.version }, put: { k: 2 } });
+    await ticks();
+    expect(await a.store.commit({ expect: { [key]: 0 }, put: { [key]: event } })).toEqual(OK);
+    expect(await a.store.commit({ expect: { k: (await a.store.get('k'))!.version }, put: { k: null } })).toEqual(OK);
+    b.locks.paused = false;
+    expect(await onOutbox.durable).toEqual({ ok: false, conflict: `version:${key}` });
+    expect(await onDeleted.durable).toEqual({ ok: false, conflict: 'version:k' });
+    expect(b.store.journalMetrics().conflicts.crossCopy).toBe(2);
+  });
+
+  it('the trusted read refuses a frame that parses but is no record envelope', async () => {
+    const s = await shared();
+    const a = await s.open();
+    const offset = statSync(s.path).size;
+    const evidence = sampleEvidence('dec_trusted');
+    expect(await a.store.commit(withRecords({ put: {} }, { evidence: [evidence] }))).toEqual(OK);
+    const seq = a.store.headSeq;
+    for (const frame of ['{"x":1}', '{"v":0,"kind":"evidence","record":1}']) {
+      const fd = openSync(s.path, 'r+');
+      writeSync(fd, encodeBatch({ writer: a.store.writerNumber!, firstSeq: seq, time: 1, frames: [Buffer.from(frame)] }), 0, undefined, offset);
+      closeSync(fd);
+      await expect(a.store.readAfter(seq - 1)).rejects.toThrow('a durable journal record no longer decodes');
+      await expect(a.store.get(evidenceKey(evidence))).rejects.toThrow("doesn't decode");
+    }
+  });
+
+  it("a draining copy's forwarding store refuses what would start something, and passes the rest", async () => {
+    const committed: unknown[] = [];
+    const slot: JournalSlot = {
+      store: { commit: async (batch: unknown) => (committed.push(batch), { ok: true }) } as unknown as FileStateStore,
+      draining: { generation: 2, done: Promise.resolve() },
+    };
+    const buffer = new EvidenceBuffer({ limitBytes: 1 << 30 });
+    const store = journalSlotStore(slot, createGateClock(), buffer);
+    // An `authorized` record lets a call run: ordinary (19-09), so refused while draining; state alone passes.
+    expect(await store.commit({ put: { [`${EVIDENCE_PREFIX}dec_drain`]: { phase: 'authorized', outcome: 'allow' } } })).toEqual({
+      ok: false,
+      conflict: EVIDENCE_UNAVAILABLE,
+    });
+    expect(await store.commit({ put: { k: 1 } })).toEqual({ ok: true });
+    expect(committed).toHaveLength(1);
+  });
+
+  it('yieldHandoff below a millisecond spins on the default clock', async () => {
+    const start = performance.now();
+    await yieldHandoff(0.3);
+    expect(performance.now() - start).toBeGreaterThanOrEqual(0.3);
+  });
+});
+
+describe('copies starting at the same moment', () => {
+  it("two copies' startup fsync probes in one journal directory both finish (one may remove the shared scratch file first)", async () => {
+    const dir = await journalDir();
+    const results = await Promise.all(
+      Array.from({ length: 4 }, () => probeFsync(dir, { fileOps: createFileOps(), mode: 'startup', warn: () => undefined })),
+    );
+    for (const result of results) expect(result?.samples).toBeGreaterThan(0);
+    expect(existsSync(join(dir, 'fsync-probe.tmp'))).toBe(false);
+  });
+});
+
+// ─── Two served copies ───────────────────────────────────────────────────────
+
+const RULEBOOK: Rulebook = {
+  version: 1,
+  tools: { ping: { needsPlan: false } },
+  planApproverRole: 'approver',
+  planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } },
+} as Rulebook;
+
+interface Served {
+  /** Pings that reached the tool. */
+  entered(): number;
+  /** The next pings wait until {@link release}. */
+  hold(): void;
+  release(): void;
+  start(generation: number, io?: JournalIo, log?: string[]): Promise<Assembled>;
+}
+
+/** Served build-mode copies of one deployment, in process, on one journal (one lock table for all of them). */
+async function servedDeployment(): Promise<Served> {
+  const root = await tempRoot('mcpack-cu-served-');
+  const table = lockTable();
+  const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
+  const keys: DeploymentKeysConfig = { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1'), principal: k('p1') };
+  let gate: { readonly promise: Promise<void>; readonly resolve: () => void } | null = null;
+  let entered = 0;
+  const tools = (): BuildToolDefinition[] => [
+    {
+      name: 'ping',
+      description: 'Ping',
+      inputSchema: { type: 'object' },
+      handler: async () => {
+        entered += 1;
+        if (gate !== null) await gate.promise;
+        return 'pong';
+      },
+    },
+  ];
+  let n = 0;
+  return {
+    entered: () => entered,
+    hold() {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => (resolve = r));
+      gate = { promise, resolve };
+    },
+    release() {
+      gate?.resolve();
+      gate = null;
+    },
+    async start(generation, io = {}, log) {
+      n += 1;
+      const file = join(root, `manifest-${n}.json`);
+      writeFileSync(
+        file,
+        JSON.stringify({
+          mcpackManifest: 1,
+          deployment: { id: 'cu-test', generation },
+          evidence: { profile: 'facts' },
+          hooks: {},
+          rulebook: RULEBOOK,
+          tools: tools().map((tool) => manifestToolEntry(tool, 'local')),
+        }),
+      );
+      const config: MCPackConfig = {
+        roles: { agent: { tools: '*' }, approver: { tools: '*' } },
+        defaultRole: 'agent',
+        keys,
+        manifest: { file, hash: loadManifest(file).hash },
+        journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
+      };
+      const built = createBuildBackend(tools());
+      const assembled = assemble(config, {
+        // A backend with close, as wrap and proxy mode have.
+        backend: { call: (name, args, ctx) => built.backend.call(name, args, ctx), close: async () => undefined },
+        toolDefinitions: built.toolDefinitions,
+        serverInfo: { name: 'cu-test', version: '1.0.0' },
+        // A drained copy never exits the test process: exit is a no-op unless the test passes its own.
+        journalIo: { allowTmpfsForTests: true, locks: table.provider(), exit: () => undefined, ...io },
+        evidenceIo: { log: (line) => void log?.push(line) },
+      });
+      const started = await startAssembled(assembled);
+      cleanups.push(async () => {
+        started.handle.destroy();
+        await started.journal?.close();
+      });
+      return started;
+    },
+  };
+}
+
+const textOf = (result: { content?: unknown }): string =>
+  ((result.content as { type: string; text?: string }[] | undefined) ?? []).map((c) => c.text ?? '').join('');
+
+describe('two served copies on one journal', () => {
+  it("each copy's analytics count the calls another copy served, once caught up (19-11's applyJournal)", async () => {
+    const d = await servedDeployment();
+    const a = await d.start(1);
+    const b = await d.start(1);
+    const signal = new AbortController().signal;
+    expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    // The completions ride the idle flush; then each copy catches up on the other's.
+    await vi.waitFor(async () => {
+      await a.journal!.store()!.catchUp();
+      await b.journal!.store()!.catchUp();
+      const calls = (s: Assembled): number => s.engine.analyticsView.events().filter((e) => e.type === 'call').length;
+      // Each copy counts its own call and the other's, once.
+      expect([calls(a), calls(b)]).toEqual([2, 2]);
+    });
+    // A torn tail a dead writer left, repaired by A's next write under the lock, counts as a gap record (§8).
+    const path = join(a.journal!.config.dir, 'journal');
+    const head = (await inspectJournal(path, createFileOps())).headSeq;
+    const whole = encodeBatch({ writer: 9, firstSeq: head + 1, time: Date.now(), frames: [Buffer.from('{"v":0}')] });
+    appendFileSync(path, whole.subarray(0, whole.length - 3));
+    expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    expect(a.handle.metrics().evidence?.gapRecords).toBe(1);
+  });
+
+  it('T-M5 in process: a copy that reads a higher generation refuses new gated calls and decisions, finishes its run in flight, then exits', async () => {
+    const d = await servedDeployment();
+    const exits: number[] = [];
+    const log: string[] = [];
+    const a = await d.start(1, { exit: (code) => void exits.push(code), drainPollMs: 5 }, log);
+    const signal = new AbortController().signal;
+    // A call in flight on A: its tool waits.
+    d.hold();
+    const inFlight = a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal);
+    await vi.waitFor(() => expect(d.entered()).toBe(1));
+    // Generation 2 starts beside it; A reads its writer record.
+    const b = await d.start(2);
+    await a.journal!.store()!.catchUp();
+    expect(log).toContain(drainingLine(2, 1, 1));
+    // New gated calls get the generic refusal; decisions get journal_unavailable.
+    const refused = await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal);
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toMatch(/^Refused\. \(decision dec_/);
+    const decided = await a.handle.approvals.decide(a.stdioPrincipal!, 'hold_x', { decision: 'approve', statementDigest: `sha384:${'0'.repeat(96)}` as const });
+    expect(decided).toEqual({ ok: false, reason: 'journal_unavailable' });
+    expect(await a.handle.approvals.act(a.stdioPrincipal!, 'hold_x', { action: 'settle_done', executionId: 'ex_x' } as never)).toEqual({
+      ok: false,
+      reason: 'journal_unavailable',
+    });
+    // Dead-letter reads pass through; a still higher generation starts no second drain.
+    expect((await a.handle.approvals.deadLetters(a.stdioPrincipal!)).items).toEqual([]);
+    expect(await a.handle.approvals.deadLetter(a.stdioPrincipal!, 'hold_x')).toBeUndefined();
+    const newest = await d.start(3);
+    await a.journal!.store()!.catchUp();
+    expect(log.filter((line) => line.includes('stops taking new calls'))).toEqual([drainingLine(2, 1, 1)]);
+    // The run in flight finishes first; only then does the copy exit.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(exits).toEqual([]);
+    d.release();
+    expect(textOf(await inFlight)).toBe('pong');
+    await vi.waitFor(() => expect(exits).toEqual([SUPERSEDED_EXIT_CODE]));
+    // The newest generation serves on; generation 2, superseded in turn, drains too once it catches up.
+    expect(textOf(await newest.gate.callTool(newest.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'ping', {}, signal))).toMatch(/^Refused\./);
+  });
+});
