@@ -15,6 +15,7 @@ import type { NormalisedCondition, Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook } from '../src/rulebook/validate.js';
 import type { ToolBackend } from '../src/backend.js';
 import { assemble } from '../src/serve.js';
+import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { ToolDefinition } from '../src/types.js';
 import { createPipeline } from '../src/pipeline/stages.js';
 
@@ -400,17 +401,21 @@ describe('P1-6: the built-in rule engine runs directly', () => {
 
 describe('config.riskEngine', () => {
   const backend: ToolBackend = { call: async () => ({ content: [] }) };
-  const input = { backend, toolDefinitions: TOOLS, serverInfo: { name: 're', version: '1' } };
+  // Enforce mode with a risk engine refuses the memory store (D-18-52), so each startup here takes its own
+  // test-only store.
+  const input = () => ({
+    backend, toolDefinitions: TOOLS, serverInfo: { name: 're', version: '1' }, store: createTestMemoryStateStore(),
+  });
   it('a pluggable engine is accepted at startup; a malformed one is refused', () => {
     const custom = stub(() => ok({}));
-    const a = assemble({ allowAll: true, riskEngine: custom }, input);
+    const a = assemble({ allowAll: true, riskEngine: custom }, input());
     expect(a.riskEngine).toBe(custom);
     a.handle.destroy();
-    const b = assemble({ allowAll: true }, input);
+    const b = assemble({ allowAll: true }, input());
     expect(b.riskEngine).toBeUndefined();
     b.handle.destroy();
     for (const bad of [null, {}, { name: 'x', version: '1' }, { name: 'x', version: 1, evaluateCall: () => 1 }, { ...custom, evaluatePlan: 3 }]) {
-      expect(() => assemble({ allowAll: true, riskEngine: bad as unknown as RiskEngine }, input)).toThrow(
+      expect(() => assemble({ allowAll: true, riskEngine: bad as unknown as RiskEngine }, input())).toThrow(
         'MCPack: config.riskEngine must be an object with string name and version and an evaluateCall function.',
       );
     }
