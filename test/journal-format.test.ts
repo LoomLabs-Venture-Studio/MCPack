@@ -1275,3 +1275,25 @@ describe('§3 evidence shape: every common field required; caller and gate field
     expect(verifyBytes(snap.bytes()).problem).toBeNull();
   });
 });
+
+// ── Writer 0 (reserved for offline operator tools) ───────────────────────────
+
+describe('writer 0: offline operator tools write batches with no writer record', () => {
+  it("a batch from writer 0 with no writer record verifies, and leaves maxWriter at the copies' highest", () => {
+    const b = smallJournal(2); // writer 1, with its writer record
+    b.add([gateRecord('gap', { cause: 'accepted_truncation', discarded: { fromSeq: 12, throughSeq: 19 }, quarantineFile: 'quarantine/accepted-11-1.bin' })], { writer: 0 });
+    b.add([gateRecord('clock', { clock: { event: 'reset', wall: T0, highWater: b.time, stepMs: b.time - T0, expiredAtReset: 0 } }, T0)], { writer: 0, time: T0 });
+    b.add([callRecord(SETTING, 'dec_after')], { time: T0 + 1 }); // the copy carries on after the reset
+    const records = b.batches.flatMap((x) => x.records);
+    expect(records.filter((r) => r.kind === 'writer').map((r) => (r as Extract<JournalRecord, { kind: 'writer' }>).writer)).toEqual([1]);
+    expect(b.batches.map((x) => x.writer)).toEqual([1, 1, 1, 0, 0, 1]);
+    const { problem, chain } = verifyBytes(b.bytes());
+    expect(problem).toBeNull();
+    expect(chain.maxWriter).toBe(1);
+    // A journal whose batches after the first are all writer 0 verifies too.
+    const offline = new JournalBuilder();
+    offline.add([firstCheckpoint(), writerRecord(1)]);
+    offline.add([gateRecord('gap', { cause: 'torn_tail', lastGoodSeq: 2, discardedBytes: 7 })], { writer: 0 });
+    expect(verifyBytes(offline.bytes())).toMatchObject({ problem: null, chain: { maxWriter: 1 } });
+  });
+});

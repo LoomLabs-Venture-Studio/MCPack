@@ -665,3 +665,15 @@ describe('evidence shape at startup: a record missing a §3.1 field is damage', 
     }
   });
 });
+
+describe('writer 0 at startup: offline operator tools write no writer record', () => {
+  it("a batch from writer 0 with no writer record recovers clean and verifies; maxWriter stays the copies' highest", async () => {
+    const b = smallJournal(2, { writer: 3 }); // writer 3, with its writer record
+    const gap = { v: 0, ts: T0, phase: 'gap', decisionId: 'gap_accepted', policyHash: POLICY_HASH, cause: 'accepted_truncation', discarded: { fromSeq: 11, throughSeq: 14 } };
+    const offline = b.add([{ kind: 'evidence', record: gap as EvidenceBody }], { writer: 0 });
+    expect(offline.writer).toBe(0);
+    const { path } = journalWith(b.bytes());
+    expect(await recover(path, ops, { now })).toMatchObject({ status: 'clean', maxWriter: 3, headSeq: offline.lastSeq, gap: null });
+    expect(await verifyJournal(path)).toMatchObject({ damage: null, tornTail: null, headSeq: offline.lastSeq });
+  });
+});
