@@ -286,6 +286,8 @@ describe('SK-3: with the sink down, decisions continue and the buffer grows by e
     await vi.waitFor(async () => {
       head = await measured(started);
       const all = await journalEvidence(started);
+      expect(all.filter((r) => r.phase === 'completed')).toHaveLength(20);
+      expect(all[all.length - 1]!.evidenceSeq).toBe(head);
       const acked = evidence(started).ackedThroughEvidenceSeq;
       expect(acked).toBe(0);
       const unacked = all.filter((r) => r.evidenceSeq > acked).reduce((sum, r) => sum + Buffer.byteLength(JSON.stringify(r), 'utf8'), 0);
