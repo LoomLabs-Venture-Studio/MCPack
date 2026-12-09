@@ -55,6 +55,7 @@ import {
   decodeRecord,
   HEX_LENGTH,
   isHashSetting,
+  isPolicyHash,
   parseDigest,
   parseKeyedDigest,
   RECORD_VERSION,
@@ -282,19 +283,17 @@ export function evidenceTags(record: Readonly<Record<string, unknown>>): FoundTa
   return tags;
 }
 
-/** A policy hash as §7 fixes it: SHA-384 in lowercase hex, whatever the setting's method. */
-const POLICY_HASH = /^sha384:[0-9a-f]{96}$/;
-
 /**
  * The first evidence tag that doesn't fit `setting`, or `null`. Also refuses
- * a `policyHash` that isn't `sha384:` and 96 lowercase hex digits (§7 fixes
- * its method, so it isn't held to the setting's).
+ * a missing `policyHash`, or one that isn't `sha384:` and 96 lowercase hex
+ * digits (§7 fixes its method, so it isn't held to the setting's). The shape
+ * check ({@link checkRecordShape}) already requires it on every evidence
+ * record; it is required here too so this check holds on its own.
  *
  * @since v2.0 (Phase 19)
  */
 export function evidenceTagMismatch(record: Readonly<Record<string, unknown>>, setting: HashSetting): string | null {
-  const policyHash = record['policyHash'];
-  if (policyHash !== undefined && (typeof policyHash !== 'string' || !POLICY_HASH.test(policyHash))) return 'policyHash';
+  if (!isPolicyHash(record['policyHash'])) return 'policyHash';
   for (const tag of evidenceTags(record)) {
     if (!tagFits(tag, setting)) return tag.field;
   }

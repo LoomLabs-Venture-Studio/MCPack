@@ -18,6 +18,7 @@ import {
   bodyDigestOf,
   CARRIED_KEY,
   digestOf,
+  evidenceTagMismatch,
   evidenceTags,
   hashInput,
   JournalChain,
@@ -262,7 +263,7 @@ describe('JR-1: every record kind round-trips; each limit is refused at its edge
       expect(problem(canonicalJson({ ...writer, ...bad }))).toBe('shape: a writer record has an invalid field');
     }
     expect(problem(canonicalJson({ ...writer, extra: 1 }))).toMatch(/a writer record has other keys/);
-    const ev = { v: 0, seq: 1, phase: 'gap', prev: z, evidenceSeq: 1, evidencePrev: z, hash: z };
+    const ev = { v: 0, seq: 1, ts: T0, phase: 'gap', decisionId: 'gap_1', policyHash: POLICY_HASH, cause: 'torn_tail', prev: z, evidenceSeq: 1, evidencePrev: z, hash: z };
     const envelope = (record: unknown, more: object = {}) => canonicalJson({ v: 0, kind: 'evidence', record, ...more });
     expect(problem(envelope(ev))).toBe('ok');
     expect(problem(envelope(ev, { seq: 1 }))).toMatch(/an evidence envelope has other keys/);
@@ -515,7 +516,7 @@ describe('JR-4: the method for each seq is computed from the checkpoint history'
     const b = new JournalBuilder();
     b.add([firstCheckpoint()]);
     expect(() => b.add([callRecord(SETTING, 'd', { extra: { argHash: `hmac-sha1:c1:${'a'.repeat(40)}` } })])).toThrow(/\(argHash\)/);
-    expect(() => b.add([callRecord(SETTING, 'd', { extra: { policyHash: `md5:${'a'.repeat(32)}` } })])).toThrow(/\(policyHash\)/);
+    expect(() => b.add([callRecord(SETTING, 'd', { extra: { policyHash: `md5:${'a'.repeat(32)}` } })])).toThrow(/has an invalid policyHash; §7 fixes it as sha384:/);
     expect(() => b.add([switchCheckpoint({ ...SETTING, alg: 'sha3' as never })])).toThrow(/invalid nextHash \(unknown method or key ID\)/);
     expect(parseDigest(`sha1:${'a'.repeat(40)}`)).toBeNull();
     expect(parseKeyedDigest(`hmac-md5:k:${'a'.repeat(32)}`)).toBeNull();
@@ -641,10 +642,13 @@ describe('JR-4: the method for each seq is computed from the checkpoint history'
     const b = new JournalBuilder();
     b.add([firstCheckpoint(S512), callRecord(S512, 'dec_1')]);
     expect(evidenceOf((b.batches[0] as BuiltBatch).records[1] as JournalRecord)['policyHash']).toBe(POLICY_HASH);
-    // Any other form is refused: another method, Phase 18's base64url, upper case.
+    // Any other form is refused by the shape check: another method, Phase 18's base64url, upper case.
     for (const policyHash of [digestTag('sha512'), `sha384:${'S0'.repeat(32)}`, `sha384:${'AB'.repeat(48)}`, 7]) {
-      expect(() => b.add([callRecord(S512, 'dec_p', { extra: { policyHash } })])).toThrow('(policyHash)');
+      expect(() => b.add([callRecord(S512, 'dec_p', { extra: { policyHash } })])).toThrow('(its evidence record has an invalid policyHash; §7 fixes it as sha384: and 96 lowercase hex digits)');
     }
+    // The tag check requires it too, on its own (a record that skipped the shape check).
+    expect(evidenceTagMismatch({ principalKey: keyedTag('sha384', 'p1') }, SETTING)).toBe('policyHash');
+    expect(evidenceTagMismatch({ policyHash: POLICY_HASH, principalKey: keyedTag('sha384', 'p1') }, SETTING)).toBeNull();
     const tags = evidenceTags({
       principalKey: 'p', argHash: null, tool: 't', toolBytes: 300, facts: { a: 1, b: { truncated: true, hash: 'f' }, c: null },
       approval: { approverKey: 'a', statementDigest: 's', actionDigest: 'x' },
@@ -658,7 +662,7 @@ describe('JR-4: the method for each seq is computed from the checkpoint history'
     c.add([firstCheckpoint()]);
     expect(() => c.add([callRecord(SETTING, 'dec_ok', { extra: ok })])).not.toThrow();
     for (const [extra, field] of [
-      [{ toolBytes: 300 }, 'tool'],
+      [{ tool: keyedTag('sha384', 'c2'), toolBytes: 300 }, 'tool'], // a hashed name under another content key
       [{ facts: { b: { truncated: true, hash: keyedTag('sha384', 'c2'), bytes: 9 } } }, 'facts'],
       [{ approval: { ...ok.approval, approverKey: keyedTag('sha384', 'c1') } }, 'approval.approverKey'],
       [{ approval: { ...ok.approval, actionDigest: digestTag('sha256') } }, 'approval.actionDigest'],
@@ -990,8 +994,8 @@ describe('verifyEvidenceChain: a sink verifies its own records', () => {
     const { all } = sinkRecords();
     const v = (records: unknown[], setting = S256) => verifyEvidenceChain(records, { setting });
     const first = all[0] as Record<string, unknown>;
-    const asCall = { ...first, phase: 'authorized' };
-    expect(v([{ ...asCall, hash: recordHash({ v: 0, kind: 'evidence', record: asCall } as unknown as JournalRecord, 'sha256') }])).toMatchObject({ problem: 'checkpoint', message: "evidence record 1 (input 0) is evidenceSeq 1 but not the deployment's first checkpoint." });
+    const asGap = { ...first, phase: 'gap', cause: 'torn_tail' };
+    expect(v([{ ...asGap, hash: recordHash({ v: 0, kind: 'evidence', record: asGap } as unknown as JournalRecord, 'sha256') }])).toMatchObject({ problem: 'checkpoint', message: "evidence record 1 (input 0) is evidenceSeq 1 but not the deployment's first checkpoint." });
     // A restatement mid-stream must restate the setting in force.
     const b = new JournalBuilder();
     b.add([firstCheckpoint(SETTING)]);
