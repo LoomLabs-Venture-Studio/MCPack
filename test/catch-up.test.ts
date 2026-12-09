@@ -835,8 +835,10 @@ describe('waiting for locks', () => {
   });
 
   it('I-worker: close right after a release never hangs (the worker never clears a CLOSE it was sent meanwhile)', async () => {
+    // One journal directory for the 20 rounds: making one (its fsyncs) cost most of a round on a slow disk.
+    // Each round still opens the lock files, starts a fresh worker, and closes it right after a release.
+    const dir = await journalDir();
     for (let i = 0; i < 20; i += 1) {
-      const dir = await journalDir();
       const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
       const lock = createWriteLock({ locks, dir });
       expect(await lock.acquire()).toBe(true);
