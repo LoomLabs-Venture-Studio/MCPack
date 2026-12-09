@@ -264,7 +264,14 @@ const ops = {
   })).text),
   approve: async ({ holdId, as }) => {
     const who = principal(as);
-    const view = await started.handle.approvals.get(who, holdId);
+    let view;
+    try {
+      view = await started.handle.approvals.get(who, holdId);
+    } catch (error) {
+      // 19-12: a draining copy refuses reads (T-M10); its decision is still asked for, and refused (journal_unavailable).
+      if (!String(error?.message ?? error).includes('draining')) throw error;
+      view = { statementDigest: 'sha384:' + '0'.repeat(96) };
+    }
     if (view === undefined) return { ok: false, reason: 'not_visible' };
     return started.handle.approvals.decide(who, holdId, { decision: 'approve', statementDigest: view.statementDigest });
   },
