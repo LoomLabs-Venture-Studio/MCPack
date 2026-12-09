@@ -55,7 +55,7 @@ Never started. The board decided on 2026-11-30 that v2.0 is a secure MCP gate an
 
 - [x] **Phase 16: SDK 2.x and identity spike** - The 11 open questions answered with evidence; four ADRs, the threat model and the spike report accepted by the board (completed 2026-12-05)
 - [x] **Phase 17: SDK 2.x port and identity foundation** - MCPack on SDK 2.x for both protocol eras; callers verified through one identity hook; `call_tool` in the standard surface; principal-bound handles (merged to `main` 2026-12-07, PR #1)
-- [ ] **Phase 18: Gate pipeline and declared plans** - Every call decided by one pipeline; `declare_intent` plans with budgets and targets; holds that run on approval at most once; approver API, hold events and dead letters (complete pending board merge, 2026-12-09)
+- [x] **Phase 18: Gate pipeline and declared plans** - Every call decided by one pipeline; `declare_intent` plans with budgets and targets; holds that run on approval at most once; approver API, hold events and dead letters (complete pending board merge, 2026-12-09) (merged to `main` 2026-12-09, PR #3)
 - [ ] **Phase 19: Sealed policy, shared journal and evidence** - Sealed rulebook; the durable journal shared by every server copy; evidence records, sinks and checkpoints; the durable latency budget met
 - [ ] **Phase 20: Adapter conformance and end-to-end example** - Anyone can prove their own engine and sink behave; a credential-free end-to-end example in CI; ADR-004 revised once
 - [ ] **Phase 21: Response hook and watch-only mode** - Responses can only raise risk; watch-only mode; enforce mode requires a separate OS user; ADR-004 frozen
@@ -197,7 +197,7 @@ Plans:
 - [x] 18-20-PLAN.md — (wave 13) ⏸ Board-operated real-client re-run (deploy/email scenario): declare, hold, approve on Claude Code and Desktop
 
 **Wave 14**
-- [ ] 18-21-PLAN.md — (wave 14) ⏸ Close Phase 18: local gate, latency re-measure, release guard, board-visible items, CI, phase-gate record
+- [x] 18-21-PLAN.md — (wave 14) ⏸ Close Phase 18: local gate, latency re-measure, release guard, board-visible items, CI, phase-gate record
 
 ### Phase 19: Sealed policy, shared journal and evidence
 **Goal**: Every decision can be proven later; state and evidence survive crashes, restarts and several server copies; a slow or failed sink never blocks a call; and the durable path meets the latency budget.
@@ -299,7 +299,7 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 11–15 | v1.2 | — | Superseded | - |
 | 16. SDK 2.x and identity spike | v2.0 | spike | Complete | 2026-12-05 |
 | 17. SDK 2.x port and identity foundation | v2.0 | 23/23 | Complete; merged to `main` (PR #1) | 2026-12-07 |
-| 18. Gate pipeline and declared plans | v2.0 | 21/22 | Complete; awaiting board merge of PR #3 (18-21 Task 2: CI and board) | - |
+| 18. Gate pipeline and declared plans | v2.0 | 22/22 | Complete; merged to `main` (PR #3) | 2026-12-09 |
 | 19. Sealed policy, shared journal and evidence | v2.0 | 0/TBD | Not started | - |
 | 20. Adapter conformance and end-to-end example | v2.0 | 0/TBD | Not started | - |
 | 21. Response hook and watch-only mode | v2.0 | 0/TBD | Not started | - |

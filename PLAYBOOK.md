@@ -46,7 +46,7 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 ## Current Sprint (CTO Updates This Section)
 
-### Sprint 2: Phase 18 (Gate pipeline and declared plans) — IN PROGRESS
+### Sprint 2: Phase 18 (Gate pipeline and declared plans) — DONE (merged 2026-12-09, PR #3)
 **Priority:** P0
 **Goal (ROADMAP.md):** Every `tools/call` goes through one deterministic decision pipeline; tools that need a plan run only inside an approved one; calls above the caps are held for a person and, once approved, run by the gate itself, at most once.
 **Plan:** `.planning/phases/18-gate-pipeline-and-declared-plans/` (18-CONTEXT.md decisions D-18-01 to D-18-49; plans 18-01 to 18-22; rulebook draft 18-RULEBOOK-DRAFT.md). Branch `feat/18-gate-pipeline`, draft PR #3 (not for merge until 18-21 and the board).
@@ -66,7 +66,8 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] 18-16 (`mcpack-approve`): merged 2026-12-08 (verified or static token; review round 1 added verified-token support per ADR-004 decision 10).
 - [x] 18-18 (stdio upstream proxy, `createMCPackProxy`): merged 2026-12-08 after one review round (own stdio transport so the upstream gets exactly PATH plus listed names, D-18-30).
 - [x] 18-20 real-client run, 2026-12-09: RC-1 (Claude Code), RC-2 (Claude Desktop, `--private-socket`) and RC-3 (Claude Code, MRTR, one Accept) PASS; RC-4 WAIVED (D-18-50). Findings: fractional-ms gate clock (fixed 2026-12-09), gate clock drift on WSL2 (D-18-51: system clock + high-water mark + 5 s backward-step alarm, merged 2026-12-09), MRTR hides holds from the model (board, later), Desktop runs two server instances (Phase 19).
-- [ ] 18-21 close-out (judged latency run, upgrade notes and docs, release guard, PR #3 to the board). Pre-close latency check on 973d772 (Node 22.23.3, idle, full method): all four limits pass (plan 1.288 / 15.882 ms, no plan 0.757 / 0.901 ms).
+- [x] 18-21 close-out, 2026-12-09: judged latency PASS on all four limits (plan 1.241 / 15.372 ms, no plan 0.730 / 0.713 ms), release guard, upgrade notes and docs, phase-gate record; D-18-52 (store guard covers a risk engine). Board approved items 3–7 and the merge; PR #3 merged to `main`.
+- [ ] Next: Phase 19 (sealed policy, shared journal and evidence). Planning draft on `plan/19-planning` (research, draft context with 10 board questions, 18-plan outline); CTO review, then board questions.
 **Carried forward:**
 - 17-20 finding: clients may skip `tools/list` (cached tool lists); nothing may depend on it being called.
 - 17-20 finding: MRTR approvals are invisible to the model; MCPack's audit log, not the transcript, is the record of approvals.

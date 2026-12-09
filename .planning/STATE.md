@@ -3,12 +3,12 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: verifying
-stopped_at: Phase 18 complete pending the board's merge; 18-21 Task 1 done (local gate, judged latency, release guard, upgrade notes, phase-gate record); Task 2 (CTO push, PR #3, board) next
-last_updated: "2026-12-09T06:43:11.000Z"
-last_activity: 2026-12-09 -- 18-21 Task 1 (Phase 18 close-out) done on feature/18-21-close-out
+stopped_at: Phase 18 complete and merged to main (PR #3, board-approved 2026-12-09); Phase 19 planning draft on plan/19-planning awaiting CTO review and board questions
+last_updated: "2026-12-09T08:00:00.000Z"
+last_activity: 2026-12-09 -- Phase 18 approved by the board; PR #3 merged to main
 progress:
   total_phases: 7
-  completed_phases: 2
+  completed_phases: 3
   total_plans: 45
   completed_plans: 44
   percent: 29
@@ -25,13 +25,13 @@ See: .planning/PROJECT.md (updated 2026-12-05)
 
 ## Current Position
 
-Phase: 18 of 16–22 (Gate pipeline and declared plans) — **complete, pending the board's merge**
+Phase: 18 of 16–22 (Gate pipeline and declared plans) — **complete, merged to `main` (PR #3, board-approved 2026-12-09)**
 Plan: 21 of 22 complete; 18-21 Task 1 done 2026-12-09 (branch `feature/18-21-close-out`, from `feat/18-gate-pipeline` at 65e0cbd). Task 2 is the CTO's: private-content check, push, draft PR #3 against `main`, CI, the board-visible items (`18-PHASE-GATE.md`), board merge approval.
 Record: `phases/18-gate-pipeline-and-declared-plans/18-PHASE-GATE.md` (success criteria 1–6, all 35 requirement IDs, the ADR-004 change log for Phase 20, the real-client results, the judged latency run, the board-visible items, a CI-run section for the CTO).
 **Next: Phase 19** (sealed policy, shared journal and evidence), not yet planned. Phase 19 sets `package.json`'s `"mcpack": { "enforceReady": true }` with the durable journal, and updates `test/release-guard.test.ts`.
 Note: enforce mode with a rulebook or a risk engine refuses to start outside tests until Phase 19's durable journal (D-18-07, D-18-36, D-18-52); no release from `main` between Phase 18 and Phase 19 can enforce, and the release guard (`scripts/release-guard.mjs`, run first in `prepublishOnly`) refuses to publish while `enforceReady` is false.
 
-Phase 18 (complete, pending merge):
+Phase 18 (complete, merged to `main` 2026-12-09, PR #3):
 Plans 18-01..18-20 and 18-22 merged into `feat/18-gate-pipeline` (2026-12-07 to 2026-12-09), with review round 1 (R1-A, R1-B, R1-C), performance plan P1, the whole-millisecond clock fix and D-18-51's clock alarm. 18-20 real clients (2026-12-09): RC-1 (Claude Code), RC-2 (Claude Desktop, `--private-socket`), RC-3 (Claude Code, MRTR, one Accept) PASS; RC-4 WAIVED (D-18-50). Decisions D-18-01..51 in `18-CONTEXT.md`.
 
 Phase 17 (complete):
@@ -40,7 +40,7 @@ Status: Phase 17 complete and merged to `main` (PR #1, squash `dfae37b`, 2026-12
 QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
 Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
 
-Progress: [██░░░░░] 2 of 7 phases (Phase 18 complete, pending the board's merge)
+Progress: [███░░░░] 3 of 7 phases (Phase 18 merged 2026-12-09)
 
 ## Performance Metrics
 
