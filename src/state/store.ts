@@ -261,7 +261,83 @@ export interface CommitBatch {
   readonly notAfter?: number;
 }
 
-export type CommitResult = { readonly ok: true } | { readonly ok: false; readonly conflict: string };
+/**
+ * `seq` (D-19-16; 19-07): the journal store's highest sequence number in the
+ * batch, on results that report it ({@link TwoPhaseCommit.durable}); absent
+ * from the in-memory store and from `commit`, whose answer stays `{ ok: true }`.
+ */
+export type CommitResult = { readonly ok: true; readonly seq?: number } | { readonly ok: false; readonly conflict: string };
+
+/**
+ * The conflicts the journal store names (D-19-16; 19-07; logged for Phase 20,
+ * ADR-004 change-log item 20). The in-memory store names the first five.
+ *
+ * - `version:<key>`: an `expect` version doesn't match the copy's view (its
+ *   queued batches included), or a batch it depended on failed at the flush
+ *   (the cascade, D-19-09): read again and retry.
+ * - `notAfter`: the gate's time reached `notAfter`, checked when the batch is
+ *   queued and again when it is appended under the write lock.
+ * - `record_invalid`: a value with no JSON form, a lone surrogate, an
+ *   evidence record or event of the wrong shape, or tags the hash setting
+ *   doesn't allow.
+ * - `record_too_large`, `batch_too_large`: past `PERSISTED_LIMITS` or the
+ *   journal's batch limits.
+ * - `durable_timeout`: not on disk within the durable-wait timeout (D-19-11);
+ *   the batch stays queued and may still land.
+ * - `cross_copy`: reserved for 19-08 (another copy's batch at the flush).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export type ConflictCode =
+  | `version:${string}`
+  | 'notAfter'
+  | 'record_invalid'
+  | 'record_too_large'
+  | 'batch_too_large'
+  | 'durable_timeout'
+  | 'cross_copy';
+
+/**
+ * Options of {@link StateStore.commit}. **[INTERNAL]**
+ *
+ * @since v2.0 (Phase 18); `onQueued` and `onLate` since Phase 19
+ */
+export interface CommitOptions {
+  /** `false`: a post-dispatch record; resolves once queued and rides the next flush (ADR-001 §4.1). */
+  readonly durable?: boolean;
+  /**
+   * D-19-09: called once the batch is validated against the copy's view (its
+   * queued batches included) and queued, before it is on disk, with that
+   * result. A store without a queue (the in-memory store) never calls it; its
+   * commit settles at once.
+   */
+  readonly onQueued?: (result: CommitResult) => void;
+  /** D-19-11: called when a batch whose durable wait timed out (`durable_timeout`) reaches the disk after all. */
+  readonly onLate?: () => void;
+}
+
+/**
+ * Options of {@link StateStore.scan} (D-19-16): `fresh` catches up on other
+ * copies first (19-08; one copy has nothing to catch up on).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface ScanOptions {
+  readonly limit?: number;
+  readonly fresh?: boolean;
+}
+
+/**
+ * A commit in two phases (D-19-09): `queued` settles once the batch is
+ * validated and queued, `durable` once it is on disk (or its durable wait
+ * timed out). A conflict found at validation settles both with it.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface TwoPhaseCommit {
+  readonly queued: Promise<CommitResult>;
+  readonly durable: Promise<CommitResult>;
+}
 
 export interface RecoveryReport {
   readonly records: number;
@@ -298,7 +374,7 @@ export interface StateStore {
   open(): Promise<RecoveryReport>;
   /** May be one catch-up behind other copies; `fresh` catches up first. A stale read can only make a later commit conflict. */
   get<T>(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<T> | undefined>;
-  commit(batch: CommitBatch, opts?: { readonly durable?: boolean }): Promise<CommitResult>;
-  scan(prefix: string, opts?: { readonly limit?: number }): AsyncIterable<readonly [string, Versioned<unknown>]>;
+  commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
+  scan(prefix: string, opts?: ScanOptions): AsyncIterable<readonly [string, Versioned<unknown>]>;
   close(): Promise<void>;
 }
