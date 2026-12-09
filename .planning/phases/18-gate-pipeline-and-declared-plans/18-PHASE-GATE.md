@@ -28,6 +28,8 @@ All on Node 22.23.3, at the branch head before the judged latency run.
 | 18-21 Task 1's whole verify command | PASS: exit 0, and its output shows every step passed and the chain reached the guard's refusal (67 files, 3,079 tests, 99.83%; oidc 416 tests, 100%; 0 vulnerabilities; all 6 criteria and 40 IDs found) |
 | Privacy: the private-terms check over `git ls-files` and every 18-21 commit message; no absolute local paths; no raw invisible characters | PASS: no output |
 
+**Re-run after review round 1** (D-18-52 store guard, accuracy fixes; tree `d545a8d`, Node 22.23.3): the plan's whole verify command passes, checked by its output (67 files, 3,080 tests, statements 99.83% (7,816 / 7,829), branches 98.76%; oidc 416 tests, 100%; 0 vulnerabilities; every criterion and ID found; the chain reached the guard's refusal, which now names a rulebook or a risk engine). `npm run check:invisible`: 195 files clean. `ph2-timing`: PASS (largest median gap 0.13 µs, A/A control clean). `rc18-self-check`: 90 passed, 0 failed, nothing left. Privacy check over tracked files and every 18-21 commit message: no output. No judged latency rerun: the guard runs once per process in `assemble`, at startup, never on the call path, and no latency workload configures a risk engine.
+
 ## Judged latency (board method, D-18-47)
 
 Run last, after every other gate passed, with no vitest or tsx process running: `npx tsx test/harness/latency-v2.ts --gated --reps 15`, Node 22.23.3, tree `0cfec6e`, 2026-12-09 06:43–06:52 UTC, 90 runs on protocol 2026-07-28, 1-minute load 0.41 at the start (highest sampled during the run 1.35). Details in [18-LC-latency.md](18-LC-latency.md), third full run.
