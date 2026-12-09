@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 10
-status: complete, CTO-reviewed 2026-12-09 (pending the merge of feat/19-sealed-journal after 19-07, and the harness gates on the merged tree)
+status: complete, CTO-reviewed 2026-12-09; merged with feat/19-sealed-journal at 4479c5c (after 19-07) and gated on the merged tree
 requirements: []
 ---
 
@@ -22,7 +22,20 @@ Commits on `feature/19-10-mcpack-bin`:
   - `bf665ce` feat(19-10): offline batches use the reserved writer number 0 (decision 4)
   - `5ebde58` test(19-10): --after-seq 0 refused; the gap batch under writer 0
   - `ed5c2fd` docs(19-10): writer 0, --after-seq 0 and startup validation in docs/journal.md
+  - `25575a8` docs(19-10): summary with the CTO's review decisions
+- After 19-07 merged (CTO):
+  - `a096418` merge(19-10): `feat/19-sealed-journal` at 4479c5c (19-07 file store, evidence-shape fix, identity surrogates), a normal merge commit
+  - `5d7c474` feat(19-10): verify matches the merged first-batch refusal; no policyHash guard
+  - `a6a23e9` test(19-10): the merged first-batch refusal and the stricter evidence shape
   - this summary's update
+
+## The merge with feat/19-sealed-journal (4479c5c)
+
+- **`docs/journal.md`** (add/add): 19-07's text first, then this plan's two sections ("Recovering a damaged journal", "The `mcpack` command"). Three small edits to 19-07's text: the Status note now leaves only `mcpack journal clock-reset` for later; the directory layout lists `journal.damaged-<unix ms>` and `journal.restore.tmp` and says `quarantine/` also holds accepted truncations; startup step 6 links to the recovery section. This plan's first-batch paragraph now matches the merged refusal.
+- **`package.json`** merged cleanly; this plan's change is still the one added `bin` line.
+- **The stricter §3 shape check** (evidence records need every §3.1 field and their phase's caller or gate fields; a `writer` record may not name writer 0): every journal the tests build and every gap record `accept-truncation` writes passes it. Two things changed with it (`5d7c474`, `a6a23e9`):
+  - every evidence record now carries a `policyHash`, so the exit-3 guard for a kept prefix without one is unreachable and removed, with its test (a journal without one can no longer be built);
+  - the startup refusal for first-batch damage now offers a new history instead of `--after-seq 0` (in the words `verify` used) and drops the truncation's list; `verify`'s text for that case now drops the list too (its `--json` is unchanged), and the test types `--after-seq 0` with the list's real digest, which is refused (exit 1).
 
 ## What was built
 
@@ -81,12 +94,22 @@ Exit codes (`MCPACK_EXIT`, §9 as signed): 0 done or clean; 1 refused (a copy ru
 | Task 1, as committed (`8e5890b`) | Task 1's | 76 | 3,404 | 99.87% (9,839 / 9,851) | 5 files, 416 tests, 100% (unchanged) |
 | Task 2 = final (`9bd44db`) | Task 1's and Task 2's | 76 | 3,462 | 99.87% (9,940 / 9,952) | 5 files, 416 tests, 100% (unchanged) |
 | After the CTO review (`ed5c2fd`) | Task 1's and Task 2's | 76 | 3,462 | 99.87% (9,941 / 9,953) | 5 files, 416 tests, 100% (unchanged) |
+| Merged with 4479c5c, adapted (`a6a23e9`) | Task 1's and Task 2's | 80 | 3,604 | 99.66% (10,908 / 10,945) | 5 files, 416 tests, 100% (unchanged) |
 
-The new statements (`tool.ts`, `manifest/cli.ts`, the shim) are 100% covered; the 12 uncovered statements are the base's. The named file: T-C5 3, accept-truncation 7, BIN-1 9, BIN-2 5, BIN-3 4, BIN-4 29, BIN-5 2, BIN-6 53 (112).
+The new statements (`tool.ts`, `manifest/cli.ts`, the shim) are 100% covered; the uncovered statements are the base's. The named file before the merge: T-C5 3, accept-truncation 7, BIN-1 9, BIN-2 5, BIN-3 4, BIN-4 29, BIN-5 2, BIN-6 53 (112); after it, accept-truncation 6 (111).
 
 Two test strings were first committed with a raw U+202E and U+200B (as `4e4a3a2`, with the docs commit `b2c4302` after it), which `check:invisible` refuses. I reset those two unpushed commits (`git reset --soft`), wrote the characters as `\u` escapes, committed them again as `7d13bc3` and `8e5890b`, and reran Task 1's verify on the committed tree. Nothing was pushed. Also on each committed tree: `npm run check:invisible`, `npm run typecheck:test`, `cmp README.md docs/docs.md`, and the privacy check. `npm pack --dry-run` lists `dist/bin/mcpack.js` (663 B), whose first line is `#!/usr/bin/env node`.
 
-**Still to run, on the merged tree after 19-07 (CTO note):** `npx tsx test/harness/ph2-timing.ts` and `npx tsx test/harness/latency-v2.ts --gated --quick`.
+**On the merged tree (`a6a23e9`), one chain joined with `&&`, exit 0** (Node 22.23.3, no judged-run marker):
+- typecheck, test typecheck, build; `test/cli-mcpack.test.ts` 111 passed;
+- `npm run test:coverage`: 80 files, 3,604 tests, 99.66% statements (10,908 / 10,945). The 37 uncovered statements are the merged base's (19-07's own tree: 10,400 / 10,437, 37 uncovered); `tool.ts` and `manifest/cli.ts` are at 100%;
+- the oidc package: 5 files, 416 tests, 100% (581 / 581), unchanged;
+- the `bin` check and every test ID (T-C5, BIN-1 … BIN-6); `npm run check:invisible` (233 files clean); `cmp README.md docs/docs.md`;
+- `npm run test:multi`: 1 file, 5 tests passed;
+- `npx tsx test/harness/ph2-timing.ts`: **PASS** (1,000 calls per class, 3 repeats);
+- `npx tsx test/harness/latency-v2.ts --gated --quick`: exit 0; a quick run is "not judged (CI unbounded)" by design (gated N=1 half-life 0.443 ms, N=32 25.6 ms; ungated 0.163 ms and 2.124 ms; the judged run is 19-16's, on an idle machine);
+- `npx tsx test/harness/rc18-self-check.ts`: 90 passed, 0 failed;
+- `npm pack --dry-run` lists `dist/bin/mcpack.js` (663 B); its first line is `#!/usr/bin/env node`.
 
 ## Deviations and choices, with the CTO's decisions (review 2026-12-09)
 
@@ -98,9 +121,9 @@ All deviations were accepted. Decisions 1–6 of the review are marked **CTO:** 
 4. **`manifest check`'s rulebook checks are structural, written in `src/manifest/cli.ts`** (only known keys; version 1; every `tools` key a pinned tool, not an `Object.prototype` name, with an object value; `planApproverRole` a non-empty string; the types of `planCaps`, `rollingCaps`, `admission`), in `normaliseRulebook`'s words and paths. `normaliseRulebook` itself needs every tool's input schema and the role config, which a manifest doesn't hold (a role name is refused when the roles are unknown). The alternative, a shape-only mode in `src/rulebook/validate.ts`, needs that file. **CTO (5): accepted**; `docs/journal.md` says `check` is structural and the full validation happens at startup.
 5. **BIN-6 and a missing manifest:** every SL-6 content case exits 3 with its path; a missing or unreadable file exits 4 (§9's I/O code), a directory 3.
 6. **The gap record is written before the cut**, not after (19-04's carry said cut, then append). Writing it at the cut point first means an interruption leaves a journal the next start refuses again, never one that verifies clean without its gap: 19-04's deviation 13 window, closed for accepted truncations. 19-07 may want the same for the torn-tail gap.
-7. **`--after-seq 0`** (offered by the startup refusal when the first batch is damaged, as by a CRLF conversion). First built as "quarantine everything, leave an empty journal, no gap record". **CTO (3): changed** to a refusal (exit 1, `NOTHING_TO_KEEP`): "--after-seq 0 keeps nothing: when the journal's first batch is damaged, nothing valid remains to keep. Restore a backup with mcpack journal restore, or stop every copy and move the journal directory away to start a new history; nothing was changed". It is checked before anything is read. `verify` replaces Option 2 with the same advice. The startup refusal (19-04's `recover.ts`) still prints Option 2 with `--after-seq 0` (carry).
+7. **`--after-seq 0`** (offered by the startup refusal when the first batch is damaged, as by a CRLF conversion). First built as "quarantine everything, leave an empty journal, no gap record". **CTO (3): changed** to a refusal (exit 1, `NOTHING_TO_KEEP`): "--after-seq 0 keeps nothing: when the journal's first batch is damaged, nothing valid remains to keep. Restore a backup with mcpack journal restore, or stop every copy and move the journal directory away to start a new history; nothing was changed". It is checked before anything is read. `verify` replaces Option 2 with the same advice. Since the merge, the startup refusal does too (the evidence-shape fix), and both leave out the truncation's list there.
 8. **The offline batch's writer number.** First built as `maxWriter + 1` with no `writer` record. **CTO (4): changed** to the reserved **writer 0** (`OFFLINE_WRITER`) **[DOCUMENTED]**, with no `writer` record, for every offline operator tool (19-14's `clock-reset` too). Checked without touching them: 19-04's `format.ts` and `chain.ts` accept writer 0 without a `writer` record (`decodeHeader` reads any unsigned 32-bit writer, `encodeBatch` allows 0, and the chain never ties a header's writer to a `writer` record; it only tracks `maxWriter`, which writer 0 never raises). T-C5 proves it end to end.
-9. **The gap's `policyHash`** is the last one an evidence record before the cut carries; with none, exit 3. **Observation:** `format.ts`'s evidence shape check didn't require §3.1's common fields (`policyHash`, `ts`, `decisionId`). **CTO (6): routed** to a separate small fix that makes the shape check require them; the exit-3 path stays as a guard.
+9. **The gap's `policyHash`** is the last one an evidence record before the cut carries. **Observation:** `format.ts`'s evidence shape check didn't require §3.1's common fields (`policyHash`, `ts`, `decisionId`). **CTO (6): routed** to a separate fix, merged in 4479c5c; with it every evidence record carries one, so the exit-3 guard for a missing one was removed after the merge.
 10. **Nothing after `--after-seq`** refuses (exit 1). §11.1's "behind the checkpoint store" refusal points at accept-truncation, but the offline tool can't know the store's range; 19-13 decides what the command does there (carry).
 11. **Truncation-point errors exit 1** (refused, nothing changed), including "damaged before `--after-seq`" (arguably 3): the given values don't describe this journal, as with a digest mismatch.
 12. **Restore order:** copy, verify the copy, hard-link the old journal as `journal.damaged-<ms>`, rename the copy over `journal`, so a `journal` always exists and a crash never leaves a partial one (§9 says "moves the current one …, copies the backup in"). It adds a transient **`journal.restore.tmp`** to §1's layout (documented). Restore also refuses an empty backup (3) and `--from` equal to the journal directory (2), and prints the current journal's state (so restoring over a clean journal is visible).
@@ -123,11 +146,10 @@ Numbering continues from 19-04's 37–43; plans merging in parallel may collide,
 
 ## Carry items
 
-- **19-07 (merges first):** `docs/journal.md` is created here with only this plan's two sections, so the merge is an add/add conflict: keep 19-07's text and append these sections. `package.json`'s change is one added `bin` line. **Copies must number themselves from 1**: writer 0 is reserved for offline tools (item 49); `maxWriter + 1` stays right, since writer 0 never raises `maxWriter`, but the first copy of an empty journal must take 1, not 0. Consider writing the torn-tail gap at the cut point before truncating (deviation 6).
+- **19-07:** merged; `docs/journal.md` was resolved as planned. Writer 0 is now refused in a `writer` record (the evidence-shape fix), so no copy can take it. Still open: consider writing the torn-tail gap at the cut point before truncating (deviation 6).
 - **19-14 (clock-reset):** use `withCopiesStopped`, `readChain` and `appendOfflineBatch` (it replaces everything after `at`: quarantine a torn tail first, or refuse). Its batch carries **writer 0** (`OFFLINE_WRITER`) with no `writer` record, as accept-truncation's does. Add the command to `COMMANDS`, `MCPACK_USAGE` and the docs' table.
 - **19-13:** `verify --checkpoints <file>` (CTO decision 2: the CTO adds `src/bin/mcpack.ts` and `src/journal/tool.ts` to 19-13's plan); add the flag to `OPTIONS` and `journal verify`'s options, compare with the local `checkpoints.jsonl`, and extend `JournalVerifyJson` additively. Also what accept-truncation does for the "behind the checkpoint store" refusal (deviation 10).
-- **19-04's `recover.ts` (CTO to route):** the startup refusal for first-batch damage still prints Option 2 as `mcpack journal accept-truncation <dir> --after-seq 0 --discard-digest …`, which the bin now refuses; it could print what `verify` prints there (a new history).
 - **19-18 (or whoever owns the files):**
   - `docs/manifest.md` (19-06 carry): remove the "Status" note and the "Getting the hash" interim section now that `mcpack manifest hash` ships, and point to the command reference in `docs/journal.md`; add `docs/manifest.md` (and `docs/journal.md`, if 19-07 hasn't) to the `mkdocs.yml` nav. Neither file is in this plan.
   - CHANGELOG and README: the new `mcpack` bin.
-- **19-04's evidence shape check:** routed by the CTO to a separate fix (deviation 9).
+- **19-04's evidence shape check and the first-batch refusal:** done by the evidence-shape fix, merged in 4479c5c.
