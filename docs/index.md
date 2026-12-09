@@ -48,7 +48,7 @@ hide:
   </div>
   <div class="mp-step">
     <h4 class="mp-step__title">Agents Search</h4>
-    <p class="mp-step__text"><code>tools/list</code> returns <code>search_tools</code> and <code>call_tool</code>. Agents query with natural language. Results are filtered by role and ranked by relevance.</p>
+    <p class="mp-step__text"><code>tools/list</code> returns <code>search_tools</code>, <code>declare_intent</code> and <code>call_tool</code>. Agents query with natural language. Results are filtered by role and ranked by relevance.</p>
   </div>
   <div class="mp-step">
     <h4 class="mp-step__title">Enforce on Execute</h4>
