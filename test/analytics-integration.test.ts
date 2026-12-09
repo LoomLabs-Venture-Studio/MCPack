@@ -170,10 +170,15 @@ describe('Phase 9 — engine emission end-to-end', () => {
   });
 });
 
-// ─── Test 7: Failure-does-not-emit-call ───────────────────────────────────
+// ─── Test 7: a call is a completed allowed call (2.0, D-19-33) ─────────────
+//
+// v1.1 counted only results without isError. Since 2.0 calls come from
+// evidence records, which keep no result status: a handler that throws or
+// answers isError made a completed allowed call, and counts (CHANGELOG
+// upgrade notes). WR-02's other half, the schema-delivery gate, is unchanged.
 
-describe('Phase 9 — handler failures do NOT emit call events', () => {
-  it('build mode: a handler that throws does not produce a call event in the snapshot', async () => {
+describe('2.0 — handler failures are completed calls (a call is a completed allowed call)', () => {
+  it('build mode: a handler that throws still makes one call event, as its completed record says', async () => {
     const throwingDef: BuildToolDefinition = {
       name: 'throwsTool',
       description: 'tool that always throws',
@@ -190,11 +195,12 @@ describe('Phase 9 — handler failures do NOT emit call events', () => {
     const result = await client.callTool('throwsTool');
     expect(result.isError).toBe(true);
     const snap = handle.getAnalytics();
-    expect(snap.calls).toEqual([]); // failure path does NOT emit
+    expect(snap.calls.map((c) => [c.tool, c.role])).toEqual([['throwsTool', 'admin']]);
+    expect(snap.denials).toEqual([]);
     handle.destroy();
   });
 
-  it('WR-02 regression (build mode): a handler returning {isError: true, content: [...]} does NOT emit a call event AND does NOT mark the schema delivered', async () => {
+  it('WR-02 regression (build mode): a handler returning {isError: true, content: [...]} makes one call event but does NOT mark the schema delivered', async () => {
     const cleanErrorDef: BuildToolDefinition = {
       name: 'cleanError',
       description: 'tool that reports failure via isError without throwing',
@@ -212,13 +218,13 @@ describe('Phase 9 — handler failures do NOT emit call events', () => {
       },
       { implicitSession: true },
     );
-    // First call returns isError — must not emit call AND must not consume the
-    // session's "schema delivered" gate.
+    // First call returns isError: it is a completed call (2.0), but it must
+    // not consume the session's "schema delivered" gate.
     const result1 = await client.callTool('cleanError');
     expect(result1.isError).toBe(true);
     expect(textOf(result1)).toBe('validation failed');
     const snap1 = handle.getAnalytics();
-    expect(snap1.calls).toEqual([]);
+    expect(snap1.calls.map((c) => c.tool)).toEqual(['cleanError']);
     // Verify the schema was NOT marked delivered by issuing a search and
     // checking it comes back in full (not gated to {loaded: true}).
     const searchResult = await client.callTool('search_tools', {
@@ -235,7 +241,7 @@ describe('Phase 9 — handler failures do NOT emit call events', () => {
     handle.destroy();
   });
 
-  it('WR-02 regression (wrap mode): a handler returning {isError: true} via the wrapped tools/call does NOT emit a call event', async () => {
+  it('WR-02 regression (wrap mode): a handler returning {isError: true} via the wrapped tools/call makes one call event', async () => {
     const server = new Server({ name: 'test', version: '1.0.0' }, { capabilities: { tools: {} } });
     server.setRequestHandler('tools/list', async () => ({
       tools: [{ name: 'cleanError', description: 'fails cleanly', inputSchema: { type: 'object' as const } }],
@@ -249,8 +255,42 @@ describe('Phase 9 — handler failures do NOT emit call events', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toBe('validation failed');
     const snap = handle.getAnalytics();
-    expect(snap.calls).toEqual([]); // clean-error path does NOT emit
+    expect(snap.calls.map((c) => [c.tool, c.role])).toEqual([['cleanError', 'admin']]);
     handle.destroy();
+  });
+});
+
+// ─── 2.0: calls and denials from evidence records (D-19-33) ───────────────
+
+describe('2.0 — denials come from evidence records', () => {
+  it('an unknown name appears as its keyed hash, never the name, in both modes', async () => {
+    const wrap = await buildWrapServer({ defaultRole: 'reader' });
+    const build = await buildServer({ tools: FOUR_TOOL_DEFS, roles: ROLES, defaultRole: 'reader' });
+    for (const { client, handle } of [wrap, build]) {
+      expect(textOf(await client.callTool('typo_tool'))).toBe('Unknown tool: typo_tool');
+      expect(textOf(await client.callTool('tool3'))).toBe('Unknown tool: tool3');
+      const snap = handle.getAnalytics();
+      expect(snap.denials.map((d) => d.role)).toEqual(['reader', 'reader']);
+      expect(snap.denials[0]!.tool).toMatch(/^hmac-sha384:[^:]+:[0-9a-f]{96}$/);
+      // A known name stays clear: only names the gate does not serve are hashed.
+      expect(snap.denials[1]!.tool).toBe('tool3');
+      expect(JSON.stringify(snap)).not.toContain('typo_tool');
+      // The role still counts its own denials (WR-01).
+      expect(snap.summary.byRole['reader']!.denialCount).toBe(2);
+      handle.destroy();
+    }
+  });
+
+  it('a request without a usable principal is refused as before, but is no denial: there is no caller to record', async () => {
+    const { backend, toolDefinitions } = createBuildBackend(FOUR_TOOL_DEFS);
+    const assembled = assemble({ roles: ROLES, defaultRole: 'reader' }, { backend, toolDefinitions, serverInfo: { name: 'test', version: '1.0.0' } });
+    const signal = new AbortController().signal;
+    expect(textOf(await assembled.gate.callTool(undefined, 'tool1', {}, signal))).toBe('Unknown tool: tool1');
+    expect(textOf(await assembled.gate.callTool(null, 'search_tools', { query: 'first' }, signal))).toBe('Unknown tool: search_tools');
+    const snap = assembled.handle.getAnalytics();
+    expect(snap.denials).toEqual([]);
+    expect(snap.searches).toEqual([]);
+    assembled.handle.destroy();
   });
 });
 

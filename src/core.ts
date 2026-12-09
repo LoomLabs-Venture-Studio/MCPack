@@ -15,6 +15,8 @@ import { scoreAndRank, keywordScoreForEntry } from './search.js';
 import { HandleStore, SESSION_HANDLE_PREFIX } from './handles.js';
 import { resolveRoleAccess } from './roles.js';
 import { AnalyticsStore } from './analytics-store.js';
+import { createAnalyticsView } from './evidence/analytics-view.js';
+import type { AnalyticsView } from './evidence/analytics-view.js';
 import { buildIndexingString } from './semantic-index-builder.js';
 import {
   cosineSimilarity,
@@ -233,14 +235,24 @@ export class MCPackEngine {
   }
   // ─── Phase 9: analytics state (additive — bounded in-memory event log) ───
   /**
-   * In-memory analytics store capturing search/call/denial/miss events.
-   * Public read-only access so wrap.ts/build.ts can call `engine.analytics.record(...)`
-   * directly at the four decision points (Pattern 2 — no abstraction layer).
-   * MCPackEngine itself is internal (Phase 02 DEC), so this is not a public-API change.
+   * In-memory analytics store. Since 2.0 it holds the `search` and `miss`
+   * events, recorded here at `search_tools`: per copy, and never in evidence
+   * (query text never reaches a record). Calls and denials are
+   * {@link analyticsView}'s. MCPackEngine itself is internal (Phase 02 DEC),
+   * so this is not a public-API change.
    *
-   * @since v1.1 (Phase 9)
+   * @since v1.1 (Phase 9); searches and misses only since v2.0 (Phase 19)
    */
   public readonly analytics: AnalyticsStore;
+  /**
+   * Calls and denials, a view over evidence records (D-19-33;
+   * `src/evidence/analytics-view.ts`): the gate feeds it the records its
+   * store commits, and catch-up the records other copies wrote. The last
+   * 10,000.
+   *
+   * @since v2.0 (Phase 19)
+   */
+  public readonly analyticsView: AnalyticsView;
   // ─── Phase 7: semantic index build state (additive — null/undefined when embeddings absent) ───
   /** Vector store keyed by tool name. `null` until the build completes successfully (or as no-op for empty tool surface). */
   private semanticIndex: Map<string, Float32Array> | null = null;
@@ -258,6 +270,7 @@ export class MCPackEngine {
       ttlMs: config.session?.ttl,
     });
     this.analytics = new AnalyticsStore();
+    this.analyticsView = createAnalyticsView();
     const maxResults = this.maxResults();
     this.searchToolDefinition = deepFreeze<ToolDefinition>({
       name: 'search_tools',
@@ -606,13 +619,16 @@ export class MCPackEngine {
    *   - `options.role` provided: role-scoped — events EXCLUDED if they involve a
    *     tool outside the role's allowed set (per DEC-v11-09-02).
    *
+   * Searches and misses come from {@link analytics}; calls and denials from
+   * {@link analyticsView}, the evidence records (D-19-33). The shape is v1.1's.
+   *
    * @returns A JSON-shaped AnalyticsSnapshot. Computed on each call (no caching);
    *   for 10,000-event budgets the cost is sub-millisecond.
    *
-   * @since v1.1 (Phase 9)
+   * @since v1.1 (Phase 9); calls and denials from evidence since v2.0 (Phase 19)
    */
   getAnalytics(options?: AnalyticsOptions): AnalyticsSnapshot {
-    return this.analytics.snapshot(this.config.roles, this.index, options);
+    return this.analytics.snapshot(this.config.roles, this.index, options, this.analyticsView.events());
   }
 
   /**
