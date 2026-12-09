@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 07
-status: complete (pending the CTO's review; see "For the CTO")
+status: complete (CTO-reviewed 2026-12-09; see "CTO review")
 requirements: [R-33]
 ---
 # 19-07 Summary: the file store for one copy
@@ -21,9 +21,11 @@ ADR-001 §4.1–§4.5, §4.7 item 10; ADR-002 §3 steps 1–2; ADR-004 decision 
 | `6ee720b` ci(19-07) | `npm run test:multi`, `vitest.multi.config.ts`, the `journal-multi` job |
 | `f4bb155` test(19-07) | the restart and crash forms in real processes (Task 3) |
 | `8995861` merge | `feat/19-sealed-journal` at 3d8a31f (the lone-surrogate fixes), a normal merge commit, no conflicts |
-| (this) docs(19-07) | this summary |
+| `d4100ab` docs(19-07) | this summary, first version |
+| `23eb015` test(19-07) | the six-file expectation changes outside `files_modified`, approved by the CTO (the patch byte for byte) |
+| (this) docs(19-07) | this summary, with the CTO review |
 
-**Six test files outside `files_modified` need one-line expectation changes the plan itself forces. They are not committed** (shared rule: stop and report); see "For the CTO", item 1.
+Six test files outside `files_modified` needed expectation changes the plan itself forces. Reported first, they were committed after the CTO approved them (`23eb015`); see "CTO review".
 
 ## What was built
 
@@ -140,12 +142,14 @@ ADR-001 §4.1–§4.5, §4.7 item 10; ADR-002 §3 steps 1–2; ADR-004 decision 
 - **`test/metrics.test.ts`** (4 tests): **FS-12** (§8's field names section by section, deep freezing, units, the `null` sections), decisions counted and no identity, pseudonym, argument, decision or hold ID in a snapshot; the registry; the sample window.
 - **`test/multi-copy/restart.multi.ts`** (5 tests, `npm run test:multi`, 13–17 s): **T-R1 (= H-6)** across a clean restart and a `kill -9`; **T-R2**; **RA-5 (file-store form)**: the `approval` and `authorized` records' seqs are at or below the store's durable head when the upstream saw the call; **RA-4**; **RA-12(b)**. Every run since the fixture fix passed (13–17 s each).
 
-**Changed expectations (outside `files_modified`, not committed; "For the CTO", item 1):**
+**Changed expectations (outside `files_modified`; committed in `23eb015` after the CTO approved them):**
 - `test/serve.test.ts`, `test/wrap.test.ts`: the accepted-key lists gain `"journal"` (11 tests).
 - `test/manifest.test.ts` SL-1, `test/proxy.test.ts`, `test/rulebook.test.ts`, `test/state-store.test.ts` SS-7 (two tests): a gated deployment without an injected store and without `journal.dir` now gets §11.1's journal requirement, not Phase 18's default-store refusal. The SL-1 test's title said "until the journal arrives (19-07)". An injected memory store is still refused with the old text.
-- 16 tests in 6 files. With the patch the suite is green; without it, exactly those 16 fail.
+- 16 tests in 6 files.
 
-## Gates (Node 22.23.3, on the merged tree with the six-file patch applied in the working tree)
+## Gates (Node 22.23.3, on the merged tree)
+
+The table's runs had the six-file patch applied in the working tree. After it was committed (`23eb015`), `npm run test:coverage` was run again on the clean tree: 79 files, 3,483 tests passed, 99.64% statements (10,400 / 10,437). `npm run check:invisible` passes.
 
 | Gate | Result |
 |---|---|
@@ -163,7 +167,42 @@ ADR-001 §4.1–§4.5, §4.7 item 10; ADR-002 §3 steps 1–2; ADR-004 decision 
 | Workflow | `ci.yml` parses (python yaml); actionlint (docker `rhysd/actionlint`) clean |
 | Privacy grep (tracked files and commit messages), absolute paths | no hits |
 
-Without the six-file patch, `npm run test:coverage` fails exactly the 16 tests listed above, in 6 files.
+### Where the 37 uncovered statements are
+
+None is child-process code: the multi-process tests run `dist/`, which coverage doesn't count, but the source paths they exercise are covered in process.
+
+**12 were uncovered before 19-07**, unchanged (the phase branch at 3d8a31f: 9,545 / 9,557):
+- `approver/listener.ts:478` and `transport/http-edge.ts:783`: a handler's rejection destroys the socket;
+- `backend.ts:552`: a wrapped server's close failing;
+- `gate.ts:458`: a store clock without `alarm`;
+- `keys/provider.ts:244`: a byte array described in a refusal;
+- `pipeline/reserve.ts:587`, `:728`, `:851`: a target refused in the usage read, a settlement's non-version conflict, a failing deferred `completed` record;
+- `pipeline/stages.ts:773`: a check-back's non-plain arguments;
+- `plans/admission.ts:208`: `markDry`, which has no caller since 19-05;
+- `plans/plan-store.ts:805`, `:872`: an unused-burst refund.
+
+**25 are new in 19-07**, nearly all defensive or limit branches. Whether in-process tests could cover them:
+
+| Where | What | In process? |
+|---|---|---|
+| `journal/file-store.ts:408`, `:412`, `:418`, `:876` | a durable batch read back that no longer decodes (`get` of an evidence key, `readAfter`) | Yes: corrupt the journal on disk after a write, or a `RawFs` whose `read` returns other bytes |
+| `journal/file-store.ts:522` | a batch whose durable wait timed out, then failed | Yes: stall `fsync` past the timeout, then fail it with `EIO` |
+| `journal/file-store.ts:717` | `stat` of the journal failing other than `ENOENT` | Yes: `fault.fail('stat', 'EACCES')` |
+| `journal/file-store.ts:577`, `:605` | more than 65,535 records, or a payload bound over 4 MiB within the 4 MiB JSON limit | Yes: many small puts (no fault injection needed) |
+| `journal/file-store.ts:434`, `:848`, `:852`, `:854` | a queued delete read back; `scan` over outbox keys, with a limit, over a queued delete | Yes: plain tests |
+| `journal/file-store.ts:751` | writer numbers exhausted | Yes: a journal built with a writer record numbered 2^32 − 1 (`test/support/journal-builder.ts`) |
+| `journal/file-store.ts:231` | `package.json` unreadable (`mcpack: 'unknown'`) | Only by mocking `node:fs`; low value |
+| `journal/file-store.ts:645` | the durable-wait timer firing after its batch settled | No: settling clears the timer, so this guard is dead; it can go |
+| `journal/writer.ts:380` | every batch of a flush refused at sealing | Yes: a refused batch alone in its flush |
+| `gate.ts:732` | a pipeline with no hold-admission hook | Only with an injected hooks object; the gate always has one |
+| `gate.ts:744` | `recordTooLargeAtHold` | Yes: a held call whose records don't fit (the `raw` profile with large arguments) |
+| `pipeline/reserve.ts:1091` | a reconcile claim refused by D9 | Yes: an uncertain retryable operation reconciled while `fsync` stalls |
+| `serve.ts:475` | an injected store together with `config.journal` (internal) | Yes: `assemble` with both |
+| `serve.ts:1063` | the forwarding store used before the journal opens | Yes: a call after `assemble`, before `startAssembled` |
+| `serve.ts:630`, `:1070`, `:1076` | `JournalSetup.probe()`, and the forwarding store's `open` and `close` | Yes, but nothing calls them; they could go instead |
+| `serve.ts:1083` | closing a store that rejects | Hard: `close` already swallows a close error |
+
+About 20 of the 25 are a short in-process test each, most with no fault injection at all. Covering them would bring the total to about 99.84% (17 uncovered). I didn't add them in this round; they fit in a follow-up commit, with the dead guard at `:645` and the unused getters removed.
 
 ## The D-19-09 latency observation (quick, not judged)
 
@@ -193,8 +232,8 @@ Store metrics after those runs: `flushP99Ms` 10.8–12.2, `durableWaitP99Ms` 9.5
 
 ## Deviations and choices for the CTO
 
-1. **Six test files outside `files_modified`** need the expectation changes above. I didn't commit them. The patch is outside the repository (see the report); `git apply` it, or tell me to commit it as one `test(19-07)` commit. The plan's own requirements force all of them (`journal` on `MCPackConfig`; FS-7).
-2. **The Electron self-check fix (19-03 carry, CTO decision 5) is not done.** It is in `probeExclusiveInChild` in `src/journal/locks.ts`, which is in 19-08's files, not mine. Suggested owner: 19-08, or a small fix plan.
+1. **Six test files outside `files_modified`** needed the expectation changes above; the plan's own requirements force all of them (`journal` on `MCPackConfig`; FS-7). Reported uncommitted, approved by the CTO, committed as `23eb015`.
+2. **The Electron self-check fix (19-03 carry, CTO decision 5) is not done.** It is in `probeExclusiveInChild` in `src/journal/locks.ts`, which is in 19-08's files, not mine. The CTO assigned it to 19-08.
 3. **A journal needs `config.keys` and `config.manifest`** (decided here; 19-06's keyless-journal question).
    - **Keys:** the journal's first record names the content and principal key IDs (`nextHash`), and its evidence is keyed with them.
    - **Manifest:** the `writer` record carries the generation and manifest hash, and §5.3 says "with a journal, required".
@@ -284,7 +323,7 @@ Numbering continues after 19-04's items 37–43.
 - **`drain`/`close` can wait forever** if another process never releases the write lock; bound it.
 - **The lost-gap check assumes one copy.** Another copy may have written seq `headSeq + 1` already; then the check is moot, and catch-up repairs a dead writer's tail under the lock (19-04).
 - **`fresh` reads** are a no-op today; the `ScanOptions` and `get` options are in place.
-- **The Electron self-check fix** in `probeExclusiveInChild` (deviation 2), if 19-08 takes it.
+- **The Electron self-check fix (assigned to 19-08 by the CTO).** 19-08 owns `src/journal/locks.ts`. When `process.versions.electron` is set, `probeExclusiveInChild` spawns `process.execPath` with `ELECTRON_RUN_AS_NODE=1` in the child's environment. Test it with a stubbed `process.versions.electron` and spawn environment (19-03 CTO decision 5). Until then the self-check fails closed in an Electron host, such as a Claude Desktop extension's utility process.
 - **T-M10's running form:** older generations drain.
 
 **19-09 (sinks, D9):**
@@ -301,6 +340,7 @@ Numbering continues after 19-04's items 37–43.
 **19-11 (exports):** `MCPackMetrics` and `JournalConfig` are exported; the rest of §10 is yours.
 
 **19-16 (latency):**
+- **Plan-gated is borderline at N=32 (CTO review).** Through the file store on this machine, plan-gated p99 was 26–37 ms at N=32, with an `fsync` p99 around 7 ms. The board's Q4 line is 20 ms + 2 × fsync_p99, about 34 ms here. 19-16's judged run must measure it properly (B1′-paired, 15 repetitions, an idle machine), and it may need D-19-09 or group-commit tuning: for example, letting the first call of a burst share the next flush instead of taking one alone (3 `fsync`s per burst today), or a shorter path between a batch landing and dispatch.
 - The quick numbers above (one person: 3 `fsync`s per 32-call burst).
 - `test/support/journal-process.ts` and the scratch method (a `RawFs` counting `fsync`s) are a start for G0′d and Gp′d.
 - The two-copy cell needs 19-08.
@@ -314,10 +354,18 @@ Numbering continues after 19-04's items 37–43.
   - journal-written phases aren't keyed.
 - **19-18 (docs, CHANGELOG):** `config.journal`, `handle.metrics()`, the role-only notice, and the D9 refusals in the upgrade notes.
 
-## For the CTO
+## CTO review (2026-12-09)
 
-1. **Approve or reject the six-file patch** (deviation 1): 16 tests in `serve`, `wrap`, `manifest` (SL-1), `proxy`, `rulebook`, `state-store` (SS-7). Until it is applied, `npm test` on this branch fails exactly those 16.
-2. **Accept the messages** of deviation 10 as **[DOCUMENTED]** additions.
-3. **Confirm "a journal needs keys and a manifest"** (deviation 3), and the native-Windows widening (deviation 4).
-4. **Who takes the Electron self-check fix** (deviation 2).
-5. **Confirm `holdEvents` registered now** (deviation 8).
+1. **The six-file patch: approved.** Committed as one commit, `23eb015`, the expectation changes only, byte for byte; the patch file was then deleted. `npm run test:coverage` passes on the clean tree.
+2. **The Electron self-check fix goes to 19-08**, which owns `src/journal/locks.ts`; recorded under its carry items.
+3. **A journal requires `config.keys` and `config.manifest`: accepted** (deviation 3).
+4. **Native Windows is refused for any gated deployment without an injected store: accepted** (deviation 4).
+5. **The `holdEvents` metrics section is registered now: accepted** (deviation 8); 19-12 may replace the provider.
+6. **The new startup messages are [DOCUMENTED] additions: accepted** (deviation 10):
+   - `JOURNAL_NEEDS_MANIFEST`, `JOURNAL_NEEDS_KEYS`, `PRESENCE_BUSY`;
+   - the setting mismatch; the startup write-lock timeout;
+   - the `config.journal.*` validation texts; writer numbers exhausted.
+7. **Recorded for 19-16:** plan-gated p99 at N=32 through the file store (26–37 ms, `fsync` p99 about 7 ms) is borderline against the Q4 line (about 34 ms here). 19-16's judged run must measure it, and it may need D-19-09 or group-commit tuning (carry items).
+8. **Coverage** fell from 99.87% to 99.64%: "Where the 37 uncovered statements are" lists them and says which in-process tests could cover them.
+
+The CTO merges this branch into `feat/19-sealed-journal`; the phase branch isn't merged here again.
