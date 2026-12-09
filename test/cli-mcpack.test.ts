@@ -1,0 +1,849 @@
+/**
+ * The `mcpack` operator command (plan 19-10; 19-FORMAT-DRAFT §9, §11.1;
+ * D-19-31; ADR-001 §4.5; T-C5):
+ * - T-C5: for a byte flipped mid-file and a CRLF-converted journal, the
+ *   startup refusal lists the discard list and both commands; its
+ *   accept-truncation command, run as printed, succeeds and writes a `gap`
+ *   record naming the range; with one more batch appended it refuses (exit 1,
+ *   §9's signed-off code for a digest mismatch; the plan's "exit 2" predates
+ *   the sign-off).
+ * - BIN-1: `journal verify` exits 0 on a clean journal and 3 on a damaged
+ *   one; the `--json` keys are exactly the documented ones.
+ * - BIN-2: `journal restore` of a valid backup works; an invalid backup exits
+ *   3; the damaged journal is kept.
+ * - BIN-3: `restore` and `accept-truncation` exit 1 while a child process
+ *   holds the shared presence lock, and without `--yes` when stdin isn't a
+ *   terminal; a terminal's "yes" goes ahead.
+ * - BIN-4: usage errors exit 2; `--version` prints the package version.
+ *
+ * Every run goes through `cli()`, which checks that no raw control, BiDi or
+ * invisible character reaches stdout or stderr. Journals live under the OS
+ * temp directory, never a Windows drive. Tests that start a child process
+ * have 30 s.
+ */
+import { spawn, type ChildProcess } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { prepareJournalDir } from '../src/journal/dir.js';
+import { createFileOps, type FileOps } from '../src/journal/fileops.js';
+import { encodeBatch, encodeRecord, HEADER_BYTES, type BatchHeader, type EvidenceEnvelope, type JournalRecord } from '../src/journal/format.js';
+import { discardListAfter, JournalDamagedError, recover } from '../src/journal/recover.js';
+import {
+  asciiJson,
+  COPY_RUNNING,
+  JOURNAL_VERIFY_JSON_KEYS,
+  MCPACK_EXIT,
+  MCPACK_USAGE,
+  noConfirmation,
+  RESTORE_TEMP_FILE,
+  runMcpackCli,
+  type McpackCliIo,
+} from '../src/journal/tool.js';
+import { faultFs } from './support/fault-fs.js';
+import {
+  callRecord,
+  crlf,
+  cut,
+  firstCheckpoint,
+  flipByte,
+  JournalBuilder,
+  POLICY_HASH,
+  SETTING,
+  smallJournal,
+  stateRecord,
+  switchCheckpoint,
+  T0,
+  writerRecord,
+  type BuiltBatch,
+} from './support/journal-builder.js';
+
+// ── Fixtures ─────────────────────────────────────────────────────────────────
+
+const ROOT = mkdtempSync(join(tmpdir(), 'mcpack-cli-'));
+afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
+
+const cleanups: Array<() => unknown> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  vi.restoreAllMocks();
+});
+
+const ops: FileOps = createFileOps();
+const NOW = 1_765_300_000_000;
+/** Child-process tests: generous, for slow CI runners. */
+const CHILD = { timeout: 30_000 };
+const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
+
+/** Raw characters that must never reach a terminal (newlines aside). */
+const RAW = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+
+interface Run {
+  readonly code: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+/** Runs the command in-process and checks its output is terminal-safe. */
+async function cli(argv: readonly string[], options: Partial<Pick<McpackCliIo, 'stdin' | 'fileOps' | 'now'>> = {}): Promise<Run> {
+  let stdout = '';
+  let stderr = '';
+  const code = await runMcpackCli(argv, {
+    stdout: { write: (text: string) => (stdout += text) },
+    stderr: { write: (text: string) => (stderr += text) },
+    now: () => NOW,
+    ...options,
+  });
+  expect(stdout.replace(/\n/g, '')).not.toMatch(RAW);
+  expect(stderr.replace(/\n/g, '')).not.toMatch(RAW);
+  return { code, stdout, stderr };
+}
+
+/** A terminal on stdin that will type `input` (or nothing, then end). */
+function tty(input: string | null): PassThrough & { readonly isTTY: true } {
+  const stream = Object.assign(new PassThrough(), { isTTY: true as const });
+  stream.end(input ?? undefined);
+  return stream;
+}
+
+let dirs = 0;
+/** A fresh journal directory (0700) holding `bytes` as its journal (none when undefined). */
+function journalDir(bytes?: Uint8Array, name = 'j'): { readonly dir: string; readonly path: string } {
+  const dir = join(ROOT, `${name}${++dirs}`);
+  mkdirSync(dir, { mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const path = join(dir, 'journal');
+  if (bytes !== undefined) writeFileSync(path, bytes, { mode: 0o600 });
+  return { dir, path };
+}
+
+/** The rejection of `promise` (fails the test if it resolves). */
+async function rejection<T = Error>(promise: Promise<unknown>): Promise<T> {
+  return promise.then(
+    () => {
+      throw new Error('expected a rejection');
+    },
+    (e: unknown) => e as T,
+  );
+}
+
+/** The arguments of the refusal's accept-truncation command, as printed (paths here are plain shell words). */
+function option2(message: string): string[] {
+  const line = message.split('\n').find((l) => l.trim().startsWith('mcpack journal accept-truncation '));
+  if (line === undefined) throw new Error('no accept-truncation command in the refusal');
+  return line.trim().split(' ').slice(1);
+}
+
+/** Every batch of a journal that verifies, with its records. */
+async function batchesOf(path: string): Promise<{ readonly header: BatchHeader; readonly records: readonly JournalRecord[] }[]> {
+  const out: { header: BatchHeader; records: readonly JournalRecord[] }[] = [];
+  const result = await recover(path, ops, { onBatch: (b) => void out.push({ header: b.header, records: b.records }) });
+  expect(result.status).toBe('clean');
+  return out;
+}
+
+/** A small journal with a byte flipped in batch `k`'s payload: its refusal, and everything needed to check a truncation. */
+async function flipped(k = 3, batches = 6): Promise<{ b: JournalBuilder; bytes: Uint8Array; dir: string; path: string; target: BuiltBatch; refusal: JournalDamagedError }> {
+  const b = smallJournal(batches);
+  const target = b.batches[k]!;
+  const bytes = flipByte(b.bytes(), target.offset + HEADER_BYTES + 9);
+  const { dir, path } = journalDir(bytes);
+  const refusal = await rejection<JournalDamagedError>(recover(path, ops));
+  expect(refusal).toBeInstanceOf(JournalDamagedError);
+  return { b, bytes, dir, path, target, refusal };
+}
+
+/** The keys of the JSON example under `heading` in docs/journal.md. */
+function documentedKeys(heading: string): string[] {
+  const doc = readFileSync(new URL('../docs/journal.md', import.meta.url), 'utf8');
+  const at = doc.indexOf(heading);
+  expect(at).toBeGreaterThanOrEqual(0);
+  const block = /```json\n([\s\S]*?)\n```/.exec(doc.slice(at));
+  return Object.keys(JSON.parse(block![1]!) as object);
+}
+
+/** A child process holding the journal's presence lock shared, as a running copy does. */
+const HOLDER = `
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(process.argv[1]);
+db.exec('PRAGMA busy_timeout = 0');
+db.exec('CREATE TABLE IF NOT EXISTS lock (id INTEGER PRIMARY KEY CHECK (id = 1), v INTEGER NOT NULL); INSERT OR IGNORE INTO lock (id, v) VALUES (1, 0);');
+db.exec('BEGIN');
+db.prepare('SELECT v FROM lock WHERE id = 1').get();
+process.stdout.write('held\\n');
+setInterval(() => {}, 60000);
+`;
+
+async function holdPresence(dir: string): Promise<ChildProcess> {
+  await prepareJournalDir(dir, { fileOps: ops });
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', HOLDER, join(dir, 'locks', 'presence.lock')], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const exited = new Promise<void>((done) => child.once('exit', () => done()));
+  cleanups.push(async () => {
+    child.kill();
+    await exited;
+  });
+  await new Promise<void>((done, fail) => {
+    child.stdout!.once('data', () => done());
+    child.once('exit', (code) => fail(new Error(`the lock holder exited (${String(code)})`)));
+  });
+  return child;
+}
+
+// ── T-C5 ─────────────────────────────────────────────────────────────────────
+
+describe('T-C5: the refusal, then accept-truncation exactly as printed', () => {
+  it('T-C5: a byte flipped mid-file: the refusal lists the discard list and both commands; its command succeeds and writes the gap record', async () => {
+    const { b, bytes, dir, path, target, refusal } = await flipped();
+    const afterSeq = target.firstSeq - 1;
+    const last = b.batches.at(-1)!;
+    // The refusal: the damage, the list, its digest and both commands with real values.
+    expect(refusal.message).toContain(`Damage: journal, byte offset ${target.offset}: batch seq ${target.firstSeq}–${target.lastSeq} from writer 1 fails its checksum, and valid batches follow it.`);
+    expect(refusal.message).toContain(`Accepting a truncation discards 3 acknowledged batches, seq ${b.batches[4]!.firstSeq}–${last.lastSeq} (writer 1):`);
+    expect(refusal.message).toContain(`Discard-list digest: ${refusal.discardDigest}`);
+    expect(refusal.message).toContain(`mcpack journal restore ${dir} --from BACKUP_DIR`);
+    const args = option2(refusal.message);
+    expect(args).toEqual(['journal', 'accept-truncation', dir, '--after-seq', String(afterSeq), '--discard-digest', refusal.discardDigest]);
+    // verify prints the same list, digest and commands.
+    const verified = await cli(['journal', 'verify', dir]);
+    expect(verified.code).toBe(MCPACK_EXIT.invalid);
+    expect(verified.stdout).toContain(`  mcpack journal accept-truncation ${dir} --after-seq ${afterSeq} --discard-digest ${refusal.discardDigest}\n`);
+
+    const run = await cli([...args, '--yes']);
+    expect(run).toMatchObject({ code: MCPACK_EXIT.ok, stderr: '' });
+    const quarantineFile = `quarantine/accepted-${afterSeq}-${NOW}.bin`;
+    expect(run.stdout).toBe(
+      [
+        `Accepting a truncation discards 3 acknowledged batches, seq ${b.batches[4]!.firstSeq}–${last.lastSeq} (writer 1):`,
+        '  3 calls, 3 holds, 0 approvals, 3 quota changes.',
+        `  ${(bytes.length - target.offset).toLocaleString('en-US')} bytes after seq ${afterSeq}, from byte offset ${target.offset}. IDs: mcpack journal verify ${dir}`,
+        `The bytes are kept in ${quarantineFile}, and a gap record at seq ${target.firstSeq} names seq ${target.firstSeq}–${last.lastSeq}.`,
+        `Accepted: the journal ends at seq ${target.firstSeq} (the gap record, writer 2); the discarded bytes are in ${quarantineFile}. Start the gate again.`,
+        '',
+      ].join('\n'),
+    );
+    // The bytes are quarantined exactly; the journal is the kept prefix and one gap batch.
+    expect(readFileSync(join(dir, quarantineFile))).toEqual(Buffer.from(bytes.subarray(target.offset)));
+    const batches = await batchesOf(path);
+    expect(batches).toHaveLength(4);
+    const gapBatch = batches[3]!;
+    expect(gapBatch.header).toMatchObject({ firstSeq: target.firstSeq, count: 1, writer: 2, time: NOW });
+    const gap = (gapBatch.records[0] as EvidenceEnvelope).record as unknown as Record<string, unknown>;
+    expect(gap).toMatchObject({
+      v: 0,
+      phase: 'gap',
+      seq: target.firstSeq,
+      ts: NOW,
+      policyHash: POLICY_HASH,
+      cause: 'accepted_truncation',
+      lastGoodSeq: afterSeq,
+      discardedBytes: bytes.length - target.offset,
+      discarded: { fromSeq: target.firstSeq, throughSeq: last.lastSeq },
+      quarantineFile,
+    });
+    expect(gap.decisionId).toMatch(/^gap_[A-Za-z0-9_-]{22}$/);
+    expect(statSync(path).size).toBe(target.offset + HEADER_BYTES + gapBatch.header.payloadBytes);
+    expect(await cli(['journal', 'verify', dir])).toMatchObject({ code: MCPACK_EXIT.ok });
+  });
+
+  it('T-C5: a CRLF-converted journal (sparing the first batch): the printed command succeeds and the gap names the range', async () => {
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint(), writerRecord(1)]);
+    b.add([stateRecord('usage/a', { used: 1 })], { writer: 10 }); // writer 10 puts an LF in this header
+    for (let i = 0; i < 4; i += 1) b.add([callRecord(SETTING, `dec_${i}`)]);
+    const converted = crlf(b.bytes());
+    const { dir, path } = journalDir(converted);
+    const refusal = await rejection<JournalDamagedError>(recover(path, ops));
+    expect(refusal.message).toMatch(/the batch after seq 2 has a header that fails its checksum, and valid batches follow it\./);
+    expect(refusal.message).toContain(`mcpack journal restore ${dir} --from BACKUP_DIR`);
+    expect(refusal.discard.batches.length).toBeGreaterThan(0);
+    const run = await cli([...option2(refusal.message), '--yes']);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    const throughSeq = Math.max(...refusal.discard.batches.map((x) => x.lastSeq));
+    const batches = await batchesOf(path);
+    expect(batches).toHaveLength(2);
+    expect((batches[1]!.records[0] as EvidenceEnvelope).record).toMatchObject({
+      phase: 'gap',
+      seq: 3,
+      cause: 'accepted_truncation',
+      lastGoodSeq: 2,
+      discardedBytes: converted.length - b.batches[1]!.offset,
+      discarded: { fromSeq: 3, throughSeq },
+    });
+    // The gap batch's writer is past the journal's highest (writer 1, the converted batch's 10 is discarded).
+    expect(batches[1]!.header.writer).toBe(2);
+  });
+
+  it('T-C5: with one more batch appended after the list was shown, the same command refuses (exit 1) and changes nothing', async () => {
+    const { b, bytes, dir, path, refusal } = await flipped();
+    const extra = encodeBatch({ writer: 7, firstSeq: b.batches.at(-1)!.lastSeq + 1, time: T0 + 60_000, frames: b.batches[1]!.records.map(encodeRecord) });
+    const grown = Buffer.concat([bytes, extra]);
+    writeFileSync(path, grown);
+    const run = await cli([...option2(refusal.message), '--yes']);
+    expect(run.code).toBe(MCPACK_EXIT.refused);
+    const recomputed = (await discardListAfter(path, refusal.damage.afterSeq, ops)).digest;
+    expect(recomputed).not.toBe(refusal.discardDigest);
+    expect(run.stderr).toBe(
+      `mcpack: the discard list after seq ${refusal.damage.afterSeq} has the digest ${recomputed}, not the ${refusal.discardDigest} you gave: ` +
+        `the journal isn't the one that list was made from, so nothing was changed. Review it again with: mcpack journal verify ${dir}\n`,
+    );
+    expect(run.stdout).toBe('');
+    expect(readFileSync(path)).toEqual(grown);
+    expect(readdirSync(join(dir, 'quarantine'))).toEqual([]);
+  });
+});
+
+// ── accept-truncation: the rest ──────────────────────────────────────────────
+
+describe('journal accept-truncation', () => {
+  it('quarantines first, then writes and fsyncs the gap batch, then cuts and fsyncs, then fsyncs the directory', async () => {
+    const { dir, path, refusal } = await flipped();
+    const faults = faultFs();
+    const run = await cli([...option2(refusal.message), '--yes'], { fileOps: createFileOps(faults.raw) });
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    const q = join(dir, `quarantine/accepted-${refusal.damage.afterSeq}-${NOW}.bin`);
+    // The prepared directory's own fsyncs come first; from the quarantine file on, the order is the plan's.
+    const order = faults.fsynced.slice(faults.fsynced.indexOf(join(dir, 'quarantine')));
+    expect(order).toEqual([join(dir, 'quarantine'), q, path, path, dir]);
+  });
+
+  it('a failure after the gap batch is written leaves a journal the next start refuses again, never one that verifies without its gap', async () => {
+    const { b, dir, path, target, refusal } = await flipped();
+    const faults = faultFs().fail('ftruncate', 'EIO');
+    const run = await cli([...option2(refusal.message), '--yes'], { fileOps: createFileOps(faults.raw) });
+    expect(run).toMatchObject({ code: MCPACK_EXIT.io, stderr: 'mcpack: the journal failed (ftruncate: EIO); nothing more is written or acknowledged until a restart.\n' });
+    expect(existsSync(join(dir, `quarantine/accepted-${refusal.damage.afterSeq}-${NOW}.bin`))).toBe(true);
+    const again = await rejection<JournalDamagedError>(recover(path, ops));
+    // The gap record is in the journal (seq afterSeq + 1); the old bytes after it are the damage now.
+    expect(again.damage.afterSeq).toBe(target.firstSeq);
+    expect(again.discard.batches.at(-1)!.lastSeq).toBe(b.batches.at(-1)!.lastSeq);
+  });
+
+  it('--after-seq 0 (the first batch damaged, as by a CRLF conversion) quarantines everything and leaves the journal empty, with no gap record', async () => {
+    const converted = crlf(smallJournal(3, { writer: 10 }).bytes());
+    const { dir, path } = journalDir(converted);
+    const refusal = await rejection<JournalDamagedError>(recover(path, ops));
+    const args = option2(refusal.message);
+    expect(args).toContain('0');
+    const run = await cli([...args, '--yes']);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    const q = `quarantine/accepted-0-${NOW}.bin`;
+    expect(run.stdout).toContain(`The bytes are kept in ${q}, and the journal is left empty: the next start begins the deployment's history again at seq 1.\n`);
+    expect(run.stdout).toContain(`Accepted: the journal is empty; the discarded bytes are in ${q}. Start the gate again.\n`);
+    expect(statSync(path).size).toBe(0);
+    expect(readFileSync(join(dir, q))).toEqual(Buffer.from(converted));
+    expect((await cli(['journal', 'verify', dir])).stdout).toBe('journal: empty\ndamage: none\n');
+  });
+
+  it('a gap with no complete batch after the cut names the bytes, not a seq range', async () => {
+    // Garbage after the last batch, more than one batch long: not a torn tail.
+    const b = smallJournal(2);
+    const bytes = Buffer.concat([b.bytes(), Buffer.alloc(4 * 1024 * 1024 + 1, 0xab)]);
+    const { dir, path } = journalDir(bytes);
+    const refusal = await rejection<JournalDamagedError>(recover(path, ops));
+    expect(refusal.discard.batches).toEqual([]);
+    const run = await cli([...option2(refusal.message), '--yes']);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    expect(run.stdout).toContain('Accepting a truncation discards no acknowledged batches:\n  0 calls, 0 holds, 0 approvals, 0 quota changes.\n');
+    expect(run.stdout).toContain(`a gap record at seq ${b.chain.headSeq + 1} names the discarded bytes.`);
+    const gap = (await batchesOf(path)).at(-1)!.records[0] as EvidenceEnvelope;
+    expect(gap.record).toMatchObject({ phase: 'gap', lastGoodSeq: b.chain.headSeq, discardedBytes: 4 * 1024 * 1024 + 1 });
+    expect(gap.record).not.toHaveProperty('discarded');
+  });
+
+  it('refuses (exit 1) an --after-seq that is not a verified batch end, and when nothing follows it; nothing changes', async () => {
+    const { bytes, dir, path, target, refusal } = await flipped();
+    const digest = refusal.discardDigest;
+    const inside = await cli(['journal', 'accept-truncation', dir, '--after-seq', '1', '--discard-digest', digest, '--yes']);
+    expect(inside).toMatchObject({
+      code: MCPACK_EXIT.refused,
+      stderr: "mcpack: seq 1 is inside the batch that ends at seq 2; truncate after a batch's last seq; nothing was changed\n",
+    });
+    const past = await cli(['journal', 'accept-truncation', dir, '--after-seq', String(target.lastSeq), '--discard-digest', digest, '--yes']);
+    expect(past.code).toBe(MCPACK_EXIT.refused);
+    expect(past.stderr).toContain(`the journal is damaged after seq ${target.firstSeq - 1}, before seq ${target.lastSeq}; a truncation keeps only verified batches; nothing was changed`);
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    // A clean journal: nothing follows its last seq.
+    const clean = smallJournal(2);
+    const c = journalDir(clean.bytes());
+    const { digest: empty } = await discardListAfter(c.path, clean.chain.headSeq, ops);
+    const nothing = await cli(['journal', 'accept-truncation', c.dir, '--after-seq', String(clean.chain.headSeq), '--discard-digest', empty, '--yes']);
+    expect(nothing).toMatchObject({
+      code: MCPACK_EXIT.refused,
+      stderr: `mcpack: nothing follows seq ${clean.chain.headSeq}, so there is no truncation to accept; nothing was changed\n`,
+    });
+  });
+
+  it('refuses (exit 3) when no evidence record before the cut carries a policy hash, so no gap record can be written', async () => {
+    const b = new JournalBuilder();
+    b.add([{ kind: 'evidence', record: { v: 0, ts: T0, phase: 'checkpoint', decisionId: 'cp_first', reason: 'first', nextHash: SETTING } as never }]);
+    b.add([stateRecord('usage/a', { used: 1 })]);
+    b.add([stateRecord('usage/b', { used: 2 })]);
+    b.add([stateRecord('usage/c', { used: 3 })]);
+    const bytes = flipByte(b.bytes(), b.batches[2]!.offset + HEADER_BYTES + 9);
+    const { dir, path } = journalDir(bytes);
+    const refusal = await rejection<JournalDamagedError>(recover(path, ops));
+    const run = await cli([...option2(refusal.message), '--yes']);
+    expect(run).toMatchObject({
+      code: MCPACK_EXIT.invalid,
+      stderr: 'mcpack: no evidence record up to seq 2 carries a policyHash, so no gap record can be written for the truncation; nothing was changed\n',
+    });
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+  });
+
+  it('a missing directory or journal, a directory that is not private, and an I/O failure exit 4', async () => {
+    const { refusal, dir, path, bytes } = await flipped();
+    const args = option2(refusal.message);
+    const elsewhere = join(ROOT, 'nowhere');
+    expect(await cli(['journal', 'accept-truncation', elsewhere, ...args.slice(3), '--yes'])).toMatchObject({
+      code: MCPACK_EXIT.io,
+      stderr: `mcpack: there is no journal directory at ${elsewhere}\n`,
+    });
+    const empty = journalDir();
+    expect(await cli(['journal', 'accept-truncation', empty.dir, ...args.slice(3), '--yes'])).toMatchObject({
+      code: MCPACK_EXIT.io,
+      stderr: `mcpack: there is no journal at ${empty.path}\n`,
+    });
+    chmodSync(dir, 0o755);
+    expect(await cli([...args, '--yes'])).toMatchObject({
+      code: MCPACK_EXIT.io,
+      stderr: 'mcpack: the journal directory must belong to this user with mode 0700, but it has mode 0755.\n',
+    });
+    chmodSync(dir, 0o700);
+    const faults = faultFs().fail('fsync', 'EIO');
+    const failed = await cli([...args, '--yes'], { fileOps: createFileOps(faults.raw) });
+    expect(failed.code).toBe(MCPACK_EXIT.io);
+    expect(failed.stderr).toMatch(/^mcpack: the journal failed \(fsync(Dir)?: EIO\); nothing more is written or acknowledged until a restart\.\n$/);
+    // A read error while recomputing the list, and a directory that can't be examined.
+    const unreadable = await cli([...args, '--yes'], { fileOps: createFileOps(faultFs().fail('read', 'EIO').raw) });
+    expect(unreadable).toMatchObject({ code: MCPACK_EXIT.io, stderr: 'mcpack: EIO: injected fault, read\n' });
+    const hidden = await cli([...args, '--yes'], { fileOps: createFileOps(faultFs().fail('lstat', 'EACCES').raw) });
+    expect(hidden).toMatchObject({ code: MCPACK_EXIT.io, stderr: 'mcpack: EACCES: injected fault, lstat\n' });
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+  });
+});
+
+// ── BIN-1: verify ────────────────────────────────────────────────────────────
+
+describe('BIN-1: journal verify', () => {
+  it('BIN-1: a clean journal exits 0 with §9\'s summary', async () => {
+    const { dir } = journalDir(smallJournal(4).bytes());
+    expect(await cli(['journal', 'verify', dir])).toEqual({
+      code: MCPACK_EXIT.ok,
+      stdout: 'journal: 18 records in 5 batches, seq 1–18, evidence 1–9; setting sha384 c1/p1 since seq 1\ndamage: none\n',
+      stderr: '',
+    });
+  });
+
+  it('BIN-1: --json has exactly the documented keys, with the summary\'s values', async () => {
+    expect(documentedKeys('#### `journal verify --json`')).toEqual([...JOURNAL_VERIFY_JSON_KEYS]);
+    const { dir } = journalDir(smallJournal(4).bytes());
+    const run = await cli(['journal', 'verify', dir, '--json']);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    const json = JSON.parse(run.stdout) as Record<string, unknown>;
+    expect(Object.keys(json)).toEqual([...JOURNAL_VERIFY_JSON_KEYS]);
+    expect(json).toEqual({
+      records: 18,
+      batches: 5,
+      seq: { first: 1, last: 18 },
+      evidenceSeq: { first: 1, last: 9 },
+      settings: [{ fromSeq: 1, alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1', reason: 'first' }],
+      tail: null,
+      damage: null,
+    });
+  });
+
+  it('BIN-1: a damaged journal exits 3 with the damage, every discarded batch with its IDs, the digest and both options', async () => {
+    const { b, dir, target, refusal } = await flipped(3, 4);
+    const last = b.batches[4]!;
+    const run = await cli(['journal', 'verify', dir]);
+    expect(run.code).toBe(MCPACK_EXIT.invalid);
+    expect(run.stdout).toBe(
+      [
+        `journal: 10 records in 3 batches, seq 1–10, evidence 1–5; setting sha384 c1/p1 since seq 1`,
+        `damage: journal, byte offset ${target.offset}: batch seq 11–14 from writer 1 fails its checksum, and valid batches follow it.`,
+        'Accepting a truncation discards 1 acknowledged batch, seq 15–18 (writer 1):',
+        '  1 call, 1 hold, 0 approvals, 1 quota change.',
+        `  seq 15–18, writer 1, byte offset ${last.offset}, ${new Date(last.time).toISOString()}:`,
+        '    calls: dec_4',
+        '    holds: hold_4',
+        `    quota changes: ${(last.records[0] as { key: string }).key}`,
+        `  Discard-list digest: ${refusal.discardDigest}`,
+        'Option 1, restore from a backup, then start again:',
+        `  mcpack journal restore ${dir} --from BACKUP_DIR`,
+        'Option 2, accept exactly the listed truncation, then start again:',
+        `  mcpack journal accept-truncation ${dir} --after-seq 10 --discard-digest ${refusal.discardDigest}`,
+        '',
+      ].join('\n'),
+    );
+    const json = JSON.parse((await cli(['journal', 'verify', dir, '--json'])).stdout) as { damage: Record<string, unknown>; tail: unknown };
+    expect(Object.keys(json.damage)).toEqual(['offset', 'kind', 'batch', 'afterSeq', 'description', 'discardDigest', 'discard']);
+    expect(json.damage).toEqual({ ...refusal.damage, discardDigest: refusal.discardDigest, discard: JSON.parse(JSON.stringify(refusal.discard)) });
+    expect(json.tail).toBeNull();
+  });
+
+  it('BIN-1: a batch with no calls, holds, approvals or quota changes says so; several writers are listed', async () => {
+    const b = smallJournal(2);
+    b.add([stateRecord('mcpack/x', 1)], { writer: 3 });
+    b.add([stateRecord('mcpack/y', 2)], { writer: 4 });
+    const bytes = flipByte(b.bytes(), b.batches[2]!.offset + HEADER_BYTES + 9);
+    const run = await cli(['journal', 'verify', journalDir(bytes).dir]);
+    expect(run.stdout).toContain('Accepting a truncation discards 2 acknowledged batches, seq 11–12 (writers 3 and 4):\n  0 calls, 0 holds, 0 approvals, 0 quota changes.\n');
+    expect(run.stdout).toContain('    no calls, holds, approvals or quota changes\n');
+  });
+
+  it('BIN-1: an incomplete last batch exits 0: no damage, a tail line, and tail in --json', async () => {
+    const b = smallJournal(3);
+    const last = b.batches.at(-1)!;
+    const { dir } = journalDir(cut(b.bytes(), last.offset + 50));
+    const run = await cli(['journal', 'verify', dir]);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    expect(run.stdout).toBe(
+      'journal: 10 records in 3 batches, seq 1–10, evidence 1–5; setting sha384 c1/p1 since seq 1\ndamage: none\n' +
+        `tail: the last 50 bytes, from byte offset ${last.offset}, are an incomplete batch after seq 10: a write in progress, ` +
+        'or a torn tail the next start quarantines and records with a gap record.\n',
+    );
+    const json = JSON.parse((await cli(['journal', 'verify', dir, '--json'])).stdout) as Record<string, unknown>;
+    expect(json).toMatchObject({ tail: { offset: last.offset, bytes: 50, afterSeq: 10 }, damage: null });
+  });
+
+  it('BIN-1: an empty journal, one with no valid batch, a hash switch and counts past a thousand', async () => {
+    const empty = await cli(['journal', 'verify', journalDir(new Uint8Array(0)).dir, '--json']);
+    expect(JSON.parse(empty.stdout)).toEqual({ records: 0, batches: 0, seq: null, evidenceSeq: null, settings: [], tail: null, damage: null });
+    expect((await cli(['journal', 'verify', journalDir(new Uint8Array(0)).dir])).stdout).toBe('journal: empty\ndamage: none\n');
+    const converted = crlf(smallJournal(1, { writer: 10 }).bytes());
+    const none = await cli(['journal', 'verify', journalDir(converted).dir]);
+    expect(none.code).toBe(MCPACK_EXIT.invalid);
+    expect(none.stdout.split('\n')[0]).toBe(`journal: no valid batch in ${converted.length.toLocaleString('en-US')} bytes`);
+
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint()]);
+    b.add([switchCheckpoint({ alg: 'sha384', contentKeyId: 'c2', principalKeyId: 'p1' })]);
+    b.add(Array.from({ length: 1000 }, (_, i) => stateRecord(`k/${i}`, i)));
+    const run = await cli(['journal', 'verify', journalDir(b.bytes()).dir]);
+    expect(run.stdout).toBe(
+      'journal: 1,002 records in 3 batches, seq 1–1002, evidence 1–2; setting sha384 c1/p1 since seq 1, then sha384 c2/p1 since seq 3\ndamage: none\n',
+    );
+    const single = new JournalBuilder();
+    single.add([firstCheckpoint()]);
+    expect((await cli(['journal', 'verify', journalDir(single.bytes()).dir])).stdout).toContain('journal: 1 record in 1 batch, seq 1, evidence 1;');
+  });
+
+  it('BIN-1: journal strings are escaped in text and ASCII in --json, exactly recoverable', async () => {
+    const odd = 'dec_\u001b[31m\u202eevil\u200b';
+    const b = smallJournal(2);
+    b.add([callRecord(SETTING, odd)]);
+    const bytes = flipByte(b.bytes(), b.batches[2]!.offset + HEADER_BYTES + 9);
+    const { dir } = journalDir(bytes);
+    const text = await cli(['journal', 'verify', dir]);
+    expect(text.stdout).toContain('    calls: dec_\\u{1b}[31m\\u{202e}evil\\u{200b}\n');
+    const json = await cli(['journal', 'verify', dir, '--json']);
+    expect(json.stdout).toMatch(/^[\x20-\x7e\n]*$/);
+    expect(json.stdout).toContain('dec_\\u001b[31m\\u202eevil\\u200b');
+    expect((JSON.parse(json.stdout) as { damage: { discard: { batches: { calls: string[] }[] } } }).damage.discard.batches[0]!.calls).toEqual([odd]);
+    // An argument with control characters is escaped too.
+    const named = await cli(['journal', 'verify', join(ROOT, 'x\u001b[2J')]);
+    expect(named.stderr).toBe(`mcpack: there is no journal at ${join(ROOT, 'x\\u{1b}[2J', 'journal')}\n`);
+    expect(asciiJson({ s: 'é\u{1f600}' })).toBe('{\n  "s": "\\u00e9\\ud83d\\ude00"\n}');
+  });
+
+  it('BIN-1: a journal replaced during the read (compaction) is read again; replaced every time, it exits 4', async () => {
+    const b = smallJournal(2);
+    const { dir, path } = journalDir(b.bytes());
+    const replace = (): void => {
+      writeFileSync(join(dir, 'next'), b.bytes(), { mode: 0o600 });
+      renameSync(join(dir, 'next'), path);
+    };
+    let swaps = 0;
+    const once = faultFs().before('open', (file, flags) => {
+      if (file === path && flags === 'r' && swaps++ === 0) replace();
+    });
+    expect(await cli(['journal', 'verify', dir], { fileOps: createFileOps(once.raw) })).toMatchObject({ code: MCPACK_EXIT.ok });
+    expect(swaps).toBe(2);
+    const always = faultFs().before('open', (file, flags) => {
+      if (file === path && flags === 'r') replace();
+    });
+    expect(await cli(['journal', 'verify', dir], { fileOps: createFileOps(always.raw) })).toEqual({
+      code: MCPACK_EXIT.io,
+      stdout: '',
+      stderr: 'mcpack: the journal was replaced (by compaction) during each of 3 reads; run verify again\n',
+    });
+  });
+
+  it('BIN-1: a missing journal, a system error and an unexpected failure exit 4', async () => {
+    const { dir, path } = journalDir();
+    expect(await cli(['journal', 'verify', dir])).toMatchObject({ code: MCPACK_EXIT.io, stderr: `mcpack: there is no journal at ${path}\n` });
+    writeFileSync(path, smallJournal(1).bytes());
+    const denied = await cli(['journal', 'verify', dir], { fileOps: createFileOps(faultFs().fail('open', 'EACCES').raw) });
+    expect(denied).toMatchObject({ code: MCPACK_EXIT.io, stderr: 'mcpack: EACCES: injected fault, open\n' });
+    const lstatDenied = await cli(['journal', 'verify', dir], { fileOps: createFileOps(faultFs().fail('lstat', 'EACCES').raw) });
+    expect(lstatDenied.stderr).toBe('mcpack: EACCES: injected fault, lstat\n');
+    const odd = faultFs().before('stat', () => {
+      throw new TypeError('not a system error');
+    });
+    expect(await cli(['journal', 'verify', dir], { fileOps: createFileOps(odd.raw) })).toMatchObject({
+      code: MCPACK_EXIT.io,
+      stderr: 'mcpack: unexpected failure (TypeError)\n',
+    });
+    const thrown = faultFs().before('stat', () => {
+      throw 'a string';
+    });
+    expect((await cli(['journal', 'verify', dir], { fileOps: createFileOps(thrown.raw) })).stderr).toBe('mcpack: unexpected failure (string)\n');
+  });
+});
+
+// ── BIN-2: restore ───────────────────────────────────────────────────────────
+
+describe('BIN-2: journal restore', () => {
+  /** A backup directory holding `bytes` as its journal. */
+  const backupOf = (bytes: Uint8Array): string => journalDir(bytes, 'backup').dir;
+
+  it('BIN-2: a valid backup replaces a damaged journal, which is kept as journal.damaged-<ms> (the same file)', async () => {
+    const { bytes, dir, path, target } = await flipped();
+    const inode = statSync(path).ino;
+    const good = smallJournal(3).bytes();
+    const backup = backupOf(good);
+    const run = await cli(['journal', 'restore', dir, '--from', backup, '--yes']);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    expect(run.stdout).toBe(
+      [
+        'Backup: 14 records in 4 batches, seq 1–14, evidence 1–7; setting sha384 c1/p1 since seq 1; verifies clean.',
+        `The journal now: damaged at byte offset ${target.offset} (batch seq 11–14 from writer 1 fails its checksum, and valid batches follow it).`,
+        `Restoring keeps the journal as journal.damaged-${NOW} and puts the backup's journal in its place.`,
+        'Warning: if a checkpoint store holds a checkpoint after seq 14, the gate will still refuse to start, by design: the backup is older than evidence already anchored.',
+        `Restored: the journal is the backup's, seq 1–14; the replaced journal is kept as journal.damaged-${NOW}. Start the gate again.`,
+        '',
+      ].join('\n'),
+    );
+    expect(readFileSync(path)).toEqual(Buffer.from(good));
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    const kept = join(dir, `journal.damaged-${NOW}`);
+    expect(readFileSync(kept)).toEqual(Buffer.from(bytes));
+    expect(statSync(kept).ino).toBe(inode);
+    expect(existsSync(join(dir, RESTORE_TEMP_FILE))).toBe(false);
+    expect((await recover(path, ops)).status).toBe('clean');
+  });
+
+  it('BIN-2: an invalid backup (damaged or empty) exits 3; the damaged journal stays as it was', async () => {
+    const { bytes, dir, path } = await flipped();
+    const damagedBackup = backupOf(flipByte(smallJournal(3).bytes(), 200));
+    const run = await cli(['journal', 'restore', dir, '--from', damagedBackup, '--yes']);
+    expect(run.code).toBe(MCPACK_EXIT.invalid);
+    expect(run.stderr).toMatch(/^mcpack: the backup's journal is damaged, so nothing was restored: byte offset \d+: .+\n$/);
+    expect(run.stdout).toBe('');
+    const empty = await cli(['journal', 'restore', dir, '--from', backupOf(new Uint8Array(0)), '--yes']);
+    expect(empty).toMatchObject({ code: MCPACK_EXIT.invalid, stderr: "mcpack: the backup's journal is empty, so nothing was restored\n" });
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    expect(readdirSync(dir).filter((name) => name.startsWith('journal'))).toEqual(['journal']);
+  });
+
+  it('BIN-2: a backup ending in an incomplete batch is restored; a clean journal is described; no journal at all is fine', async () => {
+    const b = smallJournal(3);
+    const torn = cut(b.bytes(), b.batches.at(-1)!.offset + 30);
+    const current = smallJournal(4);
+    const { dir, path } = journalDir(current.bytes());
+    const run = await cli(['journal', 'restore', dir, '--from', backupOf(torn), '--yes']);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    expect(run.stdout).toContain('Backup: 10 records in 3 batches, seq 1–10, evidence 1–5; setting sha384 c1/p1 since seq 1; verifies, with an incomplete last batch.\n');
+    expect(run.stdout).toContain('The journal now: 18 records in 5 batches, seq 1–18, evidence 1–9; setting sha384 c1/p1 since seq 1; verifies clean.\n');
+    expect(readFileSync(path)).toEqual(Buffer.from(torn));
+    const none = journalDir();
+    const fresh = await cli(['journal', 'restore', none.dir, '--from', backupOf(b.bytes()), '--yes']);
+    expect(fresh.code).toBe(MCPACK_EXIT.ok);
+    expect(fresh.stdout).toContain("The journal now: none.\nRestoring puts the backup's journal in place.\n");
+    expect(fresh.stdout).toContain("Restored: the journal is the backup's, seq 1–14. Start the gate again.\n");
+    expect(readdirSync(none.dir).filter((name) => name.startsWith('journal'))).toEqual(['journal']);
+  });
+
+  it('BIN-2: a stale copy from an interrupted restore is replaced', async () => {
+    const { dir, path } = await flipped();
+    writeFileSync(join(dir, RESTORE_TEMP_FILE), 'stale');
+    const good = smallJournal(2).bytes();
+    expect((await cli(['journal', 'restore', dir, '--from', backupOf(good), '--yes'])).code).toBe(MCPACK_EXIT.ok);
+    expect(readFileSync(path)).toEqual(Buffer.from(good));
+  });
+
+  it('BIN-2: refusals: no directory or backup journal (4), the journal directory as its own backup (2), an I/O failure (4)', async () => {
+    const { dir, path, bytes } = await flipped();
+    const elsewhere = join(ROOT, 'missing-dir');
+    expect(await cli(['journal', 'restore', elsewhere, '--from', dir, '--yes'])).toMatchObject({
+      code: MCPACK_EXIT.io,
+      stderr: `mcpack: there is no journal directory at ${elsewhere}\n`,
+    });
+    const emptyBackup = journalDir();
+    expect(await cli(['journal', 'restore', dir, '--from', emptyBackup.dir, '--yes'])).toMatchObject({
+      code: MCPACK_EXIT.io,
+      stderr: `mcpack: there is no journal to restore at ${emptyBackup.path}\n`,
+    });
+    expect(await cli(['journal', 'restore', dir, '--from', `${dir}/.`, '--yes'])).toMatchObject({
+      code: MCPACK_EXIT.usage,
+      stderr: 'mcpack: --from must be a backup directory, not the journal directory itself (see mcpack --help)\n',
+    });
+    const backup = backupOf(smallJournal(2).bytes());
+    const faults = faultFs().fail('fsync', 'EIO');
+    const failed = await cli(['journal', 'restore', dir, '--from', backup, '--yes'], { fileOps: createFileOps(faults.raw) });
+    expect(failed.code).toBe(MCPACK_EXIT.io);
+    expect(failed.stderr).toMatch(/^mcpack: the journal failed \(fsync(Dir)?: EIO\)/);
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    // Failing once the copy exists: the journal is untouched. The failed file operations refuse to remove the
+    // copy too (fail closed); the next restore replaces it.
+    await prepareJournalDir(dir, { fileOps: ops });
+    const late = await cli(['journal', 'restore', dir, '--from', backup, '--yes'], { fileOps: createFileOps(faultFs().fail('fsync', 'EIO').raw) });
+    expect(late.code).toBe(MCPACK_EXIT.io);
+    expect(existsSync(join(dir, RESTORE_TEMP_FILE))).toBe(true);
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    expect((await cli(['journal', 'restore', dir, '--from', backup, '--yes'])).code).toBe(MCPACK_EXIT.ok);
+    expect(existsSync(join(dir, RESTORE_TEMP_FILE))).toBe(false);
+  });
+});
+
+// ── BIN-3: copies running, and confirmation ──────────────────────────────────
+
+describe('BIN-3: every copy stopped, and a "yes"', () => {
+  it('BIN-3: restore and accept-truncation exit 1 while a child process holds the shared presence lock, and work once it is gone', CHILD, async () => {
+    const { bytes, dir, path, refusal } = await flipped();
+    const backup = journalDir(smallJournal(2).bytes(), 'backup').dir;
+    const holder = await holdPresence(dir);
+    for (const argv of [
+      ['journal', 'restore', dir, '--from', backup, '--yes'],
+      [...option2(refusal.message), '--yes'],
+    ]) {
+      expect(await cli(argv)).toEqual({ code: MCPACK_EXIT.refused, stdout: '', stderr: `mcpack: ${COPY_RUNNING}\n` });
+    }
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    expect(readdirSync(join(dir, 'quarantine'))).toEqual([]);
+    const gone = new Promise((done) => holder.once('exit', done));
+    holder.kill();
+    await gone;
+    expect((await cli([...option2(refusal.message), '--yes'])).code).toBe(MCPACK_EXIT.ok);
+  });
+
+  it('BIN-3: verify reads while a copy holds the presence lock', CHILD, async () => {
+    const { dir } = journalDir(smallJournal(2).bytes());
+    await holdPresence(dir);
+    expect((await cli(['journal', 'verify', dir])).code).toBe(MCPACK_EXIT.ok);
+  });
+
+  it('BIN-3: without --yes and with no terminal on stdin, both refuse (exit 1) before reading anything', async () => {
+    const { bytes, dir, path, refusal } = await flipped();
+    const backup = journalDir(smallJournal(2).bytes(), 'backup').dir;
+    const piped = Object.assign(new PassThrough(), { isTTY: false });
+    for (const stdin of [undefined, piped]) {
+      const options = stdin === undefined ? {} : { stdin };
+      expect(await cli(['journal', 'restore', dir, '--from', backup], options)).toEqual({
+        code: MCPACK_EXIT.refused,
+        stdout: '',
+        stderr: `mcpack: ${noConfirmation('restore')}\n`,
+      });
+      expect(await cli(option2(refusal.message), options)).toEqual({
+        code: MCPACK_EXIT.refused,
+        stdout: '',
+        stderr: `mcpack: ${noConfirmation('accept-truncation')}\n`,
+      });
+    }
+    expect(noConfirmation('restore')).toBe('restore changes the journal, so it needs a "yes": run it on a terminal to confirm, or give --yes; nothing was changed');
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    // Not even the lock files were opened.
+    expect(readdirSync(dir)).toEqual(['journal']);
+  });
+
+  it('BIN-3: on a terminal, "yes" goes ahead; anything else, or nothing, refuses (exit 1) and changes nothing', async () => {
+    const { bytes, dir, path, refusal } = await flipped();
+    const backup = journalDir(smallJournal(2).bytes(), 'backup').dir;
+    for (const answer of ['no\n', 'y\n', null]) {
+      const r = await cli(['journal', 'restore', dir, '--from', backup], { stdin: tty(answer) });
+      expect(r.code).toBe(MCPACK_EXIT.refused);
+      expect(r.stderr).toBe('Restore the backup? Type "yes" to go ahead: mcpack: not confirmed; nothing was changed\n');
+      const a = await cli(option2(refusal.message), { stdin: tty(answer) });
+      expect(a.code).toBe(MCPACK_EXIT.refused);
+      expect(a.stderr).toBe('Accept the truncation? Type "yes" to go ahead: mcpack: not confirmed; nothing was changed\n');
+    }
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    expect(readdirSync(join(dir, 'quarantine'))).toEqual([]);
+    expect(existsSync(join(dir, RESTORE_TEMP_FILE))).toBe(false);
+
+    const accepted = await cli(option2(refusal.message), { stdin: tty(' yes \n') });
+    expect(accepted.code).toBe(MCPACK_EXIT.ok);
+    expect(accepted.stdout).toContain('Accepted: the journal ends at seq');
+    const restored = await cli(['journal', 'restore', dir, '--from', backup], { stdin: tty('yes\n') });
+    expect(restored.code).toBe(MCPACK_EXIT.ok);
+    expect(readFileSync(path)).toEqual(readFileSync(join(backup, 'journal')));
+  });
+});
+
+// ── BIN-4: usage and version ─────────────────────────────────────────────────
+
+describe('BIN-4: usage errors, --help and --version', () => {
+  it.each([
+    [[], 'a command is needed: journal verify, restore or accept-truncation'],
+    [['frob'], 'unknown command "frob"; the commands are journal verify, restore and accept-truncation'],
+    [['journal'], 'journal needs a command: verify, restore or accept-truncation'],
+    [['journal', 'clock'], 'unknown command "journal clock"; journal\'s commands are verify, restore or accept-truncation'],
+    [['journal', 'verify'], 'journal verify takes one journal directory'],
+    [['journal', 'verify', 'a', 'b'], 'journal verify takes one journal directory'],
+    [['journal', 'verify', ''], 'the journal directory must not be empty'],
+    [['journal', 'verify', 'd', '--nope'], "Unknown option '--nope'"],
+    [['journal', 'verify', 'd', '--json', '--json'], '--json is given more than once'],
+    [['journal', 'restore', 'd', '--from', ''], '--from must not be empty'],
+    [['journal', 'verify', 'd', '--yes'], '--yes does not apply to journal verify'],
+    [['journal', 'restore', 'd', '--yes'], '--from is required: the backup directory whose journal to restore'],
+    [['journal', 'accept-truncation', 'd', '--yes'], '--after-seq is required: the seq the refusal printed'],
+    [['journal', 'accept-truncation', 'd', '--after-seq', '1'], '--discard-digest is required: the discard-list digest the refusal printed'],
+    ...['-1', '1.5', '01', 'x', '9007199254740992'].map((seq) => [
+      ['journal', 'accept-truncation', 'd', `--after-seq=${seq}`, '--discard-digest', `sha384:${'0'.repeat(96)}`],
+      '--after-seq must be a whole number from 0, as the refusal printed it',
+    ]),
+    ...[`sha256:${'0'.repeat(64)}`, `sha384:${'A'.repeat(96)}`, 'sha384:00', 'nope'].map((digest) => [
+      ['journal', 'accept-truncation', 'd', '--after-seq', '3', '--discard-digest', digest],
+      '--discard-digest must be the digest the refusal printed: sha384: and 96 lowercase hex digits',
+    ]),
+  ] as [string[], string][])('BIN-4: %j is a usage error (exit 2)', async (argv, message) => {
+    expect(await cli(argv)).toEqual({ code: MCPACK_EXIT.usage, stdout: '', stderr: `mcpack: ${message} (see mcpack --help)\n` });
+  });
+
+  it('BIN-4: --version prints the package version; --help and -h print the usage, wherever they appear', async () => {
+    expect(await cli(['--version'])).toEqual({ code: MCPACK_EXIT.ok, stdout: `${VERSION}\n`, stderr: '' });
+    for (const argv of [['--help'], ['-h'], ['journal', 'verify', '--help'], ['--help', '--version']]) {
+      expect(await cli(argv)).toEqual({ code: MCPACK_EXIT.ok, stdout: MCPACK_USAGE, stderr: '' });
+    }
+    for (const command of ['journal verify', 'journal restore', 'journal accept-truncation']) {
+      expect(MCPACK_USAGE).toContain(`  ${command} <`);
+    }
+    expect(MCPACK_USAGE).toContain('Exit status: 0 done or clean; 1 refused');
+  });
+
+  it('BIN-4: the exit codes are §9\'s, and a failing stderr still gets its code', async () => {
+    expect(MCPACK_EXIT).toEqual({ ok: 0, refused: 1, usage: 2, invalid: 3, io: 4 });
+    const closed = {
+      write: () => {
+        throw new Error('EPIPE');
+      },
+    };
+    expect(await runMcpackCli(['frob'], { stdout: closed, stderr: closed })).toBe(MCPACK_EXIT.usage);
+    expect(await runMcpackCli(['--help'], { stdout: closed, stderr: closed })).toBe(MCPACK_EXIT.io);
+  });
+
+  it('the bin shim: src/bin/mcpack.ts passes process.argv after the program name and sets process.exitCode', async () => {
+    const { argv, exitCode } = process;
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const written = (spy: typeof out): string => spy.mock.calls.map(([text]) => String(text)).join('');
+    try {
+      process.argv = [argv[0]!, 'mcpack', 'frobnicate'];
+      await import('../src/bin/mcpack.js');
+      expect(process.exitCode).toBe(MCPACK_EXIT.usage);
+      expect(written(err)).toBe('mcpack: unknown command "frobnicate"; the commands are journal verify, restore and accept-truncation (see mcpack --help)\n');
+      vi.resetModules();
+      process.argv = [argv[0]!, 'mcpack', '--version'];
+      await import('../src/bin/mcpack.js');
+      expect(process.exitCode).toBe(MCPACK_EXIT.ok);
+      expect(written(out)).toBe(`${VERSION}\n`);
+    } finally {
+      process.argv = argv;
+      process.exitCode = exitCode;
+    }
+  });
+});
