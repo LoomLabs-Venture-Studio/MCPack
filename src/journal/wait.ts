@@ -151,6 +151,8 @@ const settle = (state) => {
       for (;;) {
         attempts++;
         try { db.exec('BEGIN EXCLUSIVE'); got = true; break; } catch (e) { if (!busy(e)) { fail(e); return; } }
+        // Published after each busy try, for the test seam (busyTriesForTests); the total is stored at the end.
+        Atomics.store(c, ATTEMPTS, attempts);
         const now = Atomics.load(c, REQ);
         if (now === CLOSE) { db.close(); return; }
         if (now === CANCEL) break;
@@ -234,6 +236,11 @@ class WorkerWriteLock implements WriteLock {
     return Atomics.load(this.#ctrl, STATE) === STATE_HELD && Atomics.load(this.#ctrl, REQ) !== REQ_RELEASE;
   }
 
+  /** Test seam ({@link busyTriesForTests}): the tries of the acquisition the worker has in hand, else 0. */
+  static busyTries(lock: WorkerWriteLock): number {
+    return Atomics.load(lock.#ctrl, REQ) === REQ_ACQUIRE ? Atomics.load(lock.#ctrl, ATTEMPTS) : 0;
+  }
+
   get contended(): boolean {
     return this.#contended;
   }
@@ -269,6 +276,8 @@ class WorkerWriteLock implements WriteLock {
     const stop = (): boolean => this.#closed || options.signal?.aborted === true || this.#timer() >= deadline;
     // A release may still be in the worker's hands; never overwrite it.
     if (!(await this.#until((s, r) => s === STATE_FREE && r === REQ_NONE, stop))) return false;
+    // This acquisition's tries count from 0 (the worker stores them; `contended` reads the total).
+    Atomics.store(this.#ctrl, ATTEMPTS, 0);
     Atomics.store(this.#ctrl, REQ, REQ_ACQUIRE);
     Atomics.notify(this.#ctrl, REQ);
     if (await this.#until((s) => s === STATE_HELD, stop)) {
@@ -361,6 +370,21 @@ export function createWriteLock(options: WriteLockOptions): WriteLock {
   const handOver = (options.locks as Partial<JournalLocks>).handOver;
   if (typeof handOver !== 'function') return inProcessWriteLock(options.locks, timer);
   return new WorkerWriteLock(handOver.call(options.locks, 'write'), timer);
+}
+
+/**
+ * Test seam, internal: not exported by the package, and nothing in MCPack
+ * calls it. For an I-worker lock, the tries the worker has made for the
+ * acquisition in progress, as it publishes them after each try that met a
+ * busy lock (and once at the end); 0 while none is in progress. `undefined`
+ * for any other lock. A test waits for 1 to know the worker tried while
+ * another process held the lock, without sleeping.
+ *
+ * @internal
+ * @since v2.0 (Phase 19)
+ */
+export function busyTriesForTests(lock: WriteLock): number | undefined {
+  return lock instanceof WorkerWriteLock ? WorkerWriteLock.busyTries(lock) : undefined;
 }
 
 /**
