@@ -88,11 +88,16 @@ No test sleeps: clocks are injected, and fake timers are used for the sweep.
 
 Internal, not contract: `GateClock.alarm()`, `ClockStep`, `CLOCK_TOLERANCE_MS`, `ClockMetrics`/`Gate.clockMetrics()`, and the `clockRefuses` hook on the pipeline, plan store, queue and dead-letter options. There is no new public export and no new config key.
 
-## Decisions for the CTO
+## Decisions for the CTO (resolved in review)
 
-1. **Approval connector** (`src/approver/connector.ts`, outside this change's files): its `RETRYABLE` set lacks `'clock_unavailable'`. A connector decision refused during an alarm therefore counts as handled: the hold is not presented again and sits pending until it expires (fail safe, but the decision is lost). The fix is one line, adding it to `RETRYABLE`, plus `docs/approvals.md`'s connector 500 list. Not made.
-2. Dead-letter actions and the sweep are refused or paused beyond the board's list (reasons above). The admission path's expiry of a stale dedupe hold (`admit.ts`, non-plan holds only) still writes during an alarm; it expires only a hold already past its expiry at the gate's time.
-3. `18-CONTEXT.md`'s "ADR-004 change log for Phase 20" list should get items (a) to (e). That file is outside this change's files.
+1. **Approval connector: approved and made.** `'clock_unavailable'` is in the connector's `RETRYABLE` set (`src/approver/connector.ts`), so a decision refused during an alarm fails the delivery (500) and the sender's retry presents the hold again; it stays pending meanwhile. `docs/approvals.md`'s connector section says so. Test: `approval-connector.test.ts` "the clock alarm through a connector", which fails without the fix (the refusal was answered 204, as if final).
+2. **Dead-letter actions refused and the sweep paused**, beyond the board's list: accepted (reasons above).
+3. **The ADR-004 change-log items (a) to (e)**: the CTO appends them to `18-CONTEXT.md` after the merge.
+
+## Known limits
+
+- **Hold admission during an alarm.** The admission path's expiry of an older hold found through the dedupe entry (`admit.ts`, LOW-5; non-plan holds only) still writes during an alarm. It compares that hold's expiry with the mark, so it can only expire it early, which fails closed (accepted in review).
+- **Forward steps are not detected** (see the RT-20 carry item).
 
 ## Phase 19 carry
 
@@ -101,6 +106,7 @@ Internal, not contract: `GateClock.alarm()`, `ClockStep`, `CLOCK_TOLERANCE_MS`, 
 - Nothing in `src` calls `observe` yet; the file store's reads must.
 - The file store's clock implements `alarm()` (or reuses `createGateClock`).
 - The alarm record is written best effort (fire and forget). Decide whether the journal should retry it.
+- Phase 20 ADR text: RT-20's "a step either way is logged and reported as a metric" becomes "backward only". Without a reference clock a forward step can't be told from real time, and it fails closed (accepted in review).
 
 ## Gates (Node 22.23.3)
 
@@ -116,4 +122,4 @@ Internal, not contract: `GateClock.alarm()`, `ClockStep`, `CLOCK_TOLERANCE_MS`, 
 
 ## Commits
 
-4ab32e3 (clock rule), 5bc0459 (alarm, refusals, metric, evidence), c0ea9b7 (tests), 76308c0 (docs), and this summary.
+4ab32e3 (clock rule), 5bc0459 (alarm, refusals, metric, evidence), c0ea9b7 (tests), 76308c0 (docs), b4f95ec (this summary); after review: the connector retry (fix and test) and this summary's update.
