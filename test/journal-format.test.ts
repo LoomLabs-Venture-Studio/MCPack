@@ -266,6 +266,7 @@ describe('JR-1: every record kind round-trips; each limit is refused at its edge
       expect(problem(canonicalJson({ ...writer, ...bad }))).toBe('shape: a writer record has an invalid field');
     }
     expect(problem(canonicalJson({ ...writer, extra: 1 }))).toMatch(/a writer record has other keys/);
+    expect(problem(canonicalJson({ ...writer, writer: 0 }))).toBe('shape: a writer record names writer 0, which is reserved for offline operator tools');
     const ev = { v: 0, seq: 1, ts: T0, phase: 'gap', decisionId: 'gap_1', policyHash: POLICY_HASH, cause: 'torn_tail', prev: z, evidenceSeq: 1, evidencePrev: z, hash: z };
     const envelope = (record: unknown, more: object = {}) => canonicalJson({ v: 0, kind: 'evidence', record, ...more });
     expect(problem(envelope(ev))).toBe('ok');
@@ -1314,5 +1315,20 @@ describe('writer 0: offline operator tools write batches with no writer record',
     offline.add([firstCheckpoint(), writerRecord(1)]);
     offline.add([gateRecord('gap', { cause: 'torn_tail', lastGoodSeq: 2, discardedBytes: 7 })], { writer: 0 });
     expect(verifyBytes(offline.bytes())).toMatchObject({ problem: null, chain: { maxWriter: 1 } });
+  });
+
+  it('a writer record naming writer 0 is refused: offline tools never write one, and copies number themselves from 1', () => {
+    const reason = 'a writer record names writer 0, which is reserved for offline operator tools';
+    // The writer refuses to produce one, in the first batch or later.
+    expect(() => new JournalBuilder({ writer: 0 }).add([firstCheckpoint(), writerRecord(0)])).toThrow(`has an invalid record at seq 2 (${reason})`);
+    const b = smallJournal(1);
+    expect(() => b.add([writerRecord(0)], { writer: 0 })).toThrow(JournalChainError);
+    // Read back, a writer-0 record with a valid hash is damage at its seq.
+    const z = b.chain.head as Digest;
+    const forgedWriter = rehash({ v: 0, kind: 'writer', seq: b.chain.headSeq + 1, ts: T0, writer: 0, writerId: 'w0', generation: 7, fingerprint: digestTag('sha384', 'f1'), manifest: null, mode: 'enforce', mcpack: '2.0.0', node: '22.23.3', prev: z, hash: z }, 'sha384');
+    b.raw([forgedWriter], { writer: 0 });
+    expect(verifyBytes(b.bytes()).problem).toEqual({ kind: 'shape', seq: b.chain.headSeq + 1, detail: `has an invalid record at seq ${b.chain.headSeq + 1} (${reason})` });
+    // Writer 1 is the lowest a copy may record.
+    expect(() => new JournalBuilder().add([firstCheckpoint(), writerRecord(1)])).not.toThrow();
   });
 });

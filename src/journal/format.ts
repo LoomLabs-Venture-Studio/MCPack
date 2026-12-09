@@ -60,9 +60,10 @@ export const MAX_SEQ: number = Number.MAX_SAFE_INTEGER;
  * **Writer 0 is reserved for offline operator tools** (the `mcpack` bin's
  * `journal accept-truncation`, 19-10, and `journal clock-reset`, 19-14).
  * Their batches carry 0 in the header and write no `writer` record; copies
- * number themselves from 1. The verifier never ties a batch's writer number
- * to a `writer` record, so a writer-0 batch verifies like any other, and it
- * never raises `JournalChain.maxWriter` above a copy's number.
+ * number themselves from 1, so a `writer` record naming 0 is refused. The
+ * verifier never ties a batch's writer number to a `writer` record, so a
+ * writer-0 batch verifies like any other, and it never raises
+ * `JournalChain.maxWriter` above a copy's number.
  *
  * @since v2.0 (Phase 19)
  */
@@ -639,6 +640,8 @@ export function checkRecordShape(value: unknown): DecodedRecord {
     case 'writer':
       if (!hasExactKeys(value, WRITER_KEYS)) return shapeProblem('a writer record has other keys than §2.3 lists');
       if (!chainFieldsOk(value) || !checkWriter(value)) return shapeProblem('a writer record has an invalid field');
+      // Offline operator tools write under writer 0 and never write a writer record; copies number themselves from 1.
+      if (value['writer'] === 0) return shapeProblem('a writer record names writer 0, which is reserved for offline operator tools');
       break;
     case 'evidence': {
       if (!hasExactKeys(value, ENVELOPE_KEYS)) return shapeProblem('an evidence envelope has other keys than §2.3 lists');
