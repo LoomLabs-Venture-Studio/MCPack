@@ -44,6 +44,8 @@ import {
   MCPACK_EXIT,
   MCPACK_USAGE,
   noConfirmation,
+  NOTHING_TO_KEEP,
+  OFFLINE_WRITER,
   RESTORE_TEMP_FILE,
   runMcpackCli,
   type McpackCliIo,
@@ -234,7 +236,7 @@ describe('T-C5: the refusal, then accept-truncation exactly as printed', () => {
         '  3 calls, 3 holds, 0 approvals, 3 quota changes.',
         `  ${(bytes.length - target.offset).toLocaleString('en-US')} bytes after seq ${afterSeq}, from byte offset ${target.offset}. IDs: mcpack journal verify ${dir}`,
         `The bytes are kept in ${quarantineFile}, and a gap record at seq ${target.firstSeq} names seq ${target.firstSeq}–${last.lastSeq}.`,
-        `Accepted: the journal ends at seq ${target.firstSeq} (the gap record, writer 2); the discarded bytes are in ${quarantineFile}. Start the gate again.`,
+        `Accepted: the journal ends at seq ${target.firstSeq} (the gap record, under the offline tools' writer 0); the discarded bytes are in ${quarantineFile}. Start the gate again.`,
         '',
       ].join('\n'),
     );
@@ -243,7 +245,12 @@ describe('T-C5: the refusal, then accept-truncation exactly as printed', () => {
     const batches = await batchesOf(path);
     expect(batches).toHaveLength(4);
     const gapBatch = batches[3]!;
-    expect(gapBatch.header).toMatchObject({ firstSeq: target.firstSeq, count: 1, writer: 2, time: NOW });
+    // Writer 0, reserved for offline tools, with no writer record: 19-04's verifier accepts it, and the copies'
+    // highest writer number stays 1, so the next copy still takes 2.
+    expect(OFFLINE_WRITER).toBe(0);
+    expect(gapBatch.header).toMatchObject({ firstSeq: target.firstSeq, count: 1, writer: OFFLINE_WRITER, time: NOW });
+    expect(gapBatch.records.map((r) => r.kind)).toEqual(['evidence']);
+    expect((await recover(path, ops)).maxWriter).toBe(1);
     const gap = (gapBatch.records[0] as EvidenceEnvelope).record as unknown as Record<string, unknown>;
     expect(gap).toMatchObject({
       v: 0,
@@ -286,8 +293,8 @@ describe('T-C5: the refusal, then accept-truncation exactly as printed', () => {
       discardedBytes: converted.length - b.batches[1]!.offset,
       discarded: { fromSeq: 3, throughSeq },
     });
-    // The gap batch's writer is past the journal's highest (writer 1, the converted batch's 10 is discarded).
-    expect(batches[1]!.header.writer).toBe(2);
+    // The gap batch is the offline tools' writer 0.
+    expect(batches[1]!.header.writer).toBe(OFFLINE_WRITER);
   });
 
   it('T-C5: with one more batch appended after the list was shown, the same command refuses (exit 1) and changes nothing', async () => {
@@ -335,20 +342,33 @@ describe('journal accept-truncation', () => {
     expect(again.discard.batches.at(-1)!.lastSeq).toBe(b.batches.at(-1)!.lastSeq);
   });
 
-  it('--after-seq 0 (the first batch damaged, as by a CRLF conversion) quarantines everything and leaves the journal empty, with no gap record', async () => {
+  it('--after-seq 0 (the first batch damaged, as by a CRLF conversion) is refused (exit 1) before anything is read; verify offers a new history instead', async () => {
     const converted = crlf(smallJournal(3, { writer: 10 }).bytes());
     const { dir, path } = journalDir(converted);
     const refusal = await rejection<JournalDamagedError>(recover(path, ops));
     const args = option2(refusal.message);
-    expect(args).toContain('0');
-    const run = await cli([...args, '--yes']);
-    expect(run.code).toBe(MCPACK_EXIT.ok);
-    const q = `quarantine/accepted-0-${NOW}.bin`;
-    expect(run.stdout).toContain(`The bytes are kept in ${q}, and the journal is left empty: the next start begins the deployment's history again at seq 1.\n`);
-    expect(run.stdout).toContain(`Accepted: the journal is empty; the discarded bytes are in ${q}. Start the gate again.\n`);
-    expect(statSync(path).size).toBe(0);
-    expect(readFileSync(join(dir, q))).toEqual(Buffer.from(converted));
-    expect((await cli(['journal', 'verify', dir])).stdout).toBe('journal: empty\ndamage: none\n');
+    expect(args.slice(3, 5)).toEqual(['--after-seq', '0']);
+    for (const extra of [['--yes'], []]) {
+      expect(await cli([...args, ...extra])).toEqual({ code: MCPACK_EXIT.refused, stdout: '', stderr: `mcpack: ${NOTHING_TO_KEEP}\n` });
+    }
+    expect(NOTHING_TO_KEEP).toBe(
+      "--after-seq 0 keeps nothing: when the journal's first batch is damaged, nothing valid remains to keep. Restore a backup with " +
+        'mcpack journal restore, or stop every copy and move the journal directory away to start a new history; nothing was changed',
+    );
+    expect(readFileSync(path)).toEqual(Buffer.from(converted));
+    expect(readdirSync(dir)).toEqual(['journal']);
+    const verified = await cli(['journal', 'verify', dir]);
+    expect(verified.code).toBe(MCPACK_EXIT.invalid);
+    expect(verified.stdout).toContain(
+      [
+        'Option 1, restore from a backup, then start again:',
+        `  mcpack journal restore ${dir} --from BACKUP_DIR`,
+        "Option 2, accepting a truncation, isn't available: the first batch is damaged, so nothing valid remains to keep.",
+        '  To start a new history instead, stop every copy and move the journal directory away.',
+        '',
+      ].join('\n'),
+    );
+    expect(verified.stdout).not.toContain('accept-truncation');
   });
 
   it('a gap with no complete batch after the cut names the bytes, not a seq range', async () => {
