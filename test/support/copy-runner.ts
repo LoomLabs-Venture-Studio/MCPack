@@ -20,7 +20,7 @@
  *
  * Commands (JSON lines on stdin): `call`, `burst`, `declare`, `approve`,
  * `act`, `hold`, `request`, `holdKey`, `planKey`, `arm`, `release`, `catchUp`,
- * `runsIdle`, `metrics`, `close`. Kill points (`arm`): `before-effect`
+ * `runsIdle`, `metrics`, `stamps` (each flush's moments, epoch ms), `close`. Kill points (`arm`): `before-effect`
  * (`SIGKILL` from inside the tool), `hang` (never answers), `late` (answers
  * once `release` is sent). {@link CopyProcess.signal} sends `SIGKILL`,
  * `SIGSTOP` or `SIGCONT` from outside.
@@ -164,6 +164,13 @@ writeFileSync(temp, JSON.stringify({
 renameSync(temp, manifestFile);
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
 const principal = (subject) => Object.freeze({ kind: 'verified', issuer: 'copies', subject, tenant: 'local', delegation: Object.freeze([]), scopes: Object.freeze([]), budgetKey: 'copies|' + subject, userKey: 'copies|' + subject });
+// Each flush's moments (ready to wait, lock taken, lock released) as epoch ms: comparable across copies (MC-5).
+const stamps = [];
+const origin = performance.timeOrigin;
+const flushStamps = (w, a, r) => {
+  stamps.push([origin + w, origin + a, origin + r]);
+  if (stamps.length > 200000) stamps.shift();
+};
 let started;
 try {
   const assembled = assemble(
@@ -175,7 +182,7 @@ try {
       manifest: { file: manifestFile, hash: loadManifest(manifestFile).hash },
       journal: { dir: cfg.journalDir, fsyncProbe: cfg.fsyncProbe, durableWaitTimeoutMs: cfg.durableWaitTimeoutMs },
     },
-    { ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, journalIo: { allowTmpfsForTests: true }, holdSweepMs: cfg.holdSweepMs },
+    { ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, journalIo: { allowTmpfsForTests: true, flushStamps }, holdSweepMs: cfg.holdSweepMs },
   );
   started = await startAssembled(assembled);
 } catch (error) {
@@ -220,6 +227,7 @@ const ops = {
   catchUp: () => store.catchUp(),
   runsIdle: () => started.gate.runsIdle(),
   metrics: async () => started.handle.metrics().journal,
+  stamps: async () => stamps,
   close: async () => {
     started.handle.destroy();
     await started.journal.close();
