@@ -637,3 +637,31 @@ describe('repair faults: the copy is durable before anything is cut', () => {
     expect((await rejection<NodeJS.ErrnoException>(recover(path, createFileOps(failing.raw)))).code).toBe('EBADF');
   });
 });
+
+// ── Evidence shape at startup, and writer 0 ──────────────────────────────────
+
+describe('evidence shape at startup: a record missing a §3.1 field is damage', () => {
+  it('an evidence record without policyHash, ts or decisionId refuses startup and fails verify; the file is untouched', async () => {
+    for (const [field, reason] of [
+      ['policyHash', 'its evidence record has no policyHash'],
+      ['ts', 'its evidence record has no ts'],
+      ['decisionId', 'its evidence record has no decisionId'],
+      ['principalKey', 'its caller record has no principalKey'],
+    ] as const) {
+      const b = smallJournal(2);
+      const body = (callRecord(SETTING, 'dec_bad') as { readonly record: Record<string, unknown> }).record;
+      // Valid links and hash, valid checksums: written whole, so damage, never a torn tail, even as the last batch.
+      const bad = b.forge({ ...body, [field]: undefined });
+      const bytes = b.bytes();
+      const { dir, path } = journalWith(bytes);
+      const err = await rejection<JournalDamagedError>(recover(path, ops, { now }));
+      expect(err).toBeInstanceOf(JournalDamagedError);
+      expect(err.damage).toMatchObject({ offset: bad.offset, kind: 'shape', afterSeq: bad.firstSeq - 1, batch: { firstSeq: bad.firstSeq, lastSeq: bad.firstSeq, writer: 1 } });
+      expect(err.damage.description).toBe(`batch seq ${bad.firstSeq} from writer 1 has an invalid record at seq ${bad.firstSeq} (${reason})`);
+      expect(err.message).toContain(`--after-seq ${bad.firstSeq - 1} --discard-digest`);
+      expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+      expect(quarantined(dir)).toEqual([]);
+      expect(await verifyJournal(path)).toMatchObject({ damage: err.damage, message: err.message, tornTail: null, headSeq: bad.firstSeq - 1 });
+    }
+  });
+});
