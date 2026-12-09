@@ -1,0 +1,242 @@
+/**
+ * The configuration fingerprint (ADR-001 §4.7 item 10, red team RT-12;
+ * 19-FORMAT-DRAFT §5.4 step 6; carry C3).
+ *
+ * Copies of one deployment run side by side only when they would decide the
+ * same way. Each copy's `writer` record (19-07) carries its configuration
+ * generation and this fingerprint; a copy with the journal's generation but
+ * another fingerprint refuses to start. The fingerprint is `sha384:<hex>`
+ * over the canonical JSON of {@link fingerprintInput}:
+ *
+ * - the generation, the policy hash and the active hash method;
+ * - for every key purpose (`request`, `requestState`, `content`, `webhook`,
+ *   `principal`), each key ID with its key check value: a one-way value, never
+ *   the key, so the same IDs over other key bytes give another fingerprint;
+ * - the approver rules: approver and dead-letter roles, the caller-status
+ *   hook and its timeout, the developer approver;
+ * - digests of the role-mapping configuration (roles, `allowAll`,
+ *   `defaultRole`, the mapping rules) and of the identity configuration
+ *   (trusted issuers, audiences, claim mapping and tenant namespaces);
+ * - the upstream route with its credential references (the command, its
+ *   arguments, the names of the variables it is given, never their values)
+ *   as an `hmac-sha384` under the active content key: arguments may carry
+ *   secrets, so they never enter an unkeyed hash. Every copy holds the same
+ *   keys, so copies still compare equal; a content-key switch (every copy
+ *   stopped) changes the fingerprint. Without deployment keys only the
+ *   upstream label (`'local'`, `'wrap'` or the upstream ID) counts;
+ * - the deployment ID, the checkpoint store's location and the evidence
+ *   profile;
+ * - the code-hook versions (and the risk engine's own name and version);
+ * - the manifest hash.
+ *
+ * Code (a role-mapping function, a resolver, a verifier) can't be hashed: it
+ * counts as `'code'`, and its version in the manifest's `hooks` is what
+ * changes the fingerprint. A verifier's key locations count through the
+ * issuer URL its discovery starts from.
+ *
+ * @since v2.0 (Phase 19)
+ */
+import { CALLER_STATUS_TIMEOUT_MS } from '../approvals/caller-status.js';
+import { canonicalise } from '../canonical.js';
+import { DEFAULT_HASH_ALG, keyedDigest } from '../crypto/digest.js';
+import type { Digest, HashAlg, KeyedDigest } from '../crypto/digest.js';
+import type { IdentitySnapshot } from '../identity/config.js';
+import { keyCheckValue } from '../keys/provider.js';
+import type { DeploymentKeys, LoadedKey, LoadedKeyRing } from '../keys/provider.js';
+import type { Assembled } from '../serve.js';
+import { sha384Hex } from './manifest.js';
+import type { ToolSource } from './manifest.js';
+
+/**
+ * The key purposes the fingerprint covers, in order. `principal` arrives with
+ * the evidence keys (19-05); until then it is `null`.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const FINGERPRINT_KEY_PURPOSES = ['request', 'requestState', 'content', 'webhook', 'principal'] as const;
+
+/** The domain label of the keyed route digest. */
+const ROUTE_LABEL = 'mcpack-fingerprint-route-v1';
+
+/**
+ * What the fingerprint reads from an assembly.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export type FingerprintSource = Pick<
+  Assembled,
+  'config' | 'roles' | 'identity' | 'manifest' | 'policyHash' | 'developer' | 'rulebook' | 'riskEngine' | 'toolSource'
+>;
+
+/**
+ * Inputs that aren't on the assembly yet: the active hash method (default
+ * `sha384`, until the journal's hash-setting history exists) and the
+ * checkpoint store's location (default `null`, until the evidence sink exists).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface FingerprintOptions {
+  readonly hashAlg?: HashAlg;
+  readonly checkpointLocation?: string | null;
+}
+
+/** One key as the fingerprint names it: the ID and the check value, never the bytes. */
+function keyRef(key: LoadedKey): { readonly id: string; readonly check: string } {
+  return { id: key.id, check: keyCheckValue(key.key) };
+}
+
+function keyRefs(keys: DeploymentKeys): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const purpose of FINGERPRINT_KEY_PURPOSES) {
+    const ring = (keys as unknown as Partial<Record<string, LoadedKeyRing>>)[purpose];
+    out[purpose] =
+      ring === undefined
+        ? null
+        : { active: keyRef(ring.active), retired: ring.retired.map(keyRef).sort((a, b) => (a.id < b.id ? -1 : 1)) };
+  }
+  return out;
+}
+
+/** Approver and dead-letter roles from the rulebook, the caller-status hook and the developer approver. */
+function approverRules(source: FingerprintSource): unknown {
+  const rulebook = source.rulebook;
+  const developer = source.developer;
+  const tools: Record<string, unknown> = {};
+  if (rulebook !== undefined) {
+    for (const [name, rule] of Object.entries(rulebook.tools)) {
+      if (rule.hold === undefined && rule.deadLetter === undefined) continue;
+      tools[name] = {
+        hold: rule.hold === undefined ? null : { approverRole: rule.hold.approverRole, alsoApprovedBy: rule.hold.alsoApprovedBy },
+        deadLetter:
+          rule.deadLetter === undefined ? null : { role: rule.deadLetter.role, overrideRole: rule.deadLetter.overrideRole ?? null },
+      };
+    }
+  }
+  return {
+    rulebook:
+      rulebook === undefined
+        ? null
+        : {
+            planApproverRole: rulebook.planApproverRole,
+            planCaps: Object.fromEntries(Object.entries(rulebook.planCaps).map(([role, caps]) => [role, caps.planApproverRole ?? null])),
+            tools,
+          },
+    callerStatus: source.config.callerStatus === undefined ? null : { timeoutMs: CALLER_STATUS_TIMEOUT_MS },
+    developerApprover:
+      developer === undefined
+        ? null
+        : {
+            issuer: developer.principal.issuer,
+            subject: developer.principal.subject,
+            tenant: developer.principal.tenant ?? null,
+            userKey: developer.principal.userKey,
+            role: developer.role,
+            tokenFile: developer.tokenFile,
+          },
+  };
+}
+
+/** The role-mapping configuration: the role snapshot, `allowAll`, `defaultRole` and the mapping (rules, or `'code'`). */
+function roleMappingConfig(source: FingerprintSource): unknown {
+  const mapping = source.config.roleMapping;
+  return {
+    roles: source.roles ?? null,
+    allowAll: source.config.allowAll === true,
+    defaultRole: source.config.defaultRole ?? null,
+    mapping: mapping === undefined ? null : typeof mapping === 'function' ? 'code' : (JSON.parse(JSON.stringify(mapping)) as unknown),
+  };
+}
+
+/** The identity configuration as data: issuers (sorted), audiences, the static principal; code as `'code'`. */
+function identityConfig(identity: IdentitySnapshot): unknown {
+  const issuers = [...identity.issuers.values()]
+    .map((issuer) => ({
+      issuer: issuer.issuer,
+      namespace: issuer.namespace,
+      tenant: issuer.tenant,
+      person: 'claim' in issuer.person ? { claim: issuer.person.claim } : { resolver: 'code', version: issuer.person.version },
+      publicSubjects: issuer.publicSubjects,
+      claims: [...issuer.claims].sort(),
+    }))
+    .sort((a, b) => (a.issuer < b.issuer ? -1 : 1));
+  return {
+    issuers,
+    resources: { mcp: identity.resources.mcp ?? null, approver: identity.resources.approver ?? null },
+    verifier: identity.verifier === undefined ? null : 'code',
+    resolver: identity.resolver === undefined ? null : 'code',
+    static: identity.static === undefined ? null : { ...identity.static },
+    allowStaticOverHttp: identity.allowStaticOverHttp,
+    authorizationServers: identity.authorizationServers,
+  };
+}
+
+/** The upstream route: where calls go, with the names of the variables the upstream is given. Hashed only keyed. */
+function routeConfig(source: ToolSource): unknown {
+  const route = source.route;
+  if (route === undefined) return { upstream: source.upstream };
+  return {
+    upstream: source.upstream,
+    transport: 'stdio',
+    command: route.command,
+    args: route.args,
+    env: route.env,
+    cwd: route.cwd ?? null,
+  };
+}
+
+/**
+ * The route as the fingerprint holds it: an `hmac-sha384` of the canonical
+ * route under the active content key; without keys, the upstream label alone.
+ */
+function routeRef(source: ToolSource, keys: DeploymentKeys | undefined): KeyedDigest | { readonly upstream: string } {
+  if (keys === undefined) return { upstream: source.upstream };
+  return keyedDigest(keys.content, ROUTE_LABEL, Buffer.from(canonicalise(routeConfig(source)), 'utf8'));
+}
+
+/**
+ * What {@link configFingerprint} hashes, as one JSON value. It holds key IDs
+ * and check values, never key bytes; the upstream route only as a keyed
+ * digest; code appears as `'code'` with its version. Exposed for tests and
+ * for diagnosing a fingerprint mismatch.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function fingerprintInput(
+  source: FingerprintSource,
+  keys: DeploymentKeys | undefined,
+  options: FingerprintOptions = {},
+): Readonly<Record<string, unknown>> {
+  const sealed = source.manifest?.manifest;
+  return Object.freeze({
+    fingerprint: 1,
+    generation: sealed?.deployment.generation ?? null,
+    policyHash: source.policyHash ?? null,
+    hashAlg: options.hashAlg ?? DEFAULT_HASH_ALG,
+    keys: keys === undefined ? null : keyRefs(keys),
+    approvers: approverRules(source),
+    roleMapping: sha384Hex(canonicalise(roleMappingConfig(source))),
+    identity: sha384Hex(canonicalise(identityConfig(source.identity))),
+    routes: routeRef(source.toolSource, keys),
+    deployment: sealed?.deployment.id ?? null,
+    checkpointStore: options.checkpointLocation ?? null,
+    evidenceProfile: sealed?.evidence.profile ?? 'facts',
+    hooks: sealed?.hooks ?? {},
+    engine: source.riskEngine === undefined ? null : { name: source.riskEngine.name, version: source.riskEngine.version },
+    manifest: source.manifest?.hash ?? null,
+  });
+}
+
+/**
+ * The configuration fingerprint: `sha384:<hex>` over the canonical JSON of
+ * {@link fingerprintInput}. `keys` are the loaded deployment keys, or
+ * undefined for a deployment without keys.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function configFingerprint(
+  source: FingerprintSource,
+  keys: DeploymentKeys | undefined,
+  options: FingerprintOptions = {},
+): Digest {
+  return sha384Hex(canonicalise(fingerprintInput(source, keys, options)));
+}

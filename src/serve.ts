@@ -39,6 +39,17 @@ import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing }
 import type { Digest } from './crypto/digest.js';
 import { normaliseRulebook, policyHash } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
+import { configFingerprint } from './manifest/fingerprint.js';
+import {
+  RULEBOOK_BESIDE_MANIFEST,
+  UNSEALED_RISK_ENGINE,
+  UNSEALED_RULEBOOK,
+  checkHookVersions,
+  checkToolSurface,
+  readManifestConfig,
+  sealManifest,
+} from './manifest/manifest.js';
+import type { LoadedManifest, ManifestHook, ToolSource } from './manifest/manifest.js';
 import type { RiskEngine } from './engine/risk-engine.js';
 import { MCPackStdioTransport } from './transport/stdio.js';
 import type { MCPackStdioTransportOptions } from './transport/stdio.js';
@@ -101,7 +112,10 @@ export interface Assembled {
   readonly keys?: DeploymentKeys | undefined;
   /** The validated, normalised `config.rulebook`, or undefined without one (18-06). */
   readonly rulebook: NormalisedRulebook | undefined;
-  /** {@link policyHash} of {@link rulebook}, or undefined without one. */
+  /**
+   * {@link policyHash} of {@link rulebook} (lowercase hex since Phase 19); of
+   * `null` with a risk engine and no rulebook; undefined with neither.
+   */
   readonly policyHash: Digest | undefined;
   /** `config.riskEngine`, shape-checked, or undefined. */
   readonly riskEngine: RiskEngine | undefined;
@@ -113,6 +127,18 @@ export interface Assembled {
   readonly evidenceProfile: EvidenceProfile;
   /** The hold-event delivery duty, set only on the assembly {@link startAssembled} returns, when `holdEvents` is set. */
   readonly holdEventDelivery?: HoldEventDelivery | undefined;
+  /** The sealed manifest (19-06): loaded, its hash checked, its tools matched with the served ones; undefined without `config.manifest`. */
+  readonly manifest: LoadedManifest | undefined;
+  /** The role snapshot the engine and the gate share (19-06: the configuration fingerprint reads it). */
+  readonly roles: RoleConfig | undefined;
+  /** Where the served tools come from (19-06): `'local'`, `'wrap'`, or the proxy upstream with its route. */
+  readonly toolSource: ToolSource;
+  /**
+   * The configuration fingerprint (ADR-001 §4.7 item 10; 19-06), for the
+   * `writer` record (19-07). Set by {@link assemble} for a deployment without
+   * keys, and by {@link startAssembled} once the keys load.
+   */
+  readonly fingerprint?: Digest | undefined;
 }
 
 /**
@@ -177,6 +203,7 @@ const CONFIG_KEYS = [
   'index',
   'session',
   'embeddings',
+  'manifest',
 ] as const satisfies readonly (keyof MCPackConfig)[];
 
 // Fails to compile if MCPackConfig gains a key that CONFIG_KEYS lacks.
@@ -289,20 +316,31 @@ export function assertUniqueToolNames(names: readonly string[]): void {
  * 0. the top-level keys: anything outside `input.configKeys` (default
  *    {@link BUILD_CONFIG_KEYS}) is refused, so a misspelled key never falls
  *    back to a default silently (W6-L1);
- * 1. the gate mode (`'watch'` is refused, D-17-20), then the state store:
- *    enforce mode with a rulebook (`config.rulebook`, or `input.rulebook`)
- *    refuses the in-memory store outside tests (D-18-07, D-18-36);
+ * 1. the gate mode (`'watch'` is refused, D-17-20); then `config.manifest`
+ *    (19-06; 19-FORMAT-DRAFT §5.4 steps 1 and 2): the file is read and
+ *    validated and its hash must be `config.manifest.hash`, and
+ *    `config.rulebook` beside it is refused; then the state store: enforce
+ *    mode with a rulebook (`config.rulebook`, the manifest's, or
+ *    `input.rulebook`) or a risk engine refuses the in-memory store outside
+ *    tests (D-18-07, D-18-36); then sealing (board Q3 (b)): outside tests,
+ *    enforce mode refuses an inline `config.rulebook`, and a risk engine
+ *    without a manifest;
  * 2. server name and version, a non-empty tool list with unique names, no
  *    reserved names (D-17-08) and no schema declaring a reserved argument,
  *    `plan_handle` or `hold_id` (D-18-17);
  * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate,
- *    then `config.rulebook` against the tools and roles (18-06; in enforce
- *    mode every tool needs an entry and `config.keys` must be set);
+ *    then the rulebook (`config.rulebook` or `manifest.rulebook`) against the
+ *    tools and roles (18-06; in enforce mode every tool needs an entry and
+ *    `config.keys` must be set); then the manifest's tool pins against the
+ *    served tools (§5.4 step 4), under `input.upstream`'s ID, else
+ *    `input.toolUpstream`, else `'local'`;
  * 4. `defaultRole` together with `identity` (ambiguous; refused);
  * 5. the identity snapshot; the static principal configuration
  *    (`identity.static`, else the `defaultRole` shorthand) validated against
  *    the roles; the role mapping; the identity runtime;
- * 6. `config.stdio`;
+ * 6. `config.stdio`; with a manifest, a version in its `hooks` for every
+ *    code hook (§5.4 step 5): a role-mapping function, an identity or person
+ *    resolver, `config.callerStatus`, `config.riskEngine`;
  * 7. the approvals (18-13): `config.callerStatus` (a function),
  *    `config.proofVerifiers` (a function per tool that has a rulebook
  *    `deadLetter`), `config.developerApprover` (refused with
@@ -335,8 +373,13 @@ export function assemble(
     readonly store?: StateStore;
     /** A rulebook for the store guard only (tests); `config.rulebook` is validated and also guarded. */
     readonly rulebook?: unknown;
-    /** Proxy mode (18-18): the upstream every tool comes from; wrap mode passes `'wrap'` (D-19-39). Evidence records about its tools name it. */
-    readonly upstream?: { readonly id: string };
+    /**
+     * Proxy mode (18-18): the upstream every tool comes from. Evidence records about its tools name it, and the
+     * manifest pins them under its ID; its route (command, arguments, variable names) is in the fingerprint (19-06).
+     */
+    readonly upstream?: { readonly id: string } & Partial<NonNullable<ToolSource['route']>>;
+    /** Wrap mode (19-06): `'wrap'`, the upstream the manifest pins the wrapped server's tools under. */
+    readonly toolUpstream?: string;
     /**
      * Internal (19-05): what evidence records disclose, `'minimal'`, `'facts'`
      * or `'raw'`; default `'facts'`. The manifest names it once 19-06 lands.
@@ -346,7 +389,13 @@ export function assemble(
 ): Assembled {
   readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
   const mode = resolveGateMode(config.mode);
-  assertStoreAllowed({ mode, rulebook: input.rulebook ?? config.rulebook, riskEngine: config.riskEngine, store: input.store });
+  // The manifest (19-06; §5.4 steps 1–2): validated and checked against its pinned hash first.
+  const manifestConfig = readManifestConfig(config.manifest);
+  if (manifestConfig !== undefined && config.rulebook !== undefined) throw new Error(RULEBOOK_BESIDE_MANIFEST);
+  const sealed = manifestConfig === undefined ? undefined : sealManifest(manifestConfig);
+  const rulebookSource = config.rulebook ?? sealed?.manifest.rulebook ?? undefined;
+  assertStoreAllowed({ mode, rulebook: input.rulebook ?? rulebookSource, riskEngine: config.riskEngine, store: input.store });
+  assertSealed({ mode, rulebook: config.rulebook, riskEngine: config.riskEngine, manifest: sealed, store: input.store });
   const serverInfo = { name: input.serverInfo.name, version: input.serverInfo.version };
   if (!serverInfo.name) throw new Error('MCPack: config.name is required');
   if (!serverInfo.version) throw new Error('MCPack: config.version is required');
@@ -361,14 +410,30 @@ export function assemble(
   // One role snapshot, given to both the engine and the gate.
   const roles = snapshotRoleConfig(config.roles, names, { mode, allowAll: config.allowAll === true });
   const rulebook =
-    config.rulebook === undefined
+    rulebookSource === undefined
       ? undefined
-      : normaliseRulebook(config.rulebook, {
+      : normaliseRulebook(rulebookSource, {
           tools: input.toolDefinitions,
           roles,
           mode,
           keys: config.keys !== undefined,
+          path: config.rulebook === undefined ? 'manifest.rulebook' : 'config.rulebook',
         });
+  // The tool pins (§5.4 step 4): taken from the definitions as served, before the engine adds plan_handle.
+  const toolSource: ToolSource = Object.freeze({
+    upstream: input.upstream?.id ?? input.toolUpstream ?? 'local',
+    ...(input.upstream?.command === undefined
+      ? {}
+      : {
+          route: Object.freeze({
+            command: input.upstream.command,
+            args: Object.freeze([...(input.upstream.args ?? [])]),
+            env: Object.freeze([...(input.upstream.env ?? [])]),
+            ...(input.upstream.cwd === undefined ? {} : { cwd: input.upstream.cwd }),
+          }),
+        }),
+  });
+  if (sealed !== undefined) checkToolSurface(sealed.manifest, input.toolDefinitions, toolSource.upstream);
 
   if (config.defaultRole !== undefined && config.identity !== undefined) {
     throw new Error('MCPack: use identity.static.role instead of defaultRole when identity is configured.');
@@ -387,13 +452,25 @@ export function assemble(
     runtime.staticPrincipal ??
     (roles === undefined && config.identity === undefined ? createStaticPrincipal(LOCAL_STATIC_CONFIG) : undefined);
 
-  const rulebookHash = rulebook === undefined ? undefined : policyHash(rulebook);
+  // D-19-05: lowercase hex; a risk engine without a rulebook decides under the hash of null (§7).
+  const rulebookHash =
+    rulebook !== undefined ? policyHash(rulebook) : riskEngine !== undefined ? policyHash(null) : undefined;
   const callerStatus = readCallerStatus(config.callerStatus);
+  // §5.4 step 5: every code hook has a version in the manifest.
+  if (sealed !== undefined) checkHookVersions(sealed.manifest, codeHooks(config, identity, callerStatus, riskEngine));
   const proofVerifiers = readProofVerifiers(config.proofVerifiers, names, rulebook);
   const developer = readDeveloperApprover(config.developerApprover, roles, identity);
   const holdEvents = readHoldEvents(config.holdEvents, roles, config.keys !== undefined);
   const holdPrompt = readHoldPrompt(config.holdPrompt);
   const evidenceProfile = readEvidenceProfile(input.evidenceProfile, 'the evidence profile');
+  // Without keys, the fingerprint is known now; with keys, startAssembled computes it once they load (19-06).
+  const fingerprint =
+    keyProvider === undefined
+      ? configFingerprint(
+          { config, roles, identity, manifest: sealed, policyHash: rulebookHash, developer, rulebook, riskEngine, toolSource },
+          undefined,
+        )
+      : undefined;
 
   // Every refusal is above this line: the engine may call the embedding provider.
   const engine = new MCPackEngine(input.toolDefinitions, { ...config, roles });
@@ -410,7 +487,8 @@ export function assemble(
   // One store for the gate and the hold-event duty, which reads the outbox the gate writes (18-15).
   const baseStore = input.store ?? createMemoryStateStore();
   // Proxy and wrap mode (18-18; D-19-39): every evidence record about one of the upstream's tools names the upstream.
-  const upstreamId = input.upstream?.id;
+  // Proxy mode: the upstream's ID; wrap mode: 'wrap' (D-19-39); build mode: none, though the manifest pins 'local'.
+  const upstreamId = input.upstream?.id ?? input.toolUpstream;
   const upstreamTools = new Set(names);
   const store =
     upstreamId === undefined
@@ -434,7 +512,8 @@ export function assemble(
     serverInfo,
     schemas: new Map(input.toolDefinitions.map((tool) => [tool.name, tool.inputSchema as StrictSchema])),
     rulebook,
-    policyHash: rulebookHash,
+    // Every served gate decides under a hex policy hash, null's without a rulebook or a risk engine (D-19-05).
+    policyHash: rulebookHash ?? policyHash(null),
     riskEngine,
     // Approvals (18-11, 18-12, 18-13): what statements name, the hooks, the developer approver.
     approverResource: identity.resources.approver,
@@ -480,8 +559,53 @@ export function assemble(
     riskEngine,
     developer,
     holdEvents,
+    manifest: sealed,
+    roles,
+    toolSource,
+    fingerprint,
     evidenceProfile,
   });
+}
+
+/**
+ * Sealing (board Q3 (b); 19-FORMAT-DRAFT §5.3): in enforce mode, outside
+ * tests, an inline `config.rulebook` is refused (the rulebook goes in the
+ * manifest), and so is a risk engine without a manifest.
+ *
+ * Runs right after {@link assertStoreAllowed}, which, in enforce mode with a
+ * rulebook or a risk engine, lets through only the test store and stores that
+ * are neither memory nor process-shared. So a memory or process-shared store
+ * here is the test store, where inline rulebooks stay allowed (Phase 18's
+ * tests). The journal half of the rule (`config.journal.dir`) is 19-07's.
+ */
+function assertSealed(input: {
+  readonly mode: 'enforce';
+  readonly rulebook: unknown;
+  readonly riskEngine: unknown;
+  readonly manifest: LoadedManifest | undefined;
+  readonly store: StateStore | undefined;
+}): void {
+  const { store } = input;
+  if (input.mode !== 'enforce' || (store !== undefined && (store.durability === 'memory' || store.sharing === 'process'))) return;
+  if (input.rulebook !== undefined) throw new Error(UNSEALED_RULEBOOK);
+  if (input.riskEngine !== undefined && input.manifest === undefined) throw new Error(UNSEALED_RISK_ENGINE);
+}
+
+/** The hooks configured as code, each with the config path that configures it (§5.2 `hooks`). */
+function codeHooks(
+  config: MCPackConfig,
+  identity: IdentitySnapshot,
+  callerStatus: CallerStatusCheck | undefined,
+  riskEngine: RiskEngine | undefined,
+): { readonly hook: ManifestHook; readonly where: string }[] {
+  const hooks: { hook: ManifestHook; where: string }[] = [];
+  if (typeof config.roleMapping === 'function') hooks.push({ hook: 'roleMapping', where: 'config.roleMapping' });
+  if (identity.resolver !== undefined) hooks.push({ hook: 'identityResolver', where: 'config.identity.resolver' });
+  const person = [...identity.issuers.values()].findIndex((issuer) => 'resolver' in issuer.person);
+  if (person >= 0) hooks.push({ hook: 'personResolver', where: `config.identity.issuers[${person}].person.resolver` });
+  if (callerStatus !== undefined) hooks.push({ hook: 'callerStatus', where: 'config.callerStatus' });
+  if (riskEngine !== undefined) hooks.push({ hook: 'riskEngine', where: 'config.riskEngine' });
+  return hooks;
 }
 
 /** A config value's kind for a refusal, never the value itself: a webhook URL may carry credentials. */
@@ -770,6 +894,8 @@ export async function startAssembled(
     assembled.engine.destroy();
     throw error;
   }
+  // The fingerprint with the key IDs and check values (19-06), before any duty starts.
+  const fingerprint = configFingerprint(assembled, keys);
   const slot = CONTENT_KEY_SLOTS.get(assembled.gate);
   if (slot !== undefined) {
     slot.ring = keys.content;
@@ -783,7 +909,7 @@ export async function startAssembled(
     assembled.holdEvents !== undefined && events !== undefined && !events.destroyed
       ? await startHoldEvents(assembled, keys, events)
       : undefined;
-  return Object.freeze({ ...assembled, keys, holdEventDelivery });
+  return Object.freeze({ ...assembled, keys, holdEventDelivery, fingerprint });
 }
 
 // ─── Serving ────────────────────────────────────────────────────────────────────
