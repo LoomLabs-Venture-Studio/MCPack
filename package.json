@@ -12,7 +12,8 @@
     }
   },
   "bin": {
-    "mcpack-approve": "dist/bin/mcpack-approve.js"
+    "mcpack-approve": "dist/bin/mcpack-approve.js",
+    "mcpack": "dist/bin/mcpack.js"
   },
   "files": [
     "dist",
