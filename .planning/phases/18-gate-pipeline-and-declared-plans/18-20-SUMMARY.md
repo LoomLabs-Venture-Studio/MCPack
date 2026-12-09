@@ -227,10 +227,12 @@ This is the same class of problem as the era-probe note above, now confirmed on 
 - The hold is approved through B's socket with `runApproveCli --socket` (and the built bin), and runs once on B. Nothing runs on A.
 - Both stop cleanly.
 
+**Gates** (Node 22.23.3): `npm run typecheck:test`, `npm run check:invisible` and `npm run build` pass; the self-check, run twice after the board's server had stopped, passed 90 of 90 each time with no process, directory or socket left.
+
 | Commit | What |
 |---|---|
-| (see branch) | `test(18-20): --private-socket, one approver socket per instance (Claude Desktop runs two)` |
-| (see branch) | `docs(18-20): Desktop entry uses --private-socket; finding in the summary` |
+| 65aad4e | `test(18-20): --private-socket, one approver socket per instance (Claude Desktop runs two)` |
+| e15acfe | `docs(18-20): Desktop entry uses --private-socket; finding in the summary` |
 
 ## ADR-004 change log for Phase 20 (D-18-14)
 
