@@ -19,6 +19,9 @@
  *   file, reformatted or not.
  * - BIN-6: `manifest check` exits 3 with the path of the first error for each
  *   SL-6 case; `--json` has the documented keys.
+ * - BIN-7 (19-13): `journal verify --checkpoints <file>` exits 0 when the
+ *   journal matches every checkpoint in a `checkpoints.jsonl`, and 3 with the
+ *   first divergence when it doesn't; a file that isn't one exits 3.
  *
  * Every run goes through `cli()`, which checks that no raw control, BiDi or
  * invisible character reaches stdout or stderr. Journals live under the OS
@@ -35,11 +38,14 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend, type BuildToolDefinition } from '../src/backend.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
 import { createFileOps, type FileOps } from '../src/journal/fileops.js';
-import { encodeBatch, encodeRecord, HEADER_BYTES, type BatchHeader, type EvidenceEnvelope, type JournalRecord } from '../src/journal/format.js';
+import { canonicalJson, encodeBatch, encodeRecord, HEADER_BYTES, type BatchHeader, type EvidenceEnvelope, type JournalRecord } from '../src/journal/format.js';
 import { discardListAfter, JournalDamagedError, recover } from '../src/journal/recover.js';
+import { checkpointDigest } from '../src/evidence/checkpoint.js';
+import type { Checkpoint } from '../src/evidence/sink.js';
 import {
   asciiJson,
   COPY_RUNNING,
+  JOURNAL_VERIFY_CHECKPOINTS_JSON_KEYS,
   JOURNAL_VERIFY_JSON_KEYS,
   MCPACK_EXIT,
   MCPACK_USAGE,
@@ -66,6 +72,7 @@ import {
   flipByte,
   JournalBuilder,
   POLICY_HASH,
+  restatement,
   SETTING,
   smallJournal,
   stateRecord,
@@ -1121,5 +1128,160 @@ describe('BIN-6: manifest check', () => {
     const run = await cli(['manifest', 'check', manifestFile(doc({ rulebook: odd }))]);
     // Quoted as JSON (ESC becomes \u001b there), then escaped for the terminal (U+202E becomes \u{202e}).
     expect(run.stdout).toContain('rulebook: version 1, 1 tool rule, plan approver role "lead\\u{202e}\\u001b[0m"\n');
+  });
+});
+
+// ── BIN-7: journal verify --checkpoints (19-13) ───────────────────────────────
+
+describe('BIN-7: journal verify --checkpoints compares the journal with a checkpoints.jsonl', () => {
+  const H = (fill: string) => `sha384:${fill.repeat(48)}` as const;
+  const recSeq = (r: JournalRecord): number => (r.kind === 'evidence' ? r.record.seq : r.seq);
+  const recHash = (r: JournalRecord): string => (r.kind === 'evidence' ? r.record.hash : r.hash);
+
+  /** Checkpoints at `seqs` of `b`'s journal, each with the last evidence record at or before it, chained (after `tamper`). */
+  function checkpointsOf(b: JournalBuilder, seqs: readonly number[], tamper: (cp: Checkpoint, i: number) => Checkpoint = (cp) => cp): Checkpoint[] {
+    const records = b.batches.flatMap((x) => x.records);
+    const out: Checkpoint[] = [];
+    seqs.forEach((seq, i) => {
+      const at = records.find((r) => recSeq(r) === seq);
+      const evidence = records.filter((r): r is EvidenceEnvelope => r.kind === 'evidence' && r.record.seq <= seq).pop()!.record;
+      const prev = out[out.length - 1];
+      const cp: Checkpoint = {
+        v: 0, deployment: 'payments', seq, head: (at === undefined ? H('5e') : recHash(at)) as Checkpoint['head'], evidenceSeq: evidence.evidenceSeq,
+        evidenceHead: evidence.hash, policyHash: POLICY_HASH, setting: SETTING, ts: T0, prev: null,
+      };
+      const changed = tamper(cp, i);
+      out.push({ ...changed, prev: prev === undefined ? null : checkpointDigest(prev) });
+    });
+    return out;
+  }
+  const jsonl = (cps: readonly Checkpoint[]): string => cps.map((cp) => `${canonicalJson(cp)}\n`).join('');
+
+  /** A journal directory and a checkpoints file in its evidence directory. */
+  function withCheckpoints(b: JournalBuilder, text: string | Uint8Array): { readonly dir: string; readonly file: string } {
+    const { dir } = journalDir(b.bytes());
+    mkdirSync(join(dir, 'evidence'), { mode: 0o700 });
+    const file = join(dir, 'evidence', 'checkpoints.jsonl');
+    writeFileSync(file, text);
+    return { dir, file };
+  }
+
+  it('BIN-7: a matching checkpoints file exits 0; --json adds checkpoints with the documented keys', async () => {
+    const b = smallJournal(4);
+    const { dir, file } = withCheckpoints(b, jsonl(checkpointsOf(b, [1, 6, 18])));
+    expect(await cli(['journal', 'verify', dir, '--checkpoints', file])).toEqual({
+      code: MCPACK_EXIT.ok,
+      stdout:
+        'journal: 18 records in 5 batches, seq 1–18, evidence 1–9; setting sha384 c1/p1 since seq 1\ndamage: none\n' +
+        `checkpoints: 3 checkpoints in ${file}, seq 1–18; the journal matches every one\n`,
+      stderr: '',
+    });
+    const run = await cli(['journal', 'verify', dir, '--json', '--checkpoints', file]);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    const json = JSON.parse(run.stdout) as Record<string, Record<string, unknown>>;
+    expect(Object.keys(json)).toEqual([...JOURNAL_VERIFY_JSON_KEYS, 'checkpoints']);
+    expect(Object.keys(json['checkpoints']!)).toEqual([...JOURNAL_VERIFY_CHECKPOINTS_JSON_KEYS]);
+    expect(json['checkpoints']).toEqual({ file, count: 3, seq: { first: 1, last: 18 }, notCompared: 0, tornLine: false, divergence: null });
+    // Without the flag, verify's JSON is unchanged.
+    expect(Object.keys(JSON.parse((await cli(['journal', 'verify', dir, '--json'])).stdout) as object)).toEqual([...JOURNAL_VERIFY_JSON_KEYS]);
+  });
+
+  it('BIN-7: a diverging checkpoints file exits 3 with the first checkpoint the journal diverges from', async () => {
+    const b = smallJournal(4);
+    const actual = recHash(b.batches.flatMap((x) => x.records).find((r) => recSeq(r) === 6)!);
+    const cps = checkpointsOf(b, [1, 6, 10, 18], (cp, i) => (i === 1 || i === 3 ? { ...cp, head: H(i === 1 ? '6f' : '7f') } : cp));
+    const { dir, file } = withCheckpoints(b, jsonl(cps));
+    const run = await cli(['journal', 'verify', dir, '--checkpoints', file]);
+    expect(run.code).toBe(MCPACK_EXIT.invalid);
+    expect(run.stderr).toBe('');
+    expect(run.stdout.split('\n').slice(2)).toEqual([
+      `checkpoints: 4 checkpoints in ${file}, seq 1–18`,
+      `divergence: line 2, the checkpoint at seq 6: the record at seq 6 has the hash ${actual}, but the checkpoint names ${H('6f')}.`,
+      '',
+    ]);
+    const json = JSON.parse((await cli(['journal', 'verify', dir, '--checkpoints', file, '--json'])).stdout) as { checkpoints: Record<string, unknown> };
+    expect(json.checkpoints['divergence']).toEqual({
+      line: 2, kind: 'head', seq: 6, evidenceSeq: 3, expected: H('6f'), found: actual,
+      description: `the record at seq 6 has the hash ${actual}, but the checkpoint names ${H('6f')}`,
+    });
+  });
+
+  it.each([
+    ['behind', (cp: Checkpoint) => ({ ...cp, seq: 30 }), 30, 'the journal ends at seq 18, before the checkpoint\'s seq 30'],
+    ['evidence_behind', (cp: Checkpoint) => ({ ...cp, evidenceSeq: 12 }), 12, "the journal's evidence chain ends at evidenceSeq 9, before the checkpoint's evidenceSeq 12"],
+    ['evidence_head', (cp: Checkpoint) => ({ ...cp, evidenceHead: H('e1') }), H('e1'), `the evidence record at evidenceSeq 9 has the hash`],
+    ['setting', (cp: Checkpoint) => ({ ...cp, setting: { ...SETTING, principalKeyId: 'p9' } }), { ...SETTING, principalKeyId: 'p9' }, 'the hash setting after seq 18 is sha384 c1/p1, but the checkpoint names sha384 c1/p9'],
+  ] as const)('BIN-7: %s: exit 3, with what the checkpoint names and what the journal has', async (kind, tamper, expected, description) => {
+    const b = smallJournal(4);
+    const { dir, file } = withCheckpoints(b, jsonl(checkpointsOf(b, [18], tamper)));
+    const run = await cli(['journal', 'verify', dir, '--checkpoints', file, '--json']);
+    expect(run.code).toBe(MCPACK_EXIT.invalid);
+    const divergence = (JSON.parse(run.stdout) as { checkpoints: { divergence: Record<string, unknown> } }).checkpoints.divergence;
+    expect(divergence).toMatchObject({ line: 1, kind, expected });
+    expect(divergence['description']).toContain(description);
+  });
+
+  it('BIN-7: a torn last line is ignored; an empty file has none; checkpoints before a compacted journal are not compared', async () => {
+    const b = smallJournal(2);
+    const torn = withCheckpoints(b, `${jsonl(checkpointsOf(b, [1]))}\n{"v":0,"dep`);
+    expect((await cli(['journal', 'verify', torn.dir, '--checkpoints', torn.file])).stdout).toContain(
+      `checkpoints: 1 checkpoint in ${torn.file}, seq 1; an incomplete last line (an append that never completed) is ignored; the journal matches every one\n`,
+    );
+    const empty = withCheckpoints(b, '');
+    expect((await cli(['journal', 'verify', empty.dir, '--checkpoints', empty.file])).stdout).toContain(`checkpoints: none in ${empty.file}\n`);
+    const tornOnly = withCheckpoints(b, '{"v"');
+    expect((await cli(['journal', 'verify', tornOnly.dir, '--checkpoints', tornOnly.file])).stdout).toContain(
+      `checkpoints: none in ${tornOnly.file} (an incomplete last line, an append that never completed, is ignored)\n`,
+    );
+
+    // A compaction snapshot starting at seq 50: a checkpoint at seq 10 is before it; one at seq 51 is compared.
+    const r = new JournalBuilder();
+    r.add([restatement()], { start: { seq: 50, evidenceSeq: 20, prev: H('aa'), evidencePrev: H('bb') } });
+    r.add([callRecord(SETTING, 'dec_9')]);
+    const snap = r.batches.flatMap((x) => x.records);
+    const before: Checkpoint = { v: 0, deployment: 'payments', seq: 10, head: H('10'), evidenceSeq: 5, evidenceHead: H('10'), policyHash: POLICY_HASH, setting: SETTING, ts: T0, prev: null };
+    const after: Checkpoint = { ...before, seq: 51, head: recHash(snap[1]!) as Checkpoint['head'], evidenceSeq: 21, evidenceHead: recHash(snap[1]!) as Checkpoint['head'], prev: checkpointDigest(before) };
+    const compacted = withCheckpoints(r, jsonl([before, after]));
+    const run = await cli(['journal', 'verify', compacted.dir, '--checkpoints', compacted.file]);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    expect(run.stdout).toContain(
+      `checkpoints: 2 checkpoints in ${compacted.file}, seq 10–51; 1 checkpoint is before the journal's first record, not compared; the journal matches every other one\n`,
+    );
+  });
+
+  it('BIN-7: a file that is not a checkpoints.jsonl exits 3 with its line; a missing one exits 4; a damaged journal still compares what verifies', async () => {
+    const b = smallJournal(2);
+    const good = jsonl(checkpointsOf(b, [1]));
+    for (const [text, message] of [
+      [`${good}nope\n`, 'line 2: not JSON'],
+      [`${good}{"v":0}\n`, 'line 2: its fields are'],
+      [jsonl(checkpointsOf(b, [1, 4])).split('\n').reverse().join('\n').replace(/^\n/, '') + '\n', 'line 1: the first checkpoint names a predecessor'],
+      [`\ufeff${good}`, 'line 1: not JSON'],
+    ] as const) {
+      const { dir, file } = withCheckpoints(b, text);
+      const run = await cli(['journal', 'verify', dir, '--checkpoints', file]);
+      expect(run).toMatchObject({ code: MCPACK_EXIT.invalid, stdout: '' });
+      expect(run.stderr).toContain(`mcpack: ${file} ${message}`);
+    }
+    const bad = withCheckpoints(b, Buffer.concat([Buffer.from(good), Buffer.from([0xff, 0xfe, 0x0a])]));
+    expect((await cli(['journal', 'verify', bad.dir, '--checkpoints', bad.file])).stderr).toBe(`mcpack: ${bad.file} line 2: not UTF-8\n`);
+    const long = withCheckpoints(b, `${good}${'x'.repeat(70_000)}`);
+    expect((await cli(['journal', 'verify', long.dir, '--checkpoints', long.file])).stderr).toBe(`mcpack: ${long.file} line 2: longer than 65536 bytes\n`);
+    const { dir } = journalDir(b.bytes());
+    expect(await cli(['journal', 'verify', dir, '--checkpoints', join(dir, 'none.jsonl')])).toEqual({
+      code: MCPACK_EXIT.io, stdout: '', stderr: `mcpack: there is no checkpoints file at ${join(dir, 'none.jsonl')}\n`,
+    });
+    // The first batch's header damaged: no batch verifies, so the checkpoint is behind an empty journal.
+    const crlfed = withCheckpoints(b, good);
+    writeFileSync(join(crlfed.dir, 'journal'), flipByte(b.bytes(), 20));
+    const run = await cli(['journal', 'verify', crlfed.dir, '--checkpoints', crlfed.file]);
+    expect(run.code).toBe(MCPACK_EXIT.invalid);
+    expect(run.stdout).toContain('divergence: line 1, the checkpoint at seq 1: the journal ends at seq 0, before the checkpoint\'s seq 1.\n');
+  });
+
+  it('BIN-7: --checkpoints applies to journal verify only, and must not be empty', async () => {
+    expect(await cli(['journal', 'restore', 'd', '--from', 'b', '--checkpoints', 'f'])).toMatchObject({ code: MCPACK_EXIT.usage, stderr: 'mcpack: --checkpoints does not apply to journal restore (see mcpack --help)\n' });
+    expect(await cli(['journal', 'verify', 'd', '--checkpoints', ''])).toMatchObject({ code: MCPACK_EXIT.usage, stderr: 'mcpack: --checkpoints must not be empty (see mcpack --help)\n' });
+    expect(MCPACK_USAGE).toContain('journal verify <dir> [--json] [--checkpoints <file>]');
   });
 });

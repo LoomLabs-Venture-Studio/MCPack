@@ -71,7 +71,7 @@ import { openJournalLocks } from './journal/locks.js';
 import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
 import { DEFAULT_FSYNC_BUDGET_CEILING_MS, probeFsync } from './journal/fsync-probe.js';
 import type { FsyncProbeResult } from './journal/fsync-probe.js';
-import { createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS } from './journal/file-store.js';
+import { createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, JOURNAL_FILE } from './journal/file-store.js';
 import type { FileStateStore } from './journal/file-store.js';
 import { createMetricsRegistry } from './metrics.js';
 import type { MetricsRegistry } from './metrics.js';
@@ -86,6 +86,11 @@ import { fileEvidenceSink } from './evidence/file-sink.js';
 import { EvidenceBuffer, guardApprovals } from './evidence/buffer.js';
 import { createEvidenceDrain, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
+// Checkpoints (19-13).
+import { compareJournalFile, createCheckpointer, readEnableCheckpointsAtSeq, readStartupAnchor, splitCheckpointConfirmation } from './evidence/checkpoint.js';
+import type { CheckpointTimer } from './evidence/checkpoint.js';
+import type { Checkpoint } from './evidence/sink.js';
+import type { HashSetting } from './state/store.js';
 import type {
   ApproverListenerOptions,
   HttpListenerOptions,
@@ -223,6 +228,8 @@ export interface EvidenceIo {
   readonly drainIntervalMs?: number;
   readonly drainBackoffMs?: { readonly min: number; readonly max: number };
   readonly beforeAck?: (evidenceSeq: number) => Promise<void>;
+  /** The checkpoint store's read timeout at startup (19-13; T-C4 (f)): the timer that fires it, default `setTimeout`. */
+  readonly checkpointTimer?: CheckpointTimer;
 }
 
 /**
@@ -244,6 +251,8 @@ export interface JournalSetup {
     readonly config: ResolvedEvidenceConfig;
     readonly buffer: EvidenceBuffer;
     readonly drain: () => EvidenceDrain | undefined;
+    /** `config.evidence.enableCheckpointsAtSeq` (19-13): the one-time confirmation for an empty checkpoint store. */
+    readonly enableCheckpointsAtSeq: number | undefined;
   };
   /** Stop the drain and close the sink, flush and close the store, then release the locks. Idempotent. */
   close(): Promise<void>;
@@ -522,7 +531,14 @@ export function assemble(
   if (gated && input.store === undefined && journalConfig === undefined) throw new Error(JOURNAL_REQUIRED);
   // Evidence (19-09; §6.1): only with a journal, which buffers what the sink hasn't acknowledged. D9 guards the
   // gate's commits through the buffer from assembly on.
-  const evidenceConfig = readEvidenceConfig(config.evidence, journalConfig !== undefined);
+  // 19-13: `enableCheckpointsAtSeq`, the one-time confirmation that checkpoints are being enabled for an existing
+  // journal (CK-3), is the checkpoint module's to read; readEvidenceConfig reads §6.1's keys.
+  const evidenceSplit = splitCheckpointConfirmation(config.evidence);
+  const evidenceConfig = readEvidenceConfig(evidenceSplit.rest, journalConfig !== undefined);
+  const enableCheckpointsAtSeq = evidenceConfig === undefined ? undefined : readEnableCheckpointsAtSeq(evidenceSplit.enableAtSeq);
+  if (enableCheckpointsAtSeq !== undefined && evidenceConfig?.sink !== undefined && evidenceConfig.sink.checkpoints === undefined) {
+    throw new Error(ENABLE_CHECKPOINTS_NEEDS_STORE);
+  }
   const evidenceIo = input.evidenceIo ?? {};
   const buffer =
     evidenceConfig === undefined
@@ -688,7 +704,7 @@ export function assemble(
           io: input.journalIo ?? {},
           clock: journalClock,
           store: () => journalSlot.store,
-          evidence: Object.freeze({ config: evidenceConfig, buffer, drain: () => journalSlot.drain }),
+          evidence: Object.freeze({ config: evidenceConfig, buffer, drain: () => journalSlot.drain, enableCheckpointsAtSeq }),
           close: () => closeJournal(journalSlot),
         });
   if (journal !== undefined) {
@@ -1058,6 +1074,10 @@ const HOLD_EVENT_SLOTS = new WeakMap<Gate, HoldEventSlot>();
 export const JOURNAL_REQUIRED =
   'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.';
 
+/** `config.evidence.enableCheckpointsAtSeq` with a sink that keeps no checkpoints (19-13). @since v2.0 (Phase 19) */
+export const ENABLE_CHECKPOINTS_NEEDS_STORE =
+  'MCPack: config.evidence.enableCheckpointsAtSeq confirms a checkpoint store, but config.evidence.sink keeps no checkpoints (it has no checkpoints store).';
+
 /** A journal records the deployment's generation and manifest hash (§5.3: with a journal, the manifest is required). @since v2.0 (Phase 19) */
 export const JOURNAL_NEEDS_MANIFEST =
   "MCPack: config.journal needs config.manifest: the journal records the deployment's configuration generation and manifest hash. See docs/manifest.md.";
@@ -1118,6 +1138,10 @@ export interface JournalSlot {
   startupGap?: boolean;
   drain?: EvidenceDrain;
   sink?: EvidenceSink;
+  /** Checkpoints (19-13): the hash setting this copy writes under, and the store's latest once startup extended it. */
+  setting?: HashSetting;
+  anchored?: Checkpoint | null;
+  anchorAppended?: { readonly count: number; readonly lastSeq: number | null };
 }
 
 /** Each assembled gate's journal slot. */
@@ -1186,6 +1210,12 @@ async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Pro
  * store's own FileOps (an fsync error there fails the journal before
  * serving), then the store: recovery, the generation and fingerprint check,
  * and the `writer` record.
+ *
+ * Checkpoints (19-13; ADR-001 §4.5), when the sink keeps them: the sink is
+ * built here, the store's latest checkpoint is read before the store opens
+ * (1, within 10 s), compared with the journal inside `open` before this
+ * copy writes (2), and extended once the journal is open (3), all before the
+ * drain sends anything.
  */
 async function openJournal(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, keys: DeploymentKeys, fingerprint: Digest): Promise<void> {
   const { config, io } = journal;
@@ -1199,18 +1229,42 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   await (locks as { selfCheck?(): Promise<void> }).selfCheck?.();
   slot.probe = await probeFsync(dir, { fileOps, mode: config.fsyncProbe, ceilingMs: config.fsyncBudgetCeilingMs });
   const manifest = assembled.manifest!;
+  const setting: HashSetting = { alg: 'sha384', contentKeyId: keys.content.active.id, principalKeyId: keys.principal.active.id };
+  slot.setting = setting;
+  // The sink (19-09: configured, else the reference file sink), built now: its checkpoint store is read before the journal opens.
+  const sink = journal.evidence.config.sink ?? fileEvidenceSink({ dir: join(config.dir, 'evidence') });
+  slot.sink = sink;
+  const checkpointTimer = EVIDENCE_IO.get(assembled.gate)?.checkpointTimer;
+  const anchor =
+    sink.checkpoints === undefined
+      ? undefined
+      : await readStartupAnchor({
+          store: sink.checkpoints,
+          deployment: manifest.manifest.deployment.id,
+          declared: journal.evidence.config.sink !== undefined,
+          ...(checkpointTimer === undefined ? {} : { timer: checkpointTimer }),
+          ...(journal.evidence.enableCheckpointsAtSeq === undefined ? {} : { enableAtSeq: journal.evidence.enableCheckpointsAtSeq }),
+        });
   const store = createFileStateStore({
     dir,
     fileOps,
     locks,
     clock: journal.clock,
-    setting: { alg: 'sha384', contentKeyId: keys.content.active.id, principalKeyId: keys.principal.active.id },
+    setting,
     identity: { generation: manifest.manifest.deployment.generation, fingerprint, manifest: manifest.hash, mode: assembled.mode },
     policyHash: assembled.policyHash ?? policyHash(null),
     durableWaitTimeoutMs: config.durableWaitTimeoutMs,
+    ...(anchor === undefined ? {} : { startupCheck: anchor }),
   });
   const report = await store.open();
   slot.store = store;
+  slot.anchored = await anchor?.extend({
+    commit: (put) => store.commit({ put }),
+    journalPath: join(dir, JOURNAL_FILE),
+    fileOps,
+    gateNow: () => assembled.gate.now(),
+  });
+  slot.anchorAppended = anchor?.appended;
   // A repaired torn tail's gap record (19-09: metrics().evidence.gapRecords).
   slot.startupGap = report.tornTailBytes > 0;
 }
@@ -1219,8 +1273,9 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
 
 /**
  * Start the evidence side once the journal is open (19-09; D-19-24): the
- * sink (`config.evidence.sink`, else the reference file sink under
- * `<journal.dir>/evidence`), the buffer's first free-space reading and the
+ * sink {@link openJournal} built (`config.evidence.sink`, else the reference
+ * file sink under `<journal.dir>/evidence`), the drain's checkpoints when the
+ * sink keeps them (19-13), the buffer's first free-space reading and the
  * drain's stored position, every evidence record after it measured, then the
  * drain. Registers §8's `evidence` section.
  */
@@ -1229,8 +1284,24 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
   const store = slot.store!;
   const fileOps = slot.fileOps!;
   const { buffer, config } = journal.evidence;
-  const sink = config.sink ?? fileEvidenceSink({ dir: join(journal.config.dir, 'evidence') });
-  slot.sink = sink;
+  const sink = slot.sink!;
+  // 19-13: the drain's checkpoints, from the store's latest as startup left it.
+  const journalPath = join(journal.config.dir, JOURNAL_FILE);
+  const checkpoints =
+    sink.checkpoints === undefined
+      ? undefined
+      : createCheckpointer({
+          store: sink.checkpoints,
+          deployment: assembled.manifest!.manifest.deployment.id,
+          setting: slot.setting!,
+          intervalMs: config.checkpointIntervalMs,
+          timeoutMs: config.sinkTimeoutMs,
+          latest: slot.anchored ?? null,
+          ...(slot.anchorAppended === undefined ? {} : { appended: slot.anchorAppended }),
+          gateNow: () => assembled.gate.now(),
+          verify: (cp) => compareJournalFile(journalPath, fileOps, [cp]),
+          ...(io.log === undefined ? {} : { log: io.log }),
+        });
   const freeBytes =
     io.freeBytes === undefined
       ? async (): Promise<number> => {
@@ -1249,6 +1320,7 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
     ...(io.drainIntervalMs === undefined ? {} : { sendIntervalMs: io.drainIntervalMs }),
     ...(io.drainBackoffMs === undefined ? {} : { backoffMs: io.drainBackoffMs }),
     ...(io.beforeAck === undefined ? {} : { beforeAck: io.beforeAck }),
+    ...(checkpoints === undefined ? {} : { checkpoints }),
   });
   const position = readPosition(await store.get(SINK_POSITION_KEY));
   await buffer.start({
@@ -1262,7 +1334,11 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
   buffer.onCommitted = () => drain.notify();
   slot.drain = drain;
   await drain.start();
-  assembled.metrics.register('evidence', () => buffer.metrics(assembled.evidenceProfile, drain.status()));
+  // §8's checkpoint fields are the checkpointer's (19-13), in their places.
+  assembled.metrics.register('evidence', () => {
+    const section = buffer.metrics(assembled.evidenceProfile, drain.status());
+    return checkpoints === undefined ? section : { ...section, ...checkpoints.metrics() };
+  });
 }
 
 /**

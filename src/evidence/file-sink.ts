@@ -18,20 +18,23 @@
  *   files were removed by hand) starts a new file, so the break shows in the
  *   file names and in `verifyEvidenceChain`.
  * - **Checkpoints** (`checkpoints`): `checkpoints.jsonl` in the same
- *   directory, `location: 'local'`. Never the off-machine tamper alarm
- *   (ADR-001 §4.8): whoever can rewrite the journal can rewrite it too.
+ *   directory, `location: 'local'`, with ADR-004's compare-and-append
+ *   (`appendVerdict`, 19-13). Never the off-machine tamper alarm (ADR-001
+ *   §4.8): whoever can rewrite the journal can rewrite it too. One copy
+ *   appends at a time within a process; the check-then-append isn't atomic
+ *   across processes (the drain becomes a single duty in 19-12).
  * - **Retention** is the operator's: old evidence files may be moved or
  *   deleted, never the newest (the sink appends to it).
  *
  * @since v2.0 (Phase 19)
  */
-import { createHash } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { canonicalJson } from '../journal/format.js';
 import { describeValue } from '../roles.js';
 import type { EvidenceRecord } from '../state/store.js';
+import { appendVerdict, checkpointProblem } from './checkpoint.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from './sink.js';
 
 /**
@@ -73,14 +76,14 @@ export interface FileSinkIo {
   mkdir(path: string, options: { recursive: true; mode: number }): Promise<unknown>;
   readdir(path: string): Promise<string[]>;
   open(path: string, flags: string, mode?: number): Promise<FileHandle>;
-  readFile(path: string, encoding: 'utf8'): Promise<string>;
+  /** Unused since 19-13 (the checkpoint store reads only its file's tail, through `open`); optional so existing seams still fit. */
+  readFile?(path: string, encoding: 'utf8'): Promise<string>;
 }
 
 const NODE_IO: FileSinkIo = {
   mkdir: (path, options) => fsp.mkdir(path, options),
   readdir: (path) => fsp.readdir(path),
   open: (path, flags, mode) => fsp.open(path, flags, mode),
-  readFile: (path, encoding) => fsp.readFile(path, encoding),
 };
 
 /**
@@ -234,41 +237,85 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     return { ackedThroughSeq: held };
   };
 
-  // ─── The local checkpoint store (§6.3; ADR-004 CheckpointStore) ──────────
+  // ─── The local checkpoint store (§6.3; ADR-004 CheckpointStore; 19-13) ────
+  //
+  // checkpoints.jsonl **[DOCUMENTED]**: one Checkpoint per line, its canonical JSON, each line ended by "\n", in
+  // append order, each naming the line before by digest (`parseCheckpointsFile` in checkpoint.ts reads it whole,
+  // for `mcpack journal verify --checkpoints`). Only the tail is read here; blank lines hold nothing. A last line
+  // without its "\n" is an append that never completed, so never acknowledged: `latest` ignores it and the next
+  // append cuts it first.
 
   const checkpointsPath = join(dir, CHECKPOINTS_FILE);
 
-  const latest = async (signal: AbortSignal): Promise<Checkpoint | null> => {
-    signal.throwIfAborted();
-    let text: string;
+  /** The last complete line and where the file's complete lines end; null when the file is missing or holds none. */
+  const tail = async (): Promise<{ readonly latest: Checkpoint | null; readonly end: number; readonly size: number } | null> => {
+    let handle: FileHandle;
     try {
-      text = await io.readFile(checkpointsPath, 'utf8');
+      handle = await io.open(checkpointsPath, 'r');
     } catch (error: unknown) {
       if (errorCode(error) === 'ENOENT') return null;
       throw error;
     }
-    const lines = text.split('\n').filter((line) => line !== '');
-    return lines.length === 0 ? null : (JSON.parse(lines[lines.length - 1]!) as Checkpoint);
+    try {
+      const { size } = await handle.stat();
+      const from = Math.max(0, size - TAIL_BYTES);
+      const bytes = Buffer.alloc(size - from);
+      await handle.read(bytes, 0, bytes.length, from);
+      const lastNewline = bytes.lastIndexOf(0x0a);
+      const end = from + lastNewline + 1;
+      // The last non-empty complete line (blank lines hold no checkpoint).
+      let stop = lastNewline;
+      while (stop > 0 && bytes[stop - 1] === 0x0a) stop -= 1;
+      if (stop <= 0) {
+        if (from > 0) throw new Error(`MCPack: ${CHECKPOINTS_FILE} has no checkpoint line in its last ${TAIL_BYTES} bytes.`);
+        return { latest: null, end, size };
+      }
+      const start = bytes.lastIndexOf(0x0a, stop - 1) + 1;
+      if (start === 0 && from > 0) throw new Error(`MCPack: ${CHECKPOINTS_FILE} has a line over ${TAIL_BYTES} bytes.`);
+      let value: unknown;
+      try {
+        value = JSON.parse(bytes.subarray(start, stop).toString('utf8'));
+      } catch {
+        throw new Error(`MCPack: the last line of ${CHECKPOINTS_FILE} isn't JSON.`);
+      }
+      const problem = checkpointProblem(value);
+      if (problem !== null) throw new Error(`MCPack: the last line of ${CHECKPOINTS_FILE} isn't a checkpoint: ${problem}.`);
+      return { latest: value as Checkpoint, end, size };
+    } finally {
+      await handle.close();
+    }
   };
 
-  /** The digest a checkpoint's successor names in `prev`: its canonical JSON in its own setting's method. */
-  const digestOf = (cp: Checkpoint): string => `${cp.setting.alg}:${createHash(cp.setting.alg).update(canonicalJson(cp), 'utf8').digest('hex')}`;
+  const latest = async (signal: AbortSignal): Promise<Checkpoint | null> => {
+    signal.throwIfAborted();
+    return (await tail())?.latest ?? null;
+  };
 
   const append = async (cp: Checkpoint, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }> => {
-    const top = await latest(signal);
-    const line = canonicalJson(cp);
-    if (top !== null && canonicalJson(top) === line) return { ok: true };
-    const extends_ = top === null ? cp.prev === null : cp.prev === digestOf(top) && cp.seq > top.seq && cp.evidenceSeq >= top.evidenceSeq;
-    if (!extends_) return { ok: false, reason: 'conflict' };
+    signal.throwIfAborted();
+    const found = await tail();
+    const verdict = appendVerdict(found?.latest ?? null, cp);
+    if (verdict === 'equal') return { ok: true };
+    if (verdict === 'conflict') return { ok: false, reason: 'conflict' };
     await io.mkdir(dir, { recursive: true, mode: 0o700 });
+    if (found !== null && found.end < found.size) {
+      // An append that never completed: cut it, so the new line starts on a line of its own.
+      const torn = await io.open(checkpointsPath, 'r+');
+      try {
+        await torn.truncate(found.end);
+        await torn.sync();
+      } finally {
+        await torn.close();
+      }
+    }
     const handle = await io.open(checkpointsPath, 'a', 0o600);
     try {
-      await handle.write(`${line}\n`);
+      await handle.write(`${canonicalJson(cp)}\n`);
       await handle.sync();
     } finally {
       await handle.close();
     }
-    if (top === null) await syncDir(io, dir);
+    if (found === null) await syncDir(io, dir);
     return { ok: true };
   };
 
