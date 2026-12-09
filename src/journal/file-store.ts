@@ -641,8 +641,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       }
     }
     if (queued.durable) {
+      // Armed before the writer has the batch; settling it (done, fail) clears this timer first.
       queued.timer = setTimeout(() => {
-        if (queued.settled) return;
         queued.settled = true;
         queued.timedOut = true;
         metrics.durableTimeouts += 1;
