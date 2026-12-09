@@ -455,6 +455,8 @@ export function assemble(
     readonly toolUpstream?: string;
     /** Internal (tests): the journal's I/O seams (D-19-35). */
     readonly journalIo?: JournalIo;
+    /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
+    readonly holdSweepMs?: number;
   },
 ): Assembled {
   readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
@@ -612,6 +614,7 @@ export function assemble(
     developerApprover: developer !== undefined,
     // The hold-event duty's status, beside the gate's other operator metrics (18-15).
     holdEventStatus: () => eventSlot.delivery?.status(),
+    ...(input.holdSweepMs === undefined ? {} : { holdSweepMs: input.holdSweepMs }),
   });
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
   HOLD_EVENT_SLOTS.set(gate, eventSlot);
