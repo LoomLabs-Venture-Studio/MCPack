@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 09
-status: complete (awaiting CTO review)
+status: complete (CTO-reviewed 2026-12-09; see "CTO review")
 requirements: [REQ-v2-evidence-failure, R-10]
 ---
 # 19-09 Summary: evidence sinks, the buffer and D9
@@ -23,9 +23,18 @@ REQ-v2-evidence-failure; R-10; D9 (board, 2026-12-05); D-19-24, D-19-25; ADR-001
 | `21f4e91` docs(19-09) | `docs/evidence.md` |
 | `bfb4f39` merge | `feat/19-sealed-journal` at 268591c (the IH-4 session-test fixes), a normal merge commit |
 | `f7d8bf6` test(19-09) | SK-3 waits for every completion before comparing (a race in my own test) |
-| (this) docs(19-09) | this summary |
+| `d6ca049` docs(19-09) | this summary, first version |
+| `bf676b2` test(19-09) | the three forced expectation changes outside `files_modified`, approved by the CTO |
+| `0b4bb0c` merge | `feat/19-sealed-journal` at f7dd486 (the invisible-check exit fix), a normal merge commit |
+| `559631e` feat(19-09) | approval connectors retry `journal_unavailable` (CTO review item 2) |
+| `5e04845` test(19-09) | the connector test |
+| `0c7d6e4` feat(19-09) | the gate's store keeps its `open` and `close` forwarders (CTO review item 7) |
+| `6982250` test(19-09) | the forwarders covered |
+| `545bae8` test(19-09) | the cascade test's `notAfter` margin (CTO review item 8) |
+| `df6c21c` docs(19-09) | `docs/evidence.md`: the client and connectors under D9 |
+| (this) docs(19-09) | this summary, with the CTO review |
 
-**Not committed, for the CTO's approval:** three test files outside `files_modified` need expectation changes the plan forces (see "Tests"). They are in the working tree, 7 lines added and 4 removed; every gate below ran with them applied.
+The three test files outside `files_modified` that the plan forces were reported uncommitted first and committed after the CTO approved them (`bf676b2`); see "Tests".
 
 ## What was built
 
@@ -122,11 +131,11 @@ REQ-v2-evidence-failure; R-10; D9 (board, 2026-12-05); D-19-24, D-19-25; ADR-001
   - **T-D1 (RLIMIT_FSIZE):** the child runs under `bash -c 'ulimit -f 96 && exec node …'` with a `SIGXFSZ` handler. Calls run until a write fails (`EFBIG`); the failing call and 5 more are refused with the generic refusal, with no effect after the failing write; the journal is `failed`, `atLimit` true, `refusedD9` ≥ 6. After a restart without the limit, the torn batch's `gap` is recorded; the rolling-cap usage and the `authorized` records equal the calls that ran; a call runs again and counts.
   - **T-D1 (full volume):** on a 32 MiB ext4 at `/mnt/mcpack-d9`. With the real 64 MiB reserve, every call is refused with `journal.disk_low` and its refusal recorded. With the reserve set to 0 (internal), calls run, the volume is filled, the first refusal comes from `ENOSPC`, and nothing runs after. After a restart, the usage counts only what ran. Skipped elsewhere, with the reason printed. **Validated locally** on a temporary loop mount made the way the CI step makes it (removed afterwards): both cases passed 3 times.
 
-**Changed expectations outside `files_modified`** (uncommitted, for the CTO's approval; 3 files):
+**Changed expectations outside `files_modified`** (3 files; approved by the CTO, committed as `bf676b2`):
 - `test/serve.test.ts`, `test/wrap.test.ts`: the accepted-key lists gain `"evidence"`. §6.1's `evidence` key forces it: `CONFIG_KEYS` has to list every `MCPackConfig` key (11 tests).
 - `test/approver-api.test.ts` CN-2: `journal_unavailable: 503` in the pinned status table. Without it `typecheck:test` fails: the table is typed `Record<DeadLetterRefusal, number>`. Also, for that one reason, the body is §11.2's `{ error: 'journal_unavailable' }` instead of the queue's answer (2 tests).
 
-## Gates (Node 22.23.3, on the merged tree with the three-file patch applied)
+## Gates (Node 22.23.3, on the merged tree with the three-file patch applied; after the CTO review: "CTO review" below)
 
 | Gate | Result |
 |---|---|
@@ -182,12 +191,12 @@ They overlap at this n; my code isn't on this path.
 
 ## Deviations and choices for the CTO
 
-1. **Three test files outside `files_modified`** need the expectation changes above, all forced by the plan (`config.evidence`; `'journal_unavailable'` and §11.2's body). They are uncommitted in the working tree.
+1. **Three test files outside `files_modified`** need the expectation changes above, all forced by the plan (`config.evidence`; `'journal_unavailable'` and §11.2's body). Approved by the CTO and committed (`bf676b2`).
 2. **§11.2's body against Phase 18's refusal convention.** §10 makes `journal_unavailable` a refusal value; §11.2 pins the wire text `503 {"error":"journal_unavailable"}`. Both signed texts are followed:
    - the queue (`handle.approvals`) answers `{ ok: false, reason: 'journal_unavailable' }`;
    - the HTTP route answers §11.2's fixed body.
 
-   Consequence: `createApproverClient` reports it as `http_error` (status 503), since `'journal_unavailable'` isn't in its error list (`src/approver/client.ts`, not in my files). The alternative, the convention's body, needs the board, since §11.2 is signed.
+   Consequence: `createApproverClient` reported it as `http_error` (status 503), since `'journal_unavailable'` wasn't in its error list. **Resolved in the CTO review (item 2):** the client now answers that 503 as the refusal, and connectors retry it.
 3. **What the reserve takes.** The plan says refusals and `gap` records. Built: everything except an ordinary batch, one that writes a record letting a call run or holding it. That adds:
    - `completed` and `uncertain`: a call that already ran must not lose its outcome;
    - `expired`, which closes a hold;
@@ -209,7 +218,7 @@ They overlap at this n; my code isn't on this path.
 10. **The drain's timings:** a 100 ms coalesce after a commit, a 1 s poll, backoff 100 ms to 5 s, and at most one sink write a second unless 512 KiB waits (the latency trade above). Evidence reaches the sink within about a second.
 11. **The buffer trails the journal** by up to the drain's next read (about 100 ms plus the read). A burst in that time can take it past the soft threshold into the reserve; nothing is dropped.
 12. **A failed `statfs` at startup refuses startup**, because the first free-space reading is awaited so D9 is known before the first call. Later failures keep the last reading.
-13. **The forwarding store's `open` and `close` removed by a typed assertion** (`Omit<StateStore, 'open' | 'close'>` asserted to `StateStore`). Nothing opens or closes the gate's store. If you'd rather keep a typed object, the alternative is to keep them and cover them with a test.
+13. **Withdrawn in the CTO review (item 7):** the forwarding store's `open` and `close` had been removed by a typed assertion; they are kept and covered by a test instead. Only `JournalSetup.probe` is removed.
 14. **The watch branch charges no quota.** It dispatches with no reservation, as well as no record; a would-be hold is dispatched too. It is internal (`evidenceIo.watch`) until Phase 21.
 15. **The file sink's checkpoint store already does ADR-004's compare-and-append**, because a blind append "doesn't count" (ADR-004 decision 7). 19-13 owns the gate's side and may refine it.
 16. **A batch that doesn't continue what the file sink holds starts a new file rather than being refused**, so a hand-removed file never blocks the gate. The break shows in the file names and in `verifyEvidenceChain`.
@@ -301,11 +310,13 @@ Numbering continues after 19-07's items 44–52 (19-10's 44–49 collide within 
 
 **Others:**
 - **`src/pipeline/reserve.ts`:** add `evidence.buffer_full`, `journal.disk_low` and the backstop's `evidence_unavailable` to `D9_RULES` (the gate counts them), then remove `serve.ts`'s `refusedD9` addition.
-- **`src/approver/client.ts`:** `'journal_unavailable'` in its error list and `ApproverClientErrorCode` (a public type change), if deviation 2 stands.
-- **The two flaky tests above:** their owners' files.
+- **The two flaky tests above:** fixed. The cascade test's margin is in this branch (`545bae8`, CTO review item 8); the checker's exit code was fixed on the phase branch (f7dd486).
 - **Phase 21 (watch mode):** the watch branch becomes the mode. Decide whether watch charges quotas (here it doesn't).
 
 ## What the CTO must decide
+
+All decided in the CTO review below.
+
 
 1. Approve and commit the three-file expectation patch (deviation 1).
 2. §11.2's HTTP body against the refusal convention, and the approver client's handling (deviation 2).
@@ -313,3 +324,43 @@ Numbering continues after 19-07's items 44–52 (19-10's 44–49 collide within 
 4. Accept the per-call cost: p50 unchanged, p99 +0.4–1 ms at N=1 and +1.5–3 ms at N=32 plan-gated, from background work. Or ask for more (a trusted read path in 19-08; a longer send interval).
 5. The forwarding store's typed assertion (deviation 13), or keep and test `open`/`close`.
 6. Who fixes the two flaky tests outside this plan.
+
+## CTO review (2026-12-09)
+
+**Approved or accepted:**
+1. **The three forced test edits** (`test/serve.test.ts`, `test/wrap.test.ts`, `test/approver-api.test.ts` CN-2): committed as one commit, `bf676b2`.
+3. **What D9 lets through** (deviation 3): completions, expiries, gate records and state-only writes, beside refusals and `gap` records.
+4. **The rule names and the count from `serve.ts`** (deviation 4). Carried: move them to `D9_RULES` (`reserve.ts`) and the gate's counter (`gate.ts`), then drop the `serve.ts` addition.
+5. **The log line once a minute per cause, plus "disk nearly full"** (deviation 5): a [DOCUMENTED] addition.
+6. **The p99 increase.** The cheaper read path for the drain is carried to 19-08.
+
+**Follow-ups, done:**
+- **(2) Approval connectors retry `journal_unavailable`** (`559631e`, `5e04845`; `src/approver/client.ts` and `src/approver/connector.ts` edited for this only).
+  - The client's `decide` and `act` answer D9's fixed 503 `{"error":"journal_unavailable"}` as the refusal it stands for, `{ ok: false, reason: 'journal_unavailable' }`, never a generic `http_error`. So a connector's `ctx.decide` sees the same answer as `handle.approvals`, and no new `ApproverClientErrorCode` was needed.
+  - The connector's `RETRYABLE` includes it, as `clock_unavailable`.
+  - Test (`test/approval-connector.test.ts`, beside the `clock_unavailable` one), end to end over HTTP against a stand-in API answering §11.2's body:
+    - `decide` and `act` answer the refusal;
+    - the delivery is answered 500;
+    - the sender's retry presents the hold again, and it is approved once;
+    - a later redelivery decides nothing again.
+- **(7) `open` and `close` kept** (`0c7d6e4`, `6982250`). The forwarding store satisfies `StateStore` as it is, with no assertion. `journalSlotStore` and its `JournalSlot` type are exported for tests only. A test covers it: refused before the journal opens; then `open`, `get`, `scan`, `close` and `commit` forwarded, the commit through D9. Only `JournalSetup.probe` (unused, no cast needed) stays removed. Deviation 13 is withdrawn.
+- **(8) The cascade test's `notAfter`** (`545bae8`, in `test/file-store.test.ts`). The margin is 250 ms instead of 1 ms, and the test holds the flush until the gate's time has passed `notAfter`. It still checks the same things: the batch is accepted when queued and refused at append with `notAfter`, and the call behind it reruns stages 6–9 and runs once. 5 of 5 under coverage alone, and green in the gate runs below. The `check-invisible-chars` flake was fixed on the phase branch (f7dd486, merged as `0b4bb0c`).
+- **Merged:** `feat/19-sealed-journal` at f7dd486, a normal merge commit (`0b4bb0c`).
+- **`.scratch/` deleted;** no commit on any branch ever contained it.
+- **`docs/evidence.md`:** the client's answer and the connectors' retry (`df6c21c`).
+
+**Gates after the review** (Node 22.23.3; one chain, every command joined with `&&`, **exit 0**):
+
+| Gate | Result |
+|---|---|
+| Plan verify command, Task 1 (whole) | exit 0 |
+| Plan verify command, Task 2 (whole) | exit 0 |
+| `npm run test:coverage` (in both) | 84 files, **3,766 tests**, **99.85% statements (11,537 / 11,554)**; the 17 uncovered statements are all from before 19-09 |
+| `npm run test:multi` | 2 files, 6 passed, 1 skipped (the full volume, locally) |
+| oidc `test:coverage` | 416 passed, 100% (581 / 581) |
+| `npm run check:invisible` | 497 files clean |
+| `cmp README.md docs/docs.md` | equal |
+| `npx tsx test/harness/ph2-timing.ts` | PASS |
+| `npx tsx test/harness/latency-v2.ts --gated --quick` | exit 0 (Gp′ − B1′ N=1 0.23 ms, N=32 24.7 ms; G0′ − B1′ N=1 0.03 ms, N=32 2.19 ms; n=1, not judged) |
+| `npx tsx test/harness/rc18-self-check.ts` | 90 passed, 0 failed |
+| Privacy grep (tracked files and commit messages), absolute paths | no hits |
