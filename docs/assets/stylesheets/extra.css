@@ -738,3 +738,9 @@
 .t-header { color: var(--mp-bright); font-weight: 700; }
 .t-label  { color: var(--mp-muted); }
 .t-warn   { color: var(--mp-accent); }
+
+/* ── README banner ───────────────────────────────────────── */
+/* docs/docs.md is a copy of README.md, whose banner paths are relative to the
+   repository root and do not resolve here. The header already shows the logo. */
+
+.md-typeset img[src$="brand/banner-light.svg"] { display: none; }
