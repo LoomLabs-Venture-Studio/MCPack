@@ -53,8 +53,8 @@ import type { CallMemo, PlanCheck, PlanLookup, PlanQuery } from '../pipeline/sta
 import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { planApproverFor, planCapFor } from '../rulebook/validate.js';
-import { buildCallerEvidence, buildHoldEvent, withRecords } from '../state/records.js';
-import type { CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
+import { buildCallerEvidence, buildHoldEvent, commitDenied, withRecords } from '../state/records.js';
+import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
 import {
   admit,
   DEFAULT_UNUSED_BURST,
@@ -62,7 +62,6 @@ import {
   EMPTY_USER,
   isUnusedBurst,
   limitsFor,
-  markDry,
   pruneDeployment,
   pruneUser,
   takeToken,
@@ -607,7 +606,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       readonly holdId?: string;
       readonly phase?: string;
     },
-  ): EvidenceRecord =>
+  ): CallerEvidenceRecord =>
     buildCallerEvidence({
       ts: input.now,
       phase: 'plan',
@@ -627,10 +626,10 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
   /**
    * Record a denial: it takes a creation-rate token from the person's record
-   * and writes one evidence record in the same batch (R1-B-15). With no token
-   * left, the first refusal is recorded and marks the record dry; later ones
-   * write nothing until a token is taken again. Best effort: the answer is
-   * the same either way.
+   * while one is left, so refusals use up the rate too (R1-B-15), and writes
+   * its evidence record every time, in the same batch (board Q2 (a), which
+   * replaces R1-B-15's limit on recording; 19-05). Best effort: the answer
+   * is the same either way.
    */
   const deny = async (
     ring: LoadedKeyRing,
@@ -644,12 +643,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     try {
       for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
         const found = await store.get<UserAdmission>(userKey, { fresh: true });
-        const user = found?.value ?? EMPTY_USER;
-        const next = takeToken(user, limits, base.now) ?? (user.rate.dry === true ? undefined : markDry(user));
-        if (next === undefined) break;
-        const committed = await store.commit(
-          withRecords({ expect: { [userKey]: found?.version ?? 0 }, put: { [userKey]: next } }, { evidence: [record] }),
-        );
+        const next = takeToken(found?.value ?? EMPTY_USER, limits, base.now);
+        const batch: CommitBatch = next === undefined ? { put: {} } : { expect: { [userKey]: found?.version ?? 0 }, put: { [userKey]: next } };
+        const committed = await store.commit(withRecords(batch, { evidence: [record] }));
         if (committed.ok || !committed.conflict.startsWith('version:')) break;
       }
     } catch {
@@ -660,8 +656,13 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
   const declare: PlanStore['declare'] = async ({ decisionId, principal, role, args }) => {
     const now = clock();
-    // D-18-51: no plan is made while the clock alarm is active; nothing is read, taken or written.
-    if (opts.clockRefuses?.() === true) return clockUnavailable(decisionId);
+    // D-18-51: no plan is made while the clock alarm is active; nothing is read or taken, and only the
+    // refusal's record is written (board Q2 (a); 19-05).
+    if (opts.clockRefuses?.() === true) {
+      const record = evidence({ decisionId, principal, role, now, argHash: null, canonical: null, outcome: 'deny', rulesFired: ['clock.unavailable'] });
+      await commitDenied(store, record);
+      return clockUnavailable(decisionId);
+    }
     const ring = opts.contentKey();
     const request = parsePlanRequest(args);
     const canonical = request === undefined ? null : canonicalise(request);
@@ -788,14 +789,15 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const expect = { [userKey]: userRec?.version ?? 0, [DEPLOYMENT_KEY]: deployRec?.version ?? 0 };
       if (!result.ok) {
         refusals[result.rule] = (refusals[result.rule] ?? 0) + 1;
-        // Nothing created; the refusal takes a creation-rate token and its
-        // evidence names the limit (R1-B-15). With no token left only the
-        // first refusal is recorded. A burst found on the way is still recorded.
+        // Nothing created; the refusal takes a creation-rate token while one is
+        // left (R1-B-15), and its evidence, naming the limit, is written every
+        // time (board Q2 (a); 19-05). A burst found on the way is recorded too,
+        // and the person's record then keeps its reset.
         const charged = takeToken(user, limits, now);
-        const quiet = charged === undefined && user.rate.dry === true;
-        const records = [...extra, ...(quiet ? [] : [evidence({ ...base, outcome: 'deny', rulesFired: [result.rule] })])];
-        if (records.length === 0) return planDenied(decisionId);
-        const batch: CommitBatch = { expect: { [userKey]: userRec?.version ?? 0 }, put: { [userKey]: charged ?? markDry(user) } };
+        const records = [...extra, evidence({ ...base, outcome: 'deny', rulesFired: [result.rule] })];
+        const kept = charged ?? (extra.length > 0 ? user : undefined);
+        const batch: CommitBatch =
+          kept === undefined ? { put: {} } : { expect: { [userKey]: userRec?.version ?? 0 }, put: { [userKey]: kept } };
         const committed = await store
           .commit(withRecords(batch, { evidence: records }))
           .catch(() => ({ ok: false as const, conflict: 'error' }));

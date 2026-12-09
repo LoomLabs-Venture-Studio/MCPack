@@ -112,10 +112,10 @@ describe('admission limits', () => {
     expect(await count(store, 'plan/')).toBe(OPEN);
     expect(answers.slice(OPEN).every((a) => a === 'denied')).toBe(true);
     // Refusals take tokens too (R1-B-15): the two left after the four plans go to open-limit refusals, then the
-    // rate refuses; only its first refusal is recorded.
+    // rate refuses. Every refusal is recorded (board Q2 (a), which replaces R1-B-15's limit on recording; 19-05).
     const rules = await evidenceRules(store);
     expect(rules.filter((r) => r === 'plan.open_limit')).toHaveLength(2);
-    expect(rules.filter((r) => r === 'plan.rate_limit')).toHaveLength(1);
+    expect(rules.filter((r) => r === 'plan.rate_limit')).toHaveLength(44);
     expect(gate.planMetrics().refusals).toMatchObject({ 'plan.open_limit': 2, 'plan.rate_limit': 44 });
 
     // The rate limit: a fresh person with a high open limit gets the burst, then is refused.
@@ -401,15 +401,20 @@ describe('review round 1 (R1-B)', () => {
     expect((await evidenceRules(f.store)).filter((r) => r === 'plan.unused_burst')).toEqual([]);
   });
 
-  it('R1-B-15: refused declares take creation-rate tokens; past the rate a refusal writes no more evidence', async () => {
-    // Bound stated before the run: a burst of 6, so at most 6 refusals with a token plus one record for the dry spell.
+  it('R1-B-15, Q2 (a): refused declares take creation-rate tokens; every refusal writes its record, past the rate too', async () => {
+    // A burst of 6: refusals use up the rate (R1-B-15, kept), but each of the N refusals is recorded (board Q2 (a); 19-05).
+    const N = 100;
     const { declare, store, gate } = fixture(withAdmission({ openPlans: 100, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
     vi.useFakeTimers({ toFake: ['Date'] });
     const t0 = Date.now();
     const me = testPrincipal({ subject: 'refused-flood' });
-    for (let i = 0; i < 100; i++) expect(statusOf(await declare(me, { goal: 'g', tools: [] }))).toBe('denied');
-    expect((await evidenceRules(store)).filter((r) => r === 'plan.invalid_request')).toHaveLength(7);
-    expect(gate.planMetrics().refusals['plan.invalid_request']).toBe(100);
+    for (let i = 0; i < N; i++) expect(statusOf(await declare(me, { goal: 'g', tools: [] }))).toBe('denied');
+    const records: CallerEvidenceRecord[] = [];
+    for await (const [, entry] of store.scan('evidence/')) records.push(entry.value as CallerEvidenceRecord);
+    expect(records).toHaveLength(N);
+    expect(new Set(records.map((e) => e.decisionId)).size).toBe(N);
+    for (const e of records) expect(e).toMatchObject({ phase: 'plan', outcome: 'deny', tool: 'declare_intent', rulesFired: ['plan.invalid_request'] });
+    expect(gate.planMetrics().refusals['plan.invalid_request']).toBe(N);
     // The refusals used the bucket: a valid request is over the rate until a token refills.
     expect(statusOf(await declare(me, WITHIN))).toBe('denied');
     vi.setSystemTime(t0 + 1000);
