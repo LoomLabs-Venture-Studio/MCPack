@@ -47,6 +47,67 @@ describe('gate clock', () => {
     const a = real.now();
     expect(real.now()).toBeGreaterThanOrEqual(a);
   });
+
+  it('18-20 finding 1: a fractional monotonic clock gives whole milliseconds, never decreasing and never below the system clock', () => {
+    let wall = 1_000;
+    let mono = 0.3;
+    const clock = createGateClock({ wall: () => wall, monotonic: () => mono });
+    // [system clock, monotonic clock] per reading; the floor is 1,000 at monotonic 0.3.
+    const steps: ReadonlyArray<readonly [number, number]> = [
+      [1_000, 0.3],
+      [1_000, 1.7],
+      [1_000, 2.9999],
+      [1_000, 4.25],
+      // The system clock moves ahead, the monotonic term overtakes it, then the system clock steps back.
+      [1_010, 5.5],
+      [1_010, 11.9],
+      [1_002, 12.4],
+      [1_002, 12.6],
+      [1_002, 1_000.5],
+    ];
+    const readings: number[] = [];
+    for (const [w, m] of steps) {
+      wall = w;
+      mono = m;
+      const t = clock.now();
+      expect(Number.isSafeInteger(t)).toBe(true);
+      expect(t).toBeGreaterThanOrEqual(wall);
+      if (readings.length > 0) expect(t).toBeGreaterThanOrEqual(readings.at(-1)!);
+      readings.push(t);
+    }
+    // Floored, not rounded: monotonic 2.9999 (2.6999 elapsed) reads 1,002.
+    expect(readings).toEqual([1_000, 1_001, 1_002, 1_003, 1_010, 1_011, 1_012, 1_012, 2_000]);
+  });
+
+  it('18-20 finding 1: observe rounds a fractional record timestamp up, so the gate time after it is a whole millisecond at or above it', () => {
+    let mono = 0.5;
+    const clock = createGateClock({ wall: () => 1_000, monotonic: () => mono });
+    clock.observe(5_000.2);
+    expect(clock.now()).toBe(5_001);
+    mono = 2.25;
+    expect(clock.now()).toBe(5_002);
+    // At or below the gate's time: nothing changes.
+    clock.observe(5_001.9);
+    expect(clock.now()).toBe(5_002);
+    // Just above it: up to the next whole millisecond.
+    clock.observe(5_002.0001);
+    expect(clock.now()).toBe(5_003);
+  });
+
+  it('18-20 finding 1: the default clock running ahead of the system clock (the board run) reads whole milliseconds', () => {
+    // A record timestamp 60 s ahead puts the gate's time ahead of Date.now, so every
+    // reading comes from the floor plus performance.now elapsed time.
+    const real = createGateClock();
+    const ahead = Date.now() + 60_000;
+    real.observe(ahead);
+    let previous = ahead;
+    for (let i = 0; i < 1_000; i++) {
+      const t = real.now();
+      expect(Number.isSafeInteger(t)).toBe(true);
+      expect(t).toBeGreaterThanOrEqual(previous);
+      previous = t;
+    }
+  });
 });
 
 describe('memory store details', () => {
