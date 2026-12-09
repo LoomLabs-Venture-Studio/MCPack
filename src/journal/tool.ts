@@ -711,7 +711,11 @@ function optionLines(root: string, afterSeq: number, digest: Digest): string[] {
   ];
 }
 
-/** The text report. */
+/**
+ * The text report. With damage in the first batch (`afterSeq` 0) a
+ * truncation would keep nothing, so, as the startup refusal does, it gives
+ * the damage and the options without the truncation's list.
+ */
 function verifyText(root: string, verified: Verified): string[] {
   const { report } = verified;
   const lines = [summaryLine(verified)];
@@ -728,7 +732,7 @@ function verifyText(root: string, verified: Verified): string[] {
   const damage = report.damage;
   const list = report.discard!;
   lines.push(`damage: ${list.journal}, byte offset ${damage.offset}: ${damage.description}.`);
-  lines.push(...discardLines(list), ...batchLines(list), `  Discard-list digest: ${report.discardDigest!}`);
+  if (damage.afterSeq > 0) lines.push(...discardLines(list), ...batchLines(list), `  Discard-list digest: ${report.discardDigest!}`);
   lines.push(...optionLines(root, damage.afterSeq, report.discardDigest!));
   return lines;
 }
@@ -882,14 +886,9 @@ async function acceptLocked(root: string, afterSeq: number, given: string, yes: 
 
   const fd = await ops.open(path, 'r+');
   return withFd(ops, fd, async () => {
-    // afterSeq is at least 1, so the kept prefix holds the file's first checkpoint.
+    // afterSeq is at least 1, so the kept prefix holds the file's first checkpoint, and every evidence record
+    // carries the policy hash in force (§3.1, required by the shape check): policyHash isn't null.
     const { chain, policyHash } = await readChain(ops, fd, truncateAt);
-    if (policyHash === null) {
-      return ctx.fail(
-        `no evidence record up to seq ${afterSeq} carries a policyHash, so no gap record can be written for the truncation; nothing was changed`,
-        MCPACK_EXIT.invalid,
-      );
-    }
     const stamp = ctx.now();
     const quarantineFile = `quarantine/accepted-${afterSeq}-${stamp}.bin`;
     const discardedBytes = list.fileBytes - truncateAt;
