@@ -40,7 +40,11 @@
  * Usage:
  *   npx tsx test/harness/lock-handoff/run.ts --platform board-machine|linux-ci|macos [--dir D] [--out F]
  *   npx tsx test/harness/lock-handoff/run.ts --quick [--self-check] [--cells WA,WB] [--dir D] [--out F]
- *   npx tsx test/harness/lock-handoff/run.ts --combine REPORT.json [REPORT.json …]
+ *   npx tsx test/harness/lock-handoff/run.ts --combine REPORT.json [REPORT.json …] [--drop-reps PLATFORM=R[,R…]]
+ * `--drop-reps` is analysis only: it recomputes that platform's verdicts from
+ * its recorded runs without the listed repetitions (the CTO's sensitivity
+ * check for a disturbed repetition, 2026-12-09). It never replaces the
+ * registered result.
  * `--quick` is a smoke run (1 repetition, short runs) and never judged.
  * `--self-check` adds:
  *   - a cross-process lock check (exclusion, and no lock left after a failed
@@ -986,6 +990,19 @@ interface ReportForCombine {
   readonly verdictsV2?: PlatformVerdictsV2 | null;
   readonly rows?: readonly string[];
   readonly rowsV2?: readonly string[];
+  readonly runs?: readonly RunRecord[];
+  readonly fsync?: { readonly p99Ms: number };
+}
+
+/** A platform's verdicts recomputed from its recorded runs without `dropped` repetitions (analysis only). */
+export function verdictsWithout(
+  runs: readonly RunRecord[],
+  fsyncP99Ms: number,
+  dropped: readonly number[],
+): { v1: PlatformVerdicts; v2: PlatformVerdictsV2; reps: number } {
+  const kept = runs.filter((r) => !dropped.includes(r.rep));
+  const reps = JUDGED_REPS - new Set(dropped).size;
+  return { v1: sessionVerdicts(kept, fsyncP99Ms, reps), v2: sessionVerdictsV2(kept, fsyncP99Ms, reps), reps };
 }
 
 /**
@@ -993,7 +1010,21 @@ interface ReportForCombine {
  * platform's v1 and v2 rows, and the decisions of both rules over the
  * required platforms. Measures nothing.
  */
-function combine(files: readonly string[]): number {
+function combine(args: readonly string[]): number {
+  const files: string[] = [];
+  const drop = new Map<string, number[]>();
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] !== '--drop-reps') {
+      files.push(args[i]!);
+      continue;
+    }
+    const [platform, list] = (args[++i] ?? '').split('=');
+    const reps = list ? list.split(',').map((x) => (x.trim() === '' ? Number.NaN : Number(x))) : [];
+    if (!platform || reps.length === 0 || reps.some((n) => !Number.isInteger(n) || n < 0 || n >= JUDGED_REPS)) {
+      throw new Error(`lock-handoff: --drop-reps takes PLATFORM=R[,R…] with repetitions 0–${JUDGED_REPS - 1}`);
+    }
+    drop.set(platform, reps);
+  }
   if (files.length === 0) throw new Error('lock-handoff: --combine needs at least one report');
   const v1: Partial<Record<RequiredPlatform, PlatformVerdicts>> = {};
   const v2: Partial<Record<RequiredPlatform, PlatformVerdictsV2>> = {};
@@ -1003,13 +1034,26 @@ function combine(files: readonly string[]): number {
     if (!r.judged || r.quick || r.aborted || !r.verdicts || !r.verdictsV2 || platform === undefined) {
       throw new Error(`lock-handoff: ${file} is not a complete judged session report`);
     }
-    console.log(`${platform} (commit ${r.environment?.git?.commit?.slice(0, 7) ?? 'unknown'}):`);
-    for (const row of [...(r.rows ?? []), ...(r.rowsV2 ?? [])]) console.log(row);
+    const dropped = drop.get(platform);
+    let verdicts = r.verdicts;
+    let verdictsV2 = r.verdictsV2;
+    let rows = [...(r.rows ?? []), ...(r.rowsV2 ?? [])];
+    let note = '';
+    if (dropped !== undefined) {
+      if (!r.runs || !r.fsync) throw new Error(`lock-handoff: ${file} has no runs to recompute from`);
+      const re = verdictsWithout(r.runs, r.fsync.p99Ms, dropped);
+      verdicts = re.v1;
+      verdictsV2 = re.v2;
+      rows = [...resultRows(platform, re.v1), ...resultRowsV2(platform, re.v2)];
+      note = `; WITHOUT repetition(s) ${dropped.join(', ')} (${re.reps} repetitions, F unchanged; analysis only, not the registered result)`;
+    }
+    console.log(`${platform} (commit ${r.environment?.git?.commit?.slice(0, 7) ?? 'unknown'}${note}):`);
+    for (const row of rows) console.log(row);
     if ((REQUIRED_PLATFORMS as readonly string[]).includes(platform)) {
       const p = platform as RequiredPlatform;
       if (v1[p] || v2[p]) throw new Error(`lock-handoff: two reports for ${platform}; only the first complete session counts`);
-      v1[p] = r.verdicts;
-      v2[p] = r.verdictsV2;
+      v1[p] = verdicts;
+      v2[p] = verdictsV2;
     }
   }
   console.log(`v1: ${describeV1(decide(v1))}`);

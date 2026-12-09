@@ -43,12 +43,13 @@ import {
   handoffs,
   median,
   resultRowsV2,
+  verdictsWithout,
   overlappingHolds,
   overtakeCounts,
   sessionPlan,
   REPORTED_REPS,
 } from './harness/lock-handoff/run.js';
-import type { Flush } from './harness/lock-handoff/run.js';
+import type { Flush, RunRecord } from './harness/lock-handoff/run.js';
 import { CallSite, ConflictError, JournalWriter, WD_KEY, W1_RECORD_BYTES, checkJournal, w1Records } from './harness/lock-handoff/writer.js';
 import type { BatchLock, FlushStat, WriterIo } from './harness/lock-handoff/writer.js';
 import { STRATEGIES, createStrategy, initLockDatabase, lifetimeLock, noLock, pollDelayMs } from './harness/lock-handoff/strategies.js';
@@ -505,6 +506,37 @@ describe('T-M9 analysis and plan (run.ts)', () => {
     // A clean handoff: copy 1 acquires 2 after copy 0's release. A flush that found the lock free has no delay.
     const clean = [flush(0, 0, 0, 15, 1), flush(1, 5, 17, 30), flush(0, 40, 40, 50, 1)];
     expect(handoffDelays(clean)).toEqual([{ index: 1, ns: 2 }]);
+  });
+
+  it('--drop-reps (analysis only) recomputes a session without the listed repetitions', () => {
+    const summary = (p99: number) => ({ n: 100, p50: p99, p95: p99, p99, p999: p99, max: p99, mean: p99 });
+    const runs: RunRecord[] = [];
+    for (let rep = 0; rep < JUDGED_REPS; rep++) {
+      for (const cell of ['WA', 'WB'] as const) {
+        for (const variant of ['B', ...STRATEGIES, 'II'] as const) {
+          runs.push({
+            rep,
+            cell,
+            variant,
+            // Repetition 0 is incomplete and slow, so it fails the full set on its own.
+            complete: rep !== 0,
+            e2e: summary(rep === 0 ? 900 : 10),
+            lockWait: summary(1),
+            handoffDelay: summary(0.5),
+            handoffDelayB: summary(0.5),
+            overtakesB: { p99: 0, max: 0, mean: 0 },
+          } as unknown as RunRecord);
+        }
+      }
+    }
+    const all = verdictsWithout(runs, F, []);
+    const without = verdictsWithout(runs, F, [0]);
+    expect(all.reps).toBe(JUDGED_REPS);
+    expect(without.reps).toBe(JUDGED_REPS - 1);
+    expect(all.v2.wa['I-bell'].pass).toBe(false);
+    expect(without.v2.wa['I-bell']).toMatchObject({ pass: true, complete: true });
+    expect(without.v2.wa['I-bell'].handoff!.n).toBe(JUDGED_REPS - 1);
+    expect(without.v1.wa['I-bell'].pass).toBe(true);
   });
 
   it('the session plan follows the registration: 15 alternating repetitions, reported cells in 0, 3, 6, 9, 12, references around every repetition', () => {
