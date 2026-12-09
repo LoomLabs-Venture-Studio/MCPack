@@ -36,6 +36,20 @@ import { buildCallerEvidence, evidenceKey, outboxKey, withRecords } from '../src
 import type { HashSetting } from '../src/state/store.js';
 import { faultFs } from './support/fault-fs.js';
 import { manualClock, runStoreContract, sampleEvidence, sampleEvent } from './support/store-contract.js';
+import { randomBytes } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { createBuildBackend } from '../src/backend.js';
+import type { BuildToolDefinition } from '../src/backend.js';
+import { createMCPackServer } from '../src/build.js';
+import { NATIVE_WINDOWS_REFUSAL } from '../src/journal/dir.js';
+import { LOCK_SELF_CHECK_REFUSAL } from '../src/journal/locks.js';
+import { loadManifest, manifestToolEntry, UNSEALED_RULEBOOK } from '../src/manifest/manifest.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { assemble, JOURNAL_NEEDS_KEYS, JOURNAL_NEEDS_MANIFEST, JOURNAL_REQUIRED, PRESENCE_BUSY, startAssembled } from '../src/serve.js';
+import type { Assembled, JournalIo } from '../src/serve.js';
+import type { DeploymentKeysConfig } from '../src/keys/provider.js';
+import type { RiskEngine } from '../src/engine/risk-engine.js';
+import type { JournalConfig, ManifestConfig, MCPackConfig } from '../src/types.js';
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -704,6 +718,21 @@ describe('the writer alone', () => {
     await writer.drain();
   });
 
+  it('writes one journal batch per flush: a queue past the batch limits takes several flushes, in order', async () => {
+    const { writer, locks } = await writerOver();
+    const before = writer.chain.batches;
+    // Upper bounds just under half the payload limit: two fit one batch, the third waits for the next flush.
+    const big = (key: string) => ({ ...entry([key], key), bytes: 2 * 1024 * 1024 - 1 });
+    const entries = ['b1', 'b2', 'b3'].map(big);
+    locks.busy.add('write');
+    for (const e of entries) writer.enqueue(e);
+    await flushTicks();
+    locks.busy.delete('write');
+    expect(await Promise.all(entries.map((e) => e.result))).toEqual(['done', 'done', 'done']);
+    expect(writer.chain.batches - before).toBe(2);
+    await writer.drain();
+  });
+
   it('fails at once once failed', async () => {
     const fault = faultFs();
     const { writer, locks } = await writerOver(fault.raw);
@@ -717,5 +746,361 @@ describe('the writer alone', () => {
     expect(writer.failure).not.toBeNull();
     expect(locks.held('write')).toBe('exclusive');
     await writer.drain();
+  });
+});
+
+// ─── Served deployments (Task 2): startup, the turn, the durable wait ──────────
+
+/** One deployment's tools: a plan-gated payment note and a harmless list (the latency harness's shape). */
+function paymentTools(calls: { count: number }): BuildToolDefinition[] {
+  return [
+    {
+      name: 'record_payment',
+      description: 'Record a payment note',
+      inputSchema: {
+        type: 'object',
+        properties: { amount: { type: 'integer', minimum: 0 }, currency: { type: 'string', maxLength: 8 }, note: { type: 'string', maxLength: 64 } },
+        required: ['amount', 'currency'],
+      },
+      handler: () => {
+        calls.count += 1;
+        return 'recorded';
+      },
+    },
+    { name: 'list_payments', description: 'List payments', inputSchema: { type: 'object' }, handler: () => 'payments' },
+  ] as BuildToolDefinition[];
+}
+
+const PAY_RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    list_payments: { needsPlan: false },
+    record_payment: {
+      needsPlan: true,
+      effect: 'record payment note',
+      measure: { arg: '/amount', unit: 'cents' },
+      target: { arg: '/currency', canonicalise: ['trim', 'casefold'], pattern: '^[a-z]{3}$' },
+      sideEffects: 'once',
+    },
+  },
+  planApproverRole: 'approver',
+  planCaps: { '*': { tools: { record_payment: { calls: 1_000_000, measure: 1_000_000_000 } }, maxExpiresInSeconds: 86_400 } },
+  rollingCaps: [{ id: 'pay.hourly', tools: ['record_payment'], windowSeconds: 3600, calls: 1_000_000 }],
+} as Rulebook;
+
+const PAY_ROLES = { agent: { tools: '*' as const }, approver: { tools: '*' as const } };
+
+function deploymentKeys(): DeploymentKeysConfig {
+  const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
+  return { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1'), principal: k('p1') };
+}
+
+interface Deployment {
+  readonly root: string;
+  readonly journalDir: string;
+  readonly calls: { count: number };
+  readonly keys: DeploymentKeysConfig;
+  manifest(generation: number, extra?: Record<string, unknown>): ManifestConfig;
+  start(over?: { generation?: number; config?: Partial<MCPackConfig>; journal?: Partial<JournalConfig>; io?: JournalIo }): Promise<Assembled>;
+}
+
+/** A served build-mode deployment over a journal in its own temp directory; restartable with the same keys. */
+async function deployment(): Promise<Deployment> {
+  const root = await mkdtemp(join(tmpdir(), 'mcpack-served-'));
+  dirs.push(root);
+  const calls = { count: 0 };
+  const keys = deploymentKeys();
+  let n = 0;
+  const d: Deployment = {
+    root,
+    journalDir: join(root, 'journal'),
+    calls,
+    keys,
+    manifest(generation, extra = {}) {
+      n += 1;
+      const file = join(root, `manifest-${n}.json`);
+      const doc = {
+        mcpackManifest: 1,
+        deployment: { id: 'fs-test', generation },
+        evidence: { profile: 'facts' },
+        hooks: {},
+        rulebook: PAY_RULEBOOK,
+        tools: paymentTools(calls).map((tool) => manifestToolEntry(tool, 'local')),
+        ...extra,
+      };
+      writeFileSync(file, JSON.stringify(doc));
+      return { file, hash: loadManifest(file).hash };
+    },
+    async start(over = {}) {
+      const config: MCPackConfig = {
+        roles: PAY_ROLES,
+        defaultRole: 'agent',
+        keys,
+        manifest: d.manifest(over.generation ?? 1),
+        journal: { dir: d.journalDir, fsyncProbe: 'off', ...over.journal },
+        ...over.config,
+      };
+      const assembled = assemble(config, {
+        ...createBuildBackend(paymentTools(calls)),
+        serverInfo: { name: 'fs-test', version: '1.0.0' },
+        journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', ...over.io },
+      });
+      const started = await startAssembled(assembled);
+      cleanups.push(async () => {
+        started.handle.destroy();
+        await started.journal?.close();
+      });
+      return started;
+    },
+  };
+  return d;
+}
+
+
+const textOf = (result: { content?: unknown }): string =>
+  ((result.content as { type: string; text?: string }[] | undefined) ?? []).map((c) => c.text ?? '').join('');
+
+const signal = (): AbortSignal => new AbortController().signal;
+
+/** Declare a plan for `record_payment` as the stdio principal; its handle. */
+async function declarePlan(started: Assembled, calls = 100): Promise<string> {
+  const declared = await started.gate.callTool(
+    started.stdioPrincipal,
+    'declare_intent',
+    { goal: 'record payment notes', tools: ['record_payment'], limits: { record_payment: { max_calls: calls, max_measure: 1_000_000_000 } }, targets: { record_payment: ['usd'] }, expires_in_seconds: 3600 },
+    signal(),
+  );
+  const plan = JSON.parse(textOf(declared)) as { status?: string; plan_handle?: string };
+  expect(plan.status).toBe('approved');
+  return plan.plan_handle!;
+}
+
+const pay = (started: Assembled, handle: string, i = 0) =>
+  started.gate.callTool(started.stdioPrincipal, 'record_payment', { amount: 1, currency: 'usd', note: `n${i}`, plan_handle: handle }, signal());
+
+describe('startup with a journal', () => {
+  it('FS-7: enforce mode with a rulebook, or with a risk engine, and no journal.dir is refused with the §11.1 text', async () => {
+    const d = await deployment();
+    const tools = paymentTools(d.calls);
+    await expect(
+      createMCPackServer({ name: 'x', version: '1', tools, roles: PAY_ROLES, keys: d.keys, manifest: d.manifest(1) } as never),
+    ).rejects.toThrow(JOURNAL_REQUIRED);
+    const engine: RiskEngine = {
+      name: 'allow',
+      version: '1',
+      evaluateCall: (ctx) => ({ outcome: 'allow', decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'allow', version: '1' }, scores: {}, rulesFired: [] }),
+    };
+    await expect(
+      createMCPackServer({ name: 'x', version: '1', tools, allowAll: true, riskEngine: engine, keys: d.keys, manifest: d.manifest(1, { rulebook: null, hooks: { riskEngine: '1' } }) } as never),
+    ).rejects.toThrow(JOURNAL_REQUIRED);
+    expect(JOURNAL_REQUIRED).toBe(
+      'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.',
+    );
+  });
+
+  it('SL-1 (public entry point): an inline rulebook with a journal is the unsealed refusal; a journal needs a manifest and keys', async () => {
+    const d = await deployment();
+    const tools = paymentTools(d.calls);
+    const base = { name: 'x', version: '1', tools, roles: PAY_ROLES, keys: d.keys, journal: { dir: d.journalDir } };
+    await expect(createMCPackServer({ ...base, rulebook: PAY_RULEBOOK } as never)).rejects.toThrow(UNSEALED_RULEBOOK);
+    await expect(createMCPackServer({ name: 'x', version: '1', tools, allowAll: true, keys: d.keys, journal: { dir: d.journalDir } } as never)).rejects.toThrow(
+      JOURNAL_NEEDS_MANIFEST,
+    );
+    await expect(
+      createMCPackServer({ name: 'x', version: '1', tools, allowAll: true, manifest: d.manifest(1, { rulebook: null }), journal: { dir: d.journalDir } } as never),
+    ).rejects.toThrow(JOURNAL_NEEDS_KEYS);
+  });
+
+  it.each([
+    ['not an object', 'here', 'MCPack: config.journal must be an object { dir, durableWaitTimeoutMs?, fsyncBudgetCeilingMs?, fsyncProbe? }, but it is the string "here".'],
+    ['an unknown key', { dir: '/var/lib/x', dri: 1 }, 'MCPack: config.journal has the unknown key "dri"'],
+    ['a relative dir', { dir: 'var/lib/x' }, 'MCPack: config.journal.dir must be an absolute path, but it is "var/lib/x".'],
+    ['no dir', {}, 'MCPack: config.journal.dir must be an absolute path, but it is undefined.'],
+    ['a short wait', { dir: '/var/lib/x', durableWaitTimeoutMs: 99 }, 'durableWaitTimeoutMs must be a whole number of milliseconds from 100 to 60000, but it is number 99.'],
+    ['a fractional wait', { dir: '/var/lib/x', durableWaitTimeoutMs: 150.5 }, 'durableWaitTimeoutMs must be a whole number'],
+    ['a ceiling of 0', { dir: '/var/lib/x', fsyncBudgetCeilingMs: 0 }, 'fsyncBudgetCeilingMs must be a number of milliseconds from 1 to 10000, but it is number 0.'],
+    ['an unknown probe', { dir: '/var/lib/x', fsyncProbe: 'always' }, "fsyncProbe must be 'startup' or 'off', but it is the string \"always\"."],
+  ])('config.journal: %s is refused', async (_label, journal, message) => {
+    await expect(createMCPackServer({ name: 'x', version: '1', tools: paymentTools({ count: 0 }), allowAll: true, journal } as never)).rejects.toThrow(message);
+  });
+
+  it('FS-9: native Windows (stubbed platform) is refused with the §11.1 text', async () => {
+    const d = await deployment();
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      const tools = paymentTools(d.calls);
+      // With a journal, and gated without one: both point to WSL.
+      await expect(
+        createMCPackServer({ name: 'x', version: '1', tools, roles: PAY_ROLES, keys: d.keys, manifest: d.manifest(1), journal: { dir: d.journalDir } } as never),
+      ).rejects.toThrow(NATIVE_WINDOWS_REFUSAL);
+      await expect(createMCPackServer({ name: 'x', version: '1', tools, roles: PAY_ROLES, keys: d.keys, manifest: d.manifest(1) } as never)).rejects.toThrow(
+        NATIVE_WINDOWS_REFUSAL,
+      );
+    } finally {
+      Object.defineProperty(process, 'platform', original);
+    }
+    expect(NATIVE_WINDOWS_REFUSAL).toBe("MCPack: the durable journal isn't available on native Windows in 2.0. Run the server inside WSL; see docs/journal.md.");
+  });
+
+  it('FS-8: a role-only deployment starts without a journal and logs once', async () => {
+    vi.resetModules();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const fresh = (await import('../src/build.js')) as typeof import('../src/build.js');
+    const { NO_JOURNAL_NOTICE } = (await import('../src/serve.js')) as typeof import('../src/serve.js');
+    const tools = paymentTools({ count: 0 });
+    const a = await fresh.createMCPackServer({ name: 'a', version: '1', tools, roles: { agent: '*' }, defaultRole: 'agent' } as never);
+    const b = await fresh.createMCPackServer({ name: 'b', version: '1', tools, allowAll: true } as never);
+    cleanups.push(() => a.handle.destroy(), () => b.handle.destroy());
+    const notices = warn.mock.calls.filter(([line]) => line === NO_JOURNAL_NOTICE);
+    expect(notices).toHaveLength(1);
+    expect(NO_JOURNAL_NOTICE).toBe('MCPack: no journal configured: decisions are not recorded.');
+    expect(a.handle.metrics().journal).toBeNull();
+  });
+
+  it('FS-11: the writer record carries generation, fingerprint, manifest hash and mode', async () => {
+    const d = await deployment();
+    const started = await d.start({ generation: 4 });
+    const writer = (await recordsOn(d.journalDir)).find((r): r is WriterRecord => r.kind === 'writer')!;
+    expect(writer).toMatchObject({
+      generation: 4,
+      fingerprint: started.fingerprint,
+      manifest: started.manifest!.hash,
+      mode: 'enforce',
+      writer: started.journal!.store()!.writerNumber,
+    });
+    expect(started.handle.metrics().copy).toMatchObject({ writer: writer.writer, generation: 4 });
+  });
+
+  it('T-M10 (startup form): a lower generation, or the same with another fingerprint, is refused before it serves any read or write', async () => {
+    const d = await deployment();
+    const first = await d.start({ generation: 7 });
+    first.handle.destroy();
+    await first.journal!.close();
+    const size = (await inspectJournal(join(d.journalDir, JOURNAL_FILE), createFileOps())).bytes;
+    await expect(d.start({ generation: 6 })).rejects.toThrow(lowerGenerationRefusal(6, 7));
+    // Another role mapping is another fingerprint.
+    await expect(d.start({ generation: 7, config: { roles: { ...PAY_ROLES, auditor: { tools: ['list_payments'] } } } })).rejects.toThrow(sameGenerationRefusal(7));
+    expect((await inspectJournal(join(d.journalDir, JOURNAL_FILE), createFileOps())).bytes).toBe(size);
+    // A refused copy released everything: the same configuration starts again in this process.
+    const again = await d.start({ generation: 7 });
+    expect(again.journal!.store()!.writerNumber).toBe(2);
+  });
+
+  it('startup refuses when the presence lock stays exclusive, or the lock self-check fails, and cleans up', async () => {
+    const d = await deployment();
+    const locks = memoryLocks();
+    locks.busy.add('presence');
+    await expect(d.start({ io: { locks, presenceWaitMs: 30 } })).rejects.toThrow(PRESENCE_BUSY);
+    await expect(d.start({ io: { probe: async () => 'acquired' } })).rejects.toThrow(LOCK_SELF_CHECK_REFUSAL);
+    const ok = await d.start({ journal: { fsyncProbe: 'startup', fsyncBudgetCeilingMs: 10_000 } });
+    const probe = ok.handle.metrics().journal!.fsyncProbe!;
+    expect(probe.samples).toBeGreaterThan(0);
+    expect(probe.ceilingMs).toBe(10_000);
+    expect(probe.overCeiling).toBe(false);
+  });
+});
+
+describe('the turn and the durable wait', () => {
+  it(
+    "FS-10: one person's 32 concurrent plan-gated calls share flushes: fewer than 32 fsyncs and no quota.contention",
+    async () => {
+      const d = await deployment();
+      const fault = faultFs();
+      const started = await d.start({ io: { raw: fault.raw } });
+      const handle = await declarePlan(started);
+      // A disk that takes 3 ms per fsync, so group commit is visible on any machine.
+      fault.before('fsync', () => new Promise((resolve) => setTimeout(resolve, 3)));
+      const before = fault.calls.fsync;
+      const results = await Promise.all(Array.from({ length: 32 }, (_, i) => pay(started, handle, i)));
+      const used = fault.calls.fsync - before;
+      expect(results.map((r) => r.isError === true)).toEqual(Array(32).fill(false));
+      expect(d.calls.count).toBe(32);
+      expect(used).toBeLessThan(32);
+      const m = started.handle.metrics();
+      expect(m.decisions).toMatchObject({ allowed: 32, denied: 0, refusedD9: 0 });
+      // No call lost a compare-and-set past every attempt.
+      const denied = (await recordsOn(d.journalDir)).filter((r) => r.kind === 'evidence' && r.record.phase === 'denied');
+      expect(denied).toEqual([]);
+    },
+    60_000,
+  );
+
+  it('FS-4: a stalled fsync past the timeout gives the generic refusal with no dispatch; when the batch lands, its reservation is charged as uncertain', async () => {
+    const d = await deployment();
+    const fault = faultFs();
+    const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw } });
+    const handle = await declarePlan(started);
+    const stall = latch();
+    let stalled = true;
+    fault.before('fsync', () => (stalled ? stall.wait : undefined));
+    const result = await pay(started, handle);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/^Refused\. \(decision dec_[A-Za-z0-9_-]+\)$/);
+    expect(d.calls.count).toBe(0);
+    const m = started.handle.metrics();
+    expect(m.decisions.refusedD9).toBe(1);
+    expect(m.journal!.durableTimeouts).toBeGreaterThanOrEqual(1);
+    // The batch lands after all: what it reserved stays charged, as uncertain.
+    stalled = false;
+    stall.open();
+    const store = started.journal!.store()!;
+    await vi.waitFor(async () => {
+      const ops: { status: string }[] = [];
+      for await (const [, entry] of store.scan('op/')) ops.push(entry.value as { status: string });
+      expect(ops.map((op) => op.status)).toEqual(['uncertain']);
+    });
+    const plans: { used: Record<string, { calls: number }> }[] = [];
+    for await (const [, entry] of store.scan('plan/')) plans.push(entry.value as never);
+    expect(plans.some((plan) => plan.used['record_payment']?.calls === 1)).toBe(true);
+    const phases = (await store.readAfter(0)).filter((r) => r.kind === 'evidence').map((r) => (r.kind === 'evidence' ? r.record.phase : ''));
+    expect(phases).toEqual(expect.arrayContaining(['authorized', 'denied', 'uncertain']));
+    expect(d.calls.count).toBe(0);
+  });
+
+  it('a failed journal refuses gated calls (D9) and counts them', async () => {
+    const d = await deployment();
+    const fault = faultFs();
+    const started = await d.start({ io: { raw: fault.raw } });
+    const handle = await declarePlan(started);
+    fault.fail('fsync', 'EIO');
+    const result = await pay(started, handle);
+    expect(textOf(result)).toMatch(/^Refused\./);
+    expect(d.calls.count).toBe(0);
+    const m = started.handle.metrics();
+    expect(m.decisions.refusedD9).toBe(1);
+    expect(m.journal!.state).toBe('failed');
+    // A tool without a plan is refused too: its authorized record can't be written.
+    const list = await started.gate.callTool(started.stdioPrincipal, 'list_payments', {}, signal());
+    expect(textOf(list)).toMatch(/^Refused\./);
+  });
+
+  it('a batch that fails at the flush reruns stages 6 to 9 (the cascade), and the call goes through', async () => {
+    const d = await deployment();
+    const fault = faultFs();
+    const started = await d.start({ io: { raw: fault.raw } });
+    const handle = await declarePlan(started);
+    const store = started.journal!.store()!;
+    // Hold the flush, queue a batch on the plan that will expire at append, then the call behind it.
+    const gate = latch();
+    let held = true;
+    fault.before('fsync', () => (held ? gate.wait : undefined));
+    const blocker = store.commit({ put: { 'test/blocker': 1 } });
+    await flushTicks();
+    let planKey = '';
+    for await (const [key] of store.scan('plan/')) planKey = key;
+    const plan = (await store.get(planKey))!;
+    const doomed = store.commitQueued({ expect: { [planKey]: plan.version }, put: { [planKey]: plan.value }, notAfter: started.gate.now() + 1 });
+    expect(await doomed.queued).toEqual({ ok: true });
+    const call = pay(started, handle);
+    await flushTicks(50);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    held = false;
+    gate.open();
+    await blocker;
+    expect(await doomed.durable).toEqual({ ok: false, conflict: 'notAfter' });
+    const result = await call;
+    expect(result.isError).not.toBe(true);
+    expect(d.calls.count).toBe(1);
   });
 });
