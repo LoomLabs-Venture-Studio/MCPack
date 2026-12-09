@@ -1209,7 +1209,7 @@ describe('retention and the sweep', () => {
     expect(await marked()).toBeUndefined();
   });
 
-  it('RD-10 (Phase 18 form): a content-key switch is refused at key load (D-18-43); across a request-key rotation a dead letter is read and settled with its idempotency key unchanged, and a copy that lacks its key refuses a re-dispatch and can\'t list it', async () => {
+  it('RD-10 (Phase 18 form): retired content keys load since 19-15 (D-18-43 lifted; the switch forms are test/switch.test.ts); across a request-key rotation a dead letter is read and settled with its idempotency key unchanged, and a copy that lacks its key refuses a re-dispatch and can\'t list it', async () => {
     const fresh = (): Uint8Array => Uint8Array.from(randomBytes(32));
     const keys = {
       request: { active: { id: 'req-1', key: fresh() } },
@@ -1218,7 +1218,7 @@ describe('retention and the sweep', () => {
       webhook: { active: { id: 'wh-1', key: fresh() } },
       principal: { active: { id: 'pr-1', key: fresh() } },
     };
-    await expect(loadDeploymentKeys(configKeyProvider(keys))).rejects.toThrow(/content keys include retired key "ct-1"/);
+    expect((await loadDeploymentKeys(configKeyProvider(keys))).content.retired.map((k) => k.id)).toEqual(['ct-1']);
 
     const f = fixture();
     const { holdId } = await f.deadLetter();

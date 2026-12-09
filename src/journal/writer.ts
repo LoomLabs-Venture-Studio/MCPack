@@ -349,6 +349,65 @@ export class JournalWriter {
   }
 
   /**
+   * Run `body` under the write lock, serialised with this copy's flushes
+   * (19-15: compaction, ADR-001 §4.7 item 9). It waits for the flush in
+   * flight, takes the lock with the wait strategy, runs the catch-up
+   * (`beforeWrite`, whose repaired tail's `gap` is written first), then
+   * `body`, and releases the lock, unless the copy entered the failed state.
+   * Batches queued meanwhile wait and are flushed after. Resolves `undefined`
+   * without running `body` when the lock can't be had (the writer stopped)
+   * or the copy is in the failed state.
+   */
+  async exclusive<T>(body: () => Promise<T>): Promise<T | undefined> {
+    while (this.#flushing !== null) await this.#flushing.catch(() => undefined);
+    if (this.#failure !== null || this.#halted) return undefined;
+    let result: T | undefined;
+    const run = async (): Promise<void> => {
+      let acquired: boolean;
+      try {
+        acquired = await this.#lock.acquire({ signal: this.#abort.signal });
+      } catch (error: unknown) {
+        this.#enterFailed(error, []);
+        return;
+      }
+      if (!acquired || this.#failure !== null) return;
+      let held = true;
+      try {
+        let prepend: readonly PreparedRecord[];
+        try {
+          prepend = (await this.#o.beforeWrite?.()) ?? [];
+        } catch (error: unknown) {
+          this.#enterFailed(error, []);
+          return;
+        }
+        if (prepend.length > 0) {
+          this.#writing = true;
+          // #write releases only a flush's lock (#flushHolds is false here), so the lock stays held for body.
+          await this.#write([], prepend);
+          this.#writing = false;
+          if (this.#failure !== null) return;
+        }
+        this.#writing = true;
+        result = await body();
+      } finally {
+        this.#writing = false;
+        if (this.#failure === null && held) {
+          held = false;
+          this.#lock.release();
+          this.#releasedAt = this.#timer();
+        }
+      }
+    };
+    const flushing = run().finally(() => {
+      this.#flushing = null;
+      if (!this.#stopped) this.#schedule();
+    });
+    this.#flushing = flushing;
+    await flushing;
+    return result;
+  }
+
+  /**
    * Flush everything queued, `durable: false` batches included, and stop:
    * later batches fail. Resolves once the last flush is done. With
    * `timeoutMs`, a write lock that stays busy (another process holds it, or

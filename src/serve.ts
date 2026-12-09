@@ -77,8 +77,12 @@ import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
 import { waitForLock } from './journal/wait.js';
 import { DEFAULT_FSYNC_BUDGET_CEILING_MS, probeFsync } from './journal/fsync-probe.js';
 import type { FsyncProbeResult } from './journal/fsync-probe.js';
-import { CLOCK_RESET_KEY, createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, isPendingClockReset, JOURNAL_FILE } from './journal/file-store.js';
+import { CLOCK_RESET_KEY, createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, isPendingClockReset, JOURNAL_FILE, SwitchNeededError } from './journal/file-store.js';
 import type { ClockResetRequest, FileStateStore } from './journal/file-store.js';
+import { createCompactionDuty } from './journal/compaction.js';
+import type { CompactionDuty } from './journal/compaction.js';
+import { readJournalSetting, runStartupSwitch, takePresenceForSwitch } from './journal/switch.js';
+import type { SwitchReport } from './journal/switch.js';
 import { createMetricsRegistry } from './metrics.js';
 import type { MetricsRegistry } from './metrics.js';
 import { buildClockEvidence, withRecords, withUpstreamEvidence } from './state/records.js';
@@ -96,7 +100,7 @@ import type { EvidenceDrain } from './evidence/drain.js';
 import { compareJournalFile, createCheckpointer, readEnableCheckpointsAtSeq, readStartupAnchor, splitCheckpointConfirmation } from './evidence/checkpoint.js';
 import type { CheckpointTimer } from './evidence/checkpoint.js';
 import type { Checkpoint } from './evidence/sink.js';
-import type { HashSetting } from './state/store.js';
+import type { HashSetting, RecoveryReport } from './state/store.js';
 import type {
   ApproverListenerOptions,
   HttpListenerOptions,
@@ -227,8 +231,16 @@ export interface JournalIo {
   readonly flushStamps?: (waitStart: number, acquired: number, released: number) => void;
   /** Duties (19-12): the duties' timers and heartbeat seams; `timers: false` lets a test drive `tick()` and `beat()`. */
   readonly duties?: Partial<Pick<Parameters<typeof createDuties>[0], 'heartbeat' | 'wallNow' | 'timers' | 'heartbeatMs' | 'livenessMs' | 'retryMs'>>;
-  /** The compaction duty's work (19-12 wires the duty; the work is 19-15's). Default: none. */
+  /** The compaction duty's work (19-12 wires the duty); default 19-15's {@link createCompactionDuty}. */
   readonly compaction?: DutyWork;
+  /** 19-15: run the default compaction duty's timer (default true); tests tick it through {@link JournalSetup.compaction}. */
+  readonly compactionTimers?: boolean;
+  /** 19-15 (T-S3): runs before each closing batch of a startup switch; a throw stops the switch there. */
+  readonly beforeClosingBatch?: (index: number) => void | Promise<void>;
+  /** 19-15: items per closing batch (tests); default `CLOSE_BATCH_ITEMS`. */
+  readonly switchBatchItems?: number;
+  /** 19-15: how long a copy needing a switch waits for the other copies to stop; default 10 s. */
+  readonly switchWaitMs?: number;
   /** The listener duty's health-request timeout (19-12); default 2 s. */
   readonly approverHealthTimeoutMs?: number;
   /** The system clock the journal's gate clock reads (19-14: clock tests, never a real clock change); default `Date.now`. */
@@ -287,6 +299,10 @@ export interface JournalSetup {
   };
   /** Single duties (19-12): this copy's, once started; tests drive their retries and heartbeats through it. */
   readonly duties: () => Duties | undefined;
+  /** The default compaction duty (19-15), once started; tests tick it. */
+  readonly compaction: () => CompactionDuty | undefined;
+  /** What this copy's startup switch did (19-15), or undefined when none ran. */
+  readonly switched: () => SwitchReport | undefined;
   /** Stop the drain and close the sink, flush and close the store, then release the locks. Idempotent. */
   close(): Promise<void>;
 }
@@ -767,6 +783,8 @@ export function assemble(
           store: () => journalSlot.store,
           evidence: Object.freeze({ config: evidenceConfig, buffer, drain: () => journalSlot.drain, enableCheckpointsAtSeq }),
           duties: () => journalSlot.duties,
+          compaction: () => journalSlot.compaction,
+          switched: () => journalSlot.switchReport,
           close: () => closeJournal(journalSlot),
         });
   if (journal !== undefined) {
@@ -1266,6 +1284,9 @@ export interface JournalSlot {
   checkpointAppends?: Set<Promise<unknown>>;
   /** Whether this copy has an approver listener (one per copy with duties). */
   approverListener?: boolean;
+  /** The default compaction duty (19-15) and this copy's startup switch, if one ran. */
+  compaction?: CompactionDuty;
+  switchReport?: SwitchReport;
 }
 
 /** Each assembled gate's journal slot. */
@@ -1325,6 +1346,20 @@ function closeJournal(slot: JournalSlot): Promise<void> {
 }
 
 /** The shared presence lock, for the copy's lifetime (ADR-001 §4.7), waited for through `wait.ts` (19-08). */
+/**
+ * The startup warning when a switch can't be anchored outside the journal
+ * (ADR-004 decision 9 "A sink without checkpoints can still switch") **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function unanchoredSwitchWarning(report: SwitchReport): string {
+  return (
+    `MCPack: warning: the journal switched from ${report.from.alg} with content key "${report.from.contentKeyId}" and principal key ` +
+    `"${report.from.principalKeyId}" to ${report.to.alg} with "${report.to.contentKeyId}" and "${report.to.principalKeyId}", but the ` +
+    "evidence sink keeps no checkpoints, so the switch isn't anchored outside the journal."
+  );
+}
+
 async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Promise<void> {
   if (!(await waitForLock(() => locks.tryShared('presence'), { timeoutMs: waitMs, stepMs: PRESENCE_RETRY_MS }))) {
     throw new Error(PRESENCE_BUSY);
@@ -1394,7 +1429,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   const sink = journal.evidence.config.sink ?? reopeningFileSink(join(config.dir, 'evidence'));
   slot.sink = sink;
   const checkpointTimer = EVIDENCE_IO.get(assembled.gate)?.checkpointTimer;
-  const anchor =
+  const readAnchor = async () =>
     sink.checkpoints === undefined
       ? undefined
       : await readStartupAnchor({
@@ -1404,34 +1439,76 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
           ...(checkpointTimer === undefined ? {} : { timer: checkpointTimer }),
           ...(journal.evidence.enableCheckpointsAtSeq === undefined ? {} : { enableAtSeq: journal.evidence.enableCheckpointsAtSeq }),
         });
-  const store = createFileStateStore({
-    dir,
-    fileOps,
-    locks,
-    clock: journal.clock,
-    setting,
-    identity: { generation: manifest.manifest.deployment.generation, fingerprint, manifest: manifest.hash, mode: assembled.mode },
-    policyHash: assembled.policyHash ?? policyHash(null),
-    durableWaitTimeoutMs: config.durableWaitTimeoutMs,
-    ...(anchor === undefined ? {} : { startupCheck: anchor }),
-    // Several copies (19-08): other copies' calls and denials reach this copy's analytics (19-11, D-19-33);
-    // a higher generation drains this copy; a tail catch-up repaired counts as a gap record (§8).
-    onCaughtUp: (records) => assembled.engine.analyticsView.applyJournal(records),
-    onSuperseded: (generation) => startDrain(assembled, journal, slot, generation),
-    onGap: () => journal.evidence.buffer.countStartupGap(),
-    ...(journal.io.flushStamps === undefined ? {} : { flushStamps: journal.io.flushStamps }),
-    ...(EVIDENCE_IO.get(assembled.gate)?.log === undefined ? {} : { log: EVIDENCE_IO.get(assembled.gate)!.log! }),
-  });
-  const report = await store.open();
+  const log = EVIDENCE_IO.get(assembled.gate)?.log;
+  const makeStore = (startupCheck: Awaited<ReturnType<typeof readAnchor>>): FileStateStore =>
+    createFileStateStore({
+      dir,
+      fileOps,
+      locks,
+      clock: journal.clock,
+      setting,
+      identity: { generation: manifest.manifest.deployment.generation, fingerprint, manifest: manifest.hash, mode: assembled.mode },
+      policyHash: assembled.policyHash ?? policyHash(null),
+      durableWaitTimeoutMs: config.durableWaitTimeoutMs,
+      ...(startupCheck === undefined ? {} : { startupCheck }),
+      // Several copies (19-08): other copies' calls and denials reach this copy's analytics (19-11, D-19-33);
+      // a higher generation drains this copy; a tail catch-up repaired counts as a gap record (§8).
+      onCaughtUp: (records) => assembled.engine.analyticsView.applyJournal(records),
+      onSuperseded: (generation) => startDrain(assembled, journal, slot, generation),
+      onGap: () => journal.evidence.buffer.countStartupGap(),
+      ...(journal.io.flushStamps === undefined ? {} : { flushStamps: journal.io.flushStamps }),
+      ...(log === undefined ? {} : { log }),
+    });
+  let anchor = await readAnchor();
+  let store = makeStore(anchor);
+  let report: RecoveryReport;
+  let switching = false;
+  try {
+    report = await store.open();
+  } catch (error: unknown) {
+    if (!(error instanceof SwitchNeededError)) throw error;
+    // 19-15 (ADR-001 §4.7 item 10, QA L12, RT-17): a switch runs alone. Never upgrade the shared presence lock: let
+    // it go, ask for it exclusively, and read the journal's setting again on every busy retry.
+    locks.release('presence');
+    const got = await takePresenceForSwitch(locks, {
+      setting,
+      readSetting: () => readJournalSetting(join(dir, JOURNAL_FILE), fileOps),
+      ...(io.switchWaitMs === undefined ? {} : { waitMs: io.switchWaitMs }),
+    });
+    if (got === 'switched') await takePresence(locks, io.presenceWaitMs);
+    switching = got === 'exclusive';
+    // A fresh read of the checkpoint store and a fresh store: the first open's observations are dropped with it.
+    anchor = await readAnchor();
+    store = makeStore(anchor);
+    report = await store.open({ switching });
+  }
   slot.store = store;
-  slot.anchored = await extendAsDrainHolder(locks, anchor, () =>
-    anchor!.extend({
-      commit: (put) => store.commit({ put }),
+  if (switching) {
+    // ADR-004 decision 9 steps 1–2: closing records in bounded batches, then the carried list and the announcement.
+    slot.switchReport = await runStartupSwitch(store, {
+      now: () => journal.clock.now(),
+      ...(io.beforeClosingBatch === undefined ? {} : { beforeClosingBatch: io.beforeClosingBatch }),
+      ...(io.switchBatchItems === undefined ? {} : { batchItems: io.switchBatchItems }),
+    });
+    if (anchor === undefined) (log ?? ((line: string) => console.error(line)))(unanchoredSwitchWarning(slot.switchReport));
+  }
+  const opened = store;
+  const anchoring = anchor;
+  // Step 3: the announcement appended and acknowledged before this copy's writer record and before serving.
+  slot.anchored = await extendAsDrainHolder(locks, anchoring, () =>
+    anchoring!.extend({
+      commit: (put) => opened.commit({ put }),
       journalPath: join(dir, JOURNAL_FILE),
       fileOps,
       gateNow: () => assembled.gate.now(),
     }),
   );
+  if (switching) {
+    await store.writeWriterRecord();
+    // Alone no more: the exclusive presence lock becomes this copy's shared one.
+    locks.release('presence');
+    await takePresence(locks, io.presenceWaitMs);
+  }
   slot.anchorAppended = anchor?.appended;
   // A repaired torn tail's gap record (19-09: metrics().evidence.gapRecords).
   slot.startupGap = report.tornTailBytes > 0;
@@ -1966,7 +2043,23 @@ async function startDuties(assembled: Assembled, journal: JournalSetup, slot: Jo
   if (delivery !== undefined) {
     slot.eventsDuty = duties.register('events', { start: () => delivery.start(), stop: () => delivery.suspend() });
   }
-  duties.register('compaction', journal.io.compaction ?? { start: () => undefined, stop: () => undefined });
+  // 19-15: compaction, kept file, alarm_gap (src/journal/compaction.ts).
+  let compaction = journal.io.compaction;
+  if (compaction === undefined) {
+    const names = [...(assembled.holdEvents?.webhooks.map((w) => w.name) ?? []), ...(assembled.holdEvents?.subscribers.map((sub) => sub.name) ?? [])];
+    slot.compaction = createCompactionDuty({
+      store,
+      ...(slot.sink?.checkpoints === undefined ? {} : { checkpoints: slot.sink.checkpoints }),
+      deployment: assembled.manifest!.manifest.deployment.id,
+      subscribers: () => names,
+      gateNow: () => assembled.gate.now(),
+      policyHash: assembled.policyHash ?? policyHash(null),
+      ...(journal.io.compactionTimers === undefined ? {} : { timers: journal.io.compactionTimers }),
+      ...(log === undefined ? {} : { log }),
+    });
+    compaction = slot.compaction;
+  }
+  duties.register('compaction', compaction);
   assembled.metrics.register('duties', () => duties.metrics());
   // A copy that already drains (a higher generation read while starting) takes no duty.
   await (slot.draining === undefined ? duties.start() : duties.resign());

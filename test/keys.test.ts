@@ -14,6 +14,7 @@ import {
   type KeyPurpose,
   type KeyRing,
 } from '../src/keys/index.js';
+import { retiredRing } from '../src/keys/provider.js';
 import * as publicApi from '../src/index.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -350,16 +351,21 @@ describe('EVD-3: the principal key (board Q6b; 19-FORMAT-DRAFT §4, §11.1)', ()
 // ─── Review round 1, batch B (R1-B) ─────────────────────────────────────────────
 
 describe('review round 1 (R1-B)', () => {
-  it('R1-B-5: retired content keys are refused at load: every keyed lookup uses the active content key (D-18-43)', async () => {
+  it('R1-B-5, as 19-15 changed it: retired content keys load (D-18-43 lifted, board Q5 (a)); retiredRing keys only what it names', async () => {
     const cfg = configKeys();
-    cfg.content.retired = [{ id: 'ct-0', key: fresh() }];
-    const refused = loadDeploymentKeys(configKeyProvider(cfg));
-    await expect(refused).rejects.toThrow(/content keys.*retired key "ct-0"/);
-    await expect(refused).rejects.toThrow(/rotation/);
+    const old = fresh();
+    cfg.content.retired = [{ id: 'ct-0', key: old }];
+    const keys = await loadDeploymentKeys(configKeyProvider(cfg));
+    expect(keys.content.retired.map((k) => k.id)).toEqual(['ct-0']);
+    expect(keys.content.byId('ct-0')?.key).toEqual(old);
+    // A ring for reads of carried items: the retired key as its active one, nothing else.
+    const ring = retiredRing(keys.content, 'ct-0')!;
+    expect(ring.active.id).toBe('ct-0');
+    expect(ring.retired).toEqual([]);
+    expect([ring.byId('ct-0')?.id, ring.byId(keys.content.active.id)]).toEqual(['ct-0', undefined]);
+    expect(retiredRing(keys.content, keys.content.active.id)).toBeUndefined();
     // Retired keys of the other purposes still load.
-    const keys = await loadDeploymentKeys(configKeyProvider(configKeys()));
     expect(keys.request.retired.map((k) => k.id)).toEqual(['req-1']);
-    expect(keys.content.retired).toEqual([]);
   });
 
   it('R1-B-12: two purposes sharing key bytes are refused at load, active or retired, naming purposes and key IDs only', async () => {
