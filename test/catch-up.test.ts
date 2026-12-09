@@ -7,8 +7,9 @@
  * environment, the trusted read path, and two served copies (analytics across
  * copies, the generation drain).
  */
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, closeSync, copyFileSync, existsSync, openSync, readdirSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, openSync, readdirSync, realpathSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -225,6 +226,32 @@ async function writeChained(copies: Copies, writer: number, records: Parameters<
   locks.release('write');
   await fileOps.close(fd);
   expect(outcome).toBe('done');
+}
+
+/** A child process holding `file` exclusively until `release()`. */
+async function holdInChild(file: string): Promise<{ release: () => Promise<void> }> {
+  const source = `
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(process.argv[1]);
+db.exec('PRAGMA busy_timeout = 0');
+db.exec('BEGIN EXCLUSIVE');
+process.stdout.write('held\\n');
+process.stdin.resume();
+process.stdin.on('end', () => { db.exec('ROLLBACK'); db.close(); process.exit(0); });
+`;
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', source, file], { stdio: ['pipe', 'pipe', 'inherit'] });
+  cleanups.push(() => void child.kill('SIGKILL'));
+  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  await new Promise<void>((resolve, reject) => {
+    child.stdout.once('data', () => resolve());
+    child.once('exit', () => reject(new Error('the holder exited')));
+  });
+  return {
+    release: async () => {
+      child.stdin.end();
+      await exited;
+    },
+  };
 }
 
 // ─── MC-1 … MC-4 ──────────────────────────────────────────────────────────────
@@ -607,7 +634,7 @@ describe('fresh reads and the writer', () => {
       },
       contended: true,
       handoffWindowMs: 25,
-      close: () => undefined,
+      close: async () => undefined,
     };
     const writer = new JournalWriter({
       fileOps,
@@ -645,7 +672,7 @@ describe('fresh reads and the writer', () => {
 // ─── wait.ts and the Electron self-check environment ────────────────────────
 
 describe('waiting for locks', () => {
-  it("the interim write lock: taken at once or after busy tries (contended), and false at a deadline, an abort or after close", async () => {
+  it("the in-process write lock (an injected provider): taken at once or after busy tries (contended), and false at a deadline, an abort or after close", async () => {
     const table = lockTable();
     const other = table.provider();
     const mine = table.provider();
@@ -666,10 +693,135 @@ describe('waiting for locks', () => {
     setTimeout(() => other.release('write'), 5);
     expect(await later).toBe(true);
     expect(lock.contended).toBe(true);
-    lock.close();
+    await lock.close();
     expect(lock.held).toBe(false);
-    lock.close();
+    await lock.close();
     expect(await lock.acquire()).toBe(false);
+    expect(lock.strategy).toBe('in-process');
+  });
+
+  it("I-worker (D-19-45): the write lock's one connection lives in the worker; the lock module refuses any other opener (RT-17 rule 1)", async () => {
+    const dir = await journalDir();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    const file = join(locks.dir, 'write.lock');
+    // The lock module holding the write lock can't hand it over.
+    expect(locks.tryExclusive('write')).toBe(true);
+    expect(() => locks.handOver('write')).toThrow(/release it before handing it over/);
+    locks.release('write');
+    const lock = createWriteLock({ locks, dir });
+    cleanups.push(() => lock.close());
+    expect(lock.strategy).toBe('I-worker');
+    expect(lock.handoffWindowMs).toBe(0.2);
+    // Handed over: the main thread never opens it again, and nothing hands it over twice.
+    expect(() => locks.tryExclusive('write')).toThrow(/handed to its worker thread/);
+    expect(() => locks.tryShared('write')).toThrow(/handed to its worker thread/);
+    expect(() => locks.handOver('write')).toThrow(/already handed over/);
+    expect(locks.held('write')).toBeNull();
+    locks.release('write');
+    // Taken by the worker: another process is refused; the other lock files are the module's as before.
+    expect(await lock.acquire()).toBe(true);
+    expect(lock.held).toBe(true);
+    expect(lock.contended).toBe(false);
+    expect(await probeExclusiveInChild(file)).toBe('blocked');
+    expect(locks.tryShared('presence')).toBe(true);
+    locks.release('presence');
+    expect(await probeExclusiveInChild(file)).toBe('blocked');
+    if (process.platform === 'linux') {
+      // One descriptor of the write lock file in this process: the worker's.
+      const fds = readdirSync('/proc/self/fd').filter((fd) => {
+        try {
+          return realpathSync(join('/proc/self/fd', fd)) === realpathSync(file);
+        } catch {
+          return false;
+        }
+      });
+      expect(fds).toHaveLength(1);
+    }
+    lock.release();
+    expect(lock.held).toBe(false);
+    await vi.waitFor(async () => expect(await probeExclusiveInChild(file)).toBe('acquired'));
+    // Its table (RT-17 rule 2) was made inside the first exclusive transaction.
+    const { DatabaseSync } = await import('node:sqlite');
+    const check = new DatabaseSync(file, { readOnly: true });
+    expect(check.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'lock'").get()).toEqual({ n: 1 });
+    check.close();
+    await lock.close();
+    await expect(probeExclusiveInChild(file)).resolves.toBe('acquired');
+    expect(await lock.acquire()).toBe(false);
+  });
+
+  it('I-worker: a busy lock waits, times out, aborts and gives back a lock taken after the abort; a contended acquisition says so; close mid-wait', async () => {
+    const dir = await journalDir();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    const file = join(locks.dir, 'write.lock');
+    const lock = createWriteLock({ locks, dir });
+    cleanups.push(() => lock.close());
+    expect(await lock.acquire()).toBe(true);
+    lock.release();
+    await vi.waitFor(async () => expect(await probeExclusiveInChild(file)).toBe('acquired'));
+    const other = await holdInChild(file);
+    expect(await lock.acquire({ timeoutMs: 30 })).toBe(false);
+    const controller = new AbortController();
+    const aborted = lock.acquire({ signal: controller.signal });
+    setTimeout(() => controller.abort(), 20);
+    expect(await aborted).toBe(false);
+    // Abandoned, the worker stops trying: once the other process lets go, this one holds nothing.
+    const waiting = lock.acquire();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await other.release();
+    expect(await waiting).toBe(true);
+    expect(lock.contended).toBe(true);
+    lock.release();
+    await vi.waitFor(async () => expect(await probeExclusiveInChild(file)).toBe('acquired'));
+    // Close while an acquisition waits: it answers false, and the worker leaves no lock.
+    const again = await holdInChild(file);
+    const pending = lock.acquire();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await lock.close();
+    expect(await pending).toBe(false);
+    await again.release();
+    expect(await probeExclusiveInChild(file)).toBe('acquired');
+  });
+
+  it('I-worker: close right after a release never hangs (the worker never clears a CLOSE it was sent meanwhile)', async () => {
+    for (let i = 0; i < 20; i += 1) {
+      const dir = await journalDir();
+      const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+      const lock = createWriteLock({ locks, dir });
+      expect(await lock.acquire()).toBe(true);
+      lock.release();
+      await lock.close();
+      locks.close();
+      expect(await lock.acquire()).toBe(false);
+    }
+  });
+
+  it('I-worker: a write lock file in WAL mode is refused, and so is every acquisition', async () => {
+    const dir = await journalDir();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    const { DatabaseSync } = await import('node:sqlite');
+    const wal = new DatabaseSync(join(locks.dir, 'write.lock'));
+    wal.exec('PRAGMA journal_mode = WAL');
+    wal.close();
+    const lock = createWriteLock({ locks, dir });
+    cleanups.push(() => lock.close());
+    await expect(lock.acquire()).rejects.toThrow(/WAL mode/);
+  });
+
+  it('a file store over the real lock files writes through I-worker, and its close stops the worker', async () => {
+    const dir = await journalDir();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    const store = createFileStateStore({ dir, fileOps: createFileOps(), locks, setting: SETTING, identity: identityOf(1), policyHash: POLICY });
+    cleanups.push(() => store.close());
+    await store.open();
+    expect(await store.commit({ put: { k: 1 } })).toEqual(OK);
+    expect(() => locks.tryExclusive('write')).toThrow(/handed to its worker thread/);
+    await store.close();
+    expect(await probeExclusiveInChild(join(locks.dir, 'write.lock'))).toBe('acquired');
   });
 
   it('waitForLock retries until taken or the deadline; yieldHandoff waits about its window', async () => {

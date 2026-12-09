@@ -499,7 +499,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const path = join(options.dir, JOURNAL_FILE);
   const stat = options.stat ?? nodeJournalStat;
   const ownsWriteLock = options.writeLock === undefined;
-  const writeLock = options.writeLock ?? createWriteLock({ locks, dir: options.dir, timer });
+  // Made at open (I-worker starts its thread then), and dropped again by a refused open, so a later open makes its own.
+  let ownLock: WriteLock | undefined;
+  const lockOf = (): WriteLock => options.writeLock ?? (ownLock ??= createWriteLock({ locks, dir: options.dir, timer }));
   const log = options.log ?? ((line: string) => console.error(line));
 
   let state: 'new' | 'opening' | 'open' | 'closed' = 'new';
@@ -1054,7 +1056,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   const lockForStartup = async (): Promise<void> => {
     const limit = options.startupLockTimeoutMs ?? STARTUP_LOCK_TIMEOUT_MS;
-    if (!(await writeLock.acquire({ timeoutMs: limit }))) throw new Error(startupLockRefusal(limit));
+    if (!(await lockOf().acquire({ timeoutMs: limit }))) throw new Error(startupLockRefusal(limit));
   };
 
   /** A torn-tail repair whose `gap` record a crash lost (19-04's double fault): the journal ends where the cut was. */
@@ -1130,7 +1132,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       writer = new JournalWriter({
         fileOps,
         cursor,
-        lock: writeLock,
+        lock: lockOf(),
         writer: writerNumber,
         clock,
         idleFlushMs: options.idleFlushMs,
@@ -1210,9 +1212,14 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       });
     } finally {
       // A copy whose startup write failed keeps the lock (the failed state); a refusal releases it.
-      if (writer?.failure === null || writer === undefined) writeLock.release();
+      const keeps = writer !== undefined && writer.failure !== null;
+      if (!keeps) lockOf().release();
       if (failedOpen) {
         state = 'new';
+        if (!keeps && ownsWriteLock && ownLock !== undefined) {
+          await ownLock.close();
+          ownLock = undefined;
+        }
         if (fd !== undefined) await fileOps.close(fd).catch(() => undefined);
         fd = undefined;
         cursor = undefined;
@@ -1273,7 +1280,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     // Bounded (19-07 carry): a write lock another process never releases doesn't hold close forever.
     await writer!.drain({ timeoutMs: options.closeTimeoutMs ?? timeoutMs });
     await catching;
-    if (ownsWriteLock) writeLock.close();
+    if (ownsWriteLock) await ownLock?.close();
     await fileOps.close(cursor!.fd).catch(() => undefined);
   };
 

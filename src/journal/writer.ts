@@ -57,7 +57,7 @@ import {
   type JournalRecord,
 } from './format.js';
 import type { LockProvider } from './locks.js';
-import { createWriteLock, yieldHandoff } from './wait.js';
+import { inProcessWriteLock, yieldHandoff } from './wait.js';
 import type { WriteLock } from './wait.js';
 
 /** How long `durable: false` records wait for a durable batch before a flush of their own (ADR-002 §3 step 1). @since v2.0 (Phase 19) */
@@ -142,7 +142,7 @@ export interface JournalWriterOptions {
   readonly chain?: JournalChain;
   /** The write lock, with the wait strategy (19-08). */
   readonly lock?: WriteLock;
-  /** 19-07's form: the try-locks, waited on through {@link createWriteLock}. */
+  /** 19-07's form: the try-locks, polled in process ({@link inProcessWriteLock}). */
   readonly locks?: LockProvider;
   /** This copy's writer number, in every batch header. */
   readonly writer: number;
@@ -223,7 +223,7 @@ export class JournalWriter {
   constructor(options: JournalWriterOptions) {
     this.#o = options;
     this.#cursor = options.cursor ?? { fd: options.fd!, identity: { dev: -1, ino: -1 }, offset: options.offset!, chain: options.chain! };
-    this.#lock = options.lock ?? createWriteLock({ locks: options.locks!, dir: '' });
+    this.#lock = options.lock ?? inProcessWriteLock(options.locks!);
     this.#idleMs = options.idleFlushMs ?? IDLE_FLUSH_MS;
     this.#timer = options.timer ?? (() => performance.now());
   }
@@ -392,7 +392,15 @@ export class JournalWriter {
         if (this.#lock.contended && this.#releasedAt !== undefined && waitStart - this.#releasedAt < window) {
           await yieldHandoff(window, this.#timer);
         }
-        if (!(await this.#lock.acquire({ signal: this.#abort.signal }))) return;
+        let acquired: boolean;
+        try {
+          acquired = await this.#lock.acquire({ signal: this.#abort.signal });
+        } catch (error: unknown) {
+          // The lock can't be used (its worker failed): nothing can be written, so the failed state.
+          this.#enterFailed(error, []);
+          return;
+        }
+        if (!acquired) return;
         // Failed while waiting (a fresh read refused the journal): keep the lock (ADR-001 §4.4).
         if (this.#failure !== null) return;
         const acquiredAt = this.#timer();
