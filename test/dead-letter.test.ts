@@ -251,7 +251,7 @@ function fixture(input: FixtureInput = {}) {
   engines.push(engine);
   const time = input.share?.time ?? { t: T0 };
   const shared: Shared = input.share ?? {
-    memory: createMemoryStateStore({ clock: createGateClock({ wall: () => time.t, monotonic: () => 0 }) }),
+    memory: createMemoryStateStore({ clock: createGateClock({ wall: () => time.t }) }),
     time,
     content: testRing(),
     keys: { request: testRing() },

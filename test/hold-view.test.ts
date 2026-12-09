@@ -120,7 +120,7 @@ function fixture(input: { selfApprovalRoles?: ReadonlySet<string>; developerAppr
   const engine = new MCPackEngine(toolDefinitions, { roles });
   engines.push(engine);
   let t = T0;
-  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const content = testRing();
   let request: LoadedKeyRing = testRing();
   const roleMap: Record<string, string> = {

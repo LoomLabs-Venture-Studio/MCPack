@@ -170,7 +170,7 @@ interface DeploymentInput {
   readonly extra?: Partial<MCPackConfig>;
   /** The approver listener's options (default: a socket in a fresh directory); false: none. */
   readonly listener?: ApproverListenerOptions | false;
-  /** The store's gate clock (default: the system clock fixed at T0, no monotonic time). */
+  /** The store's gate clock (default: the system clock fixed at T0). */
   readonly clock?: GateClock;
 }
 
@@ -192,7 +192,7 @@ async function deployment(input: DeploymentInput = {}) {
     },
     { name: 'note', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, handler: () => 'noted' },
   ];
-  const memory = createTestMemoryStateStore({ clock: input.clock ?? createGateClock({ wall: () => T0, monotonic: () => 0 }) });
+  const memory = createTestMemoryStateStore({ clock: input.clock ?? createGateClock({ wall: () => T0 }) });
   const config: MCPackConfig = {
     roles: ROLES,
     rulebook: RULEBOOK,
@@ -364,12 +364,13 @@ describe('AP-12 (client side): mcpack-approve over the developer approver\'s soc
     expect((await cli(['list', '--status', 'pending', ...args])).stdout).toBe('No holds.\n');
   });
 
-  it('18-20 finding 1: with the default gate clock running ahead of the system clock, hold, plan and evidence times are whole milliseconds and show prints ISO times', async () => {
-    // The default clock (Date.now, performance.now). A record timestamp 60 s ahead puts the
-    // gate's time ahead of the system clock, as on the board's host, so every time the
-    // gate writes comes from the floor plus performance.now elapsed time.
-    const clock = createGateClock();
-    clock.observe(Date.now() + 60_000);
+  it('18-20 finding 1: with a fractional system clock and the gate\'s time ahead of it, hold, plan and evidence times are whole milliseconds and show prints ISO times', async () => {
+    // A system clock that reads fractions (as performance.now did), and a fractional record
+    // timestamp 4 s ahead of it, so the gate's time is ahead of the system clock as on the
+    // board's host, within the 5 s tolerance (D-18-51): no alarm, and every time the gate
+    // writes comes from the high-water mark or the floored system clock.
+    const clock = createGateClock({ wall: () => performance.timeOrigin + performance.now() });
+    clock.observe(Date.now() + 4_000.5);
     const { d, args, developer } = await developerDeployment({}, clock);
     const holdId = await d.held(d.assembled.runtime.staticPrincipal!);
     const view = (await d.surface.handle.approvals.get(developer, holdId))!;
@@ -390,6 +391,36 @@ describe('AP-12 (client side): mcpack-approve over the developer approver\'s soc
     const evidence = await d.evidence();
     expect(evidence.length).toBeGreaterThan(0);
     for (const record of evidence) expect(Number.isSafeInteger(record.ts)).toBe(true);
+  });
+
+  it('D-18-51: during the clock alarm approve exits 1 with the clock hint and the hold stays pending; once the clock catches up it approves', async () => {
+    let wall = T0;
+    const { d, args } = await developerDeployment({}, createGateClock({ wall: () => wall }));
+    const holdId = await d.held(d.assembled.runtime.staticPrincipal!);
+    const shown = await cli(['show', holdId, ...args]);
+    const digest = digestIn(shown.stdout);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      wall = T0 - 60_000;
+      const refused = await cli(['approve', holdId, '--digest', digest, ...args]);
+      expect(refused.code).toBe(APPROVE_EXIT.refused);
+      expect(refused.stderr).toBe(
+        "mcpack-approve: the approval was refused: clock_unavailable (the server's clock went backwards; try again later; the hold stays pending); nothing was decided\n",
+      );
+      expect((await cli(['show', holdId, ...args])).stdout).toContain('  status:            pending\n');
+      expect(d.calls).toEqual([]);
+
+      wall = T0;
+      expect(await cli(['approve', holdId, '--digest', digest, ...args])).toMatchObject({ code: APPROVE_EXIT.ok, stderr: '' });
+      await d.assembled.gate.runsIdle();
+      expect(d.calls).toEqual([{ invoice_id: 'inv-42', amount: 20_000 }]);
+      expect(warn.mock.calls.map(([line]) => String(line).slice(0, 34))).toEqual([
+        'MCPack: clock alarm: the system cl',
+        'MCPack: clock alarm cleared: the s',
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('a verified approver token (a JWT for the approver API\'s audience) in a 0600 file: an ordinary approver, against a deployment without developerApprover; evidence says verified; the call runs once', async () => {

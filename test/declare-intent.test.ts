@@ -112,7 +112,7 @@ afterEach(() => {
 /** The memory store behind a plain object, so a test can spy on its methods. */
 function spyableStore(): MemoryStateStore {
   // The gate runs on the store's gate clock (R1-B-7); reading Date.now late lets a test move it with fake timers.
-  const inner = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now(), monotonic: () => 0 }) });
+  const inner = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now() }) });
   return {
     durability: inner.durability,
     sharing: inner.sharing,
@@ -806,7 +806,7 @@ describe('review round 1 (R1-B)', () => {
 
   it('R1-B-7: the gate\'s plan store, quotas and pipeline run on the store\'s gate clock, not the wall clock', async () => {
     let wall = Date.UTC(2031, 0, 1, 9);
-    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => wall, monotonic: () => 0 }) });
+    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => wall }) });
     const roles = snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false });
     const { backend, toolDefinitions } = createBuildBackend(
       NAMES.map((name) => ({ name, inputSchema: SCHEMAS[name] as BuildToolDefinition['inputSchema'], handler: () => `ran ${name}` })),

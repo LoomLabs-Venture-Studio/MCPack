@@ -10,7 +10,7 @@
  * from `testPrincipal`, or from the real token mapping with the test
  * identity kit where the identity rules matter (AP-15, AP-16).
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { generateKeyPairSync, sign, verify } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend } from '../src/backend.js';
@@ -46,7 +46,7 @@ import { PLAN_HOLD_MIN_COUNT_MS, releaseHold, EMPTY_USER } from '../src/plans/ad
 import type { UserAdmission } from '../src/plans/admission.js';
 import { admissionKeyOfPerson, createPlanStore, principalDigest, requesterOf } from '../src/plans/plan-store.js';
 import type { PlanHoldRecord, PlanHoldRequest, PlanRecord } from '../src/plans/plan-store.js';
-import { GENERIC_REFUSAL_TEXT, newDecisionId } from '../src/pipeline/refusals.js';
+import { CLOCK_UNAVAILABLE_TEXT, GENERIC_REFUSAL_TEXT, newDecisionId, PLAN_HINT_TEXTS } from '../src/pipeline/refusals.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
@@ -160,7 +160,7 @@ function fixture(input: FixtureInput = {}) {
   const engine = new MCPackEngine(toolDefinitions, { roles });
   engines.push(engine);
   let t = T0;
-  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const content = testRing();
   const request = testRing();
   const roleMap: Record<string, string> = { 'person-a': 'agent', 'person-b': 'finance', 'person-c': 'lead', 'person-d': 'controller' };
@@ -1371,7 +1371,7 @@ describe('plan holds are cleaned up (review round 1)', () => {
     const roles = snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false });
     const rb = normaliseRulebook(RULEBOOK, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
     let t = T0;
-    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+    const store = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
     const content = testRing();
     const plans = createPlanStore({
       store, contentKey: () => content, rulebook: rb, policyHash: policyHash(rb), isVisible: () => true, toolNames: new Set(NAMES), now: () => t,
@@ -1384,5 +1384,196 @@ describe('plan holds are cleaned up (review round 1)', () => {
     t += 60_000;
     expect(await holds.sweep()).toMatchObject({ expired: 0, errors: 1 });
     expect((await store.get<PlanHoldRecord>(holdKeyOf(content, reply.hold_id as string)))!.value.status).toBe('pending');
+  });
+});
+
+// ─── D-18-51: the clock alarm ─────────────────────────────────────────────────
+
+describe('D-18-51: the gate clock alarm', () => {
+  /** Let the alarm's evidence write (best effort, queued after its warning) land. */
+  const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+  /** The 'clock' records in commit order (the store's version): raised before cleared. */
+  const clockRecords = async (f: ReturnType<typeof fixture>): Promise<EvidenceRecord[]> => {
+    const found: [number, EvidenceRecord][] = [];
+    for await (const [, entry] of f.memory.scan('evidence/')) {
+      const record = entry.value as EvidenceRecord;
+      if (record.phase === 'clock') found.push([entry.version, record]);
+    }
+    return found.sort(([a], [b]) => a - b).map(([, record]) => record);
+  };
+  const declareArgs = { goal: 'refund a customer', tools: ['issue_refund'] };
+
+  it('a 60 s backward step raises the alarm (one warning, one evidence record, the metric): decisions, plan-gated calls and declare_intent are refused, the hold stays pending and an expired plan stays expired; once the clock catches up it clears (one warning, one record) and the same actions work', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const f = fixture();
+      const handle = await f.planHandle();
+      const holdId = await f.held(handle);
+      const short = await f.declare(ALICE, ['issue_refund'], { expires_in_seconds: 60 });
+      expect(short.status).toBe('approved');
+      f.advance(61_000);
+      // The short plan expired at the gate's time; this call puts the high-water mark at T0 + 61 s.
+      const expiredCall = { invoice_id: 'inv-7', amount: 5, plan_handle: short.plan_handle };
+      expect(plain(textOf(await f.call(ALICE, 'issue_refund', expiredCall)))).toBe(PLAN_HINT_TEXTS.expired);
+      expect(f.gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0 });
+
+      // The system clock steps back 60 s: the gate's time stays at the mark.
+      f.advance(-60_000);
+      expect(f.gate.now()).toBe(T0 + 61_000);
+      expect(f.gate.clockMetrics()).toEqual({ alarms: 1, active: true, stepMs: 60_000, largestStepMs: 60_000, refusals: 0, sweepsPaused: 0 });
+      expect(warn.mock.calls).toEqual([
+        [
+          "MCPack: clock alarm: the system clock is 60000 ms behind the gate's time (the tolerance is 5000 ms). " +
+            'Approval decisions, dead-letter actions, plan-gated calls and declare_intent are refused until it catches up; holds stay pending.',
+        ],
+      ]);
+      await settle();
+      const raised = await clockRecords(f);
+      expect(raised).toEqual([
+        expect.objectContaining({
+          v: 0,
+          ts: T0 + 61_000,
+          phase: 'clock',
+          principalKey: `hmac-sha384:${f.content.active.id}:${'0'.repeat(96)}`,
+          tool: '',
+          argHash: null,
+          outcome: 'deny',
+          rulesFired: ['clock.alarm_raised'],
+          planId: null,
+          holdId: null,
+          facts: null,
+          clock: { event: 'raised', wall: T0 + 1_000, highWater: T0 + 61_000, stepMs: 60_000 },
+        }),
+      ]);
+      expect(raised[0]!.decisionId).toMatch(/^clk_[A-Za-z0-9_-]{22}$/);
+
+      // Refused, temporarily: a decision (before the hold is read), plan-gated calls with and without a
+      // usable plan, and declare_intent, direct and through call_tool.
+      expect(await f.decide(BOB, holdId, 'approve')).toEqual({ ok: false, reason: 'clock_unavailable' });
+      const refusedDecision = (await f.evidence()).filter((e) => e.rulesFired.includes('approval.clock_unavailable'));
+      expect(refusedDecision).toEqual([expect.objectContaining({ phase: 'approval', outcome: 'deny', holdId: null, ts: T0 + 61_000 })]);
+      for (const args of [{ invoice_id: 'inv-43', amount: 5, plan_handle: handle }, expiredCall]) {
+        const answer = await f.call(ALICE, 'issue_refund', args);
+        expect(answer.isError).toBe(true);
+        expect(textOf(answer)).toMatch(/^CLOCK_UNAVAILABLE: .* \(decision dec_[A-Za-z0-9_-]+\)$/);
+        expect(plain(textOf(answer))).toBe(CLOCK_UNAVAILABLE_TEXT);
+      }
+      expect(plain(textOf(await f.call(ALICE, 'declare_intent', declareArgs)))).toBe(CLOCK_UNAVAILABLE_TEXT);
+      expect(plain(textOf(await f.call(ALICE, 'call_tool', { name: 'declare_intent', arguments: declareArgs })))).toBe(CLOCK_UNAVAILABLE_TEXT);
+      // Not refused: the check-back of the held call (it reads, and the hold reads pending), and a tool that needs no plan.
+      expect(json(await f.call(ALICE, 'issue_refund', { hold_id: holdId }))).toMatchObject({ status: 'held', hold_id: holdId });
+      expect(textOf(await f.call(ALICE, 'note', { text: 'still here' }))).toBe('done note');
+      expect((await f.record(holdId)).status).toBe('pending');
+      expect(f.calls.map((c) => c.tool)).toEqual(['note']);
+      expect(f.gate.clockMetrics()).toMatchObject({ alarms: 1, active: true, refusals: 5 });
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      // The system clock catches up to within 5 s: the alarm clears; the gate's time is still the mark.
+      f.advance(55_000);
+      expect(f.gate.now()).toBe(T0 + 61_000);
+      expect(f.gate.clockMetrics()).toEqual({ alarms: 1, active: false, stepMs: 5_000, largestStepMs: 60_000, refusals: 5, sweepsPaused: 0 });
+      expect(warn.mock.calls[1]).toEqual(["MCPack: clock alarm cleared: the system clock is within 5000 ms of the gate's time again."]);
+      await settle();
+      expect((await clockRecords(f)).map((e) => [e.outcome, e.rulesFired, e.ts, e.clock])).toEqual([
+        ['deny', ['clock.alarm_raised'], T0 + 61_000, { event: 'raised', wall: T0 + 1_000, highWater: T0 + 61_000, stepMs: 60_000 }],
+        ['allow', ['clock.alarm_cleared'], T0 + 61_000, { event: 'cleared', wall: T0 + 56_000, highWater: T0 + 61_000, stepMs: 5_000 }],
+      ]);
+
+      // The same actions work again; the expired plan is still expired (nothing un-expired).
+      expect(plain(textOf(await f.call(ALICE, 'issue_refund', expiredCall)))).toBe(PLAN_HINT_TEXTS.expired);
+      expect(await f.decide(BOB, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+      await f.idle();
+      expect(textOf(await f.call(ALICE, 'issue_refund', { invoice_id: 'inv-43', amount: 5, plan_handle: handle }))).toBe('done issue_refund');
+      expect((await f.declare(ALICE, ['issue_refund'])).status).toBe('approved');
+      expect(f.calls.map((c) => c.tool)).toEqual(['note', 'issue_refund', 'issue_refund']);
+      expect(f.gate.clockMetrics()).toMatchObject({ alarms: 1, active: false, refusals: 5 });
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('within the 5 s tolerance (a 3 s step back) the gate time holds at the mark: nothing is refused, no warning, no record; then it moves on', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const f = fixture();
+      const handle = await f.planHandle();
+      const holdId = await f.held(handle);
+      f.advance(-3_000);
+      expect(f.gate.now()).toBe(T0);
+      expect(await f.decide(BOB, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+      await f.idle();
+      expect(textOf(await f.call(ALICE, 'issue_refund', { invoice_id: 'inv-43', amount: 5, plan_handle: handle }))).toBe('done issue_refund');
+      expect((await f.declare(ALICE, ['issue_refund'])).status).toBe('approved');
+      expect(f.gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 3_000, largestStepMs: 3_000, refusals: 0, sweepsPaused: 0 });
+      f.advance(3_500);
+      expect(f.gate.now()).toBe(T0 + 500);
+      expect(f.gate.clockMetrics()).toMatchObject({ alarms: 0, stepMs: 0, largestStepMs: 3_000 });
+      await settle();
+      expect(await clockRecords(f)).toEqual([]);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('its evidence record is best effort: a store that refuses the raise record leaves the warning, the metric and the refusals; the clear record is still written', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      let refuseClock = true;
+      const f = fixture({
+        wrap: (memory) =>
+          Object.assign(
+            {
+              durability: memory.durability,
+              sharing: memory.sharing,
+              open: () => memory.open(),
+              get: <T>(key: string, opts?: { readonly fresh?: boolean }) => memory.get<T>(key, opts),
+              scan: (prefix: string, opts?: { readonly limit?: number }) => memory.scan(prefix, opts),
+              close: () => memory.close(),
+              commit: (batch: CommitBatch, opts?: { readonly durable?: boolean }) =>
+                refuseClock && Object.keys(batch.put).some((key) => key.endsWith('/clock'))
+                  ? Promise.reject(new Error('the disk is full'))
+                  : memory.commit(batch, opts),
+            },
+            { clock: memory.clock },
+          ),
+      });
+      f.advance(-60_000);
+      expect(f.gate.clockMetrics()).toMatchObject({ alarms: 1, active: true });
+      expect(plain(textOf(await f.call(ALICE, 'declare_intent', declareArgs)))).toBe(CLOCK_UNAVAILABLE_TEXT);
+      await settle();
+      expect(await clockRecords(f)).toEqual([]);
+      refuseClock = false;
+      f.advance(60_000);
+      expect(f.gate.clockMetrics()).toMatchObject({ alarms: 1, active: false, refusals: 1 });
+      await settle();
+      expect((await clockRecords(f)).map((e) => e.clock?.event)).toEqual(['cleared']);
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('observe(ts) more than 5 s ahead of the system clock (a record from the future, as from a copy whose clock is ahead) raises the alarm; the gate time never returns to the system clock', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const f = fixture();
+      f.memory.clock.observe(T0 + 60_000);
+      expect(f.gate.clockMetrics()).toMatchObject({ alarms: 1, active: true, stepMs: 60_000 });
+      expect(f.gate.now()).toBe(T0 + 60_000);
+      expect(plain(textOf(await f.call(ALICE, 'declare_intent', declareArgs)))).toBe(CLOCK_UNAVAILABLE_TEXT);
+      f.advance(55_000);
+      expect((await f.declare(ALICE, ['issue_refund'])).status).toBe('approved');
+      expect(f.gate.now()).toBe(T0 + 60_000);
+      expect(warn).toHaveBeenCalledTimes(2);
+      await settle();
+      expect((await clockRecords(f)).map((e) => e.clock)).toEqual([
+        { event: 'raised', wall: T0, highWater: T0 + 60_000, stepMs: 60_000 },
+        { event: 'cleared', wall: T0 + 55_000, highWater: T0 + 60_000, stepMs: 5_000 },
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

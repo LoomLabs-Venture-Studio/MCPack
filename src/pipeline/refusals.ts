@@ -33,6 +33,14 @@ export const PLAN_REQUIRED_TEXT =
 /** The generic refusal: rulebook, engine, argument and admission refusals all read the same. */
 export const GENERIC_REFUSAL_TEXT = 'Refused.';
 
+/**
+ * The clock alarm's refusal (D-18-51): a plan-gated call or `declare_intent`
+ * while the system clock is more than 5 s behind the gate's time. Temporary:
+ * the same call works once the clock catches up. It names no rule, cap,
+ * plan or step size.
+ */
+export const CLOCK_UNAVAILABLE_TEXT = "CLOCK_UNAVAILABLE: The server's clock is being checked. Try this call again later.";
+
 /** Random bytes per decision ID: 128 bits. */
 const DECISION_ID_BYTES = 16;
 /** Random bytes drawn at once for decision IDs (P1-4): 256 IDs per draw. */
@@ -76,4 +84,9 @@ export function planRequired(decisionId: string): CallToolResult {
 /** @since v2.0 (Phase 18) */
 export function planHint(hint: PlanHint, decisionId: string): CallToolResult {
   return refusal(PLAN_HINT_TEXTS[hint], decisionId);
+}
+
+/** @since v2.0 (Phase 18) */
+export function clockUnavailable(decisionId: string): CallToolResult {
+  return refusal(CLOCK_UNAVAILABLE_TEXT, decisionId);
 }

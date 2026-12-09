@@ -66,7 +66,7 @@ function fixture(rulebook: Rulebook = BASE, roleOf: (p: Principal) => string = (
   const engine = new MCPackEngine(toolDefinitions, { roles });
   engines.push(engine);
   // The gate runs on the store's gate clock (R1-B-7); reading Date.now late lets the tests move it with fake timers.
-  const store = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now(), monotonic: () => 0 }) });
+  const store = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now() }) });
   const gate: Gate = createGate({
     engine, roles, roleOf, backend, toolNames: new Set(NAMES), serverInfo: { name: 'admission-test', version: '0' },
     schemas: new Map(Object.entries(SCHEMAS)), rulebook: rb, policyHash: policyHash(rb), store, unusedBurst,
@@ -292,7 +292,7 @@ const normalised = (rulebook: Rulebook): NormalisedRulebook =>
 function planStoreFixture(opts: { riskEngine?: RiskEngine; unusedBurst?: { count: number; windowMs: number } } = {}) {
   let throws = 0;
   let time = Date.UTC(2026, 11, 7, 12);
-  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => time, monotonic: () => 0 }) });
+  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => time }) });
   let conflicts = 0;
   const store: MemoryStateStore = {
     durability: memory.durability,

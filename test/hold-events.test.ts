@@ -127,7 +127,7 @@ interface EmitInput {
 
 function synthetic(wrap?: (memory: MemoryStateStore) => StateStore) {
   let t = T0;
-  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const store = wrap === undefined ? memory : wrap(memory);
   const ring = testRing();
   let n = 0;
@@ -272,7 +272,7 @@ function gateFixture() {
   const engine = new MCPackEngine(toolDefinitions, { roles });
   engines.push(engine);
   const t = T0;
-  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const content = testRing();
   const request = testRing();
   const roleMap: Record<string, string> = { 'person-a': 'agent', 'person-e': 'agent', 'person-b': 'finance' };

@@ -1,11 +1,11 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { ToolBackend } from '../src/backend.js';
 import { assemble } from '../src/serve.js';
-import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import { withRecords } from '../src/state/records.js';
 import { HASH_ALGS } from '../src/state/store.js';
 import type { StateStore } from '../src/state/store.js';
@@ -21,26 +21,26 @@ runStoreContract('memory', ({ clock }) => createMemoryStateStore({ clock }));
 runStoreContract('memory (test-only factory)', ({ clock }) => createTestMemoryStateStore({ clock }));
 
 describe('gate clock', () => {
-  it('SS-3: the gate clock never goes backwards', () => {
+  it('SS-3 (D-18-51): the gate clock never goes backwards: a backward step holds it at its high-water mark until the system clock passes it', () => {
     let wall = 1_000;
-    let mono = 0;
-    const clock = createGateClock({ wall: () => wall, monotonic: () => mono });
+    const clock = createGateClock({ wall: () => wall });
     expect(clock.now()).toBe(1_000);
     wall = 2_000;
     expect(clock.now()).toBe(2_000);
-    // A backward step of the system clock: time holds, then moves on monotonically.
+    // A backward step of the system clock: time holds at the high-water mark, with no stopwatch term.
     wall = 500;
     expect(clock.now()).toBe(2_000);
-    mono = 3_000;
-    // The floor (1,000 at start) plus 3,000 ms of monotonic time.
-    expect(clock.now()).toBe(4_000);
-    // A record timestamp from the future raises the floor; an older one or NaN does not.
+    wall = 1_999;
+    expect(clock.now()).toBe(2_000);
+    wall = 2_001;
+    expect(clock.now()).toBe(2_001);
+    // A record timestamp from the future raises the mark; an older one or NaN does not.
     clock.observe(10_000);
     expect(clock.now()).toBe(10_000);
     clock.observe(5_000);
     clock.observe(Number.NaN);
     expect(clock.now()).toBe(10_000);
-    mono = 3_050;
+    wall = 10_050;
     expect(clock.now()).toBe(10_050);
 
     const real = createGateClock();
@@ -48,65 +48,121 @@ describe('gate clock', () => {
     expect(real.now()).toBeGreaterThanOrEqual(a);
   });
 
-  it('18-20 finding 1: a fractional monotonic clock gives whole milliseconds, never decreasing and never below the system clock', () => {
-    let wall = 1_000;
-    let mono = 0.3;
-    const clock = createGateClock({ wall: () => wall, monotonic: () => mono });
-    // [system clock, monotonic clock] per reading; the floor is 1,000 at monotonic 0.3.
-    const steps: ReadonlyArray<readonly [number, number]> = [
-      [1_000, 0.3],
-      [1_000, 1.7],
-      [1_000, 2.9999],
-      [1_000, 4.25],
-      // The system clock moves ahead, the monotonic term overtakes it, then the system clock steps back.
-      [1_010, 5.5],
-      [1_010, 11.9],
-      [1_002, 12.4],
-      [1_002, 12.6],
-      [1_002, 1_000.5],
-    ];
-    const readings: number[] = [];
-    for (const [w, m] of steps) {
-      wall = w;
-      mono = m;
-      const t = clock.now();
-      expect(Number.isSafeInteger(t)).toBe(true);
-      expect(t).toBeGreaterThanOrEqual(wall);
-      if (readings.length > 0) expect(t).toBeGreaterThanOrEqual(readings.at(-1)!);
-      readings.push(t);
+  it('D-18-51 (18-20 finding 2, the WSL2 case): a monotonic clock running 1.24x moves nothing; the gate time is the system clock exactly', () => {
+    // The board's host: performance.now ran 1.24x against a correct system clock. The old rule
+    // (floor plus monotonic elapsed time) read 144 s ahead after these 10 minutes.
+    const start = Date.UTC(2026, 11, 8, 12);
+    let wall = start;
+    let mono = 0;
+    const fast = vi.spyOn(performance, 'now').mockImplementation(() => mono);
+    try {
+      // An old caller's monotonic source is ignored too.
+      const clock = createGateClock({ wall: () => wall, monotonic: () => mono } as Parameters<typeof createGateClock>[0]);
+      for (let elapsed = 0; elapsed <= 600_000; elapsed += 15_000) {
+        wall = start + elapsed;
+        mono = elapsed * 1.24;
+        expect(clock.now()).toBe(wall);
+        expect(clock.alarm()).toBeUndefined();
+      }
+      // The default clock (Date.now) never reads performance.now either.
+      const dateNow = vi.spyOn(Date, 'now').mockImplementation(() => wall);
+      try {
+        const real = createGateClock();
+        wall += 15_000;
+        mono = 10_000_000;
+        expect(real.now()).toBe(wall);
+      } finally {
+        dateNow.mockRestore();
+      }
+      expect(fast).not.toHaveBeenCalled();
+    } finally {
+      fast.mockRestore();
     }
-    // Floored, not rounded: monotonic 2.9999 (2.6999 elapsed) reads 1,002.
-    expect(readings).toEqual([1_000, 1_001, 1_002, 1_003, 1_010, 1_011, 1_012, 1_012, 2_000]);
+  });
+
+  it('D-18-51: within the 5 s tolerance (a 3 s step back) the time holds at the mark with no alarm, then resumes', () => {
+    let wall = 100_000;
+    const clock = createGateClock({ wall: () => wall });
+    expect(clock.now()).toBe(100_000);
+    expect(clock.alarm()).toBeUndefined();
+    wall = 97_000;
+    expect(clock.now()).toBe(100_000);
+    expect(clock.alarm()).toEqual({ stepMs: 3_000, active: false });
+    wall = 99_999;
+    expect(clock.now()).toBe(100_000);
+    expect(clock.alarm()).toEqual({ stepMs: 1, active: false });
+    wall = 100_000;
+    expect(clock.now()).toBe(100_000);
+    expect(clock.alarm()).toBeUndefined();
+    wall = 100_250;
+    expect(clock.now()).toBe(100_250);
+    expect(clock.alarm()).toBeUndefined();
+  });
+
+  it('D-18-51: more than 5 s behind (a 60 s step back) raises the alarm; it clears once the system clock is within 5 s again', () => {
+    let wall = 100_000;
+    const clock = createGateClock({ wall: () => wall });
+    clock.now();
+    wall = 40_000;
+    expect(clock.now()).toBe(100_000);
+    expect(clock.alarm()).toEqual({ stepMs: 60_000, active: true });
+    expect(CLOCK_TOLERANCE_MS).toBe(5_000);
+    // alarm() reads no clock: it answers for the last reading.
+    wall = 100_000;
+    expect(clock.alarm()).toEqual({ stepMs: 60_000, active: true });
+    // The boundary: exactly 5 s behind is within the tolerance; one more millisecond is not.
+    wall = 94_999;
+    clock.now();
+    expect(clock.alarm()).toEqual({ stepMs: 5_001, active: true });
+    wall = 95_000;
+    expect(clock.now()).toBe(100_000);
+    expect(clock.alarm()).toEqual({ stepMs: 5_000, active: false });
+    wall = 100_001;
+    expect(clock.now()).toBe(100_001);
+    expect(clock.alarm()).toBeUndefined();
+  });
+
+  it('D-18-51: observe(ts) more than 5 s ahead of the system clock (a record from the future) raises the alarm; exactly 5 s does not', () => {
+    let wall = 100_000;
+    const clock = createGateClock({ wall: () => wall });
+    clock.observe(105_000);
+    expect(clock.alarm()).toEqual({ stepMs: 5_000, active: false });
+    clock.observe(105_000.5);
+    expect(clock.now()).toBe(105_001);
+    expect(clock.alarm()).toEqual({ stepMs: 5_001, active: true });
+    wall = 105_001;
+    expect(clock.now()).toBe(105_001);
+    expect(clock.alarm()).toBeUndefined();
   });
 
   it('18-20 finding 1: observe rounds a fractional record timestamp up, so the gate time after it is a whole millisecond at or above it', () => {
-    let mono = 0.5;
-    const clock = createGateClock({ wall: () => 1_000, monotonic: () => mono });
+    const clock = createGateClock({ wall: () => 1_000 });
     clock.observe(5_000.2);
     expect(clock.now()).toBe(5_001);
-    mono = 2.25;
-    expect(clock.now()).toBe(5_002);
     // At or below the gate's time: nothing changes.
-    clock.observe(5_001.9);
-    expect(clock.now()).toBe(5_002);
+    clock.observe(5_000.9);
+    expect(clock.now()).toBe(5_001);
     // Just above it: up to the next whole millisecond.
-    clock.observe(5_002.0001);
-    expect(clock.now()).toBe(5_003);
+    clock.observe(5_001.0001);
+    expect(clock.now()).toBe(5_002);
+    // 4,002 ms ahead of the system clock: within the tolerance.
+    expect(clock.alarm()).toEqual({ stepMs: 4_002, active: false });
+    // A fractional system clock is floored.
+    let wall = 9_000.7;
+    const fractional = createGateClock({ wall: () => wall });
+    expect(fractional.now()).toBe(9_000);
+    wall = 9_001.999;
+    expect(fractional.now()).toBe(9_001);
   });
 
-  it('18-20 finding 1: the default clock running ahead of the system clock (the board run) reads whole milliseconds', () => {
-    // A record timestamp 60 s ahead puts the gate's time ahead of Date.now, so every
-    // reading comes from the floor plus performance.now elapsed time.
+  it('18-20 finding 1 (D-18-51): with the default clock and a record 60 s ahead, the gate time holds at that whole millisecond and the alarm is active', () => {
     const real = createGateClock();
-    const ahead = Date.now() + 60_000;
+    const ahead = Date.now() + 60_000.4;
     real.observe(ahead);
-    let previous = ahead;
-    for (let i = 0; i < 1_000; i++) {
-      const t = real.now();
-      expect(Number.isSafeInteger(t)).toBe(true);
-      expect(t).toBeGreaterThanOrEqual(previous);
-      previous = t;
-    }
+    const held = Math.ceil(ahead);
+    for (let i = 0; i < 1_000; i++) expect(real.now()).toBe(held);
+    expect(real.alarm()?.active).toBe(true);
+    expect(Number.isSafeInteger(real.alarm()!.stepMs)).toBe(true);
   });
 });
 
@@ -193,7 +249,7 @@ describe('memory store details', () => {
     expect((await store.get<string>(key))?.value).toBe(sized(0));
   });
 
-  it('a manual clock stays put without monotonic time', () => {
+  it('a manual clock stepped back stays at its high-water mark', () => {
     const { clock, set } = manualClock(10);
     set(5);
     expect(clock.now()).toBe(10);

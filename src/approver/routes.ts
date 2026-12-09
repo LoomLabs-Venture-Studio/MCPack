@@ -18,7 +18,8 @@
  * `self_approval`, `override_required`; 409 `already_decided`,
  * `stale_statement`, `stale_execution`, `attempt_limit`; 410 `expired`,
  * `request_deleted`; 413 `attestation_too_large`, `record_too_large`; 503
- * `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`;
+ * `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`,
+ * `clock_unavailable` (D-18-51);
  * 400 `attestation_invalid`; otherwise 200, including an approval whose run
  * was refused at its checks (`ok: true, status: 'refused'`). A malformed
  * query, body or action (the queue's `TypeError`) is 400; a store refusal or a
@@ -79,6 +80,7 @@ export const REFUSAL_STATUS: Readonly<Record<DeadLetterRefusal, number>> = Objec
   request_key_unavailable: 503,
   caller_check_unavailable: 503,
   engine_unavailable: 503,
+  clock_unavailable: 503,
   attestation_invalid: 400,
 });
 

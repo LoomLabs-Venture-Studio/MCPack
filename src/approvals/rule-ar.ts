@@ -77,7 +77,9 @@ export type ApprovalRefusal =
   | 'record_too_large'
   | 'request_key_unavailable'
   | 'caller_check_unavailable'
-  | 'engine_unavailable';
+  | 'engine_unavailable'
+  /** D-18-51 (a Phase 18 addition, ADR-004 change log for Phase 20): the gate's clock alarm is active; retry later, the hold stays pending. */
+  | 'clock_unavailable';
 
 /**
  * An approver's decision on a hold (ADR-004 `ApprovalDecisionRequest`).

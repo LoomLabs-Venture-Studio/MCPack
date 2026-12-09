@@ -202,7 +202,7 @@ function fixture(input: FixtureInput = {}) {
   const engine = new MCPackEngine(built.toolDefinitions, { roles });
   engines.push(engine);
   let t = T0;
-  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t, monotonic: () => 0 }) });
+  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const content = testRing();
   const request = input.requestRing ?? testRing();
   const roleMap: Record<string, string> = { 'person-a': 'agent', 'person-b': 'finance', 'person-c': 'lead' };

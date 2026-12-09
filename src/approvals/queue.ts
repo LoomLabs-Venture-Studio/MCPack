@@ -5,6 +5,10 @@
  *
  * `decide(approver, holdId, request)`:
  *
+ * - **The clock alarm** (D-18-51): while the gate clock's alarm is active,
+ *   every decision and dead-letter action is refused with `clock_unavailable`
+ *   before the hold is read (one `approval` or `dead_letter` record, as for
+ *   any refusal); the hold stays pending and nothing runs.
  * - **Rule AR** (`src/approvals/rule-ar.ts`) on the hold read fresh. A hold
  *   that doesn't exist, is past its tombstone, or that this approver may not
  *   decide reads as `not_found`. Every refused attempt writes an `approval`
@@ -174,6 +178,13 @@ export interface ApprovalQueueOptions {
   readonly proofVerifiers?: Readonly<Record<string, ProofVerifier>> | undefined;
   /** A proof verifier's timeout (default 5 s). */
   readonly proofVerifierTimeoutMs?: number | undefined;
+  /**
+   * The gate clock's alarm (D-18-51): true while the system clock is more
+   * than 5 s behind the gate's time, as of the last `holds.now()`; the gate
+   * counts each true answer as a refusal. Decisions and dead-letter actions
+   * are then refused with `clock_unavailable`. Default: never.
+   */
+  clockRefuses?(): boolean;
 }
 
 /** Compare-and-set passes of one decision before it gives up: room for H-10's 100 forced conflicts. */
@@ -564,6 +575,12 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
       const ring = holds.contentKey();
       const usable = isUsablePrincipal(approver);
       const role = usable ? roleFor(approver) : undefined;
+      // D-18-51: while the clock alarm is active nothing is decided and the hold stays pending. Before
+      // the hold is read, so the answer is the same for every hold ID.
+      if (opts.clockRefuses?.() === true) {
+        const unread = { holdId: String(holdId), hold: undefined, ring, approver, role, decisionId, now, decision: request.decision };
+        return refused('clock_unavailable', 'approval.clock_unavailable', unread);
+      }
       const hold = typeof holdId === 'string' ? await readHold(ring, holdId, now) : undefined;
       const base = { holdId: String(holdId), hold, ring, approver, role, decisionId, now, decision: request.decision };
       if (hold === undefined) return refused('not_found', 'approval.unknown_hold', base);
@@ -639,6 +656,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     callerStatusTimeoutMs: opts.callerStatusTimeoutMs,
     proofVerifiers: opts.proofVerifiers,
     proofVerifierTimeoutMs: opts.proofVerifierTimeoutMs,
+    clockRefuses: opts.clockRefuses,
   });
 
   // ─── Views (18-13) ───────────────────────────────────────────────────────────

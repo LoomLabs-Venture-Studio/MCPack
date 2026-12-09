@@ -87,7 +87,7 @@ A decision body is `{ "decision": "approve" | "deny", "statementDigest": "…", 
 | 405, 413, 415 | Wrong method; body too large (`attestation_too_large` and `record_too_large` are 413 too); not `application/json` |
 | 409 | `already_decided`, `stale_statement`, `stale_execution`, `attempt_limit` |
 | 410 | `expired`, `request_deleted` |
-| 503 | `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`, or a store failure (`unavailable`): retry later; the hold stays pending |
+| 503 | `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`, `clock_unavailable` (the server's clock went backwards), or a store failure (`unavailable`): retry later; the hold stays pending |
 
 A refusal's body is `{ "ok": false, "reason": "…" }`; the listener's own refusals are `{ "error": "…" }`.
 
@@ -312,7 +312,7 @@ createServer(receiver.listener).listen(8080, '127.0.0.1'); // behind a TLS proxy
 - **Any other event** goes to `onEvent`.
 - **`missed`** makes it list the pending holds and present those it hasn't.
 
-It answers 204 once the delivery is handled, 401 to a delivery that fails verification, 405 to anything but POST, 413 to a body over `maxBodyBytes` (default 1 MiB), and 500 when handling fails (the API unreachable, the connector throwing, or a decision the gate can't take yet: `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`). After a 500 the sender retries and the hold is presented again. `present` should return promptly: the sender gives up on a delivery after 30 s. For a person who answers later, return `undefined` and keep `ctx.decide`. `receiver.receive({ headers, body })` does the same for a body your framework already read.
+It answers 204 once the delivery is handled, 401 to a delivery that fails verification, 405 to anything but POST, 413 to a body over `maxBodyBytes` (default 1 MiB), and 500 when handling fails (the API unreachable, the connector throwing, or a decision the gate can't take yet: `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`, `clock_unavailable`). After a 500 the sender retries and the hold is presented again. A decision refused with `clock_unavailable` (503: the server's clock went backwards) is retried like the other temporary refusals, and the hold stays pending until it is decided. `present` should return promptly: the sender gives up on a delivery after 30 s. For a person who answers later, return `undefined` and keep `ctx.decide`. `receiver.receive({ headers, body })` does the same for a body your framework already read.
 
 ### The approver client
 
@@ -470,7 +470,7 @@ mcpack-approve show hold_… --token-file approver.token        # review; note t
 mcpack-approve approve hold_… --digest sha384:… --token-file approver.token
 ```
 
-If the hold's statement digest isn't the one given, nothing is decided and the command exits 1. After a decision, repeating the same decision prints the hold's current status (exit 0, nothing runs again); the other decision is refused with `already_decided`. An approval whose run is then refused at its checks (for example `caller_inactive`) exits 1 and says the call will not run.
+If the hold's statement digest isn't the one given, nothing is decided and the command exits 1. After a decision, repeating the same decision prints the hold's current status (exit 0, nothing runs again); the other decision is refused with `already_decided`. An approval whose run is then refused at its checks (for example `caller_inactive`) exits 1 and says the call will not run. A decision the gate can't take yet is refused with a hint to try again later and exits 1; the hold stays pending. `clock_unavailable` is one: while the server's system clock is more than 5 s behind the time the gate has already reached, it decides nothing, and the CLI says the server's clock went backwards.
 
 ### What it prints
 

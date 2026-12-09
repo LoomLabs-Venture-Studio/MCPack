@@ -16,7 +16,7 @@ import { createMCPackServer } from '../src/build.js';
 import { assertNoReservedArguments } from '../src/gate.js';
 import { NO_PLANS, NO_RULEBOOK_POLICY_HASH, createPipeline, parseLoose } from '../src/pipeline/stages.js';
 import type { PipelineHooks, PipelineOutcome, PlanLookup, StagedCall } from '../src/pipeline/stages.js';
-import { GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
+import { CLOCK_UNAVAILABLE_TEXT, GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
 import { MAX_TARGET_ELEMENTS } from '../src/rulebook/target.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
@@ -629,5 +629,71 @@ describe('review round 1 (R1-A): stages', () => {
       stage: 8, outcome: 'hold', rulesFired: ['rows.no_where'],
     });
     expect(f.upstream.effects).toEqual([]);
+  });
+});
+
+// ─── D-18-51: the clock alarm ─────────────────────────────────────────────────
+
+describe('D-18-51: the clock alarm in the pipeline', () => {
+  it('a call of a tool that needs a plan is refused with CLOCK_UNAVAILABLE after stage 5, before a reconcile, a plan read or an engine; stages 2 to 5, check-backs and tools without a plan answer as before', async () => {
+    let alarm = true;
+    let asked = 0;
+    const plans = { check: vi.fn(PLANS.check) };
+    const reconcile = vi.fn(async () => undefined);
+    const checkBack = vi.fn(async (): Promise<CallToolResult> => ({ content: [{ type: 'text', text: 'checked' }] }));
+    const engine = counting('allow');
+    const dispatched: string[] = [];
+    const run = createPipeline({
+      schemas: SCHEMAS,
+      isVisible: (tool) => tool !== 'hidden',
+      rulebook: RB,
+      policyHash: HASH,
+      riskEngine: engine,
+      plans,
+      hooks: { reconcile, checkBack },
+      now: () => 5,
+      clockRefuses: () => {
+        asked += 1;
+        return alarm;
+      },
+      dispatch: async (call): Promise<CallToolResult> => {
+        dispatched.push(call.tool);
+        return { content: [{ type: 'text', text: 'ran' }] };
+      },
+    });
+    let n = 0;
+    const call = (tool: string, args: unknown, role = 'owner', operationId?: string): Promise<PipelineOutcome> =>
+      run({
+        decisionId: `dec_${String(n++).padStart(22, '0')}`, principal: PRINCIPAL, role, tool, args, signal: new AbortController().signal,
+        ...(operationId === undefined ? {} : { operationId }),
+      });
+    const usable = { table: 't', limit: 1, where: 'id = 1', plan_handle: 'pln_live' };
+
+    // With a usable plan and an operation ID (a reconcile), and without a handle: both refused.
+    const refused = await call('delete_rows', usable, 'owner', 'op-1');
+    expect(refused).toMatchObject({ stage: 6, outcome: 'deny', rulesFired: ['clock.unavailable'] });
+    expect(refused.result.isError).toBe(true);
+    expect(textOf(refused)).toBe(`${CLOCK_UNAVAILABLE_TEXT} (decision dec_${'0'.repeat(22)})`);
+    expect(await call('drop_db', {})).toMatchObject({ stage: 6, rulesFired: ['clock.unavailable'] });
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(plans.check).not.toHaveBeenCalled();
+    expect(engine.calls).toBe(0);
+    // Earlier stages answer as before, without asking the clock.
+    expect(await call('hidden', {})).toMatchObject({ stage: 2 });
+    expect(await call('drop_db', {}, 'viewer')).toMatchObject({ stage: 4, rulesFired: ['rules.forbidden'] });
+    expect(await call('delete_rows', { table: 't' })).toMatchObject({ stage: 5 });
+    // A check-back only reads; a tool that needs no plan is not plan-gated.
+    expect(await call('delete_rows', { hold_id: 'hold_x' })).toMatchObject({ stage: 3, result: { content: [{ type: 'text', text: 'checked' }] } });
+    expect(await call('free', { q: 'x' })).toMatchObject({ stage: 9, outcome: 'allow' });
+    expect(await call('export_rows', { table: 't', rows: 2 })).toMatchObject({ stage: 9, outcome: 'allow' });
+    expect(dispatched).toEqual(['free', 'export_rows']);
+    expect(asked).toBe(2);
+
+    // Cleared: the same call reconciles, passes its plan check and runs.
+    alarm = false;
+    expect(await call('delete_rows', usable, 'owner', 'op-1')).toMatchObject({ stage: 9, outcome: 'allow' });
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    expect(plans.check).toHaveBeenCalledTimes(1);
+    expect(dispatched).toEqual(['free', 'export_rows', 'delete_rows']);
   });
 });

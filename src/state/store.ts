@@ -120,7 +120,23 @@ export interface HoldEvent {
 
 // ── Evidence (Phase 19) ──────────────────────────────────────────────────────
 
-export type EvidencePhase = 'authorized' | 'completed' | 'denied' | 'held' | 'uncertain' | 'expired' | 'plan' | 'approval' | 'dead_letter' | 'gap' | 'alarm_gap' | 'checkpoint';
+/** `'clock'` is a Phase 18 addition (D-18-51; ADR-004 change log for Phase 20): the gate's clock alarm raised or cleared. */
+export type EvidencePhase = 'authorized' | 'completed' | 'denied' | 'held' | 'uncertain' | 'expired' | 'plan' | 'approval' | 'dead_letter' | 'gap' | 'alarm_gap' | 'checkpoint' | 'clock';
+
+/**
+ * What a `'clock'` evidence record carries (D-18-51; ADR-004 change log for Phase 20): the gate's clock alarm raised
+ * (the system clock more than 5 s behind the gate's high-water mark) or cleared (within 5 s again). Times are whole
+ * milliseconds since the epoch.
+ */
+export interface ClockEvidence {
+  readonly event: 'raised' | 'cleared';
+  /** The system clock's reading. */
+  readonly wall: number;
+  /** The gate's high-water mark: the gate's time, which held there. Also the record's `ts`. */
+  readonly highWater: number;
+  /** `highWater - wall`: how far the system clock was behind; 0 when it had caught up. */
+  readonly stepMs: number;
+}
 
 export interface EvidenceRecord {
   readonly v: 0;
@@ -155,6 +171,8 @@ export interface EvidenceRecord {
   readonly unverifiable?: { readonly fromSeq: number; readonly throughSeq: number };
   /** On 'approval' and 'dead_letter' records, and on the 'authorized' record of a call run on approval or re-dispatched: who decided, and the opaque attestation unchanged (ADR-004 decisions 10 and 12). */
   readonly approval?: ApprovalEvidence;
+  /** Only on a 'clock' record (D-18-51; a Phase 18 addition, ADR-004 change log for Phase 20). Such a record is about the gate, not a caller: its `principalKey` is the all-zero keyed digest, `tool` is empty and `argHash` null. */
+  readonly clock?: ClockEvidence;
   /** Only on a 'checkpoint' record: the deployment's first record (the starting setting), a switch announcement, or the first record of a compaction snapshot (a restatement of the active setting). Each is appended to the checkpoint store as a Checkpoint whose `setting` is this value; at startup the gate first verifies the journal against the store's latest checkpoint, then re-sends what the store hasn't acknowledged (ADR-001 §4.5; ADR-004 decision 9). Switches happen only at startup: the gate serves no call until the store acknowledges this checkpoint, or, if the sink has no `checkpoints`, logs that the switch isn't anchored outside. `alg` may only stay the same or get stronger. Phase 19 turns this into a discriminated union. */
   readonly nextHash?: HashSetting;
   /** The previous record's `hash`, method name included; after a switch it still carries the old tag. Only the deployment's very first record has an all-zero `prev`: the method name, a colon, then zeros as long as its hex output (96 for sha384). A snapshot's first record links to the head of the journal it replaces. */
@@ -179,7 +197,7 @@ export interface CommitBatch {
   readonly expect?: Readonly<Record<string, number>>;
   /** key -> new value, or null to delete. */
   readonly put: Readonly<Record<string, unknown | null>>;
-  /** If set, the store refuses the batch (conflict 'notAfter') when the gate's time is at or past this as the batch is appended under the write lock. The gate's time never goes backwards: the larger of the system clock and the highest record timestamp read, plus monotonic time since (ADR-001 §4.4). Same units as the records' `expiresAt`. Every batch that reserves budget, starts a run or activates a plan carries it (ADR-003 §4, §5.4). */
+  /** If set, the store refuses the batch (conflict 'notAfter') when the gate's time is at or past this as the batch is appended under the write lock. The gate's time never goes backwards: the system clock, never below the highest time the gate has used or read (D-18-51, which replaces ADR-001 §4.4's monotonic carry). Same units as the records' `expiresAt`. Every batch that reserves budget, starts a run or activates a plan carries it (ADR-003 §4, §5.4). */
   readonly notAfter?: number;
 }
 
