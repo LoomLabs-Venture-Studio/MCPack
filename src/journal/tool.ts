@@ -12,7 +12,9 @@
  *   counted as damage: it is a write in progress, or a torn tail the next
  *   start repairs. The journal's file identity (device and inode) is compared
  *   before and after the read, so a file compaction replaced mid-read is read
- *   again.
+ *   again. With `--checkpoints <file>` (19-13) it also compares the journal
+ *   with a local `checkpoints.jsonl`, read first and line by line, and
+ *   reports the first checkpoint it diverges from (exit 3).
  * - `journal restore <dir> --from <backup dir> [--yes]`: copies the backup's
  *   journal next to the journal, `fsync`s it, verifies the copy, then keeps
  *   the current journal as `journal.damaged-<unix ms>` (a hard link) and
@@ -60,6 +62,8 @@ import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import type { Digest } from '../crypto/digest.js';
 import { escapeForDisplay } from '../display.js';
+import { CheckpointMatcher, CheckpointsFileReader, divergenceDescription, type Divergence, type DivergenceKind } from '../evidence/checkpoint.js';
+import type { Checkpoint } from '../evidence/sink.js';
 import { manifestCheck, manifestHash, type ManifestOutcome } from '../manifest/cli.js';
 import { buildGateEvidence } from '../state/records.js';
 import { JournalChain, prepareRecord, type EvidenceBody, type UnchainedRecord } from './chain.js';
@@ -93,11 +97,13 @@ Offline tools for an MCPack deployment's journal and manifest (see
 docs/journal.md and docs/manifest.md). <dir> is the deployment's journal.dir.
 
 Commands:
-  journal verify <dir> [--json]
+  journal verify <dir> [--json] [--checkpoints <file>]
       Check the journal: framing, both hash chains, the hash-setting history
       and header times. Prints a summary, or the first damage with the
       batches a truncation would discard and both recovery options. Safe
-      while copies run.
+      while copies run. With --checkpoints, also compare the journal with a
+      checkpoints.jsonl (the file sink's is <dir>/evidence/checkpoints.jsonl)
+      and print the first checkpoint it diverges from.
   journal restore <dir> --from <backup dir> [--yes]
       Replace the journal with the backup directory's journal, verified,
       keeping the current one as journal.damaged-<unix ms>. Every copy must
@@ -116,13 +122,16 @@ Commands:
 
 Options:
   --json        verify, manifest check: print JSON
+  --checkpoints <file>
+                verify: the checkpoints.jsonl to compare the journal with
   --yes         restore, accept-truncation: don't ask for confirmation
   -h, --help    Print this help
   --version     Print the version
 
 Exit status: 0 done or clean; 1 refused (a copy is running, the digest
-doesn't match, or no confirmation); 2 usage error; 3 damage, mismatch or
-invalid input; 4 I/O or permission error.
+doesn't match, or no confirmation); 2 usage error; 3 damage, mismatch
+(a checkpoint the journal diverges from) or invalid input; 4 I/O or
+permission error.
 `;
 
 /**
@@ -207,6 +216,7 @@ const OPTIONS = {
   from: { type: 'string' },
   'after-seq': { type: 'string' },
   'discard-digest': { type: 'string' },
+  checkpoints: { type: 'string' },
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean' },
 } as const;
@@ -233,7 +243,10 @@ interface CommandSpec {
 }
 
 const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>([
-  ['journal verify', { operand: 'journal directory', options: ['json'], required: new Map(), run: (dir, v, ctx) => journalVerify(dir, v.json === true, ctx) }],
+  [
+    'journal verify',
+    { operand: 'journal directory', options: ['json', 'checkpoints'], required: new Map(), run: (dir, v, ctx) => journalVerify(dir, v.json === true, v.checkpoints, ctx) },
+  ],
   [
     'journal restore',
     {
@@ -583,7 +596,48 @@ export interface JournalVerifyJson {
   readonly tail: { readonly offset: number; readonly bytes: number; readonly afterSeq: number } | null;
   /** The first damage, the discard list of a truncation after its `afterSeq`, and the list's digest; null when there is none. */
   readonly damage: (JournalDamage & { readonly discardDigest: Digest; readonly discard: DiscardList }) | null;
+  /** Only with `--checkpoints` (19-13): the comparison with the checkpoints file. */
+  readonly checkpoints?: JournalVerifyCheckpointsJson;
 }
+
+/**
+ * `journal verify --checkpoints <file> --json`'s `checkpoints` **[PUBLIC,
+ * STABLE]** (19-13; an additive key, present only with the flag).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface JournalVerifyCheckpointsJson {
+  /** The file, as an absolute path. */
+  readonly file: string;
+  /** Checkpoints in the file (complete lines). */
+  readonly count: number;
+  /** The first and last checkpoint's seq; null when there is none. */
+  readonly seq: { readonly first: number; readonly last: number } | null;
+  /** Checkpoints before the journal's first record (after compaction), not compared. */
+  readonly notCompared: number;
+  /** Whether the last line was incomplete: an append that never completed, ignored. */
+  readonly tornLine: boolean;
+  /** The first checkpoint the journal diverges from, or null. */
+  readonly divergence: null | {
+    /** Its 1-based line in the file. */
+    readonly line: number;
+    readonly kind: Exclude<DivergenceKind, 'before_journal'>;
+    readonly seq: number;
+    readonly evidenceSeq: number;
+    /** What the checkpoint names: a seq (`behind`), an evidenceSeq (`evidence_behind`), a hash, or a setting. */
+    readonly expected: number | string | { readonly alg: string; readonly contentKeyId: string; readonly principalKeyId: string };
+    /** What the journal has there: a seq, an evidenceSeq, a hash, a setting, or null (no setting). */
+    readonly found: number | string | { readonly alg: string; readonly contentKeyId: string; readonly principalKeyId: string } | null;
+    readonly description: string;
+  };
+}
+
+/**
+ * The keys of `journal verify --checkpoints <file> --json`'s `checkpoints`, in order.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const JOURNAL_VERIFY_CHECKPOINTS_JSON_KEYS: readonly string[] = Object.freeze(['file', 'count', 'seq', 'notCompared', 'tornLine', 'divergence']);
 
 /**
  * The keys of `journal verify --json`, in order.
@@ -601,8 +655,8 @@ interface Verified {
   readonly start: { readonly seq: number; readonly evidenceSeq: number } | null;
 }
 
-/** One read of the journal, or `null` when the file at `path` was replaced during it. */
-async function verifyOnce(path: string, ops: FileOps): Promise<Verified | null> {
+/** One read of the journal, or `null` when the file at `path` was replaced during it. `matcher` sees every record read. */
+async function verifyOnce(path: string, ops: FileOps, matcher?: CheckpointMatcher): Promise<Verified | null> {
   const before = await ops.stat(path);
   let start: Verified['start'] = null;
   const report = await inspectJournal(path, ops, {
@@ -610,6 +664,7 @@ async function verifyOnce(path: string, ops: FileOps): Promise<Verified | null> 
       // The file's first record is a checkpoint, an evidence record (§2.4).
       const head = records[0];
       start ??= { seq: header.firstSeq, evidenceSeq: head?.kind === 'evidence' ? head.record.evidenceSeq : 0 };
+      if (matcher !== undefined) for (const record of records) matcher.observe(record);
     },
   });
   const after = await ops.stat(path);
@@ -737,20 +792,154 @@ function verifyText(root: string, verified: Verified): string[] {
   return lines;
 }
 
-async function journalVerify(dir: string, json: boolean, ctx: Ctx): Promise<number> {
+async function journalVerify(dir: string, json: boolean, checkpointsFile: string | undefined, ctx: Ctx): Promise<number> {
   const root = resolve(dir);
   const path = join(root, JOURNAL_FILE);
   if (!(await exists(ctx.ops, path))) return ctx.fail(`there is no journal at ${path}`, MCPACK_EXIT.io);
+  // The checkpoints first: each covers records already on disk, so the journal read after them holds all they name.
+  let checkpoints: CheckpointsRead | undefined;
+  if (checkpointsFile !== undefined) {
+    const file = resolve(checkpointsFile);
+    if (!(await exists(ctx.ops, file))) return ctx.fail(`there is no checkpoints file at ${file}`, MCPACK_EXIT.io);
+    const read = await readCheckpointsFile(ctx.ops, file, await firstSeqOf(ctx.ops, path));
+    if ('problem' in read) return ctx.fail(`${file} line ${read.line}: ${read.problem}`, MCPACK_EXIT.invalid);
+    checkpoints = read;
+  }
   let verified: Verified | null = null;
+  let matcher: CheckpointMatcher | undefined;
   for (let attempt = 0; verified === null; attempt += 1) {
     if (attempt === VERIFY_ATTEMPTS) {
       return ctx.fail(`the journal was replaced (by compaction) during each of ${VERIFY_ATTEMPTS} reads; run verify again`, MCPACK_EXIT.io);
     }
-    verified = await verifyOnce(path, ctx.ops);
+    matcher = checkpoints === undefined ? undefined : new CheckpointMatcher(checkpoints.kept);
+    verified = await verifyOnce(path, ctx.ops, matcher);
   }
-  if (json) ctx.io.stdout.write(`${asciiJson(verifyJson(verified))}\n`);
-  else for (const line of verifyText(root, verified)) ctx.out(line);
-  return verified.report.damage === null ? MCPACK_EXIT.ok : MCPACK_EXIT.invalid;
+  const compared = checkpoints === undefined ? undefined : compareCheckpoints(checkpoints, matcher!);
+  if (json) ctx.io.stdout.write(`${asciiJson(compared === undefined ? verifyJson(verified) : { ...verifyJson(verified), checkpoints: compared })}\n`);
+  else {
+    for (const line of verifyText(root, verified)) ctx.out(line);
+    if (compared !== undefined) for (const line of checkpointsText(compared)) ctx.out(line);
+  }
+  return verified.report.damage === null && (compared?.divergence ?? null) === null ? MCPACK_EXIT.ok : MCPACK_EXIT.invalid;
+}
+
+// ── journal verify --checkpoints (19-13) ─────────────────────────────────────
+
+/** The longest `checkpoints.jsonl` line read (a checkpoint is well under 1 KiB). */
+const CHECKPOINT_LINE_MAX = 65_536;
+
+/** `--checkpoints <file>` read: the checkpoints from the journal's first seq on, with their lines, and the file's counts. */
+interface CheckpointsRead {
+  readonly file: string;
+  readonly kept: readonly Checkpoint[];
+  readonly lines: readonly number[];
+  readonly count: number;
+  readonly first: number | null;
+  readonly last: number | null;
+  readonly before: number;
+  readonly tornLine: boolean;
+}
+
+/** The journal's first seq, from its first batch header (1 when it doesn't decode: nothing is left out). */
+async function firstSeqOf(ops: FileOps, path: string): Promise<number> {
+  const fd = await ops.open(path, 'r');
+  return withFd(ops, fd, async () => {
+    const header = Buffer.alloc(HEADER_BYTES);
+    const read = await ops.readAt(fd, header, 0);
+    const decoded = read === HEADER_BYTES ? decodeHeader(header) : null;
+    return decoded?.ok === true ? decoded.header.firstSeq : 1;
+  });
+}
+
+/**
+ * Reads the checkpoints file line by line ({@link CheckpointsFileReader}: its
+ * own chain checked as it goes), keeping the checkpoints from `firstSeq` on;
+ * those before it (compaction removed their records) are counted, not kept.
+ */
+async function readCheckpointsFile(ops: FileOps, file: string, firstSeq: number): Promise<CheckpointsRead | { readonly line: number; readonly problem: string }> {
+  const fd = await ops.open(file, 'r');
+  return withFd(ops, fd, async () => {
+    const reader = new CheckpointsFileReader();
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    const kept: Checkpoint[] = [];
+    const lines: number[] = [];
+    let count = 0;
+    let before = 0;
+    let first: number | null = null;
+    let last: number | null = null;
+    let carry = Buffer.alloc(0);
+    const buffer = Buffer.allocUnsafe(COPY_CHUNK);
+    for (let at = 0; ; ) {
+      const read = await ops.readAt(fd, buffer, at);
+      if (read === 0) break;
+      at += read;
+      const chunk = carry.length === 0 ? buffer.subarray(0, read) : Buffer.concat([carry, buffer.subarray(0, read)]);
+      let from = 0;
+      for (let end = chunk.indexOf(0x0a); end >= 0; end = chunk.indexOf(0x0a, from)) {
+        let text: string;
+        try {
+          text = decoder.decode(chunk.subarray(from, end));
+        } catch {
+          return { line: reader.lines + 1, problem: 'not UTF-8' };
+        }
+        from = end + 1;
+        const cp = reader.line(text);
+        if (cp === null) continue;
+        if ('problem' in cp) return cp;
+        count += 1;
+        first ??= cp.seq;
+        last = cp.seq;
+        if (cp.seq < firstSeq) before += 1;
+        else {
+          kept.push(cp);
+          lines.push(reader.lines);
+        }
+      }
+      carry = Buffer.from(chunk.subarray(from));
+      if (carry.length > CHECKPOINT_LINE_MAX) return { line: reader.lines + 1, problem: `longer than ${CHECKPOINT_LINE_MAX} bytes` };
+    }
+    return { file, kept, lines, count, first, last, before, tornLine: carry.length > 0 };
+  });
+}
+
+/** The journal read through `matcher` compared with every kept checkpoint, in file order: the counts and the first divergence. */
+function compareCheckpoints(read: CheckpointsRead, matcher: CheckpointMatcher): JournalVerifyCheckpointsJson {
+  let notCompared = read.before;
+  let first: { readonly divergence: Divergence; readonly line: number } | null = null;
+  for (let i = 0; i < read.kept.length && first === null; i += 1) {
+    const divergence = matcher.divergenceOf(i);
+    if (divergence?.kind === 'before_journal') notCompared += 1;
+    else if (divergence !== null) first = { divergence, line: read.lines[i]! };
+  }
+  return {
+    file: read.file,
+    count: read.count,
+    seq: read.first === null ? null : { first: read.first, last: read.last! },
+    notCompared,
+    tornLine: read.tornLine,
+    divergence: first === null ? null : divergenceJson(first.divergence, first.line),
+  };
+}
+
+function divergenceJson(d: Divergence, line: number): NonNullable<JournalVerifyCheckpointsJson['divergence']> {
+  const cp = d.checkpoint;
+  const kind = d.kind as Exclude<DivergenceKind, 'before_journal'>;
+  const expected = { behind: cp.seq, evidence_behind: cp.evidenceSeq, head: cp.head, evidence_head: cp.evidenceHead, setting: cp.setting }[kind];
+  return { line, kind, seq: cp.seq, evidenceSeq: cp.evidenceSeq, expected, found: d.found, description: divergenceDescription(d) };
+}
+
+/** "checkpoints: 1,204 in <file>, seq 1–18224; the journal matches every one" and its variants. */
+function checkpointsText(c: JournalVerifyCheckpointsJson): string[] {
+  if (c.count === 0) return [`checkpoints: none in ${c.file}${c.tornLine ? ' (an incomplete last line, an append that never completed, is ignored)' : ''}`];
+  const parts = [`checkpoints: ${plural(c.count, 'checkpoint', 'checkpoints')} in ${c.file}, seq ${seqRange(c.seq!.first, c.seq!.last)}`];
+  if (c.tornLine) parts.push('an incomplete last line (an append that never completed) is ignored');
+  if (c.notCompared > 0) parts.push(`${plural(c.notCompared, 'checkpoint is', 'checkpoints are')} before the journal's first record, not compared`);
+  if (c.divergence === null) {
+    parts.push(c.notCompared === 0 ? 'the journal matches every one' : 'the journal matches every other one');
+    return [parts.join('; ')];
+  }
+  const d = c.divergence;
+  return [parts.join('; '), `divergence: line ${d.line}, the checkpoint at seq ${d.seq}: ${d.description}.`];
 }
 
 // ── journal restore ──────────────────────────────────────────────────────────
