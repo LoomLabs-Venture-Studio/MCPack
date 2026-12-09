@@ -95,6 +95,7 @@ function configKeys(): DeploymentKeysConfig {
     requestState: { active: { id: 'rs-1', key: randomBytes(32) } },
     content: { active: { id: 'ct-1', key: randomBytes(32) } },
     webhook: { active: { id: 'wh-1', key: randomBytes(32) } },
+    principal: { active: { id: 'pr-1', key: randomBytes(32) } },
   };
 }
 

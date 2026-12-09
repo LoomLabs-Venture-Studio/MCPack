@@ -119,7 +119,8 @@ const APPROVER_LABEL = 'mcpack-approver-key-v1';
 
 /**
  * The approver's pseudonymous key in evidence and on the hold: a keyed digest
- * of their person key (ADR-004 `ApprovalEvidence.approverKey`).
+ * of their person key (ADR-004 `ApprovalEvidence.approverKey`) under the
+ * principal key, so pass the principal ring (board Q6b; 19-FORMAT-DRAFT §4).
  *
  * @since v2.0 (Phase 18)
  */
@@ -238,6 +239,8 @@ export function actorRules(input: {
  */
 export function ruleAR(input: {
   readonly ring: LoadedKeyRing;
+  /** The principal key ring, which keys the approver's pseudonym (`approverKey`; 19-05). */
+  readonly principalRing: LoadedKeyRing;
   readonly approver: Principal;
   readonly approverRole: string | undefined;
   readonly decision: 'approve' | 'deny';
@@ -270,7 +273,7 @@ export function ruleAR(input: {
   const { role: approverRole, selfApproval } = actor;
 
   // 6, before 5: a decided hold answers already_decided (or, to a repeat, its status) even once expired.
-  const key = approverKeyOf(input.ring, approver);
+  const key = approverKeyOf(input.principalRing, approver);
   if (hold.decisions.some((d) => d.approverKey === key && d.approverRole === approverRole && d.decision === input.decision)) {
     return { ok: 'repeat' };
   }

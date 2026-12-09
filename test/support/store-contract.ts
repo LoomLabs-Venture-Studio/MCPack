@@ -8,7 +8,7 @@ import { describe, it, expect } from 'vitest';
 import { PERSISTED_LIMITS } from '../../src/contracts.js';
 import { createGateClock } from '../../src/state/memory-store.js';
 import type { GateClock } from '../../src/state/memory-store.js';
-import { buildEvidenceRecord, buildHoldEvent, evidenceKey, outboxKey, withRecords } from '../../src/state/records.js';
+import { buildCallerEvidence, buildHoldEvent, evidenceKey, outboxKey, withRecords } from '../../src/state/records.js';
 import type { StateStore } from '../../src/state/store.js';
 
 export type MakeStore = (ctx: { readonly clock: GateClock }) => StateStore | Promise<StateStore>;
@@ -20,11 +20,12 @@ export function manualClock(start = 1_000_000): { clock: GateClock; set(ms: numb
 }
 
 export function sampleEvidence(decisionId: string) {
-  return buildEvidenceRecord({
+  return buildCallerEvidence({
     ts: 1_000_000,
     phase: 'approval',
     decisionId,
     principalKey: `hmac-sha384:k1:${'a'.repeat(96)}`,
+    role: 'support-agent',
     tool: 'refund_payment',
     argHash: null,
     outcome: 'allow',
@@ -106,7 +107,7 @@ export function runStoreContract(name: string, makeStore: MakeStore): void {
       expect(await store.get(outboxKey(event))).toBeUndefined();
 
       // An oversized evidence record refuses the state change too.
-      const big = buildEvidenceRecord({ ...evidence, decisionId: 'dec_big', args: 'x'.repeat(PERSISTED_LIMITS.recordBytes) });
+      const big = buildCallerEvidence({ ...evidence, decisionId: 'dec_big', args: 'x'.repeat(PERSISTED_LIMITS.recordBytes) });
       const tooBig = withRecords(
         { expect: { 'hold/1': held!.version }, put: { 'hold/1': { status: 'approved' } } },
         { evidence: [big] },

@@ -1,0 +1,165 @@
+# The deployment manifest (v2.0)
+
+The manifest is one JSON file, reviewed like code, that says what your deployment is allowed to be: its rulebook, its identity and configuration generation, its evidence profile, the version of each piece of code it trusts to decide, and every tool it serves, pinned by digests of its input schema and description. Your configuration names the file **and its expected hash**, and the gate refuses to start on any other bytes.
+
+That gives you two guarantees at startup:
+
+- **Only a reviewed rulebook runs.** Raising `refund_payment`'s automatic cap in a file nobody reviewed changes the hash, and the gate refuses to start until the reviewed file and its hash are updated together.
+- **Upstream tools can't change behind your back.** If a server you wrap or proxy changes a tool's input schema or description (a "rug pull" or tool-poisoning change), the gate refuses to start and prints the new entry for you to review and paste.
+
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). The `mcpack` command (`mcpack manifest hash` and `mcpack manifest check`) arrives later in this phase; until then, [read the hash from the startup refusal](#getting-the-hash). Enforce mode with a rulebook or a risk engine also needs the durable state journal, which arrives in this phase too.
+
+## When you need one
+
+| Deployment (enforce mode) | Manifest |
+|---|---|
+| With a rulebook, a risk engine, or both | **Required.** An inline `config.rulebook` is refused: the rulebook goes in the manifest. |
+| Roles only (no rulebook, no risk engine) | Optional. With one, the gate still pins the tools you serve. |
+
+`config.rulebook` and `config.manifest` together are refused: a sealed deployment's rulebook is the manifest's.
+
+## Configuration
+
+```ts
+import { createMCPackServer, fileKeyProvider } from '@llvs/mcpack';
+
+const server = await createMCPackServer({
+  name: 'payments', version: '1.0.0', tools,
+  keys: fileKeyProvider({ path: '/etc/mcpack/payments/keys.json' }),
+  manifest: {
+    file: '/etc/mcpack/payments/manifest.json',   // an absolute path
+    hash: 'sha384:4b1d0c…e92a',                    // as `mcpack manifest hash` prints it (96 hex digits)
+  },
+  identity, roleMapping,
+});
+```
+
+`manifest` works the same way in all three modes: `createMCPackServer` (build), `mcpack(server, config)` (wrap) and `createMCPackProxy(config)` (proxy).
+
+## The format
+
+```json
+{
+  "mcpackManifest": 1,
+  "deployment": { "id": "payments-prod", "generation": 7 },
+  "evidence": { "profile": "facts" },
+  "hooks": { "roleMapping": "2026-12-01", "riskEngine": "rules-1.4" },
+  "rulebook": { "version": 1, "planApproverRole": "finance-lead", "planCaps": {}, "tools": { "refund_payment": { "needsPlan": true } } },
+  "tools": [
+    { "name": "list_invoices",  "upstream": "payments", "inputSchema": "sha384:1f0c…", "description": "sha384:9a2e…" },
+    { "name": "refund_payment", "upstream": "payments", "inputSchema": "sha384:77ab…", "description": "sha384:c410…" }
+  ]
+}
+```
+
+Digests are shortened with `…` here; real ones are `sha384:` followed by 96 lowercase hex digits.
+
+| Field | Rule |
+|---|---|
+| `mcpackManifest` | `1`. Required. |
+| `deployment.id` | 1 to 64 letters, digits, `.`, `_` or `-`. Required. Names the deployment in checkpoints and in the default approver socket. |
+| `deployment.generation` | A positive integer that only goes up. Required. **Raise it with every change to the manifest or the configuration**: copies of one deployment with the same generation must have the same configuration. |
+| `evidence.profile` | `"minimal"`, `"facts"` or `"raw"`; `"facts"` when left out. What evidence records keep: `minimal` no facts, `facts` the rulebook's declared facts, `raw` facts and arguments. |
+| `hooks` | A version (1 to 64 printable ASCII characters) for each hook you supply as code. See [Code hooks](#code-hooks). |
+| `rulebook` | Exactly the rulebook you would have put in `config.rulebook`, or `null` without one (a risk engine alone, or roles only). Required. Validated at startup against the tools and roles, as before; a refusal names `manifest.rulebook…`. |
+| `tools` | Every tool the deployment serves, exactly: no more, no fewer. Required. See [Tool pins](#tool-pins). |
+
+Parsing is strict. The file is at most 4 MiB. Unknown keys are refused, and so is a key that appears twice in one object at any depth (also when spelled with escapes, such as `"id"` for `"id"`) and the names `__proto__`, `constructor` and `prototype` anywhere. Each refusal names the JSON path and the file:
+
+```
+MCPack: manifest.deployment.generation must be a positive integer, raised with every configuration change, but it is number 0 (in the manifest file "/etc/mcpack/payments/manifest.json").
+```
+
+### The hash
+
+The manifest hash is `sha384:` followed by the lowercase hex SHA-384 of the file's canonical JSON (keys sorted, no whitespace). Reformatting the file or reordering its keys doesn't change it; changing any value does, including the order of `tools`.
+
+The **policy hash** that plans, holds and evidence records carry stays the hash of the rulebook alone, so editing the tool list or the generation doesn't invalidate open plans. Like every digest in MCPack it is `sha384:` and 96 lowercase hex digits; a deployment with a risk engine and no rulebook uses the hash of `null`.
+
+## Tool pins
+
+Each entry pins one tool by name and by where it comes from:
+
+| Mode | `upstream` | The tools compared |
+|---|---|---|
+| Build | `"local"` | `config.tools` |
+| Wrap | `"wrap"` | the wrapped server's `tools/list` at startup |
+| Proxy | the upstream's `id` | the upstream's `tools/list` at startup |
+
+- `inputSchema` is the `sha384` of the canonical JSON of the tool's input schema **as its server declares it**, before MCPack adds `plan_handle` to the schema it shows agents. A tool without a schema pins the digest of `null`.
+- `description` is the `sha384` of the description's UTF-8 bytes; a tool without one pins the digest of `""`.
+
+You don't compute these by hand: **the gate prints every entry you need.** Start with an empty list, `"tools": []`, and the refusal lists each served tool with the entry to paste:
+
+```
+MCPack: tool surface drift in 2 entries:
+  tool "list_invoices" from upstream "payments" isn't in the manifest. After review, add this manifest entry: {"name":"list_invoices","upstream":"payments","inputSchema":"sha384:1f0c…","description":"sha384:9a2e…"}
+  tool "refund_payment" from upstream "payments" isn't in the manifest. After review, add this manifest entry: {"name":"refund_payment","upstream":"payments","inputSchema":"sha384:77ab…","description":"sha384:c410…"}
+```
+
+### When a tool changes
+
+After an upstream upgrade, a changed tool stops startup with both digests and the replacement entry:
+
+```
+MCPack: tool surface drift: tool "refund_payment" from upstream "payments" has an input schema digest sha384:77ab… but the manifest pins sha384:1f0c…. After review, use this manifest entry: {"name":"refund_payment","upstream":"payments","inputSchema":"sha384:77ab…","description":"sha384:c410…"}
+```
+
+A tool the upstream no longer serves is reported with the entry to remove, and a new tool with the entry to add. Every drifted entry is listed in one message.
+
+**Review before you paste.** The message tells you *that* a tool changed, not whether the change is safe. Look at the new schema and description (for example with `search_tools` against a test deployment, or in the upstream's release notes) before you accept them: a description that starts instructing the model, or a schema that gains an argument your rulebook doesn't constrain, is exactly what the pin is there to catch.
+
+## Code hooks
+
+Code can't be hashed, so the manifest names a version for each hook you supply as code. Change the version whenever the code's behaviour changes; the version goes into the configuration fingerprint that keeps copies of one deployment deciding the same way.
+
+| `hooks` key | Required when |
+|---|---|
+| `roleMapping` | `config.roleMapping` is a function (rules written as data need no version) |
+| `identityResolver` | `config.identity.resolver` is set |
+| `personResolver` | any trusted issuer's `person` uses a `resolver` |
+| `callerStatus` | `config.callerStatus` is set |
+| `riskEngine` | `config.riskEngine` is set |
+
+A missing one stops startup:
+
+```
+MCPack: config.roleMapping is code, so the manifest must name its version in hooks.roleMapping.
+```
+
+## The workflow
+
+1. **Write the manifest.** Move your rulebook from `config.rulebook` into `"rulebook"`, set the deployment ID and generation, add a `hooks` version for each code hook, and start with `"tools": []`.
+2. **Hash it:**
+   ```
+   $ mcpack manifest hash /etc/mcpack/payments/manifest.json
+   sha384:4b1d0c…e92a
+   ```
+3. **Pin it:** set `config.manifest = { file, hash }` with that hash.
+4. **Start.** The gate prints the tool entries; review them, paste them into `"tools"`, and go back to step 2: the file changed, so its hash did.
+5. **For every later change** (a rulebook edit, a hook version, an upstream upgrade): edit the file, raise `deployment.generation`, have it reviewed, then hash and pin again. Never update `config.manifest.hash` for a file nobody reviewed: the hash is what makes the review stick.
+
+### Getting the hash
+
+Until the `mcpack` command ships, read the hash from the gate itself: pin any well-formed placeholder, for example `sha384:` followed by 96 zeros, and start. After checking the file, the gate refuses with the real hash:
+
+```
+MCPack: the manifest's hash is sha384:4b1d0c…e92a but config.manifest.hash is sha384:000000…0000. If the change was reviewed, update config.manifest.hash.
+```
+
+This is the same message an unreviewed edit produces in production. Copy the hash only for a file you have reviewed.
+
+## Refusals
+
+Every startup refusal throws an `Error` whose text starts with `MCPack:`.
+
+| Case | Text |
+|---|---|
+| Inline rulebook in enforce mode | `MCPack: config.rulebook is inline, but enforce mode needs a sealed rulebook: put it in the manifest and set config.manifest = { file, hash }. Run: mcpack manifest hash <file>.` |
+| Risk engine without a manifest | `MCPack: config.riskEngine is set, but enforce mode needs a sealed manifest: …` |
+| Rulebook in both places | `MCPack: config.rulebook and config.manifest are both set, but a sealed deployment's rulebook is the manifest's (manifest.rulebook). Remove config.rulebook.` |
+| Hash mismatch | `MCPack: the manifest's hash is sha384:… but config.manifest.hash is sha384:…. If the change was reviewed, update config.manifest.hash.` |
+| Tool drift | `MCPack: tool surface drift: …` with the entry to paste or remove (above) |
+| Missing hook version | `MCPack: config.<hook> is code, so the manifest must name its version in hooks.<hook>.` |
+| Bad `config.manifest` | `MCPack: config.manifest.file must be an absolute path, …`; `MCPack: config.manifest.hash must be the manifest's hash as mcpack manifest hash prints it …` |
+| Unreadable or malformed file | `MCPack: the manifest file "…" can't be read (ENOENT).`, `… is larger than 4 MiB …`, `… isn't valid UTF-8.`, `… isn't valid JSON (…).`, or a JSON path as above |

@@ -38,11 +38,12 @@ import { createStaticPrincipal } from '../src/identity/static.js';
 import { holdKeyOf } from '../src/plans/plan-store.js';
 import type { IdentityConfig, StaticPrincipalConfig } from '../src/identity/config.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
-import type { CommitBatch, CommitResult, EvidenceRecord, StateStore } from '../src/state/store.js';
+import type { CommitBatch, CommitResult, CallerEvidenceRecord, StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { ApproverListenerOptions, MCPackApproverListener, MCPackConfig, MCPackServer } from '../src/types.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer, TestIssuer } from './support/identity-kit.js';
@@ -100,6 +101,7 @@ function configKeys(): DeploymentKeysConfig {
     requestState: { active: { id: 'rs-1', key: randomBytes(32) } },
     content: { active: { id: 'ct-1', key: randomBytes(32) } },
     webhook: { active: { id: 'wh-1', key: randomBytes(32) } },
+    principal: { active: { id: 'pr-1', key: randomBytes(32) } },
   };
 }
 
@@ -159,8 +161,25 @@ interface DeploymentInput {
   readonly extra?: Partial<MCPackConfig>;
   /** Start the approver listener with these options (default: a socket in a fresh directory); false: none. */
   readonly listener?: ApproverListenerOptions | false;
-  /** Wrap the store (a test store, so the guard takes it). */
+  /**
+   * Wrap the store in one that claims to be durable, so the guard takes it. It is then no test store, so the
+   * rulebook is sealed in a manifest (19-06, board Q3 (b)).
+   */
   readonly failing?: boolean;
+}
+
+/** The rulebook sealed in a manifest file with these tools pinned, as enforce mode needs outside the test store (19-06). */
+async function sealedManifest(tools: readonly BuildToolDefinition[]): Promise<NonNullable<MCPackConfig['manifest']>> {
+  const file = join(await tempDir(), 'manifest.json');
+  const manifest = {
+    mcpackManifest: 1,
+    deployment: { id: 'approver-api-test', generation: 1 },
+    hooks: { roleMapping: 'test' },
+    rulebook: RULEBOOK,
+    tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
+  };
+  await fsp.writeFile(file, JSON.stringify(manifest));
+  return { file, hash: loadManifest(file).hash };
 }
 
 type Json = Record<string, unknown>;
@@ -188,7 +207,7 @@ async function deployment(input: DeploymentInput = {}) {
   const store = input.failing === true ? failingStore(memory) : memory;
   const config: MCPackConfig = {
     roles: ROLES,
-    rulebook: RULEBOOK,
+    ...(input.failing === true ? { manifest: await sealedManifest(tools) } : { rulebook: RULEBOOK }),
     keys: configKeys(),
     identity: input.identity ?? {
       issuers: [{ issuer: issuer.issuer, namespace: 'a', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
@@ -247,9 +266,9 @@ async function deployment(input: DeploymentInput = {}) {
       return holdId;
     },
     api: (method: string, target: string, opts: RequestOptions = {}) => api(listener!.address, method, target, opts),
-    async evidence(): Promise<EvidenceRecord[]> {
-      const out: EvidenceRecord[] = [];
-      for await (const [, entry] of memory.scan('evidence/')) out.push(entry.value as EvidenceRecord);
+    async evidence(): Promise<CallerEvidenceRecord[]> {
+      const out: CallerEvidenceRecord[] = [];
+      for await (const [, entry] of memory.scan('evidence/')) if ('principalKey' in (entry.value as object)) out.push(entry.value as CallerEvidenceRecord);
       return out;
     },
   };

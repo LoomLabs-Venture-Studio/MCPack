@@ -43,7 +43,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
-import type { CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
+import type { CommitBatch, CallerEvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import type { MCPackHandlerContext, ToolDefinition } from '../src/types.js';
 import { testRing, textOf } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
@@ -205,6 +205,8 @@ function fixture(input: FixtureInput = {}) {
   const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const content = testRing();
   const request = input.requestRing ?? testRing();
+  // The pseudonyms in evidence and on holds and plans (board Q6b; 19-05).
+  const principal = testRing();
   const roleMap: Record<string, string> = { 'person-a': 'agent', 'person-b': 'finance', 'person-c': 'lead' };
   const options: GateOptions = {
     engine,
@@ -217,6 +219,7 @@ function fixture(input: FixtureInput = {}) {
     ...(withRulebook ? { rulebook: rb, policyHash: policyHash(rb) } : {}),
     store: input.wrap === undefined ? memory : input.wrap(memory),
     contentKey: () => content,
+    principalKey: () => principal,
     requestKey: () => request,
     holdSweepMs: 0,
     ...(input.callerStatus === undefined ? {} : { callerStatus: input.callerStatus }),
@@ -230,6 +233,7 @@ function fixture(input: FixtureInput = {}) {
     options,
     memory,
     content,
+    principal,
     request,
     rulebook: rb,
     roleMap,
@@ -276,8 +280,8 @@ function fixture(input: FixtureInput = {}) {
       for await (const [key, entry] of memory.scan(prefix)) out.push([key, entry.value as T]);
       return out;
     },
-    async evidence(): Promise<EvidenceRecord[]> {
-      return (await f.scan<EvidenceRecord>('evidence/')).map(([, v]) => v);
+    async evidence(): Promise<CallerEvidenceRecord[]> {
+      return (await f.scan<CallerEvidenceRecord>('evidence/')).map(([, v]) => v);
     },
     async events(): Promise<HoldEvent[]> {
       return (await f.scan<HoldEvent>('outbox/')).map(([, v]) => v);
@@ -317,7 +321,7 @@ describe('run on approval: the gate runs an approved hold once', () => {
   it('RA-8: the run happens under the caller\'s stored principal with its token long expired; evidence names the original principal and the approver; the handler gets trigger, IDs and the idk2 key', async () => {
     const caller = person('person-a', { tokenExpiresAt: Math.floor(T0 / 1000) - 86_400 });
     const f = fixture();
-    let seenEvidence: EvidenceRecord[] = [];
+    let seenEvidence: CallerEvidenceRecord[] = [];
     f.behave.issue_refund = async () => {
       seenEvidence = await f.evidence();
       return 'refunded';
@@ -338,8 +342,8 @@ describe('run on approval: the gate runs an approved hold once', () => {
     expect(phases).toEqual(['approval', 'authorized', 'held']);
     const authorized = seenEvidence.find((e) => e.phase === 'authorized')!;
     expect(authorized.decisionId).toBe(ctx.decisionId);
-    expect(authorized.principalKey).toBe(principalDigest(f.content, caller));
-    expect(authorized.approval!.approverKey).toBe(approverKeyOf(f.content, BOB));
+    expect(authorized.principalKey).toBe(principalDigest(f.principal, caller));
+    expect(authorized.approval!.approverKey).toBe(approverKeyOf(f.principal, BOB));
     expect(authorized.rulesFired).toEqual(['hold.run']);
     // The stored result, and the hold's final state; check-backs return it and never run it again.
     expect(textOf(await f.call(caller, 'issue_refund', { hold_id: holdId }))).toBe('refunded');
@@ -1031,9 +1035,9 @@ describe('FU-11', () => {
     expect(await tightQuotas.hooks.usage(staged([ownOp]))).toMatchObject({ ok: true, capsHaveRoom: false });
 
     // The runner in its re-dispatch form (18-12 calls it so): the uncertain hold starts a second execution.
-    const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.request, now: () => f.now() });
+    const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, principalKey: () => f.principal, requestKey: () => f.request, now: () => f.now() });
     const plans = createPlanStore({
-      store: f.memory, contentKey: () => f.content, rulebook: f.rulebook, policyHash: policyHash(f.rulebook),
+      store: f.memory, contentKey: () => f.content, principalKey: () => f.principal, rulebook: f.rulebook, policyHash: policyHash(f.rulebook),
       isVisible: (tool, role) => isToolAllowed(tool, role, roles), toolNames: new Set(NAMES), now: () => f.now(),
     });
     const dispatched: string[] = [];
@@ -1047,7 +1051,7 @@ describe('FU-11', () => {
       },
     });
     const decisionId = newDecisionId();
-    const approval = { decision: 'redispatch' as const, approverKey: approverKeyOf(f.content, BOB), approverRole: 'finance', approverKind: 'verified' as const, selfApproval: false, statementDigest: read.value.statementDigest, actionDigest: read.value.statementDigest };
+    const approval = { decision: 'redispatch' as const, approverKey: approverKeyOf(f.principal, BOB), approverRole: 'finance', approverKind: 'verified' as const, selfApproval: false, statementDigest: read.value.statementDigest, actionDigest: read.value.statementDigest };
     const verdict = await runner.attempt({
       holdId, hold: { key: holdKeyOf(f.content, holdId), version: read.version, record: read.value }, decisionId, approval,
       decided: read.value.decided!, parts: { expect: {}, put: {}, evidence: [], events: [] }, status: callerStatusFor(undefined, () => f.now()),

@@ -70,14 +70,15 @@ import { open, seal, SEAL_BLOCK, sealAd, SealCounter } from '../crypto/seal.js';
 import type { SealBlock, SealedBlob } from '../crypto/seal.js';
 import { stateSealCounterStore } from '../holds/hold-store.js';
 import type { BatchParts } from '../holds/hold-store.js';
-import { keyCheckValue } from '../keys/provider.js';
+import { ephemeralKeyRing, keyCheckValue } from '../keys/provider.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { planKeyOf, principalDigest } from '../plans/plan-store.js';
 import type { PlanRecord } from '../plans/plan-store.js';
 import { targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
-import { buildEvidenceRecord, withRecords } from '../state/records.js';
-import type { ApprovalEvidence, CommitBatch, EvidencePhase, EvidenceRecord, Outcome, StateStore } from '../state/store.js';
+import type { EvidenceProfile } from '../evidence/profile.js';
+import { buildCallerEvidence, toolRefOf, withRecords } from '../state/records.js';
+import type { ApprovalEvidence, CallerEvidencePhase, CommitBatch, EvidenceRecord, Facts, Outcome, StateStore } from '../state/store.js';
 import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } from './rolling.js';
 import type { WindowRecord } from './rolling.js';
 import { onceFor } from './stages.js';
@@ -258,6 +259,19 @@ export interface QuotaOptions {
   readonly store: StateStore;
   /** The content key ring; read on every use. */
   contentKey(): LoadedKeyRing;
+  /**
+   * The principal key ring (board Q6b; 19-FORMAT-DRAFT §4): the caller's and
+   * the operator's pseudonyms in evidence; read on every use. Default: a
+   * random per-process key (tests).
+   */
+  principalKey?(): LoadedKeyRing;
+  /**
+   * What evidence records disclose (19-05): the profile (`'raw'` adds the
+   * arguments to `authorized` records) and a call's declared facts (the gate
+   * passes `callFacts` of `src/evidence/profile.ts`; never asked under
+   * `'minimal'`). Default: `'facts'` with no facts.
+   */
+  readonly evidence?: { readonly profile: EvidenceProfile; facts(call: StagedCall): Facts | null } | undefined;
   readonly rulebook: NormalisedRulebook | undefined;
   readonly policyHash: Digest;
   /** Gate time for settlements and releases; default `Date.now`. */
@@ -328,6 +342,18 @@ export function idempotencyKeyOf(ring: LoadedKeyRing, principal: Principal, oper
 }
 
 /**
+ * The keyed hash (content key) of a call's canonical arguments, as its
+ * evidence records carry it: once per call, through its memo, for the
+ * reconcile, every attempt of the reservation and the gate's `denied`
+ * record (P1-7; 19-05).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function callArgHash(ring: LoadedKeyRing, call: StagedCall): KeyedDigest {
+  return onceFor(call.memo, ring, 'args', () => keyedDigest(ring, CALL_ARGS_LABEL, utf8(call.canonicalArgs)));
+}
+
+/**
  * The store key of an operation record: a keyed digest of the principal's
  * budget key and the operation ID under the content key. A hold's execution
  * is the operation named by its execution ID (18-11).
@@ -388,8 +414,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   const opKeyOf = operationKeyOf;
   // A call's argument hash and operation key: once per call, through its memo, for the reconcile
   // and every attempt of the reservation (P1-7).
-  const argHashOf = (ring: LoadedKeyRing, call: StagedCall): KeyedDigest =>
-    onceFor(call.memo, ring, 'args', () => digest(ring, CALL_ARGS_LABEL, call.canonicalArgs));
+  const argHashOf = callArgHash;
   const callOpKeyOf = (ring: LoadedKeyRing, call: StagedCall): string =>
     onceFor(call.memo, ring, 'op', () => opKeyOf(ring, call.principal, call.operationId));
 
@@ -429,36 +454,55 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     }
   };
 
+  // Evidence (19-05): pseudonyms under the principal key, the decided role, the call's declared facts
+  // (once per call, never under 'minimal'), and under 'raw' the arguments on `authorized` records.
+  let ownPrincipalRing: LoadedKeyRing | undefined;
+  const principalRing = (): LoadedKeyRing => opts.principalKey?.() ?? (ownPrincipalRing ??= ephemeralKeyRing());
+  const profile = opts.evidence?.profile ?? 'facts';
+  const factsOf = (ring: LoadedKeyRing, call: StagedCall): Facts | null =>
+    opts.evidence === undefined || profile === 'minimal' ? null : onceFor(call.memo, ring, 'facts', () => opts.evidence!.facts(call));
+  /** Under `raw`, a fresh copy of the call's canonical arguments for its `authorized` record. */
+  const argsOf = (call: StagedCall): { readonly args?: unknown } =>
+    profile === 'raw' ? { args: JSON.parse(call.canonicalArgs) as unknown } : {};
+
   const evidence = (
     ring: LoadedKeyRing,
     input: {
-      readonly phase: EvidencePhase;
+      readonly phase: CallerEvidencePhase;
       readonly decisionId: string;
       readonly principal: Principal;
+      readonly role: string | null | undefined;
       readonly tool: string;
       readonly argHash: KeyedDigest;
       readonly outcome: Outcome;
-      readonly rule: string;
+      /** The first rule fired; none for a call of a tool with no rule (19-05). */
+      readonly rule?: string;
       readonly planId: string | null;
       readonly now: number;
-      readonly facts?: Readonly<Record<string, string | number>>;
+      readonly facts?: Facts | null;
       /** Rules fired after `rule`. */
       readonly also?: readonly string[];
+      readonly args?: unknown;
+      readonly holdId?: string;
+      readonly approval?: ApprovalEvidence;
     },
   ): EvidenceRecord =>
-    buildEvidenceRecord({
+    buildCallerEvidence({
       ts: input.now,
       phase: input.phase,
       decisionId: input.decisionId,
-      principalKey: principalDigest(ring, input.principal),
-      tool: input.tool,
+      principalKey: principalDigest(principalRing(), input.principal),
+      role: input.role ?? null,
+      ...toolRefOf(ring, input.tool),
       argHash: input.argHash,
+      ...(input.args === undefined ? {} : { args: input.args }),
       outcome: input.outcome,
-      rulesFired: [input.rule, ...(input.also ?? [])],
+      rulesFired: input.rule === undefined ? [] : [input.rule, ...(input.also ?? [])],
       planId: input.planId,
-      holdId: null,
+      holdId: input.holdId ?? null,
       policyHash: policy,
       facts: input.facts ?? null,
+      ...(input.approval === undefined ? {} : { approval: input.approval }),
     });
 
   // ─── Usage (before stage 6) ──────────────────────────────────────────────────
@@ -635,10 +679,11 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     sideEffects: NormalisedToolRule['sideEffects'],
   ): Reserved['settle'] => {
     const note =
-      (phase: EvidencePhase, outcome: Outcome, rule: string, now: number, also?: readonly string[]) =>
+      (phase: CallerEvidencePhase, outcome: Outcome, rule: string, now: number, also?: readonly string[]) =>
       (): EvidenceRecord =>
         evidence(ring, {
-          phase, decisionId: call.decisionId, principal: call.principal, tool: call.tool, argHash, outcome, rule, planId, now,
+          phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash, outcome, rule, planId, now,
+          facts: factsOf(ring, call),
           ...(also === undefined ? {} : { also }),
         });
     // Only an operation ID MCPack set can be asked again, so only then is a result kept (D-18-44).
@@ -712,13 +757,48 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     };
   };
 
+  // ─── A call with nothing to reserve (board Q2 (a); 19-05) ────────────────────
+
+  /**
+   * A call of a tool without a rulebook entry, and without an operation ID
+   * MCPack set: nothing to reserve and no handler timeout, but its
+   * `authorized` record is durable before it runs, and a `completed` record
+   * follows its answer without waiting for the disk (`durable: false`). A
+   * record the store refuses refuses the call. A dispatch that throws still
+   * gets its `completed` record, then rejects the call as before.
+   */
+  const authorizeUnreserved = async (call: StagedCall): Promise<ReserveOutcome> => {
+    const ring = opts.contentKey();
+    const argHash = argHashOf(ring, call);
+    const record = (phase: 'authorized' | 'completed', now: number, args: { readonly args?: unknown }): EvidenceRecord =>
+      evidence(ring, {
+        phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
+        outcome: 'allow', planId: null, now, facts: factsOf(ring, call), ...args,
+      });
+    const committed = await store
+      .commit(withRecords({ put: {} }, { evidence: [record('authorized', call.now, argsOf(call))] }))
+      .catch(() => ({ ok: false as const, conflict: 'error' }));
+    if (!committed.ok) return { kind: 'refused', rule: committed.conflict === 'record_too_large' ? 'record_too_large' : 'quota.store_refused' };
+    return {
+      kind: 'reserved',
+      timeoutMs: undefined,
+      settle: async (settlement) => {
+        await store.commit(withRecords({ put: {} }, { evidence: [record('completed', clock(), {})] }), { durable: false }).catch(() => undefined);
+        if (settlement.kind === 'error') throw settlement.error;
+        // No handler timeout, so no 'timeout' and no 'late' settlement.
+        return settlement.kind === 'timeout' ? undefined : settlement.result;
+      },
+    };
+  };
+
   // ─── Stage 9 ─────────────────────────────────────────────────────────────────
 
   const reserve = async (call: StagedCall, raw?: unknown, run?: RunReservation): Promise<ReserveOutcome> => {
     const rule = ruleOf(call.tool);
     // A tool without a rulebook entry has nothing to reserve and no handler
     // timeout; only an operation ID MCPack set is recorded, for reconcile.
-    if (rule === undefined && call.operationId === call.decisionId) return true;
+    // Its `authorized` record is still durable before it runs (board Q2 (a)).
+    if (rule === undefined && call.operationId === call.decisionId) return authorizeUnreserved(call);
     if (!isMeasure(call.measure)) return { kind: 'refused', rule: 'measure.invalid' };
     const snapshot = raw as Snapshot | undefined;
     const ring = snapshot?.ring ?? opts.contentKey();
@@ -784,27 +864,32 @@ export function createQuotas(opts: QuotaOptions): Quotas {
               phase: 'authorized',
               decisionId: call.decisionId,
               principal: call.principal,
+              role: call.role,
               tool: call.tool,
               argHash,
               outcome: 'allow',
               rule: 'quota.reserved',
               planId: op.planId,
               now: call.now,
+              facts: factsOf(ring, call),
+              ...argsOf(call),
             }),
           )
-        : // A hold's run: the record names the hold and carries the approval (ADR-004 decision 12).
-          buildEvidenceRecord({
-            ...evidence(ring, {
-              phase: 'authorized',
-              decisionId: call.decisionId,
-              principal: call.principal,
-              tool: call.tool,
-              argHash,
-              outcome: 'allow',
-              rule: 'hold.run',
-              planId: op.planId,
-              now: call.now,
-            }),
+        : // A hold's run: the record names the hold and carries the approval (ADR-004 decision 12); its role is the
+          // caller's stored one, never the approver's (board Q6a).
+          evidence(ring, {
+            phase: 'authorized',
+            decisionId: call.decisionId,
+            principal: call.principal,
+            role: call.role,
+            tool: call.tool,
+            argHash,
+            outcome: 'allow',
+            rule: 'hold.run',
+            planId: op.planId,
+            now: call.now,
+            facts: factsOf(ring, call),
+            ...argsOf(call),
             holdId: run.holdId,
             approval: run.approval,
           });
@@ -822,7 +907,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       if (committed.conflict === `version:${opKey}`) return { kind: 'refused', rule: 'quota.operation_exists' };
       if (committed.conflict.startsWith('version:')) return { kind: 'retry' };
       if (committed.conflict === 'notAfter') return { kind: 'refused', rule: 'plan.expired_at_commit' };
-      if (run !== undefined && committed.conflict === 'record_too_large') return { kind: 'refused', rule: 'record_too_large' };
+      // A record past the limit (the 'raw' profile's arguments, a run's approval): named, for direct calls too (19-05).
+      if (committed.conflict === 'record_too_large') return { kind: 'refused', rule: 'record_too_large' };
       return { kind: 'refused', rule: 'quota.store_refused' };
     }
     return {
@@ -891,12 +977,15 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           phase: 'authorized',
           decisionId: call.decisionId,
           principal: call.principal,
+          role: call.role,
           tool: call.tool,
           argHash,
           outcome: 'allow',
           rule: 'quota.reconcile',
           planId: op.planId,
           now: call.now,
+          facts: factsOf(ring, call),
+          ...argsOf(call),
         }),
       );
       const batch: CommitBatch = { expect, put: { [opKey]: claimed } };
@@ -934,13 +1023,16 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           phase: 'completed',
           decisionId: `${op.decisionId}.release`,
           principal,
+          // An operator's action: no role is kept for it (the operation record keeps none, within its R1-C-10 bound).
+          role: null,
           tool: op.tool,
           argHash: op.argHash,
           outcome: 'deny',
           rule: 'quota.operator_release',
           planId: op.planId,
           now,
-          facts: { operatorKey: digest(ring, OPERATOR_LABEL, operator) },
+          // The operator's pseudonym, under the principal key like every pseudonym in evidence (19-FORMAT-DRAFT §4).
+          facts: { operatorKey: digest(principalRing(), OPERATOR_LABEL, operator) },
         }),
       now,
       true,

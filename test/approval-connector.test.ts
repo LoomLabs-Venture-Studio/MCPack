@@ -190,6 +190,7 @@ async function world(input: WorldInput = {}) {
     requestState: { active: { id: 'rs-1', key: randomBytes(32) } },
     content: { active: { id: 'ct-1', key: randomBytes(32) } },
     webhook: { active: { id: 'wh-1', key: webhookKey } },
+    principal: { active: { id: 'pr-1', key: randomBytes(32) } },
   };
   const assembled: Assembled = await startAssembled(
     assemble(

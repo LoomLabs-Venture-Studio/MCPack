@@ -27,7 +27,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
-import type { EvidenceRecord } from '../src/state/store.js';
+import type { CallerEvidenceRecord } from '../src/state/store.js';
 import { quotaFixture } from './support/counting-upstream.js';
 import { connectGate, testPrincipal } from './support/gate-harness.js';
 
@@ -295,7 +295,7 @@ describe('declare_intent: strict request validation', () => {
     expect(parsePlanRequest(args)).toBeUndefined();
     expect(norm(textOf(await declare(AGENT, args)))).toBe(PLAN_DENIED);
     expect(await records(store, 'plan/')).toEqual([]);
-    const evidence = await records<EvidenceRecord>(store, 'evidence/');
+    const evidence = await records<CallerEvidenceRecord>(store, 'evidence/');
     expect(evidence.map((e) => e.rulesFired)).toEqual([['plan.invalid_request']]);
   });
 

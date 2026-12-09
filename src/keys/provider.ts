@@ -1,11 +1,13 @@
 /**
  * Deployment keys (D-18-03; ADR-001 §5; ADR-004 decision 9).
  *
- * Four keys, each with a key ID: `request` (AES-256-GCM sealing of held
+ * Five keys, each with a key ID: `request` (AES-256-GCM sealing of held
  * requests and results), `requestState` (HMAC of MRTR request state),
- * `content` (keyed hashes and pseudonyms) and `webhook` (HMAC signatures on
- * hold-event deliveries). A purpose has one active key and any number of
- * retired keys, which open or verify only.
+ * `content` (keyed hashes), `webhook` (HMAC signatures on hold-event
+ * deliveries) and `principal` (the pseudonyms in evidence, `principalKey`
+ * and `approval.approverKey`, and nothing else; board Q6b, 19-FORMAT-DRAFT
+ * §4). A purpose has one active key and any number of retired keys, which
+ * open or verify only. A deployment without a principal key is refused.
  *
  * Keys come from a pluggable async {@link KeyProvider}. Core ships two: config
  * fields (`configKeyProvider`) and a key file (`fileKeyProvider`). Keys are
@@ -19,7 +21,7 @@
  *
  * @since v2.0 (Phase 18)
  */
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 
 // ─── Public types ───
 
@@ -28,10 +30,19 @@ import { createHmac } from 'node:crypto';
  *
  * @since v2.0 (Phase 18)
  */
-export type KeyPurpose = 'request' | 'requestState' | 'content' | 'webhook';
+export type KeyPurpose = 'request' | 'requestState' | 'content' | 'webhook' | 'principal';
 
 /** Every key purpose, in load order. */
-export const KEY_PURPOSES: readonly KeyPurpose[] = Object.freeze(['request', 'requestState', 'content', 'webhook']);
+export const KEY_PURPOSES: readonly KeyPurpose[] = Object.freeze(['request', 'requestState', 'content', 'webhook', 'principal']);
+
+/**
+ * The refusal of keys without a principal key (19-FORMAT-DRAFT §11.1), from
+ * config fields, a key file or any other provider.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const PRINCIPAL_KEY_REQUIRED =
+  'MCPack: config.keys needs a principal key (keys.principal): it keys the pseudonyms in evidence.';
 
 /**
  * One key with its ID.
@@ -91,7 +102,7 @@ export interface KeyRingConfig {
 }
 
 /**
- * The four deployment keys as config fields (D-18-03).
+ * The five deployment keys as config fields (D-18-03; `principal` since 19-05).
  *
  * @since v2.0 (Phase 18)
  */
@@ -126,7 +137,7 @@ export interface LoadedKeyRing {
 }
 
 /**
- * All four deployment keys, loaded once at startup.
+ * All five deployment keys, loaded once at startup.
  *
  * @since v2.0 (Phase 18)
  */
@@ -160,6 +171,19 @@ export function keyCheckValue(key: Uint8Array): string {
 }
 
 /**
+ * A random per-process key ring with the key ID `ephemeral`, for a gate or
+ * store built without deployment keys (the in-memory store, tests). Its
+ * hashes and pseudonyms mean nothing outside this process.
+ *
+ * @internal
+ */
+export function ephemeralKeyRing(): LoadedKeyRing {
+  const key = new Uint8Array(randomBytes(KEY_BYTES));
+  const active: LoadedKey = Object.freeze({ id: 'ephemeral', key, checkValue: keyCheckValue(key) });
+  return Object.freeze({ active, retired: Object.freeze([]), byId: (id: string) => (id === active.id ? active : undefined) });
+}
+
+/**
  * Decode a key given as text (base64 or base64url) or bytes. Refusals never
  * quote the value.
  *
@@ -177,11 +201,14 @@ export function decodeKey(value: unknown, where: string): Uint8Array {
 }
 
 /**
- * Turn a config-shaped ring into a `KeyRing`, decoding text keys.
+ * Turn a config-shaped ring into a `KeyRing`, decoding text keys. A missing
+ * principal ring (`where` ends with the purpose, as both providers name it)
+ * gets the {@link PRINCIPAL_KEY_REQUIRED} refusal.
  *
  * @internal
  */
 export function ringFromConfig(input: unknown, where: string): KeyRing {
+  if (input === undefined && /[. ]principal$/.test(where)) throw new Error(PRINCIPAL_KEY_REQUIRED);
   if (!isPlainObject(input)) {
     throw new Error(`MCPack: ${where} must be an object with an active key, but it is ${kindOf(input)}.`);
   }
@@ -243,6 +270,7 @@ function loadKey(raw: unknown, where: string, seen: Set<string>): LoadedKey {
  * @internal
  */
 export function validateRing(ring: unknown, purpose: KeyPurpose, provider: string): LoadedKeyRing {
+  if (purpose === 'principal' && (ring === undefined || ring === null)) throw new Error(PRINCIPAL_KEY_REQUIRED);
   const where = `key provider ${JSON.stringify(provider)} ${purpose} keys`;
   if (!isPlainObject(ring)) throw new Error(`MCPack: ${where} must be a key ring, but it is ${kindOf(ring)}.`);
   const seen = new Set<string>();
@@ -303,7 +331,7 @@ function assertDistinctPurposes(rings: { readonly [P in KeyPurpose]: LoadedKeyRi
 // ─── Startup load ───
 
 /**
- * Load all four deployment keys once, at startup (D-18-03). Each purpose's
+ * Load all five deployment keys once, at startup (D-18-03). Each purpose's
  * ring is validated (key IDs, 32-byte keys, no duplicate IDs), given key
  * check values and frozen. A retired content key, or key bytes shared by two
  * purposes, refuses startup. A provider that throws, returns a bad ring or
@@ -336,8 +364,10 @@ export async function loadDeploymentKeys(
       let ring: unknown;
       try {
         ring = await provider.load(purpose, controller.signal);
-      } catch {
-        // The provider's own message is never repeated: it might carry key material.
+      } catch (error: unknown) {
+        // MCPack's own fixed refusal of a key file without a principal key passes (19-FORMAT-DRAFT §11.1).
+        if (error instanceof Error && error.message === PRINCIPAL_KEY_REQUIRED) throw new Error(PRINCIPAL_KEY_REQUIRED);
+        // Any other message of the provider's is never repeated: it might carry key material.
         throw new Error(`MCPack: key provider ${JSON.stringify(name)} failed to load the ${purpose} keys.`);
       }
       return [purpose, validateRing(ring, purpose, name)] as const;

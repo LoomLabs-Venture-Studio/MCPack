@@ -4,11 +4,13 @@
  * 17-20 finding 2): the batch commits both or neither, so MCPack's store, not
  * the chat, is the record of approvals.
  *
- * Chain fields are Phase 19's (the journal assigns `seq`, `evidenceSeq` and
- * the hashes at write time, ADR-001 §4.4). Until then they hold the
- * placeholders below: `seq` and `evidenceSeq` are 0 and the digests are the
- * all-zero sha384 digest. The store's version of a record's key is its
- * position in the store.
+ * Records follow the union of `19-FORMAT-DRAFT.md` §3 (19-05): caller
+ * records ({@link buildCallerEvidence}) and gate records
+ * ({@link buildGateEvidence}). Chain fields are the journal's (it assigns
+ * `seq`, `evidenceSeq` and the hashes at write time, ADR-001 §4.4; 19-07).
+ * Until then they hold the placeholders below: `seq` and `evidenceSeq` are 0
+ * and the digests are the all-zero sha384 digest. The store's version of a
+ * record's key is its position in the store.
  *
  * Every record and entry is written under `expect: 0`, so a record is never
  * overwritten: writing one twice conflicts.
@@ -16,60 +18,115 @@
  * @since v2.0 (Phase 18)
  */
 import { randomBytes } from 'node:crypto';
-import type { ClockEvidence, CommitBatch, Digest, EvidenceRecord, HoldEvent, KeyedDigest, StateStore } from './store.js';
+import { PERSISTED_LIMITS } from '../contracts.js';
+import { keyedDigest } from '../crypto/digest.js';
+import type { LoadedKeyRing } from '../keys/provider.js';
+import type {
+  CallerEvidenceRecord,
+  ClockEvidence,
+  CommitBatch,
+  Digest,
+  EvidenceRecord,
+  GateEvidenceRecord,
+  HoldEvent,
+  KeyedDigest,
+  StateStore,
+} from './store.js';
 
 /** Key prefixes of evidence records and outbox entries. */
 export const EVIDENCE_PREFIX = 'evidence/';
 export const OUTBOX_PREFIX = 'outbox/';
 
-/** The all-zero sha384 digest: the chain placeholder until Phase 19. */
+/** The all-zero sha384 digest: the chain placeholder until the journal assigns the chain (19-07). */
 export const UNCHAINED: Digest = `sha384:${'0'.repeat(96)}`;
 
-/** What a caller supplies for an evidence record: everything but the version and the chain fields. */
-export type EvidenceInput = Omit<EvidenceRecord, 'v' | 'seq' | 'prev' | 'evidenceSeq' | 'evidencePrev' | 'hash'>;
+/** `Omit` over each member of a union, so a discriminated union keeps its arms. */
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+
+/** The fields the journal assigns (ADR-001 §4.4) and the version. */
+type Assigned = 'v' | 'seq' | 'prev' | 'evidenceSeq' | 'evidencePrev' | 'hash';
+
+/** What a caller supplies for a caller record: everything but the version and the chain fields. */
+export type CallerEvidenceInput = DistributiveOmit<CallerEvidenceRecord, Assigned>;
+
+/** What a caller supplies for a gate record: everything but the version and the chain fields. */
+export type GateEvidenceInput = DistributiveOmit<GateEvidenceRecord, Assigned>;
 
 /** What a caller supplies for a hold event: everything but the version and `seq`. */
 export type HoldEventInput = Omit<HoldEvent, 'v' | 'seq'>;
 
-/** @since v2.0 (Phase 18) */
-export function buildEvidenceRecord(input: EvidenceInput): EvidenceRecord {
-  return Object.freeze({
-    ...input,
-    v: 0,
-    seq: 0,
-    prev: UNCHAINED,
-    evidenceSeq: 0,
-    evidencePrev: UNCHAINED,
-    hash: UNCHAINED,
-  });
+const TOOL_LABEL = 'mcpack-tool-name-v1';
+const bytesOf = (text: string): number => Buffer.byteLength(text, 'utf8');
+
+/**
+ * How a caller record names a tool (19-FORMAT-DRAFT §3.2 `ToolRef`; ADR-001
+ * §4.6): the name itself when it is one the gate serves (`known`) and at
+ * most `PERSISTED_LIMITS.toolNameBytes` (128) UTF-8 bytes; otherwise its
+ * keyed hash under the content key and its byte length, never the name.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function toolRefOf(
+  contentRing: LoadedKeyRing,
+  name: string,
+  known = true,
+): { readonly tool: string } | { readonly tool: KeyedDigest; readonly toolBytes: number } {
+  const bytes = bytesOf(name);
+  if (known && bytes <= PERSISTED_LIMITS.toolNameBytes) return { tool: name };
+  return { tool: keyedDigest(contentRing, TOOL_LABEL, Buffer.from(name, 'utf8')), toolBytes: bytes };
+}
+
+const chainPlaceholders = { v: 0, seq: 0, prev: UNCHAINED, evidenceSeq: 0, evidencePrev: UNCHAINED, hash: UNCHAINED } as const;
+
+/**
+ * A caller record (19-FORMAT-DRAFT §3.2), frozen, with the chain
+ * placeholders the journal replaces (19-07). The caller fields stay within
+ * `PERSISTED_LIMITS` (T-S2): a name given as `tool` without `toolBytes` must
+ * fit 128 bytes (use {@link toolRefOf}), and `role` 64 bytes (role names are
+ * capped at startup, and a role mapping can only answer a configured one), or
+ * the build throws; `rulesFired` keeps the first 16 IDs, in the order they
+ * fired (two engines at stage 7 can fire 16 each).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function buildCallerEvidence(input: CallerEvidenceInput): CallerEvidenceRecord {
+  if (typeof input.tool === 'string' && input.toolBytes === undefined && bytesOf(input.tool) > PERSISTED_LIMITS.toolNameBytes) {
+    throw new Error(`MCPack: an evidence record names a tool of more than ${PERSISTED_LIMITS.toolNameBytes} bytes in clear.`);
+  }
+  if (input.role !== null && bytesOf(input.role) > PERSISTED_LIMITS.roleBytes) {
+    throw new Error(`MCPack: an evidence record's role is more than ${PERSISTED_LIMITS.roleBytes} bytes.`);
+  }
+  const rulesFired =
+    input.rulesFired.length > PERSISTED_LIMITS.rulesFired ? input.rulesFired.slice(0, PERSISTED_LIMITS.rulesFired) : input.rulesFired;
+  return Object.freeze({ ...input, rulesFired, ...chainPlaceholders }) as CallerEvidenceRecord;
 }
 
 /**
- * A `'clock'` evidence record (D-18-51): the gate's clock alarm raised or
- * cleared. It is about the gate, not a caller, so it names no principal (the
- * all-zero keyed digest under `keyId`, the content key the gate's other
- * principal keys name), no tool (`''`) and no arguments. Its `ts` is the
- * high-water mark, the gate's time; its decision ID is a fresh `clk_` one.
- * Written without `notAfter`: it reserves nothing and starts nothing.
+ * A gate record (19-FORMAT-DRAFT §3.4; D-19-41): about the gate, with no
+ * caller fields. Frozen, with the chain placeholders.
  *
- * @since v2.0 (Phase 18)
+ * @since v2.0 (Phase 19)
  */
-export function buildClockEvidence(input: { readonly clock: ClockEvidence; readonly keyId: string; readonly policyHash: Digest }): EvidenceRecord {
-  const principalKey: KeyedDigest = `hmac-sha384:${input.keyId}:${'0'.repeat(96)}`;
-  return buildEvidenceRecord({
+export function buildGateEvidence(input: GateEvidenceInput): GateEvidenceRecord {
+  return Object.freeze({ ...input, ...chainPlaceholders }) as GateEvidenceRecord;
+}
+
+/**
+ * A `'clock'` gate record (D-18-51; 19-FORMAT-DRAFT §3.4): the gate's clock
+ * alarm raised or cleared, or an operator's reset. It names no caller, tool,
+ * arguments, outcome or rules (D-19-41; the Phase 18 record carried
+ * placeholders for them). Its `ts` is the high-water mark, the gate's time;
+ * its decision ID is a fresh `clk_` one. Written without `notAfter`: it
+ * reserves nothing and starts nothing.
+ *
+ * @since v2.0 (Phase 18; caller-free since Phase 19)
+ */
+export function buildClockEvidence(input: { readonly clock: ClockEvidence; readonly policyHash: Digest }): GateEvidenceRecord {
+  return buildGateEvidence({
     ts: input.clock.highWater,
     phase: 'clock',
     decisionId: `clk_${randomBytes(16).toString('base64url')}`,
-    principalKey,
-    tool: '',
-    argHash: null,
-    // Raised: the gate refuses time-sensitive actions; cleared: it allows them again.
-    outcome: input.clock.event === 'raised' ? 'deny' : 'allow',
-    rulesFired: [input.clock.event === 'raised' ? 'clock.alarm_raised' : 'clock.alarm_cleared'],
-    planId: null,
-    holdId: null,
     policyHash: input.policyHash,
-    facts: null,
     clock: Object.freeze({ ...input.clock }),
   });
 }
@@ -114,33 +171,49 @@ export function withRecords(
 }
 
 /**
- * Proxy mode (18-18): `store`, except that every evidence record a batch
- * writes whose `tool` the upstream serves gets `upstream`, that upstream's
- * configured ID. Records about no upstream tool (a plan's `declare_intent`,
- * a hashed over-long name) are written unchanged, and so is everything else.
+ * Commit a refusal's `denied` record on its own, best effort: a store
+ * failure changes nothing about the refusal. A record whose arguments (the
+ * `raw` profile) push it past the record limit is written again without
+ * them, so the refusal still leaves its record (T-S2).
  *
- * Every module that writes evidence commits through the gate's one store, so
- * this is the one place the field is added; the builders stay as they are.
- * The returned store keeps the original's gate clock (the gate reads it for
- * `notAfter`).
- *
- * @since v2.0 (Phase 18)
+ * @since v2.0 (Phase 19)
  */
-export function withUpstreamEvidence(store: StateStore, upstreamOf: (tool: string) => string | undefined): StateStore {
+export async function commitDenied(store: StateStore, record: CallerEvidenceRecord): Promise<void> {
+  try {
+    const committed = await store.commit(withRecords({ put: {} }, { evidence: [record] }));
+    if (committed.ok || committed.conflict !== 'record_too_large' || !Object.hasOwn(record, 'args')) return;
+    const { args: _args, ...rest } = record;
+    await store.commit(withRecords({ put: {} }, { evidence: [Object.freeze(rest) as CallerEvidenceRecord] }));
+  } catch {
+    // Best effort: the refusal stands either way.
+  }
+}
+
+/**
+ * `store`, except that every evidence record a batch writes passes through
+ * `change` first (a record it returns unchanged is written as it is). The
+ * one place records are adjusted after their builders: the upstream stamp
+ * (D-19-39) and the evidence profile (`src/evidence/profile.ts`). The journal
+ * hashes what is committed, so after every change (carry C5). The returned
+ * store keeps the original's gate clock (the gate reads it for `notAfter`).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function mapEvidence(store: StateStore, change: (record: EvidenceRecord) => EvidenceRecord): StateStore {
   const stamp = (batch: CommitBatch): CommitBatch => {
     let put: Record<string, unknown> | undefined;
     for (const key of Object.keys(batch.put)) {
       if (!key.startsWith(EVIDENCE_PREFIX)) continue;
-      const record = batch.put[key] as Partial<EvidenceRecord> | null;
-      if (typeof record?.tool !== 'string') continue;
-      const upstream = upstreamOf(record.tool);
-      if (upstream === undefined) continue;
+      const record = batch.put[key] as EvidenceRecord | null;
+      if (record === null) continue;
+      const next = change(record);
+      if (next === record) continue;
       put ??= { ...batch.put };
-      put[key] = Object.freeze({ ...record, upstream });
+      put[key] = next;
     }
     return put === undefined ? batch : { ...batch, put };
   };
-  const stamped: StateStore = {
+  const mapped: StateStore = {
     durability: store.durability,
     sharing: store.sharing,
     open: () => store.open(),
@@ -150,5 +223,25 @@ export function withUpstreamEvidence(store: StateStore, upstreamOf: (tool: strin
     close: () => store.close(),
   };
   const clock: unknown = (store as { readonly clock?: unknown }).clock;
-  return clock === undefined ? stamped : Object.assign(stamped, { clock });
+  return clock === undefined ? mapped : Object.assign(mapped, { clock });
+}
+
+/**
+ * Proxy and wrap mode (18-18; D-19-39): `store`, except that every caller
+ * record a batch writes whose `tool` the upstream serves gets `upstream`,
+ * that upstream's configured ID (`'wrap'` in wrap mode). Records about no
+ * upstream tool (a plan's `declare_intent`, a hashed name, a tool-less
+ * refusal) and gate records are written unchanged.
+ *
+ * Every module that writes evidence commits through the gate's one store, so
+ * this is the one place the field is added; the builders stay as they are.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function withUpstreamEvidence(store: StateStore, upstreamOf: (tool: string) => string | undefined): StateStore {
+  return mapEvidence(store, (record) => {
+    if (!('principalKey' in record) || typeof record.tool !== 'string' || record.toolBytes !== undefined) return record;
+    const upstream = upstreamOf(record.tool);
+    return upstream === undefined ? record : Object.freeze({ ...record, upstream });
+  });
 }

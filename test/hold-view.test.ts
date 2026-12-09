@@ -33,7 +33,7 @@ import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
-import type { EvidenceRecord, TruncatedFact } from '../src/state/store.js';
+import type { CallerEvidenceRecord, TruncatedFact } from '../src/state/store.js';
 import { testRing, textOf } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
 import type { LoadedKeyRing } from '../src/keys/provider.js';
@@ -179,9 +179,9 @@ function fixture(input: { selfApprovalRoles?: ReadonlySet<string>; developerAppr
       return reply.hold_id as string;
     },
     view: (approver: Principal, holdId: string) => gate.approvals.get(approver, holdId),
-    async evidence(): Promise<EvidenceRecord[]> {
-      const out: EvidenceRecord[] = [];
-      for await (const [, entry] of memory.scan('evidence/')) out.push(entry.value as EvidenceRecord);
+    async evidence(): Promise<CallerEvidenceRecord[]> {
+      const out: CallerEvidenceRecord[] = [];
+      for await (const [, entry] of memory.scan('evidence/')) if ('principalKey' in (entry.value as object)) out.push(entry.value as CallerEvidenceRecord);
       return out;
     },
   };

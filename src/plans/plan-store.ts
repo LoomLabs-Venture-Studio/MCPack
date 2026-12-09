@@ -45,14 +45,16 @@ import { callerKeysOf, requestKeyOf } from '../holds/hold-store.js';
 import type { CallerKeys, RecordedDecision } from '../holds/hold-store.js';
 import { runEngine } from '../engine/risk-engine.js';
 import type { Limits, PlanContext, PlanRequest, PlanView, RiskEngine } from '../engine/risk-engine.js';
+import { ephemeralKeyRing } from '../keys/provider.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
+import type { EvidenceProfile } from '../evidence/profile.js';
 import { onceFor } from '../pipeline/stages.js';
 import type { CallMemo, PlanCheck, PlanLookup, PlanQuery } from '../pipeline/stages.js';
 import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { planApproverFor, planCapFor } from '../rulebook/validate.js';
-import { buildEvidenceRecord, buildHoldEvent, withRecords } from '../state/records.js';
-import type { CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
+import { buildCallerEvidence, buildHoldEvent, commitDenied, withRecords } from '../state/records.js';
+import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
 import {
   admit,
   DEFAULT_UNUSED_BURST,
@@ -60,7 +62,6 @@ import {
   EMPTY_USER,
   isUnusedBurst,
   limitsFor,
-  markDry,
   pruneDeployment,
   pruneUser,
   takeToken,
@@ -157,6 +158,8 @@ export interface PlanHoldRecord {
   /** Keyed digests, as on the plan. */
   readonly principalKey: KeyedDigest;
   readonly userKey: KeyedDigest;
+  /** The caller's role when the plan was declared, null for none: the `role` of every evidence record about the hold (board Q6a; 19-05). */
+  readonly callerRole: string | null;
   /** Always `declare_intent`: what a plan hold's statement and evidence name. */
   readonly tool: 'declare_intent';
   /** The keyed hash of the canonical plan request (the statement's `contentHash`). */
@@ -253,6 +256,14 @@ export interface PlanStoreOptions {
   readonly store: StateStore;
   /** The content key ring; read on every use, so it may arrive after startup loads the keys. */
   contentKey(): LoadedKeyRing;
+  /**
+   * The principal key ring (board Q6b; 19-FORMAT-DRAFT §4), which keys the
+   * caller's pseudonym on plans and plan records; read on every use.
+   * Default: a random per-store key (tests).
+   */
+  principalKey?(): LoadedKeyRing;
+  /** What evidence records may disclose (19-05); default `'facts'`. Under `'raw'`, plan records carry the plan request. */
+  readonly evidenceProfile?: EvidenceProfile | undefined;
   readonly rulebook: NormalisedRulebook | undefined;
   readonly policyHash: Digest;
   readonly riskEngine?: RiskEngine | undefined;
@@ -371,7 +382,7 @@ export function personDigest(ring: LoadedKeyRing, userKey: string): KeyedDigest 
 export const PRINCIPAL_DIGESTS_KEPT = 4096;
 
 /**
- * Principal digests by the content key's check value and ID and the budget
+ * Principal digests by the principal key's check value and ID and the budget
  * key: the only keyed digests kept across calls (P1-3). One principal's
  * digest is the same on every call under one key, and each of its calls
  * needs it for the plan check and every evidence record. Bounded, least
@@ -380,8 +391,11 @@ export const PRINCIPAL_DIGESTS_KEPT = 4096;
 const principalDigests = new Map<string, KeyedDigest>();
 
 /**
- * The keyed digest of a principal's `budgetKey` that evidence records carry.
- * Kept across calls in a bounded cache ({@link PRINCIPAL_DIGESTS_KEPT}).
+ * The keyed digest of a principal's `budgetKey` that evidence records carry,
+ * under the principal key (board Q6b; 19-FORMAT-DRAFT §4): pass the
+ * principal ring. Plans and holds store the same digest, so a check compares
+ * it under the same ring. Kept across calls in a bounded cache
+ * ({@link PRINCIPAL_DIGESTS_KEPT}).
  *
  * @since v2.0 (Phase 18)
  */
@@ -424,6 +438,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   const { store, rulebook } = opts;
   const policy = opts.policyHash;
   const burst = opts.unusedBurst ?? DEFAULT_UNUSED_BURST;
+  let ownPrincipalRing: LoadedKeyRing | undefined;
+  const principalRing = (): LoadedKeyRing => opts.principalKey?.() ?? (ownPrincipalRing ??= ephemeralKeyRing());
+  const rawProfile = opts.evidenceProfile === 'raw';
   const clock = opts.now ?? ((): number => Date.now());
   /** Plan keys that passed a lookup at least once (FU-12); process-local, bounded. */
   const usedPlans = new Set<string>();
@@ -458,7 +475,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     // handle looks like; "not found" and "another principal's" refuse alike.
     const ring = opts.contentKey();
     const key = planKeyOf(ring, query.handle, query.memo);
-    const caller = principalDigest(ring, query.principal);
+    const caller = principalDigest(principalRing(), query.principal);
     const found = await store.get<PlanRecord>(key);
     const record = found?.value;
     if (record === undefined || record.principalKey !== caller || record.status === 'closed') {
@@ -575,26 +592,30 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
 
   const evidence = (
-    ring: LoadedKeyRing,
     input: {
       readonly decisionId: string;
       readonly principal: Principal;
+      readonly role: string | undefined;
       readonly now: number;
       readonly outcome: 'allow' | 'deny' | 'hold';
       readonly rulesFired: readonly string[];
       readonly argHash: KeyedDigest | null;
+      /** The plan request's canonical JSON, for the `raw` profile. */
+      readonly canonical: string | null;
       readonly planId?: string;
       readonly holdId?: string;
       readonly phase?: string;
     },
-  ): EvidenceRecord =>
-    buildEvidenceRecord({
+  ): CallerEvidenceRecord =>
+    buildCallerEvidence({
       ts: input.now,
       phase: 'plan',
       decisionId: input.phase === undefined ? input.decisionId : `${input.decisionId}.${input.phase}`,
-      principalKey: principalDigest(ring, input.principal),
+      principalKey: principalDigest(principalRing(), input.principal),
+      role: input.role ?? null,
       tool: 'declare_intent',
       argHash: input.argHash,
+      ...(rawProfile && input.canonical !== null ? { args: JSON.parse(input.canonical) as unknown } : {}),
       outcome: input.outcome,
       rulesFired: [...input.rulesFired],
       planId: input.planId ?? null,
@@ -605,30 +626,26 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
   /**
    * Record a denial: it takes a creation-rate token from the person's record
-   * and writes one evidence record in the same batch (R1-B-15). With no token
-   * left, the first refusal is recorded and marks the record dry; later ones
-   * write nothing until a token is taken again. Best effort: the answer is
-   * the same either way.
+   * while one is left, so refusals use up the rate too (R1-B-15), and writes
+   * its evidence record every time, in the same batch (board Q2 (a), which
+   * replaces R1-B-15's limit on recording; 19-05). Best effort: the answer
+   * is the same either way.
    */
   const deny = async (
     ring: LoadedKeyRing,
-    base: { decisionId: string; principal: Principal; now: number; argHash: KeyedDigest | null },
+    base: { decisionId: string; principal: Principal; role: string | undefined; now: number; argHash: KeyedDigest | null; canonical: string | null },
     rule: string,
-    role: string | undefined,
   ): Promise<CallToolResult> => {
     refusals[rule] = (refusals[rule] ?? 0) + 1;
-    const limits = limitsFor(rulebook, role);
+    const limits = limitsFor(rulebook, base.role);
     const userKey = userAdmissionKeyOf(ring, base.principal.userKey);
-    const record = evidence(ring, { ...base, outcome: 'deny', rulesFired: [rule] });
+    const record = evidence({ ...base, outcome: 'deny', rulesFired: [rule] });
     try {
       for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
         const found = await store.get<UserAdmission>(userKey, { fresh: true });
-        const user = found?.value ?? EMPTY_USER;
-        const next = takeToken(user, limits, base.now) ?? (user.rate.dry === true ? undefined : markDry(user));
-        if (next === undefined) break;
-        const committed = await store.commit(
-          withRecords({ expect: { [userKey]: found?.version ?? 0 }, put: { [userKey]: next } }, { evidence: [record] }),
-        );
+        const next = takeToken(found?.value ?? EMPTY_USER, limits, base.now);
+        const batch: CommitBatch = next === undefined ? { put: {} } : { expect: { [userKey]: found?.version ?? 0 }, put: { [userKey]: next } };
+        const committed = await store.commit(withRecords(batch, { evidence: [record] }));
         if (committed.ok || !committed.conflict.startsWith('version:')) break;
       }
     } catch {
@@ -639,16 +656,22 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
   const declare: PlanStore['declare'] = async ({ decisionId, principal, role, args }) => {
     const now = clock();
-    // D-18-51: no plan is made while the clock alarm is active; nothing is read, taken or written.
-    if (opts.clockRefuses?.() === true) return clockUnavailable(decisionId);
+    // D-18-51: no plan is made while the clock alarm is active; nothing is read or taken, and only the
+    // refusal's record is written (board Q2 (a); 19-05).
+    if (opts.clockRefuses?.() === true) {
+      const record = evidence({ decisionId, principal, role, now, argHash: null, canonical: null, outcome: 'deny', rulesFired: ['clock.unavailable'] });
+      await commitDenied(store, record);
+      return clockUnavailable(decisionId);
+    }
     const ring = opts.contentKey();
     const request = parsePlanRequest(args);
-    const argHash = request === undefined ? null : keyedDigest(ring, ARGS_LABEL, utf8(canonicalise(request)));
-    const base = { decisionId, principal, now, argHash };
-    if (request === undefined) return deny(ring, base, 'plan.invalid_request', role);
+    const canonical = request === undefined ? null : canonicalise(request);
+    const argHash = canonical === null ? null : keyedDigest(ring, ARGS_LABEL, utf8(canonical));
+    const base = { decisionId, principal, role, now, argHash, canonical };
+    if (request === undefined) return deny(ring, base, 'plan.invalid_request');
 
     const planned = draft(request, role, now);
-    if (!planned.ok) return deny(ring, base, planned.rule, role);
+    if (!planned.ok) return deny(ring, base, planned.rule);
     let held = planned.held;
     const fired = [...planned.rulesFired];
 
@@ -671,12 +694,12 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       });
       const decision = await runEngine(opts.riskEngine, ctx);
       for (const hit of decision.rulesFired) fired.push(hit.id);
-      if (decision.outcome === 'deny') return deny(ring, base, 'plan.engine_deny', role);
+      if (decision.outcome === 'deny') return deny(ring, base, 'plan.engine_deny');
       if (decision.outcome === 'hold' && !held) {
         held = true;
         const approver =
           decision.hold?.approverRole ?? (rulebook === undefined ? undefined : planApproverFor(rulebook, role));
-        if (approver === undefined) return deny(ring, base, 'plan.no_approver', role);
+        if (approver === undefined) return deny(ring, base, 'plan.no_approver');
         (planned.approvers as string[]).push(approver);
       }
     }
@@ -691,7 +714,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const plan: PlanRecord = {
       v: 1,
       id: planId,
-      principalKey: principalDigest(ring, principal),
+      principalKey: principalDigest(principalRing(), principal),
       userKey: personDigest(ring, principal.userKey),
       role: role ?? null,
       tools: [...request.tools],
@@ -736,7 +759,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         // The hold ID too, as call holds keep it, under the associated data `id:<hold key>`.
         sealedId = await opts.holds?.sealRequest(`id:${holdKey!}`, argHash!, Buffer.from(holdId, 'utf8'));
       } catch {
-        return deny(ring, base, 'plan.seal_limit', role);
+        return deny(ring, base, 'plan.seal_limit');
       }
       holdParts = { statementDigest, sealed, sealedId };
     }
@@ -751,7 +774,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       if (isUnusedBurst(user, burst)) {
         unusedBursts += 1;
         extra.push(
-          evidence(ring, { ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' }),
+          evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' }),
         );
         user = { ...user, unused: [] };
       }
@@ -766,14 +789,15 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const expect = { [userKey]: userRec?.version ?? 0, [DEPLOYMENT_KEY]: deployRec?.version ?? 0 };
       if (!result.ok) {
         refusals[result.rule] = (refusals[result.rule] ?? 0) + 1;
-        // Nothing created; the refusal takes a creation-rate token and its
-        // evidence names the limit (R1-B-15). With no token left only the
-        // first refusal is recorded. A burst found on the way is still recorded.
+        // Nothing created; the refusal takes a creation-rate token while one is
+        // left (R1-B-15), and its evidence, naming the limit, is written every
+        // time (board Q2 (a); 19-05). A burst found on the way is recorded too,
+        // and the person's record then keeps its reset.
         const charged = takeToken(user, limits, now);
-        const quiet = charged === undefined && user.rate.dry === true;
-        const records = [...extra, ...(quiet ? [] : [evidence(ring, { ...base, outcome: 'deny', rulesFired: [result.rule] })])];
-        if (records.length === 0) return planDenied(decisionId);
-        const batch: CommitBatch = { expect: { [userKey]: userRec?.version ?? 0 }, put: { [userKey]: charged ?? markDry(user) } };
+        const records = [...extra, evidence({ ...base, outcome: 'deny', rulesFired: [result.rule] })];
+        const kept = charged ?? (extra.length > 0 ? user : undefined);
+        const batch: CommitBatch =
+          kept === undefined ? { put: {} } : { expect: { [userKey]: userRec?.version ?? 0 }, put: { [userKey]: kept } };
         const committed = await store
           .commit(withRecords(batch, { evidence: records }))
           .catch(() => ({ ok: false as const, conflict: 'error' }));
@@ -798,6 +822,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
           planId,
           principalKey: plan.principalKey,
           userKey: plan.userKey,
+          callerRole: role ?? null,
           tool: 'declare_intent',
           contentHash: argHash!,
           policyHash: policy,
@@ -833,7 +858,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
           ),
         );
       }
-      const record = evidence(ring, {
+      const record = evidence({
         ...base,
         outcome: held ? 'hold' : 'allow',
         rulesFired: fired,
@@ -846,7 +871,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       if (!committed.ok) {
         if (extra.length > 0) unusedBursts -= 1;
         if (committed.conflict.startsWith('version:')) continue;
-        return deny(ring, base, 'plan.store_refused', role);
+        return deny(ring, base, 'plan.store_refused');
       }
       forgetPruned(userRec?.value, now);
       if (held) {
@@ -856,7 +881,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       plansApproved += 1;
       return planResultToWire(approvedResult(request, handle, planned.expiresAt));
     }
-    return deny(ring, base, 'plan.store_contention', role);
+    return deny(ring, base, 'plan.store_contention');
   };
 
   return {

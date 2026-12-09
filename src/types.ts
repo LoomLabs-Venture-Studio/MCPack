@@ -10,6 +10,7 @@ import type { HoldEventSubscriber } from './events/delivery.js';
 import type { RoleMappingRule } from './identity/role-mapping.js';
 import type { Rulebook } from './rulebook/types.js';
 import type { RiskEngine } from './engine/risk-engine.js';
+import type { Digest } from './crypto/digest.js';
 
 // ─── Public Types ───────────────────────────────────────────────────────────
 
@@ -73,11 +74,13 @@ export interface MCPackConfig {
    */
   stdio?: { maxMessageBytes?: number; implicitSession?: boolean };
   /**
-   * The deployment keys (request, requestState, content, webhook): written as
-   * config fields, or a `KeyProvider` such as `fileKeyProvider(...)`. They are
-   * loaded once, during the async startup step, before anything is served; a
-   * provider that throws or does not resolve within 10 s refuses startup.
-   * Optional until a rulebook is configured.
+   * The deployment keys (request, requestState, content, webhook, principal):
+   * written as config fields, or a `KeyProvider` such as
+   * `fileKeyProvider(...)`. They are loaded once, during the async startup
+   * step, before anything is served; a provider that throws or does not
+   * resolve within 10 s refuses startup, and so do keys without `principal`,
+   * which keys the pseudonyms in evidence (19-05). Optional until a rulebook
+   * is configured.
    *
    * @since v2.0 (Phase 18)
    */
@@ -87,6 +90,8 @@ export interface MCPackConfig {
    * apply (`18-RULEBOOK-DRAFT.md`). Validated at startup against the tools and
    * roles; a refusal names the path. In enforce mode every tool needs an entry
    * (`{ needsPlan: false }` for a harmless one) and `keys` must be set.
+   * Since Phase 19, enforce mode refuses an inline rulebook: it goes in the
+   * manifest (`manifest`), so only a reviewed rulebook runs.
    *
    * @since v2.0 (Phase 18)
    */
@@ -177,6 +182,30 @@ export interface MCPackConfig {
       keywordWeight: number;
     };
   };
+  /**
+   * The deployment manifest (`docs/manifest.md`): the file that holds the
+   * rulebook, the deployment ID and generation, the evidence profile, the
+   * code-hook versions and a pin for every served tool, and its expected hash.
+   * The gate refuses to start on any other bytes, on a served tool that
+   * differs from its pin, or on a code hook without a version. Required in
+   * enforce mode with a rulebook or a risk engine.
+   *
+   * @since v2.0 (Phase 19)
+   */
+  manifest?: ManifestConfig;
+}
+
+/**
+ * Where the deployment manifest is and what it must hash to (19-FORMAT-DRAFT
+ * §5, §6.1).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface ManifestConfig {
+  /** Absolute path of the manifest file. */
+  file: string;
+  /** Its expected hash, as `mcpack manifest hash` prints it: `sha384:` and 96 lowercase hex digits. */
+  hash: Digest;
 }
 
 /**
