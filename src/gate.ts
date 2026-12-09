@@ -603,15 +603,13 @@ export function createGate(opts: GateOptions): Gate {
     clockRefuses,
     holds: { resource, sealRequest: (holdId, contentHash, plaintext) => holdStore.sealRequest(holdId, contentHash, plaintext) },
   });
-  const holdHooks: PipelineHooks = {
-    admitHold: createHoldAdmission(holdStore, {
-      rulebook,
-      policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
-      approverResource: resource,
-      evidenceProfile: profile,
-    }),
-    checkBack: createCheckBack(holdStore),
-  };
+  const admitHold = createHoldAdmission(holdStore, {
+    rulebook,
+    policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    approverResource: resource,
+    evidenceProfile: profile,
+  });
+  const holdHooks: PipelineHooks = { admitHold, checkBack: createCheckBack(holdStore) };
 
   // The hold sweep: one unref'd timer with a rulebook or a risk engine (whose holds and MCPack-named
   // operations need it too; R1-C-6), one sweep at a time (Phase 19: the journal's compaction).
@@ -727,29 +725,25 @@ export function createGate(opts: GateOptions): Gate {
     }
   };
 
-  /** Stage 8 with the hold admission watched: a refusal it records is a denial, not a hold (metrics). */
-  const withAdmissionWatch = (hooks: PipelineHooks): PipelineHooks => {
-    const admit = hooks.admitHold;
-    if (admit === undefined) return hooks;
-    return {
-      ...hooks,
-      admitHold: async (call, decision) => {
-        admitting.set(call.decisionId, undefined);
-        try {
-          return await admit(call, decision);
-        } finally {
-          const refused = admitting.get(call.decisionId);
-          admitting.delete(call.decisionId);
-          if (refused !== undefined) {
-            decisionCounts.denied += 1;
-            if (refused === 'record_too_large') recordCounts.recordTooLargeAtHold += 1;
-          } else {
-            decisionCounts.held += 1;
-          }
+  /** Stage 8 as `admit`, watched: a refusal it records is a denial, not a hold (metrics). */
+  const withAdmissionWatch = (hooks: PipelineHooks, admit: NonNullable<PipelineHooks['admitHold']>): PipelineHooks => ({
+    ...hooks,
+    admitHold: async (call, decision) => {
+      admitting.set(call.decisionId, undefined);
+      try {
+        return await admit(call, decision);
+      } finally {
+        const refused = admitting.get(call.decisionId);
+        admitting.delete(call.decisionId);
+        if (refused !== undefined) {
+          decisionCounts.denied += 1;
+          if (refused === 'record_too_large') recordCounts.recordTooLargeAtHold += 1;
+        } else {
+          decisionCounts.held += 1;
         }
-      },
-    };
-  };
+      }
+    },
+  });
 
   // One person's turns (D-18-46), shared by the pipeline and the run on approval (18-11).
   const queue = createReservationQueue();
@@ -765,7 +759,8 @@ export function createGate(opts: GateOptions): Gate {
     plans: opts.plans ?? planStore,
     queue,
     // Reservations (18-09), holds and the check-back (18-10) are on by default; a test may replace any hook.
-    hooks: withAdmissionWatch({ ...quotas.hooks, ...holdHooks, ...opts.hooks }),
+    // Stage 8 always has one: an admitHold given as undefined keeps the gate's own.
+    hooks: withAdmissionWatch({ ...quotas.hooks, ...holdHooks, ...opts.hooks }, opts.hooks?.admitHold ?? admitHold),
     dispatch: (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
       // An operation MCPack named carries its idempotency key on every attempt
       // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
