@@ -64,6 +64,7 @@ function makeTools(seen: Seen[]): BuildToolDefinition[] {
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.restoreAllMocks();
 });
@@ -388,16 +389,21 @@ describe('serveStdio', () => {
   });
 
   it('IH-4 (stdio): the implicit session outlives the idle TTL for the whole connection, and closing releases it', async () => {
+    // The session store's clock is Date.now, so the idle period passes on a faked Date, not in real time
+    // (a real sleep let an unpinned handle expire mid-assertion on a loaded machine). Faked before build():
+    // the store keeps the Date.now it finds when it is made. Only Date is faked; the pipe and the SDK keep
+    // real timers. The control handle below fails the test if the store's clock does not move.
+    vi.useFakeTimers({ toFake: ['Date'] });
     const { surface } = build({ roles: ROLES, defaultRole: 'reader', session: { ttl: 50 } });
     const session = await connectStdio(surface, 'sdk2-default');
     expect(surface.handle.stats().sessions).toBe(1);
 
     const first = await session.search({ query: 'payments' });
     expect(first.tools).toEqual([expect.objectContaining({ name: 'list_payments', loaded: false })]);
-    // Control: an unpinned handle minted now expires within the same wait.
+    // Control: an unpinned handle minted now expires within the same idle period.
     const unpinned = await session.search({ query: 'payments', session_handle: 'new' });
 
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    vi.setSystemTime(Date.now() + 150); // three TTLs of idleness
 
     const again = await session.search({ query: 'payments' });
     expect(again.session_handle).toBe(first.session_handle);
@@ -406,9 +412,10 @@ describe('serveStdio', () => {
     expect(control.session_handle).not.toBe(unpinned.session_handle);
     expect(control.tools).toEqual([expect.objectContaining({ name: 'list_payments', loaded: false })]);
 
-    const before = surface.handle.stats().sessions;
+    // The implicit session and the control's fresh handle; the expired one is gone. Closing releases the implicit one.
+    expect(surface.handle.stats().sessions).toBe(2);
     await session.close();
-    expect(surface.handle.stats().sessions).toBe(before - 1);
+    expect(surface.handle.stats().sessions).toBe(1);
   });
 
   it('IH-4 (stdio): the implicit session also ends when the client side of the pipe ends', async () => {
@@ -417,8 +424,8 @@ describe('serveStdio', () => {
     await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
     expect(surface.handle.stats().sessions).toBe(1);
     pair.serverInput.end();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(surface.handle.stats().sessions).toBe(0);
+    // The end reaches the transport through stream events, not a timer: wait for the release, not a guessed delay.
+    await vi.waitFor(() => expect(surface.handle.stats().sessions).toBe(0));
   });
 
   it.each([
