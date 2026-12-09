@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { PassThrough } from 'node:stream';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -30,7 +31,7 @@ import { holdKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
 import { createMCPackServer, mcpack } from '../src/index.js';
-import { keyCheckValue } from '../src/keys/provider.js';
+import { ephemeralKeyRing, keyCheckValue } from '../src/keys/provider.js';
 import type { LoadedKey, LoadedKeyRing } from '../src/keys/provider.js';
 import { approverKeyOf } from '../src/approvals/rule-ar.js';
 import { principalDigest } from '../src/plans/plan-store.js';
@@ -54,6 +55,8 @@ import {
 import type { CallerEvidenceInput, GateEvidenceInput } from '../src/state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, KeyedDigest, StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
+import { createHttpEdge } from '../src/transport/http-edge.js';
+import { MCPackStdioTransport } from '../src/transport/stdio.js';
 import type { MCPackConfig } from '../src/types.js';
 import { testPrincipal } from './support/gate-harness.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
@@ -370,6 +373,11 @@ describe('EVD-3: every pseudonym under the principal key (board Q6b; 19-FORMAT-D
     expect(hold.principalKey).toBe(principalDigest(f.principal, ALICE));
     expect(hold.userKey.startsWith('hmac-sha384:c1:')).toBe(true);
     expect(hold.decided!.approverKey).toBe(approverKeyOf(f.principal, BOB));
+    // Without deployment keys each purpose gets its own random ring, named 'ephemeral'.
+    const ephemeral = ephemeralKeyRing();
+    expect(ephemeral.byId('ephemeral')).toBe(ephemeral.active);
+    expect(ephemeral.byId('p1')).toBeUndefined();
+    expect(ephemeralKeyRing().active.checkValue).not.toBe(ephemeral.active.checkValue);
   });
 });
 
@@ -432,6 +440,7 @@ describe('EVD-4: every refusal writes exactly one denied record before it is ans
     const n = (await f.callers()).length;
     expect(textOf(await f.call(ALICE, 'call_tool', { name: 1 }))).toMatch(/^call_tool requires/);
     expect(textOf(await f.gate.callTool(undefined, 'note', {}, new AbortController().signal))).toBe('Unknown tool: note');
+    expect(textOf(await f.gate.callTool(undefined, 'call_tool', { name: 1 }, new AbortController().signal))).toMatch(/^call_tool requires/);
     await f.gate.scanRefused(undefined, 'duplicate_key');
     expect((await f.callers()).slice(n).map((e) => [e.tool, e.rulesFired])).toEqual([['call_tool', ['call_tool.shape']]]);
     checkShape(await f.all(), f);
@@ -612,11 +621,68 @@ describe('EVD-5: a message the raw scan refuses leaves a tool-less denied record
   });
 });
 
+describe('EVD-5: the transports answer a scan refusal even when its record fails', () => {
+  it('EVD-5 (stdio transport): a callback that throws or rejects is reported and the line still answered, in order; a transport closed meanwhile writes nothing', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const errors: string[] = [];
+    let later!: () => void;
+    const answers = [
+      () => {
+        throw new Error('sync');
+      },
+      () => Promise.reject(new Error('async')),
+      () => new Promise<void>((resolve) => (later = resolve)),
+    ];
+    let n = 0;
+    const transport = new MCPackStdioTransport(input, output, { onScanRefused: () => answers[n++]!() });
+    transport.onerror = (error) => errors.push(error.message);
+    const lines: string[] = [];
+    output.on('data', (chunk: Buffer) => lines.push(...chunk.toString('utf8').split('\n').filter((l) => l !== '')));
+    await transport.start();
+    input.write('{"a":1,"a":2}\n{"b":{"__proto__":1}}\n');
+    await vi.waitFor(() => expect(lines).toHaveLength(2));
+    expect(errors).toEqual(['sync', 'async']);
+    // A refusal whose record is still pending when the transport closes: no line after the close.
+    input.write('{"c":1,"c":2}\n');
+    await vi.waitFor(() => expect(n).toBe(3));
+    await transport.close();
+    later();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(lines).toHaveLength(2);
+  });
+
+  it('EVD-5 (http edge): a callback that rejects is warned about once and the 400 still sent', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    cleanups.push(() => warn.mockRestore());
+    const caller = testPrincipal({ kind: 'verified', subject: 'alice' });
+    const edge = await createHttpEdge({
+      factory: () => new Server({ name: 'x', version: '1' }, { capabilities: { tools: {} } }) as never,
+      authenticate: async () => caller,
+      resourceUrl: 'http://localhost/mcp',
+      authorizationServers: ['https://issuer.test.invalid'],
+      onScanRefused: () => Promise.reject(new Error('disk full')),
+    });
+    cleanups.push(() => edge.close());
+    const post = () =>
+      edge.fetch(new Request('http://localhost/mcp', {
+        method: 'POST',
+        headers: { authorization: 'Bearer t', 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: '{"a":1,"a":2}',
+      }));
+    expect((await post()).status).toBe(400);
+    expect((await post()).status).toBe(400);
+    expect(warn.mock.calls.filter(([text]) => String(text).includes('scan refusal could not be recorded'))).toEqual([
+      ['MCPack: a scan refusal could not be recorded; the request was refused.'],
+    ]);
+  });
+});
+
 // ─── EVD-6: allowed calls of a tool with no rule ──────────────────────────────
 
 describe('EVD-6: a call of a tool with no rule writes authorized before its handler runs and completed after (board Q2 (a))', () => {
   /** A gate without a rulebook; the handler looks for its own authorized record. */
-  function noRule(opts: { riskEngine?: RiskEngine; failRecords?: boolean } = {}) {
+  function noRule(opts: { riskEngine?: RiskEngine; failRecords?: boolean | 'throw' } = {}) {
     const seen: (string | undefined)[] = [];
     const commits: { phases: string[]; durable: boolean | undefined }[] = [];
     const memory = createMemoryStateStore();
@@ -628,6 +694,7 @@ describe('EVD-6: a call of a tool with no rule writes authorized before its hand
         const phases = Object.keys(batch.put).filter((k) => k.startsWith('evidence/')).map((k) => k.split('/').at(-1)!);
         commits.push({ phases, durable: o?.durable });
         if (opts.failRecords === true && phases.length > 0) return { ok: false, conflict: 'record_too_large' };
+        if (opts.failRecords === 'throw' && phases.length > 0) throw new Error('disk gone');
         return memory.commit(batch, o);
       },
     };
@@ -685,8 +752,8 @@ describe('EVD-6: a call of a tool with no rule writes authorized before its hand
     ]);
   });
 
-  it('EVD-6: a call whose authorized record the store refuses never runs', async () => {
-    const n = noRule({ failRecords: true });
+  it.each([[true], ['throw']] as const)('EVD-6: a call whose authorized record the store refuses (%s) never runs', async (failRecords) => {
+    const n = noRule({ failRecords });
     const answer = await n.gate.callTool(ALICE, 'echo', { text: 'hi' }, new AbortController().signal);
     expect(plain(textOf(answer))).toBe(GENERIC_REFUSAL_TEXT);
     expect(n.seen).toEqual([]);
