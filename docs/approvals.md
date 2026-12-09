@@ -87,7 +87,7 @@ A decision body is `{ "decision": "approve" | "deny", "statementDigest": "…", 
 | 405, 413, 415 | Wrong method; body too large (`attestation_too_large` and `record_too_large` are 413 too); not `application/json` |
 | 409 | `already_decided`, `stale_statement`, `stale_execution`, `attempt_limit` |
 | 410 | `expired`, `request_deleted` |
-| 503 | `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`, or a store failure (`unavailable`): retry later; the hold stays pending |
+| 503 | `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`, `clock_unavailable` (the server's clock went backwards), or a store failure (`unavailable`): retry later; the hold stays pending |
 
 A refusal's body is `{ "ok": false, "reason": "…" }`; the listener's own refusals are `{ "error": "…" }`.
 
@@ -470,7 +470,7 @@ mcpack-approve show hold_… --token-file approver.token        # review; note t
 mcpack-approve approve hold_… --digest sha384:… --token-file approver.token
 ```
 
-If the hold's statement digest isn't the one given, nothing is decided and the command exits 1. After a decision, repeating the same decision prints the hold's current status (exit 0, nothing runs again); the other decision is refused with `already_decided`. An approval whose run is then refused at its checks (for example `caller_inactive`) exits 1 and says the call will not run.
+If the hold's statement digest isn't the one given, nothing is decided and the command exits 1. After a decision, repeating the same decision prints the hold's current status (exit 0, nothing runs again); the other decision is refused with `already_decided`. An approval whose run is then refused at its checks (for example `caller_inactive`) exits 1 and says the call will not run. A decision the gate can't take yet is refused with a hint to try again later and exits 1; the hold stays pending. `clock_unavailable` is one: while the server's system clock is more than 5 s behind the time the gate has already reached, it decides nothing, and the CLI says the server's clock went backwards.
 
 ### What it prints
 
