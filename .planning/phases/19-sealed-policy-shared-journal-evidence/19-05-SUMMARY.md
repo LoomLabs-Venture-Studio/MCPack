@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 05
-status: complete (awaiting CTO review)
+status: complete (CTO-reviewed 2026-12-09; see "CTO review")
 requirements: [R-10, R-14, R-17]
 ---
 # 19-05 Summary: evidence records
@@ -22,7 +22,11 @@ The evidence profile (`minimal`, `facts`, `raw`) comes from the manifest and is 
 | `dc1e268` merge | `feat/19-sealed-journal` at 81fffa1 (19-06, 19-03), a normal merge commit; conflicts in `src/serve.ts` and `src/wrap.ts` resolved keeping both sides |
 | `7302ec9` feat(19-05) | the evidence profile from the manifest; the internal assembly option removed |
 | `4a90ab8` test(19-05) | failure paths: scan-refusal callbacks that throw or reject, a store that throws on `authorized` |
-| (this) docs(19-05) | this summary |
+| `3e46999` docs(19-05) | this summary, first version |
+| `0a4bfd3` feat(19-05) | CTO review: every `declare_intent` refusal recorded; R1-B-15's admission side kept |
+| `f25b120` feat(19-05) | CTO review: the key texts name the principal purpose |
+| `28b2951` test(19-05) | CTO review: N refused declares give N records; the five-purpose key texts |
+| (this) docs(19-05) | this summary, with the CTO review |
 
 ## What changed
 
@@ -66,6 +70,7 @@ The evidence profile (`minimal`, `facts`, `raw`) comes from the manifest and is 
   - the stdio transport writes its error line only after the record settles, keeping the order of error lines; the HTTP edge (both faces) answers 400 after it.
 - **Tools with no rule.** Stage 9's `reserve` commits an `authorized` record (rules `[]`) before dispatch and a `completed` record after with `durable: false`. The P1-5 fast path now goes through stage 9's hook for this, and still makes one copy of the arguments.
 - **Size refusals.** A direct call whose `authorized` record is over the limit is refused as `record_too_large`; Phase 18 named it only for runs.
+- **`declare_intent` refusals.** Every one writes its `plan` record with `outcome: 'deny'`, the clock alarm's included; R1-B-15's limit on recording is gone, its admission limits stay (CTO review).
 
 **The profile** (`src/evidence/profile.ts`):
 - **Enforcement.** `withEvidenceProfile(store, profile)` enforces the profile at commit; the gate wraps its store with it. Under `minimal`, facts become null and `args` is dropped; under `facts`, `args` is dropped.
@@ -78,10 +83,12 @@ The evidence profile (`minimal`, `facts`, `raw`) comes from the manifest and is 
 ## Tests and gates (Node 22.23.3)
 
 - The plan's two verify commands, combined, failing on any gate: typecheck, typecheck:test, build, the named test files, `test:coverage`, the oidc package coverage, and every ID grep (EVD-1 to EVD-8, T-S2). All pass.
-- Core: 73 files, **3,286 tests**, statements **99.87%** (8,612 / 8,623). Before the merge: 69 files, 3,107 tests.
+- Core: 73 files, **3,287 tests**, statements **99.86%** (8,609 / 8,621), after the CTO review. Before the review: 3,286 tests, 99.87%. Before the merge: 69 files, 3,107 tests.
 - oidc package: 416 tests, 100% statements (581 / 581), unchanged.
 - `npm run check:invisible`: 212 files clean. `cmp README.md docs/docs.md`: equal.
 - `npx tsx test/harness/rc18-self-check.ts`: 90 passed, 0 failed.
+- The private-terms grep prints nothing for the tracked files or any commit message.
+- All of the above re-run after the CTO review, with the same results except the core counts above.
 - New tests:
   - `test/evidence-records.test.ts` (22 tests): EVD-1 (including `@ts-expect-error` checks of the union), EVD-2, EVD-3 (records), EVD-4 (one record per refusal, each stage, committed before the answer), EVD-5 (stdio, HTTP, both edge faces, failing callbacks), EVD-6, EVD-8 (wrap, build, a spawned proxy upstream, the stamp's skips), T-S2;
   - `test/evidence-profile.test.ts` (7 tests, EVD-7): the three profiles end to end, store-level enforcement, the manifest as the source, bounded facts, raw arguments over 16 KiB;
@@ -97,6 +104,7 @@ The evidence profile (`minimal`, `facts`, `raw`) comes from the manifest and is 
 - **`pipeline` P1-5**: the fast path calls stage 9's `reserve` once (its `authorized` record), not zero times.
 - **`mrtr` MR-3**: each forged retry is a check-back and leaves one `denied` record (`hold.check_back`). `phases()` leaves those out; a new `checkBacks()` counts them.
 - **`support/store-contract.ts`, `proxy`**: `buildCallerEvidence` with `role`.
+- **`admission` (CTO review, decision 5)**: FL-1 sees 44 `plan.rate_limit` records, not 1. R1-B-15 sees N records for N refused declares, not 7; the creation rate is still used up by refusals.
 
 ## Deviations
 
@@ -109,7 +117,7 @@ The evidence profile (`minimal`, `facts`, `raw`) comes from the manifest and is 
 7. **`facts: null` means** `minimal`, or nothing to give: a refusal before the arguments parsed, or a plan record. `{}` means a tool that declares no facts.
 8. **`args` under `raw`** go on the records that decide a call (`authorized`, `held`, `denied`, `plan`), not on outcome records (`completed`, `uncertain`, `expired`, `approval`, `dead_letter`).
 9. **Raw-scan records** cover every message the raw scan or the scan hook refuses: a call can't be told from other messages before parsing. Other pre-parse protocol errors (too large, bad UTF-8 or JSON, a batch) are not recorded.
-10. **A reconcile answered from a recorded outcome** writes no new record; the operation's own records stand. `declare_intent` refusals keep Phase 18's rate-limited recording (R1-B-15).
+10. **A reconcile answered from a recorded outcome** writes no new record; the operation's own records stand. (`declare_intent` refusals are now all recorded: CTO review, decision 5.)
 11. **New rule IDs**: `role.unknown_tool`, `call_tool.shape`, `raw_scan.duplicate_key`, `raw_scan.forbidden_key`, `raw_scan.too_deep`, `raw_scan.hook`, and `record_too_large` at stage 9 for direct calls.
 12. **State shape**: call and plan holds gain `callerRole`. Holds written before it read as `role: null`.
 
@@ -120,6 +128,7 @@ Items 21 and 23 (19-CONTEXT) are now implemented. Additions for Phase 20:
 - **(b)** The pseudonyms stored on plans and holds, `RecordedDecision.approverKey`, and the dead-letter log's and operator release's operator keys are under the principal key; a principal-key switch must recompute them (QA LOW-7; 19-15).
 - **(c)** Q2 (a) in code:
   - check-backs are recorded as `denied`;
+  - every `declare_intent` refusal is recorded, replacing R1-B-15's limit on recording;
   - tools with no rule get `authorized` (durable) and `completed` (`durable: false`);
   - raw-scan refusals get tool-less records through `onScanRefused` on both transports.
 - **(d)** Facts on records that aren't holds: the bounding rule of deviation 6.
@@ -149,15 +158,30 @@ Items 21 and 23 (19-CONTEXT) are now implemented. Additions for Phase 20:
 - **19-15 (switches)**: a principal-key switch recomputes the stored pseudonyms listed in (b); `callerKeys` and `userKey` stay content-key digests.
 - **19-14**: `ClockEvidence` already accepts `'reset'` with `expiredAtReset`.
 - **19-16 (latency)**: Q2 (a) adds a durable commit before every no-rule call and every refusal, and a non-durable one after a no-rule call.
-- **Stale texts outside this plan's files**:
-  - `src/keys/config-provider.ts` and `src/keys/file-provider.ts` still say "request, requestState, content and webhook" and "four deployment keys" in two refusals and a doc comment;
-  - `src/manifest/fingerprint.ts` says `principal` "is null" until 19-05.
+- **19-09 (D9 buffer), a consideration, not a change**: every refusal is recorded, `declare_intent`'s and check-backs included, with no rate limit on recording. So one caller's refusal flood fills the evidence buffer at the rate of its requests, as any refused call does. R1-B-15 still bounds what a flood can create (plans, holds, the creation rate).
+- **19-18 (docs), the conventions the CTO accepted**, for operators and auditors:
+  - a check-back is a `denied` record with `hold.check_back`; nothing ran;
+  - `tool: ''` names no tool on an approval or dead-letter attempt against an unknown hold;
+  - facts over 1 KiB are shortened to `TruncatedFact`s, and a large `each` target is one `target` `TruncatedFact` of the canonical JSON array of its elements, checkable with the content key;
+  - every `declare_intent` refusal is a `plan` record with `outcome: 'deny'`.
+- **`src/plans/admission.ts`** (not in this plan's files): `markDry` has no caller since decision 5, and the comment on `UserAdmission.rate.dry` still says later refusals write nothing. Records that still carry `dry: true` are harmless; the next token clears it.
+- **Stale texts**: fixed in the CTO review (`f25b120`).
 
-## For the CTO to decide
+## CTO review (2026-12-09)
 
-1. The two out-of-list source files (deviation 1), and whether to fix the stale texts in the providers and the fingerprint comment.
-2. Check-backs recorded as `denied` (deviation 3), or left unrecorded.
-3. `role: null` on operator-release records (deviation 4).
-4. `tool: ''` on attempts against unknown holds (deviation 5). It isn't the signed format's `tool: null`, which is for `denied` only.
-5. Bounding facts on records that aren't holds, including the `target` collapse (deviation 6). It sits beside the signed format: `Facts` and `TruncatedFact` are unchanged; the collapse is a new use of `TruncatedFact`.
-6. `declare_intent` refusals keep their rate-limited recording (R1-B-15) under Q2 (a) (deviation 10).
+**Accepted as they are**, documented conventions for operators and auditors:
+1. **The two out-of-list source files**, `src/holds/check-back.ts` and `src/approvals/rule-ar.ts` (deviation 1).
+2. **Check-backs are recorded** as `denied` with rule `hold.check_back`, one per check-back, MRTR retries included (deviation 3).
+3. **`tool: ''`** on an approval or dead-letter attempt against an unknown hold, with the approver's or operator's pseudonym and `role: null` (deviation 5). The signed type allows it.
+4. **Facts over 1 KiB are shortened** on records that aren't holds, any string to its `TruncatedFact`. A large `each` target collapses into one `target` `TruncatedFact` of the canonical JSON array of its elements, in order (deviation 6).
+
+**Changed, decision 5: every `declare_intent` refusal is recorded** (`0a4bfd3`).
+- Board Q2 (a) supersedes R1-B-15's limit on recording: the dry spell (`markDry`, `rate.dry`) no longer stops records.
+- R1-B-15's admission side is kept: a refusal still takes a creation-rate token while one is left, so refusals use up the rate. When none is left, the refusal is recorded without touching the person's record, unless an unused burst found on the way must keep its reset.
+- The clock-alarm refusal of `declare_intent` now writes its record too (`clock.unavailable`, no argument hash). Nothing is read or taken.
+- The record is the existing `plan` record with `outcome: 'deny'`; the phase is unchanged.
+- Tests: FL-1 and R1-B-15 (N refusals, N records); EVD-4 (N invalid requests and N refusals during the clock alarm, 2N records).
+- **A refusal flood** now fills the evidence buffer at the same rate as any other refused call; carried to 19-09 below.
+
+**Wording**, as allowed (`f25b120`): the config-field and key-file shape refusals name all five purposes; the key-file provider's comment says five keys; the fingerprint's comment no longer says the principal key is null until 19-05.
+
