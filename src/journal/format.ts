@@ -510,12 +510,27 @@ function toolRefProblem(record: Record<string, unknown>): string | null {
   return null;
 }
 
+/** A string, or null (`planId`, `holdId`). */
+function isStringOrNull(value: unknown): boolean {
+  return value === null || typeof value === 'string';
+}
+
+/** A rule ID as it can reach a record: a string of at most 64 bytes. */
+function isRuleId(value: unknown): boolean {
+  return typeof value === 'string' && Buffer.byteLength(value, 'utf8') <= PERSISTED_LIMITS.ruleIdBytes;
+}
+
 /**
- * A caller record's own fields (§3.2): `principalKey`, `role`, `outcome`,
- * `rulesFired` and the `ToolRef`. The limits are the ones 19-05's builder
- * enforces (role 64 bytes, 16 rules, a clear name 128 bytes), so every record
- * it builds passes. The other §3.2 fields are left to the tag checks
- * (`chain.ts`) and the evidence module.
+ * A caller record's required fields (§3.2), in its order: `principalKey`,
+ * `role`, `argHash`, `outcome`, `rulesFired`, `planId`, `holdId`, `facts`,
+ * then the `ToolRef`. Optional fields (`delegation`, `args`, `scores`,
+ * `engine`, `upstream`, `approval`) aren't checked here; tags are `chain.ts`'s.
+ *
+ * Every limit is one no real record can exceed: 19-05's builder throws on a
+ * role over 64 bytes and a clear name over 128, and keeps the first 16 rules;
+ * every rule ID is at most 64 bytes (rulebook IDs by `readId` in
+ * `src/rulebook/validate.ts`, a risk engine's by `idOk`, MCPack's own are
+ * short literals).
  */
 function checkCaller(record: Record<string, unknown>): string | null {
   const subject = 'its caller record';
@@ -528,14 +543,18 @@ function checkCaller(record: Record<string, unknown>): string | null {
       (v) => v === null || (typeof v === 'string' && Buffer.byteLength(v, 'utf8') <= PERSISTED_LIMITS.roleBytes),
       `it must be a string of at most ${PERSISTED_LIMITS.roleBytes} bytes, or null`,
     ) ??
+    fieldProblem(record, subject, 'argHash', (v) => v === null || parseKeyedDigest(v) !== null, 'it must be a keyed digest, or null') ??
     fieldProblem(record, subject, 'outcome', (v) => OUTCOMES.includes(v), 'it must be allow, deny or hold') ??
     fieldProblem(
       record,
       subject,
       'rulesFired',
-      (v) => Array.isArray(v) && v.length <= PERSISTED_LIMITS.rulesFired && v.every((id) => typeof id === 'string'),
-      `it must be a list of at most ${PERSISTED_LIMITS.rulesFired} rule IDs`,
+      (v) => Array.isArray(v) && v.length <= PERSISTED_LIMITS.rulesFired && v.every(isRuleId),
+      `it must be a list of at most ${PERSISTED_LIMITS.rulesFired} rule IDs of at most ${PERSISTED_LIMITS.ruleIdBytes} bytes`,
     ) ??
+    fieldProblem(record, subject, 'planId', isStringOrNull, 'it must be a string, or null') ??
+    fieldProblem(record, subject, 'holdId', isStringOrNull, 'it must be a string, or null') ??
+    fieldProblem(record, subject, 'facts', (v) => v === null || isPlainObject(v), 'it must be an object, or null') ??
     toolRefProblem(record)
   );
 }

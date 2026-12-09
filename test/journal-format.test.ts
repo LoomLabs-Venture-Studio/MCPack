@@ -518,7 +518,10 @@ describe('JR-4: the method for each seq is computed from the checkpoint history'
   it('JR-4: an unknown method is rejected, in a tag and in nextHash', () => {
     const b = new JournalBuilder();
     b.add([firstCheckpoint()]);
-    expect(() => b.add([callRecord(SETTING, 'd', { extra: { argHash: `hmac-sha1:c1:${'a'.repeat(40)}` } })])).toThrow(/\(argHash\)/);
+    // In a required field, an unknown method is a shape problem; in a field only the tag check reads, a tag problem.
+    expect(() => b.add([callRecord(SETTING, 'd', { extra: { argHash: `hmac-sha1:c1:${'a'.repeat(40)}` } })])).toThrow(/its caller record has an invalid argHash; it must be a keyed digest, or null/);
+    const approval = { approverKey: keyedTag('sha384', 'p1'), statementDigest: digestTag('sha384'), actionDigest: `sha1:${'a'.repeat(40)}` };
+    expect(() => b.add([callRecord(SETTING, 'd', { extra: { approval } })])).toThrow(/\(approval\.actionDigest\)/);
     expect(() => b.add([callRecord(SETTING, 'd', { extra: { policyHash: `md5:${'a'.repeat(32)}` } })])).toThrow(/has an invalid policyHash; §7 fixes it as sha384:/);
     expect(() => b.add([switchCheckpoint({ ...SETTING, alg: 'sha3' as never })])).toThrow(/invalid nextHash \(unknown method or key ID\)/);
     expect(parseDigest(`sha1:${'a'.repeat(40)}`)).toBeNull();
@@ -1113,7 +1116,7 @@ describe('§3 evidence shape: every common field required; caller and gate field
     expect(verifyBytes(bytes).problem).toEqual({ kind: 'shape', seq: 1, detail: 'has an invalid record at seq 1 (its evidence record has no policyHash)' });
   });
 
-  it('§3.2: a caller record needs principalKey, role, outcome and rulesFired, with their types', () => {
+  it('§3.2: a caller record needs principalKey, role, argHash, outcome, rulesFired, planId, holdId and facts, with their types', () => {
     const invalid = (field: string, rule: string) => `its caller record has an invalid ${field}; ${rule}`;
     const cases: [string, unknown[], string][] = [
       ['principalKey', [undefined], 'its caller record has no principalKey'],
@@ -1123,13 +1126,26 @@ describe('§3 evidence shape: every common field required; caller and gate field
       ['outcome', [undefined], 'its caller record has no outcome'],
       ['outcome', [null, 'maybe', 'ALLOW', 1], invalid('outcome', 'it must be allow, deny or hold')],
       ['rulesFired', [undefined], 'its caller record has no rulesFired'],
-      ['rulesFired', [null, 'r1', [1], ['r1', null], Array.from({ length: 17 }, (_, i) => `r${i}`)], invalid('rulesFired', 'it must be a list of at most 16 rule IDs')],
+      ['argHash', [undefined], 'its caller record has no argHash'],
+      ['argHash', [7, 'a1', digestTag('sha384'), `hmac-sha384:c1:${'a1'.repeat(47)}`, {}], invalid('argHash', 'it must be a keyed digest, or null')],
+      ['rulesFired', [undefined], 'its caller record has no rulesFired'],
+      [
+        'rulesFired',
+        [null, 'r1', [1], ['r1', null], Array.from({ length: 17 }, (_, i) => `r${i}`), ['r'.repeat(65)], ['r1', 'é'.repeat(33)]],
+        invalid('rulesFired', 'it must be a list of at most 16 rule IDs of at most 64 bytes'),
+      ],
+      ['planId', [undefined], 'its caller record has no planId'],
+      ['planId', [7, ['pln_1'], {}, false], invalid('planId', 'it must be a string, or null')],
+      ['holdId', [undefined], 'its caller record has no holdId'],
+      ['holdId', [7, ['hold_1'], {}, true], invalid('holdId', 'it must be a string, or null')],
+      ['facts', [undefined], 'its caller record has no facts'],
+      ['facts', [7, 'amount', [], [{ amount: 1 }], false], invalid('facts', 'it must be an object, or null')],
     ];
     for (const [field, values, detail] of cases) {
       for (const value of values) refusedEverywhere(CALLER, { [field]: value }, detail);
     }
     for (const phase of CALLER_PHASES) {
-      for (const field of ['principalKey', 'role', 'outcome', 'rulesFired', 'tool']) {
+      for (const field of ['principalKey', 'role', 'argHash', 'outcome', 'rulesFired', 'planId', 'holdId', 'facts', 'tool']) {
         expect(shapeOf({ ...CALLER, phase, [field]: undefined })).toBe(`its caller record has no ${field}`);
       }
     }
@@ -1137,6 +1153,9 @@ describe('§3 evidence shape: every common field required; caller and gate field
     for (const change of [
       { role: null }, { role: '' }, { role: 'r'.repeat(64) }, { role: 'é'.repeat(32) },
       { outcome: 'deny' }, { outcome: 'hold' }, { rulesFired: Array.from({ length: 16 }, (_, i) => `r${i}`) },
+      // A rule ID of exactly 64 bytes, as the rulebook (readId) and a risk engine (idOk) allow.
+      { rulesFired: ['r'.repeat(64), 'é'.repeat(32)] },
+      { argHash: null }, { planId: 'pln_1' }, { holdId: 'hold_1' }, { planId: '' }, { facts: null }, { facts: {} },
     ]) {
       expect(shapeOf({ ...CALLER, ...change })).toBe('ok');
     }
