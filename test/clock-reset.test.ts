@@ -49,7 +49,7 @@ import { expirePlansAtReset, planKeyOf } from '../src/plans/plan-store.js';
 import { PLAN_HINT_TEXTS, CLOCK_UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { applyClockReset, assemble, clockResetLine, startAssembled } from '../src/serve.js';
+import { applyClockReset, assemble, clockJumpWarning, clockResetLine, clockResetRefusal, startAssembled } from '../src/serve.js';
 import type { Assembled, JournalSetup, JournalSlot } from '../src/serve.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, CommitResult, EvidenceRecord, StateStore } from '../src/state/store.js';
@@ -218,7 +218,7 @@ interface Copy {
   declare(calls: number, seconds: number): Promise<{ readonly status: string; readonly plan_handle?: string; readonly hold_id?: string }>;
   approve(holdId: string): Promise<{ readonly ok: boolean; readonly status?: string; readonly reason?: string }>;
   hold(holdId: string): Promise<{ readonly status: string } | undefined>;
-  plan(handle: string): Promise<{ readonly status: string; readonly expiresAt: number } | undefined>;
+  plan(handle: string): Promise<{ readonly id: string; readonly status: string; readonly expiresAt: number } | undefined>;
   stop(): Promise<void>;
 }
 
@@ -305,7 +305,7 @@ function deployment(): Deployment {
         },
         hold: async (holdId: string) => (await assembled.journal!.store()!.get<{ status: string }>(holdKeyOf(content(), holdId), { fresh: true }))?.value,
         plan: async (handle: string) =>
-          (await assembled.journal!.store()!.get<{ status: string; expiresAt: number }>(planKeyOf(content(), handle), { fresh: true }))?.value,
+          (await assembled.journal!.store()!.get<{ id: string; status: string; expiresAt: number }>(planKeyOf(content(), handle), { fresh: true }))?.value,
         stop,
       });
     },
@@ -400,6 +400,7 @@ describe('CL-2: a clock-alarm record whose write fails is retried once with the 
       /** The next batch: a tool-less refusal's record, which any module's commit stands for. */
       nextBatch: () => gate.scanRefused(verified('agent-1'), 'raw'),
       attempts: () => n,
+      memory,
     };
   }
 
@@ -492,6 +493,46 @@ describe("changingBatches: the gate's store wrapper for the retry and the reset'
       close: () => memory.close(),
     };
     expect('clock' in changingBatches(clockless, (batch) => batch)).toBe(false);
+  });
+});
+
+// ── openCreatedAfter ─────────────────────────────────────────────────────────
+
+describe('openCreatedAfter: what a reset leaves with its later expiry (CTO decision 2)', () => {
+  it('lists open plans and pending holds created after the time and unexpired then; a hold whose ID does not open is listed as unreadable', async () => {
+    const memory = createMemoryStateStore();
+    const built = createBuildBackend(TOOLS());
+    const names = built.toolDefinitions.map((t) => t.name);
+    const roles = snapshotRoleConfig({ agent: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+    const engine = new MCPackEngine(built.toolDefinitions, { roles });
+    const gate = createGate({
+      engine,
+      roles,
+      roleOf: () => 'agent',
+      backend: built.backend,
+      toolNames: new Set(names),
+      serverInfo: { name: 'open-after', version: '0.0.0' },
+      schemas: new Map(built.toolDefinitions.map((t) => [t.name, t.inputSchema])),
+      store: memory,
+    });
+    cleanups.push(() => {
+      gate.destroy();
+      engine.destroy();
+    });
+    const at = T0 + HOUR;
+    await memory.commit({
+      put: {
+        'plan/new': { id: 'plan_new', status: 'approved', createdAt: at + 1, expiresAt: at + HOUR },
+        'plan/pending': { id: 'plan_pending', status: 'pending', createdAt: at + 1, expiresAt: at + HOUR },
+        'plan/closed': { id: 'plan_closed', status: 'closed', createdAt: at + 1, expiresAt: at + HOUR },
+        'plan/old': { id: 'plan_old', status: 'approved', createdAt: at, expiresAt: at + HOUR },
+        'plan/gone': { id: 'plan_gone', status: 'approved', createdAt: at + 1, expiresAt: at },
+        'hold/new': { status: 'pending', createdAt: at + 1, expiresAt: at + HOUR, contentHash: 'x' },
+        'hold/done': { status: 'approved', createdAt: at + 1, expiresAt: at + HOUR, contentHash: 'x' },
+        'hold/old': { status: 'pending', createdAt: at - 1, expiresAt: at + HOUR, contentHash: 'x' },
+      },
+    });
+    expect(await gate.openCreatedAfter(at)).toEqual({ plans: ['plan_new', 'plan_pending'], holds: ['(unreadable)'] });
   });
 });
 
@@ -635,6 +676,42 @@ describe('FU-07: recovering from a forward clock step with mcpack journal clock-
   });
 });
 
+describe('FU-07: what a reset leaves as it was (CTO decision 2)', () => {
+  it('FU-07: a plan and a hold created during the jump keep their later expiry; the first start after the reset lists them by ID, and an approver can deny the hold', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const d = deployment();
+    const a = await d.start(T0);
+    // During the jump: a plan for 6 h, and a plan above the cap, held for 6 h.
+    a.wall = T0 + DAY;
+    const plan = await a.declare(2, 6 * 3_600);
+    const held = await a.declare(10, 6 * 3_600);
+    expect([plan.status, held.status]).toEqual(['approved', 'held']);
+    a.wall = T0 + 2 * HOUR;
+    await a.stop();
+    expect((await cli(['journal', 'clock-reset', d.dir, '--yes'], T0 + 2 * HOUR)).code).toBe(MCPACK_EXIT.ok);
+
+    const c = await d.start(T0 + 2 * HOUR + SECOND);
+    const ids = [(await c.plan(plan.plan_handle!))!.id, (await c.plan(held.plan_handle!))!.id];
+    expect(c.log).toHaveLength(2);
+    expect(c.log[0]).toBe(clockResetLine(T0 + DAY, T0 + 2 * HOUR + SECOND, 0));
+    // Counts and IDs only: no plan's goal or limits, no handle.
+    const warning = c.log[1]!;
+    expect(warning).toMatch(/^MCPack: warning: 2 plans and 1 hold still open were created during the clock jump/);
+    for (const id of [...ids, held.hold_id!]) expect(warning).toContain(id);
+    expect(warning).toContain(`by up to ${DAY - 2 * HOUR - SECOND} ms`);
+    expect(warning).not.toContain('pay a note');
+    expect(warning).not.toContain(plan.plan_handle!);
+    // The plan keeps its later expiry (documented); the hold can be denied.
+    expect(await c.plan(plan.plan_handle!)).toMatchObject({ status: 'approved', expiresAt: T0 + DAY + 6 * HOUR });
+    expect(await c.call('pay', { plan_handle: plan.plan_handle })).toBe('paid');
+    const view = await c.assembled.handle.approvals.get(APPROVER, held.hold_id!);
+    expect(await c.assembled.handle.approvals.decide(APPROVER, held.hold_id!, { decision: 'deny', statementDigest: view!.statementDigest })).toEqual({
+      ok: true,
+      status: 'denied',
+    });
+  });
+});
+
 // ── CL-4 ─────────────────────────────────────────────────────────────────────
 
 describe('CL-4: one reset request is processed exactly once', () => {
@@ -728,9 +805,61 @@ describe('applyClockReset: what it leaves alone, and what it refuses', () => {
     });
     await applyClockReset(a.assembled, a.assembled.journal!, answering({ ok: false, conflict: 'durable_timeout' }));
     expect(a.log).toEqual([]);
+    // CTO decision 4: what asked for the reset, what failed, and the next step.
     await expect(applyClockReset(a.assembled, a.assembled.journal!, answering({ ok: false, conflict: 'record_invalid' }))).rejects.toThrow(
-      "MCPack: the clock reset couldn't be recorded (the journal refused it: record_invalid); the gate won't start.",
+      `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal refused it: record_invalid), so the gate won't start. ` +
+        `Check the journal with mcpack journal verify ${d.dir}, then start again.`,
     );
+  });
+
+  it('a journal failure while recording the reset, or while expiring at the old time, stops startup naming the step, the cause and the next step', async () => {
+    const d = deployment();
+    const a = await d.start(T0);
+    const real = a.assembled.journal!.store()!;
+    const pending: ClockResetRequest = { v: 1, requestedAt: T0, highWater: T0, processed: null };
+    const failing: JournalSlot = {
+      store: Object.assign(Object.create(real) as typeof real, {
+        get: async () => ({ version: 7, value: pending }),
+        commit: async () => {
+          throw new Error('MCPack: the journal failed: fsync EIO.');
+        },
+      }),
+    };
+    const recorded = await applyClockReset(a.assembled, a.assembled.journal!, failing).then(
+      () => undefined,
+      (error: unknown) => error as Error,
+    );
+    expect(recorded?.message).toBe(
+      `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal failed: the journal failed: fsync EIO), ` +
+        `so the gate won't start. Check the journal with mcpack journal verify ${d.dir}, then start again.`,
+    );
+    expect((recorded?.cause as Error).message).toBe('MCPack: the journal failed: fsync EIO.');
+    const gate = { ...a.assembled.gate, expireAtMark: () => Promise.reject('the disk is gone') };
+    await expect(applyClockReset({ ...a.assembled, gate }, a.assembled.journal!, failing)).rejects.toThrow(
+      `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be completed (the journal failed while plans and holds were expired ` +
+        `at the old time: the disk is gone), so the gate won't start. Check the journal with mcpack journal verify ${d.dir}, then start again.`,
+    );
+  });
+
+  it('the refusal quotes a journal directory that is not one plain shell word', () => {
+    expect(clockResetRefusal("/var/lib/it's here", "couldn't be recorded (x)")).toContain(`mcpack journal verify '/var/lib/it'\\''s here', then start again.`);
+  });
+
+  it('the jump warning: counts and IDs only, at most 20 of each kind, in the singular for one; nothing when nothing was created during the jump', () => {
+    expect(clockJumpWarning(T0, HOUR, { plans: [], holds: [] })).toBeUndefined();
+    expect(clockJumpWarning(T0, HOUR, { plans: ['plan_a'], holds: [] })).toBe(
+      `MCPack: warning: 1 plan still open was created during the clock jump (after ${new Date(T0).toISOString()}), so it expires later than its ` +
+        `lifetime allowed, by up to ${HOUR} ms: plans plan_a. Approved plans stay usable until they expire.`,
+    );
+    expect(clockJumpWarning(T0, HOUR, { plans: [], holds: ['hold_a', 'hold_b'] })).toBe(
+      `MCPack: warning: 2 holds still open were created during the clock jump (after ${new Date(T0).toISOString()}), so they expire later than their ` +
+        `lifetime allowed, by up to ${HOUR} ms: holds hold_a, hold_b. An approver can deny a hold that shouldn't stay open (mcpack-approve deny <hold>).`,
+    );
+    const many = Array.from({ length: 25 }, (_, i) => `plan_${i}`);
+    const line = clockJumpWarning(T0, HOUR, { plans: many, holds: ['hold_a'] })!;
+    expect(line).toContain('25 plans and 1 hold still open were created');
+    expect(line).toContain(`plans ${many.slice(0, 20).join(', ')} and 5 more; holds hold_a.`);
+    expect(line).not.toContain('plan_20');
   });
 
   it("the operator line names the old time, the step and the count, in the singular for one", () => {
