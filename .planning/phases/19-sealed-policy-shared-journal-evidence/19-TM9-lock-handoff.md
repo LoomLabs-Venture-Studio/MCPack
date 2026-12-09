@@ -319,4 +319,141 @@ In short: a handoff of 0.2–0.5 ms for I-bell and I-worker, a v1 line of about 
 
 ## Results
 
-Empty until the first judged session (19-01 Task 3).
+**Registrations:**
+- v1: commit c233345 (2026-12-09).
+- Amendment 1 (v2, board option A): commit 8f70501, before any judged run.
+
+**Harness:**
+- linux-ci and board-machine ran at commit d100f21, which adds the v2 computation (2577aaf) and the temporary CI trigger.
+- macOS ran at 410f587, which differs from d100f21 only in the workflow file (`macos-15`).
+
+**Which rule decides:** v2. v1 is reported alongside it (A1.6).
+
+### Sessions
+
+Every judged session was complete: no run was incomplete or aborted. The board-machine session ran under the CTO's judged-run marker (`~/wt/.mcpack-judged-run`, removed at 19:37:21 UTC).
+
+| Platform | Time (UTC, 2026-12-09) | Node | Commit | Machine | Session directory | Conditions and load | F = fsync_p99, ms (range of the 16 references) | F50 (ms) |
+|---|---|---|---|---|---|---|---|---|
+| board-machine | 17:10:16–19:37:21 | v22.23.3 | d100f21, clean tree | WSL2 (kernel 6.6.87.2), Intel i7-14700KF, 24 threads | ext4 `0xef53`, the WSL2 virtual disk, under `os.tmpdir()` | Idle check passed: load 0.30 and no other vitest or tsx process. Run under the marker. Load at the end 2.23, the harness's own | 7.793 (6.743–13.322) | 4.468 |
+| linux-ci | 17:09:58–18:26 (run 48358130374) | v22.23.3 | d100f21, clean tree | GitHub `ubuntu-24.04`, 4 vCPU Xeon 6975P-C | ext4 `0xef53` under `$RUNNER_TEMP` | Load 1.14 at the start, 1.56 at the end | 0.188 (0.160–0.332) | 0.130 |
+| macos | 17:12:11–18:41 (run 48358582847) | v22.23.3 | 410f587, clean tree | GitHub `macos-15`, Apple M1 VM, 3 cores (`macos-14` is no longer offered) | APFS `0x1a`, not checked by type | Load 68.5 at the start (the runner booting), 2.5 at the end | 1.245 (0.815–3.844) | 0.868 |
+
+On the board machine, the monotonic clock ran 10.8% fast against the wall clock (median drift 107,533 ppm per run; D-18-51). Lock wait, handoff and F are all measured on that one clock, so the ratios the rules judge are unaffected (19-RESEARCH §4.8).
+
+### v2 rows (Amendment 1): these decide
+
+| Workload | Platform | Variant | Upper bound, p99 handoff delay (ms) | F / 2 (ms) | Verdict |
+|---|---|---|---|---|---|
+| WA-v2 | board-machine | I-poll | 256.937 | 3.896 | FAIL |
+| WA-v2 | board-machine | I-spin | 203.781 | 3.896 | FAIL |
+| WA-v2 | board-machine | I-bell | 3.435 | 3.896 | PASS |
+| WA-v2 | board-machine | I-worker | 0.733 | 3.896 | PASS |
+| WA-v2 | linux-ci | I-poll | 29.931 | 0.094 | FAIL |
+| WA-v2 | linux-ci | I-spin | 26.239 | 0.094 | FAIL |
+| WA-v2 | linux-ci | I-bell | 3.753 | 0.094 | FAIL |
+| WA-v2 | linux-ci | I-worker | 2.968 | 0.094 | FAIL |
+| WA-v2 | macos | I-poll | 77.213 | 0.622 | FAIL |
+| WA-v2 | macos | I-spin | 62.647 | 0.622 | FAIL |
+| WA-v2 | macos | I-bell | 7.467 | 0.622 | FAIL |
+| WA-v2 | macos | I-worker | 9.047 | 0.622 | FAIL |
+| WB-v2 | board-machine | I-poll | 148.698 | 3.896 | FAIL |
+| WB-v2 | board-machine | I-spin | 112.451 | 3.896 | FAIL |
+| WB-v2 | board-machine | I-bell | 8.031 | 3.896 | FAIL |
+| WB-v2 | board-machine | I-worker | 3.784 | 3.896 | PASS |
+| WB-v2 | linux-ci | I-poll | 21.993 | 0.094 | FAIL |
+| WB-v2 | linux-ci | I-spin | 22.153 | 0.094 | FAIL |
+| WB-v2 | linux-ci | I-bell | 1.263 | 0.094 | FAIL |
+| WB-v2 | linux-ci | I-worker | 1.460 | 0.094 | FAIL |
+| WB-v2 | macos | I-poll | 75.460 | 0.622 | FAIL |
+| WB-v2 | macos | I-spin | 59.154 | 0.622 | FAIL |
+| WB-v2 | macos | I-bell | 4.957 | 0.622 | FAIL |
+| WB-v2 | macos | I-worker | 7.391 | 0.622 | FAIL |
+
+### v1 rows (registration §13): reported
+
+| Workload | Platform | Variant | Upper bound, p99 lock wait (ms) | F / 2 (ms) | Verdict |
+|---|---|---|---|---|---|
+| WA | board-machine | I-poll | 110.743 | 3.896 | FAIL |
+| WA | board-machine | I-spin | 115.268 | 3.896 | FAIL |
+| WA | board-machine | I-bell | 11.771 | 3.896 | FAIL |
+| WA | board-machine | I-worker | 10.226 | 3.896 | FAIL |
+| WA | linux-ci | I-poll | 18.619 | 0.094 | FAIL |
+| WA | linux-ci | I-spin | 17.289 | 0.094 | FAIL |
+| WA | linux-ci | I-bell | 5.129 | 0.094 | FAIL |
+| WA | linux-ci | I-worker | 5.310 | 0.094 | FAIL |
+| WA | macos | I-poll | 38.747 | 0.622 | FAIL |
+| WA | macos | I-spin | 37.222 | 0.622 | FAIL |
+| WA | macos | I-bell | 11.041 | 0.622 | FAIL |
+| WA | macos | I-worker | 11.110 | 0.622 | FAIL |
+
+| Workload | Platform | Variant | Upper bound, B's added p99 (ms) | 1 × F (ms) | Upper bound, B's p99 overtakes | B's longest call (ms) | Verdict |
+|---|---|---|---|---|---|---|---|
+| WB | board-machine | I-poll | 402.132 | 7.793 | 22.000 | 1044.289 | FAIL |
+| WB | board-machine | I-spin | 266.090 | 7.793 | 16.000 | 1183.433 | FAIL |
+| WB | board-machine | I-bell | 497.783 | 7.793 | 1.000 | 1524.354 | FAIL |
+| WB | board-machine | I-worker | 200.873 | 7.793 | 1.000 | 919.998 | FAIL |
+| WB | linux-ci | I-poll | 22.713 | 0.188 | 12.500 | 50.767 | FAIL |
+| WB | linux-ci | I-spin | 22.543 | 0.188 | 12.500 | 39.773 | FAIL |
+| WB | linux-ci | I-bell | 5.014 | 0.188 | 0.000 | 14.961 | FAIL |
+| WB | linux-ci | I-worker | 4.919 | 0.188 | 1.000 | 12.764 | FAIL |
+| WB | macos | I-poll | 76.924 | 1.245 | 35.000 | 260.026 | FAIL |
+| WB | macos | I-spin | 299.683 | 1.245 | 24.000 | 1788.752 | FAIL |
+| WB | macos | I-bell | 5.306 | 1.245 | 1.000 | 130.028 | FAIL |
+| WB | macos | I-worker | 3.334 | 1.245 | 3.000 | 37.466 | FAIL |
+
+| Rule | Platform | Variant | Upper bound, p99(II) − p99(B) at WA (ms) | 1 ms + 2 × F (ms) | Verdict |
+|---|---|---|---|---|---|
+| (ii) | board-machine | II | 11.489 | 16.585 | MEETS |
+| (ii) | linux-ci | II | 1.817 | 1.375 | MISSES |
+| (ii) | macos | II | 7.945 | 3.489 | MISSES |
+
+### Estimates (Hodges–Lehmann, with the 95% interval, in ms)
+
+The first two columns are v2's measure, the p99 handoff delay. The last two are the end-to-end added p99 against B, paired by repetition (reported).
+
+| Platform | Variant | WA handoff p99 | WB handoff p99 (copy B) | WA end-to-end added p99 | WB end-to-end added p99 |
+|---|---|---|---|---|---|
+| board-machine | I-poll | 198.26 [156.33, 256.94] | 138.63 [127.39, 148.70] | 99.93 [91.44, 112.02] | 177.84 [−199.13, 402.13] |
+| board-machine | I-spin | 173.66 [154.28, 203.78] | 97.96 [85.81, 112.45] | 100.58 [93.45, 108.25] | 62.22 [−231.42, 266.09] |
+| board-machine | I-bell | 2.88 [0.25, 3.44] | 4.89 [3.06, 8.03] | 5.49 [3.94, 7.26] | 54.64 [−317.36, 497.78] |
+| board-machine | I-worker | 0.60 [0.50, 0.73] | 1.11 [0.94, 3.78] | 5.04 [3.38, 6.63] | −86.16 [−397.27, 200.87] |
+| board-machine | II | — | — | 5.07 [3.35, 11.49] | −90.65 [−393.08, 161.67] |
+| linux-ci | I-poll | 25.30 [23.68, 29.93] | 20.38 [19.38, 21.99] | 13.25 [11.80, 14.64] | 21.22 [19.53, 22.71] |
+| linux-ci | I-spin | 23.48 [21.55, 26.24] | 20.90 [19.63, 22.15] | 11.91 [11.10, 13.61] | 21.04 [19.36, 22.54] |
+| linux-ci | I-bell | 3.44 [3.00, 3.75] | 0.89 [0.32, 1.26] | 1.93 [1.52, 2.55] | 4.43 [3.60, 5.01] |
+| linux-ci | I-worker | 2.73 [2.48, 2.97] | 1.08 [0.74, 1.46] | 1.73 [1.06, 2.38] | 4.09 [2.68, 4.92] |
+| linux-ci | II | — | — | 1.41 [1.06, 1.82] | 1.24 [−0.19, 1.94] |
+| macos | I-poll | 65.13 [56.31, 77.21] | 70.41 [65.93, 75.46] | 31.25 [28.62, 34.05] | 64.99 [56.59, 76.92] |
+| macos | I-spin | 56.47 [49.28, 62.65] | 55.71 [51.99, 59.15] | 30.60 [27.77, 32.95] | 60.18 [48.26, 299.68] |
+| macos | I-bell | 5.33 [4.14, 7.47] | 3.80 [2.97, 4.96] | 3.88 [1.44, 8.61] | 2.62 [−0.74, 5.31] |
+| macos | I-worker | 8.21 [7.30, 9.05] | 6.57 [5.78, 7.39] | 5.37 [4.35, 6.19] | 1.57 [0.06, 3.33] |
+| macos | II | — | — | 5.27 [2.26, 7.94] | −0.66 [−3.02, 2.28] |
+
+The board machine's WB intervals are wide because its 30 s windows contain `fsync` stalls of up to about 1.5 s on the WSL2 virtual disk, under the busy copy's write volume. Its v1 WB "longest call" column shows them.
+
+### Sensitivity check: the board machine without repetition 0
+
+**The CTO's decision.** It was made while the board-machine session was running, during repetitions 1–2 (about 17:36–17:40 UTC), before any result was known. The first verdicts were computed at 19:37:21 UTC.
+
+**Why.** My tool activity overlapped repetition 0. Details are in 19-01-SUMMARY.md.
+
+**The rule it set:**
+1. Compute the verdict as registered, on all 15 repetitions.
+2. Compute it again without the board machine's repetition 0. CI sessions are unaffected and stay as they are.
+3. If the verdicts and the chosen variant agree, the registered result stands.
+4. If they differ, the whole local session is rerun on a quiet machine, and the rerun decides.
+
+**Result: they agree.**
+- Without repetition 0 (14 repetitions, F unchanged; `run.ts --combine … --drop-reps board-machine=0`), every board-machine verdict is the same, under both v1 and v2.
+- The v2 bounds that move most: I-worker WB 3.784 → 1.493 ms and WA 0.733 → 0.672 ms; I-bell WA 3.435 → 3.084 ms and WB 8.031 → 8.107 ms.
+- Both decisions are unchanged, with no variant chosen. The registered result stands.
+
+### Decision
+
+- **v1 (reported):** board (Q10), row 3. No variant passes WA, which no variant can (A1.1), and (ii) misses its budget on linux-ci (1.817 against 1.375 ms).
+- **v2 (deciding):** no variant of (i) passes on both required platforms. I-worker passes on the board machine (WA 0.733, WB 3.784 against 3.896 ms); on linux-ci every variant fails (line 0.094 ms).
+- **Q10 option 1 does not apply.** It was pre-authorized only below a 1 ms handoff p99. On linux-ci the best upper bounds are 2.968 ms (I-worker, WA) and 1.263 ms (I-bell, WB).
+- **So it stops for the board** (Amendment 1 §A1.5; D-19-40). The board's decision on Q10 is recorded below this line before 19-08 starts.
+
+Decision: board (Q10)
