@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 12
-status: complete, CTO-reviewed 2026-12-09 (see "CTO decisions"); merged with `feat/19-sealed-journal` at fb27975 (the timing-test fixes, 19-14); the timing audit's startup race fixed; {{CHAINSTATUS}}
+status: complete, CTO-reviewed 2026-12-09 (see "CTO decisions"); merged with `feat/19-sealed-journal` at fb27975 (the timing-test fixes, 19-14); the timing audit's startup race fixed; every gate passes in one chain on the merged tree (`8044b60`); not pushed
 requirements: [R-20]
 ---
 # 19-12 Summary: single duties across copies
@@ -33,7 +33,8 @@ R-20 (single duties); ADR-001 §4.7 items 2, 8 and 10, §7 T-M2, T-M6, T-M10; AD
 | `3bd1b90` merge | `feat/19-sealed-journal` at fb27975 (the timing-test fixes, 19-14), `--no-ff`; conflicts in `serve.ts`, `catch-up.test.ts` and `copy-runner.ts`, both sides kept |
 | `ede1282` fix | a starting copy reads the sink position once, for its buffer and its drain (the timing audit's startup race), and its test |
 | `8044b60` test | the race test's free space: `2 ** 40`, not `1 << 40` (a 32-bit shift, 256 bytes, which D9's disk reserve refused) |
-| (this) docs | this summary, after the merge |
+| `2df44fc` docs | this summary after the merge (committed with a placeholder and without the gates: an edit script failed) |
+| (this) docs | the summary's gates after the merge, and the status |
 
 ## What was built
 
@@ -188,6 +189,33 @@ Every multi test has at least 30 s (T-M6 has 120 s); the liveness tests in proce
 
 ## The gates (Node 22.23.3, one `&&` chain)
 
+**Final chain, after the merge:** the tree at `8044b60` (fb27975 merged, the race fixed), Node 22.23.3, one `&&` chain, **exit 0**. No step was rerun: ph2-timing and the latency quick run passed on their first run. The timing engineer may have been running a throttled loop alongside.
+
+| Gate | Result |
+|---|---|
+| Task 1 verify | pass. Vitest on `duties`, `hold-events`, `hold-events-served` (83 tests); `test:multi` on `duties`/`events` (2 tests); coverage; oidc; the greps |
+| Task 2 verify | pass. Vitest on `approver-api`, `cli-approve` (66 tests); `test:multi` on `approver-duty`/`flood` (6 tests, 22 s); coverage; oidc; the greps |
+| typecheck, `typecheck:test`, build, `cmp README.md docs/docs.md`, `check:invisible` | pass; 540 files clean |
+| `npm run test:coverage` (three times) | 91 files, **3,969 tests**, **99.66% statements** each time |
+| `npm run test:multi` (all 12 files) | 42 passed, 1 skipped (19-09's T-D1 full volume: no loop mount here), 1 min 43 s |
+| oidc `test:coverage` | 416 passed, 100% statements, unchanged |
+| ph2-timing | PASS (1,000 calls per class, 3 repeats) |
+| rc18 self-check | 90 passed, 0 failed |
+| `latency-v2 --gated --quick` | exit 0, not judged. Gp′ − B1′ HL: N=1 0.162 ms, N=32 26.1 ms; G0′ − B1′: N=1 0.039 ms, N=32 6.13 ms |
+| Privacy grep (tracked files, every commit message since 1c2c43a), absolute local paths, code points | no hits |
+
+**FL-3 in this chain:**
+- **Task 2 verify:** two copies, ratio 1.65, loaded p99 21.01 ms against a line of 33.00 ms (fsync p99 7.48 ms). One copy, ratio 1.77, loaded p99 18.85 ms against 21.35 ms.
+- **Full `test:multi`**, which ran FL-3 alongside the other suites: two copies, ratio 1.66, loaded p99 30.32 ms against 56.07 ms (fsync p99 19.48 ms). **One copy, ratio 1.98, loaded p99 27.60 ms against 27.85 ms: a pass by 0.25 ms.** This is the watch item in practice.
+- **MC-5 in the same run** (reported): idle wait p99 40.61 ms; hold p99 43.43 ms; fsync p99 17.52 ms.
+
+**Coverage of the changed files:**
+- 100%: `duties.ts`, `delivery.ts`, `cli.ts`.
+- `listener.ts` 99.7%, `gate.ts` 99.7%, `serve.ts` 99.3% (716/721), `drain.ts` 99.2%.
+
+**Before the merge**, the chain at `f26f73a` also passed whole (below), as did FL-3's 8 runs at `77cb62d`.
+
+
 **After the chain:** FL-3's change (the CTO's line, the one-copy form, 200 decisions) touches only `test/multi-copy/flood.multi.ts`. Verified there:
 - 8 consecutive runs of that file (table above);
 - `typecheck:test`, `check:invisible`, and the privacy and code-point checks;
@@ -195,7 +223,7 @@ Every multi test has at least 30 s (T-M6 has 120 s); the liveness tests in proce
 
 The full chain runs again after the merge with `feat/19-sealed-journal` (CTO decision 5).
 
-**Final chain:** the tree at `f26f73a`, Node 22.23.3, one `&&` chain, **exit 0**. No step was rerun: ph2-timing and the latency quick run passed on their first run, with 19-14 running beside them.
+**Earlier chain, before FL-3's change and the merge:** the tree at `f26f73a`, Node 22.23.3, one `&&` chain, **exit 0**. No step was rerun: ph2-timing and the latency quick run passed on their first run, with 19-14 running beside them.
 
 | Gate | Result |
 |---|---|
@@ -283,6 +311,7 @@ No new job, dependency, environment variable or runner type.
   - compaction must keep `mcpack/duty/*` and `outbox-cursor/*`.
 - **19-16 and CI, a watch item (CTO, 2026-12-09):** FL-3's one-copy form (ADR-003's 2× line) has a thin margin here: 1.7 ms and 2.6 ms in the closest of 8 runs (23.20 against 24.88 ms, 21.03 against 23.65 ms).
   - **If it fails in CI** (`journal-multi`) or in 19-16's runs, it goes back to the CTO; it isn't widened, retried or skipped.
+  - **Already seen:** in the merged tree's full `test:multi`, which ran it alongside the other suites, it passed by 0.25 ms (27.60 against 27.85 ms, ratio 1.98).
   - **Watch:** its printed line (ratio, fsync p99) in the job's output.
 - **19-16:**
   - FL-3's numbers (above) are a two-copy data point beside MC-5's;
