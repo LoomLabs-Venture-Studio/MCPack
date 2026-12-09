@@ -9,9 +9,15 @@
  * there (the sink never sees state records), but `hash` covers it. The board
  * approved it as a public export on 2026-12-09 (§10).
  *
+ * {@link verifyJournal} **[INTERNAL]** is the whole-journal verifier behind
+ * `mcpack journal verify` (19-10): recovery's checks, read-only.
+ *
  * @since v2.0 (Phase 19)
  */
 import type { Digest } from '../crypto/digest.js';
+import type { ChainOptions } from '../journal/chain.js';
+import { createFileOps, type FileOps } from '../journal/fileops.js';
+import { inspectJournal, type JournalReport } from '../journal/recover.js';
 import type { HashSetting } from '../state/store.js';
 import {
   evidenceTagMismatch,
@@ -184,4 +190,20 @@ export function verifyEvidenceChain(records: Iterable<unknown>, options: Evidenc
     index += 1;
   }
   return { ok: true, records: index, last: index === 0 ? null : previous, setting };
+}
+
+/**
+ * Verifies a whole journal file without changing it (19-10's `mcpack
+ * journal verify`): framing, checksums, both chains, the setting history,
+ * every tag and the header times, streaming. Reports a torn tail recovery
+ * would repair, or the damage that refuses startup with its discard list,
+ * digest and the §11.1 message. **[INTERNAL]**
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function verifyJournal(
+  journalPath: string,
+  options: { readonly fileOps?: FileOps; readonly chainOptions?: ChainOptions } = {},
+): Promise<JournalReport> {
+  return inspectJournal(journalPath, options.fileOps ?? createFileOps(), { chainOptions: options.chainOptions });
 }
