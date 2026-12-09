@@ -15,10 +15,15 @@
  * - the approver rules: approver and dead-letter roles, the caller-status
  *   hook and its timeout, the developer approver;
  * - digests of the role-mapping configuration (roles, `allowAll`,
- *   `defaultRole`, the mapping rules), of the identity configuration (trusted
- *   issuers, audiences, claim mapping and tenant namespaces) and of the
- *   upstream route with its credential references (the names of the
- *   variables it is given, never their values);
+ *   `defaultRole`, the mapping rules) and of the identity configuration
+ *   (trusted issuers, audiences, claim mapping and tenant namespaces);
+ * - the upstream route with its credential references (the command, its
+ *   arguments, the names of the variables it is given, never their values)
+ *   as an `hmac-sha384` under the active content key: arguments may carry
+ *   secrets, so they never enter an unkeyed hash. Every copy holds the same
+ *   keys, so copies still compare equal; a content-key switch (every copy
+ *   stopped) changes the fingerprint. Without deployment keys only the
+ *   upstream label (`'local'`, `'wrap'` or the upstream ID) counts;
  * - the deployment ID, the checkpoint store's location and the evidence
  *   profile;
  * - the code-hook versions (and the risk engine's own name and version);
@@ -33,8 +38,8 @@
  */
 import { CALLER_STATUS_TIMEOUT_MS } from '../approvals/caller-status.js';
 import { canonicalise } from '../canonical.js';
-import { DEFAULT_HASH_ALG } from '../crypto/digest.js';
-import type { Digest, HashAlg } from '../crypto/digest.js';
+import { DEFAULT_HASH_ALG, keyedDigest } from '../crypto/digest.js';
+import type { Digest, HashAlg, KeyedDigest } from '../crypto/digest.js';
 import type { IdentitySnapshot } from '../identity/config.js';
 import { keyCheckValue } from '../keys/provider.js';
 import type { DeploymentKeys, LoadedKey, LoadedKeyRing } from '../keys/provider.js';
@@ -49,6 +54,9 @@ import type { ToolSource } from './manifest.js';
  * @since v2.0 (Phase 19)
  */
 export const FINGERPRINT_KEY_PURPOSES = ['request', 'requestState', 'content', 'webhook', 'principal'] as const;
+
+/** The domain label of the keyed route digest. */
+const ROUTE_LABEL = 'mcpack-fingerprint-route-v1';
 
 /**
  * What the fingerprint reads from an assembly.
@@ -162,7 +170,7 @@ function identityConfig(identity: IdentitySnapshot): unknown {
   };
 }
 
-/** The upstream route: where calls go, with the names of the variables the upstream is given. */
+/** The upstream route: where calls go, with the names of the variables the upstream is given. Hashed only keyed. */
 function routeConfig(source: ToolSource): unknown {
   const route = source.route;
   if (route === undefined) return { upstream: source.upstream };
@@ -177,9 +185,19 @@ function routeConfig(source: ToolSource): unknown {
 }
 
 /**
+ * The route as the fingerprint holds it: an `hmac-sha384` of the canonical
+ * route under the active content key; without keys, the upstream label alone.
+ */
+function routeRef(source: ToolSource, keys: DeploymentKeys | undefined): KeyedDigest | { readonly upstream: string } {
+  if (keys === undefined) return { upstream: source.upstream };
+  return keyedDigest(keys.content, ROUTE_LABEL, Buffer.from(canonicalise(routeConfig(source)), 'utf8'));
+}
+
+/**
  * What {@link configFingerprint} hashes, as one JSON value. It holds key IDs
- * and check values, never key bytes; code appears as `'code'` with its
- * version. Exposed for tests and for diagnosing a fingerprint mismatch.
+ * and check values, never key bytes; the upstream route only as a keyed
+ * digest; code appears as `'code'` with its version. Exposed for tests and
+ * for diagnosing a fingerprint mismatch.
  *
  * @since v2.0 (Phase 19)
  */
@@ -198,7 +216,7 @@ export function fingerprintInput(
     approvers: approverRules(source),
     roleMapping: sha384Hex(canonicalise(roleMappingConfig(source))),
     identity: sha384Hex(canonicalise(identityConfig(source.identity))),
-    routes: sha384Hex(canonicalise(routeConfig(source.toolSource))),
+    routes: routeRef(source.toolSource, keys),
     deployment: sealed?.deployment.id ?? null,
     checkpointStore: options.checkpointLocation ?? null,
     evidenceProfile: sealed?.evidence.profile ?? 'facts',
