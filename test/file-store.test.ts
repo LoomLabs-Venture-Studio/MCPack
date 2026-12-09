@@ -1091,11 +1091,14 @@ describe('the turn and the durable wait', () => {
     let planKey = '';
     for await (const [key] of store.scan('plan/')) planKey = key;
     const plan = (await store.get(planKey))!;
-    const doomed = store.commitQueued({ expect: { [planKey]: plan.version }, put: { [planKey]: plan.value }, notAfter: started.gate.now() + 1 });
+    // Room enough that it is always accepted when queued, however loaded the machine; then the flush is held
+    // until the gate's time has passed it, so the append refuses it.
+    const notAfter = started.gate.now() + 250;
+    const doomed = store.commitQueued({ expect: { [planKey]: plan.version }, put: { [planKey]: plan.value }, notAfter });
     expect(await doomed.queued).toEqual({ ok: true });
     const call = pay(started, handle);
     await flushTicks(50);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    while (started.gate.now() < notAfter) await new Promise((resolve) => setTimeout(resolve, 10));
     held = false;
     gate.open();
     await blocker;
