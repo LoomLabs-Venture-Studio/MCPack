@@ -1030,8 +1030,13 @@ describe('the turn and the durable wait', () => {
   it('FS-4: a stalled fsync past the timeout gives the generic refusal with no dispatch; when the batch lands, its reservation is charged as uncertain', async () => {
     const d = await deployment();
     const fault = faultFs();
+    // The plan first, under the default durable wait (a slow disk could make its commit miss 100 ms); then the
+    // same journal with the 100 ms wait, so only the stalled commit can miss it.
+    const setup = await d.start();
+    const handle = await declarePlan(setup);
+    setup.handle.destroy();
+    await setup.journal!.close();
     const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw } });
-    const handle = await declarePlan(started);
     const stall = latch();
     let stalled = true;
     fault.before('fsync', () => (stalled ? stall.wait : undefined));
@@ -1119,8 +1124,14 @@ describe('reconcile and assembly edges', () => {
       ...PAY_RULEBOOK,
       tools: { ...PAY_RULEBOOK.tools, record_payment: { ...PAY_RULEBOOK.tools['record_payment']!, sideEffects: 'retryable' } },
     } as Rulebook;
+    // The plan is declared first, under the default durable wait: on a slow disk (a loaded CI runner) its commit
+    // could otherwise miss this test's 100 ms wait and the plan be refused. Then the same journal reopens with the
+    // 100 ms wait and the fault hook, so only the commits this test stalls on purpose can miss it.
+    const setup = await d.start({ config: { manifest: d.manifest(1, { rulebook: retryable }) } });
+    const handle = await declarePlan(setup);
+    setup.handle.destroy();
+    await setup.journal!.close();
     const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw }, config: { manifest: d.manifest(1, { rulebook: retryable }) } });
-    const handle = await declarePlan(started);
     const store = started.journal!.store()!;
     const retry = () =>
       started.gate.callTool(started.stdioPrincipal, 'record_payment', { amount: 1, currency: 'usd', note: 'retry', plan_handle: handle }, signal(), {
