@@ -219,6 +219,8 @@ export interface JournalIo {
   readonly exit?: (code: number) => void;
   /** How often a draining copy looks whether its tool calls in flight finished; default 50 ms. */
   readonly drainPollMs?: number;
+  /** Each flush's moments (ready to wait, lock taken, lock released) on `performance.now` (MC-5). */
+  readonly flushStamps?: (waitStart: number, acquired: number, released: number) => void;
 }
 
 /**
@@ -1379,6 +1381,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
     onCaughtUp: (records) => assembled.engine.analyticsView.applyJournal(records),
     onSuperseded: (generation) => startDrain(assembled, journal, slot, generation),
     onGap: () => journal.evidence.buffer.countStartupGap(),
+    ...(journal.io.flushStamps === undefined ? {} : { flushStamps: journal.io.flushStamps }),
     ...(EVIDENCE_IO.get(assembled.gate)?.log === undefined ? {} : { log: EVIDENCE_IO.get(assembled.gate)!.log! }),
   });
   const report = await store.open();

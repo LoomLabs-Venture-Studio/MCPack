@@ -9,7 +9,7 @@
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, closeSync, copyFileSync, existsSync, openSync, readdirSync, realpathSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,7 +19,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import { prepareRecord } from '../src/journal/chain.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
 import { probeFsync } from '../src/journal/fsync-probe.js';
-import { catchUpFailedLine, createFileStateStore, JOURNAL_FILE } from '../src/journal/file-store.js';
+import { catchUpFailedLine, createFileStateStore, JOURNAL_FILE, OTHERS_ACTIVE_MS } from '../src/journal/file-store.js';
 import type { FileStateStore, FileStoreOptions, WriterIdentity } from '../src/journal/file-store.js';
 import { createFileOps, JournalFailedError } from '../src/journal/fileops.js';
 import type { FileOps } from '../src/journal/fileops.js';
@@ -28,7 +28,7 @@ import type { JournalRecord } from '../src/journal/format.js';
 import { openJournalLocks, probeChildEnv, probeExclusiveInChild } from '../src/journal/locks.js';
 import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
 import { inspectJournal, recover } from '../src/journal/recover.js';
-import { createWriteLock, waitForLock, yieldHandoff } from '../src/journal/wait.js';
+import { createWriteLock, inProcessWriteLock, waitForLock, yieldHandoff } from '../src/journal/wait.js';
 import type { WriteLock } from '../src/journal/wait.js';
 import { JournalWriter } from '../src/journal/writer.js';
 import type { WriterEntry } from '../src/journal/writer.js';
@@ -853,6 +853,95 @@ describe('waiting for locks', () => {
     expect(await probeExclusiveInChild(file, { versions: { ...process.versions, electron: '33.2.0' } })).toBe('blocked');
     locks.release('presence');
     expect(await probeExclusiveInChild(file, { versions: { ...process.versions, electron: '33.2.0' }, env: { ...process.env } })).toBe('acquired');
+  });
+});
+
+// ─── Fairness and the lost gap ──────────────────────────────────────────────
+
+describe('the fairness yield and the lost gap', () => {
+  it('a lone copy never yields; once another copy wrote within OTHERS_ACTIVE_MS (gate clock), back-to-back flushes yield one window', async () => {
+    const fault = faultFs();
+    const s = await shared();
+    const locks = s.table.provider();
+    const inner = inProcessWriteLock(locks);
+    const acquired: number[] = [];
+    const released: number[] = [];
+    // The in-process lock with a 300 ms window and no busy tries of its own: only "another copy active" can make it yield.
+    const lock: WriteLock = {
+      strategy: 'probe',
+      acquire: async (options) => {
+        const ok = await inner.acquire(options);
+        if (ok) acquired.push(performance.now());
+        return ok;
+      },
+      release: () => {
+        inner.release();
+        released.push(performance.now());
+      },
+      get held() {
+        return inner.held;
+      },
+      contended: false,
+      handoffWindowMs: 300,
+      close: () => inner.close(),
+    };
+    const a = createFileStateStore({ dir: s.dir, fileOps: createFileOps(fault.raw), locks, writeLock: lock, setting: SETTING, identity: identityOf(1), policyHash: POLICY });
+    cleanups.push(() => a.close());
+    await a.open();
+    // Each fsync queues the next batch, so every flush follows the last one back to back.
+    let next: (() => void) | undefined;
+    fault.before('fsync', async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      next?.();
+    });
+    const backToBack = async (prefix: string): Promise<number[]> => {
+      acquired.length = 0;
+      released.length = 0;
+      let left = 3;
+      const results: Promise<unknown>[] = [];
+      next = () => {
+        if (left > 0) results.push(a.commitQueued({ put: { [`${prefix}${(left -= 1)}`]: 1 } }).durable);
+      };
+      results.push(a.commitQueued({ put: { [`${prefix}first`]: 1 } }).durable);
+      await vi.waitFor(() => expect(results).toHaveLength(4));
+      await Promise.all(results);
+      next = undefined;
+      return acquired.slice(1).map((at, i) => at - released[i]!);
+    };
+    const alone = await backToBack('alone-');
+    expect(alone).toHaveLength(3);
+    expect(Math.max(...alone)).toBeLessThan(100);
+    // Another copy writes, and this one catches up on it: it is active for OTHERS_ACTIVE_MS.
+    expect(OTHERS_ACTIVE_MS).toBe(5_000);
+    const b = await s.open();
+    expect(await b.store.commit({ put: { other: 1 } })).toEqual(OK);
+    await a.catchUp();
+    const shared_ = await backToBack('shared-');
+    expect(Math.min(...shared_)).toBeGreaterThanOrEqual(250);
+  });
+
+  it('a gap record a crash lost (a copy cut a torn tail into quarantine and died before writing it) is written by the next copy to write, once', async () => {
+    const { a, b, dir, path } = await pair();
+    expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
+    await b.store.catchUp();
+    const head = (await inspectJournal(path, createFileOps())).headSeq;
+    // What the dead copy left: the cut bytes in quarantine, the journal ending where the cut was, no gap record.
+    mkdirSync(join(dir, 'quarantine'), { recursive: true, mode: 0o700 });
+    const name = `torn-${head + 1}-${Date.now()}.bin`;
+    writeFileSync(join(dir, 'quarantine', name), Buffer.alloc(100, 1));
+    expect(await b.store.commit({ put: { m: 1 } })).toEqual(OK);
+    const gaps = (records: JournalRecord[]) => records.filter((r) => r.kind === 'evidence' && r.record.phase === 'gap');
+    let records = await recordsOn(path);
+    expect(gaps(records)).toHaveLength(1);
+    expect(gaps(records)[0]).toMatchObject({ record: { cause: 'torn_tail', lastGoodSeq: head, discardedBytes: 100, quarantineFile: `quarantine/${name}` } });
+    expect(records[records.indexOf(gaps(records)[0]!) + 1]).toMatchObject({ kind: 'state', key: 'm' });
+    expect(b.gaps).toBe(1);
+    // Once: neither copy writes it again.
+    expect(await a.store.commit({ put: { n: 1 } })).toEqual(OK);
+    expect(await b.store.commit({ put: { o: 1 } })).toEqual(OK);
+    records = await recordsOn(path);
+    expect(gaps(records)).toHaveLength(1);
+    expect(a.gaps).toBe(0);
   });
 });
 

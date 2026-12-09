@@ -127,8 +127,10 @@ export interface WriterEntry {
  * @since v2.0 (Phase 19)
  */
 export interface WriterObserver {
-  /** One flush: its lock wait (the fairness yield included) and the time from taking the lock to the `fsync`'s return, in ms. */
+  /** One flush: its lock wait (the fairness yield included) and its hold (from taking the lock to releasing it), in ms. */
   flushed(lockWaitMs: number, flushMs: number): void;
+  /** The same flush's moments on the writer's clock: ready to wait, the lock taken, the lock released (tests, MC-5). */
+  stamped?(waitStart: number, acquired: number, released: number): void;
 }
 
 /** @since v2.0 (Phase 19) */
@@ -467,6 +469,7 @@ export class JournalWriter {
     this.#lock.release();
     this.#releasedAt = this.#timer();
     this.#o.observer?.flushed(this.#lockWait, this.#releasedAt - this.#acquiredAt);
+    this.#o.observer?.stamped?.(this.#acquiredAt - this.#lockWait, this.#acquiredAt, this.#releasedAt);
   }
 
   /** The next flush's batches: decisions first, as many as fit one journal batch; at least one when any is queued. */

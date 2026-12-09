@@ -82,7 +82,7 @@
  * @since v2.0 (Phase 19)
  */
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PERSISTED_LIMITS } from '../contracts.js';
@@ -129,7 +129,9 @@ export const DEFAULT_DURABLE_WAIT_TIMEOUT_MS = 2_000;
 
 /**
  * How long after catch-up last applied another copy's batch this copy counts
- * it as active, for the writer's fairness yield (19-08).
+ * it as active, for the writer's fairness yield (19-08), on the gate clock. A
+ * copy that has never caught up on another copy's batch is alone, and never
+ * yields.
  *
  * @since v2.0 (Phase 19)
  */
@@ -207,6 +209,8 @@ export interface FileStoreOptions {
   readonly onGap?: () => void;
   /** The operator log for why this copy entered the failed state in catch-up; default `console.error`. */
   readonly log?: (line: string) => void;
+  /** Each flush's moments on {@link timer}: ready to wait, the lock taken, the lock released (tests: MC-5's overtakes). */
+  readonly flushStamps?: (waitStart: number, acquired: number, released: number) => void;
   /** Lists a directory (the quarantine, for a lost `gap`); default `fs.promises.readdir`. */
   readonly listDir?: (dir: string) => Promise<readonly string[]>;
   /** Unix ms for quarantine names; default `Date.now`. */
@@ -911,8 +915,20 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
    * nor new to the analytics view.
    */
   let knownHead = 0;
-  /** When catch-up last applied a batch another copy wrote (the fairness yield's second signal). */
+  /** When catch-up last applied a batch another copy wrote, on the gate clock (the fairness yield's second signal). */
   let othersAt = Number.NEGATIVE_INFINITY;
+  /**
+   * The quarantine folder's modification time when this copy last looked
+   * under the lock (19-08: a gap record a crash lost). Null: no folder.
+   */
+  let quarantineSeen: number | null = null;
+  const quarantineMtime = (): number | null => {
+    try {
+      return statSync(join(options.dir, 'quarantine')).mtimeMs;
+    } catch {
+      return null;
+    }
+  };
 
   /** A `writer` record another copy wrote: a higher generation is reported once; this copy's own number is refused (T-J3). */
   const noteWriterRecord = (record: WriterRecord): void => {
@@ -938,7 +954,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     }
     clock.observe(batch.header.time);
     noteBatch(batch.offset, batch.header.firstSeq, batch.header.count);
-    if (unseen) othersAt = timer();
+    if (unseen) othersAt = clock.now();
     batch.records.forEach((record, index) => {
       if (unseen && record.kind === 'writer') noteWriterRecord(record as WriterRecord);
       applyRecorded(record, batch.offset, index);
@@ -1013,6 +1029,20 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         touched = null;
         throw stopped(error);
       }
+      // A gap record a crash lost (19-04's double fault, with several copies): a copy cut a dead writer's torn
+      // tail into quarantine and died before writing its gap. The journal then ends right where the cut was,
+      // and the next copy to write adds the gap. One stat a flush; the folder is listed only when it changed.
+      const mtime = quarantineMtime();
+      let looked = true;
+      if (gap === null && mtime !== quarantineSeen && mtime !== null) {
+        try {
+          gap = await lostGap(cursor!.chain.headSeq);
+        } catch {
+          // An unreadable folder costs no write: look again at the next flush.
+          looked = false;
+        }
+      }
+      if (looked) quarantineSeen = mtime;
       if (gap === null) return [];
       const record = buildGateEvidence({ ts: clock.now(), decisionId: `gap_${randomId()}`, policyHash: options.policyHash, ...gap });
       return [prepareRecord({ kind: 'evidence', record }, setting.alg)];
@@ -1154,9 +1184,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
             metrics.lockWait.add(lockWaitMs);
             metrics.flush.add(flushMs);
           },
+          ...(options.flushStamps === undefined ? {} : { stamped: options.flushStamps }),
         },
         beforeWrite,
-        othersActive: () => timer() - othersAt < OTHERS_ACTIVE_MS,
+        othersActive: () => clock.now() - othersAt < OTHERS_ACTIVE_MS,
         beforeLock: () => catchUp(),
         onPrepended(records, at) {
           records.forEach((record, i) => applyRecorded(record, at.batchOffset, at.firstIndex + i));
@@ -1213,6 +1244,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           ? startupFailure.error
           : new Error(`MCPack: internal: the journal refused this copy's startup batch (${startupFailure.conflict}).`);
       }
+      quarantineSeen = quarantineMtime();
       state = 'open';
       failedOpen = false;
       return Object.freeze({
