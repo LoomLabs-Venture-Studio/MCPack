@@ -26,12 +26,21 @@
  * every lock connection had busy_timeout 0. Any failure aborts the session:
  * it would mean exclusion broke.
  *
+ * Two rules are applied to every session:
+ * - v1: the registration's §9;
+ * - v2: Amendment 1, board option A (2026-12-09). It judges the handoff
+ *   delay, from the first release by another copy while a copy waited to
+ *   its acquisition, against half of fsync_p99 on WA and WB.
+ * Both rules' rows are reported. `--combine` re-applies both rules to the
+ * judged reports of several platforms and prints the rows and decisions.
+ *
  * The report has no absolute path and no host name. By default it goes
  * outside the repo (the OS temp directory); `--out` picks the file.
  *
  * Usage:
  *   npx tsx test/harness/lock-handoff/run.ts --platform board-machine|linux-ci|macos [--dir D] [--out F]
  *   npx tsx test/harness/lock-handoff/run.ts --quick [--self-check] [--cells WA,WB] [--dir D] [--out F]
+ *   npx tsx test/harness/lock-handoff/run.ts --combine REPORT.json [REPORT.json …]
  * `--quick` is a smoke run (1 repetition, short runs) and never judged.
  * `--self-check` adds:
  *   - a cross-process lock check (exclusion, and no lock left after a failed
@@ -60,8 +69,19 @@ import { initLockDatabase, STRATEGIES } from './strategies.js';
 import type { StrategyId } from './strategies.js';
 import { socketDirectory } from './relay.js';
 import type { Layer, ProcessResult, ProcessSpec, Summary, Variant, Workload } from './copy.js';
-import { DECISION_BOARD, JUDGED_REPS, PLATFORMS, decide, judgeII, judgeWA, judgeWB } from './rule.js';
-import type { IiVerdict, Platform, PlatformVerdicts, WaVerdict, WbVerdict } from './rule.js';
+import { DECISION_BOARD, JUDGED_REPS, PLATFORMS, REQUIRED_PLATFORMS, decide, decideV2, judgeHandoff, judgeII, judgeWA, judgeWB } from './rule.js';
+import type {
+  Decision,
+  DecisionV2,
+  HandoffVerdict,
+  IiVerdict,
+  Platform,
+  PlatformVerdicts,
+  PlatformVerdictsV2,
+  RequiredPlatform,
+  WaVerdict,
+  WbVerdict,
+} from './rule.js';
 
 // ─── Constants of the registration ──────────────────────────────────────────
 
@@ -274,6 +294,24 @@ export function handoffs(flushes: readonly Flush[]): number[] {
   return out;
 }
 
+/**
+ * v2's handoff delays (Amendment 1 §A1.3): for each flush whose copy was
+ * waiting while another copy released, its acquisition minus the first such
+ * release (the holder's `releasing` stamp). Overtaking holds therefore
+ * count. Flushes that found the lock free, or saw no release, give none.
+ */
+export function handoffDelays(flushes: readonly Flush[]): { readonly index: number; readonly ns: number }[] {
+  const rel = flushes.map((f) => ({ t: f.releasing, proc: f.proc })).sort((a, b) => a.t - b.t);
+  const times = Float64Array.from(rel.map((r) => r.t));
+  const out: { index: number; ns: number }[] = [];
+  flushes.forEach((f, index) => {
+    let j = upperBound(times, f.ready);
+    while (j < rel.length && rel[j]!.t < f.acquired && rel[j]!.proc === f.proc) j++;
+    if (j < rel.length && rel[j]!.t < f.acquired) out.push({ index, ns: f.acquired - rel[j]!.t });
+  });
+  return out;
+}
+
 /** The first pair of lock holds that overlap in time, or null: holds sorted by acquisition must each end before the next begins. */
 export function overlappingHolds(flushes: readonly Flush[]): [Flush, Flush] | null {
   const byStart = [...flushes].sort((a, b) => a.acquired - b.acquired);
@@ -376,6 +414,9 @@ export interface RunRecord {
   readonly lockWaitB: Summary | null;
   readonly hold: Summary | null;
   readonly handoff: Summary | null;
+  /** v2 (Amendment 1): handoff delays (ms), pooled over every copy, and copy B's alone in WB; null when none qualified. */
+  readonly handoffDelay: Summary | null;
+  readonly handoffDelayB: Summary | null;
   readonly overtakes: { readonly p99: number; readonly max: number; readonly mean: number } | null;
   readonly overtakesB: { readonly p99: number; readonly max: number; readonly mean: number } | null;
   readonly flushes: number;
@@ -410,6 +451,7 @@ export function analyseRun(
   const overlap = overlappingHolds(flushes);
   if (overlap) throw new Error(`lock-handoff: ${planned.cell}/${planned.variant} rep ${planned.rep}: two lock holds overlap; exclusion broke`);
   const overtakes = overtakeCounts(flushes);
+  const delays = handoffDelays(flushes);
   const isWb = planned.workload === 'WB';
   const callerIndex = planned.variant === 'B' ? 0 : 1;
   const bFlushIdx = isWb && planned.variant !== 'B' && planned.variant !== 'II' ? flushes.map((f, i) => (f.proc === callerIndex ? i : -1)).filter((i) => i >= 0) : [];
@@ -435,6 +477,8 @@ export function analyseRun(
     lockWaitB: bFlushIdx.length > 0 ? nsSummary(bFlushIdx.map((i) => flushes[i]!.acquired - flushes[i]!.ready)) : null,
     hold: nsSummary(flushes.map((f) => f.released - f.acquired)),
     handoff: nsSummary(handoffs(flushes)),
+    handoffDelay: nsSummary(delays.map((d) => d.ns)),
+    handoffDelayB: bFlushIdx.length > 0 ? nsSummary(delays.filter((d) => flushes[d.index]!.proc === callerIndex).map((d) => d.ns)) : null,
     overtakes: overtakeSummary(overtakes),
     overtakesB: bFlushIdx.length > 0 ? overtakeSummary(bFlushIdx.map((i) => overtakes[i]!)) : null,
     flushes: flushes.length,
@@ -502,6 +546,35 @@ export function resultRows(platform: Platform, v: PlatformVerdicts): string[] {
   return rows;
 }
 
+/**
+ * v2's verdicts for one session (Amendment 1 §A1.3–§A1.4): per run, the p99
+ * handoff delay (WA pooled over both copies, WB copy B's), 0 when no flush
+ * qualified; PASS if every run is complete and the upper bound ≤ F / 2.
+ */
+export function sessionVerdictsV2(runs: readonly RunRecord[], fsyncP99Ms: number, reps: number): PlatformVerdictsV2 {
+  const wa = {} as Record<StrategyId, HandoffVerdict>;
+  const wb = {} as Record<StrategyId, HandoffVerdict>;
+  for (const v of STRATEGIES) {
+    const waRuns = byRep(runs, 'WA', v);
+    const wbRuns = byRep(runs, 'WB', v);
+    wa[v] = judgeHandoff(waRuns.map((r) => r.handoffDelay?.p99 ?? 0), fsyncP99Ms, { complete: waRuns.every((r) => r.complete), reps });
+    wb[v] = judgeHandoff(wbRuns.map((r) => r.handoffDelayB?.p99 ?? 0), fsyncP99Ms, { complete: wbRuns.every((r) => r.complete), reps });
+  }
+  return { fsyncP99Ms, wa, wb };
+}
+
+/** v2's result rows (Amendment 1 §A1.6). */
+export function resultRowsV2(platform: Platform, v: PlatformVerdictsV2): string[] {
+  const rows: string[] = [];
+  for (const [label, cell] of [['WA-v2', v.wa], ['WB-v2', v.wb]] as const) {
+    for (const s of STRATEGIES) {
+      const h = cell[s];
+      rows.push(`| ${label} | ${platform} | ${s} | ${fmt(h.handoff?.ci.upper)} | ${fmt(h.line)} | ${h.pass ? 'PASS' : 'FAIL'} |`);
+    }
+  }
+  return rows;
+}
+
 /** Reported comparisons (not judged): per cell and variant, HL of the paired added p99 and medians of run statistics. */
 function reportedSummaries(runs: readonly RunRecord[]): Record<string, unknown>[] {
   const cells = [...new Set(runs.map((r) => r.cell))];
@@ -524,6 +597,7 @@ function reportedSummaries(runs: readonly RunRecord[]): Record<string, unknown>[
         lockWaitMaxMs: rs.length ? Math.max(...finite(rs.map((r) => r.lockWait?.max))) : null,
         holdP99MedianMs: med(finite(rs.map((r) => r.hold?.p99))),
         handoffP99MedianMs: med(finite(rs.map((r) => r.handoff?.p99))),
+        handoffDelayP99MedianMs: med(finite(rs.map((r) => (cell.startsWith('WB') ? r.handoffDelayB?.p99 : r.handoffDelay?.p99)))),
         overtakeP99Median: med(finite(rs.map((r) => (cell.startsWith('WB') ? r.overtakesB?.p99 : r.overtakes?.p99)))),
         overtakeMax: Math.max(0, ...finite(rs.map((r) => (cell.startsWith('WB') ? r.overtakesB?.max : r.overtakes?.max)))),
         conflictsMedian: med(rs.map((r) => r.conflicts)),
@@ -884,7 +958,67 @@ export function parseArgs(argv: readonly string[]): Options {
   return { quick, selfCheck, platform, dir, out, cells };
 }
 
+/** One line describing a v2 decision. */
+export function describeV2(d: DecisionV2): string {
+  switch (d.kind) {
+    case 'i':
+      return d.line;
+    case 'q10-option-1':
+      return `${d.line}; Q10 option 1 (pre-authorized: handoff p99 under 1 ms) with ${d.variant}`;
+    case 'board':
+      return `${d.line}; stop for the board${d.missing.length > 0 ? ` (before ${d.missing.join(' and ')})` : ''}`;
+    case 'pending':
+      return `pending (${d.missing.join(' and ')} to run)`;
+  }
+}
+
+function describeV1(d: Decision): string {
+  if (d.kind === 'pending') return `pending (${d.missing.join(' and ')} to run)`;
+  return d.kind === 'board' ? `${d.line} (row ${d.row ?? 'pending the other platform'})` : d.line;
+}
+
+interface ReportForCombine {
+  readonly judged?: boolean;
+  readonly quick?: boolean;
+  readonly aborted?: string | null;
+  readonly environment?: { readonly platform?: Platform; readonly git?: { readonly commit?: string } };
+  readonly verdicts?: PlatformVerdicts | null;
+  readonly verdictsV2?: PlatformVerdictsV2 | null;
+  readonly rows?: readonly string[];
+  readonly rowsV2?: readonly string[];
+}
+
+/**
+ * `--combine`: reads judged session reports (one per platform), prints every
+ * platform's v1 and v2 rows, and the decisions of both rules over the
+ * required platforms. Measures nothing.
+ */
+function combine(files: readonly string[]): number {
+  if (files.length === 0) throw new Error('lock-handoff: --combine needs at least one report');
+  const v1: Partial<Record<RequiredPlatform, PlatformVerdicts>> = {};
+  const v2: Partial<Record<RequiredPlatform, PlatformVerdictsV2>> = {};
+  for (const file of files) {
+    const r = JSON.parse(readFileSync(file, 'utf8')) as ReportForCombine;
+    const platform = r.environment?.platform;
+    if (!r.judged || r.quick || r.aborted || !r.verdicts || !r.verdictsV2 || platform === undefined) {
+      throw new Error(`lock-handoff: ${file} is not a complete judged session report`);
+    }
+    console.log(`${platform} (commit ${r.environment?.git?.commit?.slice(0, 7) ?? 'unknown'}):`);
+    for (const row of [...(r.rows ?? []), ...(r.rowsV2 ?? [])]) console.log(row);
+    if ((REQUIRED_PLATFORMS as readonly string[]).includes(platform)) {
+      const p = platform as RequiredPlatform;
+      if (v1[p] || v2[p]) throw new Error(`lock-handoff: two reports for ${platform}; only the first complete session counts`);
+      v1[p] = r.verdicts;
+      v2[p] = r.verdictsV2;
+    }
+  }
+  console.log(`v1: ${describeV1(decide(v1))}`);
+  console.log(`v2: ${describeV2(decideV2(v2))}`);
+  return 0;
+}
+
 async function main(): Promise<number> {
+  if (process.argv[2] === '--combine') return combine(process.argv.slice(3));
   const opts = parseArgs(process.argv.slice(2));
   const counts = opts.quick ? QUICK_COUNTS : FULL_COUNTS;
   const reps = opts.quick ? 1 : JUDGED_REPS;
@@ -955,6 +1089,9 @@ async function main(): Promise<number> {
   const rows = verdicts ? resultRows(opts.platform, verdicts) : [];
   const required = opts.platform === 'linux-ci' || opts.platform === 'board-machine';
   const decision = verdicts && required ? decide({ [opts.platform]: verdicts }) : null;
+  const verdictsV2 = aborted === null && runs.length > 0 ? sessionVerdictsV2(runs, fP99, reps) : null;
+  const rowsV2 = verdictsV2 ? resultRowsV2(opts.platform, verdictsV2) : [];
+  const decisionV2 = verdictsV2 && required ? decideV2({ [opts.platform]: verdictsV2 }) : null;
   const report = {
     test: 'T-M9 lock handoff (plan 19-01)',
     registration: '.planning/phases/19-sealed-policy-shared-journal-evidence/19-TM9-lock-handoff.md',
@@ -969,6 +1106,9 @@ async function main(): Promise<number> {
     verdicts,
     rows,
     decisionFromThisPlatformAlone: decision,
+    verdictsV2,
+    rowsV2,
+    decisionV2FromThisPlatformAlone: decisionV2,
     reported: reportedSummaries(runs),
     runs,
   };
@@ -981,10 +1121,11 @@ async function main(): Promise<number> {
   console.log(`report: ${outPath}`);
   if (rows.length > 0) {
     console.log(opts.quick ? 'result rows (quick: not judged, never recorded):' : 'result rows:');
-    for (const row of rows) console.log(row);
+    for (const row of [...rows, ...rowsV2]) console.log(row);
     console.log(`F (fsync_p99, median of ${references.length} references) = ${fP99} ms; F50 = ${f50} ms`);
     if (decision && decision.kind !== 'pending') console.log(`${decision.line}${decision.kind === 'board' ? ` (row ${decision.row ?? 'pending the other platform'})` : ''} [this platform alone]`);
     else if (required) console.log(`no decision from this platform alone; ${DECISION_BOARD} needs every variant ruled out`);
+    if (decisionV2) console.log(`v2: ${describeV2(decisionV2)} [this platform alone]`);
   }
   if (aborted !== null) return 1;
   if (opts.selfCheck) {

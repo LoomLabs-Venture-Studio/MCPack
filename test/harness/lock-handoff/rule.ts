@@ -21,6 +21,10 @@
  *   - The board line can come early only when one required platform already
  *     rules out every variant of (i).
  *
+ * v2 (Amendment 1, board option A, 2026-12-09), at the end of this file,
+ * judges the handoff delay against the same line, F / 2, on WA and WB, with
+ * D-19-40's pre-authorized option 1 below 1 ms as the fallback.
+ *
  * The statistics are test/harness/stats.ts (`pairedSummary` against zero
  * for one-sample quantities).
  *
@@ -167,5 +171,77 @@ export function decide(sessions: Readonly<Partial<Record<RequiredPlatform, Platf
     return { kind: 'board', row: iiMeets ? 2 : 3, line: DECISION_BOARD, missing };
   }
   if (present.length > 0 && candidates.length === 0) return { kind: 'board', row: null, line: DECISION_BOARD, missing };
+  return { kind: 'pending', missing };
+}
+
+// ─── v2 (Amendment 1, board option A, 2026-12-09) ───────────────────────────
+
+/**
+ * Amendment 1's pass line: the p99 handoff delay (from the first release by
+ * another copy while a copy waited, to its acquisition) at most half of
+ * fsync_p99, on WA and on WB. Same sessions, statistics, selection and
+ * tie-break as v1.
+ */
+export interface HandoffVerdict {
+  readonly line: number;
+  readonly handoff: PairedSummary | null;
+  readonly complete: boolean;
+  readonly pass: boolean;
+}
+
+/** WA-v2 or WB-v2: x_i = run i's p99 handoff delay (ms; 0 when nothing qualified); PASS if complete and the upper bound ≤ F / 2. */
+export function judgeHandoff(handoffP99Ms: readonly number[], fsyncP99Ms: number, c: Completeness): HandoffVerdict {
+  const line = fsyncP99Ms / 2;
+  const complete = fullSet(handoffP99Ms.length, c);
+  const handoff = oneSample(handoffP99Ms, line);
+  return { line, handoff, complete, pass: complete && handoff !== null && handoff.pass };
+}
+
+export interface PlatformVerdictsV2 {
+  readonly fsyncP99Ms: number;
+  readonly wa: Readonly<Record<StrategyId, HandoffVerdict>>;
+  readonly wb: Readonly<Record<StrategyId, HandoffVerdict>>;
+}
+
+export function passesV2(v: PlatformVerdictsV2, variant: StrategyId): boolean {
+  return v.wa[variant].pass && v.wb[variant].pass;
+}
+
+/** The board's pre-authorized Q10 option 1 line (memory of 2026-12-09; Amendment 1 §A1.5): handoff p99 under 1 ms. */
+export const OPTION1_LINE_MS = 1;
+
+/** Whether a variant's upper bounds are under the option-1 line on WA and WB, with every run complete. */
+export function underOption1(v: PlatformVerdictsV2, variant: StrategyId): boolean {
+  const ok = (h: HandoffVerdict): boolean => h.complete && h.handoff !== null && h.handoff.ci.bounded && h.handoff.ci.upper! < OPTION1_LINE_MS;
+  return ok(v.wa[variant]) && ok(v.wb[variant]);
+}
+
+export type DecisionV2 =
+  | { readonly kind: 'i'; readonly variant: StrategyId; readonly line: string }
+  | { readonly kind: 'q10-option-1'; readonly variant: StrategyId; readonly line: string }
+  | { readonly kind: 'board'; readonly line: string; readonly missing: readonly RequiredPlatform[] }
+  | { readonly kind: 'pending'; readonly missing: readonly RequiredPlatform[] };
+
+/**
+ * Amendment 1 §A1.5:
+ * - (i) with the first variant, in simplicity order, that passes v2 on both
+ *   required platforms;
+ * - else Q10 option 1 (pre-authorized) with the first variant whose upper
+ *   bounds are under 1 ms on WA and WB on both platforms;
+ * - else "board (Q10)", which stops for the board.
+ * With a platform missing, the decision is pending unless the present
+ * platform already rules out both routes.
+ */
+export function decideV2(sessions: Readonly<Partial<Record<RequiredPlatform, PlatformVerdictsV2>>>): DecisionV2 {
+  const present = REQUIRED_PLATFORMS.filter((p) => sessions[p] !== undefined);
+  const missing = REQUIRED_PLATFORMS.filter((p) => sessions[p] === undefined);
+  const row1 = SIMPLICITY_ORDER.filter((variant) => present.every((p) => passesV2(sessions[p]!, variant)));
+  const option1 = SIMPLICITY_ORDER.filter((variant) => present.every((p) => underOption1(sessions[p]!, variant)));
+  if (missing.length === 0) {
+    if (row1[0] !== undefined) return { kind: 'i', variant: row1[0], line: `Decision: (i) with ${row1[0]}` };
+    if (option1[0] !== undefined) return { kind: 'q10-option-1', variant: option1[0], line: DECISION_BOARD };
+    return { kind: 'board', line: DECISION_BOARD, missing };
+  }
+  if (present.length > 0 && row1.length === 0 && option1.length === 0) return { kind: 'board', line: DECISION_BOARD, missing };
   return { kind: 'pending', missing };
 }

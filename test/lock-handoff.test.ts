@@ -21,15 +21,28 @@ import { join } from 'node:path';
 import type { Socket } from 'node:net';
 import { Client } from '@modelcontextprotocol/client';
 import { Server } from '@modelcontextprotocol/server';
-import { decide, judgeII, judgeWA, judgeWB, JUDGED_REPS, LONGEST_CALL_MS, SIMPLICITY_ORDER, DECISION_BOARD } from './harness/lock-handoff/rule.js';
-import type { PlatformVerdicts } from './harness/lock-handoff/rule.js';
+import {
+  decide,
+  decideV2,
+  judgeHandoff,
+  judgeII,
+  judgeWA,
+  judgeWB,
+  JUDGED_REPS,
+  LONGEST_CALL_MS,
+  SIMPLICITY_ORDER,
+  DECISION_BOARD,
+} from './harness/lock-handoff/rule.js';
+import type { PlatformVerdicts, PlatformVerdictsV2 } from './harness/lock-handoff/rule.js';
 import {
   REFUSED_FILESYSTEMS,
   checkSessionDirectory,
   copyShapes,
   FULL_COUNTS,
+  handoffDelays,
   handoffs,
   median,
+  resultRowsV2,
   overlappingHolds,
   overtakeCounts,
   sessionPlan,
@@ -144,6 +157,56 @@ describe('T-M9 rule (rule.ts)', () => {
   it('TM9-1: the simplicity order is the registered one and covers every strategy', () => {
     expect(SIMPLICITY_ORDER).toEqual(['I-poll', 'I-spin', 'I-bell', 'I-worker']);
     expect([...STRATEGIES]).toEqual([...SIMPLICITY_ORDER]);
+  });
+});
+
+// ─── TM9-1 (v2): Amendment 1's rule ──────────────────────────────────────────
+
+/** v2 verdicts: `pass` variants' handoff p99s sit at `passAt`, the others at `failAt` (ms), against fsync_p99 `f`. */
+function platformV2(f: number, pass: string[], passAt: number, failAt: number): PlatformVerdictsV2 {
+  const wa = {} as Record<(typeof STRATEGIES)[number], ReturnType<typeof judgeHandoff>>;
+  const wb = {} as Record<(typeof STRATEGIES)[number], ReturnType<typeof judgeHandoff>>;
+  for (const s of STRATEGIES) {
+    const x = reps(pass.includes(s) ? passAt : failAt, 0.01);
+    wa[s] = judgeHandoff(x, f, full);
+    wb[s] = judgeHandoff(x, f, full);
+  }
+  return { fsyncP99Ms: f, wa, wb };
+}
+
+describe('T-M9 rule v2 (Amendment 1)', () => {
+  it('TM9-1 (v2): (i) with the simplest strategy whose p99 handoff delay is within half of fsync_p99 on WA and WB, on both platforms', () => {
+    const p = platformV2(F, ['I-spin', 'I-worker'], 0.4, F);
+    expect(p.wa['I-spin']).toMatchObject({ line: F / 2, pass: true });
+    expect(p.wa['I-poll'].pass).toBe(false);
+    expect(decideV2({ 'linux-ci': p, 'board-machine': p })).toEqual({ kind: 'i', variant: 'I-spin', line: 'Decision: (i) with I-spin' });
+    // WB alone failing rules a strategy out.
+    const wbFails = { ...p, wb: { ...p.wb, 'I-spin': judgeHandoff(reps(F), F, full) } };
+    expect(decideV2({ 'linux-ci': p, 'board-machine': wbFails })).toMatchObject({ kind: 'i', variant: 'I-worker' });
+  });
+
+  it('TM9-1 (v2): with none passing, Q10 option 1 is taken only under 1 ms on WA and WB on both platforms; otherwise board', () => {
+    // fsync_p99 1.5 ms: the v2 line is 0.75 ms, so 0.85 ms fails v2 but is under option 1's 1 ms.
+    const under = platformV2(1.5, ['I-bell'], 0.85, 3);
+    expect(under.wa['I-bell'].pass).toBe(false);
+    expect(decideV2({ 'linux-ci': under, 'board-machine': under })).toEqual({ kind: 'q10-option-1', variant: 'I-bell', line: DECISION_BOARD });
+    const over = platformV2(1.5, ['I-bell'], 1.2, 3);
+    expect(decideV2({ 'linux-ci': under, 'board-machine': over })).toEqual({ kind: 'board', line: DECISION_BOARD, missing: [] });
+    const incomplete = { ...under, wa: { ...under.wa, 'I-bell': judgeHandoff(reps(0.85), 1.5, { complete: false, reps: JUDGED_REPS }) } };
+    expect(decideV2({ 'linux-ci': incomplete, 'board-machine': under })).toMatchObject({ kind: 'board' });
+  });
+
+  it('TM9-1 (v2): pending while the other platform could still decide; board early only when both routes are ruled out', () => {
+    expect(decideV2({ 'board-machine': platformV2(F, ['I-bell'], 0.4, F) })).toEqual({ kind: 'pending', missing: ['linux-ci'] });
+    expect(decideV2({ 'board-machine': platformV2(1.5, ['I-bell'], 0.85, 3) })).toEqual({ kind: 'pending', missing: ['linux-ci'] });
+    expect(decideV2({ 'board-machine': platformV2(F, [], 0.4, F) })).toEqual({ kind: 'board', line: DECISION_BOARD, missing: ['linux-ci'] });
+  });
+
+  it('TM9-1 (v2): the rows have the registered form', () => {
+    const rows = resultRowsV2('board-machine', platformV2(F, ['I-bell'], 0.4, F));
+    expect(rows).toHaveLength(8);
+    expect(rows[2]).toMatch(/^\| WA-v2 \| board-machine \| I-bell \| 0\.4\d\d \| 4\.000 \| PASS \|$/);
+    expect(rows[4]).toMatch(/^\| WB-v2 \| board-machine \| I-poll \| [\d.]+ \| 4\.000 \| FAIL \|$/);
   });
 });
 
@@ -431,6 +494,17 @@ describe('T-M9 analysis and plan (run.ts)', () => {
     expect(overlappingHolds(fs)).toBeNull();
     expect(overlappingHolds([flush(0, 0, 0, 20), flush(1, 5, 10, 30)])).not.toBeNull();
     expect(median([3, 1, 2, 10])).toBe(2.5);
+  });
+
+  it('TM9-3 (v2): the handoff delay runs from the first release by another copy after the flush was ready, so overtaking holds count', () => {
+    // Copy 1 is ready at 10 while copy 0 holds (0–15); copy 0 overtakes it twice (20–35, 40–55); copy 1 acquires at 60.
+    const overtaken = [flush(0, 0, 0, 15, 1), flush(0, 18, 20, 35), flush(0, 38, 40, 55), flush(1, 10, 60, 75)];
+    // Only copy 1 waited through another copy's release; its delay spans both overtaking holds.
+    // Copy 0's re-acquisitions followed only its own releases, so they have none.
+    expect(handoffDelays(overtaken)).toEqual([{ index: 3, ns: 60 - 15 }]);
+    // A clean handoff: copy 1 acquires 2 after copy 0's release. A flush that found the lock free has no delay.
+    const clean = [flush(0, 0, 0, 15, 1), flush(1, 5, 17, 30), flush(0, 40, 40, 50, 1)];
+    expect(handoffDelays(clean)).toEqual([{ index: 1, ns: 2 }]);
   });
 
   it('the session plan follows the registration: 15 alternating repetitions, reported cells in 0, 3, 6, 9, 12, references around every repetition', () => {
