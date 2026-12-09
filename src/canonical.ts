@@ -255,18 +255,36 @@ function parseObject(schema: StrictSchema, value: Record<string, unknown>, depth
   return out;
 }
 
+/** A lone UTF-16 surrogate: with the `u` flag, a valid pair is one code point and doesn't match. */
+const LONE_SURROGATE = /\p{Cs}/u;
+
+/** A string's JSON text; a lone surrogate is refused, never escaped (RFC 8785 §3.2.2.2). */
+function canonicalString(value: string): string {
+  // Fixed text: the message never carries the string, which may be a caller's.
+  if (LONE_SURROGATE.test(value)) {
+    throw new TypeError('MCPack: canonicalise refuses a string with a lone (unpaired) UTF-16 surrogate.');
+  }
+  return JSON.stringify(value);
+}
+
 /**
  * The one canonical serialisation of validated arguments: object keys sorted by
  * UTF-16 code unit, no whitespace, arrays in order. Two argument objects with the same
  * content give the same string whatever their key order.
  *
+ * A string, value or key, holding a lone (unpaired) UTF-16 surrogate is refused with a
+ * `TypeError`, as RFC 8785 §3.2.2.2 and the journal's canonical JSON require: a
+ * rulebook or manifest with one is refused at startup, and ingress refuses one in a
+ * request before it parses.
+ *
  * @since v2.0 (Phase 18)
  */
 export function canonicalise(args: unknown): string {
+  if (typeof args === 'string') return canonicalString(args);
   if (Array.isArray(args)) return `[${args.map(canonicalise).join(',')}]`;
   if (isRecord(args)) {
     const keys = Object.keys(args).sort();
-    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalise(args[key])}`).join(',')}}`;
+    return `{${keys.map((key) => `${canonicalString(key)}:${canonicalise(args[key])}`).join(',')}}`;
   }
   const text = JSON.stringify(args) as string | undefined;
   if (text === undefined || (typeof args === 'number' && !Number.isFinite(args))) {
