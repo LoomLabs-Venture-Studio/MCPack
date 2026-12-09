@@ -1686,9 +1686,6 @@ export const SUPERSEDED_READ = 'MCPack: this copy is draining because a higher c
 export const ONE_APPROVER_LISTENER =
   'MCPack: this copy already has an approver listener; with a journal the listener is a single duty of the deployment, one per copy. Close it first.';
 
-/** How long startup waits for the drain duty's lock to extend the checkpoint store (19-12). */
-const EXTEND_LOCK_WAIT_MS = 2_000;
-
 /**
  * A read that carries authority (19-12; ADR-001 §4.7 items 2 and 10): catch
  * up on other copies first, then answer only if this copy isn't superseded.
@@ -1716,9 +1713,8 @@ async function extendAsDrainHolder(
   extend: () => Promise<Checkpoint | null>,
 ): Promise<Checkpoint | null | undefined> {
   if (anchor === undefined) return undefined;
-  if (!(await waitForLock(() => locks.tryExclusive('duty-drain'), { timeoutMs: EXTEND_LOCK_WAIT_MS, stepMs: PRESENCE_RETRY_MS }))) {
-    return anchor.latest;
-  }
+  // One try: a copy holding the drain duty keeps it for its lifetime, and then keeps the store too.
+  if (!locks.tryExclusive('duty-drain')) return anchor.latest;
   try {
     return await extend();
   } finally {

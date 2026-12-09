@@ -1276,6 +1276,8 @@ describe('two served copies on one journal', () => {
     await vi.waitFor(() => expect(exits).toEqual([SUPERSEDED_EXIT_CODE]));
     // The newest generation serves on; generation 2, superseded in turn, drains too once it catches up.
     expect(textOf(await newest.gate.callTool(newest.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    // 19-12: B catches up here as its standby poll (once a second) would; the assertion doesn't race that poll.
+    await b.journal!.store()!.catchUp();
     expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'ping', {}, signal))).toMatch(/^Refused\./);
   });
 });

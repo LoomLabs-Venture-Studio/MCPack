@@ -4,8 +4,8 @@
  *
  * - **One sender per deployment** (plan 19-12; ADR-001 §4.7 item 8). With
  *   several copies, sending to the sink and recording the position is the
- *   drain duty's (`src/journal/duties.ts`). Every copy keeps its meter: it
- *   catches up every poll, measures the evidence it reads into its own D9
+ *   drain duty's (`src/journal/duties.ts`). Every copy keeps its meter: on
+ *   standby it catches up every poll, measures the evidence it reads into its own D9
  *   buffer, and on standby adopts the position the holder recorded, so each
  *   copy's buffer is the deployment's. The holder's position commit carries
  *   the duty's fence; a copy that lost the duty records nothing. When a copy
@@ -452,8 +452,10 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       poll = setInterval(() => {
         buffer.cause();
         void buffer.writeGap();
-        // Several copies (plan 19-12): catch up first, so what other copies wrote and acknowledged is read.
-        void (store.catchUp?.() ?? Promise.resolve())
+        // Several copies (plan 19-12): on standby, catch up first, so what other copies wrote and acknowledged is
+        // measured and adopted. A sender catches up through its own writes and its duty's retry (every 5 s), so a
+        // lone copy's flushes never wait on a catch-up from here.
+        void (sending() ? Promise.resolve() : (store.catchUp?.() ?? Promise.resolve()))
           .catch(() => undefined)
           .then(() => {
             if (store.headSeq > cursor || window.length > 0 || beyond || !sending()) void pump();
