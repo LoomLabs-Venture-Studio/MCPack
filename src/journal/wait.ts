@@ -19,9 +19,11 @@
  *   it, never overwriting it.
  * - Beyond the harness, for {@link WriteLock}: an acquisition can be
  *   abandoned (a signal, a deadline, close), and gives the lock back if the
- *   worker took it meanwhile; the worker checks the lock file isn't in WAL
- *   mode and makes its one-row table on its first acquisition (RT-17 rule 2);
- *   a worker error fails every later acquisition.
+ *   worker took it meanwhile; in its first exclusive transaction (when no
+ *   read can be busy) the worker refuses a lock file in WAL mode and makes
+ *   its one-row table (RT-17 rule 2); a worker error fails every later
+ *   acquisition; the worker is referenced while an acquisition or close
+ *   waits on it, so a copy waiting at startup doesn't exit.
  *
  * An injected {@link LockProvider} (in-process tests, D-19-35) can't be handed
  * to a worker: {@link inProcessWriteLock} polls it on the event loop instead.
@@ -135,7 +137,6 @@ const settle = (state) => {
   try {
     db = new DatabaseSync(workerData.path);
     db.exec('PRAGMA busy_timeout = 0');
-    if (db.prepare('PRAGMA journal_mode').get().journal_mode === 'wal') throw new Error('it is in WAL mode, whose locks work differently');
   } catch (e) { fail(e); return; }
   parentPort.postMessage({ ready: true });
   let prepared = false;
@@ -157,8 +158,10 @@ const settle = (state) => {
         Atomics.wait(c, REQ, ACQUIRE, us / 1000);
       }
       if (got && !prepared) {
-        // RT-17 rule 2: the lock file's one-row table, made once, inside the exclusive transaction.
+        // Holding the lock, so these reads can't be busy: a lock file in WAL mode is refused (its locks work
+        // differently), and the one-row table is made once, inside the exclusive transaction (RT-17 rule 2).
         try {
+          if (db.prepare('PRAGMA journal_mode').get().journal_mode === 'wal') throw new Error('it is in WAL mode, whose locks work differently');
           db.exec("CREATE TABLE IF NOT EXISTS lock (id INTEGER PRIMARY KEY CHECK (id = 1), v INTEGER NOT NULL); INSERT OR IGNORE INTO lock (id, v) VALUES (1, 0);");
           prepared = true;
         } catch (e) { try { db.exec('ROLLBACK'); } catch {} fail(e); return; }
@@ -197,6 +200,8 @@ class WorkerWriteLock implements WriteLock {
   #closed = false;
   #closing: Promise<void> | null = null;
   #contended = false;
+  /** Acquisitions waiting: while any does, the worker keeps the event loop alive (Atomics.waitAsync doesn't). */
+  #waiting = 0;
 
   constructor(file: string, timer: () => number) {
     const sab = new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT);
@@ -249,6 +254,16 @@ class WorkerWriteLock implements WriteLock {
 
   async acquire(options: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {}): Promise<boolean> {
     if (this.#closed) return false;
+    // A copy waiting for the lock with nothing else to do (startup, before serving) must not exit.
+    if ((this.#waiting += 1) === 1) this.#worker.ref();
+    try {
+      return await this.#acquire(options);
+    } finally {
+      if ((this.#waiting -= 1) === 0) this.#worker.unref();
+    }
+  }
+
+  async #acquire(options: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<boolean> {
     await this.#ready;
     const deadline = options.timeoutMs === undefined ? Number.POSITIVE_INFINITY : this.#timer() + options.timeoutMs;
     const stop = (): boolean => this.#closed || options.signal?.aborted === true || this.#timer() >= deadline;
@@ -278,6 +293,8 @@ class WorkerWriteLock implements WriteLock {
   close(): Promise<void> {
     this.#closing ??= (async () => {
       this.#closed = true;
+      // Waited for, so referenced: an unreferenced worker lets the process exit before it does.
+      this.#worker.ref();
       // The worker rolls back (releasing the lock if held), closes its connection and exits.
       Atomics.store(this.#ctrl, REQ, REQ_CLOSE);
       Atomics.notify(this.#ctrl, REQ);
