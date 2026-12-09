@@ -1,0 +1,1251 @@
+/**
+ * Single duties across copies, in process (plan 19-12; ADR-001 §4.7 item 8;
+ * D-19-21 … D-19-23; 19-FORMAT-DRAFT §1, §6.4, §8). Copies are stores and
+ * served assemblies on one journal directory with an in-process lock table
+ * and injected heartbeat files and clocks (D-19-35); the real-process forms
+ * are in `test/multi-copy/` (T-M6, DU-4, DU-6, DU-7, T-M2, T-M10, FL-3).
+ *
+ * - DU-1: one holder per duty; the epoch rises on every acquisition or takeover.
+ * - DU-2: a resumed holder that sees a newer epoch stops and releases.
+ * - DU-3: delivery reads only entries after its position (no `outbox/` scan), across a restart.
+ * - DU-5: only the sweep duty's copy sweeps; the others' timers do nothing.
+ * - The drain as a duty, the listener as a duty, `mcpack-approve --journal`,
+ *   reads that carry authority, and the checkpoint fence.
+ */
+import { randomBytes } from 'node:crypto';
+import { existsSync, linkSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { createServer as createHttpServer } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
+import type { Server as NetServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { runApproveCli, journalSocketFor } from '../src/approver/cli.js';
+import {
+  journalApproverSocketPath,
+  journalSocketPath,
+  probeApproverSocket,
+  startApproverListener,
+  startApproverListenerDuty,
+} from '../src/approver/listener.js';
+import type { ApproverDutyHost, ListenerEnvironment } from '../src/approver/listener.js';
+import type { ApprovalQueue } from '../src/approvals/queue.js';
+import { createBuildBackend } from '../src/backend.js';
+import type { BuildToolDefinition } from '../src/backend.js';
+import { EvidenceBuffer } from '../src/evidence/buffer.js';
+import { createEvidenceDrain, SINK_POSITION_KEY } from '../src/evidence/drain.js';
+import type { DrainStore } from '../src/evidence/drain.js';
+import type { EvidenceSink } from '../src/evidence/sink.js';
+import { CURSOR_PREFIX, createHoldEventDelivery, outboxRetention } from '../src/events/delivery.js';
+import type { HoldEventSubscriber } from '../src/events/delivery.js';
+import { prepareJournalDir } from '../src/journal/dir.js';
+import {
+  createDuties,
+  DUTY_KEY_PREFIX,
+  DUTY_NAMES,
+  dutyKey,
+  dutyLockName,
+  heartbeatFile,
+  nodeHeartbeatIo,
+  readDutyRecord,
+} from '../src/journal/duties.js';
+import type { DutiesOptions, DutyStore, DutyWork, HeartbeatIo } from '../src/journal/duties.js';
+import { createFileStateStore } from '../src/journal/file-store.js';
+import type { FileStateStore } from '../src/journal/file-store.js';
+import { createFileOps } from '../src/journal/fileops.js';
+import type { JournalRecord } from '../src/journal/format.js';
+import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
+import { holdKeyOf } from '../src/plans/plan-store.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { assemble, fencedCheckpoints, ONE_APPROVER_LISTENER, servingSurface, startAssembled, SUPERSEDED_READ } from '../src/serve.js';
+import type { Assembled, JournalIo } from '../src/serve.js';
+import { buildHoldEvent, withRecords } from '../src/state/records.js';
+import type { CommitBatch, EvidenceRecord, HashSetting, StateStore, Versioned } from '../src/state/store.js';
+import type { DeploymentKeysConfig } from '../src/keys/provider.js';
+import type { MCPackConfig } from '../src/types.js';
+import { testRing } from './support/counting-upstream.js';
+
+// ─── Fixtures ────────────────────────────────────────────────────────────────
+
+const SETTING: HashSetting = Object.freeze({ alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'k1' });
+const POLICY = `sha384:${'b'.repeat(96)}` as const;
+const IDENTITY = { generation: 1, fingerprint: `sha384:${'1'.repeat(96)}`, manifest: `sha384:${'e'.repeat(96)}`, mode: 'enforce' } as const;
+
+const dirs: string[] = [];
+const cleanups: (() => Promise<void> | void)[] = [];
+
+afterEach(async () => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+afterAll(async () => {
+  for (const dir of dirs) await rm(dir, { recursive: true, force: true });
+});
+
+async function tempRoot(prefix = 'mcpack-du-'): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), prefix));
+  dirs.push(root);
+  return root;
+}
+
+const ticks = async (n = 5): Promise<void> => {
+  for (let i = 0; i < n; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+};
+
+/** OS locks between in-process copies: an exclusive lock excludes every other holder. */
+function lockTable(): { provider(): LockProvider & { failing: boolean } } {
+  const holders = new Map<LockName, Map<LockProvider, LockMode>>();
+  const on = (name: LockName): Map<LockProvider, LockMode> => {
+    let map = holders.get(name);
+    if (map === undefined) holders.set(name, (map = new Map()));
+    return map;
+  };
+  return {
+    provider() {
+      const p: LockProvider & { failing: boolean } = {
+        failing: false,
+        tryExclusive(name) {
+          if (p.failing) throw new Error('lock file unusable');
+          const map = on(name);
+          if (map.has(p)) throw new Error(`already held: ${name}`);
+          if (map.size > 0) return false;
+          map.set(p, 'exclusive');
+          return true;
+        },
+        tryShared(name) {
+          const map = on(name);
+          if ([...map.values()].includes('exclusive')) return false;
+          map.set(p, 'shared');
+          return true;
+        },
+        release(name) {
+          on(name).delete(p);
+        },
+        held: (name) => on(name).get(p) ?? null,
+        close() {
+          for (const map of holders.values()) map.delete(p);
+        },
+      };
+      return p;
+    },
+  };
+}
+
+/** A shared in-memory duty store: versions rise per commit; `catchUp` can be made to fail. */
+function memoryDutyStore(): DutyStore & { failing: boolean; commits: CommitBatch[]; readonly map: Map<string, Versioned<unknown>> } {
+  const map = new Map<string, Versioned<unknown>>();
+  let version = 0;
+  const store = {
+    failing: false,
+    commits: [] as CommitBatch[],
+    map,
+    async get<T>(key: string) {
+      return map.get(key) as Versioned<T> | undefined;
+    },
+    async commit(batch: CommitBatch) {
+      store.commits.push(batch);
+      for (const [key, v] of Object.entries(batch.expect ?? {})) {
+        if ((map.get(key)?.version ?? 0) !== v) return { ok: false as const, conflict: `version:${key}` };
+      }
+      version += 1;
+      for (const [key, value] of Object.entries(batch.put)) {
+        if (value === null) map.delete(key);
+        else map.set(key, { version, value });
+      }
+      return { ok: true as const };
+    },
+    async catchUp() {
+      if (store.failing) throw new Error('journal failed');
+    },
+  };
+  return store;
+}
+
+/** Heartbeat files in memory, on an injected wall clock. */
+function memoryHeartbeat(): HeartbeatIo & { readonly times: Map<string, number>; failTouch: boolean; failRead: boolean } {
+  const times = new Map<string, number>();
+  const hb = {
+    times,
+    failTouch: false,
+    failRead: false,
+    async touch(path: string, wallMs: number) {
+      if (hb.failTouch) throw new Error('EIO');
+      times.set(path, wallMs);
+    },
+    async mtimeMs(path: string) {
+      if (hb.failRead) throw new Error('EACCES');
+      return times.get(path) ?? null;
+    },
+  };
+  return hb;
+}
+
+/** A duty's work that records what happened to it. */
+function recorder(): DutyWork & { readonly events: string[] } {
+  const events: string[] = [];
+  return {
+    events,
+    start: (duty) => void events.push(`start ${duty.epoch}`),
+    stop: (reason) => void events.push(`stop ${reason}`),
+  };
+}
+
+interface DutyWorld {
+  readonly store: ReturnType<typeof memoryDutyStore>;
+  readonly hb: ReturnType<typeof memoryHeartbeat>;
+  readonly table: ReturnType<typeof lockTable>;
+  wall: number;
+  copy(writer: number, extra?: Partial<DutiesOptions>): ReturnType<typeof createDuties> & { readonly locks: ReturnType<ReturnType<typeof lockTable>['provider']>; readonly logs: string[] };
+}
+
+function dutyWorld(): DutyWorld {
+  const world: DutyWorld = {
+    store: memoryDutyStore(),
+    hb: memoryHeartbeat(),
+    table: lockTable(),
+    wall: 1_000_000,
+    copy(writer, extra = {}) {
+      const locks = world.table.provider();
+      const logs: string[] = [];
+      const duties = createDuties({
+        journalDir: '/j',
+        locks,
+        store: world.store,
+        writer: () => writer,
+        gateNow: () => world.wall,
+        heartbeat: world.hb,
+        wallNow: () => world.wall,
+        timers: false,
+        log: (line) => void logs.push(line),
+        ...extra,
+      });
+      cleanups.push(() => duties.stop());
+      return Object.assign(duties, { locks, logs });
+    },
+  };
+  return world;
+}
+
+// ─── The duty framework ──────────────────────────────────────────────────────
+
+describe('duties: locks, heartbeats, epochs (ADR-001 §4.7 item 8)', () => {
+  it('DU-1: one holder per duty; the epoch rises on every acquisition or takeover', async () => {
+    const w = dutyWorld();
+    const a = w.copy(1);
+    const b = w.copy(2);
+    const c = w.copy(3);
+    const [wa, wb, wc] = [recorder(), recorder(), recorder()];
+    const ha = a.register('drain', wa);
+    const hb = b.register('drain', wb);
+    const hc = c.register('drain', wc);
+    await a.start();
+    await b.start();
+    await c.start();
+    // One holder: A, at epoch 1, with the lock; the others stand by.
+    expect([a.held('drain'), b.held('drain'), c.held('drain')]).toEqual([true, false, false]);
+    expect(ha.epoch).toBe(1);
+    expect(ha.lockHeld).toBe(true);
+    expect(readDutyRecord((await w.store.get(dutyKey('drain')))?.value)).toEqual({ v: 0, epoch: 1, writer: 1, at: w.wall });
+    expect(ha.fence()).toEqual({ [dutyKey('drain')]: w.store.map.get(dutyKey('drain'))!.version });
+    expect(hb.fence()).toBeNull();
+    expect(wa.events).toEqual(['start 1']);
+    // A stops cleanly: its heartbeat goes back to 0, its lock frees; B acquires at its next try, epoch 2.
+    await a.stop();
+    expect(wa.events).toEqual(['start 1', 'stop stopped']);
+    expect(w.hb.times.get(heartbeatFile('/j', 'drain'))).toBe(0);
+    await b.tick();
+    expect([b.held('drain'), c.held('drain')]).toEqual([true, false]);
+    expect(hb.epoch).toBe(2);
+    // B's heartbeat goes quiet past the liveness timeout while it keeps the lock: C takes over, epoch 3.
+    await b.beat();
+    w.wall += 15_001;
+    await c.tick();
+    expect(hc.held).toBe(true);
+    expect(hc.epoch).toBe(3);
+    expect(hc.takeovers).toBe(1);
+    expect(hc.lockHeld).toBe(false);
+    expect(c.metrics().drain).toEqual({ held: true, epoch: 3, takeovers: 1 });
+    expect(DUTY_NAMES.filter((name) => c.metrics()[name].held)).toEqual(['drain']);
+    // B comes back: its retry reads epoch 3, it stops and releases; C takes the lock at its next heartbeat.
+    await b.tick();
+    expect(hb.held).toBe(false);
+    expect(wb.events).toEqual(['start 2', 'stop lost']);
+    await c.beat();
+    expect(hc.lockHeld).toBe(true);
+    // Within the liveness timeout nobody takes over.
+    const d = w.copy(4);
+    const hd = d.register('drain', recorder());
+    await d.start();
+    expect(hd.held).toBe(false);
+    expect(hd.epoch).toBe(3);
+  });
+
+  it('DU-2: a resumed holder that sees a newer epoch stops and releases; its fenced commits are refused, and the new holder gets the lock at a heartbeat', async () => {
+    const w = dutyWorld();
+    const a = w.copy(1);
+    const b = w.copy(2);
+    const wa = recorder();
+    const ha = a.register('events', wa);
+    const hb = b.register('events', recorder());
+    await a.start();
+    await b.start();
+    const fence = ha.fence()!;
+    // A is paused: its heartbeat ages; B takes over without the lock.
+    w.wall += 20_000;
+    await b.tick();
+    expect(hb.held).toBe(true);
+    expect(hb.lockHeld).toBe(false);
+    // A resumes. A commit it makes under its old fence is refused.
+    const late = await w.store.commit({ expect: { ...fence }, put: { 'outbox-cursor/x': { v: 1, seq: 9 } } });
+    expect(late.ok).toBe(false);
+    // Its next retry catches up, reads epoch 2, stops its work and releases the lock.
+    await a.tick();
+    expect(ha.held).toBe(false);
+    expect(wa.events).toEqual(['start 1', 'stop lost']);
+    expect(a.locks.held(dutyLockName('events'))).toBeNull();
+    // The heartbeat stays the new holder's (a lost duty doesn't reset it).
+    expect(w.hb.times.get(heartbeatFile('/j', 'events'))).toBe(w.wall);
+    // B takes the freed lock at its next retry (or heartbeat).
+    await b.tick();
+    expect(hb.lockHeld).toBe(true);
+    // A tries again later, finds the lock busy and B's heartbeat fresh: it stays on standby.
+    await a.tick();
+    expect(ha.held).toBe(false);
+  });
+
+  it('two copies taking over at once: the epoch record is read before the heartbeat, so only one compare-and-set wins', async () => {
+    const w = dutyWorld();
+    const holder = w.copy(1);
+    holder.register('sweep', recorder());
+    await holder.start();
+    const b = w.copy(2);
+    const c = w.copy(3);
+    const hb = b.register('sweep', recorder());
+    const hc = c.register('sweep', recorder());
+    w.wall += 16_000;
+    await Promise.all([b.tick(), c.tick()]);
+    expect([hb.held, hc.held].filter(Boolean)).toHaveLength(1);
+    expect(Math.max(hb.epoch, hc.epoch)).toBe(2);
+  });
+
+  it('a failed journal gives a duty up and takes none; an unusable lock file and failed heartbeats are logged once or ignored; a failed start is logged', async () => {
+    const w = dutyWorld();
+    const a = w.copy(1);
+    const wa = recorder();
+    a.register('compaction', wa);
+    await a.start();
+    expect(a.held('compaction')).toBe(true);
+    // The journal fails: the holder's next retry gives the duty up.
+    w.store.failing = true;
+    await a.tick();
+    expect(a.held('compaction')).toBe(false);
+    expect(wa.events.at(-1)).toBe('stop lost');
+    // And takes none while it stays failed: the lock is free, but the catch-up throws.
+    await a.tick();
+    expect(a.held('compaction')).toBe(false);
+    expect(a.locks.held(dutyLockName('compaction'))).toBeNull();
+    // A takeover needs a readable journal too.
+    const b = w.copy(2);
+    const other = w.table.provider();
+    expect(other.tryExclusive(dutyLockName('compaction'))).toBe(true);
+    b.register('compaction', recorder());
+    w.wall += 20_000;
+    await b.start();
+    expect(b.held('compaction')).toBe(false);
+    w.store.failing = false;
+    // An unreadable heartbeat: no takeover.
+    w.hb.failRead = true;
+    await b.tick();
+    expect(b.held('compaction')).toBe(false);
+    w.hb.failRead = false;
+    // A failed touch is ignored; the takeover goes ahead on the epoch.
+    w.hb.failTouch = true;
+    await b.tick();
+    expect(b.held('compaction')).toBe(true);
+    await b.beat();
+    w.hb.failTouch = false;
+    // An unusable lock file: logged once, treated as busy.
+    const c = w.copy(3);
+    c.locks.failing = true;
+    c.register('listener', recorder());
+    await c.start();
+    await c.tick();
+    expect(c.logs.filter((l) => l.includes("listener duty's lock can't be used"))).toHaveLength(1);
+    // A work whose start throws: logged; the duty is held all the same.
+    const d = w.copy(4);
+    d.register('drain', { start: () => Promise.reject(new Error('boom')), stop: () => Promise.reject(new Error('boom again')) });
+    await d.start();
+    expect(d.held('drain')).toBe(true);
+    expect(d.logs).toContain("MCPack: the drain duty couldn't start: boom");
+    // A beat whose work check throws is ignored; a stop whose work throws still releases.
+    d.register('events', { start: () => undefined, stop: () => undefined, beat: () => Promise.reject(new Error('beat')) });
+    await d.tick();
+    await d.beat();
+    await d.stop();
+    expect(d.held('drain')).toBe(false);
+    expect(d.locks.held(dutyLockName('drain'))).toBeNull();
+  });
+
+  it('without a log option, duties log to stderr', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const w = dutyWorld();
+    const locks = w.table.provider();
+    locks.failing = true;
+    const duties = createDuties({ journalDir: '/j', locks, store: w.store, writer: () => 1, gateNow: () => 1, heartbeat: w.hb, timers: false });
+    cleanups.push(() => duties.stop());
+    duties.register('drain', recorder());
+    await duties.start();
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining("the drain duty's lock can't be used"));
+  });
+
+  it('register, unregister, resign and stop: once per name; unregistered duties are released; a resigned copy takes nothing again', async () => {
+    const w = dutyWorld();
+    const a = w.copy(1);
+    const wl = recorder();
+    a.register('listener', wl);
+    expect(() => a.register('listener', recorder())).toThrow('already registered');
+    await a.start();
+    await a.start();
+    expect(a.held('listener')).toBe(true);
+    // A duty registered after start is tried at once.
+    a.register('sweep', recorder());
+    await vi.waitFor(() => expect(a.held('sweep')).toBe(true));
+    await a.unregister('listener');
+    await a.unregister('listener');
+    expect(wl.events).toEqual(['start 1', 'stop stopped']);
+    expect(a.locks.held(dutyLockName('listener'))).toBeNull();
+    // Resigning stops every duty and takes none again.
+    const ws = recorder();
+    a.register('listener', ws);
+    await vi.waitFor(() => expect(a.held('listener')).toBe(true));
+    await a.resign();
+    await a.resign();
+    expect(ws.events.at(-1)).toBe('stop resigned');
+    expect(DUTY_NAMES.some((name) => a.held(name))).toBe(false);
+    await a.tick();
+    await a.beat();
+    expect(a.held('sweep')).toBe(false);
+    a.register('drain', recorder());
+    expect(a.held('drain')).toBe(false);
+    await a.stop();
+    await a.stop();
+    // A copy stopped before it started never starts.
+    const b = w.copy(2);
+    await b.stop();
+    await b.start();
+    expect(b.metrics().drain).toEqual({ held: false, epoch: 0, takeovers: 0 });
+  });
+
+  it('a claim that ends after the copy stopped hands the duty straight back', async () => {
+    const w = dutyWorld();
+    const a = w.copy(1);
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => (release = resolve));
+    const commit = w.store.commit.bind(w.store);
+    w.store.commit = async (batch) => {
+      await slow;
+      return commit(batch);
+    };
+    const work = recorder();
+    a.register('sweep', work);
+    const starting = a.start();
+    await ticks();
+    const stopping = a.stop();
+    release();
+    await starting;
+    await stopping;
+    expect(a.held('sweep')).toBe(false);
+    expect(work.events).toEqual([]);
+    // A commit that lands but then reads another epoch back counts as lost.
+    const b = w.copy(2);
+    w.store.commit = async (batch) => {
+      const done = await commit(batch);
+      w.store.map.set(dutyKey('drain'), { version: 999, value: { v: 0, epoch: 77, writer: 9, at: 0 } });
+      return done;
+    };
+    b.register('drain', recorder());
+    await b.start();
+    expect(b.held('drain')).toBe(false);
+  });
+
+  it('readDutyRecord accepts epoch records only; the timers run beats and retries', async () => {
+    expect(readDutyRecord(undefined)).toBeUndefined();
+    expect(readDutyRecord({ v: 1, epoch: 1 })).toBeUndefined();
+    expect(readDutyRecord({ v: 0, epoch: 0 })).toBeUndefined();
+    expect(readDutyRecord({ v: 0, epoch: 2, writer: 1, at: 3 })).toEqual({ v: 0, epoch: 2, writer: 1, at: 3 });
+    expect(DUTY_KEY_PREFIX).toBe('mcpack/duty/');
+    const w = dutyWorld();
+    const a = w.copy(1, { timers: true, heartbeatMs: 10, retryMs: 20 });
+    const beats: number[] = [];
+    a.register('drain', { start: () => undefined, stop: () => undefined, beat: () => void beats.push(1) });
+    await a.start();
+    await vi.waitFor(() => expect(beats.length).toBeGreaterThan(2));
+    const catchUp = vi.spyOn(w.store, 'catchUp');
+    await vi.waitFor(() => expect(catchUp).toHaveBeenCalled());
+    await a.stop();
+  });
+
+  it('nodeHeartbeatIo creates the file (0600), sets its time, reads it; null when missing; other errors pass through', async () => {
+    const root = await tempRoot();
+    const file = join(root, 'drain.hb');
+    expect(await nodeHeartbeatIo.mtimeMs(file)).toBeNull();
+    await nodeHeartbeatIo.touch(file, 1_700_000_000_000);
+    expect(await nodeHeartbeatIo.mtimeMs(file)).toBe(1_700_000_000_000);
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    await nodeHeartbeatIo.touch(file, 0);
+    expect(await nodeHeartbeatIo.mtimeMs(file)).toBe(0);
+    await expect(nodeHeartbeatIo.touch(join(root, 'missing-dir', 'x.hb'), 1)).rejects.toThrow();
+    writeFileSync(join(root, 'f'), '');
+    await expect(nodeHeartbeatIo.mtimeMs(join(root, 'f', 'x'))).rejects.toThrow();
+    await expect(nodeHeartbeatIo.touch(join(root, 'f', 'x'), 1)).rejects.toThrow('ENOTDIR');
+  });
+});
+
+// ─── Hold-event delivery: the tail (DU-3) ────────────────────────────────────
+
+interface Journal {
+  readonly dir: string;
+  readonly store: FileStateStore;
+}
+
+async function fileStore(dir?: string): Promise<Journal> {
+  const root = dir ?? (await prepareJournalDir(join(await tempRoot(), 'journal'), { fileOps: createFileOps() }));
+  const store = createFileStateStore({ dir: root, fileOps: createFileOps(), locks: lockTable().provider(), setting: SETTING, identity: IDENTITY, policyHash: POLICY });
+  await store.open();
+  cleanups.push(() => store.close());
+  return { dir: root, store };
+}
+
+describe('hold-event delivery tails the journal (D-19-23)', () => {
+  it('DU-3: delivery reads only entries after its position, never scanning outbox/, across a restart', async () => {
+    const { store } = await fileStore();
+    const ring = testRing();
+    let n = 0;
+    const emit = async (holdId: string): Promise<void> => {
+      n += 1;
+      const event = buildHoldEvent({ eventId: `evt_${n}`, type: 'hold.created', holdId, kind: 'call', status: 'pending', approverRole: 'finance', at: 1 });
+      const key = holdKeyOf(ring, holdId);
+      const done = await store.commit(withRecords({ put: { [key]: { kind: 'call', tool: 't', approverRole: 'finance', tenant: 'corp/t1' }, other: n } }, { events: [event] }));
+      expect(done.ok).toBe(true);
+    };
+    const seen: string[] = [];
+    const subscriber: HoldEventSubscriber = {
+      name: 'fin',
+      scope: { tenant: 'corp/t1', roles: ['finance'] },
+      deliver: async ({ events }) => {
+        seen.push(...events.map((e) => e.eventId));
+        return { ackedThroughSeq: events.at(-1)?.seq ?? 0 };
+      },
+    };
+    const scans: string[] = [];
+    const watched: StateStore = Object.assign(Object.create(store) as StateStore, {
+      scan: (prefix: string, o?: Parameters<StateStore['scan']>[1]) => {
+        scans.push(prefix);
+        return store.scan(prefix, o);
+      },
+    });
+    const reads: number[] = [];
+    const tail = {
+      catchUp: () => store.catchUp(),
+      readAfter: (seq: number, o?: { readonly limit?: number }) => {
+        reads.push(seq);
+        return store.readAfter(seq, o);
+      },
+    };
+    await emit('hold_1');
+    await emit('hold_2');
+    const first = createHoldEventDelivery(watched, [subscriber], { contentKey: () => ring, now: () => 2, tail, pollIntervalMs: 60_000 });
+    await first.start();
+    await vi.waitFor(() => expect(seen).toEqual(['evt_1', 'evt_2']));
+    await vi.waitFor(async () => expect((await store.get<{ seq: number }>(`${CURSOR_PREFIX}fin`))?.value.seq).toBeGreaterThan(0));
+    const acked = (await store.get<{ seq: number }>(`${CURSOR_PREFIX}fin`))!.value.seq;
+    await first.stop();
+    expect(reads[0]).toBe(0);
+    // A restart: the new duty reads only after the stored position.
+    await emit('hold_3');
+    reads.length = 0;
+    const second = createHoldEventDelivery(watched, [subscriber], { contentKey: () => ring, now: () => 2, tail, pollIntervalMs: 60_000 });
+    await second.start();
+    await vi.waitFor(() => expect(seen).toEqual(['evt_1', 'evt_2', 'evt_3']));
+    expect(reads[0]).toBe(acked);
+    expect(second.status().readThroughSeq).toBe(store.headSeq);
+    await second.stop();
+    expect(scans.filter((p) => p.startsWith('outbox'))).toEqual([]);
+    // Pruning's input: the lowest position the configured subscribers acknowledged; others are ignored.
+    await store.commit({ put: { [`${CURSOR_PREFIX}gone`]: { v: 1, seq: 1 } } });
+    expect(await outboxRetention(store, ['fin'])).toEqual({ ackedThroughSeq: (await store.get<{ seq: number }>(`${CURSOR_PREFIX}fin`))!.value.seq, subscribers: { fin: (await store.get<{ seq: number }>(`${CURSOR_PREFIX}fin`))!.value.seq } });
+    expect((await outboxRetention(store, ['fin', 'new'])).ackedThroughSeq).toBe(0);
+    expect(await outboxRetention(store, [])).toEqual({ ackedThroughSeq: 0, subscribers: {} });
+  });
+
+  it('suspended, the duty delivers nothing; started again it reads the stored positions; with no fence it stores none; a long tail is read in pages', async () => {
+    const ring = testRing();
+    const records: JournalRecord[] = [];
+    let seq = 0;
+    const holds = new Map<string, unknown>();
+    const store: StateStore = {
+      durability: 'durable',
+      sharing: 'host',
+      open: async () => ({ status: 'clean', headSeq: 0 }) as never,
+      get: async <T>(key: string) => {
+        if (holds.has(key)) return { version: 1, value: holds.get(key) } as Versioned<T>;
+        return undefined;
+      },
+      commit: async () => ({ ok: true }),
+      scan: async function* () {
+        // never used with a tail
+      },
+      close: async () => undefined,
+    };
+    const push = (holdId: string, extra = 0): void => {
+      for (let i = 0; i < extra; i += 1) records.push({ v: 0, kind: 'state', seq: (seq += 1), key: `k${seq}`, value: 1 } as unknown as JournalRecord);
+      seq += 1;
+      records.push({ v: 0, kind: 'event', seq, event: buildHoldEvent({ eventId: `evt_${seq}`, type: 'hold.created', holdId, kind: 'call', status: 'pending', approverRole: 'finance', at: 1 }) } as unknown as JournalRecord);
+      holds.set(holdKeyOf(ring, holdId), { kind: 'call', tool: 't', approverRole: 'finance', tenant: 'corp/t1' });
+    };
+    // A malformed event record is counted.
+    seq += 1;
+    records.push({ v: 0, kind: 'event', seq, event: { seq, nope: true } } as unknown as JournalRecord);
+    push('hold_a', 1_030);
+    const tail = {
+      catchUp: async () => undefined,
+      readAfter: async (after: number, o?: { readonly limit?: number }) => records.filter((r) => (r as { seq: number }).seq > after).slice(0, o?.limit ?? 1024),
+    };
+    const got: string[] = [];
+    let fenced: Readonly<Record<string, number>> | null = { 'mcpack/duty/events': 5 };
+    const d = createHoldEventDelivery(
+      store,
+      [{ name: 'fin', scope: { tenant: 'corp/t1', roles: ['finance'] }, deliver: async ({ events }) => (got.push(...events.map((e) => e.holdId)), { ackedThroughSeq: events.at(-1)?.seq ?? 0 }) }],
+      { contentKey: () => ring, now: () => 2, tail, fence: () => fenced, pollIntervalMs: 60_000 },
+    );
+    const commits: CommitBatch[] = [];
+    store.commit = async (batch) => (commits.push(batch), { ok: true });
+    await d.start();
+    await vi.waitFor(() => expect(got).toEqual(['hold_a']));
+    await vi.waitFor(() => expect(commits).toHaveLength(1));
+    expect(commits[0]!.expect).toEqual({ 'mcpack/duty/events': 5, [`${CURSOR_PREFIX}fin`]: 0 });
+    expect(d.status().malformed).toBe(1);
+    // Suspended: nothing more is read or delivered.
+    await d.suspend();
+    push('hold_b');
+    await d.poll();
+    expect(got).toEqual(['hold_a']);
+    // Started again without the duty's fence: delivered, but no position is stored (counted).
+    fenced = null;
+    await d.start();
+    await vi.waitFor(() => expect(got).toEqual(['hold_a', 'hold_a', 'hold_b']));
+    await vi.waitFor(() => expect(d.status().cursorFailures).toBe(1));
+    expect(commits).toHaveLength(1);
+    await d.stop();
+    await d.suspend();
+  });
+});
+
+// ─── The evidence drain as a duty ────────────────────────────────────────────
+
+function evidence(evidenceSeq: number): EvidenceRecord {
+  return { v: 0, phase: 'gap', cause: 'unrecorded', gapCount: 1, seq: evidenceSeq * 2, evidenceSeq, ts: 1, decisionId: `gap_${evidenceSeq}`, policyHash: POLICY, prev: POLICY, evidencePrev: POLICY, hash: POLICY } as unknown as EvidenceRecord;
+}
+
+describe('the evidence drain as a duty (19-09 carry)', () => {
+  it('on standby a copy measures and adopts the stored position; holding the duty it sends under its fence; without the lock a file sink waits; losing the duty aborts the write', async () => {
+    const records: JournalRecord[] = [1, 2, 3].map((e) => ({ v: 0, kind: 'evidence', record: evidence(e) }) as unknown as JournalRecord);
+    const state = new Map<string, Versioned<unknown>>();
+    const commits: CommitBatch[] = [];
+    const store: Omit<DrainStore, 'headSeq'> & { headSeq: number; catchUps: number } = {
+      catchUps: 0,
+      headSeq: 6,
+      readAfter: async (seq) => records.filter((r) => (r as unknown as { record: EvidenceRecord }).record.seq > seq),
+      get: async <T>(key: string) => state.get(key) as Versioned<T> | undefined,
+      commit: async (batch) => {
+        commits.push(batch);
+        for (const [k, v] of Object.entries(batch.put)) state.set(k, { version: commits.length, value: v });
+        return { ok: true };
+      },
+      async catchUp() {
+        store.catchUps += 1;
+        // The first poll's catch-up fails (a failed journal): the poll goes on.
+        if (store.catchUps === 1) throw new Error('journal failed');
+      },
+    };
+    const writes: number[][] = [];
+    let hang: ((v: { ackedThroughSeq: number }) => void) | undefined;
+    const sink: EvidenceSink = {
+      name: 'test',
+      write: async (batch, signal) => {
+        writes.push(batch.map((r) => r.evidenceSeq));
+        if (hang !== undefined || signal.aborted) return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))));
+        return { ackedThroughSeq: batch.at(-1)!.evidenceSeq };
+      },
+      close: async () => undefined,
+    };
+    const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
+    await buffer.start({ store: { commit: async () => ({ ok: true }) }, freeBytes: async () => 1 << 40, gateNow: () => 1, policyHash: POLICY, ackedEvidenceSeq: 0 });
+    const duty = { held: false, lockHeld: false, fence: (): Readonly<Record<string, number>> | null => (duty.held ? { 'mcpack/duty/drain': 7 } : null) };
+    const opened: number[] = [];
+    const drain = createEvidenceDrain({
+      store,
+      sink,
+      buffer,
+      sinkTimeoutMs: 10_000,
+      gateNow: () => 1,
+      delayMs: 1,
+      pollMs: 5,
+      sendIntervalMs: 0,
+      backoffMs: { min: 1, max: 2 },
+      duty,
+      writeNeedsLock: true,
+      beforeSending: async () => void opened.push(1),
+    });
+    cleanups.push(() => drain.stop());
+    await drain.start();
+    // Standby: everything measured, nothing sent; the poll catches up.
+    expect(buffer.headEvidenceSeq).toBe(3);
+    await vi.waitFor(() => expect(store.catchUps).toBeGreaterThan(0));
+    expect(writes).toEqual([]);
+    // Another copy's drain recorded evidence 1 acknowledged: this copy's buffer follows.
+    state.set(SINK_POSITION_KEY, { version: 50, value: { v: 0, evidenceSeq: 1, seq: 2 } });
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(1));
+    // Holding the duty without its lock (a takeover): a file sink still waits.
+    duty.held = true;
+    await drain.dutyStarted();
+    await ticks(10);
+    expect(writes).toEqual([]);
+    // With the lock: the files are read again, then evidence 2 and 3 are sent under the fence.
+    duty.lockHeld = true;
+    drain.notify();
+    await vi.waitFor(() => expect(writes).toEqual([[2, 3]]));
+    expect(opened).toEqual([1]);
+    await vi.waitFor(() => expect(commits.at(-1)?.expect).toEqual({ 'mcpack/duty/drain': 7, [SINK_POSITION_KEY]: 50 }));
+    expect(buffer.ackedEvidenceSeq).toBe(3);
+    // A write in flight when the duty moves is aborted; nothing is recorded.
+    records.push({ v: 0, kind: 'evidence', record: evidence(4) } as unknown as JournalRecord);
+    store.headSeq = 8;
+    hang = () => undefined;
+    drain.notify();
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    const before = commits.length;
+    duty.held = false;
+    await drain.dutyStopped();
+    expect(commits).toHaveLength(before);
+    // A fence that is gone records nothing either.
+    hang = undefined;
+    duty.held = true;
+    const fence = duty.fence;
+    duty.fence = () => null;
+    await drain.dutyStarted();
+    await vi.waitFor(() => expect(writes.length).toBeGreaterThan(2));
+    expect(commits).toHaveLength(before);
+    duty.fence = fence;
+    await drain.stop();
+    await drain.dutyStarted();
+  });
+});
+
+// ─── The listener as a duty ──────────────────────────────────────────────────
+
+const ENV = (dir: string): ListenerEnvironment => ({ platform: 'linux', uid: process.getuid!(), tmpdir: dir });
+
+const QUEUE: ApprovalQueue = {
+  list: async () => ({ holds: [] }),
+  get: async () => undefined,
+  decide: async () => ({ ok: false, reason: 'not_found' }),
+  deadLetters: async () => ({ items: [] }),
+  deadLetter: async () => undefined,
+  act: async () => ({ ok: false, reason: 'not_found' }),
+};
+
+/** A host that holds the duty when `held` says so, and calls the work's hooks on demand. */
+function fakeHost(): ApproverDutyHost & { work?: DutyWork; held: boolean; socket?: string; unregistered: number; handle: Parameters<DutyWork['start']>[0] } {
+  const host = {
+    held: false,
+    unregistered: 0,
+    work: undefined as DutyWork | undefined,
+    socket: undefined as string | undefined,
+    handle: undefined as unknown as Parameters<DutyWork['start']>[0],
+    register(work: DutyWork, socket: string | undefined) {
+      host.work = work;
+      host.socket = socket;
+      host.handle = Object.freeze({
+        name: 'listener' as const,
+        get held() {
+          return host.held;
+        },
+        get lockHeld() {
+          return host.held;
+        },
+        epoch: 1,
+        takeovers: 0,
+        fence: () => null,
+      });
+      return host.handle;
+    },
+    async unregister() {
+      host.unregistered += 1;
+      if (host.held) {
+        host.held = false;
+        await host.work?.stop('stopped');
+      }
+    },
+  };
+  return host;
+}
+
+describe('the approver listener as a duty (D-19-22; §6.4)', () => {
+  it('the default socket follows §6.4: in the journal directory when it fits, else per deployment under the OS temp directory', () => {
+    expect(journalSocketPath('/var/lib/mcpack/payments')).toBe('/var/lib/mcpack/payments/approver/approver.sock');
+    const long = `/${'d'.repeat(90)}`;
+    expect(journalSocketPath(long)).toBeUndefined();
+    expect(journalApproverSocketPath(long, 'payments', { uid: 1000, tmpdir: '/tmp' })).toBe('/tmp/mcpack-1000/payments.sock');
+    expect(journalApproverSocketPath('/j', 'payments', { uid: undefined, tmpdir: '/tmp' })).toBe('/j/approver/approver.sock');
+    expect(journalApproverSocketPath(long, 'p', { uid: undefined, tmpdir: '/tmp' })).toBe('/tmp/mcpack-user/p.sock');
+  });
+
+  it('a health request tells a live listener (any answer), a leftover (refused) and a paused one (silent)', async () => {
+    const root = await tempRoot();
+    const path = join(root, 'a.sock');
+    expect(await probeApproverSocket(path, 500)).toBe('refused');
+    const http = createHttpServer((_req, res) => res.end('x'));
+    await new Promise<void>((resolve) => http.listen(path, resolve));
+    expect(await probeApproverSocket(path, 500)).toBe('alive');
+    http.close();
+    const silentPath = join(root, 's.sock');
+    const sockets: import('node:net').Socket[] = [];
+    const silent: NetServer = createNetServer((s) => void sockets.push(s));
+    await new Promise<void>((resolve) => silent.listen(silentPath, resolve));
+    expect(await probeApproverSocket(silentPath, 100)).toBe('silent');
+    for (const s of sockets) s.destroy();
+    silent.close();
+    // Any other connection error counts as silent: a path that is a directory.
+    mkdirSync(join(root, 'dir.sock'));
+    expect(await probeApproverSocket(join(root, 'dir.sock'), 500)).not.toBe('alive');
+  });
+
+  it('standby until the duty is held; then it binds by renaming into place, replaces a leftover, waits behind a live socket, binds again when its file is replaced, and gives the path back on stop', async () => {
+    const root = await tempRoot('mcpack-dul-');
+    const dir = join(root, 'approver');
+    const path = join(dir, 'approver.sock');
+    const host = fakeHost();
+    const logs: string[] = [];
+    const listener = await startApproverListenerDuty({ queue: QUEUE, authenticate: () => Promise.reject(new Error('no')), defaultSocketPath: path }, host, ENV(root), { healthTimeoutMs: 200, log: (l) => void logs.push(l) });
+    expect(host.socket).toBe(path);
+    expect(listener.active).toBe(false);
+    expect(listener.address).toEqual({ socketPath: path });
+    expect((await stat(dir)).mode & 0o777).toBe(0o700);
+    // A leftover socket file (a dead process's): replaced.
+    const old = createNetServer();
+    await new Promise<void>((resolve) => old.listen(join(dir, 'tmp.sock'), resolve));
+    renameSync(join(dir, 'tmp.sock'), path);
+    await new Promise((resolve) => old.close(resolve));
+    host.held = true;
+    await host.work!.start(host.handle);
+    expect(listener.active).toBe(true);
+    expect(await probeApproverSocket(path, 500)).toBe('alive');
+    // Its file replaced by someone else's (another holder's rename): it binds again at the next beat.
+    unlinkSync(path);
+    await host.work!.beat!(host.handle);
+    expect(listener.active).toBe(true);
+    expect(await probeApproverSocket(path, 500)).toBe('alive');
+    // Stop: the path is removed only while it is still this listener's.
+    await host.work!.stop('lost');
+    expect(listener.active).toBe(false);
+    expect(existsSync(path)).toBe(false);
+    // A live socket of another process at the path: it waits.
+    const live = createHttpServer((_req, res) => res.end('x'));
+    await new Promise<void>((resolve) => live.listen(path, resolve));
+    await host.work!.start(host.handle);
+    expect(listener.active).toBe(false);
+    live.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Something other than a socket at the path: left as it is, logged once.
+    writeFileSync(path, 'not a socket');
+    await host.work!.beat!(host.handle);
+    await host.work!.beat!(host.handle);
+    expect(logs.filter((l) => l.includes('something other than a socket'))).toHaveLength(1);
+    expect(listener.active).toBe(false);
+    unlinkSync(path);
+    await host.work!.beat!(host.handle);
+    expect(listener.active).toBe(true);
+    // Its file replaced by another copy's live socket while it served: it closes its own and waits.
+    const theirs = createHttpServer((_req, res) => res.end('x'));
+    await new Promise<void>((resolve) => theirs.listen(join(dir, 'theirs.sock'), resolve));
+    renameSync(join(dir, 'theirs.sock'), path);
+    await host.work!.beat!(host.handle);
+    expect(listener.active).toBe(false);
+    await host.work!.stop('lost');
+    expect(existsSync(path)).toBe(true);
+    theirs.close();
+    // A duty lost before the bind finishes gives the socket straight back.
+    unlinkSync(path);
+    host.held = true;
+    const started = host.work!.start(host.handle);
+    host.held = false;
+    await started;
+    expect(listener.active).toBe(false);
+    // close() gives the duty up through the host.
+    host.held = true;
+    await host.work!.start(host.handle);
+    await listener.close();
+    await listener.close();
+    expect(host.unregistered).toBe(1);
+    expect(listener.active).toBe(false);
+  });
+
+  it('a path that can\'t be checked, a directory it can\'t listen in, and no duty: logged (to stderr without a log option) and retried', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const root = await tempRoot('mcpack-dul-');
+    const dir = join(root, 'approver');
+    const host = fakeHost();
+    const listener = await startApproverListenerDuty({ queue: QUEUE, authenticate: () => Promise.reject(new Error('no')), defaultSocketPath: join(dir, 'a.sock') }, host, ENV(root));
+    // Not held: a beat binds nothing.
+    await host.work!.beat!(host.handle);
+    expect(listener.active).toBe(false);
+    host.held = true;
+    const { chmodSync } = await import('node:fs');
+    // The path can't be checked (no search permission on its directory).
+    chmodSync(dir, 0o000);
+    try {
+      await host.work!.start(host.handle);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('could not be checked'));
+    expect(listener.active).toBe(false);
+    // The directory can be searched but not written: listening fails, logged.
+    chmodSync(dir, 0o500);
+    try {
+      await host.work!.beat!(host.handle);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining('could not listen'));
+    expect(listener.active).toBe(false);
+    await host.work!.beat!(host.handle);
+    expect(listener.active).toBe(true);
+    await listener.close();
+  });
+
+  it('a socket path whose directory is unusable, or an unwritable path, is refused or logged; loopback TCP binds while held', async () => {
+    const root = await tempRoot('mcpack-dul-');
+    const host = fakeHost();
+    const logs: string[] = [];
+    // Refused at once: the directory is group-readable.
+    mkdirSync(join(root, 'open'), { mode: 0o755 });
+    await expect(startApproverListenerDuty({ queue: QUEUE, authenticate: () => Promise.reject(new Error('no')), defaultSocketPath: join(root, 'open', 'a.sock') }, host, ENV(root))).rejects.toThrow('mode 755');
+    // A path the listener can't check (its parent is a file): logged.
+    writeFileSync(join(root, 'file'), '');
+    mkdirSync(join(root, 'ok'), { mode: 0o700 });
+    const bad = await startApproverListenerDuty({ queue: QUEUE, authenticate: () => Promise.reject(new Error('no')), defaultSocketPath: join(root, 'ok', 'a.sock') }, host, ENV(root), { log: (l) => void logs.push(l) });
+    host.held = true;
+    linkSync(join(root, 'file'), join(root, 'ok', 'a.sock'));
+    await host.work!.start(host.handle);
+    expect(bad.active).toBe(false);
+    unlinkSync(join(root, 'ok', 'a.sock'));
+    // TCP on loopback: bound while held, its address the bound port.
+    const tcpHost = fakeHost();
+    const tcp = await startApproverListenerDuty({ queue: QUEUE, authenticate: () => Promise.reject(new Error('no')), options: { tcp: { port: 0 } } }, tcpHost, ENV(root));
+    expect(tcp.address).toEqual({ host: '127.0.0.1', port: 0 });
+    tcpHost.held = true;
+    await tcpHost.work!.start(tcpHost.handle);
+    expect(tcp.active).toBe(true);
+    const port = (tcp.address as { port: number }).port;
+    expect(port).toBeGreaterThan(0);
+    // A second one on the same port can't bind: logged, retried at the next beat.
+    const clashHost = fakeHost();
+    const clashLogs: string[] = [];
+    const clash = await startApproverListenerDuty({ queue: QUEUE, authenticate: () => Promise.reject(new Error('no')), options: { tcp: { port } } }, clashHost, ENV(root), { log: (l) => void clashLogs.push(l) });
+    clashHost.held = true;
+    await clashHost.work!.start(clashHost.handle);
+    expect(clash.active).toBe(false);
+    expect(clashLogs.join('\n')).toContain('could not listen');
+    await tcpHost.work!.stop('stopped');
+    await clashHost.work!.beat!(clashHost.handle);
+    expect(clash.active).toBe(true);
+    await clashHost.work!.stop('stopped');
+    // The single-copy listener reports active until it closes.
+    const single = await startApproverListener({ queue: QUEUE, authenticate: () => Promise.reject(new Error('no')), options: { tcp: { port: 0 } } }, ENV(root));
+    expect(single.active).toBe(true);
+    await single.close();
+    expect(single.active).toBe(false);
+  });
+});
+
+// ─── The checkpoint fence ────────────────────────────────────────────────────
+
+describe('checkpoints go with the drain duty (19-13 carry)', () => {
+  it('appends only while the drain duty is held, and for a local store only with its lock; appends in flight are tracked until they settle', async () => {
+    const appended: number[] = [];
+    let fail = false;
+    const store = (location: 'local' | 'remote') => ({
+      location,
+      latest: async () => null,
+      append: async (cp: { seq: number }) => {
+        if (fail) throw new Error('disk');
+        appended.push(cp.seq);
+        return { ok: true as const };
+      },
+    });
+    const duty = { held: false, lockHeld: false };
+    const slot = {
+      drainDuty: {
+        name: 'drain' as const,
+        epoch: 1,
+        takeovers: 0,
+        fence: () => null,
+        get held() {
+          return duty.held;
+        },
+        get lockHeld() {
+          return duty.lockHeld;
+        },
+      },
+    };
+    const signal = new AbortController().signal;
+    const cp = (seq: number) => ({ seq }) as never;
+    const local = fencedCheckpoints(store('local'), slot);
+    const remote = fencedCheckpoints(store('remote'), slot);
+    expect(local.location).toBe('local');
+    expect(await local.latest(signal)).toBeNull();
+    await expect(local.append(cp(1), signal)).rejects.toThrow("doesn't hold the drain duty");
+    // Taken over from a paused holder: the duty, not yet its lock. A remote store may append; a local one waits.
+    duty.held = true;
+    await expect(local.append(cp(2), signal)).rejects.toThrow('its lock');
+    expect(await remote.append(cp(3), signal)).toEqual({ ok: true });
+    duty.lockHeld = true;
+    expect(await local.append(cp(4), signal)).toEqual({ ok: true });
+    expect(appended).toEqual([3, 4]);
+    // A failing append is tracked like any other until it settles, then forgotten.
+    await ticks();
+    expect((slot as { checkpointAppends?: Set<Promise<unknown>> }).checkpointAppends?.size).toBe(0);
+    fail = true;
+    const failing = local.append(cp(5), signal);
+    expect((slot as { checkpointAppends?: Set<Promise<unknown>> }).checkpointAppends?.size).toBe(1);
+    await expect(failing).rejects.toThrow('disk');
+    await ticks();
+    expect((slot as { checkpointAppends?: Set<Promise<unknown>> }).checkpointAppends?.size).toBe(0);
+  });
+});
+
+// ─── mcpack-approve --journal ────────────────────────────────────────────────
+
+describe('mcpack-approve --journal (§6.4)', () => {
+  it('finds the socket in the journal directory, or the one the listener duty recorded when that path is too long; refuses when none is recorded; one of --journal, --socket and --url', async () => {
+    expect(await journalSocketFor('/var/lib/mcpack/p')).toBe('/var/lib/mcpack/p/approver/approver.sock');
+    const root = await tempRoot();
+    const long = join(root, 'l'.repeat(50), 'm'.repeat(40));
+    mkdirSync(long, { recursive: true });
+    // No journal yet: nothing recorded.
+    expect(await journalSocketFor(long)).toBeUndefined();
+    const dir = await prepareJournalDir(join(long, 'journal'), { fileOps: createFileOps() });
+    const j = await fileStore(dir);
+    expect(await journalSocketFor(dir)).toBeUndefined();
+    await j.store.commit({ put: { [dutyKey('listener')]: { v: 0, epoch: 1, writer: 0, at: 1, socket: '/tmp/mcpack-1/p.sock' } } });
+    await j.store.commit({ put: { [dutyKey('drain')]: { v: 0, epoch: 1, writer: 0, at: 1 } } });
+    expect(await journalSocketFor(dir)).toBe('/tmp/mcpack-1/p.sock');
+    const out = { stdout: '', stderr: '' };
+    const io = { stdout: { write: (t: string) => (out.stdout += t) }, stderr: { write: (t: string) => (out.stderr += t) }, env: { platform: 'linux' as const, uid: process.getuid!(), tmpdir: root } };
+    expect(await runApproveCli(['list', '--journal', dir, '--socket', '/x.sock', '--token-file', '/t'], io)).toBe(2);
+    expect(out.stderr).toBe('mcpack-approve: give --journal, --socket or --url, not more than one (see mcpack-approve --help)\n');
+    out.stderr = '';
+    const empty = await prepareJournalDir(join(long, 'journal2'), { fileOps: createFileOps() });
+    expect(await runApproveCli(['list', '--journal', empty, '--token-file', '/t'], io)).toBe(1);
+    expect(out.stderr).toContain('no approver listener has run on this journal yet');
+  });
+});
+
+// ─── Served copies ───────────────────────────────────────────────────────────
+
+const RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    ping: { needsPlan: false },
+    gated: { needsPlan: false, effect: 'gate', hold: { when: [{ id: 'gated.big', arg: '/big', op: 'eq', value: true }], approverRole: 'approver' } },
+  },
+  planApproverRole: 'approver',
+  planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } },
+} as Rulebook;
+
+interface ServedCopies {
+  readonly root: string;
+  readonly journalDir: string;
+  /** Hold events each copy's subscriber was handed, with the copy's number. */
+  readonly delivered: { readonly copy: number; readonly holdId: string; readonly type: string }[];
+  start(generation?: number, io?: JournalIo): Promise<Assembled>;
+}
+
+/** Served build-mode copies on one journal, in process: one lock table; duties driven by the test (no timers). */
+async function servedCopies(options: { readonly holdEvents?: boolean } = {}): Promise<ServedCopies> {
+  const root = await tempRoot('mcpack-dus-');
+  const table = lockTable();
+  const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
+  const keys: DeploymentKeysConfig = { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1'), principal: k('p1') };
+  const tools = (): BuildToolDefinition[] => [
+    { name: 'ping', description: 'Ping', inputSchema: { type: 'object' }, handler: async () => 'pong' },
+    { name: 'gated', description: 'Gated', inputSchema: { type: 'object', properties: { big: { type: 'boolean' }, n: { type: 'integer' } } }, handler: async () => 'ran' },
+  ];
+  const journalDir = join(root, 'journal');
+  const delivered: ServedCopies['delivered'][number][] = [];
+  let n = 0;
+  return {
+    root,
+    journalDir,
+    delivered,
+    async start(generation = 1, io = {}) {
+      n += 1;
+      const copy = n;
+      const file = join(root, `manifest-${n}.json`);
+      writeFileSync(
+        file,
+        JSON.stringify({
+          mcpackManifest: 1,
+          deployment: { id: 'du-test', generation },
+          evidence: { profile: 'facts' },
+          hooks: {},
+          rulebook: RULEBOOK,
+          tools: tools().map((tool) => manifestToolEntry(tool, 'local')),
+        }),
+      );
+      const config: MCPackConfig = {
+        roles: { agent: { tools: '*' }, approver: { tools: '*' } },
+        defaultRole: 'agent',
+        keys,
+        manifest: { file, hash: loadManifest(file).hash },
+        journal: { dir: journalDir, fsyncProbe: 'off' },
+        developerApprover: {
+          principal: { issuer: 'dev', subject: 'dev', tenant: 'local', userKey: 'dev', role: 'approver' },
+          tokenFile: join(root, 'token'),
+        },
+        ...(options.holdEvents === true
+          ? {
+              holdEvents: {
+                subscribers: [
+                  {
+                    name: 'approvers',
+                    scope: { tenant: 'local', roles: ['approver'] },
+                    deliver: async ({ events }: { readonly events: readonly { readonly holdId: string; readonly type: string; readonly seq: number }[] }) => {
+                      for (const e of events) delivered.push({ copy, holdId: e.holdId, type: e.type });
+                      return { ackedThroughSeq: events.at(-1)?.seq ?? 0 };
+                    },
+                  },
+                ],
+              },
+            }
+          : {}),
+      };
+      if (!existsSync(join(root, 'token'))) writeFileSync(join(root, 'token'), `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
+      const built = createBuildBackend(tools());
+      const assembled = assemble(config, {
+        ...built,
+        serverInfo: { name: 'du-test', version: '1.0.0' },
+        holdSweepMs: 10,
+        journalIo: { allowTmpfsForTests: true, locks: table.provider(), exit: () => undefined, duties: { timers: false }, approverHealthTimeoutMs: 200, ...io },
+        evidenceIo: { log: () => undefined },
+      });
+      const started = await startAssembled(assembled);
+      cleanups.push(async () => {
+        started.handle.destroy();
+        await started.journal?.close();
+      });
+      return started;
+    },
+  };
+}
+
+const textOf = (result: { content?: unknown }): string =>
+  ((result.content as { type: string; text?: string }[] | undefined) ?? []).map((c) => c.text ?? '').join('');
+
+describe('served copies with duties', () => {
+  it('DU-5: only the sweep duty\'s copy sweeps; the other copy\'s timer does nothing', async () => {
+    const s = await servedCopies();
+    const a = await s.start();
+    const b = await s.start();
+    expect(a.handle.metrics().duties?.sweep.held).toBe(true);
+    expect(b.handle.metrics().duties?.sweep.held).toBe(false);
+    await vi.waitFor(() => expect(a.handle.metrics().holds.sweeps).toBeGreaterThan(3));
+    expect(b.handle.metrics().holds.sweeps).toBe(0);
+    expect(b.handle.metrics().holds.sweepErrors).toBe(0);
+    // A lone copy holds every duty but the listener, which nobody asked for.
+    expect(DUTY_NAMES.filter((name) => a.handle.metrics().duties![name].held)).toEqual(['drain', 'sweep', 'compaction']);
+    expect(a.handle.metrics().approverListener).toBeNull();
+  });
+
+  it('reads that carry authority: they see another copy\'s hold at once; a superseded copy refuses the approver reads, the check-back and search_tools', async () => {
+    const s = await servedCopies();
+    const a = await s.start(1);
+    const b = await s.start(1);
+    const signal = new AbortController().signal;
+    const held = JSON.parse(textOf(await a.gate.callTool(a.stdioPrincipal, 'gated', { big: true }, signal))) as { hold_id: string };
+    // B, which wrote nothing, sees A's hold through the check-back and the approver list.
+    expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'gated', { hold_id: held.hold_id }, signal))).toContain('HELD');
+    const dev = b.developer!.principal;
+    expect((await b.handle.approvals.list(dev)).holds.map((h) => h.holdId)).toEqual([held.hold_id]);
+    expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'search_tools', { query: 'gated' }, signal))).toContain('gated');
+    // Generation 2 starts: A's next reads catch up, see it, and are refused; A gives up its duties.
+    await s.start(2);
+    await expect(a.handle.approvals.list(dev)).rejects.toThrow(SUPERSEDED_READ);
+    await expect(a.handle.approvals.get(dev, held.hold_id)).rejects.toThrow(SUPERSEDED_READ);
+    await expect(a.handle.approvals.deadLetters(dev)).rejects.toThrow(SUPERSEDED_READ);
+    await expect(a.handle.approvals.deadLetter(dev, held.hold_id)).rejects.toThrow(SUPERSEDED_READ);
+    expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'gated', { hold_id: held.hold_id }, signal))).toMatch(/^Refused\. \(decision dec_/);
+    const searched = await a.gate.callTool(a.stdioPrincipal, 'search_tools', { query: 'gated' }, signal);
+    expect(searched.isError).toBe(true);
+    expect(textOf(searched)).toMatch(/^Refused\. \(decision dec_/);
+    await vi.waitFor(() => expect(DUTY_NAMES.some((name) => a.handle.metrics().duties![name].held)).toBe(false));
+  });
+
+  it('the listener duty in served copies: one listener per copy; one copy active; it closes and the other takes over at its next try', async () => {
+    const s = await servedCopies();
+    const a = await s.start();
+    const b = await s.start();
+    const la = await servingSurface(a).createApproverListener();
+    await expect(servingSurface(a).createApproverListener()).rejects.toThrow(ONE_APPROVER_LISTENER);
+    const lb = await servingSurface(b).createApproverListener();
+    expect(la.address).toEqual({ socketPath: join(s.journalDir, 'approver', 'approver.sock') });
+    await vi.waitFor(() => expect(la.active).toBe(true));
+    expect(lb.active).toBe(false);
+    expect(a.handle.metrics().approverListener).toEqual({ active: true });
+    expect(b.handle.metrics().approverListener).toEqual({ active: false });
+    await la.close();
+    // B's next retry (the test drives it: no timers here) takes the freed lock and binds.
+    await b.journal!.duties()!.tick();
+    await vi.waitFor(() => expect(lb.active).toBe(true));
+    // A may listen again (standby now).
+    const again = await servingSurface(a).createApproverListener();
+    expect(again.active).toBe(false);
+    // A refused listener (bad options) leaves the copy free to create one.
+    await again.close();
+    await expect(servingSurface(a).createApproverListener({ socketPath: 'relative.sock' })).rejects.toThrow('absolute path');
+    const third = await servingSurface(a).createApproverListener();
+    await third.close();
+  });
+
+  it('hold events through the journal: the copy holding the delivery duty delivers holds made in either copy; the other delivers nothing', async () => {
+    const s = await servedCopies({ holdEvents: true });
+    const a = await s.start();
+    const b = await s.start();
+    expect(a.handle.metrics().duties?.events.held).toBe(true);
+    const signal = new AbortController().signal;
+    // Two different calls (the same call again would find the same pending hold).
+    const fromB = JSON.parse(textOf(await b.gate.callTool(b.stdioPrincipal, 'gated', { big: true, n: 1 }, signal))) as { hold_id: string };
+    const fromA = JSON.parse(textOf(await a.gate.callTool(a.stdioPrincipal, 'gated', { big: true, n: 2 }, signal))) as { hold_id: string };
+    expect(fromA.hold_id).not.toBe(fromB.hold_id);
+    await vi.waitFor(() => expect(s.delivered.map((e) => e.holdId).sort()).toEqual([fromA.hold_id, fromB.hold_id].sort()), { timeout: 10_000 });
+    expect(new Set(s.delivered.map((e) => e.copy))).toEqual(new Set([1]));
+    expect(b.handle.metrics().holdEvents?.subscribers[0]?.delivered).toBe(0);
+  });
+
+  it('a copy that starts while another holds the drain duty leaves the checkpoint store to it; the fenced store refuses an append without the duty', async () => {
+    const s = await servedCopies();
+    const a = await s.start();
+    expect(a.handle.metrics().duties?.drain.held).toBe(true);
+    const appended = a.handle.metrics().evidence?.checkpoints ?? 0;
+    const b = await s.start();
+    // B skipped the startup extend (the drain lock was A's) and appended nothing.
+    expect(b.handle.metrics().evidence?.checkpoints).toBe(0);
+    expect(appended).toBeGreaterThan(0);
+  });
+});
