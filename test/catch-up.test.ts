@@ -18,6 +18,7 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { prepareRecord } from '../src/journal/chain.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
+import { probeFsync } from '../src/journal/fsync-probe.js';
 import { catchUpFailedLine, createFileStateStore, JOURNAL_FILE } from '../src/journal/file-store.js';
 import type { FileStateStore, FileStoreOptions, WriterIdentity } from '../src/journal/file-store.js';
 import { createFileOps, JournalFailedError } from '../src/journal/fileops.js';
@@ -446,7 +447,8 @@ describe('catch-up puts a copy in the failed state', () => {
     ]);
     const refused = await c.store.commit({ put: { z: 1 } }).catch((e: unknown) => e);
     expect((refused as JournalFailedError).failure.code).toBe('JOURNAL_DAMAGED');
-    expect(c.locks.held('write')).toBe('exclusive');
+    // Found by the catch-up before the lock: the copy takes the lock and keeps it (fail closed).
+    await vi.waitFor(() => expect(c.locks.held('write')).toBe('exclusive'));
     // And at recovery, once the failed copy is gone, a new copy refuses to start.
     await c.store.close();
     await expect(t.open()).rejects.toThrow(/damaged/);
@@ -1013,6 +1015,17 @@ describe('catch-up: failures under the lock, stop conditions, re-validation', ()
     const start = performance.now();
     await yieldHandoff(0.3);
     expect(performance.now() - start).toBeGreaterThanOrEqual(0.3);
+  });
+});
+
+describe('copies starting at the same moment', () => {
+  it("two copies' startup fsync probes in one journal directory both finish (one may remove the shared scratch file first)", async () => {
+    const dir = await journalDir();
+    const results = await Promise.all(
+      Array.from({ length: 4 }, () => probeFsync(dir, { fileOps: createFileOps(), mode: 'startup', warn: () => undefined })),
+    );
+    for (const result of results) expect(result?.samples).toBeGreaterThan(0);
+    expect(existsSync(join(dir, 'fsync-probe.tmp'))).toBe(false);
   });
 });
 
