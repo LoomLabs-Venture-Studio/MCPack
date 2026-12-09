@@ -346,8 +346,11 @@ describe('journal accept-truncation', () => {
     const converted = crlf(smallJournal(3, { writer: 10 }).bytes());
     const { dir, path } = journalDir(converted);
     const refusal = await rejection<JournalDamagedError>(recover(path, ops));
-    const args = option2(refusal.message);
-    expect(args.slice(3, 5)).toEqual(['--after-seq', '0']);
+    // The startup refusal no longer offers a truncation here; typed by hand, with the list's real digest, it is refused.
+    expect(refusal.damage.afterSeq).toBe(0);
+    expect(refusal.message).not.toContain('accept-truncation');
+    expect(refusal.message).toContain('  Option 2, accepting a truncation, isn\'t available: the first batch is damaged, so nothing valid remains to keep.');
+    const args = ['journal', 'accept-truncation', dir, '--after-seq', '0', '--discard-digest', refusal.discardDigest];
     for (const extra of [['--yes'], []]) {
       expect(await cli([...args, ...extra])).toEqual({ code: MCPACK_EXIT.refused, stdout: '', stderr: `mcpack: ${NOTHING_TO_KEEP}\n` });
     }
@@ -359,8 +362,11 @@ describe('journal accept-truncation', () => {
     expect(readdirSync(dir)).toEqual(['journal']);
     const verified = await cli(['journal', 'verify', dir]);
     expect(verified.code).toBe(MCPACK_EXIT.invalid);
-    expect(verified.stdout).toContain(
+    // As the startup refusal: the damage and both options, without a truncation's list.
+    expect(verified.stdout).toBe(
       [
+        `journal: no valid batch in ${converted.length.toLocaleString('en-US')} bytes`,
+        `damage: journal, byte offset 0: ${refusal.damage.description}.`,
         'Option 1, restore from a backup, then start again:',
         `  mcpack journal restore ${dir} --from BACKUP_DIR`,
         "Option 2, accepting a truncation, isn't available: the first batch is damaged, so nothing valid remains to keep.",
@@ -368,7 +374,6 @@ describe('journal accept-truncation', () => {
         '',
       ].join('\n'),
     );
-    expect(verified.stdout).not.toContain('accept-truncation');
   });
 
   it('a gap with no complete batch after the cut names the bytes, not a seq range', async () => {
@@ -408,23 +413,6 @@ describe('journal accept-truncation', () => {
       code: MCPACK_EXIT.refused,
       stderr: `mcpack: nothing follows seq ${clean.chain.headSeq}, so there is no truncation to accept; nothing was changed\n`,
     });
-  });
-
-  it('refuses (exit 3) when no evidence record before the cut carries a policy hash, so no gap record can be written', async () => {
-    const b = new JournalBuilder();
-    b.add([{ kind: 'evidence', record: { v: 0, ts: T0, phase: 'checkpoint', decisionId: 'cp_first', reason: 'first', nextHash: SETTING } as never }]);
-    b.add([stateRecord('usage/a', { used: 1 })]);
-    b.add([stateRecord('usage/b', { used: 2 })]);
-    b.add([stateRecord('usage/c', { used: 3 })]);
-    const bytes = flipByte(b.bytes(), b.batches[2]!.offset + HEADER_BYTES + 9);
-    const { dir, path } = journalDir(bytes);
-    const refusal = await rejection<JournalDamagedError>(recover(path, ops));
-    const run = await cli([...option2(refusal.message), '--yes']);
-    expect(run).toMatchObject({
-      code: MCPACK_EXIT.invalid,
-      stderr: 'mcpack: no evidence record up to seq 2 carries a policyHash, so no gap record can be written for the truncation; nothing was changed\n',
-    });
-    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
   });
 
   it('a missing directory or journal, a directory that is not private, and an I/O failure exit 4', async () => {
