@@ -65,7 +65,7 @@ import type { UserAdmission } from '../plans/admission.js';
 import { admissionKeyOfPerson, planHoldEvent, principalDigest } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
-import { buildCallerEvidence, buildHoldEvent, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
 import type { ApprovalEvidence, CommitBatch, EvidenceRecord, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
 import type { Quotas } from '../pipeline/reserve.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
@@ -222,6 +222,9 @@ type AnyHold = ViewedHold;
 export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   const { holds, runner, resource } = opts;
   const { store } = holds;
+  // A role-only deployment's store takes no evidence (D-19-04): no refusal record is built. Holds need a rulebook or a
+  // risk engine, so such a deployment only ever refuses here.
+  const recording = takesEvidence(store);
   const selfApprovalRoles = opts.selfApprovalRoles ?? new Set<string>();
 
   const roleFor = (principal: Principal): string | undefined => opts.roleOf(principal);
@@ -329,10 +332,11 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   /**
    * A refused attempt: one `approval` record naming the approver and the
    * rule; the hold is unchanged. Best effort: the answer is the same either
-   * way. An approver that is no usable principal has nothing to record.
+   * way. An approver that is no usable principal, or a deployment without
+   * evidence (D-19-04), has nothing to record.
    */
   const refused = async (reason: ApprovalRefusal, rule: string, ctx: AttemptContext): Promise<ApprovalDecisionResponse> => {
-    if (isUsablePrincipal(ctx.approver)) {
+    if (recording && isUsablePrincipal(ctx.approver)) {
       await store.commit(withRecords({ put: {} }, { evidence: [refusedRecord(rule, ctx)] })).catch(() => undefined);
     }
     return { ok: false, reason };

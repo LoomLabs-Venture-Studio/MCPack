@@ -53,7 +53,7 @@ import type { CallMemo, PlanCheck, PlanLookup, PlanQuery } from '../pipeline/sta
 import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { planApproverFor, planCapFor } from '../rulebook/validate.js';
-import { buildCallerEvidence, buildHoldEvent, commitDenied, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, commitDenied, takesEvidence, withRecords } from '../state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
 import {
   admit,
@@ -436,6 +436,8 @@ type Draft =
  */
 export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   const { store, rulebook } = opts;
+  // A role-only deployment's store takes no evidence (D-19-04): build none.
+  const recording = takesEvidence(store);
   const policy = opts.policyHash;
   const burst = opts.unusedBurst ?? DEFAULT_UNUSED_BURST;
   let ownPrincipalRing: LoadedKeyRing | undefined;
@@ -639,13 +641,13 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     refusals[rule] = (refusals[rule] ?? 0) + 1;
     const limits = limitsFor(rulebook, base.role);
     const userKey = userAdmissionKeyOf(ring, base.principal.userKey);
-    const record = evidence({ ...base, outcome: 'deny', rulesFired: [rule] });
+    const record = recording ? evidence({ ...base, outcome: 'deny', rulesFired: [rule] }) : undefined;
     try {
       for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
         const found = await store.get<UserAdmission>(userKey, { fresh: true });
         const next = takeToken(found?.value ?? EMPTY_USER, limits, base.now);
         const batch: CommitBatch = next === undefined ? { put: {} } : { expect: { [userKey]: found?.version ?? 0 }, put: { [userKey]: next } };
-        const committed = await store.commit(withRecords(batch, { evidence: [record] }));
+        const committed = await store.commit(withRecords(batch, { evidence: record === undefined ? [] : [record] }));
         if (committed.ok || !committed.conflict.startsWith('version:')) break;
       }
     } catch {
@@ -659,14 +661,17 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     // D-18-51: no plan is made while the clock alarm is active; nothing is read or taken, and only the
     // refusal's record is written (board Q2 (a); 19-05).
     if (opts.clockRefuses?.() === true) {
-      const record = evidence({ decisionId, principal, role, now, argHash: null, canonical: null, outcome: 'deny', rulesFired: ['clock.unavailable'] });
-      await commitDenied(store, record);
+      if (recording) {
+        const record = evidence({ decisionId, principal, role, now, argHash: null, canonical: null, outcome: 'deny', rulesFired: ['clock.unavailable'] });
+        await commitDenied(store, record);
+      }
       return clockUnavailable(decisionId);
     }
     const ring = opts.contentKey();
     const request = parsePlanRequest(args);
     const canonical = request === undefined ? null : canonicalise(request);
-    const argHash = canonical === null ? null : keyedDigest(ring, ARGS_LABEL, utf8(canonical));
+    // Its records' argument hash, and a held plan's content hash (holds need a rulebook or a risk engine, so evidence).
+    const argHash = canonical === null || !recording ? null : keyedDigest(ring, ARGS_LABEL, utf8(canonical));
     const base = { decisionId, principal, role, now, argHash, canonical };
     if (request === undefined) return deny(ring, base, 'plan.invalid_request');
 
@@ -771,11 +776,14 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const deployRec = await store.get<DeploymentAdmission>(DEPLOYMENT_KEY, { fresh: true });
       let user = pruneUser(userRec?.value ?? EMPTY_USER, now, wasUsed, burst);
       const extra: EvidenceRecord[] = [];
-      if (isUnusedBurst(user, burst)) {
+      const unusedBurst = isUnusedBurst(user, burst);
+      if (unusedBurst) {
         unusedBursts += 1;
-        extra.push(
-          evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' }),
-        );
+        if (recording) {
+          extra.push(
+            evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' }),
+          );
+        }
         user = { ...user, unused: [] };
       }
       const result = admit(user, pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now), limits, {
@@ -794,15 +802,15 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         // time (board Q2 (a); 19-05). A burst found on the way is recorded too,
         // and the person's record then keeps its reset.
         const charged = takeToken(user, limits, now);
-        const records = [...extra, evidence({ ...base, outcome: 'deny', rulesFired: [result.rule] })];
-        const kept = charged ?? (extra.length > 0 ? user : undefined);
+        const records = recording ? [...extra, evidence({ ...base, outcome: 'deny', rulesFired: [result.rule] })] : [];
+        const kept = charged ?? (unusedBurst ? user : undefined);
         const batch: CommitBatch =
           kept === undefined ? { put: {} } : { expect: { [userKey]: userRec?.version ?? 0 }, put: { [userKey]: kept } };
         const committed = await store
           .commit(withRecords(batch, { evidence: records }))
           .catch(() => ({ ok: false as const, conflict: 'error' }));
         if (!committed.ok) {
-          if (extra.length > 0) unusedBursts -= 1;
+          if (unusedBurst) unusedBursts -= 1;
           if (committed.conflict.startsWith('version:')) continue;
           return planDenied(decisionId);
         }
@@ -858,18 +866,20 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
           ),
         );
       }
-      const record = evidence({
-        ...base,
-        outcome: held ? 'hold' : 'allow',
-        rulesFired: fired,
-        planId,
-        ...(holdId === undefined ? {} : { holdId }),
-      });
+      const record = recording
+        ? evidence({
+            ...base,
+            outcome: held ? 'hold' : 'allow',
+            rulesFired: fired,
+            planId,
+            ...(holdId === undefined ? {} : { holdId }),
+          })
+        : undefined;
       const committed = await store
-        .commit(withRecords({ expect: batchExpect, put }, { evidence: [...extra, record], events }))
+        .commit(withRecords({ expect: batchExpect, put }, { evidence: record === undefined ? extra : [...extra, record], events }))
         .catch(() => ({ ok: false as const, conflict: 'error' }));
       if (!committed.ok) {
-        if (extra.length > 0) unusedBursts -= 1;
+        if (unusedBurst) unusedBursts -= 1;
         if (committed.conflict.startsWith('version:')) continue;
         return deny(ring, base, 'plan.store_refused');
       }

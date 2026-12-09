@@ -29,7 +29,8 @@
  * 9. reservation (hook, 18-09; default: nothing to reserve), with the call's
  *    `authorized` evidence record, durable before dispatch even when there is
  *    nothing to reserve (board Q2 (a); 19-05), then dispatch of the canonical
- *    arguments only.
+ *    arguments only. A deployment without evidence (D-19-04) dispatches a call
+ *    with nothing to reserve straight away, as Phase 18 did.
  *
  * Every refusal is answered after its `denied` record is committed: the gate
  * writes it from the outcome (`call` carries the staged call once the
@@ -452,6 +453,13 @@ export interface PipelineConfig {
   dispatch(call: StagedCall, signal: AbortSignal): Promise<CallToolResult>;
   /** Internal: the per-person turns (D-18-46). Default: a fresh queue for this pipeline; a test may pass one to watch it. */
   readonly queue?: ReservationQueue | undefined;
+  /**
+   * Internal (board Q1 (b), D-19-04): false for a deployment without
+   * evidence. A call with nothing to reserve (P1-5) then skips stage 9's
+   * hook, which would record nothing, and goes straight to dispatch, as in
+   * Phase 18. Default true.
+   */
+  readonly recordsEvidence?: boolean | undefined;
 }
 
 /**
@@ -541,6 +549,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
   const engines: readonly RiskEngine[] = [ruleEngine, riskEngine].filter((e): e is RiskEngine => e !== undefined);
   const engineOptions = config.engineOptions ?? {};
   const queue = config.queue ?? createReservationQueue();
+  const recordsEvidence = config.recordsEvidence !== false;
 
   const ruleOf = (tool: string): NormalisedToolRule | undefined =>
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
@@ -614,6 +623,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     // P1-5: a tool without a rulebook entry that no engine reads and no operation records needs
     // nothing but stage 9's commit of its `authorized` record (board Q2 (a); 19-05) and its
     // dispatch: one copy of the arguments as sent goes to the tool, with no canonical round trip.
+    // Without evidence (D-19-04) there is no record to commit: dispatch only.
     if (rule === undefined && engines.length === 0 && input.operationId === undefined) {
       const sent = parseSent(schema, raw, true);
       if (!sent.ok) return refuse(5, [`args.${sent.reason}`]);
@@ -624,7 +634,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
       // D9 (19-09): a call the journal can't record isn't reserved; the watch branch dispatches it unrecorded.
       const blocked = hooks.journal?.();
       if (blocked !== undefined) return blocked.watch ? finish(true, staged, []) : refuse(9, [blocked.rule], staged);
-      const reserved = hooks.reserve === undefined ? true : await hooks.reserve(staged);
+      const reserved = hooks.reserve === undefined || !recordsEvidence ? true : await hooks.reserve(staged);
       // Nothing to reserve, so nothing to retry against.
       return finish(typeof reserved === 'object' && reserved.kind === 'retry' ? false : reserved, staged, []);
     }

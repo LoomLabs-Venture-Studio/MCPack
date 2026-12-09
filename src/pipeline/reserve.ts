@@ -77,7 +77,7 @@ import type { PlanRecord } from '../plans/plan-store.js';
 import { targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
-import { buildCallerEvidence, toolRefOf, withRecords } from '../state/records.js';
+import { buildCallerEvidence, takesEvidence, toolRefOf, withRecords } from '../state/records.js';
 import type {
   ApprovalEvidence,
   CallerEvidencePhase,
@@ -469,6 +469,8 @@ function randomRing(): LoadedKeyRing {
  */
 export function createQuotas(opts: QuotaOptions): Quotas {
   const { store, rulebook } = opts;
+  // A role-only deployment's store takes no evidence (D-19-04): build none.
+  const records = takesEvidence(store);
   const policy = opts.policyHash;
   const clock = opts.now ?? ((): number => Date.now());
 
@@ -722,7 +724,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           put[charge.key] = window;
         }
       }
-      const evidence = [...(record === undefined ? [] : [record(got.value, next)]), ...(added?.evidence ?? [])];
+      const evidence = [...(record === undefined || !records ? [] : [record(got.value, next)]), ...(added?.evidence ?? [])];
       const committed = await store.commit(withRecords({ expect, put }, { evidence, events: added?.events ?? [] }), { durable });
       if (committed.ok) return next;
       if (!committed.conflict.startsWith('version:')) return undefined;
@@ -868,8 +870,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     const rule = ruleOf(call.tool);
     // A tool without a rulebook entry has nothing to reserve and no handler
     // timeout; only an operation ID MCPack set is recorded, for reconcile.
-    // Its `authorized` record is still durable before it runs (board Q2 (a)).
-    if (rule === undefined && call.operationId === call.decisionId) return authorizeUnreserved(call);
+    // Its `authorized` record is still durable before it runs (board Q2 (a)),
+    // unless the deployment keeps no evidence (D-19-04): then it just runs.
+    if (rule === undefined && call.operationId === call.decisionId) return records ? authorizeUnreserved(call) : true;
     if (!isMeasure(call.measure)) return { kind: 'refused', rule: 'measure.invalid' };
     const snapshot = raw as Snapshot | undefined;
     const ring = snapshot?.ring ?? opts.contentKey();
@@ -928,7 +931,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     };
     put[opKey] = op;
     // Once per call, whatever the attempt (P1-7); keyed by the plan it names.
-    const authorized =
+    const authorizedOf = (): EvidenceRecord =>
       run === undefined
         ? onceFor(call.memo, ring, `authorized\n${op.planId}`, () =>
             evidence(ring, {
@@ -964,6 +967,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
             holdId: run.holdId,
             approval: run.approval,
           });
+    // None without evidence (D-19-04).
+    const authorized = records ? authorizedOf() : undefined;
     if (run !== undefined) {
       Object.assign(expect, run.parts.expect, { [opKey]: 0 });
       Object.assign(put, run.parts.put, { [opKey]: op });
@@ -994,7 +999,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     // call waits outside the person's turn (D-19-09).
     const committed = commitInTwo(
       store,
-      withRecords(batch, run === undefined ? { evidence: [authorized] } : { evidence: [authorized, ...run.parts.evidence], events: run.parts.events }),
+      withRecords(batch, {
+        evidence: authorized === undefined ? [] : run === undefined ? [authorized] : [authorized, ...run.parts.evidence],
+        events: run?.parts.events ?? [],
+      }),
       onLate,
     );
     const answer = await (queuedOnly ? committed.queued : committed.durable);

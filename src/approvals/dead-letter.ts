@@ -85,7 +85,7 @@ import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
 import type { Quotas } from '../pipeline/reserve.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
-import { buildCallerEvidence, buildHoldEvent, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
 import type { ApprovalEvidence, EvidenceRecord, HoldEvent, HoldStatus } from '../state/store.js';
 import { callerStatusFor } from './caller-status.js';
 import type { CallerStatusCheck } from './caller-status.js';
@@ -416,6 +416,9 @@ export function deadLetterRolesOf(rulebook: NormalisedRulebook | undefined, tool
 export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
   const { holds, runner, quotas, rulebook, resource } = opts;
   const { store } = holds;
+  // A role-only deployment's store takes no evidence (D-19-04): no refusal record is built. Holds need a rulebook or a
+  // risk engine, so such a deployment only ever refuses here.
+  const recording = takesEvidence(store);
   const { selfApprovalRoles } = opts;
   const developerApprover = opts.developerApprover === true;
 
@@ -609,7 +612,8 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
   /**
    * A refused action: one `dead_letter` record naming the operator and the
    * rule; the hold is unchanged. Best effort, as for a refused decision; an
-   * operator that is no usable principal has nothing to record.
+   * operator that is no usable principal, or a deployment without evidence
+   * (D-19-04), has nothing to record.
    */
   const refused = async (
     reason: DeadLetterRefusal,
@@ -617,7 +621,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     ctx: Context,
     extra: Partial<ApprovalEvidence> = {},
   ): Promise<DeadLetterActionResponse> => {
-    if (isUsablePrincipal(ctx.operator)) {
+    if (recording && isUsablePrincipal(ctx.operator)) {
       const approval = evidenceOf(ctx, { selfApproval: false, actionDigest: UNCHAINED, ...extra });
       await store.commit(withRecords({ put: {} }, { evidence: [deadLetterRecord(ctx, 'deny', [rule], approval)] })).catch(() => undefined);
     }

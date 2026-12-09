@@ -39,7 +39,7 @@ import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
-import { buildCallerEvidence, buildClockEvidence, commitDenied, mapEvidence, toolRefOf, withRecords } from './state/records.js';
+import { buildCallerEvidence, buildClockEvidence, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
 import type { StateStore } from './state/store.js';
 import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
@@ -228,6 +228,16 @@ export interface GateOptions {
    */
   readonly evidenceProfile?: EvidenceProfile | undefined;
   /**
+   * Internal (board Q1 (b), D-19-04): whether the gate keeps evidence;
+   * default true. False for a role-only deployment (`serve.ts`: no journal,
+   * no rulebook, no risk engine), which runs as v1.1 did: the gate's store
+   * takes no evidence record ({@link withoutEvidence}), no module builds one,
+   * and analytics get each call and denial at the decision that would have
+   * recorded it (`engine.analyticsView.note`). Refused with a rulebook or a
+   * risk engine.
+   */
+  readonly recordsEvidence?: boolean | undefined;
+  /**
    * The request key ring (sealing held requests and results, 18-10), read on
    * every use like `contentKey`. Undefined: a random per-process key.
    */
@@ -352,7 +362,9 @@ export interface Gate {
    * before it was parsed (`reason`: the raw scan's, or `'hook'` for the
    * deployment's scan hook) as a tool-less `denied` record of `principal`,
    * the static or verified caller. Resolves once it is committed or failed;
-   * never rejects. Nothing for a caller that is no usable principal.
+   * never rejects. Nothing for a caller that is no usable principal; without
+   * evidence (D-19-04), no record, and a tool-less refusal is no analytics
+   * event.
    */
   scanRefused(principal: Principal | null | undefined, reason: string): Promise<void>;
   /** Stop the gate's timers (the hold sweep). Idempotent. */
@@ -504,16 +516,30 @@ export function createGate(opts: GateOptions): Gate {
   const recordCounts = { truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 };
   /** Calls in hold admission (stage 8), and the rule of the refusal admission recorded for each. */
   const admitting = new Map<string, string | undefined>();
-  const observed = mapEvidence(opts.store ?? createMemoryStateStore(), (record) => {
-    if (!('principalKey' in record)) return record;
-    if (record.facts !== null) {
-      for (const value of Object.values(record.facts)) if (typeof value === 'object' && value !== null) recordCounts.truncatedFacts += 1;
-    }
-    if (record.phase === 'denied' && admitting.has(record.decisionId)) admitting.set(record.decisionId, record.rulesFired[0]);
-    return record;
-  });
-  // Analytics' calls and denials are read from the records this store commits (19-11, D-19-33).
-  const store = engine.analyticsView.observe(withEvidenceProfile(observed, profile));
+  // Board Q1 (b), D-19-04: only a deployment with no rulebook and no risk engine (and no journal, which
+  // serve.ts checks) may run without evidence.
+  const records = opts.recordsEvidence !== false;
+  if (!records && (rulebook !== undefined || opts.riskEngine !== undefined)) {
+    throw new Error('MCPack: internal: a gate with a rulebook or a risk engine keeps evidence (D-19-04).');
+  }
+  const base = opts.store ?? createMemoryStateStore();
+  // Without evidence, the store leaves every evidence record out and the view hears of decisions from the
+  // gate (D-19-04). With it, analytics' calls and denials are read from the records this store commits (19-11, D-19-33).
+  const store = records
+    ? engine.analyticsView.observe(
+        withEvidenceProfile(
+          mapEvidence(base, (record) => {
+            if (!('principalKey' in record)) return record;
+            if (record.facts !== null) {
+              for (const value of Object.values(record.facts)) if (typeof value === 'object' && value !== null) recordCounts.truncatedFacts += 1;
+            }
+            if (record.phase === 'denied' && admitting.has(record.decisionId)) admitting.set(record.decisionId, record.rulesFired[0]);
+            return record;
+          }),
+          profile,
+        ),
+      )
+    : withoutEvidence(base);
   const clock = gateClockOf(store);
   const policy = opts.policyHash ?? NO_RULEBOOK_POLICY_HASH;
   const ruleOf = (tool: string) => (rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined);
@@ -533,6 +559,8 @@ export function createGate(opts: GateOptions): Gate {
     } else {
       console.warn(`MCPack: clock alarm cleared: the system clock is within ${CLOCK_TOLERANCE_MS} ms of the gate's time again.`);
     }
+    // Without evidence (D-19-04), the warning is all.
+    if (!records) return;
     const event = { event: active ? ('raised' as const) : ('cleared' as const), wall: highWater - stepMs, highWater, stepMs };
     // Best effort and in order, like a refused decision's record. No notAfter: it reserves and starts nothing.
     clockRecords = clockRecords
@@ -678,7 +706,9 @@ export function createGate(opts: GateOptions): Gate {
    * as its keyed hash (`known: false`), or none for a message refused before
    * it parsed; and once the arguments parsed, their hash, the declared facts
    * and, under `raw`, a copy. Committed, durable, before the refusal is sent;
-   * a store that refuses it changes nothing about the answer.
+   * a store that refuses it changes nothing about the answer. Without
+   * evidence (D-19-04), no record: analytics get the refusal as its record
+   * would have given it (19-11).
    */
   const recordDenied = async (input: {
     readonly principal: Principal;
@@ -691,6 +721,17 @@ export function createGate(opts: GateOptions): Gate {
   }): Promise<void> => {
     const ring = contentKey();
     const { call } = input;
+    if (!records) {
+      engine.analyticsView.note({
+        phase: 'denied',
+        outcome: 'deny',
+        tool: input.tool === null ? null : toolRefOf(ring, input.tool, input.known).tool,
+        role: input.role ?? null,
+        ts: call?.now ?? now(),
+        rulesFired: input.rulesFired,
+      });
+      return;
+    }
     const record = buildCallerEvidence({
       ts: call?.now ?? now(),
       phase: 'denied',
@@ -712,7 +753,8 @@ export function createGate(opts: GateOptions): Gate {
 
   /**
    * Send an allowed call to the backend with its frozen handler context; a throw becomes the tool's failure.
-   * Analytics count the call from its `completed` record (19-11), whatever the tool answered.
+   * Analytics count the call from its `completed` record (19-11), whatever the tool answered (without
+   * evidence, from the pipeline's dispatch below).
    */
   const toBackend = async (call: StagedCall, ctx: GateHandlerContext): Promise<CallToolResult> => {
     try {
@@ -758,6 +800,8 @@ export function createGate(opts: GateOptions): Gate {
     riskEngine: opts.riskEngine,
     plans: opts.plans ?? planStore,
     queue,
+    // D-19-04: without evidence, a call with nothing to reserve goes straight to dispatch.
+    recordsEvidence: records,
     // Reservations (18-09), holds and the check-back (18-10) are on by default; a test may replace any hook.
     // Stage 8 always has one: an admitHold given as undefined keeps the gate's own.
     hooks: withAdmissionWatch({ ...quotas.hooks, ...holdHooks, ...opts.hooks }, opts.hooks?.admitHold ?? admitHold),
@@ -767,7 +811,7 @@ export function createGate(opts: GateOptions): Gate {
       // deduplicate a retried run. A call without MCPack's operation ID has
       // none, so nothing the agent sends can carry one (RA-11).
       const named = call.operationId !== call.decisionId;
-      return toBackend(
+      const answer = toBackend(
         call,
         Object.freeze({
           toolName: call.tool,
@@ -777,6 +821,16 @@ export function createGate(opts: GateOptions): Gate {
           ...(named ? { idempotencyKey: idempotencyKeyOf(contentKey(), call.principal, call.operationId) } : {}),
         }),
       );
+      if (records) return answer;
+      // Without evidence (D-19-04): the call counts once the tool has answered, as its `completed` record
+      // (outcome allow, at the gate time it settled) would have, whatever the tool answered (19-11). toBackend
+      // answers every backend failure as the tool's own, so the answer always comes.
+      return answer.then((result) => {
+        engine.analyticsView.note({
+          phase: 'completed', outcome: 'allow', tool: toolRefOf(contentKey(), call.tool).tool, role: call.role ?? null, ts: now(), rulesFired: [],
+        });
+        return result;
+      });
     },
   });
 
