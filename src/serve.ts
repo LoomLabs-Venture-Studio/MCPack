@@ -28,7 +28,7 @@ import {
   validateStaticConfig,
 } from './identity/static.js';
 import { describeValue, snapshotRoleConfig } from './roles.js';
-import type { StateStore } from './state/store.js';
+import type { CommitResult, StateStore } from './state/store.js';
 import { assertStoreAllowed } from './state/test-only.js';
 import { principalFromAuthInfo } from './transport/auth-info.js';
 import { createHttpEdge, createHttpServer } from './transport/http-edge.js';
@@ -1417,6 +1417,55 @@ export function clockResetLine(highWater: number, wall: number, expired: number)
   );
 }
 
+/** The IDs a warning lists, at most this many of each kind; the rest are counted. */
+const LISTED_IDS = 20;
+
+/**
+ * The warning after a reset (19-14; CTO decision 2) **[DOCUMENTED]**: the
+ * open plans and pending holds created during the jump (after `wall`, the
+ * reset's time) keep their later expiry, by up to `stepMs`. Counts and IDs
+ * only (at most 20 of each kind listed), never what a plan or hold contains.
+ * Undefined when there are none.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function clockJumpWarning(wall: number, stepMs: number, open: { readonly plans: readonly string[]; readonly holds: readonly string[] }): string | undefined {
+  const { plans, holds } = open;
+  if (plans.length === 0 && holds.length === 0) return undefined;
+  const count = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+  const ids = (list: readonly string[]): string =>
+    list.length <= LISTED_IDS ? list.join(', ') : `${list.slice(0, LISTED_IDS).join(', ')} and ${list.length - LISTED_IDS} more`;
+  const what = [plans.length > 0 ? count(plans.length, 'plan', 'plans') : '', holds.length > 0 ? count(holds.length, 'hold', 'holds') : ''].filter(Boolean).join(' and ');
+  const lists = [plans.length > 0 ? `plans ${ids(plans)}` : '', holds.length > 0 ? `holds ${ids(holds)}` : ''].filter(Boolean).join('; ');
+  const next = [
+    holds.length > 0 ? `An approver can deny a hold that shouldn't stay open (mcpack-approve deny <hold>).` : '',
+    plans.length > 0 ? 'Approved plans stay usable until they expire.' : '',
+  ].filter(Boolean);
+  return (
+    `MCPack: warning: ${what} still open ${plans.length + holds.length === 1 ? 'was' : 'were'} created during the clock jump ` +
+    `(after ${new Date(wall).toISOString()}), so ${plans.length + holds.length === 1 ? 'it expires' : 'they expire'} later than ` +
+    `${plans.length + holds.length === 1 ? 'its' : 'their'} lifetime allowed, by up to ${stepMs} ms: ${lists}. ${next.join(' ')}`
+  );
+}
+
+/**
+ * The startup refusal when a clock reset couldn't be completed (19-14; CTO
+ * decision 4) **[DOCUMENTED]**: what asked for it, what failed, and the next
+ * step. `failed` is the middle of the sentence: what couldn't be done and why.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function clockResetRefusal(dir: string, failed: string): string {
+  const word = /^[A-Za-z0-9_/.,:@%+=-]+$/.test(dir) ? dir : `'${dir.replace(/'/g, `'\\''`)}'`;
+  return (
+    `MCPack: the clock reset requested with mcpack journal clock-reset ${failed}, so the gate won't start. ` +
+    `Check the journal with mcpack journal verify ${word}, then start again.`
+  );
+}
+
+/** An error's text for a refusal: MCPack's without its prefix and final period. */
+const failureText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/^MCPack: /, '').replace(/\.$/, '');
+
 /**
  * Process an operator's clock reset request (19-14; FU-07; board Q8 (a);
  * 19-FORMAT-DRAFT §9), once the journal is open and before anything is
@@ -1452,22 +1501,39 @@ export async function applyClockReset(assembled: Assembled, journal: JournalSetu
   const mark = clock.now();
   const to = systemNow();
   const guard = { key: CLOCK_RESET_KEY, version: found.version };
-  const expired = await assembled.gate.expireAtMark({ mark, to, guard });
+  const dir = journal.config.dir;
+  let expired: number;
+  try {
+    expired = await assembled.gate.expireAtMark({ mark, to, guard });
+  } catch (error: unknown) {
+    throw new Error(clockResetRefusal(dir, `couldn't be completed (the journal failed while plans and holds were expired at the old time: ${failureText(error)})`), {
+      cause: error,
+    });
+  }
   const wall = Math.max(to, systemNow());
   const record = buildClockEvidence({
     clock: { event: 'reset', wall, highWater: mark, stepMs: Math.max(0, mark - wall), expiredAtReset: expired },
     policyHash: assembled.policyHash ?? policyHash(null),
   });
   const processed: ClockResetRequest = { ...found.value, processed: { at: wall, decisionId: record.decisionId } };
-  const committed = await store.commit(withRecords({ expect: { [CLOCK_RESET_KEY]: found.version }, put: { [CLOCK_RESET_KEY]: processed } }, { evidence: [record] }));
+  let committed: CommitResult;
+  try {
+    committed = await store.commit(withRecords({ expect: { [CLOCK_RESET_KEY]: found.version }, put: { [CLOCK_RESET_KEY]: processed } }, { evidence: [record] }));
+  } catch (error: unknown) {
+    throw new Error(clockResetRefusal(dir, `couldn't be recorded (the journal failed: ${failureText(error)})`), { cause: error });
+  }
   if (committed.ok) {
-    (EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line)))(clockResetLine(mark, wall, expired));
+    const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line));
+    log(clockResetLine(mark, wall, expired));
+    // CTO decision 2: what was created during the jump keeps its later expiry; the operator gets the list.
+    const warning = clockJumpWarning(wall, Math.max(0, mark - wall), await assembled.gate.openCreatedAfter(wall));
+    if (warning !== undefined) log(warning);
     return;
   }
   // Another copy processed it first (its reset applied as this copy caught up), or the batch is still queued
   // (a durable-wait timeout: the reset applies when it lands).
   if (committed.conflict.startsWith('version:') || committed.conflict === 'durable_timeout') return;
-  throw new Error(`MCPack: the clock reset couldn't be recorded (the journal refused it: ${committed.conflict}); the gate won't start.`);
+  throw new Error(clockResetRefusal(dir, `couldn't be recorded (the journal refused it: ${committed.conflict})`));
 }
 
 // ─── Evidence: the sink, the drain and D9's buffer (19-09) ─────────────────────

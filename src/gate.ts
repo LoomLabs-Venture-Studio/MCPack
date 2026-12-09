@@ -360,6 +360,15 @@ export interface Gate {
    * it expired.
    */
   expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: { readonly key: string; readonly version: number } }): Promise<number>;
+  /**
+   * Internal (19-14; CTO decision 2): the open plans (approved or pending)
+   * and pending holds created after `at` and still unexpired then. After a
+   * clock reset to `at`, these were created during the jump: their expiry is
+   * later than `at` plus their own lifetime (`expiresAt − createdAt`), which a
+   * reset leaves as it was. Read-only; plan IDs and hold IDs only (`(unreadable)`
+   * for a hold whose sealed ID doesn't open), never their contents.
+   */
+  openCreatedAfter(at: number): Promise<{ readonly plans: readonly string[]; readonly holds: readonly string[] }>;
   /** Internal (19-07): this gate's tool-call decisions, for `metrics().decisions` (§8). */
   decisionMetrics(): DecisionMetrics;
   /** Internal (19-07): what the gate counts for `metrics().records` (§8): shortened facts and `record_too_large` refusals. */
@@ -1137,6 +1146,26 @@ export function createGate(opts: GateOptions): Gate {
       sweepCounts.sweeps += 1;
       countSweep(report);
       return report.expired + (await expirePlansAtReset(guarded, { mark, to }));
+    },
+    async openCreatedAfter(at) {
+      const after = (record: { readonly createdAt?: unknown; readonly expiresAt?: unknown }): boolean =>
+        typeof record.createdAt === 'number' && record.createdAt > at && typeof record.expiresAt === 'number' && record.expiresAt > at;
+      const plans: string[] = [];
+      for await (const [, entry] of store.scan('plan/')) {
+        const plan = entry.value as { readonly id?: unknown; readonly status?: unknown; readonly createdAt?: unknown; readonly expiresAt?: unknown };
+        if (plan.status !== 'closed' && after(plan) && typeof plan.id === 'string') plans.push(plan.id);
+      }
+      const holds: string[] = [];
+      for await (const [key, entry] of store.scan('hold/')) {
+        const hold = entry.value as Parameters<typeof holdStore.holdIdOf>[1] & { readonly status?: unknown; readonly createdAt?: unknown; readonly expiresAt?: unknown };
+        if (hold.status !== 'pending' || !after(hold)) continue;
+        try {
+          holds.push(holdStore.holdIdOf(key, hold));
+        } catch {
+          holds.push('(unreadable)');
+        }
+      }
+      return { plans, holds };
     },
     decisionMetrics: () => Object.freeze({ ...decisionCounts }),
     recordMetrics: () => Object.freeze({ ...recordCounts }),
