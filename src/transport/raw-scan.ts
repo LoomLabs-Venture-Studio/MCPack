@@ -17,7 +17,7 @@
  *
  * @since v2.0 (Phase 18)
  */
-export type RawScanReason = 'duplicate_key' | 'forbidden_key' | 'too_deep';
+export type RawScanReason = 'duplicate_key' | 'forbidden_key' | 'too_deep' | 'lone_surrogate';
 
 /**
  * Outcome of {@link scanRawJson}.
@@ -53,6 +53,7 @@ const CLOSE_OBJECT = 0x7d;
 const OPEN_ARRAY = 0x5b;
 const CLOSE_ARRAY = 0x5d;
 const COMMA = 0x2c;
+const LOWER_U = 0x75;
 
 /** Lenient decoder for key bytes: invalid UTF-8 is refused later by the strict parse. */
 const keyDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
@@ -87,7 +88,10 @@ function isForbiddenAscii(bytes: Uint8Array, start: number, end: number): boolea
  *
  * - a duplicate key in any object (compared after unescaping);
  * - a key named `__proto__`, `constructor` or `prototype` at any depth;
- * - nesting of objects and arrays deeper than `maxDepth` (default 64).
+ * - nesting of objects and arrays deeper than `maxDepth` (default 64);
+ * - a lone (unpaired) UTF-16 surrogate escape in any string, keys included: a high
+ *   one not followed at once by an escaped low one, or a low one alone. Canonical JSON
+ *   (RFC 8785 §3.2.2.2) refuses one, so evidence of the request couldn't be written.
  *
  * Bytes that aren't well-formed JSON are not this scan's concern: it returns
  * `{ ok: true }` for them as soon as it notices, and the strict UTF-8 and JSON parse
@@ -123,6 +127,18 @@ export function scanRawJson(bytes: Uint8Array, opts?: RawScanOptions): RawScanRe
         const b = bytes[j]!;
         if (b === BACKSLASH) {
           escaped = true;
+          const unit = bytes[j + 1] === LOWER_U ? hexUnit(bytes, j + 2) : -1;
+          if (unit >= 0xd800 && unit <= 0xdfff && j + 6 < length) {
+            // A high surrogate must be followed at once by an escaped low one (a pair); anything else is lone.
+            const escapeFollows = unit <= 0xdbff && bytes[j + 6] === BACKSLASH && bytes[j + 7] === LOWER_U;
+            const low = escapeFollows ? hexUnit(bytes, j + 8) : -1;
+            if (low >= 0xdc00 && low <= 0xdfff) {
+              j += 12;
+              continue;
+            }
+            // Unless a bad escape follows: the parser refuses that, as it does an unterminated string.
+            if (!escapeFollows || low >= 0) return { ok: false, reason: 'lone_surrogate' };
+          }
           j += 2;
         } else {
           if (b >= 0x80) ascii = false;
@@ -185,6 +201,19 @@ export function scanRawJson(bytes: Uint8Array, opts?: RawScanOptions): RawScanRe
     i += 1;
   }
   return { ok: true };
+}
+
+/** The code unit of the four hex digits at `bytes[at, at + 4)`, or -1 if they aren't four hex digits. */
+function hexUnit(bytes: Uint8Array, at: number): number {
+  let unit = 0;
+  for (let k = at; k < at + 4; k += 1) {
+    const b = bytes[k];
+    const digit =
+      b === undefined ? -1 : b >= 0x30 && b <= 0x39 ? b - 0x30 : b >= 0x61 && b <= 0x66 ? b - 0x57 : b >= 0x41 && b <= 0x46 ? b - 0x37 : -1;
+    if (digit < 0) return -1;
+    unit = unit * 16 + digit;
+  }
+  return unit;
 }
 
 /** A key's text after JSON unescaping, or `undefined` if an escape is malformed. */
