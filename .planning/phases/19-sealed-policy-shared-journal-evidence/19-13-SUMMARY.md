@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 13
-status: complete, for CTO review (two files outside files_modified left uncommitted; see "For the CTO")
+status: complete, CTO-reviewed 2026-12-09 (see "CTO review")
 requirements: [R-30]
 ---
 # 19-13 Summary: checkpoints
@@ -22,9 +22,14 @@ R-30; ADR-001 §4.4 ("Checkpoints anchor both chains"), §4.5 ("Checking against
 | `4c2c31f` merge | `feat/19-sealed-journal` at 6a2d966 (19-11's analytics view), a normal merge commit (CTO note); no conflicts |
 | `225061e` feat(19-13) | the clean shutdown's checkpoint tries once more after a conflict (found while covering the served conflict path) |
 | `08e8438` test(19-13) | a conflict while serving, compared with the journal file and adopted |
-| (this) docs(19-13) | this summary |
+| `99da6b7` docs(19-13) | this summary, first version |
+| After the CTO review: | |
+| `49decdf` feat(19-13) | the "behind the checkpoint store" refusal names the paths that work (decision 1) |
+| `b5f86c3` docs(19-13) | `docs/evidence.md`: the reworded refusal and accepting the loss |
+| `a844809` feat(19-13) | `EvidenceConfig.enableCheckpointsAtSeq` and `--checkpoints` in `docs/journal.md`, outside `files_modified`, approved (decision 2) |
+| (this) docs(19-13) | this summary, with the CTO review |
 
-**Left uncommitted, outside `files_modified`** (see "For the CTO"): `src/types.ts` (one optional field) and `docs/journal.md` (two table rows). The committed tree builds, typechecks and passes every test without them.
+Every file this plan changed is committed; nothing from the scratch A/B directory is (it was deleted after the review).
 
 ## What was built
 
@@ -108,7 +113,7 @@ R-30; ADR-001 §4.4 ("Checkpoints anchor both chains"), §4.5 ("Checking against
 
 ## Gates
 
-Node 22.23.3; no judged-run marker. The whole chain ran as one script, every command joined with `&&`, and exited 0. It ran on the final tree (`08e8438`) with the two uncommitted files applied; the earlier run on `4c2c31f` also exited 0.
+**Before the review** (the run after the review is in "CTO review"). Node 22.23.3; no judged-run marker. The whole chain ran as one script, every command joined with `&&`, and exited 0. It ran on `08e8438` with the two files then uncommitted (now `a844809`) applied; the earlier run on `4c2c31f` also exited 0.
 
 | Gate | Result |
 |---|---|
@@ -116,7 +121,7 @@ Node 22.23.3; no judged-run marker. The whole chain ran as one script, every com
 | `test/checkpoints.test.ts` | 32 passed |
 | `npm run test:coverage` | 86 files, **3,835 tests**, **99.86% statements (12,097 / 12,113)**. The 16 uncovered statements all predate this plan (checked with `git blame` against 02df001); three are in files it touched (`serve.ts`'s store-close catch, two in `file-store.ts`). `checkpoint.ts`, `drain.ts` and `file-sink.ts` are at 100%; `tool.ts`'s one unreachable guard is marked `v8 ignore` with its reason |
 | oidc `test:coverage` | 5 files, 416 passed, 100% (581 / 581), unchanged |
-| `npm run check:invisible` | 502 files clean; a code-point scan of every touched file finds no raw invisible character (one raw BOM in a test string was caught before committing and written as `﻿`) |
+| `npm run check:invisible` | 502 files clean; a code-point scan of every touched file finds no raw invisible character (one raw BOM in a test string was caught before committing and written as `\ufeff`) |
 | `npm run typecheck:test`, `cmp README.md docs/docs.md` | pass, equal |
 | `npm run test:multi` | 2 files, 6 passed, 1 skipped (the 32 MiB ext4 volume, absent locally) |
 | `npx tsx test/harness/ph2-timing.ts` | **PASS** (1,000 calls per class, 3 repeats) |
@@ -124,7 +129,7 @@ Node 22.23.3; no judged-run marker. The whole chain ran as one script, every com
 | `npx tsx test/harness/rc18-self-check.ts` | 90 passed, 0 failed |
 | Privacy grep (tracked files, new files, commit messages); absolute local paths | no hits |
 
-Also on the committed tree **without** the uncommitted two files: typecheck, test typecheck, and `test/checkpoints.test.ts` with `test/cli-mcpack.test.ts` (151 tests at that point) pass.
+Also on the committed tree **without** those two files: typecheck, test typecheck, and `test/checkpoints.test.ts` with `test/cli-mcpack.test.ts` (151 tests at that point) pass.
 
 ## Per-call cost (A/B against the base)
 
@@ -152,7 +157,7 @@ Also on the committed tree **without** the uncommitted two files: typecheck, tes
 
 1. **A "declared" store** is one the operator configured (`config.evidence.sink.checkpoints`). Only a declared store that is empty for a non-empty journal needs the one-time confirmation (ADR-001 §4.8 check 4; the plan's "a declared store"). The default file sink's local store is implicit and no alarm: when empty, it starts anchoring the journal as it is. Every checkpoint-capable sink, the default included, is still read and compared at every start (the plan's must-have).
 2. **The confirmation is `config.evidence.enableCheckpointsAtSeq: <the journal's last seq>`**, a new key (§6.1, board-visible). Bound to the last seq the refusal prints, it confirms only the journal as it was shown (like `--discard-digest`). A value left in the configuration confirms nothing later, so a store reset later is refused again; that is the plan's "one-time". The state record `mcpack/checkpoints-enabled` records the confirmation. It is written before the extend step, so a start that fails after it moves the last seq, and the next refusal prints the new one (documented).
-3. **Where the option is read.** `src/evidence/sink.ts` (`readEvidenceConfig`) isn't in `files_modified`, and 19-09's tests pin its unknown-key message. So `serve.ts` takes the key out through the checkpoint module before `readEvidenceConfig` reads §6.1's keys. Consequence: `readEvidenceConfig`'s unknown-key message doesn't list `enableCheckpointsAtSeq`. Alternative, if the CTO prefers: add it to `EVIDENCE_KEYS` and update the pinned test. The public type needs `src/types.ts` (uncommitted, below).
+3. **Where the option is read.** `src/evidence/sink.ts` (`readEvidenceConfig`) isn't in `files_modified`, and 19-09's tests pin its unknown-key message. So `serve.ts` takes the key out through the checkpoint module before `readEvidenceConfig` reads §6.1's keys. Consequence: `readEvidenceConfig`'s unknown-key message doesn't list `enableCheckpointsAtSeq`. **CTO: reading it in `serve.ts` is fine.** The public type is in `src/types.ts` (`a844809`, approved).
 4. **The startup order.**
    - The store is read **before** the file store takes its write lock, so a slow store never holds the lock other copies need (up to 10 s).
    - The compare runs **inside** `open`, after recovery and before the startup batch, so a refused journal gets no `writer` record (ADR-001 §4.5: "the file is left untouched"; a torn-tail repair, which is recovery's, still happens first).
@@ -163,7 +168,13 @@ Also on the committed tree **without** the uncommitted two files: typecheck, tes
 8. **§8's checkpoint fields are this copy's**, as `lastAckAt` is. `checkpoints` counts the checkpoints it appended (startup's included). `checkpointFailures` counts appends that failed, timed out or met a conflict. `lastCheckpointSeq` is the seq of the last one it appended, null until it appends one (and with a sink without checkpoints).
 9. **Conflicts.** Startup accepts 3, each followed by a full comparison, then refuses. While serving, a conflict whose new latest matches is adopted; one that doesn't (or a store that lost its history) stops this copy's appends and is logged once. A running gate can't refuse, so the next start does. At a clean shutdown the checkpointer makes a second attempt, so a conflict it adopts doesn't lose the shutdown checkpoint (`225061e`).
 10. **New messages** beyond §11.1's two (kept word for word): the read failed; not a checkpoint; another deployment's; evidence behind; rewritten (journal or evidence record); another setting; before the journal's first record; the empty declared store; a confirmation for another seq; a store that keeps changing or went back; an append that wasn't acknowledged; diverged while serving. [DOCUMENTED], in `docs/evidence.md`.
-11. **`accept-truncation` and the "behind" refusal** (19-10's carry, deviation 10). §11.1's signed text ends "…or accept the gap with mcpack journal accept-truncation". The journal isn't damaged in that case, so there is nothing to cut, and the offline tool can't read a remote store's checkpoint to name the gap. **Decided for this plan: `accept-truncation` is unchanged.** The text is kept as signed. `docs/evidence.md` says plainly that the command can't accept this gap in this version, and gives the path that works: an empty store (for the file sink, move `evidence/checkpoints.jsonl` aside and keep it), plus the confirmation for a configured store. **For the board** (CTO decision 1 below): (a) reword §11.1's second option to that path, or (b) add `accept-truncation --checkpoints <file>`, which writes a `gap` naming `discarded: { fromSeq: end + 1, throughSeq: L.seq }`, with a digest that binds L. The gate would then accept a latest that an accepted gap covers, and extend once the journal passes L. (b) is about a day's work and new public surface, and a forged accepted gap would silence the alarm for its stretch (it would show in evidence). I recommend (a) for 2.0.
+11. **`accept-truncation` and the "behind" refusal** (19-10's carry, deviation 10). §11.1's signed text ended "…or accept the gap with mcpack journal accept-truncation". The journal isn't damaged in that case, so there is nothing to cut, and the offline tool can't read a remote store's checkpoint to name the gap. `accept-truncation` is unchanged. I offered two options: (a) reword the second option to the path that works, or (b) add `accept-truncation --checkpoints <file>` writing a `gap` that names the lost stretch, with the gate accepting a latest that gap covers. **CTO decision 1: (a).** The refusal keeps its facts (the journal's last seq, the store's latest checkpoint seq, the cause) and now reads:
+
+    ```
+    MCPack: the journal ends at seq 1200, but the checkpoint store's latest checkpoint is seq 1342: an acknowledged tail was lost or an older journal was restored. Restore a backup taken after seq 1342. If the loss is accepted instead, start the store's history again: give the deployment an empty checkpoint store (for the default file sink, move evidence/checkpoints.jsonl in the journal directory aside) and, for a store you configured, confirm once with config.evidence.enableCheckpointsAtSeq. See docs/evidence.md.
+    ```
+
+    A **[DOCUMENTED] wording change to §11.1, for the board's 19-18 review** (`49decdf`). `docs/evidence.md` and T-C4 (a)'s pinned text follow it.
 12. **The local store across processes.** The file sink serializes calls within a process, but its check-then-append isn't atomic across processes. Two copies appending to one `checkpoints.jsonl` at once can fork it, and `verify --checkpoints` then reports the line that doesn't extend the one before. This is documented in the module comment and carried to 19-12 (the drain becomes a single duty).
 13. **`checkpoints.jsonl` grows** by about 600 bytes per append, at most one per interval: up to about 10 MB a day under continuous load at 5 s. The gate's own cost doesn't grow (only the tail is read), and `verify` streams the file and keeps only checkpoints that overlap the journal. There is no rotation yet (carry).
 14. **Compaction cases** are 19-15's (T-C4 (d), T-C6, the kept file). For now, a latest checkpoint before the journal's first record refuses startup (`checkpointBeforeJournal`), failing closed; `verify` counts such checkpoints as not compared.
@@ -183,24 +194,37 @@ Numbering continues after 62, the highest so far (19-09's 53–62; 19-11's 53–
 - **68. 19-FORMAT-DRAFT §6.3 `checkpoints.jsonl`** [DOCUMENTED]: canonical lines in append order, each extending the one before; blank lines skipped; a last line without `\n` ignored, then cut.
 - **69. 19-FORMAT-DRAFT §9 `journal verify --checkpoints`:** the text lines and the additive `--json` key `checkpoints` (`file`, `count`, `seq`, `notCompared`, `tornLine`, `divergence`) [PUBLIC, STABLE]; exit 3 on a divergence or an invalid file, 4 when it is missing.
 - **70. 19-FORMAT-DRAFT §8:** `checkpoints`, `checkpointFailures` and `lastCheckpointSeq` are this copy's (as `lastAckAt`).
-- **71. 19-FORMAT-DRAFT §11.1:** the checkpoint messages of deviation 10. The "behind" text's second option, `accept-truncation`, can't act in this version (deviation 11, for the board).
+- **71. 19-FORMAT-DRAFT §11.1:** the checkpoint messages of deviation 10, and the "behind the checkpoint store" text reworded (CTO decision 1, a [DOCUMENTED] wording change for the board's 19-18 review). The facts are kept; the second option, `mcpack journal accept-truncation` (which can't act on a journal that isn't damaged), becomes an empty checkpoint store plus, for a configured store, the one-time `enableCheckpointsAtSeq` confirmation (deviation 11).
 
 ## Public API changes
 
-- **New config key** `config.evidence.enableCheckpointsAtSeq?: number`: accepted at run time; its type is in the uncommitted `src/types.ts` change.
+- **New config key** `config.evidence.enableCheckpointsAtSeq?: number`, with its public type in `EvidenceConfig` (`a844809`). **A board-visible addition:** a new optional public config key, allowed under §6's stability rule (new optional fields in a minor release); the CTO puts it on the board's 19-18 list (decision 3).
 - **New CLI flag** `mcpack journal verify --checkpoints <file>`, with the additive `--json` key `checkpoints`.
 - **Behaviour.** With a journal, every start reads the sink's checkpoint store and compares it with the journal, and the default file sink now writes `<journal.dir>/evidence/checkpoints.jsonl`. `metrics().evidence`'s checkpoint fields are live. New startup refusals (deviation 10).
 - **No new exports** from `src/index.ts`. Internal only: `src/evidence/checkpoint.ts` (all of it), `StartupCheck`, `ENABLE_CHECKPOINTS_NEEDS_STORE`, `EvidenceIo.checkpointTimer`, `JOURNAL_VERIFY_CHECKPOINTS_JSON_KEYS`.
 
-## For the CTO
+## CTO review (2026-12-09)
 
-1. **`accept-truncation` and the "behind" refusal:** (a) reword §11.1's second option, recommended, or (b) build `accept-truncation --checkpoints` (deviation 11). Board-visible either way.
-2. **Two files outside `files_modified`, left uncommitted** in the worktree (`git diff src/types.ts docs/journal.md`):
-   - `src/types.ts`: `EvidenceConfig.enableCheckpointsAtSeq?: number` with its doc comment. The plan asks for "an explicit `evidence` option"; without the field, TypeScript users need a cast (the tests use one), though it works at run time.
-   - `docs/journal.md`: the command table's `journal verify` row gains `[--checkpoints <file>]`, and exit code 3's row names a checkpoint divergence. It is the operator command reference.
-   On approval I commit them as one commit. The gates below ran with them applied; without them the tree builds and passes too (checked: typecheck, test typecheck, `test/checkpoints.test.ts` and `test/cli-mcpack.test.ts`, 151 tests).
-3. **The new config key and its semantics** (deviations 1–3), for the board's list.
-4. **The per-call cost** below.
+**Decisions:**
+1. **Reword the "behind the checkpoint store" refusal** (§11's rule: the words may improve, no fact may be dropped). Done in `49decdf` and `b5f86c3`. The journal's last seq, the store's latest checkpoint seq and the cause are kept, and the unusable `accept-truncation` advice became the paths that work: restore a backup taken after the checkpoint's seq; or, if the loss is accepted, an empty checkpoint store (for the default file sink, `evidence/checkpoints.jsonl` moved aside) and, for a configured store, the `enableCheckpointsAtSeq` confirmation. `docs/evidence.md` ("Recovering from a refusal" and the messages table) and T-C4 (a)'s pinned text follow. Recorded as a [DOCUMENTED] wording change for the board's 19-18 review (deviation 11, item 71).
+2. **Approved: the two files outside `files_modified`**, committed as one commit (`a844809`): `src/types.ts` (the public `EvidenceConfig.enableCheckpointsAtSeq?: number`) and `docs/journal.md` (`journal verify`'s `--checkpoints` row and exit code 3's checkpoint divergence). Reading the key in `serve.ts` is fine (deviation 3).
+3. **`config.evidence.enableCheckpointsAtSeq` is a board-visible addition:** a new optional public config key, allowed under §6's stability rule. The CTO puts it on the board's 19-18 list.
+4. **Carry items accepted:** the multi-process safety of `checkpoints.jsonl` to 19-12, its rotation to later, and compaction and switch ordering to 19-15.
+
+**Follow-ups:**
+- The scratch A/B directory (the script, its logs and the base tree) was deleted; nothing from it is tracked, and the summary names no local path.
+- **A raw BOM in this summary's first version (`99da6b7`).** My note about escaping a BOM in a test string was written with a raw U+FEFF, because the script that wrote the summary turned the escape into the character. The pre-commit `check:invisible` didn't see it: it scans tracked files, and the summary was untracked when the check ran. It surfaced after the CTO-review commits, through a check whose exit code I had piped away; the next run, its exit code checked directly, is clean. It is fixed forward in this commit (the character is now written as text). Nothing was pushed. I didn't rewrite history to drop it from `99da6b7`, because that means rebuilding the three commits after it; I'll do it if the CTO wants a clean history.
+- **The gates were re-run**, every command joined with `&&`, on the reviewed tree:
+
+  On `a844809` with this summary's edits (Node 22.23.3; run after the CTO's judged-run marker was removed, at 13:55Z): **exit 0**.
+  - the plan's verify command, whole: exit 0 (`test/checkpoints.test.ts` 32 passed);
+  - `npm run test:coverage`: 86 files, **3,835 tests**, **99.86% statements (12,097 / 12,113)**, the same 16 pre-existing uncovered statements;
+  - oidc `test:coverage`: 5 files, 416 passed, 100% (581 / 581);
+  - `npm run check:invisible`: 503 files clean; `npm run typecheck:test`; `cmp README.md docs/docs.md`: equal;
+  - `npm run test:multi`: 2 files, 6 passed, 1 skipped (the ext4 volume, absent locally);
+  - `ph2-timing`: **PASS**; `latency-v2 --gated --quick`: exit 0, not judged (Gp′ − B1′ N=1 0.383 ms, N=32 22.0 ms; G0′ − B1′ N=1 0.194 ms, N=32 1.79 ms);
+  - `rc18-self-check`: 90 passed, 0 failed;
+  - privacy grep (tracked files and every commit message since 02df001) and absolute local paths: no hits.
 
 ## Carry items
 
@@ -213,7 +237,6 @@ Numbering continues after 62, the highest so far (19-09's 53–62; 19-11's 53–
 - **19-16 (latency):** the per-call numbers below. The quick harness has no journal, so checkpoints are outside it; the scratch method is described.
 - **19-18:**
   - CHANGELOG upgrade notes: checkpoints at startup, `checkpoints.jsonl`, `enableCheckpointsAtSeq`, the new refusals, `verify --checkpoints`;
-  - `docs/journal.md`, if not approved now;
   - the change-log renumbering;
   - rotation or retention for `checkpoints.jsonl` (deviation 13).
-- **The board:** decision 1 above, and the new key.
+- **The board (19-18 list):** the reworded "behind" refusal (CTO decision 1) and the new key `enableCheckpointsAtSeq` (decision 3).
