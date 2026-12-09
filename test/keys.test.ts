@@ -310,6 +310,14 @@ describe('EVD-3: the principal key (board Q6b; 19-FORMAT-DRAFT §4, §11.1)', ()
   it('EVD-3: keys without a principal key are refused at startup, as config fields, a Phase 18 key file, a provider, and through the public entry', async () => {
     expect(KEY_PURPOSES).toEqual(['request', 'requestState', 'content', 'webhook', 'principal']);
     expect(() => configKeyProvider(withoutPrincipal())).toThrow(REFUSAL);
+    // The shape refusals name all five purposes.
+    expect(() => configKeyProvider(null as never)).toThrow(
+      'MCPack: config.keys must be an object with request, requestState, content, webhook and principal keys.',
+    );
+    await expect(loadDeploymentKeys(fileKeyProvider({ path: keyFile('[]') }))).rejects.toThrow(/failed to load/);
+    await expect(fileKeyProvider({ path: keyFile('[]') }).load('request', new AbortController().signal)).rejects.toThrow(
+      'MCPack: the key file must hold a JSON object with request, requestState, content, webhook and principal.',
+    );
     // A Phase 18 key file names four purposes: refused with the same text, not the provider's generic one.
     const phase18 = JSON.parse(fileJson()) as Record<string, unknown>;
     delete phase18.principal;

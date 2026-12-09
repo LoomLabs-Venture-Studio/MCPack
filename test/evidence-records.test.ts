@@ -446,6 +446,24 @@ describe('EVD-4: every refusal writes exactly one denied record before it is ans
     checkShape(await f.all(), f);
   });
 
+  it('EVD-4: every declare_intent refusal is recorded, during the clock alarm too (board Q2 (a) over R1-B-15\'s recording limit)', async () => {
+    const f = fixture();
+    const N = 5;
+    for (let i = 0; i < N; i++) expect(textOf(await f.call(ALICE, 'declare_intent', { goal: 'g', tools: [] }))).toMatch(/^Plan denied/);
+    f.advance(-60_000);
+    f.gate.now();
+    for (let i = 0; i < N; i++) {
+      expect(textOf(await f.call(ALICE, 'declare_intent', { goal: 'refunds', tools: ['issue_refund'] }))).toMatch(/^CLOCK_UNAVAILABLE/);
+    }
+    const plans = (await f.callers()).filter((e) => e.phase === 'plan');
+    expect(plans.map((e) => e.rulesFired[0])).toEqual([...Array(N).fill('plan.invalid_request'), ...Array(N).fill('clock.unavailable')]);
+    for (const e of plans) {
+      expect(e).toMatchObject({ outcome: 'deny', tool: 'declare_intent', role: 'agent', principalKey: principalDigest(f.principal, ALICE) });
+    }
+    // During the alarm nothing is read: the request isn't hashed.
+    expect(plans.slice(N).every((e) => e.argHash === null)).toBe(true);
+  });
+
   it('EVD-4: a refusal is answered only once its denied record is committed; a store that refuses the record changes nothing about the answer', async () => {
     let pause: { arrived: () => void; go: Promise<void> } | undefined;
     let fail = false;
