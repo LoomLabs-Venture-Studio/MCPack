@@ -258,10 +258,22 @@ function parseObject(schema: StrictSchema, value: Record<string, unknown>, depth
 /** A lone UTF-16 surrogate: with the `u` flag, a valid pair is one code point and doesn't match. */
 const LONE_SURROGATE = /\p{Cs}/u;
 
+/**
+ * Whether `value` holds a lone (unpaired) UTF-16 surrogate, which canonical JSON
+ * (RFC 8785 §3.2.2.2) refuses. A valid pair, such as an emoji, is not one.
+ * `canonicalise` and the identity layer's checks share it; the journal's
+ * `canonicalJson` keeps its own until the two canonicalisers merge (Phase 20).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function hasLoneSurrogate(value: string): boolean {
+  return LONE_SURROGATE.test(value);
+}
+
 /** A string's JSON text; a lone surrogate is refused, never escaped (RFC 8785 §3.2.2.2). */
 function canonicalString(value: string): string {
   // Fixed text: the message never carries the string, which may be a caller's.
-  if (LONE_SURROGATE.test(value)) {
+  if (hasLoneSurrogate(value)) {
     throw new TypeError('MCPack: canonicalise refuses a string with a lone (unpaired) UTF-16 surrogate.');
   }
   return JSON.stringify(value);
