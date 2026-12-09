@@ -33,6 +33,7 @@
     "test": "vitest run --reporter=verbose",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
+    "test:multi": "vitest run --config vitest.multi.config.ts",
     "harness": "npx tsx test/harness/stripe-harness.ts",
     "benchmark": "npx tsx test/harness/intent-benchmark.ts",
     "perf-bench": "npx tsx test/harness/perf-bench.ts",
