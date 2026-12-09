@@ -62,6 +62,13 @@ const result = verifyEvidenceChain(records, { setting: { alg: 'sha384', contentK
 
 It checks that `evidenceSeq` is contiguous, that each `evidencePrev` is the previous record's `hash`, and recomputes each `hash`. Deleting, reordering or editing a record shows. For a file that doesn't start at `evidenceSeq` 1, pass the record before it as `after: { evidenceSeq, hash }`.
 
+### Several copies
+
+With several copies of a deployment on one machine, one copy sends evidence at a time: the one holding the **drain duty**, a single duty of the deployment like the [approver listener](approvals.md#several-copies). Every copy still measures the buffer, so D9 decides the same in each.
+
+- **The file sink and `checkpoints.jsonl` take one writer.** The copy holding the drain duty writes them only while it also holds the duty's lock. A configured sink, and a checkpoint store with `location: 'remote'`, are written by whichever copy holds the duty, since a store's compare-and-append and a sink's skipping by `evidenceSeq` keep them right.
+- **A stopped copy holding the drain duty delays the local file sink until it is gone.** If that copy is stopped (`SIGSTOP`, a debugger, a frozen container) without exiting, another copy takes the duty over after 15 seconds, but the stopped copy still holds the duty's lock. Until it resumes or dies, no copy writes the file sink or `checkpoints.jsonl`. Evidence stays in the journal and the buffer grows meanwhile: calls go on until the buffer reaches its limit, and then [D9](#the-buffer-and-when-evidence-cant-be-written-d9) refuses them. When the stopped copy resumes, it gives the duty up within 5 seconds; when it dies, its lock frees at once.
+
 ## Writing a sink
 
 ```ts

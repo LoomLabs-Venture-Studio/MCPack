@@ -34,7 +34,7 @@ import { JournalWriter } from '../src/journal/writer.js';
 import type { WriterEntry } from '../src/journal/writer.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, drainingLine, journalSlotStore, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
+import { assemble, drainingLine, journalSlotStore, startAssembled, SUPERSEDED_EXIT_CODE, SUPERSEDED_READ } from '../src/serve.js';
 import type { Assembled, JournalIo, JournalSlot } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { HashSetting } from '../src/state/store.js';
@@ -1335,9 +1335,10 @@ describe('two served copies on one journal', () => {
       ok: false,
       reason: 'journal_unavailable',
     });
-    // Dead-letter reads pass through; a still higher generation starts no second drain.
-    expect((await a.handle.approvals.deadLetters(a.stdioPrincipal!)).items).toEqual([]);
-    expect(await a.handle.approvals.deadLetter(a.stdioPrincipal!, 'hold_x')).toBeUndefined();
+    // 19-12 (T-M10, reads form): reads carry authority, so a draining copy refuses them too (the API's 503).
+    // A still higher generation starts no second drain.
+    await expect(a.handle.approvals.deadLetters(a.stdioPrincipal!)).rejects.toThrow(SUPERSEDED_READ);
+    await expect(a.handle.approvals.deadLetter(a.stdioPrincipal!, 'hold_x')).rejects.toThrow(SUPERSEDED_READ);
     const newest = await d.start(3);
     await a.journal!.store()!.catchUp();
     expect(log.filter((line) => line.includes('stops taking new calls'))).toEqual([drainingLine(2, 1, 1)]);

@@ -643,6 +643,11 @@ export interface MCPackServer {
    * `identity.resources.approver`, verified by `identity.verifier`, or the
    * developer approver's token. Refused without either.
    *
+   * With a journal (Phase 19; D-19-22) the listener is a single duty across
+   * the deployment's copies: it resolves at once in every copy, and only one
+   * copy listens at a time (`active`); the others stand by and take over. One
+   * listener per copy.
+   *
    * @since v2.0 (Phase 18)
    */
   createApproverListener(opts?: ApproverListenerOptions): Promise<MCPackApproverListener>;
@@ -785,10 +790,12 @@ export interface MCPackHttpListener {
  * Options for `createApproverListener`.
  *
  * - `socketPath`: an absolute path for the Unix socket (default
- *   `<os tmpdir>/mcpack-<uid>/approver.sock`). Its directory is created with
- *   mode 0700 when missing; an existing one must be this user's with mode
- *   0700. A leftover socket there is removed only when a connection to it
- *   fails.
+ *   `<os tmpdir>/mcpack-<uid>/approver.sock`; with a journal,
+ *   `<journal.dir>/approver/approver.sock`, or
+ *   `<os tmpdir>/mcpack-<uid>/<deployment.id>.sock` when that is over 103
+ *   bytes: 19-FORMAT-DRAFT §6.4). Its directory is created with mode 0700
+ *   when missing; an existing one must be this user's with mode 0700. A
+ *   leftover socket there is removed only when a connection to it fails.
  * - `tcp`: listen on loopback TCP instead (`host` 127.0.0.1 by default, `::1`
  *   or `localhost`; `port` 0 by default, any free port). Any other host is
  *   refused: put a TLS-terminating proxy in front of a loopback listener.
@@ -817,7 +824,17 @@ export interface ApproverListenerOptions {
 export interface MCPackApproverListener {
   /** The socket path, or the loopback address and port it is bound to. */
   readonly address: { readonly socketPath: string } | { readonly host: string; readonly port: number };
-  /** Stop listening and drop open connections; the socket file is removed. */
+  /**
+   * Whether this copy listens now (19-FORMAT-DRAFT §6.4; D-19-22). With a
+   * journal the listener is a single duty across the deployment's copies: the
+   * copy that holds it is active, the others stand by and take over within
+   * the duty's retry interval (5 s) when it exits, or its liveness timeout
+   * (15 s) when it is paused. Without a journal, true until `close()`.
+   *
+   * @since v2.0 (Phase 19)
+   */
+  readonly active: boolean;
+  /** Stop listening and drop open connections; the socket file is removed. With a journal, the listener duty is given up. */
   close(): Promise<void>;
 }
 
