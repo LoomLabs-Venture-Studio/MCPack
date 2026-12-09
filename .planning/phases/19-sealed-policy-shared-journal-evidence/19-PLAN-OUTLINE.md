@@ -434,3 +434,12 @@ Updated to the PLAN.md files. "Owner" means the test or requirement is in that p
 | SC3 | 19-06, 19-07, 19-09 |
 | SC4 | 19-04, 19-05, 19-13, 19-14, 19-15 |
 | SC5 | 19-03, 19-16, 19-18 |
+
+## CTO carry list during the run (for 19-18)
+
+- Board review at 19-18: `config.evidence.enableCheckpointsAtSeq` (new optional key, 19-13); reworded "behind the checkpoint store" refusal (19-13); analytics counts a call whose tool reported an error (reverses v1.1 WR-02, 19-11); the torn-tail limit errata (signed "4 MiB" vs one maximum batch, +44 bytes, 19-04).
+- Docs: role-only deployments count analytics at the decision with no evidence record (`docs/analytics.md` lines 5 and 169, CHANGELOG line 120; latency fix); `docs/manifest.md` cleanup and the mkdocs nav (19-06, 19-10); the stale `AnalyticsEvent` comment in `src/types.ts` (19-11); generic `canonicalise` startup messages that don't name the field (surrogate fixes); tool results with lone surrogates are dropped from the retry store (surrogate fix).
+- Code: `scripts/release-guard.mjs` uses `process.exit` after output (same pattern the invisible check had); ADR change-log numbering collision (19-07 and 19-10 both used 44-49; renumber in the phase gate).
+- 19-08: the cheaper read path in the file store (19-09), the Electron self-check fix (19-03, 19-07), analytics catch-up wiring `applyJournal` (19-11), whether writers >= 1 must have `writer` records (evidence-shape fix).
+- 19-16: plan-gated p99 through the file store at N=32 was 26-37 ms against a ~34 ms Q4 line on this machine (19-07); no-plan p99 at N=32 moved ~2 ms with checkpoints (19-13, possibly noise).
+- Phase 20: merge the two canonicalisers; byte cap on scopes; optional tool-error flag on `completed` evidence (19-11); role-only deployments run no hold sweep (Phase 18 behaviour).
