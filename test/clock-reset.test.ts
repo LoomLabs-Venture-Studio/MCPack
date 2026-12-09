@@ -1,0 +1,943 @@
+/**
+ * Plan 19-14 in process (FU-07; board Q8 (a); D-18-51; D-19-18, D-19-19;
+ * 19-FORMAT-DRAFT §2.1, §3.4, §9): the gate's time across copies, and
+ * recovery from a forward clock step. Every clock is injected; nothing sleeps
+ * for a clock and nothing changes the system clock.
+ *
+ * - The gate clock's `reset(to)`.
+ * - CL-2: a clock-alarm record whose write fails is retried once with the
+ *   next batch, then counted (D-19-18).
+ * - `expirePlansAtReset`: plans and admission entries expiring between the
+ *   reset's time and the old mark.
+ * - FU-07: records written a day ahead leave every copy in the alarm; after
+ *   `mcpack journal clock-reset` and a restart the alarm clears, plan-gated
+ *   calls and approvals work, nothing that had expired at the old mark comes
+ *   back to life, the `clock` reset record is in the journal, and the
+ *   journal verifies. Copies started later restore the lowered mark.
+ * - CL-3: `clock-reset` exits 1 while a copy runs, and without `--yes` with
+ *   no terminal; its other refusals and its output.
+ * - CL-4: two copies processing one request at once (a race, and two copies
+ *   starting together) write exactly one reset; the other applies it when it
+ *   catches up.
+ * - Offline batches after a reset (`readChain`'s mark): `clock-reset` and
+ *   `accept-truncation` stamp the lowered time, never the old mark.
+ *
+ * Child-process tests (CL-3's presence lock) have 30 s.
+ */
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { createBuildBackend, type BuildToolDefinition } from '../src/backend.js';
+import type { Principal } from '../src/contracts.js';
+import { MCPackEngine } from '../src/core.js';
+import { changingBatches, createGate } from '../src/gate.js';
+import { holdKeyOf } from '../src/holds/hold-store.js';
+import { prepareJournalDir } from '../src/journal/dir.js';
+import { createFileOps } from '../src/journal/fileops.js';
+import { CLOCK_RESET_KEY, clockResetIn, type ClockResetRequest } from '../src/journal/file-store.js';
+import { encodeBatch, HEADER_BYTES, type BatchHeader, type JournalRecord } from '../src/journal/format.js';
+import { JournalDamagedError, recover } from '../src/journal/recover.js';
+import { COPY_RUNNING, MCPACK_EXIT, MCPACK_USAGE, noConfirmation, NOTHING_TO_RESET, OFFLINE_WRITER, offlineTime, readChain, runMcpackCli } from '../src/journal/tool.js';
+import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
+import type { DeploymentKeysConfig } from '../src/keys/provider.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
+import { expirePlansAtReset, planKeyOf } from '../src/plans/plan-store.js';
+import { PLAN_HINT_TEXTS, CLOCK_UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
+import { snapshotRoleConfig } from '../src/roles.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { applyClockReset, assemble, clockResetLine, startAssembled } from '../src/serve.js';
+import type { Assembled, JournalSetup, JournalSlot } from '../src/serve.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import type { CommitBatch, CommitResult, EvidenceRecord, StateStore } from '../src/state/store.js';
+import type { MCPackConfig } from '../src/types.js';
+import { firstCheckpoint, flipByte, gateRecord, JournalBuilder, stateRecord, writerRecord } from './support/journal-builder.js';
+
+// ── Fixtures ─────────────────────────────────────────────────────────────────
+
+const T0 = Date.UTC(2026, 11, 9, 9);
+const SECOND = 1_000;
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+/** Child-process tests: generous, for slow CI runners. */
+const CHILD = { timeout: 30_000 };
+
+const ROOT = mkdtempSync(join(tmpdir(), 'mcpack-clock-'));
+afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
+
+const cleanups: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  vi.restoreAllMocks();
+});
+
+const signal = new AbortController().signal;
+const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+const textOf = (result: { content?: unknown }): string =>
+  ((result.content as { type: string; text?: string }[] | undefined) ?? []).map((c) => c.text ?? '').join('');
+const plain = (text: string): string => text.replace(/ \(decision dec_[A-Za-z0-9_-]+\)$/, '');
+
+const verified = (subject: string): Principal =>
+  Object.freeze({
+    kind: 'verified',
+    issuer: 'clock-test',
+    subject,
+    tenant: 'local',
+    delegation: Object.freeze([]),
+    scopes: Object.freeze([]),
+    budgetKey: `clock-test|${subject}`,
+    userKey: `clock-test|${subject}`,
+  }) as unknown as Principal;
+const APPROVER = verified('approver-1');
+
+let dirs = 0;
+/** A fresh 0700 directory under the test root. */
+function freshDir(name: string): string {
+  const dir = join(ROOT, `${name}${++dirs}`);
+  mkdirSync(dir, { mode: 0o700 });
+  chmodSync(dir, 0o700);
+  return dir;
+}
+
+interface Run {
+  readonly code: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+/** `mcpack` in process, with the system clock `now`. */
+async function cli(argv: readonly string[], now: number, stdin?: PassThrough & { readonly isTTY: boolean }): Promise<Run> {
+  let stdout = '';
+  let stderr = '';
+  const code = await runMcpackCli(argv, {
+    stdout: { write: (text: string) => (stdout += text) },
+    stderr: { write: (text: string) => (stderr += text) },
+    now: () => now,
+    ...(stdin === undefined ? {} : { stdin }),
+  });
+  return { code, stdout, stderr };
+}
+
+/** A stdin stream: a terminal or not, typing `input` (or nothing) then ending. */
+function input(text: string | null, isTTY: boolean): PassThrough & { readonly isTTY: boolean } {
+  const stream = Object.assign(new PassThrough(), { isTTY });
+  stream.end(text ?? undefined);
+  return stream;
+}
+
+/** Every batch of a journal that recovers clean, with its records. */
+async function batchesOf(path: string): Promise<{ readonly header: BatchHeader; readonly records: readonly JournalRecord[] }[]> {
+  const out: { header: BatchHeader; records: readonly JournalRecord[] }[] = [];
+  const result = await recover(path, createFileOps(), { onBatch: (b) => void out.push({ header: b.header, records: b.records }) });
+  expect(result.status).toBe('clean');
+  return out;
+}
+
+/** The `clock` evidence records of a journal, in order. */
+async function clockRecords(path: string): Promise<Extract<EvidenceRecord, { readonly phase: 'clock' }>[]> {
+  const found: Extract<EvidenceRecord, { readonly phase: 'clock' }>[] = [];
+  for (const batch of await batchesOf(path)) {
+    for (const record of batch.records) {
+      if (record.kind === 'evidence' && record.record.phase === 'clock') found.push(record.record as unknown as Extract<EvidenceRecord, { readonly phase: 'clock' }>);
+    }
+  }
+  return found;
+}
+
+/** Header times never go down, except in a batch holding a clock reset record and the one right after it (§2.1). */
+async function expectTimesNeverDecrease(path: string): Promise<void> {
+  const batches = await batchesOf(path);
+  for (let i = 1; i < batches.length; i += 1) {
+    const reset = clockResetIn(batches[i]!.records) !== undefined || clockResetIn(batches[i - 1]!.records) !== undefined;
+    if (!reset) expect(batches[i]!.header.time).toBeGreaterThanOrEqual(batches[i - 1]!.header.time);
+  }
+}
+
+// ── In-process copies on one journal ─────────────────────────────────────────
+
+type TableLocks = LockProvider;
+
+/** OS locks between in-process copies (catch-up.test.ts's table): an exclusive lock excludes every other holder. */
+function lockTable(): { provider(): TableLocks } {
+  const holders = new Map<LockName, Map<TableLocks, LockMode>>();
+  const on = (name: LockName): Map<TableLocks, LockMode> => {
+    let map = holders.get(name);
+    if (map === undefined) holders.set(name, (map = new Map()));
+    return map;
+  };
+  return {
+    provider() {
+      const p: TableLocks = {
+        tryExclusive(name) {
+          const map = on(name);
+          if (map.size > 0) return false;
+          map.set(p, 'exclusive');
+          return true;
+        },
+        tryShared(name) {
+          const map = on(name);
+          if ([...map.values()].includes('exclusive')) return false;
+          map.set(p, 'shared');
+          return true;
+        },
+        release(name) {
+          on(name).delete(p);
+        },
+        held: (name) => on(name).get(p) ?? null,
+        close() {
+          for (const map of holders.values()) map.delete(p);
+        },
+      };
+      return p;
+    },
+  };
+}
+
+/** `pay` needs a plan (5 calls within the cap; above it, the `approver` role approves); `ping` needs none. */
+const RULEBOOK = {
+  version: 1,
+  planApproverRole: 'approver',
+  planCaps: { '*': { tools: { pay: { calls: 5 } }, maxExpiresInSeconds: 2 * 86_400 } },
+  tools: { pay: { needsPlan: true }, ping: { needsPlan: false } },
+} as unknown as Rulebook;
+
+const TOOLS = (): BuildToolDefinition[] => [
+  { name: 'pay', description: 'Pay a note', inputSchema: { type: 'object' }, handler: async () => 'paid' },
+  { name: 'ping', description: 'Ping', inputSchema: { type: 'object' }, handler: async () => 'pong' },
+];
+
+interface Copy {
+  readonly assembled: Assembled;
+  /** This copy's system clock; set it to move the copy's time. */
+  wall: number;
+  readonly log: string[];
+  call(tool: string, args?: Record<string, unknown>): Promise<string>;
+  declare(calls: number, seconds: number): Promise<{ readonly status: string; readonly plan_handle?: string; readonly hold_id?: string }>;
+  approve(holdId: string): Promise<{ readonly ok: boolean; readonly status?: string; readonly reason?: string }>;
+  hold(holdId: string): Promise<{ readonly status: string } | undefined>;
+  plan(handle: string): Promise<{ readonly status: string; readonly expiresAt: number } | undefined>;
+  stop(): Promise<void>;
+}
+
+interface Deployment {
+  readonly dir: string;
+  readonly path: string;
+  /** With `seam: false`, the operator log is the default (`console.warn` for a reset), not {@link Copy.log}. */
+  start(wall: number, options?: { readonly seam?: boolean }): Promise<Copy>;
+}
+
+/** Served build-mode copies of one deployment, in process, on one journal, each with its own system clock. */
+function deployment(): Deployment {
+  const root = freshDir('d');
+  const table = lockTable();
+  const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
+  const keys: DeploymentKeysConfig = { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1'), principal: k('p1') };
+  const file = join(root, 'manifest.json');
+  writeFileSync(
+    file,
+    JSON.stringify({
+      mcpackManifest: 1,
+      deployment: { id: 'clock-test', generation: 1 },
+      evidence: { profile: 'facts' },
+      hooks: { roleMapping: '1' },
+      rulebook: RULEBOOK,
+      tools: TOOLS().map((tool) => manifestToolEntry(tool, 'local')),
+    }),
+  );
+  const dir = join(root, 'journal');
+  return {
+    dir,
+    path: join(dir, 'journal'),
+    async start(wall, options = {}) {
+      const log: string[] = [];
+      const config: MCPackConfig = {
+        roles: { agent: { tools: '*' }, approver: { tools: '*' } },
+        defaultRole: 'agent',
+        roleMapping: (p) => (p.subject.startsWith('approver') ? 'approver' : undefined),
+        keys,
+        manifest: { file, hash: loadManifest(file).hash },
+        journal: { dir, fsyncProbe: 'off' },
+      };
+      const built = createBuildBackend(TOOLS());
+      const copy = { wall } as Copy;
+      const assembled = await startAssembled(
+        assemble(config, {
+          backend: built.backend,
+          toolDefinitions: built.toolDefinitions,
+          serverInfo: { name: 'clock-test', version: '1.0.0' },
+          // No sweep timer: only a clock reset's sweep expires holds here.
+          holdSweepMs: 0,
+          journalIo: { allowTmpfsForTests: true, locks: table.provider(), exit: () => undefined, wall: () => copy.wall },
+          ...(options.seam === false ? {} : { evidenceIo: { log: (line: string) => void log.push(line) } }),
+        }),
+      );
+      let stopped = false;
+      const stop = async (): Promise<void> => {
+        if (stopped) return;
+        stopped = true;
+        assembled.handle.destroy();
+        await assembled.journal?.close();
+      };
+      cleanups.push(stop);
+      const content = (): Parameters<typeof holdKeyOf>[0] => assembled.keys!.content;
+      return Object.assign(copy, {
+        assembled,
+        log,
+        call: async (tool: string, args: Record<string, unknown> = {}) => textOf(await assembled.gate.callTool(assembled.stdioPrincipal, tool, args, signal)),
+        declare: async (calls: number, seconds: number) =>
+          JSON.parse(
+            textOf(
+              await assembled.gate.callTool(
+                assembled.stdioPrincipal,
+                'declare_intent',
+                { goal: 'pay a note', tools: ['pay'], limits: { pay: { max_calls: calls } }, expires_in_seconds: seconds },
+                signal,
+              ),
+            ),
+          ) as { status: string; plan_handle?: string; hold_id?: string },
+        approve: async (holdId: string) => {
+          const view = await assembled.handle.approvals.get(APPROVER, holdId);
+          if (view === undefined) return { ok: false, reason: 'not_visible' };
+          return assembled.handle.approvals.decide(APPROVER, holdId, { decision: 'approve', statementDigest: view.statementDigest });
+        },
+        hold: async (holdId: string) => (await assembled.journal!.store()!.get<{ status: string }>(holdKeyOf(content(), holdId), { fresh: true }))?.value,
+        plan: async (handle: string) =>
+          (await assembled.journal!.store()!.get<{ status: string; expiresAt: number }>(planKeyOf(content(), handle), { fresh: true }))?.value,
+        stop,
+      });
+    },
+  };
+}
+
+// ── The gate clock's reset ───────────────────────────────────────────────────
+
+describe("the gate clock's reset(to) (19-14)", () => {
+  it('lowers the high-water mark to `to`, floored; from there the system clock takes over and the time never drops below `to`', () => {
+    let wall = T0;
+    const clock = createGateClock({ wall: () => wall });
+    clock.observe(T0 + DAY);
+    expect(clock.now()).toBe(T0 + DAY);
+    expect(clock.alarm()).toEqual({ stepMs: DAY, active: true });
+    clock.reset(T0 + 0.7);
+    // The mark is the reset's time (floored) or the system clock, whichever is later; the alarm is gone.
+    expect(clock.now()).toBe(T0);
+    expect(clock.alarm()).toBeUndefined();
+    wall = T0 + 5 * SECOND;
+    expect(clock.now()).toBe(T0 + 5 * SECOND);
+    // A reset to a time the system clock hasn't reached holds the time there.
+    clock.reset(T0 + 10 * SECOND);
+    expect(clock.now()).toBe(T0 + 10 * SECOND);
+    expect(clock.alarm()).toEqual({ stepMs: 5 * SECOND, active: false });
+    // A non-finite time changes nothing but reads the clock.
+    clock.reset(Number.NaN);
+    expect(clock.now()).toBe(T0 + 10 * SECOND);
+  });
+});
+
+// ── CL-2 ─────────────────────────────────────────────────────────────────────
+
+describe('CL-2: a clock-alarm record whose write fails is retried once with the next batch, then counted (D-19-18)', () => {
+  /** A gate over a memory store whose clock-record writes answer `refuse(n)` for the n-th one (0-based). */
+  function alarmGate(refuse: (n: number) => 'reject' | 'timeout' | 'ok') {
+    let wall = T0;
+    const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => wall }) });
+    let n = 0;
+    const store: StateStore = Object.assign(
+      {
+        durability: memory.durability,
+        sharing: memory.sharing,
+        open: () => memory.open(),
+        get: <T>(key: string, opts?: { readonly fresh?: boolean }) => memory.get<T>(key, opts),
+        scan: (prefix: string, opts?: { readonly limit?: number }) => memory.scan(prefix, opts),
+        close: () => memory.close(),
+        commit: async (batch: CommitBatch): Promise<CommitResult> => {
+          if (!Object.keys(batch.put).some((key) => key.endsWith('/clock'))) return memory.commit(batch);
+          const answer = refuse(n++);
+          if (answer === 'reject') throw new Error('the disk is full');
+          const result = await memory.commit(batch);
+          // A durable-wait timeout: the batch landed after its caller stopped waiting.
+          return answer === 'timeout' ? { ok: false, conflict: 'durable_timeout' } : result;
+        },
+      },
+      { clock: memory.clock },
+    );
+    const built = createBuildBackend(TOOLS());
+    const names = built.toolDefinitions.map((t) => t.name);
+    const roles = snapshotRoleConfig({ agent: { tools: '*' } }, names, { mode: 'enforce', allowAll: false });
+    const engine = new MCPackEngine(built.toolDefinitions, { roles });
+    const gate = createGate({
+      engine,
+      roles,
+      roleOf: () => 'agent',
+      backend: built.backend,
+      toolNames: new Set(names),
+      serverInfo: { name: 'cl-2', version: '0.0.0' },
+      schemas: new Map(built.toolDefinitions.map((t) => [t.name, t.inputSchema])),
+      store,
+    });
+    cleanups.push(() => {
+      gate.destroy();
+      engine.destroy();
+    });
+    const events = async (): Promise<string[]> => {
+      const found: [number, string][] = [];
+      for await (const [, entry] of memory.scan('evidence/')) {
+        const record = entry.value as EvidenceRecord;
+        if (record.phase === 'clock') found.push([entry.version, (record as unknown as { clock: { event: string } }).clock.event]);
+      }
+      return found.sort(([a], [b]) => a - b).map(([, event]) => event);
+    };
+    return {
+      gate,
+      events,
+      step: (ms: number) => {
+        wall += ms;
+        gate.now();
+      },
+      /** The next batch: a tool-less refusal's record, which any module's commit stands for. */
+      nextBatch: () => gate.scanRefused(verified('agent-1'), 'raw'),
+      attempts: () => n,
+    };
+  }
+
+  it('CL-2: a refused raise record is written again with the next batch, and only then; nothing is counted', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const g = alarmGate((n) => (n === 0 ? 'reject' : 'ok'));
+    g.step(-60_000);
+    await settle();
+    expect(g.attempts()).toBe(1);
+    expect(await g.events()).toEqual([]);
+    // Nothing happens until the next batch is committed.
+    await settle();
+    expect(g.attempts()).toBe(1);
+    await g.nextBatch();
+    await vi.waitFor(async () => expect(await g.events()).toEqual(['raised']));
+    expect(g.attempts()).toBe(2);
+    expect(g.gate.clockMetrics()).toMatchObject({ alarms: 1, active: true, recordsLost: 0 });
+    // The clear record is written as usual.
+    g.step(60_000);
+    await vi.waitFor(async () => expect(await g.events()).toEqual(['raised', 'cleared']));
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('CL-2: refused again with the next batch, the record is counted (recordsLost) and never written; later records are written as usual', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const g = alarmGate((n) => (n < 2 ? 'reject' : 'ok'));
+    g.step(-60_000);
+    await settle();
+    await g.nextBatch();
+    await vi.waitFor(() => expect(g.gate.clockMetrics().recordsLost).toBe(1));
+    // Retried once only: a third batch tries nothing more.
+    await g.nextBatch();
+    await settle();
+    expect(g.attempts()).toBe(2);
+    expect(await g.events()).toEqual([]);
+    g.step(60_000);
+    await vi.waitFor(async () => expect(await g.events()).toEqual(['cleared']));
+    expect(g.gate.clockMetrics()).toMatchObject({ alarms: 1, active: false, recordsLost: 1 });
+  });
+
+  it('CL-2: a refused record waiting for its retry goes before the next clock record, so the journal keeps the order', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const g = alarmGate((n) => (n === 0 ? 'reject' : 'ok'));
+    g.step(-60_000);
+    await settle();
+    g.step(60_000);
+    await vi.waitFor(async () => expect(await g.events()).toEqual(['raised', 'cleared']));
+    expect(g.gate.clockMetrics().recordsLost).toBe(0);
+  });
+
+  it('CL-2: a durable-wait timeout is no failure: the record stays queued, lands, and is not written again', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const g = alarmGate((n) => (n === 0 ? 'timeout' : 'ok'));
+    g.step(-60_000);
+    await settle();
+    await g.nextBatch();
+    await settle();
+    expect(g.attempts()).toBe(1);
+    expect(await g.events()).toEqual(['raised']);
+    expect(g.gate.clockMetrics().recordsLost).toBe(0);
+  });
+});
+
+// ── changingBatches ──────────────────────────────────────────────────────────
+
+describe("changingBatches: the gate's store wrapper for the retry and the reset's guard", () => {
+  it('changes each committed batch and passes everything else through, keeping the gate clock (or having none)', async () => {
+    const memory = createMemoryStateStore();
+    const guarded = changingBatches(memory, (batch) => ({ ...batch, expect: { ...batch.expect, guard: 0 } }));
+    expect((guarded as { clock?: unknown }).clock).toBe(memory.clock);
+    expect([guarded.durability, guarded.sharing]).toEqual(['memory', 'process']);
+    expect((await guarded.open()).epoch).toBe(1);
+    expect(await guarded.commit({ put: { k: 1 } })).toEqual({ ok: true });
+    await memory.commit({ put: { guard: true } });
+    expect(await guarded.commit({ put: { k: 2 } })).toEqual({ ok: false, conflict: 'version:guard' });
+    expect((await guarded.get('k'))?.value).toBe(1);
+    const keys: string[] = [];
+    for await (const [key] of guarded.scan('')) keys.push(key);
+    expect(keys).toEqual(['guard', 'k']);
+    await guarded.close();
+    await expect(memory.get('k')).rejects.toThrow('closed');
+    // A store without a gate clock gets none.
+    const clockless: StateStore = {
+      durability: 'memory',
+      sharing: 'process',
+      open: () => memory.open(),
+      get: (key) => memory.get(key),
+      commit: (batch) => memory.commit(batch),
+      scan: (prefix) => memory.scan(prefix),
+      close: () => memory.close(),
+    };
+    expect('clock' in changingBatches(clockless, (batch) => batch)).toBe(false);
+  });
+});
+
+// ── expirePlansAtReset ───────────────────────────────────────────────────────
+
+describe('expirePlansAtReset: plans and admission entries expiring between the reset and the old mark (19-14)', () => {
+  it('moves every open plan and admission entry in (to, mark] to `to`, and leaves the rest; a conflicting write is left and not counted', async () => {
+    const to = T0 + 2 * HOUR;
+    const mark = T0 + DAY;
+    const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => to }) });
+    const plan = (status: string, expiresAt: number) => ({ v: 1, id: 'p', status, expiresAt, createdAt: T0 });
+    await memory.commit({
+      put: {
+        'plan/in': plan('approved', T0 + 6 * HOUR),
+        'plan/pending': plan('pending', mark),
+        'plan/closed': plan('closed', T0 + 6 * HOUR),
+        'plan/later': plan('approved', mark + 1),
+        'plan/earlier': plan('approved', to),
+        'plan/raced': plan('approved', T0 + 3 * HOUR),
+        'admission/user/a': { open: [{ key: 'plan/in', expiresAt: T0 + 6 * HOUR, auto: true }, { key: 'plan/later', expiresAt: mark + 1, auto: true }], holds: [T0 + 7 * HOUR, mark + 5], rate: { tokens: 1, at: mark }, aboveCap: [mark], unused: [] },
+        'admission/user/b': { open: [{ key: 'plan/earlier', expiresAt: to, auto: true }], holds: [], rate: { tokens: 1, at: T0 }, aboveCap: [], unused: [] },
+      },
+    });
+    const before = await memory.get('admission/user/b');
+    // A store whose write of plan/raced conflicts, as when another copy changed it meanwhile.
+    const store: StateStore = {
+      durability: memory.durability,
+      sharing: memory.sharing,
+      open: () => memory.open(),
+      get: <T>(key: string) => memory.get<T>(key),
+      commit: (batch: CommitBatch) => (Object.hasOwn(batch.put, 'plan/raced') ? Promise.resolve({ ok: false, conflict: 'version:plan/raced' }) : memory.commit(batch)),
+      scan: (prefix: string) => memory.scan(prefix),
+      close: () => memory.close(),
+    };
+    expect(await expirePlansAtReset(store, { mark, to })).toBe(2);
+    const value = async (key: string) => (await memory.get<Record<string, unknown>>(key))!.value;
+    expect(await value('plan/in')).toMatchObject({ status: 'approved', expiresAt: to });
+    expect(await value('plan/pending')).toMatchObject({ status: 'pending', expiresAt: to });
+    expect(await value('plan/closed')).toMatchObject({ expiresAt: T0 + 6 * HOUR });
+    expect(await value('plan/later')).toMatchObject({ expiresAt: mark + 1 });
+    expect(await value('plan/earlier')).toMatchObject({ expiresAt: to });
+    expect(await value('plan/raced')).toMatchObject({ expiresAt: T0 + 3 * HOUR });
+    expect(await value('admission/user/a')).toEqual({
+      open: [{ key: 'plan/in', expiresAt: to, auto: true }, { key: 'plan/later', expiresAt: mark + 1, auto: true }],
+      holds: [to, mark + 5],
+      rate: { tokens: 1, at: mark },
+      aboveCap: [mark],
+      unused: [],
+    });
+    expect(await memory.get('admission/user/b')).toEqual(before);
+  });
+
+  it('reads malformed records without failing: no open list or hold list counts as empty', async () => {
+    const memory = createMemoryStateStore();
+    await memory.commit({ put: { 'admission/user/odd': { rate: { tokens: 1, at: 0 } }, 'plan/odd': { v: 1 } } });
+    expect(await expirePlansAtReset(memory, { mark: T0 + DAY, to: T0 })).toBe(0);
+  });
+});
+
+// ── FU-07 ────────────────────────────────────────────────────────────────────
+
+describe('FU-07: recovering from a forward clock step with mcpack journal clock-reset (board Q8 (a))', () => {
+  it('FU-07: records written a day ahead leave every copy in the alarm; after clock-reset and a restart the alarm clears, plan-gated calls and approvals work, nothing that had expired at the old mark comes back, and the journal verifies with its reset record', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const d = deployment();
+    const a = await d.start(T0);
+    // Before the jump: plans expiring in 1 h (used once) and 6 h, and a plan above the cap, held for 6 h.
+    const p1 = await a.declare(2, 3_600);
+    const p4 = await a.declare(2, 6 * 3_600);
+    const p2 = await a.declare(10, 6 * 3_600);
+    expect([p1.status, p4.status, p2.status]).toEqual(['approved', 'approved', 'held']);
+    expect(await a.call('pay', { plan_handle: p1.plan_handle })).toBe('paid');
+    // The system clock jumps a day ahead: records are written at tomorrow's time.
+    a.wall = T0 + DAY;
+    expect(await a.call('ping')).toBe('pong');
+    expect(plain(await a.call('pay', { plan_handle: p4.plan_handle }))).toBe(PLAN_HINT_TEXTS.expired);
+
+    // The clock is fixed: every copy holds the gate's time at tomorrow and is in the alarm.
+    a.wall = T0 + 2 * HOUR;
+    expect(a.assembled.gate.now()).toBe(T0 + DAY);
+    expect(a.assembled.gate.clockMetrics()).toMatchObject({ active: true, stepMs: DAY - 2 * HOUR });
+    expect(plain(await a.call('pay', { plan_handle: p4.plan_handle }))).toBe(CLOCK_UNAVAILABLE_TEXT);
+    expect(await a.approve(p2.hold_id!)).toEqual({ ok: false, reason: 'clock_unavailable' });
+    const b = await d.start(T0 + 2 * HOUR);
+    expect(b.assembled.gate.clockMetrics()).toMatchObject({ active: true, stepMs: DAY - 2 * HOUR });
+    expect(plain(await b.call('pay', { plan_handle: p4.plan_handle }))).toBe(CLOCK_UNAVAILABLE_TEXT);
+
+    // With every copy stopped, the operator records a reset.
+    await a.stop();
+    await b.stop();
+    const reset = await cli(['journal', 'clock-reset', d.dir, '--yes'], T0 + 2 * HOUR);
+    expect(reset.stderr).toBe('');
+    expect(reset.code).toBe(MCPACK_EXIT.ok);
+
+    // The next copy to start performs it.
+    const c = await d.start(T0 + 2 * HOUR + SECOND);
+    expect(c.log).toEqual([clockResetLine(T0 + DAY, T0 + 2 * HOUR + SECOND, 3)]);
+    expect(c.assembled.gate.now()).toBe(T0 + 2 * HOUR + SECOND);
+    expect(c.assembled.gate.clockMetrics()).toMatchObject({ alarms: 0, active: false, stepMs: 0 });
+    // Nothing that had expired at the old mark comes back: the 6 h plan, the 1 h plan, the held plan and its hold.
+    expect(plain(await c.call('pay', { plan_handle: p4.plan_handle }))).toBe(PLAN_HINT_TEXTS.expired);
+    expect(plain(await c.call('pay', { plan_handle: p1.plan_handle }))).toBe(PLAN_HINT_TEXTS.expired);
+    expect(await c.plan(p4.plan_handle!)).toMatchObject({ status: 'approved', expiresAt: T0 + 2 * HOUR + SECOND });
+    expect(await c.hold(p2.hold_id!)).toMatchObject({ status: 'expired' });
+    expect(await c.approve(p2.hold_id!)).not.toMatchObject({ status: 'approved' });
+    expect(await c.plan(p2.plan_handle!)).not.toMatchObject({ status: 'approved' });
+    // Plan-gated calls and approvals work on the system clock.
+    const p5 = await c.declare(2, 3_600);
+    expect(p5.status).toBe('approved');
+    expect(await c.call('pay', { plan_handle: p5.plan_handle })).toBe('paid');
+    const p6 = await c.declare(10, 3_600);
+    expect(p6.status).toBe('held');
+    expect(await c.approve(p6.hold_id!)).toEqual({ ok: true, status: 'approved' });
+    expect(await c.call('pay', { plan_handle: p6.plan_handle })).toBe('paid');
+    await c.stop();
+
+    // The journal: one reset record, the request processed by it, header times never back except right after it.
+    const resets = (await clockRecords(d.path)).filter((r) => r.clock.event === 'reset');
+    expect(resets).toHaveLength(1);
+    expect(resets[0]!.clock).toEqual({ event: 'reset', wall: T0 + 2 * HOUR + SECOND, highWater: T0 + DAY, stepMs: DAY - 2 * HOUR - SECOND, expiredAtReset: 3 });
+    expect(resets[0]!.ts).toBe(T0 + DAY);
+    await expectTimesNeverDecrease(d.path);
+    const verify = await cli(['journal', 'verify', d.dir], T0 + 3 * HOUR);
+    expect(verify.code).toBe(MCPACK_EXIT.ok);
+    expect(verify.stdout).toContain('damage: none');
+
+    // A copy started later restores the lowered mark: no alarm, no second reset, and the request stays processed.
+    const later = await d.start(T0 + 3 * HOUR);
+    expect(later.assembled.gate.now()).toBe(T0 + 3 * HOUR);
+    expect(later.assembled.gate.clockMetrics()).toMatchObject({ alarms: 0, active: false });
+    expect(later.log).toEqual([]);
+    const request = await later.assembled.journal!.store()!.get<ClockResetRequest>(CLOCK_RESET_KEY);
+    expect(request?.value).toEqual({ v: 1, requestedAt: T0 + 2 * HOUR, highWater: T0 + DAY, processed: { at: T0 + 2 * HOUR + SECOND, decisionId: resets[0]!.decisionId } });
+    await later.stop();
+    expect((await clockRecords(d.path)).filter((r) => r.clock.event === 'reset')).toHaveLength(1);
+    // A and B raised the alarm when they read the day-ahead time.
+    expect(warn.mock.calls.filter(([line]) => String(line).startsWith('MCPack: clock alarm:')).length).toBeGreaterThanOrEqual(2);
+
+    // Nothing more to reset: the system clock is past the lowered mark.
+    expect(await cli(['journal', 'clock-reset', d.dir, '--yes'], T0 + 4 * HOUR)).toMatchObject({ code: MCPACK_EXIT.refused, stderr: `mcpack: ${NOTHING_TO_RESET}\n` });
+  });
+});
+
+// ── CL-4 ─────────────────────────────────────────────────────────────────────
+
+describe('CL-4: one reset request is processed exactly once', () => {
+  /** A journal whose records were written a day ahead, then the request (written in process: offline tools need every copy stopped). */
+  async function aheadWithRequest(d: Deployment): Promise<void> {
+    const ahead = await d.start(T0 + DAY);
+    expect(await ahead.call('ping')).toBe('pong');
+    await ahead.stop();
+    expect((await cli(['journal', 'clock-reset', d.dir, '--yes'], T0)).code).toBe(MCPACK_EXIT.ok);
+  }
+
+  it('CL-4: two copies processing one request at once write one reset record; the other writes nothing more and applies it when it catches up', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const d = deployment();
+    // A plan expiring in 6 h, then records a day ahead.
+    const ahead = await d.start(T0);
+    const plan = await ahead.declare(2, 6 * 3_600);
+    ahead.wall = T0 + DAY;
+    expect(await ahead.call('ping')).toBe('pong');
+    await ahead.stop();
+    // Two copies start in the alarm; the request appears afterwards, so both find it pending at once.
+    const a = await d.start(T0 + HOUR);
+    const b = await d.start(T0 + HOUR);
+    expect(a.assembled.gate.clockMetrics().active).toBe(true);
+    expect(b.assembled.gate.clockMetrics().active).toBe(true);
+    const request: ClockResetRequest = { v: 1, requestedAt: T0 + HOUR, highWater: T0 + DAY, processed: null };
+    expect(await a.assembled.journal!.store()!.commit({ put: { [CLOCK_RESET_KEY]: request } })).toEqual({ ok: true });
+    await b.assembled.journal!.store()!.catchUp();
+    const slots = (copy: Copy): [Assembled, JournalSetup, JournalSlot] => [copy.assembled, copy.assembled.journal!, { store: copy.assembled.journal!.store()! }];
+    await Promise.all([applyClockReset(...slots(a)), applyClockReset(...slots(b))]);
+    // One reset record and one log line; both copies run on the system clock.
+    expect(a.log.length + b.log.length).toBe(1);
+    await a.assembled.journal!.store()!.catchUp();
+    await b.assembled.journal!.store()!.catchUp();
+    for (const copy of [a, b]) {
+      expect(copy.assembled.gate.now()).toBe(T0 + HOUR);
+      expect(copy.assembled.gate.clockMetrics().active).toBe(false);
+    }
+    // The plan that had expired at the old mark stays expired on both.
+    for (const copy of [a, b]) expect(plain(await copy.call('pay', { plan_handle: plan.plan_handle }))).toBe(PLAN_HINT_TEXTS.expired);
+    await a.stop();
+    await b.stop();
+    const resets = (await clockRecords(d.path)).filter((r) => r.clock.event === 'reset');
+    expect(resets).toHaveLength(1);
+    // The count is the processing copy's own: in a race the other copy may have moved the plan first (its guarded
+    // writes land before the reset record or not at all).
+    expect(resets[0]!.clock.expiredAtReset).toBeLessThanOrEqual(1);
+    await expectTimesNeverDecrease(d.path);
+    expect((await cli(['journal', 'verify', d.dir], T0 + 2 * HOUR)).code).toBe(MCPACK_EXIT.ok);
+  });
+
+  it('CL-4: two copies starting at once after a reset request process it exactly once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const d = deployment();
+    await aheadWithRequest(d);
+    // Without the log seam: the reset's line goes to console.warn, once.
+    const [a, b] = await Promise.all([d.start(T0 + SECOND, { seam: false }), d.start(T0 + SECOND, { seam: false })]);
+    expect(warn.mock.calls.filter(([line]) => String(line).startsWith('MCPack: clock reset:'))).toHaveLength(1);
+    await a!.assembled.journal!.store()!.catchUp();
+    await b!.assembled.journal!.store()!.catchUp();
+    for (const copy of [a!, b!]) expect(copy.assembled.gate.clockMetrics().active).toBe(false);
+    await a!.stop();
+    await b!.stop();
+    expect((await clockRecords(d.path)).filter((r) => r.clock.event === 'reset')).toHaveLength(1);
+  });
+});
+
+describe('applyClockReset: what it leaves alone, and what it refuses', () => {
+  it('a journal without a request, or with one already processed, starts with nothing to do', async () => {
+    const d = deployment();
+    const a = await d.start(T0);
+    const store = a.assembled.journal!.store()!;
+    const slot: JournalSlot = { store };
+    await applyClockReset(a.assembled, a.assembled.journal!, slot);
+    await store.commit({ put: { [CLOCK_RESET_KEY]: { v: 1, requestedAt: T0, highWater: T0, processed: { at: T0, decisionId: 'clk_x' } } } });
+    await applyClockReset(a.assembled, a.assembled.journal!, slot);
+    expect(a.log).toEqual([]);
+    expect(await clockRecords(d.path)).toEqual([]);
+  });
+
+  it("a durable-wait timeout leaves the reset to land later; any other refusal stops startup with the journal's answer", async () => {
+    const d = deployment();
+    const a = await d.start(T0);
+    const real = a.assembled.journal!.store()!;
+    const pending: ClockResetRequest = { v: 1, requestedAt: T0, highWater: T0, processed: null };
+    const answering = (answer: CommitResult): JournalSlot => ({
+      store: Object.assign(Object.create(real) as typeof real, {
+        get: async () => ({ version: 7, value: pending }),
+        commit: async () => answer,
+      }),
+    });
+    await applyClockReset(a.assembled, a.assembled.journal!, answering({ ok: false, conflict: 'durable_timeout' }));
+    expect(a.log).toEqual([]);
+    await expect(applyClockReset(a.assembled, a.assembled.journal!, answering({ ok: false, conflict: 'record_invalid' }))).rejects.toThrow(
+      "MCPack: the clock reset couldn't be recorded (the journal refused it: record_invalid); the gate won't start.",
+    );
+  });
+
+  it("the operator line names the old time, the step and the count, in the singular for one", () => {
+    expect(clockResetLine(T0 + DAY, T0, 1)).toBe(
+      `MCPack: clock reset: the gate's time was ${new Date(T0 + DAY).toISOString()}, ${DAY} ms ahead of the system clock ` +
+        `(${new Date(T0).toISOString()}). 1 plan or hold that had expired by then stay expired; the gate's time is the system clock again.`,
+    );
+    expect(clockResetLine(T0, T0 + 5, 0)).toContain('0 ms ahead');
+  });
+});
+
+// ── CL-3 and the command ─────────────────────────────────────────────────────
+
+/** A journal written a day ahead (by the builder: a checkpoint, a writer record, a state record), in a fresh directory. */
+function aheadJournal(): { readonly dir: string; readonly path: string; readonly bytes: Uint8Array; readonly b: JournalBuilder } {
+  const dir = freshDir('j');
+  const b = new JournalBuilder({ time: T0 });
+  b.add([firstCheckpoint(), writerRecord(1)]);
+  b.add([stateRecord('k/one', 1)], { time: T0 + DAY });
+  const path = join(dir, 'journal');
+  return { dir, path, bytes: b.writeTo(path), b };
+}
+
+/** A child process holding the journal's presence lock shared, as a running copy does (cli-mcpack.test.ts's holder). */
+const HOLDER = `
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(process.argv[1]);
+db.exec('PRAGMA busy_timeout = 0');
+db.exec('CREATE TABLE IF NOT EXISTS lock (id INTEGER PRIMARY KEY CHECK (id = 1), v INTEGER NOT NULL); INSERT OR IGNORE INTO lock (id, v) VALUES (1, 0);');
+db.exec('BEGIN');
+db.prepare('SELECT v FROM lock WHERE id = 1').get();
+process.stdout.write('held\\n');
+setInterval(() => {}, 60000);
+`;
+
+async function holdPresence(dir: string): Promise<ChildProcess> {
+  await prepareJournalDir(dir, { fileOps: createFileOps() });
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', HOLDER, join(dir, 'locks', 'presence.lock')], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  const exited = new Promise<void>((done) => child.once('exit', () => done()));
+  cleanups.push(async () => {
+    child.kill();
+    await exited;
+  });
+  await new Promise<void>((done, fail) => {
+    child.stdout!.once('data', () => done());
+    child.once('exit', (code) => fail(new Error(`the lock holder exited (${String(code)})`)));
+  });
+  return child;
+}
+
+describe('CL-3: mcpack journal clock-reset needs every copy stopped and a "yes"', () => {
+  it('CL-3: exits 1 while a copy holds the presence lock, changing nothing; once it is gone the request is recorded', CHILD, async () => {
+    const { dir, path, bytes } = aheadJournal();
+    const holder = await holdPresence(dir);
+    expect(await cli(['journal', 'clock-reset', dir, '--yes'], T0 + HOUR)).toEqual({ code: MCPACK_EXIT.refused, stdout: '', stderr: `mcpack: ${COPY_RUNNING}\n` });
+    expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    const gone = new Promise((done) => holder.once('exit', done));
+    holder.kill();
+    await gone;
+    expect((await cli(['journal', 'clock-reset', dir, '--yes'], T0 + HOUR)).code).toBe(MCPACK_EXIT.ok);
+  });
+
+  it('CL-3: without --yes and with no terminal (no stdin, or a pipe), exits 1 before reading anything', async () => {
+    const dir = join(ROOT, `absent${++dirs}`);
+    for (const stdin of [undefined, input('yes\n', false)]) {
+      expect(await cli(['journal', 'clock-reset', dir], T0, stdin)).toEqual({ code: MCPACK_EXIT.refused, stdout: '', stderr: `mcpack: ${noConfirmation('clock-reset')}\n` });
+    }
+  });
+
+  it('CL-3: on a terminal, only "yes" goes ahead; "no" and end of input change nothing', async () => {
+    const { dir, path, bytes } = aheadJournal();
+    for (const typed of ['no\n', null]) {
+      const run = await cli(['journal', 'clock-reset', dir], T0 + HOUR, input(typed, true));
+      expect(run.code).toBe(MCPACK_EXIT.refused);
+      expect(run.stderr).toContain('Record the clock reset? Type "yes" to go ahead: mcpack: not confirmed; nothing was changed');
+      expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+    }
+    expect((await cli(['journal', 'clock-reset', dir], T0 + HOUR, input(' yes \n', true))).code).toBe(MCPACK_EXIT.ok);
+  });
+});
+
+describe('mcpack journal clock-reset: the request, and its refusals', () => {
+  it('records the request as one batch under writer 0 at the gate time (the old mark), and prints both times', async () => {
+    const { dir, path, b } = aheadJournal();
+    const run = await cli(['journal', 'clock-reset', dir, '--yes'], T0 + HOUR);
+    const head = b.chain.headSeq + 1;
+    expect(run).toEqual({
+      code: MCPACK_EXIT.ok,
+      stdout:
+        `The gate's time (the journal's high-water mark): ${new Date(T0 + DAY).toISOString()} (${T0 + DAY}).\n` +
+        `The system clock: ${new Date(T0 + HOUR).toISOString()} (${T0 + HOUR}), ${(DAY - HOUR).toLocaleString('en-US')} ms behind.\n` +
+        `The next copy to start expires every plan and hold that had expired by ${new Date(T0 + DAY).toISOString()}, records the reset, ` +
+        "and from then on every copy's gate time is the system clock again.\n" +
+        `Recorded: a clock reset request at seq ${head} (under the offline tools' writer 0). Start the gate again: the first copy to start performs the reset.\n`,
+      stderr: '',
+    });
+    const batches = await batchesOf(path);
+    const last = batches.at(-1)!;
+    expect(last.header).toMatchObject({ writer: OFFLINE_WRITER, firstSeq: head, count: 1, time: T0 + DAY });
+    expect(last.records[0]).toMatchObject({ kind: 'state', key: CLOCK_RESET_KEY, value: { v: 1, requestedAt: T0 + HOUR, highWater: T0 + DAY, processed: null } });
+    // A second request overwrites the first (no copy has run in between).
+    expect((await cli(['journal', 'clock-reset', dir, '--yes'], T0 + 2 * HOUR)).code).toBe(MCPACK_EXIT.ok);
+    expect((await batchesOf(path)).at(-1)!.records[0]).toMatchObject({ value: { requestedAt: T0 + 2 * HOUR } });
+  });
+
+  it('refuses (1) when the system clock is not behind, the journal is empty or ends in an incomplete batch; (3) a damaged journal; (4) no directory or journal', async () => {
+    const { dir, path, bytes, b } = aheadJournal();
+    expect(await cli(['journal', 'clock-reset', dir, '--yes'], T0 + DAY)).toEqual({
+      code: MCPACK_EXIT.refused,
+      stdout: `The gate's time (the journal's high-water mark): ${new Date(T0 + DAY).toISOString()} (${T0 + DAY}).\nThe system clock: ${new Date(T0 + DAY).toISOString()} (${T0 + DAY}).\n`,
+      stderr: `mcpack: ${NOTHING_TO_RESET}\n`,
+    });
+    // An incomplete last batch (a write in progress, or a torn tail the next start repairs).
+    const torn = encodeBatch({ writer: 1, firstSeq: b.chain.headSeq + 1, time: T0 + DAY, frames: [Buffer.from('{"v":0}')] });
+    writeFileSync(path, Buffer.concat([bytes, torn.subarray(0, torn.length - 3)]));
+    const tail = await cli(['journal', 'clock-reset', dir, '--yes'], T0);
+    expect(tail.code).toBe(MCPACK_EXIT.refused);
+    expect(tail.stderr).toBe(
+      `mcpack: the journal ends in an incomplete batch (${torn.length - 3} bytes at byte offset ${bytes.length}), which the next start repairs: ` +
+        'start one copy and stop it, then run this again; nothing was changed\n',
+    );
+    // Damage: a byte flipped in the last batch, with a valid batch after it.
+    const damaged = aheadJournal();
+    damaged.b.add([stateRecord('k/two', 2)], { time: T0 + DAY });
+    writeFileSync(damaged.path, flipByte(damaged.b.bytes(), damaged.b.batches[1]!.offset + HEADER_BYTES + 5));
+    const run = await cli(['journal', 'clock-reset', damaged.dir, '--yes'], T0);
+    expect(run.code).toBe(MCPACK_EXIT.invalid);
+    expect(run.stderr).toMatch(new RegExp(`^mcpack: the journal is damaged at byte offset ${damaged.b.batches[1]!.offset}: .*Recover it first \\(mcpack journal verify .*\\); nothing was changed\\n$`));
+    // Empty, missing.
+    const empty = freshDir('e');
+    writeFileSync(join(empty, 'journal'), new Uint8Array(0), { mode: 0o600 });
+    expect(await cli(['journal', 'clock-reset', empty, '--yes'], T0)).toMatchObject({
+      code: MCPACK_EXIT.refused,
+      stderr: 'mcpack: the journal is empty, so there is no gate time to reset; nothing was changed\n',
+    });
+    const nothing = freshDir('n');
+    expect(await cli(['journal', 'clock-reset', nothing, '--yes'], T0)).toMatchObject({ code: MCPACK_EXIT.io, stderr: `mcpack: there is no journal at ${join(nothing, 'journal')}\n` });
+    expect((await cli(['journal', 'clock-reset', join(ROOT, 'no-such-dir'), '--yes'], T0)).code).toBe(MCPACK_EXIT.io);
+  });
+
+  it('is in --help; --yes is its only option and the directory its one operand', async () => {
+    expect(MCPACK_USAGE).toContain('journal clock-reset <dir> [--yes]');
+    expect(await cli(['journal', 'clock-reset', ROOT, '--json'], T0)).toMatchObject({ code: MCPACK_EXIT.usage, stderr: 'mcpack: --json does not apply to journal clock-reset (see mcpack --help)\n' });
+    expect(await cli(['journal', 'clock-reset'], T0)).toMatchObject({ code: MCPACK_EXIT.usage, stderr: 'mcpack: journal clock-reset takes one journal directory (see mcpack --help)\n' });
+  });
+});
+
+// ── Offline batches after a reset ────────────────────────────────────────────
+
+describe("offline batches after a clock reset carry the lowered time (readChain's mark)", () => {
+  /** A journal a day ahead, then a reset to T0 + 1 h (in a batch carrying the old mark), then a batch at T0 + 1 h + 5 s. */
+  function afterReset(): { readonly dir: string; readonly path: string; readonly b: JournalBuilder } {
+    const dir = freshDir('r');
+    const b = new JournalBuilder({ time: T0 });
+    b.add([firstCheckpoint(), writerRecord(1)]);
+    b.add([stateRecord('k/ahead', 1)], { time: T0 + DAY });
+    b.add([gateRecord('clock', { clock: { event: 'reset', wall: T0 + HOUR, highWater: T0 + DAY, stepMs: DAY - HOUR, expiredAtReset: 0 } }, T0 + DAY)], { time: T0 + DAY });
+    b.add([stateRecord('k/after', 2)], { time: T0 + HOUR + 5 * SECOND });
+    const path = join(dir, 'journal');
+    b.writeTo(path);
+    return { dir, path, b };
+  }
+
+  it("readChain's mark is the highest header time since the last reset, which lowers it to the reset's time", async () => {
+    const { path, b } = afterReset();
+    const ops = createFileOps();
+    const fd = await ops.open(path, 'r');
+    try {
+      const at = (n: number): number => b.batches[n]!.offset + b.batches[n]!.length;
+      expect((await readChain(ops, fd, 0)).mark).toBeNull();
+      expect((await readChain(ops, fd, at(1))).mark).toBe(T0 + DAY);
+      expect((await readChain(ops, fd, at(2))).mark).toBe(T0 + HOUR);
+      expect((await readChain(ops, fd, at(3))).mark).toBe(T0 + HOUR + 5 * SECOND);
+    } finally {
+      await ops.close(fd);
+    }
+    expect(offlineTime(T0 + 0.5, null)).toBe(T0);
+    expect(offlineTime(T0, T0 + 1)).toBe(T0 + 1);
+  });
+
+  it('clock-reset after a reset compares the system clock with the lowered mark, and stamps it, never the old one', async () => {
+    const { dir, path } = afterReset();
+    expect((await cli(['journal', 'clock-reset', dir, '--yes'], T0 + HOUR + 6 * SECOND)).stderr).toBe(`mcpack: ${NOTHING_TO_RESET}\n`);
+    expect((await cli(['journal', 'clock-reset', dir, '--yes'], T0 + HOUR)).code).toBe(MCPACK_EXIT.ok);
+    expect((await batchesOf(path)).at(-1)!.header.time).toBe(T0 + HOUR + 5 * SECOND);
+  });
+
+  it("accept-truncation after a reset writes its gap at the system clock's time, not the old mark", async () => {
+    const { dir, path, b } = afterReset();
+    b.add([stateRecord('k/more', 3)], { time: T0 + HOUR + 6 * SECOND });
+    b.add([stateRecord('k/last', 4)], { time: T0 + HOUR + 7 * SECOND });
+    const target = b.batches[4]!;
+    writeFileSync(path, flipByte(b.bytes(), target.offset + HEADER_BYTES + 5));
+    const refusal = await recover(path, createFileOps()).then(
+      () => {
+        throw new Error('expected a refusal');
+      },
+      (error: unknown) => error as JournalDamagedError,
+    );
+    expect(refusal).toBeInstanceOf(JournalDamagedError);
+    const line = refusal.message.split('\n').find((l) => l.trim().startsWith('mcpack journal accept-truncation '))!;
+    const run = await cli([...line.trim().split(' ').slice(1), '--yes'], T0 + 2 * HOUR);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    const gap = (await batchesOf(path)).at(-1)!;
+    expect(gap.header).toMatchObject({ writer: OFFLINE_WRITER, time: T0 + 2 * HOUR });
+    expect(gap.records[0]).toMatchObject({ kind: 'evidence', record: { phase: 'gap', ts: T0 + 2 * HOUR } });
+  });
+});
