@@ -73,11 +73,11 @@ import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
 import { waitForLock } from './journal/wait.js';
 import { DEFAULT_FSYNC_BUDGET_CEILING_MS, probeFsync } from './journal/fsync-probe.js';
 import type { FsyncProbeResult } from './journal/fsync-probe.js';
-import { createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, JOURNAL_FILE } from './journal/file-store.js';
-import type { FileStateStore } from './journal/file-store.js';
+import { CLOCK_RESET_KEY, createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, isPendingClockReset, JOURNAL_FILE } from './journal/file-store.js';
+import type { ClockResetRequest, FileStateStore } from './journal/file-store.js';
 import { createMetricsRegistry } from './metrics.js';
 import type { MetricsRegistry } from './metrics.js';
-import { withUpstreamEvidence } from './state/records.js';
+import { buildClockEvidence, withRecords, withUpstreamEvidence } from './state/records.js';
 import { DEFAULT_EVIDENCE_PROFILE } from './evidence/profile.js';
 import type { EvidenceProfile } from './evidence/profile.js';
 // Evidence sinks and D9 (19-09).
@@ -221,6 +221,8 @@ export interface JournalIo {
   readonly drainPollMs?: number;
   /** Each flush's moments (ready to wait, lock taken, lock released) on `performance.now` (MC-5). */
   readonly flushStamps?: (waitStart: number, acquired: number, released: number) => void;
+  /** The system clock the journal's gate clock reads (19-14: clock tests, never a real clock change); default `Date.now`. */
+  readonly wall?: () => number;
 }
 
 /**
@@ -572,7 +574,8 @@ export function assemble(
           ...(evidenceIo.log === undefined ? {} : { log: evidenceIo.log }),
           watch: evidenceIo.watch === true,
         });
-  const journalClock = journalConfig === undefined ? undefined : createGateClock();
+  const wall = input.journalIo?.wall;
+  const journalClock = journalConfig === undefined ? undefined : createGateClock(wall === undefined ? {} : { wall });
   const journalSlot: JournalSlot = {};
   const journalStore =
     journalClock === undefined || buffer === undefined ? undefined : journalSlotStore(journalSlot, journalClock, buffer);
@@ -1397,6 +1400,76 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   slot.startupGap = report.tornTailBytes > 0;
 }
 
+// ─── A clock reset (19-14) ──────────────────────────────────────────────────────
+
+/**
+ * The operator line when this copy performed a clock reset (19-14; FU-07)
+ * **[DOCUMENTED]**: the old gate time, how far ahead of the system clock it
+ * was, and how many plans and holds that had expired by then stay expired.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function clockResetLine(highWater: number, wall: number, expired: number): string {
+  return (
+    `MCPack: clock reset: the gate's time was ${new Date(highWater).toISOString()}, ${Math.max(0, highWater - wall)} ms ahead of the system clock ` +
+    `(${new Date(wall).toISOString()}). ${expired} ${expired === 1 ? 'plan or hold' : 'plans and holds'} that had expired by then ` +
+    "stay expired; the gate's time is the system clock again."
+  );
+}
+
+/**
+ * Process an operator's clock reset request (19-14; FU-07; board Q8 (a);
+ * 19-FORMAT-DRAFT §9), once the journal is open and before anything is
+ * served. With every copy stopped, `mcpack journal clock-reset` wrote the
+ * request ({@link CLOCK_RESET_KEY}); the first copy to start then:
+ * 1. expires, at the old high-water mark, every plan and hold that had
+ *    expired by then (`Gate.expireAtMark`: the hold sweep's normal records
+ *    and events, and plans moved to the reset's time);
+ * 2. writes the `clock` reset record `{ event: 'reset', wall, highWater,
+ *    stepMs, expiredAtReset }` and marks the request processed, in one batch
+ *    that expects the request's version, so two copies starting at once
+ *    process it exactly once (CL-4);
+ * 3. lowers its gate clock to the system clock: the file store does that as
+ *    the batch lands (`GateClock.reset`), and every other copy does the same
+ *    when it reads the record.
+ *
+ * A copy that loses the race writes nothing more: its expiry's batches and
+ * its record expect the request's version, and it applied the winner's reset
+ * when it caught up.
+ *
+ * Exported for tests only (CL-4's race, the refusals); never part of the
+ * public API.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function applyClockReset(assembled: Assembled, journal: JournalSetup, slot: JournalSlot): Promise<void> {
+  const store = slot.store!;
+  const found = await store.get<ClockResetRequest>(CLOCK_RESET_KEY, { fresh: true });
+  if (found === undefined || !isPendingClockReset(found.value)) return;
+  const clock = journal.clock;
+  // The system clock, read through the gate clock: the old mark, and how far the system clock is behind it.
+  const systemNow = (): number => clock.now() - (clock.alarm()?.stepMs ?? 0);
+  const mark = clock.now();
+  const to = systemNow();
+  const guard = { key: CLOCK_RESET_KEY, version: found.version };
+  const expired = await assembled.gate.expireAtMark({ mark, to, guard });
+  const wall = Math.max(to, systemNow());
+  const record = buildClockEvidence({
+    clock: { event: 'reset', wall, highWater: mark, stepMs: Math.max(0, mark - wall), expiredAtReset: expired },
+    policyHash: assembled.policyHash ?? policyHash(null),
+  });
+  const processed: ClockResetRequest = { ...found.value, processed: { at: wall, decisionId: record.decisionId } };
+  const committed = await store.commit(withRecords({ expect: { [CLOCK_RESET_KEY]: found.version }, put: { [CLOCK_RESET_KEY]: processed } }, { evidence: [record] }));
+  if (committed.ok) {
+    (EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line)))(clockResetLine(mark, wall, expired));
+    return;
+  }
+  // Another copy processed it first (its reset applied as this copy caught up), or the batch is still queued
+  // (a durable-wait timeout: the reset applies when it lands).
+  if (committed.conflict.startsWith('version:') || committed.conflict === 'durable_timeout') return;
+  throw new Error(`MCPack: the clock reset couldn't be recorded (the journal refused it: ${committed.conflict}); the gate won't start.`);
+}
+
 // ─── Evidence: the sink, the drain and D9's buffer (19-09) ─────────────────────
 
 /**
@@ -1547,6 +1620,8 @@ export async function startAssembled(
   if (journal !== undefined && journalSlot !== undefined) {
     try {
       await openJournal(assembled, journal, journalSlot, keys, fingerprint);
+      // 19-14 (FU-07): an operator's clock reset request, processed before anything reads the time or serves.
+      await applyClockReset(assembled, journal, journalSlot);
     } catch (error: unknown) {
       assembled.gate.destroy();
       assembled.engine.destroy();
