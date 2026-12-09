@@ -53,9 +53,28 @@
  * `gap` a crash lost: 19-04's double-fault window), and this copy's `writer`
  * record.
  *
- * One copy (19-07). Catch-up on other copies' batches, `fresh` reads and the
- * cross-copy cascade are 19-08's; the writer takes the write lock per flush
- * through {@link LockProvider}, so a second process never writes unserialised.
+ * **Several copies** (19-08; ADR-001 §4.7). Every copy of a deployment opens
+ * the same journal. Each flush takes the write lock with the wait strategy
+ * ({@link WriteLock}), catches up on the batches other copies appended
+ * (`catch-up.ts`: validated as recovery validates them, a dead writer's torn
+ * tail repaired and its `gap` written first), applies them to the durable
+ * view, and only then lets the writer take the queue. A queued batch whose
+ * `expect` another copy's batch made stale fails, with every later queued
+ * batch of this copy that touched one of its keys (D-19-09's cascade); they
+ * answer `version:<key>` (every caller reads again and retries, stages 6–9
+ * for a reservation) and count as `conflicts.crossCopy`. `get` and `scan`
+ * with `fresh` catch up first without the lock: complete, valid batches only,
+ * never a repair; uncontended, that is one `stat`.
+ *
+ * **The failed state** (ADR-001 §4.4, §4.8): besides a failed write or
+ * `fsync`, a catch-up that finds damage other than a torn tail (a forged line
+ * whose chain link is wrong, T-J1), a batch under this copy's own writer
+ * number that it didn't write (T-J3), a journal shorter than what this copy
+ * read, or a changed hash setting. The copy keeps (or takes) the write lock.
+ *
+ * **Generations** (ADR-001 §4.7 item 10): a `writer` record with a higher
+ * generation, read while catching up, is reported once
+ * ({@link FileStoreOptions.onSuperseded}); the assembly drains the copy.
  *
  * @since v2.0 (Phase 19)
  */
@@ -82,15 +101,20 @@ import type {
   TwoPhaseCommit,
   Versioned,
 } from '../state/store.js';
+import { catchUpFresh, catchUpLocked, nodeJournalStat } from './catch-up.js';
+import type { CatchUpOptions, JournalCursor, JournalStat } from './catch-up.js';
 import { evidenceTagMismatch, prepareRecord, sameSetting, zeroDigest } from './chain.js';
 import type { EvidenceBody, PreparedRecord, UnchainedRecord } from './chain.js';
 import { createFileDurably } from './dir.js';
-import type { FileOps } from './fileops.js';
-import { checkRecordShape, decodeHeader, decodePayload, decodeRecord, HEADER_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, MAX_WRITER } from './format.js';
+import { JournalFailedError } from './fileops.js';
+import type { FileOps, JournalFailure } from './fileops.js';
+import { checkRecordShape, decodeHeader, decodePayload, HEADER_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, MAX_WRITER } from './format.js';
 import type { JournalRecord, WriterRecord } from './format.js';
 import type { LockProvider } from './locks.js';
 import { recover } from './recover.js';
 import type { GapInput, RecoveredBatch } from './recover.js';
+import { createWriteLock } from './wait.js';
+import type { WriteLock } from './wait.js';
 import { frameBound, JournalWriter } from './writer.js';
 import type { EntryFailure, WriterEntry, WrittenAt } from './writer.js';
 
@@ -146,9 +170,32 @@ export interface FileStoreOptions {
   /** Default {@link DEFAULT_DURABLE_WAIT_TIMEOUT_MS}. */
   readonly durableWaitTimeoutMs?: number;
   readonly idleFlushMs?: number;
+  /**
+   * 19-07's retry interval for the write lock. Unused since 19-08: the wait
+   * strategy ({@link FileStoreOptions.writeLock}) decides how a copy waits.
+   * Accepted so 19-07's callers stay valid.
+   */
   readonly lockRetryMs?: number;
   /** Default {@link STARTUP_LOCK_TIMEOUT_MS}. */
   readonly startupLockTimeoutMs?: number;
+  /** The write lock with the wait strategy (19-08); default {@link createWriteLock} over {@link locks}. */
+  readonly writeLock?: WriteLock;
+  /** How catch-up reads the journal path's identity and size; default `fs.statSync` (`catch-up.ts`). */
+  readonly stat?: JournalStat;
+  /** How long `close` waits for a busy write lock before giving up what is still queued; default the durable-wait timeout. */
+  readonly closeTimeoutMs?: number;
+  /**
+   * Records another copy wrote, as catch-up applies them, batch by batch
+   * (19-08): the analytics view's catch-up (19-11, `applyJournal`). Never
+   * this copy's own records.
+   */
+  readonly onCaughtUp?: (records: readonly JournalRecord[]) => void;
+  /** A `writer` record with a higher configuration generation than this copy's was read (ADR-001 §4.7 item 10); once per higher value. */
+  readonly onSuperseded?: (generation: number) => void;
+  /** Catch-up repaired a dead writer's torn tail and wrote its `gap` record (`metrics().evidence.gapRecords`). */
+  readonly onGap?: () => void;
+  /** The operator log for why this copy entered the failed state in catch-up; default `console.error`. */
+  readonly log?: (line: string) => void;
   /** Lists a directory (the quarantine, for a lost `gap`); default `fs.promises.readdir`. */
   readonly listDir?: (dir: string) => Promise<readonly string[]>;
   /** Unix ms for quarantine names; default `Date.now`. */
@@ -196,8 +243,12 @@ export interface FileStateStore extends StateStore {
   readAfter(seq: number, opts?: { readonly limit?: number }): Promise<readonly JournalRecord[]>;
   /** This copy's writer number once open, else null. */
   readonly writerNumber: number | null;
-  /** The last durable seq. */
+  /** The last durable seq this copy knows: its own batches and those it caught up on. */
   readonly headSeq: number;
+  /** Catch up on other copies' batches now, without the write lock (what `fresh` reads do first; 19-08). */
+  catchUp(): Promise<void>;
+  /** The highest configuration generation read above this copy's, or null (ADR-001 §4.7 item 10). */
+  readonly supersededBy: number | null;
   journalMetrics(): JournalMetrics;
   /** Sizes of the records committed (`metrics().records`). */
   recordMetrics(): { readonly sizeP99Bytes: number; readonly nearCap: number };
@@ -236,6 +287,40 @@ export function startupLockRefusal(ms: number): string {
     `MCPack: the journal's write lock stayed busy for ${ms / 1000} s at startup: another process holds it ` +
     '(a copy in the failed state keeps it until it exits). Stop it, or start again once it is free.'
   );
+}
+
+/**
+ * Why catch-up put this copy in the failed state (19-08), as the
+ * `JournalFailure.code` of the {@link JournalFailedError} the copy then
+ * answers with, so a gated call gets D9's `journal.failed`:
+ * - `JOURNAL_DAMAGED`: damage other than a torn tail (a forged line, T-J1);
+ * - `JOURNAL_SHRANK`: the file lost bytes this copy had applied;
+ * - `OWN_WRITER`: a batch, or a `writer` record, under this copy's writer number that it didn't write (T-J3);
+ * - `SETTING_CHANGED`: the journal's hash setting changed under this copy;
+ * - `JOURNAL_UNREADABLE`: reading the journal failed (an I/O error), so what other copies wrote is unknown.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export type CatchUpFailureCode = 'JOURNAL_DAMAGED' | 'JOURNAL_SHRANK' | 'OWN_WRITER' | 'SETTING_CHANGED' | 'JOURNAL_UNREADABLE';
+
+/** The operator line when catch-up stops this copy (19-08) **[DOCUMENTED]**. @since v2.0 (Phase 19) */
+export function catchUpFailedLine(detail: string): string {
+  return `MCPack: this copy stopped writing the journal and refuses gated calls until it restarts: ${detail.replace(/^MCPack: /, '')}`;
+}
+
+/** A catch-up failure as the failed state's error (catch-up.ts errors keep their code). */
+function catchUpFailure(error: unknown): JournalFailedError {
+  if (error instanceof JournalFailedError) return error;
+  const code = (error as { code?: unknown } | null)?.code;
+  const known: CatchUpFailureCode = code === 'JOURNAL_DAMAGED' || code === 'JOURNAL_SHRANK' ? code : 'JOURNAL_UNREADABLE';
+  const message = error instanceof Error ? error.message : String(error);
+  // `write`: the copy can't write behind what it read (JournalFailure names no catch-up step).
+  const failure: JournalFailure = { op: 'write', code: known, message };
+  return new JournalFailedError(failure, { cause: error });
+}
+
+function failedWith(code: CatchUpFailureCode, message: string): JournalFailedError {
+  return new JournalFailedError({ op: 'write', code, message });
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────────
@@ -291,7 +376,38 @@ function seqOf(record: JournalRecord): number {
 
 const randomId = (): string => randomBytes(16).toString('base64url');
 
-const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const utf8 = new TextDecoder('utf-8');
+
+const RECORD_KINDS: ReadonlySet<unknown> = new Set(['state', 'evidence', 'event', 'writer']);
+
+/**
+ * The trusted read of a durable frame (19-08, for 19-09's drain): this
+ * journal's own frames, which this process wrote or validated as recovery
+ * does when it read them, under a batch checksum checked again on every
+ * read. So no duplicate-key scan, canonical re-serialisation or shape check,
+ * the bulk of `decodeRecord`'s cost: the JSON and its envelope only.
+ */
+function trustedRecord(frame: Uint8Array): JournalRecord | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(utf8.decode(frame));
+  } catch {
+    return undefined;
+  }
+  if (!isObject(parsed) || parsed['v'] !== 0 || !RECORD_KINDS.has(parsed['kind'])) return undefined;
+  if (parsed['kind'] === 'evidence' && !isObject(parsed['record'])) return undefined;
+  return parsed as unknown as JournalRecord;
+}
+
+/** The key a durable record keeps in the view or the indexes, or undefined (writer records, journal-written gate records). */
+function keyOfRecord(record: JournalRecord): string | undefined {
+  if (record.kind === 'state') return record.key;
+  if (record.kind === 'evidence') {
+    return JOURNAL_PHASES.has(record.record.phase) ? undefined : evidenceKey(record.record as unknown as EvidenceRecord);
+  }
+  if (record.kind === 'event') return `${OUTBOX_PREFIX}${String((record.event as unknown as Record<string, unknown>)['eventId'])}`;
+  return undefined;
+}
 
 /** An evidence record as committed: the journal's chain fields back to the builders' placeholders. */
 function asCommittedEvidence(record: Readonly<Record<string, unknown>>): unknown {
@@ -322,6 +438,12 @@ type Slot =
   | { readonly kind: 'evidence' | 'event'; readonly key: string; readonly value: unknown };
 
 interface QueuedBatch {
+  /** Enqueue order, across this copy's queued batches. */
+  readonly order: number;
+  /** Its `expect` entries, checked again when another copy's batch touches one of their keys (19-08). */
+  readonly expect: readonly (readonly [string, number])[];
+  /** The writer's entry, once queued. */
+  entry: WriterEntry | undefined;
   readonly slots: Slot[];
   readonly specials: string[];
   readonly durable: boolean;
@@ -363,13 +485,23 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const timeoutMs = options.durableWaitTimeoutMs ?? DEFAULT_DURABLE_WAIT_TIMEOUT_MS;
   const timer = options.timer ?? (() => performance.now());
   const path = join(options.dir, JOURNAL_FILE);
+  const stat = options.stat ?? nodeJournalStat;
+  const ownsWriteLock = options.writeLock === undefined;
+  const writeLock = options.writeLock ?? createWriteLock({ locks, dir: options.dir, timer });
+  const log = options.log ?? ((line: string) => console.error(line));
 
   let state: 'new' | 'opening' | 'open' | 'closed' = 'new';
   let writer: JournalWriter | undefined;
   let fd: number | undefined;
+  /** The journal file as this copy follows it (19-08), shared with the writer once open. */
+  let cursor: JournalCursor | undefined;
   let writerNumber: number | null = null;
   let headSeq = 0;
   let nextToken = 0;
+  let nextOrder = 0;
+  let supersededBy: number | null = null;
+  /** Live queued batches, in enqueue order (19-08: checked again after catch-up). */
+  const live = new Set<QueuedBatch>();
 
   const view = new Map<string, ViewEntry>();
   const pending = new Map<string, PendingWrite[]>();
@@ -421,23 +553,24 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     return expected === entry.version || (entry.alias !== undefined && expected === entry.alias);
   };
 
-  /** Reads one batch's frames from disk. */
+  /** Reads one batch's frames from disk; its checksums are checked again. */
   const readFrames = async (offset: number): Promise<readonly Uint8Array[]> => {
+    const at = cursor!.fd;
     const head = new Uint8Array(HEADER_BYTES);
-    await fileOps.readAt(fd!, head, offset);
+    await fileOps.readAt(at, head, offset);
     const decoded = decodeHeader(head);
     if (!decoded.ok) throw new Error(`MCPack: internal: no batch header at byte ${offset} of the journal.`);
     const payload = new Uint8Array(decoded.header.payloadBytes);
-    await fileOps.readAt(fd!, payload, offset + HEADER_BYTES);
+    await fileOps.readAt(at, payload, offset + HEADER_BYTES);
     const frames = decodePayload(decoded.header, payload);
     if (!frames.ok) throw new Error(`MCPack: internal: the batch at byte ${offset} of the journal doesn't decode.`);
     return frames.frames;
   };
 
   const readRecord = async (offset: number, index: number): Promise<JournalRecord> => {
-    const decoded = decodeRecord((await readFrames(offset))[index]!);
-    if (!decoded.ok) throw new Error(`MCPack: internal: record ${index} of the batch at byte ${offset} doesn't decode.`);
-    return decoded.record;
+    const record = trustedRecord((await readFrames(offset))[index]!);
+    if (record === undefined) throw new Error(`MCPack: internal: record ${index} of the batch at byte ${offset} doesn't decode.`);
+    return record;
   };
 
   /** A durable evidence record, as committed. */
@@ -497,6 +630,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   // ─── Committing ───────────────────────────────────────────────────────────
 
   const removePending = (batch: QueuedBatch): void => {
+    live.delete(batch);
     for (const slot of batch.slots) {
       if (slot.kind !== 'state') continue;
       const writes = pending.get(slot.key)!;
@@ -539,7 +673,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   const fail = (batch: QueuedBatch, failure: EntryFailure): void => {
     clearTimeout(batch.timer);
     removePending(batch);
-    if (failure.kind === 'conflict') countConflict(failure.conflict);
+    if (failure.kind === 'conflict') {
+      if (failure.crossCopy === true) metrics.conflicts.crossCopy += 1;
+      else countConflict(failure.conflict);
+    }
     if (batch.settled) return;
     batch.settled = true;
     if (failure.kind === 'conflict') batch.resolve(conflict(failure.conflict));
@@ -633,6 +770,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     });
     durable.catch(() => undefined);
     const queued: QueuedBatch = {
+      order: (nextOrder += 1),
+      expect: Object.entries(batch.expect ?? {}),
+      entry: undefined,
       slots: [],
       specials: [],
       durable: opts.durable !== false,
@@ -681,6 +821,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       done: (records, at) => done(queued, records, at),
       fail: (failure) => fail(queued, failure),
     };
+    queued.entry = entry;
+    live.add(queued);
     writer!.enqueue(entry);
     return { queued: Promise.resolve(OK), durable };
   };
@@ -696,15 +838,211 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     return result.ok ? OK : result;
   };
 
+  // ─── Catch-up (19-08) ─────────────────────────────────────────────────────
+
+  /** Whether `q`'s `expect` on `key` still holds: against the last write queued before it, else the durable view. */
+  const expectHolds = (q: QueuedBatch, key: string, expected: number): boolean => {
+    if (key.startsWith(EVIDENCE_PREFIX) || key.startsWith(OUTBOX_PREFIX)) {
+      const queued = pendingSpecial.get(key);
+      const current =
+        queued !== undefined && queued.batch.order < q.order ? queued.token : (evidence.get(key)?.seq ?? outbox.get(key)?.version ?? 0);
+      return expected === current;
+    }
+    const writes = pending.get(key);
+    if (writes !== undefined) {
+      for (let i = writes.length - 1; i >= 0; i -= 1) {
+        const write = writes[i]!;
+        if (write.batch.order < q.order) return expected === (write.value === null ? 0 : write.token);
+      }
+    }
+    const entry = view.get(key);
+    if (entry === undefined) return expected === 0;
+    return expected === entry.version || (entry.alias !== undefined && expected === entry.alias);
+  };
+
+  /**
+   * Another copy's batches touched `touched` (every key, after a replaced
+   * file): the queued batches whose `expect` they made stale fail, with the
+   * later ones that share a key with them (D-19-09; the writer's cascade).
+   */
+  const revalidate = (touched: ReadonlySet<string> | 'all'): void => {
+    if (touched !== 'all' && touched.size === 0) return;
+    const stale = new Map<WriterEntry, string>();
+    for (const q of live) {
+      for (const [key, expected] of q.expect) {
+        if (touched !== 'all' && !touched.has(key)) continue;
+        if (!expectHolds(q, key, expected)) {
+          stale.set(q.entry!, key);
+          break;
+        }
+      }
+    }
+    if (stale.size > 0) writer!.crossCopy(stale);
+  };
+
+  /** Keys other copies' batches wrote during the catch-up in progress; `'all'` after a replaced file. */
+  let touched: Set<string> | 'all' | null = null;
+  /**
+   * The head this copy knew when the catch-up in progress started. Only
+   * batches after it are new to this copy: a replaced file's rebuild reads
+   * this copy's own earlier batches again, which are neither foreign (T-J3)
+   * nor new to the analytics view.
+   */
+  let knownHead = 0;
+
+  /** A `writer` record another copy wrote: a higher generation is reported once; this copy's own number is refused (T-J3). */
+  const noteWriterRecord = (record: WriterRecord): void => {
+    if (record.writer === writerNumber) {
+      throw failedWith('OWN_WRITER', `a writer record names writer ${record.writer}, this copy's number, and this copy didn't write it.`);
+    }
+    const mine = identity.generation;
+    if (mine === null || record.generation === null || record.generation <= mine) return;
+    if (supersededBy !== null && record.generation <= supersededBy) return;
+    supersededBy = record.generation;
+    options.onSuperseded?.(record.generation);
+  };
+
+  /** One batch another copy wrote, validated by catch-up: into the view and the indexes, as recovery applies them. */
+  const applyOthers = (batch: RecoveredBatch): void => {
+    const unseen = batch.header.firstSeq > knownHead;
+    if (unseen && batch.header.writer === writerNumber) {
+      throw failedWith(
+        'OWN_WRITER',
+        `the batch at byte ${batch.offset} (seq ${batch.header.firstSeq}) carries this copy's writer number ${batch.header.writer}, ` +
+          "and this copy didn't write it: another process writes in its name.",
+      );
+    }
+    clock.observe(batch.header.time);
+    noteBatch(batch.offset, batch.header.firstSeq, batch.header.count);
+    batch.records.forEach((record, index) => {
+      if (unseen && record.kind === 'writer') noteWriterRecord(record as WriterRecord);
+      applyRecorded(record, batch.offset, index);
+      const key = keyOfRecord(record);
+      if (key !== undefined && touched instanceof Set) touched.add(key);
+    });
+    if (!unseen) return;
+    try {
+      options.onCaughtUp?.(batch.records);
+    } catch {
+      // Analytics never stops the journal.
+    }
+  };
+
+  /** Compaction replaced the file (19-15): the view is rebuilt from the new file's start; every queued `expect` is checked again. */
+  const replaced = (): void => {
+    view.clear();
+    evidence.clear();
+    outbox.clear();
+    batches.length = 0;
+    headSeq = 0;
+    touched = 'all';
+  };
+
+  const catchUpOptions = (): CatchUpOptions => ({ path, fileOps, stat, now: options.wallNow ?? Date.now, onBatch: applyOthers, onReplaced: replaced });
+
+  /** After a catch-up: the hash setting must be this copy's (switches are 19-15's), then the stale queued batches fail. */
+  const settle = (): void => {
+    const keys = touched;
+    touched = null;
+    const now = cursor!.chain.setting;
+    if (now !== null && !sameSetting(now, setting)) {
+      throw failedWith('SETTING_CHANGED', `the journal's hash setting changed under this copy to ${now.alg} with "${now.contentKeyId}" and "${now.principalKeyId}".`);
+    }
+    if (keys !== null) revalidate(keys);
+  };
+
+  let stopLogged = false;
+  /** A catch-up failure as the failed state's error, logged once for the operator. */
+  const stopped = (error: unknown): JournalFailedError => {
+    const failure = catchUpFailure(error);
+    if (!stopLogged) {
+      stopLogged = true;
+      log(catchUpFailedLine(failure.failure.message));
+    }
+    return failure;
+  };
+
+  // One catch-up at a time, fresh or under the lock: each reads from where the last one stopped.
+  let catching: Promise<unknown> = Promise.resolve();
+  let catchUps = 0;
+  const serial = <T>(run: () => Promise<T>): Promise<T> => {
+    catchUps += 1;
+    const next = catching.then(run, run).finally(() => {
+      catchUps -= 1;
+    });
+    catching = next.catch(() => undefined);
+    return next;
+  };
+
+  /** The writer's catch-up under the write lock; resolves with a repaired tail's `gap` record to write first. */
+  let lockedCatchUp: Promise<unknown> | null = null;
+  const beforeWrite = (): Promise<readonly PreparedRecord[]> => {
+    const run = serial(async (): Promise<readonly PreparedRecord[]> => {
+      touched = new Set();
+      knownHead = headSeq;
+      let gap: GapInput | null;
+      try {
+        gap = (await catchUpLocked(cursor!, catchUpOptions())).gap;
+        settle();
+      } catch (error: unknown) {
+        touched = null;
+        throw stopped(error);
+      }
+      if (gap === null) return [];
+      const record = buildGateEvidence({ ts: clock.now(), decisionId: `gap_${randomId()}`, policyHash: options.policyHash, ...gap });
+      return [prepareRecord({ kind: 'evidence', record }, setting.alg)];
+    });
+    lockedCatchUp = run;
+    const clear = (): void => {
+      if (lockedCatchUp === run) lockedCatchUp = null;
+    };
+    void run.then(clear, clear);
+    return run;
+  };
+
+  let freshQueued: Promise<void> | null = null;
+  /**
+   * A fresh catch-up (ADR-001 §4.7 item 2): every batch another copy made
+   * durable before this call is applied when it resolves. Never rejects: a
+   * journal it refuses puts the copy in the failed state.
+   */
+  const catchUp = (): Promise<void> => {
+    if (state !== 'open' || writer!.failure !== null || writer!.writing) return Promise.resolve();
+    if (lockedCatchUp !== null) return lockedCatchUp.then(() => undefined, () => undefined);
+    if (catchUps === 0) {
+      // The common case, one synchronous stat: nothing new since this copy last read or wrote.
+      let now: ReturnType<JournalStat> | undefined;
+      try {
+        now = stat(path);
+      } catch {
+        now = undefined;
+      }
+      const c = cursor!;
+      if (now !== undefined && now.dev === c.identity.dev && now.ino === c.identity.ino && now.size === c.offset) return Promise.resolve();
+    }
+    if (freshQueued !== null) return freshQueued;
+    const run = serial(async (): Promise<void> => {
+      freshQueued = null;
+      if (state !== 'open' || writer!.failure !== null || writer!.writing) return;
+      touched = new Set();
+      knownHead = headSeq;
+      try {
+        await catchUpFresh(cursor!, catchUpOptions());
+        settle();
+      } catch (error: unknown) {
+        touched = null;
+        writer!.failFrom(stopped(error));
+      }
+    });
+    freshQueued = run;
+    return run;
+  };
+
   // ─── Opening ──────────────────────────────────────────────────────────────
 
   const lockForStartup = async (): Promise<void> => {
     const limit = options.startupLockTimeoutMs ?? STARTUP_LOCK_TIMEOUT_MS;
-    const start = timer();
-    while (!locks.tryExclusive('write')) {
-      if (timer() - start >= limit) throw new Error(startupLockRefusal(limit));
-      await delay(options.lockRetryMs ?? 5);
-    }
+    if (!(await writeLock.acquire({ timeoutMs: limit }))) throw new Error(startupLockRefusal(limit));
   };
 
   /** A torn-tail repair whose `gap` record a crash lost (19-04's double fault): the journal ends where the cut was. */
@@ -774,16 +1112,16 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       writerNumber = Math.max(result.maxWriter ?? 0, maxWriter) + 1;
       if (writerNumber > MAX_WRITER) throw new Error('MCPack: the journal has run out of writer numbers; compact or restore it.');
       fd = await fileOps.open(path, 'r+');
+      // Under the write lock nothing replaces the file, so the path's identity is the descriptor's.
+      const id = stat(path);
+      cursor = { fd, identity: { dev: id.dev, ino: id.ino }, offset: result.bytes, chain: result.chain };
       writer = new JournalWriter({
-        fd,
         fileOps,
-        locks,
-        chain: result.chain,
+        cursor,
+        lock: writeLock,
         writer: writerNumber,
-        offset: result.bytes,
         clock,
         idleFlushMs: options.idleFlushMs,
-        lockRetryMs: options.lockRetryMs,
         timer,
         observer: {
           flushed(lockWaitMs, flushMs) {
@@ -791,6 +1129,12 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
             metrics.lockWait.add(lockWaitMs);
             metrics.flush.add(flushMs);
           },
+        },
+        beforeWrite,
+        onPrepended(records, at) {
+          records.forEach((record, i) => applyRecorded(record, at.batchOffset, at.firstIndex + i));
+          noteBatch(at.batchOffset, seqOf(records[0]!) - at.firstIndex, at.firstIndex + records.length);
+          options.onGap?.();
         },
       });
 
@@ -854,11 +1198,12 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       });
     } finally {
       // A copy whose startup write failed keeps the lock (the failed state); a refusal releases it.
-      if (writer?.failure === null || writer === undefined) locks.release('write');
+      if (writer?.failure === null || writer === undefined) writeLock.release();
       if (failedOpen) {
         state = 'new';
         if (fd !== undefined) await fileOps.close(fd).catch(() => undefined);
         fd = undefined;
+        cursor = undefined;
         writer = undefined;
       }
     }
@@ -868,6 +1213,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   async function* scan(prefix: string, opts: ScanOptions = {}): AsyncIterable<readonly [string, Versioned<unknown>]> {
     ensureOpen();
+    if (opts.fresh === true) await catchUp();
     const keys = new Set<string>();
     for (const key of view.keys()) if (key.startsWith(prefix)) keys.add(key);
     for (const key of pending.keys()) if (key.startsWith(prefix)) keys.add(key);
@@ -899,9 +1245,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     }
     for (let i = lo; i < batches.length && out.length < limit; i += 1) {
       for (const frame of await readFrames(batches[i]!.offset)) {
-        const decoded = decodeRecord(frame);
-        if (!decoded.ok) throw new Error('MCPack: internal: a durable journal record no longer decodes.');
-        if (seqOf(decoded.record) > seq && out.length < limit) out.push(decoded.record);
+        const record = trustedRecord(frame);
+        if (record === undefined) throw new Error('MCPack: internal: a durable journal record no longer decodes.');
+        if (seqOf(record) > seq && out.length < limit) out.push(record);
       }
     }
     return out;
@@ -912,8 +1258,11 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     const wasOpen = state === 'open';
     state = 'closed';
     if (!wasOpen) return;
-    await writer!.drain();
-    await fileOps.close(fd!).catch(() => undefined);
+    // Bounded (19-07 carry): a write lock another process never releases doesn't hold close forever.
+    await writer!.drain({ timeoutMs: options.closeTimeoutMs ?? timeoutMs });
+    await catching;
+    if (ownsWriteLock) writeLock.close();
+    await fileOps.close(cursor!.fd).catch(() => undefined);
   };
 
   return {
@@ -921,8 +1270,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     sharing: 'host' as const,
     clock,
     open,
-    async get<T>(key: string): Promise<Versioned<T> | undefined> {
+    async get<T>(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<T> | undefined> {
       ensureOpen();
+      if (opts?.fresh === true) await catchUp();
       return (await read(key)) as Versioned<T> | undefined;
     },
     commit,
@@ -930,11 +1280,18 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     scan,
     readAfter,
     close,
+    async catchUp() {
+      ensureOpen();
+      await catchUp();
+    },
     get writerNumber() {
       return writerNumber;
     },
     get headSeq() {
       return headSeq;
+    },
+    get supersededBy() {
+      return supersededBy;
     },
     journalMetrics(): JournalMetrics {
       return {
