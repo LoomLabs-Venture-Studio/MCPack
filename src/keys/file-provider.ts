@@ -1,7 +1,7 @@
 /**
  * Key-file provider (D-18-03).
  *
- * Reads the four deployment keys from one JSON file shaped like
+ * Reads the five deployment keys from one JSON file shaped like
  * `DeploymentKeysConfig`, with keys as base64 or base64url text. Before
  * reading, the file must be a regular file (not a symlink), readable and
  * writable by its owner only (`mode & 0o077 === 0`), and owned by the process
@@ -84,7 +84,7 @@ async function readKeyFile(path: string): Promise<Map<KeyPurpose, KeyRing>> {
     throw new Error('MCPack: the key file is not valid JSON.');
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('MCPack: the key file must hold a JSON object with request, requestState, content and webhook.');
+    throw new Error('MCPack: the key file must hold a JSON object with request, requestState, content, webhook and principal.');
   }
   const out = new Map<KeyPurpose, KeyRing>();
   for (const purpose of KEY_PURPOSES) {
