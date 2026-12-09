@@ -68,11 +68,13 @@ The empty-string role `""` represents "undefined role" — a caller that has no 
 
 | Event | Source | Scope |
 |---|---|---|
-| `call` | a `completed` evidence record with outcome `allow` | every copy of the deployment the view has read |
-| `denial` | a `denied` evidence record that names a tool (exceptions below) | every copy of the deployment the view has read |
+| `call` | a `completed` evidence record with outcome `allow` | the copy that wrote the record (for now; see below) |
+| `denial` | a `denied` evidence record that names a tool (exceptions below) | the copy that wrote the record (for now; see below) |
 | `search`, `miss` | the engine, at `search_tools` | the copy that served the search |
 
-The gate takes the evidence records it commits into the view once the store reports them written (or when a record that missed its durable wait lands after all). With a journal shared by several copies, each copy also takes the records the other copies wrote as it reads them from the journal, so its calls and denials cover the whole deployment from its own start. Nothing is written for analytics: no extra record, no I/O on a call's path.
+The gate takes the evidence records it commits into the view once the store reports them written (or when a record that missed its durable wait lands after all). Nothing is written for analytics: no extra record, no I/O on a call's path.
+
+**Per copy, for now.** Each copy counts the records it writes itself, so with several copies of a deployment each reports its own calls and denials. The goal (D-19-33) is that a copy also counts the records the other copies write to a shared journal, as it reads them while catching up, so that its calls and denials cover the whole deployment from its own start. That comes with the journal's multi-copy catch-up (plan 19-08); until it lands, calls and denials are per copy, like searches and misses.
 
 An event carries only `tool`, `role` and `ts`. The evidence record's other fields (the caller's pseudonym, the argument hash, facts, arguments, decision, plan and hold IDs) never reach the snapshot.
 
@@ -91,7 +93,7 @@ Fire on every `search_tools` call that runs a ranked `query`. No event is record
 
 One per **completed allowed call**: a `completed` evidence record with outcome `allow`, in both modes, direct or through `call_tool`, and for a held call run on approval (with the role of the caller who asked). Record `{ tool, role, ts }`.
 
-Evidence keeps no result status, so a call counts whatever the tool answered: a handler that throws or returns `{ isError: true }` made a completed call. (1.1 counted only results without `isError`; WR-02's other rule, that a failed call doesn't mark its schema delivered in a session, is unchanged.) A call of a tool with `sideEffects: 'none'` that fails is recorded as failed (outcome `deny`) and is no call; neither is a call that never completed (refused, held and not yet run, or uncertain).
+A call is an allowed, completed call whether or not the tool reported an error, with or without a journal. **This reverses 1.1's WR-02 behaviour: a handler that returns `{ isError: true }` now counts as a call**, and so does one that throws (1.1 counted only results without `isError`). Evidence keeps no result status, so analytics can't tell a tool's error from its success. WR-02's other rule is unchanged: a call that answers `isError` doesn't mark its tool's schema delivered in a session. A call of a tool with `sideEffects: 'none'` that fails is recorded as failed (outcome `deny`) and is no call; neither is a call that never completed (refused, held and not yet run, or uncertain).
 
 ### `denial` events
 
