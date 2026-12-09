@@ -1,0 +1,981 @@
+/**
+ * The journal format, both hash chains and the setting per seq (plan 19-04,
+ * Task 1; 19-FORMAT-DRAFT §2.1–§2.4, signed off 2026-12-09):
+ * - JR-1: every record kind round-trips, and each limit is refused at its edge;
+ * - JR-2: checksum mismatches and unknown flags;
+ * - JR-3: §2.4's hash input, pinned by fixed vectors computed independently;
+ * - JR-4: the method computed per seq, switches, and the first record;
+ * - JR-5: RFC 8785's own examples;
+ * - T-I1: a state record altered with a valid CRC fails chain verification;
+ * - verifyEvidenceChain (§10): a sink's records verified alone.
+ */
+import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { batchChecksum } from '../src/journal/checksum.js';
+import type { Digest } from '../src/crypto/digest.js';
+import { verifyEvidenceChain } from '../src/evidence/verify.js';
+import {
+  bodyDigestOf,
+  CARRIED_KEY,
+  digestOf,
+  evidenceTags,
+  hashInput,
+  JournalChain,
+  JournalChainError,
+  prepareRecord,
+  recordBody,
+  recordHash,
+  tagFits,
+  zeroDigest,
+  type BatchProblem,
+  type StateTagSource,
+  type UnchainedRecord,
+} from '../src/journal/chain.js';
+import {
+  canonicalJson,
+  decodeHeader,
+  decodePayload,
+  decodeRecord,
+  encodeBatch,
+  encodeRecord,
+  hasDuplicateKey,
+  HEADER_BYTES,
+  isHashSetting,
+  JournalLimitError,
+  MAX_FRAME_BYTES,
+  MAX_PAYLOAD_BYTES,
+  MAX_RECORDS,
+  MAX_SEQ,
+  parseDigest,
+  parseKeyedDigest,
+  type ChainedEvidence,
+  type EvidenceEnvelope,
+  type JournalRecord,
+  type StateRecord,
+} from '../src/journal/format.js';
+import type { HashSetting } from '../src/state/store.js';
+import {
+  append,
+  callRecord,
+  digestTag,
+  eventRecord,
+  firstCheckpoint,
+  flipByte,
+  framesOf,
+  gateRecord,
+  headerBytes,
+  JournalBuilder,
+  keyedTag,
+  POLICY_HASH,
+  reframe,
+  restatement,
+  SETTING,
+  smallJournal,
+  spliceBatch,
+  stateRecord,
+  switchCheckpoint,
+  T0,
+  withHeader,
+  writerRecord,
+  type BuiltBatch,
+} from './support/journal-builder.js';
+
+const S256: HashSetting = { alg: 'sha256', contentKeyId: 'c1', principalKeyId: 'p1' };
+const S384_2: HashSetting = { alg: 'sha384', contentKeyId: 'c2', principalKeyId: 'p2' };
+
+/** Verifies a whole in-memory journal with the chain; the first problem, or null. */
+function verifyBytes(bytes: Uint8Array, chain = JournalChain.empty()): { problem: BatchProblem | string | null; chain: JournalChain } {
+  let at = 0;
+  while (at < bytes.length) {
+    const h = decodeHeader(bytes.subarray(at, at + HEADER_BYTES));
+    if (!h.ok) return { problem: h.problem, chain };
+    const payload = bytes.subarray(at + HEADER_BYTES, at + HEADER_BYTES + h.header.payloadBytes);
+    const p = decodePayload(h.header, payload);
+    if (!p.ok) return { problem: p.problem, chain };
+    const check = chain.acceptBatch(h.header, p.frames);
+    if (!check.ok) return { problem: check.problem, chain };
+    at += HEADER_BYTES + h.header.payloadBytes;
+  }
+  return { problem: null, chain };
+}
+
+function kindOf(result: { problem: BatchProblem | string | null }): string | null {
+  const p = result.problem;
+  return p === null ? null : typeof p === 'string' ? p : p.kind;
+}
+
+function evidenceOf(record: JournalRecord): ChainedEvidence & Record<string, unknown> {
+  if (record.kind !== 'evidence') throw new Error('not evidence');
+  return record.record as ChainedEvidence & Record<string, unknown>;
+}
+
+/** The records of a batch rebuilt with `change` applied to record `index` (hash left as is). */
+function forged(batch: BuiltBatch, index: number, change: (r: Record<string, unknown>) => Record<string, unknown>): Uint8Array {
+  const records = batch.records.map((r, i) => (i === index ? (change(structuredClone(r) as unknown as Record<string, unknown>) as unknown as JournalRecord) : r));
+  return reframe(batch, framesOf(records));
+}
+
+/** Re-hashes a record under `alg` with its current links (a forger who recomputes hashes). */
+function rehash(record: JournalRecord, alg: HashSetting['alg']): JournalRecord {
+  const hash = recordHash(record, alg);
+  return record.kind === 'evidence' ? { ...record, record: { ...record.record, hash } } : ({ ...record, hash } as JournalRecord);
+}
+
+// ── JR-1 ─────────────────────────────────────────────────────────────────────
+
+describe('JR-1: every record kind round-trips; each limit is refused at its edge', () => {
+  it('JR-1: state, event, writer and evidence records survive frame, batch, header and payload exactly', () => {
+    const b = new JournalBuilder();
+    const batch = b.add([firstCheckpoint(), writerRecord(1), stateRecord('usage/x', { used: 1, note: 'é€😀' }), eventRecord('hold_1'), callRecord(SETTING, 'dec_1')]);
+    const bytes = b.bytes();
+    const h = decodeHeader(bytes);
+    expect(h.ok).toBe(true);
+    if (!h.ok) return;
+    expect(h.header).toMatchObject({ writer: 1, firstSeq: 1, count: 5, payloadBytes: bytes.length - HEADER_BYTES, time: T0 });
+    const p = decodePayload(h.header, bytes.subarray(HEADER_BYTES));
+    expect(p.ok).toBe(true);
+    if (!p.ok) return;
+    const decoded = p.frames.map((f) => decodeRecord(f));
+    expect(decoded.map((d) => (d.ok ? d.record : d))).toEqual(batch.records);
+    expect(batch.records.map((r) => r.kind)).toEqual(['evidence', 'writer', 'state', 'event', 'evidence']);
+    const event = batch.records[3] as Extract<JournalRecord, { kind: 'event' }>;
+    expect(event.event.seq).toBe(event.seq);
+    expect(verifyBytes(bytes).problem).toBeNull();
+  });
+
+  it('JR-1: a frame of 17,408 bytes is accepted, 17,409 refused when encoding and when reading', () => {
+    expect(() => encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [new Uint8Array(MAX_FRAME_BYTES)] })).not.toThrow();
+    expect(() => encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [new Uint8Array(MAX_FRAME_BYTES + 1)] })).toThrow(JournalLimitError);
+    expect(() => encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [new Uint8Array(0)] })).toThrow(/limit is 17408/);
+    // A record whose canonical form is one byte over.
+    const base = encodeRecord({ v: 0, kind: 'state', seq: 1, key: 'k', value: '', prev: zeroDigest('sha384'), hash: zeroDigest('sha384') }).length;
+    const at = (n: number): StateRecord => ({ v: 0, kind: 'state', seq: 1, key: 'k', value: 'x'.repeat(n), prev: zeroDigest('sha384'), hash: zeroDigest('sha384') });
+    expect(encodeRecord(at(MAX_FRAME_BYTES - base)).length).toBe(MAX_FRAME_BYTES);
+    const err = (() => {
+      try {
+        encodeRecord(at(MAX_FRAME_BYTES - base + 1));
+      } catch (e) {
+        return e as JournalLimitError;
+      }
+      return null;
+    })();
+    expect(err?.limit).toBe('frame');
+    expect(err?.message).toBe('MCPack: a journal record is 17409 bytes; the limit is 17408.');
+    // Reading: a frame length of 17,409 with valid checksums is framing damage.
+    const payload = Buffer.alloc(4 + MAX_FRAME_BYTES + 1);
+    payload.writeUInt32LE(MAX_FRAME_BYTES + 1, 0);
+    const header = { writer: 1, firstSeq: 1, count: 1, payloadBytes: payload.length, time: T0, payloadCrc: 0, headerCrc: 0 };
+    const crc = decodePayload({ ...header, payloadCrc: crcOf(payload) }, payload);
+    expect(crc).toEqual({ ok: false, problem: 'framing' });
+  });
+
+  it('JR-1: a payload of exactly 4 MiB is accepted and one byte more refused', () => {
+    // 255 frames of 16,384 bytes and one of 15,360: 255 × 16,388 + 15,364 = 4,194,304.
+    const frames = [...Array.from({ length: 255 }, () => new Uint8Array(16_384).fill(0x78)), new Uint8Array(15_360).fill(0x78)];
+    const exact = encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames });
+    expect(exact.length).toBe(HEADER_BYTES + MAX_PAYLOAD_BYTES);
+    const h = decodeHeader(exact);
+    expect(h.ok && h.header.payloadBytes).toBe(MAX_PAYLOAD_BYTES);
+    if (h.ok) expect(decodePayload(h.header, exact.subarray(HEADER_BYTES)).ok).toBe(true);
+    const over = [...frames.slice(0, -1), new Uint8Array(15_361)];
+    expect(() => encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: over })).toThrow(/payload is 4194305 bytes; the limit is 4194304/);
+    expect(decodeHeader(headerBytes({ firstSeq: 1n, count: 1, payloadBytes: MAX_PAYLOAD_BYTES })).ok).toBe(true);
+    expect(decodeHeader(headerBytes({ firstSeq: 1n, count: 1, payloadBytes: MAX_PAYLOAD_BYTES + 1 }))).toMatchObject({ ok: false, problem: 'limits' });
+  });
+
+  it('JR-1: 65,535 records are accepted and 65,536 refused; zero records refused', () => {
+    const one = new Uint8Array([0x78]);
+    const max = encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: Array.from({ length: MAX_RECORDS }, () => one) });
+    const h = decodeHeader(max);
+    expect(h.ok && h.header.count).toBe(MAX_RECORDS);
+    if (h.ok) expect(decodePayload(h.header, max.subarray(HEADER_BYTES)).ok).toBe(true);
+    expect(() => encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: Array.from({ length: MAX_RECORDS + 1 }, () => one) })).toThrow(/1 to 65535 records, not 65536/);
+    expect(() => encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [] })).toThrow(JournalLimitError);
+    expect(decodeHeader(headerBytes({ firstSeq: 1n, count: MAX_RECORDS + 1, payloadBytes: 10 }))).toMatchObject({ problem: 'limits' });
+    expect(decodeHeader(headerBytes({ firstSeq: 1n, count: 0, payloadBytes: 10 }))).toMatchObject({ problem: 'limits' });
+  });
+
+  it('JR-1: seq 2^53 − 1 is the last seq a batch may hold; seq 0 and 2^53 are refused', () => {
+    const one = new Uint8Array([0x78]);
+    expect(decodeHeader(encodeBatch({ writer: 1, firstSeq: MAX_SEQ, time: T0, frames: [one] })).ok).toBe(true);
+    expect(() => encodeBatch({ writer: 1, firstSeq: MAX_SEQ, time: T0, frames: [one, one] })).toThrow(/sequence numbers must run from 1 to 9007199254740991/);
+    expect(() => encodeBatch({ writer: 1, firstSeq: 0, time: T0, frames: [one] })).toThrow(JournalLimitError);
+    expect(decodeHeader(headerBytes({ firstSeq: BigInt(MAX_SEQ) - 1n, count: 2, payloadBytes: 10 })).ok).toBe(true);
+    expect(decodeHeader(headerBytes({ firstSeq: BigInt(MAX_SEQ), count: 2, payloadBytes: 10 }))).toMatchObject({ problem: 'limits' });
+    expect(decodeHeader(headerBytes({ firstSeq: 2n ** 53n, count: 1, payloadBytes: 10 }))).toMatchObject({ problem: 'limits' });
+    expect(decodeHeader(headerBytes({ firstSeq: 0n, count: 1, payloadBytes: 10 }))).toMatchObject({ problem: 'limits' });
+    expect(decodeHeader(headerBytes({ firstSeq: 1n, count: 1, payloadBytes: 10, time: 2n ** 53n }))).toMatchObject({ problem: 'limits' });
+    // Writer numbers are unsigned 32-bit; times are non-negative safe integers.
+    expect(() => encodeBatch({ writer: 2 ** 32, firstSeq: 1, time: T0, frames: [one] })).toThrow(/unsigned 32-bit/);
+    expect(() => encodeBatch({ writer: -1, firstSeq: 1, time: T0, frames: [one] })).toThrow(JournalLimitError);
+    expect(() => encodeBatch({ writer: 1, firstSeq: 1, time: -1, frames: [one] })).toThrow(/time must be a non-negative safe integer/);
+  });
+
+  it('JR-1: a payload whose frames run short, overrun or leave bytes over is framing damage', () => {
+    const frame = (n: number): Buffer => {
+      const b = Buffer.alloc(4 + n, 0x78);
+      b.writeUInt32LE(n, 0);
+      return b;
+    };
+    const check = (payload: Buffer, count: number) =>
+      decodePayload({ writer: 1, firstSeq: 1, count, payloadBytes: payload.length, time: T0, payloadCrc: crcOf(payload), headerCrc: 0 }, payload);
+    expect(check(frame(3), 1).ok).toBe(true);
+    expect(check(frame(3), 2)).toEqual({ ok: false, problem: 'framing' }); // count says 2, one frame
+    expect(check(Buffer.concat([frame(3), Buffer.from([1])]), 1)).toEqual({ ok: false, problem: 'framing' }); // a byte over
+    expect(check(frame(3).subarray(0, 5), 1)).toEqual({ ok: false, problem: 'framing' }); // overruns
+    expect(check(frame(0), 1)).toEqual({ ok: false, problem: 'framing' }); // an empty frame
+    expect(check(Buffer.from([1, 0]), 1)).toEqual({ ok: false, problem: 'framing' }); // a short prefix
+  });
+
+  it('JR-1: a frame that is not a record says why, without quoting it', () => {
+    const problem = (text: string | Uint8Array) => {
+      const d = decodeRecord(typeof text === 'string' ? Buffer.from(text, 'utf8') : text);
+      return d.ok ? 'ok' : `${d.problem}: ${d.detail}`;
+    };
+    expect(problem(Uint8Array.of(0x7b, 0xff, 0x7d))).toBe('utf8: the frame is not valid UTF-8');
+    expect(problem('{')).toBe('json: the frame is not valid JSON');
+    expect(problem('{ "v":0}')).toBe('not_canonical: the record is not in canonical JSON form');
+    expect(problem('{"v":1.0}')).toMatch(/^not_canonical/);
+    expect(problem('{"s":"\\u0061"}')).toMatch(/^not_canonical/);
+    expect(problem('{"s":"\\udead"}')).toMatch(/^not_canonical/); // a lone surrogate: RFC 8785 refuses it
+    expect(problem('[]')).toBe('shape: the frame is not a JSON object');
+    expect(problem('{"v":1}')).toBe('shape: the record has an unknown v');
+    expect(problem('{"kind":"other","v":0}')).toBe('shape: the record has an unknown kind');
+    const z = zeroDigest('sha384');
+    const state = { v: 0, kind: 'state', seq: 1, key: 'k', value: 1, prev: z, hash: z };
+    expect(problem(canonicalJson(state))).toBe('ok');
+    expect(problem(canonicalJson({ ...state, extra: 1 }))).toBe('shape: a state record has other keys than §2.3 lists');
+    expect(problem(canonicalJson({ ...state, seq: 0 }))).toBe('shape: a state record has an invalid field');
+    expect(problem(canonicalJson({ ...state, key: 1 }))).toBe('shape: a state record has an invalid field');
+    expect(problem(canonicalJson({ ...state, prev: 'md5:00' }))).toMatch(/^shape/);
+    expect(problem(canonicalJson({ ...state, hash: `sha384:${'0'.repeat(95)}` }))).toMatch(/^shape/);
+    const event = { v: 0, kind: 'event', seq: 2, event: { seq: 2 }, prev: z, hash: z };
+    expect(problem(canonicalJson(event))).toBe('ok');
+    expect(problem(canonicalJson({ ...event, event: { seq: 3 } }))).toMatch(/event's seq isn't the record's/);
+    expect(problem(canonicalJson({ ...event, more: 1 }))).toMatch(/an event record has other keys/);
+    const writer = { v: 0, kind: 'writer', seq: 1, ts: 1, writer: 1, writerId: 'w', generation: null, fingerprint: 'f', manifest: null, mode: 'm', mcpack: 'x', node: 'n', prev: z, hash: z };
+    expect(problem(canonicalJson(writer))).toBe('ok');
+    for (const bad of [{ writer: 2 ** 32 }, { writer: 1.5 }, { ts: -1 }, { generation: '7' }, { manifest: 1 }, { writerId: 1 }, { fingerprint: 1 }, { mode: 1 }, { mcpack: 1 }, { node: 1 }]) {
+      expect(problem(canonicalJson({ ...writer, ...bad }))).toBe('shape: a writer record has an invalid field');
+    }
+    expect(problem(canonicalJson({ ...writer, extra: 1 }))).toMatch(/a writer record has other keys/);
+    const ev = { v: 0, seq: 1, phase: 'gap', prev: z, evidenceSeq: 1, evidencePrev: z, hash: z };
+    const envelope = (record: unknown, more: object = {}) => canonicalJson({ v: 0, kind: 'evidence', record, ...more });
+    expect(problem(envelope(ev))).toBe('ok');
+    expect(problem(envelope(ev, { seq: 1 }))).toMatch(/an evidence envelope has other keys/);
+    expect(problem(envelope([]))).toBe('shape: its evidence record is not an object');
+    expect(problem(envelope({ ...ev, v: 1 }))).toBe('shape: its evidence record has an unknown v');
+    expect(problem(envelope({ ...ev, phase: 'other' }))).toBe('shape: its evidence record has an unknown phase');
+    expect(problem(envelope({ ...ev, evidenceSeq: 0 }))).toBe('shape: its evidence record has an invalid seq or evidenceSeq');
+    expect(problem(envelope({ ...ev, evidencePrev: 'x' }))).toBe('shape: its evidence record has an invalid evidencePrev');
+    const cp = { ...ev, phase: 'checkpoint', reason: 'first', nextHash: SETTING };
+    expect(problem(envelope(cp))).toBe('ok');
+    expect(problem(envelope({ ...cp, reason: 'other' }))).toBe('shape: its checkpoint has an unknown reason');
+    expect(problem(envelope({ ...cp, nextHash: { ...SETTING, alg: 'md5' } }))).toBe('shape: its checkpoint has an invalid nextHash (unknown method or key ID)');
+    expect(problem(envelope({ ...cp, nextHash: { ...SETTING, contentKeyId: 'a b' } }))).toMatch(/invalid nextHash/);
+    expect(problem(envelope({ ...cp, nextHash: { ...SETTING, extra: 1 } }))).toMatch(/invalid nextHash/);
+  });
+});
+
+/** The format's checksum (CRC-32, checksum.ts). */
+function crcOf(bytes: Uint8Array): number {
+  return batchChecksum(bytes);
+}
+
+// ── JR-2 ─────────────────────────────────────────────────────────────────────
+
+describe('JR-2: a checksum mismatch makes the batch invalid; unknown flags are damage', () => {
+  const batch = smallJournal(1).batches[1] as BuiltBatch;
+
+  it('JR-2: a byte flipped in the header fails the header checksum; in the payload, the payload checksum', () => {
+    expect(decodeHeader(batch.bytes).ok).toBe(true);
+    for (const at of [4, 8, 12, 20, 24, 28, 36, 40, 43]) {
+      expect(decodeHeader(flipByte(batch.bytes, at))).toEqual({ ok: false, problem: 'header_checksum' });
+    }
+    expect(decodeHeader(flipByte(batch.bytes, 0))).toEqual({ ok: false, problem: 'magic' });
+    expect(decodeHeader(batch.bytes.subarray(0, 43))).toEqual({ ok: false, problem: 'short' });
+    const h = decodeHeader(batch.bytes);
+    if (!h.ok) throw new Error('header');
+    for (const at of [HEADER_BYTES, HEADER_BYTES + 4, batch.length - 1]) {
+      expect(decodePayload(h.header, flipByte(batch.bytes, at).subarray(HEADER_BYTES))).toEqual({ ok: false, problem: 'payload_checksum' });
+    }
+  });
+
+  it('JR-2: unknown flags or format with a valid header checksum are refused, with the fields as written', () => {
+    expect(decodeHeader(withHeader(batch.bytes, { flags: 2 }))).toEqual({
+      ok: false,
+      problem: 'flags',
+      fields: { format: 1, flags: 2, writer: 1, firstSeq: batch.firstSeq, count: 4 },
+    });
+    expect(decodeHeader(withHeader(batch.bytes, { format: 2 }))).toMatchObject({ ok: false, problem: 'format', fields: { format: 2 } });
+  });
+});
+
+// ── JR-3 ─────────────────────────────────────────────────────────────────────
+
+describe('JR-3: §2.4 hash input [PUBLIC, STABLE]', () => {
+  // Fixed vectors: canonical text written out by hand, digests computed once with node:crypto alone
+  // (not this module) and pinned here, so neither the recipe nor the canonicaliser can drift silently.
+  const Z384 = `sha384:${'0'.repeat(96)}`;
+  const Z256 = `sha256:${'0'.repeat(64)}`;
+  const V = {
+    v1BD: 'sha384:4a242bafa5028398984312a572930c61f4e76a2595538c4b5db0a2b348c2b7e2259b218a31417061a16a908a21d6cb66',
+    v1H: 'sha384:5a6fcd01c0b31f4c6f21d0cbf805ffdc5ccbcb34ff2d9fb2cb3e52ec53dd341c7d43a3ea1cb95be1e5f65ab1637898ca',
+    v2BD: 'sha384:a168cda40162d13675e7b2d15564f4b61f1e02de9095398652dfebea2bbc19dd3a54ab8d6705af37f7409c7f2f7c2f02',
+    v2H: 'sha384:c1e6954e7fbabe8ffdbded257889236d18654557bf0f5bdaca91e2c07fc28a4e3d2616aebcad77029f0cfaa5bc61ba55',
+    v3BD: 'sha384:ca9a50469eca47b693bdaa6138aef34fc9987973b1b1ffde4f0fba605b9a1846cd611514f5d8e1363d3f6121ba70c28f',
+    v3H: 'sha384:af547aa5cca4eba0723af2a9f1a952195ff10dd6941ee71818e423e7aa7f6a38bc0b8958f98ee00cae2e85fa6a387637',
+    v4BD: 'sha384:e1db207e910bad4b8013c0dd52db5c14db4d36a9008eea79e8c3aecc03956e659edf1ea44ba559f979c7a6243aa239cf',
+    v4H: 'sha384:f7b31093b2b74832df00a4367e5f6687ff71950f6264ae2f44e9d14c2b524765e08e799cea0a45d9f5c226d608129fdb',
+    v5BD: 'sha256:2a06cd120cd70a452f1524e13e4589db5b036204a191d5ea094b2fbd930b2247',
+    v5H: 'sha256:568df32f4712975e9e9fdec5035ac81ba87ed3e351eb8f383853fd1a2bc8b459',
+  } as const;
+  const P = POLICY_HASH;
+
+  const v1 = {
+    v: 0, kind: 'evidence',
+    record: { v: 0, ts: T0, phase: 'checkpoint', decisionId: 'cp_first', policyHash: P, reason: 'first', nextHash: SETTING, seq: 1, prev: Z384, evidenceSeq: 1, evidencePrev: Z384, hash: V.v1H },
+  } as unknown as JournalRecord;
+  const v2 = {
+    v: 0, kind: 'state', seq: 2, key: `usage/hmac-sha384:c1:${'7e'.repeat(48)}`, value: { window: '2026-12-09', used: 4000 }, prev: V.v1H, hash: V.v2H,
+  } as unknown as JournalRecord;
+  const v3 = {
+    v: 0, kind: 'evidence',
+    record: {
+      v: 0, seq: 3, ts: T0 + 1000, phase: 'authorized', decisionId: 'dec_v3', policyHash: P,
+      principalKey: `hmac-sha384:p1:${'c3'.repeat(48)}`, role: 'support-agent', tool: 'refund_payment',
+      argHash: `hmac-sha384:c1:${'a1'.repeat(48)}`, outcome: 'allow', rulesFired: [], planId: null, holdId: null,
+      facts: { memo: { truncated: true, hash: `hmac-sha384:c1:${'b2'.repeat(48)}`, bytes: 2048 }, amount: 4200 },
+      upstream: 'payments', prev: V.v2H, evidenceSeq: 2, evidencePrev: V.v1H, hash: V.v3H,
+    },
+  } as unknown as JournalRecord;
+  const v4 = {
+    v: 0, kind: 'event', seq: 4,
+    event: { v: 0, eventId: 'evt_v4', type: 'hold.created', holdId: 'hold_v4', kind: 'call', status: 'pending', approverRole: 'finance-lead', seq: 4, at: T0 + 2000 },
+    prev: V.v3H, hash: V.v4H,
+  } as unknown as JournalRecord;
+  const v5 = {
+    v: 0, kind: 'evidence',
+    record: { v: 0, ts: T0, phase: 'checkpoint', decisionId: 'cp_first', policyHash: P, reason: 'first', nextHash: S256, seq: 1, prev: Z256, evidenceSeq: 1, evidencePrev: Z256, hash: V.v5H },
+  } as unknown as JournalRecord;
+
+  it('JR-3: the body, its digest, the hash input and the hash of each vector are exactly as pinned', () => {
+    const cases: [JournalRecord, 'sha256' | 'sha384', string, string, string, string][] = [
+      [v1, 'sha384',
+        `{"decisionId":"cp_first","nextHash":{"alg":"sha384","contentKeyId":"c1","principalKeyId":"p1"},"phase":"checkpoint","policyHash":"${P}","reason":"first","ts":1765270000000,"v":0}`,
+        V.v1BD, `["mcpack-journal",1,"evidence",1,"${Z384}",1,"${Z384}","${V.v1BD}"]`, V.v1H],
+      [v2, 'sha384',
+        `{"key":"usage/hmac-sha384:c1:${'7e'.repeat(48)}","kind":"state","v":0,"value":{"used":4000,"window":"2026-12-09"}}`,
+        V.v2BD, `["mcpack-journal",1,"state",2,"${V.v1H}",null,null,"${V.v2BD}"]`, V.v2H],
+      [v3, 'sha384',
+        `{"argHash":"hmac-sha384:c1:${'a1'.repeat(48)}","decisionId":"dec_v3","facts":{"amount":4200,"memo":{"bytes":2048,"hash":"hmac-sha384:c1:${'b2'.repeat(48)}","truncated":true}},"holdId":null,"outcome":"allow","phase":"authorized","planId":null,"policyHash":"${P}","principalKey":"hmac-sha384:p1:${'c3'.repeat(48)}","role":"support-agent","rulesFired":[],"tool":"refund_payment","ts":1765270001000,"upstream":"payments","v":0}`,
+        V.v3BD, `["mcpack-journal",1,"evidence",3,"${V.v2H}",2,"${V.v1H}","${V.v3BD}"]`, V.v3H],
+      [v4, 'sha384',
+        `{"event":{"approverRole":"finance-lead","at":1765270002000,"eventId":"evt_v4","holdId":"hold_v4","kind":"call","seq":4,"status":"pending","type":"hold.created","v":0},"kind":"event","v":0}`,
+        V.v4BD, `["mcpack-journal",1,"event",4,"${V.v3H}",null,null,"${V.v4BD}"]`, V.v4H],
+      [v5, 'sha256',
+        `{"decisionId":"cp_first","nextHash":{"alg":"sha256","contentKeyId":"c1","principalKeyId":"p1"},"phase":"checkpoint","policyHash":"${P}","reason":"first","ts":1765270000000,"v":0}`,
+        V.v5BD, `["mcpack-journal",1,"evidence",1,"${Z256}",1,"${Z256}","${V.v5BD}"]`, V.v5H],
+    ];
+    for (const [record, alg, body, bodyDigest, input, hash] of cases) {
+      expect(canonicalJson(recordBody(record))).toBe(body);
+      expect(`${alg}:${createHash(alg).update(body).digest('hex')}`).toBe(bodyDigest);
+      expect(bodyDigestOf(record, alg)).toBe(bodyDigest);
+      const l = record.kind === 'evidence' ? record.record : { ...record, evidenceSeq: null, evidencePrev: null };
+      expect(hashInput(record.kind, l.seq, l.prev, l.evidenceSeq, l.evidencePrev, bodyDigest as Digest)).toBe(input);
+      expect(`${alg}:${createHash(alg).update(input).digest('hex')}`).toBe(hash);
+      expect(recordHash(record, alg)).toBe(hash);
+    }
+    // The vectors are a valid journal, in two batches.
+    const b1 = encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [v1, v2, v3].map(encodeRecord) });
+    const b2 = encodeBatch({ writer: 1, firstSeq: 4, time: T0 + 1, frames: [v4].map(encodeRecord) });
+    expect(verifyBytes(Buffer.concat([b1, b2])).problem).toBeNull();
+    expect(verifyBytes(encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [encodeRecord(v5)] })).problem).toBeNull();
+  });
+
+  it('JR-3: the production writer path reproduces the vectors', () => {
+    const b = new JournalBuilder();
+    const batch = b.add([
+      firstCheckpoint(SETTING, T0),
+      stateRecord(`usage/hmac-sha384:c1:${'7e'.repeat(48)}`, { used: 4000, window: '2026-12-09' }),
+      { kind: 'evidence', record: Object.fromEntries(Object.entries(evidenceOf(v3)).filter(([k]) => !['seq', 'prev', 'evidenceSeq', 'evidencePrev', 'hash'].includes(k))) as never },
+      { kind: 'event', event: { v: 0, eventId: 'evt_v4', type: 'hold.created', holdId: 'hold_v4', kind: 'call', status: 'pending', approverRole: 'finance-lead', at: T0 + 2000 } },
+    ]);
+    expect(batch.records).toEqual([v1, v2, v3, v4]);
+  });
+
+  it('JR-3: changing any field of the body, a tag, prev or evidencePrev changes the hash', () => {
+    const r = evidenceOf(v3);
+    const base = recordHash(v3, 'sha384');
+    const variants: Record<string, unknown>[] = [];
+    for (const key of Object.keys(r)) {
+      if (key === 'hash') continue;
+      const value = r[key];
+      const changed = typeof value === 'number' ? value + 1 : typeof value === 'string' ? `${value}x` : value === null ? 'x' : Array.isArray(value) ? ['x'] : { ...(value as object), x: 1 };
+      variants.push({ ...r, [key]: changed });
+    }
+    variants.push({ ...r, principalKey: `hmac-sha384:p2:${'c3'.repeat(48)}` }); // a key ID swapped
+    variants.push({ ...r, argHash: `hmac-sha512:c1:${'a1'.repeat(64)}` }); // a method relabelled
+    variants.push({ ...r, prev: `sha384:${'1'.repeat(96)}` });
+    variants.push({ ...r, evidencePrev: `sha384:${'1'.repeat(96)}` });
+    variants.push({ ...r, facts: { ...(r['facts'] as object), amount: 4201 } }); // nested
+    for (const variant of variants) {
+      expect(recordHash({ v: 0, kind: 'evidence', record: variant } as unknown as JournalRecord, 'sha384')).not.toBe(base);
+    }
+    // The kind is in the hash input too, so a body can't move to another kind.
+    expect(digestOf('sha384', hashInput('state', 3, V.v2H as Digest, 2, V.v1H as Digest, V.v3BD as Digest))).not.toBe(base);
+    // State records: key, value and the envelope's v.
+    const s = v2 as StateRecord;
+    for (const variant of [{ ...s, key: `${s.key}x` }, { ...s, value: null }, { ...s, prev: Z384 }]) {
+      expect(recordHash(variant as JournalRecord, 'sha384')).not.toBe(V.v2H);
+    }
+    // And the verifier sees it: a forged field with the old hash fails at that seq.
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint()]);
+    const target = b.add([callRecord(SETTING, 'dec_1'), callRecord(SETTING, 'dec_2')]);
+    const bad = spliceBatch(b.bytes(), target, forged(target, 1, (x) => ({ ...x, record: { ...(x['record'] as object), role: 'admin' } })));
+    expect(verifyBytes(bad).problem).toEqual({ kind: 'hash', seq: 3, detail: "fails chain verification at seq 3 (its hash isn't the hash of its contents under sha384)" });
+  });
+});
+
+// ── JR-4 ─────────────────────────────────────────────────────────────────────
+
+describe('JR-4: the method for each seq is computed from the checkpoint history', () => {
+  /** A sha256 deployment that switches to sha384 with new keys in batch 3. */
+  function switched(): { b: JournalBuilder; sw: BuiltBatch; after: BuiltBatch } {
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint(S256), callRecord(S256, 'dec_1')]);
+    const sw = b.add([callRecord(S256, 'dec_2'), switchCheckpoint(S384_2)]);
+    const after = b.add([callRecord(S384_2, 'dec_3'), stateRecord('usage/a', 1)]);
+    return { b, sw, after };
+  }
+
+  it('JR-4: a switch announced by a checkpoint moves the method from the next record on', () => {
+    const { b, sw, after } = switched();
+    const cp = evidenceOf(sw.records[1] as JournalRecord);
+    expect(cp.hash).toMatch(/^sha256:[0-9a-f]{64}$/); // the announcement is hashed under the old method
+    const next = evidenceOf(after.records[0] as JournalRecord);
+    expect(next.prev).toBe(cp.hash); // its prev still carries the old tag
+    expect(next.evidencePrev).toBe(cp.hash);
+    expect(next.hash).toMatch(/^sha384:[0-9a-f]{96}$/);
+    expect((after.records[1] as StateRecord).hash).toMatch(/^sha384:/);
+    const { problem, chain } = verifyBytes(b.bytes());
+    expect(problem).toBeNull();
+    expect(chain.history).toEqual([
+      { fromSeq: 1, setting: S256, reason: 'first' },
+      { fromSeq: 5, setting: S384_2, reason: 'switch' },
+    ]);
+    expect(chain.setting).toEqual(S384_2);
+    expect(chain).toMatchObject({ headSeq: 6, evidenceSeq: 5, batches: 3, records: 6, maxWriter: 1, lastTime: T0 + 2000, maxTime: T0 + 2000 });
+    expect(chain.evidenceHead).toBe(evidenceOf(after.records[0] as JournalRecord).hash);
+  });
+
+  it('JR-4: an evidence record out of place in the evidence chain is refused, even with its hash recomputed', () => {
+    const { b, after } = switched();
+    const bytes = b.bytes();
+    const r = after.records[0] as JournalRecord;
+    const redo = (change: Record<string, unknown>) => {
+      const e = rehash({ ...r, record: { ...evidenceOf(r), ...change } } as JournalRecord, 'sha384');
+      const s = rehash({ ...(after.records[1] as StateRecord), prev: linksHash(e) }, 'sha384');
+      return verifyBytes(spliceBatch(bytes, after, reframe(after, framesOf([e, s])))).problem;
+    };
+    expect(redo({ evidenceSeq: 6 })).toEqual({ kind: 'evidence_seq', seq: 5, detail: 'breaks the evidence chain at seq 5 (evidenceSeq 6, expected 5)' });
+    expect(redo({ evidencePrev: digestTag('sha256') })).toEqual({ kind: 'evidence_fork', seq: 5, detail: "breaks the evidence chain at seq 5 (its evidencePrev isn't the hash of evidence record 4)" });
+    expect(parseDigest(1)).toBeNull();
+    expect(parseDigest(`sha384:${'A'.repeat(96)}`)).toBeNull();
+    expect(parseKeyedDigest(1)).toBeNull();
+    expect(parseKeyedDigest('hmac-sha384:k1')).toBeNull();
+    expect(parseKeyedDigest(`hmac-sha384:k1:${'a'.repeat(64)}`)).toBeNull();
+    expect(parseKeyedDigest(keyedTag('sha512', 'k_1-x'))).toEqual({ alg: 'sha512', keyId: 'k_1-x', hex: '7e'.repeat(64) });
+  });
+
+  it('JR-4: a record after the switch hashed under the old method, or carrying a verify-only tag, is rejected', () => {
+    const { b, after } = switched();
+    const bytes = b.bytes();
+    // The old method for the hash.
+    const oldHash = spliceBatch(bytes, after, reframe(after, framesOf([rehash(after.records[0] as JournalRecord, 'sha256'), after.records[1] as JournalRecord])));
+    expect(verifyBytes(oldHash).problem).toMatchObject({ kind: 'hash', seq: 5 });
+    // A verify-only tag (the retired principal key, the old method), hash recomputed so only the tag is wrong.
+    for (const [field, value] of [['principalKey', keyedTag('sha384', 'p1')], ['argHash', keyedTag('sha256', 'c2')], ['argHash', keyedTag('sha384', 'c1')]] as const) {
+      const r = after.records[0] as JournalRecord;
+      const retagged = rehash({ ...r, record: { ...evidenceOf(r), [field]: value } } as JournalRecord, 'sha384');
+      const bad = spliceBatch(bytes, after, reframe(after, framesOf([retagged, rehash({ ...(after.records[1] as StateRecord), prev: linksHash(retagged) }, 'sha384')])));
+      expect(verifyBytes(bad).problem).toEqual({ kind: 'tag', seq: 5, detail: `has a hash tag at seq 5 (${field}) that the hash setting for its seq doesn't allow` });
+    }
+    // The writer refuses to produce one.
+    const writer = switched().b;
+    expect(() => writer.add([callRecord(SETTING, 'dec_old')])).toThrow(JournalChainError);
+    expect(() => writer.add([callRecord(SETTING, 'dec_old')])).toThrow(/has a hash tag at seq 7 \(principalKey\)/);
+  });
+
+  it('JR-4: an unknown method is rejected, in a tag and in nextHash', () => {
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint()]);
+    expect(() => b.add([callRecord(SETTING, 'd', { extra: { argHash: `hmac-sha1:c1:${'a'.repeat(40)}` } })])).toThrow(/\(argHash\)/);
+    expect(() => b.add([callRecord(SETTING, 'd', { extra: { policyHash: `md5:${'a'.repeat(32)}` } })])).toThrow(/\(policyHash\)/);
+    expect(() => b.add([switchCheckpoint({ ...SETTING, alg: 'sha3' as never })])).toThrow(/invalid nextHash \(unknown method or key ID\)/);
+    expect(parseDigest(`sha1:${'a'.repeat(40)}`)).toBeNull();
+    expect(parseKeyedDigest(`hmac-md5:k:${'a'.repeat(32)}`)).toBeNull();
+    expect(tagFits({ field: 'x', value: 'sha384:zz', purpose: 'digest' }, SETTING)).toBe(false);
+  });
+
+  it('JR-4: a weaker nextHash, or a retired key ID made active again, is rejected', () => {
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint(SETTING)]);
+    expect(() => b.add([switchCheckpoint({ ...SETTING, alg: 'sha256' })])).toThrow(/switches to a weaker hash method at seq 2 \(sha384 to sha256\)/);
+    b.add([switchCheckpoint({ alg: 'sha512', contentKeyId: 'c2', principalKeyId: 'p2' })]);
+    expect(() => b.add([switchCheckpoint({ alg: 'sha512', contentKeyId: 'c1', principalKeyId: 'p2' })])).toThrow(/reuses the retired content key ID "c1" at seq 3/);
+    expect(() => b.add([switchCheckpoint({ alg: 'sha512', contentKeyId: 'c2', principalKeyId: 'p1' })])).toThrow(/reuses the retired principal key ID "p1" at seq 3/);
+    b.add([switchCheckpoint({ alg: 'sha512', contentKeyId: 'c3', principalKeyId: 'p2' })]); // a new key, same method: fine
+    expect(b.chain.setting).toEqual({ alg: 'sha512', contentKeyId: 'c3', principalKeyId: 'p2' });
+    // Read back: the same rules hold for a forged batch.
+    const bytes = b.bytes();
+    const last = b.batches[2] as BuiltBatch;
+    const weaker = rehash({ ...(last.records[0] as JournalRecord), record: { ...evidenceOf(last.records[0] as JournalRecord), nextHash: { ...SETTING, alg: 'sha256' } } } as unknown as JournalRecord, 'sha512');
+    expect(verifyBytes(spliceBatch(bytes, last, reframe(last, framesOf([weaker])))).problem).toMatchObject({ kind: 'weaker_method', seq: 3 });
+    const reuse = rehash({ ...(last.records[0] as JournalRecord), record: { ...evidenceOf(last.records[0] as JournalRecord), nextHash: { ...SETTING, alg: 'sha512' } } } as unknown as JournalRecord, 'sha512');
+    expect(verifyBytes(spliceBatch(bytes, last, reframe(last, framesOf([reuse])))).problem).toMatchObject({ kind: 'retired_key', seq: 3 });
+    // A principal-key switch alone keeps the content key.
+    b.add([switchCheckpoint({ alg: 'sha512', contentKeyId: 'c3', principalKeyId: 'p3' })]);
+    expect(() => b.add([switchCheckpoint({ alg: 'sha512', contentKeyId: 'c3', principalKeyId: 'p2' })])).toThrow(/retired principal key ID "p2"/);
+  });
+
+  it("JR-4: the first record's all-zero prev is accepted only at seq 1", () => {
+    // seq 1 with a non-zero prev.
+    const good = new JournalBuilder();
+    const first = good.add([firstCheckpoint()]);
+    const r = first.records[0] as JournalRecord;
+    const nonZero = rehash({ ...r, record: { ...evidenceOf(r), prev: digestTag('sha384') } } as JournalRecord, 'sha384');
+    expect(verifyBytes(reframe(first, framesOf([nonZero]))).problem).toMatchObject({ kind: 'first_prev', seq: 1 });
+    // A restatement at seq 100 with an all-zero prev.
+    const start = { seq: 100, prev: zeroDigest('sha384'), evidenceSeq: 40, evidencePrev: digestTag('sha384') };
+    expect(() => new JournalBuilder().add([restatement()], { start })).toThrow(/has an all-zero prev at seq 100, which only seq 1 may have/);
+    // A record in the middle of the file with an all-zero prev is a fork.
+    const b = smallJournal(2);
+    const mid = b.batches[1] as BuiltBatch;
+    const zeroed = rehash({ ...(mid.records[0] as StateRecord), prev: zeroDigest('sha384') }, 'sha384');
+    expect(verifyBytes(spliceBatch(b.bytes(), mid, reframe(mid, framesOf([zeroed, ...mid.records.slice(1)])))).problem).toMatchObject({ kind: 'fork', seq: 3 });
+  });
+
+  it('JR-4: a file must start with the right checkpoint, and later checkpoints can only announce a switch', () => {
+    expect(() => new JournalBuilder().add([stateRecord('k', 1)])).toThrow(/doesn't start with a checkpoint record at seq 1/);
+    expect(() => new JournalBuilder().add([switchCheckpoint(SETTING)])).toThrow(/starts with a checkpoint at seq 1 that isn't the deployment's first/);
+    expect(() => new JournalBuilder().add([firstCheckpoint()], { start: { seq: 9, prev: digestTag('sha384'), evidenceSeq: 3, evidencePrev: digestTag('sha384', 'e1') } })).toThrow(/starts the file at seq 9 with a checkpoint that isn't a restatement/);
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint()]);
+    expect(() => b.add([firstCheckpoint()])).toThrow(/has a first checkpoint at seq 2, where only a switch may appear/);
+    expect(() => b.add([restatement()])).toThrow(/has a restatement checkpoint at seq 2/);
+    // The first evidence record of a deployment is evidenceSeq 1 with an all-zero evidencePrev.
+    const r = (b.batches[0] as BuiltBatch).records[0] as JournalRecord;
+    const wrong = rehash({ ...r, record: { ...evidenceOf(r), evidenceSeq: 2 } } as JournalRecord, 'sha384');
+    expect(verifyBytes(reframe(b.batches[0] as BuiltBatch, framesOf([wrong]))).problem).toMatchObject({ kind: 'evidence_seq', seq: 1 });
+  });
+
+  it('JR-4: a compaction snapshot starts its file with a restatement that links to the replaced head', () => {
+    const start = { seq: 100, prev: digestTag('sha256', 'aa'), evidenceSeq: 40, evidencePrev: digestTag('sha256', 'bb') };
+    const b = new JournalBuilder();
+    const snap = b.add([restatement(SETTING), stateRecord('usage/a', 1)], { start });
+    b.add([callRecord(SETTING, 'dec_after')]);
+    expect(evidenceOf(snap.records[0] as JournalRecord)).toMatchObject({ seq: 100, prev: start.prev, evidenceSeq: 40, evidencePrev: start.evidencePrev });
+    const { problem, chain } = verifyBytes(b.bytes());
+    expect(problem).toBeNull();
+    expect(chain).toMatchObject({ headSeq: 102, evidenceSeq: 41 });
+    expect(chain.history).toEqual([{ fromSeq: 100, setting: SETTING, reason: 'restatement' }]);
+    // Its evidence chain can't restart: evidenceSeq 1, or an all-zero evidencePrev, is refused.
+    expect(() => new JournalBuilder().add([restatement()], { start: { ...start, evidenceSeq: 1 } })).toThrow(/impossible evidenceSeq or an all-zero evidencePrev/);
+    expect(() => new JournalBuilder().add([restatement()], { start: { ...start, evidencePrev: zeroDigest('sha384') } })).toThrow(/impossible evidenceSeq/);
+  });
+
+  it('JR-4: dead letters on the carried list keep their old tags; nothing else may (RT-16)', () => {
+    // The store's tag source: a hold record's contentHash, carried by hold ID.
+    const stateTags: StateTagSource = (key, value) =>
+      key.startsWith('hold/') ? { tags: [{ field: 'contentHash', value: (value as { contentHash: unknown }).contentHash, purpose: 'content' }], carriedId: key.slice(5) } : null;
+    const S1: HashSetting = SETTING;
+    const S2: HashSetting = { alg: 'sha384', contentKeyId: 'c2', principalKeyId: 'p1' };
+    const hold = (id: string, setting: HashSetting) => stateRecord(`hold/${id}`, { status: 'uncertain', contentHash: keyedTag(setting.alg, setting.contentKeyId, 'cc') });
+    const build = () => {
+      const b = new JournalBuilder({ chainOptions: { stateTags } });
+      b.add([firstCheckpoint(S1), hold('h1', S1), hold('h2', S1)]);
+      // The switch batch: the carried list (under the setting still active), then the announcement.
+      b.add([stateRecord(CARRIED_KEY, { v: 0, items: { h1: S1 } }), switchCheckpoint(S2)]);
+      return b;
+    };
+    const b = build();
+    b.add([hold('h1', S1)]); // a settled dead letter: old tag, listed
+    b.add([hold('h3', S2)]); // a new hold under the new key
+    expect(verifyBytes(b.bytes(), JournalChain.empty({ stateTags })).problem).toBeNull();
+    expect(b.chain.carried.get('h1')).toEqual(S1);
+    // A hold not on the list with an old tag, a new hold with an old tag, or a listing made after the switch: refused.
+    expect(() => build().add([hold('h2', S1)])).toThrow(/has a hash tag at seq 6 \(contentHash\)/);
+    expect(() => build().add([hold('h9', S1)])).toThrow(/\(contentHash\)/);
+    expect(() => build().add([stateRecord(CARRIED_KEY, { v: 0, items: { h1: S1, h2: S1 } }), hold('h2', S1)])).toThrow(/lists a carried item at seq 6 under a hash setting that isn't active there/);
+    // Without a tag source, state values aren't scanned at all.
+    const plain = new JournalBuilder();
+    plain.add([firstCheckpoint(S1), hold('h1', S1), switchCheckpoint(S2)]);
+    expect(() => plain.add([hold('h2', S1)])).not.toThrow();
+    // Read back with the tag source, the same journal is refused, with or without a carried ID to look up.
+    expect(verifyBytes(plain.bytes(), JournalChain.empty({ stateTags })).problem).toMatchObject({ kind: 'tag', seq: 4 });
+    const noCarry: StateTagSource = (key, value) => (key.startsWith('hold/') ? { tags: [{ field: 'contentHash', value: (value as { contentHash: unknown }).contentHash, purpose: 'content' }] } : null);
+    expect(verifyBytes(plain.bytes(), JournalChain.empty({ stateTags: noCarry })).problem).toMatchObject({ kind: 'tag', seq: 4 });
+    // The list can be emptied, and an invalid list is refused.
+    const c = build();
+    c.add([stateRecord(CARRIED_KEY, null)]);
+    expect(c.chain.carried.size).toBe(0);
+    for (const bad of [{ v: 1, items: {} }, { v: 0 }, { v: 0, items: { h1: { alg: 'md5' } } }, { v: 0, items: {}, more: 1 }, []]) {
+      expect(() => build().add([stateRecord(CARRIED_KEY, bad)])).toThrow(/has an invalid carried list at seq 6/);
+    }
+    // A snapshot's first batch may restate older settings, never stronger ones.
+    const start = { seq: 50, prev: digestTag('sha384'), evidenceSeq: 20, evidencePrev: digestTag('sha384', 'ee') };
+    const snap = new JournalBuilder({ chainOptions: { stateTags } });
+    snap.add([restatement(S2), stateRecord(CARRIED_KEY, { v: 0, items: { h1: S1 } }), hold('h1', S1)], { start });
+    expect(() => snap.add([stateRecord(CARRIED_KEY, { v: 0, items: { h1: S1, h7: S1 } })])).toThrow(/lists a carried item/);
+    const stronger = { alg: 'sha512' as const, contentKeyId: 'c9', principalKeyId: 'p9' };
+    expect(() => new JournalBuilder({ chainOptions: { stateTags } }).add([restatement(S2), stateRecord(CARRIED_KEY, { v: 0, items: { h1: stronger } })], { start })).toThrow(/lists a carried item/);
+  });
+
+  it('JR-4: policyHash need only be well formed (§7 fixes it as SHA-384), and every evidence tag field is checked', () => {
+    const S512: HashSetting = { alg: 'sha512', contentKeyId: 'c1', principalKeyId: 'p1' };
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint(S512), callRecord(S512, 'dec_1')]);
+    expect(evidenceOf((b.batches[0] as BuiltBatch).records[1] as JournalRecord)['policyHash']).toBe(POLICY_HASH);
+    const tags = evidenceTags({
+      principalKey: 'p', argHash: null, tool: 't', toolBytes: 300, facts: { a: 1, b: { truncated: true, hash: 'f' }, c: null },
+      approval: { approverKey: 'a', statementDigest: 's', actionDigest: 'x' },
+    });
+    expect(tags.map((t) => `${t.field}:${t.purpose}`)).toEqual([
+      'principalKey:principal', 'tool:content', 'facts:content',
+      'approval.approverKey:principal', 'approval.statementDigest:digest', 'approval.actionDigest:digest',
+    ]);
+    const ok = { principalKey: keyedTag('sha384', 'p1'), tool: keyedTag('sha384', 'c1'), toolBytes: 300, facts: { b: { truncated: true, hash: keyedTag('sha384', 'c1'), bytes: 9 } }, approval: { approverKey: keyedTag('sha384', 'p1'), statementDigest: digestTag('sha384'), actionDigest: digestTag('sha384') } };
+    const c = new JournalBuilder();
+    c.add([firstCheckpoint()]);
+    expect(() => c.add([callRecord(SETTING, 'dec_ok', { extra: ok })])).not.toThrow();
+    for (const [extra, field] of [
+      [{ toolBytes: 300 }, 'tool'],
+      [{ facts: { b: { truncated: true, hash: keyedTag('sha384', 'c2'), bytes: 9 } } }, 'facts'],
+      [{ approval: { ...ok.approval, approverKey: keyedTag('sha384', 'c1') } }, 'approval.approverKey'],
+      [{ approval: { ...ok.approval, actionDigest: digestTag('sha256') } }, 'approval.actionDigest'],
+    ] as const) {
+      expect(() => c.add([callRecord(SETTING, 'dec_bad', { extra })])).toThrow(`(${field})`);
+    }
+  });
+});
+
+function linksHash(record: JournalRecord): Digest {
+  return record.kind === 'evidence' ? record.record.hash : record.hash;
+}
+
+// ── JR-5 ─────────────────────────────────────────────────────────────────────
+
+describe('JR-5: RFC 8785 (JCS) examples canonicalise exactly', () => {
+  it('JR-5: §3.2.2–§3.2.4: the sample object, its text and its UTF-8 bytes', () => {
+    // §3.2.2's input, as the RFC prints it.
+    const input = String.raw`{
+      "numbers": [333333333.33333329, 1E30, 4.50,
+                  2e-3, 0.000000000000000000000000001],
+      "string": "\u20ac$\u000F\u000aA'\u0042\u0022\u005c\\\"\/",
+      "literals": [null, true, false]
+    }`;
+    const out = canonicalJson(JSON.parse(input));
+    // §3.2.3's result (line wrap removed).
+    expect(out).toBe(String.raw`{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}`);
+    // §3.2.4's bytes.
+    const hex = `7b 22 6c 69 74 65 72 61 6c 73 22 3a 5b 6e 75 6c 6c 2c 74 72
+      75 65 2c 66 61 6c 73 65 5d 2c 22 6e 75 6d 62 65 72 73 22 3a
+      5b 33 33 33 33 33 33 33 33 33 2e 33 33 33 33 33 33 33 2c 31
+      65 2b 33 30 2c 34 2e 35 2c 30 2e 30 30 32 2c 31 65 2d 32 37
+      5d 2c 22 73 74 72 69 6e 67 22 3a 22 e2 82 ac 24 5c 75 30 30
+      30 66 5c 6e 41 27 42 5c 22 5c 5c 5c 5c 5c 22 2f 22 7d`;
+    expect(Buffer.from(out, 'utf8').toString('hex')).toBe(hex.replace(/\s+/g, ''));
+  });
+
+  it('JR-5: §3.2.3: property names sort by UTF-16 code unit', () => {
+    const input = String.raw`{
+      "\u20ac": "Euro Sign",
+      "\r": "Carriage Return",
+      "\ufb33": "Hebrew Letter Dalet With Dagesh",
+      "1": "One",
+      "\ud83d\ude00": "Emoji: Grinning Face",
+      "\u0080": "Control",
+      "\u00f6": "Latin Small Letter O With Diaeresis"
+    }`;
+    // Values in the order the canonical text holds them (a parsed object would put "1" first).
+    const out = [...canonicalJson(JSON.parse(input)).matchAll(/:"([^"]*)"/g)].map((m) => m[1]);
+    expect(out).toEqual([
+      'Carriage Return',
+      'One',
+      'Control',
+      'Latin Small Letter O With Diaeresis',
+      'Euro Sign',
+      'Emoji: Grinning Face',
+      'Hebrew Letter Dalet With Dagesh',
+    ]);
+    expect(canonicalJson({ ab: 1, a: 2, '': 3, aa: 4 })).toBe('{"":3,"a":2,"aa":4,"ab":1}');
+  });
+
+  it('JR-5: Appendix B: every number sample serialises as the RFC gives it, and NaN and Infinity are refused', () => {
+    const samples: [string, string | null][] = [
+      ['0000000000000000', '0'],
+      ['8000000000000000', '0'],
+      ['0000000000000001', '5e-324'],
+      ['8000000000000001', '-5e-324'],
+      ['7fefffffffffffff', '1.7976931348623157e+308'],
+      ['ffefffffffffffff', '-1.7976931348623157e+308'],
+      ['4340000000000000', '9007199254740992'],
+      ['c340000000000000', '-9007199254740992'],
+      ['4430000000000000', '295147905179352830000'],
+      ['7fffffffffffffff', null],
+      ['7ff0000000000000', null],
+      ['44b52d02c7e14af5', '9.999999999999997e+22'],
+      ['44b52d02c7e14af6', '1e+23'],
+      ['44b52d02c7e14af7', '1.0000000000000001e+23'],
+      ['444b1ae4d6e2ef4e', '999999999999999700000'],
+      ['444b1ae4d6e2ef4f', '999999999999999900000'],
+      ['444b1ae4d6e2ef50', '1e+21'],
+      ['3eb0c6f7a0b5ed8c', '9.999999999999997e-7'],
+      ['3eb0c6f7a0b5ed8d', '0.000001'],
+      ['41b3de4355555553', '333333333.3333332'],
+      ['41b3de4355555554', '333333333.33333325'],
+      ['41b3de4355555555', '333333333.3333333'],
+      ['41b3de4355555556', '333333333.3333334'],
+      ['41b3de4355555557', '333333333.33333343'],
+      ['becbf647612f3696', '-0.0000033333333333333333'],
+      ['43143ff3c1cb0959', '1424953923781206.2'],
+    ];
+    for (const [ieee, json] of samples) {
+      const value = Buffer.from(ieee, 'hex').readDoubleBE(0);
+      if (json === null) expect(() => canonicalJson(value)).toThrow('MCPack: canonical JSON (RFC 8785) refuses a non-finite number.');
+      else expect(canonicalJson(value)).toBe(json);
+    }
+  });
+
+  it('JR-5: §3.2.2.2: a lone surrogate stops the serialiser, in a value and in a name; pairs are fine', () => {
+    expect(() => canonicalJson('\udead')).toThrow('MCPack: canonical JSON (RFC 8785) refuses a string with a lone surrogate.');
+    expect(() => canonicalJson({ ['a\ud800']: 1 })).toThrow(/lone surrogate/);
+    expect(() => canonicalJson(['\udc00x'])).toThrow(/lone surrogate/);
+    expect(canonicalJson('\ud83d\ude00')).toBe('"😀"');
+  });
+
+  it('JR-5: anything that is not JSON data is refused; an undefined property is left out', () => {
+    for (const value of [undefined, () => 1, Symbol('s'), 1n, new Date(0), new Map(), [1, , 2], [undefined]]) {
+      expect(() => canonicalJson(value)).toThrow(/^MCPack: canonical JSON \(RFC 8785\) refuses/);
+    }
+    expect(canonicalJson({ a: undefined, b: 1 })).toBe('{"b":1}');
+    expect(canonicalJson(Object.assign(Object.create(null) as object, { z: true, y: false }))).toBe('{"y":false,"z":true}');
+    expect(canonicalJson(JSON.parse('{"__proto__":{"a":1}}'))).toBe('{"__proto__":{"a":1}}');
+    expect(canonicalJson(-0)).toBe('0');
+  });
+
+  it('JR-5: §3.1: duplicate property names are found by the raw scan, after unescaping', () => {
+    expect(hasDuplicateKey('{"a":1,"a":2}')).toBe(true);
+    expect(hasDuplicateKey('{"key":1,"k\\u0065y":2}')).toBe(true);
+    expect(hasDuplicateKey('{"a":{"a":1},"b":[{"a":1},{"a":2}]}')).toBe(false);
+    expect(hasDuplicateKey('{"a":[{"x":1,"x":2}]}')).toBe(true);
+    expect(hasDuplicateKey('{"a":"\\"a\\":1,","b":"{\\"a\\""}')).toBe(false);
+    expect(hasDuplicateKey('{"a":1,"b":{"c":2},"a":3}')).toBe(true);
+    expect(hasDuplicateKey('["a","a"]')).toBe(false);
+    expect(hasDuplicateKey('{"a":"a","b":"a"}')).toBe(false);
+  });
+});
+
+// ── T-I1 ─────────────────────────────────────────────────────────────────────
+
+describe('T-I1: state tamper', () => {
+  it('T-I1: a state record altered with a recomputed valid CRC fails chain verification', () => {
+    const b = smallJournal(3);
+    const bytes = b.bytes();
+    expect(verifyBytes(bytes).problem).toBeNull();
+    const target = b.batches[2] as BuiltBatch;
+    // Refill a spent quota: the value changes, the record's hash doesn't, both checksums are valid.
+    const tampered = spliceBatch(bytes, target, forged(target, 0, (r) => ({ ...r, value: { used: 0 } })));
+    const h = decodeHeader(tampered.subarray(target.offset));
+    expect(h.ok).toBe(true);
+    if (h.ok) expect(decodePayload(h.header, tampered.subarray(target.offset + HEADER_BYTES, target.offset + HEADER_BYTES + h.header.payloadBytes)).ok).toBe(true);
+    const { problem, chain } = verifyBytes(tampered);
+    expect(problem).toEqual({ kind: 'hash', seq: target.firstSeq, detail: `fails chain verification at seq ${target.firstSeq} (its hash isn't the hash of its contents under sha384)` });
+    expect(chain.headSeq).toBe(target.firstSeq - 1); // the batch was refused whole
+    // A forger who also recomputes that record's hash breaks the next record's link instead.
+    const rehashed = target.records.map((r, i) => (i === 0 ? rehash({ ...(r as StateRecord), value: { used: 0 } }, 'sha384') : r));
+    const fork = spliceBatch(bytes, target, reframe(target, framesOf(rehashed)));
+    expect(verifyBytes(fork).problem).toMatchObject({ kind: 'fork', seq: target.firstSeq + 1 });
+  });
+});
+
+// ── Batch rules and the writer path ──────────────────────────────────────────
+
+describe('batches: seq continuity, header time, record numbering, atomicity', () => {
+  it('a batch that skips or repeats seqs is refused, and nothing in it is applied', () => {
+    const b = smallJournal(2);
+    const bytes = b.bytes();
+    const last = b.batches[2] as BuiltBatch;
+    const skip = spliceBatch(bytes, last, reframe(last, framesOf(last.records), { firstSeq: last.firstSeq + 5 }));
+    expect(verifyBytes(skip).problem).toEqual({ kind: 'seq_gap', seq: null, detail: `skips seq ${last.firstSeq}\u2013${last.firstSeq + 4}` });
+    const one = spliceBatch(bytes, last, reframe(last, framesOf(last.records), { firstSeq: last.firstSeq + 1 }));
+    expect(verifyBytes(one).problem).toMatchObject({ detail: `skips seq ${last.firstSeq}` });
+    const repeat = append(bytes, last.bytes);
+    expect(verifyBytes(repeat).problem).toEqual({ kind: 'seq_repeat', seq: null, detail: `repeats seq ${last.firstSeq}\u2013${last.lastSeq}` });
+    // Records numbered other than their place in the batch.
+    const renumbered = spliceBatch(bytes, last, reframe(last, framesOf(last.records), { firstSeq: last.firstSeq }));
+    expect(verifyBytes(renumbered).problem).toBeNull();
+    const swapped = spliceBatch(bytes, last, reframe(last, framesOf([last.records[1] as JournalRecord, last.records[0] as JournalRecord, ...last.records.slice(2)])));
+    expect(verifyBytes(swapped).problem).toEqual({ kind: 'seq', seq: last.firstSeq, detail: `numbers a record ${last.firstSeq + 1} where seq ${last.firstSeq} belongs` });
+  });
+
+  it('header times never go backwards, except in a batch with a clock reset record and the one after it', () => {
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint()], { time: T0 + 10_000 });
+    expect(() => b.add([stateRecord('a', 1)], { time: T0 })).toThrow(/has header time 1765270000000, before the previous batch's 1765270010000/);
+    b.add([stateRecord('a', 1)], { time: T0 + 10_000 }); // equal is fine
+    b.add([gateRecord('clock', { clock: { event: 'reset', wall: T0, highWater: T0 + 10_000, stepMs: 10_000 } })], { time: T0 + 1 });
+    b.add([stateRecord('b', 1)], { time: T0 });
+    expect(() => b.add([stateRecord('c', 1)], { time: T0 - 1 })).toThrow(/before the previous batch's/);
+    const { problem, chain } = verifyBytes(b.bytes());
+    expect(problem).toBeNull();
+    expect(chain).toMatchObject({ lastTime: T0, maxTime: T0 + 10_000 });
+    // A clock record that isn't a reset grants nothing.
+    const c = new JournalBuilder();
+    c.add([firstCheckpoint()], { time: T0 + 10_000 });
+    expect(() => c.add([gateRecord('clock', { clock: { event: 'raised' } })], { time: T0 })).toThrow(/before the previous batch's/);
+    // Read back, a lower time after an ordinary batch is refused the same way.
+    const early = encodeBatch({ writer: 1, firstSeq: 2, time: T0, frames: framesOf([rehash({ v: 0, kind: 'state', seq: 2, key: 'k', value: 1, prev: c.chain.head as Digest, hash: c.chain.head as Digest }, 'sha384')]) });
+    expect(verifyBytes(append(c.bytes(), early)).problem).toEqual({ kind: 'time', seq: null, detail: "has header time 1765270000000, before the previous batch's 1765270010000" });
+  });
+
+  it('seal changes nothing when it throws, and the chain moves only when the writer adopts next', () => {
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint()]);
+    const before = b.chain;
+    expect(() => before.seal([prepareRecord(stateRecord('a', 1), 'sha384'), prepareRecord(switchCheckpoint({ ...SETTING, alg: 'sha256' }), 'sha384')], { time: T0 + 5000, writer: 1 })).toThrow(JournalChainError);
+    expect(before.headSeq).toBe(1);
+    const { records, next } = before.seal([prepareRecord(stateRecord('a', 1), 'sha384')], { time: T0 + 5000, writer: 4 });
+    expect(before.headSeq).toBe(1);
+    expect(next).toMatchObject({ headSeq: 2, head: (records[0] as StateRecord).hash, maxWriter: 4, batches: 2 });
+    // A body digested under another method is re-digested for the seq's method.
+    const other = before.seal([prepareRecord(stateRecord('a', 1), 'sha512')], { time: T0 + 5000, writer: 1 });
+    expect(other.records).toEqual(records);
+    const call = callRecord(SETTING, 'dec_x');
+    expect(before.seal([prepareRecord(call, 'sha256')], { time: T0, writer: 1 }).records).toEqual(before.seal([prepareRecord(call, 'sha384')], { time: T0, writer: 1 }).records);
+    expect(JournalChain.empty()).toMatchObject({ headSeq: 0, head: null, evidenceSeq: 0, evidenceHead: null, setting: null, history: [], batches: 0, records: 0, lastTime: null, maxTime: null, maxWriter: null });
+    // An invalid record shape is a writer bug, refused before it reaches the disk.
+    expect(() => before.seal([prepareRecord({ kind: 'evidence', record: { v: 0, phase: 'nope' } } as unknown as UnchainedRecord, 'sha384')], { time: T0, writer: 1 })).toThrow(/has an invalid record at seq 2 \(its evidence record has an unknown phase\)/);
+    const err = (() => {
+      try {
+        before.seal([prepareRecord(switchCheckpoint({ ...SETTING, alg: 'sha256' }), 'sha384')], { time: T0, writer: 1 });
+      } catch (e) {
+        return e as JournalChainError;
+      }
+      return null;
+    })();
+    expect(err?.code).toBe('MCPACK_JOURNAL_CHAIN');
+    expect(err?.message).toBe('MCPack: internal: the journal would refuse this batch: it switches to a weaker hash method at seq 2 (sha384 to sha256).');
+    expect(isHashSetting({ ...SETTING })).toBe(true);
+    expect(isHashSetting(null)).toBe(false);
+  });
+
+  it('a first record that is not a checkpoint is refused when read', () => {
+    const z = zeroDigest('sha384');
+    const record = { v: 0, kind: 'state', seq: 1, key: 'k', value: 1, prev: z, hash: z } as StateRecord;
+    const bytes = encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [encodeRecord(rehash(record, 'sha384'))] });
+    expect(verifyBytes(bytes).problem).toMatchObject({ kind: 'first_record', seq: 1 });
+    const dup = Buffer.from(canonicalJson(record).replace('"key":"k",', '"key":"k","key":"k",'));
+    expect(verifyBytes(encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [dup] })).problem).toEqual({
+      kind: 'duplicate_key', seq: 1, detail: 'has duplicate JSON keys in the record at seq 1',
+    });
+    const shape = Buffer.from(canonicalJson({ ...record, v: 2 }));
+    expect(verifyBytes(encodeBatch({ writer: 1, firstSeq: 1, time: T0, frames: [shape] })).problem).toEqual({
+      kind: 'shape', seq: 1, detail: 'has an invalid record at seq 1 (the record has an unknown v)',
+    });
+  });
+});
+
+// ── verifyEvidenceChain (§10, T-C6's verifier) ───────────────────────────────
+
+describe('verifyEvidenceChain: a sink verifies its own records', () => {
+  /** Evidence records only, as a sink receives them, across a switch and a restatement. */
+  function sinkRecords(): { all: Record<string, unknown>[]; b: JournalBuilder } {
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint(S256), stateRecord('usage/a', 1), callRecord(S256, 'dec_1')]);
+    b.add([callRecord(S256, 'dec_2'), stateRecord('usage/a', 2), switchCheckpoint(S384_2)]);
+    b.add([callRecord(S384_2, 'dec_3'), eventRecord('h')]);
+    const all = b.batches.flatMap((x) => x.records).filter((r): r is EvidenceEnvelope => r.kind === 'evidence').map((r) => r.record as unknown as Record<string, unknown>);
+    return { all, b };
+  }
+
+  it('checks evidenceSeq, evidencePrev and hash across a hash-method switch, from the records alone', () => {
+    const { all } = sinkRecords();
+    expect(all.map((r) => r['evidenceSeq'])).toEqual([1, 2, 3, 4, 5]);
+    const result = verifyEvidenceChain(all, { setting: S256 });
+    expect(result).toEqual({ ok: true, records: 5, last: { evidenceSeq: 5, hash: all[4]?.['hash'] }, setting: S384_2 });
+    // In two parts, the second continuing from the first.
+    const first = verifyEvidenceChain(all.slice(0, 3), { setting: S256 });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(verifyEvidenceChain(all.slice(3), { setting: first.setting, after: first.last as { evidenceSeq: number; hash: Digest } })).toMatchObject({ ok: true, records: 2 });
+    // A part starting mid-chain without `after` checks what it can.
+    expect(verifyEvidenceChain(all.slice(3), { setting: S256 })).toMatchObject({ ok: true, setting: S384_2 });
+    expect(verifyEvidenceChain([], { setting: S256 })).toEqual({ ok: true, records: 0, last: null, setting: S256 });
+  });
+
+  it('detects a deleted, reordered or edited record, and a wrong setting', () => {
+    const { all } = sinkRecords();
+    const v = (records: unknown[], setting = S256) => verifyEvidenceChain(records, { setting });
+    expect(v([all[0], all[2], all[3], all[4]])).toMatchObject({ ok: false, index: 1, evidenceSeq: 3, problem: 'evidence_seq' });
+    expect(v([all[0], all[2], all[1]])).toMatchObject({ ok: false, index: 1, problem: 'evidence_seq' });
+    expect(v([all[0], { ...all[1], role: 'admin' }])).toMatchObject({ ok: false, index: 1, problem: 'hash', message: "evidence record 2 (input 1) has a hash that isn't the hash of its contents under sha256." });
+    expect(v([all[0], { ...all[1], evidencePrev: digestTag('sha256') }])).toMatchObject({ problem: 'evidence_prev' });
+    expect(v(all, S384_2)).toMatchObject({ ok: false, index: 0, problem: 'evidence_prev' });
+    expect(v(all, { ...S256, contentKeyId: 'c9' })).toMatchObject({ ok: false, index: 0, problem: 'setting' });
+    expect(v([{ ...all[0], seq: 2 }])).toMatchObject({ problem: 'evidence_prev' });
+    expect(v([all[0], { ...all[1], seq: 1 }])).toMatchObject({ problem: 'seq_order' });
+    expect(v([{ x: 1 }])).toMatchObject({ ok: false, index: 0, evidenceSeq: null, problem: 'shape' });
+    expect(v([null])).toMatchObject({ problem: 'shape', evidenceSeq: null });
+    expect(v([{ ...all[0], v: 1 }])).toMatchObject({ problem: 'shape', evidenceSeq: 1 });
+    // A tag the setting doesn't allow (hash recomputed, so only the tag is wrong).
+    const retag = (r: Record<string, unknown>, field: string, value: string, alg: HashSetting['alg']) => {
+      const record = { ...r, [field]: value };
+      return { ...record, hash: recordHash({ v: 0, kind: 'evidence', record } as unknown as JournalRecord, alg) };
+    };
+    expect(v([all[0], retag(all[1] as Record<string, unknown>, 'principalKey', keyedTag('sha256', 'p9'), 'sha256')])).toMatchObject({ problem: 'tag', message: "evidence record 2 (input 1) has a hash tag (principalKey) that the hash setting for it doesn't allow." });
+    // A value canonical JSON refuses.
+    expect(v([all[0], { ...all[1], role: '\ud800' }])).toMatchObject({ problem: 'hash', message: 'evidence record 2 (input 1) holds a value canonical JSON refuses.' });
+  });
+
+  it('enforces checkpoint rules: first only at evidenceSeq 1, restatements repeat the setting, switches one way', () => {
+    const { all } = sinkRecords();
+    const v = (records: unknown[], setting = S256) => verifyEvidenceChain(records, { setting });
+    const first = all[0] as Record<string, unknown>;
+    const asCall = { ...first, phase: 'authorized' };
+    expect(v([{ ...asCall, hash: recordHash({ v: 0, kind: 'evidence', record: asCall } as unknown as JournalRecord, 'sha256') }])).toMatchObject({ problem: 'checkpoint', message: "evidence record 1 (input 0) is evidenceSeq 1 but not the deployment's first checkpoint." });
+    // A restatement mid-stream must restate the setting in force.
+    const b = new JournalBuilder();
+    b.add([firstCheckpoint(SETTING)]);
+    const start = { seq: 10, prev: digestTag('sha384'), evidenceSeq: 2, evidencePrev: (b.batches[0] as BuiltBatch).records.map((r) => evidenceOf(r).hash)[0] as Digest };
+    const snap = new JournalBuilder();
+    snap.add([restatement(SETTING), callRecord(SETTING, 'dec_s')], { start });
+    const records = [evidenceOf((b.batches[0] as BuiltBatch).records[0] as JournalRecord), ...(snap.batches[0] as BuiltBatch).records.map(evidenceOf)];
+    expect(verifyEvidenceChain(records, { setting: SETTING })).toMatchObject({ ok: true, records: 3 });
+    const wrongRestate = new JournalBuilder();
+    wrongRestate.add([restatement(S384_2)], { start });
+    expect(verifyEvidenceChain([records[0], evidenceOf((wrongRestate.batches[0] as BuiltBatch).records[0] as JournalRecord)], { setting: SETTING })).toMatchObject({ ok: false, index: 1, problem: 'setting' });
+    // A 'first' checkpoint later on.
+    const firstAgain = { ...first, evidenceSeq: 6, seq: 99, evidencePrev: all[4]?.['hash'] };
+    expect(v([...all, { ...firstAgain, hash: recordHash({ v: 0, kind: 'evidence', record: firstAgain } as unknown as JournalRecord, 'sha384') }])).toMatchObject({ ok: false, index: 5, problem: 'checkpoint' });
+    // Switches: weaker, retired keys.
+    const sw = (prev: Record<string, unknown>, next: HashSetting, alg: HashSetting['alg']) => {
+      const record = { v: 0, ts: T0, phase: 'checkpoint', decisionId: 'cp', policyHash: POLICY_HASH, reason: 'switch', nextHash: next, seq: (prev['seq'] as number) + 1, prev: prev['hash'], evidenceSeq: (prev['evidenceSeq'] as number) + 1, evidencePrev: prev['hash'] };
+      return { ...record, hash: recordHash({ v: 0, kind: 'evidence', record } as unknown as JournalRecord, alg) };
+    };
+    const last = all[4] as Record<string, unknown>;
+    expect(v([...all, sw(last, { ...S384_2, alg: 'sha256' }, 'sha384')])).toMatchObject({ problem: 'weaker_method', index: 5 });
+    expect(v([...all, sw(last, { ...S384_2, contentKeyId: 'c1' }, 'sha384')])).toMatchObject({ problem: 'retired_key', message: 'evidence record 6 (input 5) reuses the retired content key ID "c1".' });
+    expect(v([...all, sw(last, { ...S384_2, principalKeyId: 'p1' }, 'sha384')])).toMatchObject({ problem: 'retired_key' });
+    expect(v([...all, sw(last, { ...S384_2, alg: 'sha512' }, 'sha384')])).toMatchObject({ ok: true, setting: { ...S384_2, alg: 'sha512' } });
+  });
+
+  it('throws only for invalid options', () => {
+    expect(() => verifyEvidenceChain([], { setting: { alg: 'md5' } as never })).toThrow('MCPack: verifyEvidenceChain needs { setting }');
+    expect(() => verifyEvidenceChain([], undefined as never)).toThrow(TypeError);
+    expect(() => verifyEvidenceChain([], { setting: SETTING, after: { evidenceSeq: 0, hash: digestTag('sha384') } })).toThrow(/after must be/);
+    expect(() => verifyEvidenceChain([], { setting: SETTING, after: { evidenceSeq: 1, hash: 'x' as Digest } })).toThrow(/after must be/);
+  });
+});
