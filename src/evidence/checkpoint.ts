@@ -713,7 +713,7 @@ export interface CheckpointerOptions {
 export interface Checkpointer {
   /** The sink acknowledged evidence through `record`, and the position is recorded. */
   acked(record: EvidenceRecord): void;
-  /** A clean shutdown: the last acknowledged record anchored now, then nothing more. Idempotent. */
+  /** A clean shutdown: the last acknowledged record anchored now (a second try after a conflict or failure), then nothing more. Idempotent. */
   close(): Promise<void>;
   /**
    * §8's checkpoint fields, this copy's: the checkpoints it appended (startup's
@@ -809,7 +809,8 @@ export function createCheckpointer(options: CheckpointerOptions): Checkpointer {
       cancel?.();
       cancel = undefined;
       await running;
-      if (candidate !== null && !failed) await appendOnce();
+      // One more try when the first met a conflict and adopted the store's new latest.
+      for (let attempt = 0; attempt < 2 && candidate !== null && !failed; attempt += 1) await appendOnce();
     },
     metrics() {
       return { ...counts, lastCheckpointSeq: lastAppendedSeq };

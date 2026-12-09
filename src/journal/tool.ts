@@ -908,6 +908,7 @@ function compareCheckpoints(read: CheckpointsRead, matcher: CheckpointMatcher): 
   let first: { readonly divergence: Divergence; readonly line: number } | null = null;
   for (let i = 0; i < read.kept.length && first === null; i += 1) {
     const divergence = matcher.divergenceOf(i);
+    /* v8 ignore next -- kept checkpoints start at the journal's first seq (readCheckpointsFile), so none is before it; a guard */
     if (divergence?.kind === 'before_journal') notCompared += 1;
     else if (divergence !== null) first = { divergence, line: read.lines[i]! };
   }
