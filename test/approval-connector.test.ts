@@ -22,7 +22,7 @@
  * over its Unix socket (or loopback TCP), in mkdtemp directories removed
  * after each test.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import { createServer, request } from 'node:http';
@@ -354,6 +354,43 @@ describe('the reference webhook connector, end to end through a served deploymen
 });
 
 // ─── AC-3: forged webhooks ──────────────────────────────────────────────────────
+
+describe('the clock alarm through a connector (D-18-51)', () => {
+  it('a decision refused with clock_unavailable (503) fails the delivery so it is retried; the hold stays pending; the retry after the clock catches up approves it once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      // The deployment's own example connector never answers ('later'): only this receiver decides.
+      const w = await world({ policy: 'later' });
+      const holdId = await w.held();
+      const shown: string[] = [];
+      const r = runApprovalConnector({
+        connector: { present: async (view) => (shown.push(view.holdId), { decision: 'approve' }) },
+        client: createApproverClient({ socketPath: w.socketPath, token: token(BOB) }),
+        receiver: { keyRing: { active: { id: 'wh-1', key: w.webhookKey }, retired: [] }, now: w.now },
+      });
+      const created = await w.outbox(holdId);
+      expect(created.map((e) => e.type)).toEqual(['hold.created']);
+
+      // The system clock steps back 60 s: the decision is refused and the delivery answered 500.
+      w.advance(-60_000);
+      expect(await r.receive(w.signed(created))).toBe(500);
+      expect((await w.view(holdId))!.status).toBe('pending');
+      expect(w.calls).toEqual([]);
+      expect(w.assembled.gate.clockMetrics()).toMatchObject({ alarms: 1, active: true, refusals: 1 });
+
+      // The sender's retry, once the clock has caught up: presented again, approved, run once.
+      w.advance(60_000);
+      expect(await r.receive(w.signed(created))).toBe(204);
+      await w.assembled.gate.runsIdle();
+      expect(shown).toEqual([holdId, holdId]);
+      expect(w.calls).toEqual([{ invoice_id: 'inv-42', amount: 20_000 }]);
+      expect((await w.view(holdId))!.status).toBe('completed');
+      expect(w.assembled.gate.clockMetrics()).toMatchObject({ alarms: 1, active: false, refusals: 1 });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
 
 describe('a forged webhook is ignored (AC-3)', () => {
   it('AC-3: forged, altered, unsigned, replayed and stale deliveries naming a real pending hold are refused (401) and change nothing; the genuine one still works', async () => {
