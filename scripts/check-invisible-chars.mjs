@@ -40,7 +40,9 @@
  * Prints one `file:line:column U+XXXX NAME` per character and one
  * `file:line:column INVALID-UTF8` per run of invalid bytes, and exits 1, or
  * exits 0. The column counts code points of the line as Node decodes it (an
- * invalid byte sequence decodes to one U+FFFD and counts as one).
+ * invalid byte sequence decodes to one U+FFFD and counts as one). The report
+ * is written in one go and the exit code set, never process.exit(), so a slow
+ * reader gets every line.
  * Node built-ins only.
  *
  * Usage: node scripts/check-invisible-chars.mjs [file ...]
@@ -270,11 +272,14 @@ function hitsIn(path) {
 
 const files = process.argv.length > 2 ? process.argv.slice(2) : trackedFiles();
 const hits = files.flatMap(hitsIn);
+// Set the exit code and let the script end: process.exit() can drop writes
+// still queued on a pipe (stdio pipes are asynchronous on POSIX), which cut
+// the report short under load. Node drains the queue before it exits.
 if (hits.length > 0) {
-  for (const hit of hits) console.error(hit);
-  console.error(
-    `check-invisible-chars: ${hits.length} raw invisible or unprintable character(s) or invalid UTF-8 run(s) in ${files.length} file(s) checked. Write characters as \\u escapes and save files as UTF-8.`,
-  );
-  process.exit(1);
+  const summary =
+    `check-invisible-chars: ${hits.length} raw invisible or unprintable character(s) or invalid UTF-8 run(s) in ${files.length} file(s) checked. Write characters as \\u escapes and save files as UTF-8.`;
+  process.stderr.write(`${[...hits, summary].join('\n')}\n`);
+  process.exitCode = 1;
+} else {
+  process.stdout.write(`check-invisible-chars: ${files.length} file(s) clean.\n`);
 }
-console.log(`check-invisible-chars: ${files.length} file(s) clean.`);
