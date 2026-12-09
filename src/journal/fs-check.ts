@@ -6,7 +6,8 @@
  * - **Refused:** network and virtual filesystems, where locks and flushes
  *   aren't reliable: NFS, SMB, CIFS, SMB2, 9p (which includes the Windows
  *   drives WSL2 mounts under `/mnt`), FUSE, Ceph and AFS.
- * - **Refused unless a test asks:** tmpfs, which is lost at reboot.
+ * - **Refused unless a test asks:** tmpfs and ramfs, which are lost at reboot
+ *   (ramfs added by the CTO at the 19-03 review).
  * - **Warned:** overlayfs, a container's writable layer, usually lost on
  *   redeploy.
  * - Anything else is accepted (ext4, xfs, btrfs, zfs, …).
@@ -39,6 +40,7 @@ export const FS_MAGIC = Object.freeze({
   AFS_SUPER_MAGIC: 0x5346414f,
   AFS_FS_MAGIC: 0x6b414653,
   TMPFS_MAGIC: 0x01021994,
+  RAMFS_MAGIC: 0x858458f6,
   OVERLAYFS_SUPER_MAGIC: 0x794c7630,
 });
 
@@ -60,8 +62,19 @@ export function networkFsRefusal(name: string): string {
   return `MCPack: the journal directory is on a network or virtual filesystem (${name}), where locks and flushes aren't reliable. Use a local disk (for example ext4, xfs or APFS).`;
 }
 
+/** Filesystems held in memory, refused outside tests, and the name the refusal gives. */
+const IN_MEMORY: ReadonlyMap<number, string> = new Map([
+  [FS_MAGIC.TMPFS_MAGIC, 'tmpfs'],
+  [FS_MAGIC.RAMFS_MAGIC, 'ramfs'],
+]);
+
+/** The §11.1 refusal for a filesystem lost at reboot (tmpfs's text; ramfs in the same shape). */
+export function inMemoryFsRefusal(name: string): string {
+  return `MCPack: the journal directory is on ${name}, which is lost at reboot. Use a local disk.`;
+}
+
 /** @since v2.0 (Phase 19) */
-export const TMPFS_REFUSAL = 'MCPack: the journal directory is on tmpfs, which is lost at reboot. Use a local disk.';
+export const TMPFS_REFUSAL = inMemoryFsRefusal('tmpfs');
 
 /** @since v2.0 (Phase 19) */
 export const OVERLAYFS_WARNING =
@@ -70,7 +83,7 @@ export const OVERLAYFS_WARNING =
 /** @since v2.0 (Phase 19) */
 export interface FsCheckOptions {
   readonly fileOps: FileOps;
-  /** Tests only: accept tmpfs, which is refused outside tests (D-19-13). */
+  /** Tests only: accept tmpfs and ramfs, which are refused outside tests (D-19-13). */
   readonly allowTmpfsForTests?: boolean;
   /** Default `process.platform`. Only Linux is checked. */
   readonly platform?: NodeJS.Platform;
@@ -119,7 +132,8 @@ export async function checkJournalFilesystem(dir: string, options: FsCheckOption
 
   const refused = REFUSED.get(type);
   if (refused !== undefined) throw new Error(networkFsRefusal(refused));
-  if (type === FS_MAGIC.TMPFS_MAGIC && options.allowTmpfsForTests !== true) throw new Error(TMPFS_REFUSAL);
+  const inMemory = IN_MEMORY.get(type);
+  if (inMemory !== undefined && options.allowTmpfsForTests !== true) throw new Error(inMemoryFsRefusal(inMemory));
   if (type === FS_MAGIC.OVERLAYFS_SUPER_MAGIC) {
     (options.warn ?? ((message: string) => console.warn(message)))(OVERLAYFS_WARNING);
     return { checked: true, type, warning: OVERLAYFS_WARNING };

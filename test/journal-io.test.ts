@@ -20,7 +20,14 @@ import {
 } from '../src/journal/dir.js';
 import { createFileOps, JournalFailedError, nodeRawFs, type FileOps } from '../src/journal/fileops.js';
 import { batchChecksum } from '../src/journal/checksum.js';
-import { checkJournalFilesystem, FS_MAGIC, networkFsRefusal, OVERLAYFS_WARNING, TMPFS_REFUSAL } from '../src/journal/fs-check.js';
+import {
+  checkJournalFilesystem,
+  FS_MAGIC,
+  inMemoryFsRefusal,
+  networkFsRefusal,
+  OVERLAYFS_WARNING,
+  TMPFS_REFUSAL,
+} from '../src/journal/fs-check.js';
 import {
   DEFAULT_FSYNC_BUDGET_CEILING_MS,
   FSYNC_PROBE_FILE,
@@ -333,6 +340,7 @@ describe('Filesystem checks (D-19-13, §11.1)', () => {
       AFS_SUPER_MAGIC: 0x5346414f,
       AFS_FS_MAGIC: 0x6b414653,
       TMPFS_MAGIC: 0x01021994,
+      RAMFS_MAGIC: 0x858458f6,
       OVERLAYFS_SUPER_MAGIC: 0x794c7630,
     });
   });
@@ -345,6 +353,20 @@ describe('Filesystem checks (D-19-13, §11.1)', () => {
     expect(await checkJournalFilesystem(dir, { fileOps, platform: 'linux', allowTmpfsForTests: true })).toEqual({
       checked: true,
       type: FS_MAGIC.TMPFS_MAGIC,
+      warning: null,
+    });
+  });
+
+  it('IO-4: ramfs, also lost at reboot, is refused like tmpfs and passes only with the test flag', async () => {
+    const dir = scratch();
+    const fileOps = createFileOps(faultFs().statfsType(FS_MAGIC.RAMFS_MAGIC).raw);
+    expect(await messageOf(checkJournalFilesystem(dir, { fileOps, platform: 'linux' }))).toBe(
+      'MCPack: the journal directory is on ramfs, which is lost at reboot. Use a local disk.',
+    );
+    expect(inMemoryFsRefusal('tmpfs')).toBe(TMPFS_REFUSAL);
+    expect(await checkJournalFilesystem(dir, { fileOps, platform: 'linux', allowTmpfsForTests: true })).toEqual({
+      checked: true,
+      type: FS_MAGIC.RAMFS_MAGIC,
       warning: null,
     });
   });
