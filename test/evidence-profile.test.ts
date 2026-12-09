@@ -6,6 +6,9 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { truncatedFact } from '../src/approver/hold-view.js';
 import { createBuildBackend } from '../src/backend.js';
@@ -15,21 +18,13 @@ import type { StrictSchema } from '../src/canonical.js';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
-import {
-  callFacts,
-  DEFAULT_EVIDENCE_PROFILE,
-  disclosesArgs,
-  disclosesFacts,
-  EVIDENCE_PROFILES,
-  rawArgs,
-  readEvidenceProfile,
-  withEvidenceProfile,
-} from '../src/evidence/profile.js';
+import { callFacts, DEFAULT_EVIDENCE_PROFILE, rawArgs, withEvidenceProfile } from '../src/evidence/profile.js';
 import type { EvidenceProfile } from '../src/evidence/profile.js';
 import { createGate } from '../src/gate.js';
 import { holdKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { keyCheckValue } from '../src/keys/provider.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { LoadedKey, LoadedKeyRing } from '../src/keys/provider.js';
 import { CallMemo } from '../src/pipeline/stages.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
@@ -41,7 +36,6 @@ import { createGateClock, createMemoryStateStore } from '../src/state/memory-sto
 import { buildCallerEvidence, buildClockEvidence, UNCHAINED, withRecords } from '../src/state/records.js';
 import type { CallerEvidenceRecord, EvidenceRecord, KeyedDigest, TruncatedFact } from '../src/state/store.js';
 import { testPrincipal } from './support/gate-harness.js';
-import { createStdioPair } from './support/line-transport.js';
 
 type Json = Record<string, unknown>;
 const textOf = (result: CallToolResult): string => (result.content[0] as { text: string }).text;
@@ -211,30 +205,41 @@ describe('EVD-7: what each profile writes', () => {
     expect(withEvidenceProfile(memory, 'raw')).toBe(memory);
   });
 
-  it('EVD-7: the profile reaches the gate through assembly; a profile that is none of the three is refused at startup', async () => {
-    expect(EVIDENCE_PROFILES).toEqual(['minimal', 'facts', 'raw']);
-    expect(readEvidenceProfile(undefined, 'x')).toBe('facts');
-    for (const p of EVIDENCE_PROFILES) expect(readEvidenceProfile(p, 'x')).toBe(p);
-    for (const bad of ['full', '', 1, null, 'FACTS']) expect(() => readEvidenceProfile(bad, 'the evidence profile')).toThrow("MCPack: the evidence profile must be 'minimal', 'facts' or 'raw'.");
-    expect([disclosesFacts('minimal'), disclosesFacts('facts'), disclosesFacts('raw')]).toEqual([false, true, true]);
-    expect([disclosesArgs('minimal'), disclosesArgs('facts'), disclosesArgs('raw')]).toEqual([false, false, true]);
-
+  it('EVD-7: the profile is the manifest\'s evidence.profile; facts when the manifest leaves it out or there is no manifest', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mcpack-evd7-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const tools: BuildToolDefinition[] = [{ name: 'echo', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, handler: () => 'ok' }];
-    expect(() => assemble({ allowAll: true }, { ...createBuildBackend(tools), serverInfo: { name: 'p', version: '1' }, evidenceProfile: 'all' as never })).toThrow(
-      "MCPack: the evidence profile must be 'minimal', 'facts' or 'raw'.",
-    );
-    const store = createMemoryStateStore();
-    const assembled = await startAssembled(assemble({ allowAll: true }, { ...createBuildBackend(tools), serverInfo: { name: 'p', version: '1' }, store, evidenceProfile: 'raw' }));
-    expect(assembled.evidenceProfile).toBe('raw');
-    const surface = servingSurface(assembled);
-    cleanups.push(() => surface.handle.destroy());
-    const answer = await assembled.gate.callTool(assembled.stdioPrincipal, 'echo', { text: 'kept' }, new AbortController().signal);
-    expect(textOf(answer)).toBe('ok');
-    const out: CallerEvidenceRecord[] = [];
-    for await (const [, entry] of store.scan('evidence/')) out.push(entry.value as CallerEvidenceRecord);
-    expect(out.find((e) => e.phase === 'authorized')).toMatchObject({ args: { text: 'kept' }, facts: {} });
-    expect(assemble({ allowAll: true }, { ...createBuildBackend(tools), serverInfo: { name: 'p', version: '1' } }).evidenceProfile).toBe('facts');
-    void createStdioPair;
+    const serverInfo = { name: 'p', version: '1' };
+    /** A sealed manifest: the build tools pinned under 'local', the profile as given (or left out). */
+    const manifest = (profile: EvidenceProfile | undefined) => {
+      const file = join(dir, `manifest-${profile ?? 'default'}.json`);
+      writeFileSync(file, JSON.stringify({
+        mcpackManifest: 1, deployment: { id: 'evd7', generation: 1 }, ...(profile === undefined ? {} : { evidence: { profile } }),
+        hooks: {}, rulebook: null, tools: createBuildBackend(tools).toolDefinitions.map((tool) => manifestToolEntry(tool, 'local')),
+      }));
+      return { file, hash: loadManifest(file).hash };
+    };
+    const expected: Record<string, { facts: unknown; args: boolean }> = {
+      minimal: { facts: null, args: false }, facts: { facts: {}, args: false }, raw: { facts: {}, args: true }, default: { facts: {}, args: false },
+    };
+    for (const profile of ['minimal', 'facts', 'raw', undefined] as const) {
+      const store = createMemoryStateStore();
+      const assembled = await startAssembled(assemble({ allowAll: true, manifest: manifest(profile) }, { ...createBuildBackend(tools), serverInfo, store }));
+      cleanups.push(() => servingSurface(assembled).handle.destroy());
+      expect(assembled.evidenceProfile).toBe(profile ?? DEFAULT_EVIDENCE_PROFILE);
+      expect(textOf(await assembled.gate.callTool(assembled.stdioPrincipal, 'echo', { text: 'kept' }, new AbortController().signal))).toBe('ok');
+      const out: CallerEvidenceRecord[] = [];
+      for await (const [, entry] of store.scan('evidence/')) out.push(entry.value as CallerEvidenceRecord);
+      const authorized = out.find((e) => e.phase === 'authorized')!;
+      const want = expected[profile ?? 'default']!;
+      expect(authorized.facts, profile).toEqual(want.facts);
+      expect('args' in authorized, profile).toBe(want.args);
+      if (want.args) expect(authorized.args).toEqual({ text: 'kept' });
+    }
+    // No manifest: the default.
+    const plain = assemble({ allowAll: true }, { ...createBuildBackend(tools), serverInfo });
+    cleanups.push(() => servingSurface(plain).handle.destroy());
+    expect(plain.evidenceProfile).toBe('facts');
   });
 });
 

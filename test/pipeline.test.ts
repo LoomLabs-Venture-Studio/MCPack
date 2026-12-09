@@ -277,6 +277,7 @@ describe('D-18-37: argument checks for a tool without a rulebook entry', () => {
 
   it('D-19-05: with no rulebook the policy hash is sha384 of the canonical JSON null in lowercase hex, as every other policy hash (19-05)', () => {
     expect(NO_RULEBOOK_POLICY_HASH).toMatch(/^sha384:[0-9a-f]{96}$/);
+    expect(NO_RULEBOOK_POLICY_HASH).toBe(policyHash(null));
     expect(NO_RULEBOOK_POLICY_HASH).toBe(`sha384:${createHash('sha384').update('null', 'utf8').digest('hex')}`);
     expect(NO_RULEBOOK_POLICY_HASH).toBe(
       'sha384:dbfcd0052a030664b0d73921cb85d3dc6b300f453095ecb454ae39bd92132db7844ad7a53069fe72e3b8e66d5a103aa3',

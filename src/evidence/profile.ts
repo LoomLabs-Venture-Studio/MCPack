@@ -37,41 +37,22 @@ import { PERSISTED_LIMITS } from '../contracts.js';
 import { fitFacts, truncatedFact } from '../approver/hold-view.js';
 import { holdFacts } from '../holds/admit.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
+import type { Manifest } from '../manifest/manifest.js';
 import type { StagedCall } from '../pipeline/stages.js';
 import type { NormalisedToolRule } from '../rulebook/types.js';
 import { mapEvidence } from '../state/records.js';
 import type { Facts, StateStore } from '../state/store.js';
 
 /**
- * What evidence records may disclose (ADR-004 decision 7).
+ * What evidence records may disclose (ADR-004 decision 7): the manifest's
+ * `evidence.profile` (19-FORMAT-DRAFT §5.2).
  *
  * @since v2.0 (Phase 19)
  */
-export type EvidenceProfile = 'minimal' | 'facts' | 'raw';
+export type EvidenceProfile = Manifest['evidence']['profile'];
 
-/** Every profile. */
-export const EVIDENCE_PROFILES: readonly EvidenceProfile[] = Object.freeze(['minimal', 'facts', 'raw']);
-
-/** The default (board decision 14). */
+/** The default (board decision 14), when the manifest names none or there is no manifest. */
 export const DEFAULT_EVIDENCE_PROFILE: EvidenceProfile = 'facts';
-
-/**
- * The profile, or the default when `value` is undefined; anything else is
- * refused at startup.
- *
- * @since v2.0 (Phase 19)
- */
-export function readEvidenceProfile(value: unknown, where: string): EvidenceProfile {
-  if (value === undefined) return DEFAULT_EVIDENCE_PROFILE;
-  if (typeof value === 'string' && (EVIDENCE_PROFILES as readonly string[]).includes(value)) return value as EvidenceProfile;
-  throw new Error(`MCPack: ${where} must be 'minimal', 'facts' or 'raw'.`);
-}
-
-/** Whether records under `profile` carry facts. */
-export const disclosesFacts = (profile: EvidenceProfile): boolean => profile !== 'minimal';
-
-/** Whether records under `profile` carry the arguments. */
-export const disclosesArgs = (profile: EvidenceProfile): boolean => profile === 'raw';
 
 const NONE: ReadonlySet<string> = new Set();
 const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');

@@ -62,7 +62,7 @@ import type { HoldEventDelivery, HoldEventSubscriber } from './events/delivery.j
 import { holdWebhookUrl, webhookSubscriber } from './events/webhook.js';
 import { createMemoryStateStore } from './state/memory-store.js';
 import { withUpstreamEvidence } from './state/records.js';
-import { readEvidenceProfile } from './evidence/profile.js';
+import { DEFAULT_EVIDENCE_PROFILE } from './evidence/profile.js';
 import type { EvidenceProfile } from './evidence/profile.js';
 import type {
   ApproverListenerOptions,
@@ -123,7 +123,7 @@ export interface Assembled {
   readonly developer: DeveloperApprover | undefined;
   /** `config.holdEvents`, validated, or undefined (18-15). The duty starts in {@link startAssembled}. */
   readonly holdEvents: HoldEventsSetup | undefined;
-  /** What evidence records disclose (ADR-004 decision 7; 19-05): the internal assembly option until the manifest names it (19-06). */
+  /** What evidence records disclose (ADR-004 decision 7; 19-05): the manifest's `evidence.profile`, else `'facts'`. */
   readonly evidenceProfile: EvidenceProfile;
   /** The hold-event delivery duty, set only on the assembly {@link startAssembled} returns, when `holdEvents` is set. */
   readonly holdEventDelivery?: HoldEventDelivery | undefined;
@@ -380,11 +380,6 @@ export function assemble(
     readonly upstream?: { readonly id: string } & Partial<NonNullable<ToolSource['route']>>;
     /** Wrap mode (19-06): `'wrap'`, the upstream the manifest pins the wrapped server's tools under. */
     readonly toolUpstream?: string;
-    /**
-     * Internal (19-05): what evidence records disclose, `'minimal'`, `'facts'`
-     * or `'raw'`; default `'facts'`. The manifest names it once 19-06 lands.
-     */
-    readonly evidenceProfile?: EvidenceProfile;
   },
 ): Assembled {
   readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
@@ -462,7 +457,8 @@ export function assemble(
   const developer = readDeveloperApprover(config.developerApprover, roles, identity);
   const holdEvents = readHoldEvents(config.holdEvents, roles, config.keys !== undefined);
   const holdPrompt = readHoldPrompt(config.holdPrompt);
-  const evidenceProfile = readEvidenceProfile(input.evidenceProfile, 'the evidence profile');
+  // What evidence records disclose (ADR-004 decision 7): the manifest's profile, else the default (19-05).
+  const evidenceProfile: EvidenceProfile = sealed?.manifest.evidence.profile ?? DEFAULT_EVIDENCE_PROFILE;
   // Without keys, the fingerprint is known now; with keys, startAssembled computes it once they load (19-06).
   const fingerprint =
     keyProvider === undefined
