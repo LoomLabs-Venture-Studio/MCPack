@@ -16,6 +16,7 @@ import { manualClock, runStoreContract, sampleEvent, sampleEvidence } from './su
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const REFUSAL = 'MCPack: the in-memory state store is for tests only; enforce mode needs the durable journal (Phase 19).';
+const JOURNAL_REFUSAL = 'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured';
 /** A minimal rulebook stub; the rulebook types arrive in 18-06. */
 const RULEBOOK = { version: 1, tools: {} };
 
@@ -285,7 +286,8 @@ describe('enforce-mode store guard', () => {
       toolDefinitions: [{ name: 'list_payments', description: 'List payments', inputSchema: { type: 'object' as const } }],
       serverInfo: { name: 'ss-7', version: '1.0.0' },
     };
-    expect(() => assemble({ allowAll: true }, { ...input, rulebook: RULEBOOK })).toThrow(REFUSAL);
+    // Without an injected store, 19-07's journal requirement answers (FS-7).
+    expect(() => assemble({ allowAll: true }, { ...input, rulebook: RULEBOOK })).toThrow(JOURNAL_REFUSAL);
     expect(() =>
       assemble({ allowAll: true }, { ...input, rulebook: RULEBOOK, store: createMemoryStateStore() }),
     ).toThrow(REFUSAL);
@@ -330,9 +332,9 @@ describe('enforce-mode store guard', () => {
       toolDefinitions: [{ name: 'list_payments', description: 'List payments', inputSchema: { type: 'object' as const } }],
       serverInfo: { name: 'ss-7-engine', version: '1.0.0' },
     };
-    expect(() => assemble({ allowAll: true, riskEngine: engine }, input)).toThrow(REFUSAL);
+    expect(() => assemble({ allowAll: true, riskEngine: engine }, input)).toThrow(JOURNAL_REFUSAL);
     expect(() => assemble({ allowAll: true, riskEngine: engine }, { ...input, store: createMemoryStateStore() })).toThrow(REFUSAL);
-    expect(() => assemble({ allowAll: true, riskEngine: null as unknown as RiskEngine }, input)).toThrow(REFUSAL);
+    expect(() => assemble({ allowAll: true, riskEngine: null as unknown as RiskEngine }, input)).toThrow(JOURNAL_REFUSAL);
     const ok = assemble({ allowAll: true, riskEngine: engine }, { ...input, store: createTestMemoryStateStore() });
     expect(ok.riskEngine).toBe(engine);
     ok.handle.destroy();
@@ -345,7 +347,7 @@ describe('enforce-mode store guard', () => {
         name: 'engine-only', version: '1.0.0', allowAll: true, riskEngine: engine,
         tools: [{ name: 'ping', description: 'Ping', inputSchema: { type: 'object' }, handler: () => 'pong' }],
       }),
-    ).rejects.toThrow(REFUSAL);
+    ).rejects.toThrow(JOURNAL_REFUSAL);
   });
 
   it('SS-8:the test-only factory is unreachable through the package exports map', () => {

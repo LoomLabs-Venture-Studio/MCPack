@@ -748,9 +748,9 @@ describe('rulebook: startup (assemble)', () => {
     expect(() => normaliseRulebook(rolling, { ...context, path: undefined })).toThrow('which has no entry in config.rulebook.tools.');
   });
 
-  it('config.rulebook triggers the store guard (D-18-36) and the keys requirement (rule 10)', () => {
+  it('config.rulebook triggers the journal requirement (D-18-36; 19-07) and the keys requirement (rule 10)', () => {
     const { store: _store, ...noStore } = input();
-    expect(() => assemble({ roles: ROLES, keys, rulebook: EXAMPLE }, noStore)).toThrow('in-memory state store is for tests only');
+    expect(() => assemble({ roles: ROLES, keys, rulebook: EXAMPLE }, noStore)).toThrow('config.journal.dir is required');
     expect(() => assemble({ roles: ROLES, rulebook: EXAMPLE }, input())).toThrow(
       'MCPack: config.rulebook is set in enforce mode, but config.keys is missing',
     );

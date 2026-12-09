@@ -739,10 +739,10 @@ describe('startup failures stop the upstream and echo nothing it was started wit
     ['a tool with a reserved name', 'reserved-name', { allowAll: true }, 'call_tool'],
     ['a defaultRole that is not a role', 'normal', { roles: ROLES, defaultRole: 'auditor' }, '"auditor"'],
     [
-      'enforce mode with a rulebook on the in-memory store (D-18-07)',
+      'enforce mode with a rulebook and no journal (D-18-07; 19-07)',
       'normal',
       { roles: ROLES, defaultRole: 'agent', rulebook: RULEBOOK, keys: keys() },
-      'MCPack: the in-memory state store is for tests only; enforce mode needs the durable journal (Phase 19).',
+      'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.',
     ],
   ])('a refusal after the upstream started (%s) stops it before the promise rejects', async (_label, mode, extra, message) => {
     const up = upstream({ mode });
