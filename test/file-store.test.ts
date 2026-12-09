@@ -707,7 +707,11 @@ describe('the writer alone', () => {
     const fd = await fileOps.open(path, 'r+');
     cleanups.push(() => fileOps.close(fd).catch(() => undefined));
     const locks = memoryLocks();
-    const writer = new JournalWriter({ fd, fileOps, locks, chain: recovered.chain, writer: 9, offset: recovered.bytes, clock: createGateClock() });
+    // Like a copy at recovery, its clock starts at the journal's highest batch time (a wall clock stepped back
+    // would stamp a batch below the last one's, which the chain refuses).
+    const clock = createGateClock();
+    if (recovered.maxTime !== null) clock.observe(recovered.maxTime);
+    const writer = new JournalWriter({ fd, fileOps, locks, chain: recovered.chain, writer: 9, offset: recovered.bytes, clock });
     return { writer, locks };
   }
 

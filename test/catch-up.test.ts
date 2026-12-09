@@ -211,7 +211,12 @@ async function writeChained(copies: Copies, writer: number, records: Parameters<
   const fd = await fileOps.open(copies.path, 'r+');
   const locks = copies.table.provider();
   expect(locks.tryExclusive('write')).toBe(true);
-  const forger = new JournalWriter({ fd, fileOps, locks, chain: recovered.chain, writer, offset: recovered.bytes, clock: createGateClock() });
+  // Like a copy at recovery, the forger's clock starts at the journal's highest batch time. On the wall clock
+  // alone, a clock stepped back (WSL2 and VMs correct theirs) stamps the batch below the last one's, which the
+  // chain refuses (record_invalid).
+  const clock = createGateClock();
+  if (recovered.maxTime !== null) clock.observe(recovered.maxTime);
+  const forger = new JournalWriter({ fd, fileOps, locks, chain: recovered.chain, writer, offset: recovered.bytes, clock });
   let outcome = 'pending';
   const entry: WriterEntry = {
     records: records.map((r) => prepareRecord(r, 'sha384')),
@@ -637,6 +642,9 @@ describe('fresh reads and the writer', () => {
     const fileOps = createFileOps();
     const fd = await fileOps.open(s.path, 'r+');
     cleanups.push(() => fileOps.close(fd).catch(() => undefined));
+    // Like a copy at recovery, the writer's clock starts at the journal's highest batch time.
+    const clock = createGateClock();
+    if (recovered.maxTime !== null) clock.observe(recovered.maxTime);
     // The writer's timer counts its readings, 1/64 ms each (exact in binary). With a window under 1 ms the
     // yield spins on that timer (yieldHandoff), so it shows in the timer's readings: no real time is measured.
     const STEP = 1 / 64;
@@ -669,7 +677,7 @@ describe('fresh reads and the writer', () => {
       cursor: { fd, identity: { dev: 0, ino: 0 }, offset: recovered.bytes, chain: recovered.chain },
       lock,
       writer: 5,
-      clock: createGateClock(),
+      clock,
       timer,
       beforeWrite: async () => [],
     });
