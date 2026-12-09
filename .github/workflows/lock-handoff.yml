@@ -6,7 +6,8 @@ name: T-M9 lock handoff
 # .planning/phases/19-sealed-policy-shared-journal-evidence/19-TM9-lock-handoff.md.
 #
 # This workflow runs the judged Linux session (ubuntu-24.04, label linux-ci)
-# and the once-reported macOS session (macos-14, label macos):
+# and the once-reported macOS session (macos-15, label macos; GitHub no longer
+# offers macos-14):
 # - Node 22.23.3; the full matrix (about two hours per runner).
 # - The JSON report is uploaded as an artifact. The verdict rows are copied
 #   into 19-TM9-lock-handoff.md by hand.
@@ -22,13 +23,6 @@ name: T-M9 lock handoff
 # never judged.
 
 on:
-  # TEMPORARY (plan 19-01, CTO 2026-12-09; 19-TM9-lock-handoff.md A1.7): the
-  # judged CI sessions run on a push to this plan's branch only, because
-  # workflow_dispatch needs the file on the default branch. Removed by the
-  # commit that closes 19-01, which leaves manual dispatch only.
-  push:
-    branches:
-      - feature/19-01-lock-handoff
   workflow_dispatch:
     inputs:
       quick:
@@ -52,9 +46,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # TEMPORARY (19-01): macOS only on this push. The linux-ci session already runs from d100f21;
-          # the commit that removes the push trigger restores ubuntu-24.04 / linux-ci here.
-          # macos-15: GitHub no longer offers macos-14 ("configuration not supported", 2026-12-09).
+          - os: ubuntu-24.04
+            label: linux-ci
+          # GitHub no longer offers macos-14 ("configuration not supported", 2026-12-09).
           - os: macos-15
             label: macos
     steps:
