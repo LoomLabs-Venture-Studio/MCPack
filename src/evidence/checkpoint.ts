@@ -179,12 +179,23 @@ export function checkpointOtherDeployment(theirs: string, mine: string): string 
   );
 }
 
-/** §11.1 "Behind the checkpoint store". @since v2.0 (Phase 19) */
+/**
+ * §11.1 "Behind the checkpoint store", reworded (CTO, 2026-12-09; for the
+ * board's 19-18 review): the same facts, the journal's last seq and the
+ * store's latest checkpoint seq, with the paths that work. Signed off, its
+ * second option was `mcpack journal accept-truncation`, which can't act here:
+ * the journal isn't damaged, so there is nothing to cut.
+ *
+ * @since v2.0 (Phase 19)
+ */
 export function behindCheckpointStore(journalSeq: number, checkpointSeq: number): string {
   return (
     `MCPack: the journal ends at seq ${journalSeq}, but the checkpoint store's latest checkpoint is seq ${checkpointSeq}: ` +
     'an acknowledged tail was lost or an older journal was restored. ' +
-    `Restore a backup taken after seq ${checkpointSeq}, or accept the gap with mcpack journal accept-truncation.`
+    `Restore a backup taken after seq ${checkpointSeq}. If the loss is accepted instead, start the store's history again: ` +
+    'give the deployment an empty checkpoint store (for the default file sink, move evidence/checkpoints.jsonl in the ' +
+    'journal directory aside) and, for a store you configured, confirm once with config.evidence.enableCheckpointsAtSeq. ' +
+    'See docs/evidence.md.'
   );
 }
 

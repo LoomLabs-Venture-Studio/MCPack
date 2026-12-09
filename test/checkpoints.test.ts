@@ -308,7 +308,9 @@ describe('T-C4: rollback and rewrite against the checkpoint store (ADR-001 §4.5
     await expect(d.start({ evidence })).rejects.toThrow(behindCheckpointStore(report.headSeq, latest.seq));
     expect(behindCheckpointStore(1200, 1342)).toBe(
       'MCPack: the journal ends at seq 1200, but the checkpoint store\'s latest checkpoint is seq 1342: an acknowledged tail was lost or ' +
-        'an older journal was restored. Restore a backup taken after seq 1342, or accept the gap with mcpack journal accept-truncation.',
+        'an older journal was restored. Restore a backup taken after seq 1342. If the loss is accepted instead, start the store\'s history ' +
+        'again: give the deployment an empty checkpoint store (for the default file sink, move evidence/checkpoints.jsonl in the journal ' +
+        'directory aside) and, for a store you configured, confirm once with config.evidence.enableCheckpointsAtSeq. See docs/evidence.md.',
     );
     expect(readFileSync(d.journalPath).equals(backup)).toBe(true);
     expect(store.log[store.log.length - 1]).toBe('latest');
