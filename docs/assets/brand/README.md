@@ -18,7 +18,7 @@ The mark is a gate seen head-on. Its two violet halves, shaped like the angle br
 | `favicon.svg` | The mark on a dark rounded tile. | Browser tab icon, and the logo in the docs site header (the header is violet). Use it wherever the background is violet, orange or busy. |
 | `favicon-32.png` | `favicon.svg` at 32 × 32 px. | Browsers that do not show SVG icons. |
 | `apple-touch-icon.png` | The mark on a full square, 180 × 180 px. | iOS home screen icons. iOS rounds the corners itself. |
-| `banner-dark.svg`, `banner-light.svg` | 1280 × 320 banners: the logo, the tagline and one line. | The top of the repository README, through `<picture>` so GitHub picks the one that matches the reader's theme. |
+| `banner-dark.svg`, `banner-light.svg` | 1280 × 320 banners: the logo, the tagline and one line. | The top of the repository README, through `<picture>` so the reader's colour scheme picks one. The README links them by absolute URL on `main` (`https://raw.githubusercontent.com/LoomLabs-Venture-Studio/MCPack/main/docs/assets/brand/…`), because the same text is also served as `docs/docs.md` on the docs site and on npm, where relative paths break. |
 | `social-card.png` | 1280 × 640 px, under 1 MB. | The repository's social preview (GitHub: Settings, General, Social preview). Key content stays inside the central 1120 × 520 px. |
 | `social-card.svg` | The editable source of `social-card.png`. | Changing the card. Regenerate the PNG afterwards (see below). |
 

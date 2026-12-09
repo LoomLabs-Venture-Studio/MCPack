@@ -1,6 +1,6 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand/banner-dark.svg">
-  <img src="docs/assets/brand/banner-light.svg" alt="MCPack: a gate for agent tool calls. Identity-verified, role-based access to MCP tools.">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/LoomLabs-Venture-Studio/MCPack/main/docs/assets/brand/banner-dark.svg">
+  <img src="https://raw.githubusercontent.com/LoomLabs-Venture-Studio/MCPack/main/docs/assets/brand/banner-light.svg" alt="MCPack: a gate for agent tool calls. Identity-verified, role-based access to MCP tools.">
 </picture>
 
 # MCPack
