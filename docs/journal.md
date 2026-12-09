@@ -219,7 +219,17 @@ To recover in minutes instead (board decision Q8 (a)):
 
 `mcpack journal verify` accepts a batch time lower than the one before it only in the batch holding a reset record and in the batch right after it.
 
-What a reset leaves as it was: plans declared and holds created during the jump keep the expiry they were given, which is later than their requested lifetime by up to the jump. Rolling caps, usage windows and per-person counters that started during the jump keep counting until the system clock passes them, so they refuse more, not less. `expiredAtReset` counts what the copy that wrote the record expired; when two copies start at once, the other may have expired some first.
+**A limit of 2.0: plans and holds created during the jump keep their later expiry.** A plan declared while the clock was a day ahead was given an expiry a day ahead too, and a reset doesn't shorten it: after the reset it stays usable for up to the size of the jump longer than its requested lifetime. The same goes for a hold made then. So the copy that performs the reset lists every such plan and hold that is still open, by count and ID only:
+
+```
+MCPack: warning: 2 plans and 1 hold still open were created during the clock jump (after 2026-12-09T11:00:00.000Z), so they expire later than their lifetime allowed, by up to 79200000 ms: plans plan_x0R…, plan_Qm9…; holds hold_b2F…. An approver can deny a hold that shouldn't stay open (mcpack-approve deny <hold>). Approved plans stay usable until they expire.
+```
+
+At most 20 IDs of each kind are listed, then how many more. Review them: deny the holds that shouldn't stay open (denying a plan's hold also closes that plan). An approved plan can't be closed by an operator in 2.0: it is used up or expires.
+
+Also left as they were: rolling caps, usage windows and per-person counters that started during the jump keep counting until the system clock passes them, so they refuse more, not less. `expiredAtReset` counts what the copy that wrote the record expired; when two copies start at once, the other may have expired some first.
+
+If the copy can't complete the reset (the journal refuses its record or fails), it doesn't start: `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal refused it: …), so the gate won't start. Check the journal with mcpack journal verify <dir>, then start again.`
 
 ## The `mcpack` command
 
