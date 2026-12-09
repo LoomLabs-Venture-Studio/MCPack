@@ -122,11 +122,13 @@ const principal = (subject: string): Principal =>
   }) as Principal;
 
 /**
- * A random per-process content key ring, built like the gate's own fallback
- * for a gate without deployment keys, but held here so the fixture can
- * compute the same keyed digests the plan store writes (R1-B-6).
+ * A random per-process key ring, built like the gate's own fallback for a
+ * gate without deployment keys, but held here so the fixture can compute the
+ * same keyed digests the plan store writes (R1-B-6). Called once per ring:
+ * the content ring keys plan keys, the principal ring keys the caller's
+ * pseudonym on plans (board Q6b).
  */
-function contentRing(): LoadedKeyRing {
+function randomRing(): LoadedKeyRing {
   const key = new Uint8Array(randomBytes(32));
   const active: LoadedKey = Object.freeze({ id: 'ephemeral', key, checkValue: keyCheckValue(key) });
   return Object.freeze({ active, retired: Object.freeze([]), byId: (id: string) => (id === active.id ? active : undefined) });
@@ -175,11 +177,12 @@ async function main(): Promise<number> {
     close: () => inner.close(),
   };
   const engine = new MCPackEngine(toolDefinitions, { roles });
-  const ring = contentRing();
+  const ring = randomRing();
+  const principalRing = randomRing();
   const gate = createGate({
     engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(['delete_rows']),
     serverInfo: { name: 'ph2', version: '0' }, schemas: new Map([['delete_rows', schema]]),
-    rulebook, policyHash: policyHash(rulebook), store, contentKey: () => ring,
+    rulebook, policyHash: policyHash(rulebook), store, contentKey: () => ring, principalKey: () => principalRing,
   });
   const me = principal('me');
   const other = principal('other');
@@ -191,9 +194,10 @@ async function main(): Promise<number> {
   const foreign = await declare(other);
   const compacted = await declare(me);
   // Plans store the keyed digest of the owner's budget key (R1-B-6), so tell
-  // the two plans apart by that digest under the gate's own content key.
-  const mine = principalDigest(ring, me);
-  const theirs = principalDigest(ring, other);
+  // the two plans apart by that digest under the gate's own principal key
+  // (board Q6b). Plan keys stay under the content key (planKeyOf below).
+  const mine = principalDigest(principalRing, me);
+  const theirs = principalDigest(principalRing, other);
   const plans: { key: string; plan: PlanRecord }[] = [];
   for await (const [key, entry] of inner.scan('plan/')) plans.push({ key, plan: entry.value as PlanRecord });
   const own = plans.filter((p) => p.plan.principalKey === mine);
