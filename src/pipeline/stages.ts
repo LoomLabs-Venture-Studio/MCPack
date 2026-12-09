@@ -17,7 +17,9 @@
  *    elements, pattern; R1-A-5) → the generic refusal;
  * 6. plan checks through {@link PlanLookup} for a tool that needs a plan →
  *    `PLAN_REQUIRED` without a handle, else one of the five fixed hints;
- *    only then is usage read (keyed windows and rolling caps; R1-A-5);
+ *    only then is usage read (keyed windows and rolling caps; R1-A-5). While
+ *    the gate clock's alarm is active (D-18-51), such a call is refused with
+ *    `CLOCK_UNAVAILABLE` first, before a reconcile or any plan read;
  * 7. argument-dependent hard rules (`denyIf`, through the rule-only engine),
  *    then the configured `RiskEngine`, each through `runEngine` → the generic
  *    refusal for `deny`; stage 8 for `hold`;
@@ -49,7 +51,7 @@ import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
 import { forwardTarget, MISSING, readMeasure, resolvePointer, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
-import { genericRefusal, planHint, planRequired } from './refusals.js';
+import { clockUnavailable, genericRefusal, planHint, planRequired } from './refusals.js';
 import type { PlanHint } from './refusals.js';
 import { rollingCapsFor } from './rolling.js';
 
@@ -394,6 +396,13 @@ export interface PipelineConfig {
    * ignored (R1-A-14).
    */
   now?(): number;
+  /**
+   * The gate clock's alarm (D-18-51): true while the system clock is more
+   * than 5 s behind the gate's time, as of the call's {@link now}; the gate
+   * counts each true answer as a refusal. A call of a tool that needs a plan
+   * is then refused with `CLOCK_UNAVAILABLE` after stage 5. Default: never.
+   */
+  clockRefuses?(): boolean;
   /** Stage 9's dispatch, with the canonical arguments only. */
   dispatch(call: StagedCall, signal: AbortSignal): Promise<CallToolResult>;
   /** Internal: the per-person turns (D-18-46). Default: a fresh queue for this pipeline; a test may pass one to watch it. */
@@ -578,6 +587,12 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
     if (rule?.target !== undefined) {
       const found = targetOfCall(rule.target, args);
       if (!found.ok) return refuse(5, [`target.${found.reason}`]);
+    }
+
+    // D-18-51: while the clock alarm is active, a call that needs a plan is refused before
+    // anything reads or uses a plan, its reconcile included: it is retryable once the clock catches up.
+    if (rule?.needsPlan === true && config.clockRefuses?.() === true) {
+      return { stage: 6, outcome: 'deny', rulesFired: ['clock.unavailable'], result: clockUnavailable(decisionId) };
     }
 
     const operationId = input.operationId ?? decisionId;

@@ -143,6 +143,7 @@ const REFUSAL_HINTS: ReadonlyMap<string, string> = new Map([
   ['request_key_unavailable', 'try again later; the hold stays pending'],
   ['caller_check_unavailable', 'try again later; the hold stays pending'],
   ['engine_unavailable', 'try again later; the hold stays pending'],
+  ['clock_unavailable', "the server's clock went backwards; try again later; the hold stays pending"],
 ]);
 
 const LIBRARY_PREFIX = 'MCPack: ';

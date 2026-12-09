@@ -36,8 +36,9 @@ import { DEFAULT_APPROVER_RESOURCE } from './approvals/statement.js';
 import type { HoldEventDeliveryStatus } from './events/delivery.js';
 import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
-import { createGateClock, createMemoryStateStore } from './state/memory-store.js';
+import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
+import { buildClockEvidence, withRecords } from './state/records.js';
 import type { StateStore } from './state/store.js';
 import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
@@ -313,7 +314,14 @@ export interface Gate {
    * delivered and failed. Undefined when no duty runs.
    */
   holdEventMetrics(): HoldEventDeliveryStatus | undefined;
-  /** Internal: the gate clock (ADR-001 §4.4), which the hold-event delivery duty reads too. */
+  /**
+   * The clock alarm (D-18-51): alarms raised, whether one is active, how far
+   * the system clock is behind the gate's time now and at most, the actions
+   * refused and the hold sweeps paused while one was active. Reads the gate's
+   * time first, so the state is current.
+   */
+  clockMetrics(): ClockMetrics;
+  /** Internal: the gate clock (ADR-001 §4.4; D-18-51), which the hold-event delivery duty reads too. */
   now(): number;
   /**
    * The in-process approval contract (ADR-004 `ApprovalQueue`; 18-11): decide
@@ -349,6 +357,27 @@ export interface HoldMetrics {
   readonly windows: number;
 }
 
+/**
+ * The clock alarm's counters (D-18-51), beside the other operator metrics.
+ * Nothing from a record or a caller is in them.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ClockMetrics {
+  /** Alarms raised since the gate started: the system clock fell more than 5 s behind the gate's time. */
+  readonly alarms: number;
+  /** Whether the alarm is active now. */
+  readonly active: boolean;
+  /** How far the system clock is behind the gate's time now, in ms; 0 when it isn't. */
+  readonly stepMs: number;
+  /** The largest backward step seen, within the 5 s tolerance or beyond it, in ms. */
+  readonly largestStepMs: number;
+  /** Approval decisions, dead-letter actions, plan-gated calls and `declare_intent` calls refused while it was active. */
+  readonly refusals: number;
+  /** Hold-sweep ticks skipped while it was active: nothing expires or is decided then. */
+  readonly sweepsPaused: number;
+}
+
 /** Default interval of the hold sweep. */
 export const DEFAULT_HOLD_SWEEP_MS = 60_000;
 
@@ -356,13 +385,18 @@ export const DEFAULT_HOLD_SWEEP_MS = 60_000;
 export const OPERATION_META_KEY = 'mcpack/operation-id';
 
 /**
- * The gate's time (ADR-001 §4.4): the store's own gate clock when it has one,
- * the clock its `notAfter` checks use, else a fresh one. Plans, quotas, holds
- * and the pipeline all read it, never `Date.now`.
+ * The gate's time (ADR-001 §4.4; D-18-51): the store's own gate clock when it
+ * has one, the clock its `notAfter` checks use, else a fresh one. Plans,
+ * quotas, holds and the pipeline all read it, never `Date.now`. A store clock
+ * without `alarm` (one written before D-18-51) is used as it is, with no
+ * alarm: its own rule keeps its time from going backwards.
  */
 function gateClockOf(store: StateStore): GateClock {
   const clock = (store as { readonly clock?: Partial<GateClock> }).clock;
-  return typeof clock?.now === 'function' && typeof clock.observe === 'function' ? (clock as GateClock) : createGateClock();
+  if (typeof clock?.now !== 'function' || typeof clock.observe !== 'function') return createGateClock();
+  if (typeof clock.alarm === 'function') return clock as GateClock;
+  const { now, observe } = clock as Pick<GateClock, 'now' | 'observe'>;
+  return Object.freeze({ now: () => now.call(clock), observe: (ts: number) => observe.call(clock, ts), alarm: () => undefined });
 }
 
 /** A random per-process content key ring, for a gate without deployment keys. */
@@ -410,7 +444,47 @@ export function createGate(opts: GateOptions): Gate {
   const contentKey = (): LoadedKeyRing => opts.contentKey?.() ?? (fallbackRing ??= ephemeralRing());
   const store = opts.store ?? createMemoryStateStore();
   const clock = gateClockOf(store);
-  const now = (): number => clock.now();
+  const policy = opts.policyHash ?? NO_RULEBOOK_POLICY_HASH;
+
+  // The clock alarm (D-18-51), watched on every read of the gate's time: one warning and one
+  // 'clock' evidence record when it raises, and again when it clears; the counters are clockMetrics().
+  const clockState = { alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0 };
+  let clockRecords: Promise<void> = Promise.resolve();
+  const clockChanged = (active: boolean, highWater: number, stepMs: number): void => {
+    clockState.active = active;
+    if (active) {
+      clockState.alarms += 1;
+      console.warn(
+        `MCPack: clock alarm: the system clock is ${stepMs} ms behind the gate's time (the tolerance is ${CLOCK_TOLERANCE_MS} ms). ` +
+          'Approval decisions, dead-letter actions, plan-gated calls and declare_intent are refused until it catches up; holds stay pending.',
+      );
+    } else {
+      console.warn(`MCPack: clock alarm cleared: the system clock is within ${CLOCK_TOLERANCE_MS} ms of the gate's time again.`);
+    }
+    const event = { event: active ? ('raised' as const) : ('cleared' as const), wall: highWater - stepMs, highWater, stepMs };
+    // Best effort and in order, like a refused decision's record. No notAfter: it reserves and starts nothing.
+    clockRecords = clockRecords
+      .then(async () => {
+        const record = buildClockEvidence({ clock: event, keyId: contentKey().active.id, policyHash: policy });
+        await store.commit(withRecords({ put: {} }, { evidence: [record] }));
+      })
+      .catch(() => undefined);
+  };
+  const now = (): number => {
+    const t = clock.now();
+    const step = clock.alarm();
+    const stepMs = step?.stepMs ?? 0;
+    clockState.stepMs = stepMs;
+    if (stepMs > clockState.largestStepMs) clockState.largestStepMs = stepMs;
+    if ((step?.active === true) !== clockState.active) clockChanged(!clockState.active, t, stepMs);
+    return t;
+  };
+  /** Whether the alarm refuses a time-sensitive action now (as of the action's own read of the time); counted. */
+  const clockRefuses = (): boolean => {
+    if (!clockState.active) return false;
+    clockState.refusals += 1;
+    return true;
+  };
   // Holds and the check-back are live by default (18-10).
   let fallbackRequestRing: LoadedKeyRing | undefined;
   const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
@@ -448,6 +522,7 @@ export function createGate(opts: GateOptions): Gate {
     toolNames,
     unusedBurst: opts.unusedBurst,
     now,
+    clockRefuses,
     holds: { resource, sealRequest: (holdId, contentHash, plaintext) => holdStore.sealRequest(holdId, contentHash, plaintext) },
   });
   const holdHooks: PipelineHooks = {
@@ -469,6 +544,12 @@ export function createGate(opts: GateOptions): Gate {
       ? setInterval(() => {
           if (sweeping) {
             sweepCounts.skipped += 1;
+            return;
+          }
+          // D-18-51: nothing expires or is decided while the clock alarm is active; the first tick after it clears sweeps.
+          now();
+          if (clockState.active) {
+            clockState.sweepsPaused += 1;
             return;
           }
           sweeping = true;
@@ -535,6 +616,7 @@ export function createGate(opts: GateOptions): Gate {
   const pipeline = createPipeline({
     // The gate clock: every stage reads the call's time from it, once per call (R1-A-14, R1-C-7).
     now,
+    clockRefuses,
     schemas: opts.schemas ?? new Map(),
     isVisible,
     rulebook,
@@ -607,6 +689,7 @@ export function createGate(opts: GateOptions): Gate {
     rulebook,
     proofVerifiers: opts.proofVerifiers,
     proofVerifierTimeoutMs: opts.proofVerifierTimeoutMs,
+    clockRefuses,
   });
 
   /**
@@ -745,6 +828,10 @@ export function createGate(opts: GateOptions): Gate {
     planMetrics: () => planStore.metrics(),
     holdMetrics: () => Object.freeze({ ...sweepCounts }),
     holdEventMetrics: () => opts.holdEventStatus?.(),
+    clockMetrics: () => {
+      now();
+      return Object.freeze({ ...clockState });
+    },
     now,
     approvals,
     runsIdle: () => runner.idle(),

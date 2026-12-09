@@ -15,7 +15,8 @@
  *
  * @since v2.0 (Phase 18)
  */
-import type { CommitBatch, Digest, EvidenceRecord, HoldEvent, StateStore } from './store.js';
+import { randomBytes } from 'node:crypto';
+import type { ClockEvidence, CommitBatch, Digest, EvidenceRecord, HoldEvent, KeyedDigest, StateStore } from './store.js';
 
 /** Key prefixes of evidence records and outbox entries. */
 export const EVIDENCE_PREFIX = 'evidence/';
@@ -40,6 +41,36 @@ export function buildEvidenceRecord(input: EvidenceInput): EvidenceRecord {
     evidenceSeq: 0,
     evidencePrev: UNCHAINED,
     hash: UNCHAINED,
+  });
+}
+
+/**
+ * A `'clock'` evidence record (D-18-51): the gate's clock alarm raised or
+ * cleared. It is about the gate, not a caller, so it names no principal (the
+ * all-zero keyed digest under `keyId`, the content key the gate's other
+ * principal keys name), no tool (`''`) and no arguments. Its `ts` is the
+ * high-water mark, the gate's time; its decision ID is a fresh `clk_` one.
+ * Written without `notAfter`: it reserves nothing and starts nothing.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export function buildClockEvidence(input: { readonly clock: ClockEvidence; readonly keyId: string; readonly policyHash: Digest }): EvidenceRecord {
+  const principalKey: KeyedDigest = `hmac-sha384:${input.keyId}:${'0'.repeat(96)}`;
+  return buildEvidenceRecord({
+    ts: input.clock.highWater,
+    phase: 'clock',
+    decisionId: `clk_${randomBytes(16).toString('base64url')}`,
+    principalKey,
+    tool: '',
+    argHash: null,
+    // Raised: the gate refuses time-sensitive actions; cleared: it allows them again.
+    outcome: input.clock.event === 'raised' ? 'deny' : 'allow',
+    rulesFired: [input.clock.event === 'raised' ? 'clock.alarm_raised' : 'clock.alarm_cleared'],
+    planId: null,
+    holdId: null,
+    policyHash: input.policyHash,
+    facts: null,
+    clock: Object.freeze({ ...input.clock }),
   });
 }
 

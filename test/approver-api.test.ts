@@ -743,6 +743,7 @@ describe('CN-2: HTTP statuses (ADR-004 decision 10)', () => {
       record_too_large: 413,
       request_key_unavailable: 503,
       caller_check_unavailable: 503,
+      clock_unavailable: 503,
       engine_unavailable: 503,
       attestation_invalid: 400,
     };

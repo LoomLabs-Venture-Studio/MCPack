@@ -250,6 +250,8 @@ export interface DeadLetterOptions {
   /** A proof verifier per tool name. */
   readonly proofVerifiers?: Readonly<Record<string, ProofVerifier>> | undefined;
   readonly proofVerifierTimeoutMs?: number | undefined;
+  /** The gate clock's alarm (D-18-51; the queue's `clockRefuses`): every action is refused with `clock_unavailable` while it is true. */
+  clockRefuses?(): boolean;
 }
 
 /**
@@ -714,6 +716,11 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
       const now = holds.now();
       const ring = holds.contentKey();
       const role = isUsablePrincipal(operator) ? opts.roleOf(operator) : undefined;
+      // D-18-51: while the clock alarm is active nothing is settled or re-dispatched. Before the hold
+      // is read, so the answer is the same for every hold ID.
+      if (opts.clockRefuses?.() === true) {
+        return refused('clock_unavailable', 'dead_letter.clock_unavailable', { holdId: String(holdId), read: undefined, ring, operator, role, decisionId, now, action });
+      }
       const read = typeof holdId === 'string' ? await readDeadLetter(holdId, now) : undefined;
       const ctx: Context = { holdId: String(holdId), read, ring, operator, role, decisionId, now, action };
       if (read === undefined) return refused('not_found', 'dead_letter.unknown_hold', ctx);

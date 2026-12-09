@@ -74,6 +74,7 @@ import {
   PLAN_HELD_TEXT,
   planResultToWire,
 } from './declare.js';
+import { clockUnavailable } from '../pipeline/refusals.js';
 
 /** Plan handle prefix (ADR-003 §1). */
 export const PLAN_HANDLE_PREFIX = 'pln_';
@@ -261,6 +262,13 @@ export interface PlanStoreOptions {
   readonly unusedBurst?: UnusedBurstSetting | undefined;
   /** Gate time; default `Date.now`. */
   now?(): number;
+  /**
+   * The gate clock's alarm (D-18-51): true while the system clock is more
+   * than 5 s behind the gate's time, as of the last {@link now}; the gate
+   * counts each true answer as a refusal. `declare_intent` is then refused
+   * with `CLOCK_UNAVAILABLE`. Default: never.
+   */
+  clockRefuses?(): boolean;
   /**
    * Plan holds (18-11): the approver API's resource, which statements name
    * (default {@link DEFAULT_APPROVER_RESOURCE}), and the sealing of a plan
@@ -631,6 +639,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
 
   const declare: PlanStore['declare'] = async ({ decisionId, principal, role, args }) => {
     const now = clock();
+    // D-18-51: no plan is made while the clock alarm is active; nothing is read, taken or written.
+    if (opts.clockRefuses?.() === true) return clockUnavailable(decisionId);
     const ring = opts.contentKey();
     const request = parsePlanRequest(args);
     const argHash = request === undefined ? null : keyedDigest(ring, ARGS_LABEL, utf8(canonicalise(request)));
