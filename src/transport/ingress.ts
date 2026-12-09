@@ -15,8 +15,9 @@ import { DEFAULT_MAX_REQUEST_BODY_SIZE } from '@modelcontextprotocol/server';
  *
  * Since Phase 18 both edges always run the built-in raw scan (`scanRawJson` in
  * `raw-scan.ts`: duplicate keys after unescaping, `__proto__`/`constructor`/`prototype`
- * keys at any depth, nesting deeper than 64) before this hook. The hook can only add
- * refusals, never lift one; {@link noopScan} therefore adds nothing.
+ * keys at any depth, nesting deeper than 64, and since Phase 19 a lone (unpaired) UTF-16
+ * surrogate escape in any string) before this hook. The hook can only add refusals,
+ * never lift one; {@link noopScan} therefore adds nothing.
  *
  * @since v2.0 (Phase 17)
  */
