@@ -313,6 +313,8 @@ The agent may never see a `hold_id` and may say nothing was held (finding 2). Th
 
 ### RC-4: Claude Desktop with a stale Phase 17 list (`--phase17-list`)
 
+**Waived by the board on 2026-12-08 (D-18-50); do not run.** Kept for reference, and for a rerun if users report that a cached v1.x list broke their upgrade.
+
 1. **Fresh server.** Set up as in 6.2 with `--phase17-list`. Quit and reopen Desktop, then find `$RC18`. If Settings → Developer lists the server's tools, it shows only `search_tools` and `call_tool`.
 2. **Run it like RC-2.** Open a new chat, paste the prompt, approve when the log shows the hold, type `approved`, and score from the log.
 
@@ -344,7 +346,7 @@ Failures become fix items before 18-21. Record no tokens, hold IDs, plan handles
 | RC-1 | Claude Code | | | | PENDING | |
 | RC-2 | Claude Desktop | | | | PENDING | |
 | RC-3 | Claude Code (`--mrtr`) | | | | PENDING | |
-| RC-4 | Claude Desktop (`--phase17-list`) | | | | PENDING | |
+| RC-4 | Claude Desktop (`--phase17-list`) | n/a | n/a | 2026-12-08 | WAIVED | Board, D-18-50: a stale Phase 17 list only arises when an existing deployment upgrades to 2.0, and there is no evidence of such deployments; upgrade notes tell users to refresh clients. Fix only if users report breakage. |
 
 ## 10. Teardown
 
