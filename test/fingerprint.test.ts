@@ -11,6 +11,7 @@ import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { canonicalise } from '../src/canonical.js';
+import { keyedDigest } from '../src/crypto/digest.js';
 import type { RiskEngine } from '../src/engine/risk-engine.js';
 import { configKeyProvider } from '../src/keys/config-provider.js';
 import { keyCheckValue, loadDeploymentKeys } from '../src/keys/provider.js';
@@ -335,7 +336,72 @@ describe('configuration fingerprint (FP-1)', () => {
       evidenceProfile: 'facts',
       hooks: {},
       manifest: null,
+      // No key to hide a launch spec with: only the upstream label.
+      routes: { upstream: 'local' },
     });
+  });
+});
+
+// ─── FP-3: the route, keyed (19-06 CTO review) ─────────────────────────────────
+
+describe('configuration fingerprint: the upstream route (FP-3)', () => {
+  const route = { id: 'payments', command: '/usr/bin/node', args: ['server.js', '--api-key=sk_test_1234'], env: ['PAYMENTS_TOKEN'] };
+  const routeObject = (args: readonly string[]) => ({
+    upstream: 'payments', transport: 'stdio', command: route.command, args, env: route.env, cwd: null,
+  });
+  const sha384Hex = (text: string): string => createHash('sha384').update(text, 'utf8').digest('hex');
+
+  it('FP-3: configurations differing only in one upstream argument get different fingerprints, and the fingerprint holds no plain hash of the arguments', async () => {
+    const pinned = manifest({ tools: TOOLS.map((tool) => manifestToolEntry(tool, 'payments')) });
+    const a = await started({ ...BASE, manifest: pinned }, { upstream: route });
+    const otherArgs = ['server.js', '--api-key=sk_test_5678'];
+    const b = await started({ ...BASE, manifest: pinned }, { upstream: { ...route, args: otherArgs } });
+    expect(b.fingerprint).not.toBe(a.fingerprint);
+
+    // The route is an hmac-sha384 under the active content key, in the keyed-digest tag format.
+    const input = fingerprintInput(a, a.keys);
+    expect(input.routes).toMatch(/^hmac-sha384:content-1:[0-9a-f]{96}$/);
+    expect(input.routes).toBe(
+      keyedDigest(a.keys!.content, 'mcpack-fingerprint-route-v1', Buffer.from(canonicalise(routeObject(route.args)), 'utf8')),
+    );
+    expect(fingerprintInput(b, b.keys).routes).not.toBe(input.routes);
+
+    // Neither the arguments nor any plain hash of them (or of the route) appears.
+    const text = canonicalise(input);
+    const plain = [
+      ...route.args,
+      canonicalise(route.args),
+      canonicalise(routeObject(route.args)),
+      canonicalise({ upstream: 'payments', transport: 'stdio', command: route.command, args: route.args, env: route.env }),
+      canonicalise({ command: route.command, args: route.args, env: route.env }),
+    ];
+    for (const value of plain) {
+      expect(text).not.toContain(value);
+      expect(text).not.toContain(sha384Hex(value));
+      expect(text).not.toContain(createHash('sha384').update(value, 'utf8').digest('base64url'));
+    }
+    expect(text).not.toContain('sk_test_1234');
+  });
+
+  it('FP-3: a content-key switch changes the route digest; without keys only the upstream label counts', async () => {
+    const pinned = manifest({ tools: TOOLS.map((tool) => manifestToolEntry(tool, 'payments')) });
+    const before = await started({ ...BASE, manifest: pinned }, { upstream: route });
+    const after = await started(
+      { ...BASE, manifest: pinned, keys: keyConfig({ content: { id: 'content-2', label: 'content-next' } }) },
+      { upstream: route },
+    );
+    expect(fingerprintInput(after, after.keys).routes).toMatch(/^hmac-sha384:content-2:[0-9a-f]{96}$/);
+    expect(after.fingerprint).not.toBe(before.fingerprint);
+
+    const keyless = assemble(
+      { allowAll: true },
+      { ...createBuildBackend(TOOLS), serverInfo: { name: 'payments', version: '1.0.0' }, store: createTestMemoryStateStore(), upstream: route },
+    );
+    cleanups.push(() => keyless.handle.destroy());
+    const input = fingerprintInput(keyless, undefined);
+    expect(input.routes).toEqual({ upstream: 'payments' });
+    expect(canonicalise(input)).not.toContain('sk_test_1234');
+    expect(keyless.fingerprint).toBe(configFingerprint(keyless, undefined));
   });
 });
 
