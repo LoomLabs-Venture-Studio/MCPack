@@ -47,9 +47,11 @@ Copy both values from the refusal (or from `verify`). The command recomputes the
 1. copies every byte after the cut point to `quarantine/accepted-<after seq>-<unix ms>.bin` and `fsync`s it;
 2. writes a `gap` evidence record at the cut point (`cause: 'accepted_truncation'`, `lastGoodSeq`, `discardedBytes`, `discarded: { fromSeq, throughSeq }` and `quarantineFile`), `fsync`s it, and only then cuts the file after it. An interruption between the two leaves a journal the next start refuses again (run the new refusal's command), never one that looks clean without its gap record.
 
-The gap record's batch carries the next writer number after the journal's highest and the gate's time (the system clock, never below the journal's highest batch time). Its `policyHash` is the last one recorded before the cut.
+The gap record's batch carries writer number 0 and the gate's time (the system clock, never below the journal's highest batch time). Its `policyHash` is the last one recorded before the cut.
 
-`--after-seq 0` (damage in the journal's very first batch, such as a CRLF conversion) leaves the journal empty, with every byte in quarantine: there is nothing left to chain a gap record to, and the next start begins the deployment's history again at seq 1. Prefer a backup when one exists.
+**Writer 0 is reserved for offline operator tools.** Every batch the gate writes carries the writer number of the copy that wrote it, and a `writer` record names that copy; copies number themselves from 1. Batches the `mcpack` command writes carry 0, with no `writer` record, so a reader can tell them apart from any copy's.
+
+**When the first batch is damaged** (for example, after a CRLF conversion), the refusal lists `--after-seq 0`, but a truncation there would keep nothing, so `accept-truncation` refuses it (exit 1) and `verify` says so. Restore a backup, or, to start a new history, stop every copy and move the journal directory away.
 
 ## The `mcpack` command
 
@@ -71,7 +73,7 @@ Without `--yes`, `restore` and `accept-truncation` ask for "yes" on the terminal
 | Code | Meaning |
 |---|---|
 | 0 | Done, or verified clean |
-| 1 | Refused: another copy is running, the discard digest doesn't match, or `--yes` is missing with no terminal to confirm on (also: a declined confirmation, an `--after-seq` that isn't a verified batch end, nothing after `--after-seq`) |
+| 1 | Refused: another copy is running, the discard digest doesn't match, or `--yes` is missing with no terminal to confirm on (also: a declined confirmation, `--after-seq 0`, an `--after-seq` that isn't a verified batch end, nothing after `--after-seq`) |
 | 2 | Usage error |
 | 3 | Damage, mismatch or invalid input found (`verify`, `restore`'s backup, `manifest hash` and `check`) |
 | 4 | I/O or permission error (a missing journal or file included) |
@@ -127,7 +129,9 @@ hooks: roleMapping 2026-12-01, riskEngine rules-1.4
 Startup also checks the rulebook against the served tools and the roles, and the pins against the tools served.
 ```
 
-An invalid manifest exits 3 with the JSON path of the first problem (`mcpack: manifest.deployment.generation must be a positive integer, …`); a missing or unreadable file exits 4. `check`'s rulebook checks are the ones that need neither the tools' input schemas nor the roles: only known keys, `version` 1, every `tools` entry an object for a tool the manifest pins, `planApproverRole` a non-empty string, and the types of `planCaps`, `rollingCaps` and `admission`. Startup checks the rest.
+An invalid manifest exits 3 with the JSON path of the first problem (`mcpack: manifest.deployment.generation must be a positive integer, …`); a missing or unreadable file exits 4.
+
+`check` is structural. Its rulebook checks are the ones that need neither the tools' input schemas nor the roles: only known keys, `version` 1, every `tools` entry an object for a tool the manifest pins, `planApproverRole` a non-empty string, and the types of `planCaps`, `rollingCaps` and `admission`. **The full validation happens at startup**: each rule against its tool's input schema, every role name against the roles, the pins against the tools actually served, and a version for each code hook. A manifest `check` accepts can still be refused there.
 
 #### `manifest check --json`
 
