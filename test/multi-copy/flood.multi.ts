@@ -18,6 +18,13 @@
  * - **One copy** (no second copy flushing): ADR-003's own line, loaded p99 ≤
  *   2 × unloaded p99, and no starvation.
  *
+ * **Noise control** (CTO decision, after one 0.25 ms margin in a full run
+ * with other suites alongside; the lines are unchanged): this file runs
+ * alone, after every other multi-copy suite (`vitest.multi.config.ts`), and
+ * the unloaded and loaded decisions are timed in interleaved blocks, 4 × 50
+ * each in ABBA order (unloaded, loaded, loaded, unloaded, …), so a drift on
+ * the machine falls on both phases alike, as in the board's judged method.
+ *
  * Each run prints its numbers (the ratio, fsync_p99) for the summary and
  * 19-16's two-copy cell. Real processes (`dist/`): at least 30 s.
  */
@@ -47,6 +54,11 @@ function root(): string {
 
 /** Decisions timed per phase: enough that a nearest-rank p99 isn't the maximum (with 60 it was), as MC-5's 200. */
 const DECISIONS = 200;
+/** The phases' blocks, interleaved in ABBA order: 4 blocks of 50 decisions each, unloaded (`u`) and loaded (`l`). */
+const BLOCKS = ['u', 'l', 'l', 'u', 'u', 'l', 'l', 'u'] as const;
+const BLOCK = DECISIONS / 4;
+/** After the flood starts, before a loaded block; after it stops, before the next block. */
+const SETTLE_MS = 500;
 /** No decision may take longer (no starvation). */
 const STARVED_MS = 2_000;
 /** Flooding calls in flight per copy. */
@@ -109,22 +121,31 @@ async function floodRun(copies: 1 | 2): Promise<{ readonly d: CopyDeployment; re
   const plan = await a.request<{ plan_handle: string }>('declare', { tool: 'refund', calls: 2 * DECISIONS + 10 });
   const holds: string[] = [];
 
-  // Warm-up, then unloaded.
+  // Warm-up, then the phases' blocks interleaved (ABBA): the flood runs through every copy during a loaded block.
   await decisions(a, plan.plan_handle, 5, holds);
-  const unloaded = await decisions(a, plan.plan_handle, DECISIONS, holds);
-
-  // The flood through every copy (the same calls in flight in all), then the same decisions.
+  const unloaded: number[] = [];
+  const loaded: number[] = [];
+  const calls = started.map(() => 0);
   const per = (2 * FLOOD) / copies;
-  await Promise.all(started.map((p) => p.request('floodStart', { tool: 'tip', args: { amount: 1 }, concurrency: per })));
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  const loaded = await decisions(a, plan.plan_handle, DECISIONS, holds);
-  const flooded = await Promise.all(started.map((p) => p.request<{ calls: number; refused: number }>('floodStop')));
-  for (const f of flooded) {
-    expect(f.calls).toBeGreaterThan(0);
-    expect(f.refused).toBe(f.calls);
+  for (const phase of BLOCKS) {
+    if (phase === 'u') {
+      unloaded.push(...(await decisions(a, plan.plan_handle, BLOCK, holds)));
+      continue;
+    }
+    await Promise.all(started.map((p) => p.request('floodStart', { tool: 'tip', args: { amount: 1 }, concurrency: per })));
+    await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
+    loaded.push(...(await decisions(a, plan.plan_handle, BLOCK, holds)));
+    const flooded = await Promise.all(started.map((p) => p.request<{ calls: number; refused: number }>('floodStop')));
+    flooded.forEach((f, i) => {
+      expect(f.calls).toBeGreaterThan(0);
+      expect(f.refused).toBe(f.calls);
+      calls[i]! += f.calls;
+    });
+    await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
   }
+  expect([unloaded.length, loaded.length]).toEqual([DECISIONS, DECISIONS]);
   const fsyncP99Ms = (await a.request<MCPackMetrics>('metricsAll')).journal!.fsyncProbe!.p99Ms;
-  return { d, procs: started, run: { unloaded, loaded, fsyncP99Ms, floodCalls: flooded.map((f) => f.calls), holds } };
+  return { d, procs: started, run: { unloaded, loaded, fsyncP99Ms, floodCalls: calls, holds } };
 }
 
 /** Prints the run's numbers, the ratio and fsync p99 among them: the test output carries them, passed or not. */
@@ -134,7 +155,7 @@ function report(form: string, run: FloodRun, lineMs: number): void {
     `FL-3 (${form}): ${DECISIONS} decisions; unloaded p50 ${ms(median(run.unloaded))} ms, p99 ${ms(p99(run.unloaded))} ms; ` +
       `loaded p50 ${ms(median(run.loaded))} ms, p99 ${ms(p99(run.loaded))} ms, max ${ms(Math.max(...run.loaded))} ms; ` +
       `ratio ${(p99(run.loaded) / p99(run.unloaded)).toFixed(2)}; fsync p99 ${ms(run.fsyncP99Ms)} ms (startup probe); ` +
-      `line ${ms(lineMs)} ms; flood calls ${run.floodCalls.join('+')}\n`,
+      `line ${ms(lineMs)} ms, margin ${ms(lineMs - p99(run.loaded))} ms; flood calls ${run.floodCalls.join('+')}\n`,
   );
 }
 
