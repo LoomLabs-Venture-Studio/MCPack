@@ -10,7 +10,8 @@
  * that appends `seen` then `effect` lines to `effects.jsonl`:
  * - `pay` needs a plan (quotas come from the plan the test declares);
  * - `tip` needs none, under the rolling cap `tip.cap` ({@link CopyOptions.tipCap} calls an hour);
- * - `refund` needs a plan and holds for the `finance` role from amount 100;
+ * - `refund` needs a plan and holds for the `finance` role from amount 100
+ *   (a per-call condition, so earlier calls never make a small one held);
  *   its dead letters are the `ops` role's;
  * - `note` has no limits (the saturating load of MC-5).
  * Callers: the stdio principal (role `agent`); approvers and operators are
@@ -147,7 +148,7 @@ const rulebook = {
     tip: { needsPlan: false, sideEffects: 'once', handlerTimeoutMs: cfg.handlerTimeoutMs },
     refund: {
       needsPlan: true, effect: 'refund', measure: { arg: '/amount', unit: 'cents' },
-      hold: { approvalThreshold: 100, approverRole: 'finance' }, sideEffects: 'once', deadLetter: { role: 'ops' },
+      hold: { when: [{ id: 'refund.large', arg: '/amount', op: 'gt', value: 99 }], approverRole: 'finance' }, sideEffects: 'once', deadLetter: { role: 'ops' },
       handlerTimeoutMs: cfg.handlerTimeoutMs,
     },
     note: { needsPlan: false },
@@ -162,7 +163,7 @@ writeFileSync(temp, JSON.stringify({
 }));
 renameSync(temp, manifestFile);
 const keyOf = (id) => ({ active: { id, key: Buffer.from(cfg.keys[id], 'base64url') } });
-const principal = (subject) => Object.freeze({ kind: 'verified', issuer: 'copies', subject, delegation: Object.freeze([]), scopes: Object.freeze([]), budgetKey: 'copies|' + subject, userKey: 'copies|' + subject });
+const principal = (subject) => Object.freeze({ kind: 'verified', issuer: 'copies', subject, tenant: 'local', delegation: Object.freeze([]), scopes: Object.freeze([]), budgetKey: 'copies|' + subject, userKey: 'copies|' + subject });
 let started;
 try {
   const assembled = assemble(

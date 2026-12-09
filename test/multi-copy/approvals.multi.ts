@@ -101,11 +101,12 @@ describe('approvals, runs and dead letters across copies', () => {
       await Promise.all([a!.request('runsIdle'), b!.request('runsIdle')]);
       await waitForHold(a!, holdId, (s) => expect(s?.status).toBe('completed'));
       expect(d.effects('refund').filter((l) => l.holdId === holdId)).toHaveLength(1);
-      // One decision: one approval record that approves (a loser records no approval).
-      const approvals = phaseFor(await journal(d), 'approval', holdId).filter(
-        (r) => r.kind === 'evidence' && (r.record as unknown as { approval?: { decision?: string } }).approval?.decision === 'approve',
-      );
-      expect(approvals).toHaveLength(1);
+      // One decision: one approval record that allows; the loser's is a refusal (already decided).
+      const approvals = phaseFor(await journal(d), 'approval', holdId).map((r) => r.kind === 'evidence' && r.record);
+      expect(approvals.filter((r) => r && (r as unknown as { outcome?: string }).outcome === 'allow')).toHaveLength(1);
+      expect(approvals.filter((r) => r && (r as unknown as { outcome?: string }).outcome !== 'allow')).toEqual([
+        expect.objectContaining({ outcome: 'deny', rulesFired: ['approval.already_decided'] }),
+      ]);
     },
     60_000,
   );
@@ -186,7 +187,7 @@ describe('approvals, runs and dead letters across copies', () => {
       await waitForHold(b!, holdId, (s) => expect(s?.status).toBe('uncertain'));
       // Execution 2 on B also waits, so it is still running when execution 1's late result lands.
       await b!.request('arm', { point: 'late' });
-      expect(await b!.request<Decision>('act', { holdId, as: 'op1', action: 'redispatch' })).toEqual({ ok: true, status: 'executing' });
+      expect(await b!.request<Decision>('act', { holdId, as: 'op1', action: 'redispatch' })).toMatchObject({ ok: true, status: 'executing' });
       expect(await a!.request<boolean>('release')).toBe(true);
       const state = await waitForHold(b!, holdId, (s) => expect(s?.executions.map((e) => e.outcome)).toEqual(['completed', 'running']), 1_000);
       expect(state!.status).toBe('executing');

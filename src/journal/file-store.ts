@@ -64,7 +64,10 @@
  * answer `version:<key>` (every caller reads again and retries, stages 6–9
  * for a reservation) and count as `conflicts.crossCopy`. `get` and `scan`
  * with `fresh` catch up first without the lock: complete, valid batches only,
- * never a repair; uncontended, that is one `stat`.
+ * never a repair; uncontended, that is one `stat`. A plain `get` that finds
+ * nothing does the same before answering: a stale hit only makes a later
+ * commit conflict, but a stale miss would refuse what another copy just made
+ * (a plan, a hold).
  *
  * **The failed state** (ADR-001 §4.4, §4.8): besides a failed write or
  * `fsync`, a catch-up that finds damage other than a torn tail (a forged line
@@ -1281,7 +1284,13 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     open,
     async get<T>(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<T> | undefined> {
       ensureOpen();
-      if (opts?.fresh === true) await catchUp();
+      if (opts?.fresh !== true) {
+        const found = await read(key);
+        if (found !== undefined) return found as Versioned<T>;
+      }
+      // Fresh, or a miss: a stale hit only makes a later commit conflict, but a stale miss would refuse (a plan
+      // another copy just approved, a hold it just made), so a miss catches up first: one stat when nothing is new.
+      await catchUp();
       return (await read(key)) as Versioned<T> | undefined;
     },
     commit,

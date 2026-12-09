@@ -467,9 +467,9 @@ export class JournalWriter {
 
     let built = this.#build(prepend, live, time);
     if (built === undefined) {
-      if (this.#build(prepend, [], time) === undefined) {
+      if (prepend.length > 0 && this.#build(prepend, [], time) === undefined) {
         // The journal's own records refused: a bug, and nothing can be written after them.
-        this.#enterFailed(new Error('MCPack: internal: the journal refused its own records (a repaired tail's gap).'), live);
+        this.#enterFailed(new Error("MCPack: internal: the journal refused its own records (a repaired tail's gap)."), live);
         return;
       }
       // A record the journal would refuse got past the store's checks. Find the batches it refuses, one at a

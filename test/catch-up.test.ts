@@ -8,7 +8,7 @@
  * copies, the generation drain).
  */
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, copyFileSync, existsSync, readdirSync, renameSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, openSync, readdirSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,13 +32,16 @@ import { JournalWriter } from '../src/journal/writer.js';
 import type { WriterEntry } from '../src/journal/writer.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, drainingLine, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
-import type { Assembled, JournalIo } from '../src/serve.js';
+import { assemble, drainingLine, journalSlotStore, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
+import type { Assembled, JournalIo, JournalSlot } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { HashSetting } from '../src/state/store.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { MCPackConfig } from '../src/types.js';
+import { EVIDENCE_UNAVAILABLE, EvidenceBuffer } from '../src/evidence/buffer.js';
+import { EVIDENCE_PREFIX, evidenceKey, outboxKey, withRecords } from '../src/state/records.js';
 import { faultFs } from './support/fault-fs.js';
+import { sampleEvent, sampleEvidence } from './support/store-contract.js';
 import { switchCheckpoint, writerRecord } from './support/journal-builder.js';
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
@@ -230,23 +233,28 @@ describe('catch-up between copies (MC-1 … MC-4)', () => {
   it("MC-1: catch-up applies another writer's batches before checking expect, and a stale read only conflicts", async () => {
     const { a, b, path } = await pair();
     expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
-    // A plain read may be one catch-up behind (ADR-001 §4.7 item 2).
-    expect(await b.store.get('k')).toBeUndefined();
+    // A read that misses catches up first: a stale miss would refuse what another copy just made.
+    const first = await b.store.get<number>('k');
+    expect(first?.value).toBe(1);
+    expect(await a.store.commit({ expect: { k: first!.version }, put: { k: 2 } })).toEqual(OK);
+    // A read that finds the key may be one catch-up behind (ADR-001 §4.7 item 2).
+    const old = await b.store.get<number>('k');
+    expect(old).toEqual(first);
     // B's stale view passes at queue time; its flush catches up first, so the expect fails, and only that.
-    const stale = b.store.commitQueued({ expect: { k: 0 }, put: { k: 100 } });
+    const stale = b.store.commitQueued({ expect: { k: old!.version }, put: { k: 100 } });
     expect(await stale.queued).toEqual(OK);
     expect(await stale.durable).toEqual({ ok: false, conflict: 'version:k' });
     expect(b.store.journalMetrics().conflicts.crossCopy).toBe(1);
     expect(b.store.journalMetrics().conflicts.version).toBe(0);
     // That flush caught B up: a retry against what it now sees lands.
     const seen = await b.store.get<number>('k');
-    expect(seen?.value).toBe(1);
-    expect(await b.store.commit({ expect: { k: seen!.version }, put: { k: 2 } })).toEqual(OK);
+    expect(seen?.value).toBe(2);
+    expect(await b.store.commit({ expect: { k: seen!.version }, put: { k: 3 } })).toEqual(OK);
     // A sees B's write once it catches up; no update was lost, and the journal verifies.
-    expect((await a.store.get<number>('k', { fresh: true }))?.value).toBe(2);
+    expect((await a.store.get<number>('k', { fresh: true }))?.value).toBe(3);
     const records = await recordsOn(path);
-    expect(stateKeys(records)).toEqual(['k', 'k']);
-    expect(records.filter((r) => r.kind === 'state').map((r) => (r as { value: unknown }).value)).toEqual([1, 2]);
+    expect(stateKeys(records)).toEqual(['k', 'k', 'k']);
+    expect(records.filter((r) => r.kind === 'state').map((r) => (r as { value: unknown }).value)).toEqual([1, 2, 3]);
     // Versions are seqs, so they agree across copies (D-19-17).
     expect((await a.store.get('k'))?.version).toBe((await b.store.get('k'))?.version);
   });
@@ -289,8 +297,11 @@ describe('catch-up between copies (MC-1 … MC-4)', () => {
   it('MC-3: a fresh read sees a batch another copy just wrote, and never repairs a torn tail', async () => {
     const { a, b, dir, path } = await pair();
     expect(await a.store.commit({ put: { x: 1 } })).toEqual(OK);
-    expect(await b.store.get('x')).toBeUndefined();
-    expect((await b.store.get<number>('x', { fresh: true }))?.value).toBe(1);
+    expect((await b.store.get<number>('x'))?.value).toBe(1);
+    expect(await a.store.commit({ put: { x: 2 } })).toEqual(OK);
+    // A plain read that finds the key may be behind; a fresh one isn't.
+    expect((await b.store.get<number>('x'))?.value).toBe(1);
+    expect((await b.store.get<number>('x', { fresh: true }))?.value).toBe(2);
     expect(await a.store.commit({ put: { 'p/1': 'one', 'p/2': 'two' } })).toEqual(OK);
     const scanned: string[] = [];
     for await (const [key] of b.store.scan('p/', { fresh: true })) scanned.push(key);
@@ -304,7 +315,7 @@ describe('catch-up between copies (MC-1 … MC-4)', () => {
     const torn = whole.subarray(0, whole.length - 3);
     appendFileSync(path, torn);
     const size = statSync(path).size;
-    expect((await b.store.get<number>('x', { fresh: true }))?.value).toBe(1);
+    expect((await b.store.get<number>('x', { fresh: true }))?.value).toBe(2);
     expect(statSync(path).size).toBe(size);
     const quarantine = (): string[] => (existsSync(join(dir, 'quarantine')) ? readdirSync(join(dir, 'quarantine')) : []);
     expect(quarantine()).toEqual([]);
@@ -691,9 +702,176 @@ describe('waiting for locks', () => {
   });
 });
 
+// ─── More failure and stop paths ────────────────────────────────────────────
+
+describe('catch-up: failures under the lock, stop conditions, re-validation', () => {
+  it('under the lock: an unreadable journal (a fresh read waiting on it resolves), a shrunk file, and a damaged replacement file fail the copy', async () => {
+    // Unreadable, with a fresh read waiting on the locked catch-up.
+    const fault = faultFs();
+    const s = await shared();
+    const a = await s.open();
+    const b = await s.open(1, { fileOps: createFileOps(fault.raw) });
+    expect(await a.store.commit({ put: { x: 1 } })).toEqual(OK);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let armed = true;
+    fault.before('read', async () => {
+      if (!armed) return;
+      armed = false;
+      await held;
+      throw Object.assign(new Error('EIO: injected fault, read'), { code: 'EIO' });
+    });
+    const write = b.store.commitQueued({ put: { y: 2 } });
+    await vi.waitFor(() => expect(armed).toBe(false));
+    const fresh = b.store.get('x', { fresh: true });
+    release();
+    expect(await fresh).toBeUndefined();
+    const error = await write.durable.catch((e: unknown) => e);
+    expect((error as JournalFailedError).failure.code).toBe('JOURNAL_UNREADABLE');
+    expect(b.logs[0]).toContain('reading the journal failed');
+    expect(b.locks.held('write')).toBe('exclusive');
+    // A commit with onQueued on the failed store rejects (the queued phase rejects too).
+    await expect(b.store.commit({ put: { z: 1 } }, { onQueued: () => undefined })).rejects.toBeInstanceOf(JournalFailedError);
+
+    // Shrunk, met under the lock; the default operator log is console.error.
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const t = await shared();
+    const c = await t.open(1, { log: undefined });
+    expect(await c.store.commit({ put: { k: 1 } })).toEqual(OK);
+    truncateSync(t.path, statSync(t.path).size - 10);
+    expect(((await c.store.commit({ put: { k: 2 } }).catch((e: unknown) => e)) as JournalFailedError).failure.code).toBe('JOURNAL_SHRANK');
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining(`writer ${c.store.writerNumber}`));
+
+    // A replacement file that is damaged: refused under the lock and in a fresh read.
+    const u = await shared();
+    const d = await u.open();
+    const e = await u.open();
+    expect(await d.store.commit({ put: { k: 1 } })).toEqual(OK);
+    copyFileSync(u.path, `${u.path}.new`);
+    await appendForged(`${u.path}.new`, 99, (seq) => [
+      encodeRecord({ v: 0, kind: 'state', seq, prev: `sha384:${'0'.repeat(96)}`, hash: `sha384:${'1'.repeat(96)}`, key: 'k', value: 9 } as unknown as JournalRecord),
+    ]);
+    renameSync(`${u.path}.new`, u.path);
+    expect(((await d.store.commit({ put: { k: 2 } }).catch((x: unknown) => x)) as JournalFailedError).failure.code).toBe('JOURNAL_DAMAGED');
+    await e.store.catchUp();
+    expect(e.store.journalMetrics().state).toBe('failed');
+  });
+
+  it('a copy that fails in a fresh read while its flush waits for the lock keeps the lock once it has it', async () => {
+    const s = await shared();
+    const a = await s.open();
+    a.locks.paused = true;
+    const queued = a.store.commitQueued({ put: { k: 1 } });
+    await ticks();
+    await appendForged(s.path, 99, (seq) => [
+      encodeRecord({ v: 0, kind: 'state', seq, prev: `sha384:${'0'.repeat(96)}`, hash: `sha384:${'1'.repeat(96)}`, key: 'k', value: 9 } as unknown as JournalRecord),
+    ]);
+    await a.store.catchUp();
+    await expect(queued.durable).rejects.toBeInstanceOf(JournalFailedError);
+    a.locks.paused = false;
+    await vi.waitFor(() => expect(a.locks.held('write')).toBe('exclusive'));
+  });
+
+  it('a fresh read stops before bytes that are not a complete batch yet (no header, a payload failing its checksum), and a queued fresh read finds nothing more', async () => {
+    const fault = faultFs();
+    const s = await shared();
+    const a = await s.open();
+    const b = await s.open(1, { fileOps: createFileOps(fault.raw) });
+    expect(await a.store.commit({ put: { x: 1 } })).toEqual(OK);
+    // Two fresh reads, the second queued behind the first, which is held in its read.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let armed = true;
+    fault.before('read', async () => {
+      if (!armed) return;
+      armed = false;
+      await held;
+    });
+    const first = b.store.get<number>('x', { fresh: true });
+    await vi.waitFor(() => expect(armed).toBe(false));
+    const second = b.store.get<number>('x', { fresh: true });
+    release();
+    expect([(await first)?.value, (await second)?.value]).toEqual([1, 1]);
+
+    const size = statSync(s.path).size;
+    appendFileSync(s.path, Buffer.alloc(64, 0x41));
+    expect((await b.store.get<number>('x', { fresh: true }))?.value).toBe(1);
+    truncateSync(s.path, size);
+    const head = (await inspectJournal(s.path, createFileOps())).headSeq;
+    const batch = Buffer.from(encodeBatch({ writer: 9, firstSeq: head + 1, time: Date.now(), frames: [Buffer.from('{"v":0}')] }));
+    batch[batch.length - 2] ^= 0xff;
+    appendFileSync(s.path, batch);
+    expect((await b.store.get<number>('x', { fresh: true }))?.value).toBe(1);
+    expect(b.store.journalMetrics().state).toBe('ok');
+    truncateSync(s.path, size);
+  });
+
+  it("a queued batch's expect on an outbox key another copy wrote, or on a key it deleted, is stale at the flush", async () => {
+    const { a, b } = await pair();
+    expect(await a.store.commit({ put: { k: 1 } })).toEqual(OK);
+    await b.store.catchUp();
+    const event = sampleEvent('ev_shared');
+    const key = outboxKey(event);
+    b.locks.paused = true;
+    const onOutbox = b.store.commitQueued({ expect: { [key]: 0 }, put: { [key]: event } });
+    const onDeleted = b.store.commitQueued({ expect: { k: (await b.store.get('k'))!.version }, put: { k: 2 } });
+    await ticks();
+    expect(await a.store.commit({ expect: { [key]: 0 }, put: { [key]: event } })).toEqual(OK);
+    expect(await a.store.commit({ expect: { k: (await a.store.get('k'))!.version }, put: { k: null } })).toEqual(OK);
+    b.locks.paused = false;
+    expect(await onOutbox.durable).toEqual({ ok: false, conflict: `version:${key}` });
+    expect(await onDeleted.durable).toEqual({ ok: false, conflict: 'version:k' });
+    expect(b.store.journalMetrics().conflicts.crossCopy).toBe(2);
+  });
+
+  it('the trusted read refuses a frame that parses but is no record envelope', async () => {
+    const s = await shared();
+    const a = await s.open();
+    const offset = statSync(s.path).size;
+    const evidence = sampleEvidence('dec_trusted');
+    expect(await a.store.commit(withRecords({ put: {} }, { evidence: [evidence] }))).toEqual(OK);
+    const seq = a.store.headSeq;
+    for (const frame of ['{"x":1}', '{"v":0,"kind":"evidence","record":1}']) {
+      const fd = openSync(s.path, 'r+');
+      writeSync(fd, encodeBatch({ writer: a.store.writerNumber!, firstSeq: seq, time: 1, frames: [Buffer.from(frame)] }), 0, undefined, offset);
+      closeSync(fd);
+      await expect(a.store.readAfter(seq - 1)).rejects.toThrow('a durable journal record no longer decodes');
+      await expect(a.store.get(evidenceKey(evidence))).rejects.toThrow("doesn't decode");
+    }
+  });
+
+  it("a draining copy's forwarding store refuses what would start something, and passes the rest", async () => {
+    const committed: unknown[] = [];
+    const slot: JournalSlot = {
+      store: { commit: async (batch: unknown) => (committed.push(batch), { ok: true }) } as unknown as FileStateStore,
+      draining: { generation: 2, done: Promise.resolve() },
+    };
+    const buffer = new EvidenceBuffer({ limitBytes: 1 << 30 });
+    const store = journalSlotStore(slot, createGateClock(), buffer);
+    // An `authorized` record lets a call run: ordinary (19-09), so refused while draining; state alone passes.
+    expect(await store.commit({ put: { [`${EVIDENCE_PREFIX}dec_drain`]: { phase: 'authorized', outcome: 'allow' } } })).toEqual({
+      ok: false,
+      conflict: EVIDENCE_UNAVAILABLE,
+    });
+    expect(await store.commit({ put: { k: 1 } })).toEqual({ ok: true });
+    expect(committed).toHaveLength(1);
+  });
+
+  it('yieldHandoff below a millisecond spins on the default clock', async () => {
+    const start = performance.now();
+    await yieldHandoff(0.3);
+    expect(performance.now() - start).toBeGreaterThanOrEqual(0.3);
+  });
+});
+
 // ─── Two served copies ───────────────────────────────────────────────────────
 
-const RULEBOOK: Rulebook = { version: 1, tools: { ping: { needsPlan: false } } } as Rulebook;
+const RULEBOOK: Rulebook = {
+  version: 1,
+  tools: { ping: { needsPlan: false } },
+  planApproverRole: 'approver',
+  planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } },
+} as Rulebook;
 
 interface Served {
   /** Pings that reached the tool. */
@@ -757,10 +935,14 @@ async function servedDeployment(): Promise<Served> {
         manifest: { file, hash: loadManifest(file).hash },
         journal: { dir: join(root, 'journal'), fsyncProbe: 'off' },
       };
+      const built = createBuildBackend(tools());
       const assembled = assemble(config, {
-        ...createBuildBackend(tools()),
+        // A backend with close, as wrap and proxy mode have.
+        backend: { call: (name, args, ctx) => built.backend.call(name, args, ctx), close: async () => undefined },
+        toolDefinitions: built.toolDefinitions,
         serverInfo: { name: 'cu-test', version: '1.0.0' },
-        journalIo: { allowTmpfsForTests: true, locks: table.provider(), ...io },
+        // A drained copy never exits the test process: exit is a no-op unless the test passes its own.
+        journalIo: { allowTmpfsForTests: true, locks: table.provider(), exit: () => undefined, ...io },
         evidenceIo: { log: (line) => void log?.push(line) },
       });
       const started = await startAssembled(assembled);
@@ -792,6 +974,13 @@ describe('two served copies on one journal', () => {
       // Each copy counts its own call and the other's, once.
       expect([calls(a), calls(b)]).toEqual([2, 2]);
     });
+    // A torn tail a dead writer left, repaired by A's next write under the lock, counts as a gap record (§8).
+    const path = join(a.journal!.config.dir, 'journal');
+    const head = (await inspectJournal(path, createFileOps())).headSeq;
+    const whole = encodeBatch({ writer: 9, firstSeq: head + 1, time: Date.now(), frames: [Buffer.from('{"v":0}')] });
+    appendFileSync(path, whole.subarray(0, whole.length - 3));
+    expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    expect(a.handle.metrics().evidence?.gapRecords).toBe(1);
   });
 
   it('T-M5 in process: a copy that reads a higher generation refuses new gated calls and decisions, finishes its run in flight, then exits', async () => {
@@ -818,13 +1007,20 @@ describe('two served copies on one journal', () => {
       ok: false,
       reason: 'journal_unavailable',
     });
+    // Dead-letter reads pass through; a still higher generation starts no second drain.
+    expect((await a.handle.approvals.deadLetters(a.stdioPrincipal!)).items).toEqual([]);
+    expect(await a.handle.approvals.deadLetter(a.stdioPrincipal!, 'hold_x')).toBeUndefined();
+    const newest = await d.start(3);
+    await a.journal!.store()!.catchUp();
+    expect(log.filter((line) => line.includes('stops taking new calls'))).toEqual([drainingLine(2, 1, 1)]);
     // The run in flight finishes first; only then does the copy exit.
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(exits).toEqual([]);
     d.release();
     expect(textOf(await inFlight)).toBe('pong');
     await vi.waitFor(() => expect(exits).toEqual([SUPERSEDED_EXIT_CODE]));
-    // Generation 2 serves on.
-    expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    // The newest generation serves on; generation 2, superseded in turn, drains too once it catches up.
+    expect(textOf(await newest.gate.callTool(newest.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'ping', {}, signal))).toMatch(/^Refused\./);
   });
 });
