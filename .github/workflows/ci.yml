@@ -165,9 +165,9 @@ jobs:
   # through injected FileOps (D-19-35). The children run dist/, so it builds
   # first. Pinned image so runs compare like with like.
   journal-multi:
-    name: journal-multi (restart and crash, Node 22)
+    name: journal-multi (restart, crash and several copies, Node 22)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -195,8 +195,44 @@ jobs:
           chmod 0700 /mnt/mcpack-d9
           df -h /mnt/mcpack-d9
 
+      # T-D2 (19-08): the LD_PRELOAD shim that makes fsync fail with EIO,
+      # test-only, built with the runner's compiler where
+      # test/multi-copy/faults.multi.ts looks for it.
+      - name: Build the fsync EIO shim (T-D2)
+        run: cc -shared -fPIC -O2 -o "${TMPDIR:-/tmp}/mcpack-fsync-eio.so" test/support/fsync-eio.c -ldl
+
+      # T-L1's separate pid namespaces (19-08): the copies run in node:22
+      # containers sharing the journal volume; the image is pulled here so
+      # the test case runs instead of skipping.
+      - name: Pull node:22 for the pid-namespace case (T-L1)
+        run: docker pull node:22
+
       - name: Multi-process journal tests
         run: npm run test:multi
+
+  # Several copies on macOS (19-08; board Q7 (a)): the lock exclusion and the
+  # shared quotas on APFS. The Linux-only cases (Docker, the fsync shim, the
+  # loop mount) stay in journal-multi.
+  journal-macos:
+    name: journal-macos (several copies on APFS, Node 22)
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build (the child processes run dist/)
+        run: npm run build
+
+      - name: Several copies (exclusion, shared quotas)
+        run: npm run test:multi -- test/multi-copy/exclusion.multi.ts test/multi-copy/shared-quota.multi.ts
 
   # MCPack's own SDK: the 2.x packages it declares as peers, at the declared
   # floor (server 2.4.0, client 2.4.0, node 2.1.2) and at the latest 2.x.
