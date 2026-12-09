@@ -684,7 +684,7 @@ describe('the evidence drain as a duty (19-09 carry)', () => {
       close: async () => undefined,
     };
     const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
-    await buffer.start({ store: { commit: async () => ({ ok: true }) }, freeBytes: async () => 1 << 40, gateNow: () => 1, policyHash: POLICY, ackedEvidenceSeq: 0 });
+    await buffer.start({ store: { commit: async () => ({ ok: true }) }, freeBytes: async () => 2 ** 40, gateNow: () => 1, policyHash: POLICY, ackedEvidenceSeq: 0 });
     const duty = { held: false, lockHeld: false, fence: (): Readonly<Record<string, number>> | null => (duty.held ? { 'mcpack/duty/drain': 7 } : null) };
     const opened: number[] = [];
     const drain = createEvidenceDrain({
@@ -1266,7 +1266,7 @@ describe('served copies with duties', () => {
         const done = await aStore.commit({ expect: { [SINK_POSITION_KEY]: 0 }, put: { [SINK_POSITION_KEY]: { v: 0, evidenceSeq: acked.evidenceSeq, seq: acked.seq } } });
         expect(done).toEqual({ ok: true });
       }
-      return 1 << 40;
+      return 2 ** 40;
     };
     const b = await s.start(1, {}, { freeBytes });
     expect(landed).toBe(true);
