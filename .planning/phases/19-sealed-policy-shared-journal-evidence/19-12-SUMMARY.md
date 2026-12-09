@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 12
-status: complete; every gate passes in one chain. FL-3's line is a CTO decision (it passed 6 of 8 runs; below)
+status: complete, CTO-reviewed 2026-12-09 (see "CTO decisions"); every gate passes in one chain; waiting to merge after the timing-test audit and 19-14
 requirements: [R-20]
 ---
 # 19-12 Summary: single duties across copies
@@ -25,7 +25,10 @@ R-20 (single duties); ADR-001 §4.7 items 2, 8 and 10, §7 T-M2, T-M6, T-M10; AD
 | `f229b8d` docs | `docs/approvals.md` |
 | `be66e3d` fix | the drain catches up on standby only (a cascade test in `file-store.test.ts` failed once with every copy catching up); startup's extend tries the drain lock once (it waited 2 s beside a running copy); 19-08's T-M5 catches B up before its last call |
 | `f26f73a` test | the copy runner's `approve` op asks a draining copy for its decision (19-08's T-M5 upgrade read the hold first, which a draining copy now refuses) |
-| (this) docs | this summary |
+| `c9216f7` docs | this summary, first version |
+| `77cb62d` test | FL-3 to the CTO's line: two copies, 2 × unloaded p99 + 1 × fsync_p99; one copy, 2×; 200 decisions per phase |
+| `52c7951` docs | `docs/evidence.md` "Several copies": a stopped drain holder delays the local file sink |
+| (this) docs | this summary with the CTO decisions |
 
 ## What was built
 
@@ -109,45 +112,62 @@ R-20 (single duties); ADR-001 §4.7 items 2, 8 and 10, §7 T-M2, T-M6, T-M10; AD
 | `duties.multi.ts` | T-M6, DU-1 | ~35 s | A holds every duty and is killed: B takes them at its next retry (lock freed). C starts; B is `SIGSTOP`ped while quiet: C takes every duty over by epoch within liveness + retry and rebinds the socket over B's silent one. `SIGCONT`: B gives everything up within a retry interval; C gets the locks at a heartbeat. Holds through A, B, C (one via the socket while B is stopped): one run each. The sink files hold each `evidenceSeq` once, contiguous. `checkpoints.jsonl` reads as one chain. Events deduplicate by `eventId`; every hold's created, decided and completed events are delivered |
 | `events.multi.ts` | DU-4 | ~9 s | Two copies; an in-process subscriber per role and a webhook to a local receiver checking with `verifyHoldWebhook`. A's webhook answer is held back, A is killed, and B redelivers from the stored position: the receiver sees `duplicates > 0`, each event accepted once. A captured delivery replayed: `replayed`; its timestamp changed: `bad_signature`. The ops-scoped subscriber hears nothing |
 | `approver-duty.multi.ts` | DU-6, DU-7, T-M2, T-M10 | ~15 s | DU-6: two copies at once, one active; the holder closes and the standby is active within 7.5 s (one retry + 2.5 s slack); a probe copy killed hands over the same way. DU-7: both socket paths; `mcpack-approve --journal list` (in process) answers. T-M2: as the plan lists it. T-M10: four reads refused right after generation 2 starts; generation 2 active within 7.5 s; the old copy exits 75 |
-| `flood.multi.ts` | FL-3 | ~7 s | Below |
+| `flood.multi.ts` | FL-3 (two copies, one copy) | ~22 s | Below |
 
 Every multi test has at least 30 s (T-M6 has 120 s); the liveness tests in process use injected clocks.
 
 `test/support/copy-runner.ts` gains child ops and options (deviation 1): `metricsAll`, `listen`, `listener`, `unlisten`, `callOp`, `reads`, `decideTimed`, `floodStart`, `floodStop`; `deploymentId`, `events` (file subscribers, a webhook), `developerApprover`, `exitDelayMs`, `admission`. The existing ops and defaults are unchanged.
 
-## FL-3 (a CTO decision)
+## FL-3
 
-**As written** (ADR-003 §5.8): with FL-2's flood through two copies, approver decisions' p99 stays within twice the unloaded p99.
+**ADR-003 §5.8 as written:** with FL-2's flood through two copies, approver decisions' p99 stays within twice the unloaded p99.
 
-**The test:**
-- The flood is `tip` past its deployment-wide rolling cap: every flooded call is refused, and its `denied` record is durable first (Q2 (a)). Four calls are in flight per copy, in both copies.
-- 60 decisions are timed unloaded, then 60 under the flood, in copy A (`decideTimed`, `approvals.decide`).
-- The assertion is the ADR's line.
+**The test** (`test/multi-copy/flood.multi.ts`):
+- **The flood** is `tip` past its deployment-wide rolling cap. Every flooded call is refused, and its `denied` record is durable first (Q2 (a)). Eight calls are in flight across the copies.
+- **The decisions:** 200 are timed unloaded, then 200 under the flood, in copy A (`decideTimed`, `approvals.decide`), after 5 for warm-up.
+- **Two forms:**
+  - **Two copies** (the multi-copy form; CTO decision 1, tied to D-19-45): loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99, with fsync_p99 the deciding copy's startup probe in the same run. Every decision completes, none over 2,000 ms. Every hold event in the journal is delivered or counted in `missed`.
+  - **One copy**, where no other copy flushes: the ADR's own line, loaded p99 ≤ 2 × unloaded p99, and no starvation.
+- **Reporting:** each run prints its numbers (`process.stdout.write`, shown pass or fail, as MC-5 does): the p50s and p99s, the maximum, the ratio, fsync p99, the line, and the flood's calls.
 
-**This machine** (WSL2, Node 22.23.3, 19-14 running alongside):
+**Why the added term** (the CTO's reasoning): a decision in one copy waits for the other copy's flush under the shared write lock, about one fsync. D-19-45 accepted that as the cost of copies sharing the journal.
 
-| Run | Unloaded p50 / p99 | Loaded p50 / p99 | Line (2 × p99) | Result |
-|---|---|---|---|---|
-| 1 (alone) | 6.15 / 9.10 ms | 11.46 / 18.21 ms | 18.20 ms | fail, by 0.01 ms |
-| 2 (alone) | 6.21 / 7.35 ms | 11.35 / 16.86 ms | 14.69 ms | fail |
-| 6 more: once alone, and in each chain's Task 2 verify and full `test:multi` | not printed (vitest hides a passing test's output) | | | pass |
+**What showed it** (two variant runs at 60 decisions, not committed):
+- with the flood only in the other copy, decisions went from p50 6.2 to 13.4 ms, p99 9.4 to 23.3 ms;
+- with decisions in the copy holding neither the drain nor the events duty, p99 went from 8.9 to 19.3 ms.
 
-**FL-3 as written passed 6 of 8 runs**, among them all three in the final chain.
+**Under the ADR's 2× line alone** the two-copy form failed 2 of 8 early runs (60 decisions): 18.21 against 18.20 ms, and 16.86 against 14.69 ms. Both pass the CTO's line with any fsync_p99 above 2.2 ms.
 
-**What drives it** (two variant runs, not committed):
-- Decisions timed in copy B, which holds neither the drain nor the events duty: p99 8.9 → 19.3 ms.
-- The flood in the other copy only: p50 6.2 → 13.4 ms, p99 9.4 → 23.3 ms.
+**Why 200 decisions, not 60:** with 60 samples a nearest-rank p99 is the maximum. In 8 runs at 60, the two-copy form passed the new line 8 of 8 (ratio 1.36–2.30). The one-copy form failed 2: each run had one decision that stalled 205 and 476 ms while its p50 stayed about 12 ms, the WSL2 disk stalls 19-01 recorded under heavy write volume. 200 samples (MC-5 uses 200) make p99 a p99.
 
-So the cost is cross-copy. A decision's batch waits for the other copy's flush under the shared write lock, about one extra fsync, and an unloaded decision here is itself about one fsync. Priority inside one copy (RT-15's ordering) can't remove a wait for another copy's flush in progress. The line is borderline by construction on an fsync-bound disk, as MC-5's original line was in 19-08 (D-19-43, D-19-45). Nothing starves: every decision completes, and the loaded p50 is about 1.8–2.2× the unloaded p50.
+**8 consecutive runs at 200 decisions, this machine** (WSL2 ext4, Node 22.23.3, 19-14 running alongside). Both forms passed in every run.
 
-**Options:**
-- **(a)** Keep the ADR line (flaky here; likely stable on CI's 0.19 ms fsync).
-- **(b)** Re-specify as MC-5 was: assert no starvation and an absolute ceiling (for example p99 under unloaded p99 + 2 × fsync_p99, or the 2 s durable-wait timeout), and report the ratio for 19-16's two-copy cell.
-- **(c)** Judge the line on linux-ci only.
+| Run | Two copies: unloaded / loaded p99 | Ratio | fsync p99 | Line | One copy: unloaded / loaded p99 | Ratio | Line (2×) |
+|---|---|---|---|---|---|---|---|
+| 1 | 10.43 / 19.42 ms | 1.86 | 11.95 ms | 32.80 ms | 11.75 / 16.77 ms | 1.43 | 23.50 ms |
+| 2 | 11.70 / 16.80 ms | 1.44 | 14.18 ms | 37.57 ms | 11.82 / 20.05 ms | 1.70 | 23.64 ms |
+| 3 | 10.91 / 15.93 ms | 1.46 | 11.58 ms | 33.40 ms | 12.26 / 21.24 ms | 1.73 | 24.52 ms |
+| 4 | 12.66 / 15.07 ms | 1.19 | 14.29 ms | 39.62 ms | 16.88 / 19.65 ms | 1.16 | 33.75 ms |
+| 5 | 12.72 / 17.85 ms | 1.40 | 34.89 ms | 60.33 ms | 11.91 / 20.00 ms | 1.68 | 23.83 ms |
+| 6 | 15.87 / 18.48 ms | 1.16 | 9.65 ms | 41.39 ms | 14.11 / 23.08 ms | 1.64 | 28.22 ms |
+| 7 | 11.65 / 17.03 ms | 1.46 | 19.44 ms | 42.74 ms | 12.44 / 23.20 ms | 1.87 | 24.88 ms |
+| 8 | 11.85 / 18.26 ms | 1.54 | 9.71 ms | 33.41 ms | 11.83 / 21.03 ms | 1.78 | 23.65 ms |
 
-**My recommendation: (b), with the ratio reported.** I have left the ADR line in the test.
+**Reading the table:**
+- **Unloaded p50** was 5.9–7.1 ms in every run; loaded p50 9.1–13.4 ms.
+- **The two-copy form** has room: its loaded p99 never passed 19.5 ms against lines of 32.8 ms and up. Its loaded maximum was 54.8 ms.
+- **The one-copy form's** margin is thin: 1.7 ms in run 7 and 2.6 ms in run 8.
+- **Single stalls** still show in the one-copy form's maximum: 1,295 ms (run 3), 378 ms (run 6), 188 ms (run 8). All are under the 2,000 ms starvation ceiling. A wait over 2 s would also meet the durable-wait timeout (2 s), and the decision would fail.
+- **Time:** the file runs in about 22 s.
 
 ## The gates (Node 22.23.3, one `&&` chain)
+
+**After the chain:** FL-3's change (the CTO's line, the one-copy form, 200 decisions) touches only `test/multi-copy/flood.multi.ts`. Verified there:
+- 8 consecutive runs of that file (table above);
+- `typecheck:test`, `check:invisible`, and the privacy and code-point checks;
+- the `docs/evidence.md` section is docs only.
+
+The full chain runs again after the merge with `feat/19-sealed-journal` (CTO decision 5).
 
 **Final chain:** the tree at `f26f73a`, Node 22.23.3, one `&&` chain, **exit 0**. No step was rerun: ph2-timing and the latency quick run passed on their first run, with 19-14 running beside them.
 
@@ -179,7 +199,7 @@ In those chains, Task 1's verify passed both times. Task 2's verify, the static 
 
 | Job | Change | Time |
 |---|---|---|
-| `journal-multi` | 4 new suites (7 tests) | about 52 s locally in the final chain: `duties` with `events` 37 s (T-M6 alone about 35 s, 15 s of it the liveness timeout by design), `approver-duty` with `flood` 15 s. The whole `test:multi` took 1 min 44 s. On a runner, expect about 1 min more for `journal-multi` |
+| `journal-multi` | 4 new suites (8 tests) | about 60 s locally: `duties` with `events` 37 s (T-M6 alone about 35 s, 15 s of it the liveness timeout by design), `approver-duty` 8 s, `flood` 22 s (both forms, 200 decisions each). The whole `test:multi` took 1 min 44 s in the final chain, before FL-3's change. On a runner, expect about 1 min more for `journal-multi` |
 | core (coverage) | `test/duties.test.ts`, 24 tests | about 8 s |
 
 No new job, dependency, environment variable or runner type.
@@ -196,7 +216,9 @@ No new job, dependency, environment variable or runner type.
 4. **Startup's checkpoint extend runs only under the drain duty's lock.** A copy starting while another holds the drain duty skips it and keeps the latest it read, because the holder keeps the store. Two copies starting at once (Desktop) no longer append the first checkpoint side by side. If the confirmation record (`enableCheckpointsAtSeq`) was given to a copy that skips, that copy doesn't write it (carry).
 5. **`HoldEvent.seq` per event:** on the journal each event record has its own seq, so one batch's events no longer share one. Phase 18's "never split" rule now holds per seq. This is change-log item 32 made real.
 6. **The drain's sender doesn't catch up from its poll** (`be66e3d`). In the first version every copy's drain caught up once a second. In the sending copy that could hold back the start of a flush, and `file-store.test.ts`'s cascade test (19-07) failed once in four coverage runs: its doomed batch joined the blocker's flush. Standby copies still catch up every second; the sender catches up through its writes and its duty's retry (ADR-001 §4.7 item 8: "duty holders poll"), so others' evidence reaches the sink within about 5 s when the holder is idle. Afterwards the cascade test passed 5 of 5 on its own.
-7. **The duties register `metrics().duties`** with all five names. A duty this copy never registered (the listener without `createApproverListener()`; events without `holdEvents`) reports `{ held: false, epoch: 0, takeovers: 0 }`.
+7. **FL-3's multi-copy form** (CTO decision 1, tied to D-19-45): two copies use loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99, with no starvation (2,000 ms); one copy keeps ADR-003's 2× line. 200 decisions per phase instead of 60, so the p99 isn't the maximum. On the board-visible list as "ADR-003 flood line, multi-copy form".
+8. **`docs/evidence.md`** (outside `files_modified`, at the CTO's request): "Several copies" under the file sink. A stopped copy holding the drain duty delays the local file sink until it is gone.
+9. **The duties register `metrics().duties`** with all five names. A duty this copy never registered (the listener without `createApproverListener()`; events without `holdEvents`) reports `{ held: false, epoch: 0, takeovers: 0 }`.
 
 ## Decisions I made (for the CTO to confirm)
 
@@ -221,6 +243,8 @@ No new job, dependency, environment variable or runner type.
   - a draining copy refuses reads;
   - startup's extend skips when another copy holds the drain duty.
 - **`HoldEvent.seq`** is per event on the journal (deviation 5).
+- **ADR-003 flood line, multi-copy form** (FL-3; CTO decision 1; D-19-45): with two copies, loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99 and no decision over 2,000 ms; the ADR's 2× line stands for one copy.
+- **`docs/evidence.md`:** a stopped copy holding the drain duty delays the local file sink and `checkpoints.jsonl` until it resumes or dies; evidence buffers meanwhile, under D9's limits.
 
 ## Carry items
 
@@ -256,10 +280,25 @@ Numbering continues after 19-08's 80.
   - §6.4's default; `mcpack-approve --journal` reads the recorded socket when the path is too long.
 - **84. ADR-004 decision 11 / D-19-23:** delivery tails by `readAfter`; `HoldEvent.seq` per event; `outboxRetention` for compaction.
 - **85. ADR-001 §4.7 items 2 and 10:** approver reads, check-backs and `search_tools` catch up first; a superseded copy refuses them (503 / generic refusal) and resigns its duties.
-- **86. ADR-003 §5.8 FL-3:** measured under the shared journal (above); its line pending the CTO's decision.
+- **86. ADR-003 §5.8 FL-3, multi-copy form** (CTO decision 1; D-19-45):
+  - with two copies, loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99 (the deciding copy's startup probe), and no decision over 2,000 ms;
+  - with one copy, the ADR's 2×;
+  - 200 decisions per phase.
 
-## What the CTO must decide
+## CTO decisions (2026-12-09)
 
-1. **FL-3's line** (options above; I recommend (b)).
-2. **The two files outside `files_modified`** (deviation 1).
-3. **Deviation 3's rule** (local sink and checkpoints need the drain lock) and deviation 4 (extend under the drain lock).
+1. **FL-3: keep a bound, and add the board's accepted cross-copy cost.**
+   - **The two-copy line:** loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99, with fsync_p99 measured in the same run (the startup probe). The added term is one other copy's flush under the shared write lock, which D-19-45 accepted.
+   - **Also asserted:** no starvation (every decision completes, none over 2,000 ms).
+   - **Reported:** the ratio and fsync_p99, in the test output and here.
+   - **The ADR's 2× line stands where no second copy flushes:** the single-copy form asserts it.
+   - **Recorded** as deviation 7, tied to D-19-45, and on the board-visible list as "ADR-003 flood line, multi-copy form".
+   - **Done.** Both forms passed 8 consecutive runs at 200 decisions (table above). The change from 60 to 200 decisions is mine, so that p99 isn't the maximum; with 60, the one-copy form failed 2 of 8 on single disk stalls.
+2. **Files outside the list:** `copy-runner.ts`, and the three lines of 19-08's T-M5 in `catch-up.test.ts`. Accepted.
+3. **The two rules, both accepted:**
+   - **Local sink writes need the drain lock.** A paused holder means evidence buffers until it resumes or dies, under the D9 limits. `docs/evidence.md` now says so (deviation 8).
+   - **Rename-into-place socket binding.** The temporary socket name is on the board-visible list.
+4. **`be66e3d` and `f26f73a`:** accepted.
+   - `be66e3d`: only standby copies run the drain's catch-up, and startup's extend tries once.
+   - `f26f73a`: the copy runner's `approve` op.
+5. **Merge order:** the timing-test audit first, then 19-14, then 19-12. Then merge `feat/19-sealed-journal` into this branch (`--no-ff`), resolve the `serve.ts` overlap with 19-14, and run the full chain. Not pushed.
