@@ -156,7 +156,7 @@ Numbering continues from `18-CONTEXT.md` (items 1–19).
 
 ## Board-visible items
 
-Each needs the board's explicit OK before release. Items 1–8 and 11–13 are signed with the format draft in 19-02; the 19-18 board checkpoint presents the whole list with its status. Updated 2026-12-09 after the board's answers and `19-FORMAT-DRAFT.md`.
+Each needs the board's explicit OK before release. **Items 1–8 and 11–13 were signed off with the format draft on 2026-12-09 (19-02):** checksum CRC-32, `mcpack` exit codes aligned with `mcpack-approve`, `verifyEvidenceChain` added and `memoryCheckpointStore` dropped, the `node:sqlite` warning and the CI additions accepted. Item 9 (`enforceReady` and the proposed second guard field) and item 10 (deployment requirements) come back at 19-18. Items 1–8 and 11–13 are signed with the format draft in 19-02; the 19-18 board checkpoint presents the whole list with its status. Updated 2026-12-09 after the board's answers and `19-FORMAT-DRAFT.md`.
 
 1. **New configuration** (`19-FORMAT-DRAFT.md` §6): `journal` (directory, durable-wait timeout 2 s, fsync ceiling 25 ms, probe), `evidence` (sink, buffer limit 256 MiB, checkpoint interval, sink timeout), `manifest` (file and pinned hash). The deployment ID, generation, evidence profile and code-hook versions live in the manifest.
 2. **Inline rulebooks refused in enforce mode** outside tests. This is decided (Q3 (b)); it is a breaking change from Phase 18's unreleased API.

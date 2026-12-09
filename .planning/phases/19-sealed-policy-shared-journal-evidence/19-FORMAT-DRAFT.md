@@ -1,6 +1,6 @@
 # Phase 19: Format and configuration draft (D-19-03)
 
-**Status:** DRAFT for the board's sign-off in plan 19-02. Written 2026-12-09, after the board's answers to Q1–Q9 (`19-CONTEXT.md`).
+**Status:** SIGNED OFF by the board on 2026-12-09 (plan 19-02), after a section-by-section walk-through. Changes at sign-off: §2.5 option (a) CRC-32; §9 exit codes aligned with `mcpack-approve` (0 done, 1 refused, 2 usage error, 3 damage, 4 I/O); §10 adds `verifyEvidenceChain` only (`memoryCheckpointStore` dropped). Board-visible items 7 (`node:sqlite`'s ExperimentalWarning) and 8 (the CI additions) accepted. Written 2026-12-09, after the board's answers to Q1–Q9 (`19-CONTEXT.md`).
 **What this is:** every on-disk format, configuration key, public type, command and message Phase 19 commits to. Code follows this text. A change after sign-off goes back to the board.
 
 **Stability marks** (on every section and, where they differ, on items):
@@ -474,8 +474,8 @@ Commands, flags and exit codes are **[PUBLIC, STABLE]**; output text is **[DOCUM
 | Code | Meaning |
 |---|---|
 | 0 | Done, or verified clean |
-| 1 | Usage error |
-| 2 | Refused: another copy is running, the discard digest doesn't match, or `--yes` is missing with no terminal to confirm on |
+| 1 | Refused: another copy is running, the discard digest doesn't match, or `--yes` is missing with no terminal to confirm on |
+| 2 | Usage error |
 | 3 | Damage, mismatch or invalid input found (verify, restore's backup, manifest check) |
 | 4 | I/O or permission error |
 
@@ -492,7 +492,7 @@ exit 0
 
 | Kind | Names |
 |---|---|
-| Functions | `fileEvidenceSink`; *proposed additions:* `verifyEvidenceChain(records, { setting })` (checks a sink's records alone: contiguous `evidenceSeq`, each `evidencePrev`, each `hash`; T-C6) and `memoryCheckpointStore()` (a reference store for adapter authors' tests) |
+| Functions | `fileEvidenceSink`; `verifyEvidenceChain(records, { setting })` (checks a sink's records alone: contiguous `evidenceSeq`, each `evidencePrev`, each `hash`; T-C6; board, 2026-12-09). `memoryCheckpointStore()` was proposed and **dropped by the board**: an in-memory checkpoint store gives no rollback protection, so it stays internal to tests |
 | Types | `EvidenceRecord`, `CallerEvidenceRecord`, `GateEvidenceRecord`, `EvidencePhase`, `Outcome`, `Facts`, `TruncatedFact`, `ApprovalEvidence`, `ClockEvidence`, `EvidenceProfile`, `EvidenceSink`, `CheckpointStore`, `Checkpoint`, `HashSetting`, `HashAlg`, `Digest`, `KeyedDigest`, `JournalConfig`, `ManifestConfig`, `EvidenceConfig`, `FileEvidenceSinkOptions`, `MCPackMetrics` |
 | Changed | `KeyPurpose` gains `'principal'`; `DeploymentKeysConfig` gains `principal`; `MCPackHandle.metrics()`; `MCPackApproverListener.active`; `ApprovalRefusal` and `DeadLetterRefusal` gain `'journal_unavailable'` |
 | Bins | `mcpack` (beside `mcpack-approve`); `mcpack-approve` gains `--journal <dir>` to find the default socket (§6.4) |
