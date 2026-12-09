@@ -293,7 +293,7 @@ export class JournalWriter {
       while (this.#failure === null && this.#queue.length > 0 && (first || all || this.#queue.some((entry) => entry.durable))) {
         first = false;
         const waitStart = this.#timer();
-        if (!(await this.#lock())) return;
+        await this.#lock();
         const lockWait = this.#timer() - waitStart;
         const flushStart = this.#timer();
         try {
@@ -314,13 +314,12 @@ export class JournalWriter {
     return flushing;
   }
 
-  /** The write lock, retried until free; false once stopped. */
-  async #lock(): Promise<boolean> {
-    for (;;) {
-      if (this.#o.locks.tryExclusive('write')) return true;
-      if (this.#stopped) return false;
-      await delay(this.#retryMs);
-    }
+  /**
+   * The write lock, retried until free. With one copy (19-07) only this
+   * copy's own flushes take it; 19-08's wait strategy replaces the retry.
+   */
+  async #lock(): Promise<void> {
+    while (!this.#o.locks.tryExclusive('write')) await delay(this.#retryMs);
   }
 
   /** The next flush's batches: decisions first, as many as fit one journal batch; at least one. */

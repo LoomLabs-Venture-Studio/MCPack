@@ -60,13 +60,28 @@ import { POSIX_ONLY_MESSAGE, startApproverListener } from './approver/listener.j
 import { checkScope, createHoldEventDelivery } from './events/delivery.js';
 import type { HoldEventDelivery, HoldEventSubscriber } from './events/delivery.js';
 import { holdWebhookUrl, webhookSubscriber } from './events/webhook.js';
-import { createMemoryStateStore } from './state/memory-store.js';
+import { createGateClock, createMemoryStateStore } from './state/memory-store.js';
+import type { GateClock } from './state/memory-store.js';
+import { isAbsolute } from 'node:path';
+import { checkJournalFilesystem } from './journal/fs-check.js';
+import { NATIVE_WINDOWS_REFUSAL, prepareJournalDir } from './journal/dir.js';
+import { createFileOps } from './journal/fileops.js';
+import type { RawFs } from './journal/fileops.js';
+import { openJournalLocks } from './journal/locks.js';
+import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
+import { DEFAULT_FSYNC_BUDGET_CEILING_MS, probeFsync } from './journal/fsync-probe.js';
+import type { FsyncProbeResult } from './journal/fsync-probe.js';
+import { createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS } from './journal/file-store.js';
+import type { FileStateStore } from './journal/file-store.js';
+import { createMetricsRegistry } from './metrics.js';
+import type { MetricsRegistry } from './metrics.js';
 import { withUpstreamEvidence } from './state/records.js';
 import { DEFAULT_EVIDENCE_PROFILE } from './evidence/profile.js';
 import type { EvidenceProfile } from './evidence/profile.js';
 import type {
   ApproverListenerOptions,
   HttpListenerOptions,
+  JournalConfig,
   MCPackApproverListener,
   MCPackConfig,
   MCPackHandle,
@@ -139,6 +154,60 @@ export interface Assembled {
    * keys, and by {@link startAssembled} once the keys load.
    */
   readonly fingerprint?: Digest | undefined;
+  /** `config.journal` as assembled (19-07): opened by {@link startAssembled}; undefined without a journal. */
+  readonly journal: JournalSetup | undefined;
+  /** The providers of `handle.metrics()` (19-07; §8). Later plans register their sections here. */
+  readonly metrics: MetricsRegistry;
+}
+
+/**
+ * `config.journal` with its defaults (19-FORMAT-DRAFT §6.1).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface ResolvedJournalConfig {
+  readonly dir: string;
+  readonly durableWaitTimeoutMs: number;
+  readonly fsyncBudgetCeilingMs: number;
+  readonly fsyncProbe: 'startup' | 'off';
+}
+
+/**
+ * Internal (tests): the journal's I/O seams (D-19-35). Never reachable from a
+ * public entry point.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface JournalIo {
+  /** A `RawFs` with injected faults. */
+  readonly raw?: RawFs;
+  /** Accept tmpfs and ramfs (D-19-13): tests only. */
+  readonly allowTmpfsForTests?: boolean;
+  /** The lock self-check's child process (19-03). */
+  readonly probe?: JournalLocksOptions['probe'];
+  /** Replaces the OS lock files (in-process tests). */
+  readonly locks?: LockProvider & { selfCheck?(): Promise<void> };
+  /** How long startup retries the shared presence lock; default 10 s. */
+  readonly presenceWaitMs?: number;
+}
+
+/**
+ * The journal of one assembly (19-07): its configuration, the store once
+ * open, its locks and the startup fsync probe.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface JournalSetup {
+  readonly config: ResolvedJournalConfig;
+  readonly io: JournalIo;
+  /** The gate clock the file store stamps and the gate reads. */
+  readonly clock: GateClock;
+  /** The open store; undefined until {@link startAssembled} opens it. */
+  readonly store: () => FileStateStore | undefined;
+  /** The startup probe's result (`metrics().journal.fsyncProbe`); null with `fsyncProbe: 'off'` or before startup. */
+  readonly probe: () => FsyncProbeResult | null;
+  /** Flush and close the store, then release the locks. Idempotent. */
+  close(): Promise<void>;
 }
 
 /**
@@ -204,6 +273,7 @@ const CONFIG_KEYS = [
   'session',
   'embeddings',
   'manifest',
+  'journal',
 ] as const satisfies readonly (keyof MCPackConfig)[];
 
 // Fails to compile if MCPackConfig gains a key that CONFIG_KEYS lacks.
@@ -319,12 +389,15 @@ export function assertUniqueToolNames(names: readonly string[]): void {
  * 1. the gate mode (`'watch'` is refused, D-17-20); then `config.manifest`
  *    (19-06; 19-FORMAT-DRAFT §5.4 steps 1 and 2): the file is read and
  *    validated and its hash must be `config.manifest.hash`, and
- *    `config.rulebook` beside it is refused; then the state store: enforce
- *    mode with a rulebook (`config.rulebook`, the manifest's, or
- *    `input.rulebook`) or a risk engine refuses the in-memory store outside
- *    tests (D-18-07, D-18-36); then sealing (board Q3 (b)): outside tests,
- *    enforce mode refuses an inline `config.rulebook`, and a risk engine
- *    without a manifest;
+ *    `config.rulebook` beside it is refused; then `config.journal` (19-07,
+ *    §6.1): native Windows is refused (board Q7 (a)), and enforce mode with a
+ *    rulebook (`config.rulebook`, the manifest's, or `input.rulebook`) or a
+ *    risk engine needs `journal.dir` unless a store is injected (board Q1
+ *    (b)); an injected store is guarded as before (the in-memory store only
+ *    from the test factory; D-18-07, D-18-36); then sealing (board Q3 (b)):
+ *    outside tests, enforce mode refuses an inline `config.rulebook`, and a
+ *    risk engine without a manifest; then a journal needs the manifest and
+ *    `config.keys`;
  * 2. server name and version, a non-empty tool list with unique names, no
  *    reserved names (D-17-08) and no schema declaring a reserved argument,
  *    `plan_handle` or `hold_id` (D-18-17);
@@ -369,7 +442,7 @@ export function assemble(
     readonly serverInfo: { readonly name: string; readonly version: string };
     /** The top-level config keys this entry point accepts; default {@link BUILD_CONFIG_KEYS}. */
     readonly configKeys?: readonly string[];
-    /** The state store; default the in-memory store until Phase 19's durable journal. */
+    /** The state store (tests): default the journal (`config.journal`), else the in-memory store of a roles-only deployment. */
     readonly store?: StateStore;
     /** A rulebook for the store guard only (tests); `config.rulebook` is validated and also guarded. */
     readonly rulebook?: unknown;
@@ -380,6 +453,8 @@ export function assemble(
     readonly upstream?: { readonly id: string } & Partial<NonNullable<ToolSource['route']>>;
     /** Wrap mode (19-06): `'wrap'`, the upstream the manifest pins the wrapped server's tools under. */
     readonly toolUpstream?: string;
+    /** Internal (tests): the journal's I/O seams (D-19-35). */
+    readonly journalIo?: JournalIo;
   },
 ): Assembled {
   readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
@@ -389,8 +464,27 @@ export function assemble(
   if (manifestConfig !== undefined && config.rulebook !== undefined) throw new Error(RULEBOOK_BESIDE_MANIFEST);
   const sealed = manifestConfig === undefined ? undefined : sealManifest(manifestConfig);
   const rulebookSource = config.rulebook ?? sealed?.manifest.rulebook ?? undefined;
-  assertStoreAllowed({ mode, rulebook: input.rulebook ?? rulebookSource, riskEngine: config.riskEngine, store: input.store });
+  // The journal (19-07; board Q1 (b), Q7 (a)): required in enforce mode with a rulebook or a risk engine,
+  // unless a store is injected (tests); never on native Windows. Then the store guard (D-18-07) for an
+  // injected store, then sealing, then what a journal needs.
+  const journalConfig = readJournalConfig(config.journal);
+  const gated = mode === 'enforce' && (input.rulebook ?? rulebookSource ?? config.riskEngine) !== undefined;
+  if (input.store !== undefined && journalConfig !== undefined) {
+    throw new Error('MCPack: internal: an injected store and config.journal exclude each other.');
+  }
+  if (process.platform === 'win32' && (journalConfig !== undefined || (gated && input.store === undefined))) {
+    throw new Error(NATIVE_WINDOWS_REFUSAL);
+  }
+  if (gated && input.store === undefined && journalConfig === undefined) throw new Error(JOURNAL_REQUIRED);
+  const journalClock = journalConfig === undefined ? undefined : createGateClock();
+  const journalSlot: JournalSlot = {};
+  const journalStore = journalClock === undefined ? undefined : journalSlotStore(journalSlot, journalClock);
+  assertStoreAllowed({ mode, rulebook: input.rulebook ?? rulebookSource, riskEngine: config.riskEngine, store: input.store ?? journalStore });
   assertSealed({ mode, rulebook: config.rulebook, riskEngine: config.riskEngine, manifest: sealed, store: input.store });
+  if (journalConfig !== undefined) {
+    if (sealed === undefined) throw new Error(JOURNAL_NEEDS_MANIFEST);
+    if (config.keys === undefined) throw new Error(JOURNAL_NEEDS_KEYS);
+  }
   const serverInfo = { name: input.serverInfo.name, version: input.serverInfo.version };
   if (!serverInfo.name) throw new Error('MCPack: config.name is required');
   if (!serverInfo.version) throw new Error('MCPack: config.version is required');
@@ -481,7 +575,7 @@ export function assemble(
   // The content and request keys arrive with startAssembled; the gate reads them through this slot (18-08, 18-10).
   const contentKeySlot: KeySlot = {};
   // One store for the gate and the hold-event duty, which reads the outbox the gate writes (18-15).
-  const baseStore = input.store ?? createMemoryStateStore();
+  const baseStore = input.store ?? journalStore ?? createMemoryStateStore();
   // Proxy and wrap mode (18-18; D-19-39): every evidence record about one of the upstream's tools names the upstream.
   // Proxy mode: the upstream's ID; wrap mode: 'wrap' (D-19-39); build mode: none, though the manifest pins 'local'.
   const upstreamId = input.upstream?.id ?? input.toolUpstream;
@@ -522,6 +616,49 @@ export function assemble(
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
   HOLD_EVENT_SLOTS.set(gate, eventSlot);
 
+  const journal: JournalSetup | undefined =
+    journalConfig === undefined || journalClock === undefined
+      ? undefined
+      : Object.freeze({
+          config: journalConfig,
+          io: input.journalIo ?? {},
+          clock: journalClock,
+          store: () => journalSlot.store,
+          probe: () => journalSlot.probe ?? null,
+          close: () => closeJournal(journalSlot),
+        });
+  if (journal !== undefined) JOURNAL_SLOTS.set(gate, journalSlot);
+
+  // handle.metrics() (19-07; board Q9 (a); §8): the sections every assembly reports; startAssembled adds the
+  // journal and hold-event delivery, later plans theirs.
+  const copy = { startedAt: gate.now() };
+  COPY_STATES.set(gate, copy);
+  const generation = sealed?.manifest.deployment.generation ?? null;
+  const metrics = createMetricsRegistry(
+    () => gate.now(),
+    {
+      copy: () => ({ writer: journalSlot.store?.writerNumber ?? null, generation, startedAt: copy.startedAt }),
+      decisions: () => gate.decisionMetrics(),
+      plans: () => {
+        const p = gate.planMetrics();
+        return { approved: p.plansApproved, held: p.plansHeld, unusedBursts: p.unusedBursts, refusals: { ...p.refusals } };
+      },
+      holds: () => {
+        const h = gate.holdMetrics();
+        return {
+          sweeps: h.sweeps, sweepErrors: h.errors, expired: h.expired, uncertain: h.uncertain, deadLetters: h.deadLetters,
+          results: h.results, tombstones: h.tombstones, operations: h.operations, windows: h.windows,
+        };
+      },
+      clock: () => {
+        const c = gate.clockMetrics();
+        return { alarms: c.alarms, active: c.active, stepMs: c.stepMs, largestStepMs: c.largestStepMs, refusals: c.refusals, sweepsPaused: c.sweepsPaused };
+      },
+      // Record sizes are the journal's to measure: nothing is persisted without one (0 with no samples, §8).
+      records: () => ({ ...(journalSlot.store?.recordMetrics() ?? { sizeP99Bytes: 0, nearCap: 0 }), ...gate.recordMetrics() }),
+    },
+  );
+
   const handle: MCPackHandle = Object.freeze({
     destroy: () => {
       // Stop hold-event delivery for good (timers cleared, deliveries in flight aborted), and never start it later.
@@ -529,6 +666,8 @@ export function assemble(
       void eventSlot.delivery?.stop();
       gate.destroy();
       engine.destroy();
+      // The journal: queued records flushed, then the file and the locks closed.
+      void journal?.close();
       void Promise.resolve()
         .then(() => input.backend.close?.())
         .catch(() => undefined);
@@ -536,6 +675,7 @@ export function assemble(
     stats: () => engine.stats(),
     getAnalytics: (options?: Parameters<MCPackHandle['getAnalytics']>[0]) => engine.getAnalytics(options),
     approvals: gate.approvals,
+    metrics: () => metrics.snapshot(),
   });
 
   return Object.freeze({
@@ -560,6 +700,8 @@ export function assemble(
     toolSource,
     fingerprint,
     evidenceProfile,
+    journal,
+    metrics,
   });
 }
 
@@ -568,11 +710,12 @@ export function assemble(
  * tests, an inline `config.rulebook` is refused (the rulebook goes in the
  * manifest), and so is a risk engine without a manifest.
  *
- * Runs right after {@link assertStoreAllowed}, which, in enforce mode with a
- * rulebook or a risk engine, lets through only the test store and stores that
- * are neither memory nor process-shared. So a memory or process-shared store
- * here is the test store, where inline rulebooks stay allowed (Phase 18's
- * tests). The journal half of the rule (`config.journal.dir`) is 19-07's.
+ * Runs right after the journal requirement and {@link assertStoreAllowed}:
+ * in enforce mode with a rulebook or a risk engine, an injected store is
+ * either the test store or neither memory nor process-shared, and without an
+ * injected store there is a journal (19-07). So a memory or process-shared
+ * store here is the test store, where inline rulebooks stay allowed (Phase
+ * 18's tests); `store` undefined is the journal or a roles-only deployment.
  */
 function assertSealed(input: {
   readonly mode: 'enforce';
@@ -838,6 +981,150 @@ interface HoldEventSlot {
 /** Each assembled gate's hold-event slot, filled by {@link startAssembled}. */
 const HOLD_EVENT_SLOTS = new WeakMap<Gate, HoldEventSlot>();
 
+// ─── The journal (19-07) ────────────────────────────────────────────────────────
+
+/** §11.1 "Journal missing" (board Q1 (b)). @since v2.0 (Phase 19) */
+export const JOURNAL_REQUIRED =
+  'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.';
+
+/** A journal records the deployment's generation and manifest hash (§5.3: with a journal, the manifest is required). @since v2.0 (Phase 19) */
+export const JOURNAL_NEEDS_MANIFEST =
+  "MCPack: config.journal needs config.manifest: the journal records the deployment's configuration generation and manifest hash. See docs/manifest.md.";
+
+/** The journal's chains and evidence pseudonyms are keyed. @since v2.0 (Phase 19) */
+export const JOURNAL_NEEDS_KEYS =
+  "MCPack: config.journal needs config.keys: the journal's hash setting names the content and principal keys, and its evidence is keyed with them.";
+
+/** An offline command or a switching copy holds the presence lock exclusively. @since v2.0 (Phase 19) */
+export const PRESENCE_BUSY =
+  'MCPack: the journal is in use by an offline command (mcpack journal …) or a copy switching keys; start again when it has finished.';
+
+/** The role-only startup notice (board Q1 (b)): logged once per process. @since v2.0 (Phase 19) */
+export const NO_JOURNAL_NOTICE = 'MCPack: no journal configured: decisions are not recorded.';
+
+/** How long startup retries the shared presence lock (a plain retry until 19-08's wait strategy). */
+const PRESENCE_WAIT_MS = 10_000;
+const PRESENCE_RETRY_MS = 50;
+
+let noJournalNoticed = false;
+
+/** `config.journal` (§6.1): an object with an absolute `dir` and the optional keys in range; anything else is refused. */
+function readJournalConfig(value: unknown): ResolvedJournalConfig | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(
+      `MCPack: config.journal must be an object { dir, durableWaitTimeoutMs?, fsyncBudgetCeilingMs?, fsyncProbe? }, but it is ${describeValue(value)}.`,
+    );
+  }
+  const options = readOptions(value, ['dir', 'durableWaitTimeoutMs', 'fsyncBudgetCeilingMs', 'fsyncProbe'], 'config.journal');
+  const dir = options.dir;
+  if (typeof dir !== 'string' || !isAbsolute(dir)) {
+    throw new Error(`MCPack: config.journal.dir must be an absolute path, but it is ${typeof dir === 'string' ? JSON.stringify(dir) : describeValue(dir)}.`);
+  }
+  const wait = options.durableWaitTimeoutMs ?? DEFAULT_DURABLE_WAIT_TIMEOUT_MS;
+  if (typeof wait !== 'number' || !Number.isSafeInteger(wait) || wait < 100 || wait > 60_000) {
+    throw new Error(`MCPack: config.journal.durableWaitTimeoutMs must be a whole number of milliseconds from 100 to 60000, but it is ${describeValue(wait)}.`);
+  }
+  const ceiling = options.fsyncBudgetCeilingMs ?? DEFAULT_FSYNC_BUDGET_CEILING_MS;
+  if (typeof ceiling !== 'number' || !Number.isFinite(ceiling) || ceiling < 1 || ceiling > 10_000) {
+    throw new Error(`MCPack: config.journal.fsyncBudgetCeilingMs must be a number of milliseconds from 1 to 10000, but it is ${describeValue(ceiling)}.`);
+  }
+  const probe = options.fsyncProbe ?? 'startup';
+  if (probe !== 'startup' && probe !== 'off') {
+    throw new Error(`MCPack: config.journal.fsyncProbe must be 'startup' or 'off', but it is ${describeValue(probe)}.`);
+  }
+  return Object.freeze({ dir, durableWaitTimeoutMs: wait, fsyncBudgetCeilingMs: ceiling, fsyncProbe: probe });
+}
+
+/** What startAssembled fills in for one journal. */
+interface JournalSlot {
+  store?: FileStateStore;
+  locks?: LockProvider;
+  probe?: FsyncProbeResult | null;
+  closing?: Promise<void>;
+}
+
+/** Each assembled gate's journal slot. */
+const JOURNAL_SLOTS = new WeakMap<Gate, JournalSlot>();
+
+/** Each assembly's `copy` metrics. */
+const COPY_STATES = new WeakMap<Gate, { startedAt: number }>();
+
+/**
+ * The store the gate holds from assembly on: it forwards to the file store
+ * once {@link startAssembled} opens it, and refuses before. Its `clock` is the
+ * file store's, so the gate reads the time recovery restored (D-19-18).
+ */
+function journalSlotStore(slot: JournalSlot, clock: GateClock): StateStore & { readonly clock: GateClock } {
+  const real = (): FileStateStore => {
+    if (slot.store === undefined) throw new Error("MCPack: internal: the journal isn't open yet.");
+    return slot.store;
+  };
+  return Object.freeze({
+    durability: 'durable' as const,
+    sharing: 'host' as const,
+    clock,
+    open: async () => real().open(),
+    get: async <T>(key: string, opts?: { readonly fresh?: boolean }) => real().get<T>(key, opts),
+    commit: async (batch: Parameters<StateStore['commit']>[0], opts?: Parameters<StateStore['commit']>[1]) => real().commit(batch, opts),
+    scan: async function* (prefix: string, opts?: Parameters<StateStore['scan']>[1]) {
+      yield* real().scan(prefix, opts);
+    },
+    close: async () => slot.store?.close(),
+  });
+}
+
+/** Flush and close the journal's store, then release its locks; once. */
+function closeJournal(slot: JournalSlot): Promise<void> {
+  slot.closing ??= (async () => {
+    await slot.store?.close().catch(() => undefined);
+    slot.locks?.close();
+  })();
+  return slot.closing;
+}
+
+/** The shared presence lock, for the copy's lifetime (ADR-001 §4.7); a plain retry until 19-08's strategy. */
+async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Promise<void> {
+  const start = Date.now();
+  while (!locks.tryShared('presence')) {
+    if (Date.now() - start >= waitMs) throw new Error(PRESENCE_BUSY);
+    await new Promise((resolve) => setTimeout(resolve, PRESENCE_RETRY_MS));
+  }
+}
+
+/**
+ * Open the journal (19-03's startup order, then 19-07's): the filesystem
+ * check (nothing is created on a refused one), the directory, the lock files,
+ * the shared presence lock, the lock self-check, the fsync probe on the
+ * store's own FileOps (an fsync error there fails the journal before
+ * serving), then the store: recovery, the generation and fingerprint check,
+ * and the `writer` record.
+ */
+async function openJournal(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, keys: DeploymentKeys, fingerprint: Digest): Promise<void> {
+  const { config, io } = journal;
+  const fileOps = createFileOps(io.raw);
+  await checkJournalFilesystem(config.dir, { fileOps, allowTmpfsForTests: io.allowTmpfsForTests === true });
+  const dir = await prepareJournalDir(config.dir, { fileOps });
+  const locks = io.locks ?? (await openJournalLocks(dir, io.probe === undefined ? {} : { probe: io.probe }));
+  slot.locks = locks;
+  await takePresence(locks, io.presenceWaitMs);
+  await (locks as { selfCheck?(): Promise<void> }).selfCheck?.();
+  slot.probe = await probeFsync(dir, { fileOps, mode: config.fsyncProbe, ceilingMs: config.fsyncBudgetCeilingMs });
+  const manifest = assembled.manifest!;
+  const store = createFileStateStore({
+    dir,
+    fileOps,
+    locks,
+    clock: journal.clock,
+    setting: { alg: 'sha384', contentKeyId: keys.content.active.id, principalKeyId: keys.principal.active.id },
+    identity: { generation: manifest.manifest.deployment.generation, fingerprint, manifest: manifest.hash, mode: assembled.mode },
+    policyHash: assembled.policyHash ?? policyHash(null),
+    durableWaitTimeoutMs: config.durableWaitTimeoutMs,
+  });
+  await store.open();
+  slot.store = store;
+}
+
 /**
  * Build and start the hold-event delivery duty (ADR-004 decision 11; 18-15):
  * each webhook signs with the deployment's `webhook` key ring (D-18-43: no
@@ -865,7 +1152,11 @@ async function startHoldEvents(assembled: Assembled, keys: DeploymentKeys, slot:
 
 /**
  * The async startup step (D-18-28): load the deployment keys once, before
- * anything is served, and return the assembly with them frozen on it. A
+ * anything is served, open the journal (19-07: the filesystem check, the
+ * directory, the locks and their self-check, the fsync probe, recovery, the
+ * generation check and the `writer` record), and return the assembly with
+ * them frozen on it. A roles-only deployment without a journal logs
+ * {@link NO_JOURNAL_NOTICE} once per process. A
  * provider that throws, returns a bad ring or does not resolve within
  * `timeoutMs` (default 10 s) rejects startup; the gate (its hold-sweep timer)
  * and the engine are destroyed so no background work outlives the refusal. The caller closes its backend.
@@ -880,6 +1171,13 @@ export async function startAssembled(
   assembled: Assembled,
   options: { readonly keyLoadTimeoutMs?: number } = {},
 ): Promise<Assembled> {
+  // Board Q1 (b): a roles-only deployment without a journal runs as v1.1 did, and says so once. Not stdout:
+  // a stdio server's stdout is the protocol.
+  if (assembled.journal === undefined && assembled.rulebook === undefined && assembled.riskEngine === undefined && !noJournalNoticed) {
+    noJournalNoticed = true;
+    console.warn(NO_JOURNAL_NOTICE);
+  }
+  // A journal needs keys (assemble refuses one without), so a keyless deployment has nothing more to start.
   if (assembled.keyProvider === undefined) return assembled;
   let keys: DeploymentKeys;
   try {
@@ -899,12 +1197,56 @@ export async function startAssembled(
     slot.requestState = keys.requestState;
     slot.principal = keys.principal;
   }
+  // The journal (19-07), before anything that reads the store: hold-event delivery reads the outbox.
+  const journal = assembled.journal;
+  const journalSlot = JOURNAL_SLOTS.get(assembled.gate);
+  if (journal !== undefined && journalSlot !== undefined) {
+    try {
+      await openJournal(assembled, journal, journalSlot, keys, fingerprint);
+    } catch (error: unknown) {
+      assembled.gate.destroy();
+      assembled.engine.destroy();
+      await journal.close();
+      throw error;
+    }
+    const store = journalSlot.store!;
+    // §8's journal section, in its order; the startup probe is the assembly's.
+    assembled.metrics.register('journal', () => {
+      const j = store.journalMetrics();
+      return {
+        state: j.state, headSeq: j.headSeq, bytes: j.bytes, fsyncProbe: journalSlot.probe ?? null,
+        flushes: j.flushes, flushP99Ms: j.flushP99Ms, lockWaitP99Ms: j.lockWaitP99Ms, durableWaitP99Ms: j.durableWaitP99Ms,
+        durableTimeouts: j.durableTimeouts, conflicts: j.conflicts,
+        compactions: j.compactions, lastCompactionAt: j.lastCompactionAt, keptFile: j.keptFile,
+      };
+    });
+    // The copy started when its journal opened, at the gate time recovery restored.
+    const copy = COPY_STATES.get(assembled.gate);
+    if (copy !== undefined) copy.startedAt = assembled.gate.now();
+  }
   // Hold events start only now: webhooks sign with the webhook key and the duty reads under the content key.
   const events = HOLD_EVENT_SLOTS.get(assembled.gate);
   const holdEventDelivery =
     assembled.holdEvents !== undefined && events !== undefined && !events.destroyed
       ? await startHoldEvents(assembled, keys, events)
       : undefined;
+  if (holdEventDelivery !== undefined) {
+    // §8 holdEvents: the delivery duty's status, field by field (Phase 18's holdEventMetrics feeds it unchanged).
+    assembled.metrics.register('holdEvents', () => {
+      const status = holdEventDelivery.status();
+      return {
+        readThroughSeq: status.readThroughSeq,
+        unscoped: status.unscoped,
+        malformed: status.malformed,
+        readFailures: status.readFailures,
+        cursorFailures: status.cursorFailures,
+        subscribers: status.subscribers.map((sub) => ({
+          name: sub.name, queued: sub.queued, missed: sub.missed, ackedThroughSeq: sub.ackedThroughSeq,
+          delivering: sub.delivering, delivered: sub.delivered, failures: sub.failures,
+        })),
+      };
+    });
+  }
   return Object.freeze({ ...assembled, keys, holdEventDelivery, fingerprint });
 }
 

@@ -36,7 +36,12 @@ export type {
   UpstreamConfig,
   // Phase 19 — the sealed manifest (19-06; 19-FORMAT-DRAFT §5, §6.1)
   ManifestConfig,
+  // Phase 19 — the durable journal (19-07; 19-FORMAT-DRAFT §6.1)
+  JournalConfig,
 } from './types.js';
+
+// Phase 19 — handle.metrics() (19-07; board Q9 (a), 19-FORMAT-DRAFT §8)
+export type { MCPackMetrics } from './metrics.js';
 
 // Phase 18 — deployment keys (18-03, D-18-03)
 export { configKeyProvider, fileKeyProvider } from './keys/index.js';

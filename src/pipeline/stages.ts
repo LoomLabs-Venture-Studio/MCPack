@@ -242,7 +242,23 @@ export interface Reserved {
   /** Undefined: no handler timeout (a tool without a rulebook entry; the caller's timeout governs). */
   readonly timeoutMs: number | undefined;
   settle(settlement: Settlement): Promise<CallToolResult | undefined>;
+  /**
+   * D-19-09: the reservation is queued, not yet on disk. Stage 9 ends the
+   * person's turn, then waits for this outside it, and dispatches only on
+   * `ok`. `retry`: a batch it read failed at the flush, so stages 6 to 9 run
+   * again; `refused`: the generic refusal with that rule (the plan expired at
+   * append, the durable wait timed out, the journal failed). Absent: the
+   * reservation was durable when stage 9 got it.
+   */
+  readonly durable?: Promise<DurableOutcome>;
 }
+
+/**
+ * How a queued reservation ended (D-19-09).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export type DurableOutcome = { readonly kind: 'ok' } | { readonly kind: 'retry' } | { readonly kind: 'refused'; readonly rule: string };
 
 /**
  * Stage 9's answer: `true` (nothing to reserve) or `false` (the generic
@@ -632,102 +648,116 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
 
     // Stages 6 to 9 take the person's turn when the call reserves against counters it shares with the
     // person's other calls (D-18-46). The turn ends before stage 8 and before dispatch, and on any refusal or throw.
+    // D-19-09: the turn ends once the reservation is queued; the call waits for the disk outside it, and a
+    // batch that failed at the flush (one it read never reached the disk) runs stages 6 to 9 again.
     const person = rule !== undefined && sharesCounters(rule, tool, role) ? principal.userKey : undefined;
-    if (person !== undefined) {
-      const turn = queue.enter(person);
-      if (turn === false) return refuse(6, ['quota.queue_full'], base);
-      if (turn !== true) await turn;
-    }
     let staged: StagedCall = base;
     let fired: string[] = [];
     let held: Decision | undefined;
-    let reserved: Exclude<ReserveOutcome, { readonly kind: 'retry' }> | undefined;
-    try {
-      for (let attempt = 0; attempt < MAX_RESERVE_ATTEMPTS; attempt += 1) {
-        // Stage 6: plan checks.
-        let plan: PlanView | undefined;
-        const planHandle = typeof handle === 'string' ? handle : undefined;
-        if (rule?.needsPlan === true) {
-          if (handle === undefined) {
-            return { stage: 6, outcome: 'deny', rulesFired: ['plan.required'], result: planRequired(decisionId), call: base };
-          }
-          const check: PlanCheck =
-            planHandle !== undefined
-              ? await plans.check({ handle: planHandle, principal, role, tool, args, measure, policyHash: policy, now, memo })
-              : { ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' };
-          if (!check.ok) {
-            // D-18-41: a cap-derived limit is never hinted at.
-            const result = check.generic === true ? genericRefusal(decisionId) : planHint(check.hint, decisionId);
-            return { stage: 6, outcome: 'deny', rulesFired: [check.rule], result, call: base };
-          }
-          plan = check.plan;
-        }
-        // Usage, only once the plan check has passed (R1-A-5); a target it refuses is a stage-5 refusal.
-        const read = hooks.usage === undefined ? undefined : await hooks.usage(base);
-        if (read !== undefined && !read.ok) return refuse(5, [read.rule], base);
-        // Check 6: the per-person rolling caps have room. Always the generic refusal: a rolling cap is
-        // secret, and refused probes with different measures would bracket its room for free (D-18-41).
-        if (read !== undefined && !read.capsHaveRoom) return refuse(plan === undefined ? 9 : 6, ['quota.rolling_cap'], base);
-
-        staged = Object.freeze({
-          ...base,
-          plan,
-          ...(plan === undefined ? {} : { planHandle }),
-          ...(read === undefined ? {} : { usage: read.view }),
-        });
-
-        // Stage 7: argument-dependent hard rules (the rule engine), then the configured engine.
-        fired = [];
-        if (engines.length > 0) {
-          const ctx: CallContext = Object.freeze({
-            decisionId,
-            principal,
-            role,
-            tool: Object.freeze({
-              name: tool,
-              sensitive: rule?.target?.sensitive === true,
-              needsPlan: rule?.needsPlan === true,
-            }),
-            args,
-            canonicalArgs,
-            ...(plan === undefined ? {} : { plan }),
-            ...(read?.view.target === undefined ? {} : { target: read.view.target }),
-            usedInWindow: read?.view.usedInWindow ?? 0,
-            policyHash: policy,
-            mode: 'enforce' as const,
-            now,
-          });
-          for (const engine of engines) {
-            // P1-6: the built-in rule engine runs directly; a configured RiskEngine keeps every guard.
-            const decision =
-              engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
-            for (const hit of decision.rulesFired) fired.push(hit.id);
-            if (decision.outcome === 'deny') return refuse(7, fired, staged);
-            if (decision.outcome === 'hold') held ??= decision;
-          }
-        }
-        // Stage 8 runs after the turn: a hold reserves nothing.
-        if (held !== undefined) break;
-
-        // Stage 9: the reservation commit; a conflict runs stages 6 to 9 again on fresh state.
-        const outcome = hooks.reserve === undefined ? true : await hooks.reserve(staged, read?.snapshot);
-        if (typeof outcome === 'object' && outcome.kind === 'retry') continue;
-        reserved = outcome;
-        break;
+    let attempt = 0;
+    for (;;) {
+      if (person !== undefined) {
+        const turn = queue.enter(person);
+        if (turn === false) return refuse(6, ['quota.queue_full'], base);
+        if (turn !== true) await turn;
       }
-    } finally {
-      if (person !== undefined) queue.leave(person);
-    }
+      let reserved: Exclude<ReserveOutcome, { readonly kind: 'retry' }> | undefined;
+      try {
+        for (; attempt < MAX_RESERVE_ATTEMPTS; attempt += 1) {
+          // Stage 6: plan checks.
+          let plan: PlanView | undefined;
+          const planHandle = typeof handle === 'string' ? handle : undefined;
+          if (rule?.needsPlan === true) {
+            if (handle === undefined) {
+              return { stage: 6, outcome: 'deny', rulesFired: ['plan.required'], result: planRequired(decisionId), call: base };
+            }
+            const check: PlanCheck =
+              planHandle !== undefined
+                ? await plans.check({ handle: planHandle, principal, role, tool, args, measure, policyHash: policy, now, memo })
+                : { ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' };
+            if (!check.ok) {
+              // D-18-41: a cap-derived limit is never hinted at.
+              const result = check.generic === true ? genericRefusal(decisionId) : planHint(check.hint, decisionId);
+              return { stage: 6, outcome: 'deny', rulesFired: [check.rule], result, call: base };
+            }
+            plan = check.plan;
+          }
+          // Usage, only once the plan check has passed (R1-A-5); a target it refuses is a stage-5 refusal.
+          const read = hooks.usage === undefined ? undefined : await hooks.usage(base);
+          if (read !== undefined && !read.ok) return refuse(5, [read.rule], base);
+          // Check 6: the per-person rolling caps have room. Always the generic refusal: a rolling cap is
+          // secret, and refused probes with different measures would bracket its room for free (D-18-41).
+          if (read !== undefined && !read.capsHaveRoom) return refuse(plan === undefined ? 9 : 6, ['quota.rolling_cap'], base);
 
-    // Stage 8: hold admission.
-    if (held !== undefined) {
-      const result = hooks.admitHold === undefined ? genericRefusal(decisionId) : await hooks.admitHold(staged, held);
-      return { stage: 8, outcome: 'hold', rulesFired: fired, result };
+          staged = Object.freeze({
+            ...base,
+            plan,
+            ...(plan === undefined ? {} : { planHandle }),
+            ...(read === undefined ? {} : { usage: read.view }),
+          });
+
+          // Stage 7: argument-dependent hard rules (the rule engine), then the configured engine.
+          fired = [];
+          if (engines.length > 0) {
+            const ctx: CallContext = Object.freeze({
+              decisionId,
+              principal,
+              role,
+              tool: Object.freeze({
+                name: tool,
+                sensitive: rule?.target?.sensitive === true,
+                needsPlan: rule?.needsPlan === true,
+              }),
+              args,
+              canonicalArgs,
+              ...(plan === undefined ? {} : { plan }),
+              ...(read?.view.target === undefined ? {} : { target: read.view.target }),
+              usedInWindow: read?.view.usedInWindow ?? 0,
+              policyHash: policy,
+              mode: 'enforce' as const,
+              now,
+            });
+            for (const engine of engines) {
+              // P1-6: the built-in rule engine runs directly; a configured RiskEngine keeps every guard.
+              const decision =
+                engine === ruleEngine ? runRuleEngine(ruleEngine, ctx, engineOptions) : await runEngine(engine, ctx, engineOptions);
+              for (const hit of decision.rulesFired) fired.push(hit.id);
+              if (decision.outcome === 'deny') return refuse(7, fired, staged);
+              if (decision.outcome === 'hold') held ??= decision;
+            }
+          }
+          // Stage 8 runs after the turn: a hold reserves nothing.
+          if (held !== undefined) break;
+
+          // Stage 9: the reservation commit; a conflict runs stages 6 to 9 again on fresh state.
+          const outcome = hooks.reserve === undefined ? true : await hooks.reserve(staged, read?.snapshot);
+          if (typeof outcome === 'object' && outcome.kind === 'retry') continue;
+          reserved = outcome;
+          break;
+        }
+      } finally {
+        if (person !== undefined) queue.leave(person);
+      }
+
+      // Stage 8: hold admission.
+      if (held !== undefined) {
+        const result = hooks.admitHold === undefined ? genericRefusal(decisionId) : await hooks.admitHold(staged, held);
+        return { stage: 8, outcome: 'hold', rulesFired: fired, result };
+      }
+      // Contention on the same counters past every attempt (writers in other processes): nothing was reserved.
+      if (reserved === undefined) return refuse(9, ['quota.contention'], staged);
+      // D-19-09: the reservation was only queued; dispatch waits for the disk, outside the turn.
+      if (typeof reserved === 'object' && reserved.kind === 'reserved' && reserved.durable !== undefined) {
+        const landed = await reserved.durable;
+        if (landed.kind === 'refused') return refuse(9, [landed.rule], staged);
+        if (landed.kind === 'retry') {
+          attempt += 1;
+          continue;
+        }
+      }
+      // Stage 9's end: dispatch, outside the turn.
+      return finish(reserved, staged, fired);
     }
-    // Contention on the same counters past every attempt (writers in other processes): nothing was reserved.
-    if (reserved === undefined) return refuse(9, ['quota.contention'], staged);
-    // Stage 9's end: dispatch, outside the turn.
-    return finish(reserved, staged, fired);
   };
 }
 

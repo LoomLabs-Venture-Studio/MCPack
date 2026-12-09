@@ -78,11 +78,22 @@ import { targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
 import { buildCallerEvidence, toolRefOf, withRecords } from '../state/records.js';
-import type { ApprovalEvidence, CallerEvidencePhase, CommitBatch, EvidenceRecord, Facts, Outcome, StateStore } from '../state/store.js';
+import type {
+  ApprovalEvidence,
+  CallerEvidencePhase,
+  CommitBatch,
+  CommitResult,
+  EvidenceRecord,
+  Facts,
+  Outcome,
+  StateStore,
+  TwoPhaseCommit,
+} from '../state/store.js';
+import { JournalFailedError } from '../journal/fileops.js';
 import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } from './rolling.js';
 import type { WindowRecord } from './rolling.js';
 import { onceFor } from './stages.js';
-import type { PipelineHooks, Reserved, ReserveOutcome, Settlement, StagedCall, UsageRead, UsageView } from './stages.js';
+import type { DurableOutcome, PipelineHooks, Reserved, ReserveOutcome, Settlement, StagedCall, UsageRead, UsageView } from './stages.js';
 
 /** Largest result kept for a reconcile, as canonical JSON (bytes; G10). */
 export const KEPT_RESULT_BYTES = 8 * 1024;
@@ -389,6 +400,60 @@ function keptJson(result: CallToolResult): string | null {
 /** Whether a record fits the store's record limit, as the store measures it. */
 const fitsRecord = (key: string, value: unknown): boolean =>
   Buffer.byteLength(JSON.stringify([key, value]), 'utf8') <= PERSISTED_LIMITS.recordBytes;
+
+/**
+ * The rules of a refusal that D9 covers (19-FORMAT-DRAFT §11.2): the
+ * journal didn't get the batch onto the disk within the durable-wait timeout
+ * (D-19-11), or it is in the failed state. The caller gets the generic
+ * refusal; the gate counts them in `metrics().decisions.refusedD9`.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const D9_RULES: Readonly<Record<string, string>> = Object.freeze({
+  durable_timeout: 'journal.durable_timeout',
+  journal_failed: 'journal.failed',
+});
+
+/** A store rejection as a conflict name: the journal's failed state, or any other error. */
+function rejectionConflict(error: unknown): string {
+  return error instanceof JournalFailedError ? 'journal_failed' : 'error';
+}
+
+/**
+ * Commit in two phases through the store's `onQueued` option, which every
+ * store wrapper passes on (D-19-09): `queued` settles once the batch is
+ * validated and queued, `durable` once it is on disk. A store without a queue
+ * (the in-memory store) settles both together, and so does a batch refused
+ * before it was queued. A rejection becomes `journal_failed` or `error`.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function commitInTwo(store: StateStore, batch: CommitBatch, onLate?: () => void): TwoPhaseCommit {
+  let markQueued!: (result: CommitResult) => void;
+  const queued = new Promise<CommitResult>((resolve) => (markQueued = resolve));
+  const durable = store
+    .commit(batch, { onQueued: (result) => markQueued(result), ...(onLate === undefined ? {} : { onLate }) })
+    .catch((error: unknown): CommitResult => ({ ok: false, conflict: rejectionConflict(error) }));
+  void durable.then(markQueued);
+  return { queued, durable };
+}
+
+/** Stage 9's answer to a conflict of the reservation batch (named by `opKey`). */
+function reserveRefusal(conflict: string, opKey: string): Exclude<ReserveOutcome, boolean | Reserved> {
+  if (conflict === `version:${opKey}`) return { kind: 'refused', rule: 'quota.operation_exists' };
+  if (conflict.startsWith('version:')) return { kind: 'retry' };
+  if (conflict === 'notAfter') return { kind: 'refused', rule: 'plan.expired_at_commit' };
+  // A record past the limit (the 'raw' profile's arguments, a run's approval): named, for direct calls too (19-05).
+  if (conflict === 'record_too_large') return { kind: 'refused', rule: 'record_too_large' };
+  return { kind: 'refused', rule: D9_RULES[conflict] ?? 'quota.store_refused' };
+}
+
+/** How a queued reservation ended, once on disk or not (D-19-09). */
+function landedAs(result: CommitResult, opKey: string): DurableOutcome {
+  if (result.ok) return { kind: 'ok' };
+  const refusal = reserveRefusal(result.conflict, opKey);
+  return refusal.kind === 'retry' ? refusal : { kind: 'refused', rule: refusal.kind === 'refused' ? refusal.rule : 'quota.store_refused' };
+}
 
 /** A random per-process request key ring, for quotas built without one. */
 function randomRing(): LoadedKeyRing {
@@ -775,10 +840,10 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
         outcome: 'allow', planId: null, now, facts: factsOf(ring, call), ...args,
       });
-    const committed = await store
-      .commit(withRecords({ put: {} }, { evidence: [record('authorized', call.now, argsOf(call))] }))
-      .catch(() => ({ ok: false as const, conflict: 'error' }));
-    if (!committed.ok) return { kind: 'refused', rule: committed.conflict === 'record_too_large' ? 'record_too_large' : 'quota.store_refused' };
+    const committed = await commitInTwo(store, withRecords({ put: {} }, { evidence: [record('authorized', call.now, argsOf(call))] })).durable;
+    if (!committed.ok) {
+      return { kind: 'refused', rule: committed.conflict === 'record_too_large' ? 'record_too_large' : (D9_RULES[committed.conflict] ?? 'quota.store_refused') };
+    }
     return {
       kind: 'reserved',
       timeoutMs: undefined,
@@ -793,7 +858,13 @@ export function createQuotas(opts: QuotaOptions): Quotas {
 
   // ─── Stage 9 ─────────────────────────────────────────────────────────────────
 
-  const reserve = async (call: StagedCall, raw?: unknown, run?: RunReservation): Promise<ReserveOutcome> => {
+  /**
+   * Stage 9. `queuedOnly` (the pipeline's hook, D-19-09): answer once the batch
+   * is queued, with the reservation's `durable` promise for stage 9 to wait on
+   * outside the person's turn. Otherwise (an approved hold's run) answer once
+   * it is on disk.
+   */
+  const reserve = async (call: StagedCall, raw?: unknown, run?: RunReservation, queuedOnly = false): Promise<ReserveOutcome> => {
     const rule = ruleOf(call.tool);
     // A tool without a rulebook entry has nothing to reserve and no handler
     // timeout; only an operation ID MCPack set is recorded, for reconcile.
@@ -899,22 +970,40 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       notAfter = notAfter === undefined ? run.notAfter : Math.min(notAfter, run.notAfter);
     }
     const batch: CommitBatch = notAfter === undefined ? { expect, put } : { expect, put, notAfter };
-    // Durable before dispatch (ADR-003 §4): the default commit waits for it.
-    const committed = await store
-      .commit(withRecords(batch, run === undefined ? { evidence: [authorized] } : { evidence: [authorized, ...run.parts.evidence], events: run.parts.events }))
-      .catch(() => ({ ok: false as const, conflict: 'error' }));
-    if (!committed.ok) {
-      if (committed.conflict === `version:${opKey}`) return { kind: 'refused', rule: 'quota.operation_exists' };
-      if (committed.conflict.startsWith('version:')) return { kind: 'retry' };
-      if (committed.conflict === 'notAfter') return { kind: 'refused', rule: 'plan.expired_at_commit' };
-      // A record past the limit (the 'raw' profile's arguments, a run's approval): named, for direct calls too (19-05).
-      if (committed.conflict === 'record_too_large') return { kind: 'refused', rule: 'record_too_large' };
-      return { kind: 'refused', rule: 'quota.store_refused' };
-    }
+    // A direct call's batch that lands after its durable wait timed out (D-19-11): the call was refused and never
+    // dispatched, but what it reserved stays charged, as uncertain, for an operator to release (TM-16).
+    const onLate =
+      run === undefined
+        ? () => {
+            const now = clock();
+            void update(
+              opKey,
+              (o) => (o.decisionId === call.decisionId && o.status === 'reserved' ? { ...o, status: 'uncertain', keepUntil: now + UNCERTAIN_RETENTION_MS } : undefined),
+              () => 'keep',
+              () =>
+                evidence(ring, {
+                  phase: 'uncertain', decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
+                  outcome: 'allow', rule: D9_RULES['durable_timeout']!, planId: op.planId, now, facts: factsOf(ring, call),
+                }),
+              now,
+              true,
+            );
+          }
+        : undefined;
+    // Durable before dispatch (ADR-003 §4): an approved hold's run waits for the disk here; the pipeline's
+    // call waits outside the person's turn (D-19-09).
+    const committed = commitInTwo(
+      store,
+      withRecords(batch, run === undefined ? { evidence: [authorized] } : { evidence: [authorized, ...run.parts.evidence], events: run.parts.events }),
+      onLate,
+    );
+    const answer = await (queuedOnly ? committed.queued : committed.durable);
+    if (!answer.ok) return reserveRefusal(answer.conflict, opKey);
     return {
       kind: 'reserved',
       timeoutMs: rule?.handlerTimeoutMs,
       settle: settler(ring, call, opKey, argHash, op.planId, rule?.sideEffects ?? 'once'),
+      ...(queuedOnly ? { durable: committed.durable.then((result) => landedAs(result, opKey)) } : {}),
     };
   };
 
@@ -989,9 +1078,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         }),
       );
       const batch: CommitBatch = { expect, put: { [opKey]: claimed } };
-      const committed = await store
-        .commit(withRecords(op.notAfter === null ? batch : { ...batch, notAfter: op.notAfter }, { evidence: [authorized] }))
-        .catch(() => ({ ok: false as const, conflict: 'error' }));
+      const committed = await commitInTwo(store, withRecords(op.notAfter === null ? batch : { ...batch, notAfter: op.notAfter }, { evidence: [authorized] })).durable;
       if (committed.ok) {
         return {
           kind: 'reserved',
@@ -1000,6 +1087,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         };
       }
       if (committed.conflict === 'notAfter') return refused('plan.expired_at_commit');
+      const d9 = D9_RULES[committed.conflict];
+      if (d9 !== undefined) return refused(d9);
       // The plan moved between the check and the claim: check again.
       if (charge !== null && committed.conflict === `version:${charge.key}`) continue;
       return refused('quota.operation_in_flight');
@@ -1044,7 +1133,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     (await update(opKey, change, change2, undefined, now, true, extra)) !== undefined;
 
   return {
-    hooks: Object.freeze({ reconcile, usage, reserve: (call: StagedCall, raw?: unknown) => reserve(call, raw) }),
+    hooks: Object.freeze({ reconcile, usage, reserve: (call: StagedCall, raw?: unknown) => reserve(call, raw, undefined, true) }),
     reserveRun: (call, snapshot, run) => reserve(call, snapshot, run),
     settleOperation,
     release,
