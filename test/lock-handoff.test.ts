@@ -40,6 +40,8 @@ import {
   copyShapes,
   FULL_COUNTS,
   handoffDelays,
+  lockSelfCheck,
+  startProbe,
   handoffs,
   median,
   resultRowsV2,
@@ -566,6 +568,51 @@ describe('T-M9 analysis and plan (run.ts)', () => {
     expect(copyShapes('WA', 'I-poll', c)[0]).toMatchObject({ closedWarm: 2000, closedTarget: 5000 });
     expect(copyShapes('WD', 'I-poll', c)[0]!.wd).toEqual({ turn: 'enqueue' });
     expect(copyShapes('WD-d', 'B', c)[0]!.wd).toEqual({ turn: 'durable' });
+  });
+});
+
+// ─── The lock self-check (run.ts) ───────────────────────────────────────────
+
+describe('T-M9 lock self-check (run.ts)', () => {
+  it('passes in its fixed order every time: holder first, then the two refused processes', SLOW, async () => {
+    for (let i = 0; i < 3; i++) expect(await lockSelfCheck(tempDir())).toEqual([]);
+  });
+
+  it('the probe never throws: commit without a held lock answers no-transaction', SLOW, async () => {
+    const dir = tempDir();
+    const path = join(dir, 'probe.lock');
+    initLockDatabase(path);
+    // Start b only after a holds the lock: two probes started together race for it.
+    const a = startProbe('a', path);
+    let b: ReturnType<typeof startProbe> | null = null;
+    try {
+      expect(await a.next()).toBe('got');
+      b = startProbe('b', path);
+      expect(await b.next()).toBe('busy');
+      b.send('commit');
+      expect(await b.next()).toBe('no-transaction');
+      a.send('commit');
+      expect(await a.next()).toBe('released');
+      a.send('commit');
+      expect(await a.next()).toBe('no-transaction');
+      b.send('again');
+      expect(await b.next()).toBe('got');
+    } finally {
+      a.kill();
+      b?.kill();
+    }
+  });
+
+  // These two are about the timeout and the exit handling, so they use short answer limits.
+  it('a probe that dies is a failure with its reason, never a wait', SLOW, async () => {
+    const failures = await lockSelfCheck(tempDir(), 5_000, 'process.exit(3)');
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/a process takes the free lock: holder exited \(3\) before answering/);
+  });
+
+  it('a probe that never answers is a failure after the answer limit, never a wait', SLOW, async () => {
+    const failures = await lockSelfCheck(tempDir(), 300, 'setInterval(() => {}, 1000)');
+    expect(failures).toEqual(['lock self-check: a process takes the free lock: holder gave no answer within 300 ms']);
   });
 });
 
