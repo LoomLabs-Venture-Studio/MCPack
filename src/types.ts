@@ -237,6 +237,15 @@ export interface EvidenceConfig {
   checkpointIntervalMs?: number;
   /** A sink write or checkpoint call taking longer than this counts as a failure and is retried. Default 10,000 ms; 100–600,000. */
   sinkTimeoutMs?: number;
+  /**
+   * The one-time confirmation that checkpoints are being enabled for an
+   * existing journal (19-13): the journal's last seq, as the startup refusal
+   * prints it. A sink's checkpoint store that is empty while the journal has
+   * records refuses startup without it (the store was reset, or names another
+   * deployment). Bound to that seq, so a value left here confirms nothing
+   * later; remove it once the gate has started. See docs/evidence.md.
+   */
+  enableCheckpointsAtSeq?: number;
 }
 
 /**

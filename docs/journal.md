@@ -194,7 +194,7 @@ The gap record's batch carries writer number 0 and the gate's time (the system c
 
 | Command | Copies stopped | Does |
 |---|---|---|
-| `mcpack journal verify <dir> [--json]` | No | Checks framing, checksums, both hash chains, the hash-setting history and header times; prints the summary, or the first damage with its discard list and both options |
+| `mcpack journal verify <dir> [--json] [--checkpoints <file>]` | No | Checks framing, checksums, both hash chains, the hash-setting history and header times; prints the summary, or the first damage with its discard list and both options. With `--checkpoints`, also compares the journal with a `checkpoints.jsonl` and prints the first checkpoint it diverges from (see [evidence](evidence.md#checkpointsjsonl)) |
 | `mcpack journal restore <dir> --from <backup dir> [--yes]` | Yes | Option 1 above |
 | `mcpack journal accept-truncation <dir> --after-seq <n> --discard-digest <digest> [--yes]` | Yes | Option 2 above |
 | `mcpack manifest hash <file>` | — | Validates the manifest's structure as the gate reads it and prints its hash, the value for `config.manifest.hash` |
@@ -210,7 +210,7 @@ Without `--yes`, `restore` and `accept-truncation` ask for "yes" on the terminal
 | 0 | Done, or verified clean |
 | 1 | Refused: another copy is running, the discard digest doesn't match, or `--yes` is missing with no terminal to confirm on (also: a declined confirmation, `--after-seq 0`, an `--after-seq` that isn't a verified batch end, nothing after `--after-seq`) |
 | 2 | Usage error |
-| 3 | Damage, mismatch or invalid input found (`verify`, `restore`'s backup, `manifest hash` and `check`) |
+| 3 | Damage, mismatch or invalid input found (`verify`, including a checkpoint the journal diverges from, `restore`'s backup, `manifest hash` and `check`) |
 | 4 | I/O or permission error (a missing journal or file included) |
 
 Every line printed is escaped for the terminal: control, BiDi and invisible characters from a journal, a manifest or an argument appear as `\u{…}`. `--json` output is ASCII, other characters written as JSON `\u` escapes. On Node 22, `restore` and `accept-truncation` may print Node's `ExperimentalWarning` for SQLite, which MCPack's locks use; it is harmless.
