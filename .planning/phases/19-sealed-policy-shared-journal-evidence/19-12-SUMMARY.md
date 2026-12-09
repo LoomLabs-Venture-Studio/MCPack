@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 12
-status: complete, CTO-reviewed 2026-12-09 (see "CTO decisions"); every gate passes in one chain; waiting to merge after the timing-test audit and 19-14
+status: complete, CTO-reviewed 2026-12-09 (see "CTO decisions"); merged with `feat/19-sealed-journal` at fb27975 (the timing-test fixes, 19-14); the timing audit's startup race fixed; {{CHAINSTATUS}}
 requirements: [R-20]
 ---
 # 19-12 Summary: single duties across copies
@@ -12,7 +12,7 @@ Claude Desktop's two instances now share one approver socket. `createApproverLis
 
 R-20 (single duties); ADR-001 §4.7 items 2, 8 and 10, §7 T-M2, T-M6, T-M10; ADR-003 §5.8 FL-3; ADR-004 decisions 10 ("Several copies") and 11; D-19-21, D-19-22, D-19-23; carry C1, C2, C3, C8, C12 (FL-3); the 19-08, 19-09 and 19-13 carry lines for 19-12; TM-57, RT-12, RT-15, TM-62.
 
-## Commits (branch `feature/19-12-duties`, from `feat/19-sealed-journal` at 1c2c43a)
+## Commits (branch `feature/19-12-duties`, from `feat/19-sealed-journal` at 1c2c43a; merged with it at fb27975)
 
 | Commit | What |
 |---|---|
@@ -28,7 +28,12 @@ R-20 (single duties); ADR-001 §4.7 items 2, 8 and 10, §7 T-M2, T-M6, T-M10; AD
 | `c9216f7` docs | this summary, first version |
 | `77cb62d` test | FL-3 to the CTO's line: two copies, 2 × unloaded p99 + 1 × fsync_p99; one copy, 2×; 200 decisions per phase |
 | `52c7951` docs | `docs/evidence.md` "Several copies": a stopped drain holder delays the local file sink |
-| (this) docs | this summary with the CTO decisions |
+| `e0cb8c0` docs | this summary with the CTO decisions |
+| `c1b1b1e` docs | FL-3's sample-size disclosure; the one-copy watch item |
+| `3bd1b90` merge | `feat/19-sealed-journal` at fb27975 (the timing-test fixes, 19-14), `--no-ff`; conflicts in `serve.ts`, `catch-up.test.ts` and `copy-runner.ts`, both sides kept |
+| `ede1282` fix | a starting copy reads the sink position once, for its buffer and its drain (the timing audit's startup race), and its test |
+| `8044b60` test | the race test's free space: `2 ** 40`, not `1 << 40` (a 32-bit shift, 256 bytes, which D9's disk reserve refused) |
+| (this) docs | this summary, after the merge |
 
 ## What was built
 
@@ -164,6 +169,23 @@ Every multi test has at least 30 s (T-M6 has 120 s); the liveness tests in proce
 - **Single stalls** still show in the one-copy form's maximum: 1,295 ms (run 3), 378 ms (run 6), 188 ms (run 8). All are under the 2,000 ms starvation ceiling. A wait over 2 s would also meet the durable-wait timeout (2 s), and the decision would fail.
 - **Time:** the file runs in about 22 s.
 
+## After the CTO review: the merge and a startup race
+
+**The merge** (`3bd1b90`): `feat/19-sealed-journal` at fb27975, which carries the timing-test fixes and 19-14, merged with `git merge --no-ff`. Three files conflicted; each keeps both sides:
+- **`src/serve.ts`:** `JournalIo` has the duties' test seams (19-12) and the `wall` clock seam (19-14). The startup order is unchanged on both sides: open the journal, 19-14's clock reset, evidence, hold events, the duties.
+- **`test/catch-up.test.ts`:** T-M5's last step takes the timing audit's version (B is caught up unless its own reads already did it), which covers mine (`be66e3d`).
+- **`test/support/copy-runner.ts`:** both sets of ops (19-12's duties, 19-14's clock) and their docs; one `journalIo` with `flushStamps`, 19-14's `wall` and 19-12's delayed exit.
+
+**The startup race** (found by the timing audit under a throttled CPU; fixed in `ede1282`):
+- **The bug:** `startEvidence` read the drain's position (`mcpack/sink`) for the buffer, and `drain.start()` read it again. When another copy's drain acknowledged in between, the starting copy's drain measured from past what its buffer held as acknowledged, and startup failed with `MCPack: internal: evidence N measured after 0`. It hit T-M5's `d.start(2)` in 2 of 2 throttled runs, and it could hit any deployment with several copies.
+- **Why the duties didn't remove it:** the second read was in `drain.start()`, which every copy runs for its meter.
+- **The fix:** one read. `drain.start(position)` takes the position `startEvidence` read and gave the buffer, and another copy's acknowledgement is adopted later, as on standby. Without an argument, `drain.start()` still reads it, for the drain's own tests.
+- **The test** (`test/duties.test.ts`) forces the order and doesn't race:
+  - copy A's sink never acknowledges, so no position is stored;
+  - inside B's first free-space reading, which comes after B's position read and before its drain starts, A records an acknowledgement of its next-to-last evidence record.
+- **Checked against the old code:** with the second read put back, the test fails with `MCPack: internal: evidence 2 measured after 0`, the audit's error. With the fix it passed 3 of 3, and the whole file (25 tests) passed.
+- **A slip in the test, fixed in `8044b60`:** its free space was `1 << 40`, which in JavaScript is a 32-bit shift and equals 256 bytes. D9's disk reserve then rightly refused the started copy's last call. It is now `2 ** 40`.
+
 ## The gates (Node 22.23.3, one `&&` chain)
 
 **After the chain:** FL-3's change (the CTO's line, the one-copy form, 200 decisions) touches only `test/multi-copy/flood.multi.ts`. Verified there:
@@ -223,7 +245,8 @@ No new job, dependency, environment variable or runner type.
 7. **FL-3's multi-copy form** (CTO decision 1, tied to D-19-45): two copies use loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99, with no starvation (2,000 ms); one copy keeps ADR-003's 2× line. On the board-visible list as "ADR-003 flood line, multi-copy form".
    - **Sample size:** 200 decisions per phase instead of 60. I raised it after two one-copy failures at 60, each a single stalled decision (205 and 476 ms) with a normal median. With 60 samples "p99" is the slowest decision. It is a sample-size correction, not a looser line (disclosed under FL-3 above; approved by the CTO).
 8. **`docs/evidence.md`** (outside `files_modified`, at the CTO's request): "Several copies" under the file sink. A stopped copy holding the drain duty delays the local file sink until it is gone.
-9. **The duties register `metrics().duties`** with all five names. A duty this copy never registered (the listener without `createApproverListener()`; events without `holdEvents`) reports `{ held: false, epoch: 0, takeovers: 0 }`.
+9. **The startup race** (the timing audit, after the CTO review): the sink position is read once at startup and handed to the drain (`ede1282`). It is in this plan's files (`serve.ts`, `drain.ts`) and was the CTO's request.
+10. **The duties register `metrics().duties`** with all five names. A duty this copy never registered (the listener without `createApproverListener()`; events without `holdEvents`) reports `{ held: false, epoch: 0, takeovers: 0 }`.
 
 ## Decisions I made (for the CTO to confirm)
 
@@ -288,6 +311,7 @@ Numbering continues after 19-08's 80.
   - §6.4's default; `mcpack-approve --journal` reads the recorded socket when the path is too long.
 - **84. ADR-004 decision 11 / D-19-23:** delivery tails by `readAfter`; `HoldEvent.seq` per event; `outboxRetention` for compaction.
 - **85. ADR-001 §4.7 items 2 and 10:** approver reads, check-backs and `search_tools` catch up first; a superseded copy refuses them (503 / generic refusal) and resigns its duties.
+- **87. ADR-001 §4.4 drain, at startup:** one read of the drain's position, for the buffer and the drain. Another copy's acknowledgement during startup is adopted afterwards.
 - **86. ADR-003 §5.8 FL-3, multi-copy form** (CTO decision 1; D-19-45):
   - with two copies, loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99 (the deciding copy's startup probe), and no decision over 2,000 ms;
   - with one copy, the ADR's 2×;
@@ -311,4 +335,6 @@ Numbering continues after 19-08's 80.
 4. **`be66e3d` and `f26f73a`:** accepted.
    - `be66e3d`: only standby copies run the drain's catch-up, and startup's extend tries once.
    - `f26f73a`: the copy runner's `approve` op.
-5. **Merge order:** the timing-test audit first, then 19-14, then 19-12. Then merge `feat/19-sealed-journal` into this branch (`--no-ff`), resolve the `serve.ts` overlap with 19-14, and run the full chain. Not pushed.
+5. **Merge order:** the timing-test audit first, then 19-14, then 19-12. Then merge `feat/19-sealed-journal` into this branch (`--no-ff`), resolve the `serve.ts` overlap with 19-14, and run the full chain. Not pushed. **Done:** `3bd1b90` (above).
+6. **The startup race the timing audit found** (`startEvidence` and `drain.start()` each read the position) belongs in 19-12's files. **Fixed** in `ede1282` with a test that forces another copy's acknowledgement between the reads, checked against the old code (above).
+7. **FL-3's 200 decisions approved.** Disclosed as a sample-size correction, not a looser line, with a watch item for 19-16 and CI.
