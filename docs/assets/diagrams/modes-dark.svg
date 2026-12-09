@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="800" viewBox="0 0 960 800" role="img" aria-labelledby="t d" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif'>
+<title id="t">MCPack modes: build, wrap and proxy</title>
+<desc id="d">Three side-by-side panels. In each, the agent's MCP client connects to the MCPack gate over stdio or HTTP, and the gate (identity, roles, the decision pipeline) sits between the client and the tools. In every mode tools/list gives the agent three tools: search_tools, declare_intent and call_tool. Build mode, createMCPackServer(config): the gate calls your tool handlers, written in config.tools, in the same Node.js process. Wrap mode, mcpack(server, config): the gate reaches your existing SDK 2.x Server or McpServer in the same process over an in-memory MCP transport. Proxy mode, createMCPackProxy(config): MCPack starts an MCP server in any language as a child process, with PATH plus only the environment variables you name, and speaks MCP with it over stdin and stdout. No tool sees the caller's token: a build handler gets the caller's principal, and wrap and proxy servers get nothing of the caller. Every mode returns the same handle, serveStdio, createHttpListener and createApproverListener. Proxy mode runs exactly one stdio upstream in this release and does not restart it if it exits.</desc>
+<style>.m{font-family:"JetBrains Mono", ui-monospace, Menlo, Consolas, monospace}</style>
+<defs><marker id="ah-line" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#4A5670"/></marker><marker id="ah-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#8B5CF6"/></marker><marker id="ah-orange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#F97316"/></marker><marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#10B981"/></marker><marker id="ah-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#EF4444"/></marker><marker id="ah-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#8592A8"/></marker></defs>
+<rect x="0.5" y="0.5" width="959" height="799" rx="14" fill="#060A12" stroke="#1A2030"/>
+<text x="40" y="58" font-size="26" fill="#F0F4F8" font-weight="650">Three modes, one gate</text>
+<text x="40" y="92" font-size="16" fill="#C8D0DC">Build, wrap and proxy mode put the same gate between the agent's MCP client and your tools.</text>
+<text x="40" y="116" font-size="15" fill="#C8D0DC">In every mode, <tspan class="m" font-size="14.5">tools/list</tspan> gives the agent three tools: <tspan class="m" font-size="14.5">search_tools</tspan>, <tspan class="m" font-size="14.5">declare_intent</tspan>, <tspan class="m" font-size="14.5">call_tool</tspan>.</text>
+<text x="40" y="172" font-size="20" fill="#F0F4F8" font-weight="650">Build</text>
+<text x="40" y="198" font-size="15.5" fill="#A78BFA"><tspan class="m" font-size="15.0">createMCPackServer(config)</tspan></text>
+<rect x="40" y="218" width="280" height="54" rx="10" fill="#121824" stroke="#2A3448" stroke-width="1"/>
+<text x="58" y="251" font-size="16.5" fill="#F0F4F8" font-weight="600">Agent's MCP client</text>
+<path d="M76,272 L76,361" fill="none" stroke="#4A5670" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<text x="90" y="312" font-size="15" fill="#C8D0DC">stdio or HTTP</text>
+<rect x="39.5" y="334" width="281" height="322" rx="12" fill="none" stroke="#4A5670" stroke-width="1" stroke-dasharray="5 5"/>
+<text x="306" y="355" font-size="13" fill="#8592A8" text-anchor="end">your Node.js process</text>
+<rect x="54" y="364" width="252" height="70" rx="10" fill="#1B1933" stroke="#8B5CF6" stroke-width="1"/>
+<text x="72" y="394" font-size="17" fill="#A78BFA" font-weight="650">MCPack gate</text>
+<text x="72" y="418" font-size="15" fill="#C8D0DC">identity · roles · pipeline</text>
+<path d="M76,434 L76,533" fill="none" stroke="#8B5CF6" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-violet)"/>
+<text x="90" y="482" font-size="15" fill="#C8D0DC">calls your handler</text>
+<rect x="54" y="534" width="252" height="108" rx="10" fill="#121824" stroke="#2A3448" stroke-width="1"/>
+<text x="72" y="563" font-size="16.5" fill="#F0F4F8" font-weight="600">Your tool handlers</text>
+<text x="72" y="587" font-size="15" fill="#C8D0DC">written in <tspan class="m" font-size="14.5">config.tools</tspan></text>
+<text x="340" y="172" font-size="20" fill="#F0F4F8" font-weight="650">Wrap</text>
+<text x="340" y="198" font-size="15.5" fill="#A78BFA"><tspan class="m" font-size="15.0">mcpack(server, config)</tspan></text>
+<rect x="340" y="218" width="280" height="54" rx="10" fill="#121824" stroke="#2A3448" stroke-width="1"/>
+<text x="358" y="251" font-size="16.5" fill="#F0F4F8" font-weight="600">Agent's MCP client</text>
+<path d="M376,272 L376,361" fill="none" stroke="#4A5670" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<text x="390" y="312" font-size="15" fill="#C8D0DC">stdio or HTTP</text>
+<rect x="339.5" y="334" width="281" height="322" rx="12" fill="none" stroke="#4A5670" stroke-width="1" stroke-dasharray="5 5"/>
+<text x="606" y="355" font-size="13" fill="#8592A8" text-anchor="end">your Node.js process</text>
+<rect x="354" y="364" width="252" height="70" rx="10" fill="#1B1933" stroke="#8B5CF6" stroke-width="1"/>
+<text x="372" y="394" font-size="17" fill="#A78BFA" font-weight="650">MCPack gate</text>
+<text x="372" y="418" font-size="15" fill="#C8D0DC">identity · roles · pipeline</text>
+<path d="M376,434 L376,533" fill="none" stroke="#8B5CF6" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-violet)"/>
+<text x="390" y="482" font-size="15" fill="#C8D0DC">in-memory MCP transport</text>
+<rect x="354" y="534" width="252" height="108" rx="10" fill="#121824" stroke="#2A3448" stroke-width="1"/>
+<text x="372" y="563" font-size="16.5" fill="#F0F4F8" font-weight="600">Your MCP server</text>
+<text x="372" y="587" font-size="15" fill="#C8D0DC">an SDK 2.x <tspan class="m" font-size="14.5">Server</tspan></text>
+<text x="372" y="608" font-size="15" fill="#C8D0DC">or <tspan class="m" font-size="14.5">McpServer</tspan></text>
+<text x="640" y="172" font-size="20" fill="#F0F4F8" font-weight="650">Proxy</text>
+<text x="640" y="198" font-size="15.5" fill="#A78BFA"><tspan class="m" font-size="15.0">createMCPackProxy(config)</tspan></text>
+<rect x="640" y="218" width="280" height="54" rx="10" fill="#121824" stroke="#2A3448" stroke-width="1"/>
+<text x="658" y="251" font-size="16.5" fill="#F0F4F8" font-weight="600">Agent's MCP client</text>
+<path d="M676,272 L676,361" fill="none" stroke="#4A5670" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<text x="690" y="312" font-size="15" fill="#C8D0DC">stdio or HTTP</text>
+<rect x="639.5" y="334" width="281" height="116" rx="12" fill="none" stroke="#4A5670" stroke-width="1" stroke-dasharray="5 5"/>
+<rect x="639.5" y="500" width="281" height="156" rx="12" fill="none" stroke="#4A5670" stroke-width="1" stroke-dasharray="5 5"/>
+<text x="906" y="521" font-size="13" fill="#8592A8" text-anchor="end">child process, over stdio</text>
+<text x="906" y="355" font-size="13" fill="#8592A8" text-anchor="end">your Node.js process</text>
+<rect x="654" y="364" width="252" height="70" rx="10" fill="#1B1933" stroke="#8B5CF6" stroke-width="1"/>
+<text x="672" y="394" font-size="17" fill="#A78BFA" font-weight="650">MCPack gate</text>
+<text x="672" y="418" font-size="15" fill="#C8D0DC">identity · roles · pipeline</text>
+<path d="M676,434 L676,533" fill="none" stroke="#8B5CF6" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-violet)"/>
+<text x="690" y="482" font-size="15" fill="#C8D0DC">MCP over stdin and stdout</text>
+<rect x="654" y="534" width="252" height="108" rx="10" fill="#121824" stroke="#2A3448" stroke-width="1"/>
+<text x="672" y="563" font-size="16.5" fill="#F0F4F8" font-weight="600">Any MCP server</text>
+<text x="672" y="587" font-size="15" fill="#C8D0DC">in any language, started</text>
+<text x="672" y="608" font-size="15" fill="#C8D0DC">as a command, with <tspan class="m" font-size="14.5">PATH</tspan></text>
+<text x="672" y="629" font-size="15" fill="#C8D0DC">+ only the env you name</text>
+<text x="40" y="700" font-size="15" fill="#C8D0DC">Every mode returns the same <tspan class="m" font-size="14.5">{ handle, serveStdio, createHttpListener, createApproverListener }</tspan>.</text>
+<text x="40" y="724" font-size="15" fill="#C8D0DC">No tool sees the caller's token: a build handler gets the caller's principal,</text>
+<text x="40" y="748" font-size="15" fill="#C8D0DC">and wrap and proxy servers get nothing of the caller.</text>
+<text x="40" y="772" font-size="15" fill="#C8D0DC">Proxy mode runs exactly one stdio upstream in this release, and does not restart it if it exits.</text>
+</svg>

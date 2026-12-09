@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="1012" viewBox="0 0 960 1012" role="img" aria-labelledby="t d" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif'>
+<title id="t">MCPack gate: the decision pipeline for every tool call</title>
+<desc id="d">Every tools/call, direct or through call_tool, passes nine stages in this order, and the first stage that refuses decides the answer. 1 Raw input and identity: raw bytes are scanned and the caller must be verified; refusal: JSON-RPC Invalid Request, or Unknown tool. 2 Role: the caller's role must be allowed the tool; refusal: Unknown tool. 3 Check-back: a call carrying hold_id only reads its hold and gets the hold's status or stored result; nothing after it runs. 4 Hard rules: tools the rulebook always refuses to the role. 5 Argument parsing: arguments parsed against the schema, target and measure checked. 6 Plan: a tool that needs a plan must fit the plan; refusal: PLAN_REQUIRED or a fixed plan hint. 7 Your rules, then the optional risk engine: allow, deny or hold. 8 Hold admission, only for a held call: the agent gets status held and a hold_id. 9 Quota reservation, then dispatch of the gate's copy of the arguments: the tool runs and the agent gets its result. A refusal is a fixed text such as &quot;Refused. (decision dec_...)&quot;; it never names the rule or reveals a limit.</desc>
+<style>.m{font-family:"JetBrains Mono", ui-monospace, Menlo, Consolas, monospace}</style>
+<defs><marker id="ah-line" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#8C959F"/></marker><marker id="ah-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#7C3AED"/></marker><marker id="ah-orange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#EA580C"/></marker><marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#059669"/></marker><marker id="ah-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#DC2626"/></marker><marker id="ah-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0,0.5 L10,5 L0,9.5 z" fill="#57606A"/></marker></defs>
+<rect x="0.5" y="0.5" width="959" height="1011" rx="14" fill="#FFFFFF" stroke="#D0D7DE"/>
+<text x="40" y="56" font-size="24" fill="#0F172A" font-weight="650">The gate's decision pipeline</text>
+<text x="40" y="88" font-size="15" fill="#1F2328">Every <tspan class="m" font-size="14.5">tools/call</tspan>, direct or through <tspan class="m" font-size="14.5">call_tool</tspan>, passes these nine stages in this order.</text>
+<text x="40" y="110" font-size="15" fill="#1F2328">The first stage that refuses decides the answer, and no later stage runs.</text>
+<rect x="56" y="138" width="480" height="50" rx="10" fill="#EEF2F6" stroke="#C9D1D9" stroke-width="1"/>
+<text x="76" y="159" font-size="15" fill="#0F172A" font-weight="600">The agent's tool call</text>
+<text x="76" y="178" font-size="14" fill="#1F2328"><tspan class="m" font-size="13.5">tools/call</tspan>, or <tspan class="m" font-size="13.5">call_tool { name, arguments }</tspan></text>
+<text x="580" y="170" font-size="12" fill="#57606A" font-weight="600" letter-spacing="0.06em">IF THIS STAGE DECIDES, THE AGENT GETS</text>
+<path d="M84,188 L84,213" fill="none" stroke="#8C959F" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<rect x="56" y="214" width="480" height="54" rx="10" fill="#F6F8FA" stroke="#C9D1D9" stroke-width="1"/>
+<circle cx="84" cy="241.0" r="14" fill="#EEF2F6" stroke="#7C3AED" stroke-width="1.5"/>
+<text x="84" y="246.0" font-size="14" fill="#6D28D9" font-weight="650" text-anchor="middle">1</text>
+<text x="112" y="237" font-size="15.5" fill="#0F172A" font-weight="600">Raw input and identity</text>
+<text x="112" y="256" font-size="14" fill="#1F2328">Raw bytes scanned; the caller's identity checked</text>
+<path d="M536,241.0 L568,241.0" fill="none" stroke="#DC2626" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="568" cy="241.0" r="3" fill="#DC2626"/>
+<text x="580" y="237.0" font-size="14" fill="#B91C1C"><tspan class="m" font-size="13.5">-32600 Invalid Request</tspan><tspan fill="#1F2328"> (raw scan)</tspan></text>
+<text x="580" y="256.0" font-size="14" fill="#B91C1C"><tspan class="m" font-size="13.5">Unknown tool: &lt;name&gt;</tspan><tspan fill="#1F2328"> (no identity)</tspan></text>
+<path d="M84,268 L84,279" fill="none" stroke="#8C959F" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<rect x="56" y="280" width="480" height="54" rx="10" fill="#F6F8FA" stroke="#C9D1D9" stroke-width="1"/>
+<circle cx="84" cy="307.0" r="14" fill="#EEF2F6" stroke="#7C3AED" stroke-width="1.5"/>
+<text x="84" y="312.0" font-size="14" fill="#6D28D9" font-weight="650" text-anchor="middle">2</text>
+<text x="112" y="303" font-size="15.5" fill="#0F172A" font-weight="600">Role</text>
+<text x="112" y="322" font-size="14" fill="#1F2328">The caller's role must be allowed this tool</text>
+<path d="M536,307.0 L568,307.0" fill="none" stroke="#DC2626" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="568" cy="307.0" r="3" fill="#DC2626"/>
+<text x="580" y="312.0" font-size="14" fill="#B91C1C"><tspan class="m" font-size="13.5">Unknown tool: &lt;name&gt;</tspan></text>
+<path d="M84,334 L84,345" fill="none" stroke="#8C959F" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<rect x="56" y="346" width="480" height="54" rx="10" fill="#F6F8FA" stroke="#C9D1D9" stroke-width="1"/>
+<circle cx="84" cy="373.0" r="14" fill="#EEF2F6" stroke="#7C3AED" stroke-width="1.5"/>
+<text x="84" y="378.0" font-size="14" fill="#6D28D9" font-weight="650" text-anchor="middle">3</text>
+<text x="112" y="369" font-size="15.5" fill="#0F172A" font-weight="600">Check-back</text>
+<text x="112" y="388" font-size="14" fill="#1F2328">A call carrying <tspan class="m" font-size="13.5">hold_id</tspan> only reads its hold</text>
+<path d="M536,373.0 L568,373.0" fill="none" stroke="#7C3AED" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="568" cy="373.0" r="3" fill="#7C3AED"/>
+<text x="580" y="369.0" font-size="14" fill="#6D28D9">The hold's status or its stored result</text>
+<text x="580" y="388.0" font-size="14" fill="#1F2328">Nothing below runs; nothing is reserved</text>
+<path d="M84,400 L84,411" fill="none" stroke="#8C959F" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<rect x="56" y="412" width="480" height="54" rx="10" fill="#F6F8FA" stroke="#C9D1D9" stroke-width="1"/>
+<circle cx="84" cy="439.0" r="14" fill="#EEF2F6" stroke="#7C3AED" stroke-width="1.5"/>
+<text x="84" y="444.0" font-size="14" fill="#6D28D9" font-weight="650" text-anchor="middle">4</text>
+<text x="112" y="435" font-size="15.5" fill="#0F172A" font-weight="600">Hard rules</text>
+<text x="112" y="454" font-size="14" fill="#1F2328">Tools the rulebook always refuses to this role</text>
+<path d="M536,439.0 L568,439.0" fill="none" stroke="#DC2626" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="568" cy="439.0" r="3" fill="#DC2626"/>
+<text x="580" y="444.0" font-size="14" fill="#B91C1C"><tspan class="m" font-size="13.5">Refused. (decision dec_…)</tspan></text>
+<path d="M84,466 L84,477" fill="none" stroke="#8C959F" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<rect x="56" y="478" width="480" height="54" rx="10" fill="#F6F8FA" stroke="#C9D1D9" stroke-width="1"/>
+<circle cx="84" cy="505.0" r="14" fill="#EEF2F6" stroke="#7C3AED" stroke-width="1.5"/>
+<text x="84" y="510.0" font-size="14" fill="#6D28D9" font-weight="650" text-anchor="middle">5</text>
+<text x="112" y="501" font-size="15.5" fill="#0F172A" font-weight="600">Argument parsing</text>
+<text x="112" y="520" font-size="14" fill="#1F2328">Parsed against the schema; target and measure checked</text>
+<path d="M536,505.0 L568,505.0" fill="none" stroke="#DC2626" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="568" cy="505.0" r="3" fill="#DC2626"/>
+<text x="580" y="510.0" font-size="14" fill="#B91C1C"><tspan class="m" font-size="13.5">Refused. (decision dec_…)</tspan></text>
+<path d="M84,532 L84,543" fill="none" stroke="#8C959F" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<rect x="56" y="544" width="480" height="54" rx="10" fill="#F6F8FA" stroke="#C9D1D9" stroke-width="1"/>
+<circle cx="84" cy="571.0" r="14" fill="#EEF2F6" stroke="#7C3AED" stroke-width="1.5"/>
+<text x="84" y="576.0" font-size="14" fill="#6D28D9" font-weight="650" text-anchor="middle">6</text>
+<text x="112" y="567" font-size="15.5" fill="#0F172A" font-weight="600">Plan</text>
+<text x="112" y="586" font-size="14" fill="#1F2328">A tool that needs a plan: the call must fit it</text>
+<path d="M536,571.0 L568,571.0" fill="none" stroke="#DC2626" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="568" cy="571.0" r="3" fill="#DC2626"/>
+<text x="580" y="567.0" font-size="14" fill="#B91C1C"><tspan class="m" font-size="13.5">PLAN_REQUIRED</tspan><tspan fill="#1F2328"> or a fixed plan hint</tspan></text>
+<text x="580" y="586.0" font-size="14" fill="#1F2328">with a decision ID; none names a limit</text>
+<path d="M84,598 L84,609" fill="none" stroke="#8C959F" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-line)"/>
+<rect x="56" y="610" width="480" height="54" rx="10" fill="#F6F8FA" stroke="#C9D1D9" stroke-width="1"/>
+<circle cx="84" cy="637.0" r="14" fill="#EEF2F6" stroke="#7C3AED" stroke-width="1.5"/>
+<text x="84" y="642.0" font-size="14" fill="#6D28D9" font-weight="650" text-anchor="middle">7</text>
+<text x="112" y="633" font-size="15.5" fill="#0F172A" font-weight="600">Your rules, then the risk engine</text>
+<text x="112" y="652" font-size="14" fill="#1F2328">Each says allow, deny or hold; the engine is optional</text>
+<path d="M536,637.0 L568,637.0" fill="none" stroke="#DC2626" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="568" cy="637.0" r="3" fill="#DC2626"/>
+<text x="580" y="633.0" font-size="14" fill="#B91C1C"><tspan class="m" font-size="13.5">Refused. (decision dec_…)</tspan><tspan fill="#1F2328"> on deny</tspan></text>
+<text x="580" y="652.0" font-size="14" fill="#C2410C">On hold: stage 8</text>
+<path d="M84,664 L84,675" fill="none" stroke="#EA580C" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-orange)"/>
+<rect x="56" y="676" width="480" height="54" rx="10" fill="#F6F8FA" stroke="#C9D1D9" stroke-width="1"/>
+<circle cx="84" cy="703.0" r="14" fill="#EEF2F6" stroke="#7C3AED" stroke-width="1.5"/>
+<text x="84" y="708.0" font-size="14" fill="#6D28D9" font-weight="650" text-anchor="middle">8</text>
+<text x="112" y="699" font-size="15.5" fill="#0F172A" font-weight="600">Hold admission</text>
+<text x="112" y="718" font-size="14" fill="#1F2328">Only a call stage 7 held; it reserves nothing</text>
+<path d="M536,703.0 L568,703.0" fill="none" stroke="#EA580C" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="568" cy="703.0" r="3" fill="#EA580C"/>
+<text x="580" y="699.0" font-size="14" fill="#C2410C"><tspan class="m" font-size="13.5">{&quot;status&quot;: &quot;held&quot;, &quot;hold_id&quot;: …}</tspan></text>
+<text x="580" y="718.0" font-size="14" fill="#1F2328">A person approves or denies it</text>
+<rect x="56" y="742" width="480" height="54" rx="10" fill="#F6F8FA" stroke="#C9D1D9" stroke-width="1"/>
+<circle cx="84" cy="769.0" r="14" fill="#EEF2F6" stroke="#7C3AED" stroke-width="1.5"/>
+<text x="84" y="774.0" font-size="14" fill="#6D28D9" font-weight="650" text-anchor="middle">9</text>
+<text x="112" y="765" font-size="15.5" fill="#0F172A" font-weight="600">Quota reservation, then dispatch</text>
+<text x="112" y="784" font-size="14" fill="#1F2328">The tool gets the gate's copy of the arguments</text>
+<path d="M536,769.0 L568,769.0" fill="none" stroke="#059669" stroke-width="1.5" stroke-linejoin="round"/>
+<circle cx="568" cy="769.0" r="3" fill="#059669"/>
+<text x="580" y="765.0" font-size="14" fill="#047857">The tool runs; the agent gets its result</text>
+<text x="580" y="784.0" font-size="14" fill="#1F2328">No room in the quota: <tspan class="m" font-size="13.5" fill="#B91C1C">Refused.</tspan></text>
+<text x="96" y="674" font-size="12" fill="#C2410C" font-weight="600">hold</text>
+<path d="M56,645.0 L32,645.0 L32,769.0 L55,769.0" fill="none" stroke="#059669" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#ah-green)"/>
+<rect x="23" y="683.0" width="18" height="48" rx="4" fill="#FFFFFF"/>
+<text x="36" y="707.0" font-size="12" fill="#047857" font-weight="600" text-anchor="middle" transform="rotate(-90 36 707.0)">allow</text>
+<rect x="56.0" y="830" width="277.3" height="128" rx="10" fill="#EAF3F3" stroke="#059669" stroke-width="1"/>
+<text x="74.0" y="858" font-size="15" fill="#047857" font-weight="650">Runs</text>
+<text x="74.0" y="882" font-size="14" fill="#1F2328">Stage 9 reserves the usage, then</text>
+<text x="74.0" y="900" font-size="14" fill="#1F2328">the tool runs on the gate's copy</text>
+<text x="74.0" y="918" font-size="14" fill="#1F2328">of the arguments. The agent gets</text>
+<text x="74.0" y="936" font-size="14" fill="#1F2328">the tool's result.</text>
+<rect x="349.3" y="830" width="277.3" height="128" rx="10" fill="#F5F0EE" stroke="#EA580C" stroke-width="1"/>
+<text x="367.3" y="858" font-size="15" fill="#C2410C" font-weight="650">Held, with a <tspan class="m" font-size="14.5">hold_id</tspan></text>
+<text x="367.3" y="882" font-size="14" fill="#1F2328">The agent gets a <tspan class="m" font-size="13.5">hold_id</tspan>. A</text>
+<text x="367.3" y="900" font-size="14" fill="#1F2328">person approves or denies; on</text>
+<text x="367.3" y="918" font-size="14" fill="#1F2328">approval, MCPack runs the call</text>
+<text x="367.3" y="936" font-size="14" fill="#1F2328">itself, at most once.</text>
+<rect x="642.7" y="830" width="277.3" height="128" rx="10" fill="#F5EEEF" stroke="#DC2626" stroke-width="1"/>
+<text x="660.7" y="858" font-size="15" fill="#B91C1C" font-weight="650">Refused</text>
+<text x="660.7" y="882" font-size="14" fill="#1F2328">A fixed text with a random decision</text>
+<text x="660.7" y="900" font-size="14" fill="#1F2328">ID. It never names the rule or</text>
+<text x="660.7" y="918" font-size="14" fill="#1F2328">reveals a limit. Out-of-role tools</text>
+<text x="660.7" y="936" font-size="14" fill="#1F2328">read <tspan class="m" font-size="13.5">Unknown tool: &lt;name&gt;</tspan>.</text>
+<text x="56" y="988" font-size="13" fill="#57606A">With no rulebook and no risk engine, stages 4 and 6 to 8 have nothing to check.</text>
+</svg>

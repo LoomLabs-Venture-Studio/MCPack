@@ -8,6 +8,11 @@ Proxy mode puts MCPack in front of an MCP server you start as a command: a serve
 | Wrap | `mcpack(server, config)` | An SDK 2.x `Server` or `McpServer` in your own process |
 | Proxy | `createMCPackProxy(config)` | A server MCPack starts as a command (`config.upstreams`) |
 
+![Build, wrap and proxy mode side by side. In each, the agent's MCP client connects to the MCPack gate over stdio, or over HTTP with a bearer token, and the gate sits in front of the tools. Build mode, createMCPackServer: your tool handlers, in the same Node.js process. Wrap mode, mcpack(server, config): your existing SDK 2.x server, in the same process, over an in-memory MCP transport. Proxy mode, createMCPackProxy: any MCP server, in any language, started as a child process and reached over stdin and stdout.](assets/diagrams/modes-dark.svg#only-dark)
+![Build, wrap and proxy mode side by side. In each, the agent's MCP client connects to the MCPack gate over stdio, or over HTTP with a bearer token, and the gate sits in front of the tools. Build mode, createMCPackServer: your tool handlers, in the same Node.js process. Wrap mode, mcpack(server, config): your existing SDK 2.x server, in the same process, over an in-memory MCP transport. Proxy mode, createMCPackProxy: any MCP server, in any language, started as a child process and reached over stdin and stdout.](assets/diagrams/modes-light.svg#only-light)
+
+*Build, wrap and proxy mode put the same gate between the agent's MCP client and your tools.*
+
 > **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). Proxy mode serves exactly one stdio upstream in this release. Enforce mode with a rulebook or a risk engine refuses to start outside MCPack's own tests until the durable state journal arrives in the next phase (see [With a rulebook](#with-a-rulebook)).
 
 ## Configuration
