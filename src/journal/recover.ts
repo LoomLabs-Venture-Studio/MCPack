@@ -297,14 +297,28 @@ function distinct(batches: readonly DiscardedBatch[], pick: (b: DiscardedBatch) 
 /**
  * The damaged-journal refusal, word for word as §11.1 gives it. When the
  * first batch is damaged (`afterSeq` 0), a truncation would keep nothing and
- * `mcpack journal accept-truncation` refuses `--after-seq 0` (19-10), so
- * Option 2 gives the advice `mcpack journal verify` prints instead: a new
+ * `mcpack journal accept-truncation` refuses `--after-seq 0` (19-10): the
+ * truncation's lines (what it discards, its digest) are left out, and
+ * Option 2 gives the advice `mcpack journal verify` prints instead, a new
  * history. Option 1 is the same in both.
  *
  * @since v2.0 (Phase 19)
  */
 export function damagedJournalMessage(journalPath: string, damage: JournalDamage, list: DiscardList, digest: Digest): string {
   const dir = shellWord(dirname(journalPath));
+  const opening = [
+    "MCPack: the journal is damaged and the gate won't start.",
+    `  Damage: ${list.journal}, byte offset ${damage.offset}: ${damage.description}.`,
+  ];
+  const restore = ['  Option 1, restore from a backup, then start again:', `    mcpack journal restore ${dir} --from BACKUP_DIR`];
+  if (damage.afterSeq === 0) {
+    return [
+      ...opening,
+      ...restore,
+      "  Option 2, accepting a truncation, isn't available: the first batch is damaged, so nothing valid remains to keep.",
+      '    To start a new history instead, stop every copy and move the journal directory away.',
+    ].join('\n');
+  }
   const batches = list.batches;
   let discards: string;
   if (batches.length === 0) {
@@ -324,22 +338,13 @@ export function damagedJournalMessage(journalPath: string, damage: JournalDamage
     count(distinct(batches, (b) => b.quotaChanges), 'quota change', 'quota changes'),
   ].join(', ');
   return [
-    "MCPack: the journal is damaged and the gate won't start.",
-    `  Damage: ${list.journal}, byte offset ${damage.offset}: ${damage.description}.`,
+    ...opening,
     `  Accepting a truncation ${discards}`,
     `    ${counts}. IDs: mcpack journal verify ${dir}`,
     `    Discard-list digest: ${digest}`,
-    '  Option 1, restore from a backup, then start again:',
-    `    mcpack journal restore ${dir} --from BACKUP_DIR`,
-    ...(damage.afterSeq === 0
-      ? [
-          "  Option 2, accepting a truncation, isn't available: the first batch is damaged, so nothing valid remains to keep.",
-          '    To start a new history instead, stop every copy and move the journal directory away.',
-        ]
-      : [
-          '  Option 2, accept exactly the listed truncation, then start again:',
-          `    mcpack journal accept-truncation ${dir} --after-seq ${damage.afterSeq} --discard-digest ${digest}`,
-        ]),
+    ...restore,
+    '  Option 2, accept exactly the listed truncation, then start again:',
+    `    mcpack journal accept-truncation ${dir} --after-seq ${damage.afterSeq} --discard-digest ${digest}`,
   ].join('\n');
 }
 

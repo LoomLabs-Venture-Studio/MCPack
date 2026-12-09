@@ -290,16 +290,23 @@ describe('T-C3: whole-file damage', () => {
     const { path } = journalWith(converted);
     const err = await rejection<JournalDamagedError>(recover(path, ops));
     expect(err.damage).toMatchObject({ offset: 0, kind: 'header_checksum', afterSeq: 0, batch: null });
-    expect(err.message).toContain("Damage: journal, byte offset 0: the journal's first batch has a header that fails its checksum, and no valid batch comes before it.");
-    // Nothing valid remains to keep, and the bin refuses --after-seq 0 (19-10): Option 2 is a new history instead.
-    expect(err.message).not.toContain('--after-seq 0');
-    expect(err.message).not.toContain('accept-truncation');
-    expect(err.message.split('\n').slice(-4)).toEqual([
-      '  Option 1, restore from a backup, then start again:',
-      `    mcpack journal restore ${dirname(path)} --from BACKUP_DIR`,
-      "  Option 2, accepting a truncation, isn't available: the first batch is damaged, so nothing valid remains to keep.",
-      '    To start a new history instead, stop every copy and move the journal directory away.',
-    ]);
+    // Nothing valid remains to keep, and the bin refuses --after-seq 0 (19-10): no truncation lines, and Option 2 is a
+    // new history instead. The whole message, exactly.
+    expect(err.message).toBe(
+      [
+        "MCPack: the journal is damaged and the gate won't start.",
+        "  Damage: journal, byte offset 0: the journal's first batch has a header that fails its checksum, and no valid batch comes before it.",
+        '  Option 1, restore from a backup, then start again:',
+        `    mcpack journal restore ${dirname(path)} --from BACKUP_DIR`,
+        "  Option 2, accepting a truncation, isn't available: the first batch is damaged, so nothing valid remains to keep.",
+        '    To start a new history instead, stop every copy and move the journal directory away.',
+      ].join('\n'),
+    );
+    for (const gone of ['--after-seq 0', 'accept-truncation', 'Accepting a truncation', 'Discard-list digest', 'IDs: mcpack journal verify']) {
+      expect(err.message).not.toContain(gone);
+    }
+    // The error still carries the discard list and its digest, for mcpack journal verify.
+    expect(err.discardDigest).toMatch(/^sha384:[0-9a-f]{96}$/);
     expect(readFileSync(path)).toEqual(Buffer.from(converted));
   });
 
@@ -348,12 +355,15 @@ describe('T-C3: whole-file damage', () => {
     expect(first.damage).toMatchObject({ offset: 0, kind: 'short' });
     expect(first.damage.description).toBe("the journal's first batch is cut short (no complete header), and no valid batch comes before it");
     expect(first.message).not.toContain('--after-seq 0');
+    expect(first.message).not.toContain('Accepting a truncation');
+    expect(first.message).not.toContain('Discard-list digest');
     expect(first.message).toContain('nothing valid remains to keep.\n    To start a new history instead, stop every copy and move the journal directory away.');
-    expect(first.message).toContain('Option 1, restore from a backup, then start again:');
+    expect(first.message).toContain("no valid batch comes before it.\n  Option 1, restore from a backup, then start again:");
     // Damage after a valid batch keeps Option 2's command.
     expect(e1.message).toContain(`  Option 2, accept exactly the listed truncation, then start again:\n    mcpack journal accept-truncation `);
     expect(e1.message).toContain(` --after-seq ${last.lastSeq} --discard-digest sha384:`);
     expect(e1.message).not.toContain('new history');
+    expect(e1.message).toContain('    Discard-list digest: sha384:');
   });
 
   it('valid batches are found after the damage at any offset, a marker straddling two scan chunks included', async () => {
