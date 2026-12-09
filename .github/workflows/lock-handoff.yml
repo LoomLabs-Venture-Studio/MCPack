@@ -39,22 +39,23 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: lock-handoff-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   tm9:
     name: T-M9 (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 330
+    # One session per platform and branch at a time; a second waits rather than cancelling the first.
+    concurrency:
+      group: lock-handoff-${{ github.ref }}-${{ matrix.label }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            label: linux-ci
-          - os: macos-14
+          # TEMPORARY (19-01): macOS only on this push. The linux-ci session already runs from d100f21;
+          # the commit that removes the push trigger restores ubuntu-24.04 / linux-ci here.
+          # macos-15: GitHub no longer offers macos-14 ("configuration not supported", 2026-12-09).
+          - os: macos-15
             label: macos
     steps:
       - uses: actions/checkout@v4
