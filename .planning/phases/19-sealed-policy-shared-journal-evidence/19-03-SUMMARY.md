@@ -12,7 +12,8 @@ ADR-001 §4.3 (locks, RT-17, network filesystems) and §4.4 (all bytes, failed s
 Commits on `feature/19-03-journal-io` (from `feat/19-sealed-journal` at 891b460, which hadn't moved at the end):
 - `d395495` feat(19-03): FileOps with the failed state, directory rules and filesystem checks (Task 1)
 - `913249e` feat(19-03): fsync probe, CRC-32 batch checksum and the node:sqlite lock module (Task 2)
-- this summary
+- `076fc88` docs(19-03): summary of the journal I/O layer
+- after the CTO's review: `829d930` feat(19-03): refuse ramfs like tmpfs; then this summary's update with the CTO's decisions
 
 ## The `zlib.crc32` finding
 
@@ -40,11 +41,11 @@ Commits on `feature/19-03-journal-io` (from `feat/19-sealed-journal` at 891b460,
 - **`src/journal/fs-check.ts`** (D-19-13)
   - `checkJournalFilesystem(dir, { fileOps, allowTmpfsForTests?, platform?, warn? })` reads `statfs` `f_type` on Linux, compared as unsigned 32-bit (a sign-extended CIFS or SMB2 type is still caught):
     - refuses NFS, SMB, CIFS, SMB2, 9p, FUSE, Ceph and AFS with the §11.1 text;
-    - refuses tmpfs unless the test flag is set;
+    - refuses tmpfs and ramfs unless the test flag is set, with the §11.1 tmpfs text in the same shape (`… is on ramfs, which is lost at reboot. …`; ramfs added at the CTO's review);
     - logs the §11.2 overlayfs warning once per call and returns it.
   - A directory that doesn't exist yet is checked on its nearest existing parent.
   - Off Linux nothing is checked (`checked: false`).
-  - **Magic numbers checked against `linux/magic.h`:** NFS `0x6969`, SMB `0x517B`, CIFS `0xFF534D42`, SMB2 `0xFE534D42`, 9p `0x01021997`, FUSE `0x65735546`, Ceph `0x00C36400`, AFS `0x5346414F` **and kAFS `0x6B414653`** (the header has both; RESEARCH §10.3 listed one), tmpfs `0x01021994`, overlayfs `0x794C7630`. On this machine `/mnt/c` reports 9p and the WSL2 disk ext4.
+  - **Magic numbers checked against `linux/magic.h`:** NFS `0x6969`, SMB `0x517B`, CIFS `0xFF534D42`, SMB2 `0xFE534D42`, 9p `0x01021997`, FUSE `0x65735546`, Ceph `0x00C36400`, AFS `0x5346414F` **and kAFS `0x6B414653`** (the header has both; RESEARCH §10.3 listed one), tmpfs `0x01021994`, ramfs `0x858458F6`, overlayfs `0x794C7630`. On this machine `/mnt/c` reports 9p and the WSL2 disk ext4.
 - **`src/journal/fsync-probe.ts`** (R-29, ADR-002 §3, D-19-12)
   - `probeFsync(dir, { fileOps, mode?, ceilingMs?, now?, warn? })` uses `fsync-probe.tmp` in the journal directory, truncating a stale one.
   - Each sample appends a fresh 4 KiB random block and times the `fsync` alone. It stops at 64 samples or 500 ms, whichever comes first, after at least one sample, then deletes the file.
@@ -78,11 +79,11 @@ Commits on `feature/19-03-journal-io` (from `feat/19-sealed-journal` at 891b460,
 
 ## Tests
 
-- **`test/journal-io.test.ts`** (48 tests):
+- **`test/journal-io.test.ts`** (49 tests):
   - IO-1 (2): one short write, then several at a later position;
   - IO-2 (5): a zero-byte write, `ENOSPC`, `EFBIG`, `EIO`, and a short write then `ENOSPC`. Every FileOps call rejects afterwards, no call reaches the disk, nothing is acknowledged;
   - IO-3 (3): an `fsync` error, then no second `fsync`; a call in flight rejects on resume; directory `fsync`, failed directory open and `ftruncate` errors; a close error doesn't mask the `fsync` error;
-  - IO-4 (17): the exact 9p text; each refused type, including both AFS magics and sign-extended CIFS and SMB2; the magic table; tmpfs only with the flag; overlayfs warns once; ext4 and macOS; nearest existing parent; `statfs` errors pass through;
+  - IO-4 (18): the exact 9p text; each refused type, including both AFS magics and sign-extended CIFS and SMB2; the magic table; tmpfs only with the flag; ramfs refused like tmpfs, with its text, and passing only with the flag; overlayfs warns once; ext4 and macOS; nearest existing parent; `statfs` errors pass through;
   - IO-5 (11): parents and subdirectories created 0700 with the exact `fsync` sequence; a restrictive umask; the `EEXIST` race; 0755, another owner (stubbed uid), both; a subdirectory's mode; a symbolic link (with and without trailing slash) and a file; relative and empty paths; native Windows; durable create, rename and link;
   - IO-6 (7): the 64-sample cap with exact p50, p99, max and budget; the 500 ms cap with an injected clock; the §11.2 example (31.2 ms, 64 samples, 63.4 ms) word for word; one slow sample; a higher ceiling; `console.warn` by default; `'off'`; a real probe; an `fsync` error and a cleanup error;
   - IO-7 (2): the check value and continuation; bit 0 and bit 7 flipped in each of 300 bytes, and a torn byte, all detected;
@@ -100,7 +101,8 @@ Commits on `feature/19-03-journal-io` (from `feat/19-sealed-journal` at 891b460,
 |---|---|---|---|---|
 | Before (891b460) | 67 | 3,080 | 99.83% | — |
 | Task 1 verify | 68 | 3,119 | 99.82% | 5 files, 416 tests, 100% (unchanged) |
-| Task 2 verify (final) | 69 | 3,143 | 99.84% (8,182 / 8,195) | 5 files, 416 tests, 100% (unchanged) |
+| Task 2 verify | 69 | 3,143 | 99.84% (8,182 / 8,195) | 5 files, 416 tests, 100% (unchanged) |
+| Both verifies after the review (`829d930`, final) | 69 | 3,144 | 99.84% (8,185 / 8,198) | 5 files, 416 tests, 100% (unchanged) |
 
 `src/journal/` is at 100% statements, functions and lines. Typecheck, test typecheck and build pass. The plan's lock-directory grep finds nothing. `npm run check:invisible` passes, and so does the privacy check.
 
@@ -113,22 +115,31 @@ Commits on `feature/19-03-journal-io` (from `feat/19-sealed-journal` at 891b460,
    - closing would reopen the file per attempt, against RT-17 rule 1's one connection per file;
    - the experiment and LK-1 and LK-2 show a failed `BEGIN EXCLUSIVE`, or a busy shared read, keeps no lock in SQLite's default locking mode. The spike's `locking_mode = EXCLUSIVE`, which does keep locks, isn't used;
    - the ADR wording needs a change-log entry (item 34 below).
-5. **New message texts for cases §11.1 doesn't list.** All start `MCPack:`; please confirm, or take them to the board if they count as [DOCUMENTED] additions:
+5. **New message texts for cases §11.1 doesn't list.** All start `MCPack:`. **Accepted by the CTO as [DOCUMENTED] additions** (below):
    - symbolic link: `MCPack: the journal directory must be a directory, not a symbolic link, but "<path>" is one.`
    - not a directory: `MCPack: the journal directory "<path>" exists but isn't a directory.`
    - the ownership row, for another owner or a subdirectory: `… but it belongs to user <uid> (not <uid>)`, `… and has mode 0750`, `MCPack: the journal directory's quarantine/ must belong …`. The §11.1 text for the mode case is unchanged.
    - the self-check's child gave no answer: `MCPack: the journal lock self-check failed: its child process gave no answer (<reason>), so the journal's locks can't be trusted.`
+   - ramfs: `MCPack: the journal directory is on ramfs, which is lost at reboot. Use a local disk.` (the tmpfs text's shape).
    - unusable lock file: `MCPack: the journal lock file <name>.lock can't be used: <reason>.` (WAL mode, not a database, can't open).
    - second opener: `MCPack: the journal's lock files are already open in this process; a second opener would silently drop their locks (red team RT-17).`
    - the failed state, `JournalFailedError`: `MCPack: the journal failed (<op>: <code>); nothing more is written or acknowledged until a restart.` Internal; the operator's D9 log is §11.2's.
    - Programming errors are `MCPack: internal: …`.
-6. **No info log line for the probe's numbers.** D-19-12 says the probe "logs p50, p99, max and n", but §11 has no text for that line. The probe returns them for `metrics().journal.fsyncProbe` and logs only the §11.2 warning. A startup info line would be a new [DOCUMENTED] text (carry for 19-07).
-7. **Missing parents are created with mode 0700** too: §1 speaks only of `journal.dir`. With mode 0700 the parents only ever give less access, never more.
-8. **ramfs isn't refused.** `RAMFS_MAGIC 0x858458f6` is lost at reboot like tmpfs, but §1 and D-19-13 name tmpfs only. Adding it would be a one-line change, under the tmpfs text; the CTO decides.
+6. **No info log line for the probe's numbers.** D-19-12 says the probe "logs p50, p99, max and n", but §11 has no text for that line. The probe returns them for `metrics().journal.fsyncProbe` and logs only the §11.2 warning. **Decided by the CTO: no info log** (below).
+7. **Missing parents are created with mode 0700** too: §1 speaks only of `journal.dir`. With mode 0700 the parents only ever give less access, never more. **Accepted by the CTO** (below).
+8. **ramfs.** `RAMFS_MAGIC 0x858458f6` is lost at reboot like tmpfs, but §1 and D-19-13 name tmpfs only. **Decided by the CTO: refused like tmpfs** (`829d930`, below).
 9. **Limits to know:**
-   - The self-check child runs `process.execPath -e`. Under a host whose `execPath` isn't Node (Electron without `ELECTRON_RUN_AS_NODE`), it fails closed with the "no answer" text.
+   - The self-check child runs `process.execPath -e`. Under a host whose `execPath` isn't Node (Electron without `ELECTRON_RUN_AS_NODE`), it fails closed with the "no answer" text. **Carried to 19-07 by the CTO** with a suggested fix (below).
    - The one-opener registry is per module instance, so it doesn't span worker threads. SQLite's own in-process lock tracking still applies there; MCPack doesn't open journals from workers.
    - The overlayfs warning is once per check call, not deduplicated across the process.
+
+## The CTO's decisions (19-03 review, 2026-12-09)
+
+1. **ramfs is refused like tmpfs** in enforce mode (outside tests): it is also lost at reboot. Same message shape as tmpfs, naming ramfs; the test-only flag accepts both. Done in `829d930`, with one IO-4 case.
+2. **The new error texts for cases §11.1 doesn't list** (deviation 5, the ramfs text included) are accepted as **[DOCUMENTED]** additions.
+3. **No info log for the fsync probe.** Its numbers go to `metrics()` only; the §11.2 warning above the ceiling stays. This settles D-19-12's "logs p50, p99, max and n" for 2.0.
+4. **Missing parent directories created with mode 0700 are fine.**
+5. **Electron hosts** (carried to 19-07, or later): the lock self-check fails closed there, because `process.execPath -e` doesn't run Node in an Electron process, and Claude Desktop extensions run in an Electron utility process. Suggested fix: when `process.versions.electron` is set, spawn the child with `ELECTRON_RUN_AS_NODE=1` in its environment.
 
 ## ADR change-log items (D-19-37)
 
@@ -147,6 +158,7 @@ Numbering continues from `19-CONTEXT.md` (items 20–32). No ADR was edited.
   - the self-check child is `node -e` with a 10 s timeout.
 - **35. ADR-001 §4.3 "Network filesystems"** (D-19-13):
   - the refused `f_type` list includes both AFS magics;
+  - ramfs is refused with tmpfs, outside tests (CTO decision);
   - a missing directory is judged by its nearest existing parent;
   - tmpfs is refused outside tests and overlayfs warns;
   - macOS isn't detected (documented).
@@ -178,12 +190,12 @@ Numbering continues from `19-CONTEXT.md` (items 20–32). No ADR was edited.
   - on `JournalFailedError`, keep the write lock: don't call `release('write')` (ADR-001 §4.4, QA M3);
   - `tryExclusive` throws, rather than returning `false`, if this process already holds the lock, so a flush must release before the next try.
 - Create the journal file and quarantine files with `createFileDurably`, and rename or link with `renameDurably` or `linkDurably`, so the directory is `fsync`ed.
-- **Decide with the CTO:**
-  - whether the probe shares the store's `FileOps`. Recommended yes: an `fsync` error during the probe then fails the journal before serving;
-  - whether to add the info log line of D-19-12 (deviation 6).
+- **Probe:** no info log line (CTO decision 3); its numbers go to `metrics()` only. Still to decide with the CTO: whether the probe shares the store's `FileOps`. Recommended yes: an `fsync` error during the probe then fails the journal before serving.
+- **Electron hosts (CTO decision 5):** make the lock self-check work in an Electron process, such as a Claude Desktop extension's utility process. When `process.versions.electron` is set, `probeExclusiveInChild` should spawn `process.execPath` with `ELECTRON_RUN_AS_NODE=1` in the child's environment. Today the self-check fails closed there with the "no answer" text. Test it with a stubbed `process.versions.electron` and spawn environment.
 
 **For 19-08, 19-10, 19-12 and 19-15:**
 - **19-08:** `LockProvider` is the injection seam; the wait strategy wraps the try-locks. Don't close connections between attempts (item 34). `probeExclusiveInChild` serves as another process in multi-process tests.
 - **19-10:** the bin opens the locks with `openJournalLocks` and calls `tryExclusive('presence')` (exit 1 when `false`).
 - **19-12:** the duty names are `LockName`'s `duty-*` values.
 - **19-15:** compaction renames and links through `renameDurably` and `linkDurably`.
+- **19-18 (docs, board-visible item 10):** the refused filesystems are network filesystems, tmpfs **and ramfs**.
