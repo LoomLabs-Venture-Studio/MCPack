@@ -3,7 +3,7 @@
  * (`18-RULEBOOK-DRAFT.md`, signed off 2026-12-07; D-18-23 to D-18-36).
  *
  * {@link normaliseRulebook} refuses at startup, with `MCPack: config.rulebook…`
- * naming the path, everything the draft's validation rules 1 to 8 and 10
+ * (or `manifest.rulebook…`) naming the path, everything the draft's validation rules 1 to 8 and 10
  * forbid (rule 9, reserved argument names in tool schemas, is plan 18-07's),
  * warns about rule 11, and returns a frozen copy with the defaults filled,
  * bare argument names turned into pointers and `canonicalise` lists in the
@@ -43,6 +43,11 @@ export interface RulebookContext {
   readonly keys: boolean;
   /** Where warnings go; default `console.warn`. */
   readonly warn?: (message: string) => void;
+  /**
+   * The rulebook's path in refusals: default `config.rulebook`; a manifest's
+   * rulebook is `manifest.rulebook` (19-06).
+   */
+  readonly path?: string;
 }
 
 /** Most conditions in one `denyIf` or `hold.when` list. */
@@ -255,6 +260,8 @@ function hasUnboundedString(node: unknown, depth = 0): boolean {
 interface Ctx {
   readonly roles: RoleConfig | undefined;
   readonly warn: (message: string) => void;
+  /** The rulebook's own path: `config.rulebook`, or `manifest.rulebook` (19-06). */
+  readonly path: string;
 }
 
 /** A role reference: a defined role (rule 2); a tenant-qualified name is cross-tenant (rule 7, AP-15). */
@@ -609,7 +616,7 @@ function readPlanCaps(
   const capTools: Record<string, { calls: number; measure?: number }> = Object.create(null);
   for (const [tool, value] of readRecord(c.tools, `${path}.tools`, 'a tool name')) {
     const tpath = key(`${path}.tools`, tool);
-    if (!Object.hasOwn(tools, tool)) fail(tpath, `names ${q(tool)}, which has no entry in config.rulebook.tools.`);
+    if (!Object.hasOwn(tools, tool)) fail(tpath, `names ${q(tool)}, which has no entry in ${ctx.path}.tools.`);
     const rule = tools[tool]!;
     if (!rule.needsPlan) fail(tpath, `names ${q(tool)}, which has needsPlan: false, so no plan ever names it.`);
     if (role !== '*' && rule.forbiddenFor.includes(role)) {
@@ -664,7 +671,7 @@ function readRollingCaps(
       const tpath = `${cpath}.tools[${j}]`;
       readString(tool, tpath);
       if (!Object.hasOwn(tools, tool as string)) {
-        fail(tpath, `names ${q(tool as string)}, which has no entry in config.rulebook.tools.`);
+        fail(tpath, `names ${q(tool as string)}, which has no entry in ${ctx.path}.tools.`);
       }
       if (capTools.indexOf(tool) !== j) fail(tpath, `repeats ${q(tool as string)}.`);
       const count = (perTool.get(tool as string) ?? 0) + 1;
@@ -723,8 +730,8 @@ function readAdmission(raw: unknown, path: string, ctx: Ctx): NormalisedRulebook
  * @since v2.0 (Phase 18)
  */
 export function normaliseRulebook(raw: unknown, context: RulebookContext): NormalisedRulebook {
-  const ctx: Ctx = { roles: context.roles, warn: context.warn ?? ((message) => console.warn(message)) };
-  const path = 'config.rulebook';
+  const path = context.path ?? 'config.rulebook';
+  const ctx: Ctx = { roles: context.roles, warn: context.warn ?? ((message) => console.warn(message)), path };
   const top = readObject(raw, path, ['version', 'tools', 'planCaps', 'planApproverRole', 'rollingCaps', 'admission']);
   if (top.version !== 1) fail(`${path}.version`, `must be 1, but it is ${describeValue(top.version)}.`);
 
@@ -777,13 +784,15 @@ export function normaliseRulebook(raw: unknown, context: RulebookContext): Norma
 }
 
 /**
- * The policy hash: sha384 over the canonical JSON of the normalised rulebook,
- * as `sha384:<base64url>`. Stable under key order; any value change changes it.
+ * The policy hash (19-FORMAT-DRAFT §7; ADR-004 decision 9): `sha384:` and the
+ * lowercase hex of SHA-384 over the canonical JSON of the normalised
+ * rulebook. Stable under key order; any value change changes it. A deployment
+ * with a risk engine and no rulebook hashes `null`.
  *
- * @since v2.0 (Phase 18)
+ * @since v2.0 (Phase 18); lowercase hex and `null` since Phase 19 (D-19-05), base64url before
  */
-export function policyHash(rulebook: NormalisedRulebook): Digest {
-  return `sha384:${createHash('sha384').update(canonicalise(rulebook), 'utf8').digest('base64url')}`;
+export function policyHash(rulebook: NormalisedRulebook | null): Digest {
+  return `sha384:${createHash('sha384').update(canonicalise(rulebook), 'utf8').digest('hex')}`;
 }
 
 /**

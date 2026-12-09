@@ -34,6 +34,8 @@ export type {
   // Phase 18 — proxy mode (18-18; D-18-09, D-18-30)
   MCPackProxyConfig,
   UpstreamConfig,
+  // Phase 19 — the sealed manifest (19-06; 19-FORMAT-DRAFT §5, §6.1)
+  ManifestConfig,
 } from './types.js';
 
 // Phase 18 — deployment keys (18-03, D-18-03)

@@ -38,6 +38,7 @@ import { createStaticPrincipal } from '../src/identity/static.js';
 import { holdKeyOf } from '../src/plans/plan-store.js';
 import type { IdentityConfig, StaticPrincipalConfig } from '../src/identity/config.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
@@ -159,8 +160,25 @@ interface DeploymentInput {
   readonly extra?: Partial<MCPackConfig>;
   /** Start the approver listener with these options (default: a socket in a fresh directory); false: none. */
   readonly listener?: ApproverListenerOptions | false;
-  /** Wrap the store (a test store, so the guard takes it). */
+  /**
+   * Wrap the store in one that claims to be durable, so the guard takes it. It is then no test store, so the
+   * rulebook is sealed in a manifest (19-06, board Q3 (b)).
+   */
   readonly failing?: boolean;
+}
+
+/** The rulebook sealed in a manifest file with these tools pinned, as enforce mode needs outside the test store (19-06). */
+async function sealedManifest(tools: readonly BuildToolDefinition[]): Promise<NonNullable<MCPackConfig['manifest']>> {
+  const file = join(await tempDir(), 'manifest.json');
+  const manifest = {
+    mcpackManifest: 1,
+    deployment: { id: 'approver-api-test', generation: 1 },
+    hooks: { roleMapping: 'test' },
+    rulebook: RULEBOOK,
+    tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
+  };
+  await fsp.writeFile(file, JSON.stringify(manifest));
+  return { file, hash: loadManifest(file).hash };
 }
 
 type Json = Record<string, unknown>;
@@ -188,7 +206,7 @@ async function deployment(input: DeploymentInput = {}) {
   const store = input.failing === true ? failingStore(memory) : memory;
   const config: MCPackConfig = {
     roles: ROLES,
-    rulebook: RULEBOOK,
+    ...(input.failing === true ? { manifest: await sealedManifest(tools) } : { rulebook: RULEBOOK }),
     keys: configKeys(),
     identity: input.identity ?? {
       issuers: [{ issuer: issuer.issuer, namespace: 'a', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
