@@ -14,7 +14,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Digest } from '../src/crypto/digest.js';
 import { verifyJournal } from '../src/evidence/verify.js';
 import { prepareRecord, type EvidenceBody, type UnchainedRecord } from '../src/journal/chain.js';
@@ -290,8 +290,23 @@ describe('T-C3: whole-file damage', () => {
     const { path } = journalWith(converted);
     const err = await rejection<JournalDamagedError>(recover(path, ops));
     expect(err.damage).toMatchObject({ offset: 0, kind: 'header_checksum', afterSeq: 0, batch: null });
-    expect(err.message).toContain("Damage: journal, byte offset 0: the journal's first batch has a header that fails its checksum, and no valid batch comes before it.");
-    expect(err.message).toContain('--after-seq 0 --discard-digest');
+    // Nothing valid remains to keep, and the bin refuses --after-seq 0 (19-10): no truncation lines, and Option 2 is a
+    // new history instead. The whole message, exactly.
+    expect(err.message).toBe(
+      [
+        "MCPack: the journal is damaged and the gate won't start.",
+        "  Damage: journal, byte offset 0: the journal's first batch has a header that fails its checksum, and no valid batch comes before it.",
+        '  Option 1, restore from a backup, then start again:',
+        `    mcpack journal restore ${dirname(path)} --from BACKUP_DIR`,
+        "  Option 2, accepting a truncation, isn't available: the first batch is damaged, so nothing valid remains to keep.",
+        '    To start a new history instead, stop every copy and move the journal directory away.',
+      ].join('\n'),
+    );
+    for (const gone of ['--after-seq 0', 'accept-truncation', 'Accepting a truncation', 'Discard-list digest', 'IDs: mcpack journal verify']) {
+      expect(err.message).not.toContain(gone);
+    }
+    // The error still carries the discard list and its digest, for mcpack journal verify.
+    expect(err.discardDigest).toMatch(/^sha384:[0-9a-f]{96}$/);
     expect(readFileSync(path)).toEqual(Buffer.from(converted));
   });
 
@@ -339,6 +354,16 @@ describe('T-C3: whole-file damage', () => {
     const first = await rejection<JournalDamagedError>(recover(journalWith(cut(full, 30)).path, ops));
     expect(first.damage).toMatchObject({ offset: 0, kind: 'short' });
     expect(first.damage.description).toBe("the journal's first batch is cut short (no complete header), and no valid batch comes before it");
+    expect(first.message).not.toContain('--after-seq 0');
+    expect(first.message).not.toContain('Accepting a truncation');
+    expect(first.message).not.toContain('Discard-list digest');
+    expect(first.message).toContain('nothing valid remains to keep.\n    To start a new history instead, stop every copy and move the journal directory away.');
+    expect(first.message).toContain("no valid batch comes before it.\n  Option 1, restore from a backup, then start again:");
+    // Damage after a valid batch keeps Option 2's command.
+    expect(e1.message).toContain(`  Option 2, accept exactly the listed truncation, then start again:\n    mcpack journal accept-truncation `);
+    expect(e1.message).toContain(` --after-seq ${last.lastSeq} --discard-digest sha384:`);
+    expect(e1.message).not.toContain('new history');
+    expect(e1.message).toContain('    Discard-list digest: sha384:');
   });
 
   it('valid batches are found after the damage at any offset, a marker straddling two scan chunks included', async () => {
@@ -635,5 +660,45 @@ describe('repair faults: the copy is durable before anything is cut', () => {
     expect(fault.calls.close).toBe(1);
     const failing = faultFs(nodeRawFs).fail('close', 'EBADF');
     expect((await rejection<NodeJS.ErrnoException>(recover(path, createFileOps(failing.raw)))).code).toBe('EBADF');
+  });
+});
+
+// ── Evidence shape at startup, and writer 0 ──────────────────────────────────
+
+describe('evidence shape at startup: a record missing a §3.1 field is damage', () => {
+  it('an evidence record without policyHash, ts or decisionId refuses startup and fails verify; the file is untouched', async () => {
+    for (const [field, reason] of [
+      ['policyHash', 'its evidence record has no policyHash'],
+      ['ts', 'its evidence record has no ts'],
+      ['decisionId', 'its evidence record has no decisionId'],
+      ['principalKey', 'its caller record has no principalKey'],
+    ] as const) {
+      const b = smallJournal(2);
+      const body = (callRecord(SETTING, 'dec_bad') as { readonly record: Record<string, unknown> }).record;
+      // Valid links and hash, valid checksums: written whole, so damage, never a torn tail, even as the last batch.
+      const bad = b.forge({ ...body, [field]: undefined });
+      const bytes = b.bytes();
+      const { dir, path } = journalWith(bytes);
+      const err = await rejection<JournalDamagedError>(recover(path, ops, { now }));
+      expect(err).toBeInstanceOf(JournalDamagedError);
+      expect(err.damage).toMatchObject({ offset: bad.offset, kind: 'shape', afterSeq: bad.firstSeq - 1, batch: { firstSeq: bad.firstSeq, lastSeq: bad.firstSeq, writer: 1 } });
+      expect(err.damage.description).toBe(`batch seq ${bad.firstSeq} from writer 1 has an invalid record at seq ${bad.firstSeq} (${reason})`);
+      expect(err.message).toContain(`--after-seq ${bad.firstSeq - 1} --discard-digest`);
+      expect(readFileSync(path)).toEqual(Buffer.from(bytes));
+      expect(quarantined(dir)).toEqual([]);
+      expect(await verifyJournal(path)).toMatchObject({ damage: err.damage, message: err.message, tornTail: null, headSeq: bad.firstSeq - 1 });
+    }
+  });
+});
+
+describe('writer 0 at startup: offline operator tools write no writer record', () => {
+  it("a batch from writer 0 with no writer record recovers clean and verifies; maxWriter stays the copies' highest", async () => {
+    const b = smallJournal(2, { writer: 3 }); // writer 3, with its writer record
+    const gap = { v: 0, ts: T0, phase: 'gap', decisionId: 'gap_accepted', policyHash: POLICY_HASH, cause: 'accepted_truncation', discarded: { fromSeq: 11, throughSeq: 14 } };
+    const offline = b.add([{ kind: 'evidence', record: gap as EvidenceBody }], { writer: 0 });
+    expect(offline.writer).toBe(0);
+    const { path } = journalWith(b.bytes());
+    expect(await recover(path, ops, { now })).toMatchObject({ status: 'clean', maxWriter: 3, headSeq: offline.lastSeq, gap: null });
+    expect(await verifyJournal(path)).toMatchObject({ damage: null, tornTail: null, headSeq: offline.lastSeq });
   });
 });
