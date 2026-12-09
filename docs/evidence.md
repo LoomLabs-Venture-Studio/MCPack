@@ -94,7 +94,7 @@ MCPack stops writing records that **start** something: a call allowed to run (`a
 
 - A call that would run or be held gets the generic refusal, `Refused. (decision dec_…)`, and doesn't run. Its own `denied` record is written, naming the cause in `rulesFired`: `evidence.buffer_full`, `journal.disk_low` or `journal.failed`. The caller sees nothing about storage.
 - Calls refused for other reasons are refused and recorded as before.
-- The approver API answers decisions and dead-letter actions with `503 {"error":"journal_unavailable"}`, before it reads or writes anything; the hold stays pending, and the decision can be made again later. In process, `handle.approvals` answers `{ ok: false, reason: 'journal_unavailable' }`. Reading holds still works.
+- The approver API answers decisions and dead-letter actions with `503 {"error":"journal_unavailable"}`, before it reads or writes anything; the hold stays pending, and the decision can be made again later. In process, `handle.approvals` answers `{ ok: false, reason: 'journal_unavailable' }`, and so does the approver client (`createApproverClient`) for that 503. An approval connector (`runApprovalConnector`) treats it as retryable, as it does `clock_unavailable`: the webhook delivery fails, and the sender's retry presents the hold again. Reading holds still works.
 - The server logs one line per minute per cause, on stderr:
 
   ```
