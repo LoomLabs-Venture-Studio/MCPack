@@ -197,6 +197,10 @@ Each needs the board's explicit OK before release (`18-CONTEXT.md`).
 - **Stale two-tool wording: fixed in review round 1.** `docs/analytics.md` and `docs/semantic-search.md` now say `tools/list` returns `search_tools`, `declare_intent` and `call_tool`.
 - **ROADMAP and Phase 17 requirements: updated in review round 1.** The ROADMAP ticks plans 18-01 to 18-20 and 18-22 (18-21 stays open until Task 2), its Progress row reads "21/22, Complete; awaiting board merge of PR #3", and the Phase 18 line is marked complete pending board merge; the success criteria are a numbered list with no boxes. `REQUIREMENTS.md` ticks the Phase 17 items `17-PHASE-GATE.md` records as met (REQ-v2-runtime-floor, REQ-v2-v1-compat, REQ-v2-latency-remeasure, R-1, R-8, R-11, R-21, R-36, FU-01, FU-02, FU-03, FU-05, FU-18, FU-19) and lists the 14 product requirements it doesn't name, and FU-04 (waived), as unticked. `18-21-SUMMARY.md` is the plan's output after Task 2.
 
+## MCP tasks revisit triggers (checked at this close, CTO, 2026-12-09)
+
+`.planning/MCP-TASKS-FOR-HOLDS.md` asks the CTO to check its triggers at each phase close. None fired: Claude Code 2.1.337 and Claude Desktop advertised no tasks extension in the 18-20 run (their capabilities were roots, elicitation and extensions with elicitation only), `@modelcontextprotocol/*` 2.4.0 has no tasks runtime, Phase 20 has not started, and there are no user reports. No action.
+
 ## CI run
 
 (For the CTO, Task 2: the private-content check result and date, the push, PR #3, the run ID and each job's result: core on Node 22.13.0 and 22, `ph2-timing`, `latency`, SDK 2.x floor and latest, SDK 1.x clients floor and latest, `mcpack-oidc`, `mcpack-embeddings`.)
