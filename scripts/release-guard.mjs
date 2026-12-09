@@ -4,11 +4,12 @@
  * enforce.
  *
  * Phase 18 ships the gate pipeline on an in-memory state store only. Enforce
- * mode with a rulebook refuses that store outside MCPack's own tests until
- * Phase 19's durable journal exists (D-18-07, D-18-36), so no release cut
- * from `main` between Phase 18 and Phase 19 can enforce. `package.json`
- * records this as `"mcpack": { "enforceReady": false }`; Phase 19 sets it to
- * `true` with the durable journal.
+ * mode with a rulebook or a risk engine refuses that store outside MCPack's
+ * own tests until Phase 19's durable journal exists (D-18-07, D-18-36,
+ * D-18-52), so no release cut from `main` between Phase 18 and Phase 19
+ * can enforce. `package.json` records this as
+ * `"mcpack": { "enforceReady": false }`; Phase 19 sets it to `true` with the
+ * durable journal.
  *
  * Runs first in `prepublishOnly`. Reads `package.json` in the working
  * directory (npm runs lifecycle scripts from the package root) and passes only
@@ -51,7 +52,7 @@ if (ready === true) {
 if (ready === false) {
   refuse(
     'package.json has "mcpack": { "enforceReady": false }, so publishing is refused. ' +
-      'No build before Phase 19 can enforce: enforce mode with a rulebook needs the durable state journal, ' +
+      'No build before Phase 19 can enforce: enforce mode with a rulebook or a risk engine needs the durable state journal, ' +
       'which Phase 19 adds (D-18-07). Phase 19 sets enforceReady to true.',
   );
 }

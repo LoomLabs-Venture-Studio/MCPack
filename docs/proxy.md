@@ -8,7 +8,7 @@ Proxy mode puts MCPack in front of an MCP server you start as a command: a serve
 | Wrap | `mcpack(server, config)` | An SDK 2.x `Server` or `McpServer` in your own process |
 | Proxy | `createMCPackProxy(config)` | A server MCPack starts as a command (`config.upstreams`) |
 
-> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). Proxy mode serves exactly one stdio upstream in this release. Enforce mode with a rulebook refuses to start outside MCPack's own tests until the durable state journal arrives in the next phase (see [With a rulebook](#with-a-rulebook)).
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). Proxy mode serves exactly one stdio upstream in this release. Enforce mode with a rulebook or a risk engine refuses to start outside MCPack's own tests until the durable state journal arrives in the next phase (see [With a rulebook](#with-a-rulebook)).
 
 ## Configuration
 
@@ -70,13 +70,13 @@ If the upstream exits after startup, MCPack doesn't restart it, and every call t
 
 ## With a rulebook
 
-Proxy mode applies the same store guard as build and wrap mode. Plans, holds and approvals keep their state in a store; until the durable state journal arrives in the next phase, the only store is in memory, and a deployment with a `rulebook` refuses to start outside MCPack's own tests:
+Proxy mode applies the same store guard as build and wrap mode. Plans, holds and approvals keep their state in a store; until the durable state journal arrives in the next phase, the only store is in memory, and a deployment with a `rulebook` or a `riskEngine` refuses to start outside MCPack's own tests:
 
 ```
 MCPack: the in-memory state store is for tests only; enforce mode needs the durable journal (Phase 19).
 ```
 
-Without a rulebook, proxy mode serves roles, identity, `search_tools` and `call_tool` exactly as build and wrap mode do.
+Without either, proxy mode serves roles, identity, `search_tools` and `call_tool` exactly as build and wrap mode do.
 
 ## Windows
 

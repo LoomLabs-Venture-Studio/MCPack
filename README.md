@@ -22,7 +22,7 @@ This page describes MCPack 2.0, which is in progress and not yet published; `npm
 
 Roles decide which tools an agent may call. MCPack 2.0 also decides each call: whether it fits what the agent said it would do, whether it is too big to run without a person, and who that person is. Then, if approved, it runs the call itself, exactly once.
 
-> **Status: in progress, not on npm.** `npm install @llvs/mcpack` still installs 1.1.1. **Enforce mode needs the next phase (Phase 19):** plans, holds and approvals keep their state in a store, and until Phase 19's durable state journal the only store is in memory, so a deployment with a `rulebook` refuses to start outside MCPack's own tests. A release guard keeps 2.0 off npm until then. Without a rulebook, 2.0 already works as a role gate: verified callers, roles, `search_tools` and `call_tool`, in build, wrap and proxy mode.
+> **Status: in progress, not on npm.** `npm install @llvs/mcpack` still installs 1.1.1. **Enforce mode needs the next phase (Phase 19):** plans, holds and approvals keep their state in a store, and until Phase 19's durable state journal the only store is in memory, so a deployment with a `rulebook` or a risk engine refuses to start outside MCPack's own tests. A release guard keeps 2.0 off npm until then. Without either, 2.0 already works as a role gate: verified callers, roles, `search_tools` and `call_tool`, in build, wrap and proxy mode.
 
 **What the gate does with each call:**
 
