@@ -1,12 +1,12 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 11
-status: complete, awaiting CTO review (one out-of-list test patch to approve; see "Deviations" 1)
+status: complete (CTO-reviewed 2026-12-09; see "CTO review")
 requirements: [REQ-v2-analytics-view]
 ---
 # 19-11 Summary: the analytics view over evidence
 
-`getAnalytics()`'s calls and denials now come from evidence records (D-19-33; REQ-v2-analytics-view; board Q6a). A `completed` caller record with outcome `allow` is a call; a `denied` record naming a tool is a denial, with the tool as recorded (a keyed hash for a name the gate doesn't serve) and the record's `role`. Searches and misses stay in the engine's in-memory `AnalyticsStore`; query text never reaches evidence. The view takes the records the gate's one store commits, once the store reports them written, and has a seam (`applyJournal`) for the records another copy wrote, as catch-up reads them. The public shape and role scoping are unchanged; every behaviour change is in the CHANGELOG upgrade notes.
+`getAnalytics()`'s calls and denials now come from evidence records (D-19-33; REQ-v2-analytics-view; board Q6a). A `completed` caller record with outcome `allow` is a call; a `denied` record naming a tool is a denial, with the tool as recorded (a keyed hash for a name the gate doesn't serve) and the record's `role`. Searches and misses stay in the engine's in-memory `AnalyticsStore`; query text never reaches evidence. The view takes the records the gate's one store commits, once the store reports them written, and has a seam (`applyJournal`) for the records another copy wrote, as catch-up reads them; 19-08 wires it, so calls and denials are per copy until then. A call is an allowed, completed call whether or not the tool reported an error, with or without a journal, which reverses 1.1's WR-02 counting. The public shape and role scoping are unchanged; every behaviour change is in the CHANGELOG upgrade notes.
 
 ## Commits (branch `feature/19-11-analytics-view`, from `feat/19-sealed-journal` at 4479c5c)
 
@@ -17,9 +17,11 @@ requirements: [REQ-v2-analytics-view]
 | `c5f44b8` docs(19-11) | `docs/analytics.md`; the CHANGELOG upgrade notes |
 | `443900d` refactor(19-11) | the CTO's request: the dead no-hook branch of the hold-admission watch, removed |
 | `8f4832e` merge | `feat/19-sealed-journal` at 268591c (19-10, the wider `check:invisible`, the 19-07 coverage follow-up, the IH-4 timing fix), a normal merge commit, no conflicts |
-| (this) docs(19-11) | this summary |
-
-**Not committed:** expectation changes in four test files outside `files_modified` (deviation 1), left in the worktree for the CTO's approval, as 19-07 did.
+| `5582e06` docs(19-11) | this summary, first version |
+| `8d8b5ac` test(19-11) | CTO-approved: the expectation changes in four test files outside `files_modified` (deviation 1), byte for byte as reviewed |
+| `c1019d2` docs(19-11) | CTO review: per copy until 19-08; the WR-02 reversal said plainly (CHANGELOG, `docs/analytics.md`) |
+| `8907def` merge | `feat/19-sealed-journal` at 02df001 (19-09: sinks, the drain, D9; the `check:invisible` exit-code fix), a normal merge commit; `test/wrap.test.ts` changed on both sides and merged without conflict |
+| (this) docs(19-11) | this summary, with the CTO review |
 
 ## What changed
 
@@ -41,7 +43,7 @@ requirements: [REQ-v2-analytics-view]
 
 **`src/gate.ts`**: the gate's store is `engine.analyticsView.observe(withEvidenceProfile(observed, profile))`, so every module that commits evidence through it feeds the view. `deny()` no longer records an event and `toBackend` no longer records calls. Comments updated.
 
-**Docs**: `docs/analytics.md` rewritten where it described the sources, `call`, `denial`, retention and storage; the API, scoping and dead-tool sections are unchanged. CHANGELOG: one upgrade-notes item with six sub-items (unknown names hashed; a call is a completed allowed call; what a denial is now and what is not counted; deployment-wide; two bounds; record times).
+**Docs**: `docs/analytics.md` rewritten where it described the sources, `call`, `denial`, retention and storage; the API, scoping and dead-tool sections are unchanged. CHANGELOG: one upgrade-notes item with six sub-items (a call is an allowed, completed call whether or not the tool reported an error, reversing 1.1's WR-02 counting; unknown names hashed; what a denial is now and what is not counted; per copy until 19-08, then deployment-wide; two bounds; record times).
 
 ## Tests
 
@@ -55,7 +57,7 @@ requirements: [REQ-v2-analytics-view]
   - **AN-4**: an unknown name's denial is `hmac-sha384:c1:<96 hex>`, equal to the `denied` records' `tool` (with `toolBytes`); neither the name nor the search query is in any file of the journal directory; the query is only in the in-memory searches and misses. In memory without keys, the name is hashed under the ephemeral key.
 - `test/analytics-integration.test.ts`: the three handler-failure tests now expect one call each (the plan's "a call is a completed allowed call"); WR-02's schema-delivery half is unchanged. Two new tests: hashed unknown names in both modes, no denial without a principal.
 
-## Gates (Node 22.23.3, on the merged tree, with the uncommitted patch applied)
+## Gates, first round (Node 22.23.3, the tree merged at 268591c, the test patch not yet committed but applied; the re-run after the CTO review is in "CTO review")
 
 - The plan's verify command, every part: typecheck, typecheck:test, build, the two named test files, `test:coverage`, the oidc package's coverage, `grep -q analytics CHANGELOG.md`, AN-1 to AN-4 found by the ID grep. All pass.
 - `npm run test:coverage`: 83 files, **3,740 tests**, statements **99.84%** (10,996 / 11,013). The new and changed analytics files are fully covered; `gate.ts`'s one uncovered line (574) is the existing `deadLetterMs` callback.
@@ -66,7 +68,7 @@ requirements: [REQ-v2-analytics-view]
 - `npx tsx test/harness/ph2-timing.ts`: PASS (1,000 calls per class per repeat, 3 repeats).
 - `npx tsx test/harness/latency-v2.ts --gated --quick`: exit 0 (quick, not judged), and exit 0 in all eight A/B runs below.
 - `npx tsx test/harness/rc18-self-check.ts`: 90 passed, 0 failed.
-- The private-terms grep prints nothing for tracked files (new files included), the uncommitted patch, or the commit messages. No absolute local paths.
+- The private-terms grep prints nothing for tracked files (new files included), the test patch, or the commit messages. No absolute local paths.
 
 ## Per-call cost
 
@@ -107,12 +109,12 @@ With five repetitions Gp′ shows no difference. G0′ at N=32 moves by a millis
 
 ## Deviations and choices for the CTO
 
-1. **Four test files outside `files_modified` need expectation changes the plan forces** (uncommitted in the worktree, `git diff` there; 38 lines added, 29 removed). The plan changes what a call and a denial are, and these tests pin v1.1's meaning:
+1. **Four test files outside `files_modified` needed expectation changes the plan forces** (38 lines added, 29 removed; committed as `8d8b5ac` after the CTO approved them). The plan changes what a call and a denial are, and these tests pin v1.1's meaning:
    - `test/gate.test.ts` (23 tests): handler failures (throw, `isError`, a rejecting backend; W5-L2) are now completed calls; a name outside the snapshot is a hashed denial (IE-7); a request without a usable principal leaves no record, so no denial (W5-L1 ×11, handler-context). Three titles that stated the old meaning are reworded.
    - `test/call-tool.test.ts` (5 tests): CT-2 and CT-3 expect the hashed name; CT-4 compares whole histories of two gates, so both sides now share one content key (`contentKey: () => CONTENT_KEY`) and refused calls count as denials (`cases - declare` events). The parity meaning is unchanged.
    - `test/wrap.test.ts` (3) and `test/wrap-backend.test.ts` (1): failed and invalid results are completed calls; a tool served but not listed at setup is a hashed denial.
 2. **Where the records come from: the gate's store, not a journal tail.** The view wraps the store every module commits evidence through, and counts a record when its commit succeeds. A `readAfter` tail would re-read and re-decode every batch from disk on the event loop and need `serve.ts` (the forwarding store the gate holds has no `readAfter`), outside this plan's files. The wrapper's own cost is measured above.
-3. **Catch-up needs wiring outside this plan.** 19-08's catch-up doesn't exist in this base, and `src/journal/file-store.ts` and `src/serve.ts` aren't in this plan's files. `engine.analyticsView.applyJournal(records)` is the seam: catch-up passes the records it applied from other writers' batches (it has them decoded already). AN-3 tests the seam with real records another store instance wrote on the same journal, read back by `readAfter`; the call itself is the test's. **Until it's wired, calls and denials are this copy's only**, though the CHANGELOG and docs say deployment-wide as D-19-33 does. Carried to 19-08 (or a follow-up the CTO names).
+3. **Catch-up needs wiring outside this plan.** 19-08's catch-up doesn't exist in this base, and `src/journal/file-store.ts` and `src/serve.ts` aren't in this plan's files. `engine.analyticsView.applyJournal(records)` is the seam: catch-up passes the records it applied from other writers' batches (it has them decoded already). AN-3 tests the seam with real records another store instance wrote on the same journal, read back by `readAfter`; the call itself is the test's. **Until it's wired, calls and denials are per copy**; the CHANGELOG and `docs/analytics.md` say so, with D-19-33's deployment-wide goal stated as coming with 19-08 (CTO review). Assigned to 19-08.
 4. **A copy's view starts empty** (per-process lifetime, as v1.1's events): records recovered at startup are not counted, only records written or caught up after the copy starts. Counting history would make analytics survive restarts (a change the plan's notes don't list) and cost a second read of the journal at startup. **CTO decision:** keep, or count the recovered records too (bounded to the last 10,000).
 5. **One semantics with or without a journal.** I read "a deployment without a journal keeps today's in-memory behaviour" as: in memory, per process, empty after a restart. The plan removes the gate's direct writes, so without a journal the view reads the in-memory store's evidence, and the upgrade notes apply to every deployment. The alternative (v1.1 semantics without a journal, the view only with one) would keep every out-of-list test unchanged but make "a call" depend on whether a journal is configured.
 6. **Two bounds of 10,000**: calls and denials (the view), searches and misses (`AnalyticsStore`), where 1.1 had one shared bound. Deployment-wide calls from other copies can't evict this copy's searches. Documented and in the CHANGELOG.
@@ -120,34 +122,50 @@ With five repetitions Gp′ shows no difference. G0′ at N=32 moves by a millis
 8. **`durable: false` records** (a no-rule call's `completed`) count when queued, as the store answers them. In the journal's failed state such a record may never reach the disk and stays counted.
 9. **The CTO's dead branch (`443900d`).** Confirmed dead for every caller: `serve.ts`, the only production caller, passes no `hooks`, and no test overrides `admitHold` with `undefined`. It was reachable only through an explicit `hooks: { admitHold: undefined }` on the internal option. Removed; that one input, which nothing passes, now keeps the gate's own admission instead of the pipeline's generic refusal. No caller changes behaviour.
 10. **Merged 268591c, not d23aee9**: the phase branch had moved one merge further (the IH-4 timing fix) by the time I merged; no conflicts either way.
-11. **Not done, outside this plan's files:**
-    - the 19-05 and 19-07 carry "export the §10 types from `src/index.ts`" (`src/index.ts` isn't in this plan, and 19-09 changes it this wave);
-    - `src/types.ts`'s `AnalyticsEvent` doc comment still says a call is "a successful `tools/call`" and a denial "rejected by RBAC or missing handler" (19-09 changes `types.ts` this wave).
+11. **Outside this plan's files:**
+    - the 19-05 and 19-07 carry "export the §10 types from `src/index.ts`": 19-09 exported the §10 set. Checked after the merge: every §10 name and the four analytics types are exported, and the view needs no new public export;
+    - `src/types.ts`'s `AnalyticsEvent` doc comment still says a call is "a successful `tools/call`" and a denial "rejected by RBAC or missing handler": carried to 19-18 (CTO review).
 
 ## ADR change-log items (D-19-37: no ADR edited)
 
-Numbering continues after 19-07's 52. (19-07 and 19-10 both used 44 to 49; renumber at the phase gate.)
+Numbering continues after 19-07's 52. 19-07 and 19-10 both used 44 to 49; the CTO renumbers the clash at 19-18.
 
 - **53. D-19-33 as built, the mapping:** a call is a `completed` caller record with outcome `allow`; a denial is a `denied` caller record naming a tool, except `hold.check_back`, `call_tool.shape` and `tool: null`; the tool as recorded (`ToolRef`), the record's `role` (`null` as `''`) and gate time; no other field reaches the snapshot.
-- **54. The view's sources:** the records the gate's one store commits, counted when the commit succeeds or a durable-wait timeout lands later; and the records catch-up reads from other copies (`applyJournal`), to be wired by catch-up. Nothing is persisted for analytics; a copy's view starts empty.
+- **54. The view's sources:** the records the gate's one store commits, counted when the commit succeeds or a durable-wait timeout lands later; and the records catch-up reads from other copies (`applyJournal`), wired by 19-08 (per copy until then). Nothing is persisted for analytics; a copy's view starts empty, as 1.1's did.
 - **55. Retention:** the last 10,000 calls and denials; separately, the last 10,000 searches and misses (REQ-v11-analytics-storage's bound, now per pair of kinds).
 - **56. REQ-v11-analytics-storage restated:** analytics stay in memory and start empty after a restart; search and miss events, and their query text, never reach evidence.
+- **57. A call is an allowed, completed decision whether or not the tool reported an error** (CTO review), with or without a journal: 1.1's WR-02 counting (results without `isError` only) is reversed; WR-02's schema-delivery rule is unchanged. A tool-error flag on `completed` evidence would be a format change (Phase 20 carry).
 
 ## Public API
 
 - **Shape unchanged:** `MCPackHandle.getAnalytics(options?)`, `AnalyticsSnapshot`, `AnalyticsEvent`, `AnalyticsByRoleSummary`, `AnalyticsOptions`.
-- **Behaviour changes** (all in the CHANGELOG upgrade notes): unknown and over-long names hashed; a call is a completed allowed call; denials are every refusal of a named tool, without check-backs, malformed `call_tool`, raw-scan refusals or principal-less requests; deployment-wide once catch-up is wired; two bounds; record times.
+- **Behaviour changes** (all in the CHANGELOG upgrade notes): a call is an allowed, completed call whether or not the tool reported an error (WR-02 reversed); unknown and over-long names hashed; denials are every refusal of a named tool, without check-backs, malformed `call_tool`, raw-scan refusals or principal-less requests; per copy until 19-08, then deployment-wide; two bounds; record times.
 - **Internal additions:** `src/evidence/analytics-view.ts` (`createAnalyticsView`, `usageEventOf`, `AnalyticsView`, `UsageEvent`, `ANALYTICS_VIEW_MAX_EVENTS`); `MCPackEngine.analyticsView`; `AnalyticsStore.snapshot`'s optional `usage`.
 
 ## Carry items
 
-- **19-08 (catch-up):** call `engine.analyticsView.applyJournal(records)` with the records catch-up applies from other writers' batches (for example an `onCaughtUp` option of the file store, connected in `serve.ts` as `(records) => assembled.engine.analyticsView.applyJournal(records)`). Never this copy's own batches, which the view already has. Then extend AN-3 with two live copies (MC tests).
+- **19-08 (catch-up; CTO-assigned):** call `engine.analyticsView.applyJournal(records)` with the records catch-up applies from other writers' batches (for example an `onCaughtUp` option of the file store, connected in `serve.ts` as `(records) => assembled.engine.analyticsView.applyJournal(records)`). Never this copy's own batches, which the view already has. Then extend AN-3 with two live copies (MC tests), and change "per copy, for now" in `docs/analytics.md` and the CHANGELOG to deployment-wide.
+- **Phase 20:** an optional tool-error flag on `completed` evidence, if failure analytics are wanted. It would be a format change (19-FORMAT-DRAFT §3.2 is signed off).
 - **19-16 (latency):** the view's cost on the commit path is measured above; it adds no I/O, no decoding and no record.
-- **19-18 (docs, exports):** the §10 exports in `src/index.ts`; `src/types.ts`'s `AnalyticsEvent` comment (deviation 11); `docs/journal.md` (linked from `docs/analytics.md`) in the `mkdocs.yml` nav if it isn't yet.
+- **19-18 (docs):** `src/types.ts`'s `AnalyticsEvent` comment (deviation 11); the ADR change-log renumbering (19-07 and 19-10 both used 44 to 49); `docs/journal.md` (linked from `docs/analytics.md`) in the `mkdocs.yml` nav if it isn't yet.
 
-## CTO decisions needed
+## CTO review (2026-12-09)
 
-1. Approve the four-file test expectation patch (deviation 1), to be committed as one `test(19-11)` commit, byte for byte.
-2. Route the catch-up wiring (deviation 3): 19-08's files.
-3. A copy's view starts empty, or counts recovered history (deviation 4).
-4. One semantics with or without a journal (deviation 5), and two bounds (deviation 6): confirm.
+1. **The four-file test patch: approved** and committed as one `test(19-11)` commit, `8d8b5ac`. **One meaning with or without a journal: accepted** (deviation 5): a call is an allowed, completed decision whether or not the tool reported an error. The CHANGELOG and `docs/analytics.md` now say plainly that this reverses 1.1's WR-02 behaviour: a handler returning `isError` counts as a call (`c1019d2`). Phase 20 carry: an optional tool-error flag on `completed` evidence, if failure analytics are wanted (a format change).
+2. **The catch-up wiring goes to 19-08** (deviation 3; carry items). Until it lands, the docs and the CHANGELOG say calls and denials are **per copy**, with D-19-33's deployment-wide goal stated as coming with 19-08 (`c1019d2`).
+3. **A copy's view starts empty**, as 1.1's did: accepted (deviation 4).
+4. **The two 10,000 bounds**: accepted (deviation 6).
+5. **The ADR numbering clash** (19-07 and 19-10 both used 44 to 49) is renumbered at 19-18.
+6. **`src/index.ts` exports:** 19-09 exported the §10 set; checked after the merge, nothing the view needs is missing (deviation 11). The stale `AnalyticsEvent` comment in `src/types.ts` is carried to 19-18.
+7. **Then:** merged `feat/19-sealed-journal` at 02df001 with a normal merge commit (`8907def`); every gate re-run, chained with `&&` (below); the scratch base worktree (outside the repository) was already removed with `git worktree remove`, without `--force` (its `node_modules` symlink deleted first, so it was clean), and `git worktree list` no longer shows it.
+
+**Gates after the review** (Node 22.23.3, the tree merged at 02df001, one chain joined by `&&`, ended by a line written only if every step passed; it was written): the plan's verify command (typecheck, typecheck:test, build, the two named files, `test:coverage`, the oidc coverage, the CHANGELOG grep, the AN-1 to AN-4 ID grep), `test:multi`, `check:invisible`, `cmp README.md docs/docs.md`, `ph2-timing`, `latency-v2.ts --gated --quick`, `rc18-self-check`.
+
+- Named files: 53 tests. `test:coverage`: 85 files, **3,794 tests**, statements **99.86%** (11,608 / 11,624).
+- oidc: 416 tests, 100% statements (581 / 581), unchanged.
+- `test:multi`: 6 passed, 1 skipped: 19-09's T-D1 full-volume case, which needs the 32 MiB ext4 volume only CI's `journal-multi` job mounts.
+- `check:invisible`: 500 files clean. `cmp`: equal.
+- `ph2-timing`: PASS (1,000 calls per class per repeat, 3 repeats).
+- `latency-v2.ts --gated --quick`: exit 0 (not judged): Gp′ − B1′ 0.211 ms at N=1, 25.24 ms at N=32; G0′ − B1′ 0.194 ms at N=1, 1.43 ms at N=32, within the A/B's ranges above.
+- `rc18-self-check`: 90 passed, 0 failed.
+- The private-terms grep prints nothing for tracked files or commit messages; no absolute local paths.
