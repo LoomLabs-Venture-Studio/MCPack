@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 12
-status: complete, CTO-reviewed 2026-12-09 (see "CTO decisions"); merged with `feat/19-sealed-journal` at fb27975 (the timing-test fixes, 19-14); the timing audit's startup race fixed; every gate passes in one chain on the merged tree (`8044b60`); not pushed
+status: complete, CTO-reviewed 2026-12-09 (see "CTO decisions"); merged with `feat/19-sealed-journal` at fb27975; the timing audit's startup race fixed; every gate passed in one chain at `8044b60`. After FL-3's noise control, its one-copy form fails 2 of 8 full `test:multi` runs: a CTO decision (CTO decision 8). Not pushed
 requirements: [R-20]
 ---
 # 19-12 Summary: single duties across copies
@@ -34,7 +34,9 @@ R-20 (single duties); ADR-001 §4.7 items 2, 8 and 10, §7 T-M2, T-M6, T-M10; AD
 | `ede1282` fix | a starting copy reads the sink position once, for its buffer and its drain (the timing audit's startup race), and its test |
 | `8044b60` test | the race test's free space: `2 ** 40`, not `1 << 40` (a 32-bit shift, 256 bytes, which D9's disk reserve refused) |
 | `2df44fc` docs | this summary after the merge (committed with a placeholder and without the gates: an edit script failed) |
-| (this) docs | the summary's gates after the merge, and the status |
+| `7e352d1` docs | the summary's gates after the merge, and the status |
+| `e21cf98` test | FL-3 noise control: alone after the other suites (`vitest.multi.config.ts` projects), phases interleaved ABBA 4 × 50 |
+| (this) docs | the summary: FL-3's noise control and its 8 full runs; the one-copy line back with the CTO |
 
 ## What was built
 
@@ -149,6 +151,40 @@ Every multi test has at least 30 s (T-M6 has 120 s); the liveness tests in proce
 - **What I did, having seen that:** I raised the count to 200 per phase. With 60 samples a nearest-rank p99 is the 60th of 60, the slowest decision, so one stall decides the run. With 200 it is the 198th of 200, a real p99, and MC-5 uses 200.
 - **It is a sample-size correction, not a looser line.** Both lines are unchanged, as are the 2,000 ms starvation ceiling and the flood. The table below is the 8 consecutive runs after the change.
 - **Approved by the CTO** (2026-12-09, follow-up to decision 1).
+
+**Disclosure: noise control added after a 0.25 ms margin** (CTO decision, 2026-12-09).
+- **What happened:** in the merged tree's full `test:multi` (`8044b60`), FL-3 ran alongside the other suites. Its one-copy form passed by 0.25 ms: 27.60 against 27.85 ms, ratio 1.98.
+- **What changed, having seen that:**
+  - **FL-3 runs alone.** `vitest.multi.config.ts` now has two projects. `multi` (every other suite) runs as before; `flood` (only `flood.multi.ts`) runs after it with `sequence.groupOrder`, in the same `npm run test:multi`.
+  - **The phases are interleaved:** 4 blocks of 50 decisions each, in ABBA order (unloaded, loaded, loaded, unloaded, …), with 500 ms to settle after the flood starts and after it stops. A drift on the machine then falls on both phases alike, as in the board's judged method (paired, alternating order).
+- **It is a noise-control change, not a looser line.** 200 decisions per phase, both lines and the 2,000 ms ceiling are unchanged.
+- **Results:**
+
+8 consecutive full `npm run test:multi` runs, after the change. All 12 files, with FL-3 alone at the end; Node 22.23.3. The 19-15 engineer's runs were probably on the machine: the load average was 2.1–3.3 on 8 CPUs.
+
+| Run | Two copies: margin (ratio, fsync p99) | One copy: margin | One copy: unloaded / loaded p99 | One copy: p99 ratio | One copy: p50 ratio |
+|---|---|---|---|---|---|
+| 1 | 9.24 ms (1.75, 6.47 ms) | 2.68 ms | 9.30 / 15.91 ms | 1.71 | 1.81 |
+| 2 | 10.67 ms (1.89, 9.68 ms) | **−0.93 ms (fail)** | 7.51 / 15.96 ms | 2.12 | 1.80 |
+| 3 | 8.38 ms (1.87, 7.04 ms) | 5.49 ms | 9.82 / 14.15 ms | 1.44 | 1.80 |
+| 4 | 10.81 ms (1.88, 9.77 ms) | **−0.64 ms (fail)** | 8.47 / 17.58 ms | 2.08 | 1.81 |
+| 5 | 11.42 ms (1.78, 8.57 ms) | 3.13 ms | 9.47 / 15.81 ms | 1.67 | 1.82 |
+| 6 | 9.59 ms (1.79, 7.58 ms) | 2.50 ms | 9.60 / 16.69 ms | 1.74 | 1.82 |
+| 7 | 21.44 ms (1.80, 19.77 ms) | 4.32 ms | 10.31 / 16.31 ms | 1.58 | 1.81 |
+| 8 | 8.23 ms (1.94, 7.67 ms) | 3.88 ms | 9.98 / 16.08 ms | 1.61 | 1.82 |
+
+**The two-copy form** (the CTO's line) passed 8 of 8, with margins of 8.2–21.4 ms.
+
+**The one-copy form** (ADR-003's 2× line, unchanged) **failed 2 of 8**, by 0.93 and 0.64 ms. Every other suite passed in all 8 runs.
+
+**What the numbers say about the one-copy form:**
+- **It is not noise.** The loaded median was 1.80–1.82 × the unloaded median in every run (about 11.2 against 6.2 ms). The p99 ratio moves between 1.44 and 2.12 with how tight the unloaded tail happens to be.
+- **The cause:** within one copy one flush is in flight at a time (D-19-10's group commit), so a decision under the flood waits for the flood's flush in progress, then its own. That is about one fsync more, when an unloaded decision is itself about one fsync on this disk.
+- **Why the noise control made it fail more:** interleaving took drift and stalls out of the unloaded phase. Its p99 fell from about 10–17 ms (the earlier runs, unloaded first) to 7.5–10.3 ms. The line, 2 × the unloaded p99, lost the room those had given it.
+- **The CTO's own gate on 4dd18d1**, before this change, measured the one-copy ratio at 1.35.
+- **Not widened**, per the CTO. It goes back to the CTO (below).
+
+**Duration:** the whole `test:multi` took 119–123 s in these runs, against 103 s at `8044b60` (+16–20 s). FL-3 now waits for the slowest other suite and then runs about 25 s alone; the load from 19-15's runs may account for part of it.
 
 **8 consecutive runs at 200 decisions, this machine** (WSL2 ext4, Node 22.23.3, 19-14 running alongside). Both forms passed in every run.
 
@@ -272,9 +308,10 @@ No new job, dependency, environment variable or runner type.
 6. **The drain's sender doesn't catch up from its poll** (`be66e3d`). In the first version every copy's drain caught up once a second. In the sending copy that could hold back the start of a flush, and `file-store.test.ts`'s cascade test (19-07) failed once in four coverage runs: its doomed batch joined the blocker's flush. Standby copies still catch up every second; the sender catches up through its writes and its duty's retry (ADR-001 §4.7 item 8: "duty holders poll"), so others' evidence reaches the sink within about 5 s when the holder is idle. Afterwards the cascade test passed 5 of 5 on its own.
 7. **FL-3's multi-copy form** (CTO decision 1, tied to D-19-45): two copies use loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99, with no starvation (2,000 ms); one copy keeps ADR-003's 2× line. On the board-visible list as "ADR-003 flood line, multi-copy form".
    - **Sample size:** 200 decisions per phase instead of 60. I raised it after two one-copy failures at 60, each a single stalled decision (205 and 476 ms) with a normal median. With 60 samples "p99" is the slowest decision. It is a sample-size correction, not a looser line (disclosed under FL-3 above; approved by the CTO).
-8. **`docs/evidence.md`** (outside `files_modified`, at the CTO's request): "Several copies" under the file sink. A stopped copy holding the drain duty delays the local file sink until it is gone.
-9. **The startup race** (the timing audit, after the CTO review): the sink position is read once at startup and handed to the drain (`ede1282`). It is in this plan's files (`serve.ts`, `drain.ts`) and was the CTO's request.
-10. **The duties register `metrics().duties`** with all five names. A duty this copy never registered (the listener without `createApproverListener()`; events without `holdEvents`) reports `{ held: false, epoch: 0, takeovers: 0 }`.
+8. **`vitest.multi.config.ts`** (outside `files_modified`, at the CTO's request): two projects, so FL-3 runs alone after the other multi-copy suites (noise control, disclosed under FL-3).
+9. **`docs/evidence.md`** (outside `files_modified`, at the CTO's request): "Several copies" under the file sink. A stopped copy holding the drain duty delays the local file sink until it is gone.
+10. **The startup race** (the timing audit, after the CTO review): the sink position is read once at startup and handed to the drain (`ede1282`). It is in this plan's files (`serve.ts`, `drain.ts`) and was the CTO's request.
+11. **The duties register `metrics().duties`** with all five names. A duty this copy never registered (the listener without `createApproverListener()`; events without `holdEvents`) reports `{ held: false, epoch: 0, takeovers: 0 }`.
 
 ## Decisions I made (for the CTO to confirm)
 
@@ -311,7 +348,9 @@ No new job, dependency, environment variable or runner type.
   - compaction must keep `mcpack/duty/*` and `outbox-cursor/*`.
 - **19-16 and CI, a watch item (CTO, 2026-12-09):** FL-3's one-copy form (ADR-003's 2× line) has a thin margin here: 1.7 ms and 2.6 ms in the closest of 8 runs (23.20 against 24.88 ms, 21.03 against 23.65 ms).
   - **If it fails in CI** (`journal-multi`) or in 19-16's runs, it goes back to the CTO; it isn't widened, retried or skipped.
-  - **Already seen:** in the merged tree's full `test:multi`, which ran it alongside the other suites, it passed by 0.25 ms (27.60 against 27.85 ms, ratio 1.98).
+  - **Already seen:**
+  - in the merged tree's full `test:multi`, which ran it alongside the other suites, it passed by 0.25 ms (27.60 against 27.85 ms, ratio 1.98);
+  - after the noise control (FL-3 alone, phases interleaved), it **failed 2 of 8 full runs**, by 0.93 and 0.64 ms. Its p50 ratio is 1.80–1.82 in every run: a structural cost, not noise (above). Back with the CTO.
   - **Watch:** its printed line (ratio, fsync p99) in the job's output.
 - **19-16:**
   - FL-3's numbers (above) are a two-copy data point beside MC-5's;
@@ -367,3 +406,7 @@ Numbering continues after 19-08's 80.
 5. **Merge order:** the timing-test audit first, then 19-14, then 19-12. Then merge `feat/19-sealed-journal` into this branch (`--no-ff`), resolve the `serve.ts` overlap with 19-14, and run the full chain. Not pushed. **Done:** `3bd1b90` (above).
 6. **The startup race the timing audit found** (`startEvidence` and `drain.start()` each read the position) belongs in 19-12's files. **Fixed** in `ede1282` with a test that forces another copy's acknowledgement between the reads, checked against the old code (above).
 7. **FL-3's 200 decisions approved.** Disclosed as a sample-size correction, not a looser line, with a watch item for 19-16 and CI.
+8. **FL-3 noise control** after the 0.25 ms margin: run alone, phases interleaved (ABBA, 4 × 50); lines unchanged.
+   - **Done** in `e21cf98`.
+   - **The one-copy form then failed 2 of 8 full runs** (by 0.93 and 0.64 ms). Its loaded median is a steady 1.8× the unloaded (one flush in flight within a copy), so its 2× line on p99s is on the edge by construction on this disk.
+   - **Open: the CTO's decision.** As instructed, it is not widened.
