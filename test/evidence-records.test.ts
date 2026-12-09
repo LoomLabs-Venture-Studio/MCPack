@@ -17,7 +17,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
-import { createBuildBackend } from '../src/backend.js';
+import { createBuildBackend, createWrapBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
@@ -30,7 +30,6 @@ import type { GateOptions } from '../src/gate.js';
 import { holdKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
-import { createMCPackServer, mcpack } from '../src/index.js';
 import { ephemeralKeyRing, keyCheckValue } from '../src/keys/provider.js';
 import type { LoadedKey, LoadedKeyRing } from '../src/keys/provider.js';
 import { approverKeyOf } from '../src/approvals/rule-ar.js';
@@ -40,9 +39,9 @@ import { createProxyBackend, readUpstreams } from '../src/proxy.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
-import { assemble, PROXY_CONFIG_KEYS, servingSurface, startAssembled } from '../src/serve.js';
+import { assemble, PROXY_CONFIG_KEYS, servingSurface, startAssembled, WRAP_CONFIG_KEYS } from '../src/serve.js';
+import type { Assembled } from '../src/serve.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
-import type { MemoryStateStore } from '../src/state/memory-store.js';
 import {
   buildCallerEvidence,
   buildClockEvidence,
@@ -61,20 +60,6 @@ import type { MCPackConfig } from '../src/types.js';
 import { testPrincipal } from './support/gate-harness.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
 import { createStdioPair } from './support/line-transport.js';
-
-// Every memory store a test's server builds, so a test can read the evidence of a server it can't reach otherwise (EVD-8).
-const created = vi.hoisted(() => ({ stores: [] as MemoryStateStore[] }));
-vi.mock('../src/state/memory-store.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/state/memory-store.js')>();
-  return {
-    ...actual,
-    createMemoryStateStore: (...args: Parameters<typeof actual.createMemoryStateStore>) => {
-      const store = actual.createMemoryStateStore(...args);
-      created.stores.push(store);
-      return store;
-    },
-  };
-});
 
 type Json = Record<string, unknown>;
 const textOf = (result: CallToolResult): string => (result.content[0] as { text: string }).text;
@@ -799,7 +784,10 @@ describe('EVD-8: wrap-mode records carry upstream "wrap", proxy records the upst
   const TOOL = { name: 'echo', description: 'Echo', inputSchema: { type: 'object' as const, properties: {} } };
   const roles = { agent: { tools: ['echo'] } };
 
-  async function served(surface: Awaited<ReturnType<typeof createMCPackServer>>, store: MemoryStateStore) {
+  // Each deployment is assembled as mcpack() and createMCPackServer() assemble it, with an injected test store in
+  // the journal's place: a role-only deployment keeps no evidence (D-19-04; test/no-evidence.test.ts).
+  async function served(assembled: Assembled, store: StateStore) {
+    const surface = servingSurface(assembled);
     cleanups.push(() => surface.handle.destroy());
     const pair = createStdioPair();
     const conn = await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
@@ -820,9 +808,10 @@ describe('EVD-8: wrap-mode records carry upstream "wrap", proxy records the upst
     const server = new Server({ name: 'wrapped', version: '1.0.0' }, { capabilities: { tools: {} } });
     server.setRequestHandler('tools/list', async () => ({ tools: [TOOL] }));
     server.setRequestHandler('tools/call', async () => ({ content: [{ type: 'text', text: 'ok' }] }));
-    const before = created.stores.length;
-    const surface = await mcpack(server, { roles, defaultRole: 'agent' });
-    const records = await served(surface, created.stores[before]!);
+    const store = createTestMemoryStateStore();
+    const wrapped = await createWrapBackend(server);
+    const assembled = await startAssembled(assemble({ roles, defaultRole: 'agent' }, { ...wrapped, configKeys: WRAP_CONFIG_KEYS, toolUpstream: 'wrap', store }));
+    const records = await served(assembled, store);
     expect(records.map((e) => [e.phase, e.tool === 'echo' ? 'echo' : 'hashed', e.upstream]).sort()).toEqual([
       ['authorized', 'echo', 'wrap'],
       ['completed', 'echo', 'wrap'],
@@ -831,9 +820,11 @@ describe('EVD-8: wrap-mode records carry upstream "wrap", proxy records the upst
   });
 
   it('EVD-8 (build): no record names an upstream', async () => {
-    const before = created.stores.length;
-    const surface = await createMCPackServer({ name: 'b', version: '1.0.0', tools: [{ ...TOOL, handler: () => 'ok' }], roles, defaultRole: 'agent' });
-    const records = await served(surface, created.stores[before]!);
+    const store = createTestMemoryStateStore();
+    const assembled = await startAssembled(
+      assemble({ roles, defaultRole: 'agent' }, { ...createBuildBackend([{ ...TOOL, handler: () => 'ok' }]), serverInfo: { name: 'b', version: '1.0.0' }, store }),
+    );
+    const records = await served(assembled, store);
     expect(records).toHaveLength(3);
     for (const e of records) expect(e).not.toHaveProperty('upstream');
   });
@@ -853,8 +844,7 @@ describe('EVD-8: wrap-mode records carry upstream "wrap", proxy records the upst
         { backend: proxied.backend, toolDefinitions: proxied.toolDefinitions, serverInfo: proxied.serverInfo, configKeys: PROXY_CONFIG_KEYS, upstream: proxied.upstream, store },
       ),
     );
-    const surface = servingSurface(assembled);
-    const records = await served(surface, store as MemoryStateStore);
+    const records = await served(assembled, store);
     expect(records.filter((e) => e.tool === 'echo').map((e) => [e.phase, e.upstream]).sort()).toEqual([
       ['authorized', 'payments'],
       ['completed', 'payments'],

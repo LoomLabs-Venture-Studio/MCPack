@@ -153,6 +153,14 @@ export interface Assembled {
   readonly holdEvents: HoldEventsSetup | undefined;
   /** What evidence records disclose (ADR-004 decision 7; 19-05): the manifest's `evidence.profile`, else `'facts'`. */
   readonly evidenceProfile: EvidenceProfile;
+  /**
+   * Whether the deployment keeps evidence (board Q1 (b), D-19-04): with a
+   * journal (or, in tests, an injected store in its place), a rulebook or a
+   * risk engine. A role-only deployment has none of them and runs as v1.1
+   * did: no evidence record is built or written, and startup says so once
+   * ({@link NO_JOURNAL_NOTICE}).
+   */
+  readonly recordsEvidence: boolean;
   /** The hold-event delivery duty, set only on the assembly {@link startAssembled} returns, when `holdEvents` is set. */
   readonly holdEventDelivery?: HoldEventDelivery | undefined;
   /** The sealed manifest (19-06): loaded, its hash checked, its tools matched with the served ones; undefined without `config.manifest`. */
@@ -491,7 +499,10 @@ export function assemble(
     readonly serverInfo: { readonly name: string; readonly version: string };
     /** The top-level config keys this entry point accepts; default {@link BUILD_CONFIG_KEYS}. */
     readonly configKeys?: readonly string[];
-    /** The state store (tests): default the journal (`config.journal`), else the in-memory store of a roles-only deployment. */
+    /**
+     * The state store (tests), in the journal's place: its deployment keeps evidence (D-19-04). Default the journal
+     * (`config.journal`), else the in-memory store of a roles-only deployment, which keeps none.
+     */
     readonly store?: StateStore;
     /** A rulebook for the store guard only (tests); `config.rulebook` is validated and also guarded. */
     readonly rulebook?: unknown;
@@ -628,6 +639,9 @@ export function assemble(
   const holdPrompt = readHoldPrompt(config.holdPrompt);
   // What evidence records disclose (ADR-004 decision 7): the manifest's profile, else the default (19-05).
   const evidenceProfile: EvidenceProfile = sealed?.manifest.evidence.profile ?? DEFAULT_EVIDENCE_PROFILE;
+  // Board Q1 (b), D-19-04: a role-only deployment (no journal, no rulebook, no risk engine) keeps no evidence. An
+  // injected store (tests) stands in for the journal, so its deployment keeps evidence as with one.
+  const recordsEvidence = journalConfig !== undefined || input.store !== undefined || rulebook !== undefined || riskEngine !== undefined;
   // Without keys, the fingerprint is known now; with keys, startAssembled computes it once they load (19-06).
   const fingerprint =
     keyProvider === undefined
@@ -656,7 +670,7 @@ export function assemble(
   const upstreamId = input.upstream?.id ?? input.toolUpstream;
   const upstreamTools = new Set(names);
   const store =
-    upstreamId === undefined
+    upstreamId === undefined || !recordsEvidence
       ? baseStore
       : withUpstreamEvidence(baseStore, (tool) => (upstreamTools.has(tool) ? upstreamId : undefined));
   const eventSlot: HoldEventSlot = { store, destroyed: false };
@@ -665,6 +679,7 @@ export function assemble(
     contentKey: () => contentKeySlot.ring,
     principalKey: () => contentKeySlot.principal,
     evidenceProfile,
+    recordsEvidence,
     requestKey: () => contentKeySlot.request,
     // The MRTR hold prompt and its requestState key (18-17).
     holdPrompt,
@@ -787,6 +802,7 @@ export function assemble(
     toolSource,
     fingerprint,
     evidenceProfile,
+    recordsEvidence,
     journal,
     metrics,
   });
@@ -1387,9 +1403,9 @@ export async function startAssembled(
   assembled: Assembled,
   options: { readonly keyLoadTimeoutMs?: number } = {},
 ): Promise<Assembled> {
-  // Board Q1 (b): a roles-only deployment without a journal runs as v1.1 did, and says so once. Not stdout:
-  // a stdio server's stdout is the protocol.
-  if (assembled.journal === undefined && assembled.rulebook === undefined && assembled.riskEngine === undefined && !noJournalNoticed) {
+  // Board Q1 (b), D-19-04: a roles-only deployment without a journal runs as v1.1 did, without evidence, and says
+  // so once. Not stdout: a stdio server's stdout is the protocol.
+  if (!assembled.recordsEvidence && !noJournalNoticed) {
     noJournalNoticed = true;
     console.warn(NO_JOURNAL_NOTICE);
   }

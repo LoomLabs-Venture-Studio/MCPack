@@ -245,3 +245,54 @@ export function withUpstreamEvidence(store: StateStore, upstreamOf: (tool: strin
     return upstream === undefined ? record : Object.freeze({ ...record, upstream });
   });
 }
+
+/** The stores {@link withoutEvidence} made. */
+const WITHOUT_EVIDENCE = new WeakSet<StateStore>();
+
+/**
+ * A role-only deployment's store (board Q1 (b), D-19-04): with no journal, no
+ * rulebook and no risk engine, the deployment runs as v1.1 did, without
+ * evidence. `store`, except that every evidence record a batch writes is
+ * left out, with its `expect: 0`, before the batch reaches `store`; the rest
+ * of the batch (operation, plan and admission records, outbox entries)
+ * commits as it was. So no module writes evidence through it, and each
+ * module that asks {@link takesEvidence} builds none either. The returned
+ * store keeps the original's gate clock.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function withoutEvidence(store: StateStore): StateStore {
+  const strip = (batch: CommitBatch): CommitBatch => {
+    const keys = Object.keys(batch.put);
+    if (!keys.some((key) => key.startsWith(EVIDENCE_PREFIX))) return batch;
+    const put: Record<string, unknown> = {};
+    for (const key of keys) if (!key.startsWith(EVIDENCE_PREFIX)) put[key] = batch.put[key];
+    const expect: Record<string, number> = {};
+    for (const [key, version] of Object.entries(batch.expect ?? {})) if (!key.startsWith(EVIDENCE_PREFIX)) expect[key] = version;
+    return batch.notAfter === undefined ? { expect, put } : { expect, put, notAfter: batch.notAfter };
+  };
+  const stripped: StateStore = {
+    durability: store.durability,
+    sharing: store.sharing,
+    open: () => store.open(),
+    get: (key, opts) => store.get(key, opts),
+    commit: (batch, opts) => store.commit(strip(batch), opts),
+    scan: (prefix, opts) => store.scan(prefix, opts),
+    close: () => store.close(),
+  };
+  const clock: unknown = (store as { readonly clock?: unknown }).clock;
+  const result = clock === undefined ? stripped : Object.assign(stripped, { clock });
+  WITHOUT_EVIDENCE.add(result);
+  return result;
+}
+
+/**
+ * Whether evidence records committed through `store` are kept: false only for
+ * a store {@link withoutEvidence} made. A module that holds such a store
+ * builds no evidence record (D-19-04); the store would leave it out anyway.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function takesEvidence(store: StateStore): boolean {
+  return !WITHOUT_EVIDENCE.has(store);
+}

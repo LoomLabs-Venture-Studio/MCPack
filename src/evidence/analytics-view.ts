@@ -43,11 +43,18 @@
  * event, attaches one reaction to the commit's own promise; the caller still
  * awaits the store's promise. No I/O, no decoding, no record of its own.
  *
+ * **Without evidence** (board Q1 (b), D-19-04): a role-only deployment (no
+ * journal, no rulebook, no risk engine) builds no records, so the gate tells
+ * the view what each decision's record would have said instead
+ * ({@link AnalyticsView.note}), at the same decision points. The mapping is
+ * the same function either way ({@link usageEventOfFields}), so
+ * `getAnalytics()` answers the same with or without evidence.
+ *
  * @since v2.0 (Phase 19)
  */
 import type { JournalRecord } from '../journal/format.js';
 import { EVIDENCE_PREFIX } from '../state/records.js';
-import type { CommitBatch, CommitOptions, EvidenceRecord, StateStore } from '../state/store.js';
+import type { CallerEvidencePhase, CommitBatch, CommitOptions, EvidenceRecord, Outcome, StateStore } from '../state/store.js';
 import type { AnalyticsEvent } from '../types.js';
 
 /** The view keeps the last 10,000 calls and denials, as v1.1's store kept 10,000 events. @since v2.0 (Phase 19) */
@@ -60,6 +67,40 @@ export type UsageEvent = Extract<AnalyticsEvent, { type: 'call' | 'denial' }>;
 const NOT_A_TOOL_DENIAL: ReadonlySet<string> = new Set(['hold.check_back', 'call_tool.shape']);
 
 /**
+ * What the mapping reads of a caller record: its phase, outcome, tool as
+ * recorded (a `ToolRef`'s `tool`, or null for a tool-less refusal), role,
+ * gate time and rules fired.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface UsageFields {
+  readonly phase: CallerEvidencePhase;
+  readonly outcome: Outcome;
+  readonly tool: string | null;
+  readonly role: string | null;
+  readonly ts: number;
+  readonly rulesFired: readonly string[];
+}
+
+/**
+ * The event a caller record with these fields is, if any (module comment,
+ * "The mapping"). {@link usageEventOf} reads a record through it, and a
+ * deployment without evidence passes the fields its record would have had.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function usageEventOfFields(fields: UsageFields): UsageEvent | undefined {
+  const { tool } = fields;
+  if (typeof tool !== 'string') return undefined;
+  if (fields.phase === 'completed') {
+    return fields.outcome === 'allow' ? { type: 'call', tool, role: fields.role ?? '', ts: fields.ts } : undefined;
+  }
+  if (fields.phase !== 'denied') return undefined;
+  for (const rule of fields.rulesFired) if (NOT_A_TOOL_DENIAL.has(rule)) return undefined;
+  return { type: 'denial', tool, role: fields.role ?? '', ts: fields.ts };
+}
+
+/**
  * The event an evidence record is, if any (module comment, "The mapping").
  *
  * @since v2.0 (Phase 19)
@@ -67,14 +108,7 @@ const NOT_A_TOOL_DENIAL: ReadonlySet<string> = new Set(['hold.check_back', 'call
 export function usageEventOf(record: EvidenceRecord): UsageEvent | undefined {
   // A gate record names no caller and no tool.
   if (!('principalKey' in record)) return undefined;
-  const { tool } = record;
-  if (typeof tool !== 'string') return undefined;
-  if (record.phase === 'completed') {
-    return record.outcome === 'allow' ? { type: 'call', tool, role: record.role ?? '', ts: record.ts } : undefined;
-  }
-  if (record.phase !== 'denied') return undefined;
-  for (const rule of record.rulesFired) if (NOT_A_TOOL_DENIAL.has(rule)) return undefined;
-  return { type: 'denial', tool, role: record.role ?? '', ts: record.ts };
+  return usageEventOfFields(record);
 }
 
 /**
@@ -93,6 +127,12 @@ export interface AnalyticsView {
   observe(store: StateStore): StateStore;
   /** Records another copy wrote, as this copy reads them from the journal (catch-up); records of other kinds are skipped. */
   applyJournal(records: Iterable<JournalRecord>): void;
+  /**
+   * A decision of a deployment without evidence (D-19-04): the fields its
+   * caller record would have had. The event, if any, joins the view at once,
+   * as a record's would once committed.
+   */
+  note(fields: UsageFields): void;
   /** The events, oldest first (a fresh array). */
   events(): UsageEvent[];
   /** How many events the view holds. */
@@ -188,6 +228,10 @@ export function createAnalyticsView(maxEvents: number = ANALYTICS_VIEW_MAX_EVENT
         const event = usageEventOf(record.record as unknown as EvidenceRecord);
         if (event !== undefined) add(event);
       }
+    },
+    note(fields) {
+      const event = usageEventOfFields(fields);
+      if (event !== undefined) add(event);
     },
     events: () => (oldest === 0 ? ring.slice() : ring.slice(oldest).concat(ring.slice(0, oldest))),
     get size() {
