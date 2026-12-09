@@ -1639,6 +1639,8 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
     },
     ...(isReopening(sink) ? { writeNeedsLock: true, beforeSending: () => sink.reopen() } : {}),
   });
+  // One read of the position, for the buffer and the drain alike (the timing audit): read twice, another copy's
+  // drain could acknowledge in between, and the drain would measure from past what the buffer thinks acknowledged.
   const position = readPosition(await store.get(SINK_POSITION_KEY));
   await buffer.start({
     store,
@@ -1650,7 +1652,7 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
   if (slot.startupGap === true) buffer.countStartupGap();
   buffer.onCommitted = () => drain.notify();
   slot.drain = drain;
-  await drain.start();
+  await drain.start(position);
   // §8's checkpoint fields are the checkpointer's (19-13), in their places.
   assembled.metrics.register('evidence', () => {
     const section = buffer.metrics(assembled.evidenceProfile, drain.status());

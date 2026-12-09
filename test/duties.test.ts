@@ -60,7 +60,7 @@ import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { holdKeyOf } from '../src/plans/plan-store.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, fencedCheckpoints, ONE_APPROVER_LISTENER, servingSurface, startAssembled, SUPERSEDED_READ } from '../src/serve.js';
-import type { Assembled, JournalIo } from '../src/serve.js';
+import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import { buildHoldEvent, withRecords } from '../src/state/records.js';
 import type { CommitBatch, EvidenceRecord, HashSetting, StateStore, Versioned } from '../src/state/store.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
@@ -1074,11 +1074,11 @@ interface ServedCopies {
   readonly journalDir: string;
   /** Hold events each copy's subscriber was handed, with the copy's number. */
   readonly delivered: { readonly copy: number; readonly holdId: string; readonly type: string }[];
-  start(generation?: number, io?: JournalIo): Promise<Assembled>;
+  start(generation?: number, io?: JournalIo, evidenceIo?: EvidenceIo): Promise<Assembled>;
 }
 
 /** Served build-mode copies on one journal, in process: one lock table; duties driven by the test (no timers). */
-async function servedCopies(options: { readonly holdEvents?: boolean } = {}): Promise<ServedCopies> {
+async function servedCopies(options: { readonly holdEvents?: boolean; readonly sink?: EvidenceSink } = {}): Promise<ServedCopies> {
   const root = await tempRoot('mcpack-dus-');
   const table = lockTable();
   const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
@@ -1094,7 +1094,7 @@ async function servedCopies(options: { readonly holdEvents?: boolean } = {}): Pr
     root,
     journalDir,
     delivered,
-    async start(generation = 1, io = {}) {
+    async start(generation = 1, io = {}, evidenceIo = {}) {
       n += 1;
       const copy = n;
       const file = join(root, `manifest-${n}.json`);
@@ -1119,6 +1119,7 @@ async function servedCopies(options: { readonly holdEvents?: boolean } = {}): Pr
           principal: { issuer: 'dev', subject: 'dev', tenant: 'local', userKey: 'dev', role: 'approver' },
           tokenFile: join(root, 'token'),
         },
+        ...(options.sink === undefined ? {} : { evidence: { sink: options.sink } }),
         ...(options.holdEvents === true
           ? {
               holdEvents: {
@@ -1143,7 +1144,7 @@ async function servedCopies(options: { readonly holdEvents?: boolean } = {}): Pr
         serverInfo: { name: 'du-test', version: '1.0.0' },
         holdSweepMs: 10,
         journalIo: { allowTmpfsForTests: true, locks: table.provider(), exit: () => undefined, duties: { timers: false }, approverHealthTimeoutMs: 200, ...io },
-        evidenceIo: { log: () => undefined },
+        evidenceIo: { log: () => undefined, ...evidenceIo },
       });
       const started = await startAssembled(assembled);
       cleanups.push(async () => {
@@ -1236,6 +1237,43 @@ describe('served copies with duties', () => {
     await vi.waitFor(() => expect(s.delivered.map((e) => e.holdId).sort()).toEqual([fromA.hold_id, fromB.hold_id].sort()), { timeout: 10_000 });
     expect(new Set(s.delivered.map((e) => e.copy))).toEqual(new Set([1]));
     expect(b.handle.metrics().holdEvents?.subscribers[0]?.delivered).toBe(0);
+  });
+
+  it('a copy starting while another copy\'s drain acknowledges reads the sink position once: its buffer and its drain agree, and it starts (timing audit)', async () => {
+    // A sink that never acknowledges (a write waits until it is aborted): no position is stored until the test says so.
+    const sink: EvidenceSink = {
+      name: 'never',
+      write: (_batch, signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('aborted')))),
+      close: async () => undefined,
+    };
+    const s = await servedCopies({ sink });
+    const a = await s.start();
+    const signal = new AbortController().signal;
+    expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    const aStore = a.journal!.store()!;
+    const evidence = (await aStore.readAfter(0, { limit: 100_000 })).flatMap((r) => (r.kind === 'evidence' ? [r.record] : []));
+    // A acknowledges all but the last record: one record follows the position, as when T-M5's start failed.
+    expect(evidence.length).toBeGreaterThanOrEqual(2);
+    const acked = evidence.at(-2)!;
+    expect(await aStore.get(SINK_POSITION_KEY)).toBeUndefined();
+    // B starts. Between its read of the (missing) position and its drain's start, A's drain acknowledges: B's buffer
+    // must not be told one position and its drain another. The free-space reading is that moment: the buffer asks
+    // for it once it holds the position it was given, before the drain starts.
+    let landed = false;
+    const freeBytes = async (): Promise<number> => {
+      if (!landed) {
+        landed = true;
+        const done = await aStore.commit({ expect: { [SINK_POSITION_KEY]: 0 }, put: { [SINK_POSITION_KEY]: { v: 0, evidenceSeq: acked.evidenceSeq, seq: acked.seq } } });
+        expect(done).toEqual({ ok: true });
+      }
+      return 1 << 40;
+    };
+    const b = await s.start(1, {}, { freeBytes });
+    expect(landed).toBe(true);
+    // B measured from the position it read (none), so it knows every record; it adopts A's acknowledgement as a standby copy does.
+    expect(b.handle.metrics().evidence!.headEvidenceSeq).toBeGreaterThanOrEqual(acked.evidenceSeq);
+    await vi.waitFor(() => expect(b.handle.metrics().evidence!.ackedThroughEvidenceSeq).toBe(acked.evidenceSeq), { timeout: 5_000 });
+    expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
   });
 
   it('a copy that starts while another holds the drain duty leaves the checkpoint store to it; the fenced store refuses an append without the duty', async () => {

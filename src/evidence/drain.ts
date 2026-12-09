@@ -161,10 +161,13 @@ export interface DrainOptions {
  */
 export interface EvidenceDrain {
   /**
-   * Read the stored position, give it to the buffer, and measure every
-   * evidence record after it up to the journal's head; then run.
+   * Take the stored position, and measure every evidence record after it up
+   * to the journal's head; then run. `position` is the one the caller read
+   * and gave the buffer (`EvidenceBuffer.start`): one read for both, so they
+   * agree even when another copy's drain acknowledges in between (it is
+   * adopted later, like any other). Without it, the drain reads it itself.
    */
-  start(): Promise<void>;
+  start(position?: Position): Promise<void>;
   /** New durable records may be in the journal (a commit succeeded). */
   notify(): void;
   /** Stop: timers cleared, a write in flight aborted; resolves once nothing runs. Idempotent. */
@@ -445,8 +448,8 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   };
 
   return {
-    async start(): Promise<void> {
-      position = readPosition(await store.get(SINK_POSITION_KEY));
+    async start(given?: Position): Promise<void> {
+      position = given ?? readPosition(await store.get(SINK_POSITION_KEY));
       cursor = position.seq;
       await readNew();
       poll = setInterval(() => {
