@@ -682,10 +682,16 @@ describe('the drain', () => {
     await startBuffer(buffer, store);
     await drain.start();
     await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(2), { timeout: 30_000, interval: 5 });
-    store.failRead = () => new Error('read failed');
+    // The read fails once; the drain then reads again.
+    let readFailed!: () => void;
+    const failedOnce = new Promise<void>((resolve) => (readFailed = resolve));
+    store.failRead = () => {
+      readFailed();
+      return new Error('read failed');
+    };
     store.addEvidence(1);
     drain.notify();
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await failedOnce;
     store.failRead = undefined;
     await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(3), { timeout: 30_000, interval: 5 });
     store.failRead = () => new JournalFailedError({ op: 'read', code: 'EIO' } as never);
@@ -785,11 +791,18 @@ describe('the drain', () => {
     const store = standInStore(1);
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
-    const { buffer, drain } = drainOf(store, fakeSink(), { beforeAck: () => gate });
+    let atAck!: () => void;
+    const acking = new Promise<void>((resolve) => (atAck = resolve));
+    const { buffer, drain } = drainOf(store, fakeSink(), {
+      beforeAck: () => {
+        atAck();
+        return gate;
+      },
+    });
     await startBuffer(buffer, store);
     await drain.start();
-    await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 30_000, interval: 5 });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // The sink answered and the drain is about to record its acknowledgement: stop now.
+    await acking;
     const stopping = drain.stop();
     release();
     await stopping;

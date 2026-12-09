@@ -199,12 +199,19 @@ describe('the durable wait', () => {
     const stall = latch();
     const fault = faultFs();
     const { store } = await opened({ raw: fault.raw, durableWaitTimeoutMs: 50 });
-    fault.before('fsync', () => stall.wait);
+    let inFsync!: () => void;
+    const stalled = new Promise<void>((resolve) => (inFsync = resolve));
+    fault.before('fsync', () => {
+      inFsync();
+      return stall.wait;
+    });
     const fsyncs = fault.calls.fsync;
     const onLate = vi.fn();
     const committed = store.commitQueued({ put: { slow: 1 } }, { onLate });
     expect(await committed.durable).toEqual({ ok: false, conflict: 'durable_timeout' });
-    // The batch's fsync is stalled; it then fails, and the journal enters the failed state.
+    // The batch's fsync is stalled (on a slow machine it may get there after the timeout); it then fails, and
+    // the journal enters the failed state.
+    await stalled;
     expect(fault.calls.fsync).toBe(fsyncs + 1);
     fault.fail('fsync', 'EIO');
     stall.open();
