@@ -45,8 +45,11 @@
  * reads the journal, observing every batch header time on the gate clock
  * (which restores the high-water mark); the copy's generation and
  * fingerprint are compared with the journal's highest (ADR-001 §4.7 item
- * 10); then one batch is appended: the deployment's first `checkpoint` (an
- * empty journal), the `gap` of a repaired torn tail (or of a repair whose
+ * 10); the journal is compared with the checkpoint store's latest
+ * checkpoint when the sink keeps checkpoints (19-13,
+ * {@link FileStoreOptions.startupCheck}); then one batch is appended: the
+ * deployment's first `checkpoint` (an empty journal), the `gap` of a
+ * repaired torn tail (or of a repair whose
  * `gap` a crash lost: 19-04's double-fault window), and this copy's `writer`
  * record.
  *
@@ -152,6 +155,24 @@ export interface FileStoreOptions {
   readonly wallNow?: () => number;
   /** A millisecond clock for the measurements; default `performance.now`. */
   readonly timer?: () => number;
+  /**
+   * The comparison with the checkpoint store (19-13; ADR-001 §4.5 step 2).
+   * `observe` sees every record recovery reads, then this copy's startup
+   * batch; `verify` runs after recovery and the generation checks and before
+   * this copy writes anything, and refuses startup by throwing, so a refused
+   * journal is left as recovery left it.
+   */
+  readonly startupCheck?: StartupCheck;
+}
+
+/**
+ * What {@link FileStoreOptions.startupCheck} gets (19-13).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface StartupCheck {
+  observe(record: JournalRecord): void;
+  verify(recovered: { readonly status: 'empty' | 'clean' | 'repaired'; readonly headSeq: number; readonly evidenceSeq: number }): void;
 }
 
 /** `metrics().journal` without the startup probe, which the assembly adds. @since v2.0 (Phase 19) */
@@ -727,6 +748,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         noteBatch(batch.offset, batch.header.firstSeq, batch.header.count);
         batch.records.forEach((record, index) => {
           applyRecorded(record, batch.offset, index);
+          options.startupCheck?.observe(record);
           if (record.kind !== 'writer') return;
           const w = record as WriterRecord;
           maxWriter = Math.max(maxWriter, w.writer);
@@ -746,6 +768,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       }
       if (result.setting !== null && !sameSetting(result.setting, setting)) throw new Error(settingMismatchRefusal(result.setting, setting));
       const gap = result.gap ?? (result.status === 'clean' ? await lostGap(result.headSeq) : null);
+      // 19-13: the checkpoint store's latest, compared before this copy writes (ADR-001 §4.5 step 2).
+      options.startupCheck?.verify({ status: result.status, headSeq: result.headSeq, evidenceSeq: result.evidenceSeq });
 
       writerNumber = Math.max(result.maxWriter ?? 0, maxWriter) + 1;
       if (writerNumber > MAX_WRITER) throw new Error('MCPack: the journal has run out of writer numbers; compact or restore it.');
@@ -802,7 +826,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           notAfter: undefined,
           bytes: 0,
           done: (written, at) => {
-            written.forEach((record, i) => applyRecorded(record, at.batchOffset, at.firstIndex + i));
+            written.forEach((record, i) => {
+              applyRecorded(record, at.batchOffset, at.firstIndex + i);
+              options.startupCheck?.observe(record);
+            });
             noteBatch(at.batchOffset, seqOf(written[0]!), written.length);
           },
           fail: (failure) => {

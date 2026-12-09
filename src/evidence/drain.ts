@@ -29,6 +29,11 @@
  *   Only then do the records leave the buffer (`EvidenceBuffer.ack`).
  * - **After a restart** the drain reads the stored position and sends again
  *   from there.
+ * - **Checkpoints** (19-13). When the sink keeps them, each recorded
+ *   acknowledgement is handed to the checkpointer
+ *   (`src/evidence/checkpoint.ts`), which anchors the last acknowledged
+ *   record at most once every `checkpointIntervalMs`, and once more when
+ *   the drain stops (a clean shutdown).
  *
  * Nothing here is on a call's path, and a slow or failed sink never blocks a
  * call: the buffer grows, and D9 decides at its limit.
@@ -39,6 +44,7 @@ import { JournalFailedError } from '../journal/fileops.js';
 import type { JournalRecord } from '../journal/format.js';
 import type { CommitBatch, CommitOptions, CommitResult, EvidenceRecord, Versioned } from '../state/store.js';
 import type { DrainStatus, EvidenceBuffer } from './buffer.js';
+import type { Checkpointer } from './checkpoint.js';
 import type { EvidenceSink } from './sink.js';
 
 /** The drain's position in state **[INTERNAL]**. @since v2.0 (Phase 19) */
@@ -101,6 +107,12 @@ export interface DrainOptions {
   readonly backoffMs?: { readonly min: number; readonly max: number };
   /** Internal (tests, SK-1): runs after the sink acknowledged, before the position is recorded. */
   readonly beforeAck?: (evidenceSeq: number) => Promise<void>;
+  /**
+   * The sink's checkpoints (19-13), when it keeps them: told of each
+   * acknowledgement once its position is recorded, and closed by
+   * {@link EvidenceDrain.stop} (a clean shutdown's checkpoint).
+   */
+  readonly checkpoints?: Checkpointer;
 }
 
 /**
@@ -307,7 +319,8 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       return false;
     }
     counts.sinkWrites += 1;
-    const next: Position = { evidenceSeq: through, seq: batch[through - position.evidenceSeq - 1]!.seq };
+    const acknowledged = batch[through - position.evidenceSeq - 1]!;
+    const next: Position = { evidenceSeq: through, seq: acknowledged.seq };
     await options.beforeAck?.(through);
     if (stopped || !(await record(next))) {
       if (!stopped) failed();
@@ -318,6 +331,8 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     for (const bytes of windowSizes.splice(0, sent)) windowBytes -= bytes;
     position = next;
     buffer.ack(through);
+    // 19-13: acknowledged evidence may be anchored now (at most once a checkpoint interval).
+    options.checkpoints?.acked(acknowledged);
     counts.lastAckAt = options.gateNow();
     wait = backoff.min;
     retryAfter = 0;
@@ -381,6 +396,8 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       clearInterval(poll);
       inFlight?.abort(new Error('MCPack: the evidence drain stopped.'));
       await running;
+      // 19-13: a clean shutdown anchors the last acknowledged evidence.
+      await options.checkpoints?.close();
     },
     status() {
       return { ...counts, position };
