@@ -1,7 +1,16 @@
 /**
  * The evidence drain (ADR-001 §4.4 "drain, acknowledgements"; ADR-004
- * decision 7; D-19-24; 19-FORMAT-DRAFT §6.1, §8; plan 19-09). One per copy
- * for now; 19-12 makes it a duty that runs in one copy at a time.
+ * decision 7; D-19-24; 19-FORMAT-DRAFT §6.1, §8; plans 19-09, 19-12).
+ *
+ * - **One sender per deployment** (plan 19-12; ADR-001 §4.7 item 8). With
+ *   several copies, sending to the sink and recording the position is the
+ *   drain duty's (`src/journal/duties.ts`). Every copy keeps its meter: it
+ *   catches up every poll, measures the evidence it reads into its own D9
+ *   buffer, and on standby adopts the position the holder recorded, so each
+ *   copy's buffer is the deployment's. The holder's position commit carries
+ *   the duty's fence; a copy that lost the duty records nothing. When a copy
+ *   takes the duty it reads the stored position again and sends from there.
+ *   Checkpoints go with the duty (19-13 carry; `src/serve.ts` fences them).
  *
  * - **Position.** The state key `mcpack/sink` **[INTERNAL]** holds
  *   `{ v: 0, evidenceSeq, seq }`: the last evidence record the sink
@@ -85,6 +94,22 @@ export interface DrainStore {
   commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
   /** The last durable seq. */
   readonly headSeq: number;
+  /** Catch up on other copies' batches (plan 19-12: every poll, so the meter is the deployment's). */
+  catchUp?(): Promise<void>;
+}
+
+/**
+ * The drain duty as the drain sees it (plan 19-12).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface DrainDuty {
+  /** Whether this copy holds the drain duty now. */
+  readonly held: boolean;
+  /** Whether it also holds the duty's lock (false after a takeover, until the paused holder's lock frees). */
+  readonly lockHeld: boolean;
+  /** The duty's fence for the position's compare-and-set; null when not held. */
+  fence(): Readonly<Record<string, number>> | null;
 }
 
 /**
@@ -113,6 +138,20 @@ export interface DrainOptions {
    * {@link EvidenceDrain.stop} (a clean shutdown's checkpoint).
    */
   readonly checkpoints?: Checkpointer;
+  /**
+   * The drain duty (plan 19-12). Without it this copy sends (one copy, or
+   * tests); with it, only while it holds the duty.
+   */
+  readonly duty?: DrainDuty;
+  /**
+   * Sending needs the duty's lock, not only the duty (plan 19-12): for a
+   * sink whose files no two processes may append to at once (the reference
+   * file sink). A holder that took the duty over from a paused copy keeps
+   * measuring and sends once the paused copy's lock frees.
+   */
+  readonly writeNeedsLock?: boolean;
+  /** Called each time this copy starts sending after it didn't (plan 19-12: the reference file sink reads its files again). */
+  readonly beforeSending?: () => Promise<void>;
 }
 
 /**
@@ -130,6 +169,10 @@ export interface EvidenceDrain {
   notify(): void;
   /** Stop: timers cleared, a write in flight aborted; resolves once nothing runs. Idempotent. */
   stop(): Promise<void>;
+  /** This copy took the drain duty (plan 19-12): read the stored position again and send from there. */
+  dutyStarted(): Promise<void>;
+  /** It lost or gave up the duty: a write in flight aborted, the window dropped; resolves once nothing sends. */
+  dutyStopped(): Promise<void>;
   status(): DrainStatus & { readonly position: Position };
 }
 
@@ -204,7 +247,18 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   let inFlight: AbortController | undefined;
   const counts = { sinkWrites: 0, sinkFailures: 0, lastAckAt: null as number | null };
 
+  /** Whether this copy sends (plan 19-12): always without a duty, else while it holds it. */
+  const sending = (): boolean =>
+    options.duty === undefined || (options.duty.held && (options.writeNeedsLock !== true || options.duty.lockHeld));
+  /** Whether this copy sent since it last stopped sending: the first send after a pause calls `beforeSending`. */
+  let wasSending = false;
+
   const keep = (record: EvidenceRecord, bytes: number): void => {
+    if (!sending()) {
+      // On standby the window stays empty; the holder fills its own, and this copy refills when it takes the duty.
+      beyond = true;
+      return;
+    }
     if (!beyond && record.evidenceSeq === position.evidenceSeq + window.length + 1 && windowBytes + bytes <= DRAIN_BATCH_BYTES) {
       window.push(record);
       windowSizes.push(bytes);
@@ -269,8 +323,11 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       const current = await store.get<Position>(SINK_POSITION_KEY);
       // A position at or past this one is already there (a late landing): adopt it.
       if (readPosition(current).evidenceSeq >= next.evidenceSeq) return true;
+      // The duty's fence (plan 19-12): a copy that lost the duty records nothing.
+      const fence = options.duty === undefined ? {} : options.duty.fence();
+      if (fence === null) return false;
       const result = await store.commit(
-        { expect: { [SINK_POSITION_KEY]: current?.version ?? 0 }, put: { [SINK_POSITION_KEY]: { v: 0, ...next } } },
+        { expect: { ...fence, [SINK_POSITION_KEY]: current?.version ?? 0 }, put: { [SINK_POSITION_KEY]: { v: 0, ...next } } },
         { durable: false },
       );
       return result.ok;
@@ -282,6 +339,14 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
 
   /** Send the window once; true when it moved the position. */
   const send = async (): Promise<boolean> => {
+    if (!sending()) {
+      wasSending = false;
+      return false;
+    }
+    if (!wasSending) {
+      wasSending = true;
+      await options.beforeSending?.();
+    }
     if (window.length === 0 && beyond) await refill();
     if (window.length === 0 || performance.now() < retryAfter) return false;
     // Pacing: half a batch or more goes at once; less waits until a second has passed since the last write.
@@ -310,7 +375,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     } finally {
       inFlight = undefined;
     }
-    if (stopped) return false;
+    if (stopped || !sending()) return false;
     // Never back, never past what was sent.
     const through = typeof acked === 'number' && Number.isSafeInteger(acked) ? Math.min(acked, last.evidenceSeq) : position.evidenceSeq;
     if (through <= position.evidenceSeq) {
@@ -341,6 +406,17 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     return true;
   };
 
+  /**
+   * On standby (plan 19-12): the position the drain duty's holder recorded,
+   * as this copy's view has it; its records leave this copy's buffer.
+   */
+  const adopt = async (): Promise<void> => {
+    const stored = readPosition(await store.get(SINK_POSITION_KEY));
+    if (stored.evidenceSeq <= position.evidenceSeq) return;
+    position = stored;
+    buffer.ack(stored.evidenceSeq);
+  };
+
   /** Read, then send while there is something to send; one run at a time. */
   const pump = (): Promise<void> => {
     if (running !== undefined) {
@@ -352,6 +428,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
         do {
           again = false;
           await readNew();
+          if (!sending()) await adopt();
           while (!stopped && (await send())) {
             // Keep sending while the sink keeps up.
           }
@@ -375,7 +452,12 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       poll = setInterval(() => {
         buffer.cause();
         void buffer.writeGap();
-        if (store.headSeq > cursor || window.length > 0 || beyond) void pump();
+        // Several copies (plan 19-12): catch up first, so what other copies wrote and acknowledged is read.
+        void (store.catchUp?.() ?? Promise.resolve())
+          .catch(() => undefined)
+          .then(() => {
+            if (store.headSeq > cursor || window.length > 0 || beyond || !sending()) void pump();
+          });
       }, pollMs);
       poll.unref();
       void pump();
@@ -398,6 +480,36 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       await running;
       // 19-13: a clean shutdown anchors the last acknowledged evidence.
       await options.checkpoints?.close();
+    },
+    async dutyStarted(): Promise<void> {
+      if (stopped) return;
+      await running;
+      // What the last holder recorded: send from there (a replay the sink skips, at worst).
+      const stored = readPosition(await store.get(SINK_POSITION_KEY));
+      if (stored.evidenceSeq > position.evidenceSeq) {
+        position = stored;
+        buffer.ack(stored.evidenceSeq);
+      }
+      window = [];
+      windowSizes.length = 0;
+      windowBytes = 0;
+      beyond = buffer.headEvidenceSeq > position.evidenceSeq;
+      retryAfter = 0;
+      wait = backoff.min;
+      void pump();
+    },
+    async dutyStopped(): Promise<void> {
+      clearTimeout(retry);
+      clearTimeout(paced);
+      retry = undefined;
+      paced = undefined;
+      inFlight?.abort(new Error('MCPack: the evidence drain duty moved to another copy.'));
+      await running;
+      window = [];
+      windowSizes.length = 0;
+      windowBytes = 0;
+      beyond = true;
+      wasSending = false;
     },
     status() {
       return { ...counts, position };

@@ -14,7 +14,7 @@ import type { RiskEngine } from './engine/risk-engine.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { createPipeline, createReservationQueue, reservedArgumentOf } from './pipeline/stages.js';
 import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
-import { newDecisionId } from './pipeline/refusals.js';
+import { genericRefusal, newDecisionId } from './pipeline/refusals.js';
 import { ephemeralKeyRing } from './keys/provider.js';
 import type { LoadedKeyRing } from './keys/provider.js';
 import { callFacts, DEFAULT_EVIDENCE_PROFILE, rawArgs, withEvidenceProfile } from './evidence/profile.js';
@@ -292,6 +292,20 @@ export interface GateOptions {
   readonly holdPrompt?: 'none' | 'mrtr' | undefined;
   /** The `requestState` key ring (18-17), read on every use like `contentKey`. Undefined: a random per-process key. */
   readonly requestStateKey?: (() => LoadedKeyRing | undefined) | undefined;
+  /**
+   * Internal (plan 19-12; ADR-001 §4.7 item 8): whether this copy holds the
+   * sweep duty. With several copies only the holder's timer sweeps; the
+   * others' ticks do nothing. Undefined: this gate sweeps (one copy).
+   */
+  readonly sweepDuty?: (() => boolean) | undefined;
+  /**
+   * Internal (plan 19-12; ADR-001 §4.7 items 2 and 10): asked before a read
+   * that carries authority, `search_tools` and the check-back. It catches up
+   * on other copies first, and answers false when this copy must not answer
+   * (a higher configuration generation started): the generic refusal then.
+   * Undefined: always answers.
+   */
+  readonly authorityRead?: (() => Promise<boolean>) | undefined;
 }
 
 /**
@@ -637,7 +651,17 @@ export function createGate(opts: GateOptions): Gate {
     approverResource: resource,
     evidenceProfile: profile,
   });
-  const holdHooks: PipelineHooks = { admitHold, checkBack: createCheckBack(holdStore) };
+  const checkBack = createCheckBack(holdStore);
+  // Plan 19-12: the check-back carries authority (a stored result), so it reads after a catch-up, and a
+  // superseded copy answers it with the generic refusal.
+  const authorityRead = opts.authorityRead;
+  const holdHooks: PipelineHooks = {
+    admitHold,
+    checkBack:
+      authorityRead === undefined
+        ? checkBack
+        : async (input) => ((await authorityRead()) ? checkBack(input) : genericRefusal(input.decisionId)),
+  };
 
   // The hold sweep: one unref'd timer with a rulebook or a risk engine (whose holds and MCPack-named
   // operations need it too; R1-C-6), one sweep at a time (Phase 19: the journal's compaction).
@@ -647,6 +671,8 @@ export function createGate(opts: GateOptions): Gate {
   const sweepTimer =
     (rulebook !== undefined || opts.riskEngine !== undefined) && sweepMs > 0
       ? setInterval(() => {
+          // Plan 19-12: with several copies, only the sweep duty's holder sweeps; the others' ticks do nothing.
+          if (opts.sweepDuty !== undefined && !opts.sweepDuty()) return;
           if (sweeping) {
             sweepCounts.skipped += 1;
             return;
@@ -970,6 +996,8 @@ export function createGate(opts: GateOptions): Gate {
     const operationId = typeof metaId === 'string' && metaId.length > 0 && metaId.length <= 128 ? metaId : undefined;
     if (name === 'search_tools') {
       if (!isUsablePrincipal(principal)) return deny(name);
+      // Plan 19-12: what a role may see is authority; a superseded copy (old roles) answers nothing.
+      if (authorityRead !== undefined && !(await authorityRead())) return genericRefusal(newDecisionId());
       const result = await engine.searchTools(args, {
         role: roleFor(principal),
         owner: principal.budgetKey,
