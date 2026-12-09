@@ -29,7 +29,7 @@ import { decisionsFirst, JournalWriter } from '../src/journal/writer.js';
 import type { WriterEntry } from '../src/journal/writer.js';
 import { prepareRecord } from '../src/journal/chain.js';
 import { recover } from '../src/journal/recover.js';
-import { createGateClock } from '../src/state/memory-store.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import { verifyJournal } from '../src/evidence/verify.js';
 import { CLOCK_TOLERANCE_MS } from '../src/state/memory-store.js';
 import { buildCallerEvidence, evidenceKey, outboxKey, withRecords } from '../src/state/records.js';
@@ -41,6 +41,7 @@ import { writeFileSync } from 'node:fs';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { createMCPackServer } from '../src/build.js';
+import { OPERATION_META_KEY } from '../src/gate.js';
 import { NATIVE_WINDOWS_REFUSAL } from '../src/journal/dir.js';
 import { LOCK_SELF_CHECK_REFUSAL } from '../src/journal/locks.js';
 import { loadManifest, manifestToolEntry, UNSEALED_RULEBOOK } from '../src/manifest/manifest.js';
@@ -1102,5 +1103,78 @@ describe('the turn and the durable wait', () => {
     const result = await call;
     expect(result.isError).not.toBe(true);
     expect(d.calls.count).toBe(1);
+  });
+});
+
+// ─── Reconcile and assembly edges (19-07 coverage follow-up) ─────────────────
+
+describe('reconcile and assembly edges', () => {
+  it('a retry of an uncertain retryable operation whose claim misses the durable wait is a D9 refusal, with no dispatch', async () => {
+    const d = await deployment();
+    const fault = faultFs();
+    const retryable = {
+      ...PAY_RULEBOOK,
+      tools: { ...PAY_RULEBOOK.tools, record_payment: { ...PAY_RULEBOOK.tools['record_payment']!, sideEffects: 'retryable' } },
+    } as Rulebook;
+    const started = await d.start({ journal: { durableWaitTimeoutMs: 100 }, io: { raw: fault.raw }, config: { manifest: d.manifest(1, { rulebook: retryable }) } });
+    const handle = await declarePlan(started);
+    const store = started.journal!.store()!;
+    const retry = () =>
+      started.gate.callTool(started.stdioPrincipal, 'record_payment', { amount: 1, currency: 'usd', note: 'retry', plan_handle: handle }, signal(), {
+        meta: { [OPERATION_META_KEY]: 'op-retry-1' },
+      });
+    const statuses = async (): Promise<string[]> => {
+      const out: string[] = [];
+      for await (const [, entry] of store.scan('op/')) out.push((entry.value as { status: string }).status);
+      return out;
+    };
+    let stall: Promise<void> | undefined;
+    fault.before('fsync', () => stall);
+
+    // The first attempt's reservation misses the durable wait, then lands: the operation is uncertain.
+    const first = latch();
+    stall = first.wait;
+    expect(textOf(await retry())).toMatch(/^Refused\./);
+    stall = undefined;
+    first.open();
+    await vi.waitFor(async () => expect(await statuses()).toEqual(['uncertain']));
+
+    // The retry reconciles it: a retryable tool claims it to run again, and that claim misses the durable wait.
+    const second = latch();
+    stall = second.wait;
+    const result = await retry();
+    expect(textOf(result)).toMatch(/^Refused\. \(decision dec_[A-Za-z0-9_-]+\)$/);
+    expect(d.calls.count).toBe(0);
+    expect(started.handle.metrics().decisions.refusedD9).toBe(2);
+    stall = undefined;
+    second.open();
+    await vi.waitFor(async () => {
+      const denied = (await store.readAfter(0)).filter((r) => r.kind === 'evidence' && r.record.phase === 'denied');
+      expect(denied.map((r) => (r.kind === 'evidence' ? (r.record as unknown as { rulesFired: string[] }).rulesFired : []))).toEqual([
+        ['journal.durable_timeout'],
+        ['journal.durable_timeout'],
+      ]);
+    });
+    expect(d.calls.count).toBe(0);
+  });
+
+  it("an injected store beside config.journal is refused; before startAssembled opens the journal, the gate's store refuses", async () => {
+    const d = await deployment();
+    const config: MCPackConfig = { roles: PAY_ROLES, defaultRole: 'agent', keys: d.keys, manifest: d.manifest(1), journal: { dir: d.journalDir, fsyncProbe: 'off' } };
+    const input = {
+      ...createBuildBackend(paymentTools(d.calls)),
+      serverInfo: { name: 'fs-test', version: '1.0.0' },
+      journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const },
+    };
+    expect(() => assemble(config, { ...input, store: createMemoryStateStore() })).toThrow(
+      'MCPack: internal: an injected store and config.journal exclude each other.',
+    );
+    const assembled = assemble(config, input);
+    cleanups.push(() => assembled.handle.destroy());
+    // The store throws ("the journal isn't open yet"); the call fails closed, undispatched.
+    const early = await assembled.gate.callTool(assembled.stdioPrincipal, 'list_payments', {}, signal());
+    expect(early.isError).toBe(true);
+    expect(textOf(early)).toMatch(/^Refused\. \(decision dec_[A-Za-z0-9_-]+\)$/);
+    expect(d.calls.count).toBe(0);
   });
 });

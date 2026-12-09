@@ -369,3 +369,52 @@ Numbering continues after 19-04's items 37–43.
 8. **Coverage** fell from 99.87% to 99.64%: "Where the 37 uncovered statements are" lists them and says which in-process tests could cover them.
 
 The CTO merges this branch into `feat/19-sealed-journal`; the phase branch isn't merged here again.
+
+## Coverage follow-up (2026-12-09)
+
+Branch `fix/19-07-coverage`, from `feat/19-sealed-journal` at 4479c5c. In-process tests for the coverable statements "Where the 37 uncovered statements are" lists, and the dead guard removed. No behaviour change; every existing test runs unchanged (the new ones are additions).
+
+| Commit | What |
+|---|---|
+| `177b080` refactor(19-07) | `file-store.ts`: the durable-wait timer's `if (queued.settled) return` removed (dead, below) |
+| `fc50431` test(19-07) | `test/file-store-limits.test.ts` (new, 8 tests): the file store's limits and defensive branches, the writer's all-refused flush, the gate's `recordTooLargeAtHold` |
+| `1241696` test(19-07) | `test/file-store.test.ts`, 2 tests appended: a reconcile claim refused by D9, the assembly's journal edges |
+
+**Coverage:** **99.64% (10,444 / 10,481) before, 99.82% (10,461 / 10,479) after**; 37 uncovered statements before, 18 after. The total fell by 2 because the removed guard was two statements (its `if`, covered, and its `return`, never run). 80 files, 3,503 tests (3,493 before).
+
+**Covered now (18 of the 25 new in 19-07):**
+- `file-store.ts:408`, `:412`, `:418`, `:876`: a durable batch read back after it changed on disk (header magic overwritten, a payload byte flipped, a re-encoded batch whose frame isn't a record), through `get` of an evidence key and `readAfter`;
+- `:434`, `:848`, `:852`, `:854`: `get` of a queued delete; `scan` over outbox keys, with a limit, and over a queued delete (`fsync` held by a fault hook);
+- `:522`: a batch whose durable wait timed out (50 ms), whose stalled `fsync` then fails with `EIO`: it keeps its `durable_timeout` answer, `onLate` never runs;
+- `:717`: `fault.fail('stat', 'EACCES')` stops startup, releases the write lock, and the next `open` starts;
+- `:751`: a journal built (`journal-builder.ts`) with writer number 2^32 − 1;
+- `:577`, `:605`: 65,536 small records; then `floor(4 MiB / frameBound(64)) + 1` small records, under 4 MiB of JSON but past the payload bound;
+- `writer.ts:380`: a writer-side refusal (`mcpack/carried` not a list) alone in its flush: nothing written, the next flush writes;
+- `gate.ts:744`: a `createGate` over the memory store; a held call under `heldRequestBytes` whose worst-case `authorized` record won't fit is denied and counted, and one that fits is held;
+- `reserve.ts:1091`: a served deployment with `record_payment` made `retryable`; the first attempt misses the durable wait and lands as `uncertain`; the retry with the same operation ID reconciles, and its claim misses the durable wait: `journal.durable_timeout`, no dispatch, `refusedD9` 2;
+- `serve.ts:475`: `assemble` with an injected store and `config.journal`;
+- `serve.ts:1063`: a call after `assemble`, before `startAssembled`: the forwarding store throws, the call is refused (generic refusal), undispatched.
+
+**Dead code removed: `file-store.ts:645`** (`if (queued.settled) return` in the durable-wait timer). The timer is armed before `writer.enqueue` hands the batch's `done` and `fail` to the writer. Both call `clearTimeout(batch.timer)` before they set `settled`, and Node never runs a cleared timer's callback. The callback runs at most once. So it only runs for an unsettled batch. A one-line comment now says so. `writer.ts` had no dead code (its one uncovered statement, `:380`, is covered now).
+
+**Left uncovered (6 of the 25), and why:**
+- `file-store.ts:231` (`package.json` unreadable, `mcpack: 'unknown'`): only by mocking `node:fs` for a fresh module graph; not chased, as agreed.
+- `serve.ts:1083` (closing a store that rejects): `close` already swallows a close error; not chased, as agreed.
+- `serve.ts:630`, `:1070`, `:1076` (`JournalSetup.probe()`, the forwarding store's `open` and `close`): dead, left for 19-09, which owns `serve.ts` this wave and removes them.
+- `gate.ts:732` (a pipeline with no hold-admission hook): dead in practice; the gate always passes one and its hooks can't be injected. `gate.ts` isn't in this follow-up's files; a candidate for whoever next owns it.
+
+The 12 uncovered before 19-07 are unchanged.
+
+| Gate (Node 22.23.3) | Result |
+|---|---|
+| `typecheck`, `typecheck:test`, `build` | pass |
+| `cmp README.md docs/docs.md`, `check:invisible` | pass (230 files) |
+| `npm run test:coverage` | 80 files, 3,503 passed; 99.82% (10,461 / 10,479) |
+| `npm run test:multi` | 5 passed, 14.2 s |
+| oidc `test:coverage` | 416 passed, 100% (581 / 581), unchanged |
+| `npx tsx test/harness/ph2-timing.ts` | PASS (3 repeats of 1,000 calls per class) |
+| `npx tsx test/harness/latency-v2.ts --gated --quick` | exit 0 (not judged at n=1) |
+| `npx tsx test/harness/rc18-self-check.ts` | 90 passed, 0 failed |
+| Privacy grep (tracked files, commit messages), absolute paths | no hits |
+
+**A flake seen once, not from this change:** the first full coverage run failed `test/serve.test.ts` "IH-4 (stdio): the implicit session outlives the idle TTL…" (a 50 ms session TTL and a 150 ms sleep, on a roles-only build with no journal). It passed 5 of 5 alone and in the next full run. It is a timing test on real time; a candidate for a fake clock (carry).
