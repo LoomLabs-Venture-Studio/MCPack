@@ -1,7 +1,7 @@
 /**
  * The journal's I/O layer (plan 19-03): the all-bytes write path and the
- * failed state (IO-1 … IO-3), the filesystem checks (IO-4) and the directory
- * rules (IO-5). Faults are injected in process (`support/fault-fs.ts`,
+ * failed state (IO-1 … IO-3), the filesystem checks (IO-4), the directory
+ * rules (IO-5), the startup fsync probe (IO-6) and the batch checksum (IO-7). Faults are injected in process (`support/fault-fs.ts`,
  * D-19-35); everything runs under the OS temp directory, never a Windows
  * drive.
  */
@@ -19,7 +19,16 @@ import {
   renameDurably,
 } from '../src/journal/dir.js';
 import { createFileOps, JournalFailedError, nodeRawFs, type FileOps } from '../src/journal/fileops.js';
+import { batchChecksum } from '../src/journal/checksum.js';
 import { checkJournalFilesystem, FS_MAGIC, networkFsRefusal, OVERLAYFS_WARNING, TMPFS_REFUSAL } from '../src/journal/fs-check.js';
+import {
+  DEFAULT_FSYNC_BUDGET_CEILING_MS,
+  FSYNC_PROBE_FILE,
+  FSYNC_PROBE_MAX_MS,
+  FSYNC_PROBE_MAX_SAMPLES,
+  fsyncBudgetWarning,
+  probeFsync,
+} from '../src/journal/fsync-probe.js';
 import { faultFs } from './support/fault-fs.js';
 
 const ROOT = mkdtempSync(join(tmpdir(), 'mcpack-journal-io-'));
@@ -544,5 +553,161 @@ describe('The journal directory (§1, §11.1)', () => {
     await renameDurably(fileOps, join(dir, 'journal.old'), join(evidence, 'moved'));
     expect(f.fsynced.slice(before)).toEqual([evidence, dir]);
     expect(existsSync(join(evidence, 'moved'))).toBe(true);
+  });
+});
+
+// Every probe below runs up to 64 real fsyncs (the fake clock only measures them), so each test gets 60 s.
+describe('The startup fsync probe (R-29, ADR-002 §3)', { timeout: 60_000 }, () => {
+  /**
+   * A fake millisecond clock that each fsync advances by the next duration,
+   * so every sample measures exactly that duration.
+   */
+  function timed(durations: number[]) {
+    const f = faultFs();
+    let t = 0;
+    const queue = [...durations];
+    f.before('fsync', () => {
+      t += queue.shift() ?? 0;
+    });
+    return { f, now: () => t };
+  }
+
+  it('IO-6: at most 64 samples; p50, p99 (nearest rank), max and the budget 1 ms + 2 × p99; no warning under the ceiling', async () => {
+    // 0.1 ms … 6.4 ms in a shuffled order: 208 ms in all, inside the 500 ms cap.
+    const durations = Array.from({ length: 70 }, (_, i) => ((i * 37) % 64) / 10 + 0.1);
+    const { f, now } = timed(durations);
+    const warn = vi.fn();
+    const dir = scratch();
+    const result = await probeFsync(dir, { fileOps: createFileOps(f.raw), now, warn });
+    expect(result).toEqual({
+      samples: 64,
+      p50Ms: 3.2,
+      p99Ms: 6.4,
+      maxMs: 6.4,
+      budgetMs: 13.8,
+      ceilingMs: DEFAULT_FSYNC_BUDGET_CEILING_MS,
+      overCeiling: false,
+    });
+    expect(Object.isFrozen(result)).toBe(true);
+    expect(f.calls.fsync).toBe(FSYNC_PROBE_MAX_SAMPLES);
+    expect(f.calls.write).toBe(64);
+    expect(warn).not.toHaveBeenCalled();
+    // The scratch file is gone.
+    expect(existsSync(join(dir, FSYNC_PROBE_FILE))).toBe(false);
+    expect(FSYNC_PROBE_FILE).toBe('fsync-probe.tmp');
+  });
+
+  it('IO-6: at most 500 ms; above the ceiling the §11.2 warning is logged once', async () => {
+    const { f, now } = timed(Array.from({ length: 64 }, () => 120));
+    const warn = vi.fn();
+    const result = await probeFsync(scratch(), { fileOps: createFileOps(f.raw), now, warn });
+    // Samples start at 0, 120, 240, 360 and 480 ms: the sixth would start at 600 ms.
+    expect(FSYNC_PROBE_MAX_MS).toBe(500);
+    expect(result).toMatchObject({ samples: 5, p50Ms: 120, p99Ms: 120, maxMs: 120, budgetMs: 241, ceilingMs: 25, overCeiling: true });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      'MCPack: warning: fsync p99 in the journal directory is 120.0 ms (5 samples), so the latency budget here is 241.0 ms, above the 25 ms ceiling. See docs/journal.md (storage).',
+    );
+  });
+
+  it('IO-6: the §11.2 example: p99 31.2 ms over 64 samples gives a 63.4 ms budget, above the 25 ms ceiling', async () => {
+    const { f, now } = timed([...Array.from({ length: 63 }, () => 0.5), 31.2]);
+    const warn = vi.fn();
+    const result = await probeFsync(scratch(), { fileOps: createFileOps(f.raw), now, warn });
+    expect(result).toMatchObject({ samples: 64, p50Ms: 0.5, p99Ms: 31.2, budgetMs: 63.4, overCeiling: true });
+    expect(warn.mock.calls).toEqual([
+      [
+        'MCPack: warning: fsync p99 in the journal directory is 31.2 ms (64 samples), so the latency budget here is 63.4 ms, above the 25 ms ceiling. See docs/journal.md (storage).',
+      ],
+    ]);
+  });
+
+  it('IO-6: one slow first sample ends the probe; a higher ceiling silences the warning; console.warn by default', async () => {
+    const slow = timed([700]);
+    const warn = vi.fn();
+    const one = await probeFsync(scratch(), { fileOps: createFileOps(slow.f.raw), now: slow.now, warn });
+    expect(one).toMatchObject({ samples: 1, p50Ms: 700, p99Ms: 700, maxMs: 700, budgetMs: 1401 });
+    expect(warn.mock.calls[0]![0]).toContain('is 700.0 ms (1 sample), so the latency budget here is 1401.0 ms');
+
+    const quiet = timed(Array.from({ length: 64 }, () => 120));
+    expect(await probeFsync(scratch(), { fileOps: createFileOps(quiet.f.raw), now: quiet.now, ceilingMs: 300, warn })).toMatchObject({
+      budgetMs: 241,
+      ceilingMs: 300,
+      overCeiling: false,
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    const spy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const loud = timed([700]);
+      const result = await probeFsync(scratch(), { fileOps: createFileOps(loud.f.raw), now: loud.now });
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith(fsyncBudgetWarning(result!));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("IO-6: with fsyncProbe: 'off' nothing is probed and nothing is logged", async () => {
+    const f = faultFs();
+    const warn = vi.fn();
+    const dir = scratch();
+    expect(await probeFsync(dir, { fileOps: createFileOps(f.raw), mode: 'off', ceilingMs: 1, warn })).toBeNull();
+    expect(f.calls.open).toBe(0);
+    expect(f.calls.fsync).toBe(0);
+    expect(warn).not.toHaveBeenCalled();
+    expect(existsSync(join(dir, FSYNC_PROBE_FILE))).toBe(false);
+  });
+
+  it('IO-6: the real probe measures this directory within its caps and leaves nothing behind', async () => {
+    const f = faultFs();
+    const dir = scratch();
+    // A stale scratch file from a crash during an earlier probe is reused.
+    writeFileSync(join(dir, FSYNC_PROBE_FILE), 'stale');
+    const result = await probeFsync(dir, { fileOps: createFileOps(f.raw), mode: 'startup', warn: () => undefined });
+    expect(result!.samples).toBeGreaterThanOrEqual(1);
+    expect(result!.samples).toBeLessThanOrEqual(64);
+    expect(f.calls.fsync).toBe(result!.samples);
+    expect(result!.p50Ms).toBeLessThanOrEqual(result!.p99Ms);
+    expect(result!.p99Ms).toBeLessThanOrEqual(result!.maxMs);
+    expect(result!.budgetMs).toBe(Math.round((1 + 2 * result!.p99Ms) * 1000) / 1000);
+    expect(existsSync(join(dir, FSYNC_PROBE_FILE))).toBe(false);
+  });
+
+  it('IO-6: an fsync error during the probe fails the journal and is the error reported; a cleanup error after a good probe is reported', async () => {
+    const f = faultFs().fail('fsync', 'EIO');
+    const fileOps = createFileOps(f.raw);
+    const err = await probeFsync(scratch(), { fileOps }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(JournalFailedError);
+    expect(fileOps.failure).toMatchObject({ op: 'fsync', code: 'EIO' });
+    expect(f.calls.fsync).toBe(1);
+
+    const cleanup = faultFs().fail('unlink', 'EACCES');
+    expect(await codeOf(probeFsync(scratch(), { fileOps: createFileOps(cleanup.raw), warn: () => undefined }))).toBe('EACCES');
+  });
+});
+
+describe('The batch checksum (§2.5: CRC-32)', () => {
+  it('IO-7: CRC-32 of "123456789" is the standard check value 0xCBF43926', () => {
+    expect(batchChecksum(Buffer.from('123456789', 'ascii'))).toBe(0xcbf43926);
+    expect(batchChecksum(new Uint8Array(0))).toBe(0);
+    // Continued over parts, it equals the checksum of the whole.
+    expect(batchChecksum(Buffer.from('56789'), batchChecksum(Buffer.from('1234')))).toBe(0xcbf43926);
+  });
+
+  it('IO-7: a one-byte flip anywhere in a batch is detected', () => {
+    const batch = Buffer.from(Array.from({ length: 300 }, (_, i) => (i * 131) & 0xff));
+    const good = batchChecksum(batch);
+    for (let i = 0; i < batch.length; i++) {
+      for (const bit of [0x01, 0x80]) {
+        const flipped = Buffer.from(batch);
+        flipped[i]! ^= bit;
+        expect(batchChecksum(flipped), `byte ${i} bit ${bit}`).not.toBe(good);
+      }
+    }
+    // A whole byte replaced, as a torn write leaves it.
+    const torn = Buffer.from(batch);
+    torn[150] = 0;
+    expect(batchChecksum(torn)).not.toBe(good);
   });
 });
