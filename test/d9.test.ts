@@ -267,8 +267,11 @@ describe('D9-1, D9-2: the buffer at its limit in enforce mode', () => {
 
   it('D9-2 (disk too slow): a durable wait that times out logs "disk too slow" once', async () => {
     const fault = faultFs();
+    // A disk that doesn't answer until the test lets it: only the durable wait can end the call's commit.
     const stall = { on: false };
-    fault.before('fsync', () => (stall.on ? new Promise((resolve) => setTimeout(resolve, 400)) : undefined));
+    let answer!: () => void;
+    const disk = new Promise<void>((resolve) => (answer = resolve));
+    fault.before('fsync', () => (stall.on ? disk : undefined));
     // The subject is the durable-wait timeout: 100 ms.
     const s = await start({ journal: { durableWaitTimeoutMs: 100 }, journalIo: { raw: fault.raw } });
     stall.on = true;
@@ -278,6 +281,7 @@ describe('D9-1, D9-2: the buffer at its limit in enforce mode', () => {
     expect(s.logs).toContain("MCPack: evidence can't be written (disk too slow); gated calls are refused.");
     expect(metrics(s).decisions.refusedD9).toBe(1);
     stall.on = false;
+    answer();
   });
 });
 

@@ -13,7 +13,7 @@ import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSyn
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { prepareRecord } from '../src/journal/chain.js';
@@ -43,7 +43,7 @@ import type { MCPackConfig } from '../src/types.js';
 import { EVIDENCE_UNAVAILABLE, EvidenceBuffer } from '../src/evidence/buffer.js';
 import { EVIDENCE_PREFIX, evidenceKey, outboxKey, withRecords } from '../src/state/records.js';
 import { faultFs } from './support/fault-fs.js';
-import { sampleEvent, sampleEvidence } from './support/store-contract.js';
+import { manualClock, sampleEvent, sampleEvidence } from './support/store-contract.js';
 import { switchCheckpoint, writerRecord } from './support/journal-builder.js';
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
@@ -300,7 +300,8 @@ describe('catch-up between copies (MC-1 … MC-4)', () => {
     const q2 = b.store.commitQueued({ expect: { k1: (await b.store.get('k1'))!.version }, put: { k1: 'b2', k2: 'b2' } }); // read q1
     const q3 = b.store.commitQueued({ expect: { k3: v3 }, put: { k3: 'b3' } }); // independent
     const q4 = b.store.commitQueued({ expect: { k2: (await b.store.get('k2'))!.version }, put: { k2: 'b4' } }); // read q2
-    await ticks();
+    // All five accepted at queue time before A writes: the conflicts come at B's flush, under the lock.
+    expect(await Promise.all([q0, q1, q2, q3, q4].map((q) => q.queued))).toEqual(Array(5).fill(OK));
     expect(await a.store.commit({ expect: { k1: v1 }, put: { k1: 'a1' } })).toEqual(OK);
     b.locks.paused = false;
     expect(await Promise.all([q0.durable, q1.durable, q2.durable, q3.durable, q4.durable])).toEqual([
@@ -549,14 +550,17 @@ describe('fresh reads and the writer', () => {
     // Hold B's catch-up under the lock in its first read.
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
+    let inRead!: () => void;
+    const reading = new Promise<void>((resolve) => (inRead = resolve));
     let armed = true;
     fault.before('read', async () => {
       if (!armed) return;
       armed = false;
+      inRead();
       await held;
     });
     const write = b.store.commitQueued({ put: { y: 2 } });
-    await vi.waitFor(() => expect(armed).toBe(false));
+    await reading;
     let seen: unknown;
     const fresh = b.store.get<number>('x', { fresh: true }).then((got) => (seen = got?.value));
     await ticks();
@@ -574,23 +578,39 @@ describe('fresh reads and the writer', () => {
     // While B's own batch is being written, a fresh read reads nothing: no other copy can append.
     let fsynced!: () => void;
     const stall = new Promise<void>((resolve) => (fsynced = resolve));
-    fault.before('fsync', () => stall);
+    let inFsync!: () => void;
+    const writing = new Promise<void>((resolve) => (inFsync = resolve));
+    fault.before('fsync', () => {
+      inFsync();
+      return stall;
+    });
     const pending = b.store.commitQueued({ put: { z: 3 } });
-    await ticks(20);
+    // B's flush is in its fsync, under the lock: the fresh read finds this copy writing.
+    await writing;
     expect((await b.store.get<number>('z', { fresh: true }))?.value).toBe(3);
     fsynced();
     expect(await pending.durable).toEqual(expect.objectContaining({ ok: true }));
   });
 
-  it('close gives up batches a busy write lock keeps from the disk, within closeTimeoutMs', async () => {
+  it('close gives up batches a busy write lock keeps from the disk, at closeTimeoutMs', async () => {
     const s = await shared();
     const a = await s.open(1, { closeTimeoutMs: 50 });
     a.locks.paused = true;
     const queued = a.store.commitQueued({ put: { k: 1 } });
-    await ticks();
-    const start = performance.now();
-    await a.store.close();
-    expect(performance.now() - start).toBeLessThan(2_000);
+    expect(await queued.queued).toEqual(OK);
+    // close's bound on timers the test moves (left unset, it would be the 2 s durable wait): still waiting at
+    // 49 ms, given up at 50.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldClearNativeTimers: true });
+    onTestFinished(() => void vi.useRealTimers());
+    let closed = false;
+    const closing = a.store.close().then(() => void (closed = true));
+    await vi.advanceTimersByTimeAsync(49);
+    expect(closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    // The lock's wait sees the abort at its next try.
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+    await closing;
     await expect(queued.durable).rejects.toThrow('the write lock stayed busy');
   });
 
@@ -617,25 +637,31 @@ describe('fresh reads and the writer', () => {
     const fileOps = createFileOps();
     const fd = await fileOps.open(s.path, 'r+');
     cleanups.push(() => fileOps.close(fd).catch(() => undefined));
+    // The writer's timer counts its readings, 1/64 ms each (exact in binary). With a window under 1 ms the
+    // yield spins on that timer (yieldHandoff), so it shows in the timer's readings: no real time is measured.
+    const STEP = 1 / 64;
+    const WINDOW = 0.75;
+    let readings = 0;
+    const timer = (): number => (readings += 1) * STEP;
     const acquiredAt: number[] = [];
     const releasedAt: number[] = [];
     let held = false;
     const lock: WriteLock = {
       strategy: 'test',
       acquire: async () => {
-        acquiredAt.push(performance.now());
+        acquiredAt.push(timer());
         held = true;
         return true;
       },
       release: () => {
         held = false;
-        releasedAt.push(performance.now());
+        releasedAt.push(timer());
       },
       get held() {
         return held;
       },
       contended: true,
-      handoffWindowMs: 25,
+      handoffWindowMs: WINDOW,
       close: async () => undefined,
     };
     const writer = new JournalWriter({
@@ -644,6 +670,7 @@ describe('fresh reads and the writer', () => {
       lock,
       writer: 5,
       clock: createGateClock(),
+      timer,
       beforeWrite: async () => [],
     });
     const outcomes: string[] = [];
@@ -663,10 +690,13 @@ describe('fresh reads and the writer', () => {
       };
     }
     // The second batch is queued as the first lands: the next flush, right after the release.
-    writer.enqueue(entry('first', () => writer.enqueue(entry('second'))));
-    await vi.waitFor(() => expect(outcomes).toEqual(['first', 'second']));
+    let secondDone!: () => void;
+    const landed = new Promise<void>((resolve) => (secondDone = resolve));
+    writer.enqueue(entry('first', () => writer.enqueue(entry('second', secondDone))));
+    await landed;
+    expect(outcomes).toEqual(['first', 'second']);
     expect(acquiredAt).toHaveLength(2);
-    expect(acquiredAt[1]! - releasedAt[0]!).toBeGreaterThanOrEqual(20);
+    expect(acquiredAt[1]! - releasedAt[0]!).toBeGreaterThanOrEqual(WINDOW);
     await writer.drain();
   });
 });
@@ -828,8 +858,14 @@ describe('waiting for locks', () => {
 
   it('waitForLock retries until taken or the deadline; yieldHandoff waits about its window', async () => {
     let n = 0;
-    expect(await waitForLock(() => (n += 1) > 3, { timeoutMs: 1_000, stepMs: 1 })).toBe(true);
-    expect(await waitForLock(() => false, { timeoutMs: 5, stepMs: 1 })).toBe(false);
+    // On a timer the test controls: a timer that stands still never reaches the deadline; one that moves
+    // 1 ms a reading reaches it after a fixed number of tries.
+    expect(await waitForLock(() => (n += 1) > 3, { timeoutMs: 1, stepMs: 1, timer: () => 0 })).toBe(true);
+    expect(n).toBe(4);
+    let ms = 0;
+    let tries = 0;
+    expect(await waitForLock(() => ((tries += 1), false), { timeoutMs: 5, stepMs: 1, timer: () => (ms += 1) })).toBe(false);
+    expect(tries).toBe(5);
     let t = 0;
     const clock = (): number => (t += 0.1);
     await yieldHandoff(0.5, clock);
@@ -864,60 +900,78 @@ describe('the fairness yield and the lost gap', () => {
     const s = await shared();
     const locks = s.table.provider();
     const inner = inProcessWriteLock(locks);
-    const acquired: number[] = [];
-    const released: number[] = [];
-    // The in-process lock with a 300 ms window and no busy tries of its own: only "another copy active" can make it yield.
+    // Both copies on one gate clock the test moves: whether another copy is active is read from it alone.
+    const gate = manualClock();
+    // The measurements' timer counts its readings, 1/64 ms each (exact in binary). With a window under 1 ms
+    // a yield spins on that timer (yieldHandoff), so it shows as a lock wait of at least the window: no real
+    // time is measured, and none is waited out.
+    const STEP = 1 / 64;
+    const WINDOW = 0.75;
+    let readings = 0;
+    const timer = (): number => (readings += 1) * STEP;
+    // The in-process lock with no busy tries of its own: only "another copy active" can make it yield.
     const lock: WriteLock = {
       strategy: 'probe',
-      acquire: async (options) => {
-        const ok = await inner.acquire(options);
-        if (ok) acquired.push(performance.now());
-        return ok;
-      },
-      release: () => {
-        inner.release();
-        released.push(performance.now());
-      },
+      acquire: (options) => inner.acquire(options),
+      release: () => inner.release(),
       get held() {
         return inner.held;
       },
       contended: false,
-      handoffWindowMs: 300,
+      handoffWindowMs: WINDOW,
       close: () => inner.close(),
     };
-    const a = createFileStateStore({ dir: s.dir, fileOps: createFileOps(fault.raw), locks, writeLock: lock, setting: SETTING, identity: identityOf(1), policyHash: POLICY });
+    const lockWaits: number[] = [];
+    const a = createFileStateStore({
+      dir: s.dir,
+      fileOps: createFileOps(fault.raw),
+      locks,
+      writeLock: lock,
+      setting: SETTING,
+      identity: identityOf(1),
+      policyHash: POLICY,
+      clock: gate.clock,
+      timer,
+      flushStamps: (waitStart, acquired) => void lockWaits.push(acquired - waitStart),
+    });
     cleanups.push(() => a.close());
     await a.open();
     // Each fsync queues the next batch, so every flush follows the last one back to back.
     let next: (() => void) | undefined;
-    fault.before('fsync', async () => {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      next?.();
-    });
+    fault.before('fsync', () => next?.());
+    /** Four flushes back to back; the lock waits of the last three, each right after a release. */
     const backToBack = async (prefix: string): Promise<number[]> => {
-      acquired.length = 0;
-      released.length = 0;
+      lockWaits.length = 0;
       let left = 3;
       const results: Promise<unknown>[] = [];
+      let queuedAll!: () => void;
+      const allQueued = new Promise<void>((resolve) => (queuedAll = resolve));
       next = () => {
-        if (left > 0) results.push(a.commitQueued({ put: { [`${prefix}${(left -= 1)}`]: 1 } }).durable);
+        if (left === 0) return;
+        results.push(a.commitQueued({ put: { [`${prefix}${(left -= 1)}`]: 1 } }).durable);
+        if (left === 0) queuedAll();
       };
       results.push(a.commitQueued({ put: { [`${prefix}first`]: 1 } }).durable);
-      await vi.waitFor(() => expect(results).toHaveLength(4));
+      await allQueued;
       await Promise.all(results);
       next = undefined;
-      return acquired.slice(1).map((at, i) => at - released[i]!);
+      expect(lockWaits).toHaveLength(4);
+      return lockWaits.slice(1);
     };
+    // Alone: the lock is taken at the timer's next reading, never after a window.
     const alone = await backToBack('alone-');
-    expect(alone).toHaveLength(3);
-    expect(Math.max(...alone)).toBeLessThan(100);
-    // Another copy writes, and this one catches up on it: it is active for OTHERS_ACTIVE_MS.
+    expect(Math.max(...alone)).toBeLessThan(WINDOW);
+    // Another copy writes, and this one catches up on it: it is active for OTHERS_ACTIVE_MS on the gate clock.
     expect(OTHERS_ACTIVE_MS).toBe(5_000);
-    const b = await s.open();
+    const b = await s.open(1, { clock: gate.clock });
     expect(await b.store.commit({ put: { other: 1 } })).toEqual(OK);
     await a.catchUp();
     const shared_ = await backToBack('shared-');
-    expect(Math.min(...shared_)).toBeGreaterThanOrEqual(250);
+    expect(Math.min(...shared_)).toBeGreaterThanOrEqual(WINDOW);
+    // OTHERS_ACTIVE_MS later on the gate clock, with no other write since, the copy is alone again.
+    gate.set(1_000_000 + OTHERS_ACTIVE_MS);
+    const later = await backToBack('later-');
+    expect(Math.max(...later)).toBeLessThan(WINDOW);
   });
 
   it('a gap record a crash lost (a copy cut a torn tail into quarantine and died before writing it) is written by the next copy to write, once', async () => {
@@ -1005,7 +1059,8 @@ describe('catch-up: failures under the lock, stop conditions, re-validation', ()
     const a = await s.open();
     a.locks.paused = true;
     const queued = a.store.commitQueued({ put: { k: 1 } });
-    await ticks();
+    // Queued: its flush has started, and waits for the paused lock.
+    expect(await queued.queued).toEqual(OK);
     await appendForged(s.path, 99, (seq) => [
       encodeRecord({ v: 0, kind: 'state', seq, prev: `sha384:${'0'.repeat(96)}`, hash: `sha384:${'1'.repeat(96)}`, key: 'k', value: 9 } as unknown as JournalRecord),
     ]);
@@ -1058,7 +1113,8 @@ describe('catch-up: failures under the lock, stop conditions, re-validation', ()
     b.locks.paused = true;
     const onOutbox = b.store.commitQueued({ expect: { [key]: 0 }, put: { [key]: event } });
     const onDeleted = b.store.commitQueued({ expect: { k: (await b.store.get('k'))!.version }, put: { k: 2 } });
-    await ticks();
+    // Both accepted at queue time before A writes: they go stale at B's flush, under the lock.
+    expect(await Promise.all([onOutbox.queued, onDeleted.queued])).toEqual([OK, OK]);
     expect(await a.store.commit({ expect: { [key]: 0 }, put: { [key]: event } })).toEqual(OK);
     expect(await a.store.commit({ expect: { k: (await a.store.get('k'))!.version }, put: { k: null } })).toEqual(OK);
     b.locks.paused = false;
@@ -1130,8 +1186,8 @@ const RULEBOOK: Rulebook = {
 interface Served {
   /** Pings that reached the tool. */
   entered(): number;
-  /** The next pings wait until {@link release}. */
-  hold(): void;
+  /** The next pings wait until {@link release}; resolves once one is waiting. */
+  hold(): Promise<void>;
   release(): void;
   start(generation: number, io?: JournalIo, log?: string[]): Promise<Assembled>;
 }
@@ -1142,7 +1198,7 @@ async function servedDeployment(): Promise<Served> {
   const table = lockTable();
   const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
   const keys: DeploymentKeysConfig = { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1'), principal: k('p1') };
-  let gate: { readonly promise: Promise<void>; readonly resolve: () => void } | null = null;
+  let gate: { readonly promise: Promise<void>; readonly resolve: () => void; readonly reached: () => void } | null = null;
   let entered = 0;
   const tools = (): BuildToolDefinition[] => [
     {
@@ -1151,7 +1207,10 @@ async function servedDeployment(): Promise<Served> {
       inputSchema: { type: 'object' },
       handler: async () => {
         entered += 1;
-        if (gate !== null) await gate.promise;
+        if (gate !== null) {
+          gate.reached();
+          await gate.promise;
+        }
         return 'pong';
       },
     },
@@ -1162,7 +1221,10 @@ async function servedDeployment(): Promise<Served> {
     hold() {
       let resolve!: () => void;
       const promise = new Promise<void>((r) => (resolve = r));
-      gate = { promise, resolve };
+      let reached!: () => void;
+      const inHandler = new Promise<void>((r) => (reached = r));
+      gate = { promise, resolve, reached };
+      return inHandler;
     },
     release() {
       gate?.resolve();
@@ -1220,14 +1282,15 @@ describe('two served copies on one journal', () => {
     const signal = new AbortController().signal;
     expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
     expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
-    // The completions ride the idle flush; then each copy catches up on the other's.
-    await vi.waitFor(async () => {
-      await a.journal!.store()!.catchUp();
-      await b.journal!.store()!.catchUp();
-      const calls = (s: Assembled): number => s.engine.analyticsView.events().filter((e) => e.type === 'call').length;
-      // Each copy counts its own call and the other's, once.
-      expect([calls(a), calls(b)]).toEqual([2, 2]);
-    });
+    // Each completion is queued (durable: false) when its call answers: a durable write behind it on each copy
+    // brings it to the disk in the same flush. Then each copy catches up on the other's.
+    expect(await a.journal!.store()!.commit({ put: { 'test/flush-a': 1 } })).toEqual({ ok: true });
+    expect(await b.journal!.store()!.commit({ put: { 'test/flush-b': 1 } })).toEqual({ ok: true });
+    await a.journal!.store()!.catchUp();
+    await b.journal!.store()!.catchUp();
+    const calls = (s: Assembled): number => s.engine.analyticsView.events().filter((e) => e.type === 'call').length;
+    // Each copy counts its own call and the other's, once.
+    expect([calls(a), calls(b)]).toEqual([2, 2]);
     // A torn tail a dead writer left, repaired by A's next write under the lock, counts as a gap record (§8).
     const path = join(a.journal!.config.dir, 'journal');
     const head = (await inspectJournal(path, createFileOps())).headSeq;
@@ -1240,13 +1303,16 @@ describe('two served copies on one journal', () => {
   it('T-M5 in process: a copy that reads a higher generation refuses new gated calls and decisions, finishes its run in flight, then exits', async () => {
     const d = await servedDeployment();
     const exits: number[] = [];
+    let exited!: () => void;
+    const exitedOnce = new Promise<void>((resolve) => (exited = resolve));
     const log: string[] = [];
-    const a = await d.start(1, { exit: (code) => void exits.push(code), drainPollMs: 5 }, log);
+    const a = await d.start(1, { exit: (code) => void (exits.push(code), exited()), drainPollMs: 5 }, log);
     const signal = new AbortController().signal;
     // A call in flight on A: its tool waits.
-    d.hold();
+    const inHandler = d.hold();
     const inFlight = a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal);
-    await vi.waitFor(() => expect(d.entered()).toBe(1));
+    await inHandler;
+    expect(d.entered()).toBe(1);
     // Generation 2 starts beside it; A reads its writer record.
     const b = await d.start(2);
     await a.journal!.store()!.catchUp();
@@ -1272,9 +1338,14 @@ describe('two served copies on one journal', () => {
     expect(exits).toEqual([]);
     d.release();
     expect(textOf(await inFlight)).toBe('pong');
-    await vi.waitFor(() => expect(exits).toEqual([SUPERSEDED_EXIT_CODE]));
+    await exitedOnce;
+    expect(exits).toEqual([SUPERSEDED_EXIT_CODE]);
     // The newest generation serves on; generation 2, superseded in turn, drains too once it catches up.
     expect(textOf(await newest.gate.callTool(newest.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    // Its own reads may have got there first (it is then draining, or closed): otherwise catch it up now. Read
+    // and started in one synchronous step, so it can't close in between.
+    const bStore = b.journal!.store()!;
+    if (bStore.supersededBy === null) await bStore.catchUp();
     expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'ping', {}, signal))).toMatch(/^Refused\./);
   });
 });
