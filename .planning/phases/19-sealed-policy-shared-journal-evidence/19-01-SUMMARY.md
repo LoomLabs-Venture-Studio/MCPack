@@ -236,3 +236,12 @@ The final chain ran on Node 22.23.3 as one `&&` chain (D-19-42), at 9a6f367. It 
 12. No absolute local paths in the plan's files, nothing changed under `src/`, and a clean tree.
 
 The workflow validates with Python's YAML parser and with actionlint (through Docker).
+
+## CTO review and board decision (2026-12-09)
+
+- **Board decision on Q10: option (1), with I-worker (D-19-45).** The board accepted the measured cost rather than a native addon or relays. I-worker is the wait strategy 19-08 implements: it passes v2 on the board machine (0.73 / 3.78 ms), has the best linux-ci WA handoff (2.97 ms) and end-to-end WA cost (1.73 ms), and changes nothing in the signed directory layout (I-bell would add a doorbell file).
+- **What the board accepted:** single-copy latency limits are unchanged. When two copies are busy at once, calls cost more than the single-copy budget on fast disks (linux-ci WA about 0.35 ms over 1 + 2 × F; occasional calls beside a saturated copy about 3-5 ms at p99 on linux-ci and macOS). 19-16 measures a two-copy cell and reports it, not judged, and the docs state the expected cost.
+- **The CTO's earlier expectation was wrong.** Before the judged runs I told the board v2 should pass comfortably, from this machine's quick runs. The line is relative to the disk's fsync p99, so on linux-ci's fast storage it was 0.094 ms; RESEARCH §11 risk 2 had named this.
+- **Repetition 0:** the pre-committed sensitivity rule changed no verdict; the registered result stands.
+- **Reports kept in the repo:** `19-01-reports/` holds the three session reports (board machine, linux-ci run 48358130374, macOS run 48358582847), checked for private terms, local paths and non-ASCII before committing. The CI artifacts expire after 90 days; these copies don't.
+- **Carry:** 19-16 adds the two-copy cell (WA- and WB-like, I-worker, linux-ci and the board machine; reported). 19-18 documents the two-copy cost and the WSL2 tail seen under WB (single-copy baseline p99 about 95 ms under that load on the board machine).
