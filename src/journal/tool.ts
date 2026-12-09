@@ -29,6 +29,10 @@
  *   without its gap. `--after-seq 0` is refused: nothing valid would remain
  *   to keep (the first batch is damaged), so a backup or a new history is
  *   the way out ({@link NOTHING_TO_KEEP}).
+ *
+ * **Writer 0** ({@link OFFLINE_WRITER}) **[DOCUMENTED]** is reserved for
+ * offline operator tools: the batches they write carry it, with no `writer`
+ * record. Copies number themselves from 1.
  * - `manifest hash <file>` and `manifest check <file> [--json]`
  *   (`src/manifest/cli.ts`).
  *
@@ -507,13 +511,22 @@ export async function readChain(ops: FileOps, fd: number, end: number): Promise<
 }
 
 /**
+ * The writer number reserved for offline operator tools **[DOCUMENTED]**
+ * (`mcpack journal accept-truncation` here, `clock-reset` in 19-14): their
+ * batches carry it in the header, with no `writer` record. Copies number
+ * themselves from 1, so no copy ever writes under it.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const OFFLINE_WRITER = 0;
+
+/**
  * Writes `records` as one batch at byte `at` of the open journal, chained
  * after `chain` (whose prefix ends at `at`), then `fsync`s it, cuts the file
  * after it, `fsync`s again and `fsync`s the directory. Everything after `at`
  * is replaced. The batch's header carries the gate time (the system clock,
- * never below the journal's highest header time, D-18-51) and the writer
- * number after the journal's highest, which no copy has used: the offline
- * tool writes no `writer` record of its own.
+ * never below the journal's highest header time, D-18-51) and
+ * {@link OFFLINE_WRITER}.
  *
  * @since v2.0 (Phase 19)
  */
@@ -527,7 +540,7 @@ export async function appendOfflineBatch(
   now: number,
 ): Promise<{ readonly records: readonly JournalRecord[]; readonly next: JournalChain; readonly bytes: number; readonly time: number; readonly writer: number }> {
   const time = Math.max(now, chain.maxTime ?? 0);
-  const writer = (chain.maxWriter ?? 0) + 1;
+  const writer = OFFLINE_WRITER;
   const alg = chain.setting!.alg;
   const sealed = chain.seal(
     records.map((record) => prepareRecord(record, alg)),
@@ -907,7 +920,7 @@ async function acceptLocked(root: string, afterSeq: number, given: string, yes: 
     });
     const written = await appendOfflineBatch(ops, path, fd, chain, [{ kind: 'evidence', record: gap as EvidenceBody }], truncateAt, stamp);
     ctx.out(
-      `Accepted: the journal ends at seq ${written.next.headSeq} (the gap record, writer ${written.writer}); ` +
+      `Accepted: the journal ends at seq ${written.next.headSeq} (the gap record, under the offline tools' writer ${written.writer}); ` +
         `the discarded bytes are in ${quarantineFile}. Start the gate again.`,
     );
     return MCPACK_EXIT.ok;
