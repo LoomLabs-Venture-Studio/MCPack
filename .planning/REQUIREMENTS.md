@@ -24,16 +24,18 @@ A phase "owns" a requirement when it builds it and its tests prove it. Where the
 
 ### Phase 17: SDK 2.x port and identity foundation
 
+Ticked on 2026-12-09 (plan 18-21) only where `phases/17-sdk-2-x-port-and-identity-foundation/17-PHASE-GATE.md` records them as met: named in a success criterion that the record maps to passing tests, recorded as a passing gate or verdict, or a follow-up recorded PASS or decided. The record maps success criteria, not requirement IDs, so the product requirements left unticked here have no line of their own in it; see the notes at the end. Phase 17 merged to `main` on 2026-12-07.
+
 **Port and surface**
 - [ ] **REQ-v2-sdk2-both-eras**: A server built with MCPack 2.0 runs on MCP SDK 2.x and serves both protocol 2026-07-28 clients and 2025-era clients (those that open with the older `initialize` handshake), over stdio and Streamable HTTP, including `server/discover`.
 - [ ] **REQ-v2-engine-once**: The engine and its search index are built once per process, outside the SDK's per-request server factory, which closes over them; no request rebuilds the engine.
 - [ ] **REQ-v2-build-mode-first**: Build mode (`createMCPackServer`) is ported first, as decision D5 (deployment shape) requires, using public SDK interfaces only.
 - [ ] **REQ-v2-wrap-as-proxy**: Wrap mode (`mcpack(server, config)`) is rebuilt as an in-process proxy (MCPack server, SDK client, in-memory transport, the user's server) that uses no private SDK internals. Tools registered after wrapping are not visible, and the docs say so.
-- [ ] **REQ-v2-runtime-floor**: The package requires Node 22.13 or later for every use and peer-depends on the SDK 2.x server package instead of SDK 1.x (a breaking change for 2.0.0; the dependency change needs board approval).
+- [x] **REQ-v2-runtime-floor**: The package requires Node 22.13 or later for every use and peer-depends on the SDK 2.x server package instead of SDK 1.x (a breaking change for 2.0.0; the dependency change needs board approval).
 - [ ] **REQ-v2-ingress-edge**: MCPack reads the raw request bytes itself on both transports (its own HTTP body reader and stdin reader), enforces a byte limit while reading (HTTP 413; a fixed JSON-RPC error on stdio, after which the next message is served), validates `Host` and `Origin` on HTTP, and hands the SDK only bytes it has read. The scan rules for duplicate and prototype keys arrive in Phase 18 (R-16); this requirement settles how checked bytes reach the SDK, as ADR-003 §5a asks of Phase 17.
 - [ ] **REQ-v2-schema-delivery**: `{loaded: true}` schema elision is opt-in and works only behind a principal-bound session handle; a schema counts as delivered only when `search_tools` returned it (a direct call no longer marks it loaded). Without a handle, `search_tools` returns full schemas.
 - [ ] **REQ-v2-search-detail-levels**: `search_tools` offers detail levels (names only; names and descriptions; full schemas) and an explicit way to fetch a full schema again.
-- [ ] **REQ-v2-v1-compat**: v1.1 behavioural tests pass with only import and SDK-shape changes and the documented v2 changes (the standard tool surface, default deny when gated, opt-in elision); stdio discovery and role behaviour match v1.1.
+- [x] **REQ-v2-v1-compat**: v1.1 behavioural tests pass with only import and SDK-shape changes and the documented v2 changes (the standard tool surface, default deny when gated, opt-in elision); stdio discovery and role behaviour match v1.1.
 
 **Identity**
 - [ ] **REQ-v2-identity-hook**: Every request passes through one identity hook (`IdentityResolver`) at the transport boundary, for the agent endpoint and for the approver endpoint, which returns a verified `Principal` or refuses (HTTP 401 with a `WWW-Authenticate` challenge naming the resource metadata).
@@ -45,7 +47,7 @@ A phase "owns" a requirement when it builds it and its tests prove it. Where the
 - [ ] **REQ-v2-approver-identity-groundwork**: The identity hook already serves the approver endpoint (`endpoint: 'approver'`) with its own audience, so a caller's agent-endpoint token, or a token valid for both, is refused there; approver principals carry the person key, tenant and delegation chain that Phase 18's approver rule compares. Phase 18 builds the approver API itself.
 
 **Measurement**
-- [ ] **REQ-v2-latency-remeasure**: The gate's non-durable decision path and the 1 ms CPU term of the latency budget are re-measured on protocol 2026-07-28 through the SDK's per-request handler (the Phase 16 benchmark ran on the 2025-era path, QA finding F-7), and the result is recorded against ADR-002's line 1.
+- [x] **REQ-v2-latency-remeasure**: The gate's non-durable decision path and the 1 ms CPU term of the latency budget are re-measured on protocol 2026-07-28 through the SDK's per-request handler (the Phase 16 benchmark ran on the 2025-era path, QA finding F-7), and the result is recorded against ADR-002's line 1.
 
 ### Phase 18: Gate pipeline and declared plans
 
@@ -102,11 +104,11 @@ Text condensed from `16-THREAT-MODEL.md` §3, which is authoritative; the threat
 
 ### Owned by Phase 17
 
-- [ ] **R-1** *No state keyed by transport session*: per-caller state uses server-minted handles bound to the principal, checked on every call. [TM-07, TM-08]
-- [ ] **R-8** *What a principal carries*: issuer, subject, client ID, tenant, delegation chain, a stable budget key, and a person key built from a configured stable person claim (never a pairwise or per-app `sub` alone); self-approval and per-person caps use the person key, and enforce mode refuses to run without one. [TM-04, TM-06]
-- [ ] **R-11** *`call_tool` in the standard surface*: it runs through the same pipeline as a direct call; its inner name gets the same role check and the same `Unknown tool` denial; reserved tools can't be inner calls. [TM-21, TM-51]
-- [ ] **R-21** *Identity in both protocol eras*: identity comes only from a verified token (HTTP, every request) or the configured static principal (stdio); never from `initialize`, `clientInfo` or a session ID. [TM-58]
-- [ ] **R-36** *Role resolution*: inheritance separate from tool lists; own-property lookups in null-prototype maps; startup refuses role/tool name overlaps, prototype member names, unknown parents and cycles; enforce mode refuses an empty role set without an explicit allow-all. [TM-19, TM-21, TM-73]
+- [x] **R-1** *No state keyed by transport session*: per-caller state uses server-minted handles bound to the principal, checked on every call. [TM-07, TM-08]
+- [x] **R-8** *What a principal carries*: issuer, subject, client ID, tenant, delegation chain, a stable budget key, and a person key built from a configured stable person claim (never a pairwise or per-app `sub` alone); self-approval and per-person caps use the person key, and enforce mode refuses to run without one. [TM-04, TM-06]
+- [x] **R-11** *`call_tool` in the standard surface*: it runs through the same pipeline as a direct call; its inner name gets the same role check and the same `Unknown tool` denial; reserved tools can't be inner calls. [TM-21, TM-51]
+- [x] **R-21** *Identity in both protocol eras*: identity comes only from a verified token (HTTP, every request) or the configured static principal (stdio); never from `initialize`, `clientInfo` or a session ID. [TM-58]
+- [x] **R-36** *Role resolution*: inheritance separate from tool lists; own-property lookups in null-prototype maps; startup refuses role/tool name overlaps, prototype member names, unknown parents and cycles; enforce mode refuses an empty role set without an explicit allow-all. [TM-19, TM-21, TM-73]
 
 ### Owned by Phase 18
 
@@ -158,11 +160,11 @@ The spike report (§4, §7) lists what Phase 16 left open for Phase 17 and later
 
 | ID | Follow-up, in plain words | Source | Phase |
 |---|---|---|---|
-| **FU-01** | Test Claude Desktop over HTTP through a short-lived public deployment in the board's Railway project, with the static principal, torn down afterwards | Report §4, §7; ADR-002 decision 2 | 17 |
-| **FU-02** | OAuth token renewal on real clients: after the access token expires, the client gets a new one without a second sign-in and the next call succeeds | Report §4, §7; thresholds §2.4 | 17 |
-| **FU-03** | MRTR holds on real clients (optional) | Report §4, §7 | 17 |
-| **FU-04** | A `call_tool` chat run over stdio on Cursor (optional) | Report §4, §7 | 17 |
-| **FU-05** | Choose the default tool surface: whether to list each caller's role-visible tools in addition to `call_tool` (a question of token cost for clients without their own deferred tool loading) | Report §4, §7; ADR-002 §1 | 17 |
+| **FU-01** | Test Claude Desktop over HTTP through a short-lived public deployment in the board's Railway project, with the static principal, torn down afterwards | Report §4, §7; ADR-002 decision 2 | 17 (met 2026-12-07) |
+| **FU-02** | OAuth token renewal on real clients: after the access token expires, the client gets a new one without a second sign-in and the next call succeeds | Report §4, §7; thresholds §2.4 | 17 (met 2026-12-07) |
+| **FU-03** | MRTR holds on real clients (optional) | Report §4, §7 | 17 (met 2026-12-07) |
+| **FU-04** | A `call_tool` chat run over stdio on Cursor (optional) | Report §4, §7 | 17 (waived by the board, 2026-12-07) |
+| **FU-05** | Choose the default tool surface: whether to list each caller's role-visible tools in addition to `call_tool` (a question of token cost for clients without their own deferred tool loading) | Report §4, §7; ADR-002 §1 | 17 (met 2026-12-07) |
 | **FU-06** | QA LOW-2, on red-team finding RT-18: the raw scan compares keys after JSON unescaping, so `"amount"` duplicates `amount` and `"__proto__"` is `__proto__`; both go into Phase 18's test 7 | Report §7 | 18 (met 2026-12-09) |
 | **FU-07** | QA LOW-3, on RT-20: a forward system-clock step is permanent because the gate's time never comes back down; cap how far the gate's time may lead the system clock, or document an operator recovery procedure | Report §7 | 19 |
 | **FU-08** | QA LOW-4, on RT-02: block compaction while a restatement is unacknowledged, so a second compaction can't overwrite the kept file | Report §7 | 19 |
@@ -175,8 +177,8 @@ The spike report (§4, §7) lists what Phase 16 left open for Phase 17 and later
 | **FU-15** | QA LOW-E, on RT-01: the startup `sudo` check refuses most developer machines; the docs must say the agent's account must not be able to run commands as other users | Report §7 | 21 |
 | **FU-16** | QA LOW-F, on RT-08 and RT-15: the limit of 3 above-cap plan requests a day can hit legitimate users; make it a per-role setting and document it | Report §7 | 18 (met 2026-12-09) |
 | **FU-17** | QA LOW-G: annotate ADR-001's RT-01 revision note as superseded by decision 11 | Report §7 | 16 (done in A4.2) |
-| **FU-18** | Prototype finding P-18: the prototype's identity mapping truncated delegation chains over 8 hops, coerced a non-string `sub`, and let empty and missing tenants collide; Phase 17's identity mapping tests must refuse each | Consolidation §3 | 17 |
-| **FU-19** | Prototype finding P-19: the prototype's key-set verifier allowed a concurrent refetch storm, skipped the check for a string `nbf`, and threw a raw `TypeError` on a non-URL `aud`; Phase 17's verifier tests must cover each | Consolidation §3 | 17 |
+| **FU-18** | Prototype finding P-18: the prototype's identity mapping truncated delegation chains over 8 hops, coerced a non-string `sub`, and let empty and missing tenants collide; Phase 17's identity mapping tests must refuse each | Consolidation §3 | 17 (met 2026-12-07) |
+| **FU-19** | Prototype finding P-19: the prototype's key-set verifier allowed a concurrent refetch storm, skipped the check for a string `nbf`, and threw a raw `TypeError` on a non-URL `aud`; Phase 17's verifier tests must cover each | Consolidation §3 | 17 (met 2026-12-07) |
 
 FU-17 is already done; it is listed so the spike report's list maps completely.
 
@@ -222,11 +224,11 @@ Tracked, not in the v2.0 roadmap. From the roadmap draft §5 and the board's lis
 | REQ-v2-engine-once | Phase 17 | Pending |
 | REQ-v2-build-mode-first | Phase 17 | Pending |
 | REQ-v2-wrap-as-proxy | Phase 17 | Pending |
-| REQ-v2-runtime-floor | Phase 17 | Pending |
+| REQ-v2-runtime-floor | Phase 17 | Complete |
 | REQ-v2-ingress-edge | Phase 17 | Pending |
 | REQ-v2-schema-delivery | Phase 17 | Pending |
 | REQ-v2-search-detail-levels | Phase 17 | Pending |
-| REQ-v2-v1-compat | Phase 17 | Pending |
+| REQ-v2-v1-compat | Phase 17 | Complete |
 | REQ-v2-identity-hook | Phase 17 | Pending |
 | REQ-v2-static-resolver | Phase 17 | Pending |
 | REQ-v2-oidc-adapter | Phase 17 | Pending |
@@ -234,19 +236,19 @@ Tracked, not in the v2.0 roadmap. From the roadmap draft §5 and the board's lis
 | REQ-v2-role-mapping | Phase 17 | Pending |
 | REQ-v2-no-token-passthrough | Phase 17 | Pending |
 | REQ-v2-approver-identity-groundwork | Phase 17 | Pending |
-| REQ-v2-latency-remeasure | Phase 17 | Pending |
-| R-1 | Phase 17 | Pending |
-| R-8 | Phase 17 | Pending |
-| R-11 | Phase 17 | Pending |
-| R-21 | Phase 17 | Pending |
-| R-36 | Phase 17 | Pending |
-| FU-01 | Phase 17 | Pending |
-| FU-02 | Phase 17 | Pending |
-| FU-03 | Phase 17 | Pending |
-| FU-04 | Phase 17 | Pending |
-| FU-05 | Phase 17 | Pending |
-| FU-18 | Phase 17 | Pending |
-| FU-19 | Phase 17 | Pending |
+| REQ-v2-latency-remeasure | Phase 17 | Complete |
+| R-1 | Phase 17 | Complete |
+| R-8 | Phase 17 | Complete |
+| R-11 | Phase 17 | Complete |
+| R-21 | Phase 17 | Complete |
+| R-36 | Phase 17 | Complete |
+| FU-01 | Phase 17 | Complete |
+| FU-02 | Phase 17 | Complete |
+| FU-03 | Phase 17 | Complete |
+| FU-04 | Phase 17 | Waived (board) |
+| FU-05 | Phase 17 | Complete |
+| FU-18 | Phase 17 | Complete |
+| FU-19 | Phase 17 | Complete |
 | REQ-v2-decision-pipeline | Phase 18 | Met (board merge pending) |
 | REQ-v2-risk-engine | Phase 18 | Met (board merge pending) |
 | REQ-v2-declare-intent | Phase 18 | Met (board merge pending) |
@@ -326,14 +328,15 @@ Tracked, not in the v2.0 roadmap. From the roadmap draft §5 and the board's lis
 - **The durable journal sits in Phase 19.** ADR-004's consequences give Phase 19 the file store for several copies, and ADR-001 has its lock-latency test (T-M9) decide that store's design before Phase 19 commits to it. Phase 18 therefore builds the gate on the `StateStore` contract with the in-memory store, and the Phase 18 tests that need restarts or two copies (ADR-003 H-6, RA-1's cross-copy part, RA-4, RA-5, RA-12(b), FL-3, AP-10, and ADR-001 T-R1, T-M1, T-M2) are proven in Phase 19 on the file store. The roadmap draft had Phase 18's restart test and its durable latency check in Phase 18; both move to Phase 19.
 - **R-16** (the raw-byte scan) is Phase 18's, as ADR-003 assigns its test 7; Phase 17's REQ-v2-ingress-edge builds the reader the scan plugs into, which ADR-003 §5a also asks Phase 17 to settle.
 - **R-33** (time) names Phases 18 and 19. Phase 19 owns it because "the gate's time never goes backwards" is defined by the highest timestamp in the journal; Phase 18 uses a clock interface for expiry.
+- **Phase 17 items left unticked (2026-12-09):** REQ-v2-sdk2-both-eras, REQ-v2-engine-once, REQ-v2-build-mode-first, REQ-v2-wrap-as-proxy, REQ-v2-ingress-edge, REQ-v2-schema-delivery, REQ-v2-search-detail-levels, REQ-v2-identity-hook, REQ-v2-static-resolver, REQ-v2-oidc-adapter, REQ-v2-tenant-namespaces, REQ-v2-role-mapping, REQ-v2-no-token-passthrough and REQ-v2-approver-identity-groundwork. `17-PHASE-GATE.md` names none of them: its success-criterion table cites test files (several cover parts of these, for example criterion 1 both protocol eras and criterion 3 the static resolver), but no line records any of them as met as a whole, so ticking them needs a Phase 17 requirement-to-test mapping first. FU-04 is not ticked because the board waived it (Cursor passed the `call_tool` flow over HTTP in Phase 16), which is not the same as met.
 - **R-34** (separate OS user for enforce mode) names Phase 18 as owner through threat TM-64. Phase 21 owns it because the startup check's fallback is watch mode, which Phase 21 builds; Phase 18 still applies TM-64's rules for the developer approver (R-25, REQ-v2-dev-approver).
 
 **Coverage:**
-- Product requirements: 48 total, all mapped (1 complete; Phase 18's 10 met, board merge pending)
-- Security requirements R-1 to R-36: 36 total, all mapped (Phase 17: 5, Phase 18: 18, Phase 19: 12, Phase 21: 1); Phase 18's 18 met, board merge pending
-- Follow-ups FU-01 to FU-19: 19 total, all mapped (1 complete; Phase 18's 7 met, board merge pending; FU-13 by documenting the strict re-check)
+- Product requirements: 48 total, all mapped (4 complete: Phase 16's 1, Phase 17's 3; Phase 18's 10 met, board merge pending)
+- Security requirements R-1 to R-36: 36 total, all mapped (Phase 17: 5, Phase 18: 18, Phase 19: 12, Phase 21: 1); Phase 17's 5 complete; Phase 18's 18 met, board merge pending
+- Follow-ups FU-01 to FU-19: 19 total, all mapped (7 complete: FU-17 and Phase 17's FU-01, FU-02, FU-03, FU-05, FU-18, FU-19; FU-04 waived by the board; Phase 18's 7 met, board merge pending; FU-13 by documenting the strict re-check)
 - Unmapped: 0
 
 ---
 *Requirements defined: 2026-12-05*
-*Last updated: 2026-12-09, Phase 18 close-out (plan 18-21): Phase 18's 35 requirements met, pending the board's merge*
+*Last updated: 2026-12-09, Phase 18 close-out (plan 18-21): Phase 18's 35 requirements met, pending the board's merge; Phase 17's ticked where `17-PHASE-GATE.md` records them met*

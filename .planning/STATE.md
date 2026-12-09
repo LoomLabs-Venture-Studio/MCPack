@@ -102,7 +102,7 @@ Grouped by when they are due. The source of each is in brackets; details in that
 - Front-of-line runs (`enter(person, { front: true })`) are LIFO among themselves; the sweep's `copy_died` and a live copy's timeout write can both settle one execution as uncertain (two `hold.uncertain` events) (18-11).
 - 18-14's internal `webhookSubscriber` default name still includes the URL path; serve passes an origin-only default (18-15).
 - `readPrivateTokenFile`'s error texts say "the developer approver's token file" when the CLI reads a verified approver token; add a label argument (18-16).
-- `TargetRule.each`'s TSDoc in `src/rulebook/types.ts` still says "more than 256 elements"; the enforced limit is 130 (`MAX_TARGET_ELEMENTS`, R1-C-10). The published `.d.ts` carries the old number (18-21).
+- ~~`TargetRule.each`'s TSDoc in `src/rulebook/types.ts` said "more than 256 elements"~~ Fixed in 18-21 review round 1: it says 130 (`MAX_TARGET_ELEMENTS`, R1-C-10).
 
 ### Decisions
 
@@ -158,7 +158,7 @@ Decisions are logged in the PROJECT.md "Key Decisions" table; `LABELS.md` explai
 - ~~Board question: audit the SDK peers~~ Decided (board, 2026-12-07): CI fails on critical advisories in the full tree (SDK peers included); high stays a warning
 - ~~Before PR #1 merges to `main` (the docs site deploys from `main`): the landing page shows the 2.0 API while `npm i @llvs/mcpack` still installs 1.1.x; reconcile, or merge only at the 2.0 release~~ Decided (board, 2026-12-07, option 2): the docs site deploys only on a published GitHub release
 - Board: merge PR #3 (Phase 18) after the CTO's push and green CI (18-21 Task 2); present the board-visible items in `18-PHASE-GATE.md`
-- CTO: `18-21-SUMMARY.md` after Task 2 (the plan's output); the ROADMAP Phase 18 plan checkboxes and Progress table; the Phase 17 requirement boxes in `REQUIREMENTS.md`, which were never ticked
+- CTO: `18-21-SUMMARY.md` after Task 2 (the plan's output). (The ROADMAP's Phase 18 plan boxes and Progress row, and the Phase 17 requirement boxes that `17-PHASE-GATE.md` records as met, were updated in 18-21 review round 1; the Phase 17 items it doesn't record are listed in `REQUIREMENTS.md`'s notes.)
 - Plan Phase 19 (sealed policy, shared journal and evidence), taking in the Phase 18 open items above
 - Phase 22: bump packages/mcpack-embeddings' peer range to 2.0 and its Node floor; CHANGELOG link definitions; the migration guide notes that class-instance tools must declare `readonly [key: string]: unknown`
 
