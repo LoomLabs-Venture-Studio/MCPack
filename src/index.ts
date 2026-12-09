@@ -38,10 +38,34 @@ export type {
   ManifestConfig,
   // Phase 19 — the durable journal (19-07; 19-FORMAT-DRAFT §6.1)
   JournalConfig,
+  // Phase 19 — evidence sinks and D9 (19-09; 19-FORMAT-DRAFT §6.1)
+  EvidenceConfig,
 } from './types.js';
 
 // Phase 19 — handle.metrics() (19-07; board Q9 (a), 19-FORMAT-DRAFT §8)
 export type { MCPackMetrics } from './metrics.js';
+
+// Phase 19 — evidence: sinks, the record union, verifying a sink's records (19-09; 19-FORMAT-DRAFT §3, §6.3, §10)
+export { fileEvidenceSink } from './evidence/file-sink.js';
+export type { FileEvidenceSinkOptions } from './evidence/file-sink.js';
+export type { EvidenceSink, CheckpointStore, Checkpoint } from './evidence/sink.js';
+export { verifyEvidenceChain } from './evidence/verify.js';
+export type { EvidenceChainOptions, EvidenceChainResult, EvidenceChainProblem } from './evidence/verify.js';
+export type { EvidenceProfile } from './evidence/profile.js';
+export type {
+  EvidenceRecord,
+  CallerEvidenceRecord,
+  GateEvidenceRecord,
+  EvidencePhase,
+  Facts,
+  TruncatedFact,
+  ApprovalEvidence,
+  ClockEvidence,
+  HashSetting,
+  HashAlg,
+  Digest,
+  KeyedDigest,
+} from './state/store.js';
 
 // Phase 18 — deployment keys (18-03, D-18-03)
 export { configKeyProvider, fileKeyProvider } from './keys/index.js';

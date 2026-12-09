@@ -79,7 +79,13 @@ export type ApprovalRefusal =
   | 'caller_check_unavailable'
   | 'engine_unavailable'
   /** D-18-51 (a Phase 18 addition, ADR-004 change log for Phase 20): the gate's clock alarm is active; retry later, the hold stays pending. */
-  | 'clock_unavailable';
+  | 'clock_unavailable'
+  /**
+   * D9 (19-09; 19-FORMAT-DRAFT §10, §11.2): the journal can't take a decision now (the evidence buffer at its limit, its
+   * disk nearly full, or the journal failed); nothing was read or written, the hold stays pending. Retry later. The
+   * approver API answers HTTP 503 `{"error":"journal_unavailable"}`.
+   */
+  | 'journal_unavailable';
 
 /**
  * An approver's decision on a hold (ADR-004 `ApprovalDecisionRequest`).

@@ -78,6 +78,14 @@ import type { MetricsRegistry } from './metrics.js';
 import { withUpstreamEvidence } from './state/records.js';
 import { DEFAULT_EVIDENCE_PROFILE } from './evidence/profile.js';
 import type { EvidenceProfile } from './evidence/profile.js';
+// Evidence sinks and D9 (19-09).
+import { join } from 'node:path';
+import { readEvidenceConfig } from './evidence/sink.js';
+import type { EvidenceSink, ResolvedEvidenceConfig } from './evidence/sink.js';
+import { fileEvidenceSink } from './evidence/file-sink.js';
+import { EvidenceBuffer, guardApprovals } from './evidence/buffer.js';
+import { createEvidenceDrain, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
+import type { EvidenceDrain } from './evidence/drain.js';
 import type {
   ApproverListenerOptions,
   HttpListenerOptions,
@@ -192,8 +200,35 @@ export interface JournalIo {
 }
 
 /**
+ * Internal (tests; 19-09): the evidence side's seams. Never reachable from a
+ * public entry point.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface EvidenceIo {
+  /** Free bytes on the journal's filesystem; default `statfs` through the journal's FileOps (`bavail × bsize`). */
+  readonly freeBytes?: (dir: string) => Promise<number>;
+  /** The buffer limit without §6.1's 16 MiB floor. */
+  readonly bufferLimitBytes?: number;
+  /** The reserves (§6.1: 1 MiB and 64 MiB, not configurable). */
+  readonly reserveBytes?: number;
+  readonly reserveFreeBytes?: number;
+  /** D9's watch branch (D-19-25): calls continue unrecorded. Public only in Phase 21; never a config value. */
+  readonly watch?: boolean;
+  /** The operator log; default `console.error`. */
+  readonly log?: (line: string) => void;
+  /** The drain's timings and its SK-1 crash point. */
+  readonly drainDelayMs?: number;
+  readonly drainPollMs?: number;
+  readonly drainIntervalMs?: number;
+  readonly drainBackoffMs?: { readonly min: number; readonly max: number };
+  readonly beforeAck?: (evidenceSeq: number) => Promise<void>;
+}
+
+/**
  * The journal of one assembly (19-07): its configuration, the store once
- * open, its locks and the startup fsync probe.
+ * open, its locks and the startup fsync probe; and its evidence (19-09): the
+ * resolved `config.evidence`, the D9 buffer and the drain once running.
  *
  * @since v2.0 (Phase 19)
  */
@@ -204,9 +239,13 @@ export interface JournalSetup {
   readonly clock: GateClock;
   /** The open store; undefined until {@link startAssembled} opens it. */
   readonly store: () => FileStateStore | undefined;
-  /** The startup probe's result (`metrics().journal.fsyncProbe`); null with `fsyncProbe: 'off'` or before startup. */
-  readonly probe: () => FsyncProbeResult | null;
-  /** Flush and close the store, then release the locks. Idempotent. */
+  /** Evidence (19-09): `config.evidence` with its defaults, the D9 buffer, and the drain once the journal is open. */
+  readonly evidence: {
+    readonly config: ResolvedEvidenceConfig;
+    readonly buffer: EvidenceBuffer;
+    readonly drain: () => EvidenceDrain | undefined;
+  };
+  /** Stop the drain and close the sink, flush and close the store, then release the locks. Idempotent. */
   close(): Promise<void>;
 }
 
@@ -274,6 +313,7 @@ const CONFIG_KEYS = [
   'embeddings',
   'manifest',
   'journal',
+  'evidence',
 ] as const satisfies readonly (keyof MCPackConfig)[];
 
 // Fails to compile if MCPackConfig gains a key that CONFIG_KEYS lacks.
@@ -455,6 +495,8 @@ export function assemble(
     readonly toolUpstream?: string;
     /** Internal (tests): the journal's I/O seams (D-19-35). */
     readonly journalIo?: JournalIo;
+    /** Internal (tests): the evidence side's seams, D9's watch branch among them (19-09). */
+    readonly evidenceIo?: EvidenceIo;
     /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
     readonly holdSweepMs?: number;
   },
@@ -478,9 +520,24 @@ export function assemble(
     throw new Error(NATIVE_WINDOWS_REFUSAL);
   }
   if (gated && input.store === undefined && journalConfig === undefined) throw new Error(JOURNAL_REQUIRED);
+  // Evidence (19-09; §6.1): only with a journal, which buffers what the sink hasn't acknowledged. D9 guards the
+  // gate's commits through the buffer from assembly on.
+  const evidenceConfig = readEvidenceConfig(config.evidence, journalConfig !== undefined);
+  const evidenceIo = input.evidenceIo ?? {};
+  const buffer =
+    evidenceConfig === undefined
+      ? undefined
+      : new EvidenceBuffer({
+          limitBytes: evidenceIo.bufferLimitBytes ?? evidenceConfig.bufferLimitBytes,
+          ...(evidenceIo.reserveBytes === undefined ? {} : { reserveBytes: evidenceIo.reserveBytes }),
+          ...(evidenceIo.reserveFreeBytes === undefined ? {} : { reserveFreeBytes: evidenceIo.reserveFreeBytes }),
+          ...(evidenceIo.log === undefined ? {} : { log: evidenceIo.log }),
+          watch: evidenceIo.watch === true,
+        });
   const journalClock = journalConfig === undefined ? undefined : createGateClock();
   const journalSlot: JournalSlot = {};
-  const journalStore = journalClock === undefined ? undefined : journalSlotStore(journalSlot, journalClock);
+  const journalStore =
+    journalClock === undefined || buffer === undefined ? undefined : journalSlotStore(journalSlot, journalClock, buffer);
   assertStoreAllowed({ mode, rulebook: input.rulebook ?? rulebookSource, riskEngine: config.riskEngine, store: input.store ?? journalStore });
   assertSealed({ mode, rulebook: config.rulebook, riskEngine: config.riskEngine, manifest: sealed, store: input.store });
   if (journalConfig !== undefined) {
@@ -615,22 +672,29 @@ export function assemble(
     // The hold-event duty's status, beside the gate's other operator metrics (18-15).
     holdEventStatus: () => eventSlot.delivery?.status(),
     ...(input.holdSweepMs === undefined ? {} : { holdSweepMs: input.holdSweepMs }),
+    // D9 (19-09): a call that would run or be held asks the buffer first.
+    ...(buffer === undefined ? {} : { hooks: { journal: () => buffer.verdict() } }),
   });
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
   HOLD_EVENT_SLOTS.set(gate, eventSlot);
+  // D9 (19-09; §11.2): approvers get journal_unavailable while the journal can't take a decision.
+  const approvals = buffer === undefined ? gate.approvals : guardApprovals(gate.approvals, buffer);
 
   const journal: JournalSetup | undefined =
-    journalConfig === undefined || journalClock === undefined
+    journalConfig === undefined || journalClock === undefined || evidenceConfig === undefined || buffer === undefined
       ? undefined
       : Object.freeze({
           config: journalConfig,
           io: input.journalIo ?? {},
           clock: journalClock,
           store: () => journalSlot.store,
-          probe: () => journalSlot.probe ?? null,
+          evidence: Object.freeze({ config: evidenceConfig, buffer, drain: () => journalSlot.drain }),
           close: () => closeJournal(journalSlot),
         });
-  if (journal !== undefined) JOURNAL_SLOTS.set(gate, journalSlot);
+  if (journal !== undefined) {
+    JOURNAL_SLOTS.set(gate, journalSlot);
+    EVIDENCE_IO.set(gate, evidenceIo);
+  }
 
   // handle.metrics() (19-07; board Q9 (a); §8): the sections every assembly reports; startAssembled adds the
   // journal and hold-event delivery, later plans theirs.
@@ -641,7 +705,11 @@ export function assemble(
     () => gate.now(),
     {
       copy: () => ({ writer: journalSlot.store?.writerNumber ?? null, generation, startedAt: copy.startedAt }),
-      decisions: () => gate.decisionMetrics(),
+      // D9 (19-09): the buffer's refusals (evidence.buffer_full, journal.disk_low) join the gate's own.
+      decisions: () => {
+        const d = gate.decisionMetrics();
+        return buffer === undefined ? d : { ...d, refusedD9: d.refusedD9 + buffer.refusedD9 };
+      },
       plans: () => {
         const p = gate.planMetrics();
         return { approved: p.plansApproved, held: p.plansHeld, unusedBursts: p.unusedBursts, refusals: { ...p.refusals } };
@@ -677,7 +745,7 @@ export function assemble(
     },
     stats: () => engine.stats(),
     getAnalytics: (options?: Parameters<MCPackHandle['getAnalytics']>[0]) => engine.getAnalytics(options),
-    approvals: gate.approvals,
+    approvals,
     metrics: () => metrics.snapshot(),
   });
 
@@ -1045,10 +1113,18 @@ interface JournalSlot {
   locks?: LockProvider;
   probe?: FsyncProbeResult | null;
   closing?: Promise<void>;
+  /** Evidence (19-09): the store's FileOps (statfs), whether startup wrote a gap, the drain and the sink. */
+  fileOps?: ReturnType<typeof createFileOps>;
+  startupGap?: boolean;
+  drain?: EvidenceDrain;
+  sink?: EvidenceSink;
 }
 
 /** Each assembled gate's journal slot. */
 const JOURNAL_SLOTS = new WeakMap<Gate, JournalSlot>();
+
+/** Each assembled gate's evidence seams (19-09; tests). */
+const EVIDENCE_IO = new WeakMap<Gate, EvidenceIo>();
 
 /** Each assembly's `copy` metrics. */
 const COPY_STATES = new WeakMap<Gate, { startedAt: number }>();
@@ -1056,30 +1132,36 @@ const COPY_STATES = new WeakMap<Gate, { startedAt: number }>();
 /**
  * The store the gate holds from assembly on: it forwards to the file store
  * once {@link startAssembled} opens it, and refuses before. Its `clock` is the
- * file store's, so the gate reads the time recovery restored (D-19-18).
+ * file store's, so the gate reads the time recovery restored (D-19-18). Every
+ * commit goes through D9 (19-09: {@link EvidenceBuffer.commit}).
+ *
+ * The gate never opens or closes it: the journal opens in
+ * {@link startAssembled} and closes with {@link JournalSetup.close}. So it has
+ * no `open` or `close` of its own (19-07's coverage note; removed in 19-09).
  */
-function journalSlotStore(slot: JournalSlot, clock: GateClock): StateStore & { readonly clock: GateClock } {
+function journalSlotStore(slot: JournalSlot, clock: GateClock, buffer: EvidenceBuffer): StateStore & { readonly clock: GateClock } {
   const real = (): FileStateStore => {
     if (slot.store === undefined) throw new Error("MCPack: internal: the journal isn't open yet.");
     return slot.store;
   };
-  return Object.freeze({
+  const forwarding: Omit<StateStore, 'open' | 'close'> & { readonly clock: GateClock } = Object.freeze({
     durability: 'durable' as const,
     sharing: 'host' as const,
     clock,
-    open: async () => real().open(),
     get: async <T>(key: string, opts?: { readonly fresh?: boolean }) => real().get<T>(key, opts),
-    commit: async (batch: Parameters<StateStore['commit']>[0], opts?: Parameters<StateStore['commit']>[1]) => real().commit(batch, opts),
+    commit: async (batch: Parameters<StateStore['commit']>[0], opts?: Parameters<StateStore['commit']>[1]) => buffer.commit(real(), batch, opts),
     scan: async function* (prefix: string, opts?: Parameters<StateStore['scan']>[1]) {
       yield* real().scan(prefix, opts);
     },
-    close: async () => slot.store?.close(),
   });
+  return forwarding as StateStore & { readonly clock: GateClock };
 }
 
-/** Flush and close the journal's store, then release its locks; once. */
+/** Stop the evidence drain and close the sink (19-09), flush and close the journal's store, then release its locks; once. */
 function closeJournal(slot: JournalSlot): Promise<void> {
   slot.closing ??= (async () => {
+    await slot.drain?.stop();
+    await slot.sink?.close().catch(() => undefined);
     await slot.store?.close().catch(() => undefined);
     slot.locks?.close();
   })();
@@ -1106,6 +1188,7 @@ async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Pro
 async function openJournal(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, keys: DeploymentKeys, fingerprint: Digest): Promise<void> {
   const { config, io } = journal;
   const fileOps = createFileOps(io.raw);
+  slot.fileOps = fileOps;
   await checkJournalFilesystem(config.dir, { fileOps, allowTmpfsForTests: io.allowTmpfsForTests === true });
   const dir = await prepareJournalDir(config.dir, { fileOps });
   const locks = io.locks ?? (await openJournalLocks(dir, io.probe === undefined ? {} : { probe: io.probe }));
@@ -1124,8 +1207,60 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
     policyHash: assembled.policyHash ?? policyHash(null),
     durableWaitTimeoutMs: config.durableWaitTimeoutMs,
   });
-  await store.open();
+  const report = await store.open();
   slot.store = store;
+  // A repaired torn tail's gap record (19-09: metrics().evidence.gapRecords).
+  slot.startupGap = report.tornTailBytes > 0;
+}
+
+// ─── Evidence: the sink, the drain and D9's buffer (19-09) ─────────────────────
+
+/**
+ * Start the evidence side once the journal is open (19-09; D-19-24): the
+ * sink (`config.evidence.sink`, else the reference file sink under
+ * `<journal.dir>/evidence`), the buffer's first free-space reading and the
+ * drain's stored position, every evidence record after it measured, then the
+ * drain. Registers §8's `evidence` section.
+ */
+async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: JournalSlot): Promise<void> {
+  const io = EVIDENCE_IO.get(assembled.gate) ?? {};
+  const store = slot.store!;
+  const fileOps = slot.fileOps!;
+  const { buffer, config } = journal.evidence;
+  const sink = config.sink ?? fileEvidenceSink({ dir: join(journal.config.dir, 'evidence') });
+  slot.sink = sink;
+  const freeBytes =
+    io.freeBytes === undefined
+      ? async (): Promise<number> => {
+          const fs = await fileOps.statfs(journal.config.dir);
+          return Number(fs.bavail) * Number(fs.bsize);
+        }
+      : () => io.freeBytes!(journal.config.dir);
+  const drain = createEvidenceDrain({
+    store,
+    sink,
+    buffer,
+    sinkTimeoutMs: config.sinkTimeoutMs,
+    gateNow: () => assembled.gate.now(),
+    ...(io.drainDelayMs === undefined ? {} : { delayMs: io.drainDelayMs }),
+    ...(io.drainPollMs === undefined ? {} : { pollMs: io.drainPollMs }),
+    ...(io.drainIntervalMs === undefined ? {} : { sendIntervalMs: io.drainIntervalMs }),
+    ...(io.drainBackoffMs === undefined ? {} : { backoffMs: io.drainBackoffMs }),
+    ...(io.beforeAck === undefined ? {} : { beforeAck: io.beforeAck }),
+  });
+  const position = readPosition(await store.get(SINK_POSITION_KEY));
+  await buffer.start({
+    store,
+    freeBytes,
+    gateNow: () => assembled.gate.now(),
+    policyHash: assembled.policyHash ?? policyHash(null),
+    ackedEvidenceSeq: position.evidenceSeq,
+  });
+  if (slot.startupGap === true) buffer.countStartupGap();
+  buffer.onCommitted = () => drain.notify();
+  slot.drain = drain;
+  await drain.start();
+  assembled.metrics.register('evidence', () => buffer.metrics(assembled.evidenceProfile, drain.status()));
 }
 
 /**
@@ -1226,6 +1361,15 @@ export async function startAssembled(
     // The copy started when its journal opened, at the gate time recovery restored.
     const copy = COPY_STATES.get(assembled.gate);
     if (copy !== undefined) copy.startedAt = assembled.gate.now();
+    // Evidence (19-09): the sink, the buffer and the drain, before anything is served.
+    try {
+      await startEvidence(assembled, journal, journalSlot);
+    } catch (error: unknown) {
+      assembled.gate.destroy();
+      assembled.engine.destroy();
+      await journal.close();
+      throw error;
+    }
   }
   // Hold events start only now: webhooks sign with the webhook key and the duty reads under the content key.
   const events = HOLD_EVENT_SLOTS.get(assembled.gate);
@@ -1390,7 +1534,8 @@ export function servingSurface(assembled: Assembled): ServingSurface {
       );
     }
     return startApproverListener({
-      queue: gate.approvals,
+      // The handle's queue: through D9 when there is a journal (19-09; journal_unavailable).
+      queue: assembled.handle.approvals,
       // Endpoint 'approver': the approver API's own audience, so an MCP token is refused (AP-6).
       authenticate: verifying
         ? (authorization) => runtime.authenticate('approver', authorization)
