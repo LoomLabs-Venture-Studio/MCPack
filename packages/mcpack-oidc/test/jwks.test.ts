@@ -251,6 +251,62 @@ describe('IV-11: rotation and maximum key age', () => {
   });
 });
 
+describe('IV-11: the key set’s age against the clocks (fix/19-iv14)', () => {
+  it('IV-11: a backward step of the system clock cannot keep a retired key: ages count on the monotonic clock too (R1)', async () => {
+    let monotonic = 0;
+    const { kit, cache, clock: c } = await kitCache({ monotonic: () => monotonic });
+    const old = kit.activeKid;
+    expect(await cache.keyFor(old, 'ES256')).toBeDefined();
+    const rotated = kit.rotate();
+    kit.retire(old);
+    c.advance(-2_600); // WSL2's time sync steps the system clock back
+    c.advance(MAX_AGE_MS + 1_000);
+    monotonic += MAX_AGE_MS + 1_000;
+    // The system clock says 598.4 s since the load, the monotonic clock 601 s: past the maximum age.
+    expect(await cache.keyFor(old, 'ES256')).toBeUndefined();
+    expect(await cache.keyFor(rotated, 'ES256')).toBeDefined();
+    expect(server!.counts('a').jwks).toBe(2);
+  });
+
+  it('IV-11: the system clock never goes backwards in the cache: a step back after a failed refresh brings no stale key back (R1)', async () => {
+    const warn = silenceWarnings();
+    const { kit, cache, clock: c } = await kitCache({ monotonic: () => 0 });
+    expect(await cache.keyFor(kit.activeKid, 'ES256')).toBeDefined();
+    c.advance(MAX_AGE_MS);
+    server!.setUnreachable(true);
+    expect(await cache.keyFor(kit.activeKid, 'ES256')).toBeUndefined(); // past the maximum age, and the refresh fails
+    c.advance(-100_000); // the system clock steps back below the maximum age
+    expect(await cache.keyFor(kit.activeKid, 'ES256')).toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('IV-11: a key set’s age counts from the start of its fetch, not its end (R2)', async () => {
+    let gate: Promise<void> | undefined;
+    const held = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const response = await globalThis.fetch(input, init);
+      if (gate !== undefined) await gate;
+      return response;
+    }) as typeof fetch;
+    const { kit, cache, clock: c } = await kitCache({ fetch: held, monotonic: () => 0 });
+    let release!: () => void;
+    gate = new Promise<void>((done) => (release = done));
+    const pending = cache.keyFor(kit.activeKid, 'ES256'); // the fetch starts now, at T0
+    c.advance(4_000); // and takes 4 s
+    gate = undefined;
+    release();
+    expect(await pending).toBeDefined();
+    c.advance(MAX_AGE_MS - 4_000); // one maximum age from the fetch's start, 596 s from its end
+    expect(await cache.keyFor(kit.activeKid, 'ES256')).toBeDefined(); // refetched: the key is still published
+    expect(server!.counts('a').jwks).toBe(2);
+  });
+
+  it('IV-11: monotonic, when given, must be a function', () => {
+    expect(() => new JwksCache(options({ jwksUri: CRAFTED_URI, monotonic: 5 as unknown as () => number }))).toThrow(
+      /^MCPack: JwksCache monotonic must be a function\.$/,
+    );
+  });
+});
+
 // ─── IV-13: hardened fetch ───
 
 describe('IV-13: JWKS URL and fetch hardening', () => {
