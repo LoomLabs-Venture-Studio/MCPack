@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 12
-status: complete, CTO-reviewed 2026-12-09 (see "CTO decisions"); merged with `feat/19-sealed-journal` at fb27975 (the timing-test fixes, 19-14); the timing audit's startup race fixed; every gate passes in one chain on the merged tree (`8044b60`); not pushed
+status: complete, CTO-reviewed 2026-12-09 (see "CTO decisions"); merged with `feat/19-sealed-journal` at fb27975; the timing audit's startup race fixed; every gate passed in one chain at `8044b60`; FL-3 per the board's D-19-46 (passed 8 of 8 full runs); two 19-08 fault tests failed once each under 19-15's load (reported). Not pushed
 requirements: [R-20]
 ---
 # 19-12 Summary: single duties across copies
@@ -34,7 +34,11 @@ R-20 (single duties); ADR-001 §4.7 items 2, 8 and 10, §7 T-M2, T-M6, T-M10; AD
 | `ede1282` fix | a starting copy reads the sink position once, for its buffer and its drain (the timing audit's startup race), and its test |
 | `8044b60` test | the race test's free space: `2 ** 40`, not `1 << 40` (a 32-bit shift, 256 bytes, which D9's disk reserve refused) |
 | `2df44fc` docs | this summary after the merge (committed with a placeholder and without the gates: an edit script failed) |
-| (this) docs | the summary's gates after the merge, and the status |
+| `7e352d1` docs | the summary's gates after the merge, and the status |
+| `e21cf98` test | FL-3 noise control: alone after the other suites (`vitest.multi.config.ts` projects), phases interleaved ABBA 4 × 50 |
+| `8c28c3b` docs | the summary: FL-3's noise control and its 8 full runs; the one-copy line back with the CTO |
+| `e160db4` test | FL-3 to the board's D-19-46: completion, none over 2,000 ms, p99 under 250 ms; the ratio reported |
+| (this) docs | the summary: FL-3 rewritten around D-19-46, the earlier disclosures kept, the carry to Phase 20/22 |
 
 ## What was built
 
@@ -124,17 +128,67 @@ Every multi test has at least 30 s (T-M6 has 120 s); the liveness tests in proce
 
 `test/support/copy-runner.ts` gains child ops and options (deviation 1): `metricsAll`, `listen`, `listener`, `unlisten`, `callOp`, `reads`, `decideTimed`, `floodStart`, `floodStop`; `deploymentId`, `events` (file subscribers, a webhook), `developerApprover`, `exitDelayMs`, `admission`. The existing ops and defaults are unchanged.
 
-## FL-3
+## FL-3 (board decision D-19-46)
 
-**ADR-003 §5.8 as written:** with FL-2's flood through two copies, approver decisions' p99 stays within twice the unloaded p99.
+**What FL-3 asserts** (D-19-46, approved by the board 2026-12-09), in both forms:
+- every approver decision completes;
+- none takes over 2,000 ms;
+- the p99 under the flood stays under 250 ms, a human-scale limit.
+
+**What it reports and doesn't judge:** the ratio of loaded to unloaded p99, the unloaded and loaded p50 and p99, the maximum, fsync_p99 (the deciding copy's startup probe), and the margins against 250 ms and 2,000 ms. Each run prints them (`process.stdout.write`, shown pass or fail). The 2× and 2× + fsync_p99 assertions are gone.
+
+**Why** (D-19-46): ADR-003's 2× line, loaded p99 within twice the unloaded p99, fails by construction within one copy.
+- **The mechanism:** one flush is in flight at a time (D-19-10's group commit), so a decision under the flood waits for the flood's flush in progress and then its own, while the flood keeps the event loop busy.
+- **Measured:** a steady 1.8× median ratio, and 2.1–2.35× at p99 in the failing runs. CI's `journal-multi` went red.
+- **Two copies add** one other copy's flush under the shared write lock (D-19-45).
+
+**Carried:** a priority lane for approver decisions under a flood, to Phase 20 or 22. Revisit the ratio then.
 
 **The test** (`test/multi-copy/flood.multi.ts`):
 - **The flood** is `tip` past its deployment-wide rolling cap. Every flooded call is refused, and its `denied` record is durable first (Q2 (a)). Eight calls are in flight across the copies.
-- **The decisions:** 200 are timed unloaded, then 200 under the flood, in copy A (`decideTimed`, `approvals.decide`), after 5 for warm-up.
-- **Two forms:**
-  - **Two copies** (the multi-copy form; CTO decision 1, tied to D-19-45): loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99, with fsync_p99 the deciding copy's startup probe in the same run. Every decision completes, none over 2,000 ms. Every hold event in the journal is delivered or counted in `missed`.
-  - **One copy**, where no other copy flushes: the ADR's own line, loaded p99 ≤ 2 × unloaded p99, and no starvation.
-- **Reporting:** each run prints its numbers (`process.stdout.write`, shown pass or fail, as MC-5 does): the p50s and p99s, the maximum, the ratio, fsync p99, the line, and the flood's calls.
+- **The decisions:** 200 per phase in copy A (`decideTimed`, `approvals.decide`), after 5 for warm-up. The phases are interleaved: 4 blocks of 50 each, in ABBA order.
+- **It runs alone:** `vitest.multi.config.ts`'s `flood` project runs after every other multi-copy suite.
+- **Two copies** also check that every hold event in the journal is delivered or counted in `missed`.
+
+**Results under D-19-46:**
+
+8 consecutive full `npm run test:multi` runs (all 12 files, FL-3 alone at the end; Node 22.23.3). The 19-15 engineer's heavy runs were on the machine: load average 2.5–3.4 on 8 CPUs, against about 1.5 before they started. **FL-3 passed D-19-46 in all 8, in both forms.**
+
+| Run | Two copies: p99 / max (ratio, fsync p99) | One copy: p99 / max (ratio, fsync p99) | Other suites |
+|---|---|---|---|
+| 1 | 16.93 / 17.99 ms (1.76, 6.51 ms) | 16.83 / 32.94 ms (1.76, 7.45 ms) | T-M7 failed (below) |
+| 2 | 18.29 / 21.28 ms (1.92, 8.43 ms) | 16.24 / 17.98 ms (1.71, 6.43 ms) | pass |
+| 3 | 18.00 / 18.15 ms (1.86, 7.46 ms) | 15.33 / 24.98 ms (1.72, 9.89 ms) | pass |
+| 4 | 16.83 / 19.09 ms (1.97, 6.48 ms) | 15.83 / 20.72 ms (1.48, 7.49 ms) | T-J3 failed (below) |
+| 5 | 20.25 / 146.57 ms (2.37, 6.73 ms) | 16.94 / 20.69 ms (1.98, 8.68 ms) | pass |
+| 6 | 17.90 / 19.32 ms (1.87, 10.98 ms) | 14.59 / 17.93 ms (1.71, 10.89 ms) | pass |
+| 7 | 16.72 / 653.17 ms (1.61, 6.43 ms) | 16.16 / 80.26 ms (1.71, 6.53 ms) | pass |
+| 8 | 16.79 / 17.79 ms (1.42, 6.97 ms) | 16.65 / 16.88 ms (1.72, 7.68 ms) | pass |
+
+**Against the limits:**
+- **p99 under the flood:** at most 20.25 ms, against 250 ms (a margin of 229.75 ms or more).
+- **Maximum:** at most 653.17 ms (run 7, two copies, one decision), against 2,000 ms.
+- **Every decision completed.**
+- **The ratio (reported):** 1.42–2.37 for two copies, 1.48–1.98 for one copy.
+
+**Two failures outside FL-3**, both in 19-08's `faults.multi.ts`, which neither this change nor 19-12 touched. They had passed in every earlier full run (four gate chains and 8 runs before this) and came up only under 19-15's concurrent load:
+- **Run 4, T-J3:** the lock helper's `impersonate` batch was refused `record_invalid`, not written.
+  - **Likely cause:** that helper continues the journal with a fresh gate clock (`createGateClock()`) that never sees the journal's batch times. Since 19-14 a batch whose header time is below the previous batch's is refused. That is the latent flake the timing audit fixed for the in-process side writers in `d5ef7c6`; this process-side helper wasn't part of that fix.
+  - **Proposed fix**, not made (it is 19-08's test): the helper observes the recovered batches' highest time before writing, as `d5ef7c6` does.
+- **Run 1, T-M7:** the holder was stopped once a lock probe in a child process found `write.lock` busy, yet the other copy's call then got the lock within its 500 ms durable wait and ran.
+  - **Cause not found.** Nothing in a standby copy takes the write lock while it is idle, and the probe can't tell which process held the lock.
+  - **For the timing audit, or 19-08's owner.**
+
+**Duration:** the whole `test:multi` took 121–125 s in these runs.
+
+### Before D-19-46: the lines FL-3 carried, and the disclosures
+
+**The lines, in order:**
+1. ADR-003's 2× in both forms.
+2. CTO decision 1: two copies 2 × unloaded p99 + 1 × fsync_p99; one copy 2×.
+3. D-19-46 (above).
+
+The disclosures below stay as the record of how the test changed and why.
 
 **Why the added term** (the CTO's reasoning): a decision in one copy waits for the other copy's flush under the shared write lock, about one fsync. D-19-45 accepted that as the cost of copies sharing the journal.
 
@@ -147,10 +201,44 @@ Every multi test has at least 30 s (T-M6 has 120 s); the liveness tests in proce
 **Disclosure: the sample size was raised after seeing failures** (as T-M9's Amendment 1 was disclosed).
 - **What happened:** the first 8 runs of the new test used 60 timed decisions per phase. The two-copy form passed the CTO's line 8 of 8 (ratio 1.36–2.30). The one-copy form failed 2 of 8, each time on a single decision that stalled, 205 ms and 476 ms, while that run's p50 stayed about 12 ms. Those look like the WSL2 disk stalls 19-01 recorded under heavy write volume.
 - **What I did, having seen that:** I raised the count to 200 per phase. With 60 samples a nearest-rank p99 is the 60th of 60, the slowest decision, so one stall decides the run. With 200 it is the 198th of 200, a real p99, and MC-5 uses 200.
-- **It is a sample-size correction, not a looser line.** Both lines are unchanged, as are the 2,000 ms starvation ceiling and the flood. The table below is the 8 consecutive runs after the change.
+- **It is a sample-size correction, not a looser line.** Both lines then in force, the 2,000 ms starvation ceiling and the flood were unchanged. The last table below is the 8 consecutive runs after the change.
 - **Approved by the CTO** (2026-12-09, follow-up to decision 1).
 
-**8 consecutive runs at 200 decisions, this machine** (WSL2 ext4, Node 22.23.3, 19-14 running alongside). Both forms passed in every run.
+**Disclosure: noise control added after a 0.25 ms margin** (CTO decision, 2026-12-09).
+- **What happened:** in the merged tree's full `test:multi` (`8044b60`), FL-3 ran alongside the other suites. Its one-copy form passed by 0.25 ms: 27.60 against 27.85 ms, ratio 1.98.
+- **What changed, having seen that:**
+  - **FL-3 runs alone.** `vitest.multi.config.ts` now has two projects. `multi` (every other suite) runs as before; `flood` (only `flood.multi.ts`) runs after it with `sequence.groupOrder`, in the same `npm run test:multi`.
+  - **The phases are interleaved:** 4 blocks of 50 decisions each, in ABBA order (unloaded, loaded, loaded, unloaded, …), with 500 ms to settle after the flood starts and after it stops. A drift on the machine then falls on both phases alike, as in the board's judged method (paired, alternating order).
+- **It is a noise-control change, not a looser line.** 200 decisions per phase, both lines then in force and the 2,000 ms ceiling were unchanged.
+- **Results:**
+
+8 consecutive full `npm run test:multi` runs, after the change. All 12 files, with FL-3 alone at the end; Node 22.23.3. The 19-15 engineer's runs were probably on the machine: the load average was 2.1–3.3 on 8 CPUs.
+
+| Run | Two copies: margin (ratio, fsync p99) | One copy: margin | One copy: unloaded / loaded p99 | One copy: p99 ratio | One copy: p50 ratio |
+|---|---|---|---|---|---|
+| 1 | 9.24 ms (1.75, 6.47 ms) | 2.68 ms | 9.30 / 15.91 ms | 1.71 | 1.81 |
+| 2 | 10.67 ms (1.89, 9.68 ms) | **−0.93 ms (fail)** | 7.51 / 15.96 ms | 2.12 | 1.80 |
+| 3 | 8.38 ms (1.87, 7.04 ms) | 5.49 ms | 9.82 / 14.15 ms | 1.44 | 1.80 |
+| 4 | 10.81 ms (1.88, 9.77 ms) | **−0.64 ms (fail)** | 8.47 / 17.58 ms | 2.08 | 1.81 |
+| 5 | 11.42 ms (1.78, 8.57 ms) | 3.13 ms | 9.47 / 15.81 ms | 1.67 | 1.82 |
+| 6 | 9.59 ms (1.79, 7.58 ms) | 2.50 ms | 9.60 / 16.69 ms | 1.74 | 1.82 |
+| 7 | 21.44 ms (1.80, 19.77 ms) | 4.32 ms | 10.31 / 16.31 ms | 1.58 | 1.81 |
+| 8 | 8.23 ms (1.94, 7.67 ms) | 3.88 ms | 9.98 / 16.08 ms | 1.61 | 1.82 |
+
+**The two-copy form** (the CTO's line then) passed 8 of 8, with margins of 8.2–21.4 ms.
+
+**The one-copy form** (ADR-003's 2× line, unchanged) **failed 2 of 8**, by 0.93 and 0.64 ms. Every other suite passed in all 8 runs.
+
+**What the numbers say about the one-copy form:**
+- **It is not noise.** The loaded median was 1.80–1.82 × the unloaded median in every run (about 11.2 against 6.2 ms). The p99 ratio moves between 1.44 and 2.12 with how tight the unloaded tail happens to be.
+- **The cause:** within one copy one flush is in flight at a time (D-19-10's group commit), so a decision under the flood waits for the flood's flush in progress, then its own. That is about one fsync more, when an unloaded decision is itself about one fsync on this disk.
+- **Why the noise control made it fail more:** interleaving took drift and stalls out of the unloaded phase. Its p99 fell from about 10–17 ms (the earlier runs, unloaded first) to 7.5–10.3 ms. The line, 2 × the unloaded p99, lost the room those had given it.
+- **The CTO's own gate on 4dd18d1**, before this change, measured the one-copy ratio at 1.35.
+- **Not widened**, per the CTO. It went back to the CTO, and the board decided D-19-46 (above).
+
+**Duration:** the whole `test:multi` took 119–123 s in these runs, against 103 s at `8044b60` (+16–20 s). FL-3 now waits for the slowest other suite and then runs about 25 s alone; the load from 19-15's runs may account for part of it.
+
+**8 consecutive runs at 200 decisions, before the noise control** (FL-3 file alone, phases not interleaved; WSL2 ext4, Node 22.23.3, 19-14 running alongside). Both forms passed the lines then in force in every run.
 
 | Run | Two copies: unloaded / loaded p99 | Ratio | fsync p99 | Line | One copy: unloaded / loaded p99 | Ratio | Line (2×) |
 |---|---|---|---|---|---|---|---|
@@ -270,11 +358,12 @@ No new job, dependency, environment variable or runner type.
 4. **Startup's checkpoint extend runs only under the drain duty's lock.** A copy starting while another holds the drain duty skips it and keeps the latest it read, because the holder keeps the store. Two copies starting at once (Desktop) no longer append the first checkpoint side by side. If the confirmation record (`enableCheckpointsAtSeq`) was given to a copy that skips, that copy doesn't write it (carry).
 5. **`HoldEvent.seq` per event:** on the journal each event record has its own seq, so one batch's events no longer share one. Phase 18's "never split" rule now holds per seq. This is change-log item 32 made real.
 6. **The drain's sender doesn't catch up from its poll** (`be66e3d`). In the first version every copy's drain caught up once a second. In the sending copy that could hold back the start of a flush, and `file-store.test.ts`'s cascade test (19-07) failed once in four coverage runs: its doomed batch joined the blocker's flush. Standby copies still catch up every second; the sender catches up through its writes and its duty's retry (ADR-001 §4.7 item 8: "duty holders poll"), so others' evidence reaches the sink within about 5 s when the holder is idle. Afterwards the cascade test passed 5 of 5 on its own.
-7. **FL-3's multi-copy form** (CTO decision 1, tied to D-19-45): two copies use loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99, with no starvation (2,000 ms); one copy keeps ADR-003's 2× line. On the board-visible list as "ADR-003 flood line, multi-copy form".
+7. **FL-3: ADR-003's 2× line replaced by the board's D-19-46.** Both forms assert completion, no decision over 2,000 ms, and a loaded p99 under 250 ms; the ratio is reported. Before it, the CTO's multi-copy line was 2 × unloaded p99 + 1 × fsync_p99.
    - **Sample size:** 200 decisions per phase instead of 60. I raised it after two one-copy failures at 60, each a single stalled decision (205 and 476 ms) with a normal median. With 60 samples "p99" is the slowest decision. It is a sample-size correction, not a looser line (disclosed under FL-3 above; approved by the CTO).
-8. **`docs/evidence.md`** (outside `files_modified`, at the CTO's request): "Several copies" under the file sink. A stopped copy holding the drain duty delays the local file sink until it is gone.
-9. **The startup race** (the timing audit, after the CTO review): the sink position is read once at startup and handed to the drain (`ede1282`). It is in this plan's files (`serve.ts`, `drain.ts`) and was the CTO's request.
-10. **The duties register `metrics().duties`** with all five names. A duty this copy never registered (the listener without `createApproverListener()`; events without `holdEvents`) reports `{ held: false, epoch: 0, takeovers: 0 }`.
+8. **`vitest.multi.config.ts`** (outside `files_modified`, at the CTO's request): two projects, so FL-3 runs alone after the other multi-copy suites (noise control, disclosed under FL-3).
+9. **`docs/evidence.md`** (outside `files_modified`, at the CTO's request): "Several copies" under the file sink. A stopped copy holding the drain duty delays the local file sink until it is gone.
+10. **The startup race** (the timing audit, after the CTO review): the sink position is read once at startup and handed to the drain (`ede1282`). It is in this plan's files (`serve.ts`, `drain.ts`) and was the CTO's request.
+11. **The duties register `metrics().duties`** with all five names. A duty this copy never registered (the listener without `createApproverListener()`; events without `holdEvents`) reports `{ held: false, epoch: 0, takeovers: 0 }`.
 
 ## Decisions I made (for the CTO to confirm)
 
@@ -299,7 +388,7 @@ No new job, dependency, environment variable or runner type.
   - a draining copy refuses reads;
   - startup's extend skips when another copy holds the drain duty.
 - **`HoldEvent.seq`** is per event on the journal (deviation 5).
-- **ADR-003 flood line, multi-copy form** (FL-3; CTO decision 1; D-19-45): with two copies, loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99 and no decision over 2,000 ms; the ADR's 2× line stands for one copy.
+- **ADR-003's flood line (FL-3) is replaced by D-19-46** (decided by the board, 2026-12-09): every approval completes, none over 2,000 ms, and the p99 under the flood under 250 ms; the ratio is reported, not judged, in both forms.
 - **`docs/evidence.md`:** a stopped copy holding the drain duty delays the local file sink and `checkpoints.jsonl` until it resumes or dies; evidence buffers meanwhile, under D9's limits.
 
 ## Carry items
@@ -309,10 +398,8 @@ No new job, dependency, environment variable or runner type.
   - `outboxRetention` gives the acknowledged floor; the backlog bound needs each event's scope;
   - delivered events leave the outbox only when compaction drops them (C3's pruning);
   - compaction must keep `mcpack/duty/*` and `outbox-cursor/*`.
-- **19-16 and CI, a watch item (CTO, 2026-12-09):** FL-3's one-copy form (ADR-003's 2× line) has a thin margin here: 1.7 ms and 2.6 ms in the closest of 8 runs (23.20 against 24.88 ms, 21.03 against 23.65 ms).
-  - **If it fails in CI** (`journal-multi`) or in 19-16's runs, it goes back to the CTO; it isn't widened, retried or skipped.
-  - **Already seen:** in the merged tree's full `test:multi`, which ran it alongside the other suites, it passed by 0.25 ms (27.60 against 27.85 ms, ratio 1.98).
-  - **Watch:** its printed line (ratio, fsync p99) in the job's output.
+- **Phase 20 or 22 (D-19-46):** a priority lane for approver decisions under a flood; then revisit FL-3's ratio. Measured so far: a steady 1.8× median ratio within one copy.
+- **19-16 and CI:** FL-3 now asserts D-19-46's limits (250 ms p99, 2,000 ms). The thin-margin watch item on the old one-copy 2× line is superseded. 19-16 can take FL-3's printed ratios as a data point.
 - **19-16:**
   - FL-3's numbers (above) are a two-copy data point beside MC-5's;
   - the authority reads' catch-up (one `stat` per `search_tools`, check-back and approver read when nothing is new);
@@ -341,10 +428,11 @@ Numbering continues after 19-08's 80.
 - **84. ADR-004 decision 11 / D-19-23:** delivery tails by `readAfter`; `HoldEvent.seq` per event; `outboxRetention` for compaction.
 - **85. ADR-001 §4.7 items 2 and 10:** approver reads, check-backs and `search_tools` catch up first; a superseded copy refuses them (503 / generic refusal) and resigns its duties.
 - **87. ADR-001 §4.4 drain, at startup:** one read of the drain's position, for the buffer and the drain. Another copy's acknowledgement during startup is adopted afterwards.
-- **86. ADR-003 §5.8 FL-3, multi-copy form** (CTO decision 1; D-19-45):
-  - with two copies, loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99 (the deciding copy's startup probe), and no decision over 2,000 ms;
-  - with one copy, the ADR's 2×;
-  - 200 decisions per phase.
+- **86. ADR-003 §5.8 FL-3** (board decision D-19-46):
+  - every approval completes, none over 2,000 ms, and the p99 under the flood stays under 250 ms;
+  - the ratio to the unloaded p99 is reported, not judged, in the one-copy and two-copy forms;
+  - 200 decisions per phase, interleaved, the file run alone;
+  - a priority lane for approver decisions (Phase 20/22), then revisit the ratio.
 
 ## CTO decisions (2026-12-09)
 
@@ -367,3 +455,8 @@ Numbering continues after 19-08's 80.
 5. **Merge order:** the timing-test audit first, then 19-14, then 19-12. Then merge `feat/19-sealed-journal` into this branch (`--no-ff`), resolve the `serve.ts` overlap with 19-14, and run the full chain. Not pushed. **Done:** `3bd1b90` (above).
 6. **The startup race the timing audit found** (`startEvidence` and `drain.start()` each read the position) belongs in 19-12's files. **Fixed** in `ede1282` with a test that forces another copy's acknowledgement between the reads, checked against the old code (above).
 7. **FL-3's 200 decisions approved.** Disclosed as a sample-size correction, not a looser line, with a watch item for 19-16 and CI.
+8. **FL-3 noise control** after the 0.25 ms margin: run alone, phases interleaved (ABBA, 4 × 50); lines unchanged.
+   - **Done** in `e21cf98`.
+   - **The one-copy form then failed 2 of 8 full runs** (by 0.93 and 0.64 ms). Its loaded median is a steady 1.8× the unloaded (one flush in flight within a copy), so its 2× line on p99s is on the edge by construction on this disk.
+   - **The board decided D-19-46** (below).
+9. **FL-3: board decision D-19-46.** Both forms assert that every approver decision completes, none over 2,000 ms, and the loaded p99 under 250 ms. The ratio, p50s and p99s, fsync_p99 and the margins are reported. The 2× lines are dropped; the noise control stays. A priority lane for approver decisions goes to Phase 20 or 22, then the ratio is revisited. **Done** in `e160db4`; 8 of 8 full runs passed it.
