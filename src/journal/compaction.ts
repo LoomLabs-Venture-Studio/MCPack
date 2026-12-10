@@ -63,17 +63,24 @@
  * snapshot rebuilds it from the kept file and compares
  * ({@link checkBeforeJournal}).
  *
- * **Triggers** (D-19-27, §6.1, not configurable): the journal passes
- * {@link COMPACT_AT_BYTES}; or deleted sealed data is in it and
- * {@link SEALED_DATA_COMPACTION_MS} passed since its file started; and at
- * least every {@link COMPACTION_INTERVAL_MS}. **FU-08:** no compaction starts
- * while a kept file waits.
+ * **Triggers** (D-19-27, §6.1, not configurable):
+ * - **size** (item 5, {@link SIZE_TRIGGER}, as the board decided on
+ *   2026-12-10): the journal has reached {@link COMPACT_AT_BYTES} (100 MiB)
+ *   and {@link COMPACT_SNAPSHOT_FACTOR} times the snapshot its file starts
+ *   with, so a live state near or past the threshold can't make it compact on
+ *   every tick;
+ * - deleted sealed data is in it and {@link SEALED_DATA_COMPACTION_MS} passed
+ *   since its file started;
+ * - at least every {@link COMPACTION_INTERVAL_MS}.
+ *
+ * **FU-08:** no compaction starts while a kept file waits.
  *
  * @since v2.0 (Phase 19)
  */
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type { Digest, HashAlg } from '../crypto/digest.js';
+import { RESERVE_FREE_BYTES } from '../evidence/buffer.js';
 import { readLatestCheckpoint } from '../evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../evidence/sink.js';
 import { buildGateEvidence, evidenceKey } from '../state/records.js';
@@ -95,8 +102,32 @@ export const KEPT_FILE = 'journal.kept';
 /** The snapshot while it is written, before the rename (removed at startup if a crash left it). @since v2.0 (Phase 19) */
 export const SNAPSHOT_TEMP_FILE = 'journal.compact.tmp';
 
-/** Compaction once the journal passes this size (D-19-27). @since v2.0 (Phase 19) */
-export const COMPACT_AT_BYTES = 64 * 1024 * 1024;
+/** Compaction by size needs the journal at least this large (D-19-27; item 5: the board's 100 MiB). @since v2.0 (Phase 19) */
+export const COMPACT_AT_BYTES = 100 * 1024 * 1024;
+
+/** …and at least this many times the snapshot its file starts with (item 5). @since v2.0 (Phase 19) */
+export const COMPACT_SNAPSHOT_FACTOR = 2;
+
+/**
+ * The size trigger's numbers. Only tests pass others ({@link CompactionDutyOptions.sizeTrigger}).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface SizeTrigger {
+  /** The journal has reached this size, */
+  readonly atBytes: number;
+  /** and this many times its snapshot. */
+  readonly snapshotFactor: number;
+}
+
+/**
+ * The size trigger (§6.1; item 5, as the board decided on 2026-12-10): 100 MiB
+ * and twice the snapshot, with no time floor and no size cap. The alternatives
+ * the board weighed are in the phase's COMPACTION-TRIGGER.md, not in code.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const SIZE_TRIGGER: SizeTrigger = Object.freeze({ atBytes: COMPACT_AT_BYTES, snapshotFactor: COMPACT_SNAPSHOT_FACTOR });
 
 /** Compaction once this long after the file started while it holds deleted sealed data (D-19-27). @since v2.0 (Phase 19) */
 export const SEALED_DATA_COMPACTION_MS = 60 * 60 * 1000;
@@ -112,6 +143,9 @@ export const COMPACTION_TICK_MS = 5_000;
 
 /** Free space compaction wants beyond its estimate of the snapshot, so D9's reserve is never what it uses. @since v2.0 (Phase 19) */
 export const COMPACTION_FREE_MARGIN_BYTES = 128 * 1024 * 1024;
+
+/** While low free space keeps skipping compaction, its warning repeats at most this often (gate time). @since v2.0 (Phase 19) */
+export const LOW_DISK_WARNING_MS = 60 * 60 * 1000;
 
 /** State keys whose deletion leaves sealed data in the journal's bytes (ADR-003 §5.3): requests, results, kept results. */
 export const SEALED_PREFIXES: readonly string[] = Object.freeze(['hold-request/', 'hold-result/', 'op/']);
@@ -653,8 +687,10 @@ export function sealSnapshot(
 export interface CompactionStatus {
   /** The journal file's length. */
   readonly bytes: number;
-  /** When the current file started (its first batch's time), or null for an empty journal. */
+  /** When the current file started (its first batch's time: for a compacted file, the compaction), or null for an empty journal. */
   readonly startedAt: number | null;
+  /** The snapshot the current file starts with, in bytes; 0 for a file that doesn't start with one. */
+  readonly snapshotBytes: number;
   /** The first deletion of sealed data in the current file (gate time), or null. */
   readonly sealedDeletedAt: number | null;
   /** Records written to the current file after its snapshot (or since its start, for a never-compacted file). */
@@ -662,13 +698,19 @@ export interface CompactionStatus {
 }
 
 /**
- * Why a compaction is due now, or null (D-19-27).
+ * Why a compaction is due now, or null (D-19-27). The size trigger compares
+ * the journal with its own snapshot, so a large live state can't make it
+ * compact on every tick (item 5).
  *
  * @since v2.0 (Phase 19)
  */
-export function compactionDue(status: CompactionStatus, now: number): 'size' | 'sealed_data' | 'daily' | null {
+export function compactionDue(
+  status: CompactionStatus,
+  now: number,
+  size: SizeTrigger = SIZE_TRIGGER,
+): 'size' | 'sealed_data' | 'daily' | null {
   if (status.startedAt === null || status.recordsSinceSnapshot === 0) return null;
-  if (status.bytes >= COMPACT_AT_BYTES) return 'size';
+  if (status.bytes >= size.atBytes && status.bytes >= size.snapshotFactor * status.snapshotBytes) return 'size';
   if (status.sealedDeletedAt !== null && now - status.startedAt >= SEALED_DATA_COMPACTION_MS) return 'sealed_data';
   if (now - status.startedAt >= COMPACTION_INTERVAL_MS) return 'daily';
   return null;
@@ -877,6 +919,8 @@ export interface CompactionDutyOptions {
   /** Run the tick timer; default true. Tests call {@link CompactionDuty.tick}. */
   readonly timers?: boolean;
   readonly tickMs?: number;
+  /** Internal (tests): the size trigger's numbers; default {@link SIZE_TRIGGER}. */
+  readonly sizeTrigger?: SizeTrigger;
   readonly log?: (line: string) => void;
 }
 
@@ -901,6 +945,25 @@ export function keptPastDeadlineLine(acked: number, needed: number): string {
   );
 }
 
+/**
+ * The operator line when a compaction is due but the journal's filesystem
+ * hasn't the room it needs, so the duty skips it **[DOCUMENTED]**. Logged
+ * once when that starts, then at most once every {@link LOW_DISK_WARNING_MS}
+ * while it lasts; a compaction that finds room again ends it (review,
+ * 2026-12-10: the skip was silent while the journal kept growing).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function compactionLowDiskLine(freeBytes: number, journalBytes: number): string {
+  const mib = (n: number): string => `${(n / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MiB`;
+  return (
+    `MCPack: warning: compaction is due but skipped: the journal's filesystem has ${mib(freeBytes)} free, and compaction needs ` +
+    `the journal's size (${mib(journalBytes)}) plus ${mib(COMPACTION_FREE_MARGIN_BYTES)}. The journal keeps growing until there is room; ` +
+    `with under ${mib(RESERVE_FREE_BYTES)} free, gated calls are refused. Free some space or move the journal to a larger disk. ` +
+    `This warning repeats at most once an hour while it lasts.`
+  );
+}
+
 /** The `mcpack/sink` position's evidenceSeq (19-09), 0 for none. */
 function sinkEvidenceSeq(value: unknown): number {
   return isObject(value) && isCount(value['evidenceSeq']) ? value['evidenceSeq'] : 0;
@@ -921,6 +984,8 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
   let timer: ReturnType<typeof setInterval> | undefined;
   let running: Promise<void> | null = null;
   let warned = false;
+  /** When the low-disk warning was last logged (gate time), or null when compaction last found room. */
+  let lowDiskWarnedAt: number | null = null;
 
   /** The checkpoint store's latest seq (null: none), or undefined when it doesn't answer in time. */
   const latestSeq = async (): Promise<number | null | undefined> => {
@@ -983,9 +1048,19 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     }
     warned = false;
     const status = store.compactionStatus();
-    if (compactionDue(status, options.gateNow()) === null) return;
-    // Room for the snapshot (at most the journal's size) beyond D9's reserve.
-    if ((await store.freeBytes()) < status.bytes + COMPACTION_FREE_MARGIN_BYTES) return;
+    if (compactionDue(status, options.gateNow(), options.sizeTrigger) === null) return;
+    // Room for the snapshot (at most the journal's size) beyond D9's reserve. Without it the compaction is skipped,
+    // which the operator hears about: once when it starts, then at most hourly while it lasts.
+    const free = await store.freeBytes();
+    if (free < status.bytes + COMPACTION_FREE_MARGIN_BYTES) {
+      const now = options.gateNow();
+      if (lowDiskWarnedAt === null || now - lowDiskWarnedAt >= LOW_DISK_WARNING_MS) {
+        log(compactionLowDiskLine(free, status.bytes));
+        lowDiskWarnedAt = now;
+      }
+      return;
+    }
+    lowDiskWarnedAt = null;
     const retention = await outboxFloor(store, options.subscribers());
     const latest = await latestSeq();
     await store.compact({

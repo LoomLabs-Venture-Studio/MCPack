@@ -956,6 +956,19 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     headSeq = seq;
   };
 
+  /** The snapshot the current file starts with, in bytes: where the first batch after it starts (item 5's size trigger). */
+  const snapshotBytes = (): number => {
+    if (snapshotThrough === 0) return 0;
+    let lo = 0;
+    let hi = batches.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (batches[mid]!.firstSeq > snapshotThrough) hi = mid;
+      else lo = mid + 1;
+    }
+    return lo < batches.length ? batches[lo]!.offset : (writer?.offset ?? 0);
+  };
+
   const noteBatch = (offset: number, firstSeq: number, count: number, time: number, writer: number): void => {
     const last = batches[batches.length - 1];
     if (last !== undefined && last.offset === offset) last.count = Math.max(last.count, count);
@@ -2107,7 +2120,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       return sizes.metrics();
     },
     compactionStatus(): CompactionStatus {
-      return { bytes: writer?.offset ?? 0, startedAt: fileStartedAt, sealedDeletedAt, recordsSinceSnapshot };
+      return { bytes: writer?.offset ?? 0, startedAt: fileStartedAt, snapshotBytes: snapshotBytes(), sealedDeletedAt, recordsSinceSnapshot };
     },
     compact,
     async deleteKeptFile() {
