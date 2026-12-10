@@ -137,24 +137,20 @@ describe('faults with several copies', () => {
       const [holder, other] = await copies(d, 2);
       const load = keepWriting(holder!);
       const lockFile = join(d.journalDir, 'locks', 'write.lock');
-      // Stop the holder while it holds the write lock (it writes all the time; retry until caught holding it).
-      let caught = false;
-      for (let i = 0; i < 50 && !caught; i += 1) {
-        holder!.signal('SIGSTOP');
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        caught = (await probeExclusiveInChild(lockFile)) === 'blocked';
-        if (!caught) {
-          holder!.signal('SIGCONT');
-          await new Promise((resolve) => setTimeout(resolve, 10));
-        }
-      }
-      expect(caught).toBe(true);
+      // Stop the holder inside its hold: its next fsync of the journal waits, mid-flush and holding the write lock,
+      // and the request answers once it does. (Stopping it at a moment the lock probe found busy wasn't enough: the
+      // probe can't tell which copy holds the lock, and when it had caught the other copy's own flush, that copy
+      // then took the lock and its call ran.)
+      await holder!.request('holdFsync');
+      holder!.signal('SIGSTOP');
+      expect(await probeExclusiveInChild(lockFile)).toBe('blocked');
       const start = performance.now();
       const refused = await note(other!);
       expect(refused.isError).toBe(true);
       expect(refused.text).toMatch(/^Refused\. \(decision dec_/);
       expect(performance.now() - start).toBeGreaterThanOrEqual(450);
       holder!.signal('SIGCONT');
+      expect(await holder!.request('releaseFsync')).toBe(true);
       await load.stop();
       expect((await note(other!)).isError).toBe(false);
       await records(d);
