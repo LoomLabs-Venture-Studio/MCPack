@@ -1,10 +1,10 @@
 # Phase 19: Phase Gate Record
 
-**Date:** 2026-12-10. **Branch:** `plan/19-18-closeout`, cut from `feat/19-sealed-journal` at `aa8714a`. **Node:** 22.23.3. **Plan:** 19-18 Task 1. Task 2 (the board's checkpoint, the release-guard decision, push, PR, CI, `STATE.md`) waits for the board.
+**Date:** 2026-12-10. **Branch:** `plan/19-18-closeout`, cut from `feat/19-sealed-journal` at `aa8714a`. **Node:** 22.23.3. **Plan:** 19-18 Task 1, and Task 2's release-guard work after the board decided item 9 (2026-12-10; "Release guard decision" below). The push, the PR, CI, the board's merge approval and `STATE.md` remain.
 
 **What Phase 19 delivered.** Enforce mode with a rulebook or a risk engine now keeps its state and evidence in a durable, hash-chained journal (`journal.dir`), shared by every copy of a deployment on one machine, with the rulebook sealed in a manifest pinned by its hash. Every decision's evidence record is on disk before the decision takes effect (board Q2 (a)); a sink receives it off the call path; D9 refuses gated calls when evidence can't be written; checkpoints detect a rolled-back or rewritten journal; compaction and key switches keep both chains continuous; the gate's clock survives restarts and copies. Phase 18's in-memory store stays for MCPack's own tests.
 
-**Nothing in Task 1 changes `src/`.** This branch changes docs, planning files, `mkdocs.yml` (the nav) and `scripts/release-guard.mjs` (exit code only). `package.json` keeps `"mcpack": { "enforceReady": false }`: flipping it is Task 2, after the board (D-19-36, Board-visible item 9).
+**Nothing in 19-18 changes `src/`.** Task 1 changed docs, planning files, `mkdocs.yml` (the nav) and `scripts/release-guard.mjs` (its exit code only). Task 2 changed `package.json`'s two switches, the guard and its test, as the board decided (D-19-36, Board-visible item 9).
 
 ## Local gate commands
 
@@ -51,9 +51,26 @@ The plan's whole Task 1 verify ran inside the chain and passed, ending with the 
 
 ## Release guard
 
-- **As it stands (Task 1):** `package.json` has `"mcpack": { "enforceReady": false }`, and `prepublishOnly` runs `scripts/release-guard.mjs` first, which refuses. The verify asserts it with `! node scripts/release-guard.mjs` (D-19-42).
+- **At Task 1:** `package.json` had `"mcpack": { "enforceReady": false }`, and `prepublishOnly` runs `scripts/release-guard.mjs` first, which refused. Task 1's verify asserted it with `! node scripts/release-guard.mjs` (D-19-42).
 - **Fixed in this plan (carry item):** the guard wrote its line and then called `process.exit`, which can drop a write still queued on a pipe (the pattern 19-FIX-invisible-check removed from `check-invisible-chars.mjs`). It now decides once, writes one line and sets `process.exitCode` (`a9df37f`). Messages and exit codes are unchanged; `test/release-guard.test.ts` (13 tests) passes unchanged.
-- **For Task 2 (the board):** item 9 below. D-19-36's evidence is listed under "D-19-36's evidence".
+- **Task 2:** the board decided item 9 on 2026-12-10 (next section).
+
+## Release guard decision
+
+**The board's decision (2026-12-10): two switches.** `package.json` carries `"mcpack": { "enforceReady": true, "sameUserCheckReady": false }`, and `scripts/release-guard.mjs` lets publishing go on only when both are exactly `true`. The second switch was pre-approved by the board on 2026-12-09 (`19-CONTEXT.md`, Board-visible item 9) and recommended at this checkpoint (board review list, item 1).
+
+- **`enforceReady: true`: the durable path is proven.** D-19-36's evidence all passes ("D-19-36's evidence" below): T-M1 to T-M7, T-M9 (decided under Q10, D-19-45, and confirmed in CI and the judged run), T-M10, T-C1 to T-C6, T-D1, T-D2, D9-1 to D9-4 with the durable-wait timeout, and the durable latency check: the board's judged run on its machine (2026-12-10, `66638ac`, all four cells PASS) and CI run 48572487318.
+- **`sameUserCheckReady: false`: publishing stays refused until Phase 21.** ADR-001 decision 11 forbids enforce mode where the agent can act as the gate's OS user, and Phase 21's separate-OS-user start-up check is what enforces that. **Phase 21 sets `sameUserCheckReady` to `true`, with the board's OK, once that check is built and tested**, and changes `test/release-guard.test.ts`'s case for the repository in the same commit (Phase 21 carry list below).
+- **The guard.** Both switches must be own properties with the value `true`; a switch that is `false`, missing or not a boolean is refused. The refusal is one line on stderr, naming each switch that isn't ready and what it waits for; exit 1. It sets `process.exitCode` and never calls `process.exit`. For the repository today it prints:
+
+  ```
+  MCPack release guard: publishing is refused. mcpack.sameUserCheckReady is false: Phase 21's separate-OS-user start-up check doesn't exist yet (ADR-001 decision 11), so a build could enforce where the agent can act as the gate's OS user. Phase 21 sets it to true, with the board's OK, once that check is built and tested.
+  ```
+
+  With `enforceReady` false it adds `mcpack.enforceReady is false: the durable journal isn't proven (D-19-36), so no build may enforce.`; a missing or non-boolean switch reads `… is missing or not a boolean; it must be true, …`. The old "No build before Phase 19 can enforce" text is gone.
+- **Tests:** `test/release-guard.test.ts`, 50 tests: every combination of the two switches (each true, false, missing, the string `"true"`, `1` or `null`; only both true publishes, each refusal names exactly the switches that aren't ready); a `__proto__` key; the fail-closed shapes; the repository refused, naming Phase 21, with the guard first in `prepublishOnly`; and no `process.exit` (the source, and an `--import` spy on every run). A trailing `process.exit` in the guard fails 49 of them, and a guard that ignores `sameUserCheckReady` fails 40.
+- **Commits, in this order so that no commit has a `package.json` the guard would let through:** `62a8a7a` (the guard), `e395997` (`package.json`), `5c7a36d` (the tests).
+- **What it can't stop:** `npm publish --ignore-scripts`. The board's publish checkpoint stays the control.
 
 ## Success criteria evidence
 
@@ -250,7 +267,7 @@ The Phase 20 revision takes these items. Numbering continues from `18-CONTEXT.md
 | 6 | Default evidence files under the journal directory | Signed. Built (19-09); deleting old files is the operator's job (documented) |
 | 7 | What the gate writes to disk; `node:sqlite`'s ExperimentalWarning | Signed (accepted at 19-02). Built. The layout also holds `journal.restore.tmp`, `journal.compact.tmp`, `journal.kept`, `duties/<name>.hb`, `approver/`, `evidence/`; a worker thread per copy holds the write lock's connection (I-worker) |
 | 8 | CI additions | Signed. Built: `journal-multi` (Docker, loop mount with `sudo`, the C shim, the quick soak), `journal-macos`, the durable latency step, `lock-handoff.yml` (manual), `soak.yml` (weekly; not yet run, see the review list) |
-| 9 | `mcpack.enforceReady` becomes `true` | **Open: the board decides at this checkpoint (Task 2).** D-19-36's evidence passes (above). The second field, `sameUserCheckReady`, was pre-approved on 2026-12-09 |
+| 9 | `mcpack.enforceReady` becomes `true` | **Decided by the board, 2026-12-10: two switches** ("Release guard decision"). `enforceReady: true` on D-19-36's evidence; `sameUserCheckReady: false` (pre-approved 2026-12-09), which Phase 21 sets with the board's OK. Built and tested |
 | 10 | Deployment requirements in the docs | **Done in this plan, for the board to accept:** a local filesystem (network filesystems, tmpfs and ramfs refused), copies' clocks within 5 s, storage guidance, copies on one machine only (D-19-44), Windows through WSL: `docs/journal.md`, the README, the CHANGELOG |
 | 11 | A fifth key, `principal` | Signed. Built (EVD-3); breaks Phase 18 key files (CHANGELOG) |
 | 12 | Evidence and journal formats; CRC-32 | Signed. Built; CRC-32 through `zlib.crc32` confirmed on Node 22.13.0. Errata: the torn-tail limit (board review) |
@@ -260,7 +277,7 @@ The Phase 20 revision takes these items. Numbering continues from `18-CONTEXT.md
 
 Every item the board must accept or decide, the recommendation first.
 
-1. **Item 9, the release guard.** Recommend `enforceReady: true` plus `"sameUserCheckReady": false`, which Phase 21 sets, so no build is published before the separate-OS-user check exists. D-19-36's evidence all passes (above); the second field was pre-approved on 2026-12-09.
+1. **Item 9, the release guard.** Recommend `enforceReady: true` plus `"sameUserCheckReady": false`, which Phase 21 sets, so no build is published before the separate-OS-user check exists. D-19-36's evidence all passes (above); the second field was pre-approved on 2026-12-09. **Decided 2026-12-10, as recommended** ("Release guard decision").
 2. **Accept this phase-gate record**: the success criteria, the 19 requirements, the T-* tests, the closed Phase 18 deferrals and the ADR change log for Phase 20, as above. Recommend accepting; one gap is named in item 13.
 3. **Delete the remote branch `feature/19-01-lock-handoff`** (destructive, so the board's call). Recommend deleting it, then the local branch with `git branch -d`: it was pushed only to start T-M9's CI sessions, it is fully merged into the phase branch, and its reports are kept in `19-01-reports/`.
 4. **Compaction's kept file and the raw-data deadline.** Recommend confirming "evidence first": a kept file holding evidence the sink hasn't acknowledged outlives the raw-data deadline, with one warning, while D9 still refuses calls at the buffer limit. Board decision 9 covered only an unreachable checkpoint store; the alternative (the snapshot restates unacknowledged evidence so the kept file can always go at the deadline) is more work and could be Phase 20's.
@@ -345,7 +362,11 @@ Every item the board must accept or decide, the recommendation first.
 16. **The 10 M soak:** dispatch `soak.yml` once on `main` and record it (board review list, item 13).
 17. **The RC19 test server's start-up line** ("another copy holds the listener duty" while its own claim is still running): one line in `test/harness/rc19-server.ts`.
 18. **`tsx` as a dev dependency** (19-16 deviation 11: the spawned latency runs use `npx`); a board call if wanted.
-19. **Phase 21 (noted here):** whether watch mode charges quotas (19-09); D9's watch branch becomes public; `sameUserCheckReady` set by the separate-OS-user check.
+
+## Phase 21 carry list
+
+1. **Set `package.json` `mcpack.sameUserCheckReady` to `true`** once the separate-OS-user start-up check (ADR-001 decision 11; T-J2, T-J4 to T-J6) is built and tested, with the board's OK; in the same commit, change `test/release-guard.test.ts`'s case for the repository (today it expects the refusal naming Phase 21). Until then the release guard refuses to publish ("Release guard decision").
+2. D9's watch branch becomes public with watch-only mode; decide whether watch mode charges quotas (19-09).
 
 ## Notes for the CTO
 
@@ -353,5 +374,5 @@ Every item the board must accept or decide, the recommendation first.
 - **`19-LD-latency.md`'s heading.** The plan's verify reads the judged rows from `## Judged run` to the end of the file, and the record's heading was "The board's judged run". It now reads "Judged run: the board's run on its machine (2026-12-10)" (`446453c`); the rows are unchanged, and the superseded run's rows carry no profile column, so the verify reads the right ones.
 - **Files outside the plan's list:** `mkdocs.yml` (the nav: manifest, journal, evidence; 19-06 and 19-10 carry), `docs/proxy.md` and `docs/analytics.md` (stale Phase 18 text and the roles-only wording). In `.planning/REQUIREMENTS.md`, Phase 18's 35 rows now read Complete (PR #3 merged 2026-12-09), beside ticking Phase 19's 19.
 - **`test/release-guard.test.ts` is unchanged.** Its 13 tests pass against the fixed guard. When Task 2 changes the file for item 9, a test that the guard never calls `process.exit` (as the invisible check's slow-reader test) could join it.
-- **Task 2's text changes after the board:** `package.json`, `scripts/release-guard.mjs` (messages and fields) and `test/release-guard.test.ts` per item 9; the CHANGELOG's "Release guard" bullet (it says `enforceReady` is `false` today); a "Release guard decision" section here; `STATE.md`; ROADMAP's 19-18 tick.
+- **Task 2's text changes after the board:** done for `package.json`, `scripts/release-guard.mjs`, `test/release-guard.test.ts`, the CHANGELOG's "Release guard" bullet and the "Release guard decision" section. Still to do after the merge: `STATE.md`, ROADMAP's 19-18 tick and Phase 19's line. `CLAUDE.md` still says the guard blocks publishing "until Phase 19 sets `mcpack.enforceReady: true`"; it is the CTO's file to update.
 - **The README example** now seals its rulebook in a manifest with a journal; its manifest passes `mcpack manifest hash` as written (`"tools": []`, so the first start prints the pins, as `docs/manifest.md`'s workflow says).
