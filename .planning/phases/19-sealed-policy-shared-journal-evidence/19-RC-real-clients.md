@@ -513,7 +513,7 @@ A FAIL becomes a fix item before 19-18; a waiver needs the board's recorded reas
 | `rc19-server: could not start: MCPack: …` naming the manifest, a generation or a configuration | `~/mcpack-rc19` was made by another version of the server (the code changed since) | Quit every client, `--reset`, start again |
 | `could not start: … isn't an RC19 deployment directory` | `~/mcpack-rc19` holds files the server didn't make | Move them away; the server only uses a directory it made |
 | `--status`: `listener holder: none live` | Every copy stopped, or the only holder was just killed | Check the client is open; after a kill, wait 5 s and run `--status` again |
-| `takeovers by this copy:` in the log, or the listener moving between copies, with no copy killed or paused | Two copies claimed one duty: finding F-1 (fixed in 19-12's follow-up) has come back | Keep the log, record it in the notes, and tell the CTO |
+| `takeovers by this copy:` in the log, or the listener moving between copies, with no copy killed or paused | Two copies claimed one duty: finding F-1 (fixed in 19-12's follow-ups, b3b8508 and 9a0e606) has come back | Keep the log, record it in the notes, and tell the CTO |
 | `mcpack-approve` says the socket is missing or doesn't answer | No copy is running (the client is closed) | Keep the client open while approving |
 | `echo "HOLD=$HOLD"` prints nothing or several IDs | No hold pending yet, or holds left from an earlier step | Wait for `held:` in the log; with several, send the `list` output to the CTO |
 | `--check`: `the sink is N record(s) behind the journal` | The drain hasn't sent the newest evidence yet | Wait 5 s; run `--check` again |
