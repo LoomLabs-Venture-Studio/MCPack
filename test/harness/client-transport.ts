@@ -37,9 +37,10 @@
  * public method; `fetch` and `requestInit` are public constructor options.
  * `test/latency-client-transport.test.ts` checks, on the installed SDK, that
  * the face receives the same requests from both transports (method, URL,
- * every header, body), that the harness transport composes no signal, and
- * that the SDK transport still does (a tripwire: when an update stops it,
- * this module may no longer be needed).
+ * every header, body; CT-1), that the same bytes go over a loopback socket
+ * at L2 (CT-6), that the harness transport composes no signal, and that the
+ * SDK transport still does (a tripwire: when an update stops it, this module
+ * may no longer be needed).
  *
  * @since v2.0 (19-16 prep)
  */
@@ -60,11 +61,15 @@ export const CLIENT_TRANSPORT_NOTE: Readonly<Record<ClientTransportKind, string>
 
 let selected: ClientTransportKind = 'harness';
 
-/** Selects the transport every benchmark client in this process uses (a run's child sets it from its spec, before building). */
+/**
+ * Selects the transport every benchmark client in this process uses. A run's
+ * child calls it once, from its spec, before it builds anything; each run is
+ * its own process. `undefined` (a spec without the field) selects the
+ * default, `harness`, whatever was selected before (review, item 3).
+ */
 export function selectClientTransport(kind: ClientTransportKind | undefined): void {
-  if (kind === undefined) return;
-  if (!CLIENT_TRANSPORTS.includes(kind)) throw new Error(`latency: unknown client transport ${JSON.stringify(kind)}`);
-  selected = kind;
+  if (kind !== undefined && !CLIENT_TRANSPORTS.includes(kind)) throw new Error(`latency: unknown client transport ${JSON.stringify(kind)}`);
+  selected = kind ?? 'harness';
 }
 
 export function selectedClientTransport(): ClientTransportKind {
@@ -75,7 +80,11 @@ export function selectedClientTransport(): ClientTransportKind {
  * The SDK transport, with every `send` stripped of `requestSignal` and
  * everything else forwarded unchanged: properties, methods and the callbacks
  * the client installs (`onmessage`, `onerror`, `onclose`) all live on the
- * SDK transport itself.
+ * SDK transport itself. Own properties (those callbacks included) are
+ * returned as they are; inherited methods are bound to the SDK transport
+ * once and the same bound function is returned on every read (review, item
+ * 2), so `wrapped.onmessage === wrapped.onmessage` and
+ * `wrapped.start === wrapped.start`.
  */
 export function withoutRequestSignals(transport: Transport): Transport {
   const send = (message: Parameters<Transport['send']>[0], options?: TransportSendOptions): Promise<void> => {
@@ -83,11 +92,18 @@ export function withoutRequestSignals(transport: Transport): Transport {
     const { requestSignal: _dropped, ...rest } = options;
     return transport.send(message, rest);
   };
+  const bound = new Map<PropertyKey, { readonly from: unknown; readonly fn: unknown }>();
   return new Proxy(transport, {
     get(target, prop) {
       if (prop === 'send') return send;
       const value: unknown = Reflect.get(target, prop, target);
-      return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      if (typeof value !== 'function' || Object.hasOwn(target, prop)) return value;
+      // An inherited method: bound to the SDK transport (its own `this`, private fields included), once per function.
+      const cached = bound.get(prop);
+      if (cached !== undefined && cached.from === value) return cached.fn;
+      const fn = (value as (...args: unknown[]) => unknown).bind(target);
+      bound.set(prop, { from: value, fn });
+      return fn;
     },
     set(target, prop, value) {
       return Reflect.set(target, prop, value, target);

@@ -13,9 +13,17 @@
  *   transport signal; under the SDK's, every one does.
  * - CT-4: the wrapper forwards everything and drops only `requestSignal`.
  * - CT-5: the selection a run's child makes from its spec.
+ * - CT-6: L2 (no face, a real loopback socket): byte-identical requests on
+ *   the wire from both transports, and no composed signal from the harness's.
+ *
+ * CT-4's stable identities, CT-5's reset and CT-6 follow the independent
+ * review of 2e4636f (HARNESS-CLIENT-NOSIGNAL.md).
  */
 
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { toNodeHandler } from '@modelcontextprotocol/node';
 import { Server, createMcpHandler } from '@modelcontextprotocol/server';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import type { Transport, TransportSendOptions } from '@modelcontextprotocol/client';
@@ -37,14 +45,19 @@ interface Seen {
   readonly body: string;
 }
 
-/** B1′'s bare server behind a face that records every request it receives. */
-function recordingFace(): { face: (request: Request) => Promise<Response>; seen: Seen[]; requests: Request[] } {
-  const handler = createMcpHandler(() => {
+/** B1′'s bare handler. */
+function bareHandler(): ReturnType<typeof createMcpHandler> {
+  return createMcpHandler(() => {
     const server = new Server({ name: 'ct-bare', version: '0' }, { capabilities: { tools: {} } });
     server.setRequestHandler('tools/list', () => ({ tools: [BENCH_TOOL] }));
     server.setRequestHandler('tools/call', () => ({ content: [{ type: 'text', text: NOOP_TEXT }] }));
     return server;
   });
+}
+
+/** B1′'s bare server behind a face that records every request it receives. */
+function recordingFace(): { face: (request: Request) => Promise<Response>; seen: Seen[]; requests: Request[] } {
+  const handler = bareHandler();
   const seen: Seen[] = [];
   const requests: Request[] = [];
   return {
@@ -143,6 +156,9 @@ describe('CT: the benchmark client transport', () => {
     const onmessage = (): void => undefined;
     wrapped.onmessage = onmessage;
     expect((fake as unknown as Transport).onmessage).toBe(onmessage);
+    // An own callback comes back as it was set, the same function on every read.
+    expect(wrapped.onmessage).toBe(onmessage);
+    expect(wrapped.onmessage).toBe(wrapped.onmessage);
     const signal = new AbortController().signal;
     const message = { jsonrpc: '2.0' as const, method: 'ping', id: 1 };
     await wrapped.send(message, { relatedRequestId: 7, requestSignal: signal });
@@ -154,6 +170,14 @@ describe('CT: the benchmark client transport', () => {
     const wrappedSdk = withoutRequestSignals(sdkTransport);
     expect(wrappedSdk).toBeInstanceOf(StreamableHTTPClientTransport);
     expect(wrappedSdk.hasPerRequestStream).toBe(sdkTransport.hasPerRequestStream);
+    // Inherited methods are bound once: the same function on every read.
+    expect(wrappedSdk.start).toBe(wrappedSdk.start);
+    expect(wrappedSdk.close).toBe(wrappedSdk.close);
+    expect(wrappedSdk.send).toBe(wrappedSdk.send);
+    const onerror = (): void => undefined;
+    wrappedSdk.onerror = onerror;
+    expect(sdkTransport.onerror).toBe(onerror);
+    expect(wrappedSdk.onerror).toBe(onerror);
   });
 
   it('CT-5: a run selects its transport from its spec; harness by default; anything else is refused', () => {
@@ -163,6 +187,56 @@ describe('CT: the benchmark client transport', () => {
     expect(selectedClientTransport()).toBe('harness');
     selectClientTransport('sdk');
     expect(selectedClientTransport()).toBe('sdk');
+    // A spec without the field selects the default again, whatever was selected before.
+    selectClientTransport(undefined);
+    expect(selectedClientTransport()).toBe('harness');
     expect(() => selectClientTransport('fetch' as ClientTransportKind)).toThrow(/unknown client transport/);
+  });
+  it('CT-6: L2, over a loopback socket: byte-identical requests from both transports, and no composed signal from the harness transport', async () => {
+    const handler = bareHandler();
+    const node = toNodeHandler(handler);
+    interface Wire {
+      readonly method: string;
+      readonly url: string;
+      readonly rawHeaders: readonly string[];
+      readonly body: string;
+    }
+    let wire: Wire[] = [];
+    const http = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        wire.push({ method: req.method ?? '', url: req.url ?? '', rawHeaders: [...req.rawHeaders], body: Buffer.concat(chunks).toString('utf8') });
+      });
+      void node(req, res);
+    });
+    await new Promise<void>((done) => http.listen(0, '127.0.0.1', () => done()));
+    const url = new URL(`http://127.0.0.1:${(http.address() as AddressInfo).port}/mcp`);
+    const any = vi.spyOn(AbortSignal, 'any');
+    const run = async (kind: ClientTransportKind): Promise<{ wire: Wire[]; any: number }> => {
+      wire = [];
+      const before = any.mock.calls.length;
+      const client = await connectBenchClient(url, { name: 'ct-l2', protocol: PROTOCOL, token: 'ct-token', kind });
+      expect(client.getNegotiatedProtocolVersion()).toBe(PROTOCOL);
+      for (let i = 0; i < 10; i++) {
+        const result = (await client.callTool({ name: BENCH_TOOL.name, arguments: w1Args(i) })) as { isError?: unknown };
+        expect(result.isError).toBeFalsy();
+      }
+      await client.close();
+      return { wire, any: any.mock.calls.length - before };
+    };
+    try {
+      const sdk = await run('sdk');
+      const harness = await run('harness');
+      expect(sdk.wire.length).toBeGreaterThanOrEqual(11);
+      // Method, URL, every header as sent (names, case and order) and the body, request by request.
+      expect(harness.wire).toEqual(sdk.wire);
+      expect(harness.any).toBe(0);
+      expect(sdk.any).toBeGreaterThanOrEqual(10);
+    } finally {
+      http.closeAllConnections();
+      await new Promise<void>((done) => http.close(() => done()));
+      await handler.close?.();
+    }
   });
 });
