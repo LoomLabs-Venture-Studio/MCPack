@@ -1,13 +1,13 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 18
-status: Task 1 complete; Task 2 waits for the board (item 9, the release guard; then push, PR, CI, STATE.md)
+status: Task 1 complete; Task 2's release-guard work complete (the board decided item 9 on 2026-12-10: two switches); the push, PR, CI, the board's merge approval and STATE.md remain
 requirements: []
 ---
 
 # 19-18 Summary: closing Phase 19 (Task 1)
 
-Branch `plan/19-18-closeout`, cut from `feat/19-sealed-journal` at `aa8714a`, Node 22.23.3. Not pushed, not merged. **Task 1 is done; Task 2 waits for the board.**
+Branch `plan/19-18-closeout`, cut from `feat/19-sealed-journal` at `aa8714a`, Node 22.23.3. Not pushed. **Task 1 is done** (merged into `feat/19-sealed-journal` at `c0b9feb`). **Task 2's release-guard work is done** (below); the PR, CI and the board's merge approval remain.
 
 **What Task 1 did:**
 - wrote [19-PHASE-GATE.md](19-PHASE-GATE.md): SC1–SC5, the 19 requirements, every Phase 19 T-* test with its result, Phase 18's deferrals closed, D-19-36's evidence, the real-client run, the ADR change log for Phase 20 (renumbered), the board-visible items, a **Board review list**, where each CTO carry item landed, and the Phase 20 carry list;
@@ -83,10 +83,37 @@ These are recorded in the phase-gate record (board review list, Phase 20 carry l
 - **134.** ADR-001 §4.6: one compaction's lock hold grows with the live state; incremental compaction in Phase 20; the low-disk skip warns.
 - **135.** ADR-002 §3: on a fast disk the journal's encoding CPU dominates (about 7 ms at N=32); an optimisation target.
 
-## Task 2: waiting for the board
+## Task 2: the release guard, as the board decided (2026-12-10)
 
-The board's checkpoint uses the phase-gate record's **Board review list**. After the board answers:
-1. **Item 9:** set `package.json` `mcpack.enforceReady` to `true`, and `"sameUserCheckReady": false` if decided; change `scripts/release-guard.mjs` (it requires both) and `test/release-guard.test.ts` so the repository's own `package.json` passes or refuses exactly as decided; a "no `process.exit`" test can join it.
-2. Write "Release guard decision" in `19-PHASE-GATE.md`; update the CHANGELOG's "Release guard" bullet (it says `enforceReady` is `false` today) and, if needed, the README's status line.
-3. The CTO's private-content check, push, a draft PR; the executor watches every CI job (`journal-multi`, `journal-macos`, `latency` among them), separates expected red from unexpected red and records the run here.
-4. The board approves the merge; `STATE.md`; ROADMAP's 19-18 tick and Phase 19's line.
+**The decision (item 9): two switches.** `package.json` has `"mcpack": { "enforceReady": true, "sameUserCheckReady": false }`; the guard publishes only when both are exactly `true`. `enforceReady` rests on D-19-36's evidence, all passing, with the judged durable run; `sameUserCheckReady` was pre-approved on 2026-12-09, and Phase 21 sets it, with the board's OK, once its separate-OS-user start-up check (ADR-001 decision 11) is built and tested. Recorded in `19-PHASE-GATE.md` ("Release guard decision"), with a Phase 21 carry list, and in `ROADMAP.md`'s Phase 21 entry.
+
+**Commits** (after merging `feat/19-sealed-journal` at `c0b9feb` with `--no-ff`, `bd74edd`):
+
+| Commit | Change |
+|---|---|
+| `62a8a7a` | chore: the guard needs both switches; each refusal names the switch and what it waits for; a missing or non-boolean switch is refused; only own properties count; the "No build before Phase 19 can enforce" text is gone; still `process.exitCode`, never `process.exit` |
+| `e395997` | chore: `package.json`: `enforceReady` true, `sameUserCheckReady` false (after the guard, so no commit on the branch has a `package.json` the guard would let through) |
+| `5c7a36d` | chore: `test/release-guard.test.ts`, 50 tests: every combination of the two switches (36), what each refusal names, a `__proto__` key, the fail-closed shapes, the repository refused naming Phase 21, and no `process.exit` (the source, and an `--import` spy on every run). A trailing `process.exit` fails 49 of them; a guard ignoring `sameUserCheckReady` fails 40 |
+| `bc7f258` | docs: `19-PHASE-GATE.md`: "Release guard decision", the Phase 21 carry list, item 9 and review item 1 decided |
+| `c13cce5` | docs: the CHANGELOG's release-guard bullet (two switches) |
+| `a420a7a` | docs: the landing page: `tools/list` returns `search_tools`, `declare_intent` and `call_tool`; "Wrap, Proxy or Build"; the hero's proof strip says 3 tools |
+| `24dc849` | docs: `ROADMAP.md`: Phase 21 carries setting `sameUserCheckReady` |
+| (this) | docs: this summary |
+
+**The guard's refusal for the repository** (exit 1, one line on stderr):
+
+```
+MCPack release guard: publishing is refused. mcpack.sameUserCheckReady is false: Phase 21's separate-OS-user start-up check doesn't exist yet (ADR-001 decision 11), so a build could enforce where the agent can act as the gate's OS user. Phase 21 sets it to true, with the board's OK, once that check is built and tested.
+```
+
+**Gates (Node 22.23.3, one `&&` chain at `24dc849`, exit 0):**
+- the plan's Task 2 verify, except `gh pr checks`: `enforceReady` is `true`; `test/release-guard.test.ts` 50 of 50; "Release guard decision" and "CI run" in the phase-gate record. `gh pr checks` can't pass yet: no PR exists for the unpushed branch ("no pull requests found for branch");
+- typecheck, `typecheck:test`, build;
+- `test:coverage`: 96 files, 4,126 tests, statements 99.49% (14,643 / 14,717);
+- `cmp README.md docs/docs.md`; `check:invisible`, 568 files clean;
+- `node scripts/release-guard.mjs` exits 1 and names Phase 21;
+- after the last commit: the private-terms grep over tracked files and over every commit message since `c0b9feb` (0 and 0), and no absolute local paths in added lines (0).
+
+**Not changed, for the CTO:** `CLAUDE.md` still says the guard blocks publishing "until Phase 19 sets `mcpack.enforceReady: true`", and `STATE.md` still lists setting `enforceReady` as to do; `STATE.md` is updated with the merge.
+
+**Remaining for Task 2:** the CTO's private-content check, the push and a draft PR; watching every CI job (`journal-multi`, `journal-macos` and `latency` among them), separating expected red from unexpected red, and recording the run in the phase-gate record; the board's merge approval; `STATE.md`, ROADMAP's 19-18 tick and Phase 19's line.
