@@ -22,6 +22,7 @@ import { createFileDurably } from '../src/journal/dir.js';
 import { JournalWriter } from '../src/journal/writer.js';
 import type { WriteLock } from '../src/journal/wait.js';
 import { faultFs } from './support/fault-fs.js';
+import { textOf } from './support/counting-upstream.js';
 import { firstCheckpoint, stateRecord } from './support/journal-builder.js';
 import {
   buildSnapshot,
@@ -118,6 +119,8 @@ function checkpointStore(): CheckpointStore & { held: Checkpoint[]; down: boolea
 
 /** The sink acknowledged every evidence record (19-09's position), as the drain would record it. */
 async function sinkAcked(store: FileStateStore): Promise<void> {
+  // A durable commit first: whatever is queued before it (a settlement's durable: false records) reaches the disk.
+  expect(await store.commit({ put: { 'test/flushed': Date.now() } })).toEqual({ ok: true });
   const records = await store.readAfter(0, { limit: 1_000_000 });
   let evidenceSeq = 0;
   let seq = 0;
@@ -1155,7 +1158,7 @@ describe('compaction, option B: drafted before the write lock', () => {
 
 // ─── op/ records (19-15 fix, CTO decisions 1–4) ──────────────────────────────
 
-describe('operation records: deleted when they can\'t be read again, dropped with the holds they ran', () => {
+describe('operation records: deleted when they can\'t be read again, dropped when expired or orphaned', () => {
   const C1 = key('c1');
   const C2 = key('c2');
   const P1 = key('p1');
@@ -1187,6 +1190,83 @@ describe('operation records: deleted when they can\'t be read again, dropped wit
     expect(await again.commit({ put: { 'hold-request/x': null } })).toEqual({ ok: true });
     expect(again.compactionStatus().sealedDeletedAt).toBe(T0 + 2_000);
     await again.close();
+  });
+
+  it('compaction drops operation records past their retention; those within it, and those without one (a hold\'s executions), stay', () => {
+    const state = new Map<string, unknown>([
+      ['op/expired', { v: 1, status: 'completed', keepUntil: T0 - 1 }],
+      ['op/now', { v: 1, status: 'failed', keepUntil: T0 }],
+      ['op/within', { v: 1, status: 'completed', keepUntil: T0 + 1 }],
+      ['op/execution', { v: 1, status: 'completed', keepUntil: null }],
+      ['op/odd', 'not a record'],
+    ]);
+    const head = { seq: 9, hash: `sha384:${'a'.repeat(96)}` as const, evidenceSeq: 2, evidenceHash: `sha384:${'c'.repeat(96)}` as const };
+    const snap = buildSnapshot(
+      { state, events: [], writers: { v: 0, maxWriter: 1, generation: null, fingerprint: null } },
+      { head, setting: SETTING, at: T0, policyHash: POLICY, decisionId: 'cp_o', eventsFloor: 0, kept: null },
+    );
+    const keys = snap.records.flatMap((r) => (r.kind === 'state' && r.key.startsWith('op/') ? [r.key] : []));
+    expect(keys).toEqual(['op/execution', 'op/odd', 'op/within']);
+  });
+
+  it('a dead letter stays settleable after its caller\'s other calls left no records and compaction ran', async () => {
+    const h = await home();
+    const g = await startGate(h, { keys: k1() });
+    const handle = await g.planHandle();
+    // Calls under the plan that run at once (under the 10,000 threshold): settled, named by their decision IDs, no records left.
+    for (const amount of [100, 200, 300]) {
+      expect(textOf(await g.call(ALICE, 'issue_refund', { invoice_id: `inv-${amount}`, amount, plan_handle: handle }))).toBe('done issue_refund');
+    }
+    const holdId = await g.deadLetter();
+    const dead = (await g.record(holdId))!;
+    const execution = dead.executions.at(-1)!.opKey;
+    expect(await opKeys(g.store)).toEqual([execution]);
+    await compactNow(g.store, h);
+    // The execution's record stays with its hold; the operator settles it.
+    expect(await opKeys(g.store)).toEqual([execution]);
+    expect(await g.act(OPS, holdId, { action: 'settle_done', resultRef: 'ref-1' } as never)).toMatchObject({ ok: true, status: 'completed' });
+    await g.close();
+  });
+
+  it('an idempotent replay (_meta operation ID) reconciles within its retention, across a compaction too; the sweep counts only what is left for it (holds.operations)', async () => {
+    const h = await home();
+    const g = await startGate(h, { keys: k1() });
+    const signal = new AbortController().signal;
+    const named = () => g.gate.callTool(ALICE, 'deploy', { service: 'api' }, signal, { meta: { 'mcpack/operation-id': 'op-deploy-1' } });
+    expect(textOf(await named())).toBe('done deploy');
+    expect(g.calls).toHaveLength(1);
+    // A replay gets the recorded outcome: nothing runs again.
+    expect(textOf(await named())).toBe('done deploy');
+    expect(g.calls).toHaveLength(1);
+    // An unnamed call leaves no record; the named one stays for its retention.
+    expect(textOf(await g.call(ALICE, 'deploy', { service: 'web' }))).toBe('done deploy');
+    expect(await opKeys(g.store)).toHaveLength(1);
+    // A compaction within its retention (no clock change) keeps it.
+    await sinkAcked(g.store);
+    expect(await g.store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+    expect(await opKeys(g.store)).toHaveLength(1);
+    expect(textOf(await named())).toBe('done deploy');
+    expect(g.calls).toHaveLength(2);
+    // Past its retention the sweep deletes it: one operation counted, where every settled call used to be.
+    g.advance(24 * 3_600_000 + 1);
+    expect(await g.sweep()).toMatchObject({ operations: 1 });
+    expect(await opKeys(g.store)).toEqual([]);
+    await g.close();
+  });
+
+  it('compaction a day later drops a named operation record past its retention by itself (no sweep runs here), and the journal reopens', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: k1() });
+    const signal = new AbortController().signal;
+    expect(textOf(await g.gate.callTool(ALICE, 'deploy', { service: 'api' }, signal, { meta: { 'mcpack/operation-id': 'op-deploy-2' } }))).toBe('done deploy');
+    expect(await opKeys(g.store)).toHaveLength(1);
+    // The fixture's sweep timer is off: only the compaction (the daily trigger, a day later) can remove it.
+    await compactNow(g.store, h);
+    expect(await opKeys(g.store)).toEqual([]);
+    await g.close();
+    g = await startGate(h, { keys: k1() });
+    expect(await opKeys(g.store)).toEqual([]);
+    await g.close();
   });
 
   it('orphaned execution records: compaction drops a hold closed by a key switch together with its executions\' operation records', async () => {

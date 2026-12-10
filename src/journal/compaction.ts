@@ -47,6 +47,8 @@
  *   with their grants, actions, dedupe entries and the operation records of
  *   their runs (ADR-004 decision 9; the 19-15 fix);
  * - old-key usage windows that are spent, with their carried entries (Q5);
+ * - operation records past their retention (`keepUntil`), which the sweep
+ *   deletes too (the 19-15 fix; ADR-001 §4.6);
  * - hold events every configured subscriber acknowledged (D-19-23);
  * - `writer` records: the highest writer number and the highest generation
  *   with its fingerprint are restated in {@link WRITERS_KEY}.
@@ -426,6 +428,10 @@ export function buildSnapshot(view: SnapshotView, params: SnapshotParams): Snaps
         for (const opKey of hold.executions) drop.add(opKey);
       }
     } else if (WINDOW_PREFIXES.some((p) => key.startsWith(p)) && !stateFits(key, value, setting) && windowSpent(value, at)) {
+      drop.add(key);
+    } else if (key.startsWith('op/') && isObject(value) && typeof value['keepUntil'] === 'number' && value['keepUntil'] <= at) {
+      // An operation record past its retention, which the sweep deletes too (19-15 fix; ADR-001 §4.6). Records
+      // without one (a hold's executions) stay with their hold.
       drop.add(key);
     }
   }
