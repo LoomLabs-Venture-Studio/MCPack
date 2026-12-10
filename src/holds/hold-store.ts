@@ -210,6 +210,18 @@ export function callerKeysFor(ring: LoadedKeyRing, principal: Principal, stored:
   return old === undefined ? undefined : callerKeysOf(old, principal);
 }
 
+/**
+ * A hold's content hash as an evidence record may carry it (19-15; ADR-004
+ * decision 9): the hash when the active content key made it, else null. A
+ * dead letter carried across a content-key switch keeps its old hash in its
+ * own record only; evidence about it after the switch names no argument hash.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function fittingArgHash(ring: LoadedKeyRing, hash: KeyedDigest): KeyedDigest | null {
+  return hash.startsWith(`hmac-sha384:${ring.active.id}:`) ? hash : null;
+}
+
 /** Why a run's outcome is unknown (ADR-004 `ExecutionErrorClass`); coarse, never upstream text. */
 export type ExecutionErrorClass = 'handler_timeout' | 'lost_reply' | 'copy_died' | 'switch' | 'tool_error';
 
@@ -727,7 +739,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       principalKey: record.principalKey,
       role: record.callerRole ?? null,
       ...toolRefOf(opts.contentKey(), record.tool),
-      argHash: record.contentHash,
+      argHash: fittingArgHash(opts.contentKey(), record.contentHash),
       outcome: phase === 'expired' || phase === 'dead_letter' ? 'deny' : 'allow',
       rulesFired: [rule, ...also],
       planId: record.planId,
@@ -870,7 +882,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           principalKey: record.principalKey,
           role: record.callerRole ?? null,
           tool: record.tool,
-          argHash: record.contentHash,
+          argHash: fittingArgHash(opts.contentKey(), record.contentHash),
           outcome: 'deny',
           rulesFired: ['hold.expired'],
           planId: record.planId,

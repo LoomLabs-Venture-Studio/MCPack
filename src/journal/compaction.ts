@@ -66,9 +66,9 @@ import { join } from 'node:path';
 import type { Digest } from '../crypto/digest.js';
 import { readLatestCheckpoint } from '../evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../evidence/sink.js';
-import { buildGateEvidence, evidenceKey, OUTBOX_PREFIX } from '../state/records.js';
+import { buildGateEvidence, evidenceKey } from '../state/records.js';
 import type { CommitBatch, CommitResult, HashSetting, Versioned } from '../state/store.js';
-import { CARRIED_KEY, JournalChain, prepareRecord, recordBody, sameSetting, tagFits } from './chain.js';
+import { CARRIED_KEY, JournalChain, prepareRecord, recordBody, tagFits } from './chain.js';
 import type { ChainOptions, ChainStart, FoundTag, PreparedRecord, StateTags, UnchainedRecord } from './chain.js';
 import type { DutyHandle, DutyStopReason, DutyWork } from './duties.js';
 import type { FileOps } from './fileops.js';
@@ -258,7 +258,8 @@ const WINDOW_PREFIXES: readonly string[] = Object.freeze(['rolling/', 'usage/', 
  * decision 9; red team RT-16; board Q5), for the chain
  * (`ChainOptions.stateTags`): a hold record's `contentHash` (content key) and
  * `statementDigest` (the method), and the keyed digest that names a usage
- * window, rolling cap or admission counter in its key. The carried ID is the
+ * window, rolling cap or admission counter in its key (wherever it is after
+ * the prefix: `admission/user/<digest>`). The carried ID is the
  * state key. Pseudonyms (principal key) are verified under any loaded
  * principal key instead (a principal-key switch closes and rewrites nothing),
  * so they aren't held to the setting here.
@@ -275,7 +276,10 @@ export function switchStateTags(key: string, value: unknown): StateTags | null {
   }
   const prefix = WINDOW_PREFIXES.find((p) => key.startsWith(p));
   if (prefix === undefined || value === null) return null;
-  const tag = key.slice(prefix.length);
+  // The keyed digest that names it: `rolling/<digest>`, `usage/<digest>`, `admission/user/<digest>`.
+  const rest = key.slice(prefix.length);
+  const at = rest.indexOf('hmac-');
+  const tag = at < 0 ? '' : rest.slice(at);
   // `admission/deployment` and other unkeyed names carry no tag.
   if (parseKeyedDigest(tag) === null) return null;
   return { tags: [{ field: 'key', value: tag, purpose: 'content' }], carriedId: key };
@@ -892,11 +896,3 @@ async function outboxFloor(store: Pick<CompactingStore, 'get'>, names: readonly 
   }
   return floor;
 }
-
-/** Whether a key's outbox events are the store's (for the snapshot's view). @internal */
-export function isOutboxKey(key: string): boolean {
-  return key.startsWith(OUTBOX_PREFIX);
-}
-
-/** The settings two records name are the same (re-exported for the store). @internal */
-export const settingsEqual = sameSetting;

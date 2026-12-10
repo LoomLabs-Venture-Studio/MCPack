@@ -1487,6 +1487,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
     // ADR-004 decision 9 steps 1–2: closing records in bounded batches, then the carried list and the announcement.
     slot.switchReport = await runStartupSwitch(store, {
       now: () => journal.clock.now(),
+      keys: { content: keys.content, principal: keys.principal, request: keys.request },
       ...(io.beforeClosingBatch === undefined ? {} : { beforeClosingBatch: io.beforeClosingBatch }),
       ...(io.switchBatchItems === undefined ? {} : { batchItems: io.switchBatchItems }),
     });

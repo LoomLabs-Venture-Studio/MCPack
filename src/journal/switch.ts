@@ -36,7 +36,12 @@
  *
  * @since v2.0 (Phase 19)
  */
+import type { Principal } from '../contracts.js';
+import { open, sealAd } from '../crypto/seal.js';
+import type { SealedBlob } from '../crypto/seal.js';
 import { DEAD_LETTER_RETENTION_MS, requestKeyOf } from '../holds/hold-store.js';
+import type { LoadedKeyRing } from '../keys/provider.js';
+import { principalDigest } from '../plans/plan-store.js';
 import type { HashSetting, Versioned } from '../state/store.js';
 import { CARRIED_KEY, sameSetting } from './chain.js';
 import { stateFits } from './compaction.js';
@@ -116,12 +121,22 @@ export interface SwitchReport {
   readonly closingBatches: number;
   /** Items newly on the carried list. */
   readonly carried: number;
+  /** Holds whose pseudonym a principal-key change recomputed, and those it couldn't (no sealed request left). */
+  readonly recomputed?: number;
+  readonly notRecomputed?: number;
 }
 
 /** Options of {@link runStartupSwitch}. @since v2.0 (Phase 19) */
 export interface StartupSwitchOptions {
   /** The gate's time. */
   readonly now: () => number;
+  /**
+   * The configured keys (19-15): with them, a principal-key change recomputes
+   * each hold's pseudonym from the caller in its sealed request (ADR-004
+   * decision 9, QA LOW-7), so evidence about it carries the new key's tag. A
+   * hold whose request is gone keeps the old one (`notRecomputed`).
+   */
+  readonly keys?: { readonly content: LoadedKeyRing; readonly principal: LoadedKeyRing; readonly request: LoadedKeyRing };
   /** Internal (tests, T-S3): runs before each closing batch, numbered from 0; a throw stops the switch there. */
   readonly beforeClosingBatch?: (index: number) => void | Promise<void>;
   readonly batchItems?: number;
@@ -233,8 +248,52 @@ export async function runStartupSwitch(store: FileStateStore, options: StartupSw
       }
     }
   }
+  // A principal-key change (QA LOW-7): each hold's pseudonym recomputed from the caller its sealed request names.
+  let recomputed = 0;
+  let notRecomputed = 0;
+  if (to.principalKeyId !== from.principalKeyId && options.keys !== undefined) {
+    const { principal, request } = options.keys;
+    const writes: Closing[] = [];
+    for (const [key, entry] of await scan('hold/')) {
+      const hold = entry.value as Record<string, unknown>;
+      if (!isObject(hold) || typeof hold['principalKey'] !== 'string' || hold['principalKey'].startsWith(`hmac-sha384:${to.principalKeyId}:`)) continue;
+      const caller = await callerOf(store, request, key, hold);
+      if (caller === undefined) {
+        notRecomputed += 1;
+        continue;
+      }
+      writes.push({ key, version: entry.version, put: { [key]: { ...hold, principalKey: principalDigest(principal, caller) } } });
+    }
+    for (let i = 0; i < writes.length; i += items) {
+      const part = writes.slice(i, i + items);
+      const expect: Record<string, number> = {};
+      const put: Record<string, unknown> = {};
+      for (const w of part) {
+        expect[w.key] = w.version;
+        Object.assign(put, w.put);
+      }
+      const result = await store.commit({ expect, put });
+      if (!result.ok) throw new Error(`MCPack: the switch couldn't recompute the holds' pseudonyms (${result.conflict}); start again.`);
+      recomputed += part.length;
+    }
+  }
   await store.announceSwitch({ carried: closesItems ? sortedRecord(carried) : null });
-  return { from, to, closed, closingBatches, carried: listed };
+  return { from, to, closed, closingBatches, carried: listed, recomputed, notRecomputed };
+}
+
+/** The caller a hold's sealed request names, or undefined when the request is gone or doesn't open. */
+async function callerOf(store: FileStateStore, request: LoadedKeyRing, key: string, hold: Record<string, unknown>): Promise<Principal | undefined> {
+  try {
+    const contentHash = String(hold['contentHash']);
+    // The hold ID is sealed with the hold's key as associated data (hold-store's holdIdOf).
+    const holdId = Buffer.from(open(request, hold['sealedId'] as SealedBlob, sealAd('request', `id:${key}`, contentHash))).toString('utf8');
+    const sealed = (await store.get<SealedBlob>(requestKeyOf(key)))?.value;
+    if (sealed === undefined) return undefined;
+    const stored = JSON.parse(Buffer.from(open(request, sealed, sealAd('request', holdId, contentHash))).toString('utf8')) as { principal?: Principal };
+    return isObject(stored.principal) && typeof stored.principal.budgetKey === 'string' ? stored.principal : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function sortedRecord(items: Record<string, HashSetting>): Record<string, HashSetting> {

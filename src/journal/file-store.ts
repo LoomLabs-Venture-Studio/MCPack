@@ -1688,23 +1688,25 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   // ─── Compaction (19-15) ───────────────────────────────────────────────────
 
-  /** The kept file's batches, indexed once per inode (`readAfter` below the current file: the drain). */
-  let keptIndex: { readonly ino: number; readonly batches: readonly BatchLocation[]; readonly lastSeq: number } | null = null;
+  /** The kept file's batches, indexed once per file (inode and size; `readAfter` below the current file: the drain). */
+  let keptIndex: { readonly ino: number; readonly size: number; readonly batches: readonly BatchLocation[]; readonly lastSeq: number } | null = null;
   const closeKeptReader = (): void => {
     keptIndex = null;
   };
 
   /** Indexes the kept file's batch headers, when there is one that ends right before the current file. */
   const keptBatches = async (): Promise<{ readonly fd: number; readonly batches: readonly BatchLocation[] } | null> => {
-    const ino = await inodeOf(keptPath);
-    if (ino === null || fileFirstSeq === null) return null;
+    if (fileFirstSeq === null) return null;
     let fd: number;
+    let ino: number;
+    let size: number;
     try {
+      ({ ino, size } = await fileOps.stat(keptPath));
       fd = await fileOps.open(keptPath, 'r');
     } catch {
       return null;
     }
-    if (keptIndex === null || keptIndex.ino !== ino) {
+    if (keptIndex === null || keptIndex.ino !== ino || keptIndex.size !== size) {
       const found: BatchLocation[] = [];
       const head = new Uint8Array(HEADER_BYTES);
       let at = 0;
@@ -1717,7 +1719,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         lastSeq = decoded.header.firstSeq + decoded.header.count - 1;
         at += HEADER_BYTES + decoded.header.payloadBytes;
       }
-      keptIndex = { ino, batches: found, lastSeq };
+      keptIndex = { ino, size, batches: found, lastSeq };
     }
     if (keptIndex.lastSeq !== fileFirstSeq - 1) {
       await fileOps.close(fd).catch(() => undefined);
