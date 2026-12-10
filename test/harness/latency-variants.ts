@@ -8,6 +8,13 @@
  * holds the issuer's keys, and handed to the child (same claims, audience
  * and lifetime as before).
  *
+ * 19-16 adds the durable no-plan variant G0′d (G0′ with a journal: every
+ * call's evidence goes through the file store before dispatch) and the
+ * pieces every durable deployment shares (its manifest, keys and journal
+ * seams). Their modules (`serve`, `backend`, the manifest, `fileops`) are the
+ * ones `createMCPackServer` already loads, so the ungated children load
+ * nothing new.
+ *
  * @since v2.0 (Phase 17, plan 17-15)
  */
 
@@ -15,14 +22,26 @@ import { createServer } from 'node:http';
 import type { Server as NodeHttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { freemem, loadavg, totalmem } from 'node:os';
+import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Server, createMcpHandler } from '@modelcontextprotocol/server';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMCPackServer, mcpack } from '../../src/index.js';
 import type { MCPackHttpListener } from '../../src/index.js';
+import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
+import type { JournalIo } from '../../src/serve.js';
+import { createBuildBackend } from '../../src/backend.js';
+import type { BuildToolDefinition } from '../../src/backend.js';
+import { loadManifest, manifestToolEntry } from '../../src/manifest/manifest.js';
+import { nodeRawFs } from '../../src/journal/fileops.js';
+import type { RawFs } from '../../src/journal/fileops.js';
+import type { DeploymentKeysConfig, KeyPurpose } from '../../src/keys/provider.js';
+import type { MCPackMetrics } from '../../src/metrics.js';
+import type { ManifestConfig } from '../../src/types.js';
 import type { OidcVerifier } from '../../packages/mcpack-oidc/src/index.js';
 import { BENCH_TOOL, NOOP_TEXT, buildSyntheticTools, w1Args } from './corpus.js';
 
@@ -230,6 +249,187 @@ export async function makeMCPack(layer: 'L1' | 'L2', identity: IdentitySetup, vi
   }
 }
 
+// ─── Durable variants (19-16; Q4 (a), D-19-08) ──────────────────────────────
+
+/** The durable variants: G0′ and Gp′ with a journal (`config.journal`), so every decision goes through the file store. */
+export type DurableVariant = 'G0d' | 'Gpd';
+/** How the report names them. */
+export const DURABLE_LABEL: Readonly<Record<DurableVariant, string>> = Object.freeze({ G0d: 'G0′d', Gpd: 'Gp′d' });
+/** The journal's folder in a run's directory; the manifest is `manifest.json` beside it. */
+export const JOURNAL_DIR_NAME = 'journal';
+export const MANIFEST_FILE_NAME = 'manifest.json';
+
+/** `metrics().journal` of a durable run, or null without a journal. */
+export type JournalSnapshot = MCPackMetrics['journal'];
+
+/** A harness over a journal: its metrics are read outside the measured loop. */
+export interface DurableHarness extends Harness {
+  journalMetrics(): JournalSnapshot;
+  /** The copy's writer number (`metrics().copy.writer`): two copies on one journal get two. */
+  writer(): number | null;
+}
+
+/** Fresh random deployment keys, never written anywhere (copies of one deployment share one set). */
+export function randomDeploymentKeys(): DeploymentKeysConfig {
+  const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
+  return { request: k('req-1'), requestState: k('rs-1'), content: k('ct-1'), webhook: k('wh-1'), principal: k('pr-1') };
+}
+
+/** Deployment keys as base64url text, to hand to a copy over stdin (never argv, env or the report). */
+export type DeploymentKeysText = Readonly<Record<KeyPurpose, { readonly id: string; readonly key: string }>>;
+
+export function keysToText(keys: DeploymentKeysConfig): DeploymentKeysText {
+  const one = (purpose: KeyPurpose) => {
+    const active = keys[purpose].active;
+    return { id: active.id, key: Buffer.from(active.key).toString('base64url') };
+  };
+  return { request: one('request'), requestState: one('requestState'), content: one('content'), webhook: one('webhook'), principal: one('principal') };
+}
+
+export function keysFromText(text: DeploymentKeysText): DeploymentKeysConfig {
+  const one = (purpose: KeyPurpose) => ({ active: { id: text[purpose].id, key: Buffer.from(text[purpose].key, 'base64url') } });
+  return { request: one('request'), requestState: one('requestState'), content: one('content'), webhook: one('webhook'), principal: one('principal') };
+}
+
+/**
+ * Writes a deployment's manifest (19-06; 19-FORMAT-DRAFT §5) into `dir` and
+ * returns its `config.manifest`: every tool pinned under `local` (build
+ * mode), evidence profile `facts`, no code hooks, and the rulebook (`null`
+ * when there is none: the manifest requires the key).
+ */
+export function writeBenchManifest(
+  dir: string,
+  deploymentId: string,
+  tools: readonly BuildToolDefinition[],
+  rulebook: Readonly<Record<string, unknown>> | null,
+): ManifestConfig {
+  const file = join(dir, MANIFEST_FILE_NAME);
+  const manifest = {
+    mcpackManifest: 1,
+    deployment: { id: deploymentId, generation: 1 },
+    evidence: { profile: 'facts' },
+    rulebook,
+    tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
+  };
+  writeFileSync(file, JSON.stringify(manifest), { mode: 0o600 });
+  return { file, hash: loadManifest(file).hash };
+}
+
+/**
+ * LD-4's stub: a `RawFs` whose `fsync` resolves `delayMs` (rounded up to a
+ * whole ms) after the real one. Every durable commit waits for an `fsync`, so
+ * every call waits at least that long: a slower disk, not a blocked event
+ * loop.
+ */
+export function slowFsyncRawFs(delayMs: number): RawFs {
+  if (!(Number.isFinite(delayMs) && delayMs > 0)) throw new Error(`latency-v2: the fsync stub needs a delay above 0 ms, got ${delayMs}`);
+  const wait = Math.ceil(delayMs);
+  return {
+    ...nodeRawFs,
+    fsync: async (fd: number) => {
+      await nodeRawFs.fsync(fd);
+      await new Promise<void>((done) => setTimeout(done, wait));
+    },
+  };
+}
+
+/** Where one durable deployment keeps its journal, and the seams a run may set. */
+export interface DurableSetup {
+  /** The run's directory (absolute; never reported): the journal is its `journal` folder. */
+  readonly dir: string;
+  /** LD-4 only: each journal `fsync` waits this many ms more ({@link slowFsyncRawFs}). 0 or absent: the real path. */
+  readonly fsyncStubMs?: number;
+  /** Each flush's moments (`JournalIo.flushStamps`): the copies cells only, never a judged run. */
+  readonly flushStamps?: (waitStart: number, acquired: number, released: number) => void;
+  /** Shared by copies of one deployment; default fresh random keys. */
+  readonly keys?: DeploymentKeysConfig;
+  /** Shared by copies of one deployment; default a manifest written into `dir`. */
+  readonly manifest?: ManifestConfig;
+}
+
+/** The durable part of a deployment's config (journal, manifest, keys) and its journal seams, undefined when none is set. */
+export function durableDeployment(
+  setup: DurableSetup,
+  deploymentId: string,
+  tools: readonly BuildToolDefinition[],
+  rulebook: Readonly<Record<string, unknown>> | null,
+): {
+  readonly config: { readonly journal: { readonly dir: string }; readonly manifest: ManifestConfig; readonly keys: DeploymentKeysConfig };
+  readonly journalIo: JournalIo | undefined;
+} {
+  const manifest = setup.manifest ?? writeBenchManifest(setup.dir, deploymentId, tools, rulebook);
+  const stub = setup.fsyncStubMs ?? 0;
+  const io: JournalIo = {
+    ...(stub > 0 ? { raw: slowFsyncRawFs(stub) } : {}),
+    ...(setup.flushStamps === undefined ? {} : { flushStamps: setup.flushStamps }),
+  };
+  return {
+    config: { journal: { dir: join(setup.dir, JOURNAL_DIR_NAME) }, manifest, keys: setup.keys ?? randomDeploymentKeys() },
+    journalIo: Object.keys(io).length === 0 ? undefined : io,
+  };
+}
+
+/** G0′d's tools: G0′'s 50-tool corpus plus `bench_noop`, every handler the no-op. */
+export function noPlanTools(): BuildToolDefinition[] {
+  return [...CORPUS, BENCH_TOOL].map((tool) => ({ ...tool, handler: async () => NOOP_TEXT })) as unknown as BuildToolDefinition[];
+}
+
+/**
+ * G0′d: G0′ (build mode, the same corpus, edge, token, OIDC verifier and role
+ * mapping) with a journal, its manifest and keys, through
+ * `createMCPackServer`'s own path (assemble, startAssembled, servingSurface)
+ * so the LD-4 stub and the copies' flush stamps can be set. No rulebook: a
+ * role-only deployment with a journal keeps evidence (D-19-04), so each W1
+ * call's `authorized` record is durable before dispatch and its `completed`
+ * record rides a later flush. In process (L1), direct `tools/call`.
+ */
+export async function makeDurableNoPlan(identity: IdentitySetup, setup: DurableSetup): Promise<DurableHarness> {
+  const tools = noPlanTools();
+  const durable = durableDeployment(setup, 'latency-g0d', tools, null);
+  const assembled = assemble(
+    {
+      roles: { bench: '*' },
+      identity: {
+        issuers: [{ issuer: identity.issuerUrl, namespace: 'bench', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
+        resources: { mcp: ENDPOINT },
+        verifier: identity.verifier,
+      },
+      roleMapping: [{ when: { subject: 'user-1' }, role: 'bench' }],
+      ...durable.config,
+    },
+    {
+      ...createBuildBackend(tools),
+      serverInfo: { name: 'g0d-mcpack', version: '2.0.0' },
+      ...(durable.journalIo === undefined ? {} : { journalIo: durable.journalIo }),
+    },
+  );
+  const started = await startAssembled(assembled);
+  const mcpack = servingSurface(started);
+  let listener: MCPackHttpListener | undefined;
+  try {
+    listener = await mcpack.createHttpListener({ allowedHosts: ['127.0.0.1'] });
+    const { client, protocol } = await connectClient(new URL(ENDPOINT), { face: listener.fetch, token: identity.token });
+    const opened = listener;
+    return {
+      protocol,
+      call: (i) => client.callTool({ name: BENCH_TOOL.name, arguments: w1Args(i) }) as Promise<CallResult>,
+      journalMetrics: () => mcpack.handle.metrics().journal,
+      writer: () => mcpack.handle.metrics().copy.writer,
+      close: async () => {
+        await client.close();
+        await opened.close();
+        mcpack.handle.destroy();
+        await started.journal?.close();
+      },
+    };
+  } catch (error: unknown) {
+    await listener?.close().catch(() => undefined);
+    mcpack.handle.destroy();
+    await started.journal?.close().catch(() => undefined);
+    throw error;
+  }
+}
+
 // ─── Wrap-mode harnesses (only `--wrap` runs these; reported, not judged) ───
 
 /**
@@ -352,6 +552,53 @@ export interface RunSpec extends RunKey {
   warm: number;
   measured: number;
   identity?: { issuerUrl: string; token: string };
+  /** 19-16: also report {@link RunClock} (durable mode sets it; the other modes' children are unchanged). */
+  clock?: boolean;
+}
+
+/**
+ * Wall clock against the monotonic clock over a run, read just before and
+ * just after the closed loop (outside it): the WSL2 drift of 18-20, recorded
+ * per run (19-16's measurement rule). ppm = (mono − wall) / wall × 10⁶.
+ */
+export interface RunClock {
+  readonly wallMs: number;
+  readonly monoMs: number;
+  readonly ppm: number;
+}
+
+/** Starts a {@link RunClock} reading; call the result once the run is over. */
+export function startRunClock(): () => RunClock {
+  const wall0 = Date.now();
+  const mono0 = performance.now();
+  return () => {
+    const wallMs = Date.now() - wall0;
+    const monoMs = performance.now() - mono0;
+    return { wallMs, monoMs: r3(monoMs), ppm: wallMs > 0 ? Math.round(((monoMs - wallMs) / wallMs) * 1e6) : 0 };
+  };
+}
+
+/**
+ * One durable run (19-16), as the orchestrator sends it to `latency-v2-run.ts`:
+ * G0′d (W1) or Gp′d (Wg) at L1, with its directory and the run's seams.
+ */
+export interface DurableRunSpec {
+  readonly workload: 'W1' | 'Wg';
+  readonly layer: 'L1';
+  readonly variant: DurableVariant;
+  readonly conc: number;
+  readonly rep: number;
+  readonly warm: number;
+  readonly measured: number;
+  readonly identity: { readonly issuerUrl: string; readonly token: string };
+  readonly durable: {
+    /** The run's own directory (absolute; never reported). */
+    readonly dir: string;
+    /** LD-4's stub: ms added to every journal `fsync` (0: the real path). */
+    readonly fsyncStubMs: number;
+    /** The miss catch-up probe (reported, never paired): count and time the journal's `stat` calls by caller. */
+    readonly statProbe: boolean;
+  };
 }
 
 /** What a child prints as its one stdout line. */
