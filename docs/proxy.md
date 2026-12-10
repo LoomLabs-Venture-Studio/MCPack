@@ -8,7 +8,7 @@ Proxy mode puts MCPack in front of an MCP server you start as a command: a serve
 | Wrap | `mcpack(server, config)` | An SDK 2.x `Server` or `McpServer` in your own process |
 | Proxy | `createMCPackProxy(config)` | A server MCPack starts as a command (`config.upstreams`) |
 
-> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). Proxy mode serves exactly one stdio upstream in this release. Enforce mode with a rulebook or a risk engine refuses to start outside MCPack's own tests until the durable state journal arrives in the next phase (see [With a rulebook](#with-a-rulebook)).
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). Proxy mode serves exactly one stdio upstream in this release. A rulebook or a risk engine needs a manifest and a journal (see [With a rulebook](#with-a-rulebook)).
 
 ## Configuration
 
@@ -34,7 +34,7 @@ const { handle, serveStdio } = await createMCPackProxy({
 await serveStdio();
 ```
 
-- Every other `MCPackConfig` key works as in build and wrap mode: `roles`, `allowAll`, `defaultRole`, `identity`, `roleMapping`, `stdio`, `keys`, `rulebook`, `riskEngine`, `holdEvents` and the rest.
+- Every other `MCPackConfig` key works as in build and wrap mode: `roles`, `allowAll`, `defaultRole`, `identity`, `roleMapping`, `stdio`, `keys`, `manifest`, `journal`, `evidence`, `riskEngine`, `holdEvents` and the rest.
 - `name`, `version` and `tools` are refused: the server's name and version come from the upstream's `initialize`, and its tools from its `tools/list`. There is no fallback tool list.
 - It returns what the other modes return: `{ handle, serveStdio, createHttpListener, createApproverListener }`.
 
@@ -70,13 +70,13 @@ If the upstream exits after startup, MCPack doesn't restart it, and every call t
 
 ## With a rulebook
 
-Proxy mode applies the same store guard as build and wrap mode. Plans, holds and approvals keep their state in a store; until the durable state journal arrives in the next phase, the only store is in memory, and a deployment with a `rulebook` or a `riskEngine` refuses to start outside MCPack's own tests:
+Proxy mode keeps plans, holds and approvals in [the journal](journal.md), as build and wrap mode do. A deployment with a rulebook or a `riskEngine` needs `journal.dir`, the deployment keys and a [manifest](manifest.md): the rulebook goes in the manifest (an inline `config.rulebook` is refused in enforce mode), and the manifest pins the upstream's tools under its `id`. When an upstream upgrade changes a tool's input schema or description, startup stops with the entry to review and paste ([tool pins](manifest.md#tool-pins)). Without `journal.dir`:
 
 ```
-MCPack: the in-memory state store is for tests only; enforce mode needs the durable journal (Phase 19).
+MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.
 ```
 
-Without either, proxy mode serves roles, identity, `search_tools` and `call_tool` exactly as build and wrap mode do.
+Without a rulebook or a risk engine, proxy mode serves roles, identity, `search_tools` and `call_tool` exactly as build and wrap mode do.
 
 ## Windows
 
