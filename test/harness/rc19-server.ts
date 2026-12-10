@@ -538,7 +538,7 @@ interface CopyStatus {
   listener: 'starting' | 'active' | 'standby';
   listenerEpoch: number;
   duties: string[];
-  /** Per duty, the takeovers this copy made (a duty taken from a holder whose heartbeat looked stale). */
+  /** Per duty, the takeovers this copy made (a duty taken from a live holder whose heartbeat stood still past the liveness timeout: a paused copy). */
   takeovers: Record<string, number>;
   client: string | null;
   calls: number;

@@ -21,7 +21,7 @@
  *   by one copy), one copy listens, the other stands by, and the log says
  *   which. A32 reads the duties' history from the journal: each duty must
  *   have been claimed once while both copies lived: it guards finding F-1
- *   (19-17-SUMMARY; fixed at b3b8508), two copies starting at once both
+ *   (19-17-SUMMARY; fixed at b3b8508 and 9a0e606), two copies starting at once both
  *   claiming a duty. The RC19-1 flow goes through the
  *   copy without the listener: search, PLAN_REQUIRED, declare, staging runs,
  *   prod held; `mcpack-approve --journal` lists and approves it through the
