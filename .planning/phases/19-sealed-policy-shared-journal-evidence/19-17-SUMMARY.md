@@ -1,14 +1,14 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 17
-status: task-1-complete; board-operated part pending; product finding F-1 open (the self-check's A32 fails when it fires)
+status: task-1-complete; F-1 fixed (b3b8508, merged at c9e2fa0); self-check 3 in a row with A32 strict; board-operated part pending
 board_run: pending (RC19-1 to RC19-6)
 requirements: []
 ---
 
 # 19-17 Summary: the real-client test server, self-check and runbook (Task 1); board run pending
 
-Branch `feature/19-17-real-clients`, from local `feat/19-sealed-journal` at a5fb6e9, with `feat/19-sealed-journal` at 85b854e merged in (CTO, at "go"). Node 22.23.3. This summary covers Task 1. Task 2, the board's run, is pending (last section).
+Branch `feature/19-17-real-clients`, from local `feat/19-sealed-journal` at a5fb6e9, with `feat/19-sealed-journal` merged in at 85b854e (CTO, at "go") and at b3b8508 (F-1's fix, CTO's second "go"). Node 22.23.3. This summary covers Task 1. Task 2, the board's run, is pending (last section).
 
 **Board-operated part pending.** Nothing here operated a client or changed a client configuration, and nothing ran `mcpack-approve approve` against a board deployment. The approvals below are the self-check's, on its own temporary deployments.
 
@@ -21,11 +21,16 @@ Branch `feature/19-17-real-clients`, from local `feat/19-sealed-journal` at a5fb
 | f865d14 | `test(19-17): RC19 server: takeovers in the status and the log; --reset waits for launchers` |
 | 6427662 | `test(19-17): self-check: the duties history (A32, finding F-1), the holder at the kill` |
 | 64557f6 | `docs(19-17): runbook: the first seconds (finding F-1), refusal rule IDs, evidence timing` |
+| c9e2fa0 | `merge(19-17): feat/19-sealed-journal at b3b8508 (F-1 fixed: a takeover needs the same stale heartbeat seen twice)` |
+| 0d2cff2 | `test(19-17): self-check: A32 guards F-1 after its fix; comments to the fixed takeover rule` |
+| 3f7fdc4 | `docs(19-17): runbook: F-1 workarounds removed; takeover times stated` |
 | (this) | `docs(19-17): summary; board-operated part pending` |
 
-**Changes.** Only the plan's three files, plus this summary. No `src/` or `packages/` change: the diff from 85b854e is the three files. No new dependency, no environment variable, no client configuration, no deployment. `tsconfig.test.json` already covers `test/`, so `npm run typecheck:test` checks both scripts.
+**Changes.** Only the plan's three files, plus this summary. No `src/` or `packages/` change of mine: the diff from b3b8508 is the three files (F-1's fix in `src/journal/duties.ts` came with the merge). No new dependency, no environment variable, no client configuration, no deployment. `tsconfig.test.json` already covers `test/`, so `npm run typecheck:test` checks both scripts.
 
-**The phase branch moved after the merge.** `feat/19-sealed-journal` has since moved to 531520e (two test-only commits: T-J3 and T-M7 race fixes in `test/multi-copy/faults.multi.ts` and `test/support/copy-runner.ts`). They touch none of this plan's files. Not merged here: the CTO asked for 85b854e.
+**The merges.**
+- **b3b8508** brought F-1's fix (02725ec), the T-J3 and T-M7 race fixes (531520e), the 19-17 carry in the outline, and an MC-5 test report.
+- **Not merged:** `feat/19-sealed-journal` has since moved to ba20248 (compaction's write-lock holds stamped in `writer.ts` and `file-store.ts`, MC-5 tests, docs). The CTO named b3b8508. None of it touches this plan's files.
 
 ## `test/harness/rc19-server.ts`
 
@@ -148,7 +153,7 @@ Exit 0 only when every verdict passes.
 It follows 18-RC's structure:
 - values the CTO fills in;
 - what this checks;
-- 1, the server; 2, before the runs (`npm ci`, build, self-check, `--print-config`, reset, versions); 3, finding the copies, the holder and the log (with "The first seconds", F-1); 4, approving; 5, the prompts; 6, client setup (smoke test; 6.1 Desktop, 6.2 Cursor, 6.3 Claude Code); 7, the cases; 8, the evidence check and reset; 9, results; 10, teardown;
+- 1, the server; 2, before the runs (`npm ci`, build, self-check, `--print-config`, reset, versions); 3, finding the copies, the holder and the log; 4, approving; 5, the prompts; 6, client setup (smoke test; 6.1 Desktop, 6.2 Cursor, 6.3 Claude Code); 7, the cases; 8, the evidence check and reset; 9, results; 10, teardown;
 - troubleshooting.
 
 **Paths and commands.**
@@ -178,7 +183,7 @@ It follows 18-RC's structure:
 | RC19-5 | Claude Desktop | A hold pending across a full quit and restart; approved after; runs once; the check-back through a new copy has the stored result |
 | RC19-6 | Claude Code, one copy | As RC19-1 with one live copy (a probe copy, if any, started and gone): the control |
 
-## Product finding F-1 (reported, not fixed): two copies starting at once both claim a duty
+## Product finding F-1: two copies starting at once both claimed a duty (fixed at b3b8508)
 
 **What happens.**
 1. Copy A takes a duty's OS lock and, before its first heartbeat, catches up and reads the epoch record.
@@ -206,7 +211,7 @@ await claim(slot, record, version, true);
 - The heartbeat file is first created in `claim()`, after `tryLock()`, `store.catchUp()` and `readRecord()`. So at a deployment's first start there is a window where the lock is busy and the file is missing.
 - 19-12 says a takeover needs a busy lock **and a heartbeat over 15 s old**, and DU-1 says "nobody takes over within the liveness timeout". Both are broken here.
 
-**How often.**
+**How often, before the fix.**
 
 | Where | Result |
 |---|---|
@@ -235,7 +240,7 @@ journal: 01:28:34.411Z listener epoch 2 claimed by writer 2
 log: … w1 … takeovers by this copy: listener 1
 ```
 
-**Impact.**
+**Impact, before the fix.**
 - **Safe as 19-12 designed it:**
   - commits are fenced by the epoch;
   - a takeover holder without the lock doesn't write the local sink or `checkpoints.jsonl` (19-12 deviation 3);
@@ -244,15 +249,22 @@ log: … w1 … takeovers by this copy: listener 1
   - in the first seconds after Desktop or Cursor opens, `--status` can show the listener moving;
   - an approval in the second without a listener fails with "the socket doesn't answer" (retrying works);
   - RC19-4 would kill the wrong copy if run in that window.
-- **The runbook allows for it** (section 3, "The first seconds"): wait about 10 s after a client opens; note any `takeovers` line; an A32-only self-check failure goes to the CTO.
+- **Until the fix,** the runbook told the board to wait about 10 s after a client opened and treated an A32-only failure as a question for the CTO. Both were removed after the fix (3f7fdc4).
 
-**A possible fix (the CTO's call; not applied):**
-- Treat a missing heartbeat file as live (no takeover). A holder that dies before its first beat frees its OS lock anyway, so a standby gets the duty through `tryLock` at its next retry. A clean stop sets the heartbeat to time 0 (the file stays), so a standby still takes over at once after a clean stop.
-- With the fix, a DU-1 test where two duty sets start at once on one journal.
+**The CTO's decisions.** Fix F-1 before the board runs (the 19-12 engineer). A32 stays a failing check, not a note.
 
-**For the CTO before the board's run:**
-1. Fix F-1 first (A32 then passes, and the board's self-check is green), or run the board with F-1 known.
-2. If the latter, A32 should become a reported note, not a failure, so that section 2 of the runbook ("0 failed") holds; that is a one-line change here.
+**The fix** (02725ec, merged into the phase branch at b3b8508; not mine):
+- A standby remembers what it saw while the lock was busy: the epoch record's version and the heartbeat's time.
+- It takes over only when the heartbeat is stale or missing, and that same pair was already seen at an earlier try at least two heartbeats before. A copy that has just taken the lock touches the heartbeat and writes its epoch within that time, so the pair changes; a paused holder's stays still.
+- A paused holder is still taken over, within the liveness timeout plus one retry (about 20 s).
+- The path where a dead holder frees its OS lock and a standby gets it at its next retry is unchanged. RC19-4's 7.5 s line (one 5 s retry plus 2.5 s) for a SIGKILLed holder therefore stands.
+
+**After the fix,** on this branch (c9e2fa0):
+- **The isolated reproduction above, 40 two-copy starts** (15 with an 8 s window, then 25 with 12 s; load 1.6 to 4.9):
+  - the listener never moved: one `listener ACTIVE` line and epoch 1 in every start;
+  - **one takeover in 40 starts:** start 4 of the first 15. Writer 2 recorded `takeovers {compaction: 1}` with both copies alive. The 25 further starts, run to capture its timeline, saw none.
+  - **A residual for the 19-12 engineer, not reproduced again.** In a new deployment, a takeover needs the heartbeat still missing at two tries at least two heartbeats (2 s) apart. That would mean a holder that took more than about 2 s, under load, between taking the compaction lock and its first heartbeat (`store.catchUp()` and `readRecord()` come in between). Nothing outside `duties.ts` takes the compaction lock; only the drain lock is taken directly, for startup's extend.
+- **The self-check:** 3 runs of 3 in the gate chain with A32 passing (Gates).
 
 ## Other observations (no fix made; for 19-18 or Phase 20)
 
@@ -260,10 +272,12 @@ log: … w1 … takeovers by this copy: listener 1
   - The locks are freed by the OS, and a torn tail is repaired by the next start, so it is safe.
   - The harness uses `startAssembled` to await `assembled.journal.close()`.
   - Docs, or a `destroy()` that returns a promise.
+  - **CTO:** on the 19-18 list (public API, a Phase 20 candidate).
 - **O-2. After the last copy stops, the sink can be behind until a copy runs again.** A copy that stops cleanly doesn't send evidence another copy wrote in the last few seconds: the drain's sender catches up on other copies' evidence at its 5 s retry (19-12 deviation 6), and not before its shutdown.
   - After every copy stops, the sink stays behind the journal (1 to 4 records here) until a copy runs again. The evidence is durable in the journal.
   - The runbook and the self-check run `--check` while a client is open.
   - Docs, or a final catch-up in the drain's clean stop.
+  - **CTO:** on the 19-18 docs list; the CTO asks whether a final drain on close is cheap.
 - **O-3. The authorized record comes before the approval record.** A run on approval's `authorized` record comes before its `approval` record in the evidence chain (for example #8 `authorized` at .974, #9 `approval` at .973), in every run. Not checked against 19-FORMAT-DRAFT §3; flagged in case the order matters to an auditor.
 - **O-4. Evidence wording the board will see.**
   - A check-back is recorded `denied … rules=hold.check_back`, also when it returns the stored result.
@@ -281,7 +295,7 @@ log: … w1 … takeovers by this copy: listener 1
 3. **Internals as rc18 used them** (`assemble`, `startAssembled`), so a stop awaits the journal's close (O-1). The configuration is what `createMCPackServer` receives.
 4. **The deploy prompt drops 18-RC's email step:** no RC19 pass rule uses it. `send_email` is still served, and its count is in the self-check (A23).
 5. **Commit types are `test` and `docs`,** as briefed; the plan's context says `feat`/`test`.
-6. **The plan's Task 1 verify also runs `npm run test:coverage` and the oidc gate.** Not run: no `src/` or `packages/` change in this branch, and the CTO's gate list didn't include them. Available on request.
+6. **The plan's Task 1 verify also runs `npm run test:coverage` and the oidc gate.** Not run: no `src/` or `packages/` change of mine. **CTO:** skip.
 7. **My first account of a C14 failure was wrong.** I took it for slow launcher processes; it was F-1 moving the listener during run A, so run B killed a different copy than the self-check assumed. Run B now reads the holder when it kills. The `--reset` launcher wait stays: it is harmless and helps a board that resets right after quitting.
 
 ## ADR change log (D-19-37)
@@ -302,15 +316,23 @@ None. 19-17 adds no type, config key or public API. It uses existing internals a
 
 Both are fixed in the harness (6427662). F-1 itself is now checked by A32.
 
-**Final run, on the committed code** (64557f6):
+**Before the fix, on 64557f6:**
 - typecheck, typecheck:test and build pass; `check:invisible` is clean (553 files).
 - **The rc19 self-check, six runs:**
   - 2 runs: 83 passed, 0 failed;
   - 4 runs: 82 passed, 1 failed, A32 only (F-1).
   - With the four runs just before (3 of 4 clean, 1 A32 only), no check other than A32 failed in 10 runs.
-- **The CTO's "3 in a row" is not met on this code, because of F-1.** It was met before A32 existed.
+- **The CTO's "3 in a row" was not met on that code, because of F-1.** It was met before A32 existed.
 - **The rc18 self-check:** 90 passed, 0 failed.
 - **Afterwards:** no `mcpack-rc19-check-*` directory and no RC19 process left; `~/mcpack-rc19` never created.
+
+**After the F-1 fix** (b3b8508 merged at c9e2fa0; the code as committed at 3f7fdc4), one chain with `&&`, exit 0:
+- `npm run typecheck`, `npm run typecheck:test` and `npm run build` pass.
+- `npm run check:invisible`: 554 files clean.
+- **The rc19 self-check, three in a row with A32 strict,** each `83 passed, 0 failed`, A32 passing in each, at 02:28–02:29. No reruns.
+- **The rc18 self-check:** 90 passed, 0 failed.
+- **Afterwards:** no `mcpack-rc19-check-*` directory and no RC19 process left.
+- **Before the chain:** the isolated F-1 reproduction (above).
 
 **Privacy and paths:**
 - `git ls-files -z | xargs -0 grep -niF -f <private terms>` prints nothing, and every commit message was checked the same way before committing.
@@ -320,4 +342,4 @@ Both are fixed in the harness (6427662). F-1 itself is now checked by A32.
 
 ## Board run (Task 2): pending
 
-The board runs RC19-1 to RC19-6 from `19-RC-real-clients.md`, after the CTO's decision on F-1 (above). The CTO hands over the filled-in values. Results go in the runbook's section 9; Task 2's verify counts six PASS, FAIL or WAIVED rows. A FAIL becomes a fix item before 19-18; a waiver needs the board's recorded reason.
+F-1 is fixed, and the self-check passes three in a row with A32 strict. The board runs RC19-1 to RC19-6 from `19-RC-real-clients.md`, from a checkout that carries this branch (it includes b3b8508). The CTO hands over the filled-in values. Results go in the runbook's section 9; Task 2's verify counts six PASS, FAIL or WAIVED rows. A FAIL becomes a fix item before 19-18; a waiver needs the board's recorded reason.
