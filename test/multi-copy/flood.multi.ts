@@ -8,18 +8,29 @@
  * (a)). While the flood runs, approver decisions are timed in one copy and
  * compared with the same decisions unloaded.
  *
- * - **Two copies** (the multi-copy form; CTO decision on 19-12, tied to
- *   D-19-45): loaded p99 ≤ 2 × unloaded p99 + 1 × fsync_p99. The added term
- *   is one other copy's flush under the shared write lock, the cost D-19-45
- *   accepted for copies sharing the journal; fsync_p99 is the deciding copy's
- *   startup probe in the same run. No decision starves: every one completes,
- *   none over 2,000 ms. Every hold event the journal holds is delivered to the
- *   subscriber or counted in its `missed`.
- * - **One copy** (no second copy flushing): ADR-003's own line, loaded p99 ≤
- *   2 × unloaded p99, and no starvation.
+ * **What is asserted** (board decision D-19-46, in both forms): every
+ * approver decision completes, none takes over 2,000 ms, and the p99 under
+ * the flood stays under 250 ms (a human-scale limit). ADR-003's 2× line
+ * (loaded p99 within twice the unloaded p99) fails by construction within
+ * one copy: a decision waits for the flood's flush in flight and then its
+ * own (one flush in flight, D-19-10), so the loaded median is about 1.8× the
+ * unloaded. So the ratio, the p50s and p99s, fsync_p99 and the margins are
+ * printed and reported, not judged. A priority lane for approver decisions
+ * is carried to Phase 20 or 22; the ratio is revisited then.
  *
- * Each run prints its numbers (the ratio, fsync_p99) for the summary and
- * 19-16's two-copy cell. Real processes (`dist/`): at least 30 s.
+ * - **Two copies:** the above, and every hold event the journal holds is
+ *   delivered to the subscriber or counted in its `missed`.
+ * - **One copy:** the above, with no second copy flushing.
+ *
+ * **Noise control** (CTO decision, after one 0.25 ms margin in a full run
+ * with other suites alongside): this file runs
+ * alone, after every other multi-copy suite (`vitest.multi.config.ts`), and
+ * the unloaded and loaded decisions are timed in interleaved blocks, 4 × 50
+ * each in ABBA order (unloaded, loaded, loaded, unloaded, …), so a drift on
+ * the machine falls on both phases alike, as in the board's judged method.
+ *
+ * Each run prints its numbers for the summary and 19-16's two-copy cell.
+ * Real processes (`dist/`): at least 30 s.
  */
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -47,8 +58,15 @@ function root(): string {
 
 /** Decisions timed per phase: enough that a nearest-rank p99 isn't the maximum (with 60 it was), as MC-5's 200. */
 const DECISIONS = 200;
+/** The phases' blocks, interleaved in ABBA order: 4 blocks of 50 decisions each, unloaded (`u`) and loaded (`l`). */
+const BLOCKS = ['u', 'l', 'l', 'u', 'u', 'l', 'l', 'u'] as const;
+const BLOCK = DECISIONS / 4;
+/** After the flood starts, before a loaded block; after it stops, before the next block. */
+const SETTLE_MS = 500;
 /** No decision may take longer (no starvation). */
 const STARVED_MS = 2_000;
+/** The p99 of decisions under the flood stays under this (D-19-46: a human-scale limit). */
+const FLOOD_P99_LIMIT_MS = 250;
 /** Flooding calls in flight per copy. */
 const FLOOD = 4;
 
@@ -109,44 +127,63 @@ async function floodRun(copies: 1 | 2): Promise<{ readonly d: CopyDeployment; re
   const plan = await a.request<{ plan_handle: string }>('declare', { tool: 'refund', calls: 2 * DECISIONS + 10 });
   const holds: string[] = [];
 
-  // Warm-up, then unloaded.
+  // Warm-up, then the phases' blocks interleaved (ABBA): the flood runs through every copy during a loaded block.
   await decisions(a, plan.plan_handle, 5, holds);
-  const unloaded = await decisions(a, plan.plan_handle, DECISIONS, holds);
-
-  // The flood through every copy (the same calls in flight in all), then the same decisions.
+  const unloaded: number[] = [];
+  const loaded: number[] = [];
+  const calls = started.map(() => 0);
   const per = (2 * FLOOD) / copies;
-  await Promise.all(started.map((p) => p.request('floodStart', { tool: 'tip', args: { amount: 1 }, concurrency: per })));
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  const loaded = await decisions(a, plan.plan_handle, DECISIONS, holds);
-  const flooded = await Promise.all(started.map((p) => p.request<{ calls: number; refused: number }>('floodStop')));
-  for (const f of flooded) {
-    expect(f.calls).toBeGreaterThan(0);
-    expect(f.refused).toBe(f.calls);
+  for (const phase of BLOCKS) {
+    if (phase === 'u') {
+      unloaded.push(...(await decisions(a, plan.plan_handle, BLOCK, holds)));
+      continue;
+    }
+    await Promise.all(started.map((p) => p.request('floodStart', { tool: 'tip', args: { amount: 1 }, concurrency: per })));
+    await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
+    loaded.push(...(await decisions(a, plan.plan_handle, BLOCK, holds)));
+    const flooded = await Promise.all(started.map((p) => p.request<{ calls: number; refused: number }>('floodStop')));
+    flooded.forEach((f, i) => {
+      expect(f.calls).toBeGreaterThan(0);
+      expect(f.refused).toBe(f.calls);
+      calls[i]! += f.calls;
+    });
+    await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
   }
+  expect([unloaded.length, loaded.length]).toEqual([DECISIONS, DECISIONS]);
   const fsyncP99Ms = (await a.request<MCPackMetrics>('metricsAll')).journal!.fsyncProbe!.p99Ms;
-  return { d, procs: started, run: { unloaded, loaded, fsyncP99Ms, floodCalls: flooded.map((f) => f.calls), holds } };
+  return { d, procs: started, run: { unloaded, loaded, fsyncP99Ms, floodCalls: calls, holds } };
 }
 
-/** Prints the run's numbers, the ratio and fsync p99 among them: the test output carries them, passed or not. */
-function report(form: string, run: FloodRun, lineMs: number): void {
+/**
+ * Prints the run's numbers (the test output carries them, passed or not): the p50s and p99s, the ratio and fsync
+ * p99 (reported, not judged; D-19-46), and the margins against the asserted limits.
+ */
+function report(form: string, run: FloodRun): void {
   const ms = (x: number): string => x.toFixed(2);
+  const max = Math.max(...run.unloaded, ...run.loaded);
   process.stdout.write(
-    `FL-3 (${form}): ${DECISIONS} decisions; unloaded p50 ${ms(median(run.unloaded))} ms, p99 ${ms(p99(run.unloaded))} ms; ` +
-      `loaded p50 ${ms(median(run.loaded))} ms, p99 ${ms(p99(run.loaded))} ms, max ${ms(Math.max(...run.loaded))} ms; ` +
-      `ratio ${(p99(run.loaded) / p99(run.unloaded)).toFixed(2)}; fsync p99 ${ms(run.fsyncP99Ms)} ms (startup probe); ` +
-      `line ${ms(lineMs)} ms; flood calls ${run.floodCalls.join('+')}\n`,
+    `FL-3 (${form}): ${DECISIONS} decisions per phase; unloaded p50 ${ms(median(run.unloaded))} ms, p99 ${ms(p99(run.unloaded))} ms; ` +
+      `loaded p50 ${ms(median(run.loaded))} ms, p99 ${ms(p99(run.loaded))} ms; max ${ms(max)} ms; ` +
+      `ratio ${(p99(run.loaded) / p99(run.unloaded)).toFixed(2)} (reported); fsync p99 ${ms(run.fsyncP99Ms)} ms (startup probe); ` +
+      `p99 margin ${ms(FLOOD_P99_LIMIT_MS - p99(run.loaded))} ms against ${FLOOD_P99_LIMIT_MS} ms; ` +
+      `max margin ${ms(STARVED_MS - max)} ms against ${STARVED_MS} ms; flood calls ${run.floodCalls.join('+')}\n`,
   );
+}
+
+/** D-19-46's assertions: every decision completed (each `decideTimed` answered ok), none over 2,000 ms, the loaded p99 under 250 ms. */
+function assertHumanScale(run: FloodRun): void {
+  expect([run.unloaded.length, run.loaded.length]).toEqual([DECISIONS, DECISIONS]);
+  expect(Math.max(...run.unloaded, ...run.loaded)).toBeLessThanOrEqual(STARVED_MS);
+  expect(p99(run.loaded)).toBeLessThan(FLOOD_P99_LIMIT_MS);
 }
 
 describe('decisions under a flood (FL-3)', () => {
   it(
-    'FL-3 (two copies, multi-copy form; D-19-45): with the flood past a deployment-wide cap running through two copies, approver decisions keep their p99 within twice the unloaded p99 plus one fsync p99 (one other copy\'s flush), none starves, and every hold event is delivered or counted as missed',
+    'FL-3 (two copies; D-19-46): with the flood past a deployment-wide cap running through two copies, every approver decision completes, none takes over 2,000 ms, the p99 under the flood stays under 250 ms (the ratio is reported), and every hold event is delivered or counted as missed',
     async () => {
       const { d, procs: [a], run } = await floodRun(2);
-      const line = 2 * p99(run.unloaded) + run.fsyncP99Ms;
-      report('two copies', run, line);
-      expect(Math.max(...run.unloaded, ...run.loaded)).toBeLessThanOrEqual(STARVED_MS);
-      expect(p99(run.loaded)).toBeLessThanOrEqual(line);
+      report('two copies', run);
+      assertHumanScale(run);
 
       // Every hold event in the journal is delivered to the subscriber, or counted in its missed.
       await a!.request('runsIdle');
@@ -183,13 +220,11 @@ describe('decisions under a flood (FL-3)', () => {
   );
 
   it(
-    'FL-3 (one copy): with the same flood through a single copy, where no other copy flushes, approver decisions keep their p99 within twice the unloaded p99, and none starves',
+    'FL-3 (one copy; D-19-46): with the same flood through a single copy, every approver decision completes, none takes over 2,000 ms, and the p99 under the flood stays under 250 ms (the ratio is reported)',
     async () => {
       const { run } = await floodRun(1);
-      const line = 2 * p99(run.unloaded);
-      report('one copy', run, line);
-      expect(Math.max(...run.unloaded, ...run.loaded)).toBeLessThanOrEqual(STARVED_MS);
-      expect(p99(run.loaded)).toBeLessThanOrEqual(line);
+      report('one copy', run);
+      assertHumanScale(run);
     },
     120_000,
   );
