@@ -50,6 +50,8 @@ import { createOidcVerifier } from '../../packages/mcpack-oidc/src/index.js';
 import { ENDPOINT, PROTOCOL, keysFromText, makeDurableNoPlan, percentile, r3, startRunClock } from './latency-variants.js';
 import type { DeploymentKeysText, DurableHarness, DurableVariant, JournalSnapshot, RunClock } from './latency-variants.js';
 import type { ManifestConfig } from '../../src/types.js';
+import { selectClientTransport } from './client-transport.js';
+import type { ClientTransportKind } from './client-transport.js';
 import { hodgesLehmann, pairedSummary } from './stats.js';
 import type { PairedSummary } from './stats.js';
 import { LONGEST_CALL_MS, OVERTAKE_LINE, judgeHandoff, judgeWA } from './lock-handoff/rule.js';
@@ -138,6 +140,8 @@ export interface CopySpec {
   /** Measured closed-loop calls; null records the whole window and keeps only its summary (the busy copy). */
   readonly closedTarget: number | null;
   readonly opener: OpenerSpec | null;
+  /** 19-16 prep: the benchmark's client transport (client-transport.ts); absent: `harness`. */
+  readonly clientTransport?: ClientTransportKind;
 }
 
 /** Floor-index percentiles in ms. */
@@ -219,6 +223,7 @@ async function runCopyChild(): Promise<void> {
   const first = await lines.next();
   if (first.done === true) throw new Error('latency-copies: no spec on stdin');
   const spec = JSON.parse(first.value) as CopySpec;
+  selectClientTransport(spec.clientTransport);
 
   // Flush stamps, on performance.now (ms); kept only between measure and stop.
   const stamps = { on: false, basePerf: 0, ready: [] as number[], acquired: [] as number[], released: [] as number[] };

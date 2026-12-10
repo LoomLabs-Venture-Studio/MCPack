@@ -41,10 +41,12 @@ import {
   percentile,
   r3,
   runConditions,
+  startLoopDelay,
   startRunClock,
 } from './latency-variants.js';
 import type { ChildResult, DurableHarness, DurableRunSpec, IdentitySetup, JournalSnapshot, LoopResult, RunClock, RunSpec } from './latency-variants.js';
 import type { EnvironmentRefusal, FailedRunJournal } from './latency-gated.js';
+import { selectClientTransport } from './client-transport.js';
 
 async function readStdin(): Promise<string> {
   const chunks: Buffer[] = [];
@@ -75,10 +77,12 @@ async function runOne(spec: RunSpec): Promise<ChildResult & { drift?: RunClock }
     if (harness.protocol !== PROTOCOL) {
       throw new EraError(`latency-v2-run: negotiated ${harness.protocol}, not ${PROTOCOL}; aborting the whole report (F-7)`);
     }
+    const loopDelay = startLoopDelay();
     const conditions = runConditions();
     const clock = spec.clock === true ? startRunClock() : undefined;
     const result = await closedLoop((i) => harness.call(i), spec.conc, spec.warm, spec.measured);
     const drift = clock?.();
+    const eldMaxMs = loopDelay();
     return {
       workload: spec.workload,
       layer: spec.layer,
@@ -89,6 +93,7 @@ async function runOne(spec: RunSpec): Promise<ChildResult & { drift?: RunClock }
       ...result,
       conditions,
       jwksFetches: identity ? identity.verifier.fetchCounts().jwks : null,
+      eldMaxMs,
       ...(drift === undefined ? {} : { drift }),
     };
   } finally {
@@ -247,6 +252,7 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
     if (harness.protocol !== PROTOCOL) {
       throw new EraError(`latency-v2-run: negotiated ${harness.protocol}, not ${PROTOCOL}; aborting the whole report (F-7)`);
     }
+    const loopDelay = startLoopDelay();
     const conditions = runConditions();
     const clock = startRunClock();
     let result: LoopResult;
@@ -263,6 +269,7 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
       statProbe = probe.result(spec.measured, (harness.journalMetrics()?.flushes ?? 0) - flushes0);
     }
     const drift = clock();
+    const eldMaxMs = loopDelay();
     return {
       workload: spec.workload as ChildResult['workload'],
       layer: spec.layer,
@@ -273,6 +280,7 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
       ...result,
       conditions,
       jwksFetches: identity.verifier.fetchCounts().jwks,
+      eldMaxMs,
       drift,
       journal: harness.journalMetrics(),
       ...(statProbe === undefined ? {} : { statProbe }),
@@ -308,6 +316,7 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
 
 async function main(): Promise<ChildResult> {
   const spec = JSON.parse(await readStdin()) as RunSpec | DurableRunSpec;
+  selectClientTransport(spec.clientTransport);
   return 'durable' in spec ? runDurable(spec) : runOne(spec);
 }
 

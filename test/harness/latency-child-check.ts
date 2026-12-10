@@ -79,6 +79,9 @@ export function validateChildResult(raw: unknown, expected: ExpectedRun, protoco
   const conditions = c as unknown as RunConditions;
   const jwks = raw.jwksFetches;
   if (!(jwks === null || (Number.isInteger(jwks) && (jwks as number) >= 0))) fail(`malformed jwksFetches ${JSON.stringify(jwks)}`);
+  // 19-16 prep: the event-loop delay maximum, reported only; null without a sample; absent from children that do not take it.
+  const eld = raw.eldMaxMs;
+  if (eld !== undefined && eld !== null && !(isFiniteNumber(eld) && eld >= 0)) fail(`malformed eldMaxMs ${JSON.stringify(eld) ?? String(eld)}`);
 
   return {
     workload: expected.workload,
@@ -100,6 +103,7 @@ export function validateChildResult(raw: unknown, expected: ExpectedRun, protoco
       loadAvg1m: conditions.loadAvg1m,
     },
     jwksFetches: jwks as number | null,
+    ...(eld === undefined ? {} : { eldMaxMs: eld as number | null }),
   };
 }
 

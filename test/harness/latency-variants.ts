@@ -26,9 +26,11 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { freemem, loadavg, totalmem } from 'node:os';
 import { join } from 'node:path';
-import { performance } from 'node:perf_hooks';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { Server, createMcpHandler } from '@modelcontextprotocol/server';
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import type { Client } from '@modelcontextprotocol/client';
+import { connectBenchClient } from './client-transport.js';
+import type { ClientTransportKind } from './client-transport.js';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMCPackServer, mcpack } from '../../src/index.js';
 import type { MCPackHttpListener } from '../../src/index.js';
@@ -141,13 +143,8 @@ async function connectClient(
   url: URL,
   opts: { readonly face?: (request: Request) => Promise<Response>; readonly token?: string },
 ): Promise<{ client: Client; protocol: string }> {
-  const client = new Client({ name: 'latency-v2', version: '0' }, { versionNegotiation: { mode: { pin: PROTOCOL } } });
-  const face = opts.face;
-  const transport = new StreamableHTTPClientTransport(url, {
-    ...(face === undefined ? {} : { fetch: (u: string | URL, init?: RequestInit) => face(new Request(u, init)) }),
-    ...(opts.token === undefined ? {} : { requestInit: { headers: { authorization: `Bearer ${opts.token}` } } }),
-  });
-  await client.connect(transport);
+  // 19-16 prep: the selected benchmark client transport (client-transport.ts); the SDK's requests either way.
+  const client = await connectBenchClient(url, { name: 'latency-v2', protocol: PROTOCOL, ...opts });
   const protocol = client.getNegotiatedProtocolVersion() ?? '(none)';
   if (protocol !== PROTOCOL) {
     await client.close().catch(() => undefined);
@@ -572,6 +569,8 @@ export interface RunSpec extends RunKey {
   identity?: { issuerUrl: string; token: string };
   /** 19-16: also report {@link RunClock} (durable mode sets it; the other modes' children are unchanged). */
   clock?: boolean;
+  /** 19-16 prep: the benchmark's client transport (client-transport.ts); absent: `harness`. */
+  clientTransport?: ClientTransportKind;
 }
 
 /**
@@ -617,6 +616,8 @@ export interface DurableRunSpec {
     /** The miss catch-up probe (reported, never paired): count and time the journal's `stat` calls by caller. */
     readonly statProbe: boolean;
   };
+  /** 19-16 prep: the benchmark's client transport (client-transport.ts); absent: `harness`. */
+  readonly clientTransport?: ClientTransportKind;
 }
 
 /** What a child prints as its one stdout line. */
@@ -626,6 +627,36 @@ export interface ChildResult extends RunKey, LoopResult {
   conditions: RunConditions;
   /** Key set fetches by this child's verifier (MCPack variants), or null. */
   jwksFetches: number | null;
+  /** 19-16 prep: the run's event-loop delay maximum, or null without a sample ({@link startLoopDelay}); reported, never judged. */
+  eldMaxMs?: number | null;
+}
+
+/** The event-loop delay monitor's resolution (ms). */
+export const LOOP_DELAY_RESOLUTION_MS = 10;
+
+/**
+ * Starts Node's event-loop delay monitor (`monitorEventLoopDelay`) for one
+ * run; call the result once the run's loop is over to read its maximum, in
+ * ms (19-16 prep, the independent review's item 4: reported, never judged).
+ * The monitor ticks every 10 ms; a reading is the time between two ticks,
+ * so an event loop that never stalls reads about 10 to 12 ms and a stall of
+ * S ms reads about S + 10. The first tick only sets the reference, so the
+ * monitor starts before the run's warm-up, which then covers it. The same
+ * monitor runs in every run's process, B1′ and every variant alike.
+ *
+ * null: the monitor took no sample, because the run never returned to the
+ * event loop. At L1 every call of B1′, G0′ and Gp′ completes within
+ * microtasks, so no timer (and nothing else that needs the event loop) runs
+ * until the loop is over. Runs that wait on I/O (G0′d, Gp′d: fsync) turn the
+ * event loop, and those are the runs whose stalls the monitor exists to show.
+ */
+export function startLoopDelay(): () => number | null {
+  const histogram = monitorEventLoopDelay({ resolution: LOOP_DELAY_RESOLUTION_MS });
+  histogram.enable();
+  return () => {
+    histogram.disable();
+    return histogram.count > 0 ? r3(histogram.max / 1e6) : null;
+  };
 }
 
 /** The exit code a child uses for an era failure, so the parent aborts with EraError. */

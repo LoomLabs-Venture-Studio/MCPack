@@ -58,7 +58,7 @@ import {
 } from './harness/latency-copies.js';
 import type { CopiesAnalysis, CopyResult } from './harness/latency-copies.js';
 import { REFERENCE_SAMPLES, sessionFsyncP99 } from './harness/fsync-reference.js';
-import { ENDPOINT, ENVIRONMENT_EXIT_CODE, closedLoop, makeBare, makeDurableNoPlan } from './harness/latency-variants.js';
+import { ENDPOINT, ENVIRONMENT_EXIT_CODE, closedLoop, makeBare, makeDurableNoPlan, r3 } from './harness/latency-variants.js';
 import type { DurableVariant } from './harness/latency-variants.js';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -472,6 +472,9 @@ describe('LD-3: the two-copy cell (reported, D-19-45)', () => {
     expect(quickRun.stdout).toMatch(/^\| two-copy \| board \| N=1 \| .* \| reported \(D-19-45\): /m);
     expect(quickRun.stdout).toMatch(/^\| two-copy \| board \| N=32 \| .* \| reported \(D-19-45\): /m);
     expect(quickRun.stdout).toMatch(/^two-copy \(reported, not judged; D-19-45\): N=1: two copies − one copy HL [\d.-]+ .*N=32: /m);
+    // 19-16 prep: every run's client, the copies' included, used the harness client transport (the default).
+    expect((report.session as { clientTransport: { kind: string } }).clientTransport.kind).toBe('harness');
+    expect(quickRun.stdout).toMatch(/^client transport: harness$/m);
     // The quick run is never a judged verdict, and its copies cells never set the exit code.
     expect(report.judged).toBe(false);
     expect(quickRun.stdout).toMatch(/^durable G0′d − B1′ \(blocking, board limits .*N=1: .* not judged; N=32: .* not judged$/m);
@@ -486,7 +489,11 @@ describe('LD-3: the two-copy cell (reported, D-19-45)', () => {
     const cells = (report.copies as { twoCopy: Record<string, { tm9: { waitStrategy: string; lineMs: number; lockWaitP99: unknown; handoffP99: unknown } }> }).twoCopy;
     for (const n of ['N=1', 'N=32']) {
       expect(cells[n]!.tm9.waitStrategy).toMatch(/^I-worker/);
-      expect(cells[n]!.tm9.lineMs).toBeCloseTo(F / 2, 3);
+      // The harness reports the line rounded, r3(F / 2), with F itself to 4 decimals. Compare it rounded the same way:
+      // when F / 2 ends in 5 the rounding moves it by 0.0005 (F = 7.005 gives 3.5025 -> 3.503, off by
+      // 0.000500000000000167), which toBeCloseTo(F / 2, 3) rejects: its tolerance is strictly under 0.0005. That
+      // rejected about 2.7% of F values (the flake 19-15 found).
+      expect(cells[n]!.tm9.lineMs).toBe(r3(F / 2));
       expect(cells[n]!.tm9.lockWaitP99).toMatchObject({ hl_ci: expect.stringMatching(/^[\d.]+ \[/) });
       expect(cells[n]!.tm9.handoffP99).toMatchObject({ hl_ci: expect.any(String) });
     }

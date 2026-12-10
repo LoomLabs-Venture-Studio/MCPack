@@ -47,7 +47,9 @@
 
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import type { Client } from '@modelcontextprotocol/client';
+import { connectBenchClient, selectClientTransport } from './client-transport.js';
+import type { ClientTransportKind } from './client-transport.js';
 import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
 import { createBuildBackend } from '../../src/backend.js';
 import type { BuildToolDefinition } from '../../src/backend.js';
@@ -68,6 +70,7 @@ import {
   closedLoop,
   durableDeployment,
   runConditions,
+  startLoopDelay,
 } from './latency-variants.js';
 import type { ChildResult, DurableHarness, DurableSetup, DurableVariant, Harness, IdentitySetup, RunConditions } from './latency-variants.js';
 import { REFERENCE_SAMPLES } from './fsync-reference.js';
@@ -184,12 +187,8 @@ function runKeys(): DeploymentKeysConfig {
 
 /** An SDK 2.x client pinned to 2026-07-28, in process into `face` (L1), with the bearer token. */
 async function connectPinned(face: (request: Request) => Promise<Response>, token: string): Promise<{ client: Client; protocol: string }> {
-  const client = new Client({ name: 'latency-gated', version: '0' }, { versionNegotiation: { mode: { pin: PROTOCOL } } });
-  const transport = new StreamableHTTPClientTransport(new URL(ENDPOINT), {
-    fetch: (u: string | URL, init?: RequestInit) => face(new Request(u, init)),
-    requestInit: { headers: { authorization: `Bearer ${token}` } },
-  });
-  await client.connect(transport);
+  // 19-16 prep: the selected benchmark client transport (client-transport.ts); the SDK's requests either way.
+  const client = await connectBenchClient(new URL(ENDPOINT), { name: 'latency-gated', protocol: PROTOCOL, face, token });
   const protocol = client.getNegotiatedProtocolVersion() ?? '(none)';
   if (protocol !== PROTOCOL) {
     await client.close().catch(() => undefined);
@@ -697,6 +696,8 @@ export interface GatedRunSpec extends GatedRunKey {
   readonly measured: number;
   readonly stubDelayMs: number;
   readonly identity: { readonly issuerUrl: string; readonly token: string };
+  /** 19-16 prep: the benchmark's client transport (client-transport.ts); absent: `harness`. */
+  readonly clientTransport?: ClientTransportKind;
 }
 
 async function readStdin(): Promise<string> {
@@ -708,6 +709,7 @@ async function readStdin(): Promise<string> {
 async function runGatedChild(): Promise<ChildResult> {
   const spec = JSON.parse(await readStdin()) as GatedRunSpec;
   if (spec.variant !== GATED_VARIANT) throw new Error(`latency-gated: this child runs ${GATED_VARIANT} only, not ${spec.variant}`);
+  selectClientTransport(spec.clientTransport);
   const verifier = await createOidcVerifier({
     issuers: [{ issuer: spec.identity.issuerUrl, audiences: [ENDPOINT] }],
     allowInsecureLocalhost: true,
@@ -717,8 +719,10 @@ async function runGatedChild(): Promise<ChildResult> {
   const identity: IdentitySetup = { issuerUrl: spec.identity.issuerUrl, verifier, token: spec.identity.token };
   const harness = await makeGated(identity, { totalCalls: spec.warm + spec.measured, stubDelayMs: spec.stubDelayMs });
   try {
+    const loopDelay = startLoopDelay();
     const conditions: RunConditions = runConditions();
     const result = await closedLoop((i) => harness.call(i), spec.conc, spec.warm, spec.measured);
+    const eldMaxMs = loopDelay();
     return {
       // ChildResult's key types name the ungated variants; the orchestrator validates against the gated key.
       workload: spec.workload as ChildResult['workload'],
@@ -730,6 +734,7 @@ async function runGatedChild(): Promise<ChildResult> {
       ...result,
       conditions,
       jwksFetches: verifier.fetchCounts().jwks,
+      eldMaxMs,
     };
   } finally {
     await harness.close();

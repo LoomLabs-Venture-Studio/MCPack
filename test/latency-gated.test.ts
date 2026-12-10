@@ -189,6 +189,8 @@ describe('LC-3: self-test', () => {
       { cwd: ROOT, encoding: 'utf8', timeout: 600_000 },
     );
     expect(run.status, run.stderr.slice(-2000)).toBe(1);
+    // 19-16 prep: the harness client transport (the default) still sees the 3 ms stub.
+    expect(run.stdout).toMatch(/^client transport: harness$/m);
     const line = run.stdout.split('\n').find((l) => l.startsWith('gated Gp′ − B1′ (blocking, board limits)'));
     expect(line).toMatch(/N=1: HL \d+(\.\d+)? ms \(95% CI [^)]+; limit 1\.5 ms\) FAIL/);
     // The stub blocks the event loop for 3 ms per gated call (Atomics.wait), in
