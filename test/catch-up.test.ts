@@ -860,6 +860,23 @@ describe('waiting for locks', () => {
     const lock = createWriteLock({ locks, dir });
     cleanups.push(() => lock.close());
     await expect(lock.acquire()).rejects.toThrow(/WAL mode/);
+    await expect(lock.acquire()).rejects.toThrow(/WAL mode/);
+  });
+
+  it("I-worker: a failed worker's reason is named when the main thread sees the failed state before the worker's message", async () => {
+    const dir = await journalDir();
+    const locks = await openJournalLocks(dir, { probe: async () => 'blocked' });
+    cleanups.push(() => locks.close());
+    const { DatabaseSync } = await import('node:sqlite');
+    const wal = new DatabaseSync(join(locks.dir, 'write.lock'));
+    wal.exec('PRAGMA journal_mode = WAL');
+    wal.close();
+    // The worker's error message never arrives, so only the failed state can be seen (the order CI hit: the
+    // reason was lost from the error and from the operator's log line).
+    const lock = createWriteLock({ locks, dir, withholdErrorMessagesForTests: true });
+    cleanups.push(() => lock.close());
+    await expect(lock.acquire()).rejects.toThrow(/WAL mode/);
+    await expect(lock.acquire()).rejects.toThrow(/WAL mode/);
   });
 
   it('a file store over the real lock files writes through I-worker, and its close stops the worker', async () => {

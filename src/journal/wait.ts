@@ -78,6 +78,11 @@ export interface WriteLockOptions {
   readonly dir: string;
   /** A millisecond clock for deadlines; default `performance.now`. */
   readonly timer?: () => number;
+  /**
+   * Test seam, internal: the I-worker posts no error message for a failure once it is ready, as when the main
+   * thread sees the failed state before the message arrives. Default false.
+   */
+  readonly withholdErrorMessagesForTests?: boolean;
 }
 
 /** I-worker's sleep between attempts, in µs (19-TM9 §3). @since v2.0 (Phase 19) */
@@ -88,6 +93,9 @@ const IN_PROCESS_RETRY_MS = 1;
 
 /** How often a waiting main thread looks at its abort signal and deadline, in ms. */
 const WAIT_SLICE_MS = 20;
+
+/** The most bytes of a failed worker's reason kept in shared memory (UTF-8; longer reasons are cut). */
+const REASON_BYTES = 1024;
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -113,12 +121,21 @@ const WORKER_SOURCE = `
 const { workerData, parentPort } = require('node:worker_threads');
 const { DatabaseSync } = require('node:sqlite');
 const c = new Int32Array(workerData.sab);
+const reasonLength = new Int32Array(workerData.reason, 0, 1);
+const reasonText = new Uint8Array(workerData.reason, 4);
 const [REQ, STATE, ATTEMPTS] = [${REQ}, ${STATE}, ${ATTEMPTS}];
 const [NONE, ACQUIRE, RELEASE, CLOSE, CANCEL] = [${REQ_NONE}, ${REQ_ACQUIRE}, ${REQ_RELEASE}, ${REQ_CLOSE}, ${REQ_CANCEL}];
 const [FREE, HELD, ERROR] = [${STATE_FREE}, ${STATE_HELD}, ${STATE_ERROR}];
 const busy = (e) => e !== null && typeof e === 'object' && typeof e.errcode === 'number' && (e.errcode & 0xff) === 5;
+let ready = false;
 const fail = (e) => {
-  parentPort.postMessage({ error: String((e && e.message) || e) });
+  const text = String((e && e.message) || e);
+  // The reason goes into shared memory before the state: the main thread can name it as soon as it sees ERROR,
+  // while this message reaches it later, on its event loop.
+  const bytes = new TextEncoder().encode(text).subarray(0, reasonText.length);
+  reasonText.set(bytes);
+  Atomics.store(reasonLength, 0, bytes.length);
+  if (!ready || !workerData.withholdErrors) parentPort.postMessage({ error: text });
   Atomics.store(c, STATE, ERROR);
   Atomics.notify(c, STATE);
 };
@@ -139,6 +156,7 @@ const settle = (state) => {
     db.exec('PRAGMA busy_timeout = 0');
   } catch (e) { fail(e); return; }
   parentPort.postMessage({ ready: true });
+  ready = true;
   let prepared = false;
   for (;;) {
     let req;
@@ -198,6 +216,9 @@ class WorkerWriteLock implements WriteLock {
   readonly #ready: Promise<void>;
   readonly #exited: Promise<void>;
   readonly #timer: () => number;
+  /** A failed worker's reason, written before it sets the failed state (19-08 fix): its length, then its UTF-8. */
+  readonly #reasonLength: Int32Array;
+  readonly #reasonText: Uint8Array;
   #error: string | null = null;
   #closed = false;
   #closing: Promise<void> | null = null;
@@ -205,11 +226,14 @@ class WorkerWriteLock implements WriteLock {
   /** Acquisitions waiting: while any does, the worker keeps the event loop alive (Atomics.waitAsync doesn't). */
   #waiting = 0;
 
-  constructor(file: string, timer: () => number) {
+  constructor(file: string, timer: () => number, withholdErrors: boolean) {
     const sab = new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT);
     this.#ctrl = new Int32Array(sab);
+    const reason = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT + REASON_BYTES);
+    this.#reasonLength = new Int32Array(reason, 0, 1);
+    this.#reasonText = new Uint8Array(reason, Int32Array.BYTES_PER_ELEMENT);
     this.#timer = timer;
-    this.#worker = new Worker(WORKER_SOURCE, { eval: true, workerData: { sab, path: file } });
+    this.#worker = new Worker(WORKER_SOURCE, { eval: true, workerData: { sab, reason, path: file, withholdErrors } });
     this.#worker.unref();
     this.#ready = new Promise<void>((resolve, reject) => {
       this.#worker.once('message', (m: { ready?: boolean; error?: string }) =>
@@ -245,12 +269,22 @@ class WorkerWriteLock implements WriteLock {
     return this.#contended;
   }
 
+  /**
+   * The reason a failed worker wrote before it set the failed state, or null. Its message carries the same
+   * text but can reach this thread after the state does; the reason in shared memory never can.
+   */
+  #reason(): string | null {
+    const length = Atomics.load(this.#reasonLength, 0);
+    // A copy: TextDecoder refuses a view of shared memory.
+    return length === 0 ? null : new TextDecoder().decode(this.#reasonText.slice(0, length));
+  }
+
   /** Waits until `ok(state, request)`; false once `stop()` says so; throws once the worker failed. */
   async #until(ok: (state: number, req: number) => boolean, stop: () => boolean): Promise<boolean> {
     for (;;) {
       const state = Atomics.load(this.#ctrl, STATE);
       if (state === STATE_ERROR || (this.#error !== null && !this.#closed)) {
-        throw new Error(`MCPack: the journal's write lock can't be used: ${this.#error ?? 'its worker failed'}.`);
+        throw new Error(`MCPack: the journal's write lock can't be used: ${this.#reason() ?? this.#error ?? 'its worker failed'}.`);
       }
       if (ok(state, Atomics.load(this.#ctrl, REQ))) return true;
       if (stop()) return false;
@@ -369,7 +403,7 @@ export function createWriteLock(options: WriteLockOptions): WriteLock {
   const timer = options.timer ?? (() => performance.now());
   const handOver = (options.locks as Partial<JournalLocks>).handOver;
   if (typeof handOver !== 'function') return inProcessWriteLock(options.locks, timer);
-  return new WorkerWriteLock(handOver.call(options.locks, 'write'), timer);
+  return new WorkerWriteLock(handOver.call(options.locks, 'write'), timer, options.withholdErrorMessagesForTests === true);
 }
 
 /**
