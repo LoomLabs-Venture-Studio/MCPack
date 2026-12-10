@@ -12,12 +12,18 @@
  * an operation record (deleted 1,000 calls later, as the sweep deletes an
  * operation with its kept, sealed result) and one evidence record. A drain
  * stand-in acknowledges the evidence every 1,000 calls, and the gate's time
- * moves 36 s per 1,000 calls (100,000 calls are an hour, so the hourly
- * sealed-data trigger fires as well as the 64 MiB one). The bound is printed
- * before the run and checked after: the journal file never passes 64 MiB plus
- * 32 MiB of slack (one snapshot of the state and the batches written while a
- * compaction waits), and the process's resident memory grows by at most
- * 256 MiB after the first 10,000 calls. Exit 1 past either.
+ * moves 36 s per 1,000 calls. A file grows about 1 MiB per 1,000 calls, so
+ * it reaches the size rule's 100 MiB after about 100,000 calls, an hour of gate
+ * time, when the hourly sealed-data trigger also comes due. The journal's
+ * size is read before and after every look of the duty, so its largest is the
+ * one just before a compaction. The bound is printed before the run and
+ * checked after: the journal file never passes the size rule's own bound at
+ * the soak's live state
+ * (item 5: the larger of its 100 MiB threshold and twice a snapshot of at most
+ * 2 MiB) plus 32 MiB of slack (the snapshot, and the batches the lanes write
+ * while a look of the duty and its compaction run); the largest snapshot stays
+ * within those 2 MiB; and the process's resident memory grows by at most
+ * 256 MiB after the first 10,000 calls. Exit 1 past any of them.
  *
  * **The reopen.** A journal written past 2 GiB (batches of 16 KiB state
  * records, about 4 MiB each) is opened by a fresh store: recovery streams it
@@ -33,7 +39,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareRecord } from '../../src/journal/chain.js';
-import { COMPACT_AT_BYTES, createCompactionDuty, JOURNAL_CHAIN_OPTIONS } from '../../src/journal/compaction.js';
+import { createCompactionDuty, JOURNAL_CHAIN_OPTIONS, SIZE_TRIGGER } from '../../src/journal/compaction.js';
 import { prepareJournalDir } from '../../src/journal/dir.js';
 import type { DutyHandle } from '../../src/journal/duties.js';
 import { createFileStateStore, JOURNAL_FILE } from '../../src/journal/file-store.js';
@@ -51,7 +57,15 @@ const SETTING: HashSetting = { alg: 'sha384', contentKeyId: 'c1', principalKeyId
 const POLICY = `sha384:${'4b'.repeat(48)}` as const;
 const PEOPLE = 1_000;
 const LANES = 64;
-const JOURNAL_BOUND = COMPACT_AT_BYTES + 32 * MiB;
+/**
+ * The soak's live state, at most: PEOPLE rolling-cap windows and about 1,000 + LANES operation records, each under
+ * 512 bytes in the journal (about 1 MiB together), with room to spare. Checked after the run.
+ */
+const LIVE_STATE_BOUND = 2 * MiB;
+/** The snapshot, and the batches the lanes write while a look of the duty and its compaction run (they don't wait). */
+const SLACK = 32 * MiB;
+/** The size rule's own bound at that live state (item 5): the larger of its threshold and twice the snapshot, plus the slack. */
+const JOURNAL_BOUND = Math.max(SIZE_TRIGGER.atBytes, SIZE_TRIGGER.snapshotFactor * LIVE_STATE_BOUND) + SLACK;
 const RSS_GROWTH_BOUND = 256 * MiB;
 
 function locks(): LockProvider {
@@ -92,12 +106,17 @@ async function soak(calls: number): Promise<boolean> {
     const duty = createCompactionDuty({ store, deployment: 'soak', subscribers: () => [], gateNow: () => store.clock.now(), policyHash: POLICY, timers: false });
     duty.start({ fence: () => ({}) } as unknown as DutyHandle);
     console.log(`journal soak: ${calls.toLocaleString('en')} calls, ${PEOPLE} people, ${LANES} lanes`);
-    console.log(`bound, stated before the run: journal file at most ${mib(JOURNAL_BOUND)}; resident memory at most ${mib(RSS_GROWTH_BOUND)} above its level after 10,000 calls`);
+    console.log(
+      `bound, stated before the run: journal file at most ${mib(JOURNAL_BOUND)} (the size rule at a live state of at most ` +
+        `${mib(LIVE_STATE_BOUND)}: the larger of ${mib(SIZE_TRIGGER.atBytes)} and ${SIZE_TRIGGER.snapshotFactor} times the snapshot, plus ` +
+        `${mib(SLACK)}); resident memory at most ${mib(RSS_GROWTH_BOUND)} above its level after 10,000 calls`,
+    );
 
     const versions = new Map<string, number>();
     let next = 0;
     let done = 0;
     let maxJournal = 0;
+    let maxSnapshot = 0;
     let baseline: number | null = null;
     let maxRss = 0;
     let readSeq = 0;
@@ -148,8 +167,11 @@ async function soak(calls: number): Promise<boolean> {
           const current = await store.get('mcpack/sink');
           await store.commit({ expect: { 'mcpack/sink': current?.version ?? 0 }, put: { 'mcpack/sink': { v: 0, ...last } } });
         }
+        // The largest the file gets is just before a look of the duty compacts it, so it is read before the look too.
+        maxJournal = Math.max(maxJournal, statSync(join(dir, JOURNAL_FILE)).size);
         await duty.tick();
         maxJournal = Math.max(maxJournal, statSync(join(dir, JOURNAL_FILE)).size);
+        maxSnapshot = Math.max(maxSnapshot, store.compactionStatus().snapshotBytes);
         const rss = process.memoryUsage().rss;
         if (at >= 10_000) {
           baseline ??= rss;
@@ -169,9 +191,10 @@ async function soak(calls: number): Promise<boolean> {
     const growth = baseline === null ? 0 : maxRss - baseline;
     console.log(
       `done: ${calls.toLocaleString('en')} calls in ${seconds.toFixed(1)} s; ${metrics.compactions} compactions; ` +
-        `largest journal ${mib(maxJournal)} (bound ${mib(JOURNAL_BOUND)}); resident memory growth ${mib(growth)} (bound ${mib(RSS_GROWTH_BOUND)})`,
+        `largest journal ${mib(maxJournal)} (bound ${mib(JOURNAL_BOUND)}); largest snapshot ${mib(maxSnapshot)} (bound ${mib(LIVE_STATE_BOUND)}); ` +
+        `resident memory growth ${mib(growth)} (bound ${mib(RSS_GROWTH_BOUND)})`,
     );
-    const ok = maxJournal <= JOURNAL_BOUND && growth <= RSS_GROWTH_BOUND && metrics.compactions > 0;
+    const ok = maxJournal <= JOURNAL_BOUND && maxSnapshot <= LIVE_STATE_BOUND && growth <= RSS_GROWTH_BOUND && metrics.compactions > 0;
     console.log(`T-S1 (soak, ${calls.toLocaleString('en')} calls): ${ok ? 'PASS' : 'FAIL'}`);
     return ok;
   } finally {

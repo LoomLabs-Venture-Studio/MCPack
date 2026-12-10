@@ -64,11 +64,12 @@
  * ({@link checkBeforeJournal}).
  *
  * **Triggers** (D-19-27, §6.1, not configurable):
- * - **size** (item 5, {@link SIZE_TRIGGER}, the board's choice): the journal
- *   has reached {@link COMPACT_AT_BYTES} and {@link COMPACT_SNAPSHOT_FACTOR}
- *   times the snapshot its file starts with, so a live state near or past
- *   64 MiB can't make it compact on every tick. The variant with a floor and
- *   a cap ({@link SIZE_TRIGGER_FLOOR_AND_CAP}) also waits
+ * - **size** (item 5, {@link SIZE_TRIGGER}, the board's choice of
+ *   2026-12-10): the journal has reached {@link COMPACT_AT_BYTES} (100 MiB)
+ *   and {@link COMPACT_SNAPSHOT_FACTOR} times the snapshot its file starts
+ *   with, so a live state near or past the threshold can't make it compact on
+ *   every tick. The alternative with a floor and a cap, as presented to the
+ *   board ({@link SIZE_TRIGGER_FLOOR_AND_CAP}, at 64 MiB), also waits
  *   {@link SIZE_COMPACTION_FLOOR_MS} since the file started (the last
  *   compaction), a wait a journal of {@link COMPACT_FLOOR_LIFTED_AT_BYTES} or
  *   more skips;
@@ -104,8 +105,8 @@ export const KEPT_FILE = 'journal.kept';
 /** The snapshot while it is written, before the rename (removed at startup if a crash left it). @since v2.0 (Phase 19) */
 export const SNAPSHOT_TEMP_FILE = 'journal.compact.tmp';
 
-/** Compaction by size needs the journal at least this large (D-19-27). @since v2.0 (Phase 19) */
-export const COMPACT_AT_BYTES = 64 * 1024 * 1024;
+/** Compaction by size needs the journal at least this large (D-19-27; item 5: the board's 100 MiB). @since v2.0 (Phase 19) */
+export const COMPACT_AT_BYTES = 100 * 1024 * 1024;
 
 /** …and at least this many times the snapshot its file starts with (item 5). @since v2.0 (Phase 19) */
 export const COMPACT_SNAPSHOT_FACTOR = 2;
@@ -132,7 +133,7 @@ export interface SizeTrigger {
   readonly floorLiftedAtBytes: number;
 }
 
-/** Item 5, recommended: 64 MiB and twice the snapshot, nothing else. @since v2.0 (Phase 19) */
+/** Item 5, the board's choice: 100 MiB and twice the snapshot, nothing else. @since v2.0 (Phase 19) */
 export const SIZE_TRIGGER_TWICE_SNAPSHOT: SizeTrigger = Object.freeze({
   atBytes: COMPACT_AT_BYTES,
   snapshotFactor: COMPACT_SNAPSHOT_FACTOR,
@@ -140,17 +141,22 @@ export const SIZE_TRIGGER_TWICE_SNAPSHOT: SizeTrigger = Object.freeze({
   floorLiftedAtBytes: 0,
 });
 
-/** Item 5, the alternative: twice the snapshot, at most one compaction by size every 10 minutes below 1 GiB. @since v2.0 (Phase 19) */
+/**
+ * Item 5, the alternative as presented to the board (not chosen): 64 MiB and
+ * twice the snapshot, at most one compaction by size every 10 minutes below 1 GiB.
+ *
+ * @since v2.0 (Phase 19)
+ */
 export const SIZE_TRIGGER_FLOOR_AND_CAP: SizeTrigger = Object.freeze({
-  atBytes: COMPACT_AT_BYTES,
+  atBytes: 64 * 1024 * 1024,
   snapshotFactor: COMPACT_SNAPSHOT_FACTOR,
   floorMs: SIZE_COMPACTION_FLOOR_MS,
   floorLiftedAtBytes: COMPACT_FLOOR_LIFTED_AT_BYTES,
 });
 
 /**
- * The size trigger in force (§6.1; item 5). The board chooses between the
- * two above; switching is this one line and the documented text.
+ * The size trigger in force (§6.1; item 5): the board chose twice the snapshot
+ * at 100 MiB. Switching to the other is this one line and the documented text.
  *
  * @since v2.0 (Phase 19)
  */
