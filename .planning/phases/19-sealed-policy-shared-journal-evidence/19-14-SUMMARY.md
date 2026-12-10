@@ -296,7 +296,10 @@ The quick latency run above is in line with 19-08's. 19-16 judges.
   - `the journal ends in an incomplete batch (<n> bytes at byte offset <o>), which the next start repairs: start one copy and stop it, then run this again; nothing was changed` (1);
   - `the journal is damaged at byte offset <o>: <description>. Recover it first (mcpack journal verify <dir> prints the options); nothing was changed` (3);
   - and the existing `COPY_RUNNING` and `noConfirmation('clock-reset')`.
-- **The operator line when a copy performs a reset** **[DOCUMENTED]**: `MCPack: clock reset: the gate's time was <ISO>, <n> ms ahead of the system clock (<ISO>). <n> plans and holds that had expired by then stay expired; the gate's time is the system clock again.` (singular: "1 plan or hold").
+- **The operator line when a copy performs a reset** **[DOCUMENTED]**: `MCPack: clock reset: the gate's time was <ISO>, <n> ms ahead of the time it resets to (<ISO>). <n> plans and holds that had expired by then stay expired; the gate's time is the system clock again.` (singular: "1 plan or hold"). Its words changed in the CL-4 fix, from "ahead of the system clock": the time is now at least the request's time (below).
+- **The reset record's `wall`** (CL-4 fix, CTO): it is at least the request's time, so every copy's clock drops to a time no earlier than any expiry move. The record's shape is unchanged; only the meaning is refined.
+  - The signed `19-FORMAT-DRAFT.md` §3.4 (line 210) lists the field without defining it: `` `clock: { event: 'raised' \| 'cleared' \| 'reset', wall, highWater, stepMs, expiredAtReset? }` ``.
+  - The definition "The system clock's reading" was only in `src/state/store.ts`'s `ClockEvidence` comment, which now says so for `'reset'`.
 - **A startup refusal** **[DOCUMENTED]** (CTO decision 4): `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal refused it: <conflict>), so the gate won't start. Check the journal with mcpack journal verify <dir>, then start again.` For a journal failure the middle reads:
   - `couldn't be recorded (the journal failed: <detail>)`;
   - `couldn't be completed (the journal failed while plans and holds were expired at the old time: <detail>)`.
@@ -336,7 +339,7 @@ Numbering continues after 19-08's 80; 19-12 runs in parallel, so renumber at the
   - The verifier accepts a lower time only in that batch and the next.
   - The request is the state key `mcpack/clock-reset`.
   - The first copy to start expires at the old mark (the hold sweep at `mark`; plans and their admission entries moved to the reset's time), then writes the record and marks the request processed in one batch expecting the request's version.
-- **83. ADR-004 `ClockEvidence`:** `wall` is the reset's time (the system clock then); `highWater` is the old mark and the record's `ts`; `expiredAtReset` counts the holds expired and plans moved by the copy that wrote it.
+- **83. ADR-004 `ClockEvidence`:** `wall` is the reset's time: the system clock then, but never earlier than the request's `requestedAt` (CL-4). `highWater` is the old mark and the record's `ts`. `expiredAtReset` counts the holds expired and plans moved by the copy that wrote it. Plans move to `requestedAt`, the one time every copy shares.
 - **84. D-19-18, the alarm record's retry:** "with the next batch" means queued when the next batch is committed, as its own batch. A second failure is counted in the internal `recordsLost`; `durable_timeout` is no failure.
 - **85. 19-FORMAT-DRAFT §9 `clock-reset`:** its refusals (nothing to reset, an empty journal, an incomplete last batch: 1; damaged: 3), its output, and writer 0. Offline batches carry the gate's time as `readChain` restores it, never below a reset's time. For accept-truncation too.
 - **86. ADR-001 §4.5, the reset's limit (CTO decision 2) and refusal (decision 4):**
@@ -411,7 +414,7 @@ The CTO merges after the timing audit lands. If 19-12 merges first, this branch 
 | `npx tsx test/harness/latency-v2.ts --gated --quick` | exit 0, not judged (quick run). Gp′ − B1′ HL: N=1 0.318 ms, N=32 23.92 ms. G0′ − B1′: 0.125 ms, 0.566 ms. In line with 19-14's quick runs |
 | Privacy (tracked files and commit messages), absolute paths, code points | no hits |
 
-**Found on the way: CL-4 (processes) failed once, under load** (not this fix's code path). In the first 20-run round, CL-4 failed once: `expected 'done pay' to be 'Refused: this plan has expired …'`. One of two copies started together after a reset paid with a plan that had expired at the old mark, in a test that took 720 ms in total.
+**Found on the way: CL-4 (processes) failed once, under load** (not this fix's code path; explained and fixed in "Follow-up 2" below). In the first 20-run round, CL-4 failed once: `expected 'done pay' to be 'Refused: this plan has expired …'`. One of two copies started together after a reset paid with a plan that had expired at the old mark, in a test that took 720 ms in total.
 - **Hypotheses ruled out:**
   - a durable-wait timeout (it needs 2 s);
   - compaction's daily trigger, which reads the gate's time: duties start only after a copy's own reset;
@@ -419,9 +422,66 @@ The CTO merges after the timing audit lands. If 19-12 merges first, this branch 
 - From 19-14's order (each copy clamps before it writes the reset, through one first-in first-out queue, and every batch is guarded by the request's version), a clamp should always land before any reset record. I haven't found an ordering that breaks it.
 - 160 targeted trials with a journal dump on failure, plus the 20-run rerun beside a dumping full-file copy (20 more), didn't reproduce it: once in about 220 runs.
 - This fix touches only clock records and the close path, so the failure is unlikely to come from it, but I can't rule that out.
-- **It may be a plan revival (FU-07). It needs its own investigation.**
+- **It was a plan revival (FU-07).** The cause was a backward step of the system clock between two copies' readings; see "Follow-up 2" below.
 
 **Commits.** `e31efad` test (the reproduction, red); then the fix and these notes as `fix(19-14): …` and `docs(19-14): …`.
+
+## Follow-up 2: CL-4, a backward clock step between two copies' readings (same branch)
+
+**The lead (CTO):** this WSL2 machine's wall clock steps back about 2.6 s every 32 s (532 "Time jumped backwards" lines in the kernel log).
+
+**Cause.**
+- Two copies starting at once may both take a reset request (CL-4). X's expiry moves land first and move a plan's expiry to X's own reading of the system clock, `to`. Y's move fails on the plan's version.
+- Y then writes the reset record with `wall` = the later of its first reading and its reading at the end.
+- If the system clock stepped back between X's reading and Y's, Y's `wall` is below X's move. Every copy's gate time drops to `wall`, so the plan was live again until the system clock passed X's reading: up to the step, about 2.6 s.
+- CL-4 pays within milliseconds of the reset. It needs the split (one copy moves, the other resets) and the step in between, which fits about 1 in 200.
+- A steady skew between copies, which the 5 s time-sync tolerance allows, does the same.
+- **Nothing read `Date.now()` directly:** the plan check, the moves, the sweep and `notAfter` all run on the gate clock. The cause was two system-clock readings by different copies.
+- The CTO's first hypothesis (a copy that doesn't perform the reset deciding before the moves land) was ruled out by H1 and H2 (`813c414`).
+
+**Reproduction.**
+- `92d5583` (red), `expected 'paid' to be 'Refused: this plan has expired…'`, 3/3. It called X's expiry step directly, with X's reading as `to`, which hard-codes the old choice.
+- It is replaced by a test that runs the real `applyClockReset` on both copies:
+  - Y's writes are held at the lock;
+  - X is held right after its plan move reaches the journal;
+  - Y writes the reset;
+  - X is released.
+- One system clock for both copies, stepped back 2.6 s at each point of the sequence: after the request (the requested-ahead case), before Y takes the reset, between Y and X, between X's move and Y's reset, and after the reset. A no-step forward control is included.
+- On the unfixed code it pays at exactly "between X's moves and Y's reset". The other cases refuse the payment and fail only on the new invariants.
+
+**Fix** (`applyClockReset`, approved):
+- Expiries move to the request's `requestedAt`, the time `mcpack journal clock-reset` recorded. That is the one time every copy shares, because it is in the journal.
+- The reset's `wall` is the later of `requestedAt` and the system clock.
+- So every expiry move is at or below every reset time, whichever copy moves and whichever writes the reset, and whatever the clocks do in between.
+- The record's shape is unchanged.
+- The reset line now reads "ahead of the time it resets to". `docs/journal.md` has the note beside `clock-reset` and in "Recovering from a clock jump".
+- FU-07's expectation follows: the 6 h plan now expires at the request's time, `T0 + 2 h`, rather than the copy's reading.
+
+**No false alarm** (CTO condition 2). A copy whose clock is behind the request's time by less than 5 s raises no alarm: its gate time holds at the reset's time until its clock passes it. Every step case asserts that neither copy is in the alarm after the reset and that no new alarm was raised (one each, from the day-ahead journal, before the reset).
+
+**Tests** (`test/clock-reset.test.ts`, 43). All six step and control cases pass:
+- neither copy pays;
+- neither is in the alarm;
+- the gate time is at least the request's time;
+- one reset record, whose `wall` is at least the request's time;
+- the plan expires at the request's time;
+- the journal verifies.
+
+**Gates** (Node 22.23.3, the tree as committed):
+
+| Gate | Result |
+|---|---|
+| The reproduction (the step "between X's moves and Y's reset") | pays on the unfixed code; refused after the fix; the forward control refused before and after |
+| `test/clock-reset.test.ts` (43 each) 20 times under load (4 CPU busy-loops, `clock.multi.ts` beside it) | 20/20 |
+| `test/multi-copy/clock.multi.ts` 20 times under the same load | 20/20 |
+| typecheck, `typecheck:test`, `cmp README.md docs/docs.md`, `check:invisible` | pass; 551 files clean |
+| `npm run test:coverage` | 93 files, **4,032 tests passed, 99.51% statements** (14,528 / 14,599); the uncovered statements in `gate.ts` and `serve.ts` are the older ones |
+| Privacy (tracked files and commit messages), absolute paths, code points | no hits |
+
+**Commits** (`fix/19-cl1-cleared`):
+- `813c414` test (H1, H2) and `69844d5` test (CL-4's failure diagnostics), both accepted;
+- `92d5583` test, the reproduction (red);
+- then the fix as `fix(19-14): …` and this section as `docs(19-14): …`.
 
 ## What the CTO must decide
 
