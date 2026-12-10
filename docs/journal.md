@@ -259,9 +259,11 @@ To recover in minutes instead (board decision Q8 (a)):
 1. Stop every copy of the deployment (for a desktop client, quit it).
 2. With the clock fixed, run `mcpack journal clock-reset <dir>`. It prints the gate's time and the system clock, asks for "yes" (or takes `--yes`), and records a reset request in the journal (a batch under writer 0). It refuses (exit 1) while any copy runs, when the system clock isn't behind the gate's time, and when the journal ends in an incomplete batch (start one copy and stop it to repair the tail, then run it again); a damaged journal exits 3.
 3. Start the gate again. Before it serves, the first copy to start:
-   - expires, at the old gate time, every plan and hold that had expired by then: holds get their usual `expired` evidence records and `hold.expired` events, and plans are set to expire at the reset, so nothing comes back to life when the gate's time goes back;
-   - writes a `clock` evidence record, `{ event: 'reset', wall, highWater, stepMs, expiredAtReset }`, and logs `MCPack: clock reset: the gate's time was 2026-12-10T09:00:00.000Z, 79200000 ms ahead of the system clock (2026-12-09T11:00:00.000Z). 3 plans and holds that had expired by then stay expired; the gate's time is the system clock again.`;
+   - expires, at the old gate time, every plan and hold that had expired by then: holds get their usual `expired` evidence records and `hold.expired` events, and plans are set to expire at the request's time (when `clock-reset` ran), so nothing comes back to life when the gate's time goes back;
+   - writes a `clock` evidence record, `{ event: 'reset', wall, highWater, stepMs, expiredAtReset }`, and logs `MCPack: clock reset: the gate's time was 2026-12-10T09:00:00.000Z, 79200000 ms ahead of the time it resets to (2026-12-09T11:00:00.000Z). 3 plans and holds that had expired by then stay expired; the gate's time is the system clock again.`;
    - from then on runs on the system clock. Every other copy does the same where it reads the record: at startup, or while catching up. When two copies start at once, one of them performs the reset and the other reads it.
+
+The time the gate resets to (the record's `wall`) is the system clock, but never earlier than the request's time. Every copy that takes part moves expiries to that one recorded time, not to its own clock reading, so every copy's clock drops to a time no earlier than any expiry move. That holds even when two copies take part and their system clocks differ or step back between their readings (some virtual machines step the clock back by seconds). A copy whose clock is behind the request's time by less than 5 s raises no clock alarm; its gate time holds at the reset's time until its clock passes it.
 
 `mcpack journal verify` accepts a batch time lower than the one before it only in the batch holding a reset record and in the batch right after it.
 
@@ -286,7 +288,7 @@ If the copy can't complete the reset (the journal refuses its record or fails), 
 | `mcpack journal verify <dir> [--json] [--checkpoints <file>]` | No | Checks framing, checksums, both hash chains, the hash-setting history and header times; prints the summary, or the first damage with its discard list and both options. With `--checkpoints`, also compares the journal with a `checkpoints.jsonl` and prints the first checkpoint it diverges from (see [evidence](evidence.md#checkpointsjsonl)) |
 | `mcpack journal restore <dir> --from <backup dir> [--yes]` | Yes | Option 1 above |
 | `mcpack journal accept-truncation <dir> --after-seq <n> --discard-digest <digest> [--yes]` | Yes | Option 2 above |
-| `mcpack journal clock-reset <dir> [--yes]` | Yes | Records a clock reset request, which the next copy to start performs (see [Recovering from a clock jump](#recovering-from-a-clock-jump)) |
+| `mcpack journal clock-reset <dir> [--yes]` | Yes | Records a clock reset request, which the next copy to start performs (see [Recovering from a clock jump](#recovering-from-a-clock-jump)). The request's time is the time expired plans are set to, and the gate resets to no earlier |
 | `mcpack manifest hash <file>` | — | Validates the manifest's structure as the gate reads it and prints its hash, the value for `config.manifest.hash` |
 | `mcpack manifest check <file> [--json]` | — | As `hash`, plus the rulebook's checks that need no tool schemas; prints the hash, deployment ID, generation, evidence profile and counts |
 | `mcpack --help`, `mcpack --version` | — | — |

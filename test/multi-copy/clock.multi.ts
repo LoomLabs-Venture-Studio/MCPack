@@ -71,6 +71,32 @@ async function batches(d: CopyDeployment): Promise<{ readonly header: BatchHeade
   return out;
 }
 
+/**
+ * What a failed CL-4 needs to be understood (seen once under load): every batch that touches the plan, the
+ * reset request or the clock, with its writer and header time, then both copies' writer numbers and stderr.
+ */
+async function planTrail(d: CopyDeployment, planKey: string, copies_: readonly CopyProcess[], paid: CopyProcess): Promise<string> {
+  const lines: string[] = [`paid on writer ${paid.writer}; copies are writers ${copies_.map((c) => c.writer).join(' and ')}`];
+  await recover(d.journalPath, createFileOps(), {
+    onBatch: (batch) => {
+      const parts: string[] = [];
+      for (const r of batch.records) {
+        if (r.kind === 'state' && r.key === planKey) {
+          const plan = r.value as Record<string, unknown> | null;
+          parts.push(`plan seq ${r.seq}: ${plan === null ? 'deleted' : `${String(plan['status'])}, expiresAt ${String(plan['expiresAt'])}, used ${JSON.stringify(plan['used'])}`}`);
+        } else if (r.kind === 'state' && r.key === 'mcpack/clock-reset') {
+          parts.push(`request seq ${r.seq}: ${JSON.stringify(r.value)}`);
+        } else if (r.kind === 'evidence' && r.record.phase === 'clock') {
+          parts.push(`clock seq ${r.record.seq}: ${JSON.stringify((r.record as unknown as Record<string, unknown>)['clock'])}`);
+        }
+      }
+      if (parts.length > 0) lines.push(`batch seq ${batch.header.firstSeq}, writer ${batch.header.writer}, time ${batch.header.time}: ${parts.join('; ')}`);
+    },
+  });
+  for (const copy of copies_) lines.push(`writer ${copy.writer} stderr:\n${copy.stderr}`);
+  return lines.join('\n');
+}
+
 function evidence(list: readonly { readonly records: readonly JournalRecord[] }[]): Record<string, unknown>[] {
   return list.flatMap((b) => b.records.filter((r) => r.kind === 'evidence').map((r) => r.record as unknown as Record<string, unknown>));
 }
@@ -274,11 +300,13 @@ describe('CL-4 (processes): two copies starting at once after a reset request', 
       const [a, b] = await copies(d, 2);
       await a!.request('catchUp');
       await b!.request('catchUp');
+      const planKey = await a!.request<string>('planKey', { handle: declared.plan_handle });
       for (const copy of [a!, b!]) {
         expect((await copy.request<ClockState>('clock')).active).toBe(false);
-        expect(plain((await copy.request<CallAnswer>('call', { tool: 'pay', args: { amount: 1, plan_handle: declared.plan_handle } })).text)).toBe(
-          PLAN_HINT_TEXTS.expired,
-        );
+        const answer = plain((await copy.request<CallAnswer>('call', { tool: 'pay', args: { amount: 1, plan_handle: declared.plan_handle } })).text);
+        // Seen once under load (CL-4 follow-up): a failure names the plan's history and both copies' logs.
+        const why = answer === PLAN_HINT_TEXTS.expired ? '' : await planTrail(d, planKey, [a!, b!], copy);
+        expect(answer, why).toBe(PLAN_HINT_TEXTS.expired);
       }
       const lines = [a!, b!].flatMap((copy) => copy.stderr.split('\n').filter((line) => line.startsWith('MCPack: clock reset:')));
       expect(lines).toHaveLength(1);
