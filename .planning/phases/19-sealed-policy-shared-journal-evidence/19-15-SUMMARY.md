@@ -1,0 +1,247 @@
+---
+phase: 19-sealed-policy-shared-journal-evidence
+plan: 15
+status: complete, awaiting CTO review; every gate passes in one chain on the committed tree a3f04e9 (see "Gates"); not pushed
+requirements: [R-14, R-19, R-30, FU-08]
+---
+# 19-15 Summary: compaction, size caps, and the hash-method and key switches
+
+The journal no longer only grows. The copy holding the compaction duty replaces it, under the write lock, with a snapshot of the whole live state that continues both hash chains from the replaced head. The replaced file stays as `journal.kept` until the sink has its evidence and the checkpoint store holds a checkpoint at or after the snapshot. If the store stays unreachable, the raw-data deadline wins, and an `alarm_gap` record names the stretch the store can no longer verify. A startup whose latest checkpoint predates the snapshot verifies it against the kept file: it must reach the snapshot's link and rebuild exactly the snapshot's records. Otherwise it needs an `alarm_gap` naming exactly that stretch, and is refused without one. Other copies reload the new file. A 100,000-call soak stays bounded, and a 2.1 GiB journal reopens.
+
+Keys and the hash method can now change. A copy whose keys differ from the journal's switches at startup, alone:
+
+1. It takes the presence lock exclusively, re-reading the journal's setting on every busy retry, so two copies starting with the same new keys never deadlock.
+2. It closes old holds and plans in bounded batches.
+3. It writes the `carried` list (dead letters, and for a content-key change every running window and admission counter) and the `switch` checkpoint, and waits for the checkpoint store's acknowledgement.
+4. Only then does it write its `writer` record and serve.
+
+Retired content keys load again (D-18-43 lifted): reads add old-key and new-key counters until the old windows end, so a rotation never loosens a limit. Switches are one-way. A legitimate switch never trips 19-08's "changed hash setting" failed state.
+
+R-14, R-19, R-30, FU-08; ADR-001 §4.5 step 2, §4.6 steps 1–4, §4.7 items 9 and 10, §8 decision 9; ADR-004 decisions 9 and 12; ADR-003 §5.3, §5.10, decision 5; board Q5 (a), Q6b (a); D-19-20, D-19-27, D-19-28; carry C7, C9, C10; the 19-04, 19-07, 19-08, 19-09, 19-12, 19-13 carry lines for 19-15; the CTO carry list's three 19-15 items.
+
+## Commits (branch `feature/19-15-compaction`, from `feat/19-sealed-journal` at 4dd18d1)
+
+| Commit | What |
+|---|---|
+| `90ca41e` feat | `compaction.ts`, `sizes.ts`, `switch.ts`; the file store's compaction, kept-file reader, switch and active setting; the writer's exclusive section; `serve.ts` wiring; D-18-43 lifted; carried reads in `reserve.ts` and `admit.ts`; the carried dead-letter lookup; rule AR's self-check under the hold's key |
+| `426bd74` fix | what the tests found: `admission/user/<digest>` keys tagged and carried; the principal-key recompute; `fittingArgHash`; the kept index keyed by inode and size |
+| `4116f2d` test | `test/compaction.test.ts`, `test/switch.test.ts`, `test/multi-copy/compaction.multi.ts`, `test/support/journal-gate.ts`; copy-runner ops; 19-07's mismatch test |
+| `e3b63ce` test | `test/harness/journal-soak.ts`; the `journal-multi` quick soak and the weekly `journal-soak` job |
+| `a3f04e9` docs | `docs/journal.md`: compaction, the kept file, record sizes, switches, the messages |
+| (this) docs | this summary |
+
+## What was built
+
+### Compaction (`src/journal/compaction.ts`, the file store)
+
+- **Triggers** (D-19-27; §6.1, not configurable):
+  - the file passes 64 MiB;
+  - an hour after the file started while it holds deleted sealed data (`hold-request/`, `hold-result/`, `op/` deletions; tracked per file);
+  - a day after the file started.
+  The duty ticks every 5 s. It skips when free space is under the file's size plus 128 MiB, so D9's reserve is never what compaction uses.
+- **The snapshot** (`buildSnapshot`, pure): the restatement checkpoint (`prev`/`evidencePrev` linked to the replaced head; `nextHash` restates the active setting), every state key in key order, then the hold events some configured subscriber hasn't acknowledged.
+  - **Dropped:**
+    - closed plans that no dead letter refers to (RT-15, C7);
+    - final hold records made under a setting no longer active and not carried, with their request, result, action, grants and dedupe entry;
+    - spent old-key windows;
+    - acknowledged events;
+    - `writer` records.
+  - **Restated:**
+    - the carried list, minus items no longer in the state view;
+    - subscriber positions, remapped into the new numbering;
+    - `mcpack/writers` (highest writer number, generation and fingerprint), so the generation checks survive;
+    - `mcpack/compaction`, the snapshot's own parameters and its kept file.
+  - It is sealed into batches within §2.1's limits (`sealSnapshot`).
+- **The write** (`FileStateStore.compact`, through the writer's new `exclusive()`): under the write lock after catch-up, the duty's fence and FU-08 are checked again. Then `journal.compact.tmp` is written and fsynced, the journal is hard-linked to `journal.kept`, and the snapshot is renamed over it; both steps `fsync` the directory. The copy follows the new descriptor, chain and offset. **Versions of unchanged keys are kept** (CP-1). Keys the snapshot dropped are removed from the view, and queued batches that read them fail and retry.
+- **The kept file**, settled by the duty each tick:
+  - **Deleted** once the sink has acknowledged the restatement's `evidenceSeq` (so every evidence record in the kept file) and, with checkpoints, the store's latest checkpoint is at or after the restatement. Without checkpoints, and with nothing unsent, it goes at once.
+  - **Past the raw-data deadline** (its oldest deleted sealed data, or its creation, plus 24 h), with the sink caught up: one batch writes the `alarm_gap` record (`unverifiable: { fromSeq: last known checkpoint + 1, throughSeq: replaced head }`) and clears the record, then the file goes. The last known checkpoint is remembered in the record while the file waits.
+  - **Kept** past the deadline, with one warning, while the sink still lacks evidence in it (decision 3 below).
+  - **FU-08:** no compaction while a kept file waits.
+- **The drain reads unsent evidence from the kept file** (`readAfter` below the current file's first seq; opened per read, so a deleted file's bytes aren't held open).
+- **Startup** (under the write lock):
+  - It removes a leftover `journal.compact.tmp`, a `journal.kept` that is the journal itself (a crash between link and rename), and a kept file no record waits for.
+  - When the checkpoint store's latest checkpoint predates the journal's first record, `checkBeforeJournal` accepts one of three things. A direct link (the checkpoint right before the snapshot). Or the kept file: verified whole, the record and evidence record at the checkpoint and the setting there match, and the snapshot rebuilt from it with its recorded parameters equals the snapshot on disk. Or an `alarm_gap` naming exactly the stretch.
+  - Otherwise it refuses (`keptFileRefusal`). 19-13's `before_journal` divergence is then accepted (`RecoveredJournal.beforeJournal`), and the extend step re-sends the restatement.
+- **Other copies** reload a replaced file (19-08's path) with the store's state tag source. A snapshot must continue what the copy had read, or the copy enters the failed state (JOURNAL_DAMAGED). A whole file from seq 1, 19-08's replaced-file test, is still verified from its start.
+
+### Record sizes (`src/journal/sizes.ts`)
+
+`records.sizeP99Bytes` and `nearCap` (past 80% of 16 KiB) come from here, alongside the gate's truncated-fact and `record_too_large` counts. Once the p99 passes 80% (after at least 100 records), one warning is logged. It is logged again only after the p99 fell back and crossed again.
+
+### The startup switch (`src/journal/switch.ts`, the file store, `serve.ts`)
+
+- **Detection:** the shared open's recovery finds another setting. It throws `SwitchNeededError`, or the one-way refusal: a weaker method, or a retired content or principal key ID. Retired IDs come from the switch history plus `mcpack/retired`, which every switch writes and every snapshot restates, so compaction never forgets them (CP-4).
+- **Alone** (`takePresenceForSwitch`): release the shared presence lock, then try it exclusively every ~100 ms with jitter for up to 10 s (`io.switchWaitMs`), re-reading the setting on each busy retry (RT-17).
+  - `'switched'`: another copy switched, so take the lock shared and open normally.
+  - Past the deadline: §11.1's refusal.
+- **Closing** (method or content-key change), in batches of at most 128 items (RT-22), each a compare-and-set: a pending or approved call hold is `closed` (request and dedupe entry deleted); an executing call hold becomes `uncertain` (a dead letter); a pending plan hold becomes `expired`; an open plan is `closed`. A stopped switch leaves no announcement, so the next start continues it, and only live items are closed.
+- **Carried** (method or content-key change): dead letters and uncertain tombstones, plus, for a content-key change, every live `rolling/`, `usage/` and `admission/user/` record under the old key, each by state key with the setting it was made under.
+- **Principal-key change:** closes nothing. Each hold's stored `principalKey` is recomputed from the caller in its sealed request (ADR-004 decision 9, QA LOW-7). Holds whose request is gone are counted (`notRecomputed`).
+- **Announcement:** one batch under the old setting holds `mcpack/carried`, `mcpack/retired` and the `switch` checkpoint. It is observed by 19-13's anchor and appended and acknowledged by the existing extend step. Then the `writer` record is written (19-13's carry: nothing between the announcement and its acknowledgement), and the exclusive presence lock becomes shared. Without a checkpoint store a warning is logged.
+- **The active setting:** the store writes under the journal's setting until its announcement, then the configured one. Catch-up's setting check uses the active one, so **a legitimate switch never trips `SETTING_CHANGED`** (the CTO carry item; tested with two copies, one switching, the other serving).
+
+### Running windows, dead letters and pseudonyms after a switch
+
+- **Reads add old and new** (Q5 (a)):
+  - `reserve.ts`: each usage window and rolling cap also reads the carried old-key record under each retired content key.
+  - `admit.ts`: a person's carried admission counters are merged for the decision, while only the active key's record is written. Every listed instant counts, and the token bucket with the fewest tokens wins.
+  - Charges go to the active key only. Both reads cost nothing while the ring has no retired keys.
+- **Dead letters stay reachable:** `hold-store.ts`'s lookups by hold ID fall back to the retired key that a carried hold was made under.
+  - Evidence about such a hold names no `argHash` (`fittingArgHash`; also used in `dead-letter.ts`), so no record after the switch carries an old tag.
+  - A re-dispatch is refused at its checks (its plan was closed): `refusal: 'plan_expired'`.
+- **The chain checks state tags** (`switchStateTags`, the `StateTagSource` 19-04 left for 19-15), for `hold/` content hashes and statement digests and for the keyed names of `rolling/`, `usage/` and `admission/` records. A new hold, or an unlisted one, with an old tag is refused (`record_invalid`), and so is a carried listing outside a switch batch (RD-10).
+- **Pseudonyms:** plans compare pseudonyms with `samePrincipal`, which also verifies under retired principal keys. Rule AR computes the approver's keys under the key the hold's `callerKeys` name, and a key no longer loaded fails closed as ambiguous (decision 6).
+- **Keys** (`keys/provider.ts`): retired content keys load; `retiredRing(ring, id)` is a read-only ring for carried lookups.
+
+### The soak (`test/harness/journal-soak.ts`)
+
+- `--quick` (100,000 calls) and `--full` (10 M): 1,000 people, 64 lanes. Each call is a compare-and-set window, an operation record (deleted 1,000 calls later) and an evidence record. The sink is acknowledged and the duty ticked every 1,000 calls; the gate's time moves an hour per 100,000 calls. The bound is printed before the run: journal file ≤ 96 MiB, resident memory growth ≤ 256 MiB after the first 10,000 calls.
+- `--reopen-2gib` writes a journal past 2 GiB, reopens it and reads state back.
+
+## Tests
+
+- **`test/compaction.test.ts` (25):**
+  - CP-1 (×2): versions kept, drops, positions remapped, chains linked, restart, the generation check after writer records were dropped; determinism and batching.
+  - CP-2 (×2): deleted on acknowledgement or at once; the crash between the two names; a stale kept file; the drain reading from the kept file.
+  - CP-3 (×2), FU-08 (×2), D-19-27's triggers and deadline, the tag source.
+  - T-C4 (d) (×5): re-sent after a crash; an `alarm_gap` accepted, then delivered; refused when the kept file is deleted, altered, or the `alarm_gap` names another stretch; `checkBeforeJournal`'s other answers; a kept file that is itself a snapshot.
+  - FL-2, RA-13 (full), RA-9 (full), RD-9, and seven edge tests (the writer's exclusive section, the kept-file reader, a rolled-back replacement).
+- **`test/switch.test.ts` (16):** CP-4, CP-5, CP-6, T-S3, RD-8 (full), RD-10 (full; content key and method), T-C6, T-M5 (×3: refused while a copy runs, then runs; two copies at once, one switches, the other serves; a running copy that sees a switch fails), the presence loop, and four edge tests (closing and carrying, the recompute's cases, carried admission, the unanchored warning).
+- **`test/multi-copy/compaction.multi.ts` (1):** T-M4 with three real processes. A compacts while B and C flood calls; then one effect and one `authorized` sink record per answered call, the sink's chain verifies across the restatement, and B and C reload.
+- **Existing tests changed** (the behaviour changed on purpose): `keys.test.ts` R1-B-5 (retired content keys load), `dead-letter.test.ts` RD-10's Phase 18 form (likewise), `file-store.test.ts` 19-07's mismatch test (`SwitchNeededError`, nothing written).
+- **T-S1** (soak harness, this machine, Node 22.23.3, while another engineer ran `test:multi`):
+  - **`--quick`:** 100,000 calls in 38.6 s; 1 compaction; largest journal 62.8 MiB (bound 96 MiB); resident memory growth 59.3 MiB (bound 256 MiB); PASS.
+  - **`--reopen-2gib`:** 2,113.9 MiB written in 15.1 s (137,752 records), reopened in 16.3 s with the state read back; peak resident memory 256.8 MiB (65.8 MiB above before the open); PASS.
+  - The 10 M `--full` soak wasn't run here (about an hour); it is the weekly job.
+
+## Gates (Node 22.23.3, the tree at a3f04e9, one `&&` chain)
+
+**Exit 0.** One script, every step joined with `&&`, on Node v22.23.3, while another engineer ran 8 full `test:multi` runs on this machine:
+
+- **The plan's Task 1 verify, whole:**
+  - typecheck, typecheck:test, build;
+  - `compaction.test.ts`: 25 passed;
+  - `test:multi -- test/multi-copy/compaction.multi.ts`: 1 passed;
+  - the quick soak: `T-S1 (soak, 100,000 calls): PASS`;
+  - `test:coverage`: 93 files, 4,010 tests, 99.52% statements;
+  - oidc `test:coverage`: 5 files, 416 tests, 100%;
+  - the CI grep and every test-ID grep.
+- **The plan's Task 2 verify, whole:** typecheck, typecheck:test, build; `switch.test.ts` and `keys.test.ts`, 31 passed; `test:coverage`, 99.52%; oidc 100%; every test-ID grep.
+- **The gates:**
+  - typecheck, typecheck:test, build; `cmp README.md docs/docs.md`, equal; `check:invisible`, 548 files clean;
+  - `test:coverage`: 93 files, 4,010 tests, **99.51% statements (14,444 / 14,515)**; the base had 3,835 tests;
+  - **`test:multi`, all of it, nothing excluded:** 13 files, 43 passed, 1 skipped (the ext4 volume, absent locally);
+  - oidc `test:coverage`: 416 passed, 100%;
+  - `ph2-timing`: **PASS** (1,000 calls per class per repeat, 3 repeats);
+  - `rc18-self-check`: 90 passed, 0 failed;
+  - `latency-v2 --gated --quick`: exit 0, not judged. Gp′ − B1′: N=1 0.325 ms, N=32 22.505 ms (19-13's quick run: 22.0 ms). G0′ − B1′: N=1 0.093 ms, N=32 −2.535 ms.
+- **FL-3** (the coordinator's heads-up: its one-copy form is a known CI failure on the phase branch, awaiting the board). It passed here inside the full `test:multi`, so nothing was excluded and the file is unchanged. One copy: ratio 1.68, loaded p99 27.10 ms against a 32.21 ms line. Two copies: ratio 1.71, p99 32.37 ms against a 64.24 ms line.
+- **Privacy:** the private-terms grep over tracked files and over every commit message, and the absolute-path grep: no hits. A code-point scan of this summary: clean.
+
+## Deviations and choices, for the CTO
+
+1. **Files outside the plan's list**, each the smallest change the plan needs:
+   - `src/serve.ts`: the compaction duty's default work, the switch flow in `openJournal`, `JournalIo` seams (`compactionTimers`, `beforeClosingBatch`, `switchBatchItems`, `switchWaitMs`), `JournalSetup.compaction()`/`switched()`, `unanchoredSwitchWarning`;
+   - `src/journal/writer.ts`: `exclusive()`, compaction's section under the write lock, serialised with this copy's flushes;
+   - `src/journal/catch-up.ts`: `chainOptions` for a replaced file's chain;
+   - `src/evidence/checkpoint.ts`: `RecoveredJournal.beforeJournal` accepts a `before_journal` divergence the store verified;
+   - `src/approvals/rule-ar.ts`: one call (see item 6, a security fix);
+   - `src/approvals/dead-letter.ts`: one field (`fittingArgHash`);
+   - tests: `test/support/journal-gate.ts` (new), `test/support/copy-runner.ts` (ops `compact`, `journalHead`), and the three expectation changes above.
+2. **Method switches are built and tested at the journal layer only.** The gate keys everything under SHA-384: `keyedDigest`'s default, and `statement.ts`'s fixed `sha384` statement digest. §6 has no key to choose a method. A configured method switch would make every new evidence tag the wrong method. So the store, chain, switch, compaction and sink-chain (T-C6) paths are tested with SHA-512 at the store level, and RD-10's method form uses hold records written there. Threading the method through the keyed digests is for when a method becomes configurable. **Decide:** accept, or schedule that work.
+3. **A kept file holding unsent evidence outlives the raw-data deadline.** Board decision 9 says the deadline wins while the *checkpoint store* is unreachable, and that is built. But the drain sends only contiguous `evidenceSeq` (19-09) and evidence must not be dropped unsent (19-09's carry), so a kept file whose evidence the sink hasn't acknowledged is kept, with one warning, and no compaction runs meanwhile. D9's buffer limit still refuses calls. **Decide:** accept (evidence before the deadline), or delete it at the deadline and teach the drain to skip the hole an `alarm_gap` explains.
+4. **"At once without checkpoints"** means once the sink has every evidence record in the kept file. That is at once in the usual case, since the compacting copy checks under the lock.
+5. **Versions:** the compacting copy keeps the versions of unchanged keys (CP-1). Copies that reload take the snapshot's seqs, so a queued batch there fails once and retries (19-08's design). After a restart, versions are the snapshot's seqs.
+6. **Security fix: rule AR after a switch.** Without it, the approver's keys computed under the new key would never equal the hold's stored ones, and self-approval or self-action would pass after any switch. Now they are computed under the key the hold names, and fail closed when that key isn't loaded.
+7. **Evidence records aren't restated.** The evidence index starts empty in the new file, so `expect: 0` on an evidence key before the snapshot doesn't see the old record. State compare-and-set still guards double settlement.
+8. **Hold events are at least once.** Positions are remapped in state, but a delivery duty running in another copy keeps its in-memory position across the reload and may resend restated events. Subscribers must deduplicate by `eventId` (ADR-004 decision 11).
+9. **Closing records are state only**, with no evidence per closed item: the switch checkpoint is the evidence. A pending plan hold becomes `expired` (its type has no `closed`).
+10. **Admission merge** covers call holds (`admit.ts`). Plan declaration's admission check (`plan-store.ts`) and the approvals queue's counter updates don't merge yet (carry item).
+11. **Check-back after a principal-key switch:** `check-back.ts` compares pseudonyms exactly, so a pre-switch hold's check-back reads as unknown. That fails closed, availability only (carry item).
+12. **The near-cap warning** watches the record p99. ADR-001 §4.6's "facts, attestations or held requests often within 10%" is visible through the counts, without its own warning (carry item).
+13. **CI triggers:** `ci.yml` gains `schedule` (Sundays 03:17 UTC) and `workflow_dispatch` for the `journal-soak` job, so every other job also runs then. **Decide:** accept, or move the job to its own workflow file.
+14. **In-process forms:**
+    - T-S3's "kill -9" is the fault hook between closing batches (D-19-35);
+    - T-M5's lock cases run two `serve.ts` assemblies over one lock table;
+    - RA-13 uses `SealCounter` over two file stores;
+    - T-M4 is real processes.
+
+## Known limits
+
+- A hold whose sealed request is gone keeps its old pseudonym after a principal-key switch. Evidence about it is then refused, so an action on it fails closed. Truncated facts with old-key tags on a carried hold do the same after a content-key switch.
+- Compaction holds the write lock while it writes and fsyncs the snapshot, so every copy's writes wait that long. That is the ADR's design (§4.7 item 9). The pause grows with the live state, not with the journal's size; it wasn't measured here, and 19-16 should measure it.
+
+## Board-visible additions for 19-18
+
+- **Files:** `journal.compact.tmp` (new name, while a snapshot is written); `journal.kept` (signed in §1, now real).
+- **Messages [DOCUMENTED]:**
+  - §11.1's switch refusal (signed text);
+  - the weaker-method refusal; the retired-key refusal; `settingMismatchRefusal` reworded (now the internal `SwitchNeededError`'s text);
+  - the unverified-checkpoint refusal (`keptFileRefusal`);
+  - the kept-file-past-deadline warning, the near-cap warning, the unanchored-switch warning.
+- **Behaviour:**
+  - retired content keys load (D-18-43 lifted, §4 signed);
+  - key and method switches at startup, alone;
+  - compaction and its triggers;
+  - a kept file kept past the deadline while evidence is unsent (decision 3);
+  - `metrics().journal.compactions`, `lastCompactionAt` and `keptFile` are live (`lastCompactionAt` is the current file's snapshot time when this copy didn't compact it).
+- **Operator guidance (docs):** keep a rotated content key in `retired` until its windows end and its dead letters are settled; keep a rotated principal key in `retired`; back up `journal.kept` with the journal.
+- **CI:** `journal-multi` runs the quick soak; a new `journal-soak` job runs weekly and on demand; `ci.yml` gains two triggers (decision 13).
+- **[INTERNAL] state keys:** `mcpack/compaction`, `mcpack/writers`, `mcpack/retired`.
+
+## CI time added
+
+Estimates from this machine; the runners will differ.
+- `core` (twice): about 25 s more (`compaction.test.ts` ~13 s, `switch.test.ts` ~3 s, under coverage).
+- `journal-multi`: T-M4 (~10 s) plus the quick soak (~40 s here, perhaps 60–90 s on a runner).
+- `journal-soak`, weekly only: the 2 GiB reopen (~30 s) and the full soak (10 M calls at ~2,600 calls/s here, about 65 minutes; the job allows 150).
+
+## Carry items
+
+- **19-16:** compaction's pause under the write lock (Known limits); the carried reads' cost after a content-key switch (one extra read per window per retired key; none without retired keys).
+- **19-18:**
+  - docs and CHANGELOG upgrade notes (D-18-43 lifted, rotation procedure, compaction files, `alarm_gap`, the new messages, the soak job);
+  - the board-visible list above.
+- **Phase 20 (or when a method becomes configurable):**
+  - thread the hash method through `keyedDigest`'s callers and `statement.ts` (decision 2);
+  - plan-declaration and approval-queue admission merges (decision 10);
+  - check-back's pseudonym comparison (decision 11);
+  - old-key truncated facts on carried holds (Known limits);
+  - the per-field near-cap warnings (decision 12);
+  - the delivery duty re-reading positions after a reload (decision 8).
+
+## ADR change-log items (D-19-37: no ADR edited)
+
+Numbering continues after 19-12's 87 (the phase gate renumbers the known collisions).
+
+- **88. ADR-001 §4.6, as built:**
+  - the snapshot's drop rules (closed plans, old-setting final holds and their keys, spent old-key windows, acknowledged events, writer records);
+  - `mcpack/writers`, `mcpack/compaction`, `mcpack/retired`;
+  - subscriber positions remapped;
+  - `journal.compact.tmp`; the triggers' exact clocks (per file, gate time).
+- **89. ADR-001 §4.6 step 4:**
+  - the kept file also waits for the sink's acknowledgement of its evidence;
+  - past the deadline with unsent evidence it is kept (decision 3);
+  - the deadline is the oldest deleted sealed data plus 24 h;
+  - the `alarm_gap` stretch is `{ fromSeq: last known checkpoint + 1, throughSeq: replaced head }`.
+- **90. ADR-001 §4.5 step 2:** the kept file is compared by rebuilding the snapshot from it with its recorded parameters; a checkpoint right before the snapshot links directly.
+- **91. ADR-001 §4.7 item 9:** a reloading copy refuses a replacement that doesn't continue what it read; versions are kept only in the compacting copy.
+- **92. ADR-001 §4.7 item 10, as built:** `SwitchNeededError`, then exclusive presence with re-reads, 10 s, 100 ms jittered steps; the active setting in catch-up.
+- **93. ADR-004 decision 9, as built:**
+  - carried IDs are state keys (holds and windows);
+  - admission counters `admission/user/<digest>` are carried;
+  - pending plan holds `expire`;
+  - closing is state only;
+  - evidence about carried holds names no `argHash`;
+  - a principal-key change recomputes `principalKey` from sealed requests;
+  - rule AR computes under the hold's key and fails closed.
+- **94. ADR-004 decision 9:** a method switch can't be configured in 2.0 (decision 2).
+- **95. ADR-004 decision 12 / ADR-001 §4.6:** the near-cap warning as built (p99 past 80% after 100 records, once per crossing).
+
+## What the CTO must decide
+
+1. Files outside the list (deviation 1), and rule AR's fix (deviation 6).
+2. Method switches at the journal layer only (deviation 2).
+3. A kept file with unsent evidence outliving the raw-data deadline (deviation 3).
+4. The `ci.yml` triggers (deviation 13).
