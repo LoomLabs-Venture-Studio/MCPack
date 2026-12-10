@@ -49,7 +49,7 @@ import { expirePlansAtReset, planKeyOf } from '../src/plans/plan-store.js';
 import { PLAN_HINT_TEXTS, CLOCK_UNAVAILABLE_TEXT } from '../src/pipeline/refusals.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { applyClockReset, assemble, clockJumpWarning, clockResetLine, clockResetRefusal, startAssembled } from '../src/serve.js';
+import { applyClockReset, assemble, clockJumpWarning, clockRecordsLostLine, clockResetLine, clockResetRefusal, startAssembled } from '../src/serve.js';
 import type { Assembled, JournalSetup, JournalSlot } from '../src/serve.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, CommitResult, EvidenceRecord, StateStore } from '../src/state/store.js';
@@ -349,10 +349,11 @@ describe("the gate clock's reset(to) (19-14)", () => {
 
 describe('CL-2: a clock-alarm record whose write fails is retried once with the next batch, then counted (D-19-18)', () => {
   /** A gate over a memory store whose clock-record writes answer `refuse(n)` for the n-th one (0-based). */
-  function alarmGate(refuse: (n: number) => 'reject' | 'timeout' | 'ok') {
+  function alarmGate(refuse: (n: number) => 'reject' | 'timeout' | 'ok' | 'hang') {
     let wall = T0;
     const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => wall }) });
     let n = 0;
+    const hung: (() => void)[] = [];
     const store: StateStore = Object.assign(
       {
         durability: memory.durability,
@@ -365,6 +366,8 @@ describe('CL-2: a clock-alarm record whose write fails is retried once with the 
           if (!Object.keys(batch.put).some((key) => key.endsWith('/clock'))) return memory.commit(batch);
           const answer = refuse(n++);
           if (answer === 'reject') throw new Error('the disk is full');
+          // A store that doesn't answer (a stalled fsync) until the test lets it.
+          if (answer === 'hang') return new Promise<CommitResult>((resolve) => hung.push(() => resolve({ ok: false, conflict: 'durable_timeout' })));
           const result = await memory.commit(batch);
           // A durable-wait timeout: the batch landed after its caller stopped waiting.
           return answer === 'timeout' ? { ok: false, conflict: 'durable_timeout' } : result;
@@ -409,6 +412,8 @@ describe('CL-2: a clock-alarm record whose write fails is retried once with the 
       nextBatch: () => gate.scanRefused(verified('agent-1'), 'raw'),
       attempts: () => n,
       memory,
+      /** Lets every write that didn't answer answer now. */
+      unhang: () => hung.splice(0).forEach((answer) => answer()),
     };
   }
 
@@ -469,6 +474,82 @@ describe('CL-2: a clock-alarm record whose write fails is retried once with the 
     expect(g.attempts()).toBe(1);
     expect(await g.events()).toEqual(['raised']);
     expect(g.gate.clockMetrics().recordsLost).toBe(0);
+  });
+
+  it('CL-1 at shutdown: a record waiting for its retry gets it at shutdown and lands; nothing is lost', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const g = alarmGate((n) => (n === 0 ? 'reject' : 'ok'));
+    g.step(-60_000);
+    await settle();
+    expect(g.attempts()).toBe(1);
+    expect(await g.gate.settleClockRecords({ timeoutMs: 2_000, failed: false })).toEqual({ lost: 0, cause: null });
+    expect(g.attempts()).toBe(2);
+    expect(await g.events()).toEqual(['raised']);
+    expect(g.gate.clockMetrics().recordsLost).toBe(0);
+  });
+
+  it('CL-1 at shutdown: a retry refused again at shutdown is counted, named refused', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const g = alarmGate(() => 'reject');
+    g.step(-60_000);
+    await settle();
+    expect(await g.gate.settleClockRecords({ timeoutMs: 2_000, failed: false })).toEqual({ lost: 1, cause: 'refused' });
+    expect(g.gate.clockMetrics().recordsLost).toBe(1);
+  });
+
+  it('CL-1 at shutdown: the close deadline bounds the wait; a write still in flight then is counted as lost, once, and the record queued behind it is handed over at once', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      // raised never answers (a stalled fsync); cleared, queued behind it, is written once handed over.
+      const g = alarmGate((n) => (n === 0 ? 'hang' : 'ok'));
+      g.step(-60_000);
+      g.step(60_000);
+      await settle();
+      expect(g.attempts()).toBe(1);
+      let settled: unknown;
+      const settling = g.gate.settleClockRecords({ timeoutMs: 2_000, failed: false }).then((outcome) => (settled = outcome));
+      await settle();
+      expect(g.attempts()).toBe(2);
+      expect(await g.events()).toEqual(['cleared']);
+      expect(settled).toBeUndefined();
+      vi.advanceTimersByTime(1_999);
+      await settle();
+      expect(settled).toBeUndefined();
+      vi.advanceTimersByTime(1);
+      await settling;
+      expect(settled).toEqual({ lost: 1, cause: 'timeout' });
+      expect(g.gate.clockMetrics().recordsLost).toBe(1);
+      // The stalled write answers after the deadline: it was counted once, and isn't counted or retried again.
+      g.unhang();
+      await settle();
+      await settle();
+      expect(g.gate.clockMetrics().recordsLost).toBe(1);
+      expect(g.attempts()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('CL-1 at shutdown: with the store failed, nothing is tried; what waits is counted, named failed; a record decided after shutdown began counts as lost', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const g = alarmGate(() => 'reject');
+    g.step(-60_000);
+    await settle();
+    g.step(60_000);
+    await settle();
+    // raised failed twice (counted then), cleared failed once and waits for its retry.
+    expect(g.attempts()).toBe(3);
+    expect(g.gate.clockMetrics().recordsLost).toBe(1);
+    expect(await g.gate.settleClockRecords({ timeoutMs: 2_000, failed: true })).toEqual({ lost: 1, cause: 'failed' });
+    expect(g.attempts()).toBe(3);
+    expect(g.gate.clockMetrics().recordsLost).toBe(2);
+    // Nothing waits any more; a new record has nowhere to go.
+    expect(await g.gate.settleClockRecords({ timeoutMs: 2_000, failed: false })).toEqual({ lost: 0, cause: null });
+    g.step(-60_000);
+    await settle();
+    expect(g.attempts()).toBe(3);
+    expect(g.gate.clockMetrics().recordsLost).toBe(3);
   });
 });
 
@@ -1114,5 +1195,38 @@ describe('a clock record the gate logged is in the journal after a clean shutdow
     gate.open();
     await closing;
     expect((await clockRecords(d.path)).map((r) => r.clock.event)).toEqual(['raised', 'cleared']);
+    expect(a.assembled.gate.clockMetrics().recordsLost).toBe(0);
+    expect(a.log.filter((line) => line.includes('clock alarm record'))).toEqual([]);
+  });
+
+  it('with the journal in the failed state at shutdown, the record waiting for its retry is not tried: counted, and logged once on stderr', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const fault = faultFs();
+    const d = deployment();
+    // Without the log seam: the line goes to stderr (console.error).
+    const a = await d.start(T0, { raw: fault.raw, seam: false });
+    // An fsync error puts the journal in the failed state.
+    fault.fail('fsync', 'EIO');
+    expect(await a.call('ping')).toMatch(/^Refused\./);
+    expect(a.assembled.journal!.store()!.journalMetrics().state).toBe('failed');
+    // The alarm is raised; its record can't be written and waits for its retry.
+    a.wall = T0 - 60_000;
+    expect(a.assembled.gate.clockMetrics()).toMatchObject({ alarms: 1, active: true });
+    await settle();
+    a.assembled.handle.destroy();
+    await a.assembled.journal!.close();
+    expect(stderr.mock.calls.map(([line]) => String(line)).filter((line) => line.includes('clock alarm record'))).toEqual([clockRecordsLostLine(1, 'failed', 2_000)]);
+    expect(a.assembled.gate.clockMetrics().recordsLost).toBe(1);
+  });
+
+  it('the shutdown line: how many, and why, in the singular for one', () => {
+    expect(clockRecordsLostLine(1, 'failed', 2_000)).toBe(
+      'MCPack: at shutdown, 1 clock alarm record couldn\'t be written to the journal (the journal is in the failed state).',
+    );
+    expect(clockRecordsLostLine(2, 'timeout', 2_000)).toBe(
+      "MCPack: at shutdown, 2 clock alarm records couldn't be written to the journal (the journal didn't confirm them within 2000 ms).",
+    );
+    expect(clockRecordsLostLine(1, 'refused', 100)).toBe("MCPack: at shutdown, 1 clock alarm record couldn't be written to the journal (the journal refused it).");
   });
 });
