@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 15
-status: complete, CTO-reviewed 2026-12-09 (decisions recorded and applied; see "CTO decisions"); every gate passes in one chain on a3f04e9, the later changes checked as "Gates" says; follow-up 2026-12-10 on `fix/19-compaction-outside-lock` (option B and operation records, every gate passing on 84baeda; see the last section); not pushed
+status: complete, CTO-reviewed 2026-12-09 (decisions recorded and applied; see "CTO decisions"); every gate passes in one chain on a3f04e9, the later changes checked as "Gates" says; follow-up 2026-12-10 on `fix/19-compaction-outside-lock` (option B and operation records, every gate passing on 84baeda; merged at c69053a); item 5, the size trigger as the board decided, on `prep/19-compaction-trigger` (every gate passing on 43f9532; see the last section), not pushed or merged until an independent review
 requirements: [R-14, R-19, R-30, FU-08]
 ---
 # 19-15 Summary: compaction, size caps, and the hash-method and key switches
@@ -190,7 +190,7 @@ R-14, R-19, R-30, FU-08; ADR-001 §4.5 step 2, §4.6 steps 1–4, §4.7 items 9 
 ## Known limits
 
 - A hold whose sealed request is gone keeps its old pseudonym after a principal-key switch. Evidence about it is then refused, so an action on it fails closed. Truncated facts with old-key tags on a carried hold do the same after a content-key switch.
-- Compaction holds the write lock while it writes and fsyncs the snapshot, so every copy's writes wait that long. That is the ADR's design (§4.7 item 9). The pause grows with the live state, not with the journal's size. **Measured in the follow-up:** about 22 ms plus 5.2 ms per MiB of snapshot on this machine, now that the snapshot is drafted before the lock. Ordinary calls no longer leave live records, so a usual snapshot is tens of KB. The size trigger's lack of a minimum interval is for the board (follow-up, "Item 5").
+- Compaction holds the write lock while it writes and fsyncs the snapshot, so every copy's writes wait that long. That is the ADR's design (§4.7 item 9). The pause grows with the live state, not with the journal's size. **Measured in the follow-up:** about 22 ms plus 5.2 ms per MiB of snapshot on this machine, now that the snapshot is drafted before the lock. Ordinary calls no longer leave live records, so a usual snapshot is tens of KB. The size trigger is now the board's rule, 100 MiB and twice the snapshot ("Item 5: the size trigger, as the board decided").
 
 ## Board-visible additions for 19-18
 
@@ -221,7 +221,7 @@ Estimates from this machine; the runners will differ.
 ## Carry items
 
 - **19-16:** the carried reads' cost after a content-key switch (one extra read per window per retired key; none without retired keys). Compaction's pause is measured and reduced in the follow-up. The board machine's p99 still needs its own durable run.
-- **The board (item 5):** the size trigger's form, with the CTO's recommendation (follow-up, "Item 5").
+- **The board (item 5):** decided 2026-12-10, 100 MiB and twice the snapshot; built on `prep/19-compaction-trigger` (last section). The board is confirming "100mb" as 100 MiB.
 - **19-18:**
   - docs and CHANGELOG upgrade notes (D-18-43 lifted, rotation procedure, compaction files, `alarm_gap`, the new messages, the soak workflow);
   - the board-visible list above, with decision 3 for the board to confirm.
@@ -423,3 +423,124 @@ No new config key, message, file or metric, and no change to the signed format, 
 
 - **96. ADR-001 §4.6, as built:** compaction drafts before the write lock and seals under it (option B).
 - **97. ADR-001 §4.6 / R1-B-4:** an operation named by its decision ID is deleted at settlement; expired `op/` records and a dropped hold's execution records are dropped at compaction; a result-less `op/` deletion isn't deleted sealed data (ADR-003 §5.3).
+
+## Item 5: the size trigger, as the board decided (2026-12-10)
+
+Branch `prep/19-compaction-trigger`, from c69053a; not pushed, not merged. An independent review (Codex) tests it before it is merged. The board note, with every figure, is `COMPACTION-TRIGGER.md` in this folder.
+
+**The decision:** compact by size when the journal file has reached **100 MiB and twice the size of the snapshot it starts with**, with no time floor and no size cap.
+- "100mb" is read as 100 MiB, for consistent units; the CTO is confirming with the board.
+- The hourly (deleted sealed data) and daily triggers are unchanged.
+- A file that was never compacted has no snapshot, so only its size counts.
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `84434d5` fix | the first proposal, the snapshot-relative rule with a 10-minute floor and a 1 GiB cap; `compactionStatus().snapshotBytes`; the docs text; the tests |
+| `575c3de` docs | the board note, first version |
+| `f4e4109` fix | the CTO's recommendation in force: twice the snapshot only (`SIZE_TRIGGER_TWICE_SNAPSHOT`); the floor-and-cap rule kept as `SIZE_TRIGGER_FLOOR_AND_CAP`; `SIZE_TRIGGER` names the one in force |
+| `5105e54` docs | the board note, the recommendation first |
+| `c4ccdc5` fix | the board's threshold: 100 MiB; every bound that assumed 64 MiB recomputed from the rule; the soak reads the journal's size before each look of the duty |
+| `43f9532` docs | the board note: the decision, and 100 MiB against 64 MiB |
+| (this) docs | this section |
+
+### What was built
+
+- **`src/journal/compaction.ts`:**
+  - `COMPACT_AT_BYTES` is 100 MiB and `COMPACT_SNAPSHOT_FACTOR` 2;
+  - `compactionDue(status, now, size = SIZE_TRIGGER)` applies the rule;
+  - the alternative preset keeps the values presented to the board (64 MiB, `SIZE_COMPACTION_FLOOR_MS` 10 minutes, `COMPACT_FLOOR_LIFTED_AT_BYTES` 1 GiB);
+  - the duty takes a test-only `sizeTrigger`.
+- **`src/journal/file-store.ts`:** `compactionStatus().snapshotBytes`, the length of the snapshot the current file starts with (0 for a file never compacted). It is read from the file's batch index (binary search on the first batch after `snapshotThrough`), so the compacting copy, a reloading copy and a restart agree.
+- **`docs/journal.md`, the [DOCUMENTED] trigger text:** the rule; the file stays under 100 MiB or twice the live state, plus a check's writes; about 400 MiB of disk for the usual live state; about 2 s of restart read per 100 MiB of gated calls.
+
+### What 100 MiB changes against 64 MiB
+
+On the 19-15 machine, with the model in the board note.
+
+| | 64 MiB, ×2 | **100 MiB, ×2** |
+|---|---|---|
+| Largest journal, usual live state | 67 / 95 MiB | **103 / 131 MiB** |
+| Restart read after a crash | up to about 1.3 / 1.8 s | **up to about 2.0 / 2.5 s** |
+| Disk to allow | about 260 / 320 MiB | **about 335 / 390 MiB** |
+| Time under the lock, usual live state | 0.02% / 0.21% | **0.01% / 0.14%** |
+| Worst time under the lock at 1,000 calls/s | 3.6% at about 32 MiB of live state | **3.4% at about 50 MiB** |
+| Today's loop case, 34 MiB at 1,000 calls/s | 3.6%, every 5.6 s | **1.8%, every 10.8 s** |
+
+Figures are at 100 / 1,000 calls/s. **Restart reads were measured**: reopening a journal of gated calls took 1.23–1.28 s at 64 MiB and 1.87–1.91 s at 100 MiB, about 19 ms per MiB (warm cache). The other figures come from the model.
+
+### Bounds that assumed 64 MiB, recomputed from the rule
+
+- **The branch tests:**
+  - At 100 MiB a 50 MiB snapshot is exactly half, which is due, and one byte more isn't (was 32 of 64).
+  - A 64 MiB file twice its snapshot is now not due.
+  - The sealed-data check uses a 60 MiB snapshot, so size isn't due at 100 MiB (40 MiB would now be).
+  - The alternative's test uses its own 64 MiB (`v.atBytes`), not `COMPACT_AT_BYTES`.
+- **The loop test:**
+  - **Thresholds:** each one is the constants' value divided by 256: 400 KiB in force (was a literal 256 KiB), and 256 KiB and 4 MiB for the alternative.
+  - **Live state:** 1,600 window keys give a 726 KiB snapshot, past both thresholds.
+  - **Each look of the duty** must do exactly what the rule says (`due()`, the rule written out).
+  - **The hour's compactions** must lie within the rule's bounds for the bytes written. Each compaction needs at least max(threshold − S, S) and at most max(threshold, 2S) − S plus one look's writes.
+  - **Result:** 4 in force (bounds 4 and 4, since the bytes are deterministic on the fake clock), and 4 for the alternative, against 60 looks. Before, the bounds were literals (2–12 and 2–6).
+- **The journal soak (T-S1):**
+  - **The bound:** 132 MiB, was 96 MiB (64 + 32). It is now the size rule's own bound at the soak's live state: the larger of 100 MiB and twice a 2 MiB snapshot, plus 32 MiB of slack.
+  - **The live-state bound:** 1,000 rolling-cap windows and about 1,064 operation records, each under 512 bytes in the journal, are about 1 MiB; 2 MiB leaves room. It is checked after the run (largest snapshot 0.9 MiB).
+  - **The slack is unchanged:** the snapshot, and the batches the 64 lanes write while a look of the duty and its compaction run (they don't wait for it).
+- **What the soak had hidden:** the harness read the journal's size only after each look of the duty, after a compaction had shrunk the file.
+  - So the "largest journal 62.8 MiB" in the follow-up's gates was never the peak. The board note's first versions wrongly concluded that the soak never reached the size rule.
+  - It now also reads the size just before each look.
+  - The soak's files grow about 1 MiB per 1,000 calls, so the size rule compacts them at about 100 MiB. Largest journal 101.5 MiB, PASS.
+
+### Tests
+
+- `test/compaction.test.ts`, 40 tests (36 at c69053a):
+  - the rule in force, branch by branch;
+  - the alternative, branch by branch, on a fake clock;
+  - `snapshotBytes` in the compacting copy, a reloading copy and after a restart;
+  - the loop test over the old rule, the rule in force and the alternative, with a burst past the alternative's cap.
+- **The old rule fails them:** with the old one-line rule (`bytes >= atBytes`) restored for one run, the three rule tests fail ("expected 'size' to be null"; a look compacted where the rule says it mustn't). The source was then restored byte for byte.
+
+### Gates (item 5)
+
+**Exit 0** on the tree at `43f9532`, Node v22.23.3, one chain with every step joined by `&&`, each step's output kept:
+- typecheck, typecheck:test, build;
+- `cmp README.md docs/docs.md`: equal;
+- `check:invisible`: 562 files clean;
+- **`test:coverage`:** 95 files, 4,077 tests, **99.49% statements (14,636 / 14,710)**;
+- **`test:multi`, all of it, nothing excluded:** 13 files, 45 passed, 1 skipped (the ext4 volume, absent locally). FL-3 passed in both forms:
+  - one copy: loaded p99 14.99 ms;
+  - two copies: loaded p99 18.12 ms.
+- **The quick soak:** the bound stated before the run was 132.0 MiB. 100,000 calls, 1 compaction; largest journal 101.5 MiB, largest snapshot 0.9 MiB (bound 2.0 MiB), resident memory growth 73.4 MiB (bound 256 MiB); **PASS**.
+
+**Before the chain:** `compaction.test.ts`, 20 runs: **20 of 20 passed**, 40 each time.
+
+**The same gates passed on the earlier item 5 trees:**
+- `789d305`: the floor-and-cap rule;
+- `aa8e5d7`: twice the snapshot at 64 MiB.
+
+Each time: 20 compaction runs, coverage 99.49%, `test:multi`, and the quick soak, though with the harness that read the size only after each look.
+
+**Privacy:**
+- the private-terms grep over tracked files and over every commit message on the branch: no hits;
+- the absolute-path grep over the branch's diff and its messages: no hits;
+- a code-point scan: clean;
+- every commit's author: `zyatm`.
+
+The scratch scripts (`scratch/`, the reopen measurement) are untracked and never committed.
+
+### Board-visible additions for 19-18 (item 5)
+
+- **[DOCUMENTED] trigger text** (`docs/journal.md`): "the journal file has reached 100 MiB and twice the size of the snapshot it starts with", with the disk to allow and the restart read.
+- **No new** configuration key, message, file or metric. No change to the signed format, the `mcpack` command surface or exit codes. `compactionStatus().snapshotBytes` is internal.
+- **The journal soak's bound** is 132 MiB, derived from the rule. Its log line states the derivation.
+
+### Carry items (item 5)
+
+- **The board:** confirm "100mb" as 100 MiB (the CTO is asking).
+- **19-16 / Phase 20:** one compaction's hold grows with the live state, whatever the trigger. Past about 380 MiB it exceeds `durableWaitTimeoutMs`'s 2 s default, and calls waiting through it are refused (board note, "A limit no trigger changes").
+- **For the board's reading:** at 1,000 calls/s, a live state from about 21 MiB up keeps compaction's time under the lock over 1% (worst 3.4%, at about 50 MiB). The alternative with a floor brings that case to about 0.1–0.2%, at the cost of larger files.
+
+### ADR change-log items (item 5)
+
+- **98. ADR-001 §4.6 / D-19-27, as decided:** the size trigger is "100 MiB and twice the snapshot the file starts with", no floor and no cap, replacing "passes 64 MiB". The snapshot's size is read from the file's batch index.
