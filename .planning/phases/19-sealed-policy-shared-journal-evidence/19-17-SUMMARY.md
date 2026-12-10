@@ -1,16 +1,16 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 17
-status: task-1-complete; F-1 and its residual fixed (b3b8508, 9a0e606; merged at c9e2fa0, 0770dad); self-check 3 in a row with A32 strict; board-operated part pending
-board_run: pending (RC19-1 to RC19-6)
+status: complete (Task 1, and the board-operated Task 2 on 2026-12-10); F-1 and its residual fixed (b3b8508, 9a0e606)
+board_run: done 2026-12-10 (RC19-1, RC19-3, RC19-4, RC19-5, RC19-6 PASS; RC19-2 WAIVED, Cursor not installed)
 requirements: []
 ---
 
-# 19-17 Summary: the real-client test server, self-check and runbook (Task 1); board run pending
+# 19-17 Summary: the real-client test server, self-check and runbook (Task 1), and the board's run (Task 2)
 
-Branch `feature/19-17-real-clients`, from local `feat/19-sealed-journal` at a5fb6e9, with `feat/19-sealed-journal` merged in at 85b854e (CTO, at "go"), at b3b8508 (F-1's fix, the second "go") and at 9a0e606 (F-1's residual fix, CL-1, 19-16 and MC-5: the code for the board run). Node 22.23.3. This summary covers Task 1. Task 2, the board's run, is pending (last section).
+Branch `feature/19-17-real-clients`, from local `feat/19-sealed-journal` at a5fb6e9, with `feat/19-sealed-journal` merged in at 85b854e (CTO, at "go"), at b3b8508 (F-1's fix, the second "go") and at 9a0e606 (F-1's residual fix, CL-1, 19-16 and MC-5: the code for the board run). Node 22.23.3. Task 2, the board's run, is done (last section).
 
-**Board-operated part pending.** Nothing here operated a client or changed a client configuration, and nothing ran `mcpack-approve approve` against a board deployment. The approvals below are the self-check's, on its own temporary deployments.
+**The board-operated part is complete.** The board ran the clients on 2026-12-10; the CTO prepared the run, scored it and tore it down (Desktop's config restored, the Claude Code entry removed, `~/mcpack-rc19` reset). I didn't operate a client, change a client configuration or run `mcpack-approve approve` against the board's deployment. The other approvals in this summary are the self-check's, on its own temporary deployments. I recorded the results from the board's record files, then deleted them (runbook section 10).
 
 | Commit | What |
 |---|---|
@@ -27,7 +27,8 @@ Branch `feature/19-17-real-clients`, from local `feat/19-sealed-journal` at a5fb
 | 0770dad | `merge(19-17): feat/19-sealed-journal at 9a0e606 (F-1 residual fixed, CL-1, 19-16, MC-5)` |
 | 5bd459f | `test(19-17): harness comments name the F-1 residual fix (9a0e606)` |
 | a77f009 | `docs(19-17): runbook troubleshooting names both F-1 fixes` |
-| (this) | `docs(19-17): summary; board-operated part pending` |
+| 8bb120f | `docs(19-17): board run results in the runbook (RC19-1 to RC19-6)` |
+| (this) | `docs(19-17): summary with the board's results; Task 2 complete` |
 
 **Changes.** Only the plan's three files, plus this summary. No `src/` or `packages/` change of mine: the diff from 9a0e606 is the three files (F-1's fixes in `src/journal/duties.ts` came with the merges). No new dependency, no environment variable, no client configuration, no deployment. `tsconfig.test.json` already covers `test/`, so `npm run typecheck:test` checks both scripts.
 
@@ -360,6 +361,36 @@ Both are fixed in the harness (6427662). F-1 itself is now checked by A32.
 - The only non-ASCII characters are U+00A7, U+2026, U+2192 and U+2500, as elsewhere in the repository.
 - The runbook greps pass.
 
-## Board run (Task 2): pending
+## Board run (Task 2): done 2026-12-10
 
-F-1 is fixed, and the self-check passes three in a row with A32 strict. The board runs RC19-1 to RC19-6 from `19-RC-real-clients.md`, from a checkout that carries this branch (it includes 9a0e606). The CTO hands over the filled-in values. Results go in the runbook's section 9; Task 2's verify counts six PASS, FAIL or WAIVED rows. A FAIL becomes a fix item before 19-18; a waiver needs the board's recorded reason.
+**When and from what.** About 04:03–04:35 UTC, from commit 1712461 (this branch, with 9a0e606 merged). The figures come from the board's record files (each case's `--check` output and run log), deleted afterwards. The runbook's section 9 has the full rows; Task 2's verify counts 6.
+
+| Case | Client | Protocol | Copies | Result |
+|---|---|---|---|---|
+| RC19-1 | Claude Desktop (copies `claude-ai 0.1.0` and `local-agent-mode-mcpack-rc19 1.0.0`) | 2025-11-25 | 2 | **PASS** |
+| RC19-2 | Cursor | n/a | n/a | **WAIVED** (board: Cursor isn't installed) |
+| RC19-3 | Claude Desktop and Claude Code 2.1.337 | 2025-11-25; 2026-07-28 | 3 | **PASS** (Part 1 in another order) |
+| RC19-4 | Claude Desktop | 2025-11-25 | 2 | **PASS** (takeover in 2.1 s) |
+| RC19-5 | Claude Desktop | 2025-11-25 | 4 (2 before the restart, 2 after) | **PASS** |
+| RC19-6 | Claude Code 2.1.337 | 2026-07-28 | 1 | **PASS** |
+
+**What it shows** (T-M8 on real clients; carry C1, C2; T-M1, T-M6, H-6):
+- **Desktop's two copies share one deployment, with no per-copy launcher or flag.** In RC19-1 the hold was made through the chat's copy (w2), approved through the other copy's socket (w1), and run once in w1.
+- **One budget across copies and clients.** In RC19-3 a plan of 2 and the rolling cap of 2 each refused the third call across Desktop and Claude Code (`plan.over_limits`, `quota.rolling_cap`).
+- **The listener moves when its holder is killed:** 2.1 s against the 7.5 s line (RC19-4).
+- **A hold survives a full client restart and runs once** (RC19-5): approved after Desktop reopened, run in a new copy, the stored result through another new copy.
+- **The evidence held in every case.** Each `--check` passed: journal verify clean, the sink's evidence chain contiguous and caught up, `role` on every caller record, no hold run twice. No log has a `takeovers` line: F-1's fixes held on a real client.
+- **Claude Code 2.1.337 probes the protocol on the same copy** (two `server/discover` requests), not on a short-lived second copy. So the probe-then-real start of carry C2 didn't occur with this client; the self-check's run D covers it.
+
+**RC19-3 differs from the CTO's account in one detail.** The run log shows the call with a placeholder for the handle (web:1.6, refused as not valid for this caller, `plan.unknown`, at 04:27:28) arriving through **Desktop's chat copy** (w2, `local-agent-mode-mcpack-rc19`), not through Claude Code. Claude Code's copy (w3) made its first tool call at 04:29:43, with the real handle, and was refused `plan.over_limits`. Recorded as the log shows.
+
+**Observations for 19-18:**
+1. **The check-back's evidence wording** (O-4; the CTO flags it). A check-back that returns the stored result is recorded `denied … rules=hold.check_back`. Seen in RC19-1, RC19-4, RC19-5 and RC19-6.
+2. **A misleading start-up line: the test server's, not MCPack's.** (This corrects the observation as it reached me.)
+   - Each copy's first status tick, right after "ready", logs `listener standby: … another copy holds the listener duty`. About 250 ms later, the next tick, it logs ACTIVE. The same pair appears in RC19-6, where only one copy existed.
+   - "Another copy holds" is `rc19-server.ts`'s inference from `listener.active` being false while the copy's own listener duty claim and socket bind are still running. It isn't a lock result.
+   - The fix belongs in the harness: say "not listening yet" unless another copy's status shows it active. Not changed here, because the board's run used this code; it's one line whenever the CTO wants it.
+3. **The fsync warning.** Every start on the board's machine warned that fsync p99 was 13.0 to 21.7 ms, which puts the latency budget above the 25 ms ceiling (O-5). Recorded, not a failure.
+4. **WSL2's clock stepped back** during the run. The run log's stamps, taken from the system clock, went back about 0.58 s and 0.86 s in RC19-3 and 0.40 s in RC19-6. MCPack's gate time stayed monotonic (evidence times ran ahead of the log stamps), and no clock alarm fired: every step was under 5 s. For the D-18-51 and 19-14 record.
+5. **Versions.** The board didn't fill in the versions table. The runbook now has what the logs show (Claude Code 2.1.337; Desktop's copies `claude-ai 0.1.0` and `local-agent-mode-mcpack-rc19 1.0.0`; Node v22.23.3 everywhere; commit 1712461). The Desktop app version, the models, Windows, WSL and the distribution are marked "not recorded".
+6. **RC19-3's hand-off of the plan handle.** It is pasted by hand, and a placeholder in the run-time instructions cost one attempt. For a rerun: give the Claude Code prompt with the handle already in it, at run time.
