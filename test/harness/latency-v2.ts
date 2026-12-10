@@ -495,10 +495,16 @@ async function runChild(
     throughputPerSec: r.throughputPerSec,
     conditions: r.conditions,
     jwksFetches: r.jwksFetches,
+    // 19-16 prep: reported only; no verdict reads it.
+    ...(r.eldMaxMs === undefined ? {} : { eldMaxMs: r.eldMaxMs }),
     seq,
     processWallMs,
   };
 }
+
+/** A run's event-loop delay maximum for its progress line (19-16 prep; reported, never judged). */
+const eldNote = (r: { readonly eldMaxMs?: number | null }): string =>
+  r.eldMaxMs === undefined ? '' : r.eldMaxMs === null ? ', event-loop delay: no sample (the run never yielded)' : `, event-loop delay max ${r.eldMaxMs} ms`;
 
 // ─── Statistics over runs ───────────────────────────────────────────────────
 
@@ -699,6 +705,7 @@ async function main(): Promise<void> {
       console.error(
         `[${seq + 1}/${plan.length}] rep ${run.rep} N=${run.conc} ${run.workload}/${run.layer}/${run.variant}: ` +
           `p50 ${run.p50} p99 ${run.p99} ms, ${run.throughputPerSec}/s [${run.protocol}] (process ${run.processWallMs} ms)` +
+          eldNote(run) +
           (WRAP ? ` ${NOT_JUDGED}` : ''),
       );
     }
@@ -916,7 +923,7 @@ async function gatedMain(execArgv: readonly string[]): Promise<number> {
       runs.push(run);
       console.error(
         `[${seq + 1}/${plan.length}] rep ${run.rep} N=${run.conc} ${run.workload}/${run.layer}/${run.variant}: ` +
-          `p50 ${run.p50} p99 ${run.p99} ms, ${run.throughputPerSec}/s [${run.protocol}] (process ${run.processWallMs} ms)`,
+          `p50 ${run.p50} p99 ${run.p99} ms, ${run.throughputPerSec}/s [${run.protocol}] (process ${run.processWallMs} ms)` + eldNote(run),
       );
     }
     if (!runs.every((run) => run.protocol === PROTOCOL)) {
@@ -1025,6 +1032,8 @@ interface DurableRun {
   readonly throughputPerSec: number;
   readonly processWallMs: number;
   readonly loadAvg1m: number;
+  /** 19-16 prep: the run's event-loop delay maximum (ms); reported, never judged. */
+  readonly eldMaxMs: number | null;
   readonly driftPpm: number;
   readonly fsyncStubMs: number;
   readonly journal: JournalSummary | null;
@@ -1276,6 +1285,7 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
           `${tag} N=${run.conc} ${run.workload}/L1/${run.variant === 'B1' ? 'B1′' : DURABLE_LABEL[run.variant]}: p50 ${run.p50} p99 ${run.p99} ms, ` +
             `${run.throughputPerSec}/s (process ${run.processWallMs} ms)` +
             (run.journal === null ? '' : `, ${run.flushesPerCall} flushes a call, flush p99 ${run.journal.flushP99Ms} ms`) +
+            eldNote(run) +
             (run.fsyncStubMs > 0 ? ` [stub ${run.fsyncStubMs} ms per fsync]` : ''),
         );
         continue;
@@ -1620,6 +1630,7 @@ function pick(r: RunRecord, seq: number, loadAvg1m: number) {
     throughputPerSec: r.throughputPerSec,
     processWallMs: r.processWallMs,
     loadAvg1m,
+    eldMaxMs: r.eldMaxMs ?? null,
   };
 }
 

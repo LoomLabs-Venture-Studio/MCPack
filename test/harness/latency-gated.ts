@@ -70,6 +70,7 @@ import {
   closedLoop,
   durableDeployment,
   runConditions,
+  startLoopDelay,
 } from './latency-variants.js';
 import type { ChildResult, DurableHarness, DurableSetup, DurableVariant, Harness, IdentitySetup, RunConditions } from './latency-variants.js';
 import { REFERENCE_SAMPLES } from './fsync-reference.js';
@@ -718,8 +719,10 @@ async function runGatedChild(): Promise<ChildResult> {
   const identity: IdentitySetup = { issuerUrl: spec.identity.issuerUrl, verifier, token: spec.identity.token };
   const harness = await makeGated(identity, { totalCalls: spec.warm + spec.measured, stubDelayMs: spec.stubDelayMs });
   try {
+    const loopDelay = startLoopDelay();
     const conditions: RunConditions = runConditions();
     const result = await closedLoop((i) => harness.call(i), spec.conc, spec.warm, spec.measured);
+    const eldMaxMs = loopDelay();
     return {
       // ChildResult's key types name the ungated variants; the orchestrator validates against the gated key.
       workload: spec.workload as ChildResult['workload'],
@@ -731,6 +734,7 @@ async function runGatedChild(): Promise<ChildResult> {
       ...result,
       conditions,
       jwksFetches: verifier.fetchCounts().jwks,
+      eldMaxMs,
     };
   } finally {
     await harness.close();
