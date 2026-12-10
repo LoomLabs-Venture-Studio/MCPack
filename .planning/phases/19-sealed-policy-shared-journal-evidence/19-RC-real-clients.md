@@ -81,7 +81,7 @@ The directory stays when the clients quit: holds survive a restart (RC19-5). The
 | Category | What it records |
 |---|---|
 | `copy` | A copy starting (`starting: pid …`), started (`started: writer N, pid P, generation 1 …`), ready, and stopping (`stop: <reason>`, then `stopped (…); duties given up, journal closed`) |
-| `duty` | `listener ACTIVE: this copy (writer N, pid P) holds the listener duty …` or `listener standby: …`, logged at the start and at every change; and `duties held by this copy: …` |
+| `duty` | `listener ACTIVE: this copy (writer N, pid P) holds the listener duty …` or `listener standby: …`, logged at the start and at every change; `duties held by this copy: …`; and `takeovers by this copy: …` when the copy took a duty another copy held (see section 3, "The first seconds") |
 | `client` | The client's name, version and protocol, as the client reports them |
 | `list` | What `tools/list` returned |
 | `call`, `answer` | Every tool call on that copy's wire (`call_tool -> deploy_service {…}`) and what the agent was told (`PLAN_REQUIRED`, `plan approved`, `held: hold_…`, `ok: Deployed …`, `refused or failed: …`) |
@@ -130,6 +130,7 @@ npx tsx test/harness/rc19-server.ts --print-config
   - it restarts with a hold pending;
   - it checks the probe-then-real start.
 - It must end with `0 failed` and exit 0. If it doesn't, stop: the server is broken, so the board's run would be wasted. Send the output to the CTO.
+  - **The exception to ask about:** if the only failure is `A32` (each duty claimed once), that is finding F-1 in `19-17-SUMMARY.md`, a product issue in MCPack, not the test server. Ask the CTO whether to go on.
 - Run it with no client connected to the RC19 server: it refuses while one runs. It never touches `~/mcpack-rc19`.
 
 **`--print-config`** prints, with this machine's repository path and WSL distribution filled in:
@@ -185,6 +186,10 @@ It prints one row per copy: `writer`, `pid`, `listener ACTIVE` or `listener stan
 - **The copy the chat uses** is the one with calls. Desktop runs two copies (an older launcher's, which no chat uses, and its server pool's, which serves chats). Until the chat has made its first call, both show `calls 0`.
 - **The listener holder** is whichever copy got the duty first. It need not be the chat's copy. That is the point: an approval through the one socket works for a hold made through any copy.
 - **A copy marked `GONE`** was killed or crashed. Its status file is left, so it still shows.
+- **The first seconds (finding F-1).** When a client starts two copies at once, both can claim the same duty, the listener among them. Both then hold it until the next retry, about 5 s later, and the listener can move once, with about a second in between when no copy answers on the socket.
+  - The log then shows `takeovers by this copy: …`, and `--status` a `takeovers` column.
+  - **Wait about 10 s after a client opens before reading the listener holder,** and before approving.
+  - Record in the notes whether the log shows any `takeovers` line.
 
 **In the log**, each copy's lines carry its tag (`w2 p4242`). To see only one copy's lines, or only the duty changes:
 
@@ -377,7 +382,7 @@ Both clients at once, both entries in place (6.1 and 6.3), the same static princ
 2. **Find the chat's copy.** In a new chat, paste only:
    > Use the MCPack test server. search_tools for 'deploy a service'.
 
-   Then run `--status`. The copy with `calls 1` (or more) serves the chat; `listener holder:` names the copy holding the listener duty.
+   Then, at least 10 s after Desktop opened (section 3, "The first seconds"), run `--status`. The copy with `calls 1` (or more) serves the chat; `listener holder:` names the copy holding the listener duty.
 3. **The holder must not be the chat's copy.** If the listener holder is the copy serving the chat, killing it would end the chat's server. In that case quit and reopen Desktop, start a new chat, and repeat step 2 (at most twice).
    - If it is still the chat's copy, go on anyway. Record it, and record what Desktop does when its chat server dies; the board decides the case.
 4. **Kill the holder:**
@@ -479,7 +484,7 @@ Fill in one row per case:
 - **Client and version:** as the client shows it.
 - **Protocol:** from the log's `client` lines.
 - **Copies:** how many copies `--status` showed, and whether the chat's copy held the listener.
-- **Notes:** extra calls, `Plan denied.` counts, the takeover time (RC19-4), and what the agent said if it differs from the log.
+- **Notes:** extra calls, `Plan denied.` counts, the takeover time (RC19-4), whether the log shows `takeovers by this copy:` lines at startup (finding F-1), and what the agent said if it differs from the log.
 
 A FAIL becomes a fix item before 19-18; a waiver needs the board's recorded reason. Record no tokens, hold IDs, plan handles, account names, machine names or local paths.
 
@@ -512,7 +517,8 @@ A FAIL becomes a fix item before 19-18; a waiver needs the board's recorded reas
 | The client says the server failed to start or disconnected | Wrong repository path, Node 22.23.3 not installed in nvm, or tsx not cached and no network | Run the smoke test (section 6); for Desktop, read `mcp-server-mcpack-rc19.log` in its logs folder (Settings → Developer may open it) |
 | `rc19-server: could not start: MCPack: …` naming the manifest, a generation or a configuration | `~/mcpack-rc19` was made by another version of the server (the code changed since) | Quit every client, `--reset`, start again |
 | `could not start: … isn't an RC19 deployment directory` | `~/mcpack-rc19` holds files the server didn't make | Move them away; the server only uses a directory it made |
-| `--status`: `listener holder: none live` | Every copy stopped, or the only holder was just killed | Check the client is open; after a kill, wait 5 s and run `--status` again |
+| `--status`: `listener holder: none live` | Every copy stopped, or the only holder was just killed, or the second after a startup move (finding F-1) | Check the client is open; wait 5 s and run `--status` again |
+| The listener moves between copies in the first seconds, with no copy killed; `takeovers by this copy:` in the log | Finding F-1: two copies starting at once both claimed a duty | Expected until it is fixed; wait 10 s after a client opens, and note it |
 | `mcpack-approve` says the socket is missing or doesn't answer | No copy is running (the client is closed) | Keep the client open while approving |
 | `echo "HOLD=$HOLD"` prints nothing or several IDs | No hold pending yet, or holds left from an earlier step | Wait for `held:` in the log; with several, send the `list` output to the CTO |
 | `--check`: `the sink is N record(s) behind the journal` | The drain hasn't sent the newest evidence yet | Wait 5 s; run `--check` again |
