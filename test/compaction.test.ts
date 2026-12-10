@@ -48,6 +48,8 @@ import {
   sealSnapshot,
   SIZE_COMPACTION_FLOOR_MS,
   SIZE_TRIGGER,
+  SIZE_TRIGGER_FLOOR_AND_CAP,
+  SIZE_TRIGGER_TWICE_SNAPSHOT,
   SNAPSHOT_TEMP_FILE,
   switchStateTags,
   WRITERS_KEY,
@@ -448,8 +450,8 @@ describe('compaction: when it runs', () => {
     const at = T0;
     const base = { bytes: 1_000, startedAt: at, snapshotBytes: 0, sealedDeletedAt: null, recordsSinceSnapshot: 10 };
     expect(compactionDue(base, at + 1)).toBeNull();
-    // Item 5: by size once the floor has passed since the file started (the size rule, branch by branch, is below).
-    expect(compactionDue({ ...base, bytes: COMPACT_AT_BYTES }, at + SIZE_COMPACTION_FLOOR_MS)).toBe('size');
+    // By size (item 5's rule, branch by branch, is below).
+    expect(compactionDue({ ...base, bytes: COMPACT_AT_BYTES }, at)).toBe('size');
     expect(compactionDue({ ...base, sealedDeletedAt: at }, at + SEALED_DATA_COMPACTION_MS - 1)).toBeNull();
     expect(compactionDue({ ...base, sealedDeletedAt: at }, at + SEALED_DATA_COMPACTION_MS)).toBe('sealed_data');
     expect(compactionDue(base, at + COMPACTION_INTERVAL_MS)).toBe('daily');
@@ -1308,37 +1310,59 @@ describe('item 5: the size trigger compares the journal with its snapshot and wa
   const KiB = 1024;
   const MiB = 1024 * KiB;
 
-  it('the rule, branch by branch, on a fake clock: 64 MiB, twice the snapshot, 10 minutes since the file started, or 1 GiB instead of the 10 minutes', () => {
+  it('the rule in force, branch by branch: 64 MiB and twice the snapshot, at any time', () => {
     const at = T0;
-    const floor = at + SIZE_COMPACTION_FLOOR_MS;
     const s = (bytes: number, snapshotBytes = 0, over: Partial<CompactionStatus> = {}): CompactionStatus => ({
       bytes, startedAt: at, snapshotBytes, sealedDeletedAt: null, recordsSinceSnapshot: 10, ...over,
     });
-    expect(SIZE_TRIGGER).toEqual({ atBytes: 64 * MiB, snapshotFactor: 2, floorMs: 10 * 60_000, floorLiftedAtBytes: 1024 * MiB });
-    // Under 64 MiB: never by size, however long after.
-    expect(compactionDue(s(COMPACT_AT_BYTES - 1), floor)).toBeNull();
-    // 64 MiB without a snapshot (a file never compacted): once the floor has passed, not a millisecond before.
-    expect(compactionDue(s(COMPACT_AT_BYTES), floor - 1)).toBeNull();
-    expect(compactionDue(s(COMPACT_AT_BYTES), floor)).toBe('size');
+    expect(SIZE_TRIGGER).toBe(SIZE_TRIGGER_TWICE_SNAPSHOT);
+    expect(SIZE_TRIGGER).toEqual({ atBytes: 64 * MiB, snapshotFactor: 2, floorMs: 0, floorLiftedAtBytes: 0 });
+    // Under 64 MiB: never by size.
+    expect(compactionDue(s(COMPACT_AT_BYTES - 1), at + SIZE_COMPACTION_FLOOR_MS)).toBeNull();
+    // 64 MiB without a snapshot (a file never compacted): at once, no floor.
+    expect(compactionDue(s(COMPACT_AT_BYTES), at)).toBe('size');
     // Twice the snapshot: exactly twice is enough, a byte of snapshot more isn't.
-    expect(compactionDue(s(COMPACT_AT_BYTES, 32 * MiB), floor)).toBe('size');
-    expect(compactionDue(s(COMPACT_AT_BYTES, 32 * MiB + 1), floor)).toBeNull();
-    expect(compactionDue(s(200 * MiB - 1, 100 * MiB), floor)).toBeNull();
-    expect(compactionDue(s(200 * MiB, 100 * MiB), floor)).toBe('size');
-    // The loop the old rule had: a snapshot past 64 MiB was due again at the next tick. Not now.
-    expect(compactionDue(s(COMPACT_AT_BYTES + 4 * KiB, COMPACT_AT_BYTES), floor)).toBeNull();
-    // 1 GiB lifts the floor (due at once), not the factor.
-    expect(compactionDue(s(COMPACT_FLOOR_LIFTED_AT_BYTES - 1), at)).toBeNull();
-    expect(compactionDue(s(COMPACT_FLOOR_LIFTED_AT_BYTES), at)).toBe('size');
+    expect(compactionDue(s(COMPACT_AT_BYTES, 32 * MiB), at)).toBe('size');
+    expect(compactionDue(s(COMPACT_AT_BYTES, 32 * MiB + 1), at)).toBeNull();
+    expect(compactionDue(s(200 * MiB - 1, 100 * MiB), at)).toBeNull();
+    expect(compactionDue(s(200 * MiB, 100 * MiB), at)).toBe('size');
+    // The loop the old rule had: a snapshot past 64 MiB was due again at the next tick. Not now, however long after.
+    expect(compactionDue(s(COMPACT_AT_BYTES + 4 * KiB, COMPACT_AT_BYTES), at + COMPACTION_INTERVAL_MS - 1)).toBeNull();
+    // No cap: past 1 GiB the factor still applies.
     expect(compactionDue(s(COMPACT_FLOOR_LIFTED_AT_BYTES, 600 * MiB), at)).toBeNull();
     expect(compactionDue(s(1200 * MiB, 600 * MiB), at)).toBe('size');
     // Nothing written since the snapshot, or an empty journal: nothing is due.
-    expect(compactionDue(s(COMPACT_FLOOR_LIFTED_AT_BYTES, 0, { recordsSinceSnapshot: 0 }), floor)).toBeNull();
-    expect(compactionDue(s(COMPACT_FLOOR_LIFTED_AT_BYTES, 0, { startedAt: null }), floor)).toBeNull();
+    expect(compactionDue(s(COMPACT_FLOOR_LIFTED_AT_BYTES, 0, { recordsSinceSnapshot: 0 }), at)).toBeNull();
+    expect(compactionDue(s(COMPACT_FLOOR_LIFTED_AT_BYTES, 0, { startedAt: null }), at)).toBeNull();
     // The hourly and daily triggers are as before: neither looks at the size rule's conditions.
     expect(compactionDue(s(COMPACT_AT_BYTES, 40 * MiB, { sealedDeletedAt: at }), at + SEALED_DATA_COMPACTION_MS - 1)).toBeNull();
     expect(compactionDue(s(COMPACT_AT_BYTES, 40 * MiB, { sealedDeletedAt: at }), at + SEALED_DATA_COMPACTION_MS)).toBe('sealed_data');
     expect(compactionDue(s(1_000, 900), at + COMPACTION_INTERVAL_MS)).toBe('daily');
+  });
+
+  it('the floor-and-cap variant, branch by branch, on a fake clock: also 10 minutes since the file started, or 1 GiB instead of the 10 minutes', () => {
+    const at = T0;
+    const floor = at + SIZE_COMPACTION_FLOOR_MS;
+    const v = SIZE_TRIGGER_FLOOR_AND_CAP;
+    const s = (bytes: number, snapshotBytes = 0, over: Partial<CompactionStatus> = {}): CompactionStatus => ({
+      bytes, startedAt: at, snapshotBytes, sealedDeletedAt: null, recordsSinceSnapshot: 10, ...over,
+    });
+    expect(v).toEqual({ atBytes: 64 * MiB, snapshotFactor: 2, floorMs: 10 * 60_000, floorLiftedAtBytes: 1024 * MiB });
+    expect(compactionDue(s(COMPACT_AT_BYTES - 1), floor, v)).toBeNull();
+    // The floor: once 10 minutes have passed since the file started, not a millisecond before.
+    expect(compactionDue(s(COMPACT_AT_BYTES), floor - 1, v)).toBeNull();
+    expect(compactionDue(s(COMPACT_AT_BYTES), floor, v)).toBe('size');
+    // The factor, as in the rule in force.
+    expect(compactionDue(s(COMPACT_AT_BYTES, 32 * MiB), floor, v)).toBe('size');
+    expect(compactionDue(s(COMPACT_AT_BYTES, 32 * MiB + 1), floor, v)).toBeNull();
+    expect(compactionDue(s(COMPACT_AT_BYTES + 4 * KiB, COMPACT_AT_BYTES), floor, v)).toBeNull();
+    // 1 GiB lifts the floor (due at once), not the factor.
+    expect(compactionDue(s(COMPACT_FLOOR_LIFTED_AT_BYTES - 1), at, v)).toBeNull();
+    expect(compactionDue(s(COMPACT_FLOOR_LIFTED_AT_BYTES), at, v)).toBe('size');
+    expect(compactionDue(s(COMPACT_FLOOR_LIFTED_AT_BYTES, 600 * MiB), at, v)).toBeNull();
+    expect(compactionDue(s(1200 * MiB, 600 * MiB), at, v)).toBe('size');
+    // The other triggers don't wait for the floor.
+    expect(compactionDue(s(1_000, 900), at + COMPACTION_INTERVAL_MS, v)).toBe('daily');
     // Another size trigger (tests only) is used as given.
     expect(compactionDue(s(10, 5), at, { atBytes: 10, snapshotFactor: 2, floorMs: 0, floorLiftedAtBytes: 100 })).toBe('size');
     expect(compactionDue(s(10, 6), at, { atBytes: 10, snapshotFactor: 2, floorMs: 0, floorLiftedAtBytes: 100 })).toBeNull();
@@ -1379,12 +1403,13 @@ describe('item 5: the size trigger compares the journal with its snapshot and wa
     await c.close();
   });
 
-  it('no compaction loop with a live state past the size threshold: the old rule compacts at every tick, the new one at most once per floor and only at twice the snapshot, unless the journal passes the lifted-floor size', async () => {
-    // The rule's numbers scaled down 256 times so the test writes little: 256 KiB, twice the snapshot, the real
-    // 10-minute floor (a fake clock), and 4 MiB in place of 1 GiB. The old rule is the same threshold alone.
-    const scaled: SizeTrigger = { atBytes: 256 * KiB, snapshotFactor: 2, floorMs: SIZE_COMPACTION_FLOOR_MS, floorLiftedAtBytes: 4 * MiB };
+  it('no compaction loop with a live state past the size threshold: the old rule compacts at every tick; the rule in force only at twice the snapshot; the floor-and-cap variant also at most once per floor, unless the journal passes the cap', async () => {
+    // The numbers scaled down 256 times so the test writes little: 256 KiB, twice the snapshot, and for the variant
+    // the real 10-minute floor (a fake clock) and 4 MiB in place of 1 GiB. The old rule is the same threshold alone.
+    const twice: SizeTrigger = { atBytes: 256 * KiB, snapshotFactor: 2, floorMs: 0, floorLiftedAtBytes: 0 };
+    const floorAndCap: SizeTrigger = { atBytes: 256 * KiB, snapshotFactor: 2, floorMs: SIZE_COMPACTION_FLOOR_MS, floorLiftedAtBytes: 4 * MiB };
     const old: SizeTrigger = { atBytes: 256 * KiB, snapshotFactor: 0, floorMs: 0, floorLiftedAtBytes: Number.POSITIVE_INFINITY };
-    const TICK_MS = 30_000;
+    const TICK_MS = 60_000;
     const windowKey = (i: number) => `usage/${tag('k1', (i % 256).toString(16).padStart(2, '0'))}${i >= 256 ? `/${i}` : ''}`;
     /** A deployment whose live state is 1,600 per-target window keys (about 400 KiB, past the scaled 256 KiB). */
     const start = async (rule: SizeTrigger) => {
@@ -1405,20 +1430,42 @@ describe('item 5: the size trigger compares the journal with its snapshot and wa
       await duty.tick();
       expect(store.journalMetrics().compactions).toBe(1);
       expect(store.compactionStatus().snapshotBytes).toBeGreaterThan(rule.atBytes);
+      // The sink takes the restatement's checkpoint, the only evidence since, so the next kept file can go at once.
+      await sinkAcked(store);
       return { h, store, duty };
     };
-    /** One tick of steady traffic: ten windows rewritten (about 3 KiB), the sink caught up, then the duty's look. */
+    /** One look of the duty after a minute of steady traffic (`perTick` windows rewritten); the sink catches up after a compaction. */
     const tickWith = async (t: { h: JournalHome; store: FileStateStore; duty: CompactionDuty }, n: number, perTick = 10) => {
       t.h.clock.t += TICK_MS;
       const put: Record<string, unknown> = {};
       for (let i = 0; i < perTick; i += 1) put[windowKey((n * perTick + i) % 1_600)] = { v: 1, buckets: [[t.h.clock.t, 2, n]], windowSeconds: 86_400 };
       expect(await t.store.commit({ put })).toEqual({ ok: true });
-      await sinkAcked(t.store);
       const before = t.store.compactionStatus();
       const count = t.store.journalMetrics().compactions;
       await t.duty.tick();
       expect(existsSync(keptPath(t.h))).toBe(false);
-      return { compacted: t.store.journalMetrics().compactions > count, before, at: t.h.clock.t };
+      const compacted = t.store.journalMetrics().compactions > count;
+      if (compacted) await sinkAcked(t.store);
+      return { compacted, before, at: t.h.clock.t };
+    };
+    /**
+     * An hour of traffic (60 looks of the duty, a minute apart): 30 minutes at 60 windows a minute, then 30 at 200.
+     * Each look checks the rule's own answer; returns when it compacted and what held compactions back.
+     */
+    const hour = async (rule: SizeTrigger) => {
+      const t = await start(rule);
+      const compactedAt: number[] = [t.h.clock.t];
+      const heldBy = { factor: 0, floor: 0 };
+      for (let n = 0; n < 60; n += 1) {
+        const tick = await tickWith(t, n, n < 30 ? 60 : 200);
+        const twiceReached = tick.before.bytes >= 2 * tick.before.snapshotBytes;
+        const waited = tick.at - compactedAt[compactedAt.length - 1]! >= rule.floorMs;
+        expect(tick.compacted).toBe(twiceReached && waited);
+        if (tick.compacted) compactedAt.push(tick.at);
+        else if (waited) heldBy.factor += 1;
+        else if (twiceReached) heldBy.floor += 1;
+      }
+      return { t, compactedAt, heldBy };
     };
 
     // The old rule: the snapshot alone is past the threshold, so every tick compacts.
@@ -1427,28 +1474,23 @@ describe('item 5: the size trigger compares the journal with its snapshot and wa
     expect(before.store.journalMetrics().compactions).toBe(7);
     await before.store.close();
 
-    // The new rule, an hour of traffic (120 ticks of 30 s): 30 minutes at 30 windows a tick, where reaching twice
-    // the snapshot takes longer than the floor, then 30 minutes at 100 a tick, where the floor is what waits.
-    const t = await start(scaled);
-    const compactedAt: number[] = [t.h.clock.t];
-    const heldBy = { factor: 0, floor: 0 };
-    for (let n = 0; n < 120; n += 1) {
-      const tick = await tickWith(t, n, n < 60 ? 30 : 100);
-      const twice = tick.before.bytes >= 2 * tick.before.snapshotBytes;
-      const waited = tick.at - compactedAt[compactedAt.length - 1]! >= SIZE_COMPACTION_FLOOR_MS;
-      expect(tick.compacted).toBe(twice && waited);
-      if (tick.compacted) compactedAt.push(tick.at);
-      else if (waited) heldBy.factor += 1;
-      else if (twice) heldBy.floor += 1;
-    }
-    // Each condition held compactions back, and an hour of traffic made a handful, not 120.
+    // The rule in force: only once as much has been written since the snapshot as it holds. A handful, not 60.
+    const inForce = await hour(twice);
+    expect(inForce.heldBy.factor).toBeGreaterThan(0);
+    expect(inForce.heldBy.floor).toBe(0);
+    expect(inForce.compactedAt.length - 1).toBeGreaterThanOrEqual(2);
+    expect(inForce.compactedAt.length - 1).toBeLessThanOrEqual(12);
+    await inForce.t.store.close();
+
+    // The variant: the factor and the floor each held compactions back; each at least the floor after the one before.
+    const variant = await hour(floorAndCap);
+    const { t, compactedAt, heldBy } = variant;
     expect(heldBy.factor).toBeGreaterThan(0);
     expect(heldBy.floor).toBeGreaterThan(0);
     expect(compactedAt.length - 1).toBeGreaterThanOrEqual(2);
     expect(compactedAt.length - 1).toBeLessThanOrEqual(6);
     for (let i = 1; i < compactedAt.length; i += 1) expect(compactedAt[i]! - compactedAt[i - 1]!).toBeGreaterThanOrEqual(SIZE_COMPACTION_FLOOR_MS);
-
-    // A burst that takes the file past the lifted-floor size compacts at once, inside the floor.
+    // A burst that takes the file past the variant's cap compacts at once, inside the floor.
     const last = compactedAt[compactedAt.length - 1]!;
     let burst = await tickWith(t, 1_000, 1);
     expect(burst.compacted).toBe(false);
@@ -1456,7 +1498,7 @@ describe('item 5: the size trigger compares the journal with its snapshot and wa
       expect(n).toBeLessThan(15);
       burst = await tickWith(t, 2_000 + n, 1_600);
     }
-    expect(burst.before.bytes).toBeGreaterThanOrEqual(scaled.floorLiftedAtBytes);
+    expect(burst.before.bytes).toBeGreaterThanOrEqual(floorAndCap.floorLiftedAtBytes);
     expect(burst.at - last).toBeLessThan(SIZE_COMPACTION_FLOOR_MS);
     await t.store.close();
   }, 60_000);

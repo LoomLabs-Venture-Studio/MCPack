@@ -64,12 +64,14 @@
  * ({@link checkBeforeJournal}).
  *
  * **Triggers** (D-19-27, §6.1, not configurable):
- * - **size** (item 5, the snapshot-relative rule): the journal has reached
- *   {@link COMPACT_AT_BYTES} and {@link COMPACT_SNAPSHOT_FACTOR} times the
- *   snapshot its file starts with, and {@link SIZE_COMPACTION_FLOOR_MS} has
- *   passed since its file started (the last compaction), a wait a journal of
- *   {@link COMPACT_FLOOR_LIFTED_AT_BYTES} or more skips. A live state near or
- *   past 64 MiB can't make it compact on every tick;
+ * - **size** (item 5, {@link SIZE_TRIGGER}, the board's choice): the journal
+ *   has reached {@link COMPACT_AT_BYTES} and {@link COMPACT_SNAPSHOT_FACTOR}
+ *   times the snapshot its file starts with, so a live state near or past
+ *   64 MiB can't make it compact on every tick. The variant with a floor and
+ *   a cap ({@link SIZE_TRIGGER_FLOOR_AND_CAP}) also waits
+ *   {@link SIZE_COMPACTION_FLOOR_MS} since the file started (the last
+ *   compaction), a wait a journal of {@link COMPACT_FLOOR_LIFTED_AT_BYTES} or
+ *   more skips;
  * - deleted sealed data is in it and {@link SEALED_DATA_COMPACTION_MS} passed
  *   since its file started;
  * - at least every {@link COMPACTION_INTERVAL_MS}.
@@ -108,10 +110,10 @@ export const COMPACT_AT_BYTES = 64 * 1024 * 1024;
 /** …and at least this many times the snapshot its file starts with (item 5). @since v2.0 (Phase 19) */
 export const COMPACT_SNAPSHOT_FACTOR = 2;
 
-/** …and at least this long after its file started, the last compaction (item 5). @since v2.0 (Phase 19) */
+/** The floor-and-cap variant: …and at least this long after its file started, the last compaction (item 5). @since v2.0 (Phase 19) */
 export const SIZE_COMPACTION_FLOOR_MS = 10 * 60 * 1000;
 
-/** A journal at least this large doesn't wait for {@link SIZE_COMPACTION_FLOOR_MS} (item 5). @since v2.0 (Phase 19) */
+/** The floor-and-cap variant: a journal at least this large doesn't wait for the floor (item 5). @since v2.0 (Phase 19) */
 export const COMPACT_FLOOR_LIFTED_AT_BYTES = 1024 * 1024 * 1024;
 
 /**
@@ -120,19 +122,39 @@ export const COMPACT_FLOOR_LIFTED_AT_BYTES = 1024 * 1024 * 1024;
  * @since v2.0 (Phase 19)
  */
 export interface SizeTrigger {
+  /** The journal has reached this size, */
   readonly atBytes: number;
+  /** and this many times its snapshot, */
   readonly snapshotFactor: number;
+  /** and this long has passed since its file started (0: no floor), */
   readonly floorMs: number;
+  /** unless it has reached this size, which skips the floor. */
   readonly floorLiftedAtBytes: number;
 }
 
-/** The size trigger as signed (§6.1; item 5). @since v2.0 (Phase 19) */
-export const SIZE_TRIGGER: SizeTrigger = Object.freeze({
+/** Item 5, recommended: 64 MiB and twice the snapshot, nothing else. @since v2.0 (Phase 19) */
+export const SIZE_TRIGGER_TWICE_SNAPSHOT: SizeTrigger = Object.freeze({
+  atBytes: COMPACT_AT_BYTES,
+  snapshotFactor: COMPACT_SNAPSHOT_FACTOR,
+  floorMs: 0,
+  floorLiftedAtBytes: 0,
+});
+
+/** Item 5, the alternative: twice the snapshot, at most one compaction by size every 10 minutes below 1 GiB. @since v2.0 (Phase 19) */
+export const SIZE_TRIGGER_FLOOR_AND_CAP: SizeTrigger = Object.freeze({
   atBytes: COMPACT_AT_BYTES,
   snapshotFactor: COMPACT_SNAPSHOT_FACTOR,
   floorMs: SIZE_COMPACTION_FLOOR_MS,
   floorLiftedAtBytes: COMPACT_FLOOR_LIFTED_AT_BYTES,
 });
+
+/**
+ * The size trigger in force (§6.1; item 5). The board chooses between the
+ * two above; switching is this one line and the documented text.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const SIZE_TRIGGER: SizeTrigger = SIZE_TRIGGER_TWICE_SNAPSHOT;
 
 /** Compaction once this long after the file started while it holds deleted sealed data (D-19-27). @since v2.0 (Phase 19) */
 export const SEALED_DATA_COMPACTION_MS = 60 * 60 * 1000;

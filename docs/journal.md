@@ -163,11 +163,11 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 
 The journal only grows, so MCPack compacts it. One copy of the deployment does it (the compaction duty) when one of these is due (not configurable). It prepares the snapshot first, while every copy goes on writing, and holds the write lock only to add what was written meanwhile and write the snapshot out:
 
-- the journal file has reached 64 MiB and twice the size of the snapshot it starts with, and 10 minutes have passed since it started (the last compaction). A file of 1 GiB or more doesn't wait for the 10 minutes. A file that was never compacted has no snapshot, so only its size and age count;
+- the journal file has reached 64 MiB and twice the size of the snapshot it starts with. A file that was never compacted has no snapshot, so only its size counts;
 - an hour has passed since the file started and it holds deleted sealed data (requests and results of finished holds, kept results of operations; deleting an operation record that kept no result doesn't count);
 - a day has passed since the file started.
 
-Comparing the file with its own snapshot means a large live state can't make compaction run again and again: compaction by size waits until at least as much has been written since the snapshot as the snapshot holds, and comes at least 10 minutes after the last compaction until the file reaches 1 GiB. Leave room for a journal of up to about 1 GiB, and as much again for `journal.kept` while it waits (below).
+Comparing the file with its own snapshot means a large live state can't make compaction run at every check: compaction by size waits until at least as much has been written since the snapshot as the snapshot holds. The file stays under 64 MiB or twice the live state, whichever is larger, plus a few seconds of writes; leave as much room again for `journal.kept` while it waits (below).
 
 Compaction writes a **snapshot**: every key of the live state (plans, holds and their tombstones, quotas and rolling caps, reservations, seal counters, duty records, the sink's position), without what is no longer needed (closed plans no dead letter refers to, hold events every configured subscriber acknowledged, holds closed by a key switch with the records of their runs, operation records past their retention). It starts with a `checkpoint` record that continues both hash chains from the end of the replaced journal, so the chain verifies across it. The snapshot is written to `journal.compact.tmp`, flushed, and renamed over `journal`; the replaced file stays as `journal.kept`. Every other copy notices the new file and reloads it before its next write.
 
