@@ -1,6 +1,6 @@
 # 19-RC: real clients with several copies sharing one deployment (plan 19-17)
 
-**Status:** prepared; board run pending. Results go in section 9.
+**Status:** board run done 2026-12-10 (about 04:03–04:35 UTC, commit 1712461): RC19-1, RC19-3, RC19-4, RC19-5 and RC19-6 PASS; RC19-2 WAIVED (Cursor isn't installed on the board's machine). Results in section 9; findings in `19-17-SUMMARY.md`.
 
 **Who and where.** The board runs every case on its own machine: Claude Desktop and Cursor on Windows, each starting the server inside WSL; Claude Code in WSL. Nothing is deployed anywhere. The server is a local stdio process with no-op tools: nothing is deployed, sent or restarted. Its keys and token are test values, generated on the first start and removed by the reset (section 8).
 
@@ -149,18 +149,18 @@ npx tsx test/harness/rc19-server.ts --reset
 
 | Item | Where | Value |
 |---|---|---|
-| Claude Desktop version | About Claude, in the app menu | |
-| Claude Desktop model | the model picker | |
-| Cursor version | Cursor → About | |
-| Cursor model | the model picker in the chat | |
-| Claude Code version | `claude --version` | |
-| Claude Code model | `/model` | |
-| Windows version | `winver` | |
-| WSL version | `wsl.exe --version` in PowerShell | |
-| Linux distribution | `grep PRETTY_NAME /etc/os-release` | |
-| Node | `node -v` (and the copies' `started` lines in the log) | |
-| Repository commit | `git rev-parse --short HEAD` | |
-| Date | | |
+| Claude Desktop version | About Claude, in the app menu | not recorded (its two copies report themselves as `claude-ai 0.1.0` and `local-agent-mode-mcpack-rc19 1.0.0`) |
+| Claude Desktop model | the model picker | not recorded |
+| Cursor version | Cursor → About | not installed (RC19-2 waived) |
+| Cursor model | the model picker in the chat | not installed |
+| Claude Code version | `claude --version` | 2.1.337 (from the log's `client` line) |
+| Claude Code model | `/model` | not recorded |
+| Windows version | `winver` | not recorded |
+| WSL version | `wsl.exe --version` in PowerShell | not recorded |
+| Linux distribution | `grep PRETTY_NAME /etc/os-release` | not recorded |
+| Node | `node -v` (and the copies' `started` lines in the log) | v22.23.3 (every copy's `started` line and `writer` record) |
+| Repository commit | `git rev-parse --short HEAD` | 1712461 |
+| Date | | 2026-12-10, about 04:03–04:35 UTC |
 
 Use the same model for every case on a client.
 
@@ -485,12 +485,12 @@ A FAIL becomes a fix item before 19-18; a waiver needs the board's recorded reas
 
 | Case | Client and version | Model | Protocol | Copies | Date | Result | Notes |
 |---|---|---|---|---|---|---|---|
-| RC19-1 | | | | | | PENDING | |
-| RC19-2 | | | | | | PENDING | |
-| RC19-3 | | | | | | PENDING | |
-| RC19-4 | | | | | | PENDING | |
-| RC19-5 | | | | | | PENDING | |
-| RC19-6 | | | | | | PENDING | |
+| RC19-1 | Claude Desktop (Windows, server in WSL; app version not recorded): copies `claude-ai 0.1.0` and `local-agent-mode-mcpack-rc19 1.0.0` | not recorded | 2025-11-25 | 2: w1 (`claude-ai`) held the listener; w2 (`local-agent-mode`) served the chat | 2026-12-10 | PASS | Tools present: search, declare and deploys on w2's wire. Staging ran once as called, in w2. Prod was held (`deploy.prod`) through w2 and approved with `mcpack-approve --journal` through w1's socket: a hold made through one copy, approved through the other. Prod ran once, in w1, on approval (`release-manager`, static, not self). The check-back through w2 returned the stored result. Two writer records in one journal. `--check` PASS: journal verify clean (50 records, 21 batches), 10 evidence records in the sink, contiguous and caught up, 6 checkpoints, `role` `agent` on 9 of 9 caller records. No `takeovers` line |
+| RC19-2 | Cursor | n/a | n/a | n/a | 2026-12-10 | WAIVED | Board: Cursor isn't installed on the board's machine. Desktop covers two copies of one configured server (RC19-1, RC19-4, RC19-5); Claude Code covers a second client (RC19-3, RC19-6) |
+| RC19-3 | Claude Desktop (as RC19-1) and Claude Code 2.1.337 | not recorded | Desktop 2025-11-25; Claude Code 2026-07-28 | 3: w1 (`claude-ai`, the listener), w2 (Desktop's chat), w3 (Claude Code) | 2026-12-10 | PASS | **Part 1, in another order.** Desktop declared the plan (deploy_service, 2 calls) and deployed web:1.5, then web:1.7, both run in w2: 2 of 2 used. Claude Code then used the same handle for web:1.6 and was refused over the plan limits (`plan.over_limits`, in w3): the handle was recognised across clients and the budget shared. **Two failed attempts first, recorded:** Claude Code's first paste had no handle (no call); then a web:1.6 call with a placeholder for the handle arrived through Desktop's copy (w2) and was refused as not valid for this caller (`plan.unknown`). The placeholder came from the CTO's instructions. **Part 2:** `restart_service` ran in Desktop (w2), then in Claude Code (w3); Desktop's third call was refused (`Refused.`, `quota.rolling_cap`); it ran exactly 2 times. `--check` PASS: 3 writers, 45 records, 13 evidence records, 9 checkpoints, `role` on 12 of 12 |
+| RC19-4 | Claude Desktop (as RC19-1) | not recorded | 2025-11-25 | 2: w1 (`claude-ai`) held the listener (not the chat's copy); w2 served the chat | 2026-12-10 | PASS | `--kill-listener` SIGKILLed w1; w2 took the listener over after 2.1 s (line 7.5 s) and answered on the socket; listener epoch 2. A new hold through w2 was approved through w2's socket and ran once, in w2, on approval; the check-back returned the stored result. `--status` showed w1 GONE. `--check` PASS: 56 records, 10 evidence records, `role` on 9 of 9 |
+| RC19-5 | Claude Desktop (as RC19-1) | not recorded | 2025-11-25 | 4: w1 and w2 before the restart; w3 (`claude-ai`, the listener) and w4 (the chat) after | 2026-12-10 | PASS | Hold made through w2 and left pending. Desktop fully quit: w1 and w2 stopped cleanly (stdin closed; duties given up, journal closed). Reopened: w3 and w4 started, and w3 took the listener (epoch 2). The hold was still pending and was approved; prod ran once, in w3, on approval. The check-back through w4 (the restored chat) returned the stored result. `--check` PASS: 4 writers, 58 records, 10 evidence records, 5 checkpoints |
+| RC19-6 | Claude Code 2.1.337 | not recorded | 2026-07-28 (per-request envelope) | 1 (two `server/discover` probes on the same copy; no second, short-lived copy) | 2026-12-10 | PASS | Plan, staging, prod held, approved, prod ran once on approval; the check-back returned the stored result; one copy holding all five duties. `--check` PASS: 1 writer, 52 records, 10 evidence records, 7 checkpoints, `role` on 9 of 9 |
 
 ## 10. Teardown
 
