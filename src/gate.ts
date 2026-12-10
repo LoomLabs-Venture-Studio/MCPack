@@ -451,7 +451,11 @@ export interface HoldMetrics {
   readonly deadLetters: number;
   readonly results: number;
   readonly tombstones: number;
-  /** Operation records deleted past their retention (D-18-44). */
+  /**
+   * Operation records the sweep deleted past their retention (D-18-44). Since
+   * 19-15 an operation named by its decision ID is deleted when it completes
+   * or fails, not here, so this counts MCPack-named, released and uncertain ones.
+   */
   readonly operations: number;
   /** Usage-window and rolling-cap records deleted once every bucket left the window. */
   readonly windows: number;

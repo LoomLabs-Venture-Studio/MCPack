@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 15
-status: complete, CTO-reviewed 2026-12-09 (decisions recorded and applied; see "CTO decisions"); every gate passes in one chain on a3f04e9, the later changes checked as "Gates" says; not pushed
+status: complete, CTO-reviewed 2026-12-09 (decisions recorded and applied; see "CTO decisions"); every gate passes in one chain on a3f04e9, the later changes checked as "Gates" says; follow-up 2026-12-10 on `fix/19-compaction-outside-lock` (option B and operation records, every gate passing on 84baeda; see the last section); not pushed
 requirements: [R-14, R-19, R-30, FU-08]
 ---
 # 19-15 Summary: compaction, size caps, and the hash-method and key switches
@@ -190,7 +190,7 @@ R-14, R-19, R-30, FU-08; ADR-001 §4.5 step 2, §4.6 steps 1–4, §4.7 items 9 
 ## Known limits
 
 - A hold whose sealed request is gone keeps its old pseudonym after a principal-key switch. Evidence about it is then refused, so an action on it fails closed. Truncated facts with old-key tags on a carried hold do the same after a content-key switch.
-- Compaction holds the write lock while it writes and fsyncs the snapshot, so every copy's writes wait that long. That is the ADR's design (§4.7 item 9). The pause grows with the live state, not with the journal's size; it wasn't measured here, and 19-16 should measure it.
+- Compaction holds the write lock while it writes and fsyncs the snapshot, so every copy's writes wait that long. That is the ADR's design (§4.7 item 9). The pause grows with the live state, not with the journal's size. **Measured in the follow-up:** about 22 ms plus 5.2 ms per MiB of snapshot on this machine, now that the snapshot is drafted before the lock. Ordinary calls no longer leave live records, so a usual snapshot is tens of KB. The size trigger's lack of a minimum interval is for the board (follow-up, "Item 5").
 
 ## Board-visible additions for 19-18
 
@@ -220,7 +220,8 @@ Estimates from this machine; the runners will differ.
 
 ## Carry items
 
-- **19-16:** compaction's pause under the write lock (Known limits); the carried reads' cost after a content-key switch (one extra read per window per retired key; none without retired keys).
+- **19-16:** the carried reads' cost after a content-key switch (one extra read per window per retired key; none without retired keys). Compaction's pause is measured and reduced in the follow-up. The board machine's p99 still needs its own durable run.
+- **The board (item 5):** the size trigger's form, with the CTO's recommendation (follow-up, "Item 5").
 - **19-18:**
   - docs and CHANGELOG upgrade notes (D-18-43 lifted, rotation procedure, compaction files, `alarm_gap`, the new messages, the soak workflow);
   - the board-visible list above, with decision 3 for the board to confirm.
@@ -270,3 +271,155 @@ Numbering continues after 19-12's 87 (the phase gate renumbers the known collisi
    - `ci.yml` is as it was apart from what the plan needs: the quick soak step in `journal-multi`, the only difference from the base 4dd18d1.
    - Nothing else in `ci.yml` changed.
    - actionlint (Docker, `rhysd/actionlint:latest`) reports nothing for `soak.yml` and `ci.yml`.
+
+## Follow-up: compaction outside the write lock, and `op/` growth (2026-12-10)
+
+Branch `fix/19-compaction-outside-lock`, from local `feat/19-sealed-journal` at e056704; not pushed. **The cause:** a board durable check missed Gp′d N=32 because compaction built and sealed its snapshot under the write lock, and the snapshot restated every ordinary call's operation record of the last 24 hours. Task 1 moves the costly part before the lock (option B). Task 2's investigation led to the CTO's four decisions, built here (items 1 to 4). **The hold went from 616–655 ms to 22 ms** at a 64 MiB journal on this machine. Item 5, the size trigger itself, is for the board (see "Item 5" below).
+
+### Commits
+
+| Commit | What |
+|---|---|
+| `9f85d2a` fix | option B: `draftSnapshot` before the lock, catch-up and seal under it reusing the draft, `JournalWriter.exclusive(body, afterRelease)`, the view brought to the new file right after the release; `docs/journal.md` |
+| `e630990` fix | option B's tests: byte identity with and without a draft, the delta exactly once (and equal to the kept-file rebuild), the yields, several copies (T-M4's option B form) |
+| `67084d5` fix | item 4: compaction drops a switched-out hold's execution records |
+| `3ffec68` fix | items 1 and 2: settled operation records nothing can read again are deleted in their settlement's batch; deleting one without a result isn't deleted sealed data; `holds.operations` doc comment; CHANGELOG line |
+| `84baeda` fix | item 3: compaction drops operation records past their retention; `docs/journal.md` |
+| (this) docs | this section |
+
+### Option B (Task 1)
+
+- **Before the lock:** `draftSnapshot` prepares every state record's body digest and canonical frame parts, in event-loop slices of about 4 ms. It is skipped when no compaction would run (a kept file waiting, nothing since the snapshot).
+- **Under the lock:** catch-up (19-08's) takes in the delta. Then `buildSnapshot` runs over the view as it is, and `sealSnapshot` reuses a drafted part only for a value that is still the same object under the same method. Changed values are prepared under the lock.
+- **The bytes are those of a snapshot built wholly under the lock.** A test compares them with and without a draft, and with a delta. The kept-file check (`checkBeforeJournal`) rebuilds the same snapshot.
+- **After the lock:** the view is brought to the new file synchronously, right after the release (`exclusive`'s `afterRelease`). The old descriptor and an unneeded kept file are dealt with after that. The view update compares values by reference.
+- **Unchanged:** the snapshot's content, the kept file, `alarm_gap`, FU-08 and the format.
+
+### Operation records (Task 2, CTO decisions 1 to 4)
+
+1. **Deleted at settlement** (`reserve.ts`). An operation named by its decision ID is deleted in the batch that settles it as completed or failed, its evidence written in the same batch. That covers every `tools/call` a client sends: the wire never carries `mcpack/operation-id`, and only MCPack sets an operation ID (D-18-44). That covers a result (completed, or failed for a `sideEffects: 'none'` tool's error result), a late result, and a `sideEffects: 'none'` tool's timeout or throw (failed).
+   - **Kept:** uncertain and reserved records (TM-16); released records; MCPack-named operations, for their 24 hours, so a retry gets the recorded result; a hold's execution records (`keepUntil: null`).
+   - **`metrics().holds.operations`** now counts only what the sweep deletes past retention, far fewer than before for the same traffic (CHANGELOG line; `HoldMetrics.operations`' doc comment).
+2. **Result-less deletions aren't sealed data** (`file-store.ts`). An `op/` deletion counts for the hourly trigger only when the record it deletes held a result. The prior value is read before the view changes, both in this copy's own batches and when catching up or recovering. Deleted `hold-request/` and `hold-result/` records count as before.
+3. **Dropped at compaction** (`compaction.ts`). An `op/` record whose numeric `keepUntil` is at or before the snapshot's time is dropped, as the sweep would delete it. Records without a retention stay with their hold. The rule depends only on the snapshot's recorded time, so the kept-file rebuild stays exact.
+4. **Orphaned execution records** (`compaction.ts`). **The agent's claim, verified:** compaction dropped a final hold made under a retired content key (with its request, result, actions, grants and dedupe entry), but not the operation records of its runs. Their `keepUntil` is null, and the sweep deletes them only with the hold's tombstone, which was already gone. So they stayed forever. Compaction now drops each dropped hold's `executions[].opKey`. The test failed on the previous code (`expected { version: 28, value: { …(13) } } to be undefined`), and so did item 3's end-to-end test.
+
+### Measurements (this machine, Node 22.23.3; `PERF_NO_ANY=1`)
+
+Both sets were run back to back on 2026-12-10, before on e630990's code (option B) and after on 84baeda's. **The hold** is the write lock held by one compaction.
+- **Synthetic runs:** the scratch driver's `journalMetrics().exclusive.maxHoldMs`.
+- **Full-length runs:** the harness's exclusive-section stamps.
+
+The harness diff (`PERF_NO_ANY`, the stamps) was applied for these runs only and reverted, never committed.
+
+| | Before items 1 to 3 (option B) | After items 1 to 3 |
+|---|---|---|
+| **Hold at a ~64 MiB journal** (synthetic) | 63.8 MiB journal (14,200 calls), 25.8 MiB snapshot: **149–160 ms** | 63.9 MiB journal (13,100 calls), 46 KB snapshot: **21.6–22.2 ms** |
+| **Hold at the 22,000-call journal** (synthetic) | 98.9 MiB journal, 39.9 MiB snapshot: **221–237 ms** | 107.4 MiB journal, 46 KB snapshot: **21.7–22.8 ms** |
+| **Gp′d N=32, one full-length run** (20,000 measured, 2,000 warm) | p50 30.9, p99 45.4, **max 221.3 ms**; one compaction, hold 178.5 ms; 22,000 live `op/` records at the end | p50 30.4, p99 42.9, **max 65.3 ms**; one compaction, hold 24.6 ms; 11 live keys, no `op/` |
+
+- **The target**, a hold of tens of ms, is met: about 22 ms whatever the journal's size, mostly the snapshot's write, fsyncs and rename.
+- **Before option B** (Task 1's figures): 616–655 ms at the 63.8 MiB journal, about 1,000 ms at 22,000 calls, and Gp′d max 756.9 ms.
+- **A second before run** gave p50 30.4, p99 46.3, max 201.0 ms. That earlier run didn't record the hold.
+- **The synthetic after journal grows faster per call**, since each call also writes the settlement's deletion. That is why fewer calls make 64 MiB.
+- **One machine, not judged.** The board's p99 needs its own run on the board machine.
+
+### Item 5: how much items 1 to 3 shrink the risk
+
+- **The trigger:** the size trigger compares the whole file, snapshot included, with 64 MiB. The duty ticks every 5 s and has no minimum interval.
+- **When it re-triggers:** compaction runs on every tick once the live state S plus 5 s of writes reaches 64 MiB.
+- **Write rate:** an ordinary gated call writes about 6.4 KB. That is Gp′d's two `op/` records (reserve, delete), the plan, usage and rolling updates, and two evidence records.
+- **Hold:** the measurements fit about 22 ms plus 5.2 ms per MiB of snapshot. The draft adds about 6 ms of CPU per MiB, off the lock and in slices.
+
+**Before items 1 to 3**, every ordinary call stayed live for 24 hours as about 1 KB. At about 0.7 calls a second sustained over a day, the `op/` records alone passed 64 MiB. From then on compaction ran every 5 s, each time holding the lock for over 350 ms. Call volume alone caused it.
+
+**After items 1 to 3**, ordinary calls leave nothing live. What still re-triggers every tick:
+
+| Call rate | Writes per 5 s tick | Live state that re-triggers every tick | Hold each time |
+|---|---|---|---|
+| 100 calls/s | 3.2 MB | ≥ about 61 MiB | ~340 ms |
+| 1,000 calls/s (this machine's Gp′d N=32 rate) | 32 MB | ≥ about 34 MiB | ~200 ms |
+| ≥ about 2,100 calls/s (several copies together) | ≥ 67 MB | any (the file fills in one tick) | ~22 ms at a small state, the size trigger working as meant |
+
+**What makes 34 MiB of live state now.** Measured live sizes, key and value as JSON: a pending hold about 4.2 KB (its sealed request grows with the arguments, up to the 16 KiB record cap); a completed hold about 5.9 KB for its 24-hour result retention; an uncertain call about 1.0 KB for 7 days; a plan 0.85–1.2 KB for 1 hour by default (7 days at most); a usage or rolling window key 0.2–0.5 KB until its buckets leave the window. So 34 MiB needs about one of:
+- 6,000 to 8,500 live holds;
+- 35,000 uncertain calls within 7 days (a failing upstream);
+- 30,000 to 40,000 open plans (about 10 declarations a second with the 1-hour default);
+- 70,000 to 180,000 live window keys (for example per-recipient daily caps over 100,000 recipients a day).
+
+The last is the likeliest at scale, so item 5 stays worth doing.
+
+**On the CTO's example rule** ("over 64 MiB and over twice the last snapshot, at most one compaction every 10 minutes"):
+- **"Twice the snapshot" bounds the lock's share of time, not the frequency.** Compactions come at least S/W apart (W the write rate), so the share is about 5.2 ms per MiB times W, about 3% at 1,000 calls/s whatever S is.
+- **The 10-minute floor bounds the frequency but lets the file grow** by W × 10 min: about 3.8 GB at 1,000 calls/s. That size weighs on the free-space check, on the kept file and on a reloading copy (19-15's 2.1 GiB reopen took 16 s). A ceiling past which the floor no longer applies (for example 1 GiB) would bound both.
+
+### Tests (follow-up)
+
+- **`test/compaction.test.ts` (36 now):**
+  - option B (4, `e630990`);
+  - the operation-record block (6):
+    - item 2's rule, and recovery reading it the same;
+    - item 3's drop rule: expired, at the boundary, within retention, no retention, not a record;
+    - item 3 end to end through the daily trigger with no sweep running, and a restart;
+    - a dead letter the operator settles after its caller's ordinary calls left no records and compaction ran;
+    - an idempotent replay with a `_meta` operation ID that gets the recorded outcome within retention, across a compaction, with the sweep counting one operation past retention (`holds.operations`);
+    - item 4's orphan test.
+  - **Failing first:** item 4's test and item 3's end-to-end test fail on the code before their commits (checked with that file restored for one run, then put back byte for byte).
+- **`test/reservation.test.ts`, new (1):** every settlement deletion rule. Completed; failed by an error result, a timeout and a throw; a late result completing an uncertain record. The deletions' evidence is written. The record exists in flight; uncertain, released and MCPack-named records stay.
+- **Changed on purpose** (they read records that settlement now deletes):
+  - `reservation.test.ts`: R1-B-4 ×3 (no record without an operation ID; the sweep counts 0 where it counted 2; one error, not 2, from a store that throws), R1-C-10 (the record is read in flight);
+  - `declare-intent.test.ts` R1-B-7 (read in flight);
+  - `latency-gated.test.ts` LC-1 (no `op/` keys after 5 calls);
+  - `compaction.test.ts`'s `sinkAcked` commits once first, so a settlement's non-durable batch is on disk before the sink position is computed.
+- **`test/multi-copy/compaction.multi.ts`:** T-M4's option B form (`e630990`).
+
+### Gates (follow-up)
+
+**Exit 0** on the tree at `84baeda`, Node v22.23.3, one chain with every step joined by `&&`, each step's output kept:
+- typecheck, typecheck:test, build;
+- `cmp README.md docs/docs.md`: equal;
+- `check:invisible`: 561 files clean;
+- **`test:coverage`:** 95 files, 4,073 tests, **99.49% statements (14,619 / 14,693)**;
+- **`test:multi`, all of it, nothing excluded:** 13 files, 45 passed, 1 skipped (the ext4 volume, absent locally). FL-3 passed in both forms:
+  - one copy: ratio 1.87, loaded p99 15.49 ms;
+  - two copies: ratio 1.37, loaded p99 15.69 ms.
+
+**Before the chain:**
+- **Unit, 20 runs:** `compaction.test.ts` with `switch.test.ts` (53 tests), then `reservation.test.ts -t 19-15` (2): **20 of 20 passed**, 53 and 2 each time.
+- **Multi-copy, 20 runs:** `test/multi-copy/compaction.multi.ts`, T-M4 and its option B form: **20 of 20 passed**, 2 each time.
+
+**Each commit's state** was typechecked and its affected files run:
+- `67084d5`: `compaction.test.ts`, 31;
+- `3ffec68`: compaction, reservation, declare-intent and latency-gated, 161;
+- `84baeda`: `compaction.test.ts`, 36.
+
+**Task 1's gates** (on `e630990`): 20 unit runs, 47 passed each; 20 multi runs, 2 each; coverage 99.49%; `test:multi` 45 passed, 1 skipped; `check:invisible` clean.
+
+**Privacy:**
+- the private-terms grep over tracked files and over every commit message on the branch: no hits;
+- the absolute-path grep over the branch's diff and its messages: no hits;
+- a code-point scan of the diff and the messages: clean;
+- every commit's author: `zyatm`.
+
+The harness diff and the scratch scripts were never committed; the three harness files were checked out again before the gates.
+
+### Board-visible additions for 19-18 (follow-up)
+
+No new config key, message, file or metric, and no change to the signed format, the `mcpack` command surface or exit codes.
+- **Behaviour:**
+  - compaction prepares the snapshot before the write lock (docs);
+  - an ordinary call's operation record is deleted when it settles;
+  - `metrics().holds.operations` counts only sweep deletions (CHANGELOG);
+  - a result-less operation deletion doesn't arm the hourly trigger (docs);
+  - compaction drops expired operation records and a switched-out hold's execution records (docs).
+- **Notes for the board list** (CTO authority, each one a note):
+  1. **Deletion at settlement refines R1-B-4's 24-hour retention**, a CTO review decision, not the board's, for records that can never be read. ADR-001 §4.6 already prunes committed and reconciled `op:` records.
+  2. **Result-less deletions aren't sealed data:** a bug fix.
+  3. **Dropping expired `op/` records at compaction is an addition to D-19-27's drop list.** A CTO-proposed decision, flagged for the board.
+  4. **Orphaned execution records:** a bug fix.
+- **For the board (item 5, CTO recommendation to come):** the size trigger compares the whole file with 64 MiB and has no minimum interval. See "Item 5" above for the risk that remains and for notes on the example rule.
+
+### ADR change-log items (follow-up)
+
+- **96. ADR-001 §4.6, as built:** compaction drafts before the write lock and seals under it (option B).
+- **97. ADR-001 §4.6 / R1-B-4:** an operation named by its decision ID is deleted at settlement; expired `op/` records and a dropped hold's execution records are dropped at compaction; a result-less `op/` deletion isn't deleted sealed data (ADR-003 §5.3).

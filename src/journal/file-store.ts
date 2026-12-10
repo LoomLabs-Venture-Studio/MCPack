@@ -131,12 +131,13 @@ import {
   readWritersRecord,
   RETIRED_KEY,
   SEALED_PREFIXES,
+  draftSnapshot,
   sealSnapshot,
   SNAPSHOT_TEMP_FILE,
   WRITERS_KEY,
   WritersTally,
 } from './compaction.js';
-import type { CompactionStatus, CompactOptions, CompactOutcome, RetiredRecord, SnapshotOnDisk } from './compaction.js';
+import type { CompactionStatus, CompactOptions, CompactOutcome, RetiredRecord, SnapshotDraft, SnapshotOnDisk } from './compaction.js';
 import { createFileDurably, linkDurably, renameDurably } from './dir.js';
 import { JournalFailedError } from './fileops.js';
 import type { FileOps, JournalFailure } from './fileops.js';
@@ -648,6 +649,18 @@ function seqOf(record: JournalRecord): number {
 
 const randomId = (): string => randomBytes(16).toString('base64url');
 
+/**
+ * Whether deleting `key`, whose value was `prior`, leaves deleted sealed data
+ * in the journal's bytes (the hourly compaction trigger, D-19-27): a sealed
+ * request or result, or an operation record that kept a sealed result. An
+ * operation record without one, the usual case, doesn't (19-15).
+ */
+function deletesSealedData(key: string, prior: unknown): boolean {
+  if (!SEALED_PREFIXES.some((p) => key.startsWith(p))) return false;
+  if (!key.startsWith('op/')) return true;
+  return isObject(prior) && prior['result'] != null;
+}
+
 const utf8 = new TextDecoder('utf-8');
 
 const RECORD_KINDS: ReadonlySet<unknown> = new Set(['state', 'evidence', 'event', 'writer']);
@@ -903,11 +916,11 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   // ─── Applying records (recovery and durable batches) ──────────────────────
 
   /** What a record means for the current file's compaction status and the writers (19-15). */
-  const noteRecord = (record: JournalRecord, seq: number, time: number): void => {
+  const noteRecord = (record: JournalRecord, seq: number, time: number, prior: unknown): void => {
     if (seq > snapshotThrough) recordsSinceSnapshot += 1;
     if (collecting !== null && (collecting.through === null || seq <= collecting.through)) collecting.records.push(record);
     if (record.kind === 'state') {
-      if (record.value === null && SEALED_PREFIXES.some((p) => record.key.startsWith(p))) sealedDeletedAt ??= time;
+      if (record.value === null && deletesSealedData(record.key, prior)) sealedDeletedAt ??= time;
       if (record.key === WRITERS_KEY) {
         const restated = readWritersRecord(record.value);
         if (restated !== undefined) writers.restated(restated);
@@ -929,6 +942,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   const applyRecorded = (record: JournalRecord, batchOffset: number, index: number, time: number): void => {
     const seq = seqOf(record);
+    const prior = record.kind === 'state' ? view.get(record.key)?.value : undefined;
     if (record.kind === 'state') {
       if (record.value === null) view.delete(record.key);
       else view.set(record.key, { version: seq, alias: undefined, value: record.value });
@@ -938,7 +952,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       const event = record.event as unknown as Record<string, unknown>;
       outbox.set(`${OUTBOX_PREFIX}${String(event['eventId'])}`, { version: seq, value: { ...event, seq: 0 } });
     }
-    noteRecord(record, seq, time);
+    noteRecord(record, seq, time, prior);
     headSeq = seq;
   };
 
@@ -974,6 +988,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       const record = records[i]!;
       const slot = batch.slots[i]!;
       const seq = seqOf(record);
+      const prior = slot.kind === 'state' ? view.get(slot.key)?.value : undefined;
       if (slot.kind === 'state') {
         if (slot.write.value === null) view.delete(slot.key);
         else view.set(slot.key, { version: seq, alias: slot.write.token, value: slot.write.value });
@@ -984,7 +999,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       } else {
         outbox.set(slot.key, { version: seq, value: slot.value });
       }
-      noteRecord(record, seq, at.time);
+      noteRecord(record, seq, at.time, prior);
     }
     // A clock reset this copy wrote (19-14): from this batch on the gate's time is the system clock again. The
     // writer calls done before it stamps its next batch, so no later batch of this copy carries the old mark.
@@ -1751,7 +1766,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   };
 
   /** Compaction's work under the write lock, after catch-up (`compaction.ts`; ADR-001 §4.6 steps 1–3). */
-  const compactLocked = async (opts: CompactOptions): Promise<CompactOutcome> => {
+  /** Under the lock: a refusal, or the outcome with the bookkeeping that runs after the lock (`finish`, then `after`). */
+  type Locked = CompactOutcome | { readonly outcome: CompactOutcome; readonly finish: () => void; readonly after: () => Promise<void> };
+
+  const compactLocked = async (opts: CompactOptions, draft: SnapshotDraft): Promise<Locked> => {
     // The duty's fence: a copy that lost the duty compacts nothing.
     for (const [key, version] of Object.entries(opts.fence)) {
       const entry = view.get(key);
@@ -1788,7 +1806,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       { state: stateNow, events, writers: writers.record() },
       { head, setting: activeSetting, at, policyHash: options.policyHash, decisionId: `cp_${randomId()}`, eventsFloor: opts.eventsFloor, kept },
     );
-    const sealed = sealSnapshot(snapshot.records, head, activeSetting, at, writerNumber!);
+    // The draft's records whose value didn't change since are reused; the delta's are prepared here (option B).
+    const sealed = sealSnapshot(snapshot.records, head, activeSetting, at, writerNumber!, draft);
 
     // §4.6 step 2: the snapshot, fsynced; the journal kept under a second name; the snapshot renamed over it.
     const tmp = join(options.dir, SNAPSHOT_TEMP_FILE);
@@ -1817,55 +1836,83 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     cursor!.identity = { dev: id.dev, ino: id.ino };
     cursor!.offset = offset;
     cursor!.chain = sealed.chain;
-    await fileOps.close(oldFd).catch(() => undefined);
 
-    // The view: a value the snapshot restates unchanged keeps its version (CP-1); what it dropped is gone.
-    const restated = new Map<string, { readonly seq: number; readonly value: unknown }>();
-    const restatedEvents: { readonly seq: number; readonly event: Record<string, unknown> }[] = [];
-    for (const batch of sealed.batches) {
-      for (const record of batch.records) {
-        if (record.kind === 'state') restated.set(record.key, { seq: record.seq, value: record.value });
-        else if (record.kind === 'event') restatedEvents.push({ seq: record.seq, event: record.event as unknown as Record<string, unknown> });
+    // Option B: the view is brought to the new file after the lock is released, synchronously and before anything
+    // else of this copy runs (JournalWriter.exclusive's afterRelease), and the rest after that.
+    const finish = (): void => {
+      // The view: a value the snapshot restates unchanged keeps its version (CP-1); what it dropped is gone.
+      const restated = new Map<string, { readonly seq: number; readonly value: unknown }>();
+      const restatedEvents: { readonly seq: number; readonly event: Record<string, unknown> }[] = [];
+      for (const batch of sealed.batches) {
+        for (const record of batch.records) {
+          if (record.kind === 'state') restated.set(record.key, { seq: record.seq, value: record.value });
+          else if (record.kind === 'event') restatedEvents.push({ seq: record.seq, event: record.event as unknown as Record<string, unknown> });
+        }
       }
-    }
-    const dropped = new Set<string>();
-    for (const key of [...view.keys()]) {
-      if (!restated.has(key)) {
-        view.delete(key);
-        dropped.add(key);
+      const dropped = new Set<string>();
+      for (const key of [...view.keys()]) {
+        if (!restated.has(key)) {
+          view.delete(key);
+          dropped.add(key);
+        }
       }
-    }
-    for (const [key, { seq, value }] of restated) {
-      const old = view.get(key);
-      if (old === undefined || canonicalJson(old.value) !== canonicalJson(value)) view.set(key, { version: seq, alias: undefined, value });
-    }
-    evidence.clear();
-    outbox.clear();
-    for (const { seq, event } of restatedEvents) outbox.set(`${OUTBOX_PREFIX}${String(event['eventId'])}`, { version: seq, value: { ...event, seq: 0 } });
-    batches.splice(0, batches.length, ...locations);
-    headSeq = sealed.chain.headSeq;
-    fileStartedAt = at;
-    fileFirstSeq = head.seq + 1;
-    sealedDeletedAt = null;
-    snapshotThrough = snapshot.compaction.throughSeq;
-    recordsSinceSnapshot = 0;
-    closeKeptReader();
-    // Queued batches that read what the snapshot dropped fail and retry, as after another copy's write.
-    if (dropped.size > 0) revalidate(dropped);
-    // §4.6 step 4: nothing to wait for, so the kept file goes at once.
-    if (!needsKept) await removeDurably(keptPath);
-    compactions.count += 1;
-    compactions.lastAt = at;
-    return { done: true, restatementSeq: head.seq + 1, keptFile: needsKept, bytes: offset };
+      for (const [key, { seq, value }] of restated) {
+        const old = view.get(key);
+        // A value restated unchanged is the view's own object (buildSnapshot takes it from the view): it keeps its version.
+        if (old === undefined || old.value !== value) view.set(key, { version: seq, alias: undefined, value });
+      }
+      evidence.clear();
+      outbox.clear();
+      for (const { seq, event } of restatedEvents) outbox.set(`${OUTBOX_PREFIX}${String(event['eventId'])}`, { version: seq, value: { ...event, seq: 0 } });
+      batches.splice(0, batches.length, ...locations);
+      headSeq = sealed.chain.headSeq;
+      fileStartedAt = at;
+      fileFirstSeq = head.seq + 1;
+      sealedDeletedAt = null;
+      snapshotThrough = snapshot.compaction.throughSeq;
+      recordsSinceSnapshot = 0;
+      closeKeptReader();
+      // Queued batches that read what the snapshot dropped fail and retry, as after another copy's write.
+      if (dropped.size > 0) revalidate(dropped);
+      compactions.count += 1;
+      compactions.lastAt = at;
+    };
+    const after = async (): Promise<void> => {
+      await fileOps.close(oldFd).catch(() => undefined);
+      // §4.6 step 4: nothing to wait for, so the kept file goes at once.
+      if (!needsKept) await removeDurably(keptPath);
+    };
+    return { outcome: { done: true, restatementSeq: head.seq + 1, keptFile: needsKept, bytes: offset }, finish, after };
   };
 
+  /**
+   * Compaction (19-15), option B: the costly part, preparing every state
+   * record's body digest and frame parts, runs before the write lock, in
+   * slices that yield to the event loop. Under the lock the copy catches up
+   * (19-08's catch-up: the delta other copies wrote meanwhile), builds the
+   * snapshot from the view as it then is, and seals it reusing the draft for
+   * every value that didn't change; what changed is prepared there. The
+   * result is byte for byte what a snapshot built wholly under the lock is.
+   */
   const compact = async (opts: CompactOptions): Promise<CompactOutcome> => {
     ensureOpen();
-    let outcome: CompactOutcome = { done: false, reason: 'unavailable' };
-    await writer!.exclusive(async () => {
-      outcome = await compactLocked(opts);
-    });
-    return outcome;
+    if (writer!.failure !== null) return { done: false, reason: 'unavailable' };
+    await catchUp();
+    // Cheap checks first, so a compaction that won't run drafts nothing; all are checked again under the lock.
+    if (readCompactionRecord(view.get(COMPACTION_KEY)?.value)?.kept != null) return { done: false, reason: 'kept_waiting' };
+    if (recordsSinceSnapshot === 0) return { done: false, reason: 'nothing' };
+    const draft = await draftSnapshot([...view].map(([key, entry]) => [key, entry.value] as const), activeSetting.alg, { timer });
+    await opts.afterDraft?.();
+    const locked = await writer!.exclusive(
+      () => compactLocked(opts, draft),
+      (result) => {
+        if ('finish' in result) result.finish();
+      },
+    );
+    if (locked === undefined) return { done: false, reason: 'unavailable' };
+    if (!('finish' in locked)) return locked;
+    await locked.after();
+    return locked.outcome;
   };
 
   // ─── The startup switch (19-15) ───────────────────────────────────────────

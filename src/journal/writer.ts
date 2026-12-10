@@ -364,12 +364,14 @@ export class JournalWriter {
    * `body`, and releases the lock, unless the copy entered the failed state.
    * Batches queued meanwhile wait and are flushed after. Resolves `undefined`
    * without running `body` when the lock can't be had (the writer stopped)
-   * or the copy is in the failed state.
+   * or the copy is in the failed state. `afterRelease` (19-15 option B) runs
+   * synchronously right after the lock is released, when `body` completed.
    */
-  async exclusive<T>(body: () => Promise<T>): Promise<T | undefined> {
+  async exclusive<T>(body: () => Promise<T>, afterRelease?: (result: T) => void): Promise<T | undefined> {
     while (this.#flushing !== null) await this.#flushing.catch(() => undefined);
     if (this.#failure !== null || this.#halted) return undefined;
     let result: T | undefined;
+    let completed = false;
     const run = async (): Promise<void> => {
       const waitStart = this.#timer();
       let acquired: boolean;
@@ -399,6 +401,7 @@ export class JournalWriter {
         }
         this.#writing = true;
         result = await body();
+        completed = true;
       } finally {
         this.#writing = false;
         if (this.#failure === null && held) {
@@ -408,6 +411,9 @@ export class JournalWriter {
           // Measured and stamped apart from flushes (MC-5's diagnosis: compaction's hold, unseen until now).
           this.#o.observer?.exclusive?.(acquiredAt - waitStart, this.#releasedAt - acquiredAt);
           this.#o.observer?.stamped?.(waitStart, acquiredAt, this.#releasedAt, 'exclusive');
+          // 19-15 option B: the body's own bookkeeping, outside the lock and before anything else of this copy
+          // runs (synchronously, in this turn): other copies may write meanwhile, this one can't read yet.
+          if (completed) afterRelease?.(result as T);
         }
       }
     };

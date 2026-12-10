@@ -71,7 +71,8 @@ describe('LC-1: the gated workload', () => {
         counts[kind] = (counts[kind] ?? 0) + 1;
       }
       expect(counts.plan).toBe(1);
-      expect(counts.op).toBe(5);
+      // 19-15: a settled call named by its decision ID leaves no operation record (deleted in its settlement's batch).
+      expect(counts.op).toBeUndefined();
       expect(counts.usage).toBe(1);
       expect(counts.rolling).toBe(1);
       // Past the plan's max_calls the call is refused, so the plan really gates.
