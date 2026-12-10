@@ -80,6 +80,7 @@
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type { Digest, HashAlg } from '../crypto/digest.js';
+import { RESERVE_FREE_BYTES } from '../evidence/buffer.js';
 import { readLatestCheckpoint } from '../evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../evidence/sink.js';
 import { buildGateEvidence, evidenceKey } from '../state/records.js';
@@ -142,6 +143,9 @@ export const COMPACTION_TICK_MS = 5_000;
 
 /** Free space compaction wants beyond its estimate of the snapshot, so D9's reserve is never what it uses. @since v2.0 (Phase 19) */
 export const COMPACTION_FREE_MARGIN_BYTES = 128 * 1024 * 1024;
+
+/** While low free space keeps skipping compaction, its warning repeats at most this often (gate time). @since v2.0 (Phase 19) */
+export const LOW_DISK_WARNING_MS = 60 * 60 * 1000;
 
 /** State keys whose deletion leaves sealed data in the journal's bytes (ADR-003 §5.3): requests, results, kept results. */
 export const SEALED_PREFIXES: readonly string[] = Object.freeze(['hold-request/', 'hold-result/', 'op/']);
@@ -941,6 +945,25 @@ export function keptPastDeadlineLine(acked: number, needed: number): string {
   );
 }
 
+/**
+ * The operator line when a compaction is due but the journal's filesystem
+ * hasn't the room it needs, so the duty skips it **[DOCUMENTED]**. Logged
+ * once when that starts, then at most once every {@link LOW_DISK_WARNING_MS}
+ * while it lasts; a compaction that finds room again ends it (review,
+ * 2026-12-10: the skip was silent while the journal kept growing).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function compactionLowDiskLine(freeBytes: number, journalBytes: number): string {
+  const mib = (n: number): string => `${(n / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MiB`;
+  return (
+    `MCPack: warning: compaction is due but skipped: the journal's filesystem has ${mib(freeBytes)} free, and compaction needs ` +
+    `the journal's size (${mib(journalBytes)}) plus ${mib(COMPACTION_FREE_MARGIN_BYTES)}. The journal keeps growing until there is room; ` +
+    `with under ${mib(RESERVE_FREE_BYTES)} free, gated calls are refused. Free some space or move the journal to a larger disk. ` +
+    `This warning repeats at most once an hour while it lasts.`
+  );
+}
+
 /** The `mcpack/sink` position's evidenceSeq (19-09), 0 for none. */
 function sinkEvidenceSeq(value: unknown): number {
   return isObject(value) && isCount(value['evidenceSeq']) ? value['evidenceSeq'] : 0;
@@ -961,6 +984,8 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
   let timer: ReturnType<typeof setInterval> | undefined;
   let running: Promise<void> | null = null;
   let warned = false;
+  /** When the low-disk warning was last logged (gate time), or null when compaction last found room. */
+  let lowDiskWarnedAt: number | null = null;
 
   /** The checkpoint store's latest seq (null: none), or undefined when it doesn't answer in time. */
   const latestSeq = async (): Promise<number | null | undefined> => {
@@ -1024,8 +1049,18 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     warned = false;
     const status = store.compactionStatus();
     if (compactionDue(status, options.gateNow(), options.sizeTrigger) === null) return;
-    // Room for the snapshot (at most the journal's size) beyond D9's reserve.
-    if ((await store.freeBytes()) < status.bytes + COMPACTION_FREE_MARGIN_BYTES) return;
+    // Room for the snapshot (at most the journal's size) beyond D9's reserve. Without it the compaction is skipped,
+    // which the operator hears about: once when it starts, then at most hourly while it lasts.
+    const free = await store.freeBytes();
+    if (free < status.bytes + COMPACTION_FREE_MARGIN_BYTES) {
+      const now = options.gateNow();
+      if (lowDiskWarnedAt === null || now - lowDiskWarnedAt >= LOW_DISK_WARNING_MS) {
+        log(compactionLowDiskLine(free, status.bytes));
+        lowDiskWarnedAt = now;
+      }
+      return;
+    }
+    lowDiskWarnedAt = null;
     const retention = await outboxFloor(store, options.subscribers());
     const latest = await latestSeq();
     await store.compact({

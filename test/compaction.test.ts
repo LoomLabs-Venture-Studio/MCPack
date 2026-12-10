@@ -30,12 +30,14 @@ import {
   checkBeforeJournal,
   COMPACT_AT_BYTES,
   compactionDue,
+  compactionLowDiskLine,
   COMPACTION_INTERVAL_MS,
   COMPACTION_KEY,
   createCompactionDuty,
   draftSnapshot,
   KEPT_FILE,
   keptFileDeadline,
+  LOW_DISK_WARNING_MS,
   keptFileRefusal,
   keptPastDeadlineLine,
   prepareState,
@@ -1341,6 +1343,65 @@ describe('item 5: the size trigger compares the journal with its snapshot', () =
     // Another size trigger (tests only) is used as given.
     expect(compactionDue(s(10, 5), at, { atBytes: 10, snapshotFactor: 2 })).toBe('size');
     expect(compactionDue(s(10, 6), at, { atBytes: 10, snapshotFactor: 2 })).toBeNull();
+  });
+
+  it('a compaction skipped for lack of free space is logged once when it starts, then at most once an hour of gate time while it lasts; a compaction that finds room ends it, and the next shortage is logged at once', async () => {
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    const ev = buildClockEvidence({ clock: { event: 'raised', wall: h.clock.t, highWater: h.clock.t + 6_000, stepMs: 6_000 }, policyHash: POLICY });
+    expect(await store.commit({ put: { [evidenceKey(ev)]: ev, 'test/a': 1 } })).toEqual({ ok: true });
+    await sinkAcked(store);
+    let free = 0;
+    const tight: CompactingStore = {
+      catchUp: () => store.catchUp(), get: (k, o) => store.get(k, o), commit: (b) => store.commit(b),
+      compactionStatus: () => store.compactionStatus(), compact: (o) => store.compact(o), deleteKeptFile: () => store.deleteKeptFile(),
+      freeBytes: async () => free,
+    };
+    const duty = createCompactionDuty({
+      store: tight, deployment: DEPLOYMENT, subscribers: () => [], gateNow: () => store.clock.now(), policyHash: POLICY, timers: false,
+      log: (line) => h.logs.push(line),
+    });
+    duty.start(handle());
+    const lines = () => h.logs.filter((l) => l.startsWith('MCPack: warning: compaction is due but skipped'));
+    // The daily trigger is due, and there is no room: skipped, and said once.
+    dayLater(h);
+    await duty.tick();
+    expect(store.journalMetrics().compactions).toBe(0);
+    expect(lines()).toEqual([compactionLowDiskLine(0, store.compactionStatus().bytes)]);
+    // While it lasts: not again within the hour, then once more.
+    h.clock.t += 5_000;
+    await duty.tick();
+    h.clock.t += LOW_DISK_WARNING_MS - 5_001;
+    await duty.tick();
+    expect(lines()).toHaveLength(1);
+    h.clock.t += 1;
+    await duty.tick();
+    expect(lines()).toHaveLength(2);
+    // Room again: the compaction runs.
+    free = Number.MAX_SAFE_INTEGER;
+    await duty.tick();
+    expect(store.journalMetrics().compactions).toBe(1);
+    expect(lines()).toHaveLength(2);
+    // The next shortage is a new one: said at once, not an hour after the last line.
+    free = 0;
+    expect(await store.commit({ put: { 'test/b': 2 } })).toEqual({ ok: true });
+    await sinkAcked(store);
+    dayLater(h);
+    await duty.tick();
+    expect(lines()).toHaveLength(3);
+    expect(store.journalMetrics().compactions).toBe(1);
+    await store.close();
+  });
+
+  it('the low-disk line [DOCUMENTED]: free space, the journal\'s size, the 128 MiB compaction needs beyond it, the 64 MiB under which calls are refused, what to do, and how often it repeats', () => {
+    expect(compactionLowDiskLine(5 * MiB, 200 * MiB)).toBe(
+      "MCPack: warning: compaction is due but skipped: the journal's filesystem has 5 MiB free, and compaction needs the journal's size " +
+        "(200 MiB) plus 128 MiB. The journal keeps growing until there is room; with under 64 MiB free, gated calls are refused. " +
+        'Free some space or move the journal to a larger disk. This warning repeats at most once an hour while it lasts.',
+    );
+    expect(compactionLowDiskLine(12.34 * MiB, 101.5 * MiB)).toContain('has 12.3 MiB free');
+    expect(compactionLowDiskLine(12.34 * MiB, 101.5 * MiB)).toContain('size (101.5 MiB)');
   });
 
   it('the store reports its file\'s snapshot size: 0 before any compaction, the snapshot\'s bytes after, in the compacting copy, in another copy that reloads, and after a restart', async () => {
