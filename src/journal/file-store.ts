@@ -649,6 +649,18 @@ function seqOf(record: JournalRecord): number {
 
 const randomId = (): string => randomBytes(16).toString('base64url');
 
+/**
+ * Whether deleting `key`, whose value was `prior`, leaves deleted sealed data
+ * in the journal's bytes (the hourly compaction trigger, D-19-27): a sealed
+ * request or result, or an operation record that kept a sealed result. An
+ * operation record without one, the usual case, doesn't (19-15).
+ */
+function deletesSealedData(key: string, prior: unknown): boolean {
+  if (!SEALED_PREFIXES.some((p) => key.startsWith(p))) return false;
+  if (!key.startsWith('op/')) return true;
+  return isObject(prior) && prior['result'] != null;
+}
+
 const utf8 = new TextDecoder('utf-8');
 
 const RECORD_KINDS: ReadonlySet<unknown> = new Set(['state', 'evidence', 'event', 'writer']);
@@ -904,11 +916,11 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   // ─── Applying records (recovery and durable batches) ──────────────────────
 
   /** What a record means for the current file's compaction status and the writers (19-15). */
-  const noteRecord = (record: JournalRecord, seq: number, time: number): void => {
+  const noteRecord = (record: JournalRecord, seq: number, time: number, prior: unknown): void => {
     if (seq > snapshotThrough) recordsSinceSnapshot += 1;
     if (collecting !== null && (collecting.through === null || seq <= collecting.through)) collecting.records.push(record);
     if (record.kind === 'state') {
-      if (record.value === null && SEALED_PREFIXES.some((p) => record.key.startsWith(p))) sealedDeletedAt ??= time;
+      if (record.value === null && deletesSealedData(record.key, prior)) sealedDeletedAt ??= time;
       if (record.key === WRITERS_KEY) {
         const restated = readWritersRecord(record.value);
         if (restated !== undefined) writers.restated(restated);
@@ -930,6 +942,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   const applyRecorded = (record: JournalRecord, batchOffset: number, index: number, time: number): void => {
     const seq = seqOf(record);
+    const prior = record.kind === 'state' ? view.get(record.key)?.value : undefined;
     if (record.kind === 'state') {
       if (record.value === null) view.delete(record.key);
       else view.set(record.key, { version: seq, alias: undefined, value: record.value });
@@ -939,7 +952,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       const event = record.event as unknown as Record<string, unknown>;
       outbox.set(`${OUTBOX_PREFIX}${String(event['eventId'])}`, { version: seq, value: { ...event, seq: 0 } });
     }
-    noteRecord(record, seq, time);
+    noteRecord(record, seq, time, prior);
     headSeq = seq;
   };
 
@@ -975,6 +988,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       const record = records[i]!;
       const slot = batch.slots[i]!;
       const seq = seqOf(record);
+      const prior = slot.kind === 'state' ? view.get(slot.key)?.value : undefined;
       if (slot.kind === 'state') {
         if (slot.write.value === null) view.delete(slot.key);
         else view.set(slot.key, { version: seq, alias: slot.write.token, value: slot.write.value });
@@ -985,7 +999,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       } else {
         outbox.set(slot.key, { version: seq, value: slot.value });
       }
-      noteRecord(record, seq, at.time);
+      noteRecord(record, seq, at.time, prior);
     }
     // A clock reset this copy wrote (19-14): from this batch on the gate's time is the system clock again. The
     // writer calls done before it stamps its next batch, so no later batch of this copy carries the old mark.

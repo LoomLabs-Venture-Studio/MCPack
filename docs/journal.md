@@ -164,7 +164,7 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 The journal only grows, so MCPack compacts it. One copy of the deployment does it (the compaction duty) when one of these is due (not configurable). It prepares the snapshot first, while every copy goes on writing, and holds the write lock only to add what was written meanwhile and write the snapshot out:
 
 - the journal file passes 64 MiB;
-- an hour has passed since the file started and it holds deleted sealed data (requests and results of finished holds, kept results of operations);
+- an hour has passed since the file started and it holds deleted sealed data (requests and results of finished holds, kept results of operations; deleting an operation record that kept no result doesn't count);
 - a day has passed since the file started.
 
 Compaction writes a **snapshot**: every key of the live state (plans, holds and their tombstones, quotas and rolling caps, reservations, seal counters, duty records, the sink's position), without what is no longer needed (closed plans no dead letter refers to, hold events every configured subscriber acknowledged, holds closed by a key switch with the records of their runs). It starts with a `checkpoint` record that continues both hash chains from the end of the replaced journal, so the chain verifies across it. The snapshot is written to `journal.compact.tmp`, flushed, and renamed over `journal`; the replaced file stays as `journal.kept`. Every other copy notices the new file and reloads it before its next write.

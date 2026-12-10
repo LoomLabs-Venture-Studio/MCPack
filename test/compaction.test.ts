@@ -1155,13 +1155,40 @@ describe('compaction, option B: drafted before the write lock', () => {
 
 // ─── op/ records (19-15 fix, CTO decisions 1–4) ──────────────────────────────
 
-describe('operation records: dropped with the holds they ran', () => {
+describe('operation records: deleted when they can\'t be read again, dropped with the holds they ran', () => {
   const C1 = key('c1');
   const C2 = key('c2');
   const P1 = key('p1');
   const R1 = key('r1');
   const k1 = (): GateKeys => ({ content: ring(C1), principal: ring(P1), request: ring(R1) });
   const k2 = (): GateKeys => ({ content: ring(C2, [C1]), principal: ring(P1), request: ring(R1) });
+  const opKeys = async (store: FileStateStore): Promise<string[]> => {
+    const out: string[] = [];
+    for await (const [k] of store.scan('op/')) out.push(k);
+    return out;
+  };
+
+  it('a deleted operation record without a result is no deleted sealed data (no hourly trigger); one with a result, or a sealed request, is', async () => {
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    expect(await store.commit({ put: { 'op/plain': { v: 1, status: 'completed', result: null }, 'op/kept': { v: 1, status: 'completed', result: 'aes256gcm:k:AAAA' }, 'hold-request/x': 'sealed' } })).toEqual({ ok: true });
+    h.clock.t += 1_000;
+    expect(await store.commit({ put: { 'op/plain': null, 'op/missing': null } })).toEqual({ ok: true });
+    expect(store.compactionStatus().sealedDeletedAt).toBeNull();
+    h.clock.t += 1_000;
+    expect(await store.commit({ put: { 'op/kept': null } })).toEqual({ ok: true });
+    expect(store.compactionStatus().sealedDeletedAt).toBe(T0 + 2_000);
+    await store.close();
+    // Recovery reads the same: the first deletion of sealed data is the kept result's.
+    const again = storeOf(h);
+    await again.open();
+    expect(again.compactionStatus().sealedDeletedAt).toBe(T0 + 2_000);
+    expect(await again.commit({ put: { 'hold-request/x': null } })).toEqual({ ok: true });
+    expect(again.compactionStatus().sealedDeletedAt).toBe(T0 + 2_000);
+    await again.close();
+  });
+
   it('orphaned execution records: compaction drops a hold closed by a key switch together with its executions\' operation records', async () => {
     const h = await home();
     let g = await startGate(h, { keys: k1() });

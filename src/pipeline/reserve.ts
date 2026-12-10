@@ -691,10 +691,11 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     now: number,
     durable: boolean,
     extra?: (before: OperationRecord, next: OperationRecord) => Promise<BatchParts | undefined>,
+    drop?: (next: OperationRecord) => boolean,
   ): Promise<OperationRecord | undefined> => {
     // Best effort: a store failure here never loses the caller's answer.
     try {
-      return await attempts(opKey, change, usage, record, now, durable, extra);
+      return await attempts(opKey, change, usage, record, now, durable, extra, drop);
     } catch {
       return undefined;
     }
@@ -708,6 +709,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     now: number,
     durable: boolean,
     extra?: (before: OperationRecord, next: OperationRecord) => Promise<BatchParts | undefined>,
+    drop?: (next: OperationRecord) => boolean,
   ): Promise<OperationRecord | undefined> => {
     for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt += 1) {
       const got = await store.get<OperationRecord>(opKey, { fresh: true });
@@ -719,7 +721,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const added = extra === undefined ? undefined : await extra(got.value, next);
       if (extra !== undefined && added === undefined) return undefined;
       const expect: Record<string, number> = { ...added?.expect, [opKey]: got.version };
-      const put: Record<string, unknown> = { ...added?.put, [opKey]: next };
+      // A record nothing can read again is deleted in the batch that settles it (19-15; ADR-001 §4.6).
+      const put: Record<string, unknown> = { ...added?.put, [opKey]: drop?.(next) === true ? null : next };
       const mode = usage(got.value);
       if (mode !== 'keep') {
         // A charge again records what happened: past the plan's limit or a cap if need be (ADR-003 §5.4).
@@ -790,6 +793,17 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         });
     // Only an operation ID MCPack set can be asked again, so only then is a result kept (D-18-44).
     const keeps = call.operationId !== call.decisionId;
+    /**
+     * 19-15 (CTO decision; ADR-001 §4.6 "committed and reconciled op: records
+     * are pruned"): an operation named by its decision ID that settles as
+     * completed or failed is deleted in its settlement's batch. No request can
+     * name it again (only MCPack sets an operation ID, D-18-44), and nothing
+     * reads a settled record. Uncertain and reserved records stay (TM-16), so
+     * do released ones, MCPack-named ones (for their retention) and a hold's
+     * executions (`keepUntil: null`).
+     */
+    const settledAway = (next: OperationRecord): boolean =>
+      !keeps && next.keepUntil !== null && (next.status === 'completed' || next.status === 'failed');
     const kept = (result: CallToolResult): Promise<SealedBlob | null> =>
       keeps ? sealResult(opKey, argHash, result) : Promise.resolve(null);
     const mine = (op: OperationRecord): boolean => op.decisionId === call.decisionId;
@@ -810,6 +824,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
             note('completed', 'allow', 'quota.completed_late', now, before.status === 'released' ? ['settlement.contradicted'] : undefined)(),
           now,
           false,
+          undefined,
+          settledAway,
         );
         return undefined;
       }
@@ -823,6 +839,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           note('completed', failed ? 'deny' : 'allow', failed ? 'quota.failed' : 'quota.completed', now),
           now,
           false,
+          undefined,
+          settledAway,
         );
         return settlement.result;
       }
@@ -836,6 +854,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           note('completed', 'deny', `quota.failed_${rule}`, now),
           now,
           true,
+          undefined,
+          settledAway,
         );
         return fixed(QUOTA_TEXTS.failed, call.decisionId);
       }

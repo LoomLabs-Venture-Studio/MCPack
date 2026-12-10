@@ -753,13 +753,11 @@ describe('review round 1 (R1-B)', () => {
 });
 
 describe('review round 1 (R1-B): operation records', () => {
-  it('R1-B-4: a result is kept only for an operation ID MCPack set, sealed under the request key; without one nothing of it is stored', async () => {
+  it('R1-B-4: a result is kept only for an operation ID MCPack set, sealed under the request key; without one nothing of it is stored (19-15: not even the record, deleted when it settles)', async () => {
     const f = fixture();
     const secret = 'canary-argument-7c1f';
     expect(textOf(await f.call(ALICE, 'free', { q: secret }))).toContain(secret);
-    const [plainOp] = await opsOf(f);
-    expect(plainOp!.result).toBeNull();
-    expect(JSON.stringify(plainOp)).not.toContain(secret);
+    expect(await opsOf(f)).toEqual([]);
 
     const first = await f.call(ALICE, 'free', { q: secret }, { operationId: 'op-kept' });
     const kept = (await opsOf(f)).find((op) => op.result !== null)!;
@@ -792,17 +790,18 @@ describe('review round 1 (R1-B): operation records', () => {
     const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
     f.upstream.loseNext(1);
     expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'j', plan_handle: handle })))).toBe(QUOTA_TEXTS.uncertain);
+    // 19-15: the two settled calls, named by their decision IDs, left no record; the uncertain one stays.
     const before = { ops: await count('op/'), usage: await count('usage/'), rolling: await count('rolling/') };
-    expect(before).toEqual({ ops: 3, usage: 1, rolling: 2 });
+    expect(before).toEqual({ ops: 1, usage: 1, rolling: 2 });
     expect(await holds.sweep()).toMatchObject({ operations: 0, windows: 0, errors: 0 });
 
     // An hour later the hourly windows are empty and go; the daily one stays.
     f.advance(3_600_000 + bucketWidth(3600));
     expect(await holds.sweep()).toMatchObject({ operations: 0, windows: 2 });
     expect([await count('usage/'), await count('rolling/')]).toEqual([0, 1]);
-    // After a day the settled operations go; the uncertain one is kept 7 days.
+    // After a day nothing settled is left for the sweep (holds.operations counts lower since 19-15); the uncertain one is kept 7 days.
     f.advance(OPERATION_RETENTION_MS);
-    expect(await holds.sweep()).toMatchObject({ operations: 2, windows: 1 });
+    expect(await holds.sweep()).toMatchObject({ operations: 0, windows: 1 });
     expect((await opsOf(f)).map((op) => op.status)).toEqual(['uncertain']);
     f.advance(UNCERTAIN_RETENTION_MS);
     expect(await holds.sweep()).toMatchObject({ operations: 1 });
@@ -826,9 +825,10 @@ describe('review round 1 (R1-B): operation records', () => {
       store: { ...f.memory, commit: async () => { throw new Error('store down'); } },
       contentKey: () => testRing(), requestKey: () => testRing(), now: () => f.now(),
     });
-    expect(await throwing.sweep()).toMatchObject({ operations: 0, windows: 0, errors: 2 });
+    // The call's own record was deleted when it settled (19-15), so only its window is swept.
+    expect(await throwing.sweep()).toMatchObject({ operations: 0, windows: 0, errors: 1 });
     const report = await holds.sweep();
-    expect(report).toMatchObject({ operations: 1, windows: 1 });
+    expect(report).toMatchObject({ operations: 0, windows: 1 });
     // The record without a retention and the window without its width are left alone.
     expect((await f.memory.get('op/odd'))).toBeDefined();
     expect((await f.memory.get('rolling/odd'))).toBeDefined();
@@ -1103,11 +1103,17 @@ describe('review round 1 (R1-C)', () => {
     const active = Object.freeze({ ...testRing().active, id: 'k'.repeat(32) });
     const ring = Object.freeze({ active, retired: Object.freeze([]), byId: (id: string) => (id === active.id ? active : undefined) });
     const ran: number[] = [];
+    const inFlight: [string, OperationRecord][] = [];
     const { backend, toolDefinitions } = createBuildBackend([
       {
         name: WIDE,
         inputSchema: WIDE_SCHEMA as BuildToolDefinition['inputSchema'],
-        handler: (args: Record<string, unknown>) => (ran.push((args.to as unknown[]).length), 'sent'),
+        // The operation record is read while the call runs: settled, named by its decision ID, it is deleted (19-15).
+        handler: async (args: Record<string, unknown>) => {
+          ran.push((args.to as unknown[]).length);
+          inFlight.push(...(await ops()));
+          return 'sent';
+        },
       },
     ]);
     const names = [WIDE];
@@ -1132,7 +1138,7 @@ describe('review round 1 (R1-C)', () => {
     };
 
     expect(textOf(await call(MAX_TARGET_ELEMENTS))).toBe('sent');
-    const [[opKey, op]] = (await ops()) as [[string, OperationRecord]];
+    const [[opKey, op]] = inFlight as [[string, OperationRecord]];
     expect(Buffer.byteLength(JSON.stringify([opKey, op]), 'utf8')).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
     // One window group for the targets and one per rolling cap; one charge per key, each key once.
     expect(op.charges.windows).toHaveLength(1 + MAX_ROLLING_CAPS_PER_TOOL);
@@ -1143,7 +1149,7 @@ describe('review round 1 (R1-C)', () => {
     // One more element is refused before anything is read or reserved.
     expect(plain(textOf(await call(MAX_TARGET_ELEMENTS + 1)))).toBe(GENERIC_REFUSAL_TEXT);
     expect(ran).toEqual([MAX_TARGET_ELEMENTS]);
-    expect(await ops()).toHaveLength(1);
+    expect(await ops()).toHaveLength(0);
     gate.destroy();
   });
 
@@ -1687,3 +1693,51 @@ describe('P1-9: the timed dispatch: one timer, no extra promise', () => {
   });
 });
 
+
+// ─── 19-15: operation records deleted when they settle (CTO decision 1) ──────
+
+describe('19-15: operation records named by their decision ID are deleted when they settle', () => {
+  it('19-15: completed and failed (an error result, a timeout, a throw, a late result) leave no record, their evidence written; in flight, uncertain, released and MCPack-named records stay', async () => {
+    const f = fixture();
+    const statuses = async () => (await opsOf(f)).map((op) => op.status).sort();
+    // Completed.
+    expect((await f.call(ALICE, 'notify_team', { message: 'a' })).outcome).toBe('allow');
+    expect(await opsOf(f)).toEqual([]);
+    // Failed, read_report being sideEffects 'none': an error result, a timeout and a throw.
+    f.upstream.failNext(1);
+    expect(textOf(await f.call(ALICE, 'read_report', { id: 'x' }))).toBe('error read_report');
+    f.upstream.loseNext(1);
+    expect(plain(textOf(await f.call(ALICE, 'read_report', { id: 'y' })))).toBe(QUOTA_TEXTS.failed);
+    f.upstream.throwNext(1);
+    expect(plain(textOf(await f.call(ALICE, 'read_report', { id: 'z' })))).toBe(QUOTA_TEXTS.failed);
+    expect(await opsOf(f)).toEqual([]);
+    // The settlements' evidence is written all the same (in the batch that deleted the record).
+    const settledEvidence = (await evidenceOf(f)).filter((e) => e.rulesFired.some((r) => r.startsWith('quota.completed') || r.startsWith('quota.failed')));
+    expect(settledEvidence.length).toBeGreaterThanOrEqual(4);
+    // In flight: the record exists until it settles.
+    f.upstream.hang();
+    const running = f.call(ALICE, 'notify_team', { message: 'b' });
+    while (f.upstream.received.length < 5) await Promise.resolve();
+    expect((await opsOf(f)).map((op) => op.status)).toEqual(['reserved']);
+    f.upstream.release();
+    expect((await running).outcome).toBe('allow');
+    expect(await opsOf(f)).toEqual([]);
+    // Uncertain (no reply from a tool with effects): kept for the operator; a late result then completes and deletes it.
+    const handle = await handleOf(f, ALICE, { goal: 'g', tools: ['slow_job'] });
+    f.upstream.hang();
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'late', plan_handle: handle })))).toBe(QUOTA_TEXTS.uncertain);
+    expect(await statuses()).toEqual(['uncertain']);
+    f.upstream.release();
+    await quiesce();
+    expect(await opsOf(f)).toEqual([]);
+    expect((await evidenceOf(f)).some((e) => e.rulesFired.includes('quota.completed_late'))).toBe(true);
+    // Released by an operator: kept for its retention.
+    f.upstream.loseNext(1);
+    expect(plain(textOf(await f.call(ALICE, 'slow_job', { job: 'lost', plan_handle: handle })))).toBe(QUOTA_TEXTS.uncertain);
+    const [uncertain] = await opsOf(f);
+    expect(await f.quotas.release({ principal: ALICE, operationId: uncertain!.decisionId, operator: 'ops-1' })).toBe(true);
+    // MCPack-named (an operation ID set): kept for its retention, with its result.
+    expect((await f.call(ALICE, 'notify_team', { message: 'c' }, { operationId: 'op-named' })).outcome).toBe('allow');
+    expect(await statuses()).toEqual(['completed', 'released']);
+  });
+});
