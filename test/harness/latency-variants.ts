@@ -28,7 +28,9 @@ import { freemem, loadavg, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Server, createMcpHandler } from '@modelcontextprotocol/server';
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import type { Client } from '@modelcontextprotocol/client';
+import { connectBenchClient } from './client-transport.js';
+import type { ClientTransportKind } from './client-transport.js';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMCPackServer, mcpack } from '../../src/index.js';
 import type { MCPackHttpListener } from '../../src/index.js';
@@ -141,13 +143,8 @@ async function connectClient(
   url: URL,
   opts: { readonly face?: (request: Request) => Promise<Response>; readonly token?: string },
 ): Promise<{ client: Client; protocol: string }> {
-  const client = new Client({ name: 'latency-v2', version: '0' }, { versionNegotiation: { mode: { pin: PROTOCOL } } });
-  const face = opts.face;
-  const transport = new StreamableHTTPClientTransport(url, {
-    ...(face === undefined ? {} : { fetch: (u: string | URL, init?: RequestInit) => face(new Request(u, init)) }),
-    ...(opts.token === undefined ? {} : { requestInit: { headers: { authorization: `Bearer ${opts.token}` } } }),
-  });
-  await client.connect(transport);
+  // 19-16 prep: the selected benchmark client transport (client-transport.ts); the SDK's requests either way.
+  const client = await connectBenchClient(url, { name: 'latency-v2', protocol: PROTOCOL, ...opts });
   const protocol = client.getNegotiatedProtocolVersion() ?? '(none)';
   if (protocol !== PROTOCOL) {
     await client.close().catch(() => undefined);
@@ -572,6 +569,8 @@ export interface RunSpec extends RunKey {
   identity?: { issuerUrl: string; token: string };
   /** 19-16: also report {@link RunClock} (durable mode sets it; the other modes' children are unchanged). */
   clock?: boolean;
+  /** 19-16 prep: the benchmark's client transport (client-transport.ts); absent: `harness`. */
+  clientTransport?: ClientTransportKind;
 }
 
 /**
@@ -617,6 +616,8 @@ export interface DurableRunSpec {
     /** The miss catch-up probe (reported, never paired): count and time the journal's `stat` calls by caller. */
     readonly statProbe: boolean;
   };
+  /** 19-16 prep: the benchmark's client transport (client-transport.ts); absent: `harness`. */
+  readonly clientTransport?: ClientTransportKind;
 }
 
 /** What a child prints as its one stdout line. */

@@ -45,6 +45,7 @@ import {
 } from './latency-variants.js';
 import type { ChildResult, DurableHarness, DurableRunSpec, IdentitySetup, JournalSnapshot, LoopResult, RunClock, RunSpec } from './latency-variants.js';
 import type { EnvironmentRefusal, FailedRunJournal } from './latency-gated.js';
+import { selectClientTransport } from './client-transport.js';
 
 async function readStdin(): Promise<string> {
   const chunks: Buffer[] = [];
@@ -308,6 +309,7 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
 
 async function main(): Promise<ChildResult> {
   const spec = JSON.parse(await readStdin()) as RunSpec | DurableRunSpec;
+  selectClientTransport(spec.clientTransport);
   return 'durable' in spec ? runDurable(spec) : runOne(spec);
 }
 

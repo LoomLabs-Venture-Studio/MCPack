@@ -149,6 +149,14 @@
  *        npm run latency:wrap [-- --quick]
  *        npx tsx test/harness/latency-v2.ts --gated [--quick] [--reps N] [--stub-delay-ms N] [--limits board|ci]
  *        npx tsx test/harness/latency-v2.ts --durable [--quick] [--reps N] [--limits board|ci] [--dir D] [--no-copies] [--stub-beyond-limit-ms N]
+ *        (every mode) [--client-transport harness|sdk]
+ *
+ * The benchmark's client transport (`--client-transport`, every mode; 19-16
+ * prep, pending the board): `harness` (the default) is the SDK's client and
+ * transport through two public seams that compose no abort signal per
+ * request (client-transport.ts); `sdk` is the SDK's as they are (every
+ * judged run before). The client stays in the server's process either way.
+ * HARNESS-CLIENT-NOSIGNAL.md (phase 19) has the details.
  *
  * @since v2.0 (Phase 17, plan 17-15)
  */
@@ -182,6 +190,8 @@ import {
   writeBenchManifest,
 } from './latency-variants.js';
 import type { ChildResult, DurableRunSpec, DurableVariant, RunClock, RunSpec, Variant } from './latency-variants.js';
+import { CLIENT_TRANSPORTS, CLIENT_TRANSPORT_NOTE } from './client-transport.js';
+import type { ClientTransportKind } from './client-transport.js';
 import type { StatProbeResult } from './latency-v2-run.js';
 import { judgedPlan, wrapPlan } from './latency-plan.js';
 import { childTimeoutMs, containsLocalPath, runLabel, validateChildResult } from './latency-child-check.js';
@@ -238,6 +248,8 @@ const NUMERIC: Record<string, number> = {};
 let limitsArg: LimitsProfile | undefined;
 /** Durable mode's `--dir D`: where the session's folder is made (default the OS temp directory). */
 let dirArg: string | undefined;
+/** `--client-transport harness|sdk` (every mode; 19-16 prep), if given. */
+let transportArg: ClientTransportKind | undefined;
 for (let i = 0; i < ARGS.length; i++) {
   const arg = ARGS[i]!;
   if (arg === '--reps' || arg === '--stub-delay-ms' || arg === '--stub-beyond-limit-ms') {
@@ -252,6 +264,12 @@ for (let i = 0; i < ARGS.length; i++) {
       throw new Error(`latency-v2: --limits needs a profile, one of ${Object.keys(LIMITS_PROFILES).join(', ')}`);
     }
     limitsArg = value;
+  } else if (arg === '--client-transport') {
+    const value = ARGS[++i] ?? '';
+    if (!(CLIENT_TRANSPORTS as readonly string[]).includes(value)) {
+      throw new Error(`latency-v2: --client-transport needs one of ${CLIENT_TRANSPORTS.join(', ')}`);
+    }
+    transportArg = value as ClientTransportKind;
   } else if (arg === '--dir') {
     const value = ARGS[++i] ?? '';
     if (value === '') throw new Error('latency-v2: --dir needs a directory');
@@ -259,7 +277,7 @@ for (let i = 0; i < ARGS.length; i++) {
   } else if (arg !== '--quick' && arg !== '--wrap' && arg !== '--gated' && arg !== '--durable' && arg !== '--no-copies') {
     throw new Error(
       `latency-v2: unknown argument ${JSON.stringify(arg)}; the options are --quick, --wrap, --gated, --durable, --reps N, ` +
-        '--stub-delay-ms N, --limits board|ci, --dir D, --no-copies and --stub-beyond-limit-ms N',
+        '--stub-delay-ms N, --limits board|ci, --dir D, --no-copies, --stub-beyond-limit-ms N and --client-transport harness|sdk',
     );
   }
 }
@@ -287,6 +305,9 @@ const STUB_BEYOND_LIMIT_MS = NUMERIC['--stub-beyond-limit-ms'] ?? 0;
 const LIMITS_PROFILE: LimitsProfile = limitsArg ?? DEFAULT_LIMITS_PROFILE;
 
 const METHOD = 'process-per-run, paired, alternating order, 15 reps, HL + exact Wilcoxon 95% CI (board 2026-12-07)';
+/** The benchmark's client transport in every run (19-16 prep): `harness` unless `--client-transport sdk`. */
+const CLIENT_TRANSPORT: ClientTransportKind = transportArg ?? 'harness';
+const CLIENT_TRANSPORT_SESSION = { kind: CLIENT_TRANSPORT, note: CLIENT_TRANSPORT_NOTE[CLIENT_TRANSPORT] };
 /** Repetitions of the judged cells (and of wrap mode). */
 const REPS = NUMERIC['--reps'] ?? (QUICK ? 1 : 15);
 /** Repetitions of the context cells, to bound the run time. */
@@ -426,7 +447,8 @@ async function runChild(
     child.on('error', fail);
     child.on('close', (code) => done(code));
   });
-  child.stdin.end(JSON.stringify(spec));
+  // 19-16 prep: every run's child uses the session's client transport.
+  child.stdin.end(JSON.stringify({ ...spec, clientTransport: CLIENT_TRANSPORT }));
   let code: number | null;
   try {
     code = await exited;
@@ -622,6 +644,7 @@ async function main(): Promise<void> {
     mcpack: packageVersion('package.json'),
     mcpackOidc: packageVersion('packages/mcpack-oidc/package.json'),
     machineAtStart: machineConditions(),
+    clientTransport: CLIENT_TRANSPORT_SESSION,
     w1ArgBytes: { atIndex1: w1Bytes, max: Buffer.byteLength(JSON.stringify(w1Args(lastIndex))) },
     reps: REPS,
     ...(WRAP ? {} : { contextReps: CONTEXT_REPS }),
@@ -760,6 +783,7 @@ async function main(): Promise<void> {
           1,
         ),
       );
+      console.log(`client transport: ${CLIENT_TRANSPORT}`);
       console.log(`Report written to ${session.report}`);
       return;
     }
@@ -841,6 +865,7 @@ async function main(): Promise<void> {
         1,
       ),
     );
+    console.log(`client transport: ${CLIENT_TRANSPORT}`);
     console.log(`Report written to ${session.report}`);
   } finally {
     await issuers?.close();
@@ -865,6 +890,7 @@ async function gatedMain(execArgv: readonly string[]): Promise<number> {
     cpu: { model: cpus()[0]?.model ?? 'unknown', logicalCores: cpus().length },
     mcpack: packageVersion('package.json'),
     machineAtStart: machineConditions(),
+    clientTransport: CLIENT_TRANSPORT_SESSION,
     reps: REPS,
     conc: GATED_CONC,
     warm: WARM,
@@ -960,6 +986,7 @@ async function gatedMain(execArgv: readonly string[]): Promise<number> {
           return `N=${v.conc}: HL ${d.hodgesLehmannMs} ms (${ci}; limit ${v.limitMs} ms) ${d.verdict}`;
         })
         .join('; ');
+    console.log(`client transport: ${CLIENT_TRANSPORT}`);
     console.log(line(`gated Gp′ − B1′ (blocking, ${LIMITS_PROFILE} limits)`, gatedVerdicts));
     console.log(line(`ungated W1 G0′ − B1′ (blocking, ${LIMITS_PROFILE} limits)`, ungatedVerdicts));
     return exitCode;
@@ -1103,6 +1130,7 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       cpu: { model: cpus()[0]?.model ?? 'unknown', logicalCores: cpus().length },
       mcpack: packageVersion('package.json'),
       machineAtStart: machineConditions(),
+      clientTransport: CLIENT_TRANSPORT_SESSION,
       reps: REPS,
       conc: DURABLE_CONC,
       warm: WARM,
@@ -1212,7 +1240,8 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
         const manifest = writeBenchManifest(runDir, 'latency-g0d', noPlanTools(), null);
         const keys = keysToText(randomDeploymentKeys());
         const t0 = performance.now();
-        const results = await runCopies({ execArgv, env: childEnv(), cwd: REPO_ROOT, specs: specs(runDir, manifest, keys), phaseTimeoutMs: copiesTimeoutMs, label });
+        const placed = specs(runDir, manifest, keys).map((spec) => ({ ...spec, clientTransport: CLIENT_TRANSPORT }));
+        const results = await runCopies({ execArgv, env: childEnv(), cwd: REPO_ROOT, specs: placed, phaseTimeoutMs: copiesTimeoutMs, label });
         const processWallMs = Math.round(performance.now() - t0);
         for (const r of results) readJournal(r.journal, `${label} copy ${r.index}`);
         // Refusals the journal's durable-wait timeouts explain are part of the reported cost (D-19-11); any other is an error.
@@ -1518,6 +1547,7 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
           return `N=${v.conc}: HL ${r3(v.summary.hodgesLehmann)} ms (${ci}; limit ${r3(v.limitMs)} ms) ${v.status}`;
         })
         .join('; ');
+    console.log(`client transport: ${CLIENT_TRANSPORT}`);
     console.log(verdictLine('G0d', judgement.verdicts.G0d));
     console.log(verdictLine('Gpd', judgement.verdicts.Gpd));
     // Option B: one line per refused judged run; a FAIL elsewhere still exits 1, invalid cells alone exit ENVIRONMENT_EXIT_CODE.

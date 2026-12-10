@@ -472,6 +472,9 @@ describe('LD-3: the two-copy cell (reported, D-19-45)', () => {
     expect(quickRun.stdout).toMatch(/^\| two-copy \| board \| N=1 \| .* \| reported \(D-19-45\): /m);
     expect(quickRun.stdout).toMatch(/^\| two-copy \| board \| N=32 \| .* \| reported \(D-19-45\): /m);
     expect(quickRun.stdout).toMatch(/^two-copy \(reported, not judged; D-19-45\): N=1: two copies − one copy HL [\d.-]+ .*N=32: /m);
+    // 19-16 prep: every run's client, the copies' included, used the harness client transport (the default).
+    expect((report.session as { clientTransport: { kind: string } }).clientTransport.kind).toBe('harness');
+    expect(quickRun.stdout).toMatch(/^client transport: harness$/m);
     // The quick run is never a judged verdict, and its copies cells never set the exit code.
     expect(report.judged).toBe(false);
     expect(quickRun.stdout).toMatch(/^durable G0′d − B1′ \(blocking, board limits .*N=1: .* not judged; N=32: .* not judged$/m);
