@@ -1,14 +1,14 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 17
-status: task-1-complete; F-1 fixed (b3b8508, merged at c9e2fa0); self-check 3 in a row with A32 strict; board-operated part pending
+status: task-1-complete; F-1 and its residual fixed (b3b8508, 9a0e606; merged at c9e2fa0, 0770dad); self-check 3 in a row with A32 strict; board-operated part pending
 board_run: pending (RC19-1 to RC19-6)
 requirements: []
 ---
 
 # 19-17 Summary: the real-client test server, self-check and runbook (Task 1); board run pending
 
-Branch `feature/19-17-real-clients`, from local `feat/19-sealed-journal` at a5fb6e9, with `feat/19-sealed-journal` merged in at 85b854e (CTO, at "go") and at b3b8508 (F-1's fix, CTO's second "go"). Node 22.23.3. This summary covers Task 1. Task 2, the board's run, is pending (last section).
+Branch `feature/19-17-real-clients`, from local `feat/19-sealed-journal` at a5fb6e9, with `feat/19-sealed-journal` merged in at 85b854e (CTO, at "go"), at b3b8508 (F-1's fix, the second "go") and at 9a0e606 (F-1's residual fix, CL-1, 19-16 and MC-5: the code for the board run). Node 22.23.3. This summary covers Task 1. Task 2, the board's run, is pending (last section).
 
 **Board-operated part pending.** Nothing here operated a client or changed a client configuration, and nothing ran `mcpack-approve approve` against a board deployment. The approvals below are the self-check's, on its own temporary deployments.
 
@@ -24,13 +24,17 @@ Branch `feature/19-17-real-clients`, from local `feat/19-sealed-journal` at a5fb
 | c9e2fa0 | `merge(19-17): feat/19-sealed-journal at b3b8508 (F-1 fixed: a takeover needs the same stale heartbeat seen twice)` |
 | 0d2cff2 | `test(19-17): self-check: A32 guards F-1 after its fix; comments to the fixed takeover rule` |
 | 3f7fdc4 | `docs(19-17): runbook: F-1 workarounds removed; takeover times stated` |
+| 0770dad | `merge(19-17): feat/19-sealed-journal at 9a0e606 (F-1 residual fixed, CL-1, 19-16, MC-5)` |
+| 5bd459f | `test(19-17): harness comments name the F-1 residual fix (9a0e606)` |
+| a77f009 | `docs(19-17): runbook troubleshooting names both F-1 fixes` |
 | (this) | `docs(19-17): summary; board-operated part pending` |
 
-**Changes.** Only the plan's three files, plus this summary. No `src/` or `packages/` change of mine: the diff from b3b8508 is the three files (F-1's fix in `src/journal/duties.ts` came with the merge). No new dependency, no environment variable, no client configuration, no deployment. `tsconfig.test.json` already covers `test/`, so `npm run typecheck:test` checks both scripts.
+**Changes.** Only the plan's three files, plus this summary. No `src/` or `packages/` change of mine: the diff from 9a0e606 is the three files (F-1's fixes in `src/journal/duties.ts` came with the merges). No new dependency, no environment variable, no client configuration, no deployment. `tsconfig.test.json` already covers `test/`, so `npm run typecheck:test` checks both scripts.
 
 **The merges.**
 - **b3b8508** brought F-1's fix (02725ec), the T-J3 and T-M7 race fixes (531520e), the 19-17 carry in the outline, and an MC-5 test report.
-- **Not merged:** `feat/19-sealed-journal` has since moved to ba20248 (compaction's write-lock holds stamped in `writer.ts` and `file-store.ts`, MC-5 tests, docs). The CTO named b3b8508. None of it touches this plan's files.
+- **9a0e606** brought F-1's residual fix (below), CL-1 (a clean shutdown writes the clock records the gate logged), 19-16 (durable latency in CI) and MC-5 (compaction's write-lock holds recorded; MC-5 with compaction off). None of it touches this plan's files.
+- **Still to come, per the CTO:** a sign-in key-cache fix and a clock-reset fix may land before the board runs. Neither touches rc19's paths; the CTO will say if a rerun is needed.
 
 ## `test/harness/rc19-server.ts`
 
@@ -183,7 +187,7 @@ It follows 18-RC's structure:
 | RC19-5 | Claude Desktop | A hold pending across a full quit and restart; approved after; runs once; the check-back through a new copy has the stored result |
 | RC19-6 | Claude Code, one copy | As RC19-1 with one live copy (a probe copy, if any, started and gone): the control |
 
-## Product finding F-1: two copies starting at once both claimed a duty (fixed at b3b8508)
+## Product finding F-1: two copies starting at once both claimed a duty (fixed at b3b8508 and 9a0e606)
 
 **What happens.**
 1. Copy A takes a duty's OS lock and, before its first heartbeat, catches up and reads the epoch record.
@@ -263,8 +267,16 @@ log: … w1 … takeovers by this copy: listener 1
 - **The isolated reproduction above, 40 two-copy starts** (15 with an 8 s window, then 25 with 12 s; load 1.6 to 4.9):
   - the listener never moved: one `listener ACTIVE` line and epoch 1 in every start;
   - **one takeover in 40 starts:** start 4 of the first 15. Writer 2 recorded `takeovers {compaction: 1}` with both copies alive. The 25 further starts, run to capture its timeline, saw none.
-  - **A residual for the 19-12 engineer, not reproduced again.** In a new deployment, a takeover needs the heartbeat still missing at two tries at least two heartbeats (2 s) apart. That would mean a holder that took more than about 2 s, under load, between taking the compaction lock and its first heartbeat (`store.catchUp()` and `readRecord()` come in between). Nothing outside `duties.ts` takes the compaction lock; only the drain lock is taken directly, for startup's extend.
+  - **A residual for the 19-12 engineer** (since fixed, below). In a new deployment, a takeover needs the heartbeat still missing at two tries at least two heartbeats (2 s) apart. That would mean a holder that took more than about 2 s, under load, between taking the compaction lock and its first heartbeat (`store.catchUp()` and `readRecord()` come in between). Nothing outside `duties.ts` takes the compaction lock; only the drain lock is taken directly, for startup's extend.
 - **The self-check:** 3 runs of 3 in the gate chain with A32 passing (Gates).
+
+**The residual fix** (9a0e606, the 19-12 engineer's; merged at 0770dad):
+- A copy writes a duty's heartbeat in the same step that takes its lock, before its catch-up and its epoch, then every second while it claims or holds the duty, whatever the duty's work is doing.
+- A busy lock with no heartbeat is a copy taking it right now, and is never taken over.
+- A takeover still needs a heartbeat that exists, is older than the liveness timeout, and stayed the same (with the epoch record's version) across two tries at least two heartbeats apart; one more try must still find the lock busy.
+- So a paused holder is taken over within the liveness timeout plus one retry (about 20 s), and a killed one is replaced through its freed lock at the next retry (within 5 s; RC19-4's 7.5 s line stands).
+
+**After the residual fix,** on this branch (0770dad): the isolated reproduction, 40 two-copy starts with a 12 s window (load 0.86 to 6.86). No takeover of any duty; two copies and exactly one `listener ACTIVE` line in every start.
 
 ## Other observations (no fix made; for 19-18 or Phase 20)
 
@@ -334,6 +346,14 @@ Both are fixed in the harness (6427662). F-1 itself is now checked by A32.
 - **Afterwards:** no `mcpack-rc19-check-*` directory and no RC19 process left.
 - **Before the chain:** the isolated F-1 reproduction (above).
 
+**After the residual fix** (9a0e606 merged at 0770dad; the code as committed at a77f009), one chain with `&&`, exit 0:
+- `npm run typecheck`, `npm run typecheck:test` and `npm run build` pass.
+- `npm run check:invisible`: 559 files clean.
+- **The rc19 self-check, three in a row with A32 strict,** each `83 passed, 0 failed`, A32 passing in each, at 03:39–03:40. No reruns.
+- **The rc18 self-check:** 90 passed, 0 failed.
+- **Afterwards:** each rc19 run's Z1 (no RC19 server left) and Z2 (no temporary deployment) passed. The chain's own extra `pgrep` count read 2: it matched the chain's own shell, whose command line names `test/harness/rc19-server.ts` (in its `git add`). A moment later no such process existed.
+- **Before the chain:** the 40-start reproduction (above).
+
 **Privacy and paths:**
 - `git ls-files -z | xargs -0 grep -niF -f <private terms>` prints nothing, and every commit message was checked the same way before committing.
 - The absolute-path grep (home directories, mounted drives, nvm install paths, temp paths) finds nothing in the files or the messages.
@@ -342,4 +362,4 @@ Both are fixed in the harness (6427662). F-1 itself is now checked by A32.
 
 ## Board run (Task 2): pending
 
-F-1 is fixed, and the self-check passes three in a row with A32 strict. The board runs RC19-1 to RC19-6 from `19-RC-real-clients.md`, from a checkout that carries this branch (it includes b3b8508). The CTO hands over the filled-in values. Results go in the runbook's section 9; Task 2's verify counts six PASS, FAIL or WAIVED rows. A FAIL becomes a fix item before 19-18; a waiver needs the board's recorded reason.
+F-1 is fixed, and the self-check passes three in a row with A32 strict. The board runs RC19-1 to RC19-6 from `19-RC-real-clients.md`, from a checkout that carries this branch (it includes 9a0e606). The CTO hands over the filled-in values. Results go in the runbook's section 9; Task 2's verify counts six PASS, FAIL or WAIVED rows. A FAIL becomes a fix item before 19-18; a waiver needs the board's recorded reason.
