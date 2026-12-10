@@ -24,7 +24,8 @@
     "node": ">=22.13.0"
   },
   "mcpack": {
-    "enforceReady": false
+    "enforceReady": true,
+    "sameUserCheckReady": false
   },
   "scripts": {
     "build": "tsc",
