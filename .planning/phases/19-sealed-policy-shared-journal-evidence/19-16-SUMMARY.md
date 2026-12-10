@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 16
-status: Task 1 complete; Task 2 at its checkpoint (the CI rows need a push; the board-machine quick check needs an idle machine)
+status: Task 1 complete, with the CTO's decisions; Task 2 at its checkpoint (CI rows after the CTO's push; the board-machine quick check when the CTO says the machine is idle)
 requirements:
   - REQ-v2-latency-durable-ci
 ---
@@ -25,7 +25,7 @@ requirements:
 | `test/harness/latency-gated.ts` | Gp′d (`makeGatedDurable`: the rulebook sealed in the manifest); the plan declaration factored into `declarePlan`, which Gp′ and Gp′d share (Gp′'s `call` closure is unchanged); durable limits, judgeability, verdicts and exit code; LD-4's stub delay. |
 | `test/harness/latency-copies.ts` | New. The session's run order; the copy child (warm, measure and stop over stdin, like 19-01's copies; flush stamps on `process.hrtime`); the two-process orchestration; the analysis with 19-01's handoff and overtake definitions; the two cells' summaries; the directory refusal; the refused-call check. |
 | `test/harness/fsync-reference.ts` | `QUICK_REFERENCE_SAMPLES` (200) and `sessionFsyncP99` (the median of the references' p99s). The measurement itself is unchanged. |
-| `test/latency-durable.test.ts` | New: LD-1 to LD-4 and T-M9 (16 tests). |
+| `test/latency-durable.test.ts` | New: LD-1 to LD-4 and T-M9 (18 tests). |
 | `.github/workflows/ci.yml` | `latency` job: one more step, `npx tsx test/harness/latency-v2.ts --durable --reps 15 --limits ci`, and its comment. |
 | `19-LD-latency.md` | New: the method, the limits, the cells, the CI table (pending its first run), the quick check (pending), and the D-19-45 note on Task 2's verify. |
 
@@ -36,7 +36,10 @@ requirements:
 - **LD-1:** the limit is the Phase 18 limit plus 2F for every variant, N and profile (and Q4's worked example: F = 2 ms gives 6 and 24 ms at N=32). The verdict uses the CI upper bound, both variants block, and F is the median of the references.
 - **LD-2:** a quick run, fewer than 1,000 samples, or a missing reference is "not judged" and never PASS; a full run in that state exits 1. Directories on tmpfs, 9p, overlayfs, NFS and CIFS are refused (injected `statfs`), and end to end the harness refuses `--dir /dev/shm` before any run.
 - **LD-3:** the run order; two processes' flushes on one clock (lock wait, hold, handoff, overtakes); the two-copy and one-busy-one-idle summaries; refused calls; and a spawned quick run that starts two copies on one journal (two writer numbers) and reports lock wait and added p99.
-- **LD-4:** a spawned `--quick --reps 6 --no-copies --stub-beyond-limit-ms 3 --limits board` run exits 1, with N=1 FAIL for both variants.
+- **LD-4** (CTO decision 3):
+  - a spawned `--quick --reps 6 --no-copies --stub-beyond-limit-ms 3 --limits board` run, with G0′d stubbed and Gp′d unstubbed, exits 1 with G0′d's N=1 FAIL;
+  - Gp′d's side in process: with the same stub wiring, every Gp′d call waits at least the stub's 25 ms, through the journal;
+  - a Gp′d miss alone exits 1 through the same verdict code.
 - **T-M9:** the two-copy cell reports lock-wait p99 and handoff against ½F with I-worker.
 
 ## CI numbers per cell
@@ -50,7 +53,7 @@ requirements:
   - four probe runs.
   
   The job stays well under its 90-minute timeout. Its structure, runner and the workflow's concurrency group are unchanged.
-- **`core` job:** `test/latency-durable.test.ts` spawns two harness runs in parallel, about 2–4 min on a runner. Here, beside other engineers' loads, the file took 775 s: LD-4's twelve stubbed N=1 runs wait about 25 ms per `fsync` on this disk.
+- **`core` job:** `test/latency-durable.test.ts` spawns two harness runs in parallel, about 1–3 min on a runner. Here it took **354 s** with LD-4 stubbing G0′d only (02:39–02:45 UTC, load average 4.4 from other work), against 775 s when it stubbed both variants. Each stubbed N=1 run waits about 25 ms per `fsync` on this disk.
 
 ## Two-copy and one-busy-one-idle numbers (reported)
 
@@ -88,14 +91,22 @@ A third quick run (the final gate chain, with heavier loads beside it) had F = 2
 - **19-13 (no-plan N=32 with checkpoints).** Checkpoints run in every durable run (the default sink and its timers), so G0′d N=32 is measured with them in CI and in the quick check.
 - **FIX-noplan.** G0′ (role-only, no journal) is unchanged and still runs in the gated step. G0′d is the role-only deployment that opts into evidence with a journal (D-19-04).
 
+## CTO decisions (2026-12-10)
+
+1. **The two-copy rows are reported, never PASS** (D-19-45): accepted. D-19-45 is the board decision Task 2's acceptance allows, and `19-LD-latency.md` records it.
+2. **F as the median of the references before and after the session:** accepted. It follows ADR-002 §3 and T-M9.
+3. **LD-4's stub at the run's limit plus 3 ms:** accepted, on G0′d only, provided the self-test still shows a miss is caught on both variants' path. Gp′d's harness path differs only in its builder, `makeGatedDurable`; the stub wiring (`durableDeployment`) and the verdict path are the same code. So Gp′d keeps a minimal check in process: the stub reaches every Gp′d call, and a Gp′d miss alone exits 1. The test file went from 775 s to 354 s here.
+4. **Refused calls in the copies cells are counted, not fatal:** accepted. The count is in each copies run's line, a "Refused calls" column in both copies tables, the summary lines, the report and `19-LD-latency.md`. An unexplained refusal still aborts.
+5. **The one-busy-one-idle cell at five repetitions:** accepted.
+
 ## Deviations
 
-1. **The two-copy cell is reported, never judged** (D-19-45), where the plan's text and Task 2's verify judge it against the one-copy line. Its rows read "reported (D-19-45): within / over the one-copy line", never PASS or FAIL, so Task 2's two-copy greps won't match. Task 2's acceptance allows "a board decision recorded in 19-LD-latency.md", and the file records it.
-2. **LD-4's stub** adds the run's limit plus 3 ms to every journal `fsync`, not a flat 3 ms. On this disk a flat 3 ms can't exceed a board limit of 1 ms + 2 × 8–10 ms, so the self-test would pass here and fail only in CI. The stub's delay comes from the session's first reference.
-3. **F's rule:** the median of the before and after references (their mean), following ADR-002 §3 and T-M9 §7. The plan names both references but no rule. **For the CTO to confirm.**
-4. **The one-busy-one-idle cell runs in repetitions 0, 3, 6, 9 and 12**, with T-M9's registered 300 calls at 100 ms, to bound CI time (each run lasts 30 s or more). With five repetitions its added p99 has an HL estimate and no CI.
+1. **The two-copy cell is reported, never judged** (D-19-45; CTO decision 1), where the plan's text and Task 2's verify judge it against the one-copy line. Its rows read "reported (D-19-45): within / over the one-copy line", never PASS or FAIL, so Task 2's two-copy greps won't match. Task 2's acceptance allows "a board decision recorded in 19-LD-latency.md", and the file records it.
+2. **LD-4's stub** adds the run's limit plus 3 ms to every journal `fsync` of G0′d, not a flat 3 ms (CTO decision 3). On this disk a flat 3 ms can't exceed a board limit of 1 ms + 2 × 8–10 ms, so the self-test would pass here and fail only in CI. The stub's delay comes from the session's first reference. Gp′d is checked in process.
+3. **F's rule:** the median of the before and after references (their mean), following ADR-002 §3 and T-M9 §7 (CTO decision 2). The plan names both references but no rule.
+4. **The one-busy-one-idle cell runs in repetitions 0, 3, 6, 9 and 12** (CTO decision 5), with T-M9's registered 300 calls at 100 ms, to bound CI time (each run lasts 30 s or more). With five repetitions its added p99 has an HL estimate and no CI.
 5. **The copies cells use G0′d (W1)**, as T-M9's WA and WB did. A plan-gated two-copy cell would also measure cross-copy conflicts on shared caps (19-01's WD: 2–95 ms), and isn't run.
-6. **Refused calls in the copies cells** (a durable wait past 2,000 ms, D-19-11) are counted, reported and kept in the samples rather than fatal, so a stall under contention (19-17: 2.8 s in CI) can't turn a reported cell into a gate. A refusal the journal's `durableTimeouts` doesn't account for still aborts the session. In judged single-copy runs, any refusal aborts the run, as in every other mode.
+6. **Refused calls in the copies cells** (a durable wait past 2,000 ms, D-19-11; CTO decision 4) are counted, reported and kept in the samples rather than fatal, so a stall under contention (19-17: 2.8 s in CI) can't turn a reported cell into a gate. A refusal the journal's `durableTimeouts` doesn't account for still aborts the session. In judged single-copy runs, any refusal aborts the run, as in every other mode.
 7. **The miss catch-up probe** wraps `fs.statSync` in the instrumented child instead of a `src/` seam, and runs after the repetitions, never paired. A stub run (LD-4) skips it.
 8. **`--no-copies`** was added so LD-4's self-test doesn't spend minutes on reported cells.
 9. **"Write the first CI run into 19-LD-latency.md"** waits for a push.
@@ -103,11 +114,9 @@ A third quick run (the final gate chain, with heavier loads beside it) had F = 2
 
 ## For the CTO, and the board
 
-- **The checkpoint (Task 2).** Two things need you:
-  - **CI verdict rows:** a push of this branch, or of the phase branch after merging it, starts the `latency` job. If a judged durable cell misses, I stop and report the numbers.
-  - **The board-machine quick check:** `--durable --reps 15 --limits board` on Node 22.23.3, under `~/wt/.mcpack-judged-run`, with the machine idle and load under 1.5. About 2 hours here. When should it run? Other engineers are active.
-- **F's rule** (deviation 3) and **LD-4's stub** (deviation 2) are method choices for the durable mode, made in code and stated in `19-LD-latency.md`. Neither changes a Phase 18 limit or the statistic.
-- **The `core` job's time.** If the 2–4 minutes LD-4 and LD-3 add there are too many, LD-4 could stub only G0′d (halving it).
+**The checkpoint (Task 2), as the CTO set it:**
+- **CI verdict rows:** the CTO merges `feature/19-16-latency` into the phase branch, runs the full gate and pushes. The `latency` job's rows come back to me for `19-LD-latency.md`. A judged durable CI cell that misses goes to the board.
+- **The board-machine quick check:** when the CTO says the machine is idle (after the two fixes running now), I run `--durable --reps 15 --limits board` on Node 22.23.3, under `~/wt/.mcpack-judged-run`, with the load under 1.5 and nothing else running. It takes about 2 hours, and is recorded in `19-LD-latency.md` as "quick check".
 
 ## ADR change log (D-19-37; for the phase gate, not edited here)
 
@@ -120,21 +129,23 @@ A third quick run (the final gate chain, with heavier loads beside it) had F = 2
 
 ## Gates
 
-**The final chain:** Node 22.23.3, one `&&` chain, after merging ae98ede. It ran 02:03–02:35 UTC, printed `GATES-OK` and exited 0. Nothing was rerun: ph2-timing and the latency quick run passed on their first try, with the F-1 fix and the MC-5 work running beside them.
+**The final chain:** Node 22.23.3, one `&&` chain, on the tree with CTO decisions 3 and 4. It ran 02:44–03:03 UTC, printed `GATES-OK` and exited 0. Nothing was rerun: ph2-timing and the latency quick run passed on their first try, with other engineers' fixes running beside them.
 
 | Gate | Result |
 |---|---|
-| The plan's verify (typecheck, `typecheck:test`, build, `vitest run test/latency-durable.test.ts`, coverage, oidc, `--durable --quick`, the `--durable` grep in ci.yml, the LD-1 … LD-4 and T-M9 greps) | pass; the LD file 16 of 16 |
-| `npm run test:coverage` | 94 files, **4,027 tests passed, 99.52% statements** (14,446 / 14,515) |
+| The plan's verify (typecheck, `typecheck:test`, build, `vitest run test/latency-durable.test.ts`, coverage, oidc, `--durable --quick`, the `--durable` grep in ci.yml, the LD-1 … LD-4 and T-M9 greps) | pass; the LD file 18 of 18 |
+| `npm run test:coverage` | 94 files, **4,029 tests passed, 99.52% statements** (14,446 / 14,515) |
 | oidc `test:coverage` | 416 passed, 100% statements (unchanged) |
-| `latency-v2.ts --durable --quick` | exit 0, not judged (quick); numbers above |
+| `latency-v2.ts --durable --quick` | exit 0, not judged (quick); every copies row with its refused count (0) |
 | `cmp README.md docs/docs.md`; `npm run check:invisible` | pass |
 | `npm run test:multi` | 13 files, 43 passed, 1 skipped (T-D1's full volume: no loop mount here) |
 | `npx tsx test/harness/ph2-timing.ts` | PASS (1,000 calls per class, 3 repeats) |
 | `npx tsx test/harness/rc18-self-check.ts` | 90 passed, 0 failed |
-| `npx tsx test/harness/latency-v2.ts --gated --quick` | exit 0, not judged. Gp′ − B1′ HL: N=1 0.804 ms, N=32 27.1 ms. G0′ − B1′: 0.253 ms, 1.299 ms |
+| `npx tsx test/harness/latency-v2.ts --gated --quick` | exit 0, not judged. Gp′ − B1′ HL: N=1 0.268 ms, N=32 25.0 ms. G0′ − B1′: 0.027 ms, 0.451 ms |
 
-An earlier full chain, at 75ae27e before ae98ede and the refused-calls change, also passed whole (01:17–01:48 UTC: 4,026 tests, 99.51%).
+Two earlier full chains also passed whole, with no rerun:
+- at 75ae27e, before ae98ede (01:17–01:48 UTC; 4,026 tests, 99.51%);
+- after merging ae98ede, before CTO decisions 3 and 4 (02:03–02:35 UTC; 4,027 tests, 99.52%).
 
 **Before each commit:**
 - the private-terms check, over every tracked file and over the commit messages;
@@ -153,5 +164,8 @@ An earlier full chain, at 75ae27e before ae98ede and the refused-calls change, a
 | `5c2a2bf` test | LD-1 to LD-4 and T-M9 |
 | `0e209b3` ci | the durable step in the `latency` job |
 | `b9bbce0` docs | `19-LD-latency.md` |
+| `f23c943` docs | this summary, first version |
+| `07d90d3` test | CTO decisions 3 and 4: LD-4 stubs G0′d only, Gp′d checked in process; refused calls in every copies output |
+| `e4d8e5b` docs | `19-LD-latency.md`: the CTO decisions, LD-4 on G0′d, the refused-calls column |
 
-This summary is the last commit.
+This summary's update, recording the CTO decisions, is the last commit.
