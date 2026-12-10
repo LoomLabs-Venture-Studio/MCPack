@@ -44,7 +44,8 @@
  * - closed plans, unless a dead letter refers to one (18-CARRY C7; RT-15);
  * - hold records made under a setting no longer active that are final and
  *   not carried (closed at a switch, or old tombstones no lookup can reach),
- *   with their grants, actions and dedupe entries (ADR-004 decision 9);
+ *   with their grants, actions, dedupe entries and the operation records of
+ *   their runs (ADR-004 decision 9; the 19-15 fix);
  * - old-key usage windows that are spent, with their carried entries (Q5);
  * - hold events every configured subscriber acknowledged (D-19-23);
  * - `writer` records: the highest writer number and the highest generation
@@ -356,10 +357,20 @@ export interface Snapshot {
 
 const CURSOR_PREFIX = 'outbox-cursor/';
 
-/** A hold record's status and plan, or undefined for a value that isn't one. */
-function holdOf(value: unknown): { readonly status: string; readonly planId: string | null; readonly dedupeKey?: string } | undefined {
+/** A hold record's status, plan, dedupe entry and its executions' operation records, or undefined for a value that isn't one. */
+function holdOf(
+  value: unknown,
+): { readonly status: string; readonly planId: string | null; readonly dedupeKey?: string; readonly executions: readonly string[] } | undefined {
   if (!isObject(value) || typeof value['status'] !== 'string') return undefined;
-  return { status: value['status'], planId: typeof value['planId'] === 'string' ? value['planId'] : null, ...(typeof value['dedupeKey'] === 'string' ? { dedupeKey: value['dedupeKey'] } : {}) };
+  const executions = Array.isArray(value['executions'])
+    ? value['executions'].flatMap((e) => (isObject(e) && typeof e['opKey'] === 'string' ? [e['opKey']] : []))
+    : [];
+  return {
+    status: value['status'],
+    planId: typeof value['planId'] === 'string' ? value['planId'] : null,
+    ...(typeof value['dedupeKey'] === 'string' ? { dedupeKey: value['dedupeKey'] } : {}),
+    executions,
+  };
 }
 
 /** Hold statuses that can still change, or carry a dead letter (ADR-003 §5.10). */
@@ -411,6 +422,8 @@ export function buildSnapshot(view: SnapshotView, params: SnapshotParams): Snaps
         drop.add(key);
         for (const other of [`hold-request/${d}`, `hold-result/${d}`, `hold-action/${d}`]) drop.add(other);
         if (hold.dedupeKey !== undefined) drop.add(hold.dedupeKey);
+        // Its executions' operation records (keepUntil null: the sweep deletes them with the tombstone, 19-15 fix).
+        for (const opKey of hold.executions) drop.add(opKey);
       }
     } else if (WINDOW_PREFIXES.some((p) => key.startsWith(p)) && !stateFits(key, value, setting) && windowSpent(value, at)) {
       drop.add(key);

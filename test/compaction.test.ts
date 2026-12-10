@@ -1152,3 +1152,34 @@ describe('compaction, option B: drafted before the write lock', () => {
     await fileOps.close(fd);
   });
 });
+
+// ─── op/ records (19-15 fix, CTO decisions 1–4) ──────────────────────────────
+
+describe('operation records: dropped with the holds they ran', () => {
+  const C1 = key('c1');
+  const C2 = key('c2');
+  const P1 = key('p1');
+  const R1 = key('r1');
+  const k1 = (): GateKeys => ({ content: ring(C1), principal: ring(P1), request: ring(R1) });
+  const k2 = (): GateKeys => ({ content: ring(C2, [C1]), principal: ring(P1), request: ring(R1) });
+  it('orphaned execution records: compaction drops a hold closed by a key switch together with its executions\' operation records', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: k1() });
+    const handle = await g.planHandle();
+    const holdId = await g.held('issue_refund', { invoice_id: 'inv-5', amount: 15_000, plan_handle: handle });
+    expect(await g.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await g.settled();
+    const record = (await g.record(holdId))!;
+    expect(record.status).toBe('completed');
+    const executions = record.executions.map((e) => e.opKey);
+    expect(executions).toHaveLength(1);
+    expect(await g.store.get(executions[0]!)).toBeDefined();
+    await g.close();
+    g = await startGate(h, { keys: k2() });
+    await compactNow(g.store, h);
+    // The final old-key hold is dropped (no lookup can reach it), and its execution's record with it.
+    expect(await g.store.get(holdKeyOf(ring(C1), holdId))).toBeUndefined();
+    expect(await g.store.get(executions[0]!)).toBeUndefined();
+    await g.close();
+  });
+});
