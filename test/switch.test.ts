@@ -19,7 +19,7 @@ import { readStartupAnchor } from '../src/evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../src/evidence/sink.js';
 import { appendVerdict } from '../src/evidence/checkpoint.js';
 import { verifyEvidenceChain } from '../src/evidence/verify.js';
-import { holdKeyOf } from '../src/holds/hold-store.js';
+import { callerKeysFor, callerKeysOf, holdKeyOf } from '../src/holds/hold-store.js';
 import { CARRIED_KEY } from '../src/journal/chain.js';
 import { COMPACTION_KEY, createCompactionDuty, KEPT_FILE, RETIRED_KEY } from '../src/journal/compaction.js';
 import type { DutyHandle } from '../src/journal/duties.js';
@@ -46,7 +46,7 @@ import { createGateClock } from '../src/state/memory-store.js';
 import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
 import type { HashSetting } from '../src/state/store.js';
 import type { MCPackConfig } from '../src/types.js';
-import { ALICE, BOB, journalHome, json, key, lockTable, memoryLocks, OPS, ring, RULEBOOK as RULEBOOK_GATE, startGate, T0 } from './support/journal-gate.js';
+import { ALICE, BOB, journalHome, json, key, lockTable, memoryLocks, OPS, person, ring, RULEBOOK as RULEBOOK_GATE, startGate, T0 } from './support/journal-gate.js';
 import { textOf } from './support/counting-upstream.js';
 import type { GateKeys, JournalHome } from './support/journal-gate.js';
 
@@ -676,5 +676,30 @@ describe('switch: edges', () => {
     const b = await served(h, table, 2, 'c2', {}, { sink });
     expect(h.logs.some((l) => l.includes("isn't anchored outside the journal"))).toBe(true);
     await stop(b);
+  });
+});
+
+// ─── Security: rule AR after a switch ────────────────────────────────────────
+
+describe('security: rule AR after a switch', () => {
+  it('rule AR after a content-key switch: the caller acting as operator on their own carried dead letter is still refused (keys computed under the hold\'s key); another operator settles it; a key no longer loaded gives no keys (fail closed)', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: before() });
+    const holdId = await g.deadLetter();
+    // The same person as ALICE (her person key), holding the dead-letter role.
+    const aliceAsOps = person('person-o', { userKey: ALICE.userKey });
+    const settle = { action: 'settle_done', resultRef: 'ref-1' } as never;
+    const before1 = await g.act(aliceAsOps, holdId, settle);
+    expect(before1).toMatchObject({ ok: false });
+    await g.close();
+    g = await startGate(h, { keys: contentSwitched() });
+    // After the switch the approver's keys are computed under c1, the key the hold's keys name: still self.
+    expect(await g.act(aliceAsOps, holdId, settle, ring(C1))).toEqual(before1);
+    expect(await g.act(OPS, holdId, settle, ring(C1))).toMatchObject({ ok: true });
+    await g.close();
+    const stored = callerKeysOf(ring(C1), ALICE);
+    expect(callerKeysFor(ring(C2, [C1]), ALICE, stored)).toEqual(stored);
+    expect(callerKeysFor(ring(C1), ALICE, stored)).toEqual(stored);
+    expect(callerKeysFor(ring(C2), ALICE, stored)).toBeUndefined();
   });
 });
