@@ -3,10 +3,17 @@
  * 9; ADR-004 decision 9 "Compaction restates the active setting"; ADR-003
  * §5.3, decision 5; D-19-20, D-19-27; red team RT-02; FU-08; plan 19-15).
  *
- * **What it does.** The copy holding the compaction duty, under the write
- * lock and after catching up, replaces the journal with a **snapshot** of the
- * whole live state view ({@link buildSnapshot}), in a new file that continues
- * both chains:
+ * **What it does.** The copy holding the compaction duty replaces the
+ * journal with a **snapshot** of the whole live state view
+ * ({@link buildSnapshot}), in a new file that continues both chains. The
+ * costly part runs **before the write lock** (option B, the 19-15 fix): every
+ * state record's body digest and frame parts are prepared from the view
+ * ({@link draftSnapshot}), in slices that yield to the event loop. Under the
+ * lock the copy catches up on what was written meanwhile (the delta), builds
+ * the snapshot from the view as it then is, and seals it, reusing the draft
+ * for every value that didn't change; the result is byte for byte what a
+ * snapshot built wholly under the lock is. The view is brought to the new
+ * file right after the lock is released. The snapshot:
  * 1. Its first record is a `checkpoint` restatement linking to the replaced
  *    head (`prev`, `evidencePrev`), whose `nextHash` restates the active
  *    setting. Then every state key in key order, then the hold events some
@@ -63,16 +70,16 @@
  */
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import type { Digest } from '../crypto/digest.js';
+import type { Digest, HashAlg } from '../crypto/digest.js';
 import { readLatestCheckpoint } from '../evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../evidence/sink.js';
 import { buildGateEvidence, evidenceKey } from '../state/records.js';
 import type { CommitBatch, CommitResult, HashSetting, Versioned } from '../state/store.js';
-import { CARRIED_KEY, JournalChain, prepareRecord, recordBody, tagFits } from './chain.js';
+import { CARRIED_KEY, digestOf, JournalChain, prepareRecord, recordBody, tagFits } from './chain.js';
 import type { ChainOptions, ChainStart, FoundTag, PreparedRecord, StateTags, UnchainedRecord } from './chain.js';
 import type { DutyHandle, DutyStopReason, DutyWork } from './duties.js';
 import type { FileOps } from './fileops.js';
-import { canonicalJson, encodeBatch, encodeRecord, MAX_PAYLOAD_BYTES, MAX_RECORDS, parseKeyedDigest } from './format.js';
+import { canonicalJson, encodeBatch, encodeRecord, JournalLimitError, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, parseKeyedDigest } from './format.js';
 import type { JournalRecord, WriterRecord } from './format.js';
 import { inspectJournal } from './recover.js';
 import { frameBound } from './writer.js';
@@ -471,36 +478,149 @@ export interface SealedSnapshot {
   readonly bytes: number;
 }
 
+// ─── The draft (option B: the costly part before the write lock) ────────────────
+
 /**
- * Seal a snapshot's records into batches within the limits (§2.1:
- * {@link MAX_RECORDS} records, {@link MAX_PAYLOAD_BYTES} bytes), the first
- * linked to the replaced head.
+ * A state record's position-free parts, prepared before the write lock
+ * (19-15 option B): its body digest (§2.4 `bodyDigest`, the costly hash of the
+ * whole value), the body's canonical length (batch grouping), and the
+ * canonical JSON of its key and value (its frame). Reused under the lock only
+ * for the same value object, so a key the delta changed is prepared again.
  *
  * @since v2.0 (Phase 19)
  */
-export function sealSnapshot(records: readonly UnchainedRecord[], head: ReplacedHead, setting: HashSetting, time: number, writer: number): SealedSnapshot {
+export interface PreparedState {
+  /** The value it was prepared from: reused only while the record still holds this very object. */
+  readonly value: unknown;
+  readonly alg: HashAlg;
+  readonly bodyDigest: Digest;
+  /** UTF-8 bytes of the body's canonical JSON. */
+  readonly bodyBytes: number;
+  readonly keyJson: string;
+  readonly valueJson: string;
+}
+
+/**
+ * The draft of a snapshot: prepared state records by key.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export type SnapshotDraft = ReadonlyMap<string, PreparedState>;
+
+/**
+ * One state record's prepared parts. The body is `{ v: 0, kind: 'state', key,
+ * value }` (prepareRecord's), whose canonical JSON (RFC 8785, keys in code-unit
+ * order) is assembled from the key's and the value's.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function prepareState(key: string, value: unknown, alg: HashAlg): PreparedState {
+  const keyJson = canonicalJson(key);
+  const valueJson = canonicalJson(value);
+  const body = `{"key":${keyJson},"kind":"state","v":0,"value":${valueJson}}`;
+  return { value, alg, bodyDigest: digestOf(alg, body), bodyBytes: Buffer.byteLength(body, 'utf8'), keyJson, valueJson };
+}
+
+/** Options of {@link draftSnapshot}. @since v2.0 (Phase 19) */
+export interface DraftOptions {
+  /** Work this long at most before yielding to the event loop, so this copy's calls go on meanwhile; default 4 ms. */
+  readonly sliceMs?: number;
+  /** The clock the slices are measured on; default `performance.now`. */
+  readonly timer?: () => number;
+}
+
+/**
+ * The draft of the state entries `entries` (module comment; 19-15 option B),
+ * prepared in slices that yield to the event loop. Before the write lock: what
+ * other copies (or this one) write meanwhile is the delta, folded in under the
+ * lock by preparing again the records whose value changed.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function draftSnapshot(entries: readonly (readonly [string, unknown])[], alg: HashAlg, options: DraftOptions = {}): Promise<SnapshotDraft> {
+  const sliceMs = options.sliceMs ?? 4;
+  const timer = options.timer ?? (() => performance.now());
+  const draft = new Map<string, PreparedState>();
+  let sliceStart = timer();
+  for (const [key, value] of entries) {
+    draft.set(key, prepareState(key, value, alg));
+    if (timer() - sliceStart >= sliceMs) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sliceStart = timer();
+    }
+  }
+  return draft;
+}
+
+/** A sealed state record's frame from its prepared parts: its canonical JSON (keys in code-unit order), as encodeRecord writes it. */
+function stateFrame(record: { readonly seq: number; readonly prev: string; readonly hash: string }, parts: PreparedState): Uint8Array {
+  const text = `{"hash":${JSON.stringify(record.hash)},"key":${parts.keyJson},"kind":"state","prev":${JSON.stringify(record.prev)},"seq":${record.seq},"v":0,"value":${parts.valueJson}}`;
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length > MAX_FRAME_BYTES) throw new JournalLimitError('frame', `a journal record is ${bytes.length} bytes; the limit is ${MAX_FRAME_BYTES}.`);
+  return bytes;
+}
+
+/**
+ * Seal a snapshot's records into batches within the limits (§2.1:
+ * {@link MAX_RECORDS} records, {@link MAX_PAYLOAD_BYTES} bytes), the first
+ * linked to the replaced head. With a `draft` (19-15 option B), a state record
+ * whose value is the very object the draft prepared reuses its body digest and
+ * frame parts; every other record is prepared here. The result is byte for
+ * byte the same either way (`test/compaction.test.ts`, option B).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function sealSnapshot(
+  records: readonly UnchainedRecord[],
+  head: ReplacedHead,
+  setting: HashSetting,
+  time: number,
+  writer: number,
+  draft?: SnapshotDraft,
+): SealedSnapshot {
   const start: ChainStart = { seq: head.seq + 1, prev: head.hash, evidenceSeq: head.evidenceSeq + 1, evidencePrev: head.evidenceHash };
   let chain = JournalChain.empty(JOURNAL_CHAIN_OPTIONS);
   const batches: { records: readonly JournalRecord[]; bytes: Uint8Array }[] = [];
   let total = 0;
   let group: PreparedRecord[] = [];
+  /** The draft's parts of each record in `group` that used them (null for one prepared here). */
+  let parts: (PreparedState | null)[] = [];
   let groupBytes = 0;
   const flush = (): void => {
     if (group.length === 0) return;
     const first = chain.headSeq === 0;
     const sealed = chain.seal(group, { time, writer }, first ? start : undefined);
-    const frames = sealed.records.map((record) => encodeRecord(record));
+    const frames = sealed.records.map((record, i) => {
+      const p = parts[i];
+      return p === null || p === undefined || record.kind !== 'state' ? encodeRecord(record) : stateFrame(record, p);
+    });
     const bytes = encodeBatch({ writer, firstSeq: first ? start.seq : chain.headSeq + 1, time, frames });
     batches.push({ records: sealed.records, bytes });
     total += bytes.length;
     chain = sealed.next;
     group = [];
+    parts = [];
     groupBytes = 0;
   };
   for (const record of records) {
-    const prepared = prepareRecord(record, setting.alg);
-    const bytes = frameBound(Buffer.byteLength(canonicalJson(prepared.body), 'utf8') + 64);
-    if (group.length > 0 && (group.length + 1 > MAX_RECORDS || groupBytes + bytes > MAX_PAYLOAD_BYTES)) flush();
+    const drafted = record.kind === 'state' ? draft?.get(record.key) : undefined;
+    let prepared: PreparedRecord;
+    let bodyBytes: number;
+    if (drafted !== undefined && record.kind === 'state' && drafted.value === record.value && drafted.alg === setting.alg) {
+      prepared = { kind: 'state', body: { v: 0, kind: 'state', key: record.key, value: record.value }, alg: drafted.alg, bodyDigest: drafted.bodyDigest };
+      bodyBytes = drafted.bodyBytes;
+      parts.push(drafted);
+    } else {
+      prepared = prepareRecord(record, setting.alg);
+      bodyBytes = Buffer.byteLength(canonicalJson(prepared.body), 'utf8');
+      parts.push(null);
+    }
+    const bytes = frameBound(bodyBytes + 64);
+    if (group.length > 0 && (group.length + 1 > MAX_RECORDS || groupBytes + bytes > MAX_PAYLOAD_BYTES)) {
+      const last = parts.pop()!;
+      flush();
+      parts.push(last);
+    }
     group.push(prepared);
     groupBytes += bytes;
   }
@@ -710,6 +830,11 @@ export interface CompactOptions {
   readonly anchoredSeq: number | null;
   /** The duty's fence: the compaction is skipped if the duty was lost. */
   readonly fence: Readonly<Record<string, number>>;
+  /**
+   * Internal (tests, option B): runs after the draft, before the write lock is asked for. What it writes is the
+   * delta the snapshot folds in under the lock.
+   */
+  readonly afterDraft?: () => Promise<void>;
 }
 
 /** @since v2.0 (Phase 19) */

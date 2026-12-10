@@ -161,7 +161,7 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 
 ## Compaction
 
-The journal only grows, so MCPack compacts it. One copy of the deployment does it (the compaction duty), under the write lock, when one of these is due (not configurable):
+The journal only grows, so MCPack compacts it. One copy of the deployment does it (the compaction duty) when one of these is due (not configurable). It prepares the snapshot first, while every copy goes on writing, and holds the write lock only to add what was written meanwhile and write the snapshot out:
 
 - the journal file passes 64 MiB;
 - an hour has passed since the file started and it holds deleted sealed data (requests and results of finished holds, kept results of operations);
