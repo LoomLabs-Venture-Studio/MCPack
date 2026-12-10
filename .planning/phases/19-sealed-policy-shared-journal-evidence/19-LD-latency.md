@@ -2,7 +2,7 @@
 
 The durable path's latency, measured by the board's method, in CI on every pull request and push to `main`, and on the board's machine. This file records the method and the runs.
 
-**Result (2026-12-10):** the board's judged durable run on its machine **passes** all four blocking cells, on 66638ac (the benchmark's no-signal client and the 100 MiB compaction trigger merged), with no invalid cell and no refused call ("The board's judged run", below; its report is kept in `19-16-reports/board-machine.json`). CI run 48572487318 on the same commit passes them against the CI limits. The run of the night before, on c69053a, failed both N=32 cells and starved the idle copy; the benchmark's own client caused it, and that run is superseded.
+**Result (2026-12-10):** the board's judged durable run on its machine **passes** all four blocking cells, on 66638ac (the benchmark's no-signal client and the 100 MiB compaction trigger merged), with no invalid cell and no refused call ("Judged run", below; its report is kept in `19-16-reports/board-machine.json`). CI run 48572487318 on the same commit passes them against the CI limits. The run of the night before, on c69053a, failed both N=32 cells and starved the idle copy; the benchmark's own client caused it, and that run is superseded.
 
 **Decisions this follows:**
 - **Q4 (a), D-19-08 (board, 2026-12-09).** Each Phase 18 limit plus 2 × fsync_p99. No plan: 1 ms + 2F at N=1, 2 ms + 2F at N=32. With a plan: 1.5 ms + 2F and 20 ms + 2F. Judged on the board's machine (Node 22.23.3, idle), F measured there. CI: the runners' ceilings (50 ms without a plan, 150 ms with one) + 2F of the runner. macOS reported.
@@ -146,7 +146,7 @@ After the repetitions, one instrumented run per durable variant and N wraps `fs.
 
 **Task 2's verify and D-19-45.** The plan's Task 2 verify expects a `| PASS |` row for `two-copy` at N=1 and N=32, from the plan's text ("the two-copy cell is judged against the same limit as the one-copy N=32 cell"). The board's later D-19-45 makes the two-copy cell reported, not judged. Its rows therefore read "reported (D-19-45): within the one-copy line" or "over the one-copy line", never PASS or FAIL, and they never set the exit code. Task 2's acceptance allows "a board decision recorded in 19-LD-latency.md": D-19-45 is that decision for the two-copy rows. The G0′d and Gp′d rows are judged as the verify expects.
 
-## The board's judged run (board machine, 2026-12-10)
+## Judged run: the board's run on its machine (2026-12-10)
 
 **PASS: all four blocking cells**, exit 0. `npx tsx test/harness/latency-v2.ts --durable --reps 15 --limits board`, run by the board on its machine under the judged-run marker.
 - **Commit:** 66638ac (`feat/19-sealed-journal`: the benchmark's no-signal client, the 100 MiB compaction trigger, and 19-15's compaction hold and operation records).
