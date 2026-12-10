@@ -21,11 +21,24 @@
  * the duty meanwhile, and the lock is released again.
  *
  * **Takeover** (a paused or stuck holder, ADR-001 §4.7 item 8): when the lock
- * is busy and the heartbeat is older than {@link DUTY_LIVENESS_MS}, a copy
- * writes the next epoch (compare-and-set against the record it read before it
- * looked at the heartbeat, so of two copies taking over only one wins) and
- * runs the duty without the lock, trying it every heartbeat until it frees.
- * Its own heartbeat keeps a third copy from taking over too.
+ * is busy and the heartbeat is older than {@link DUTY_LIVENESS_MS} (or
+ * missing), a copy writes the next epoch (compare-and-set against the record
+ * it read before it looked at the heartbeat, so of two copies taking over only
+ * one wins) and runs the duty without the lock, trying it every heartbeat
+ * until it frees. Its own heartbeat keeps a third copy from taking over too.
+ *
+ * **Only a heartbeat that stays still counts** (finding F-1, 19-17). A copy
+ * that has just taken the lock hasn't touched the heartbeat yet, and the file
+ * it finds is missing (a new deployment) or a previous holder's (set back at
+ * a clean stop, or left by a copy that died long ago): both look stale. So a
+ * standby remembers what it saw while the lock was busy, the epoch record's
+ * version and the heartbeat's time, and takes over only when the heartbeat is
+ * stale and that same pair was already seen at an earlier try at least two
+ * heartbeats before. A copy that just took the lock touches the heartbeat and
+ * writes its epoch within that, so the pair changes; a paused holder's stays
+ * still. Standbys look at every retry, so a paused holder is still taken over
+ * within the liveness timeout plus one retry; one paused before its first
+ * heartbeat, two heartbeats after a standby first saw it.
  *
  * **Losing it.** Every retry interval a holder catches up (so an idle holder
  * also notices a higher configuration generation, ADR-001 §4.7 item 10) and
@@ -273,6 +286,8 @@ interface Slot {
   /** One operation at a time per duty; a round finding one running skips it. */
   busy: boolean;
   removed: boolean;
+  /** What a retry last saw while the lock was busy (F-1): the epoch record's version, the heartbeat's time, and since when. */
+  seen: { readonly version: number; readonly beatAt: number | null; readonly since: number } | undefined;
 }
 
 /**
@@ -416,6 +431,7 @@ export function createDuties(options: DutiesOptions): Duties {
       return;
     }
     if (tryLock(slot)) {
+      slot.seen = undefined;
       slot.lockHeld = true;
       let won = false;
       try {
@@ -433,7 +449,15 @@ export function createDuties(options: DutiesOptions): Duties {
       await store.catchUp();
       const { record, version } = await readRecord(slot);
       const beatAt = await hb.mtimeMs(heartbeatFile(options.journalDir, slot.name));
-      if (beatAt !== null && wallNow() - beatAt <= livenessMs) return;
+      const now = wallNow();
+      // F-1: remember what this try saw, and since when it has looked the same.
+      const before = slot.seen;
+      const same = before !== undefined && before.version === version && before.beatAt === beatAt;
+      if (!same) slot.seen = { version, beatAt, since: now };
+      if (beatAt !== null && now - beatAt <= livenessMs) return;
+      // Stale or missing, but a copy that took the lock a moment ago looks the same: only a pair that stayed still counts.
+      if (!same || now - before.since < 2 * heartbeatMs) return;
+      slot.seen = undefined;
       await claim(slot, record, version, true);
     } catch {
       // An unreadable heartbeat or a failed journal: no takeover.
@@ -498,6 +522,7 @@ export function createDuties(options: DutiesOptions): Duties {
         takeovers: 0,
         busy: false,
         removed: false,
+        seen: undefined,
       };
       (slot as { handle: DutyHandle }).handle = Object.freeze({
         name,
