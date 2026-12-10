@@ -450,4 +450,6 @@ Updated to the PLAN.md files. "Owner" means the test or requirement is in that p
 - Board, at 19-18: in 2.0 an operator can't close an approved plan, only deny holds (19-14); a plan-revoke command is a Phase 20/22 candidate.
 - Phase 20/22 (D-19-46): a priority lane for approver decisions under a flood; then revisit FL-3's 2x ratio.
 - Phase 20: thread the hash method through the gate (about 15 call sites) so a method switch can be tested end to end (19-15 decision 2).
+- 19-18 / Phase 20 (19-17): `handle.destroy()` doesn't return a promise, so a public-API server can't wait for its journal to close; once every copy has stopped, the evidence sink can trail by a few records until a copy runs again (docs; ask whether a final drain on close is cheap).
+- Fixes in flight before 19-17's board run: F-1 (two copies starting at once both claim a duty; `src/journal/duties.ts`), MC-5 (an idle copy waited 2.8 s in CI; fairness under CPU contention, under diagnosis).
 - Phase 20: merge the two canonicalisers; byte cap on scopes; optional tool-error flag on `completed` evidence (19-11); role-only deployments run no hold sweep (Phase 18 behaviour).

@@ -23,7 +23,9 @@
  * `runsIdle`, `metrics`, `stamps` (each flush's moments, epoch ms), `close`;
  * for 19-12's duties: `metricsAll`, `listen`, `listener`, `unlisten`,
  * `callOp` (an operation ID), `reads` (the authority reads), `decideTimed`,
- * `floodStart`, `floodStop`; and for the clock tests (19-14): `setClock` (the
+ * `floodStart`, `floodStop`; for T-M7, `holdFsync` (the copy's next fsync of
+ * the journal file waits, inside a flush and holding the write lock; answers
+ * once it does) and `releaseFsync`; and for the clock tests (19-14): `setClock` (the
  * copy's system clock: an offset from the real one, or pinned at a time),
  * `clock` (the gate's time and `metrics().clock`) and `plan` (a plan record's
  * version, status and expiry). A copy's system clock is injected
@@ -146,6 +148,36 @@ const { createBuildBackend } = await load('backend.js');
 const { loadManifest, manifestToolEntry } = await load('manifest/manifest.js');
 const { holdKeyOf, requestKeyOf } = await load('holds/hold-store.js');
 const { planKeyOf } = await load('plans/plan-store.js');
+const { nodeRawFs } = await load('journal/fileops.js');
+
+// T-M7: 'holdFsync' holds this copy's next fsync of the journal file, which it makes only inside a flush while it
+// holds the write lock, and answers once that fsync waits; 'releaseFsync' lets it go on. The journal directory and
+// every other file are never held.
+const journalFile = '/' + cfg.journalDir.split('/').pop() + '/journal';
+const journalFds = new Set();
+let fsyncHold = null;
+let heldFsync = null;
+const raw = Object.freeze({
+  ...nodeRawFs,
+  open: async (path, flags, mode) => {
+    const fd = await nodeRawFs.open(path, flags, mode);
+    if (path.endsWith(journalFile)) journalFds.add(fd);
+    return fd;
+  },
+  close: async (fd) => {
+    journalFds.delete(fd);
+    return nodeRawFs.close(fd);
+  },
+  fsync: async (fd) => {
+    const hold = fsyncHold;
+    if (hold !== null && journalFds.has(fd)) {
+      fsyncHold = null;
+      hold.reached();
+      await hold.gate;
+    }
+    return nodeRawFs.fsync(fd);
+  },
+});
 
 let arm = null;
 let release = null;
@@ -236,7 +268,7 @@ try {
     },
     {
       ...createBuildBackend(tools), serverInfo: { name: 'copies', version: '1.0.0' }, holdSweepMs: cfg.holdSweepMs,
-      journalIo: { allowTmpfsForTests: true, flushStamps, wall, exit: (code) => setTimeout(() => process.exit(code), cfg.exitDelayMs) },
+      journalIo: { allowTmpfsForTests: true, flushStamps, wall, raw, exit: (code) => setTimeout(() => process.exit(code), cfg.exitDelayMs) },
     },
   );
   started = await startAssembled(assembled);
@@ -266,6 +298,21 @@ const settled = async (run) => {
 const listenerState = () => (listener === undefined ? null : { active: listener.active, address: listener.address });
 let flood = null;
 const ops = {
+  holdFsync: async () => {
+    let reached;
+    const waiting = new Promise((resolve) => (reached = resolve));
+    const gate = new Promise((resolve) => (heldFsync = resolve));
+    fsyncHold = { reached, gate };
+    await waiting;
+    return true;
+  },
+  releaseFsync: async () => {
+    const open = heldFsync;
+    heldFsync = null;
+    fsyncHold = null;
+    open?.();
+    return open !== null;
+  },
   arm: async ({ point }) => { arm = point ?? null; },
   release: async () => { const r = release; release = null; r?.(); return r !== null; },
   call: ({ tool, args }) => call(tool, args),
@@ -417,6 +464,13 @@ const take = async (dir, name, mode) => {
 const SETTING = { alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'k1' };
 const IDENTITY = { generation: null, fingerprint: 'sha384:' + 'f'.repeat(96), manifest: null, mode: 'enforce' };
 const POLICY = 'sha384:' + 'b'.repeat(96);
+// Like a copy's at recovery, a clock that starts at the journal's highest batch time: on the wall clock alone, a
+// clock stepped back (WSL2 and VMs correct theirs) times a batch before the last one, which the chain refuses.
+const journalClock = (summary) => {
+  const clock = createGateClock();
+  if (summary.maxTime !== null) clock.observe(summary.maxTime);
+  return clock;
+};
 const ops = {
   open: async ({ dir }) => {
     const root = await prepareJournalDir(dir, { fileOps: createFileOps() });
@@ -464,7 +518,8 @@ const ops = {
     const report = await inspectJournal(path, createFileOps());
     const seq = report.headSeq + 1;
     const record = { v: 0, kind: 'state', seq, prev: 'sha384:' + '0'.repeat(96), hash: 'sha384:' + '1'.repeat(96), key, value };
-    appendFileSync(path, encodeBatch({ writer: 99, firstSeq: seq, time: Date.now(), frames: [encodeRecord(record)] }));
+    // Timed at or after the last batch, so the chain link (checked after the time) is what gets it refused.
+    appendFileSync(path, encodeBatch({ writer: 99, firstSeq: seq, time: journalClock(report).now(), frames: [encodeRecord(record)] }));
     return seq;
   },
   // A correctly chained batch under another writer's number (T-J3), state records only.
@@ -473,7 +528,7 @@ const ops = {
     const fileOps = createFileOps();
     const recovered = await recover(path, fileOps);
     const fd = await fileOps.open(path, 'r+');
-    const w = new JournalWriter({ fd, fileOps, locks: locksOf(dir), chain: recovered.chain, writer, offset: recovered.bytes, clock: createGateClock() });
+    const w = new JournalWriter({ fd, fileOps, locks: locksOf(dir), chain: recovered.chain, writer, offset: recovered.bytes, clock: journalClock(recovered) });
     let outcome = 'pending';
     await w.writeLocked([{
       records: records.map((r) => prepareRecord(r, 'sha384')), keys: new Set(), durable: true, decides: false, notAfter: undefined, bytes: 0,
