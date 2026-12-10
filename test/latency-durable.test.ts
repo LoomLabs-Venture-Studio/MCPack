@@ -8,12 +8,20 @@
  *
  * Two harness runs are spawned once, at the same time, through `npx tsx` (as
  * LC-3): a quick durable run with the copies (LD-3, T-M9) and the LD-4
- * self-test (six repetitions, no copies, a stub past the board limits).
+ * self-test (six repetitions, no copies, G0′d's fsync stubbed past the board
+ * limits; CTO decision 3). Gp′d's side of LD-4 is checked in process: the
+ * same stub reaches every Gp′d call, and a Gp′d miss alone exits 1.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, statfsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statfsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
+import { startIssuerServer } from './support/identity-kit.js';
+import type { IssuerServer } from './support/identity-kit.js';
 import {
   BOARD_LIMITS,
   CI_LIMITS,
@@ -25,6 +33,7 @@ import {
   durableLimit,
   durableVerdict,
   judgeDurable,
+  makeGatedDurable,
   stubDelayBeyondLimit,
 } from './harness/latency-gated.js';
 import type { LimitsProfile } from './harness/latency-gated.js';
@@ -40,6 +49,7 @@ import {
 } from './harness/latency-copies.js';
 import type { CopiesAnalysis, CopyResult } from './harness/latency-copies.js';
 import { REFERENCE_SAMPLES, sessionFsyncP99 } from './harness/fsync-reference.js';
+import { ENDPOINT } from './harness/latency-variants.js';
 import type { DurableVariant } from './harness/latency-variants.js';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -82,7 +92,7 @@ let stubRun: Spawned;
 beforeAll(async () => {
   [quickRun, stubRun] = await Promise.all([
     harness(['--durable', '--quick']),
-    // LD-4: the board limits explicitly; every journal fsync of G0′d and Gp′d waits that run's limit plus 3 ms.
+    // LD-4: the board limits explicitly; every journal fsync of G0′d waits that run's limit plus 3 ms (Gp′d runs unstubbed).
     harness(['--durable', '--quick', '--reps', '6', '--no-copies', '--stub-beyond-limit-ms', '3', '--limits', 'board']),
   ]);
 }, 1_800_000);
@@ -381,18 +391,63 @@ describe('LD-4: self-test', () => {
     expect(() => stubDelayBeyondLimit('board', 'G0d', 1, 0.2, 0)).toThrow(/positive/);
   });
 
-  it('LD-4: a stub adding 3 ms beyond the limit to every durable commit makes the harness exit non-zero', () => {
-    // Every call waits for at least one journal fsync, so every G0′d and Gp′d call takes longer than its limit plus 3 ms.
+  it('LD-4: a stub adding 3 ms beyond the limit to every durable commit of G0′d makes the harness exit non-zero', () => {
+    // Every G0′d call waits for at least one journal fsync, so every one takes longer than its limit plus 3 ms.
     expect(stubRun.status, stubRun.stderr.slice(-3000)).toBe(1);
-    for (const variant of ['G0′d', 'Gp′d']) {
-      const line = stubRun.stdout.split('\n').find((l) => l.startsWith(`durable ${variant} − B1′ (blocking, board limits`));
-      expect(line, stubRun.stdout.slice(-3000)).toMatch(/N=1: HL [\d.]+ ms \(95% CI [\d.]+–[\d.]+; limit [\d.]+ ms\) FAIL/);
-      const [, hl, limit] = /N=1: HL ([\d.]+) ms \(95% CI [^;]+; limit ([\d.]+) ms\)/.exec(line!)!;
-      expect(Number(hl)).toBeGreaterThan(Number(limit));
-    }
+    const line = stubRun.stdout.split('\n').find((l) => l.startsWith('durable G0′d − B1′ (blocking, board limits'));
+    expect(line, stubRun.stdout.slice(-3000)).toMatch(/N=1: HL [\d.]+ ms \(95% CI [\d.]+–[\d.]+; limit [\d.]+ ms\) FAIL/);
+    const [, hl, limit] = /N=1: HL ([\d.]+) ms \(95% CI [^;]+; limit ([\d.]+) ms\)/.exec(line!)!;
+    expect(Number(hl)).toBeGreaterThan(Number(limit));
     expect(stubRun.stdout).toMatch(/^\| G0′d \| board \| N=1 \| .* \| FAIL \|$/m);
+    // Gp′d ran unstubbed and was judged by the same code.
+    expect(stubRun.stdout).toMatch(/^durable Gp′d − B1′ \(blocking, board limits .*N=1: HL .*N=32: HL /m);
     const report = reportOf(stubRun.stdout);
     expect(report.exitCode).toBe(1);
     expect(report.copies).toBe('skipped (--no-copies)');
+    const runs = report.runs as { variant: string; fsyncStubMs: number }[];
+    expect(runs.filter((r) => r.variant === 'G0d').every((r) => r.fsyncStubMs > 3)).toBe(true);
+    expect(runs.filter((r) => r.variant === 'Gpd').every((r) => r.fsyncStubMs === 0)).toBe(true);
+  });
+
+  it('LD-4: a Gp′d miss alone exits 1 through the same verdict code', () => {
+    // G0′d well within its board limits; Gp′d 3 ms past its N=1 limit (1.5 ms + 2 × 0.5 ms).
+    const gpdMiss = runsWith({ G0d: { 1: 0.5, 32: 1 }, Gpd: { 1: 2.5 + 3, 32: 5 } });
+    const j = judgeDurable('board', 0.5, gpdMiss, FULL, false);
+    expect(j.verdicts.G0d.every((v) => v.status === 'PASS')).toBe(true);
+    expect(j.verdicts.Gpd[0]!.status).toBe('FAIL');
+    expect(j.exitCode).toBe(1);
+  });
+
+  describe('LD-4: the same stub reaches every Gp′d call (in process)', () => {
+    let issuers: IssuerServer;
+    let dir: string;
+    beforeAll(async () => {
+      issuers = await startIssuerServer();
+      dir = mkdtempSync(join(tmpdir(), 'mcpack-ld4-'));
+    });
+    afterAll(async () => {
+      await issuers.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('LD-4: with every journal fsync 25 ms slower, every Gp′d call takes at least that long, through the journal', async () => {
+      const issuer = issuers.addIssuer('ld4');
+      const verifier = await createOidcVerifier({ issuers: [{ issuer: issuer.issuer, audiences: [ENDPOINT] }], allowInsecureLocalhost: true });
+      const token = issuer.mint({}, { aud: ENDPOINT, ttlSeconds: 600 });
+      const harness = await makeGatedDurable({ issuerUrl: issuer.issuer, verifier, token }, { totalCalls: 10, durable: { dir, fsyncStubMs: 25 } });
+      try {
+        const flushes0 = harness.journalMetrics()!.flushes;
+        for (let i = 0; i < 4; i++) {
+          const t0 = performance.now();
+          expect((await harness.call(i)).isError).toBeFalsy();
+          // The timer may fire up to a millisecond early on the loop's clock.
+          expect(performance.now() - t0).toBeGreaterThanOrEqual(24);
+        }
+        expect(harness.journalMetrics()!.flushes - flushes0).toBeGreaterThanOrEqual(4);
+        expect(harness.writer()).toBe(1);
+      } finally {
+        await harness.close();
+      }
+    });
   });
 });

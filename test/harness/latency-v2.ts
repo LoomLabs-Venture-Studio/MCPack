@@ -139,10 +139,11 @@
  * and N counts the journal's `stat` calls by caller: 19-08's miss catch-up
  * (reported, never paired). Every run records its clock drift (18-20).
  * `--no-copies` skips both copies cells; `--stub-beyond-limit-ms N` makes
- * every journal `fsync` of G0′d and Gp′d wait that run's limit plus N ms (the
- * self-test, LD-4; it skips the miss catch-up probe). Durable mode writes no
- * report file: the summary goes to stdout, with the rows for
- * 19-LD-latency.md.
+ * every journal `fsync` of G0′d wait that run's limit plus N ms (the
+ * self-test, LD-4, CTO decision 3: G0′d only; Gp′d runs unstubbed, its stub
+ * wiring and verdict path being the same code, checked in process by LD-4;
+ * a stub run skips the miss catch-up probe). Durable mode writes no report
+ * file: the summary goes to stdout, with the rows for 19-LD-latency.md.
  *
  * Usage: npm run latency [-- --quick]
  *        npm run latency:wrap [-- --quick]
@@ -275,7 +276,7 @@ if (!DURABLE && (dirArg !== undefined || !COPIES || NUMERIC['--stub-beyond-limit
   throw new Error('latency-v2: --dir, --no-copies and --stub-beyond-limit-ms need --durable');
 }
 const STUB_DELAY_MS = NUMERIC['--stub-delay-ms'] ?? 0;
-/** Durable mode's self-test (LD-4): each journal `fsync` waits the run's limit plus this many ms; 0 is the real path. */
+/** Durable mode's self-test (LD-4): each journal `fsync` of G0′d waits the run's limit plus this many ms; 0 is the real path. */
 const STUB_BEYOND_LIMIT_MS = NUMERIC['--stub-beyond-limit-ms'] ?? 0;
 /** Gated and durable mode's limits profile: `board` (the default, the judged limits) or `ci` (the runners' ceilings). */
 const LIMITS_PROFILE: LimitsProfile = limitsArg ?? DEFAULT_LIMITS_PROFILE;
@@ -1092,7 +1093,7 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
         : 'skipped (--no-copies)',
       fsyncReferenceSamples: samples,
       directory: { filesystem: directory.name, statfsType: directory.type, path: 'not recorded' },
-      ...(STUB_BEYOND_LIMIT_MS > 0 ? { stubBeyondLimitMs: STUB_BEYOND_LIMIT_MS, stubNote: 'self-test (LD-4): every journal fsync of G0′d and Gp′d waits its run’s limit plus this; not a measurement of MCPack' } : {}),
+      ...(STUB_BEYOND_LIMIT_MS > 0 ? { stubBeyondLimitMs: STUB_BEYOND_LIMIT_MS, stubNote: 'self-test (LD-4): every journal fsync of G0′d waits its run’s limit plus this (Gp′d runs unstubbed); not a measurement of MCPack' } : {}),
       plannedRuns: plan.length + probeRuns,
       ...(LIMITS_PROFILE === 'board' && !QUICK && process.version !== BOARD_NODE
         ? { nodeNote: `the board method runs Node ${BOARD_NODE}; this run used ${process.version}` }
@@ -1108,8 +1109,9 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       issuerUrl: issuer.issuer,
       token: issuer.mint({}, { aud: ENDPOINT, ttlSeconds: TOKEN_TTL_SECONDS }),
     });
+    // LD-4 stubs G0′d only (CTO decision 3): Gp′d's stub wiring (durableDeployment) and verdict path are the same code.
     const stubFor = (variant: DurableVariant, conc: number): number =>
-      STUB_BEYOND_LIMIT_MS > 0 ? r3(stubDelayBeyondLimit(LIMITS_PROFILE, variant, conc, before.p99Ms, STUB_BEYOND_LIMIT_MS)) : 0;
+      STUB_BEYOND_LIMIT_MS > 0 && variant === 'G0d' ? r3(stubDelayBeyondLimit(LIMITS_PROFILE, variant, conc, before.p99Ms, STUB_BEYOND_LIMIT_MS)) : 0;
     // A hung child's allowance grows with the disk: up to four fsyncs and the stub per call, beyond the usual one.
     const durableTimeoutMs = (stubMs: number): number => childTimeoutMs(WARM, MEASURED) + Math.ceil((WARM + MEASURED) * (stubMs + 4 * before.p99Ms));
     const copiesTimeoutMs = durableTimeoutMs(0) + (opener.warm + opener.target) * opener.intervalMs;
@@ -1223,7 +1225,7 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
         console.error(
           `${tag} ${label} (reported): pooled p99 ${analysis.e2e?.p99} ms; lock wait p99 ${analysis.lockWait?.p99} ms, ` +
             `handoff p99 ${analysis.handoff?.p99 ?? 'none'} ms, hold p99 ${analysis.hold?.p99} ms; writers ${analysis.writers.join(', ')}` +
-            `${analysis.refused > 0 ? `; ${analysis.refused} calls refused (durable-wait timeout)` : ''} (${processWallMs} ms)`,
+            `; ${analysis.refused} calls refused (durable-wait timeout, ${analysis.durableTimeouts} in the journals) (${processWallMs} ms)`,
         );
       } else {
         const label = `one-busy-one-idle ${step.form} rep ${step.rep}`;
@@ -1243,7 +1245,7 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
         console.error(
           `${tag} ${label} (reported): 100 ms caller p99 ${analysis.open?.p99} ms, longest ${analysis.longestOpenMs} ms; ` +
             `lock wait p99 ${analysis.lockWait?.p99} ms, overtakes p99 ${analysis.overtakes?.p99 ?? 'none'}; hold p99 ${analysis.hold?.p99} ms` +
-            `${analysis.refused > 0 ? `; ${analysis.refused} calls refused (durable-wait timeout)` : ''} (${processWallMs} ms)`,
+            `; ${analysis.refused} calls refused (durable-wait timeout, ${analysis.durableTimeouts} in the journals) (${processWallMs} ms)`,
         );
       }
     }
@@ -1403,25 +1405,25 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
     if (COPIES) {
       rows.push(
         '',
-        '| Cell | Profile | N | F (ms) | One-copy line (ms) | Two copies − B1′, HL [95% CI] (ms) | Two copies − one copy, HL [95% CI] (ms) | Lock wait p99, HL [95% CI] (ms) | Handoff p99, HL [95% CI] (ms) | ½F (ms) | Hold p50 / p99 (ms) | Status |',
-        '|---|---|---|---|---|---|---|---|---|---|---|---|',
+        '| Cell | Profile | N | F (ms) | One-copy line (ms) | Two copies − B1′, HL [95% CI] (ms) | Two copies − one copy, HL [95% CI] (ms) | Lock wait p99, HL [95% CI] (ms) | Handoff p99, HL [95% CI] (ms) | ½F (ms) | Hold p50 / p99 (ms) | Refused calls | Status |',
+        '|---|---|---|---|---|---|---|---|---|---|---|---|---|',
         ...twoCopy.map((c) => {
           const within = c.withinOneCopyLine === null ? 'CI unbounded' : c.withinOneCopyLine ? 'within the one-copy line' : 'over the one-copy line';
           return (
             `| two-copy | ${LIMITS_PROFILE} | N=${c.conc} | ${fsyncP99Ms} | ${r3(c.oneCopyLineMs)} | ${hlCi(c.vsB1)} | ${hlCi(c.vsOneCopy)} | ` +
-            `${hlCi(c.lockWait.lockWait)} | ${hlCi(c.handoff.handoff)} | ${r3(fsyncP99Ms / 2)} | ${c.holdP50Ms} / ${c.holdP99Ms} | reported (D-19-45): ${within} |`
+            `${hlCi(c.lockWait.lockWait)} | ${hlCi(c.handoff.handoff)} | ${r3(fsyncP99Ms / 2)} | ${c.holdP50Ms} / ${c.holdP99Ms} | ${c.refusedCalls} | reported (D-19-45): ${within} |`
           );
         }),
       );
       if (busyIdle !== null) {
         rows.push(
           '',
-          '| Cell | Profile | Rep | One copy: 100 ms caller p99 (ms) | Idle copy: p99 (ms) | Added (ms) | Idle lock wait p50 / p99 (ms) | Overtakes p99 / max | Longest idle call (ms) | Holder’s hold p50 / p99 (ms) | Status |',
-          '|---|---|---|---|---|---|---|---|---|---|---|',
+          '| Cell | Profile | Rep | One copy: 100 ms caller p99 (ms) | Idle copy: p99 (ms) | Added (ms) | Idle lock wait p50 / p99 (ms) | Overtakes p99 / max | Longest idle call (ms) | Holder’s hold p50 / p99 (ms) | Refused calls | Status |',
+          '|---|---|---|---|---|---|---|---|---|---|---|---|',
           ...busyIdle.pairs.map(
             (p) =>
               `| one-busy-one-idle | ${LIMITS_PROFILE} | ${p.rep} | ${p.oneCopyP99} | ${p.idleCopyP99} | ${p.addedMs} | ${p.idleLockWaitP50Ms} / ${p.idleLockWaitP99Ms} | ` +
-              `${p.overtakesP99} / ${p.overtakesMax} | ${p.longestIdleCallMs} | ${p.holderHoldP50Ms} / ${p.holderHoldP99Ms} | reported (D-19-45) |`,
+              `${p.overtakesP99} / ${p.overtakesMax} | ${p.longestIdleCallMs} | ${p.holderHoldP50Ms} / ${p.holderHoldP99Ms} | ${p.refused} | reported (D-19-45) |`,
           ),
         );
       }
