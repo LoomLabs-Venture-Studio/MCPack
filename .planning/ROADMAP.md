@@ -269,6 +269,7 @@ Fixes merged into the phase branch, outside the numbered plans: FIX-evidence-sha
   2. Property tests pass for the four invariants: scores never decrease, floors hold, hard rules dominate, a session's reach never shrinks.
   3. The enforce-mode startup check works: with a separate OS user owning the journal, keys, configuration and upstream credentials, and a fixed launcher, the gate enforces; otherwise it runs in watch mode and says so in the log, a metric and its writer record (ADR-001 T-J2, T-J4 to T-J6); the docs name the approval channel for another device or account and the `sudo` condition (FU-14, FU-15).
   4. ADR-004 is final for 2.0.0.
+**Carry from Phase 19** (the board's release-guard decision, 2026-12-10; `19-PHASE-GATE.md` "Release guard decision"): once the separate-OS-user start-up check of success criterion 3 is built and tested, set `package.json` `mcpack.sameUserCheckReady` to `true`, with the board's OK, and change `test/release-guard.test.ts`'s case for the repository in the same commit. Until then the release guard refuses to publish.
 **Plans**: TBD
 
 ### Phase 22: Hardening, docs and the 2.0.0 release
