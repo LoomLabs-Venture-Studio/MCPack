@@ -17,8 +17,12 @@
  *
  * Runs:
  * - A (RC19-1, T-M8, carry C1): two copies start at once on 2025-11-25
- *   clients, as Desktop speaks over stdio. One holds the listener duty, the
- *   other stands by, and the log says which. The RC19-1 flow goes through the
+ *   clients, as Desktop speaks over stdio. Once the duties settle (each held
+ *   by one copy), one copy listens, the other stands by, and the log says
+ *   which. A32 reads the duties' history from the journal: each duty must
+ *   have been claimed once while both copies lived. It fails when two copies
+ *   starting at once both claim a duty (finding F-1 in 19-17-SUMMARY: a
+ *   missing heartbeat file counts as stale). The RC19-1 flow goes through the
  *   copy without the listener: search, PLAN_REQUIRED, declare, staging runs,
  *   prod held; `mcpack-approve --journal` lists and approves it through the
  *   other copy's socket (in process and the built bin); the check-back returns
@@ -28,12 +32,14 @@
  *   counts 2 recipients. Hold events are delivered once. `--status`,
  *   `--check` and the built `mcpack journal verify` pass.
  * - B (RC19-4, T-M6): `--kill-listener` SIGKILLs the copy holding the listener
- *   duty; the other answers on the socket within 7.5 s and takes every duty;
+ *   duty at that moment (read from the status files, as the board's command
+ *   does); the other answers on the socket within 7.5 s and takes every duty;
  *   a new hold through it is approved and runs once; `--check` passes.
  * - C (RC19-5, H-6): a hold is made, every copy stops (client gone), two new
  *   copies start; the hold is approved through them and runs once; the
- *   check-back returns the stored result. `--reset` is refused while copies
- *   run, passes once they stopped.
+ *   check-back returns the stored result. `--check` passes while they run (as
+ *   the runbook has it: a copy that stops leaves its unsent evidence to the
+ *   next). `--reset` is refused while copies run, passes once they stopped.
  * - D (carry C2): a 2026-07-28 client probes the era on a short-lived copy,
  *   then starts the real one; the real copy holds the listener duty and a
  *   hold runs once.
@@ -56,6 +62,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { runApproveCli } from '../../src/approver/cli.js';
 import { MRTR_PROTOCOL_VERSION } from '../../src/holds/mrtr.js';
+import { createFileOps } from '../../src/journal/fileops.js';
+import { inspectJournal } from '../../src/journal/recover.js';
 
 // ─── Setup ─────────────────────────────────────────────────────────────────────
 
@@ -275,6 +283,17 @@ function statusOf(d: Deployment, s: Session): CopyStatus | undefined {
   }
 }
 
+/**
+ * Each duty held by exactly one of `copies`, and the listener answering from the copy that holds its duty: the
+ * settled state. Two copies starting at once can both hold a duty until the next retry (finding F-1, 19-17-SUMMARY).
+ */
+function settled(d: Deployment, copies: readonly Session[]): boolean {
+  const states = copies.map((s) => statusOf(d, s));
+  if (states.some((state) => state === undefined)) return false;
+  const held = states.flatMap((state) => state!.duties);
+  return held.length === 5 && new Set(held).size === 5 && states.every((state) => state!.duties.includes('listener') === (state!.listener === 'active'));
+}
+
 /** The copy's tag in the run log. */
 const tagOf = (s: Session): string => `w${s.writer} p${s.pid}`;
 
@@ -429,6 +448,38 @@ async function holdProd(id: string, s: Session, handle: string): Promise<string>
 /** The hold's runs in runs.jsonl (every copy). */
 const runsOfHold = (d: Deployment, holdId: string): RunLine[] => runsOf(d).filter((run) => run.holdId === holdId);
 
+interface DutyClaim {
+  readonly duty: string;
+  readonly epoch: number;
+  readonly writer: number;
+  readonly at: number;
+}
+
+/** Every duty claim in the journal (each epoch record a copy wrote), in order: the duties' history. */
+async function dutyClaims(d: Deployment): Promise<DutyClaim[]> {
+  const claims: DutyClaim[] = [];
+  await inspectJournal(join(d.journal, 'journal'), createFileOps(), {
+    onBatch: ({ header, records }) => {
+      for (const record of records) {
+        if (record.kind !== 'state' || !record.key.startsWith('mcpack/duty/')) continue;
+        const value = record.value as { readonly epoch?: unknown; readonly writer?: unknown } | null;
+        claims.push({ duty: record.key.slice('mcpack/duty/'.length), epoch: Number(value?.epoch), writer: Number(value?.writer), at: Number(header.time) });
+      }
+    },
+  });
+  return claims;
+}
+
+/** The claims and the log's duty lines, for a failure's detail. */
+const dutyHistory = (d: Deployment, claims: readonly DutyClaim[]): string =>
+  [
+    ...claims.map((c) => `journal: ${new Date(c.at).toISOString().slice(11, 23)}Z ${c.duty} epoch ${c.epoch} claimed by writer ${c.writer}`),
+    ...logOf(d)
+      .split('\n')
+      .filter((line) => /\s(duty|board)\s/.test(line))
+      .map((line) => `log: ${line.slice(11)}`),
+  ].join('\n');
+
 /** The three hold events, each delivered once, in the shared log. */
 async function checkHoldEvents(id: string, d: Deployment, holdId: string): Promise<void> {
   const re = (type: string): RegExp => new RegExp(`hold\\s+${escapeRe(type)}\\s+${escapeRe(holdId)} \\(call hold\\)`);
@@ -440,15 +491,16 @@ async function checkHoldEvents(id: string, d: Deployment, holdId: string): Promi
 
 // ─── Run A: two copies at once (RC19-1, T-M8, C1) ──────────────────────────────
 
-async function runA(d: Deployment): Promise<{ holder: Session; standby: Session }> {
+async function runA(d: Deployment): Promise<readonly [Session, Session]> {
   out('\nRun A: two copies at once on one directory, as Claude Desktop starts them (2025-11-25 clients)');
   const [a, b] = await Promise.all([open('copy A', d, 'legacy'), open('copy B', d, 'legacy')]);
   check('A1', a.writer > 0 && b.writer > 0 && a.writer !== b.writer && a.pid !== b.pid, `both copies start: writers ${a.writer} and ${b.writer}, one journal`);
-  const settled = await until(() => {
-    const states = [statusOf(d, a)?.listener, statusOf(d, b)?.listener];
-    return states.filter((state) => state === 'active').length === 1 && states.filter((state) => state === 'standby').length === 1;
-  }, 10_000);
-  must('A2', settled, 'one copy holds the listener duty (active), the other stands by', JSON.stringify([statusOf(d, a), statusOf(d, b)]));
+  must(
+    'A2',
+    await until(() => settled(d, [a, b]), 15_000),
+    'the duties settle: each held by one copy; one copy listens (active), the other stands by',
+    JSON.stringify([statusOf(d, a), statusOf(d, b)]),
+  );
   const holder = statusOf(d, a)!.listener === 'active' ? a : b;
   const standby = holder === a ? b : a;
   out(`        (writer ${holder.writer} holds the listener; the flow goes through writer ${standby.writer})`);
@@ -610,22 +662,37 @@ async function runA(d: Deployment): Promise<{ holder: Session; standby: Session 
     `node ${MCPACK_BIN} journal verify: exit 0${withCheckpoints === undefined ? ' (no checkpoints file yet)' : ', and with --checkpoints'}`,
     `${show(verify)}\n${withCheckpoints === undefined ? '' : show(withCheckpoints)}`,
   );
-  return { holder, standby };
+  // 19-12: a duty moves only when its holder stops, or its heartbeat is over 15 s old. Both copies lived throughout.
+  const claims = await dutyClaims(d);
+  check(
+    'A32',
+    new Set(claims.map((c) => c.duty)).size === 5 && claims.every((c) => c.epoch === 1),
+    'each of the five duties was claimed once while both copies lived (no duty changed hands; finding F-1 when it fails)',
+    dutyHistory(d, claims),
+  );
+  return [holder, standby];
 }
 
 // ─── Run B: the listener holder killed (RC19-4, T-M6) ──────────────────────────
 
-async function runB(d: Deployment, holder: Session, survivor: Session): Promise<void> {
+async function runB(d: Deployment, copies: readonly [Session, Session]): Promise<Session> {
   out('\nRun B: the copy holding the listener duty is killed (SIGKILL); the other takes the socket and every duty');
+  // The holder at the kill, as --kill-listener finds it (not run A's: a duty that moved settles within one retry).
+  const listening = (): Session[] => copies.filter((s) => statusOf(d, s)?.listener === 'active');
+  must('B0', await until(() => listening().length === 1, 10_000), 'exactly one copy holds the listener duty before the kill', JSON.stringify(copies.map((s) => statusOf(d, s))));
   const killed = await serverCommand(d, '--kill-listener');
   const seconds = /after (\d+\.\d) s/.exec(killed.stdout)?.[1];
+  const victim = Number(/SIGKILL to the listener holder: writer \d+, pid (\d+)/.exec(killed.stdout)?.[1]);
+  const holder = copies.find((s) => s.pid === victim);
+  const survivor = copies.find((s) => s.pid !== victim)!;
+  must('B1a', holder !== undefined, '--kill-listener killed one of the two copies', show(killed));
   check(
     'B1',
     killed.code === 0 && new RegExp(`writer ${survivor.writer} \\(pid ${survivor.pid}\\) took the listener over after \\d+\\.\\d s and answers on the socket: PASS`).test(killed.stdout),
     `--kill-listener: writer ${survivor.writer} answers on the socket after ${seconds ?? '?'} s (line 7.5 s)`,
     show(killed),
   );
-  check('B2', await until(() => !alive(holder.pid), 5_000), `the killed copy (writer ${holder.writer}) is gone`);
+  check('B2', await until(() => !alive(holder!.pid), 5_000), `the killed copy (writer ${holder!.writer}) is gone`);
   check(
     'B3',
     await until(() => (statusOf(d, survivor)?.duties ?? []).length === 5, 20_000),
@@ -635,7 +702,7 @@ async function runB(d: Deployment, holder: Session, survivor: Session): Promise<
   const status = await serverCommand(d, '--status');
   check(
     'B4',
-    status.code === 0 && new RegExp(`pid ${holder.pid}\\s+GONE`).test(status.stdout) && status.stdout.includes(`listener holder: writer ${survivor.writer}, pid ${survivor.pid}`),
+    status.code === 0 && new RegExp(`pid ${holder!.pid}\\s+GONE`).test(status.stdout) && status.stdout.includes(`listener holder: writer ${survivor.writer}, pid ${survivor.pid}`),
     '--status: the killed copy GONE, the survivor holds the listener',
     show(status),
   );
@@ -652,6 +719,7 @@ async function runB(d: Deployment, holder: Session, survivor: Session): Promise<
   await checkHoldEvents('B10', d, holdId);
   const checked = await checkUntilPass(d);
   check('B11', checked.code === 0, '--check passes after the kill (the survivor drains the evidence)', show(checked));
+  return survivor;
 }
 
 // ─── Run C: a restart with a hold pending (RC19-5, H-6) ────────────────────────
@@ -666,11 +734,7 @@ async function runC(d: Deployment, survivor: Session): Promise<void> {
   const earlier = Math.max(...sessions.map((s) => s.writer));
   const [c1, c2] = await Promise.all([open('copy C1', d, 'legacy'), open('copy C2', d, 'legacy')]);
   check('C5', c1.writer > earlier && c2.writer > earlier && c1.writer !== c2.writer, `two new copies: writers ${c1.writer} and ${c2.writer}, after ${earlier}`);
-  check(
-    'C6',
-    await until(() => [statusOf(d, c1), statusOf(d, c2)].filter((st) => st?.listener === 'active').length === 1, 10_000),
-    'one of the new copies holds the listener duty',
-  );
+  check('C6', await until(() => settled(d, [c1, c2]), 15_000), 'the new copies\' duties settle; one of them listens', JSON.stringify([statusOf(d, c1), statusOf(d, c2)]));
   await approveWithCli('C7', d, holdId);
   const ran = await checkBackUntilRun(c1, holdId);
   check(
@@ -679,14 +743,15 @@ async function runC(d: Deployment, survivor: Session): Promise<void> {
     'the hold made before the restart: approved, ran once, the check-back through a new copy has the stored result',
     `${textOf(ran)} | ${JSON.stringify(runsOfHold(d, holdId))}`,
   );
-  const refused = await serverCommand(d, '--reset');
-  check('C9', refused.code === 1 && /refused: \d+ process\(es\) still serve this deployment/.test(refused.stdout) && existsSync(d.journal), '--reset while copies run: refused, nothing removed', show(refused));
-  await closeAndCheck('C10', d, c1);
-  await closeAndCheck('C11', d, c2);
+  // The evidence check while the copies run, as the runbook has it (a copy that stops leaves unsent evidence to the next).
   const checked = await checkUntilPass(d);
-  check('C12', checked.code === 0 && /writers: 4 copy start\(s\) opened this journal/.test(checked.stdout), '--check passes after the restart; four copy starts in one journal', show(checked));
+  check('C9', checked.code === 0 && /writers: 4 copy start\(s\) opened this journal/.test(checked.stdout), '--check passes after the restart; four copy starts in one journal', show(checked));
   const verify = await runCommand(process.execPath, [MCPACK_BIN, 'journal', 'verify', d.journal]);
-  check('C13', verify.code === 0, `node ${MCPACK_BIN} journal verify: exit 0`, show(verify));
+  check('C10', verify.code === 0, `node ${MCPACK_BIN} journal verify: exit 0`, show(verify));
+  const refused = await serverCommand(d, '--reset');
+  check('C11', refused.code === 1 && /refused: \d+ process\(es\) still serve this deployment/.test(refused.stdout) && existsSync(d.journal), '--reset while copies run: refused, nothing removed', show(refused));
+  await closeAndCheck('C12', d, c1);
+  await closeAndCheck('C13', d, c2);
   const reset = await serverCommand(d, '--reset');
   const named = /pid ([\d, ]+)\)/.exec(reset.stdout)?.[1]?.split(', ') ?? [];
   const ps = named.length === 0 ? '' : (await runCommand('ps', ['-o', 'pid,ppid,stat,etimes,args', '-p', named.join(',')])).stdout;
@@ -746,9 +811,9 @@ async function main(): Promise<number> {
   try {
     const shared = newDeployment();
     try {
-      const { holder, standby } = await runA(shared);
-      await runB(shared, holder, standby);
-      await runC(shared, standby);
+      const copies = await runA(shared);
+      const survivor = await runB(shared, copies);
+      await runC(shared, survivor);
     } catch (error: unknown) {
       check('A-C', false, 'runs A to C stopped early', (error as Error)?.message ?? String(error));
     }
