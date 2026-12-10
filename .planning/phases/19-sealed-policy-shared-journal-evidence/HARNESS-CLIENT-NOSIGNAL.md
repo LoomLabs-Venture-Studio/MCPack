@@ -23,6 +23,10 @@ The selection is `--client-transport harness|sdk` (every mode; `harness` is the 
 
 **What the benchmark's client gives up:** a cancelled or timed-out call no longer aborts its HTTP request; the call still rejects on time. The benchmark cancels nothing, and no run has timed out a call.
 
+**Also added (reported, never judged; the review's item 4):** each run's `eldMaxMs`, the maximum of Node's event-loop delay monitor (`monitorEventLoopDelay`, 10 ms ticks) from just before the warm-up to the end of the measured calls. It appears in the default and durable reports' run lists and in every gated and durable progress line. It is the time between two ticks: about 10 to 12 ms when the event loop never stalls, and a stall's length plus about 10 ms when it does.
+
+`null` means the monitor took no sample because the run never returned to the event loop. At L1 every call of B1′, G0′ and Gp′ completes within microtasks: an in-process B1′ run of 22,000 calls fired neither the monitor nor a 10 ms `setInterval` once in its 2 s. Runs that wait on I/O (G0′d and Gp′d: fsync) do turn the event loop, and those are the runs that stalled; quick runs here read 11.8 to 37.3 ms for them. The monitor's 10 ms timer runs in every run's process alike, and no verdict reads the field.
+
 ## Surviving SDK 2.x updates
 
 No private field, subclass, patched module or SDK-internal import. The code uses only `Client`, `StreamableHTTPClientTransport` (its public constructor options `fetch` and `requestInit`), and the public types `Transport` and `TransportSendOptions`, all exported by `@modelcontextprotocol/client`. The proxy changes one option of one public method and passes everything else through, so members a later 2.x adds still reach the SDK transport. `test/latency-client-transport.test.ts` runs on whatever SDK is installed:
@@ -31,7 +35,8 @@ No private field, subclass, patched module or SDK-internal import. The code uses
 - **CT-2:** the harness transport composes no signal (`AbortSignal.any` is never called). It also asserts that the SDK transport still composes one per call: a tripwire that fails when an update fixes this, so the harness transport can be retired.
 - **CT-3:** no request made through the harness transport follows the transport's signal; every one made through the SDK's does.
 - **CT-4:** the wrapper forwards properties, methods and callbacks, and drops only `requestSignal`.
-- **CT-5:** the selection a run's child makes from its spec.
+- **CT-5:** the selection a run's child makes from its spec. A spec without the field selects `harness` again, whatever was selected before.
+- **CT-6:** at L2, over a real loopback socket, both transports put the same bytes on the wire (method, URL, every raw header in order and case, and the body), and the harness transport composes no signal.
 
 If a 2.x update renamed or removed `requestSignal`, CT-2 would fail rather than let the composition quietly return.
 
@@ -156,6 +161,20 @@ await client.close();
 > **A trap for the fix.** Passing the connection's signal straight to `fetch` (as `_send` already does when there is no `requestSignal`) moves the cost into undici. `new Request(url, { signal })` adds an `abort` listener per request to that signal (`MaxListenersExceededWarning`; 22,000 listeners in one of our runs), released only by a finalizer.
 >
 > **Suggestion.** Don't make per-request signals dependants of a connection-lifetime signal. For example, keep each request's `AbortController` in a set on the transport, abort them all in `close()`, and pass `fetch` only the request's own signal. Separately, Node's finalizer could delete only its own reference instead of walking the set.
+
+## Independent review
+
+An independent reviewer (Gemini 4 Neon, working in an isolated clone) reviewed 2e4636f and judged it **adopt with changes**. It checked:
+- **Equal removal.** The artifact is removed equally for B1′ and every variant, and every benchmark client (including wrap mode's B1w′ and W0′ and both copies harnesses) goes through the harness transport. Its full-length N=32 runs: G0′d's event-loop delay maximum fell from 839.9 ms to 13.5 ms and Gp′d's from 187.6 ms to 19.4 ms. In the one-busy-one-idle cell, the idle copy's 100 ms caller p99 fell from 853.3 ms to 29.26 ms.
+- **No distortion.** Against the alternative of clearing the transport's private `_abortController`, the harness transport's differences were 0.03 to 0.13 ms, equal for B1′ and the variants, so variant − B1′ is not distorted. MCPack's server-side signal handling still runs, because every web `Request` has a signal of its own.
+- **Byte-identical requests** at L1 and at L2 (11 requests over loopback; `AbortSignal.any` 10 calls with the SDK transport, 0 with the harness's).
+- **Public seams only**, with SDK 2.x robustness. One stated limit: an SDK that compared the transport's identity inside callbacks would see the proxy, not the transport (judged unlikely).
+
+Its four changes, all applied on this branch as new commits:
+1. **An L2 unit test:** CT-6 above.
+2. **No rebinding of own callback properties on every read.** `onmessage`, `onerror` and `onclose`, set by the client on the transport, come back as they were set. Inherited methods are bound once, and the same bound function is returned on every read (CT-4 checks both).
+3. **`selectClientTransport(undefined)` resets to `harness`.** I kept the per-process selection rather than threading the choice through every harness builder: each run is its own process and selects once, from its spec, before building anything, so a module-level choice cannot leak between runs. Threading it would change more harness code than the fix.
+4. **`eldMaxMs` in each run's result**, reported only (above). It showed that at L1 the in-process variants without I/O never yield to the event loop, so for them the field is `null`.
 
 ## For the board
 
