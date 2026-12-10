@@ -438,7 +438,21 @@ const ops = {
   // This copy's clock for stamps and stalls (epoch ms), so a test can map its own times onto it.
   now: async () => origin + performance.now(),
   // 19-15 (T-M4): compact now, as the compaction duty would once a trigger is due (no checkpoint store wait).
-  compact: async () => store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} }),
+  // 19-15 option B: with waitRecords, the draft is followed by a wait until other copies appended that many records
+  // (the delta folded in under the lock); answers the heads at the draft and under the lock.
+  compact: async ({ waitRecords } = {}) => {
+    let draftHead = null;
+    const afterDraft = async () => {
+      draftHead = store.headSeq;
+      const end = Date.now() + 15000;
+      while (store.headSeq < draftHead + (waitRecords ?? 0) && Date.now() < end) {
+        await store.catchUp();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
+    const out = await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {}, afterDraft });
+    return { ...out, draftHead };
+  },
   journalHead: async () => { await store.catchUp(); return { headSeq: store.headSeq, state: store.journalMetrics().state }; },
   close: async () => {
     started.handle.destroy();

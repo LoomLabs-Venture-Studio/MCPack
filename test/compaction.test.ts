@@ -32,10 +32,12 @@ import {
   COMPACTION_INTERVAL_MS,
   COMPACTION_KEY,
   createCompactionDuty,
+  draftSnapshot,
   KEPT_FILE,
   keptFileDeadline,
   keptFileRefusal,
   keptPastDeadlineLine,
+  prepareState,
   RAW_DATA_DEADLINE_MS,
   readCompactionRecord,
   readRetiredRecord,
@@ -53,6 +55,7 @@ import { createFileStateStore, JOURNAL_FILE } from '../src/journal/file-store.js
 import type { FileStateStore } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import { inspectJournal } from '../src/journal/recover.js';
+import type { JournalRecord } from '../src/journal/format.js';
 import { createRecordSizes, NEAR_CAP_BYTES, NEAR_CAP_MIN_SAMPLES, nearCapWarning } from '../src/journal/sizes.js';
 import { requesterOf } from '../src/plans/plan-store.js';
 import { createGateClock } from '../src/state/memory-store.js';
@@ -1019,6 +1022,133 @@ describe('compaction: edges', () => {
     expect(await ok.exclusive(async () => { order.push('body'); return 7; })).toBe(7);
     await ok.drain({ timeoutMs: 1_000 });
     expect(order).toEqual(['queued', 'body']);
+    await fileOps.close(fd);
+  });
+});
+
+// ─── Option B: the snapshot drafted before the write lock ────────────────────
+
+describe('compaction, option B: drafted before the write lock', () => {
+  const S384: HashSetting = { alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'p1' };
+  const head = { seq: 40, hash: `sha384:${'a'.repeat(96)}` as const, evidenceSeq: 7, evidenceHash: `sha384:${'c'.repeat(96)}` as const };
+  const params = { head, setting: S384, at: T0, policyHash: POLICY, decisionId: 'cp_b', eventsFloor: 0, kept: null };
+  const writers = { v: 0 as const, maxWriter: 2, generation: 1, fingerprint: 'f' };
+  const bytesOf = (sealed: ReturnType<typeof sealSnapshot>) => Buffer.concat(sealed.batches.map((b) => Buffer.from(b.bytes)));
+
+  it('the snapshot sealed with a draft taken before a delta (changed, removed and added keys) is byte for byte the one sealed with none, and so is its chain', async () => {
+    const before = new Map<string, unknown>();
+    for (let i = 0; i < 3_000; i += 1) before.set(`op/${String(i).padStart(5, '0')}`, { v: 1, status: 'completed', n: i, pad: 'p'.repeat(1_000), unicode: 'ä€😀' });
+    before.set(`rolling/${tag('k1')}`, { v: 1, buckets: [[T0, 1, 0]], windowSeconds: 60 });
+    before.set('outbox-cursor/w', { v: 1, seq: 3 });
+    const draft = await draftSnapshot([...before], 'sha384', { sliceMs: 0.5 });
+    // The delta: a value changed (a new object), one removed, one added, one rewritten with equal content (a new object).
+    const after = new Map(before);
+    after.set('op/00007', { v: 1, status: 'failed', n: 7 });
+    after.delete('op/00008');
+    after.set('op/99999', { v: 1, status: 'completed', n: 99_999 });
+    after.set('op/00009', { ...(before.get('op/00009') as object) });
+    const events = [{ seq: 5, event: { v: 0, eventId: 'e5' } }];
+    const records = buildSnapshot({ state: after, events, writers }, params).records;
+    const reference = sealSnapshot(records, head, S384, T0, 3);
+    const drafted = sealSnapshot(records, head, S384, T0, 3, draft);
+    expect(drafted.batches.length).toBeGreaterThan(0);
+    expect(bytesOf(drafted).equals(bytesOf(reference))).toBe(true);
+    expect([drafted.chain.headSeq, drafted.chain.head, drafted.chain.evidenceSeq, drafted.bytes]).toEqual([reference.chain.headSeq, reference.chain.head, reference.chain.evidenceSeq, reference.bytes]);
+    // Split across several batches the same way.
+    expect(drafted.batches.map((b) => b.records.length)).toEqual(reference.batches.map((b) => b.records.length));
+    // A draft under another method is never reused, and the result is the same.
+    const other = await draftSnapshot([...before], 'sha512');
+    expect(bytesOf(sealSnapshot(records, head, S384, T0, 3, other)).equals(bytesOf(reference))).toBe(true);
+    // Prepared parts are the record's own body digest.
+    const one = prepareState('op/00001', before.get('op/00001'), 'sha384');
+    expect(one.bodyDigest).toBe(prepareRecord({ kind: 'state', key: 'op/00001', value: before.get('op/00001') }, 'sha384').bodyDigest);
+  });
+
+  it('batches written while the draft is built (the delta) are in the snapshot exactly once, and the snapshot is byte for byte the one built wholly under the lock from the same journal', async () => {
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    await fill(store);
+    for (let i = 0; i < 400; i += 1) expect(await store.commit({ put: { [`op/${String(i).padStart(4, '0')}`]: { v: 1, n: i, pad: 'q'.repeat(300) } } })).toEqual({ ok: true });
+    await sinkAcked(store);
+    dayLater(h);
+    // The delta, written after the draft and before the write lock: changed, deleted and new keys, and an event.
+    const delta = async (): Promise<void> => {
+      expect(await store.commit({ put: { 'op/0001': { v: 1, n: 1, changed: true }, 'op/0002': null, 'op/new': { v: 1, n: -1 }, k: 99 } })).toEqual({ ok: true });
+      const event = { v: 0, seq: 0, eventId: 'evt_delta', type: 'hold.created', holdId: 'hold_d', kind: 'call', status: 'pending', approverRole: 'finance', at: T0 };
+      expect(await store.commit({ put: { 'outbox/evt_delta': event } })).toEqual({ ok: true });
+    };
+    const out = await store.compact({ eventsFloor: 0, checkpoints: true, anchoredSeq: null, fence: {}, afterDraft: delta });
+    expect(out).toMatchObject({ done: true, keptFile: true });
+    // Exactly once, with the delta's values.
+    const snapshot: JournalRecord[] = [];
+    await inspectJournal(join(h.dir, JOURNAL_FILE), createFileOps(), { onBatch: (b) => void snapshot.push(...b.records) });
+    const states = snapshot.filter((r): r is Extract<JournalRecord, { kind: 'state' }> => r.kind === 'state');
+    const count = (key: string) => states.filter((r) => r.key === key).length;
+    expect([count('op/0001'), count('op/0002'), count('op/new'), count('k')]).toEqual([1, 0, 1, 1]);
+    expect(states.find((r) => r.key === 'op/0001')!.value).toEqual({ v: 1, n: 1, changed: true });
+    expect(states.find((r) => r.key === 'k')!.value).toBe(99);
+    expect(snapshot.filter((r) => r.kind === 'event' && (r.event as unknown as { eventId: string }).eventId === 'evt_delta')).toHaveLength(1);
+    // Byte for byte: the snapshot rebuilt from the kept file (the journal through the delta) by the reference path.
+    const compaction = readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!;
+    const state = new Map<string, unknown>();
+    const events: { seq: number; event: Record<string, unknown> }[] = [];
+    const tally = new WritersTally();
+    const kept = await inspectJournal(keptPath(h), createFileOps(), {
+      onBatch: (b) => {
+        tally.header(b.header.writer);
+        for (const r of b.records) {
+          if (r.kind === 'state') r.value === null ? state.delete(r.key) : state.set(r.key, r.value);
+          else if (r.kind === 'event') {
+            const { seq: _seq, ...event } = r.event as unknown as Record<string, unknown>;
+            events.push({ seq: r.seq, event });
+          } else if (r.kind === 'writer') tally.writer(r);
+        }
+      },
+    });
+    const restatement = snapshot[0]!;
+    if (restatement.kind !== 'evidence') throw new Error('no restatement');
+    const r = restatement.record as unknown as { ts: number; decisionId: string; policyHash: typeof POLICY };
+    const replaced = { seq: kept.headSeq, hash: kept.head!, evidenceSeq: kept.evidenceSeq, evidenceHash: kept.evidenceHead! };
+    const rebuilt = buildSnapshot({ state, events, writers: tally.record() }, { head: replaced, setting: SETTING, at: r.ts, policyHash: r.policyHash, decisionId: r.decisionId, eventsFloor: compaction.eventsFloor, kept: compaction.kept });
+    const expected = bytesOf(sealSnapshot(rebuilt.records, replaced, SETTING, r.ts, 1));
+    const onDisk = readFileSync(join(h.dir, JOURNAL_FILE)).subarray(0, expected.length);
+    expect(onDisk.equals(expected)).toBe(true);
+    expect(snapshot[0]).toMatchObject({ kind: 'evidence', record: { prev: kept.head, seq: kept.headSeq + 1 } });
+    await store.close();
+  });
+
+  it('the draft yields to the event loop between slices, and a compaction that won\'t run drafts nothing', async () => {
+    let ticks = 0;
+    const timer = setInterval(() => (ticks += 1), 0);
+    const entries = Array.from({ length: 2_000 }, (_, i) => [`k${i}`, { pad: 'x'.repeat(2_000) }] as const);
+    await draftSnapshot(entries, 'sha384', { sliceMs: 0 });
+    clearInterval(timer);
+    expect(ticks).toBeGreaterThan(0);
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    await fill(store);
+    let drafted = false;
+    dayLater(h);
+    await dutyOf(store, h, checkpointStore()).tick();
+    expect(await store.compact({ eventsFloor: 0, checkpoints: true, anchoredSeq: null, fence: {}, afterDraft: async () => void (drafted = true) })).toEqual({ done: false, reason: 'kept_waiting' });
+    expect(drafted).toBe(false);
+    await store.close();
+  });
+
+  it('the writer\'s exclusive section runs its after-release step synchronously once the lock is released, and not when the body failed', async () => {
+    const h = await home();
+    const fileOps = createFileOps();
+    const fd = await createFileDurably(fileOps, join(h.dir, 'x-journal'));
+    let held = false;
+    const lock = { acquire: async () => (held = true), release: () => void (held = false), contended: false, handoffWindowMs: 0 } as unknown as WriteLock;
+    const w = new JournalWriter({ fileOps, fd, offset: 0, chain: JournalChain.empty(), lock, writer: 1, clock: createGateClock({ wall: () => T0 }) });
+    const seen: unknown[] = [];
+    expect(await w.exclusive(async () => 5, (result) => seen.push([result, held]))).toBe(5);
+    expect(seen).toEqual([[5, false]]);
+    await expect(w.exclusive(async () => { throw new Error('body'); }, () => seen.push('no'))).rejects.toThrow('body');
+    expect(seen).toHaveLength(1);
     await fileOps.close(fd);
   });
 });

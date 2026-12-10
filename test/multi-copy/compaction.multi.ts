@@ -111,3 +111,40 @@ describe('compaction with several copies', () => {
     60_000,
   );
 });
+
+describe('compaction with several copies, option B', () => {
+  it(
+    'T-M4 (option B): B and C write while A drafts the snapshot before the write lock; the delta is folded in: nothing is lost or doubled, the chain verifies, and B and C reload',
+    async () => {
+      const d = copyDeployment(root(), { tipCap: 1_000_000 });
+      const [a, b, c] = await d.startMany(3);
+      procs.push(a!, b!, c!);
+      await b!.request('floodStart', { tool: 'tip', args: { amount: 1 }, concurrency: 4 });
+      await c!.request('floodStart', { tool: 'tip', args: { amount: 1 }, concurrency: 4 });
+      await until(() => d.effects('tip').length >= 40);
+      // A drafts, then waits until B and C appended 60 more records, then takes the lock and folds them in.
+      const compacted = await a!.request<{ done: boolean; restatementSeq: number; draftHead: number }>('compact', { waitRecords: 60 });
+      expect(compacted).toMatchObject({ done: true });
+      expect(compacted.restatementSeq - 1).toBeGreaterThanOrEqual(compacted.draftHead + 60);
+      const atCompaction = d.effects('tip').length;
+      await until(() => d.effects('tip').length >= atCompaction + 40);
+      const counts = [await b!.request<{ calls: number; refused: number }>('floodStop'), await c!.request<{ calls: number; refused: number }>('floodStop')];
+      const succeeded = counts.reduce((sum, x) => sum + x.calls - x.refused, 0);
+      expect(d.effects('tip')).toHaveLength(succeeded);
+      for (const copy of [b!, c!]) {
+        const head = await copy.request<{ headSeq: number; state: string }>('journalHead');
+        expect(head.state).toBe('ok');
+        expect(head.headSeq).toBeGreaterThan(compacted.restatementSeq);
+      }
+      const report = await inspectJournal(d.journalPath, createFileOps());
+      expect(report.damage).toBeNull();
+      await until(() => sinkRecords(d.journalDir).filter((r) => r['phase'] === 'authorized' && r['tool'] === 'tip').length >= succeeded);
+      const sink = sinkRecords(d.journalDir);
+      const setting = (sink[0] as { nextHash: { alg: 'sha384'; contentKeyId: string; principalKeyId: string } }).nextHash;
+      expect(verifyEvidenceChain(sink, { setting })).toMatchObject({ ok: true, records: sink.length });
+      const authorized = sink.filter((r) => r['phase'] === 'authorized' && r['tool'] === 'tip').map((r) => r['decisionId']);
+      expect([authorized.length, new Set(authorized).size]).toEqual([succeeded, succeeded]);
+    },
+    60_000,
+  );
+});
