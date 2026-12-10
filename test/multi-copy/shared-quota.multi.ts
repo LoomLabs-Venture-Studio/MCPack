@@ -85,19 +85,24 @@ describe('shared quotas and caps', () => {
       // One call every 100 ms on the idle copy, for about 10 s; every one completes.
       const from = now();
       const calls: number[] = [];
+      const spans: [number, number][] = [];
       for (let i = 0; i < 100; i += 1) {
         const start = now();
         const answer = await idle!.request<CallAnswer>('call', { tool: 'note', args: {} });
-        calls.push(now() - start);
+        const end = now();
+        calls.push(end - start);
+        spans.push([start, end]);
         expect(answer.isError).toBe(false);
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
       const to = now();
       saturating = false;
       await load;
-      const [busyStamps, idleStamps] = await Promise.all([
+      const [busyStamps, idleStamps, busyStalls, idleStalls] = await Promise.all([
         busy!.request<[number, number, number][]>('stamps'),
         idle!.request<[number, number, number][]>('stamps'),
+        busy!.request<[number, number, number][]>('stalls'),
+        idle!.request<[number, number, number][]>('stalls'),
       ]);
       const journal = await idle!.request<NonNullable<MCPackMetrics['journal']>>('metrics');
       // T-M9 §6 and §8: overtakes are the busy copy's acquisitions while an idle flush waited; floor-index percentiles.
@@ -126,6 +131,29 @@ describe('shared quotas and caps', () => {
           `p99 ${ms(pct(waits, 0.99))} ms, max ${ms(Math.max(...waits))} ms; overtakes p99 ${pct(overtakes, 0.99)}, max ${Math.max(...overtakes)}; ` +
           `longest idle call ${ms(Math.max(...calls))} ms; holder's hold p50 ${ms(pct(holds, 0.5))} ms, p99 ${ms(pct(holds, 0.99))} ms ` +
           `(${holds.length} flushes); fsync p99 ${ms(journal.fsyncProbe!.p99Ms)} ms (startup probe, ${journal.fsyncProbe!.samples} samples)\n`,
+      );
+      // Taken apart (reported, not judged): the longest call and the longest wait, against the busy copy's holds and
+      // both copies' event-loop stalls (cpu: what the process used meanwhile), so a slow one shows what held it up.
+      const r = (x: number): number => Math.round(x);
+      const longestOf = (xs: readonly (readonly number[])[]): readonly number[] => xs.reduce((x, y) => (y[1]! - y[0]! > x[1]! - x[0]! ? y : x));
+      const busyIn = (a: number, b: number): number[] => busyStamps.filter(([, acq, rel]) => acq < b && rel > a).map(([, acq, rel]) => rel - acq);
+      const stallsIn = (st: readonly [number, number, number][], a: number, b: number): string[] =>
+        st.filter(([s0, s1]) => s0 < b && s1 > a).map(([s0, s1, cpu]) => `${r(s1 - s0)} ms at +${r(s0 - a)} (cpu ${r(cpu)} ms)`);
+      const around = (a: number, b: number): string => {
+        const held = busyIn(a, b);
+        return `busy holds ${held.length} (longest ${ms(Math.max(0, ...held))} ms), idle stalls [${stallsIn(idleStalls, a, b).join(', ')}], busy stalls [${stallsIn(busyStalls, a, b).join(', ')}]`;
+      };
+      const [callFrom, callTo] = longestOf(spans) as [number, number];
+      const inCall = idleStamps
+        .filter(([ready, , released]) => ready < callTo && released > callFrom)
+        .map(([ready, acquired, released]) => `+${r(ready - callFrom)}: wait ${ms(acquired - ready)}, overtakes ${atOrBelow(acquired) - atOrBelow(ready)}, hold ${ms(released - acquired)}`);
+      const [waitFrom, waitTo] = longestOf(counted) as [number, number];
+      // 19-15's compaction holds the write lock with no flush stamp: a long wait with no busy hold in it is one.
+      const busyJournal = await busy!.request<NonNullable<MCPackMetrics['journal']>>('metrics');
+      process.stdout.write(
+        `MC-5 detail: longest call ${ms(callTo - callFrom)} ms: idle flushes [${inCall.join('; ')}]; ${around(callFrom, callTo)}. ` +
+          `Longest wait ${ms(waitTo - waitFrom)} ms: overtakes ${atOrBelow(waitTo) - atOrBelow(waitFrom)}; ${around(waitFrom, waitTo)}. ` +
+          `Busy's longest hold ${ms(Math.max(...holds))} ms. Compactions: busy ${busyJournal.compactions}, idle ${journal.compactions}.\n`,
       );
       expect(counted.length).toBeGreaterThanOrEqual(100);
       expect(holds.length).toBeGreaterThan(counted.length);

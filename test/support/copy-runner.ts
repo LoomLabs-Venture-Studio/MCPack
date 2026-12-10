@@ -20,7 +20,8 @@
  *
  * Commands (JSON lines on stdin): `call`, `burst`, `declare`, `approve`,
  * `act`, `hold`, `request`, `holdKey`, `planKey`, `arm`, `release`, `catchUp`,
- * `runsIdle`, `metrics`, `stamps` (each flush's moments, epoch ms), `close`;
+ * `runsIdle`, `metrics`, `stamps` (each flush's moments, epoch ms), `stalls`
+ * (event-loop gaps over 250 ms, epoch ms, with the CPU used meanwhile), `close`;
  * for 19-12's duties: `metricsAll`, `listen`, `listener`, `unlisten`,
  * `callOp` (an operation ID), `reads` (the authority reads), `decideTimed`,
  * `floodStart`, `floodStop`; for T-M7, `holdFsync` (the copy's next fsync of
@@ -232,6 +233,22 @@ const principal = (subject) => Object.freeze({ kind: 'verified', issuer: 'copies
 // Each flush's moments (ready to wait, lock taken, lock released) as epoch ms: comparable across copies (MC-5).
 const stamps = [];
 const origin = performance.timeOrigin;
+// Event-loop stalls (MC-5's report): a 50 ms heartbeat keeps each gap over 250 ms as [start, end, cpu] in epoch ms,
+// cpu being the CPU time this process used meanwhile: near the gap, it was busy with its own work; near 0, it
+// wasn't scheduled.
+const stalls = [];
+let beatAt = performance.now();
+let beatCpu = process.cpuUsage();
+setInterval(() => {
+  const at = performance.now();
+  const used = process.cpuUsage(beatCpu);
+  if (at - beatAt > 250) {
+    stalls.push([origin + beatAt, origin + at, (used.user + used.system) / 1000]);
+    if (stalls.length > 1000) stalls.shift();
+  }
+  beatAt = at;
+  beatCpu = process.cpuUsage();
+}, 50).unref();
 const flushStamps = (w, a, r) => {
   stamps.push([origin + w, origin + a, origin + r]);
   if (stamps.length > 200000) stamps.shift();
@@ -409,6 +426,7 @@ const ops = {
     return found === undefined ? null : { version: found.version, status: found.value.status, expiresAt: found.value.expiresAt };
   },
   stamps: async () => stamps,
+  stalls: async () => stalls,
   // 19-15 (T-M4): compact now, as the compaction duty would once a trigger is due (no checkpoint store wait).
   compact: async () => store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} }),
   journalHead: async () => { await store.catchUp(); return { headSeq: store.headSeq, state: store.journalMetrics().state }; },
