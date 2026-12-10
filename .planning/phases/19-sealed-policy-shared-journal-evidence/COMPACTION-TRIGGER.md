@@ -1,96 +1,89 @@
-# Compaction's size trigger: a decision for the board
+# Compaction's size trigger: the board's decision
 
-Item 5 of the 19-15 follow-up. Prepared on `prep/19-compaction-trigger` (from c69053a), not merged: the code, the documented text and the tests wait for the board's decision.
+Item 5 of the 19-15 follow-up. Prepared on `prep/19-compaction-trigger` (from c69053a), not merged: an independent review tests it first.
 
-**Question for the board:** replace the size trigger "the journal file passes 64 MiB" with:
-- **recommended:** "the journal file has reached 64 MiB and twice the size of the snapshot it starts with";
-- **or the alternative:** the same, plus at most one compaction by size every 10 minutes below 1 GiB;
-- **or one of the other values** at the end.
+## The decision (2026-12-10)
 
-The prepared code runs the recommended rule and has the alternative ready; switching is one line.
+**Compact by size when the journal file has reached 100 MiB and twice the size of the snapshot it starts with, with no time floor and no size cap.**
+- **Units:** the board wrote "100mb"; it is read as 100 MiB (104,857,600 bytes), for consistent units. The CTO is confirming with the board.
+- **Unchanged:** the hourly trigger (deleted sealed data) and the daily trigger.
+- **A file that was never compacted** has no snapshot, so only its size counts.
 
-## The current rule and how it loops
+**In the code:** this is `SIZE_TRIGGER_TWICE_SNAPSHOT`, in force through `SIZE_TRIGGER`. The alternative as presented (64 MiB, a 10-minute floor, a 1 GiB cap) stays ready as `SIZE_TRIGGER_FLOOR_AND_CAP`. Switching is one line and the documented text.
 
-Compaction (D-19-27, §6.1) runs when one of these is due; the compaction duty checks every 5 s:
-- the journal file passes 64 MiB;
-- an hour has passed since the file started and it holds deleted sealed data;
-- a day has passed since the file started.
+## What 100 MiB changes against 64 MiB
 
-**The size trigger counts the whole file, and the file starts with the snapshot of the live state.** If the snapshot plus 5 s of writes reaches 64 MiB, the file is over 64 MiB again at the next check. Compaction then runs every 5 s, and each one holds the write lock while it writes the snapshot: about 22 ms plus 5.2 ms per MiB of snapshot on the 19-15 test machine. Every call of every copy waits that long. **Past the loop, the time under the lock grows with the live state, without limit.**
+Model: an ordinary gated call writes about 6.4 KB (the Gp′d workload). One compaction holds the write lock for about 22 ms plus 5.2 ms per MiB of snapshot (option B). The duty checks every 5 s. Measured on the 19-15 test machine.
 
-**After the 19-15 follow-up** (ordinary calls no longer leave records in the live state), the loop needs a large live state:
+| | 64 MiB, ×2 | **100 MiB, ×2 (decided)** |
+|---|---|---|
+| **Largest journal**, usual small live state | 67 MiB at 100 calls/s, 95 MiB at 1,000 | **103 MiB at 100 calls/s, 131 MiB at 1,000** |
+| **Restart after a crash**, reading the whole file (measured: 1.25 s at 64 MiB, 1.9 s at 100 MiB of gated calls, warm cache) | up to about 1.3 s / 1.8 s | **up to about 2.0 s / 2.5 s** |
+| **Disk to allow** (journal, then compaction's check of the journal's size plus 128 MiB free; `journal.kept` fits in that) | about 260 MiB / 320 MiB | **about 335 MiB / 390 MiB** |
+| **Compactions**, usual small live state | every 105 s / 10.5 s | **every 164 s / 16.4 s** |
+| **Time under the lock**, usual small live state | 0.02% / 0.21% | **0.01% / 0.14%** |
+| **Worst time under the lock** (1,000 calls/s) | 3.6%, at about 32 MiB of live state (a 188 ms hold every 5.2 s) | **3.4%, at about 50 MiB (a 282 ms hold every 8.2 s)** |
+| **More than 1% under the lock** (1,000 calls/s; 100 calls/s never passes 0.36%) | from about 12 MiB of live state | **from about 21 MiB** |
+| **The loop case:** 34 MiB at 1,000 calls/s (today's rule: every 5 s, 4%) | every 5.6 s, 3.6% | **every 10.8 s, 1.8%** |
+| **The loop case:** 61 MiB at 100 calls/s (today's rule: every 5 s, 6.8%) | every 100 s, 0.34% | **every 100 s, 0.34%** |
 
-| Call rate | Written per 5 s check | Live state that loops | Lock held per compaction | Time under the lock |
-|---|---|---|---|---|
-| 100 calls/s | 3 MiB | about 61 MiB or more | about 340 ms | about 7% |
-| 1,000 calls/s | 31 MiB | about 34 MiB or more | about 200 ms | about 4% |
+**In short:**
+- **Where it helps:** live states below 50 MiB compact less often, with less time under the lock; between about 12 and 35 MiB at 1,000 calls/s, that time roughly halves.
+- **The cost:** a larger file. A restart reads up to about 0.7 s more, and the disk needs about 70 MiB more.
+- **Unchanged from 64 MiB:** from 50 MiB of live state up, twice the snapshot decides, so the two thresholds give the same figures.
+- **The worst case stays about 3.4%:** it moves to a larger live state, with longer but rarer holds. At over 1% of the time, those holds would show in the 99th-percentile latency at 1,000 calls/s.
 
-An ordinary gated call writes about 6.4 KB (the Gp′d workload). The lock figures were measured with option B.
+## The rule it replaces, and how that loops
 
-**What makes 34 MiB of live state:** any one of about 6,000 to 8,500 live holds, 35,000 uncertain calls within 7 days, 30,000 to 40,000 open plans, or 70,000 to 180,000 live window keys (for example per-recipient daily caps across 100,000 recipients a day). The last is the likeliest at scale.
+Today compaction runs by size when the journal file passes 64 MiB.
 
-Before the follow-up, every call stayed in the live state for 24 hours. The loop started at about 0.7 calls a second sustained over a day.
+**The size trigger counts the whole file, and the file starts with the snapshot of the live state.** If the snapshot plus 5 s of writes reaches 64 MiB, the file is over 64 MiB again at the next check. Compaction then runs every 5 s, holding the write lock each time. After the 19-15 follow-up (ordinary calls no longer leave records in the live state), that happens from about 61 MiB of live state at 100 calls/s, or 34 MiB at 1,000 calls/s. Past the loop, the time under the lock grows with the live state, without limit: 27% at 256 MiB, 54% at 512 MiB.
 
-## Recommended: twice the snapshot
+**What makes 34 MiB of live state:** any one of about 6,000 to 8,500 live holds, 35,000 uncertain calls within 7 days, 30,000 to 40,000 open plans, or 70,000 to 180,000 live window keys (for example per-recipient daily caps across 100,000 recipients a day).
 
-Compact by size when the journal file has reached 64 MiB **and** twice the size of the snapshot it starts with. The hourly and daily triggers are unchanged. A file that was never compacted has no snapshot, so only its size counts.
+## The rule in force
 
-**Why it ends the loop:** compaction by size waits until at least as much has been written since the snapshot as the snapshot holds. So the work is paid for by the writes, and a large live state can't bring compaction back at every check.
+Compaction by size waits until the file has reached 100 MiB, and until at least as much has been written since the snapshot as the snapshot holds. So the work is paid for by the writes, and a large live state can't bring compaction back at every check.
 
-**Time under the write lock**, the share of time every call may wait behind compaction:
+| Live state (snapshot) | 100 calls/s: today | 100 calls/s: in force | 1,000 calls/s: today | 1,000 calls/s: in force | 1,000 calls/s: a compaction every | Largest file (1,000 calls/s) |
+|---|---|---|---|---|---|---|
+| tens of KB (the usual case) | 0.02% | 0.01% | 0.21% | 0.14% | 16.4 s | 131 MiB |
+| 16 MiB | 0.13% | 0.08% | 1.3% | 0.76% | 13.8 s | 131 MiB |
+| 34 MiB | 0.4% | 0.18% | **4% (loops)** | 1.8% | 10.8 s | 131 MiB |
+| 50 MiB | 1.2% | 0.34% | **5.6% (loops)** | 3.4% | 8.2 s | 131 MiB |
+| 100 MiB | **11% (loops)** | 0.33% | **11% (loops)** | 3.3% | 16.4 s | 231 MiB |
+| 256 MiB | **27% (loops)** | 0.32% | **27% (loops)** | 3.2% | 42 s | 543 MiB |
+| 512 MiB | **54% (loops)** | 0.32% | **54% (loops)** | 3.2% | 84 s | 1,055 MiB |
 
-| Live state (snapshot) | 100 calls/s, now | 100 calls/s, recommended | 1,000 calls/s, now | 1,000 calls/s, recommended | 1,000 calls/s: a compaction every |
-|---|---|---|---|---|---|
-| tens of KB (the usual case after 19-15) | 0.02% | 0.02% | 0.21% | 0.21% | 10.5 s |
-| 16 MiB | 0.13% | 0.13% | 1.3% | 1.3% | 7.9 s |
-| 34 MiB | 0.4% | 0.36% | **4% (loops)** | 3.6% | 5.6 s |
-| 61 MiB | **7% (loops)** | 0.34% | **7% (loops)** | 3.4% | 10 s |
-| 256 MiB | **27% (loops)** | 0.32% | **27% (loops)** | 3.2% | 42 s |
-| 512 MiB | **54% (loops)** | 0.32% | **54% (loops)** | 3.2% | 84 s |
+- **The worst case is about 0.34% at 100 calls/s and 3.4% at 1,000 calls/s, whatever the live state.** Today it has no limit.
+- **Largest file:** 100 MiB or twice the live state, whichever is larger, plus up to one check's writes (3 MiB at 100 calls/s, 31 MiB at 1,000).
 
-- **The worst case is about 0.36% at 100 calls/s and 3.6% at 1,000 calls/s, whatever the live state.** Today it has no limit.
-- **Below 32 MiB of live state nothing changes:** twice the snapshot is under 64 MiB, so the rule is today's.
-- **What it doesn't change, for the board to weigh:** between about 32 and 64 MiB of live state at 1,000 calls/s, compaction still comes every 5 to 10 s, as today. It holds the lock about 190 to 350 ms each time, about 3.5% of the time. That is over 1% of calls, so the 99th-percentile latency at that rate would show those waits. The alternative below brings that case to about 0.1–0.2%.
+## The alternative, kept ready: a 10-minute floor and a 1 GiB cap
 
-**Growth between compactions:**
-- **Largest file:** 64 MiB or twice the live state, whichever is larger, plus one check's writes (3 MiB at 100 calls/s, 31 MiB at 1,000).
-- **For the usual small live state:** 64 MiB, as today, so restarts after a crash read as much as today (under 1 s).
-- **Disk:** the journal, and as much again for `journal.kept` while it waits for the sink and the checkpoint store, plus compaction's free-space margin (file size plus 128 MiB).
-
-## The alternative: twice the snapshot, a 10-minute floor and a 1 GiB cap
-
-Compact by size when the journal file:
+As presented to the board, with 64 MiB. Compact by size when the file:
 - has reached 64 MiB and twice the snapshot, **and**
 - started at least 10 minutes ago (the last compaction), **unless** it has reached 1 GiB, which skips the 10 minutes.
 
-**How the 10 minutes would be measured:** from the current file's start, which is the last compaction whatever triggered it. Every copy reads it from the same file, so it survives the duty moving to another copy or a restart, and nothing new is stored. Measuring from the last *size* compaction instead would need one more stored field. It would differ only right after an hourly or daily compaction, and those come at most once an hour.
+**How its 10 minutes would be measured:** from the current file's start, which is the last compaction whatever triggered it. Every copy reads it from the same file, so it survives the duty moving to another copy or a restart, and nothing new is stored. Measuring from the last *size* compaction instead would need one more stored field. It would differ only right after an hourly or daily compaction, and those come at most once an hour.
 
 **What it bounds:**
-- **Time under the lock:** at most 0.32% at 100 calls/s and 3.2% at 1,000 calls/s. That worst case is reached only with hundreds of MiB of live state (from about 370 MiB at 100 calls/s and 512 MiB at 1,000 calls/s). At 34 MiB it is 0.03% and 0.12%; at 61 MiB, 0.06% and 0.2%.
-- **Growth at 100 calls/s:** the 10 minutes bind, about 366 MiB between compactions.
-- **Growth at 1,000 calls/s:** the file reaches 1 GiB in under 3 minutes, so the cap governs. Compaction comes about every 2.8 minutes, at about 1 GiB plus one check's writes. Without the cap the file would grow about 3.6 GiB in 10 minutes.
-- **The cap** also bounds a restart's read (2.1 GiB took 16.3 s on the test machine, about 7.9 s per GiB) and the disk (plan for about 2.2 GiB free).
+- **Time under the lock:** at most 0.32% at 100 calls/s and 3.2% at 1,000 calls/s, and only with hundreds of MiB of live state. At 34 MiB it is 0.03% and 0.12%.
 
-**What it costs:** the usual deployment carries larger files. Its live state is tens of KB, and today its file stays at 64 MiB. Under this rule it grows to:
-- about 366 MiB at 100 calls/s;
-- 1 GiB at 1,000 calls/s.
+**What it costs:** the usual deployment carries larger files. They grow to about 366 MiB at 100 calls/s, and to 1 GiB at 1,000 calls/s, where the cap governs and compaction comes every 2.8 minutes. A restart after a crash would then read up to about 20 s at 1 GiB of gated calls, and the disk would need about 2.2 GiB free.
 
-That means more disk, and restarts after a crash reading up to about 8 s instead of under 1 s. The lock time it saves there is tiny (0.21% down to 0.013% at 1,000 calls/s).
+## Other values considered
 
-## Other values the board could consider
-
-All figures use the same model: 6.4 KB a call, and a hold of 22 ms plus 5.2 ms per MiB of snapshot.
+Same model. The 64 MiB rows are the values as first presented.
 
 | Rule | Usual (small) state: largest file | 1,000 calls/s: worst time under the lock | Note |
 |---|---|---|---|
-| **Recommended:** 64 MiB, ×2 | 64 MiB, as now | 3.6% (about 32 MiB of state) | Smallest change that ends the loop |
-| **Alternative:** 64 MiB, ×2, 10 min, 1 GiB | 366 MiB at 100/s, 1 GiB at 1,000/s | 3.2% (512 MiB of state) | 32–64 MiB of state: about 0.1–0.2% |
-| ×2 with the floor and a **256 MiB** cap | 256 MiB | 3.3% (128 MiB of state) | Restarts read at most about 2 s; small state at 1,000/s: a compaction every 42 s (0.05%) |
-| ×2 with the floor and a **512 MiB** cap | 366 MiB at 100/s, 512 MiB at 1,000/s | 3.2% (256 MiB of state) | Between the two |
-| ×2 with a **1-minute** floor and the 1 GiB cap | 64 MiB at 100/s, 366 MiB at 1,000/s | 3.2% | 0.33% at 34 MiB of state |
-| **×3**, no floor | 64 MiB, as now | 1.9% | Large states keep 3× their snapshot on disk |
-| **×1.5**, no floor | 64 MiB, as now | 6.8% | Too much time under the lock |
-| **A floor tied to the hold:** at least 100 times the expected hold since the last compaction (2 s for a small state, 20 s at 34 MiB), ×2, no cap | 64 MiB, as now | 1% by construction | Large states grow to 2× the snapshot or more (2.1 GiB at 512 MiB of state); its per-MiB constant depends on the disk |
+| **In force:** 100 MiB, ×2 | 103 MiB at 100/s, 131 MiB at 1,000/s | 3.4% (about 50 MiB of state) | The board's decision |
+| 64 MiB, ×2 | 67 MiB / 95 MiB | 3.6% (about 32 MiB of state) | First recommendation |
+| **Alternative:** 64 MiB, ×2, 10 min, 1 GiB | 366 MiB / 1 GiB | 3.2% (512 MiB of state) | 32–64 MiB of state: about 0.1–0.2% |
+| ×2 with the floor and a 256 MiB cap | 256 MiB | 3.3% (128 MiB of state) | Restarts read at most about 5 s |
+| ×3, no floor | as the threshold | 1.9% | Large states keep 3× their snapshot on disk |
+| ×1.5, no floor | as the threshold | 6.8% | Too much time under the lock |
+| A floor of 100 times the expected hold, ×2, no cap | as the threshold | 1% by construction | Its per-MiB constant depends on the disk |
 
 ## A limit no trigger changes
 
@@ -99,20 +92,22 @@ Each compaction holds the write lock for about 22 ms plus 5.2 ms per MiB of live
 ## What is prepared
 
 - **`src/journal/compaction.ts`:**
-  - the rule (`compactionDue`) and its constants: `COMPACT_AT_BYTES` 64 MiB and `COMPACT_SNAPSHOT_FACTOR` 2, used by both versions; `SIZE_COMPACTION_FLOOR_MS` 10 minutes and `COMPACT_FLOOR_LIFTED_AT_BYTES` 1 GiB, used by the alternative only;
-  - **`SIZE_TRIGGER_TWICE_SNAPSHOT`** (recommended, in force) and **`SIZE_TRIGGER_FLOOR_AND_CAP`** (the alternative). `SIZE_TRIGGER` names the one in force, so switching is that line plus the documented text in `docs/journal.md`.
-  - a test-only `sizeTrigger` option of the duty, for scaled-down numbers.
+  - `COMPACT_AT_BYTES` is **100 MiB**, with `COMPACT_SNAPSHOT_FACTOR` 2;
+  - `SIZE_TRIGGER_TWICE_SNAPSHOT` (in force) and `SIZE_TRIGGER_FLOOR_AND_CAP` (64 MiB, `SIZE_COMPACTION_FLOOR_MS` 10 minutes, `COMPACT_FLOOR_LIFTED_AT_BYTES` 1 GiB);
+  - `SIZE_TRIGGER` names the one in force;
+  - a test-only `sizeTrigger` option of the duty.
 - **`src/journal/file-store.ts`:** `compactionStatus().snapshotBytes`, the size of the snapshot the current file starts with (0 for a file never compacted). It is computed from the file's batch index, the same in the compacting copy, a reloading copy and after a restart.
-- **`docs/journal.md`, the [DOCUMENTED] trigger text:** the recommended rule, and the room to leave on disk.
+- **`docs/journal.md`, the [DOCUMENTED] trigger text:** the decided rule, the disk to allow (about 400 MiB for the usual live state) and the restart read (about 2 s per 100 MiB of gated calls).
 - **Tests (`test/compaction.test.ts`):**
-  - each rule branch by branch on a fake clock, boundaries included;
+  - each rule branch by branch on a fake clock, boundaries included (at 100 MiB, a 50 MiB snapshot is exactly half);
   - `snapshotBytes` in each copy and after a restart;
-  - a compaction duty over a live state past the threshold (1,600 window keys, the numbers scaled down 256 times, the real 10-minute floor on a fake clock), an hour of traffic per rule:
-    - the old rule compacts at every look of the duty;
-    - the recommended rule compacts only once the file is twice its snapshot, a handful of times;
-    - the alternative also waits the 10 minutes between compactions, and a burst past its scaled cap compacts within them.
-  - All three fail with the old one-line rule restored.
-- **Unchanged:**
-  - the hourly and daily triggers, the kept file, FU-08, the free-space check, the signed format;
-  - the journal soak: its files grow about 63 MiB per hour of gate time, so the hourly sealed-data trigger compacts them before the size rule applies. The quick soak passed with each prepared rule: 1 compaction, largest journal 62.8 MiB against its 96 MiB bound;
-  - no public API, configuration key, message or metric.
+  - a compaction duty over a live state past the threshold, with every threshold the constants' value scaled down 256 times: 400 KiB in force, 256 KiB and 4 MiB for the alternative, and the real 10-minute floor on a fake clock.
+    - Each look of the duty must do exactly what the rule says.
+    - The number of compactions in an hour must lie within the bounds the rule gives for the bytes written.
+    - The old rule compacts at every look; the rule in force 4 times in the hour.
+  - All three rule tests fail with the old one-line rule restored.
+- **The journal soak's bound, derived from the rule:** the larger of 100 MiB and twice a 2 MiB live state, plus 32 MiB of slack, so **132 MiB (it was 64 + 32 = 96 MiB)**.
+  - The live-state bound is checked after the run.
+  - The harness now also reads the file's size just before each look of the duty. Before, it read only after the look, missing the peak a compaction removes.
+  - The quick soak's files grow about 1 MiB per 1,000 calls, so the size rule compacts them at about 100 MiB. Quick soak: largest journal 101.5 MiB, largest snapshot 0.9 MiB, PASS.
+- **Unchanged:** the hourly and daily triggers, the kept file, FU-08, the free-space check, the signed format. No public API, configuration key, message or metric.
