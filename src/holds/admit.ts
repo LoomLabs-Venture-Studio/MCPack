@@ -71,7 +71,11 @@ import { genericRefusal } from '../pipeline/refusals.js';
 import type { StagedCall } from '../pipeline/stages.js';
 import { targetOfCall, pointerTokens } from '../rulebook/target.js';
 import { buildCallerEvidence, buildHoldEvent, commitDenied, toolRefOf, withRecords } from '../state/records.js';
-import type { EvidenceRecord, Facts, HoldEvent } from '../state/store.js';
+import type { EvidenceRecord, Facts, HoldEvent, StateStore } from '../state/store.js';
+import { CARRIED_KEY } from '../journal/chain.js';
+import { retiredRing } from '../keys/provider.js';
+import type { LoadedKeyRing } from '../keys/provider.js';
+import { carriedIds } from '../journal/compaction.js';
 import {
   callerKeysOf,
   contentHashOf,
@@ -259,6 +263,52 @@ function tokensAt(user: UserAdmission, limits: AdmissionLimits, now: number): nu
 }
 
 /**
+ * A person's admission counters the switch carried under retired content keys
+ * (19-15; board Q5 (a)): read only, never written.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function carriedAdmission(store: Pick<StateStore, 'get'>, ring: LoadedKeyRing, userKey: string): Promise<UserAdmission[]> {
+  if (ring.retired.length === 0) return [];
+  const carried = carriedIds((await store.get(CARRIED_KEY))?.value);
+  const out: UserAdmission[] = [];
+  for (const retired of ring.retired) {
+    const key = userAdmissionKeyOf(retiredRing(ring, retired.id)!, userKey);
+    if (!carried.has(key)) continue;
+    const found = await store.get<UserAdmission>(key, { fresh: true });
+    if (found !== undefined) out.push(found.value);
+  }
+  return out;
+}
+
+/**
+ * A person's admission record with the carried old ones added (19-15): every
+ * listed instant counts, and the creation rate has the fewest tokens of any.
+ * For decisions only.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function mergeAdmission(user: UserAdmission, older: readonly UserAdmission[], limits: AdmissionLimits, now: number): UserAdmission {
+  let rate = user.rate;
+  let tokens = tokensAt(user, limits, now);
+  for (const old of older) {
+    const t = tokensAt(old, limits, now);
+    if (t < tokens) {
+      tokens = t;
+      rate = { tokens: t, at: now };
+    }
+  }
+  return {
+    ...user,
+    open: [...user.open, ...older.flatMap((o) => o.open)],
+    holds: [...user.holds, ...older.flatMap((o) => o.holds)],
+    aboveCap: [...user.aboveCap, ...older.flatMap((o) => o.aboveCap)],
+    unused: [...user.unused, ...older.flatMap((o) => o.unused)],
+    rate,
+  };
+}
+
+/**
  * Admit one call hold against a person's admission record (shared with plans
  * and plan holds) and the deployment-wide record, or name the limit. Pure.
  *
@@ -380,12 +430,15 @@ export function createHoldAdmission(
 
       const userRec = await store.get<UserAdmission>(userKey, { fresh: true });
       const deployRec = await store.get<DeploymentAdmission>(DEPLOYMENT_KEY, { fresh: true });
-      const admitted = admitCallHold(
-        userRec?.value ?? EMPTY_USER,
-        pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now),
-        limits,
-        { expiresAt, now },
-      );
+      const deployment = pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now);
+      // Q5 (a), 19-15: after a content-key switch, the person's carried counters under a retired key count too, until
+      // they end; only the active key's record is written.
+      const older = await carriedAdmission(store, ring, call.principal.userKey);
+      if (older.length > 0) {
+        const merged = admitCallHold(mergeAdmission(userRec?.value ?? EMPTY_USER, older, limits, now), deployment, limits, { expiresAt, now });
+        if (!merged.ok) return deny(call, merged.rule, facts);
+      }
+      const admitted = admitCallHold(userRec?.value ?? EMPTY_USER, deployment, limits, { expiresAt, now });
       if (!admitted.ok) return deny(call, admitted.rule, facts);
 
       let seals;

@@ -1,0 +1,898 @@
+/**
+ * Compaction (ADR-001 §4.6 steps 1–4, §4.5 step 2, §4.7 item 9, §8 decision
+ * 9; ADR-004 decision 9 "Compaction restates the active setting"; ADR-003
+ * §5.3, decision 5; D-19-20, D-19-27; red team RT-02; FU-08; plan 19-15).
+ *
+ * **What it does.** The copy holding the compaction duty, under the write
+ * lock and after catching up, replaces the journal with a **snapshot** of the
+ * whole live state view ({@link buildSnapshot}), in a new file that continues
+ * both chains:
+ * 1. Its first record is a `checkpoint` restatement linking to the replaced
+ *    head (`prev`, `evidencePrev`), whose `nextHash` restates the active
+ *    setting. Then every state key in key order, then the hold events some
+ *    configured subscriber hasn't acknowledged.
+ * 2. It is written to {@link SNAPSHOT_TEMP_FILE} and `fsync`ed; the journal is
+ *    hard-linked to {@link KEPT_FILE}; the snapshot is renamed over the
+ *    journal; the directory is `fsync`ed. (A crash between the link and the
+ *    rename leaves two names on the old file: startup removes the extra one.)
+ * 3. The kept file stays until it is no longer needed
+ *    ({@link KeptFileState}): the sink has acknowledged every evidence record
+ *    it holds (the drain reads them from it: evidence is never dropped
+ *    unsent), and the checkpoint store holds a checkpoint at or after the
+ *    restatement. Without a checkpoint store, and with nothing unsent, it is
+ *    deleted at once.
+ * 4. **The raw-data deadline wins** (§8 decision 9): once the deleted sealed
+ *    data it holds is {@link RAW_DATA_DEADLINE_MS} old, a kept file whose
+ *    evidence the sink has is deleted even while the checkpoint store is
+ *    unreachable, after an `alarm_gap` record naming the stretch the tamper
+ *    alarm can no longer verify (from the store's last known checkpoint to the
+ *    replaced head).
+ *
+ * **What the snapshot holds** (§4.6 step 1): every state key, so nothing the
+ * gate reads is lost (plans, holds and tombstones, the dedupe index, sealed
+ * requests and results in retention, seal counters, reservations and
+ * operations, usage windows, admission counters, duty epochs, the sink's
+ * position, subscriber positions, the carried list, clock reset requests),
+ * minus what it drops:
+ * - closed plans, unless a dead letter refers to one (18-CARRY C7; RT-15);
+ * - hold records made under a setting no longer active that are final and
+ *   not carried (closed at a switch, or old tombstones no lookup can reach),
+ *   with their grants, actions and dedupe entries (ADR-004 decision 9);
+ * - old-key usage windows that are spent, with their carried entries (Q5);
+ * - hold events every configured subscriber acknowledged (D-19-23);
+ * - `writer` records: the highest writer number and the highest generation
+ *   with its fingerprint are restated in {@link WRITERS_KEY}.
+ * Deleted keys aren't carried over, which is what removes their bytes from
+ * the disk once the kept file goes (ADR-003 §5.3). Evidence records aren't
+ * restated: the sink holds them, and the evidence chain continues from the
+ * replaced head.
+ *
+ * **Deterministic.** The snapshot is a pure function of the state at the
+ * replaced head and the parameters recorded in its own {@link COMPACTION_KEY}
+ * record, so a restart whose checkpoint store's latest predates the
+ * snapshot rebuilds it from the kept file and compares
+ * ({@link checkBeforeJournal}).
+ *
+ * **Triggers** (D-19-27, §6.1, not configurable): the journal passes
+ * {@link COMPACT_AT_BYTES}; or deleted sealed data is in it and
+ * {@link SEALED_DATA_COMPACTION_MS} passed since its file started; and at
+ * least every {@link COMPACTION_INTERVAL_MS}. **FU-08:** no compaction starts
+ * while a kept file waits.
+ *
+ * @since v2.0 (Phase 19)
+ */
+import { randomBytes } from 'node:crypto';
+import { join } from 'node:path';
+import type { Digest } from '../crypto/digest.js';
+import { readLatestCheckpoint } from '../evidence/checkpoint.js';
+import type { Checkpoint, CheckpointStore } from '../evidence/sink.js';
+import { buildGateEvidence, evidenceKey } from '../state/records.js';
+import type { CommitBatch, CommitResult, HashSetting, Versioned } from '../state/store.js';
+import { CARRIED_KEY, JournalChain, prepareRecord, recordBody, tagFits } from './chain.js';
+import type { ChainOptions, ChainStart, FoundTag, PreparedRecord, StateTags, UnchainedRecord } from './chain.js';
+import type { DutyHandle, DutyStopReason, DutyWork } from './duties.js';
+import type { FileOps } from './fileops.js';
+import { canonicalJson, encodeBatch, encodeRecord, MAX_PAYLOAD_BYTES, MAX_RECORDS, parseKeyedDigest } from './format.js';
+import type { JournalRecord, WriterRecord } from './format.js';
+import { inspectJournal } from './recover.js';
+import { frameBound } from './writer.js';
+
+// ─── Names and timings (§1, §6.1; [DOCUMENTED]) ─────────────────────────────────
+
+/** The replaced journal, kept until it is no longer needed (§1). @since v2.0 (Phase 19) */
+export const KEPT_FILE = 'journal.kept';
+
+/** The snapshot while it is written, before the rename (removed at startup if a crash left it). @since v2.0 (Phase 19) */
+export const SNAPSHOT_TEMP_FILE = 'journal.compact.tmp';
+
+/** Compaction once the journal passes this size (D-19-27). @since v2.0 (Phase 19) */
+export const COMPACT_AT_BYTES = 64 * 1024 * 1024;
+
+/** Compaction once this long after the file started while it holds deleted sealed data (D-19-27). @since v2.0 (Phase 19) */
+export const SEALED_DATA_COMPACTION_MS = 60 * 60 * 1000;
+
+/** At least this often (D-19-27; ADR-003 decision 5: at least daily). @since v2.0 (Phase 19) */
+export const COMPACTION_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/** How long deleted sealed data may stay on disk in a kept file (§8 decision 9; ADR-003 decision 5). @since v2.0 (Phase 19) */
+export const RAW_DATA_DEADLINE_MS = 24 * 60 * 60 * 1000;
+
+/** How often the compaction duty looks at the triggers and at a waiting kept file. @since v2.0 (Phase 19) */
+export const COMPACTION_TICK_MS = 5_000;
+
+/** Free space compaction wants beyond its estimate of the snapshot, so D9's reserve is never what it uses. @since v2.0 (Phase 19) */
+export const COMPACTION_FREE_MARGIN_BYTES = 128 * 1024 * 1024;
+
+/** State keys whose deletion leaves sealed data in the journal's bytes (ADR-003 §5.3): requests, results, kept results. */
+export const SEALED_PREFIXES: readonly string[] = Object.freeze(['hold-request/', 'hold-result/', 'op/']);
+
+// ─── MCPack's own state records (§2.3 `mcpack/`, [INTERNAL]) ─────────────────────
+
+/** The last compaction and its kept file. @since v2.0 (Phase 19) */
+export const COMPACTION_KEY = 'mcpack/compaction';
+
+/** The highest writer number and generation, restated by every snapshot (writer records aren't). @since v2.0 (Phase 19) */
+export const WRITERS_KEY = 'mcpack/writers';
+
+/** Retired key IDs, so a snapshot doesn't forget them (ADR-004 decision 9: never reused). @since v2.0 (Phase 19) */
+export const RETIRED_KEY = 'mcpack/retired';
+
+/**
+ * A kept file while it waits **[INTERNAL]**.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface KeptFileState {
+  /** The restatement's seq and evidenceSeq: the sink and the checkpoint store must reach them. */
+  readonly restatementSeq: number;
+  readonly evidenceSeq: number;
+  /** The head the snapshot replaced (the kept file's last seq). */
+  readonly replacedHeadSeq: number;
+  /** The raw-data deadline (gate time). */
+  readonly deadline: number;
+  /** The checkpoint store's latest seq as last read (null: none known): an `alarm_gap` names the stretch after it. */
+  readonly anchoredSeq: number | null;
+  /** Whether the sink keeps checkpoints. */
+  readonly checkpoints: boolean;
+}
+
+/**
+ * The value under {@link COMPACTION_KEY} **[INTERNAL]**: the snapshot's own
+ * parameters (so it can be rebuilt) and its kept file.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface CompactionRecord {
+  readonly v: 0;
+  /** The restatement's time: the snapshot's `now`. */
+  readonly at: number;
+  readonly restatementSeq: number;
+  /** The snapshot's last record. */
+  readonly throughSeq: number;
+  /** Hold events at or before this seq were acknowledged by every configured subscriber and dropped. */
+  readonly eventsFloor: number;
+  readonly kept: KeptFileState | null;
+}
+
+/** The value under {@link WRITERS_KEY} **[INTERNAL]**. @since v2.0 (Phase 19) */
+export interface WritersRecord {
+  readonly v: 0;
+  readonly maxWriter: number;
+  readonly generation: number | null;
+  readonly fingerprint: string | null;
+}
+
+/** The value under {@link RETIRED_KEY} **[INTERNAL]**. @since v2.0 (Phase 19) */
+export interface RetiredRecord {
+  readonly v: 0;
+  readonly content: readonly string[];
+  readonly principal: readonly string[];
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+/** A {@link CompactionRecord}, or undefined for anything else. @since v2.0 (Phase 19) */
+export function readCompactionRecord(value: unknown): CompactionRecord | undefined {
+  if (!isObject(value) || value['v'] !== 0 || !isCount(value['at']) || !isCount(value['restatementSeq'])) return undefined;
+  if (!isCount(value['throughSeq']) || !isCount(value['eventsFloor'])) return undefined;
+  const kept = value['kept'];
+  if (kept !== null && !(isObject(kept) && isCount(kept['restatementSeq']) && isCount(kept['evidenceSeq']) && isCount(kept['deadline']))) return undefined;
+  return value as unknown as CompactionRecord;
+}
+
+/** A {@link WritersRecord}, or undefined. @since v2.0 (Phase 19) */
+export function readWritersRecord(value: unknown): WritersRecord | undefined {
+  if (!isObject(value) || value['v'] !== 0 || !isCount(value['maxWriter'])) return undefined;
+  return value as unknown as WritersRecord;
+}
+
+/** The retired key IDs a {@link RetiredRecord} lists (empty lists for anything else). @since v2.0 (Phase 19) */
+export function readRetiredRecord(value: unknown): RetiredRecord {
+  const list = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  return isObject(value) ? { v: 0, content: list(value['content']), principal: list(value['principal']) } : { v: 0, content: [], principal: [] };
+}
+
+/**
+ * The writers a journal prefix names: the previous {@link WritersRecord} with
+ * every `writer` record and batch header after it folded in.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export class WritersTally {
+  #maxWriter = 0;
+  #generation: number | null = null;
+  #fingerprint: string | null = null;
+
+  /** A restated record (a snapshot's). */
+  restated(record: WritersRecord): void {
+    this.#maxWriter = Math.max(this.#maxWriter, record.maxWriter);
+    this.#generation_(record.generation, record.fingerprint);
+  }
+
+  /** A batch header's writer number. */
+  header(writer: number): void {
+    this.#maxWriter = Math.max(this.#maxWriter, writer);
+  }
+
+  /** A `writer` record. */
+  writer(record: Pick<WriterRecord, 'writer' | 'generation' | 'fingerprint'>): void {
+    this.#maxWriter = Math.max(this.#maxWriter, record.writer);
+    this.#generation_(record.generation, record.fingerprint);
+  }
+
+  #generation_(generation: number | null, fingerprint: string | null): void {
+    // As 19-07's startup check: the latest record with the highest generation names its fingerprint.
+    if (generation !== null && (this.#generation === null || generation >= this.#generation)) {
+      this.#generation = generation;
+      this.#fingerprint = fingerprint;
+    }
+  }
+
+  get maxWriter(): number {
+    return this.#maxWriter;
+  }
+
+  get generation(): number | null {
+    return this.#generation;
+  }
+
+  get fingerprint(): string | null {
+    return this.#fingerprint;
+  }
+
+  record(): WritersRecord {
+    return { v: 0, maxWriter: this.#maxWriter, generation: this.#generation, fingerprint: this.#fingerprint };
+  }
+}
+
+// ─── State tags (19-04's StateTagSource, for 19-15) ─────────────────────────────
+
+const WINDOW_PREFIXES: readonly string[] = Object.freeze(['rolling/', 'usage/', 'admission/']);
+
+/**
+ * The tags in the state records MCPack's switches care about (ADR-004
+ * decision 9; red team RT-16; board Q5), for the chain
+ * (`ChainOptions.stateTags`): a hold record's `contentHash` (content key) and
+ * `statementDigest` (the method), and the keyed digest that names a usage
+ * window, rolling cap or admission counter in its key (wherever it is after
+ * the prefix: `admission/user/<digest>`). The carried ID is the
+ * state key. Pseudonyms (principal key) are verified under any loaded
+ * principal key instead (a principal-key switch closes and rewrites nothing),
+ * so they aren't held to the setting here.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function switchStateTags(key: string, value: unknown): StateTags | null {
+  if (key.startsWith('hold/')) {
+    if (!isObject(value)) return null;
+    const tags: FoundTag[] = [];
+    if (typeof value['contentHash'] === 'string') tags.push({ field: 'contentHash', value: value['contentHash'], purpose: 'content' });
+    if (typeof value['statementDigest'] === 'string') tags.push({ field: 'statementDigest', value: value['statementDigest'], purpose: 'digest' });
+    return tags.length === 0 ? null : { tags, carriedId: key };
+  }
+  const prefix = WINDOW_PREFIXES.find((p) => key.startsWith(p));
+  if (prefix === undefined || value === null) return null;
+  // The keyed digest that names it: `rolling/<digest>`, `usage/<digest>`, `admission/user/<digest>`.
+  const rest = key.slice(prefix.length);
+  const at = rest.indexOf('hmac-');
+  const tag = at < 0 ? '' : rest.slice(at);
+  // `admission/deployment` and other unkeyed names carry no tag.
+  if (parseKeyedDigest(tag) === null) return null;
+  return { tags: [{ field: 'key', value: tag, purpose: 'content' }], carriedId: key };
+}
+
+/** The chain options every file store and reader of the journal uses (19-15). @since v2.0 (Phase 19) */
+export const JOURNAL_CHAIN_OPTIONS: ChainOptions = Object.freeze({ stateTags: switchStateTags });
+
+/**
+ * The IDs on the `carried` list (ADR-004 decision 9, board Q5 (a)): state
+ * keys of holds and windows made under a setting no longer active.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function carriedIds(value: unknown): ReadonlySet<string> {
+  if (!isObject(value) || !isObject(value['items'])) return new Set();
+  return new Set(Object.keys(value['items']));
+}
+
+/** Whether every tag `switchStateTags` finds in a state record fits `setting`. @since v2.0 (Phase 19) */
+export function stateFits(key: string, value: unknown, setting: HashSetting): boolean {
+  return (switchStateTags(key, value)?.tags ?? []).every((tag) => tagFits(tag, setting));
+}
+
+// ─── The snapshot (pure) ────────────────────────────────────────────────────────
+
+/** What a snapshot is built from: the state at the replaced head. @since v2.0 (Phase 19) */
+export interface SnapshotView {
+  /** Every state key and its value (deletes aren't in it). */
+  readonly state: ReadonlyMap<string, unknown>;
+  /** The hold events in the outbox, in seq order, without their `seq`. */
+  readonly events: readonly { readonly seq: number; readonly event: Readonly<Record<string, unknown>> }[];
+  /** The writers the replaced journal names. */
+  readonly writers: WritersRecord;
+}
+
+/** The replaced head (both chains). @since v2.0 (Phase 19) */
+export interface ReplacedHead {
+  readonly seq: number;
+  readonly hash: Digest;
+  readonly evidenceSeq: number;
+  readonly evidenceHash: Digest;
+}
+
+/** The snapshot's parameters: everything that isn't state. @since v2.0 (Phase 19) */
+export interface SnapshotParams {
+  readonly head: ReplacedHead;
+  /** The active setting, which the restatement restates. */
+  readonly setting: HashSetting;
+  /** The restatement's time (and every time-dependent drop's `now`). */
+  readonly at: number;
+  readonly policyHash: Digest;
+  /** The restatement's decision ID (`cp_…`). */
+  readonly decisionId: string;
+  readonly eventsFloor: number;
+  readonly kept: KeptFileState | null;
+}
+
+/** A built snapshot. @since v2.0 (Phase 19) */
+export interface Snapshot {
+  readonly records: readonly UnchainedRecord[];
+  readonly compaction: CompactionRecord;
+  /** State keys restated, and what was dropped. */
+  readonly restated: number;
+  readonly dropped: { readonly keys: number; readonly events: number };
+}
+
+const CURSOR_PREFIX = 'outbox-cursor/';
+
+/** A hold record's status and plan, or undefined for a value that isn't one. */
+function holdOf(value: unknown): { readonly status: string; readonly planId: string | null; readonly dedupeKey?: string } | undefined {
+  if (!isObject(value) || typeof value['status'] !== 'string') return undefined;
+  return { status: value['status'], planId: typeof value['planId'] === 'string' ? value['planId'] : null, ...(typeof value['dedupeKey'] === 'string' ? { dedupeKey: value['dedupeKey'] } : {}) };
+}
+
+/** Hold statuses that can still change, or carry a dead letter (ADR-003 §5.10). */
+const LIVE_HOLD: ReadonlySet<string> = new Set(['pending', 'approved', 'executing', 'uncertain']);
+
+/** A window record (rolling cap, usage) has no bucket left in its window at `now`. */
+function windowSpent(value: unknown, now: number): boolean {
+  if (!isObject(value) || !Array.isArray(value['buckets'])) return false;
+  const seconds = value['windowSeconds'];
+  if (typeof seconds !== 'number' || seconds <= 0) return false;
+  const width = Math.max(1000, Math.ceil((seconds * 1000) / 64));
+  return (value['buckets'] as unknown[]).every((b) => Array.isArray(b) && typeof b[0] === 'number' && b[0] + width <= now - seconds * 1000);
+}
+
+/**
+ * The snapshot of `view` (module comment): its records, in the order they
+ * are chained, and its {@link CompactionRecord}. Pure: the same view and
+ * parameters give the same records.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function buildSnapshot(view: SnapshotView, params: SnapshotParams): Snapshot {
+  const { setting, at } = params;
+  const carried = new Map<string, HashSetting>();
+  const carriedValue = view.state.get(CARRIED_KEY);
+  if (isObject(carriedValue) && isObject(carriedValue['items'])) {
+    for (const [id, item] of Object.entries(carriedValue['items'])) carried.set(id, item as HashSetting);
+  }
+
+  // Plans a dead letter refers to stay, closed or not (RT-15).
+  const deadLetterPlans = new Set<string>();
+  for (const [key, value] of view.state) {
+    if (!key.startsWith('hold/')) continue;
+    const hold = holdOf(value);
+    if (hold?.status === 'uncertain' && hold.planId !== null) deadLetterPlans.add(hold.planId);
+  }
+
+  const drop = new Set<string>();
+  for (const [key, value] of view.state) {
+    if (key === COMPACTION_KEY || key === WRITERS_KEY) {
+      drop.add(key);
+    } else if (key.startsWith('plan/')) {
+      if (isObject(value) && value['status'] === 'closed' && !deadLetterPlans.has(String(value['id']))) drop.add(key);
+    } else if (key.startsWith('hold/')) {
+      const hold = holdOf(value);
+      // Made under a setting no longer active, final, and not carried: closed at a switch, or a tombstone no lookup reaches.
+      if (hold !== undefined && !LIVE_HOLD.has(hold.status) && !carried.has(key) && !stateFits(key, value, setting)) {
+        const d = key.slice('hold/'.length);
+        drop.add(key);
+        for (const other of [`hold-request/${d}`, `hold-result/${d}`, `hold-action/${d}`]) drop.add(other);
+        if (hold.dedupeKey !== undefined) drop.add(hold.dedupeKey);
+      }
+    } else if (WINDOW_PREFIXES.some((p) => key.startsWith(p)) && !stateFits(key, value, setting) && windowSpent(value, at)) {
+      drop.add(key);
+    }
+  }
+  // Grants of dropped holds (`hold-grant/<d>/<i>`).
+  for (const key of view.state.keys()) {
+    if (!key.startsWith('hold-grant/')) continue;
+    const d = key.slice('hold-grant/'.length).split('/')[0]!;
+    if (drop.has(`hold/${d}`)) drop.add(key);
+  }
+
+  const kept = [...view.state.keys()].filter((key) => !drop.has(key));
+  const keptSet = new Set(kept);
+  // The carried list: only items still in the state view (ADR-004 decision 9: dropped once it leaves).
+  let carriedOut: unknown = undefined;
+  if (view.state.has(CARRIED_KEY)) {
+    const items: Record<string, HashSetting> = {};
+    for (const [id, item] of [...carried].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      if (keptSet.has(id)) items[id] = item;
+    }
+    carriedOut = { v: 0, items };
+  }
+
+  const events = view.events.filter((e) => e.seq > params.eventsFloor);
+  const stateKeys = [...kept.filter((key) => key !== CARRIED_KEY), ...(carriedOut === undefined ? [] : [CARRIED_KEY]), COMPACTION_KEY, WRITERS_KEY].sort();
+  const start = params.head.seq + 1;
+  const firstEventSeq = start + 1 + stateKeys.length;
+  const throughSeq = firstEventSeq + events.length - 1;
+  const compaction: CompactionRecord = { v: 0, at, restatementSeq: start, throughSeq, eventsFloor: params.eventsFloor, kept: params.kept };
+
+  // Subscriber positions in the new numbering: after the last restated event they had acknowledged.
+  const remap = (seq: number): number => {
+    let out = start;
+    events.forEach((e, i) => {
+      if (e.seq <= seq) out = firstEventSeq + i;
+    });
+    return out;
+  };
+
+  const records: UnchainedRecord[] = [
+    {
+      kind: 'evidence',
+      record: buildGateEvidence({ ts: at, phase: 'checkpoint', decisionId: params.decisionId, policyHash: params.policyHash, reason: 'restatement', nextHash: setting }) as never,
+    },
+  ];
+  for (const key of stateKeys) {
+    let value: unknown;
+    if (key === COMPACTION_KEY) value = compaction;
+    else if (key === WRITERS_KEY) value = view.writers;
+    else if (key === CARRIED_KEY) value = carriedOut;
+    else value = view.state.get(key);
+    if (key.startsWith(CURSOR_PREFIX) && isObject(value) && isCount(value['seq'])) value = { ...value, seq: remap(value['seq']) };
+    records.push({ kind: 'state', key, value });
+  }
+  for (const e of events) records.push({ kind: 'event', event: e.event });
+  return { records, compaction, restated: stateKeys.length, dropped: { keys: drop.size, events: view.events.length - events.length } };
+}
+
+/** A snapshot sealed into batches. @since v2.0 (Phase 19) */
+export interface SealedSnapshot {
+  readonly batches: readonly { readonly records: readonly JournalRecord[]; readonly bytes: Uint8Array }[];
+  /** The chain after the last batch: the new file's. */
+  readonly chain: JournalChain;
+  readonly bytes: number;
+}
+
+/**
+ * Seal a snapshot's records into batches within the limits (§2.1:
+ * {@link MAX_RECORDS} records, {@link MAX_PAYLOAD_BYTES} bytes), the first
+ * linked to the replaced head.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function sealSnapshot(records: readonly UnchainedRecord[], head: ReplacedHead, setting: HashSetting, time: number, writer: number): SealedSnapshot {
+  const start: ChainStart = { seq: head.seq + 1, prev: head.hash, evidenceSeq: head.evidenceSeq + 1, evidencePrev: head.evidenceHash };
+  let chain = JournalChain.empty(JOURNAL_CHAIN_OPTIONS);
+  const batches: { records: readonly JournalRecord[]; bytes: Uint8Array }[] = [];
+  let total = 0;
+  let group: PreparedRecord[] = [];
+  let groupBytes = 0;
+  const flush = (): void => {
+    if (group.length === 0) return;
+    const first = chain.headSeq === 0;
+    const sealed = chain.seal(group, { time, writer }, first ? start : undefined);
+    const frames = sealed.records.map((record) => encodeRecord(record));
+    const bytes = encodeBatch({ writer, firstSeq: first ? start.seq : chain.headSeq + 1, time, frames });
+    batches.push({ records: sealed.records, bytes });
+    total += bytes.length;
+    chain = sealed.next;
+    group = [];
+    groupBytes = 0;
+  };
+  for (const record of records) {
+    const prepared = prepareRecord(record, setting.alg);
+    const bytes = frameBound(Buffer.byteLength(canonicalJson(prepared.body), 'utf8') + 64);
+    if (group.length > 0 && (group.length + 1 > MAX_RECORDS || groupBytes + bytes > MAX_PAYLOAD_BYTES)) flush();
+    group.push(prepared);
+    groupBytes += bytes;
+  }
+  flush();
+  return { batches, chain, bytes: total };
+}
+
+// ─── Triggers ───────────────────────────────────────────────────────────────────
+
+/** What the triggers look at. @since v2.0 (Phase 19) */
+export interface CompactionStatus {
+  /** The journal file's length. */
+  readonly bytes: number;
+  /** When the current file started (its first batch's time), or null for an empty journal. */
+  readonly startedAt: number | null;
+  /** The first deletion of sealed data in the current file (gate time), or null. */
+  readonly sealedDeletedAt: number | null;
+  /** Records written to the current file after its snapshot (or since its start, for a never-compacted file). */
+  readonly recordsSinceSnapshot: number;
+}
+
+/**
+ * Why a compaction is due now, or null (D-19-27).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function compactionDue(status: CompactionStatus, now: number): 'size' | 'sealed_data' | 'daily' | null {
+  if (status.startedAt === null || status.recordsSinceSnapshot === 0) return null;
+  if (status.bytes >= COMPACT_AT_BYTES) return 'size';
+  if (status.sealedDeletedAt !== null && now - status.startedAt >= SEALED_DATA_COMPACTION_MS) return 'sealed_data';
+  if (now - status.startedAt >= COMPACTION_INTERVAL_MS) return 'daily';
+  return null;
+}
+
+/**
+ * The raw-data deadline of a kept file made at `at` (§8 decision 9): its
+ * oldest deleted sealed data plus {@link RAW_DATA_DEADLINE_MS}, or, without
+ * any, the compaction's time plus it.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function keptFileDeadline(at: number, sealedDeletedAt: number | null): number {
+  return Math.min(at, sealedDeletedAt ?? at) + RAW_DATA_DEADLINE_MS;
+}
+
+// ─── Startup: a checkpoint before the journal's first record (§4.5 step 2) ──────
+
+/**
+ * The refusal when the checkpoint store's latest checkpoint predates the
+ * journal and nothing verifies the stretch (§11.1 style) **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function keptFileRefusal(checkpointSeq: number, firstSeq: number, why: string): string {
+  return (
+    `MCPack: the checkpoint store's latest checkpoint is seq ${checkpointSeq}, before the journal's first record (seq ${firstSeq}, a compaction ` +
+    `snapshot), and ${why}, so the journal can't be compared with it. Restore a backup of the journal directory taken with its ` +
+    `${KEPT_FILE} file, or, if the loss is accepted, start over with an empty checkpoint store.`
+  );
+}
+
+/** What startup knows of the snapshot that opens the journal. @since v2.0 (Phase 19) */
+export interface SnapshotOnDisk {
+  /** The restatement: the file's first record. */
+  readonly restatement: Readonly<Record<string, unknown>> & { readonly seq: number; readonly prev: Digest; readonly evidenceSeq: number; readonly evidencePrev: Digest; readonly ts: number; readonly policyHash: Digest; readonly decisionId: string; readonly nextHash: HashSetting };
+  /** The snapshot's records, the restatement first, as recovery read them. */
+  readonly records: readonly JournalRecord[];
+  /** Its {@link CompactionRecord}. */
+  readonly compaction: CompactionRecord | undefined;
+  /** Every `alarm_gap` record in the journal: its stretch. */
+  readonly alarmGaps: readonly { readonly fromSeq: number; readonly throughSeq: number }[];
+}
+
+/**
+ * Startup's comparison when the checkpoint store's latest checkpoint `latest`
+ * predates the journal (ADR-001 §4.5 step 2, §4.6 step 4; T-C4 (d)):
+ * - right before the snapshot: the restatement must link to it;
+ * - else the kept file must verify from `latest` to the restatement's link
+ *   (both chains, the setting at `latest.seq`) and rebuild exactly the
+ *   snapshot's records;
+ * - else an `alarm_gap` record must name exactly the stretch from
+ *   `latest.seq + 1` to the replaced head.
+ * Throws the refusal otherwise. Resolves with how it verified.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function checkBeforeJournal(
+  input: { readonly dir: string; readonly fileOps: FileOps; readonly latest: Checkpoint; readonly snapshot: SnapshotOnDisk },
+): Promise<'linked' | 'kept_file' | 'alarm_gap'> {
+  const { latest, snapshot } = input;
+  const r = snapshot.restatement;
+  const replaced = r.seq - 1;
+  const refuse = (why: string): never => {
+    throw new Error(keptFileRefusal(latest.seq, r.seq, why));
+  };
+  if (latest.seq === replaced) {
+    if (r.prev !== latest.head) refuse("the snapshot doesn't link to that checkpoint");
+    if (latest.evidenceSeq === r.evidenceSeq - 1 && r.evidencePrev !== latest.evidenceHead) refuse("the snapshot's evidence chain doesn't link to that checkpoint");
+    if (canonicalJson(latest.setting) !== canonicalJson(r.nextHash)) refuse('the snapshot restates another hash setting');
+    return 'linked';
+  }
+  if (latest.seq > replaced) refuse('the checkpoint is inside the snapshot');
+  const path = join(input.dir, KEPT_FILE);
+  let exists = true;
+  try {
+    await input.fileOps.stat(path);
+  } catch {
+    exists = false;
+  }
+  if (!exists) {
+    const named = snapshot.alarmGaps.some((g) => g.fromSeq === latest.seq + 1 && g.throughSeq === replaced);
+    if (named) return 'alarm_gap';
+    return refuse(
+      snapshot.alarmGaps.length === 0
+        ? `its ${KEPT_FILE} file is missing and no alarm_gap record names seq ${latest.seq + 1}–${replaced}`
+        : `its ${KEPT_FILE} file is missing and the alarm_gap record names another stretch than seq ${latest.seq + 1}–${replaced}`,
+    );
+  }
+  if (snapshot.compaction === undefined) return refuse("the snapshot's compaction record is missing");
+
+  // The kept file: read whole, verified; the state view at its head.
+  const state = new Map<string, unknown>();
+  const events: { seq: number; event: Record<string, unknown> }[] = [];
+  const writers = new WritersTally();
+  let atLatest: { hash?: string; setting?: HashSetting; evidenceHash?: string } = {};
+  let setting: HashSetting | null = null;
+  const report = await inspectJournal(path, input.fileOps, {
+    chainOptions: JOURNAL_CHAIN_OPTIONS,
+    onBatch: (batch) => {
+      writers.header(batch.header.writer);
+      for (const record of batch.records) {
+        if (record.kind === 'state') {
+          if (record.value === null) state.delete(record.key);
+          else state.set(record.key, record.value);
+          if (record.key === WRITERS_KEY) {
+            const w = readWritersRecord(record.value);
+            if (w !== undefined) writers.restated(w);
+          }
+        } else if (record.kind === 'event') {
+          const { seq, ...event } = record.event as unknown as Record<string, unknown> & { seq: number };
+          events.push({ seq: record.seq, event });
+        } else if (record.kind === 'writer') {
+          writers.writer(record as WriterRecord);
+        } else {
+          const ev = record.record as unknown as { phase: string; nextHash?: HashSetting; evidenceSeq: number; hash: string };
+          if (ev.phase === 'checkpoint' && ev.nextHash !== undefined) setting = ev.nextHash;
+          if (ev.evidenceSeq === latest.evidenceSeq) atLatest = { ...atLatest, evidenceHash: ev.hash };
+        }
+        const seq = record.kind === 'evidence' ? record.record.seq : record.seq;
+        if (seq === latest.seq) atLatest = { ...atLatest, hash: record.kind === 'evidence' ? record.record.hash : record.hash, ...(setting === null ? {} : { setting }) };
+      }
+    },
+  });
+  if (report.damage !== null || report.headSeq !== replaced || report.head !== r.prev) return refuse(`its ${KEPT_FILE} file doesn't verify up to the snapshot's link`);
+  if (report.evidenceSeq !== r.evidenceSeq - 1 || report.evidenceHead !== r.evidencePrev) return refuse(`its ${KEPT_FILE} file's evidence chain doesn't reach the snapshot's link`);
+  if (atLatest.hash !== latest.head) return refuse(`its ${KEPT_FILE} file has another record at seq ${latest.seq}`);
+  if (atLatest.evidenceHash !== undefined && atLatest.evidenceHash !== latest.evidenceHead) return refuse(`its ${KEPT_FILE} file has another evidence record at ${latest.evidenceSeq}`);
+  if (atLatest.setting === undefined || canonicalJson(atLatest.setting) !== canonicalJson(latest.setting)) return refuse(`its ${KEPT_FILE} file's hash setting at seq ${latest.seq} differs`);
+
+  // The snapshot, rebuilt from the kept file with its recorded parameters.
+  const rebuilt = buildSnapshot(
+    { state, events, writers: writers.record() },
+    {
+      head: { seq: report.headSeq, hash: report.head as Digest, evidenceSeq: report.evidenceSeq, evidenceHash: report.evidenceHead as Digest },
+      setting: r.nextHash,
+      at: r.ts,
+      policyHash: r.policyHash,
+      decisionId: r.decisionId,
+      eventsFloor: snapshot.compaction.eventsFloor,
+      kept: snapshot.compaction.kept,
+    },
+  );
+  const onDisk = snapshot.records.map((record) => canonicalJson(recordBody(record)));
+  const expected = sealSnapshot(rebuilt.records, { seq: report.headSeq, hash: report.head as Digest, evidenceSeq: report.evidenceSeq, evidenceHash: report.evidenceHead as Digest }, r.nextHash, 0, 0)
+    .batches.flatMap((b) => b.records)
+    .map((record) => canonicalJson(recordBody(record)));
+  if (onDisk.length !== expected.length || onDisk.some((body, i) => body !== expected[i])) {
+    return refuse(`its ${KEPT_FILE} file doesn't reproduce the snapshot's records`);
+  }
+  return 'kept_file';
+}
+
+// ─── The duty ───────────────────────────────────────────────────────────────────
+
+/** What the compaction duty needs of the file store. @since v2.0 (Phase 19) */
+export interface CompactingStore {
+  get<T>(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<T> | undefined>;
+  commit(batch: CommitBatch): Promise<CommitResult>;
+  catchUp(): Promise<void>;
+  /** The triggers' inputs, as of this copy's view. */
+  compactionStatus(): CompactionStatus;
+  /** Compact now (module comment); resolves with the outcome. */
+  compact(options: CompactOptions): Promise<CompactOutcome>;
+  /** Delete the kept file (and `fsync` the directory); resolves false when there is none. */
+  deleteKeptFile(): Promise<boolean>;
+  /** Free bytes on the journal's filesystem. */
+  freeBytes(): Promise<number>;
+}
+
+/** Options of one compaction. @since v2.0 (Phase 19) */
+export interface CompactOptions {
+  /** Hold events at or before this seq every configured subscriber acknowledged. */
+  readonly eventsFloor: number;
+  /** Whether the sink keeps checkpoints (the kept file waits for one). */
+  readonly checkpoints: boolean;
+  /** The checkpoint store's latest seq as last read. */
+  readonly anchoredSeq: number | null;
+  /** The duty's fence: the compaction is skipped if the duty was lost. */
+  readonly fence: Readonly<Record<string, number>>;
+}
+
+/** @since v2.0 (Phase 19) */
+export type CompactOutcome =
+  | { readonly done: true; readonly restatementSeq: number; readonly keptFile: boolean; readonly bytes: number }
+  | { readonly done: false; readonly reason: 'kept_waiting' | 'lost_duty' | 'unavailable' | 'nothing' };
+
+/** Options of {@link createCompactionDuty}. @since v2.0 (Phase 19) */
+export interface CompactionDutyOptions {
+  readonly store: CompactingStore;
+  /** The sink's checkpoint store, when it keeps one. */
+  readonly checkpoints?: CheckpointStore;
+  readonly deployment: string;
+  /** The configured hold-event subscribers' names (D-19-23). */
+  readonly subscribers: () => readonly string[];
+  /** The gate's time. */
+  readonly gateNow: () => number;
+  readonly policyHash: Digest;
+  /** How long a checkpoint-store read may take; default 10 s. */
+  readonly readTimeoutMs?: number;
+  /** Run the tick timer; default true. Tests call {@link CompactionDuty.tick}. */
+  readonly timers?: boolean;
+  readonly tickMs?: number;
+  readonly log?: (line: string) => void;
+}
+
+/** The compaction duty's work, and its tick for tests. @since v2.0 (Phase 19) */
+export interface CompactionDuty extends DutyWork {
+  /** One look at the kept file and the triggers. */
+  tick(): Promise<void>;
+  /** Whether the duty is held. */
+  readonly held: boolean;
+}
+
+/**
+ * The operator line when a kept file stays past its deadline because the
+ * sink hasn't acknowledged the evidence in it **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function keptPastDeadlineLine(acked: number, needed: number): string {
+  return (
+    `MCPack: warning: compaction's kept file (${KEPT_FILE}) is past its raw-data deadline, but the evidence sink has acknowledged ` +
+    `evidence only through ${acked} of the ${needed - 1} it holds; it is kept until the sink has them, and no compaction runs meanwhile.`
+  );
+}
+
+/** The `mcpack/sink` position's evidenceSeq (19-09), 0 for none. */
+function sinkEvidenceSeq(value: unknown): number {
+  return isObject(value) && isCount(value['evidenceSeq']) ? value['evidenceSeq'] : 0;
+}
+
+/**
+ * The compaction duty (19-12 wires it; this is its work): every tick it
+ * catches up, settles a waiting kept file, and otherwise compacts when a
+ * trigger is due (module comment).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function createCompactionDuty(options: CompactionDutyOptions): CompactionDuty {
+  const { store } = options;
+  const log = options.log ?? ((line: string) => console.error(line));
+  const timeoutMs = options.readTimeoutMs ?? 10_000;
+  let duty: DutyHandle | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let running: Promise<void> | null = null;
+  let warned = false;
+
+  /** The checkpoint store's latest seq (null: none), or undefined when it doesn't answer in time. */
+  const latestSeq = async (): Promise<number | null | undefined> => {
+    const cps = options.checkpoints;
+    if (cps === undefined) return null;
+    try {
+      return (await readLatestCheckpoint(cps, { deployment: options.deployment, timeoutMs }))?.seq ?? null;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const settleKept = async (record: CompactionRecord, version: number, fence: Readonly<Record<string, number>>): Promise<void> => {
+    const kept = record.kept!;
+    const acked = sinkEvidenceSeq((await store.get('mcpack/sink'))?.value) >= kept.evidenceSeq;
+    const latest = await latestSeq();
+    const anchored = !kept.checkpoints || (typeof latest === 'number' && latest >= kept.restatementSeq);
+    const now = options.gateNow();
+    if (acked && anchored) {
+      const written = await store.commit({ expect: { ...fence, [COMPACTION_KEY]: version }, put: { [COMPACTION_KEY]: { ...record, kept: null } } });
+      if (written.ok) await store.deleteKeptFile();
+      return;
+    }
+    // Remember a newer anchor: an alarm_gap names the stretch after the latest checkpoint known.
+    if (typeof latest === 'number' && latest !== kept.anchoredSeq && latest < kept.restatementSeq) {
+      await store.commit({ expect: { ...fence, [COMPACTION_KEY]: version }, put: { [COMPACTION_KEY]: { ...record, kept: { ...kept, anchoredSeq: latest } } } });
+      return;
+    }
+    if (now < kept.deadline) return;
+    if (!acked) {
+      if (!warned) log(keptPastDeadlineLine(sinkEvidenceSeq((await store.get('mcpack/sink'))?.value), kept.evidenceSeq));
+      warned = true;
+      return;
+    }
+    // §8 decision 9: the deadline wins over the checkpoint store; the alarm_gap names what it can no longer verify.
+    const gap = buildGateEvidence({
+      ts: now,
+      phase: 'alarm_gap',
+      decisionId: `gap_${randomBytes(16).toString('base64url')}`,
+      policyHash: options.policyHash,
+      unverifiable: { fromSeq: (kept.anchoredSeq ?? 0) + 1, throughSeq: kept.replacedHeadSeq },
+    } as never);
+    const written = await store.commit({
+      expect: { ...fence, [COMPACTION_KEY]: version },
+      put: { [COMPACTION_KEY]: { ...record, kept: null }, [evidenceKey(gap)]: gap },
+    });
+    if (written.ok) await store.deleteKeptFile();
+  };
+
+  const tick = async (): Promise<void> => {
+    const held = duty;
+    const fence = held?.fence();
+    if (held === undefined || fence === null || fence === undefined) return;
+    await store.catchUp();
+    const found = await store.get(COMPACTION_KEY);
+    const record = readCompactionRecord(found?.value);
+    if (record?.kept !== null && record !== undefined) {
+      await settleKept(record, found!.version, fence);
+      return;
+    }
+    warned = false;
+    const status = store.compactionStatus();
+    if (compactionDue(status, options.gateNow()) === null) return;
+    // Room for the snapshot (at most the journal's size) beyond D9's reserve.
+    if ((await store.freeBytes()) < status.bytes + COMPACTION_FREE_MARGIN_BYTES) return;
+    const retention = await outboxFloor(store, options.subscribers());
+    const latest = await latestSeq();
+    await store.compact({
+      eventsFloor: retention,
+      checkpoints: options.checkpoints !== undefined,
+      anchoredSeq: typeof latest === 'number' ? latest : null,
+      fence,
+    });
+  };
+
+  const runTick = (): Promise<void> => {
+    running ??= tick()
+      .catch(() => undefined)
+      .finally(() => {
+        running = null;
+      });
+    return running;
+  };
+
+  return {
+    start(handle) {
+      duty = handle;
+      if (options.timers !== false) {
+        timer = setInterval(() => void runTick(), options.tickMs ?? COMPACTION_TICK_MS);
+        timer.unref();
+      }
+    },
+    async stop(_reason: DutyStopReason) {
+      duty = undefined;
+      clearInterval(timer);
+      timer = undefined;
+      await running;
+    },
+    tick: runTick,
+    get held() {
+      return duty !== undefined;
+    },
+  };
+}
+
+/**
+ * The hold events every configured subscriber acknowledged (D-19-23): the
+ * lowest stored position; every event with none configured.
+ */
+async function outboxFloor(store: Pick<CompactingStore, 'get'>, names: readonly string[]): Promise<number> {
+  // No subscriber configured: no one will read an event (D-19-23: positions of unconfigured subscribers are ignored).
+  if (names.length === 0) return Number.MAX_SAFE_INTEGER;
+  let floor = Number.POSITIVE_INFINITY;
+  for (const name of names) {
+    const value = (await store.get(`${CURSOR_PREFIX}${encodeURIComponent(name)}`))?.value;
+    floor = Math.min(floor, isObject(value) && isCount(value['seq']) ? value['seq'] : 0);
+  }
+  return floor;
+}

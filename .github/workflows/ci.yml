@@ -210,6 +210,11 @@ jobs:
       - name: Multi-process journal tests
         run: npm run test:multi
 
+      # T-S1, FL-2 (19-15): 100,000 calls with compaction; the journal and the memory stay under the bound
+      # the harness prints before the run.
+      - name: Journal soak, quick (100,000 calls)
+        run: npx tsx test/harness/journal-soak.ts --quick
+
   # Several copies on macOS (19-08; board Q7 (a)): the lock exclusion and the
   # shared quotas on APFS. The Linux-only cases (Docker, the fsync shim, the
   # loop mount) stay in journal-multi. macos-15, as 19-01's T-M9 session:

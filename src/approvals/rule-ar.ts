@@ -56,7 +56,7 @@ import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
 import { keyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
-import { callerKeysOf } from '../holds/hold-store.js';
+import { callerKeysFor } from '../holds/hold-store.js';
 import type { CallerKeys, RecordedDecision } from '../holds/hold-store.js';
 import { isUsablePrincipal } from '../identity/resolver.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
@@ -227,7 +227,9 @@ export function actorRules(input: {
   // 4. No self-approval or self-action, unless the rulebook allows it for the role.
   let selfApproval = false;
   if (input.self) {
-    const overlap = identityOverlap(callerKeysOf(input.ring, actor), input.callerKeys);
+    // 19-15: under the key the hold's keys were made with; a key no longer loaded fails closed as ambiguous.
+    const mine = callerKeysFor(input.ring, actor, input.callerKeys);
+    const overlap = mine === undefined ? 'ambiguous' : identityOverlap(mine, input.callerKeys);
     if (overlap !== 'none') {
       if (!input.selfApprovalRoles.has(role)) {
         return { ok: false, reason: 'self_approval', rule: `${prefix}.${overlap === 'ambiguous' ? 'identity_ambiguous' : 'self_approval'}` };

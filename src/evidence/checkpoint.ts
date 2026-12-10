@@ -228,7 +228,7 @@ export function settingDiffersAtCheckpoint(found: HashSetting | null, checkpoint
   );
 }
 
-/** The latest checkpoint is before the journal's first record (only after compaction, whose kept file 19-15 checks). @since v2.0 (Phase 19) */
+/** The latest checkpoint is before the journal's first record (after compaction) and nothing verified the stretch (19-15). @since v2.0 (Phase 19) */
 export function checkpointBeforeJournal(firstSeq: number, checkpoint: Checkpoint): string {
   return (
     `MCPack: the checkpoint store's latest checkpoint is seq ${checkpoint.seq}, before this journal's first record (seq ${firstSeq}), ` +
@@ -549,6 +549,11 @@ export interface RecoveredJournal {
   readonly status: 'empty' | 'clean' | 'repaired';
   readonly headSeq: number;
   readonly evidenceSeq: number;
+  /**
+   * The latest checkpoint predates the journal's first record (a compaction snapshot), and the file store verified
+   * that stretch: through compaction's kept file, a direct link, or an `alarm_gap` naming it (19-15).
+   */
+  readonly beforeJournal?: boolean;
 }
 
 /** What {@link StartupAnchor.extend} needs once the journal is open. @since v2.0 (Phase 19) */
@@ -633,7 +638,7 @@ export class StartupAnchor {
       }
     } else {
       const divergence = this.#matcher.divergenceOf(0);
-      if (divergence !== null) throw new Error(divergence.message);
+      if (divergence !== null && !(divergence.kind === 'before_journal' && recovered.beforeJournal === true)) throw new Error(divergence.message);
     }
     this.#verified = true;
   }

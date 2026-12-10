@@ -362,6 +362,9 @@ const ops = {
     return found === undefined ? null : { version: found.version, status: found.value.status, expiresAt: found.value.expiresAt };
   },
   stamps: async () => stamps,
+  // 19-15 (T-M4): compact now, as the compaction duty would once a trigger is due (no checkpoint store wait).
+  compact: async () => store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} }),
+  journalHead: async () => { await store.catchUp(); return { headSeq: store.headSeq, state: store.journalMetrics().state }; },
   close: async () => {
     started.handle.destroy();
     await started.journal.close();

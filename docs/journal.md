@@ -8,7 +8,7 @@ With a journal:
 - **Every decision is on disk before it takes effect.** A call's `authorized` record is durable before the tool runs, and a refusal's `denied` record before the refusal is sent (board decision Q2 (a)).
 - **The gate's clock never goes backwards**, across restarts and across copies: startup restores the highest time the journal has seen, and every copy reads the times the others write (see [the gate's clock](#the-gates-clock)).
 
-> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). This page describes the journal for one running copy of a deployment. Several copies sharing one journal, the evidence sink and compaction arrive later in this phase.
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). This page describes the journal for one running copy of a deployment. Several copies sharing one journal and the evidence sink are described in more detail later in this phase; compaction and key switches are below.
 
 ## When you need one
 
@@ -51,6 +51,8 @@ Not configurable: the 5 s clock tolerance between copies, and (later in this pha
   journal                           the journal: state and evidence, append-only
   journal.damaged-<unix ms>         only after `mcpack journal restore`: the replaced journal, kept for forensics
   journal.restore.tmp               only while `mcpack journal restore` runs: the verified copy of the backup
+  journal.kept                      only after a compaction: the replaced journal, until it is no longer needed
+  journal.compact.tmp               only while a compaction writes its snapshot
   quarantine/                       bytes cut from the journal (a repaired torn tail, an accepted truncation)
   locks/                            lock files; only MCPack's lock module opens anything here
   duties/                           heartbeat files (later in this phase)
@@ -150,6 +152,50 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | Without keys | `MCPack: config.journal needs config.keys: …` |
 | An offline command is running | `MCPack: the journal is in use by an offline command (mcpack journal …) or a copy switching keys; start again when it has finished.` |
 | A damaged journal | `MCPack: the journal is damaged and the gate won't start.`, followed by where, what a truncation would discard, and the commands for both ways to recover. |
+| A switch with copies running | `MCPack: a hash or key switch needs every other copy of this deployment stopped. Stop them (for a desktop client, quit it) and start again.` |
+| A weaker hash method | `MCPack: this copy's hash method is sha256, weaker than the journal's sha384: hash method switches are one-way (sha256, then sha384, then sha512). Start with sha384 or a stronger method.` |
+| A retired key made active again | `MCPack: this copy's active content key "c1" was retired by an earlier switch, and a retired key ID is never active again. The journal's active content key is "c2": start with it, or with a new key ID.` |
+| A switch without checkpoints | `MCPack: warning: the journal switched from … to …, but the evidence sink keeps no checkpoints, so the switch isn't anchored outside the journal.` |
+| A checkpoint older than the snapshot, unverified | `MCPack: the checkpoint store's latest checkpoint is seq 1200, before the journal's first record (seq 1342, a compaction snapshot), and its journal.kept file is missing and no alarm_gap record names seq 1201–1341, so the journal can't be compared with it. …` |
+| A kept file past its deadline | `MCPack: warning: compaction's kept file (journal.kept) is past its raw-data deadline, but the evidence sink has acknowledged evidence only through … of the … it holds; …` |
+
+## Compaction
+
+The journal only grows, so MCPack compacts it. One copy of the deployment does it (the compaction duty), under the write lock, when one of these is due (not configurable):
+
+- the journal file passes 64 MiB;
+- an hour has passed since the file started and it holds deleted sealed data (requests and results of finished holds, kept results of operations);
+- a day has passed since the file started.
+
+Compaction writes a **snapshot**: every key of the live state (plans, holds and their tombstones, quotas and rolling caps, reservations, seal counters, duty records, the sink's position), without what is no longer needed (closed plans no dead letter refers to, hold events every configured subscriber acknowledged, holds closed by a key switch). It starts with a `checkpoint` record that continues both hash chains from the end of the replaced journal, so the chain verifies across it. The snapshot is written to `journal.compact.tmp`, flushed, and renamed over `journal`; the replaced file stays as `journal.kept`. Every other copy notices the new file and reloads it before its next write.
+
+**The kept file** is deleted once it is no longer needed:
+
+- the evidence sink has acknowledged every evidence record in it (the drain reads them from it until then), and
+- when the sink keeps checkpoints, the checkpoint store holds a checkpoint at or after the snapshot's first record.
+
+Without a checkpoint store, and with nothing left to send, it is deleted at once. **If the checkpoint store stays unreachable,** the kept file is deleted anyway a day after the oldest deleted sealed data in it (the raw-data deadline), and the gate writes an `alarm_gap` evidence record naming the stretch of history the checkpoint store can no longer verify. A kept file whose evidence the sink hasn't acknowledged is not deleted at the deadline: evidence is never dropped unsent (see [when the disk is slow or fails](#when-the-disk-is-slow-or-fails)), and a warning is logged. No second compaction starts while a kept file waits.
+
+**At startup,** when the checkpoint store's latest checkpoint is older than the snapshot, the gate compares it with `journal.kept` (which must verify up to the snapshot and reproduce the snapshot's records exactly) or with an `alarm_gap` record naming exactly the stretch after it. Otherwise startup is refused. A backup of the journal directory taken with its `journal.kept` file restores cleanly.
+
+A crash during compaction leaves either the old journal (and `journal.compact.tmp`, removed at the next start) or the new one; a crash between the hard link and the rename leaves two names on the old file, and startup removes the extra one.
+
+## Record sizes
+
+Every record is at most 16 KiB. `handle.metrics().records` reports the p99 record size, how many records passed 80% of the limit (`nearCap`), shortened facts, and `record_too_large` refusals at hold time and at decision time. When the p99 passes 80% of the limit, the gate logs once:
+
+`MCPack: warning: journal records are near their size limit: the p99 record is 13400 bytes of 16384 (82%; 12 records past 80% so far). Calls whose records would pass the limit are refused (record_too_large); look at large facts, approver attestations, held requests and the 'raw' evidence profile. See docs/journal.md (record sizes).`
+
+## Switching keys or the hash method
+
+Changing the active content key, the principal key or the hash method is a **switch**, which the journal records. It happens at startup, with every other copy of the deployment stopped:
+
+1. A copy whose keys differ from the journal's asks for the presence lock exclusively. While other copies run it retries for 10 s, reading the journal's setting again each time (another copy starting with the same new keys may switch first, and then this one starts normally), and then refuses to start.
+2. For a content-key or method change, it closes every live hold and plan made under the old key: a pending hold is closed and its stored request deleted; a hold whose call was running becomes a dead letter; a plan is closed (the agent declares a new one). This is written in batches of at most 128 items; a switch stopped partway is continued by the next start.
+3. Dead letters, and every running rolling cap, usage window and admission counter, are **carried**: they keep their old-key names, and the retired key reads them until their windows end, so a rotation never resets a limit (board decision Q5 (a)). Keep the old content key in the key file's `retired` list until the longest window has ended and every dead letter is settled.
+4. The switch's `checkpoint` record is appended to the checkpoint store, and the copy serves only once it is acknowledged.
+
+A principal-key change alone closes nothing: each hold's stored pseudonym is recomputed from its stored request, and older pseudonyms still verify under the retired principal key, which should stay in the `retired` list. Switches are one-way: a weaker hash method, or a retired key ID made active again, refuses startup.
 
 ## Recovering a damaged journal
 

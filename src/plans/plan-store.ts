@@ -38,7 +38,7 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { DEFAULT_APPROVER_RESOURCE, holdStatement, jsonDigest, statementDigestOf } from '../approvals/statement.js';
 import { canonicalise } from '../canonical.js';
 import type { Principal } from '../contracts.js';
-import { keyedDigest } from '../crypto/digest.js';
+import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import type { SealedBlob } from '../crypto/seal.js';
 import { callerKeysOf, requestKeyOf } from '../holds/hold-store.js';
@@ -457,6 +457,19 @@ export function principalDigest(ring: LoadedKeyRing, principal: Principal): Keye
   return digest;
 }
 
+/**
+ * Whether a stored pseudonym (a plan's or hold's `principalKey`) names
+ * `principal` (19-15): equal to its digest under the active principal key,
+ * or, after a principal-key switch, verified under the retired key it names
+ * (board Q6b; ADR-004 decision 9: a principal-key change closes nothing).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function samePrincipal(ring: LoadedKeyRing, principal: Principal, stored: string): boolean {
+  if (stored === principalDigest(ring, principal)) return true;
+  return ring.retired.length > 0 && verifyKeyedDigest(ring, PRINCIPAL_LABEL, utf8(principal.budgetKey), stored);
+}
+
 /** What a declare decides before admission. */
 type Draft =
   | { readonly ok: false; readonly rule: string }
@@ -520,10 +533,9 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     // handle looks like; "not found" and "another principal's" refuse alike.
     const ring = opts.contentKey();
     const key = planKeyOf(ring, query.handle, query.memo);
-    const caller = principalDigest(principalRing(), query.principal);
     const found = await store.get<PlanRecord>(key);
     const record = found?.value;
-    if (record === undefined || record.principalKey !== caller || record.status === 'closed') {
+    if (record === undefined || !samePrincipal(principalRing(), query.principal, record.principalKey) || record.status === 'closed') {
       return { ok: false, hint: 'invalid', rule: record === undefined ? 'plan.unknown' : 'plan.other_principal_or_closed' };
     }
     if (record.status === 'pending') return { ok: false, hint: 'pending', rule: 'plan.pending' };

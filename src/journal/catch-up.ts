@@ -38,6 +38,7 @@
  */
 import { statSync } from 'node:fs';
 import { JournalChain } from './chain.js';
+import type { ChainOptions } from './chain.js';
 import type { FileOps } from './fileops.js';
 import { decodeHeader, decodePayload, HEADER_BYTES } from './format.js';
 import { JournalDamagedError, recover } from './recover.js';
@@ -95,6 +96,8 @@ export interface CatchUpOptions extends CatchUpHooks {
   readonly stat?: JournalStat;
   /** Unix ms for a quarantine file's name; default `Date.now`. */
   readonly now?: () => number;
+  /** The chain's options (19-15: the store's state tag source), for a replaced file's new chain. */
+  readonly chainOptions?: ChainOptions;
 }
 
 /**
@@ -182,12 +185,16 @@ async function reopen(
   let gap: GapInput | null = null;
   try {
     if (repair) {
-      const result = await recover(options.path, options.fileOps, { onBatch: tally.onBatch, now: options.now ?? Date.now });
+      const result = await recover(options.path, options.fileOps, {
+        onBatch: tally.onBatch,
+        now: options.now ?? Date.now,
+        ...(options.chainOptions === undefined ? {} : { chainOptions: options.chainOptions }),
+      });
       offset = result.bytes;
       chain = result.chain;
       gap = result.gap;
     } else {
-      chain = JournalChain.empty();
+      chain = JournalChain.empty(options.chainOptions);
       offset = await readComplete(options.fileOps, fd, 0, stat.size, chain, tally.onBatch);
     }
   } catch (error) {

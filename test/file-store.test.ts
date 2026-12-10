@@ -18,6 +18,7 @@ import {
   lowerGenerationRefusal,
   sameGenerationRefusal,
   settingMismatchRefusal,
+  SwitchNeededError,
   startupLockRefusal,
 } from '../src/journal/file-store.js';
 import type { FileStateStore, FileStoreOptions, WriterIdentity } from '../src/journal/file-store.js';
@@ -618,12 +619,16 @@ describe('opening', () => {
     expect(same.store.writerNumber).toBe(3);
   });
 
-  it('refuses a journal written under another hash setting (switches are not written yet)', async () => {
+  it('a journal written under another hash setting needs a switch (19-15): the shared open refuses with SwitchNeededError and writes nothing', async () => {
     const { store, dir } = await opened();
     await store.close();
+    const size = (await inspectJournal(join(dir, JOURNAL_FILE), createFileOps())).bytes;
     const other: HashSetting = { alg: 'sha384', contentKeyId: 'k2', principalKeyId: 'k1' };
     const next = await fileStore({ dir, setting: other });
-    await expect(next.store.open()).rejects.toThrow(settingMismatchRefusal(SETTING, other));
+    const refused = next.store.open();
+    await expect(refused).rejects.toBeInstanceOf(SwitchNeededError);
+    await expect(refused).rejects.toThrow(settingMismatchRefusal(SETTING, other));
+    expect((await inspectJournal(join(dir, JOURNAL_FILE), createFileOps())).bytes).toBe(size);
   });
 
   it('repairs a torn tail and writes its gap record before serving', async () => {

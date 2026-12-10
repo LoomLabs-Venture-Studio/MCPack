@@ -70,7 +70,9 @@ import { open, seal, SEAL_BLOCK, sealAd, SealCounter } from '../crypto/seal.js';
 import type { SealBlock, SealedBlob } from '../crypto/seal.js';
 import { stateSealCounterStore } from '../holds/hold-store.js';
 import type { BatchParts } from '../holds/hold-store.js';
-import { ephemeralKeyRing, keyCheckValue } from '../keys/provider.js';
+import { ephemeralKeyRing, keyCheckValue, retiredRing } from '../keys/provider.js';
+import { CARRIED_KEY } from '../journal/chain.js';
+import { carriedIds } from '../journal/compaction.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { planKeyOf, principalDigest } from '../plans/plan-store.js';
 import type { PlanRecord } from '../plans/plan-store.js';
@@ -602,12 +604,37 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       }
     }
     const windows: { key: string; windowSeconds: number; version: number; record: WindowRecord }[] = [];
-    const read = async (key: string, windowSeconds: number): Promise<number> => {
+    // Q5 (a), 19-15: after a content-key switch, the windows the switch carried under a retired key count too,
+    // until they end. Charges go to the active key's window only; an old one only ever shrinks, so it needs no expect.
+    const carried = ring.retired.length === 0 ? undefined : carriedIds((await store.get(CARRIED_KEY))?.value);
+    const olderKeys = (prefix: string, label: string, value: unknown): string[] => {
+      if (carried === undefined || carried.size === 0) return [];
+      const keys: string[] = [];
+      for (const retired of ring.retired) {
+        const key = `${prefix}${digest(retiredRing(ring, retired.id)!, label, value)}`;
+        if (carried.has(key)) keys.push(key);
+      }
+      return keys;
+    };
+    const older = async (keys: readonly string[], windowSeconds: number): Promise<{ calls: number; measure: number }> => {
+      let calls = 0;
+      let measure = 0;
+      for (const key of keys) {
+        const got = await store.get<WindowRecord>(key, { fresh: true });
+        if (got === undefined) continue;
+        const sum = sumWindow(got.value, call.now, windowSeconds);
+        calls += sum.calls;
+        measure += Math.max(0, sum.measure - (own?.get(key) ?? 0));
+      }
+      return { calls, measure };
+    };
+    const read = async (key: string, windowSeconds: number, old: readonly string[] = []): Promise<number> => {
       const got = await store.get<WindowRecord>(key, { fresh: true });
       const record = got?.value ?? EMPTY_WINDOW;
       windows.push({ key, windowSeconds, version: got?.version ?? 0, record });
       const used = sumWindow(record, call.now, windowSeconds).measure;
-      return own === undefined ? used : Math.max(0, used - (own.get(key) ?? 0));
+      const mine = own === undefined ? used : Math.max(0, used - (own.get(key) ?? 0));
+      return mine + (await older(old, windowSeconds)).measure;
     };
 
     // The cumulative window behind the approval threshold.
@@ -621,12 +648,18 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         const used =
           tracked === undefined
             ? 0
-            : await read(`usage/${keyed(`usage\n${target}`, USAGE_LABEL, [person, call.tool, target])}`, tracked);
+            : await read(
+                `usage/${keyed(`usage\n${target}`, USAGE_LABEL, [person, call.tool, target])}`,
+                tracked,
+                olderKeys('usage/', USAGE_LABEL, [person, call.tool, target]),
+              );
         entries.push({ hash: keyed(`target\n${target}`, TARGET_LABEL, [call.tool, target]), usedInWindow: used });
       }
       view = { target: entries };
     } else if (tracked !== undefined) {
-      view = { usedInWindow: await read(`usage/${keyed('usage', USAGE_LABEL, [person, call.tool, null])}`, tracked) };
+      view = {
+        usedInWindow: await read(`usage/${keyed('usage', USAGE_LABEL, [person, call.tool, null])}`, tracked, olderKeys('usage/', USAGE_LABEL, [person, call.tool, null])),
+      };
     }
 
     // The per-person rolling caps.
@@ -635,7 +668,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const key = `rolling/${keyed(`rolling\n${cap.id}`, ROLLING_LABEL, [person, cap.id])}`;
       await read(key, cap.windowSeconds);
       const entry = windows[windows.length - 1]!;
-      if (!capHasRoom(cap, sumWindow(entry.record, call.now, cap.windowSeconds), call.measure)) capsHaveRoom = false;
+      const now = sumWindow(entry.record, call.now, cap.windowSeconds);
+      const old = await older(olderKeys('rolling/', ROLLING_LABEL, [person, cap.id]), cap.windowSeconds);
+      if (!capHasRoom(cap, { calls: now.calls + old.calls, measure: now.measure + old.measure }, call.measure)) capsHaveRoom = false;
     }
     const snapshot: Snapshot = { ring, windows };
     return { ok: true, view: Object.freeze(view), snapshot, capsHaveRoom };

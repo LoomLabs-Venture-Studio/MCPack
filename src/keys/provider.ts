@@ -12,8 +12,13 @@
  * Keys come from a pluggable async {@link KeyProvider}. Core ships two: config
  * fields (`configKeyProvider`) and a key file (`fileKeyProvider`). Keys are
  * loaded once at startup by {@link loadDeploymentKeys}; any failure refuses
- * startup. So do retired content keys (D-18-43) and two purposes sharing key
- * bytes.
+ * startup. So do two purposes sharing key bytes.
+ *
+ * **Retired content keys are accepted** since 19-15 (D-18-43 lifted; board
+ * Q5 (a); 19-FORMAT-DRAFT §4): after a content-key switch they read the
+ * running windows the switch carried and verify old records, and never key
+ * anything new. Changing the active key of a purpose is a switch, which the
+ * journal records at startup (`src/journal/switch.ts`).
  *
  * Key bytes never appear in an error message, a log or a record. Refusals
  * name the purpose and the key ID only, and a provider's own error text is
@@ -287,19 +292,17 @@ export function validateRing(ring: unknown, purpose: KeyPurpose, provider: strin
 // ─── Startup checks across rings ───
 
 /**
- * One content key until keyed lookups can use several (D-18-43): plans,
- * quotas, rolling caps and admission counters are all looked up under the
- * active content key, so a rotation would silently reset them. A retired
- * content key is refused at load.
+ * A ring whose active key is one of `ring`'s retired keys: what keyed lookups
+ * of a carried item (a window, a dead letter) made before a content-key
+ * switch use (19-15; board Q5 (a)). Verify and read only; nothing new is
+ * keyed under it.
+ *
+ * @since v2.0 (Phase 19)
  */
-function assertNoRetiredContentKey(ring: LoadedKeyRing, provider: string): void {
-  const retired = ring.retired[0];
-  if (retired === undefined) return;
-  throw new Error(
-    `MCPack: key provider ${JSON.stringify(provider)} content keys include retired key ${JSON.stringify(retired.id)}. ` +
-      'Content-key rotation is not supported yet: every plan, quota and cap lookup uses the active content key, ' +
-      'so a rotation would reset them. Load one content key and no retired ones.',
-  );
+export function retiredRing(ring: LoadedKeyRing, id: string): LoadedKeyRing | undefined {
+  const key = ring.retired.find((k) => k.id === id);
+  if (key === undefined) return undefined;
+  return Object.freeze({ active: key, retired: Object.freeze([]), byId: (other: string) => (other === key.id ? key : undefined) });
 }
 
 /**
@@ -333,8 +336,8 @@ function assertDistinctPurposes(rings: { readonly [P in KeyPurpose]: LoadedKeyRi
 /**
  * Load all five deployment keys once, at startup (D-18-03). Each purpose's
  * ring is validated (key IDs, 32-byte keys, no duplicate IDs), given key
- * check values and frozen. A retired content key, or key bytes shared by two
- * purposes, refuses startup. A provider that throws, returns a bad ring or
+ * check values and frozen. Key bytes shared by two purposes refuse startup;
+ * retired keys of every purpose are accepted (19-15). A provider that throws, returns a bad ring or
  * does not resolve within `timeoutMs` refuses startup; the refusal names the
  * provider and purpose and never repeats the provider's own error text.
  *
@@ -377,7 +380,6 @@ export async function loadDeploymentKeys(
     const rings = await Promise.race([loadAll, timeout]);
     const out = { provider: name } as { -readonly [P in KeyPurpose]: LoadedKeyRing } & { provider: string };
     for (const [purpose, ring] of rings) out[purpose] = ring;
-    assertNoRetiredContentKey(out.content, name);
     assertDistinctPurposes(out, name);
     return Object.freeze(out);
   } catch (error) {

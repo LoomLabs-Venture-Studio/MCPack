@@ -97,6 +97,7 @@ import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
+import type { Checkpoint } from '../evidence/sink.js';
 import { SampleWindow, round3 } from '../metrics.js';
 import type { MCPackMetrics } from '../metrics.js';
 import { createGateClock } from '../state/memory-store.js';
@@ -116,14 +117,33 @@ import type {
 } from '../state/store.js';
 import { catchUpFresh, catchUpLocked, nodeJournalStat } from './catch-up.js';
 import type { CatchUpOptions, JournalCursor, JournalStat } from './catch-up.js';
-import { evidenceTagMismatch, prepareRecord, sameSetting, zeroDigest } from './chain.js';
-import type { EvidenceBody, PreparedRecord, UnchainedRecord } from './chain.js';
-import { createFileDurably } from './dir.js';
+import { CARRIED_KEY, evidenceTagMismatch, methodRank, prepareRecord, sameSetting, zeroDigest } from './chain.js';
+import type { EvidenceBody, PreparedRecord, SettingChange, UnchainedRecord } from './chain.js';
+import {
+  buildSnapshot,
+  checkBeforeJournal,
+  COMPACTION_KEY,
+  JOURNAL_CHAIN_OPTIONS,
+  KEPT_FILE,
+  keptFileDeadline,
+  readCompactionRecord,
+  readRetiredRecord,
+  readWritersRecord,
+  RETIRED_KEY,
+  SEALED_PREFIXES,
+  sealSnapshot,
+  SNAPSHOT_TEMP_FILE,
+  WRITERS_KEY,
+  WritersTally,
+} from './compaction.js';
+import type { CompactionStatus, CompactOptions, CompactOutcome, RetiredRecord, SnapshotOnDisk } from './compaction.js';
+import { createFileDurably, linkDurably, renameDurably } from './dir.js';
 import { JournalFailedError } from './fileops.js';
 import type { FileOps, JournalFailure } from './fileops.js';
-import { checkRecordShape, decodeHeader, decodePayload, HEADER_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, MAX_WRITER } from './format.js';
+import { canonicalJson, checkRecordShape, decodeHeader, decodePayload, HEADER_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, MAX_WRITER } from './format.js';
 import type { JournalRecord, WriterRecord } from './format.js';
 import type { LockProvider } from './locks.js';
+import { createRecordSizes } from './sizes.js';
 import { recover } from './recover.js';
 import type { GapInput, RecoveredBatch } from './recover.js';
 import { createWriteLock } from './wait.js';
@@ -150,8 +170,6 @@ export const OTHERS_ACTIVE_MS = 5_000;
 /** How long startup waits for the write lock before refusing. @since v2.0 (Phase 19) */
 export const STARTUP_LOCK_TIMEOUT_MS = 10_000;
 
-/** Records whose size passed this share of the record limit count in `metrics().records.nearCap` (ADR-001 §4.6). */
-const NEAR_CAP = 0.8 * PERSISTED_LIMITS.recordBytes;
 
 /**
  * The state key of an operator's clock reset request (19-14; FU-07; board Q8
@@ -316,7 +334,18 @@ export interface FileStoreOptions {
  */
 export interface StartupCheck {
   observe(record: JournalRecord): void;
-  verify(recovered: { readonly status: 'empty' | 'clean' | 'repaired'; readonly headSeq: number; readonly evidenceSeq: number }): void;
+  /**
+   * `beforeJournal`: the latest checkpoint predates the journal's first record (a compaction snapshot) and the
+   * kept file, a direct link or an `alarm_gap` verified the stretch (19-15, {@link checkBeforeJournal}).
+   */
+  verify(recovered: {
+    readonly status: 'empty' | 'clean' | 'repaired';
+    readonly headSeq: number;
+    readonly evidenceSeq: number;
+    readonly beforeJournal?: boolean;
+  }): void;
+  /** The store's latest checkpoint, read before the journal opened (19-15: compared with a kept file). */
+  readonly latest?: Checkpoint | null;
 }
 
 /** `metrics().journal` without the startup probe, which the assembly adds. @since v2.0 (Phase 19) */
@@ -330,6 +359,13 @@ export type JournalMetrics = Omit<NonNullable<MCPackMetrics['journal']>, 'fsyncP
 export interface FileStateStore extends StateStore {
   readonly durability: 'durable';
   readonly sharing: 'host';
+  /**
+   * Open (module comment). `switching` (19-15): the caller holds the presence
+   * lock exclusively, so a journal under another hash setting opens for the
+   * startup switch ({@link FileStateStore.announceSwitch}); without it, such a
+   * journal throws {@link SwitchNeededError}, or the one-way refusal.
+   */
+  open(options?: { readonly switching?: boolean }): Promise<RecoveryReport>;
   /** The gate clock its `notAfter` checks and batch headers use. */
   readonly clock: GateClock;
   commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
@@ -349,6 +385,33 @@ export interface FileStateStore extends StateStore {
   journalMetrics(): JournalMetrics;
   /** Sizes of the records committed (`metrics().records`). */
   recordMetrics(): { readonly sizeP99Bytes: number; readonly nearCap: number };
+  // ─── Compaction (19-15) ─────────────────────────────────────────────────────
+  /** The compaction triggers' inputs. */
+  compactionStatus(): CompactionStatus;
+  /** Compact now, under the write lock (`compaction.ts`). */
+  compact(options: CompactOptions): Promise<CompactOutcome>;
+  /** Delete the kept file and `fsync` the directory; false when there was none. */
+  deleteKeptFile(): Promise<boolean>;
+  /** Free bytes on the journal's filesystem. */
+  freeBytes(): Promise<number>;
+  // ─── The startup switch (19-15) ──────────────────────────────────────────────
+  /** The setting this copy writes under now: the journal's until a startup switch's announcement, then the configured one. */
+  readonly activeSetting: HashSetting;
+  /** The setting this copy was configured with (`FileStoreOptions.setting`). */
+  readonly configuredSetting: HashSetting;
+  /** Opened with `switching` and the switch's writer record not yet written. */
+  readonly switchPending: boolean;
+  /** The key IDs the journal retired, as of this copy's view. */
+  retiredKeys(): { readonly content: ReadonlySet<string>; readonly principal: ReadonlySet<string> };
+  /**
+   * The announcing batch (ADR-004 decision 9, steps 1–2): the `carried` list
+   * (or null to leave it), the retired key IDs, and the `switch` checkpoint
+   * naming the configured setting, under the old setting. Resolves once it is
+   * on disk; from then this copy writes under the configured setting.
+   */
+  announceSwitch(input: { readonly carried: Readonly<Record<string, HashSetting>> | null }): Promise<void>;
+  /** The switch's last step: this copy's `writer` record, once the announcement is acknowledged. */
+  writeWriterRecord(): Promise<void>;
 }
 
 // ─── Messages (§11.1) ───────────────────────────────────────────────────────────
@@ -369,13 +432,105 @@ export function sameGenerationRefusal(generation: number): string {
   );
 }
 
-/** The journal's hash setting differs from this copy's keys: a switch, which this version doesn't write yet. @since v2.0 (Phase 19) */
+/**
+ * The journal's hash setting differs from this copy's (19-15): a switch is
+ * needed, which runs only with every other copy stopped ({@link SwitchNeededError}).
+ * Kept for the message of a store opened without the switch.
+ *
+ * @since v2.0 (Phase 19)
+ */
 export function settingMismatchRefusal(journal: HashSetting, mine: HashSetting): string {
   return (
     `MCPack: the journal's hash setting is ${journal.alg} with content key "${journal.contentKeyId}" and principal key ` +
-    `"${journal.principalKeyId}", but this copy's is ${mine.alg} with "${mine.contentKeyId}" and "${mine.principalKeyId}". ` +
-    "Switching the hash method or a key isn't available in this version yet; start with the journal's keys active."
+    `"${journal.principalKeyId}", but this copy's is ${mine.alg} with "${mine.contentKeyId}" and "${mine.principalKeyId}": ` +
+    'a hash or key switch, which needs every other copy of this deployment stopped.'
   );
+}
+
+/**
+ * §11.1 "Switch with copies running" **[DOCUMENTED]** (ADR-001 §4.7 item 10).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const SWITCH_NEEDS_ALONE =
+  'MCPack: a hash or key switch needs every other copy of this deployment stopped. Stop them (for a desktop client, quit it) and start again.';
+
+/**
+ * A switch to a weaker method (ADR-004 decision 9, one-way; CP-4) **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function weakerMethodRefusal(journal: HashSetting, mine: HashSetting): string {
+  return (
+    `MCPack: this copy's hash method is ${mine.alg}, weaker than the journal's ${journal.alg}: hash method switches are one-way ` +
+    `(sha256, then sha384, then sha512). Start with ${journal.alg} or a stronger method.`
+  );
+}
+
+/**
+ * A retired key ID made active again (ADR-004 decision 9; CP-4; a copy started with the old setting after a
+ * switch) **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function retiredKeyRefusal(purpose: 'content' | 'principal', keyId: string, journal: HashSetting): string {
+  const active = purpose === 'content' ? journal.contentKeyId : journal.principalKeyId;
+  return (
+    `MCPack: this copy's active ${purpose} key "${keyId}" was retired by an earlier switch, and a retired key ID is never active again. ` +
+    `The journal's active ${purpose} key is "${active}": start with it, or with a new key ID.`
+  );
+}
+
+/**
+ * Thrown by {@link FileStateStore.open} when the journal's hash setting differs
+ * from this copy's and the switch is allowed one-way (19-15): the caller
+ * takes the presence lock exclusively and opens again with `switching`.
+ * Nothing was written.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export class SwitchNeededError extends Error {
+  readonly code = 'MCPACK_SWITCH_NEEDED';
+  readonly journal: HashSetting;
+  readonly mine: HashSetting;
+
+  constructor(journal: HashSetting, mine: HashSetting) {
+    super(settingMismatchRefusal(journal, mine));
+    this.name = 'SwitchNeededError';
+    this.journal = journal;
+    this.mine = mine;
+  }
+}
+
+/**
+ * The key IDs a journal retired (ADR-004 decision 9): every ID a switch in its
+ * history moved away from, plus the {@link RETIRED_KEY} record a snapshot
+ * restates.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function retiredKeyIds(history: readonly SettingChange[], restated: RetiredRecord): { readonly content: Set<string>; readonly principal: Set<string> } {
+  const content = new Set(restated.content);
+  const principal = new Set(restated.principal);
+  for (let i = 1; i < history.length; i += 1) {
+    const before = history[i - 1]!.setting;
+    const after = history[i]!.setting;
+    if (before.contentKeyId !== after.contentKeyId) content.add(before.contentKeyId);
+    if (before.principalKeyId !== after.principalKeyId) principal.add(before.principalKeyId);
+  }
+  return { content, principal };
+}
+
+/**
+ * Why switching from `journal` to `mine` is refused (one-way, CP-4), or null.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function switchRefusal(journal: HashSetting, mine: HashSetting, retired: { readonly content: ReadonlySet<string>; readonly principal: ReadonlySet<string> }): string | null {
+  if (methodRank(mine.alg) < methodRank(journal.alg)) return weakerMethodRefusal(journal, mine);
+  if (mine.contentKeyId !== journal.contentKeyId && retired.content.has(mine.contentKeyId)) return retiredKeyRefusal('content', mine.contentKeyId, journal);
+  if (mine.principalKeyId !== journal.principalKeyId && retired.principal.has(mine.principalKeyId)) return retiredKeyRefusal('principal', mine.principalKeyId, journal);
+  return null;
 }
 
 /** Startup couldn't take the write lock in time. @since v2.0 (Phase 19) */
@@ -597,6 +752,28 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
   let ownLock: WriteLock | undefined;
   const lockOf = (): WriteLock => options.writeLock ?? (ownLock ??= createWriteLock({ locks, dir: options.dir, timer }));
   const log = options.log ?? ((line: string) => console.error(line));
+  /** The setting this copy writes under (19-15): the journal's while a startup switch is pending. */
+  let activeSetting: HashSetting = setting;
+  let switchPending = false;
+  const sizes = createRecordSizes({ log });
+
+  // ─── The current file (19-15: compaction) ───
+  /** The first batch's time and seq of the current file; null while it has none. */
+  let fileStartedAt: number | null = null;
+  let fileFirstSeq: number | null = null;
+  /** The first deletion of sealed data in the current file (gate time), or null. */
+  let sealedDeletedAt: number | null = null;
+  /** The current file's snapshot ends here (0: not a snapshot); records after it count for the daily trigger. */
+  let snapshotThrough = 0;
+  let recordsSinceSnapshot = 0;
+  /** The highest writer and generation, `writer` records and a snapshot's restatement alike. */
+  const writers = new WritersTally();
+  /** The current file's records up to its snapshot's end, collected while opening when the checkpoint store's latest predates it. */
+  let collecting: { records: JournalRecord[]; through: number | null } | null = null;
+  const alarmGaps: { fromSeq: number; throughSeq: number }[] = [];
+  /** The kept file read for the drain (`readAfter` below the current file): its descriptor, inode and batches. */
+  let keptReader: { fd: number; ino: number; batches: BatchLocation[]; lastSeq: number } | null = null;
+  const compactions = { count: 0, lastAt: null as number | null };
 
   let state: 'new' | 'opening' | 'open' | 'closed' = 'new';
   let writer: JournalWriter | undefined;
@@ -625,8 +802,6 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     durableWait: new SampleWindow(),
     durableTimeouts: 0,
     conflicts: { version: 0, notAfter: 0, crossCopy: 0, recordTooLarge: 0, batchTooLarge: 0 },
-    sizes: new SampleWindow(),
-    nearCap: 0,
   };
 
   const countConflict = (code: string): void => {
@@ -661,9 +836,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     return expected === entry.version || (entry.alias !== undefined && expected === entry.alias);
   };
 
-  /** Reads one batch's frames from disk; its checksums are checked again. */
-  const readFrames = async (offset: number): Promise<readonly Uint8Array[]> => {
-    const at = cursor!.fd;
+  /** Reads one batch's frames from disk (the journal, or `from`: the kept file); its checksums are checked again. */
+  const readFrames = async (offset: number, from?: number): Promise<readonly Uint8Array[]> => {
+    const at = from ?? cursor!.fd;
     const head = new Uint8Array(HEADER_BYTES);
     await fileOps.readAt(at, head, offset);
     const decoded = decodeHeader(head);
@@ -715,7 +890,32 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
 
   // ─── Applying records (recovery and durable batches) ──────────────────────
 
-  const applyRecorded = (record: JournalRecord, batchOffset: number, index: number): void => {
+  /** What a record means for the current file's compaction status and the writers (19-15). */
+  const noteRecord = (record: JournalRecord, seq: number, time: number): void => {
+    if (seq > snapshotThrough) recordsSinceSnapshot += 1;
+    if (collecting !== null && (collecting.through === null || seq <= collecting.through)) collecting.records.push(record);
+    if (record.kind === 'state') {
+      if (record.value === null && SEALED_PREFIXES.some((p) => record.key.startsWith(p))) sealedDeletedAt ??= time;
+      if (record.key === WRITERS_KEY) {
+        const restated = readWritersRecord(record.value);
+        if (restated !== undefined) writers.restated(restated);
+      } else if (record.key === COMPACTION_KEY) {
+        const compaction = readCompactionRecord(record.value);
+        if (compaction !== undefined && seq <= compaction.throughSeq) {
+          snapshotThrough = compaction.throughSeq;
+          recordsSinceSnapshot = 0;
+          if (collecting !== null) collecting.through = compaction.throughSeq;
+        }
+      }
+    } else if (record.kind === 'writer') {
+      writers.writer(record as WriterRecord);
+    } else if (record.kind === 'evidence' && record.record.phase === 'alarm_gap') {
+      const stretch = (record.record as unknown as { unverifiable?: { fromSeq: number; throughSeq: number } }).unverifiable;
+      if (stretch !== undefined) alarmGaps.push({ fromSeq: stretch.fromSeq, throughSeq: stretch.throughSeq });
+    }
+  };
+
+  const applyRecorded = (record: JournalRecord, batchOffset: number, index: number, time: number): void => {
     const seq = seqOf(record);
     if (record.kind === 'state') {
       if (record.value === null) view.delete(record.key);
@@ -726,13 +926,19 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       const event = record.event as unknown as Record<string, unknown>;
       outbox.set(`${OUTBOX_PREFIX}${String(event['eventId'])}`, { version: seq, value: { ...event, seq: 0 } });
     }
+    noteRecord(record, seq, time);
     headSeq = seq;
   };
 
-  const noteBatch = (offset: number, firstSeq: number, count: number): void => {
+  const noteBatch = (offset: number, firstSeq: number, count: number, time: number, writer: number): void => {
     const last = batches[batches.length - 1];
     if (last !== undefined && last.offset === offset) last.count = Math.max(last.count, count);
     else batches.push({ offset, firstSeq, count });
+    if (fileStartedAt === null) {
+      fileStartedAt = time;
+      fileFirstSeq = firstSeq;
+    }
+    writers.header(writer);
   };
 
   // ─── Committing ───────────────────────────────────────────────────────────
@@ -766,13 +972,14 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       } else {
         outbox.set(slot.key, { version: seq, value: slot.value });
       }
+      noteRecord(record, seq, at.time);
     }
     // A clock reset this copy wrote (19-14): from this batch on the gate's time is the system clock again. The
     // writer calls done before it stamps its next batch, so no later batch of this copy carries the old mark.
     if (resetTo !== undefined) clock.reset(resetTo);
     const last = seqOf(records[records.length - 1]!);
     headSeq = last;
-    noteBatch(at.batchOffset, seqOf(records[0]!) - at.firstIndex, at.firstIndex + records.length);
+    noteBatch(at.batchOffset, seqOf(records[0]!) - at.firstIndex, at.firstIndex + records.length, at.time, writerNumber!);
     if (batch.settled) {
       if (batch.timedOut) batch.onLate?.();
       return;
@@ -848,7 +1055,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     const prepared: PreparedRecord[] = [];
     let payload = 0;
     let decides = false;
-    const zero = zeroDigest(setting.alg);
+    const zero = zeroDigest(activeSetting.alg);
     try {
       for (const item of ordered) {
         let unchained: UnchainedRecord;
@@ -858,7 +1065,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           // Indexed by its own decision ID and phase, so the key survives a restart.
           if (item.key !== evidenceKey(item.value as unknown as EvidenceRecord)) return settledBoth(conflict('record_invalid'));
           const probe = { v: 0, kind: 'evidence', record: { ...item.value, seq: 1, prev: zero, evidenceSeq: 1, evidencePrev: zero, hash: zero } };
-          if (!checkRecordShape(probe).ok || evidenceTagMismatch(item.value, setting) !== null) return settledBoth(conflict('record_invalid'));
+          if (!checkRecordShape(probe).ok || evidenceTagMismatch(item.value, activeSetting) !== null) return settledBoth(conflict('record_invalid'));
           if (DECIDING_PHASES.has(String(item.value['phase']))) decides = true;
           unchained = { kind: 'evidence', record: item.value as unknown as EvidenceBody };
         } else {
@@ -866,7 +1073,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           unchained = { kind: 'event', event: item.value };
         }
         // Lone surrogates make canonical JSON throw (RFC 8785 §3.2.2.2): record_invalid.
-        prepared.push(prepareRecord(unchained, setting.alg));
+        prepared.push(prepareRecord(unchained, activeSetting.alg));
         payload += frameBound(item.bytes + 64);
       }
     } catch {
@@ -908,10 +1115,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         if (writes === undefined) pending.set(item.key, [write]);
         else writes.push(write);
       }
-      if (item.value !== null) {
-        metrics.sizes.add(item.bytes);
-        if (item.bytes > NEAR_CAP) metrics.nearCap += 1;
-      }
+      if (item.value !== null) sizes.add(item.bytes);
     }
     if (queued.durable) {
       // Armed before the writer has the batch; settling it (done, fail) clears this timer first.
@@ -1043,11 +1247,12 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     clock.observe(batch.header.time);
     const resetTo = clockResetIn(batch.records);
     if (resetTo !== undefined) clock.reset(resetTo);
-    noteBatch(batch.offset, batch.header.firstSeq, batch.header.count);
+    noteBatch(batch.offset, batch.header.firstSeq, batch.header.count, batch.header.time, batch.header.writer);
     if (unseen) othersAt = clock.now();
     batch.records.forEach((record, index) => {
+      if (index === 0) checkReplacedStart(record);
       if (unseen && record.kind === 'writer') noteWriterRecord(record as WriterRecord);
-      applyRecorded(record, batch.offset, index);
+      applyRecorded(record, batch.offset, index, batch.header.time);
       const key = keyOfRecord(record);
       if (key !== undefined && touched instanceof Set) touched.add(key);
     });
@@ -1059,24 +1264,70 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     }
   };
 
+  /** The head this copy had read when compaction replaced the file (19-15): the new file must continue it. */
+  let replacedFrom: { readonly seq: number; readonly hash: string | null } | null = null;
+
   /** Compaction replaced the file (19-15): the view is rebuilt from the new file's start; every queued `expect` is checked again. */
   const replaced = (): void => {
+    replacedFrom = { seq: cursor!.chain.headSeq, hash: cursor!.chain.head };
     view.clear();
     evidence.clear();
     outbox.clear();
     batches.length = 0;
     headSeq = 0;
     touched = 'all';
+    fileStartedAt = null;
+    fileFirstSeq = null;
+    sealedDeletedAt = null;
+    snapshotThrough = 0;
+    recordsSinceSnapshot = 0;
+    closeKeptReader();
   };
 
-  const catchUpOptions = (): CatchUpOptions => ({ path, fileOps, stat, now: options.wallNow ?? Date.now, onBatch: applyOthers, onReplaced: replaced });
+  /**
+   * The first record of a replaced file (19-15; ADR-001 §4.7 item 9): a
+   * snapshot continues the numbering, so it never starts at or before what
+   * this copy had read, and right after it, it links to that head. A file
+   * starting at seq 1 (a copy of the whole journal) is verified from there.
+   */
+  const checkReplacedStart = (record: JournalRecord): void => {
+    const from = replacedFrom;
+    if (from === null) return;
+    replacedFrom = null;
+    const seq = seqOf(record);
+    const prev = record.kind === 'evidence' ? record.record.prev : record.prev;
+    // A whole file from seq 1 is verified from its start; a snapshot must continue what this copy read.
+    if (seq !== 1 && (seq <= from.seq || (seq === from.seq + 1 && prev !== from.hash))) {
+      throw failedWith(
+        'JOURNAL_DAMAGED',
+        `the journal was replaced by a file starting at seq ${seq} that doesn't continue the seq ${from.seq} this copy had read.`,
+      );
+    }
+  };
 
-  /** After a catch-up: the hash setting must be this copy's (switches are 19-15's), then the stale queued batches fail. */
+  /** While opening: the journal's first record is a snapshot's restatement and the checkpoint store's latest predates it. */
+  const startCollecting = (record: JournalRecord): void => {
+    const latest = options.startupCheck?.latest;
+    if (latest === undefined || latest === null || record.kind !== 'evidence' || record.record.phase !== 'checkpoint') return;
+    if (latest.seq < record.record.seq) collecting = { records: [], through: null };
+  };
+
+  const catchUpOptions = (): CatchUpOptions => ({
+    path,
+    fileOps,
+    stat,
+    now: options.wallNow ?? Date.now,
+    onBatch: applyOthers,
+    onReplaced: replaced,
+    chainOptions: JOURNAL_CHAIN_OPTIONS,
+  });
+
+  /** After a catch-up: the hash setting must be the one this copy writes under (a switch is 19-15's, at startup), then the stale queued batches fail. */
   const settle = (): void => {
     const keys = touched;
     touched = null;
     const now = cursor!.chain.setting;
-    if (now !== null && !sameSetting(now, setting)) {
+    if (now !== null && !sameSetting(now, activeSetting)) {
       throw failedWith('SETTING_CHANGED', `the journal's hash setting changed under this copy to ${now.alg} with "${now.contentKeyId}" and "${now.principalKeyId}".`);
     }
     if (keys !== null) revalidate(keys);
@@ -1135,7 +1386,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       if (looked) quarantineSeen = mtime;
       if (gap === null) return [];
       const record = buildGateEvidence({ ts: clock.now(), decisionId: `gap_${randomId()}`, policyHash: options.policyHash, ...gap });
-      return [prepareRecord({ kind: 'evidence', record }, setting.alg)];
+      return [prepareRecord({ kind: 'evidence', record }, activeSetting.alg)];
     });
     lockedCatchUp = run;
     const clear = (): void => {
@@ -1209,7 +1460,45 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     return { phase: 'gap', cause: 'torn_tail', lastGoodSeq: afterSeq, discardedBytes: size, quarantineFile: `quarantine/${name}` };
   };
 
-  const open = async (): Promise<RecoveryReport> => {
+  /** A file's inode, or null when it doesn't exist. */
+  const inodeOf = async (file: string): Promise<number | null> => {
+    try {
+      return (await fileOps.stat(file)).ino;
+    } catch (err) {
+      if (errorCode(err) === 'ENOENT') return null;
+      throw err;
+    }
+  };
+
+  /** Removes a file and `fsync`s the directory; false when it didn't exist. */
+  const removeDurably = async (file: string): Promise<boolean> => {
+    try {
+      await fileOps.unlink(file);
+    } catch (err) {
+      if (errorCode(err) === 'ENOENT') return false;
+      throw err;
+    }
+    await fileOps.fsyncDir(options.dir);
+    return true;
+  };
+
+  const keptPath = join(options.dir, KEPT_FILE);
+
+  /** This copy's `writer` record (§2.3; ADR-001 §4.7 item 10). */
+  const writerRecordNow = (now: number): UnchainedRecord => ({
+    kind: 'writer',
+    ts: now,
+    writer: writerNumber!,
+    writerId: `wr_${randomId()}`,
+    generation: identity.generation,
+    fingerprint: identity.fingerprint,
+    manifest: identity.manifest,
+    mode: identity.mode,
+    mcpack: mcpackVersion(),
+    node: process.version,
+  });
+
+  const open = async (openOptions: { readonly switching?: boolean } = {}): Promise<RecoveryReport> => {
     if (state !== 'new') throw new Error('MCPack: internal: the journal store was already opened.');
     state = 'opening';
     let failedOpen = true;
@@ -1221,43 +1510,69 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         if (errorCode(err) !== 'ENOENT') throw err;
         await fileOps.close(await createFileDurably(fileOps, path));
       }
+      // 19-15, under the write lock (no compaction runs): a snapshot a crash left unrenamed, and a kept name a crash
+      // left on the journal itself (between compaction's link and its rename, ADR-001 §4.6 step 2).
+      await removeDurably(join(options.dir, SNAPSHOT_TEMP_FILE));
+      const keptIno = await inodeOf(keptPath);
+      if (keptIno !== null && keptIno === (await inodeOf(path))) await removeDurably(keptPath);
 
       // Recovery: the view, the high-water mark, and the journal's writers and generations.
-      let maxGeneration: number | null = null;
-      let fingerprintAtMax: string | null = null;
-      let maxWriter = 0;
       const onBatch = (batch: RecoveredBatch): void => {
         // D-19-18: the high-water mark restored from every header time; a clock reset record lowers it (19-14).
         clock.observe(batch.header.time);
         const resetTo = clockResetIn(batch.records);
         if (resetTo !== undefined) clock.reset(resetTo);
-        noteBatch(batch.offset, batch.header.firstSeq, batch.header.count);
+        noteBatch(batch.offset, batch.header.firstSeq, batch.header.count, batch.header.time, batch.header.writer);
         batch.records.forEach((record, index) => {
-          applyRecorded(record, batch.offset, index);
+          if (index === 0 && fileFirstSeq === batch.header.firstSeq) startCollecting(record);
+          applyRecorded(record, batch.offset, index, batch.header.time);
           options.startupCheck?.observe(record);
-          if (record.kind !== 'writer') return;
-          const w = record as WriterRecord;
-          maxWriter = Math.max(maxWriter, w.writer);
-          if (w.generation !== null && (maxGeneration === null || w.generation >= maxGeneration)) {
-            maxGeneration = w.generation;
-            fingerprintAtMax = w.fingerprint;
-          }
         });
       };
-      const result = await recover(path, fileOps, { onBatch, now: options.wallNow ?? Date.now });
+      const result = await recover(path, fileOps, { onBatch, now: options.wallNow ?? Date.now, chainOptions: JOURNAL_CHAIN_OPTIONS });
 
-      // ADR-001 §4.7 item 10: before this copy writes anything (T-M10's startup form).
+      // ADR-001 §4.7 item 10: before this copy writes anything (T-M10's startup form). A snapshot restates the
+      // highest generation and its fingerprint (`mcpack/writers`), so compaction never drops them (19-15).
       const mine = identity.generation;
+      const maxGeneration = writers.generation;
       if (mine !== null && maxGeneration !== null) {
         if (mine < maxGeneration) throw new Error(lowerGenerationRefusal(mine, maxGeneration));
-        if (mine === maxGeneration && fingerprintAtMax !== identity.fingerprint) throw new Error(sameGenerationRefusal(mine));
+        if (mine === maxGeneration && writers.fingerprint !== identity.fingerprint) throw new Error(sameGenerationRefusal(mine));
       }
-      if (result.setting !== null && !sameSetting(result.setting, setting)) throw new Error(settingMismatchRefusal(result.setting, setting));
+      // 19-15: a different hash setting is a switch, one-way only, and only with every other copy stopped.
+      if (result.setting !== null && !sameSetting(result.setting, setting)) {
+        const refusal = switchRefusal(result.setting, setting, retiredKeyIds(result.history, readRetiredRecord(view.get(RETIRED_KEY)?.value)));
+        if (refusal !== null) throw new Error(refusal);
+        if (openOptions.switching !== true) throw new SwitchNeededError(result.setting, setting);
+        activeSetting = result.setting;
+        switchPending = true;
+      }
       const gap = result.gap ?? (result.status === 'clean' ? await lostGap(result.headSeq) : null);
-      // 19-13: the checkpoint store's latest, compared before this copy writes (ADR-001 §4.5 step 2).
-      options.startupCheck?.verify({ status: result.status, headSeq: result.headSeq, evidenceSeq: result.evidenceSeq });
+      // 19-13: the checkpoint store's latest, compared before this copy writes (ADR-001 §4.5 step 2). 19-15: when it
+      // predates the journal's first record (a snapshot), the kept file, a direct link or an alarm_gap verifies it.
+      const latest = options.startupCheck?.latest;
+      let beforeJournal = false;
+      if (latest !== undefined && latest !== null && fileFirstSeq !== null && latest.seq < fileFirstSeq) {
+        const records = collecting?.records ?? [];
+        const first = records[0];
+        if (first !== undefined && first.kind === 'evidence' && first.record.phase === 'checkpoint') {
+          const compactionRecord = records.find((r) => r.kind === 'state' && r.key === COMPACTION_KEY);
+          const snapshot: SnapshotOnDisk = {
+            restatement: first.record as unknown as SnapshotOnDisk['restatement'],
+            records,
+            compaction: compactionRecord?.kind === 'state' ? readCompactionRecord(compactionRecord.value) : undefined,
+            alarmGaps,
+          };
+          await checkBeforeJournal({ dir: options.dir, fileOps, latest, snapshot });
+          beforeJournal = true;
+        }
+      }
+      collecting = null;
+      options.startupCheck?.verify({ status: result.status, headSeq: result.headSeq, evidenceSeq: result.evidenceSeq, ...(beforeJournal ? { beforeJournal } : {}) });
+      // A kept file no compaction waits for any more (a crash after its record was cleared): removed.
+      if (readCompactionRecord(view.get(COMPACTION_KEY)?.value)?.kept == null) await removeDurably(keptPath);
 
-      writerNumber = Math.max(result.maxWriter ?? 0, maxWriter) + 1;
+      writerNumber = Math.max(result.maxWriter ?? 0, writers.maxWriter) + 1;
       if (writerNumber > MAX_WRITER) throw new Error('MCPack: the journal has run out of writer numbers; compact or restore it.');
       fd = await fileOps.open(path, 'r+');
       // Under the write lock nothing replaces the file, so the path's identity is the descriptor's.
@@ -1283,8 +1598,8 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         othersActive: () => clock.now() - othersAt < OTHERS_ACTIVE_MS,
         beforeLock: () => catchUp(),
         onPrepended(records, at) {
-          records.forEach((record, i) => applyRecorded(record, at.batchOffset, at.firstIndex + i));
-          noteBatch(at.batchOffset, seqOf(records[0]!) - at.firstIndex, at.firstIndex + records.length);
+          records.forEach((record, i) => applyRecorded(record, at.batchOffset, at.firstIndex + i, at.time));
+          noteBatch(at.batchOffset, seqOf(records[0]!) - at.firstIndex, at.firstIndex + records.length, at.time, writerNumber!);
           options.onGap?.();
         },
       });
@@ -1299,22 +1614,12 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       if (gap !== null) {
         records.push({ kind: 'evidence', record: buildGateEvidence({ ts: now, decisionId: `gap_${randomId()}`, policyHash: options.policyHash, ...gap }) });
       }
-      records.push({
-        kind: 'writer',
-        ts: now,
-        writer: writerNumber,
-        writerId: `wr_${randomId()}`,
-        generation: identity.generation,
-        fingerprint: identity.fingerprint,
-        manifest: identity.manifest,
-        mode: identity.mode,
-        mcpack: mcpackVersion(),
-        node: process.version,
-      });
+      // A startup switch writes its writer record last, once its announcement is acknowledged (ADR-004 decision 9).
+      if (!switchPending) records.push(writerRecordNow(now));
       let startupFailure: EntryFailure | undefined;
-      await writer.writeLocked([
+      if (records.length > 0) await writer.writeLocked([
         {
-          records: records.map((record) => prepareRecord(record, setting.alg)),
+          records: records.map((record) => prepareRecord(record, activeSetting.alg)),
           keys: new Set(),
           durable: true,
           decides: false,
@@ -1322,10 +1627,10 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
           bytes: 0,
           done: (written, at) => {
             written.forEach((record, i) => {
-              applyRecorded(record, at.batchOffset, at.firstIndex + i);
+              applyRecorded(record, at.batchOffset, at.firstIndex + i, at.time);
               options.startupCheck?.observe(record);
             });
-            noteBatch(at.batchOffset, seqOf(written[0]!), written.length);
+            noteBatch(at.batchOffset, seqOf(written[0]!), written.length, at.time, writerNumber!);
           },
           fail: (failure) => {
             startupFailure = failure;
@@ -1362,8 +1667,245 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         fd = undefined;
         cursor = undefined;
         writer = undefined;
+        // A refused open leaves nothing behind, so the store can be opened again (19-15: after SwitchNeededError).
+        view.clear();
+        evidence.clear();
+        outbox.clear();
+        batches.length = 0;
+        headSeq = 0;
+        fileStartedAt = null;
+        fileFirstSeq = null;
+        sealedDeletedAt = null;
+        snapshotThrough = 0;
+        recordsSinceSnapshot = 0;
+        alarmGaps.length = 0;
+        collecting = null;
+        activeSetting = setting;
+        switchPending = false;
       }
     }
+  };
+
+  // ─── Compaction (19-15) ───────────────────────────────────────────────────
+
+  /** The kept file's batches, indexed once per file (inode and size; `readAfter` below the current file: the drain). */
+  let keptIndex: { readonly ino: number; readonly size: number; readonly batches: readonly BatchLocation[]; readonly lastSeq: number } | null = null;
+  const closeKeptReader = (): void => {
+    keptIndex = null;
+  };
+
+  /** Indexes the kept file's batch headers, when there is one that ends right before the current file. */
+  const keptBatches = async (): Promise<{ readonly fd: number; readonly batches: readonly BatchLocation[] } | null> => {
+    if (fileFirstSeq === null) return null;
+    let fd: number;
+    let ino: number;
+    let size: number;
+    try {
+      ({ ino, size } = await fileOps.stat(keptPath));
+      fd = await fileOps.open(keptPath, 'r');
+    } catch {
+      return null;
+    }
+    if (keptIndex === null || keptIndex.ino !== ino || keptIndex.size !== size) {
+      const found: BatchLocation[] = [];
+      const head = new Uint8Array(HEADER_BYTES);
+      let at = 0;
+      let lastSeq = 0;
+      for (;;) {
+        if ((await fileOps.readAt(fd, head, at)) < HEADER_BYTES) break;
+        const decoded = decodeHeader(head);
+        if (!decoded.ok) break;
+        found.push({ offset: at, firstSeq: decoded.header.firstSeq, count: decoded.header.count });
+        lastSeq = decoded.header.firstSeq + decoded.header.count - 1;
+        at += HEADER_BYTES + decoded.header.payloadBytes;
+      }
+      keptIndex = { ino, size, batches: found, lastSeq };
+    }
+    if (keptIndex.lastSeq !== fileFirstSeq - 1) {
+      await fileOps.close(fd).catch(() => undefined);
+      return null;
+    }
+    return { fd, batches: keptIndex.batches };
+  };
+
+  const sinkEvidenceSeq = (value: unknown): number => {
+    const seq = isObject(value) ? value['evidenceSeq'] : undefined;
+    return typeof seq === 'number' && Number.isSafeInteger(seq) ? seq : 0;
+  };
+
+  /** Compaction's work under the write lock, after catch-up (`compaction.ts`; ADR-001 §4.6 steps 1–3). */
+  const compactLocked = async (opts: CompactOptions): Promise<CompactOutcome> => {
+    // The duty's fence: a copy that lost the duty compacts nothing.
+    for (const [key, version] of Object.entries(opts.fence)) {
+      const entry = view.get(key);
+      if (entry === undefined || (entry.version !== version && entry.alias !== version)) return { done: false, reason: 'lost_duty' };
+    }
+    // FU-08 (D-19-20): never while a kept file waits.
+    if (readCompactionRecord(view.get(COMPACTION_KEY)?.value)?.kept != null) return { done: false, reason: 'kept_waiting' };
+    const chain = cursor!.chain;
+    if (chain.head === null || chain.evidenceHead === null || recordsSinceSnapshot === 0) return { done: false, reason: 'nothing' };
+    await removeDurably(keptPath);
+    const head = { seq: chain.headSeq, hash: chain.head, evidenceSeq: chain.evidenceSeq, evidenceHash: chain.evidenceHead };
+    const at = clock.now();
+    // The kept file waits for the checkpoint store, and for the sink to have every evidence record it holds.
+    const needsKept = opts.checkpoints || sinkEvidenceSeq(view.get('mcpack/sink')?.value) < head.evidenceSeq;
+    const kept = needsKept
+      ? {
+          restatementSeq: head.seq + 1,
+          evidenceSeq: head.evidenceSeq + 1,
+          replacedHeadSeq: head.seq,
+          deadline: keptFileDeadline(at, sealedDeletedAt),
+          anchoredSeq: opts.anchoredSeq,
+          checkpoints: opts.checkpoints,
+        }
+      : null;
+    const stateNow = new Map<string, unknown>();
+    for (const [key, entry] of view) stateNow.set(key, entry.value);
+    const events = [...outbox.values()]
+      .map((entry) => {
+        const { seq: _seq, ...event } = entry.value as Record<string, unknown>;
+        return { seq: entry.version, event };
+      })
+      .sort((a, b) => a.seq - b.seq);
+    const snapshot = buildSnapshot(
+      { state: stateNow, events, writers: writers.record() },
+      { head, setting: activeSetting, at, policyHash: options.policyHash, decisionId: `cp_${randomId()}`, eventsFloor: opts.eventsFloor, kept },
+    );
+    const sealed = sealSnapshot(snapshot.records, head, activeSetting, at, writerNumber!);
+
+    // §4.6 step 2: the snapshot, fsynced; the journal kept under a second name; the snapshot renamed over it.
+    const tmp = join(options.dir, SNAPSHOT_TEMP_FILE);
+    await removeDurably(tmp);
+    const newFd = await createFileDurably(fileOps, tmp);
+    const locations: BatchLocation[] = [];
+    let offset = 0;
+    try {
+      for (const batch of sealed.batches) {
+        await fileOps.appendAt(newFd, batch.bytes, offset);
+        locations.push({ offset, firstSeq: seqOf(batch.records[0]!), count: batch.records.length });
+        offset += batch.bytes.length;
+      }
+      await fileOps.fsync(newFd);
+      await linkDurably(fileOps, path, keptPath);
+      await renameDurably(fileOps, tmp, path);
+    } catch (error: unknown) {
+      await fileOps.close(newFd).catch(() => undefined);
+      throw error;
+    }
+
+    // The copy follows the new file (§4.6 step 3): its descriptor, identity, length and chain.
+    const oldFd = cursor!.fd;
+    const id = stat(path);
+    cursor!.fd = newFd;
+    cursor!.identity = { dev: id.dev, ino: id.ino };
+    cursor!.offset = offset;
+    cursor!.chain = sealed.chain;
+    await fileOps.close(oldFd).catch(() => undefined);
+
+    // The view: a value the snapshot restates unchanged keeps its version (CP-1); what it dropped is gone.
+    const restated = new Map<string, { readonly seq: number; readonly value: unknown }>();
+    const restatedEvents: { readonly seq: number; readonly event: Record<string, unknown> }[] = [];
+    for (const batch of sealed.batches) {
+      for (const record of batch.records) {
+        if (record.kind === 'state') restated.set(record.key, { seq: record.seq, value: record.value });
+        else if (record.kind === 'event') restatedEvents.push({ seq: record.seq, event: record.event as unknown as Record<string, unknown> });
+      }
+    }
+    const dropped = new Set<string>();
+    for (const key of [...view.keys()]) {
+      if (!restated.has(key)) {
+        view.delete(key);
+        dropped.add(key);
+      }
+    }
+    for (const [key, { seq, value }] of restated) {
+      const old = view.get(key);
+      if (old === undefined || canonicalJson(old.value) !== canonicalJson(value)) view.set(key, { version: seq, alias: undefined, value });
+    }
+    evidence.clear();
+    outbox.clear();
+    for (const { seq, event } of restatedEvents) outbox.set(`${OUTBOX_PREFIX}${String(event['eventId'])}`, { version: seq, value: { ...event, seq: 0 } });
+    batches.splice(0, batches.length, ...locations);
+    headSeq = sealed.chain.headSeq;
+    fileStartedAt = at;
+    fileFirstSeq = head.seq + 1;
+    sealedDeletedAt = null;
+    snapshotThrough = snapshot.compaction.throughSeq;
+    recordsSinceSnapshot = 0;
+    closeKeptReader();
+    // Queued batches that read what the snapshot dropped fail and retry, as after another copy's write.
+    if (dropped.size > 0) revalidate(dropped);
+    // §4.6 step 4: nothing to wait for, so the kept file goes at once.
+    if (!needsKept) await removeDurably(keptPath);
+    compactions.count += 1;
+    compactions.lastAt = at;
+    return { done: true, restatementSeq: head.seq + 1, keptFile: needsKept, bytes: offset };
+  };
+
+  const compact = async (opts: CompactOptions): Promise<CompactOutcome> => {
+    ensureOpen();
+    let outcome: CompactOutcome = { done: false, reason: 'unavailable' };
+    await writer!.exclusive(async () => {
+      outcome = await compactLocked(opts);
+    });
+    return outcome;
+  };
+
+  // ─── The startup switch (19-15) ───────────────────────────────────────────
+
+  /** Writes MCPack's own records as one batch now (the switch's announcement, its writer record). */
+  const writeOwn = (records: readonly UnchainedRecord[], observe: boolean): Promise<readonly JournalRecord[]> =>
+    new Promise((resolve, reject) => {
+      const prepared = records.map((record) => prepareRecord(record, activeSetting.alg));
+      writer!.enqueue({
+        records: prepared,
+        keys: new Set(records.flatMap((record) => (record.kind === 'state' ? [record.key] : []))),
+        durable: true,
+        decides: false,
+        notAfter: undefined,
+        bytes: prepared.reduce((sum, p) => sum + frameBound(Buffer.byteLength(canonicalJson(p.body), 'utf8') + 64), 0),
+        done: (written, at) => {
+          written.forEach((record, i) => {
+            applyRecorded(record, at.batchOffset, at.firstIndex + i, at.time);
+            if (observe) options.startupCheck?.observe(record);
+            if (record.kind === 'evidence' && record.record.phase === 'checkpoint') {
+              activeSetting = (record.record as unknown as { nextHash: HashSetting }).nextHash;
+            }
+          });
+          noteBatch(at.batchOffset, seqOf(written[0]!) - at.firstIndex, at.firstIndex + written.length, at.time, writerNumber!);
+          resolve(written);
+        },
+        fail: (failure) =>
+          reject(failure.kind === 'failed' ? failure.error : new Error(`MCPack: internal: the journal refused the switch's records (${failure.conflict}).`)),
+      });
+    });
+
+  const retiredKeys = (): { readonly content: Set<string>; readonly principal: Set<string> } =>
+    retiredKeyIds(cursor?.chain.history ?? [], readRetiredRecord(view.get(RETIRED_KEY)?.value));
+
+  const announceSwitch = async (input: { readonly carried: Readonly<Record<string, HashSetting>> | null }): Promise<void> => {
+    ensureOpen();
+    if (!switchPending || sameSetting(activeSetting, setting)) throw new Error("MCPack: internal: no startup switch is pending.");
+    const old = activeSetting;
+    const retired = retiredKeys();
+    if (old.contentKeyId !== setting.contentKeyId) retired.content.add(old.contentKeyId);
+    if (old.principalKeyId !== setting.principalKeyId) retired.principal.add(old.principalKeyId);
+    const records: UnchainedRecord[] = [];
+    // State in key order (§2.3): mcpack/carried, then mcpack/retired; then the announcement, under the old setting.
+    if (input.carried !== null) records.push({ kind: 'state', key: CARRIED_KEY, value: { v: 0, items: input.carried } });
+    records.push({ kind: 'state', key: RETIRED_KEY, value: { v: 0, content: [...retired.content].sort(), principal: [...retired.principal].sort() } });
+    records.push({
+      kind: 'evidence',
+      record: buildGateEvidence({ ts: clock.now(), phase: 'checkpoint', decisionId: `cp_${randomId()}`, policyHash: options.policyHash, reason: 'switch', nextHash: setting }),
+    });
+    await writeOwn(records, true);
+  };
+
+  const writeWriterRecord = async (): Promise<void> => {
+    ensureOpen();
+    if (!switchPending) return;
+    await writeOwn([writerRecordNow(clock.now())], false);
+    switchPending = false;
   };
 
   // ─── The store ────────────────────────────────────────────────────────────
@@ -1391,6 +1933,26 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     ensureOpen();
     const limit = opts.limit ?? 1024;
     const out: JournalRecord[] = [];
+    // 19-15: records before the current file (a snapshot) are in the kept file while it waits; the drain reads its
+    // unsent evidence there. Opened for this read only, so a deleted kept file's bytes aren't held open.
+    if (fileFirstSeq !== null && seq < fileFirstSeq - 1) {
+      const kept = await keptBatches();
+      if (kept !== null) {
+        try {
+          for (const b of kept.batches) {
+            if (b.firstSeq + b.count - 1 <= seq) continue;
+            for (const frame of await readFrames(b.offset, kept.fd)) {
+              const record = trustedRecord(frame);
+              if (record === undefined) throw new Error('MCPack: internal: a kept journal record no longer decodes.');
+              if (seqOf(record) > seq && out.length < limit) out.push(record);
+            }
+            if (out.length >= limit) return out;
+          }
+        } finally {
+          await fileOps.close(kept.fd).catch(() => undefined);
+        }
+      }
+    }
     // The first batch that ends after `seq`.
     let lo = 0;
     let hi = batches.length;
@@ -1467,13 +2029,35 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         durableWaitP99Ms: round3(metrics.durableWait.p99()),
         durableTimeouts: metrics.durableTimeouts,
         conflicts: { ...metrics.conflicts },
-        compactions: 0,
-        lastCompactionAt: null,
-        keptFile: false,
+        compactions: compactions.count,
+        lastCompactionAt: compactions.lastAt ?? (snapshotThrough > 0 ? fileStartedAt : null),
+        keptFile: readCompactionRecord(view.get(COMPACTION_KEY)?.value)?.kept != null,
       };
     },
     recordMetrics() {
-      return { sizeP99Bytes: metrics.sizes.p99(), nearCap: metrics.nearCap };
+      return sizes.metrics();
     },
+    compactionStatus(): CompactionStatus {
+      return { bytes: writer?.offset ?? 0, startedAt: fileStartedAt, sealedDeletedAt, recordsSinceSnapshot };
+    },
+    compact,
+    async deleteKeptFile() {
+      closeKeptReader();
+      return removeDurably(keptPath);
+    },
+    async freeBytes() {
+      const fs = await fileOps.statfs(options.dir);
+      return Number(fs.bavail) * Number(fs.bsize);
+    },
+    get activeSetting() {
+      return activeSetting;
+    },
+    configuredSetting: setting,
+    get switchPending() {
+      return switchPending;
+    },
+    retiredKeys,
+    announceSwitch,
+    writeWriterRecord,
   };
 }

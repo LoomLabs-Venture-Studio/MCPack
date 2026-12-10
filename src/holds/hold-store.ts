@@ -53,7 +53,9 @@ import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, sealAd, SEAL_BLOCK, SealCounter, sealCounterKey, SealLimitError } from '../crypto/seal.js';
 import type { SealBlock, SealCounterOptions, SealCounterStore, SealedBlob } from '../crypto/seal.js';
-import { ephemeralKeyRing } from '../keys/provider.js';
+import { ephemeralKeyRing, retiredRing } from '../keys/provider.js';
+import { CARRIED_KEY } from '../journal/chain.js';
+import { carriedIds } from '../journal/compaction.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { HOLD_ID_PREFIX, holdKeyOf, planHoldEvent, principalDigest } from '../plans/plan-store.js';
 import type { PlanHoldRecord } from '../plans/plan-store.js';
@@ -189,6 +191,35 @@ export function callerKeysOf(ring: LoadedKeyRing, principal: Principal): CallerK
       ...(hop.issuer === undefined ? { subjectOnly: k(['hop', hop.subject]) } : {}),
     })),
   };
+}
+
+/**
+ * The {@link CallerKeys} of `principal` made comparable with `stored` (19-15):
+ * under the key `stored` names, active or retired, so rule AR's
+ * self-approval and self-action check (ADR-003 §5.2 rule 4) still matches
+ * after a key switch. Undefined when that key isn't loaded: the caller then
+ * fails closed (ADR-004 decision 9: "if it is gone, an action on such a hold
+ * is refused").
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function callerKeysFor(ring: LoadedKeyRing, principal: Principal, stored: CallerKeys): CallerKeys | undefined {
+  const id = /^hmac-[a-z0-9]+:([A-Za-z0-9_-]{1,32}):/.exec(stored.person)?.[1];
+  if (id === undefined || id === ring.active.id) return callerKeysOf(ring, principal);
+  const old = retiredRing(ring, id);
+  return old === undefined ? undefined : callerKeysOf(old, principal);
+}
+
+/**
+ * A hold's content hash as an evidence record may carry it (19-15; ADR-004
+ * decision 9): the hash when the active content key made it, else null. A
+ * dead letter carried across a content-key switch keeps its old hash in its
+ * own record only; evidence about it after the switch names no argument hash.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function fittingArgHash(ring: LoadedKeyRing, hash: KeyedDigest): KeyedDigest | null {
+  return hash.startsWith(`hmac-sha384:${ring.active.id}:`) ? hash : null;
 }
 
 /** Why a run's outcome is unknown (ADR-004 `ExecutionErrorClass`); coarse, never upstream text. */
@@ -708,7 +739,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       principalKey: record.principalKey,
       role: record.callerRole ?? null,
       ...toolRefOf(opts.contentKey(), record.tool),
-      argHash: record.contentHash,
+      argHash: fittingArgHash(opts.contentKey(), record.contentHash),
       outcome: phase === 'expired' || phase === 'dead_letter' ? 'deny' : 'allow',
       rulesFired: [rule, ...also],
       planId: record.planId,
@@ -736,9 +767,26 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     return { stored: { sealed, truncated: cut.truncated, bytes: cut.bytes }, resultSeals: own ? record.resultSeals - 1 : record.resultSeals };
   };
 
+  /**
+   * A hold by its ID: under the active content key, else, for a dead letter a
+   * content-key switch carried (19-15; ADR-004 decision 9, RT-16), under the
+   * retired key it was made under. Only carried holds are found that way.
+   */
+  const readById = async (holdId: string, o?: { readonly fresh?: boolean }): Promise<ReadHold | undefined> => {
+    const ring = opts.contentKey();
+    const found = await readByKey(holdKeyOf(ring, holdId), o);
+    if (found !== undefined || ring.retired.length === 0) return found;
+    const carried = carriedIds((await store.get(CARRIED_KEY))?.value);
+    for (const retired of ring.retired) {
+      const key = holdKeyOf(retiredRing(ring, retired.id)!, holdId);
+      if (carried.has(key)) return readByKey(key, o);
+    }
+    return undefined;
+  };
+
   const executionParts: HoldStore['executionParts'] = async (input) => {
     const { holdId, executionId, outcome, now } = input;
-    const hold = await readByKey(holdKeyOf(opts.contentKey(), holdId), { fresh: true });
+    const hold = await readById(holdId, { fresh: true });
     if (hold === undefined) return undefined;
     const { key, version, record } = hold;
     const at = record.executions.findIndex((e) => e.id === executionId);
@@ -834,7 +882,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           principalKey: record.principalKey,
           role: record.callerRole ?? null,
           tool: record.tool,
-          argHash: record.contentHash,
+          argHash: fittingArgHash(opts.contentKey(), record.contentHash),
           outcome: 'deny',
           rulesFired: ['hold.expired'],
           planId: record.planId,
@@ -879,7 +927,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     now: clock,
     resultRetentionMs: retention,
     tombstoneMarginMs: margin,
-    read: (holdId, o) => readByKey(holdKeyOf(opts.contentKey(), holdId), o),
+    read: (holdId, o) => readById(holdId, o),
     readByKey,
     takeSeals,
     holdIdOf,
@@ -892,7 +940,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     },
 
     async recordResult({ holdId, result, status, decisionId }) {
-      const hold = await readByKey(holdKeyOf(opts.contentKey(), holdId), { fresh: true });
+      const hold = await readById(holdId, { fresh: true });
       if (hold === undefined || (hold.record.status !== 'executing' && hold.record.status !== 'uncertain')) return false;
       const { key, version, record } = hold;
       const now = clock();
