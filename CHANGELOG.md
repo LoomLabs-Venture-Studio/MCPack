@@ -212,7 +212,7 @@ Phase 19:
 - **The hash method is SHA-384** and can't be configured in 2.0.
 - **A tool result holding a lone surrogate** isn't kept for a retry of the same operation (it has no canonical JSON form).
 - **Some startup refusals don't name the field:** a lone surrogate in a role name, a role-mapping condition or a pinned tool's schema gets `MCPack: canonicalise refuses a string with a lone (unpaired) UTF-16 surrogate.`
-- **Approval decisions under a call flood** each complete in under 2 s, with a p99 under 250 ms (15 to 25 ms measured), but wait behind the flood's flushes: about 1.8 times their unloaded time. A priority lane for decisions is planned.
+- **Approval decisions under a call flood** each complete in under 2 s, with a p99 under 250 ms (15 to 25 ms measured), but wait behind the flood's flushes: about 1.8 to 2 times their unloaded time. A priority lane for decisions is planned.
 
 Setup errors and how to fix them (`…` stands for the names and values each message fills in):
 
