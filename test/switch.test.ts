@@ -1,0 +1,680 @@
+/**
+ * The startup switch of hash method or key (plan 19-15, Task 2): CP-4, CP-5,
+ * CP-6, T-S3, T-M5 (switch form), T-C6, RD-8 and RD-10 in full. Gate-level
+ * cases run over a real journal through `test/support/journal-gate.ts`;
+ * T-M5's lock cases through `serve.ts` with two in-process copies sharing a
+ * lock table. A method switch runs at the store level only: the gate keys
+ * everything under SHA-384 and no configuration names another method (19-15
+ * summary). Deterministic: injected clocks, a fault hook between closing
+ * batches; the only waits are on outcomes.
+ */
+import { randomBytes } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import { createBuildBackend } from '../src/backend.js';
+import type { BuildToolDefinition } from '../src/backend.js';
+import { readStartupAnchor } from '../src/evidence/checkpoint.js';
+import type { Checkpoint, CheckpointStore } from '../src/evidence/sink.js';
+import { appendVerdict } from '../src/evidence/checkpoint.js';
+import { verifyEvidenceChain } from '../src/evidence/verify.js';
+import { holdKeyOf } from '../src/holds/hold-store.js';
+import { CARRIED_KEY } from '../src/journal/chain.js';
+import { COMPACTION_KEY, createCompactionDuty, KEPT_FILE, RETIRED_KEY } from '../src/journal/compaction.js';
+import type { DutyHandle } from '../src/journal/duties.js';
+import {
+  createFileStateStore,
+  JOURNAL_FILE,
+  retiredKeyRefusal,
+  SWITCH_NEEDS_ALONE,
+  SwitchNeededError,
+  switchRefusal,
+  weakerMethodRefusal,
+} from '../src/journal/file-store.js';
+import type { FileStateStore } from '../src/journal/file-store.js';
+import { createFileOps } from '../src/journal/fileops.js';
+import type { JournalRecord } from '../src/journal/format.js';
+import { inspectJournal } from '../src/journal/recover.js';
+import { CLOSE_BATCH_ITEMS, readJournalSetting, runStartupSwitch, takePresenceForSwitch } from '../src/journal/switch.js';
+import type { DeploymentKeysConfig } from '../src/keys/provider.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { assemble, startAssembled, unanchoredSwitchWarning } from '../src/serve.js';
+import type { Assembled } from '../src/serve.js';
+import { createGateClock } from '../src/state/memory-store.js';
+import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
+import type { HashSetting } from '../src/state/store.js';
+import type { MCPackConfig } from '../src/types.js';
+import { ALICE, BOB, journalHome, json, key, lockTable, memoryLocks, OPS, ring, RULEBOOK as RULEBOOK_GATE, startGate, T0 } from './support/journal-gate.js';
+import { textOf } from './support/counting-upstream.js';
+import type { GateKeys, JournalHome } from './support/journal-gate.js';
+
+const homes: JournalHome[] = [];
+const cleanups: (() => Promise<void>)[] = [];
+afterAll(async () => {
+  for (const c of cleanups.splice(0).reverse()) await c();
+  for (const home of homes) await rm(home.root, { recursive: true, force: true });
+});
+
+async function home(): Promise<JournalHome> {
+  const h = await journalHome('mcpack-sw15-');
+  homes.push(h);
+  return h;
+}
+
+const C1 = key('c1');
+const C2 = key('c2');
+const P1 = key('p1');
+const P2 = key('p2');
+const R1 = key('r1');
+const before = (): GateKeys => ({ content: ring(C1), principal: ring(P1), request: ring(R1) });
+const contentSwitched = (): GateKeys => ({ content: ring(C2, [C1]), principal: ring(P1), request: ring(R1) });
+const principalSwitched = (): GateKeys => ({ content: ring(C1), principal: ring(P2, [P1]), request: ring(R1) });
+const DAY = 86_400_000;
+const signal = (): AbortSignal => new AbortController().signal;
+
+const POLICY = `sha384:${'4b'.repeat(48)}` as const;
+const S384: HashSetting = { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' };
+
+function storeOf(h: JournalHome, setting: HashSetting, extra: Partial<Parameters<typeof createFileStateStore>[0]> = {}): FileStateStore {
+  return createFileStateStore({
+    dir: h.dir,
+    fileOps: createFileOps(),
+    locks: memoryLocks(),
+    clock: createGateClock({ wall: () => h.clock.t }),
+    setting,
+    identity: { generation: 1, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' },
+    policyHash: POLICY,
+    idleFlushMs: 1,
+    log: (line) => h.logs.push(line),
+    ...extra,
+  });
+}
+
+/** Every journal record, in order. */
+async function records(h: JournalHome): Promise<JournalRecord[]> {
+  const out: JournalRecord[] = [];
+  const report = await inspectJournal(join(h.dir, JOURNAL_FILE), createFileOps(), { onBatch: (b) => void out.push(...b.records) });
+  expect(report.damage).toBeNull();
+  return out;
+}
+
+// ─── CP-4: one-way ───────────────────────────────────────────────────────────
+
+describe('switches are one-way', () => {
+  it('CP-4: a switch to a weaker method, or reuse of a retired key ID, refuses startup', async () => {
+    const h = await home();
+    const first = storeOf(h, S384);
+    await first.open();
+    await first.close();
+    // Weaker.
+    const weaker = { ...S384, alg: 'sha256' as const };
+    await expect(storeOf(h, weaker).open()).rejects.toThrow(weakerMethodRefusal(S384, weaker));
+    // A content-key switch, then the old key ID active again.
+    const next = { ...S384, contentKeyId: 'c2' };
+    await expect(storeOf(h, next).open()).rejects.toBeInstanceOf(SwitchNeededError);
+    const switching = storeOf(h, next);
+    await switching.open({ switching: true });
+    expect(switching.switchPending).toBe(true);
+    expect(switching.activeSetting).toEqual(S384);
+    expect((await runStartupSwitch(switching, { now: () => T0 })).to).toEqual(next);
+    await switching.writeWriterRecord();
+    expect(switching.activeSetting).toEqual(next);
+    expect(switching.retiredKeys().content).toEqual(new Set(['c1']));
+    await switching.close();
+    await expect(storeOf(h, S384).open()).rejects.toThrow(retiredKeyRefusal('content', 'c1', next));
+    // The same after compaction: the retired IDs are restated (mcpack/retired), not only the switch history.
+    const reopened = storeOf(h, next);
+    await reopened.open();
+    expect((await reopened.get(RETIRED_KEY))?.value).toEqual({ v: 0, content: ['c1'], principal: [] });
+    expect(await reopened.commit({ put: { 'mcpack/sink': { v: 0, evidenceSeq: 1_000, seq: 1_000 } } })).toEqual({ ok: true });
+    h.clock.t += DAY;
+    const duty = createCompactionDuty({ store: reopened, deployment: 'd', subscribers: () => [], gateNow: () => reopened.clock.now(), policyHash: POLICY, timers: false });
+    duty.start({ fence: () => ({}) } as unknown as DutyHandle);
+    await duty.tick();
+    expect(reopened.journalMetrics().compactions).toBe(1);
+    await reopened.close();
+    await expect(storeOf(h, S384).open()).rejects.toThrow(retiredKeyRefusal('content', 'c1', next));
+    expect(switchRefusal(next, { ...next, principalKeyId: 'p0' }, { content: new Set(), principal: new Set(['p0']) })).toBe(retiredKeyRefusal('principal', 'p0', next));
+    expect(switchRefusal(next, { ...next, alg: 'sha512' }, { content: new Set(['c1']), principal: new Set() })).toBeNull();
+  });
+});
+
+// ─── CP-5, CP-6 ──────────────────────────────────────────────────────────────
+
+describe('what a switch does to running limits and pseudonyms', () => {
+  const deploy = async (g: Awaited<ReturnType<typeof startGate>>) => g.call(ALICE, 'deploy', { service: 'api' });
+
+  it('CP-5: after a content-key switch at noon, a person at 4 of 5 daily deploys gets exactly 1 more; the old counters leave at their window\'s end', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: before() });
+    for (let i = 0; i < 4; i += 1) expect((await deploy(g)).isError).not.toBe(true);
+    expect(g.calls).toHaveLength(4);
+    await g.close();
+    // Noon: the operator rotates the content key.
+    h.clock.t += 3 * 3_600_000;
+    g = await startGate(h, { keys: contentSwitched() });
+    expect(g.switched).toMatchObject({ to: { contentKeyId: 'c2' }, carried: 1 });
+    // This start's upstream: exactly one more deploy (the fifth of the day), then refused.
+    expect((await deploy(g)).isError).not.toBe(true);
+    expect(g.calls).toHaveLength(1);
+    const refused = await g.call(ALICE, 'deploy', { service: 'api' });
+    expect(refused.isError).toBe(true);
+    expect(g.calls).toHaveLength(1);
+    // A day after the morning's calls: they left the window; the noon call still counts (4 more, then refused).
+    h.clock.t += DAY - 3 * 3_600_000 + 30 * 60_000;
+    for (let i = 0; i < 4; i += 1) expect((await deploy(g)).isError).not.toBe(true);
+    expect(g.calls).toHaveLength(5);
+    expect((await g.call(ALICE, 'deploy', { service: 'api' })).isError).toBe(true);
+    // The sweep deletes the spent old window; the next compaction drops its carried entry.
+    await g.sweep();
+    const carried = (await g.store.get<{ items: Record<string, unknown> }>(CARRIED_KEY))!.value.items;
+    expect(Object.keys(carried).some((k) => k.startsWith('rolling/'))).toBe(true);
+    for (const k of Object.keys(carried)) expect(await g.store.get(k)).toBeUndefined();
+    expect(await g.store.commit({ put: { 'mcpack/sink': { v: 0, evidenceSeq: 1_000_000, seq: 1_000_000 } } })).toEqual({ ok: true });
+    h.clock.t += DAY;
+    const duty = createCompactionDuty({ store: g.store, deployment: 'd', subscribers: () => [], gateNow: () => g.store.clock.now(), policyHash: POLICY, timers: false });
+    duty.start({ fence: () => ({}) } as unknown as DutyHandle);
+    await duty.tick();
+    expect((await g.store.get<{ items: Record<string, unknown> }>(CARRIED_KEY))!.value.items).toEqual({});
+    await g.close();
+  });
+
+  it('CP-6: a principal-key switch closes no plan or hold, and new pseudonyms use the new key ID; the old hold is still decided under rule AR', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: before() });
+    const handle = await g.planHandle();
+    const own = await g.held('issue_refund', { invoice_id: 'inv-1', amount: 15_000, plan_handle: handle });
+    const other = await g.held('issue_refund', { invoice_id: 'inv-2', amount: 16_000, plan_handle: handle });
+    await g.close();
+    g = await startGate(h, { keys: principalSwitched() });
+    expect(g.switched).toMatchObject({ closed: 0, closingBatches: 0, carried: 0, recomputed: 2, notRecomputed: 0, to: { principalKeyId: 'p2' } });
+    expect((await g.record(own))!.status).toBe('pending');
+    // The plan still works for its principal (its pseudonym verifies under the retired key).
+    expect(textOf(await g.call(ALICE, 'issue_refund', { invoice_id: 'inv-3', amount: 50, plan_handle: handle }))).toBe('done issue_refund');
+    // Self-approval is still refused (fail closed under the old key), and another approver decides.
+    expect(await g.decide(ALICE, own)).toMatchObject({ ok: false });
+    expect(await g.decide(BOB, other)).toEqual({ ok: true, status: 'executing' });
+    await g.settled();
+    const keyed = (await records(h)).flatMap((r) => (r.kind === 'evidence' && 'principalKey' in r.record ? [(r.record as unknown as { principalKey: string }).principalKey] : []));
+    expect(keyed.at(-1)).toMatch(/^hmac-sha384:p2:/);
+    await g.close();
+    // Without the retired principal key, the old hold can't be decided (fail closed).
+    g = await startGate(h, { keys: { content: ring(C1), principal: ring(P2), request: ring(R1) } });
+    expect(await g.decide(ALICE, own)).toMatchObject({ ok: false });
+    await g.close();
+  });
+});
+
+// ─── T-S3: a switch larger than one batch ────────────────────────────────────
+
+describe('a switch larger than one batch', () => {
+  it('T-S3: a content-key switch whose closing records exceed one batch is written in several batches within the limit; stopped between two of them, the restart completes it; the journal verifies and no item is closed twice', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: before() });
+    const handle = await g.planHandle();
+    const held: string[] = [];
+    for (let i = 0; i < 3; i += 1) held.push(await g.held('issue_refund', { invoice_id: `inv-${i}`, amount: 11_000 + i, plan_handle: handle }));
+    await g.close();
+    // Stop between the second and the third batch (one item each).
+    await expect(
+      startGate(h, {
+        keys: contentSwitched(),
+        batchItems: 1,
+        beforeClosingBatch: (i) => {
+          if (i === 2) throw new Error('kill -9');
+        },
+      }),
+    ).rejects.toThrow('kill -9');
+    // No announcement was written: the next start still needs the switch, and continues.
+    expect((await readJournalSetting(join(h.dir, JOURNAL_FILE), createFileOps()))?.contentKeyId).toBe('c1');
+    g = await startGate(h, { keys: contentSwitched(), batchItems: 1 });
+    expect(g.switched!.closed).toBe(2);
+    expect(g.switched!.closingBatches).toBe(2);
+    const all = await records(h);
+    // Each hold and the plan closed exactly once.
+    const closings = all.filter((r) => r.kind === 'state' && typeof r.value === 'object' && r.value !== null && ['closed', 'expired'].includes((r.value as { status?: string }).status ?? ''));
+    expect(closings).toHaveLength(4);
+    expect(new Set(closings.map((r) => (r.kind === 'state' ? r.key : ''))).size).toBe(4);
+    for (const id of held) expect((await g.record(id, ring(C1)))!.status).toBe('closed');
+    // A closed plan gets the normal "declare a new plan" answer.
+    const calls = g.calls.length;
+    expect((await g.call(ALICE, 'issue_refund', { invoice_id: 'inv-9', amount: 1, plan_handle: handle })).isError).toBe(true);
+    expect(g.calls).toHaveLength(calls);
+    expect(CLOSE_BATCH_ITEMS).toBe(128);
+    await g.close();
+  });
+});
+
+// ─── RD-8, RD-10 ─────────────────────────────────────────────────────────────
+
+describe('dead letters across a switch', () => {
+  it('RD-8 (full): restarts, a stop without a clean close, sweeps, a switch and the end of retention never start a run', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: before() });
+    const holdId = await g.deadLetter();
+    const seen = g.calls.length;
+    await g.close();
+    g = await startGate(h, { keys: before() });
+    await g.sweep();
+    await g.crash();
+    g = await startGate(h, { keys: contentSwitched() });
+    await g.sweep();
+    expect(g.calls).toHaveLength(0);
+    g.advance(8 * DAY);
+    await g.sweep();
+    await g.close();
+    g = await startGate(h, { keys: contentSwitched() });
+    await g.settled();
+    expect(g.calls).toHaveLength(0);
+    expect(seen).toBe(1);
+    void holdId;
+    await g.close();
+  });
+
+  it('RD-10 (full): after a content-key switch an old dead letter is read and settled, a re-dispatch is refused, its idempotency key unchanged; compaction and restarts verify; a new or unlisted hold with an old tag, and a carried listing outside a switch batch, are rejected', async () => {
+    const h = await home();
+    let g = await startGate(h, { keys: before() });
+    const holdId = await g.deadLetter();
+    const second = await g.deadLetter({ invoice_id: 'inv-8', amount: 13_000 });
+    const idk = ((await g.gate.approvals.deadLetter(OPS, holdId)) as { idempotencyKey: string }).idempotencyKey;
+    await g.close();
+    g = await startGate(h, { keys: contentSwitched() });
+    expect(g.switched!.carried).toBeGreaterThanOrEqual(2);
+    // Read through the carried lookup: same idempotency key; a re-dispatch refused (its plan was closed).
+    const view = (await g.gate.approvals.deadLetter(OPS, holdId)) as { idempotencyKey: string; status: string };
+    expect(view).toMatchObject({ status: 'uncertain', idempotencyKey: idk });
+    // Refused at its checks (ADR-003 §5.10): the plan was closed at the switch; nothing runs.
+    expect(await g.act(OPS, holdId, { action: 'redispatch' }, ring(C1))).toEqual({ ok: true, status: 'uncertain', refusal: 'plan_expired' });
+    expect(g.calls).toHaveLength(0);
+    expect(await g.act(OPS, holdId, { action: 'settle_done', resultRef: 'ref-1' } as never, ring(C1))).toMatchObject({ ok: true });
+    // A new hold record with an old tag, or an unlisted one: rejected by the journal.
+    const oldTagged = { ...(await g.record(second, ring(C1)))! };
+    expect(await g.store.commit({ put: { [`hold/${'e'.repeat(20)}`]: oldTagged } })).toEqual({ ok: false, conflict: 'record_invalid' });
+    // A carried listing outside a switch batch: rejected.
+    const carried = await g.store.get<{ v: 0; items: Record<string, HashSetting> }>(CARRIED_KEY);
+    const listed = { v: 0, items: { ...carried!.value.items, [`hold/${'e'.repeat(20)}`]: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' } } };
+    expect(await g.store.commit({ expect: { [CARRIED_KEY]: carried!.version }, put: { [CARRIED_KEY]: listed } })).toEqual({ ok: false, conflict: 'record_invalid' });
+    // Compact, restart cleanly, then after a stop without a clean close: the journal verifies each time.
+    expect(await g.store.commit({ put: { 'mcpack/sink': { v: 0, evidenceSeq: 1_000_000, seq: 1_000_000 } } })).toEqual({ ok: true });
+    h.clock.t += DAY;
+    const duty = createCompactionDuty({ store: g.store, deployment: 'd', subscribers: () => [], gateNow: () => g.store.clock.now(), policyHash: POLICY, timers: false });
+    duty.start({ fence: () => ({}) } as unknown as DutyHandle);
+    await duty.tick();
+    expect(g.store.journalMetrics().compactions).toBe(1);
+    await g.close();
+    await records(h);
+    g = await startGate(h, { keys: contentSwitched() });
+    expect(await g.act(OPS, second, { action: 'settle_done', resultRef: 'ref-2' } as never, ring(C1))).toMatchObject({ ok: true });
+    await g.crash();
+    await records(h);
+    g = await startGate(h, { keys: contentSwitched() });
+    expect((await g.record(second, ring(C1)))!.status).toBe('completed');
+    await g.close();
+    void holdKeyOf;
+  });
+
+  it('RD-10 (full): a pre-switch dead letter carried across a hash-method switch is settled, compacted and restarted; the journal verifies', async () => {
+    const h = await home();
+    const s = storeOf(h, S384);
+    await s.open();
+    const hold = `hold/${'a'.repeat(20)}`;
+    const record = { v: 1, kind: 'call', status: 'uncertain', contentHash: `hmac-sha384:c1:${'1'.repeat(96)}`, statementDigest: `sha384:${'2'.repeat(96)}` };
+    expect(await s.commit({ put: { [hold]: record } })).toEqual({ ok: true });
+    await s.close();
+    const S512 = { ...S384, alg: 'sha512' as const };
+    const sw = storeOf(h, S512);
+    await sw.open({ switching: true });
+    const report = await runStartupSwitch(sw, { now: () => T0 });
+    expect(report.carried).toBe(1);
+    await sw.writeWriterRecord();
+    // Settled: the hold keeps its old tags (carried); a new record with them is rejected.
+    const found = await sw.get(hold);
+    expect(await sw.commit({ expect: { [hold]: found!.version }, put: { [hold]: { ...record, status: 'completed' } } })).toEqual({ ok: true });
+    expect(await sw.commit({ put: { [`hold/${'b'.repeat(20)}`]: record } })).toEqual({ ok: false, conflict: 'record_invalid' });
+    expect(await sw.commit({ put: { 'mcpack/sink': { v: 0, evidenceSeq: 1_000_000, seq: 1_000_000 } } })).toEqual({ ok: true });
+    h.clock.t += DAY;
+    const duty = createCompactionDuty({ store: sw, deployment: 'd', subscribers: () => [], gateNow: () => sw.clock.now(), policyHash: POLICY, timers: false });
+    duty.start({ fence: () => ({}) } as unknown as DutyHandle);
+    await duty.tick();
+    expect(sw.journalMetrics().compactions).toBe(1);
+    await sw.close();
+    const all = await records(h);
+    expect(all[0]).toMatchObject({ kind: 'evidence', record: { reason: 'restatement', nextHash: S512 } });
+    const again = storeOf(h, S512);
+    await again.open();
+    expect((await again.get(hold))?.value).toMatchObject({ status: 'completed' });
+    await again.close();
+  });
+});
+
+// ─── T-C6: the sink verifies its own chain ───────────────────────────────────
+
+/** A reference compare-and-append checkpoint store. */
+function checkpointStore(): CheckpointStore & { held: Checkpoint[] } {
+  const s = {
+    location: 'remote' as const,
+    held: [] as Checkpoint[],
+    async latest() {
+      return s.held[s.held.length - 1] ?? null;
+    },
+    async append(cp: Checkpoint) {
+      const verdict = appendVerdict(s.held[s.held.length - 1] ?? null, cp);
+      if (verdict === 'append') s.held.push(cp);
+      return verdict === 'conflict' ? ({ ok: false, conflict: true } as never) : ({ ok: true } as never);
+    },
+  };
+  return s;
+}
+
+describe('the sink verifies its own chain', () => {
+  it('T-C6: from the sink\'s records alone, evidenceSeq is contiguous and each evidencePrev matches across a compaction and a hash-method switch; a deleted, reordered or edited record is detected; the latest checkpoint\'s evidenceHead equals the sink\'s record at its evidenceSeq', async () => {
+    const h = await home();
+    const cps = checkpointStore();
+    const sink: Record<string, unknown>[] = [];
+    const drainTo = async (s: FileStateStore): Promise<void> => {
+      const last = (sink.at(-1)?.['seq'] as number | undefined) ?? 0;
+      for (const r of await s.readAfter(last, { limit: 1_000_000 })) if (r.kind === 'evidence') sink.push(r.record as unknown as Record<string, unknown>);
+    };
+    const open = async (setting: HashSetting, switching = false): Promise<FileStateStore> => {
+      const anchor = await readStartupAnchor({ store: cps, deployment: 'd', declared: true });
+      const s = storeOf(h, setting, { startupCheck: anchor });
+      await s.open(switching ? { switching } : {});
+      if (switching) await runStartupSwitch(s, { now: () => s.clock.now() });
+      await anchor.extend({ commit: (put) => s.commit({ put }), journalPath: join(h.dir, JOURNAL_FILE), fileOps: createFileOps(), gateNow: () => T0 });
+      if (switching) await s.writeWriterRecord();
+      return s;
+    };
+    const clock = async (s: FileStateStore, n: number): Promise<void> => {
+      for (let i = 0; i < n; i += 1) {
+        const r = buildClockEvidence({ clock: { event: 'raised', wall: T0, highWater: T0 + i, stepMs: 6_000 }, policyHash: POLICY });
+        expect(await s.commit({ put: { [evidenceKey(r)]: r } })).toEqual({ ok: true });
+      }
+    };
+    let s = await open(S384);
+    await clock(s, 3);
+    await drainTo(s);
+    // A compaction (the sink has everything), then more evidence.
+    expect(await s.commit({ put: { 'mcpack/sink': { v: 0, evidenceSeq: sink.length, seq: sink.at(-1)!['seq'] } } })).toEqual({ ok: true });
+    h.clock.t += DAY;
+    const duty = createCompactionDuty({ store: s, checkpoints: cps, deployment: 'd', subscribers: () => [], gateNow: () => s.clock.now(), policyHash: POLICY, timers: false });
+    duty.start({ fence: () => ({}) } as unknown as DutyHandle);
+    await duty.tick();
+    expect(s.journalMetrics().compactions).toBe(1);
+    await clock(s, 2);
+    await drainTo(s);
+    await s.close();
+    // A hash-method switch at the next start, then more.
+    const S512 = { ...S384, alg: 'sha512' as const };
+    s = await open(S512, true);
+    await clock(s, 2);
+    await drainTo(s);
+    await s.close();
+
+    const result = verifyEvidenceChain(sink, { setting: S384 });
+    expect(result).toMatchObject({ ok: true, records: sink.length, setting: S512 });
+    expect(sink.map((r) => r['evidenceSeq'])).toEqual(sink.map((_, i) => i + 1));
+    expect(sink.some((r) => r['reason'] === 'restatement')).toBe(true);
+    expect(sink.some((r) => r['reason'] === 'switch')).toBe(true);
+    // Tampering at the sink.
+    expect(verifyEvidenceChain([...sink.slice(0, 3), ...sink.slice(4)], { setting: S384 }).ok).toBe(false);
+    expect(verifyEvidenceChain([sink[1], sink[0], ...sink.slice(2)], { setting: S384 }).ok).toBe(false);
+    expect(verifyEvidenceChain(sink.map((r, i) => (i === 2 ? { ...r, ts: (r['ts'] as number) + 1 } : r)), { setting: S384 }).ok).toBe(false);
+    // The latest checkpoint names the sink's record at its evidenceSeq.
+    const latest = cps.held.at(-1)!;
+    expect(sink[latest.evidenceSeq - 1]!['hash']).toBe(latest.evidenceHead);
+    expect(latest.setting).toEqual(S512);
+  });
+});
+
+// ─── T-M5 (switch form), through serve.ts ────────────────────────────────────
+
+const RULEBOOK = { version: 1, tools: { ping: { needsPlan: false } }, planApproverRole: 'approver', planCaps: {} } as Rulebook;
+const TOOLS = (): BuildToolDefinition[] =>
+  [{ name: 'ping', description: 'Ping', inputSchema: { type: 'object', properties: {} }, handler: () => 'pong' }] as BuildToolDefinition[];
+
+function keyConfig(content: 'c1' | 'c2'): DeploymentKeysConfig {
+  const k = (id: string, bytes: Uint8Array) => ({ id, key: bytes });
+  return {
+    request: { active: k('r1', R1.key) },
+    requestState: { active: k('s1', S1) },
+    content: content === 'c1' ? { active: k('c1', C1.key) } : { active: k('c2', C2.key), retired: [k('c1', C1.key)] },
+    webhook: { active: k('w1', W1) },
+    principal: { active: k('p1', P1.key) },
+  };
+}
+const S1 = new Uint8Array(randomBytes(32));
+const W1 = new Uint8Array(randomBytes(32));
+
+/** A served copy over `dir`, with the shared lock table's provider. */
+async function served(
+  h: JournalHome,
+  table: ReturnType<typeof lockTable>,
+  generation: number,
+  content: 'c1' | 'c2',
+  io: Record<string, unknown> = {},
+  evidence: Record<string, unknown> = {},
+): Promise<Assembled> {
+  const file = join(h.root, `manifest-${generation}.json`);
+  writeFileSync(
+    file,
+    JSON.stringify({ mcpackManifest: 1, deployment: { id: 'sw15', generation }, evidence: { profile: 'facts' }, hooks: {}, rulebook: RULEBOOK, tools: TOOLS().map((t) => manifestToolEntry(t, 'local')) }),
+  );
+  const config: MCPackConfig = {
+    roles: { agent: { tools: '*' }, approver: { tools: '*' } },
+    defaultRole: 'agent',
+    keys: keyConfig(content),
+    manifest: { file, hash: loadManifest(file).hash },
+    journal: { dir: h.dir, fsyncProbe: 'off' },
+    ...(Object.keys(evidence).length === 0 ? {} : { evidence: evidence as never }),
+  };
+  const assembled = assemble(config, {
+    ...createBuildBackend(TOOLS()),
+    serverInfo: { name: 'sw15', version: '1.0.0' },
+    journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', locks: table.provider(), presenceWaitMs: 2_000, compactionTimers: false, ...io },
+    evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, log: (line: string) => h.logs.push(line) },
+  });
+  const started = await startAssembled(assembled);
+  cleanups.push(async () => {
+    started.handle.destroy();
+    await started.journal?.close();
+  });
+  return started;
+}
+
+const stop = async (a: Assembled): Promise<void> => {
+  a.handle.destroy();
+  await a.journal?.close();
+};
+const ping = async (a: Assembled): Promise<string> => JSON.stringify(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal()));
+
+describe('T-M5 (switch form): switches with several copies', () => {
+  it('T-M5: a switch with another copy running is refused; with every copy stopped it runs; a later copy with the old setting refuses', async () => {
+    const h = await home();
+    const table = lockTable();
+    const a = await served(h, table, 1, 'c1');
+    await expect(served(h, table, 2, 'c2', { switchWaitMs: 50 })).rejects.toThrow(SWITCH_NEEDS_ALONE);
+    // The refused copy wrote nothing, and the running one goes on.
+    expect(await ping(a)).toContain('pong');
+    expect((await readJournalSetting(join(h.dir, JOURNAL_FILE), createFileOps()))?.contentKeyId).toBe('c1');
+    await stop(a);
+    const b = await served(h, table, 2, 'c2');
+    expect(b.journal!.switched()).toMatchObject({ to: { contentKeyId: 'c2' } });
+    expect(await ping(b)).toContain('pong');
+    // No checkpoint store answered in time? The default file sink keeps local checkpoints: the switch is anchored.
+    expect(h.logs.some((l) => l.includes("isn't anchored outside"))).toBe(false);
+    await stop(b);
+    // A later copy with the old setting refuses (its configuration is older, and its key is retired).
+    await expect(served(h, table, 2, 'c1')).rejects.toThrow(/retired by an earlier switch|generation|another configuration/);
+    expect(unanchoredSwitchWarning({ from: S384, to: { ...S384, contentKeyId: 'c2' }, closed: 0, closingBatches: 0, carried: 0 })).toContain("isn't anchored outside the journal");
+  });
+
+  it('T-M5: two copies needing the switch at once never deadlock and both start: one switches, the other re-reads the setting on a busy retry and keeps serving, without the failed state', async () => {
+    const h = await home();
+    const table = lockTable();
+    const a = await served(h, table, 1, 'c1');
+    expect(await ping(a)).toContain('pong');
+    await stop(a);
+    const [b, c] = await Promise.all([served(h, table, 2, 'c2'), served(h, table, 2, 'c2')]);
+    const switched = [b, c].filter((x) => x.journal!.switched() !== undefined);
+    expect(switched).toHaveLength(1);
+    for (const copy of [b, c]) {
+      expect(await ping(copy)).toContain('pong');
+      await copy.journal!.store()!.catchUp();
+      expect(copy.journal!.store()!.journalMetrics().state).toBe('ok');
+    }
+    // Calls from both copies after the switch: still no failed state ("changed hash setting" never trips).
+    expect(await ping(b)).toContain('pong');
+    await c.journal!.store()!.catchUp();
+    expect(c.journal!.store()!.journalMetrics().state).toBe('ok');
+    expect(h.logs.filter((l) => l.includes('stopped writing the journal'))).toEqual([]);
+    await stop(b);
+    await stop(c);
+  });
+
+  it('T-M5: a running copy that sees a switch another process wrote stops writing (the failed state)', async () => {
+    const h = await home();
+    const running = storeOf(h, S384);
+    await running.open();
+    // A process that ignored the presence lock switches under it.
+    const rogue = storeOf(h, { ...S384, contentKeyId: 'c2' });
+    await rogue.open({ switching: true });
+    await runStartupSwitch(rogue, { now: () => T0 });
+    await rogue.writeWriterRecord();
+    await rogue.close();
+    await running.catchUp();
+    expect(running.journalMetrics().state).toBe('failed');
+    expect(h.logs.some((l) => l.includes("hash setting changed under this copy"))).toBe(true);
+    await running.close();
+  });
+
+  it('the presence lock for a switch: exclusive when free, "switched" once another copy switched, the refusal past the deadline', async () => {
+    const table = lockTable();
+    const mine = table.provider();
+    const other = table.provider();
+    expect(other.tryShared('presence')).toBe(true);
+    let reads = 0;
+    const setting = { ...S384, contentKeyId: 'c2' };
+    const sleeps: number[] = [];
+    const got = await takePresenceForSwitch(mine, {
+      setting,
+      readSetting: async () => (++reads >= 3 ? setting : S384),
+      sleep: async (ms) => void sleeps.push(ms),
+      random: () => 0.5,
+    });
+    expect([got, reads, sleeps]).toEqual(['switched', 3, [100, 100]]);
+    await expect(takePresenceForSwitch(mine, { setting, readSetting: async () => null, waitMs: 250, sleep: async () => undefined, random: () => 0 })).rejects.toThrow(SWITCH_NEEDS_ALONE);
+    other.release('presence');
+    expect(await takePresenceForSwitch(mine, { setting, readSetting: async () => S384 })).toBe('exclusive');
+    expect(await readJournalSetting('/nonexistent/journal', createFileOps())).toBeNull();
+    void KEPT_FILE;
+    void COMPACTION_KEY;
+  });
+});
+
+// ─── Edges ───────────────────────────────────────────────────────────────────
+
+describe('switch: edges', () => {
+  const oldTag = (fill: string) => `hmac-sha384:c1:${fill.repeat(96).slice(0, 96)}`;
+
+  it('closing and carrying: pending plan holds expire, running calls become dead letters, closed plans and unreadable items are left; an item carried by an earlier switch stays listed once', async () => {
+    const h = await home();
+    const s = storeOf(h, S384);
+    await s.open();
+    await expect(runStartupSwitch(s, { now: () => T0 })).rejects.toThrow('no startup switch is pending');
+    const put = {
+      'hold/a': 'unreadable',
+      'hold/b': { kind: 'plan', status: 'pending', contentHash: oldTag('1') },
+      'hold/c': { kind: 'plan', status: 'approved', contentHash: oldTag('2') },
+      'hold/d': { kind: 'call', status: 'executing', contentHash: oldTag('3') },
+      'hold/e': { kind: 'call', status: 'uncertain', contentHash: oldTag('4') },
+      'plan/x': { v: 1, id: 'pln_x', status: 'closed' },
+      'plan/y': 'unreadable',
+      [`rolling/${oldTag('5')}`]: 'not a window',
+      [`rolling/${oldTag('6')}`]: { v: 1, buckets: [[T0, 1, 0]], windowSeconds: 0 },
+      [`admission/${oldTag('7')}`]: { open: [], holds: [T0 + 1], aboveCap: [], unused: [] },
+      [`admission/${oldTag('8')}`]: { open: [], holds: [], aboveCap: [], unused: [] },
+    };
+    expect(await s.commit({ put })).toEqual({ ok: true });
+    await s.close();
+    const C2S = { ...S384, contentKeyId: 'c2' };
+    const sw = storeOf(h, C2S);
+    await sw.open({ switching: true });
+    const report = await runStartupSwitch(sw, { now: () => T0 });
+    expect(report).toMatchObject({ closed: 2, carried: 4 });
+    expect((await sw.get('hold/b'))?.value).toMatchObject({ status: 'expired' });
+    expect((await sw.get('hold/c'))?.value).toMatchObject({ status: 'approved' });
+    expect((await sw.get('hold/d'))?.value).toMatchObject({ status: 'uncertain', deadLetterUntil: expect.any(Number) });
+    const carried = Object.keys((await sw.get<{ items: object }>(CARRIED_KEY))!.value.items);
+    expect(carried).toEqual(['admission/' + oldTag('7'), 'hold/d', 'hold/e', `rolling/${oldTag('6')}`].sort());
+    await sw.writeWriterRecord();
+    await sw.close();
+    // A second content-key switch: the dead letters are listed already (under c1), and stay so.
+    const C3S = { ...S384, contentKeyId: 'c3' };
+    const again = storeOf(h, C3S);
+    await again.open({ switching: true });
+    const second = await runStartupSwitch(again, { now: () => T0 });
+    expect(second.carried).toBe(0);
+    const items = (await again.get<{ items: Record<string, HashSetting> }>(CARRIED_KEY))!.value.items;
+    expect(items['hold/e']).toEqual(S384);
+    await again.writeWriterRecord();
+    await again.close();
+  });
+
+  it('a principal-key switch recomputes what it can: a hold without a pseudonym, or already under the new key, is left; one whose request is gone or doesn\'t open is counted', async () => {
+    const h = await home();
+    const s = storeOf(h, S384);
+    await s.open();
+    const sealed = { ct: 'x' };
+    expect(
+      await s.commit({
+        put: {
+          'hold/a': { kind: 'call', status: 'pending', contentHash: oldTag('1') },
+          'hold/b': { kind: 'call', status: 'pending', contentHash: oldTag('2'), principalKey: `hmac-sha384:p2:${'9'.repeat(96)}` },
+          'hold/c': { kind: 'call', status: 'pending', contentHash: oldTag('3'), principalKey: `hmac-sha384:p1:${'9'.repeat(96)}`, sealedId: sealed },
+        },
+      }),
+    ).toEqual({ ok: true });
+    await s.close();
+    const P2S = { ...S384, principalKeyId: 'p2' };
+    const sw = storeOf(h, P2S);
+    await sw.open({ switching: true });
+    const report = await runStartupSwitch(sw, { now: () => T0, keys: { content: ring(C1), principal: ring(P2, [P1]), request: ring(R1) } });
+    expect(report).toMatchObject({ closed: 0, recomputed: 0, notRecomputed: 1 });
+    await sw.writeWriterRecord();
+    await sw.close();
+  });
+
+  it('admission counters carried across a content-key switch: the person\'s pending holds still count, so a rotation never frees an admission limit', async () => {
+    const h = await home();
+    const limited = (pendingHolds: number): Rulebook =>
+      ({ ...RULEBOOK_GATE, admission: { openPlans: 10, pendingHolds, perMinute: 60, burst: 10, deploymentWide: 1_000 } }) as Rulebook;
+    let g = await startGate(h, { keys: before(), rulebook: limited(1) });
+    const handle = await g.planHandle();
+    await g.held('issue_refund', { invoice_id: 'inv-1', amount: 15_000, plan_handle: handle });
+    await g.close();
+    g = await startGate(h, { keys: contentSwitched(), rulebook: limited(1) });
+    const fresh = await g.planHandle();
+    // The old pending hold was closed by the switch, but its admission instant is carried: one pending hold is the limit.
+    const refused = await g.call(ALICE, 'issue_refund', { invoice_id: 'inv-2', amount: 15_000, plan_handle: fresh });
+    expect([refused.isError, textOf(refused).startsWith('Refused.')]).toEqual([true, true]);
+    await g.close();
+    g = await startGate(h, { keys: contentSwitched(), rulebook: limited(2) });
+    expect(json(await g.call(ALICE, 'issue_refund', { invoice_id: 'inv-3', amount: 15_000, plan_handle: await g.planHandle() }))).toHaveProperty('status', 'held');
+    await g.close();
+  });
+
+  it('a switch with a sink that keeps no checkpoints logs that it isn\'t anchored outside the journal', async () => {
+    const h = await home();
+    const table = lockTable();
+    const sink = { name: 'plain', write: async (batch: readonly { evidenceSeq: number }[]) => ({ ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq }), close: async () => undefined };
+    const a = await served(h, table, 1, 'c1', {}, { sink });
+    expect(a.journal!.compaction()).toBeDefined();
+    await a.journal!.compaction()!.tick();
+    await stop(a);
+    const b = await served(h, table, 2, 'c2', {}, { sink });
+    expect(h.logs.some((l) => l.includes("isn't anchored outside the journal"))).toBe(true);
+    await stop(b);
+  });
+});

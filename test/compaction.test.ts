@@ -1,0 +1,1001 @@
+/**
+ * Compaction, the kept file and `alarm_gap`, record sizes (plan 19-15, Task
+ * 1): CP-1, CP-2, CP-3, FU-08, T-C4 (d), RA-9 and RA-13 in full, FL-2's
+ * snapshot bound, RD-9. In process, deterministic: the gate's time is an
+ * injected clock, the compaction duty is ticked by the test, the checkpoint
+ * store is a reference compare-and-append store. T-M4 is
+ * `test/multi-copy/compaction.multi.ts`; T-S1 is `test/harness/journal-soak.ts`.
+ */
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { holdStatement, jsonDigest, statementDigestOf } from '../src/approvals/statement.js';
+import { canonicalise } from '../src/canonical.js';
+import { SealCounter, SealLimitError, sealCounterKey } from '../src/crypto/seal.js';
+import { appendVerdict, readStartupAnchor } from '../src/evidence/checkpoint.js';
+import type { Checkpoint, CheckpointStore } from '../src/evidence/sink.js';
+import { holdKeyOf, requestKeyOf, stateSealCounterStore } from '../src/holds/hold-store.js';
+import { CARRIED_KEY, JournalChain, prepareRecord } from '../src/journal/chain.js';
+import { createFileDurably } from '../src/journal/dir.js';
+import { JournalWriter } from '../src/journal/writer.js';
+import type { WriteLock } from '../src/journal/wait.js';
+import { faultFs } from './support/fault-fs.js';
+import { firstCheckpoint, stateRecord } from './support/journal-builder.js';
+import {
+  buildSnapshot,
+  carriedIds,
+  checkBeforeJournal,
+  COMPACT_AT_BYTES,
+  compactionDue,
+  COMPACTION_INTERVAL_MS,
+  COMPACTION_KEY,
+  createCompactionDuty,
+  KEPT_FILE,
+  keptFileDeadline,
+  keptFileRefusal,
+  keptPastDeadlineLine,
+  RAW_DATA_DEADLINE_MS,
+  readCompactionRecord,
+  readRetiredRecord,
+  readWritersRecord,
+  SEALED_DATA_COMPACTION_MS,
+  sealSnapshot,
+  SNAPSHOT_TEMP_FILE,
+  switchStateTags,
+  WRITERS_KEY,
+  WritersTally,
+} from '../src/journal/compaction.js';
+import type { CompactingStore, CompactionDuty } from '../src/journal/compaction.js';
+import type { DutyHandle } from '../src/journal/duties.js';
+import { createFileStateStore, JOURNAL_FILE } from '../src/journal/file-store.js';
+import type { FileStateStore } from '../src/journal/file-store.js';
+import { createFileOps } from '../src/journal/fileops.js';
+import { inspectJournal } from '../src/journal/recover.js';
+import { createRecordSizes, NEAR_CAP_BYTES, NEAR_CAP_MIN_SAMPLES, nearCapWarning } from '../src/journal/sizes.js';
+import { requesterOf } from '../src/plans/plan-store.js';
+import { createGateClock } from '../src/state/memory-store.js';
+import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
+import type { HashSetting } from '../src/state/store.js';
+import { ALICE, BOB, journalBytes, journalHome, key, memoryLocks, OPS, ring, startGate, T0 } from './support/journal-gate.js';
+import type { GateKeys, JournalHome } from './support/journal-gate.js';
+
+const homes: JournalHome[] = [];
+afterAll(async () => {
+  for (const home of homes) await rm(home.root, { recursive: true, force: true });
+});
+
+async function home(): Promise<JournalHome> {
+  const h = await journalHome('mcpack-cp15-');
+  homes.push(h);
+  return h;
+}
+
+const SETTING: HashSetting = Object.freeze({ alg: 'sha384', contentKeyId: 'k1', principalKeyId: 'p1' });
+const POLICY = `sha384:${'4b'.repeat(48)}` as const;
+const tag = (id = 'k1', fill = '7e') => `hmac-sha384:${id}:${fill.repeat(48)}`;
+const DEPLOYMENT = 'cp15';
+
+/** A store over `h`, with its own in-process locks and the home's clock. */
+function storeOf(h: JournalHome, extra: Partial<Parameters<typeof createFileStateStore>[0]> = {}): FileStateStore {
+  return createFileStateStore({
+    dir: h.dir,
+    fileOps: createFileOps(),
+    locks: memoryLocks(),
+    clock: createGateClock({ wall: () => h.clock.t }),
+    setting: SETTING,
+    identity: { generation: 1, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' },
+    policyHash: POLICY,
+    idleFlushMs: 1,
+    log: (line) => h.logs.push(line),
+    ...extra,
+  });
+}
+
+/** A reference checkpoint store (compare-and-append, as 19-13's): `down` makes it unreachable. */
+function checkpointStore(): CheckpointStore & { held: Checkpoint[]; down: boolean } {
+  const s = {
+    location: 'remote' as const,
+    held: [] as Checkpoint[],
+    down: false,
+    async latest() {
+      if (s.down) throw new Error('down');
+      return s.held[s.held.length - 1] ?? null;
+    },
+    async append(cp: Checkpoint) {
+      if (s.down) throw new Error('down');
+      const verdict = appendVerdict(s.held[s.held.length - 1] ?? null, cp);
+      if (verdict === 'append') s.held.push(cp);
+      return verdict === 'conflict' ? ({ ok: false, conflict: true } as never) : ({ ok: true } as never);
+    },
+  };
+  return s;
+}
+
+/** The sink acknowledged every evidence record (19-09's position), as the drain would record it. */
+async function sinkAcked(store: FileStateStore): Promise<void> {
+  const records = await store.readAfter(0, { limit: 1_000_000 });
+  let evidenceSeq = 0;
+  let seq = 0;
+  for (const r of records) {
+    if (r.kind === 'evidence') {
+      evidenceSeq = r.record.evidenceSeq;
+      seq = r.record.seq;
+    }
+  }
+  const current = await store.get('mcpack/sink');
+  expect(await store.commit({ expect: { 'mcpack/sink': current?.version ?? 0 }, put: { 'mcpack/sink': { v: 0, evidenceSeq, seq } } })).toEqual({ ok: true });
+}
+
+const handle = (): DutyHandle => ({ fence: () => ({}) }) as unknown as DutyHandle;
+
+function dutyOf(store: FileStateStore, h: JournalHome, cps?: CheckpointStore, subscribers: readonly string[] = []): CompactionDuty {
+  const duty = createCompactionDuty({
+    store,
+    ...(cps === undefined ? {} : { checkpoints: cps }),
+    deployment: DEPLOYMENT,
+    subscribers: () => subscribers,
+    gateNow: () => store.clock.now(),
+    policyHash: POLICY,
+    timers: false,
+    log: (line) => h.logs.push(line),
+  });
+  duty.start(handle());
+  return duty;
+}
+
+const keptPath = (h: JournalHome) => join(h.dir, KEPT_FILE);
+
+/** A day passed, so the daily trigger is due. */
+const dayLater = (h: JournalHome) => {
+  h.clock.t += COMPACTION_INTERVAL_MS;
+};
+
+/** Some state, events and evidence in the journal. */
+async function fill(store: FileStateStore): Promise<void> {
+  const put = (p: Record<string, unknown>) => store.commit({ put: p });
+  expect(await put({ 'plan/a': { v: 1, id: 'pln_a', status: 'approved' }, 'plan/b': { v: 1, id: 'pln_b', status: 'closed' } })).toEqual({ ok: true });
+  expect(await put({ 'plan/c': { v: 1, id: 'pln_c', status: 'closed' } })).toEqual({ ok: true });
+  expect(await put({ [`hold/${'d1'.repeat(8)}`]: { v: 1, kind: 'call', status: 'uncertain', planId: 'pln_c', contentHash: tag(), statementDigest: `sha384:${'5'.repeat(96)}` } })).toEqual({ ok: true });
+  expect(await put({ [`rolling/${tag()}`]: { v: 1, buckets: [[T0, 1, 0]], windowSeconds: 86_400 } })).toEqual({ ok: true });
+  for (const n of [1, 2, 3]) {
+    const event = { v: 0, seq: 0, eventId: `evt_${n}`, type: 'hold.created', holdId: `hold_${n}`, kind: 'call', status: 'pending', approverRole: 'finance', at: T0 };
+    expect(await put({ [`outbox/evt_${n}`]: event })).toEqual({ ok: true });
+  }
+  const clockRecord = buildClockEvidence({ clock: { event: 'raised', wall: T0, highWater: T0 + 6_000, stepMs: 6_000 }, policyHash: POLICY });
+  expect(await put({ [evidenceKey(clockRecord)]: clockRecord })).toEqual({ ok: true });
+  expect(await put({ k: 1 })).toEqual({ ok: true });
+  expect(await put({ k: 2 })).toEqual({ ok: true });
+}
+
+async function versions(store: FileStateStore, prefix = ''): Promise<Record<string, number>> {
+  const out: Record<string, number> = {};
+  for await (const [k, v] of store.scan(prefix)) if (!k.startsWith('evidence/') && !k.startsWith('outbox/')) out[k] = v.version;
+  return out;
+}
+
+// ─── CP-1 ────────────────────────────────────────────────────────────────────
+
+describe('compaction: the snapshot', () => {
+  it('CP-1: after compaction every state key and its version are unchanged; closed plans and acknowledged events are gone; both chains continue (snapshot links to the replaced head)', async () => {
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    await fill(store);
+    // Subscriber `w` acknowledged the first two events; `x` all three. Only `w` is configured: evt_3 stays.
+    expect(await store.commit({ put: { 'outbox-cursor/w': { v: 1, seq: 0 }, 'outbox-cursor/x': { v: 1, seq: 0 } } })).toEqual({ ok: true });
+    const events = (await store.readAfter(0, { limit: 10_000 })).filter((r) => r.kind === 'event');
+    const [e1, e2] = events.map((r) => (r.kind === 'event' ? r.seq : 0));
+    const w = await store.get('outbox-cursor/w');
+    expect(await store.commit({ expect: { 'outbox-cursor/w': w!.version }, put: { 'outbox-cursor/w': { v: 1, seq: e2 } } })).toEqual({ ok: true });
+    await sinkAcked(store);
+    const before = await versions(store);
+    const head = await inspectJournal(join(h.dir, JOURNAL_FILE), createFileOps());
+
+    dayLater(h);
+    const duty = dutyOf(store, h, undefined, ['w']);
+    await duty.tick();
+    expect(store.journalMetrics()).toMatchObject({ compactions: 1, keptFile: false });
+    // Nothing waited for (no checkpoint store, the sink has everything): the kept file went at once.
+    expect(existsSync(keptPath(h))).toBe(false);
+    expect(existsSync(join(h.dir, SNAPSHOT_TEMP_FILE))).toBe(false);
+
+    const after = await versions(store);
+    const changed = ['outbox-cursor/w', 'outbox-cursor/x', COMPACTION_KEY, WRITERS_KEY];
+    for (const [k, v] of Object.entries(before)) {
+      if (k === 'plan/b') continue;
+      if (!changed.includes(k)) expect([k, after[k]]).toEqual([k, v]);
+    }
+    // The closed plan nobody refers to is gone; the one a dead letter names stays (RT-15).
+    expect(await store.get('plan/b')).toBeUndefined();
+    expect((await store.get('plan/c'))?.value).toMatchObject({ status: 'closed' });
+    // Acknowledged events dropped; the rest restated, positions remapped into the new numbering.
+    const kept = (await store.readAfter(0, { limit: 10_000 })).filter((r) => r.kind === 'event');
+    expect(kept.map((r) => (r.kind === 'event' ? (r.event as unknown as { eventId: string }).eventId : ''))).toEqual(['evt_3']);
+    expect((await store.get<{ seq: number }>('outbox-cursor/w'))!.value.seq).toBeLessThan(kept[0]!.kind === 'event' ? kept[0]!.seq : 0);
+    expect(e1).toBeLessThan(e2!);
+
+    // Both chains continue: the restatement links to the replaced head.
+    const now = await inspectJournal(join(h.dir, JOURNAL_FILE), createFileOps(), {
+      onBatch: (b) => {
+        const first = b.records[0]!;
+        if (b.header.firstSeq === head.headSeq + 1) {
+          expect(first.kind === 'evidence' && first.record).toMatchObject({ phase: 'checkpoint', reason: 'restatement', prev: head.head, evidencePrev: head.evidenceHead, evidenceSeq: head.evidenceSeq + 1 });
+        }
+      },
+    });
+    expect(now.damage).toBeNull();
+    expect(now.history[0]).toMatchObject({ fromSeq: head.headSeq + 1, reason: 'restatement' });
+    const compaction = readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!;
+    expect(compaction).toMatchObject({ restatementSeq: head.headSeq + 1, kept: null });
+    expect(readWritersRecord((await store.get(WRITERS_KEY))!.value)).toMatchObject({ maxWriter: 1, generation: 1 });
+
+    // Writes go on, and a restart reads the snapshot: same state, same generation check, the next writer number.
+    expect(await store.commit({ put: { k: 3 } })).toEqual({ ok: true });
+    await store.close();
+    const again = storeOf(h);
+    const report = await again.open();
+    expect(report.epoch).toBe(2);
+    expect((await again.get('k'))?.value).toBe(3);
+    expect((await again.get('plan/c'))?.value).toMatchObject({ status: 'closed' });
+    await again.close();
+    // A lower generation still refuses after compaction dropped every writer record.
+    const lower = storeOf(h, { identity: { generation: 0, fingerprint: `sha384:${'f'.repeat(96)}`, manifest: null, mode: 'enforce' } });
+    await expect(lower.open()).rejects.toThrow(/generation is 0, but the journal's is 1/);
+  });
+
+  it('CP-1: the snapshot is a pure function of the state and its recorded parameters (rebuilt the same), split into batches within the limits', () => {
+    const head = { seq: 41, hash: `sha384:${'a'.repeat(96)}` as const, evidenceSeq: 9, evidenceHash: `sha384:${'c'.repeat(96)}` as const };
+    const state = new Map<string, unknown>();
+    // About 6 MiB of state: more than one batch.
+    for (let i = 0; i < 600; i += 1) state.set(`big/${String(i).padStart(4, '0')}`, { blob: 'x'.repeat(10_000) });
+    state.set(CARRIED_KEY, { v: 0, items: { 'hold/gone': SETTING, 'big/0001': SETTING } });
+    const params = { head, setting: SETTING, at: T0, policyHash: POLICY, decisionId: 'cp_x', eventsFloor: 0, kept: null };
+    const view = { state, events: [], writers: { v: 0 as const, maxWriter: 3, generation: 2, fingerprint: 'f' } };
+    const a = buildSnapshot(view, params);
+    const b = buildSnapshot(view, params);
+    expect(canonicalise(a.records)).toBe(canonicalise(b.records));
+    // The carried list keeps only items still in the state view.
+    const carried = a.records.find((r) => r.kind === 'state' && r.key === CARRIED_KEY);
+    expect(carried?.kind === 'state' && carriedIds(carried.value)).toEqual(new Set(['big/0001']));
+    const sealed = sealSnapshot(a.records, head, SETTING, T0, 1);
+    expect(sealed.batches.length).toBeGreaterThan(1);
+    expect(sealed.batches.every((x) => x.bytes.length <= 4 * 1024 * 1024 + 44)).toBe(true);
+    expect(sealed.chain.headSeq).toBe(head.seq + a.records.length);
+    expect(a.compaction.throughSeq).toBe(sealed.chain.headSeq);
+  });
+});
+
+// ─── CP-2 ────────────────────────────────────────────────────────────────────
+
+describe('compaction: the kept file', () => {
+  it('CP-2: the kept file is deleted on the restatement\'s acknowledgement, or at once without checkpoints; after a crash between the two names, startup removes the extra name', async () => {
+    const h = await home();
+    const cps = checkpointStore();
+    const store = storeOf(h);
+    await store.open();
+    await fill(store);
+    await sinkAcked(store);
+    dayLater(h);
+    const duty = dutyOf(store, h, cps);
+    await duty.tick();
+    // With checkpoints, the kept file waits for one at or after the restatement.
+    expect(existsSync(keptPath(h))).toBe(true);
+    expect(store.journalMetrics().keptFile).toBe(true);
+    const restatement = readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.restatementSeq;
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(true);
+    // The store acknowledges a checkpoint at the restatement; the sink has the restatement too.
+    await sinkAcked(store);
+    const records = await store.readAfter(restatement - 1, { limit: 1 });
+    const r = records[0]!;
+    if (r.kind !== 'evidence') throw new Error('no restatement');
+    cps.held.push({ v: 0, deployment: DEPLOYMENT, seq: r.record.seq, head: r.record.hash, evidenceSeq: r.record.evidenceSeq, evidenceHead: r.record.hash, policyHash: POLICY, setting: SETTING, ts: T0, prev: null } as unknown as Checkpoint);
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    expect(readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.kept).toBeNull();
+    await store.close();
+
+    // A crash between compaction's link and its rename: two names on one file; startup removes the extra one.
+    linkSync(join(h.dir, JOURNAL_FILE), keptPath(h));
+    writeFileSync(join(h.dir, SNAPSHOT_TEMP_FILE), 'half a snapshot');
+    const again = storeOf(h);
+    await again.open();
+    expect(existsSync(keptPath(h))).toBe(false);
+    expect(existsSync(join(h.dir, SNAPSHOT_TEMP_FILE))).toBe(false);
+    expect((await again.get('k'))?.value).toBe(2);
+    await again.close();
+    // A kept file no record waits for (a crash after its record was cleared) is removed at startup too.
+    writeFileSync(keptPath(h), 'stale');
+    const third = storeOf(h);
+    await third.open();
+    expect(existsSync(keptPath(h))).toBe(false);
+    await third.close();
+  });
+
+  it('CP-2: the drain reads evidence the sink hasn\'t acknowledged from the kept file, and the kept file stays until the sink has it', async () => {
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    await fill(store);
+    // Nothing acknowledged: the kept file must wait, even without checkpoints.
+    dayLater(h);
+    const duty = dutyOf(store, h);
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(true);
+    const all = await store.readAfter(0, { limit: 10_000 });
+    const evidence = all.filter((x) => x.kind === 'evidence').map((x) => (x.kind === 'evidence' ? x.record.evidenceSeq : 0));
+    // Contiguous from 1: the kept file's evidence, then the snapshot's restatement.
+    expect(evidence).toEqual(evidence.map((_, i) => i + 1));
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(true);
+    await sinkAcked(store);
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    // Past the kept file, readAfter starts at the snapshot.
+    expect((await store.readAfter(0, { limit: 1 }))[0]).toMatchObject({ kind: 'evidence', record: { reason: 'restatement' } });
+    await store.close();
+  });
+});
+
+// ─── CP-3 ────────────────────────────────────────────────────────────────────
+
+describe('record sizes', () => {
+  it('CP-3: near-cap records raise the warning once, and the records metrics count them; the warning re-arms after the p99 falls back', () => {
+    const logs: string[] = [];
+    const sizes = createRecordSizes({ log: (line) => logs.push(line) });
+    for (let i = 0; i < NEAR_CAP_MIN_SAMPLES; i += 1) sizes.add(1_000);
+    expect(logs).toEqual([]);
+    for (let i = 0; i < 5; i += 1) sizes.add(NEAR_CAP_BYTES + 100);
+    expect(sizes.warning).toBe(true);
+    // The p99 of 100 small and 2 near-cap records is near the cap: one line, at the second.
+    expect(logs).toEqual([nearCapWarning(NEAR_CAP_BYTES + 100, 2)]);
+    expect(logs[0]).toMatch(/^MCPack: warning: journal records are near their size limit: the p99 record is \d+ bytes of 16384 \(\d+%; 2 records past 80% so far\)/);
+    expect(nearCapWarning(10_000, 1)).toContain('1 record past 80%');
+    expect(sizes.metrics()).toEqual({ sizeP99Bytes: NEAR_CAP_BYTES + 100, nearCap: 5 });
+    for (let i = 0; i < 1_024; i += 1) sizes.add(500);
+    expect(sizes.warning).toBe(false);
+    for (let i = 0; i < 20; i += 1) sizes.add(NEAR_CAP_BYTES + 1);
+    expect(logs).toHaveLength(2);
+    expect(nearCapWarning(10_000, 2)).toContain('2 records past 80%');
+  });
+
+  it('CP-3: the file store reports the records it queued near the cap in metrics().records', async () => {
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    for (let i = 0; i < NEAR_CAP_MIN_SAMPLES + 5; i += 1) expect(await store.commit({ put: { [`r${i}`]: 'y'.repeat(14_000) } })).toEqual({ ok: true });
+    expect(store.recordMetrics().nearCap).toBe(NEAR_CAP_MIN_SAMPLES + 5);
+    expect(store.recordMetrics().sizeP99Bytes).toBeGreaterThan(NEAR_CAP_BYTES);
+    expect(h.logs.filter((l) => l.includes('near their size limit'))).toHaveLength(1);
+    await store.close();
+  });
+});
+
+// ─── FU-08 and the triggers ──────────────────────────────────────────────────
+
+describe('compaction: when it runs', () => {
+  it('FU-08: a second compaction is refused while a kept file waits, and allowed once it is acknowledged or past its deadline', async () => {
+    const h = await home();
+    const cps = checkpointStore();
+    const store = storeOf(h);
+    await store.open();
+    await fill(store);
+    await sinkAcked(store);
+    dayLater(h);
+    const duty = dutyOf(store, h, cps);
+    await duty.tick();
+    expect(store.journalMetrics().compactions).toBe(1);
+    // More writes and another day: still no second compaction while the kept file waits.
+    expect(await store.commit({ put: { k: 9 } })).toEqual({ ok: true });
+    await sinkAcked(store);
+    cps.down = true;
+    dayLater(h);
+    h.clock.t -= 60_000;
+    await duty.tick();
+    expect(store.journalMetrics().compactions).toBe(1);
+    expect(await store.compact({ eventsFloor: 0, checkpoints: true, anchoredSeq: null, fence: {} })).toEqual({ done: false, reason: 'kept_waiting' });
+    // Past the deadline, the store still unreachable: the alarm_gap, the kept file deleted, then a compaction is allowed.
+    h.clock.t += 120_000;
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    const gaps = (await store.readAfter(0, { limit: 10_000 })).filter((r) => r.kind === 'evidence' && r.record.phase === 'alarm_gap');
+    expect(gaps).toHaveLength(1);
+    expect(gaps[0]!.kind === 'evidence' && (gaps[0]!.record as unknown as { unverifiable: unknown }).unverifiable).toEqual({ fromSeq: 1, throughSeq: expect.any(Number) });
+    await sinkAcked(store);
+    dayLater(h);
+    await duty.tick();
+    expect(store.journalMetrics().compactions).toBe(2);
+    await store.close();
+  });
+
+  it('FU-08: past its deadline, a kept file whose evidence the sink hasn\'t acknowledged stays, with one warning, and nothing compacts', async () => {
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    await fill(store);
+    dayLater(h);
+    const duty = dutyOf(store, h);
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(true);
+    h.clock.t += RAW_DATA_DEADLINE_MS + 1;
+    await duty.tick();
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(true);
+    expect(h.logs.filter((l) => l.startsWith('MCPack: warning: compaction\'s kept file'))).toHaveLength(1);
+    expect(keptPastDeadlineLine(3, 9)).toContain('through 3 of the 8');
+    await store.close();
+  });
+
+  it('D-19-27: the triggers (64 MiB, an hour with deleted sealed data, daily) and the raw-data deadline', async () => {
+    const at = T0;
+    const base = { bytes: 1_000, startedAt: at, sealedDeletedAt: null, recordsSinceSnapshot: 10 };
+    expect(compactionDue(base, at + 1)).toBeNull();
+    expect(compactionDue({ ...base, bytes: COMPACT_AT_BYTES }, at)).toBe('size');
+    expect(compactionDue({ ...base, sealedDeletedAt: at }, at + SEALED_DATA_COMPACTION_MS - 1)).toBeNull();
+    expect(compactionDue({ ...base, sealedDeletedAt: at }, at + SEALED_DATA_COMPACTION_MS)).toBe('sealed_data');
+    expect(compactionDue(base, at + COMPACTION_INTERVAL_MS)).toBe('daily');
+    expect(compactionDue({ ...base, recordsSinceSnapshot: 0 }, at + COMPACTION_INTERVAL_MS)).toBeNull();
+    expect(compactionDue({ ...base, startedAt: null }, at)).toBeNull();
+    expect(keptFileDeadline(at, null)).toBe(at + RAW_DATA_DEADLINE_MS);
+    expect(keptFileDeadline(at, at - 5)).toBe(at - 5 + RAW_DATA_DEADLINE_MS);
+
+    // The store tracks the first deletion of sealed data in its file.
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    expect(await store.commit({ put: { 'hold-request/x': 'sealed' } })).toEqual({ ok: true });
+    expect(store.compactionStatus().sealedDeletedAt).toBeNull();
+    h.clock.t += 1_000;
+    expect(await store.commit({ put: { 'hold-request/x': null } })).toEqual({ ok: true });
+    expect(store.compactionStatus().sealedDeletedAt).toBe(T0 + 1_000);
+    // Not enough free space: no compaction (D9's reserve is never what it uses).
+    const tight: CompactingStore = { ...store, catchUp: () => store.catchUp(), get: (k, o) => store.get(k, o), commit: (b) => store.commit(b), compactionStatus: () => store.compactionStatus(), compact: (o) => store.compact(o), deleteKeptFile: () => store.deleteKeptFile(), freeBytes: async () => 0 };
+    const duty = createCompactionDuty({ store: tight, deployment: DEPLOYMENT, subscribers: () => [], gateNow: () => store.clock.now(), policyHash: POLICY, timers: false });
+    duty.start(handle());
+    h.clock.t += SEALED_DATA_COMPACTION_MS;
+    await duty.tick();
+    expect(store.journalMetrics().compactions).toBe(0);
+    await duty.stop('stopped');
+    expect(duty.held).toBe(false);
+    await duty.tick();
+    await store.close();
+  });
+
+  it('the state tag source names hold content hashes and keyed window names, nothing else', () => {
+    expect(switchStateTags('hold/x', { contentHash: tag(), statementDigest: `sha384:${'1'.repeat(96)}` })).toEqual({
+      tags: [
+        { field: 'contentHash', value: tag(), purpose: 'content' },
+        { field: 'statementDigest', value: `sha384:${'1'.repeat(96)}`, purpose: 'digest' },
+      ],
+      carriedId: 'hold/x',
+    });
+    expect(switchStateTags('hold/x', 'text')).toBeNull();
+    expect(switchStateTags('hold/x', { goal: 'sha384:looks like a tag' })).toBeNull();
+    expect(switchStateTags(`rolling/${tag('c1')}`, { v: 1 })).toEqual({ tags: [{ field: 'key', value: tag('c1'), purpose: 'content' }], carriedId: `rolling/${tag('c1')}` });
+    expect(switchStateTags('admission/deployment', { v: 1 })).toBeNull();
+    expect(switchStateTags(`admission/user/${tag('c1')}`, { holds: [] })).toEqual({ tags: [{ field: 'key', value: tag('c1'), purpose: 'content' }], carriedId: `admission/user/${tag('c1')}` });
+    expect(switchStateTags(`rolling/${tag('c1')}`, null)).toBeNull();
+    expect(switchStateTags('plan/x', { principalKey: tag('p1') })).toBeNull();
+    expect(readRetiredRecord(undefined)).toEqual({ v: 0, content: [], principal: [] });
+    expect(readRetiredRecord({ content: ['c1', 3], principal: 'x' })).toEqual({ v: 0, content: ['c1'], principal: [] });
+    expect(readCompactionRecord({ v: 0 })).toBeUndefined();
+    expect(readCompactionRecord({ v: 0, at: 1, restatementSeq: 2, throughSeq: 3, eventsFloor: 0, kept: { bad: true } })).toBeUndefined();
+    expect(readWritersRecord({ v: 1 })).toBeUndefined();
+    const tally = new WritersTally();
+    tally.writer({ writer: 4, generation: 2, fingerprint: 'a' });
+    tally.writer({ writer: 2, generation: 1, fingerprint: 'b' });
+    tally.restated({ v: 0, maxWriter: 7, generation: null, fingerprint: null });
+    expect(tally.record()).toEqual({ v: 0, maxWriter: 7, generation: 2, fingerprint: 'a' });
+  });
+});
+
+// ─── T-C4 (d) ────────────────────────────────────────────────────────────────
+
+describe('T-C4 (d): compaction against the checkpoint store', () => {
+  /** A journal compacted while the checkpoint store's latest is before the snapshot; the store kept as it was. */
+  async function compactedBehind(): Promise<{ h: JournalHome; cps: ReturnType<typeof checkpointStore>; latest: Checkpoint; snapshotSeq: number }> {
+    const h = await home();
+    const cps = checkpointStore();
+    const anchor = await readStartupAnchor({ store: cps, deployment: DEPLOYMENT, declared: true });
+    const store = storeOf(h, { startupCheck: anchor });
+    await store.open();
+    await anchor.extend({ commit: (put) => store.commit({ put }), journalPath: join(h.dir, JOURNAL_FILE), fileOps: createFileOps(), gateNow: () => T0 });
+    const latest = cps.held[cps.held.length - 1]!;
+    await fill(store);
+    await sinkAcked(store);
+    dayLater(h);
+    await dutyOf(store, h, cps).tick();
+    const snapshotSeq = readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.restatementSeq;
+    await store.close();
+    return { h, cps, latest, snapshotSeq };
+  }
+
+  async function reopen(h: JournalHome, cps: CheckpointStore): Promise<FileStateStore> {
+    const anchor = await readStartupAnchor({ store: cps, deployment: DEPLOYMENT, declared: true });
+    const store = storeOf(h, { startupCheck: anchor });
+    await store.open();
+    await anchor.extend({ commit: (put) => store.commit({ put }), journalPath: join(h.dir, JOURNAL_FILE), fileOps: createFileOps(), gateNow: () => T0 });
+    return store;
+  }
+
+  it('T-C4 (d): a crash between the rename and the restatement\'s acknowledgement: the restart verifies the kept file and re-sends', async () => {
+    const { h, cps, latest, snapshotSeq } = await compactedBehind();
+    expect(cps.held.at(-1)).toBe(latest);
+    expect(latest.seq).toBeLessThan(snapshotSeq);
+    const store = await reopen(h, cps);
+    // Re-sent: the store now holds the restatement.
+    expect(cps.held.at(-1)!.seq).toBe(snapshotSeq);
+    await store.close();
+  });
+
+  it('T-C4 (d): the kept file deleted on schedule with an alarm_gap naming exactly the stretch: startup goes on, and the record reaches the store once it is back', async () => {
+    const h = await home();
+    const cps = checkpointStore();
+    const anchor = await readStartupAnchor({ store: cps, deployment: DEPLOYMENT, declared: true });
+    const store = storeOf(h, { startupCheck: anchor });
+    await store.open();
+    await anchor.extend({ commit: (put) => store.commit({ put }), journalPath: join(h.dir, JOURNAL_FILE), fileOps: createFileOps(), gateNow: () => T0 });
+    await fill(store);
+    await sinkAcked(store);
+    dayLater(h);
+    const duty = dutyOf(store, h, cps);
+    await duty.tick();
+    // The sink has the restatement too; only the checkpoint store is away.
+    await sinkAcked(store);
+    cps.down = true;
+    h.clock.t += RAW_DATA_DEADLINE_MS + 1;
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    const gap = (await store.readAfter(0, { limit: 10_000 })).find((r) => r.kind === 'evidence' && r.record.phase === 'alarm_gap');
+    expect(gap).toBeDefined();
+    await store.close();
+    // The store is back; startup accepts the alarm_gap for exactly that stretch, and its record is in the evidence chain.
+    cps.down = false;
+    const again = await reopen(h, cps);
+    expect((await again.readAfter(0, { limit: 10_000 })).some((r) => r.kind === 'evidence' && r.record.phase === 'alarm_gap')).toBe(true);
+    await again.close();
+  });
+
+  it('T-C4 (d): with the kept file deleted otherwise, altered, or an alarm_gap naming another stretch: startup is refused', async () => {
+    // Deleted, no alarm_gap.
+    const a = await compactedBehind();
+    rmSync(keptPath(a.h));
+    await expect(reopen(a.h, a.cps)).rejects.toThrow(keptFileRefusal(a.latest.seq, a.snapshotSeq, `its ${KEPT_FILE} file is missing and no alarm_gap record names seq ${a.latest.seq + 1}–${a.snapshotSeq - 1}`));
+    // Altered: one byte of a record in the middle.
+    const b = await compactedBehind();
+    const bytes = readFileSync(keptPath(b.h));
+    const at = bytes.indexOf(Buffer.from('pln_a'));
+    bytes[at + 4] = 'b'.charCodeAt(0);
+    writeFileSync(keptPath(b.h), bytes);
+    await expect(reopen(b.h, b.cps)).rejects.toThrow(/compaction snapshot\), and its journal\.kept file doesn't verify up to the snapshot's link/);
+    // An alarm_gap naming another stretch.
+    const c = await compactedBehind();
+    const store = storeOf(c.h);
+    await store.open();
+    const wrong = { v: 0, ts: T0, phase: 'alarm_gap', decisionId: 'gap_x', policyHash: POLICY, unverifiable: { fromSeq: 1, throughSeq: 2 }, seq: 0, prev: `sha384:${'0'.repeat(96)}`, evidenceSeq: 0, evidencePrev: `sha384:${'0'.repeat(96)}`, hash: `sha384:${'0'.repeat(96)}` };
+    expect(await store.commit({ put: { [evidenceKey(wrong as never)]: wrong } })).toEqual({ ok: true });
+    await store.close();
+    rmSync(keptPath(c.h));
+    await expect(reopen(c.h, c.cps)).rejects.toThrow(/alarm_gap record names another stretch/);
+  });
+
+  it('T-C4 (d): checkBeforeJournal\'s other answers: a checkpoint right before the snapshot links; a snapshot that the kept file doesn\'t reproduce is refused', async () => {
+    const { h, latest, snapshotSeq } = await compactedBehind();
+    const records: Parameters<typeof checkBeforeJournal>[0]['snapshot']['records'][number][] = [];
+    await inspectJournal(join(h.dir, JOURNAL_FILE), createFileOps(), { onBatch: (b) => void records.push(...b.records) });
+    const r = records[0]!;
+    if (r.kind !== 'evidence') throw new Error('no restatement');
+    const compactionRecord = records.find((x) => x.kind === 'state' && x.key === COMPACTION_KEY);
+    const compaction = readCompactionRecord(compactionRecord?.kind === 'state' ? compactionRecord.value : undefined)!;
+    const snapshot = { restatement: r.record as never, records: records.filter((x) => (x.kind === 'evidence' ? x.record.seq : x.seq) <= compaction.throughSeq), compaction, alarmGaps: [] };
+    const args = { dir: h.dir, fileOps: createFileOps(), latest, snapshot };
+    expect(await checkBeforeJournal(args)).toBe('kept_file');
+    // Right before: links, or refuses.
+    const right = { ...latest, seq: snapshotSeq - 1, head: r.record.prev, evidenceSeq: r.record.evidenceSeq - 1, evidenceHead: r.record.evidencePrev };
+    expect(await checkBeforeJournal({ ...args, latest: right })).toBe('linked');
+    await expect(checkBeforeJournal({ ...args, latest: { ...right, head: `sha384:${'9'.repeat(96)}` } })).rejects.toThrow(/doesn't link to that checkpoint/);
+    await expect(checkBeforeJournal({ ...args, latest: { ...right, evidenceHead: `sha384:${'9'.repeat(96)}` } })).rejects.toThrow(/evidence chain doesn't link/);
+    await expect(checkBeforeJournal({ ...args, latest: { ...right, setting: { ...SETTING, contentKeyId: 'k9' } } })).rejects.toThrow(/restates another hash setting/);
+    await expect(checkBeforeJournal({ ...args, latest: { ...latest, seq: snapshotSeq + 5 } })).rejects.toThrow(/inside the snapshot/);
+    // A kept file that doesn't reproduce the snapshot (one restated value edited).
+    const edited = snapshot.records.map((x) => (x.kind === 'state' && x.key === 'k' ? { ...x, value: 99 } : x));
+    await expect(checkBeforeJournal({ ...args, snapshot: { ...snapshot, records: edited } })).rejects.toThrow(/doesn't reproduce the snapshot's records/);
+    await expect(checkBeforeJournal({ ...args, snapshot: { ...snapshot, compaction: undefined } })).rejects.toThrow(/compaction record is missing/);
+    await expect(checkBeforeJournal({ ...args, latest: { ...latest, head: `sha384:${'9'.repeat(96)}` } })).rejects.toThrow(/another record at seq/);
+    await expect(checkBeforeJournal({ ...args, latest: { ...latest, evidenceHead: `sha384:${'9'.repeat(96)}` } })).rejects.toThrow(/another evidence record/);
+    await expect(checkBeforeJournal({ ...args, latest: { ...latest, setting: { ...SETTING, principalKeyId: 'p9' } } })).rejects.toThrow(/hash setting at seq/);
+    await expect(checkBeforeJournal({ ...args, snapshot: { ...snapshot, restatement: { ...(r.record as object), evidencePrev: `sha384:${'9'.repeat(96)}` } as never } })).rejects.toThrow(/evidence chain doesn't reach/);
+  });
+});
+
+// ─── FL-2, RA-13 ─────────────────────────────────────────────────────────────
+
+describe('bounded state', () => {
+  it('FL-2: 1,000 users at their limits keep the snapshot under the stated bound (8 MiB), and expired plans leave it', async () => {
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    // Each user: an approved plan, a closed (expired) plan, an admission record, a rolling cap at its limit.
+    for (let u = 0; u < 1_000; u += 1) {
+      const id = String(u).padStart(4, '0');
+      expect(
+        await store.commit({
+          put: {
+            [`plan/${tag('k1', 'a' + id.slice(1))}-${id}`]: { v: 1, id: `pln_${id}`, status: 'approved', goal: 'g'.repeat(200) },
+            [`plan/${tag('k1', 'b' + id.slice(1))}-${id}`]: { v: 1, id: `pln_x${id}`, status: 'closed', goal: 'g'.repeat(200) },
+            [`admission/${tag('k1', 'c' + id.slice(1))}-${id}`]: { open: [{ until: T0 + 3_600_000 }], holds: [T0], rate: { tokens: 0, at: T0 }, aboveCap: [], unused: [] },
+            [`rolling/${tag('k1', 'd' + id.slice(1))}-${id}`]: { v: 1, buckets: [[T0, 5, 0]], windowSeconds: 86_400 },
+          },
+        }),
+      ).toEqual({ ok: true });
+    }
+    await sinkAcked(store);
+    dayLater(h);
+    await dutyOf(store, h).tick();
+    const bytes = statSync(join(h.dir, JOURNAL_FILE)).size;
+    expect(bytes).toBeLessThan(8 * 1024 * 1024);
+    let closed = 0;
+    for await (const [, v] of store.scan('plan/')) if ((v.value as { status: string }).status === 'closed') closed += 1;
+    expect(closed).toBe(0);
+    await store.close();
+  }, 60_000);
+
+  it('RA-13 (full): with 64 seals per key and two copies, seals are reserved before sealing; 100 restarts plus compaction add only the one counter per key, which never goes down', async () => {
+    const h = await home();
+    const locks = memoryLocks();
+    const a = storeOf(h, { locks });
+    await a.open();
+    const b = storeOf(h, { locks });
+    await b.open();
+    const request = key('r1');
+    const perHold = 8;
+    const counterA = new SealCounter(stateSealCounterStore(a), { limit: 64 });
+    const counterB = new SealCounter(stateSealCounterStore(b), { limit: 64 });
+    let reserved = 0;
+    for (let i = 0; ; i += 1) {
+      try {
+        await (i % 2 === 0 ? counterA : counterB).reserve(request, perHold);
+        reserved += perHold;
+      } catch (error) {
+        expect(error).toBeInstanceOf(SealLimitError);
+        break;
+      }
+    }
+    expect(reserved).toBe(Math.floor(64 / perHold) * perHold);
+    const counter = sealCounterKey(request);
+    await a.catchUp();
+    expect((await a.get<number>(counter))!.value).toBe(reserved);
+    await b.close();
+    // 100 restarts of the second copy, each trying to reserve once more: refused, nothing added.
+    for (let i = 0; i < 100; i += 1) {
+      const c = storeOf(h, { locks });
+      await c.open();
+      await expect(new SealCounter(stateSealCounterStore(c), { limit: 64 }).reserve(request, 1)).rejects.toBeInstanceOf(SealLimitError);
+      await c.close();
+    }
+    await a.catchUp();
+    await sinkAcked(a);
+    dayLater(h);
+    await dutyOf(a, h).tick();
+    expect(a.journalMetrics().compactions).toBe(1);
+    const counters: string[] = [];
+    for await (const [k, v] of a.scan('seal-counter:')) {
+      counters.push(k);
+      expect(v.value).toBe(reserved);
+    }
+    expect(counters).toEqual([counter]);
+    await a.close();
+  }, 120_000);
+});
+
+// ─── RA-9, RD-9: deleted data leaves the disk ────────────────────────────────
+
+/** The gate's keys for one deployment. */
+function keys(): GateKeys {
+  return { content: ring(key('c1')), principal: ring(key('p1')), request: ring(key('r1')) };
+}
+
+/** Mark the sink caught up and compact now; the kept file goes at once (no checkpoint store). */
+async function compactNow(store: FileStateStore, h: JournalHome): Promise<void> {
+  await sinkAcked(store);
+  // A day later only when no trigger is due yet (deleted sealed data makes one due an hour after the file started).
+  if (compactionDue(store.compactionStatus(), store.clock.now()) === null) dayLater(h);
+  await dutyOf(store, h).tick();
+  expect(existsSync(keptPath(h))).toBe(false);
+}
+
+describe('RA-9 and RD-9: what compaction removes from the disk', () => {
+  it('RA-9 (full): after held calls with low-entropy arguments are approved, denied and expired, and compaction with the kept file deleted, the journal directory and the sink hold nothing unkeyed beyond the profile; a brute force reproduces no statementDigest', async () => {
+    const h = await home();
+    const g = await startGate(h, { keys: keys() });
+    const handle = await g.planHandle();
+    const cases = [
+      { invoice_id: 'inv-7', amount: 12_345 },
+      { invoice_id: 'inv-8', amount: 15_000 },
+      { invoice_id: 'inv-9', amount: 18_200 },
+    ];
+    const ids: string[] = [];
+    const salts: string[] = [];
+    for (const args of cases) {
+      const id = await g.held('issue_refund', { ...args, plan_handle: handle });
+      ids.push(id);
+      const sealed = (await g.store.get<{ ct: string }>(requestKeyOf(holdKeyOf(g.keys.content, id))))!.value;
+      salts.push(JSON.stringify(sealed));
+    }
+    expect(await g.decide(BOB, ids[0]!)).toEqual({ ok: true, status: 'executing' });
+    await g.settled();
+    expect(await g.decide(BOB, ids[1]!, 'deny')).toEqual({ ok: true, status: 'denied' });
+    g.advance(3_600_000);
+    expect(await g.decide(BOB, ids[2]!)).toEqual({ ok: false, reason: 'expired' });
+    const statement = (await g.record(ids[0]!))!;
+    // The sink: every evidence record, as the drain would hand them over.
+    const sink = (await g.store.readAfter(0, { limit: 100_000 })).flatMap((r) => (r.kind === 'evidence' ? [JSON.stringify(r.record)] : [])).join('\n');
+    await compactNow(g.store, h);
+    await g.close();
+
+    const disk = journalBytes(h.dir);
+    for (const text of [disk, sink]) {
+      // No sealed request left once its hold was decided and compaction ran (the salts are inside it).
+      for (const s of salts) expect(text).not.toContain(s.slice(10, 80));
+      // A raw target only inside facts: the profile is `facts`.
+      const outside = text.replace(/"facts":\{[^}]*\}/g, '').match(/inv-[0-9]+/g) ?? [];
+      expect(outside).toEqual([]);
+      // No unkeyed digest of the arguments, the request or the requester, for any candidate.
+      const digests = new Set(text.match(/\b(?:sha256|sha384|sha512):[0-9a-f]+/g) ?? []);
+      for (let amount = 0; amount <= 20_000; amount += 1) {
+        for (const invoice_id of ['inv-7', 'inv-8', 'inv-9', 'inv-1']) {
+          const args = canonicalise({ amount, invoice_id });
+          for (const input of [args, canonicalise({ tool: 'issue_refund', args: { amount, invoice_id } })]) {
+            expect(digests.has(`sha384:${createHash('sha384').update(input).digest('hex')}`)).toBe(false);
+          }
+        }
+      }
+      for (const alg of ['sha256', 'sha384', 'sha512'] as const) {
+        expect(digests.has(`${alg}:${createHash(alg).update(canonicalise(requesterOf(ALICE))).digest('hex')}`)).toBe(false);
+      }
+    }
+    // A statement rebuilt from a guess, without the salts, reproduces no persisted statement digest.
+    for (let amount = 12_000; amount <= 13_000; amount += 1) {
+      const guess = holdStatement({
+        resource: 'urn:mcpack:approver',
+        holdId: ids[0]!,
+        hold: statement,
+        requestDigest: jsonDigest({ request: { tool: 'issue_refund', args: { amount, invoice_id: 'inv-7' } } }),
+        requesterDigest: jsonDigest({ requester: requesterOf(ALICE) }),
+        planScope: null,
+      });
+      expect(disk.includes(statementDigestOf(guess))).toBe(false);
+    }
+  }, 120_000);
+
+  it('RD-9: after the dead-letter retention, the sealed request and salts are gone from the journal bytes and the sink; the tombstone stays settleable', async () => {
+    const h = await home();
+    const g = await startGate(h, { keys: keys() });
+    const holdId = await g.deadLetter();
+    const sealed = JSON.stringify((await g.store.get(requestKeyOf(holdKeyOf(g.keys.content, holdId))))!.value);
+    expect(journalBytes(h.dir)).toContain(sealed.slice(10, 80));
+    // Past the 7-day retention, inside the tombstone's next 24 hours.
+    g.advance(7 * 24 * 3_600_000 + 3_600_000);
+    await g.sweep();
+    expect(await g.store.get(requestKeyOf(holdKeyOf(g.keys.content, holdId)))).toBeUndefined();
+    expect((await g.record(holdId))!.status).toBe('uncertain');
+    const sink = (await g.store.readAfter(0, { limit: 100_000 })).flatMap((r) => (r.kind === 'evidence' ? [JSON.stringify(r.record)] : [])).join('\n');
+    expect(sink).not.toContain(sealed.slice(10, 80));
+    await compactNow(g.store, h);
+    expect(journalBytes(h.dir)).not.toContain(sealed.slice(10, 80));
+    // Settling still works from the tombstone.
+    expect(await g.act(OPS, holdId, { action: 'settle_done', resultRef: 'ref-1' } as never)).toMatchObject({ ok: true });
+    await g.close();
+  }, 60_000);
+});
+
+// ─── Edges ───────────────────────────────────────────────────────────────────
+
+describe('compaction: edges', () => {
+  it('the snapshot drops old-setting final holds with their request, result, action, grants and dedupe entry, and spent old-key windows; keeps what it can\'t read; remaps positions past acknowledged events', () => {
+    const old = tag('k0');
+    const state = new Map<string, unknown>([
+      ['hold/x', { status: 'closed', contentHash: old, dedupeKey: 'hold-dedupe/k' }],
+      ['hold-request/x', 'r'],
+      ['hold-result/x', 'r'],
+      ['hold-action/x', 'a'],
+      ['hold-grant/x/0', 'g'],
+      ['hold-grant/z/0', 'g'],
+      ['hold-dedupe/k', { holdKey: 'hold/x' }],
+      ['hold/y', 'not a hold'],
+      ['hold/z', { status: 'completed', contentHash: tag('k1') }],
+      [`rolling/${old}`, { v: 1, buckets: [[T0 - 10 * 86_400_000, 1, 0]], windowSeconds: 60 }],
+      [`usage/${old}`, { v: 1, buckets: [], windowSeconds: 0 }],
+      [`admission/${old}`, { open: [] }],
+      ['outbox-cursor/w', { v: 1, seq: 12 }],
+      ['outbox-cursor/v', { v: 1, seq: 5 }],
+    ]);
+    const events = [11, 12, 13].map((seq) => ({ seq, event: { v: 0, eventId: `e${seq}` } }));
+    const head = { seq: 20, hash: `sha384:${'a'.repeat(96)}` as const, evidenceSeq: 3, evidenceHash: `sha384:${'c'.repeat(96)}` as const };
+    const snap = buildSnapshot(
+      { state, events, writers: { v: 0, maxWriter: 1, generation: null, fingerprint: null } },
+      { head, setting: { ...SETTING, contentKeyId: 'k1' }, at: T0, policyHash: POLICY, decisionId: 'cp_e', eventsFloor: 10, kept: null },
+    );
+    const keys = snap.records.flatMap((r) => (r.kind === 'state' ? [r.key] : []));
+    for (const gone of ['hold/x', 'hold-request/x', 'hold-result/x', 'hold-action/x', 'hold-grant/x/0', 'hold-dedupe/k', `rolling/${old}`]) expect(keys).not.toContain(gone);
+    for (const kept of ['hold/y', 'hold/z', 'hold-grant/z/0', `usage/${old}`, `admission/${old}`]) expect(keys).toContain(kept);
+    const firstEvent = head.seq + 1 + keys.length + 1;
+    const cursor = (name: string) => (snap.records.find((r) => r.kind === 'state' && r.key === `outbox-cursor/${name}`) as { value: { seq: number } }).value.seq;
+    expect(cursor('w')).toBe(firstEvent + 1);
+    expect(cursor('v')).toBe(head.seq + 1);
+    expect(snap.dropped).toEqual({ keys: 7, events: 0 });
+    expect(sealSnapshot([], head, SETTING, T0, 1).batches).toEqual([]);
+    expect(readCompactionRecord({ v: 0, at: 1, restatementSeq: 2, throughSeq: 'x', eventsFloor: 0, kept: null })).toBeUndefined();
+    expect(carriedIds(undefined)).toEqual(new Set());
+  });
+
+  it('the duty: a tick that throws is swallowed; its timer ticks; the default log; a newer anchor is remembered while the kept file waits', async () => {
+    let throws = 0;
+    const failing = { catchUp: async () => { throws += 1; throw new Error('no'); } } as unknown as CompactingStore;
+    const d1 = createCompactionDuty({ store: failing, deployment: DEPLOYMENT, subscribers: () => [], gateNow: () => T0, policyHash: POLICY, tickMs: 1_000 });
+    vi.useFakeTimers();
+    try {
+      d1.start(handle());
+      await vi.advanceTimersByTimeAsync(2_500);
+      await d1.stop('stopped');
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(throws).toBe(2);
+
+    // The default log is console.error.
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    await fill(store);
+    const cps = checkpointStore();
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const d2 = createCompactionDuty({ store, checkpoints: cps, deployment: DEPLOYMENT, subscribers: () => ['w'], gateNow: () => store.clock.now(), policyHash: POLICY, timers: false });
+    d2.start(handle());
+    await d2.tick();
+    expect(store.journalMetrics().compactions).toBe(0);
+    dayLater(h);
+    await d2.tick();
+    const restatement = readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.kept!.restatementSeq;
+    // A checkpoint the store acknowledged meanwhile, still before the restatement: remembered for an alarm_gap.
+    cps.held.push({ v: 0, deployment: DEPLOYMENT, seq: 1, head: `sha384:${'1'.repeat(96)}`, evidenceSeq: 1, evidenceHead: `sha384:${'1'.repeat(96)}`, policyHash: POLICY, setting: SETTING, ts: T0, prev: null } as unknown as Checkpoint);
+    await d2.tick();
+    expect(readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.kept).toMatchObject({ anchoredSeq: 1, restatementSeq: restatement });
+    h.clock.t += RAW_DATA_DEADLINE_MS + 1;
+    await d2.tick();
+    expect(quiet).toHaveBeenCalledWith(expect.stringContaining("compaction's kept file"));
+    quiet.mockRestore();
+    await store.close();
+  });
+
+  it('the store: a lost duty or nothing new compacts nothing; a failed snapshot write leaves the journal as it was; the switch API refuses misuse', async () => {
+    const h = await home();
+    const fault = faultFs();
+    const store = storeOf(h, { fileOps: createFileOps(fault.raw) });
+    await store.open();
+    await fill(store);
+    expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: { 'k': 999 } })).toEqual({ done: false, reason: 'lost_duty' });
+    expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: { 'nope': 1 } })).toEqual({ done: false, reason: 'lost_duty' });
+    await sinkAcked(store);
+    expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+    expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toEqual({ done: false, reason: 'nothing' });
+    await expect(store.announceSwitch({ carried: null })).rejects.toThrow('no startup switch is pending');
+    await store.writeWriterRecord();
+    expect(store.retiredKeys()).toEqual({ content: new Set(), principal: new Set() });
+    expect(await store.deleteKeptFile()).toBe(false);
+    expect(await store.freeBytes()).toBeGreaterThan(0);
+    expect(await store.commit({ put: { k: 3 } })).toEqual({ ok: true });
+    fault.fail('write', 'ENOSPC');
+    await expect(store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).rejects.toThrow();
+    await store.close();
+  });
+
+  it('readAfter below the current file: a kept file that doesn\'t end right before it, or can\'t be opened, is skipped; a limit stops inside the kept file', async () => {
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    await fill(store);
+    dayLater(h);
+    await dutyOf(store, h).tick();
+    expect(existsSync(keptPath(h))).toBe(true);
+    expect(await store.readAfter(0, { limit: 1 })).toHaveLength(1);
+    expect((await store.readAfter(0, { limit: 1 }))[0]).toMatchObject({ kind: 'evidence', record: { seq: 1 } });
+    // Unreadable: skipped.
+    chmodSync(keptPath(h), 0o000);
+    expect((await store.readAfter(0, { limit: 1 }))[0]).toMatchObject({ kind: 'evidence', record: { reason: 'restatement' } });
+    chmodSync(keptPath(h), 0o600);
+    // Not ending right before the snapshot: skipped.
+    writeFileSync(keptPath(h), 'not a journal');
+    expect((await store.readAfter(0, { limit: 1 }))[0]).toMatchObject({ kind: 'evidence', record: { reason: 'restatement' } });
+    await store.close();
+  });
+
+  it('a copy refuses a replacement that doesn\'t continue what it read (a rolled-back snapshot): the failed state', async () => {
+    const h = await home();
+    const a = storeOf(h);
+    await a.open();
+    await fill(a);
+    await sinkAcked(a);
+    dayLater(h);
+    await dutyOf(a, h).tick();
+    const snapshot = readFileSync(join(h.dir, JOURNAL_FILE));
+    const b = storeOf(h);
+    await b.open();
+    for (let i = 0; i < 3; i += 1) expect(await b.commit({ put: { [`x${i}`]: i } })).toEqual({ ok: true });
+    // The snapshot alone, as a new file over the journal: it starts before what b read.
+    writeFileSync(join(h.root, 'rolled'), snapshot);
+    renameSync(join(h.root, 'rolled'), join(h.dir, JOURNAL_FILE));
+    await b.catchUp();
+    expect(b.journalMetrics().state).toBe('failed');
+    expect(h.logs.some((l) => l.includes("doesn't continue the seq"))).toBe(true);
+    await a.close();
+    await b.close();
+  });
+
+  it('T-C4 (d): a kept file that is itself a snapshot verifies at startup (the second compaction\'s)', async () => {
+    const h = await home();
+    const cps = checkpointStore();
+    const anchor = await readStartupAnchor({ store: cps, deployment: DEPLOYMENT, declared: true });
+    const store = storeOf(h, { startupCheck: anchor });
+    await store.open();
+    await anchor.extend({ commit: (put) => store.commit({ put }), journalPath: join(h.dir, JOURNAL_FILE), fileOps: createFileOps(), gateNow: () => T0 });
+    await fill(store);
+    expect(await store.commit({ put: { gone: 1 } })).toEqual({ ok: true });
+    expect(await store.commit({ put: { gone: null } })).toEqual({ ok: true });
+    await sinkAcked(store);
+    dayLater(h);
+    const duty = dutyOf(store, h, cps);
+    await duty.tick();
+    // The store acknowledges the first restatement; the kept file goes; then a second compaction.
+    await sinkAcked(store);
+    const first = readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.restatementSeq;
+    const r = (await store.readAfter(first - 1, { limit: 1 }))[0]!;
+    if (r.kind !== 'evidence') throw new Error('no restatement');
+    cps.held.push({ v: 0, deployment: DEPLOYMENT, seq: r.record.seq, head: r.record.hash, evidenceSeq: r.record.evidenceSeq, evidenceHead: r.record.hash, policyHash: POLICY, setting: SETTING, ts: T0, prev: null } as unknown as Checkpoint);
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    expect(await store.commit({ put: { k: 5 } })).toEqual({ ok: true });
+    await sinkAcked(store);
+    dayLater(h);
+    await duty.tick();
+    expect(store.journalMetrics().compactions).toBe(2);
+    await store.close();
+    const again = storeOf(h, { startupCheck: await readStartupAnchor({ store: cps, deployment: DEPLOYMENT, declared: true }) });
+    await again.open();
+    expect((await again.get('k'))?.value).toBe(5);
+    await again.close();
+  });
+
+  it('the writer\'s exclusive section: waits for a flush in flight; a lock that breaks, isn\'t had, or a catch-up that fails ends it; a repaired tail\'s gap is written first', async () => {
+    const h = await home();
+    const fileOps = createFileOps();
+    const path = join(h.dir, 'w-journal');
+    const fd = await createFileDurably(fileOps, path);
+    const clock = createGateClock({ wall: () => T0 });
+    const lock = (acquire: () => Promise<boolean>) => ({ acquire, release: () => undefined, contended: false, handoffWindowMs: 0 }) as unknown as WriteLock;
+    const broken = new JournalWriter({ fileOps, fd, offset: 0, chain: JournalChain.empty(), lock: lock(async () => { throw new Error('lock broke'); }), writer: 1, clock });
+    expect(await broken.exclusive(async () => 1)).toBeUndefined();
+    expect(broken.failure).not.toBeNull();
+    expect(await broken.exclusive(async () => 2)).toBeUndefined();
+    const notHad = new JournalWriter({ fileOps, fd, offset: 0, chain: JournalChain.empty(), lock: lock(async () => false), writer: 1, clock });
+    expect(await notHad.exclusive(async () => 1)).toBeUndefined();
+    const failing = new JournalWriter({ fileOps, fd, offset: 0, chain: JournalChain.empty(), lock: lock(async () => true), writer: 1, clock, beforeWrite: async () => { throw new Error('damaged'); } });
+    expect(await failing.exclusive(async () => 1)).toBeUndefined();
+    expect(failing.failure).not.toBeNull();
+    // A gap first (here: the deployment's first record), then the body; a queued batch waits and is flushed after.
+    let prepended = 0;
+    const ok = new JournalWriter({
+      fileOps, fd, offset: 0, chain: JournalChain.empty(), lock: lock(async () => true), writer: 1, clock, idleFlushMs: 1,
+      beforeWrite: async () => (prepended++ === 0 ? [prepareRecord(firstCheckpoint(SETTING, T0), 'sha384')] : []),
+      onPrepended: () => undefined,
+    });
+    const order: string[] = [];
+    ok.enqueue({ records: [prepareRecord(stateRecord('a', 1), 'sha384')], keys: new Set(['a']), durable: true, decides: false, notAfter: undefined, bytes: 600, done: () => order.push('queued'), fail: () => order.push('failed') });
+    expect(await ok.exclusive(async () => { order.push('body'); return 7; })).toBe(7);
+    await ok.drain({ timeoutMs: 1_000 });
+    expect(order).toEqual(['queued', 'body']);
+    await fileOps.close(fd);
+  });
+});
