@@ -538,6 +538,8 @@ interface CopyStatus {
   listener: 'starting' | 'active' | 'standby';
   listenerEpoch: number;
   duties: string[];
+  /** Per duty, the takeovers this copy made (a duty taken from a holder whose heartbeat looked stale). */
+  takeovers: Record<string, number>;
   client: string | null;
   calls: number;
 }
@@ -845,6 +847,7 @@ async function serve(root: string): Promise<number> {
     listener: 'starting',
     listenerEpoch: 0,
     duties: [],
+    takeovers: {},
     client: null,
     calls: 0,
   };
@@ -903,7 +906,10 @@ async function serve(root: string): Promise<number> {
     const duties = metrics.duties === null ? [] : DUTY_NAMES.filter((name) => metrics.duties![name].held);
     const state: CopyStatus['listener'] = listener === undefined ? 'starting' : listener.active ? 'active' : 'standby';
     const epoch = metrics.duties?.listener.epoch ?? 0;
-    let changed = false;
+    const takeovers = Object.fromEntries(DUTY_NAMES.map((name) => [name, metrics.duties?.[name].takeovers ?? 0]).filter(([, n]) => n !== 0));
+    let changed = JSON.stringify(takeovers) !== JSON.stringify(status.takeovers);
+    if (changed) log.line('duty', `takeovers by this copy: ${Object.entries(takeovers).map(([name, n]) => `${name} ${n}`).join(', ')}`);
+    status.takeovers = takeovers;
     if (state !== status.listener) {
       changed = true;
       const who = `writer ${status.writer ?? '?'}, pid ${process.pid}`;
@@ -1022,9 +1028,10 @@ async function statusCommand(paths: DeploymentPaths): Promise<number> {
   for (const { status, alive: live } of copies) {
     const state = !live ? 'GONE (killed or crashed; its status file is left)' : status.listener === 'active' ? 'listener ACTIVE' : `listener ${status.listener}`;
     const duties = status.duties.filter((d) => d !== 'listener');
+    const takeovers = Object.entries(status.takeovers ?? {}).map(([name, n]) => `${name} ${n}`).join(',');
     out(
       `  writer ${String(status.writer ?? '?').padEnd(3)} pid ${String(status.pid).padEnd(8)} ${state.padEnd(16)} calls ${String(status.calls).padEnd(4)} ` +
-        `duties ${duties.length === 0 ? '-' : duties.join(',')}  client ${status.client ?? '(none yet)'}`,
+        `duties ${duties.length === 0 ? '-' : duties.join(',')}${takeovers === '' ? '' : `  takeovers ${takeovers}`}  client ${status.client ?? '(none yet)'}`,
     );
   }
   const answers = await socketAnswers(paths.socket);
