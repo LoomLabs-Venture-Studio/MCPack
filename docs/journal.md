@@ -209,13 +209,13 @@ Stop every copy and start again: recovery checks the journal before anything is 
 
 ### What a second busy copy costs
 
-Copies take turns at the write lock, so a copy can wait for another copy's flush. Measured with the board's method on 2026-12-10, for a call of a tool without a plan, as the latency added at p99 (the median estimate over 15 repetitions):
+Copies take turns at the write lock, so a copy can wait for another copy's flush. Measured with the board's method on 2026-12-10, for a call of a tool without a plan, as the latency added at p99 (the Hodges–Lehmann estimate over 15 paired repetitions; 5 for the last row):
 
 | | The board's machine (WSL 2 disk, `fsync` p99 7.2 ms) | CI runner (`fsync` p99 0.36 ms) |
 |---|---|---|
-| Two busy copies against one, 1 caller each | +7.4 ms | +1.5 ms |
-| Two busy copies against one, 16 callers each | +0.8 ms | +2.3 ms |
-| Two busy copies, 16 callers each, against the one-copy budget (2 ms + 2 × `fsync` p99) | 13.5 ms, within 16.5 ms | 13.3 ms, within the CI ceiling |
+| Two busy copies with 1 caller each, against one copy with 1 caller | +7.4 ms | +1.5 ms |
+| Two busy copies with 16 callers each, against one copy with 32 | +0.8 ms | +2.3 ms |
+| Two busy copies with 16 callers each, against the one-copy budget at 32 callers (2 ms + 2 × `fsync` p99) | 13.5 ms, within 16.5 ms | 13.3 ms, within the CI ceiling |
 | An occasional caller (one call every 100 ms) in a second copy, beside a copy with 32 busy callers, against the same caller in the busy copy | +5.3 ms; never starved, none refused | +23.3 ms; never starved, none refused |
 
 So expect a second busy copy to add up to about one flush (`fsync` p99 plus the holder's own work) to a call's tail. With one caller per copy, two copies sat 0.8 ms over the one-copy budget on the board's machine. On a slow or virtual disk, a single stalled flush delays every copy waiting for the lock; `durableWaitTimeoutMs` bounds how long a call waits.
