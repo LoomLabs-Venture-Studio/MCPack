@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 15
-status: complete, CTO-reviewed 2026-12-09 (decisions recorded and applied; see "CTO decisions"); every gate passes in one chain on a3f04e9, the later changes checked as "Gates" says; follow-up 2026-12-10 on `fix/19-compaction-outside-lock` (option B and operation records, every gate passing on 84baeda; merged at c69053a); item 5, the size trigger as the board decided, on `prep/19-compaction-trigger` (every gate passing on 43f9532; see the last section), not pushed or merged until an independent review
+status: complete, CTO-reviewed 2026-12-09 (decisions recorded and applied; see "CTO decisions"); every gate passes in one chain on a3f04e9, the later changes checked as "Gates" says; follow-up 2026-12-10 on `fix/19-compaction-outside-lock` (option B and operation records, every gate passing on 84baeda; merged at c69053a); item 5, the size trigger as the board decided, on `prep/19-compaction-trigger`, reviewed independently ("adopt with changes") and changed as asked (every gate passing on 4f143f0, one 19-16 test flake rerun; see the last sections), not pushed, awaiting the board's final OK
 requirements: [R-14, R-19, R-30, FU-08]
 ---
 # 19-15 Summary: compaction, size caps, and the hash-method and key switches
@@ -450,7 +450,7 @@ Branch `prep/19-compaction-trigger`, from c69053a; not pushed, not merged. An in
 - **`src/journal/compaction.ts`:**
   - `COMPACT_AT_BYTES` is 100 MiB and `COMPACT_SNAPSHOT_FACTOR` 2;
   - `compactionDue(status, now, size = SIZE_TRIGGER)` applies the rule;
-  - the alternative preset keeps the values presented to the board (64 MiB, `SIZE_COMPACTION_FLOOR_MS` 10 minutes, `COMPACT_FLOOR_LIFTED_AT_BYTES` 1 GiB);
+  - the alternative preset kept the values presented to the board (64 MiB, a 10-minute floor, a 1 GiB cap), until the review had it removed (`71db5e3`);
   - the duty takes a test-only `sizeTrigger`.
 - **`src/journal/file-store.ts`:** `compactionStatus().snapshotBytes`, the length of the snapshot the current file starts with (0 for a file never compacted). It is read from the file's batch index (binary search on the first batch after `snapshotThrough`), so the compacting copy, a reloading copy and a restart agree.
 - **`docs/journal.md`, the [DOCUMENTED] trigger text:** the rule; the file stays under 100 MiB or twice the live state, plus a check's writes; about 400 MiB of disk for the usual live state; about 2 s of restart read per 100 MiB of gated calls.
@@ -532,15 +532,75 @@ The scratch scripts (`scratch/`, the reopen measurement) are untracked and never
 ### Board-visible additions for 19-18 (item 5)
 
 - **[DOCUMENTED] trigger text** (`docs/journal.md`): "the journal file has reached 100 MiB and twice the size of the snapshot it starts with", with the disk to allow and the restart read.
-- **No new** configuration key, message, file or metric. No change to the signed format, the `mcpack` command surface or exit codes. `compactionStatus().snapshotBytes` is internal.
+- **One new message [DOCUMENTED]:** the low-disk compaction warning, with its exact text under "Independent review" below.
+- **No new** configuration key, file or metric. No change to the signed format, the `mcpack` command surface or exit codes. `compactionStatus().snapshotBytes` is internal.
 - **The journal soak's bound** is 132 MiB, derived from the rule. Its log line states the derivation.
 
 ### Carry items (item 5)
 
 - **The board:** confirm "100mb" as 100 MiB (the CTO is asking).
-- **19-16 / Phase 20:** one compaction's hold grows with the live state, whatever the trigger. Past about 380 MiB it exceeds `durableWaitTimeoutMs`'s 2 s default, and calls waiting through it are refused (board note, "A limit no trigger changes").
+- **Phase 20: incremental compaction.** One compaction's hold grows with the live state, whatever the trigger: about 5.9 ms plus 10.7 ms per MiB of ~690-byte window records on the review's fast CPU. It passes `durableWaitTimeoutMs`'s 2 s default near 186 MiB of live state there, and earlier on slower CPUs, and calls waiting through it are refused. Writing the snapshot in parts would bound it. (Earlier: 380 MiB, measured on larger records.)
+- **19-16's owner:** T-M9's `toBeCloseTo` tolerance in `test/latency-durable.test.ts` flakes on rounding (see "Gates (after the review)").
 - **For the board's reading:** at 1,000 calls/s, a live state from about 21 MiB up keeps compaction's time under the lock over 1% (worst 3.4%, at about 50 MiB). The alternative with a floor brings that case to about 0.1–0.2%, at the cost of larger files.
 
 ### ADR change-log items (item 5)
 
 - **98. ADR-001 §4.6 / D-19-27, as decided:** the size trigger is "100 MiB and twice the snapshot the file starts with", no floor and no cap, replacing "passes 64 MiB". The snapshot's size is read from the file's batch index.
+
+### Independent review (2026-12-10) and its changes
+
+**Verdict:** "adopt with changes", from a review by Gemini 4 Neon in an isolated clone (`review/REPORT-STAGE2.md`, the `prep-trigger` section). All 40 of the branch's tests passed there, and so did the review's 5 gap tests (`review/test-stage2-trigger.ts`). It found the rule and `snapshotBytes()` correct and safe across copies and restarts. The CTO asked for four changes, made as new commits:
+
+| Commit | What |
+|---|---|
+| `71db5e3` fix | **The floor-and-cap rule removed:** `SIZE_TRIGGER_FLOOR_AND_CAP`, `SIZE_COMPACTION_FLOOR_MS`, `COMPACT_FLOOR_LIFTED_AT_BYTES`, the floor and cap fields of `SizeTrigger`, their branch in `compactionDue`, and its tests. The `SIZE_TRIGGER_TWICE_SNAPSHOT` alias went too: with one rule, `SIZE_TRIGGER` is it. All were internal to the journal module. The alternatives stay documented in `COMPACTION-TRIGGER.md` only. |
+| `147ab9d` test | **The review's T1 to T4, ported and credited** in `test/compaction.test.ts`: a snapshot of several batches (over 5 MiB); a torn tail right after a compaction; the kept file settled, then a live state that shrinks by 90%; the duty moving to a copy that hasn't caught up. Each checks `snapshotBytes` exactly. T5 (a clock step back) wasn't asked for. |
+| `111617e` fix | **A warning when low disk space skips a due compaction.** The review found the skip silent while the journal kept growing. It is logged once when the skip starts, then at most once an hour of gate time while it lasts (`LOW_DISK_WARNING_MS`); a compaction that finds room ends it. `docs/journal.md`'s message table has it. |
+| `4f143f0` docs | **A compaction's lock hold grows with the live state:** `docs/journal.md` and `COMPACTION-TRIGGER.md` now give the review's measurement, replacing the 380 MiB estimate. The note adds a caveat on its lock-time tables, the review's restart reads, and the carry item. |
+| (this) docs | this section |
+
+**The new message [DOCUMENTED], for the 19-18 board list** (`compactionLowDiskLine`; sizes in MiB, whole numbers without a decimal):
+
+```
+MCPack: warning: compaction is due but skipped: the journal's filesystem has <free> free, and compaction needs the journal's size (<size>) plus 128 MiB. The journal keeps growing until there is room; with under 64 MiB free, gated calls are refused. Free some space or move the journal to a larger disk. This warning repeats at most once an hour while it lasts.
+```
+
+For example, with 5 MiB free and a 200 MiB journal: `… has 5 MiB free, and compaction needs the journal's size (200 MiB) plus 128 MiB. …` The 128 MiB is `COMPACTION_FREE_MARGIN_BYTES` and the 64 MiB is D9's `RESERVE_FREE_BYTES`, read from the constants.
+
+**The lock hold, as now documented:**
+- **Small window records (~690 bytes):** about 5.9 ms plus 10.7 ms per MiB on the review's fast CPU (5.6 GHz). That reaches `durableWaitTimeoutMs`'s 2 s default near **186 MiB** of live state, about 280,000 records, and earlier on slower CPUs (near 95 to 100 MiB on one half as fast).
+- **Larger records (~1 to 1.5 KB):** the 19-15 machine's 5.2 ms per MiB was measured on these. It gave the earlier 380 MiB, which is optimistic for small-record states, and the note's lock-time tables are about twice as high for window-heavy live states.
+- **The trigger isn't the cause:** the old 64 MiB rule had the same hold, and met it every 5 s once it looped.
+- **Restart reads:** the review measured 2.0 s at 88.5 MiB and 3.4 s at 138 MiB on records of that size. The docs now say about 2 to 2.5 s per 100 MiB.
+
+**Tests:** `test/compaction.test.ts` has 45, from 40:
+- minus the alternative's branch test;
+- plus T1 to T4;
+- plus the warning's rate limit on a fake clock: once at the start; not again within the hour; once more after it; none while a compaction runs; at once on a new shortage;
+- plus the warning's exact text.
+
+Both remaining rule tests still fail with the old one-line rule restored.
+
+### Gates (after the review)
+
+**On the tree at `4f143f0`, Node v22.23.3, one chain with every step joined by `&&`, each step's output kept:**
+- typecheck, typecheck:test, build;
+- `cmp README.md docs/docs.md`: equal;
+- `check:invisible`: 562 files clean.
+
+**`test:coverage` failed once, then passed on its rerun.**
+- **The failure:** 1 test of 4,082, T-M9 in `test/latency-durable.test.ts` (19-16's): `expected 8.335 to be close to 8.3345, received difference is 0.0005000000000006111, but expected 0.0005`.
+- **Why:** the harness reports the line as `r3(fsyncP99Ms / 2)` (`latency-v2.ts`), and the test checks it against `sessionP99Ms / 2` with `toBeCloseTo(…, 3)`, whose tolerance is strictly under 0.0005. When the half-value ends in 5 at the fourth decimal, rounding can land exactly on the tolerance. That depends on the measured fsync time, so it fails rarely; it passed in this branch's four earlier chains.
+- **Not changed here:** this branch touches neither file, and latency harness files are on the stop list. It is for 19-16's owner. For example, a tolerance of 0.001, or comparing with `r3(sessionP99Ms / 2)`.
+- **The rerun**, chained `test:coverage && test:multi && quick soak` on the same tree, as for a timing-only failure:
+  - **`test:coverage`:** 95 files, 4,082 tests, **99.49% statements (14,643 / 14,717)**;
+  - **`test:multi`, all of it, nothing excluded:** 13 files, 45 passed, 1 skipped (the ext4 volume, absent locally). FL-3 passed in both forms (loaded p99 22.11 ms with one copy, 25.40 ms with two);
+  - **the quick soak:** the bound stated before the run was 132.0 MiB. 100,000 calls, 1 compaction; largest journal 101.5 MiB, largest snapshot 0.9 MiB (bound 2.0 MiB), resident memory growth 79.8 MiB (bound 256 MiB); **PASS**.
+
+**Before the chain:** `compaction.test.ts`, 20 runs: **20 of 20 passed**, 45 each time.
+
+**Privacy:**
+- the private-terms grep over tracked files and over every commit message on the branch: no hits;
+- the absolute-path grep over the branch's diff and its messages: no hits;
+- a code-point scan: clean;
+- every commit's author: `zyatm`.
