@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 16
-status: Task 1 complete, with the CTO's decisions, including Option B after the first CI run; Task 2 at its checkpoint (CI rows after the CTO's next push; the board-machine quick check when the CTO says the machine is idle)
+status: complete. Task 1 with the CTO's decisions, including Option B after the first CI run; Task 2 done 2026-12-10, the board's judged durable run passing on 66638ac and CI run 48572487318 green; the STOP (durable misses at N=32, idle-copy starvation) closed
 requirements:
   - REQ-v2-latency-durable-ci
 ---
@@ -12,7 +12,8 @@ requirements:
 
 - **The durable path is measured by the board's method and blocks in CI.** `latency-v2.ts --durable` runs B1′, G0′d and Gp′d through the file store at N=1 and N=32: process per run, alternating order, 15 paired repetitions, full-length runs, against each Phase 18 limit plus 2 × the session's fsync_p99 (Q4 (a), D-19-08). The CI `latency` job runs it with `--limits ci` after the unchanged gated step.
 - **The two-copy and one-busy-one-idle cells are reported, never judged** (D-19-45). They carry T-M9's CI confirmation, the holder's hold for 19-08's worker-side `fsync` idea, and, in a separate instrumented run, 19-08's miss catch-up.
-- **Task 2 is at its checkpoint.** No CI run exists yet, because 19-16 pushes nothing. The board-machine "quick check" (a full board-profile pass, about 2 hours here) needs an idle machine. Nothing was judged locally: every local run was `--quick`, beside other engineers' work.
+- **The board's judged durable run passes** (2026-12-10, on 66638ac, Node 22.23.3, the board's machine): all four blocking cells PASS, no cell invalid, no call refused. G0′d − B1′: N=1 HL 8.872 ms (95% CI upper 8.939, limit 15.489), N=32 12.579 ms (upper 13.037, limit 16.489). Gp′d − B1′: N=1 9.071 ms (upper 9.468, limit 15.989), N=32 20.723 ms (upper 21.351, limit 34.489). F = 7.2443 ms. **CI run 48572487318** on the same commit: all 12 jobs green, every durable cell PASS against the CI limits (F = 0.3552 ms). Details and every row: `19-LD-latency.md`; the board's report: `19-16-reports/board-machine.json`.
+- **The run of the night before, on c69053a, failed** both N=32 cells and starved the idle copy. That was the STOP, closed below. Nothing was judged locally: every local run was `--quick`, beside other engineers' work.
 - **No limit, statistic or judged method changed.** `stats.ts`, `BOARD_LIMITS`, `CI_LIMITS`, the default, wrap and gated modes and their children behave as before. No `src/` change, no dependency, no environment variable.
 
 ## What was built
@@ -46,6 +47,21 @@ requirements:
   - a Gp′d miss alone exits 1 through the same verdict code.
 - **T-M9:** the two-copy cell reports lock-wait p99 and handoff against ½F with I-worker.
 
+## The STOP, closed (2026-12-10)
+
+**The STOP:** on the board's machine the durable cells missed at N=32, and the one-busy-one-idle cell starved its idle copy.
+- An earlier board durable check missed Gp′d at N=32 (19-15's follow-up found the cause).
+- The board's run on c69053a (2026-12-10, 04:47 to 06:46 UTC) failed G0′d N=32 (HL 18.311 ms, CI upper 26.663, limit 16.998) and Gp′d N=32 (HL 84.349 ms, CI upper 124.11, limit 34.998), and starved the idle copy (added p99 HL 1,935.7 ms; 381 idle calls refused for durable-wait timeouts).
+
+**What fixed each part:**
+1. **Compaction's hold and the operation records (19-15; merged at c69053a).** The earlier Gp′d N=32 miss came from compaction building and sealing its snapshot under the write lock, restating every ordinary call's operation record of the last 24 hours. The snapshot is now drafted before the lock; settled operation records are deleted when they settle, and expired ones dropped at compaction. The hold went from 616–655 ms to about 22 ms (`19-15-SUMMARY.md`). That took compaction's long hold out of Gp′d's runs and out of what an idle copy waits behind.
+2. **The benchmark's client (board decision 2026-12-10, after an independent review; merged at 66638ac).** The misses and the starvation that remained on c69053a came from the benchmark itself. SDK 2.4.0's client composed `AbortSignal.any` with the connection's long-lived signal for every request, and Node's cleanup of those signals froze the measured process for up to about a second at a time. That inflated G0′d and Gp′d's slow N=32 runs. In the copies cells it froze the lock holder while the idle copy waited. The harness client now composes no signal per request, through public SDK seams only, and sends the same requests (`HARNESS-CLIENT-NOSIGNAL.md`).
+   - **The local A/B:** G0′d − B1′ at N=32 went from 20.2 to 13.0 ms, and Gp′d − B1′ from 56.9 to 23.6 ms. B1′ moved 0.2 ms; gated G0′ and Gp′ stayed put.
+   - **The independent review:** the idle copy's 100 ms caller p99 went from 853.3 to 29.26 ms, and the busy holder's longest hold from 950.9 to 22.5 ms.
+3. **The 100 MiB compaction trigger (board decision 2026-12-10; 19-15, merged at 58ab1f4).** Compaction by size now waits for 100 MiB and twice the last snapshot. Under sustained load with a large live state, compaction no longer re-runs at every duty tick, holding the lock each time (19-15's item 5); the review's Stage 2 confirmed that it ends that loop.
+
+**The result on 66638ac:** the judged run passes all four cells; the idle copy is not starved (added p99 HL 5.302 ms, 0 calls refused); CI is green. No board run separated how much of c69053a's starvation each of the three removed. The judged run carries all three.
+
 ## CI numbers per cell
 
 **The first CI run, 48464653298 (the phase branch at 9a0e606), gave no verdicts.** It went red in two jobs.
@@ -69,7 +85,7 @@ requirements:
   - `catch-up.test.ts`, "I-worker: a write lock file in WAL mode is refused", got "its worker failed" instead of the WAL reason. **It's an ordering race, not a gap.** The worker posts its error text as a message, then sets the shared state to ERROR; the main thread wakes on the state, and if the message hasn't arrived it throws the generic text. The lock is refused either way; only the reason is lost. The fix in `src/journal/wait.ts` (19-08's) is assigned to its owner by the CTO.
   - LD-3, T-M9 and LD-4 failed silently again in two jobs, with the old test file (two spawns at once). This branch's version (one spawn, full diagnostics) wasn't on the phase branch yet.
 
-The next CI run's rows go into `19-LD-latency.md`, and Task 2's verify reads them.
+**CI run 48572487318 (66638ac): all 12 jobs green, every durable cell PASS** against the CI limits (F = 0.3552 ms). G0′d − B1′: N=1 HL 1.622 ms (CI upper 1.849), N=32 11.096 ms (upper 11.623), limit 50.71. Gp′d − B1′: N=1 2.044 ms (upper 2.271), N=32 22.508 ms (upper 23.583), limit 150.71. No cell invalid, no call refused. The rows are in `19-LD-latency.md`, where Task 2's verify reads them.
 
 **CI time.** These are estimates, to be confirmed by the first run.
 - **`latency` job:** about 11 min today. The durable step adds about 20–30 min on `ubuntu-24.04`, from this machine's quick runs scaled by the runner's fsync (19-01: F = 0.188 ms):
@@ -82,7 +98,11 @@ The next CI run's rows go into `19-LD-latency.md`, and Task 2's verify reads the
 
 ## Two-copy and one-busy-one-idle numbers (reported)
 
-**CI and board-machine numbers: pending.** Local `--quick` runs only (one repetition, 1,000 calls, 200-sample references, beside other engineers' loads; F about 8–10 ms on this WSL2 ext4 disk; they don't count):
+**The judged numbers** (`19-LD-latency.md` has every row):
+- **Board machine (F = 7.2443 ms):** two-copy N=1 sits 0.77 ms over the one-copy line (16.255 against 15.489 ms), N=32 within it (13.546 against 16.489 ms). One-busy-one-idle: added p99 HL 5.302 ms, not starved, 0 calls refused.
+- **CI (F = 0.3552 ms):** two-copy within the one-copy line at both N (3.113 and 13.265 ms against 50.71). One-busy-one-idle: added p99 HL 23.281 ms, not starved, 0 calls refused.
+
+The local `--quick` runs before them (one repetition, 1,000 calls, 200-sample references, beside other engineers' loads; F about 8–10 ms on this WSL2 ext4 disk; they don't count):
 
 | Quantity | N=1 | N=32 |
 |---|---|---|
@@ -101,11 +121,11 @@ A third quick run (the final gate chain, with heavier loads beside it) had F = 2
 
 ## Carry answers
 
-- **19-01 (T-M9 in CI).** The two-copy cell reports the p99 lock wait (v1's quantity) and handoff (v2's) against ½F, with I-worker, per N, with HL and CI over 15 repetitions. Locally the handoff stays well under ½F (0.4–3.1 ms), and the whole lock wait is over it, as T-M9 v1 found. The CI numbers will show linux-ci, where ½F is about 0.09 ms.
-- **19-07 (plan-gated N=32 borderline).** Gp′d − B1′ at N=32 is judged in every durable session. In three local quick runs it was 24–32 ms against board lines of 36.6–66.1 ms (F 8–23 ms), one repetition each, with other loads running: not evidence. The line moves with F, which on this disk varied about 3× between sessions under load. 19-18's judged run decides; the quick check is the next look.
+- **19-01 (T-M9 in CI).** The two-copy cell reports the p99 lock wait (v1's quantity) and handoff (v2's) against ½F, with I-worker, per N, with HL and CI over 15 repetitions. **Board machine:** the handoff is within ½F (0.553 and 0.919 ms against 3.622 ms) and the whole lock wait over it (8.317 and 6.938 ms), as T-M9 v1 found. **CI** (½F = 0.178 ms): both are over it (lock wait 1.691 and 7.209 ms, handoff 1.577 and 3.988 ms); on that fast disk a flush's own event-loop work outweighs the `fsync`.
+- **19-07 (plan-gated N=32 borderline).** Gp′d − B1′ at N=32 is judged in every durable session. **The board's judged run:** HL 20.723 ms, CI upper 21.351, against 34.489 ms (F = 7.2443): PASS, 13.1 ms of margin. The tightest judged cell is G0′d N=32 instead, with 3.45 ms (CI upper 13.037 against 16.489).
 - **19-08:**
   - **MC-5 baseline:** the one-busy-one-idle cell is MC-5's form through the latency harness, with WB's starvation rules reported per repetition.
-  - **The worker-side `fsync` idea:** the holder's hold is reported against F. Locally, hold p99 was 1.3–1.9 × F in two quick runs (two-copy N=32, busy holder), and 0.76 × F in a third whose F was inflated by other loads. All are well below MC-5's 3× (47–51 against 13–17 ms). If CI shows a similar ratio on its fast disk (F = 0.19 ms, where the event loop dominates), the idea has room there; on this disk it would save at most about 0.3–0.9 × F per contended hold. **Recommendation:** decide in Phase 20 from the CI and quick-check ratios. Nothing here needs it sooner.
+  - **The worker-side `fsync` idea:** the holder's hold is reported against F. **Board machine:** two-copy N=32 hold p99 10.448 ms, 1.44 × F. **CI:** 8.451 ms, 23.8 × F, and the busy holder's 6.522 ms, 18.4 × F. The idea takes the part of a hold past the `fsync`, the holding copy's event loop, off the hold. On CI's fast disk that part is nearly the whole hold, so it would save up to about 8.1 ms per contended hold there (8.451 − 0.3552); on the board's disk up to about 3.2 ms (10.448 − 7.2443, 0.44 × F). **Recommendation:** decide in Phase 20, together with the journal's encoding CPU (carry items, below). Nothing here needs it sooner.
   - **The miss catch-up** (instrumented runs, local):
     - G0′d makes no read that misses (0 to 0.001 `get` stats per call);
     - Gp′d makes 4 per call, at 2.6–4.2 µs p50 and 15 µs p99 each, about 13–21 µs per call;
@@ -115,6 +135,11 @@ A third quick run (the final gate chain, with heavier loads beside it) had F = 2
 - **19-12 (FL-3 watch item).** FL-3 isn't in this harness. It runs in `journal-multi` under D-19-46, and nothing here changes it.
 - **19-13 (no-plan N=32 with checkpoints).** Checkpoints run in every durable run (the default sink and its timers), so G0′d N=32 is measured with them in CI and in the quick check.
 - **FIX-noplan.** G0′ (role-only, no journal) is unchanged and still runs in the gated step. G0′d is the role-only deployment that opts into evidence with a journal (D-19-04).
+
+## Carry items (for later phases)
+
+- **CI's event-loop readings (`eldMaxMs`, reported, never judged).** CI run 48572487318: no durable run stalled. G0′d read 13.1–18.3 ms at N=1 and 21.4–33.0 ms at N=32; Gp′d 12.6–22.2 ms and **35.3–53.7 ms**. B1′ takes no sample (at L1 it never yields). The board machine's highest was 38.5 ms (Gp′d N=32). The monitor ticks every 10 ms, so Gp′d at N=32 holds the event loop for up to about 44 ms at a time on CI. Watch the field in CI: a stall now stands far above these readings (the old client's stalls read 470–840 ms).
+- **Journal encoding CPU, a Phase 20/22 optimisation target.** With a zero-cost `fsync`, G0′d still adds about **7 ms** of p99 over B1′ at N=32 (12.93 against 5.92 ms; the independent review, Stage 1). That is the journal's synchronous work per wave of 32 calls: canonical encoding, validation, SHA-384 and HMAC, and the garbage it makes (`src/journal/format.ts`, `file-store.ts`, `chain.ts`, `reserve.ts`). It is the cell with the least margin on the board's machine: G0′d N=32, 3.45 ms under 2 ms + 2F. Cheaper encoding, or moving it off the event loop, would widen that, and it bears on 19-08's worker-side `fsync` idea above.
 
 ## CTO decisions (2026-12-10)
 
@@ -141,7 +166,7 @@ A third quick run (the final gate chain, with heavier loads beside it) had F = 2
 6. **Refused calls in the copies cells** (a durable wait past 2,000 ms, D-19-11; CTO decision 4) are counted, reported and kept in the samples rather than fatal, so a stall under contention (19-17: 2.8 s in CI) can't turn a reported cell into a gate. A refusal the journal's `durableTimeouts` doesn't account for still aborts the session. In judged single-copy runs, any refusal aborts the run, as in every other mode.
 7. **The miss catch-up probe** wraps `fs.statSync` in the instrumented child instead of a `src/` seam, and runs after the repetitions, never paired. A stub run (LD-4) skips it.
 8. **`--no-copies`** was added so LD-4's self-test doesn't spend minutes on reported cells.
-9. **"Write the first CI run into 19-LD-latency.md"** waits for a push.
+9. **"Write the first CI run into 19-LD-latency.md"** waited for the CTO's push; run 48572487318's rows are recorded there.
 10. **Commit types follow the brief** (`test`, `ci`, `docs`); the plan said `feat` and `test`.
 11. **`npx` stays for the spawned run.** The CTO suggested `node --import tsx` from the local `node_modules`, but tsx isn't installed locally (it isn't a dependency). Adding it as a dev dependency is the board's call, so the spawns run one at a time and capture everything instead. If the floor job's silent exit returns, its cause will show.
 12. **Judged durable runs set one seam:** `JournalIo.flushStamps`, keeping the longest flush and lock wait with two comparisons per flush. A failed run reports them (CTO decision 6). Before, judged runs set no seam.
@@ -149,9 +174,9 @@ A third quick run (the final gate chain, with heavier loads beside it) had F = 2
 
 ## For the CTO, and the board
 
-**The checkpoint (Task 2), as the CTO set it:**
-- **CI verdict rows:** the CTO merges `feature/19-16-latency` into the phase branch, runs the full gate and pushes. The `latency` job's rows come back to me for `19-LD-latency.md`. A judged durable CI cell that misses goes to the board.
-- **The board-machine quick check:** when the CTO says the machine is idle (after the two fixes running now), I run `--durable --reps 15 --limits board` on Node 22.23.3, under `~/wt/.mcpack-judged-run`, with the load under 1.5 and nothing else running. It takes about 2 hours, and is recorded in `19-LD-latency.md` as "quick check".
+**Task 2 is done.** The CTO pushed the phase branch, and CI run 48572487318 on 66638ac passed every job. The board ran its judged durable run on its machine on the same commit, under the judged-run marker, and it passed. Both are recorded in `19-LD-latency.md`, and the board's report is kept in `19-16-reports/board-machine.json`. The run on c69053a, which failed, is recorded there as superseded, with its cause.
+
+**Later work for 19-16, outside `feature/19-16-latency`:** two prepared branches for the board's choice of benchmark client. `prep/19-harness-client-process` (option a, the client in its own process; not adopted, kept for the record). `prep/19-harness-client-nosignal` (the no-signal client, adopted by the board and merged at 66638ac, with the independent review's changes and the T-M9 rounding fix). This summary's last update and the records above are `docs(19-16)` commits on `feat/19-sealed-journal` after 66638ac.
 
 ## ADR change log (D-19-37; for the phase gate, not edited here)
 
