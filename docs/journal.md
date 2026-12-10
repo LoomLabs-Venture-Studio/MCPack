@@ -297,7 +297,7 @@ Every record is at most 16 KiB. `handle.metrics().records` reports the p99 recor
 
 ## Switching keys or the hash method
 
-Changing the active content key, the principal key or the hash method is a **switch**, which the journal records. It happens at startup, with every other copy of the deployment stopped:
+Changing the active content key, the principal key or the hash method is a **switch**, which the journal records. (In 2.0 the hash method is SHA-384 and can't be configured, so in practice a switch is a key rotation.) It happens at startup, with every other copy of the deployment stopped:
 
 1. A copy whose keys differ from the journal's asks for the presence lock exclusively. While other copies run it retries for 10 s, reading the journal's setting again each time (another copy starting with the same new keys may switch first, and then this one starts normally), and then refuses to start.
 2. For a content-key or method change, it closes every live hold and plan made under the old key: a pending hold is closed and its stored request deleted; a hold whose call was running becomes a dead letter; a plan is closed (the agent declares a new one). This is written in batches of at most 128 items; a switch stopped partway is continued by the next start.
