@@ -104,15 +104,16 @@ describe('verified-token cache: end to end', () => {
     await expectRefusal(verifier.verifyAccessToken(token), 'token expired');
   });
 
-  it('cache: nbf is still enforced on a hit (the clock moved back)', async () => {
+  it('cache: a clock moved back does not move the verifier’s clock (fix/19-iv14); nbf on a hit is checked by the hit-path tests', async () => {
     const clock = { ms: (T0_SECONDS + 200) * 1000 };
     const { kit, verifier } = await setup({ maxKeyAgeMs: 86_400_000 }, clock);
     const token = kit.mint({}, { nowSeconds: T0_SECONDS, nbf: T0_SECONDS + 100, ttlSeconds: 3_000 });
     await verifier.verifyAccessToken(token);
     expect(signatureOps()).toBe(1);
-    clock.ms = (T0_SECONDS + 100 - 61) * 1000; // before nbf minus the skew; the entry has not expired
-    await expectRefusal(verifier.verifyAccessToken(token), 'token not yet valid');
-    expect(signatureOps()).toBe(0); // refused on the hit path, not by recomputing the signature
+    clock.ms = (T0_SECONDS + 100 - 61) * 1000; // before nbf minus the skew, on the injected clock
+    // The verifier's clock never goes below the latest value it read: the token is still valid, served from the cache.
+    expect((await verifier.verifyAccessToken(token)).extra).toMatchObject({ iss: kit.issuer });
+    expect(signatureOps()).toBe(0);
   });
 
   it.each([

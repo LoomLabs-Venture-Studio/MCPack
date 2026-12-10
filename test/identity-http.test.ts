@@ -13,10 +13,14 @@
  *
  * The verifier's clock is injected and only ever moves forward, and every token
  * is minted at that clock, so advancing it (for the key cache's maximum age)
- * never makes an unrelated token look expired.
+ * never makes an unrelated token look expired. It is monotonic
+ * (`performance.timeOrigin + performance.now()`), never the wall clock: on
+ * WSL2 the wall clock steps back about 2.6 s every 32 s, which once let IV-14's
+ * retired key through a 1 s margin (fix/19-iv14).
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AddressInfo } from 'node:net';
+import { performance } from 'node:perf_hooks';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
 import { createMCPackServer } from '../src/index.js';
@@ -26,9 +30,9 @@ import type { IssuerServer, MintOptions, TestIssuer } from './support/identity-k
 
 // ─── Setup ─────────────────────────────────────────────────────────────────────
 
-/** How far the verifier's clock runs ahead of the wall clock. Only ever increased. */
+/** How far the verifier's clock runs ahead of the monotonic clock. Only ever increased. */
 let clockOffsetMs = 0;
-const verifierNow = (): number => Date.now() + clockOffsetMs;
+const verifierNow = (): number => performance.timeOrigin + performance.now() + clockOffsetMs;
 const MAX_KEY_AGE_MS = 600_000;
 
 let issuers: IssuerServer;
