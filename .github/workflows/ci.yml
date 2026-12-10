@@ -139,6 +139,16 @@ jobs:
   # board decision. Pinned image so runs compare like with like. The
   # self-test (a 3 ms stub must fail under `board`) is LC-3 in the core job's
   # test suite.
+  #
+  # Durable latency (19-16; board Q4 (a), D-19-08), blocking: the same method
+  # for B1′, G0′d and Gp′d, G0′ and Gp′ through the file store (a journal on
+  # the runner's disk, never tmpfs), with `--limits ci`: fails when the CI's
+  # upper bound exceeds a ceiling plus 2 × the runner's own fsync_p99 (median
+  # of 1,000-sample references before and after the session). Reported, never
+  # judged (D-19-45): the two-copy cell (two copies on one journal, with
+  # T-M9's lock-wait and handoff lines) and the one-busy-one-idle cell. The
+  # self-test (a stub past the board limits must fail) is LD-4 in the core
+  # job's test suite. The judged run on the board's machine is 19-18's.
   latency:
     name: latency (gated, board method, Node 22)
     runs-on: ubuntu-24.04
@@ -156,6 +166,9 @@ jobs:
 
       - name: Latency, gated and ungated (fails past the CI ceilings, 150 ms with a plan, 50 ms without)
         run: npx tsx test/harness/latency-v2.ts --gated --reps 15 --limits ci
+
+      - name: Latency, durable through the file store, with the two-copy cell (fails past the CI ceilings + 2 × the runner's fsync_p99)
+        run: npx tsx test/harness/latency-v2.ts --durable --reps 15 --limits ci
 
   # Phase 19's multi-process journal suites (19-07 on): test/multi-copy/*.multi.ts
   # through `npm run test:multi` (vitest.multi.config.ts, 60 s per test). Real

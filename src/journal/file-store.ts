@@ -309,8 +309,11 @@ export interface FileStoreOptions {
   readonly onGap?: () => void;
   /** The operator log for why this copy entered the failed state in catch-up; default `console.error`. */
   readonly log?: (line: string) => void;
-  /** Each flush's moments on {@link timer}: ready to wait, the lock taken, the lock released (tests: MC-5's overtakes). */
-  readonly flushStamps?: (waitStart: number, acquired: number, released: number) => void;
+  /**
+   * Each flush's and each exclusive section's (compaction's) moments on {@link timer}: ready to wait, the lock
+   * taken, the lock released, and which it was (tests: MC-5's overtakes).
+   */
+  readonly flushStamps?: (waitStart: number, acquired: number, released: number, kind: 'flush' | 'exclusive') => void;
   /** Lists a directory (the quarantine, for a lost `gap`); default `fs.promises.readdir`. */
   readonly listDir?: (dir: string) => Promise<readonly string[]>;
   /** Unix ms for quarantine names; default `Date.now`. */
@@ -348,8 +351,16 @@ export interface StartupCheck {
   readonly latest?: Checkpoint | null;
 }
 
-/** `metrics().journal` without the startup probe, which the assembly adds. @since v2.0 (Phase 19) */
-export type JournalMetrics = Omit<NonNullable<MCPackMetrics['journal']>, 'fsyncProbe'>;
+/**
+ * `metrics().journal` without the startup probe, which the assembly adds, and with `exclusive`: the writer's
+ * exclusive sections (19-15's compaction), which hold the write lock as a flush does. Internal: not in
+ * `metrics()`, whose journal section names its fields.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export type JournalMetrics = Omit<NonNullable<MCPackMetrics['journal']>, 'fsyncProbe'> & {
+  readonly exclusive: { readonly holds: number; readonly maxHoldMs: number; readonly maxLockWaitMs: number };
+};
 
 /**
  * The file store (module comment).
@@ -802,6 +813,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     durableWait: new SampleWindow(),
     durableTimeouts: 0,
     conflicts: { version: 0, notAfter: 0, crossCopy: 0, recordTooLarge: 0, batchTooLarge: 0 },
+    exclusive: { holds: 0, maxHoldMs: 0, maxLockWaitMs: 0 },
   };
 
   const countConflict = (code: string): void => {
@@ -1592,6 +1604,11 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
             metrics.lockWait.add(lockWaitMs);
             metrics.flush.add(flushMs);
           },
+          exclusive(lockWaitMs, holdMs) {
+            metrics.exclusive.holds += 1;
+            metrics.exclusive.maxHoldMs = Math.max(metrics.exclusive.maxHoldMs, holdMs);
+            metrics.exclusive.maxLockWaitMs = Math.max(metrics.exclusive.maxLockWaitMs, lockWaitMs);
+          },
           ...(options.flushStamps === undefined ? {} : { stamped: options.flushStamps }),
         },
         beforeWrite,
@@ -2032,6 +2049,11 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         compactions: compactions.count,
         lastCompactionAt: compactions.lastAt ?? (snapshotThrough > 0 ? fileStartedAt : null),
         keptFile: readCompactionRecord(view.get(COMPACTION_KEY)?.value)?.kept != null,
+        exclusive: {
+          holds: metrics.exclusive.holds,
+          maxHoldMs: round3(metrics.exclusive.maxHoldMs),
+          maxLockWaitMs: round3(metrics.exclusive.maxLockWaitMs),
+        },
       };
     },
     recordMetrics() {

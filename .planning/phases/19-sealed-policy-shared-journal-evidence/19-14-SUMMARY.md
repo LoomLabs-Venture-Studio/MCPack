@@ -302,6 +302,7 @@ The quick latency run above is in line with 19-08's. 19-16 judges.
   - `couldn't be completed (the journal failed while plans and holds were expired at the old time: <detail>)`.
 - **The jump warning** **[DOCUMENTED]** (CTO decision 2), logged by the copy that performs a reset when anything created during the jump is still open: `MCPack: warning: 2 plans and 1 hold still open were created during the clock jump (after <ISO>), so they expire later than their lifetime allowed, by up to <n> ms: plans plan_…, plan_…; holds hold_…. An approver can deny a hold that shouldn't stay open (mcpack-approve deny <hold>). Approved plans stay usable until they expire.` It lists at most 20 IDs of each kind, then "and N more", and is singular for one.
 - **A documented limitation** (CTO decision 2): plans and holds created during a clock jump keep their later expiry in 2.0 (`docs/journal.md`, "Recovering from a clock jump").
+- **A shutdown line** **[DOCUMENTED]** (CL-1 follow-up, below): `MCPack: at shutdown, 1 clock alarm record couldn't be written to the journal (the journal didn't confirm it within 2000 ms).` The cause reads `the journal is in the failed state`, `the journal didn't confirm it|them within <n> ms` or `the journal refused it|them`.
 - **Proposal: `metrics().clock.recordsLost`** (CTO decision 1). An optional field, allowed under §8's stability rule ("minor releases may add fields"): the `raised` and `cleared` records the store refused twice. It is internal today (`gate.clockMetrics().recordsLost`), and exposing it needs the board.
 - **`--help`** lists the command, and the usage errors name it ("verify, restore, accept-truncation or clock-reset").
 - **Docs**: the 5 s time-sync requirement as a deployment requirement; the alarm's lines and refusals; recovering from a clock jump.
@@ -313,7 +314,8 @@ The quick latency run above is in line with 19-08's. 19-16 judges.
 - **19-18:**
   - the README and the CHANGELOG upgrade notes: `mcpack journal clock-reset`, and the 5 s time-sync requirement;
   - `docs/journal.md`'s Status note still says several copies and the evidence sink "arrive later" (19-08's carry);
-  - the board-visible list above.
+  - the board-visible list above;
+  - **the CL-1 note (CTO):** before the follow-up fix, a clock alarm record (`raised` or `cleared`) the gate had already logged could be lost at a clean shutdown, if an earlier clock record was still being written when the journal closed. Phase 18's fire-and-forget write had the same window.
 - **19-16:** no latency-relevant change on the call path (see the per-call cost).
 - **The fairness test in `test/catch-up.test.ts`** ("a lone copy never yields …", 19-08) is load-sensitive too (Gates, after the CTO review): about 650 ms of designed waiting inside `vi.waitFor`'s 1 s default. It is for the timing audit, if it isn't on its list already; left alone here.
 - **The cascade test in `test/file-store.test.ts`** ("a batch that fails at the flush reruns stages 6 to 9", 19-07/19-09): **fixed elsewhere** (CTO decision 5). The timing audit of every timing-dependent file-store test, on another branch, covers it. Left alone here. It is load-sensitive and fails two ways (Gates); the possible fixes noted for that audit:
@@ -360,6 +362,66 @@ Numbering continues after 19-08's 80; 19-12 runs in parallel, so renumber at the
 5. **The flaky cascade test is fixed elsewhere** (the file-store timing audit); left alone here and kept on the carry list as "fixed elsewhere".
 
 The CTO merges after the timing audit lands. If 19-12 merges first, this branch merges the phase branch (`git merge --no-ff`) on request.
+
+## Follow-up: CL-1 at a clean shutdown (branch `fix/19-cl1-cleared`, from `feat/19-sealed-journal` at ba20248)
+
+**What failed.** CL-1 failed once in the CTO's merge gate, beside 19-16's six test processes: `expected [ 'raised' ] to deeply equal [ 'raised', 'cleared' ]`, although the stderr line "clock alarm cleared" had appeared.
+
+**Cause: a real loss at clean shutdown, not a test race.**
+- The gate logged the line at once. It wrote the record later, chained behind the previous clock record's write, to keep the alarm's order.
+- With `raised` still in `fsync`, the copy's clean shutdown closed the store first. `cleared` then reached a closed store and was refused. It waited for a D-19-18 retry with a next batch that never came, so it was lost.
+- Nothing in the close path waited for the gate's chain.
+- Only the gate's clock records were exposed: every other evidence write in `src` is awaited by its caller or enqueued in the same turn, so close drains it. Call decisions (Q2) were not affected.
+
+**Reproduction.** `test/clock-reset.test.ts`, "cleared is logged while raised still waits in fsync; the copy then shuts down cleanly …". It holds `fsync`, raises then clears the alarm, starts a clean shutdown, and releases `fsync` once the store reports closed. It failed 3 times out of 3 before the fix with exactly the CTO's assertion, committed red as `e31efad` and reported before fixing.
+
+**Fix** (approved with three conditions):
+- **`gate.ts`:** the clock records are written by an ordered queue, one at a time, instead of an opaque promise chain, with the same order and the same D-19-18 retry. The new internal **`Gate.settleClockRecords({ timeoutMs, failed })`** runs at shutdown:
+  - every record still waiting, including one waiting for its retry, is handed to the store at once while it is still open, in order, as its last try; the write in flight is waited for;
+  - it resolves when each record is written or refused, or when the deadline passes;
+  - whatever isn't confirmed written is counted in `clockMetrics().recordsLost` and named (`failed`, `timeout` or `refused`);
+  - a clock record decided after shutdown began counts as lost.
+- **`serve.ts`:** `closeJournal` calls it right before the store's close, so the store's close drain writes what was handed over. It then waits for the outcome and logs a loss once (`clockRecordsLostLine`, through the log seam, default `console.error`). `JournalSlot.settleClock` is set in `assemble`.
+- **Condition 1, bounded.** The wait ends at the store's close deadline: `durableWaitTimeoutMs`, which `closeTimeoutMs` defaults to and `serve.ts` doesn't override. The timer starts at the hand-off and runs beside the store's close, so shutdown gets no longer than before. A stalled `fsync` or a store that never answers can't hold it: past the deadline the records are counted and logged, and the close goes on.
+  - **Note (existing, unchanged):** the store's own close drain is bounded for lock waits only. A flush stuck inside `fsync` is still awaited (19-07's bound covers a lock another process holds).
+- **Condition 2, off the call path.** Nothing on the call path changed except the existing per-commit retry check, still one length check. The latency quick run is below.
+- **Condition 3, failed state.** If the store is in the failed state at close (`journalMetrics().state === 'failed'`), nothing is tried: the records waiting are counted as lost and logged once.
+- **`docs/journal.md`** gains one sentence and the line.
+
+**Tests** (`test/clock-reset.test.ts`, 35 tests):
+- the reproduction, green: the journal holds `raised` and `cleared`, nothing is counted, nothing is logged;
+- gate level:
+  - a record waiting for its retry gets it at shutdown and lands;
+  - refused again, it is counted (`refused`);
+  - the deadline, with fake timers: a write still in flight at 2 s is counted (`timeout`), and the record queued behind it is handed over at once and written. When the stalled write answers later it isn't counted or retried again;
+  - the failed state: nothing is tried, and what waits is counted (`failed`);
+  - a record decided after shutdown began counts as lost;
+- a copy in the failed state at shutdown: the record waiting for its retry isn't tried, is counted, and is logged once on stderr (no log seam);
+- the line's wording.
+
+**Gates** (Node 22.23.3, the tree as committed):
+
+| Gate | Result |
+|---|---|
+| The reproduction | red 3/3 before the fix, green after |
+| `test/clock-reset.test.ts` (the fixed tests, 35 each) 20 times under load (4 CPU busy-loops, `clock.multi.ts` running beside it, 19-16's runs) | 20/20, twice (before and after the coverage tests were added) |
+| `test/multi-copy/clock.multi.ts` 20 times under load | 19/20 in the first round (CL-4, below), then 20/20 with load average 7 |
+| typecheck, `typecheck:test`, build, `cmp README.md docs/docs.md`, `check:invisible` | pass; 551 files clean |
+| `npm run test:coverage` | 93 files, **4,024 tests passed, 99.52% statements** (14,530 / 14,599); the new code is covered (the uncovered statements in `gate.ts` and `serve.ts` are older) |
+| `npx tsx test/harness/latency-v2.ts --gated --quick` | exit 0, not judged (quick run). Gp′ − B1′ HL: N=1 0.318 ms, N=32 23.92 ms. G0′ − B1′: 0.125 ms, 0.566 ms. In line with 19-14's quick runs |
+| Privacy (tracked files and commit messages), absolute paths, code points | no hits |
+
+**Found on the way: CL-4 (processes) failed once, under load** (not this fix's code path). In the first 20-run round, CL-4 failed once: `expected 'done pay' to be 'Refused: this plan has expired …'`. One of two copies started together after a reset paid with a plan that had expired at the old mark, in a test that took 720 ms in total.
+- **Hypotheses ruled out:**
+  - a durable-wait timeout (it needs 2 s);
+  - compaction's daily trigger, which reads the gate's time: duties start only after a copy's own reset;
+  - a stale read: stage 9 re-reads the plan fresh and expects its version.
+- From 19-14's order (each copy clamps before it writes the reset, through one first-in first-out queue, and every batch is guarded by the request's version), a clamp should always land before any reset record. I haven't found an ordering that breaks it.
+- 160 targeted trials with a journal dump on failure, plus the 20-run rerun beside a dumping full-file copy (20 more), didn't reproduce it: once in about 220 runs.
+- This fix touches only clock records and the close path, so the failure is unlikely to come from it, but I can't rule that out.
+- **It may be a plan revival (FU-07). It needs its own investigation.**
+
+**Commits.** `e31efad` test (the reproduction, red); then the fix and these notes as `fix(19-14): …` and `docs(19-14): …`.
 
 ## What the CTO must decide
 

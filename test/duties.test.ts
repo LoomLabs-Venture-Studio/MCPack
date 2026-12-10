@@ -321,48 +321,52 @@ describe('duties: locks, heartbeats, epochs (ADR-001 §4.7 item 8)', () => {
   });
 
   /**
-   * A copy whose heartbeat writes wait until `release()`: it has the lock and hasn't written its heartbeat yet.
-   * A test pushes the release onto `cleanups` after its copies, so it runs before they stop (a stop waits for the claim).
+   * A copy whose catch-up waits until `release()`: the step between taking a duty's lock and claiming it. Before
+   * F-1's residual fix the first heartbeat came after it, so holding it held the heartbeat back. A test pushes the
+   * release onto `cleanups` after its copies, so it runs before they stop (a stop waits for the claim).
    */
-  const slowFirstBeat = (w: DutyWorld): { readonly heartbeat: HeartbeatIo; release(): void } => {
+  const slowClaim = (w: DutyWorld): { readonly store: DutyStore; release(): void } => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
-    return {
-      heartbeat: { touch: async (path, ms) => (await gate, w.hb.touch(path, ms)), mtimeMs: (path) => w.hb.mtimeMs(path) },
-      release: () => release(),
-    };
+    return { store: { ...w.store, catchUp: async () => (await gate, w.store.catchUp()) }, release: () => release() };
   };
 
   for (const before of ['missing', 'set back to 0 by a clean stop', 'left by a copy that died long ago'] as const) {
-    it(`F-1: two copies starting at once: the one that took the lock but hasn't written its heartbeat yet (the file ${before}) isn't taken over; one claim, epoch 1`, async () => {
+    it(`F-1: two copies starting at once: the one that took the lock isn't taken over, though its claim takes past two heartbeats (the file ${before}); one claim, epoch 1`, async () => {
       const w = dutyWorld();
       const file = heartbeatFile('/j', 'listener');
       if (before === 'set back to 0 by a clean stop') w.hb.times.set(file, 0);
       if (before === 'left by a copy that died long ago') w.hb.times.set(file, w.wall - 3_600_000);
-      const slow = slowFirstBeat(w);
-      const a = w.copy(1, { heartbeat: slow.heartbeat });
+      const slow = slowClaim(w);
+      const a = w.copy(1, { store: slow.store });
       const wa = recorder();
       const ha = a.register('listener', wa);
-      // A takes the lock, catches up, reads the record, and waits on its first heartbeat.
+      // A takes the lock and its catch-up waits (a write lock held elsewhere, a busy machine).
+      const lockedAt = w.wall;
       const starting = a.start();
       await ticks();
       expect(a.locks.held(dutyLockName('listener'))).toBe('exclusive');
       expect(ha.held).toBe(false);
-      // B starts beside it and tries, twice: the lock is busy and the heartbeat looks stale, but it hasn't stayed still.
+      // B starts beside it and looks at every retry, more than two heartbeats apart, while A's claim still waits and A beats.
       const b = w.copy(2);
       cleanups.push(() => slow.release());
       const hb = b.register('listener', recorder());
       await b.start();
-      await b.tick();
-      expect(hb.held).toBe(false);
-      expect(hb.takeovers).toBe(0);
-      // A writes its heartbeat and its epoch.
+      for (let i = 0; i < 4; i += 1) {
+        w.wall += 5_000;
+        await a.beat();
+        await b.tick();
+        expect(hb.held).toBe(false);
+        expect(hb.takeovers).toBe(0);
+      }
+      // A wrote its heartbeat the moment it took the lock, and at each beat while it claimed.
+      expect(w.hb.times.get(file)).toBeGreaterThan(lockedAt);
+      // A's claim goes through: one claim, epoch 1.
       slow.release();
       await starting;
       expect(ha.held).toBe(true);
       expect(ha.epoch).toBe(1);
       expect(wa.events).toEqual(['start 1']);
-      // B's next tries see a live holder: still one claim.
       w.wall += 5_000;
       await a.beat();
       await b.tick();
@@ -373,29 +377,181 @@ describe('duties: locks, heartbeats, epochs (ADR-001 §4.7 item 8)', () => {
     });
   }
 
-  it('F-1: a holder that stops before its first heartbeat is still taken over, two heartbeats after a standby first saw it', async () => {
+  it('F-1: a holder whose work takes long to start (its slot busy) keeps beating; the standby beside it never takes over', async () => {
     const w = dutyWorld();
-    const paused = slowFirstBeat(w);
-    const a = w.copy(1, { heartbeat: paused.heartbeat });
+    let started!: () => void;
+    const starting = new Promise<void>((resolve) => (started = resolve));
+    const a = w.copy(1);
+    const ha = a.register('drain', { start: () => starting, stop: () => undefined });
+    void a.start();
+    await ticks();
+    expect(ha.held).toBe(true);
+    const b = w.copy(2);
+    cleanups.push(() => started());
+    const hb = b.register('drain', recorder());
+    await b.start();
+    // 20 s of B's tries while A's work is still starting: A's beats don't wait for it.
+    for (let i = 0; i < 4; i += 1) {
+      w.wall += 5_000;
+      await a.beat();
+      await b.tick();
+      expect(hb.held).toBe(false);
+    }
+    expect(hb.takeovers).toBe(0);
+    started();
+  });
+
+  it('F-1: a holder stopped right after taking the lock (its claim never finishes, no beats) is still taken over within the liveness timeout plus one retry', async () => {
+    const w = dutyWorld();
+    const stuck = slowClaim(w);
+    const a = w.copy(1, { store: stuck.store });
     a.register('drain', recorder());
     void a.start();
     await ticks();
+    const lockedAt = w.wall;
     const b = w.copy(2);
-    cleanups.push(() => paused.release());
+    cleanups.push(() => stuck.release());
     const hb = b.register('drain', recorder());
     await b.start();
     expect(hb.held).toBe(false);
-    // Under two heartbeats later: not yet.
-    w.wall += 1_999;
-    await b.tick();
-    expect(hb.held).toBe(false);
-    // Two heartbeats after its first look, the same (no heartbeat, the same record): taken over.
-    w.wall += 1;
-    await b.tick();
+    // A is stopped: no beats. B tries every 5 s; the first try past the liveness timeout takes over.
+    let took = 0;
+    for (let i = 1; i <= 5 && !hb.held; i += 1) {
+      w.wall += 5_000;
+      await b.tick();
+      if (hb.held) took = w.wall - lockedAt;
+    }
     expect(hb.held).toBe(true);
     expect(hb.takeovers).toBe(1);
+    expect(took).toBeLessThanOrEqual(15_000 + 5_000);
+    stuck.release();
+  });
+
+  /**
+   * A lock provider whose next `busyTries` tries of `name` answer busy while nobody holds it: SQLite's answer to two
+   * copies trying at once, or to a try while another copy creates the lock file's table (F-1's residual, 19-12).
+   */
+  const contended = (w: DutyWorld, name: LockName): { readonly locks: LockProvider; busyTries: number } => {
+    const real = w.table.provider();
+    const out = {
+      busyTries: 0,
+      locks: {
+        ...real,
+        tryExclusive: (lock: LockName): boolean => {
+          if (lock === name && out.busyTries > 0) {
+            out.busyTries -= 1;
+            return false;
+          }
+          return real.tryExclusive(lock);
+        },
+      },
+    };
+    return out;
+  };
+
+  it('F-1: a lock that reads busy while nobody holds it, with no heartbeat written yet, isn\'t taken over; the next free try claims it the normal way', async () => {
+    const w = dutyWorld();
+    const c = contended(w, dutyLockName('sweep'));
+    const b = w.copy(2, { locks: c.locks });
+    const hb = b.register('sweep', recorder());
+    // Two looks 5 s apart, the lock busy at both (another copy trying at once, or creating the file): no heartbeat, the same record.
+    c.busyTries = 1;
+    await b.start();
+    w.wall += 5_000;
+    c.busyTries = 1;
+    await b.tick();
+    expect(hb.held).toBe(false);
+    expect(hb.takeovers).toBe(0);
+    expect(w.store.commits).toHaveLength(0);
+    // The lock is free at the next try: an acquisition, not a takeover.
+    w.wall += 5_000;
+    await b.tick();
+    expect(hb.held).toBe(true);
     expect(hb.epoch).toBe(1);
-    paused.release();
+    expect(hb.takeovers).toBe(0);
+  });
+
+  it('F-1: a stale heartbeat and a lock that reads busy at the look but is free at the try just after: claimed through the lock, not taken over', async () => {
+    const w = dutyWorld();
+    w.hb.times.set(heartbeatFile('/j', 'compaction'), w.wall - 3_600_000);
+    const c = contended(w, dutyLockName('compaction'));
+    const b = w.copy(2, { locks: c.locks });
+    const wb = recorder();
+    const hb = b.register('compaction', wb);
+    c.busyTries = 1;
+    await b.start();
+    w.wall += 5_000;
+    c.busyTries = 1;
+    await b.tick();
+    expect(hb.held).toBe(true);
+    expect(hb.epoch).toBe(1);
+    expect(hb.takeovers).toBe(0);
+    expect(b.locks.held(dutyLockName('compaction'))).toBe(null);
+    expect(c.locks.held(dutyLockName('compaction'))).toBe('exclusive');
+    expect(w.hb.times.get(heartbeatFile('/j', 'compaction'))).toBe(w.wall);
+    expect(wb.events).toEqual(['start 1']);
+  });
+
+  it('F-1: a lock still busy at the try just after the look, because a copy took it meanwhile: its heartbeat has moved, no takeover', async () => {
+    const w = dutyWorld();
+    const file = heartbeatFile('/j', 'compaction');
+    w.hb.times.set(file, w.wall - 3_600_000);
+    const a = w.copy(1);
+    const ha = a.register('compaction', recorder());
+    let starting: Promise<void> | undefined;
+    let arm = false;
+    // B's heartbeat read at its second look returns the old time; A takes the lock right after it (its heartbeat in the same step).
+    const heartbeat: HeartbeatIo = {
+      touch: (path, ms) => w.hb.touch(path, ms),
+      mtimeMs: async (path) => {
+        const at = await w.hb.mtimeMs(path);
+        if (arm) {
+          arm = false;
+          starting = a.start();
+        }
+        return at;
+      },
+    };
+    const c = contended(w, dutyLockName('compaction'));
+    const b = w.copy(2, { locks: c.locks, heartbeat });
+    const hb = b.register('compaction', recorder());
+    c.busyTries = 1;
+    await b.start();
+    w.wall += 5_000;
+    c.busyTries = 1;
+    arm = true;
+    await b.tick();
+    await starting;
+    expect(hb.held).toBe(false);
+    expect(hb.takeovers).toBe(0);
+    expect(ha.held).toBe(true);
+    expect(ha.epoch).toBe(1);
+    expect(w.store.commits.filter((commit) => Object.hasOwn(commit.put, dutyKey('compaction')))).toHaveLength(1);
+  });
+
+  it('F-1: a holder whose heartbeat can\'t be written isn\'t taken over; its duty moves when its lock frees', async () => {
+    const w = dutyWorld();
+    const broken = memoryHeartbeat();
+    broken.failTouch = true;
+    const a = w.copy(1, { heartbeat: broken });
+    const ha = a.register('events', recorder());
+    await a.start();
+    expect(ha.held).toBe(true);
+    const b = w.copy(2);
+    const hb = b.register('events', recorder());
+    await b.start();
+    for (let i = 0; i < 6; i += 1) {
+      w.wall += 5_000;
+      await a.beat();
+      await b.tick();
+      expect(hb.held).toBe(false);
+    }
+    await a.stop();
+    w.wall += 5_000;
+    await b.tick();
+    expect(hb.held).toBe(true);
+    expect(hb.epoch).toBe(2);
+    expect(hb.takeovers).toBe(0);
   });
 
   it('F-1: a standby that keeps looking takes a paused holder over within the liveness timeout plus one retry; a heartbeat that moves resets the look', async () => {
@@ -607,15 +763,16 @@ describe('duties: locks, heartbeats, epochs (ADR-001 §4.7 item 8)', () => {
     const root = await tempRoot();
     const file = join(root, 'drain.hb');
     expect(await nodeHeartbeatIo.mtimeMs(file)).toBeNull();
-    await nodeHeartbeatIo.touch(file, 1_700_000_000_000);
+    // Synchronous (F-1's residual): written when it returns.
+    expect(nodeHeartbeatIo.touch(file, 1_700_000_000_000)).toBeUndefined();
     expect(await nodeHeartbeatIo.mtimeMs(file)).toBe(1_700_000_000_000);
     expect((await stat(file)).mode & 0o777).toBe(0o600);
-    await nodeHeartbeatIo.touch(file, 0);
+    nodeHeartbeatIo.touch(file, 0);
     expect(await nodeHeartbeatIo.mtimeMs(file)).toBe(0);
-    await expect(nodeHeartbeatIo.touch(join(root, 'missing-dir', 'x.hb'), 1)).rejects.toThrow();
+    expect(() => nodeHeartbeatIo.touch(join(root, 'missing-dir', 'x.hb'), 1)).toThrow();
     writeFileSync(join(root, 'f'), '');
     await expect(nodeHeartbeatIo.mtimeMs(join(root, 'f', 'x'))).rejects.toThrow();
-    await expect(nodeHeartbeatIo.touch(join(root, 'f', 'x'), 1)).rejects.toThrow('ENOTDIR');
+    expect(() => nodeHeartbeatIo.touch(join(root, 'f', 'x'), 1)).toThrow('ENOTDIR');
   });
 });
 
