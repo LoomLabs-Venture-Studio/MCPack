@@ -446,4 +446,8 @@ Updated to the PLAN.md files. "Owner" means the test or requirement is in that p
 - 19-16 (D-19-45): add a two-copy cell (WA- and WB-like, I-worker, linux-ci and the board machine), reported, not judged; also measure 19-08's miss catch-up (one sync stat per store miss).
 - 19-18 (D-19-45): document the two-copy cost (fast disks: about 0.35 ms over the single-copy budget with both copies saturated; occasional calls beside a saturated copy about 3-5 ms at p99) and the WSL2 tail under heavy load; 19-08's exit 75 and `journal.superseded` go on the board-visible list.
 - 19-16: plan-gated p99 through the file store at N=32 was 26-37 ms against a ~34 ms Q4 line on this machine (19-07); no-plan p99 at N=32 moved ~2 ms with checkpoints (19-13, possibly noise).
+- Board, at 19-18, to confirm: a compaction kept file holding evidence the sink hasn't acknowledged outlives the raw-data deadline (with one warning; D9 still refuses at the buffer limit). Board decision 9 covers only the checkpoint store being down (19-15 decision 3). Alternative: the snapshot restates unacknowledged evidence so the kept file can always go at the deadline.
+- Board, at 19-18: in 2.0 an operator can't close an approved plan, only deny holds (19-14); a plan-revoke command is a Phase 20/22 candidate.
+- Phase 20/22 (D-19-46): a priority lane for approver decisions under a flood; then revisit FL-3's 2x ratio.
+- Phase 20: thread the hash method through the gate (about 15 call sites) so a method switch can be tested end to end (19-15 decision 2).
 - Phase 20: merge the two canonicalisers; byte cap on scopes; optional tool-error flag on `completed` evidence (19-11); role-only deployments run no hold sweep (Phase 18 behaviour).
