@@ -9,7 +9,7 @@ Item 5 of the 19-15 follow-up. Prepared on `prep/19-compaction-trigger` (from c6
 - **Unchanged:** the hourly trigger (deleted sealed data) and the daily trigger.
 - **A file that was never compacted** has no snapshot, so only its size counts.
 
-**In the code:** this is `SIZE_TRIGGER_TWICE_SNAPSHOT`, in force through `SIZE_TRIGGER`. The alternative as presented (64 MiB, a 10-minute floor, a 1 GiB cap) stays ready as `SIZE_TRIGGER_FLOOR_AND_CAP`. Switching is one line and the documented text.
+**In the code:** `SIZE_TRIGGER` (100 MiB, twice the snapshot). The alternatives the board weighed are documented here only. The floor-and-cap rule was built for the decision and removed once the board chose (review, 2026-12-10).
 
 ## What 100 MiB changes against 64 MiB
 
@@ -58,7 +58,7 @@ Compaction by size waits until the file has reached 100 MiB, and until at least 
 - **The worst case is about 0.34% at 100 calls/s and 3.4% at 1,000 calls/s, whatever the live state.** Today it has no limit.
 - **Largest file:** 100 MiB or twice the live state, whichever is larger, plus up to one check's writes (3 MiB at 100 calls/s, 31 MiB at 1,000).
 
-## The alternative, kept ready: a 10-minute floor and a 1 GiB cap
+## The alternative not chosen: a 10-minute floor and a 1 GiB cap
 
 As presented to the board, with 64 MiB. Compact by size when the file:
 - has reached 64 MiB and twice the snapshot, **and**
@@ -93,19 +93,18 @@ Each compaction holds the write lock for about 22 ms plus 5.2 ms per MiB of live
 
 - **`src/journal/compaction.ts`:**
   - `COMPACT_AT_BYTES` is **100 MiB**, with `COMPACT_SNAPSHOT_FACTOR` 2;
-  - `SIZE_TRIGGER_TWICE_SNAPSHOT` (in force) and `SIZE_TRIGGER_FLOOR_AND_CAP` (64 MiB, `SIZE_COMPACTION_FLOOR_MS` 10 minutes, `COMPACT_FLOOR_LIFTED_AT_BYTES` 1 GiB);
-  - `SIZE_TRIGGER` names the one in force;
+  - `SIZE_TRIGGER`, the rule; nothing of the alternatives is in code;
   - a test-only `sizeTrigger` option of the duty.
 - **`src/journal/file-store.ts`:** `compactionStatus().snapshotBytes`, the size of the snapshot the current file starts with (0 for a file never compacted). It is computed from the file's batch index, the same in the compacting copy, a reloading copy and after a restart.
 - **`docs/journal.md`, the [DOCUMENTED] trigger text:** the decided rule, the disk to allow (about 400 MiB for the usual live state) and the restart read (about 2 s per 100 MiB of gated calls).
 - **Tests (`test/compaction.test.ts`):**
-  - each rule branch by branch on a fake clock, boundaries included (at 100 MiB, a 50 MiB snapshot is exactly half);
+  - the rule branch by branch on a fake clock, boundaries included (at 100 MiB, a 50 MiB snapshot is exactly half);
   - `snapshotBytes` in each copy and after a restart;
-  - a compaction duty over a live state past the threshold, with every threshold the constants' value scaled down 256 times: 400 KiB in force, 256 KiB and 4 MiB for the alternative, and the real 10-minute floor on a fake clock.
+  - a compaction duty over a live state past the threshold, with the threshold the constant's value scaled down 256 times (400 KiB):
     - Each look of the duty must do exactly what the rule says.
     - The number of compactions in an hour must lie within the bounds the rule gives for the bytes written.
     - The old rule compacts at every look; the rule in force 4 times in the hour.
-  - All three rule tests fail with the old one-line rule restored.
+  - Both rule tests fail with the old one-line rule restored.
 - **The journal soak's bound, derived from the rule:** the larger of 100 MiB and twice a 2 MiB live state, plus 32 MiB of slack, so **132 MiB (it was 64 + 32 = 96 MiB)**.
   - The live-state bound is checked after the run.
   - The harness now also reads the file's size just before each look of the duty. Before, it read only after the look, missing the peak a compaction removes.
