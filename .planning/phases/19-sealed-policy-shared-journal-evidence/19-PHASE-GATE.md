@@ -8,31 +8,29 @@
 
 ## Local gate commands
 
-All on Node 22.23.3. The code under test is the phase branch's at `aa8714a` plus the release-guard change (`a9df37f`); every later commit on this branch is docs or planning.
+All on Node 22.23.3, in one `&&` chain (D-19-42) that exited 0, started at `bb02086` (this record's first commit). The code under test is the phase branch's at `aa8714a` plus the release-guard change (`a9df37f`); every later commit on this branch is docs or planning. An earlier run of the same test steps at `a9df37f` gave the same counts.
 
 | Command | Result |
 |---|---|
 | `npm run typecheck` | PASS |
 | `npm run typecheck:test` | PASS |
 | `npm run build` | PASS |
-| `npm run test:coverage` | PASS: 96 files, 4,089 tests; statements 99.49% (14,643 / 14,717), branches 97.81%, functions 98.92%, lines 99.76% |
-| `npm run test:multi` | PASS: 13 files, 45 passed, 1 skipped (T-D1's full-volume case: it needs the loop-mounted 32 MiB ext4 volume only CI's `journal-multi` job mounts). Docker is present here, so T-L1's container case ran. FL-3 (D-19-46): one copy loaded p99 16.09 ms (ratio 1.76, reported), two copies 16.83 ms (ratio 1.86); max 242.84 and 20.78 ms. MC-5 (reported): overtakes p99 1, longest idle call 938 ms, a WSL 2 disk stall in the idle copy's own flush (its hold 990 ms), not the lock |
+| `npm run test:coverage` | PASS: 96 files, 4,089 tests; statements 99.49% (14,643 / 14,717), branches 97.8%, functions 98.92%, lines 99.76% |
+| `npm run test:multi` | PASS: 13 files, 45 passed, 1 skipped (T-D1's full-volume case: it needs the loop-mounted 32 MiB ext4 volume only CI's `journal-multi` job mounts). Docker is present here, so T-L1's container case ran. FL-3 (D-19-46): one copy loaded p99 16.04 ms (ratio 1.77, reported), two copies 16.97 ms (ratio 2.08); the slowest decisions 20.20 and 18.26 ms. MC-5 (reported): overtakes p99 1, longest idle call 144 ms. MC-5c (reported): compaction's hold 37.5 ms. (The earlier run's MC-5 had one 938 ms idle call: a WSL 2 disk stall in the idle copy's own flush, not the lock.) |
 | `npm --prefix packages/mcpack-oidc run test:coverage` | PASS: 5 files, 421 tests; statements 100% (601 / 601), branches 99.39% |
 | `npm audit --omit=dev --audit-level=high` | PASS: 0 vulnerabilities |
 | `node -e "process.exit(Object.keys(require('./package.json').dependencies\|\|{}).length)"` | PASS: core has zero runtime dependencies |
 | `cmp README.md docs/docs.md` | PASS: identical |
-| `npm run check:invisible` | PASS |
+| `npm run check:invisible` | PASS: 567 files clean |
 | `! node scripts/release-guard.mjs` | PASS: the guard still refuses (exit 1, one `MCPack release guard: …` line naming `"enforceReady": false`) |
-| `npx tsx test/harness/rc18-self-check.ts` | see "Final gate chain" below |
-| `npx tsx test/harness/rc19-self-check.ts` | see "Final gate chain" below |
-| `npx tsx test/harness/latency-v2.ts --gated --quick` | see "Final gate chain" below (a quick run: never judged) |
-| Privacy: the private-terms check over `git ls-files` and over every commit message since `aa8714a`; no absolute local paths in added lines | see "Final gate chain" below |
+| `npx tsx test/harness/rc18-self-check.ts` | PASS: 90 passed, 0 failed |
+| `npx tsx test/harness/rc19-self-check.ts` | PASS: 83 passed, 0 failed (including `mcpack journal verify` exit 0, with `--checkpoints`) |
+| `npx tsx test/harness/latency-v2.ts --gated --quick` | Exit 0; a quick run, never judged (n = 1): Gp′ − B1′ 0.468 / 23.008 ms and G0′ − B1′ 0.242 / −0.887 ms at N=1 / N=32, in line with earlier quick runs (Gp′ N=32 22.0 to 25.2 ms in 19-09, 19-11, 19-13) |
+| Privacy: the private-terms check over `git ls-files` and over every commit message since `aa8714a`; no absolute local paths in added lines | PASS: 0, 0 and 0 (rerun after the last commit; `19-18-SUMMARY.md`) |
 
 **CI on the code under test.** CI run 48572487318 (the phase branch at `66638ac`, 2026-12-10, pull request): all 12 jobs green, among them `journal-multi` (Docker, the loop-mounted volume for T-D1, the `fsync` EIO shim for T-D2, the quick soak), `journal-macos` (exclusion and shared quotas on APFS, `macos-15`) and `latency` (the gated step and the durable step). Between `66638ac` and `aa8714a` only docs and the board's latency report changed.
 
-### Final gate chain
-
-Recorded after the run (see `19-18-SUMMARY.md`, "Gates").
+The plan's whole Task 1 verify ran inside the chain and passed, ending with the guard's refusal (`! node scripts/release-guard.mjs`). After the last commits (docs and planning only), `cmp`, `check:invisible`, the verify's greps and the guard were run again at the branch head (`19-18-SUMMARY.md`, "Gates").
 
 ## Judged latency (board method; Q4 (a), D-19-08)
 
@@ -140,7 +138,7 @@ Recorded after the run (see `19-18-SUMMARY.md`, "Gates").
 | RA-4 | none | a run on approval across a crash (`restart.multi.ts`) | PASS |
 | AP-10 | single copy | two approvers through two copies: one decision, the loser recorded `approval.already_decided` (`approvals.multi.ts`) | PASS |
 | RA-12(b) | RA-12(a) | the restart form (`restart.multi.ts`) and the cross-copy late result (MC-6, `approvals.multi.ts`) | PASS |
-| FL-3 | FL-1, FL-2 | approver decisions under a flood, one copy and two copies (`flood.multi.ts`), under the board's D-19-46: every decision completes, none over 2,000 ms, p99 under 250 ms; the ratio reported (1.76 and 1.86 here) | PASS |
+| FL-3 | FL-1, FL-2 | approver decisions under a flood, one copy and two copies (`flood.multi.ts`), under the board's D-19-46: every decision completes, none over 2,000 ms, p99 under 250 ms; the ratio reported (1.77 one copy, 2.08 two copies, here) | PASS |
 
 Also proven on the file store: RA-1's cross-copy part and RD-7 (`approvals.multi.ts`); RA-5 (`restart.multi.ts`); RD-8 and RD-10 in full, with their restart, `kill -9`, compaction and key-switch forms (`test/switch.test.ts`); RA-9, RA-13, RD-9 and FL-2's snapshot bound (`test/compaction.test.ts`); EV-1 and EV-2 under two copies (`events.multi.ts`, DU-4); SS-1 to SS-6 (`test/file-store.test.ts`, the contract suite on real lock files).
 
