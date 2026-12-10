@@ -61,6 +61,7 @@ import { randomBytes } from 'node:crypto';
 import { BENCH_TOOL, NOOP_TEXT, buildSyntheticTools, w1Args } from './corpus.js';
 import {
   ENDPOINT,
+  ENVIRONMENT_EXIT_CODE,
   ERA_EXIT_CODE,
   EraError,
   PROTOCOL,
@@ -551,27 +552,131 @@ export function durableExitCode(verdicts: readonly DurableVerdict[], judgeabilit
   return 0;
 }
 
+/**
+ * A durable cell with a run the gate refused for a durable wait past the
+ * timeout (D9 `slow`), confirmed by the journal's own counter (19-16, CTO
+ * decision: Option B). Never PASS, never a latency FAIL: an infrastructure
+ * refusal is not a latency sample. The session finishes the other cells.
+ */
+export interface InvalidCell {
+  readonly variant: DurableVariant;
+  readonly conc: number;
+  readonly limitMs: number;
+  readonly baseLimitMs: number;
+  readonly fsyncP99Ms: number;
+  readonly status: 'invalid: environment';
+  readonly note: string;
+}
+
+export type DurableCell = DurableVerdict | InvalidCell;
+
+export const isInvalidCell = (cell: DurableCell): cell is InvalidCell => cell.status === 'invalid: environment';
+
+/** The key of a durable cell (variant and N), as {@link judgeDurable}'s `invalid` map uses it. */
+export const durableCellKey = (variant: DurableVariant, conc: number): string => `${variant}@${conc}`;
+
 export interface DurableJudgement {
   readonly profile: LimitsProfile;
   readonly fsyncP99Ms: number;
   readonly judgeability: Judgeability;
-  /** Per durable variant, one verdict per N of {@link DURABLE_CONC}, against B1′. Both variants block. */
-  readonly verdicts: Readonly<Record<DurableVariant, readonly DurableVerdict[]>>;
-  readonly exitCode: 0 | 1;
+  /** Per durable variant, one cell per N of {@link DURABLE_CONC}, against B1′: a verdict, or invalid. Both variants block. */
+  readonly verdicts: Readonly<Record<DurableVariant, readonly DurableCell[]>>;
+  /** 1: a FAIL, or a full run that can't be judged; ENVIRONMENT_EXIT_CODE: invalid cells only; 0: neither. */
+  readonly exitCode: 0 | 1 | typeof ENVIRONMENT_EXIT_CODE;
 }
 
-/** Durable mode's verdicts and exit code: G0′d − B1′ (W1) and Gp′d − B1′ (Wg) at every N, each against its durable limit. */
+/**
+ * Durable mode's verdicts and exit code: G0′d − B1′ (W1) and Gp′d − B1′ (Wg)
+ * at every N, each against its durable limit. A cell in `invalid` (keyed by
+ * {@link durableCellKey}, valued by its reason) is "invalid: environment" and
+ * is not judged; `p99s` is not asked for it.
+ */
 export function judgeDurable(
   profile: LimitsProfile,
   fsyncP99Ms: number,
   p99s: (variant: 'B1' | DurableVariant, conc: number) => readonly number[],
   judgeability: Judgeability,
   quick: boolean,
+  invalid: ReadonlyMap<string, string> = new Map(),
 ): DurableJudgement {
-  const judge = (variant: DurableVariant): DurableVerdict[] =>
-    DURABLE_CONC.map((c) => durableVerdict(profile, variant, c, fsyncP99Ms, p99s('B1', c), p99s(variant, c), judgeability));
+  const judge = (variant: DurableVariant): DurableCell[] =>
+    DURABLE_CONC.map((c): DurableCell => {
+      const note = invalid.get(durableCellKey(variant, c));
+      if (note === undefined) return durableVerdict(profile, variant, c, fsyncP99Ms, p99s('B1', c), p99s(variant, c), judgeability);
+      return {
+        variant,
+        conc: c,
+        limitMs: durableLimit(profile, variant, c, fsyncP99Ms),
+        baseLimitMs: gatedLimit(profile, DURABLE_BASE[variant], c),
+        fsyncP99Ms,
+        status: 'invalid: environment',
+        note,
+      };
+    });
   const verdicts = { G0d: judge('G0d'), Gpd: judge('Gpd') };
-  return { profile, fsyncP99Ms, judgeability, verdicts, exitCode: durableExitCode([...verdicts.G0d, ...verdicts.Gpd], judgeability, quick) };
+  const all = [...verdicts.G0d, ...verdicts.Gpd];
+  const judged = all.filter((cell): cell is DurableVerdict => !isInvalidCell(cell));
+  const base = durableExitCode(judged, judgeability, quick);
+  const exitCode = base !== 0 ? base : judged.length < all.length ? ENVIRONMENT_EXIT_CODE : 0;
+  return { profile, fsyncP99Ms, judgeability, verdicts, exitCode };
+}
+
+/** A failed durable run's journal, as its child reports it (19-16, CTO decision 3). */
+export interface FailedRunJournal {
+  readonly flushes: number;
+  readonly flushP99Ms: number;
+  /** The longest flush (lock taken to released) and lock wait the run saw, from the flush stamps. */
+  readonly flushMaxMs: number;
+  readonly lockWaitMaxMs: number;
+  readonly durableWaitP99Ms: number;
+  readonly durableTimeouts: number;
+}
+
+/** A durable child's report of a refusal its journal confirms (D9 `slow`): the refused call, its time, the journal. */
+export interface EnvironmentRefusal {
+  /** The refused call's number in the run (warm-up included), and how long it took. */
+  readonly refusedCall: number;
+  readonly refusedAfterMs: number;
+  readonly journal: FailedRunJournal;
+}
+
+const finiteField = (record: Record<string, unknown>, field: string, where: string): number => {
+  const value = record[field];
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new Error(`latency-gated: ${where}.${field} is ${JSON.stringify(value) ?? String(value)}, not a finite number of at least 0`);
+  }
+  return value;
+};
+
+/**
+ * Checks and rebuilds a child's environment refusal (its `environment`
+ * member). Throws unless every field is a finite number of at least 0 and the
+ * journal counted at least one durable-wait timeout: a refusal the journal
+ * doesn't confirm is an error, never "environment".
+ */
+export function readEnvironmentRefusal(raw: unknown): EnvironmentRefusal {
+  const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
+  if (!isRecord(raw) || !isRecord(raw.journal)) throw new Error('latency-gated: an environment refusal needs refusedCall, refusedAfterMs and journal');
+  const j = raw.journal;
+  const journal: FailedRunJournal = {
+    flushes: finiteField(j, 'flushes', 'journal'),
+    flushP99Ms: finiteField(j, 'flushP99Ms', 'journal'),
+    flushMaxMs: finiteField(j, 'flushMaxMs', 'journal'),
+    lockWaitMaxMs: finiteField(j, 'lockWaitMaxMs', 'journal'),
+    durableWaitP99Ms: finiteField(j, 'durableWaitP99Ms', 'journal'),
+    durableTimeouts: finiteField(j, 'durableTimeouts', 'journal'),
+  };
+  if (journal.durableTimeouts < 1) throw new Error('latency-gated: a refusal the journal does not count as a durable-wait timeout is not an environment refusal');
+  return { refusedCall: finiteField(raw, 'refusedCall', 'refusal'), refusedAfterMs: finiteField(raw, 'refusedAfterMs', 'refusal'), journal };
+}
+
+/** The one line an environment refusal is reported with. */
+export function environmentLine(cell: string, rep: number, r: EnvironmentRefusal): string {
+  return (
+    `invalid: environment: ${cell} rep ${rep}: call ${r.refusedCall} refused after ${r.refusedAfterMs} ms ` +
+    `(durable-wait timeout; the journal counted ${r.journal.durableTimeouts}); flushes ${r.journal.flushes}, ` +
+    `flush p99 ${r.journal.flushP99Ms} ms, max ${r.journal.flushMaxMs} ms, lock wait max ${r.journal.lockWaitMaxMs} ms`
+  );
 }
 
 /**

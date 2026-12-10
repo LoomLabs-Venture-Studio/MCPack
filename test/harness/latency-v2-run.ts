@@ -29,6 +29,7 @@ import { JOURNAL_FILE } from '../../src/journal/file-store.js';
 import { createOidcVerifier } from '../../packages/mcpack-oidc/src/index.js';
 import {
   ENDPOINT,
+  ENVIRONMENT_EXIT_CODE,
   ERA_EXIT_CODE,
   EraError,
   JOURNAL_DIR_NAME,
@@ -43,6 +44,7 @@ import {
   startRunClock,
 } from './latency-variants.js';
 import type { ChildResult, DurableHarness, DurableRunSpec, IdentitySetup, JournalSnapshot, LoopResult, RunClock, RunSpec } from './latency-variants.js';
+import type { EnvironmentRefusal, FailedRunJournal } from './latency-gated.js';
 
 async function readStdin(): Promise<string> {
   const chunks: Buffer[] = [];
@@ -201,10 +203,27 @@ export interface DurableChildResult extends ChildResult {
   readonly statProbe?: StatProbeResult;
 }
 
+/**
+ * A durable run the gate refused for a durable wait past the timeout, which
+ * its journal's own counter confirms (19-16, CTO decision: Option B). The
+ * child reports it and exits with ENVIRONMENT_EXIT_CODE.
+ */
+class EnvironmentRefused extends Error {
+  constructor(readonly refusal: EnvironmentRefusal) {
+    super('environment: a durable wait past the timeout');
+  }
+}
+
 async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
   const identity = await makeVerifier(spec.identity);
   const probe = spec.durable.statProbe ? installStatProbe(join(spec.durable.dir, JOURNAL_DIR_NAME)) : undefined;
-  const setup = { dir: spec.durable.dir, ...(spec.durable.fsyncStubMs > 0 ? { fsyncStubMs: spec.durable.fsyncStubMs } : {}) };
+  // The longest flush and lock wait, for a failed run's report (19-16, CTO decision 3): two comparisons a flush.
+  const longest = { flushMs: 0, lockWaitMs: 0 };
+  const flushStamps = (waitStart: number, acquired: number, released: number): void => {
+    if (released - acquired > longest.flushMs) longest.flushMs = released - acquired;
+    if (acquired - waitStart > longest.lockWaitMs) longest.lockWaitMs = acquired - waitStart;
+  };
+  const setup = { dir: spec.durable.dir, flushStamps, ...(spec.durable.fsyncStubMs > 0 ? { fsyncStubMs: spec.durable.fsyncStubMs } : {}) };
   let harness: DurableHarness;
   if (spec.variant === 'G0d') {
     if (spec.workload !== 'W1') throw new Error('latency-v2-run: G0′d runs W1 only');
@@ -215,6 +234,15 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
     const { makeGatedDurable } = await import('./latency-gated.js');
     harness = await makeGatedDurable(identity, { totalCalls: spec.warm + spec.measured, durable: setup });
   }
+  // The first call the gate refused, and how long it took.
+  let refused: { readonly call: number; readonly ms: number } | undefined;
+  const call = async (i: number): Promise<{ isError?: unknown }> => {
+    const t0 = performance.now();
+    const result = await harness.call(i);
+    if (result?.isError && refused === undefined) refused = { call: i, ms: performance.now() - t0 };
+    return result;
+  };
+  let closed = false;
   try {
     if (harness.protocol !== PROTOCOL) {
       throw new EraError(`latency-v2-run: negotiated ${harness.protocol}, not ${PROTOCOL}; aborting the whole report (F-7)`);
@@ -224,13 +252,13 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
     let result: LoopResult;
     let statProbe: StatProbeResult | undefined;
     if (probe === undefined) {
-      result = await closedLoop((i) => harness.call(i), spec.conc, spec.warm, spec.measured);
+      result = await closedLoop(call, spec.conc, spec.warm, spec.measured);
     } else {
       // The warm-up, then the measured calls with the probe on (call numbers continue, so each is a new call).
-      await closedLoop((i) => harness.call(i), spec.conc, spec.warm, 0);
+      await closedLoop(call, spec.conc, spec.warm, 0);
       const flushes0 = harness.journalMetrics()?.flushes ?? 0;
       probe.start();
-      result = await closedLoop((i) => harness.call(spec.warm + i), spec.conc, 0, spec.measured);
+      result = await closedLoop((i) => call(spec.warm + i), spec.conc, 0, spec.measured);
       probe.stop();
       statProbe = probe.result(spec.measured, (harness.journalMetrics()?.flushes ?? 0) - flushes0);
     }
@@ -249,8 +277,32 @@ async function runDurable(spec: DurableRunSpec): Promise<DurableChildResult> {
       journal: harness.journalMetrics(),
       ...(statProbe === undefined ? {} : { statProbe }),
     };
+  } catch (error: unknown) {
+    if (error instanceof EraError) throw error;
+    // A failed run prints its journal (CTO decision 3). Closing first lets a stalled flush land, within the
+    // journal's own close timeout, so the longest flush counts it.
+    const before = harness.journalMetrics();
+    await harness.close().catch(() => undefined);
+    closed = true;
+    const journal: FailedRunJournal = {
+      flushes: before?.flushes ?? 0,
+      flushP99Ms: before?.flushP99Ms ?? 0,
+      flushMaxMs: r3(longest.flushMs),
+      lockWaitMaxMs: r3(longest.lockWaitMs),
+      durableWaitP99Ms: before?.durableWaitP99Ms ?? 0,
+      durableTimeouts: before?.durableTimeouts ?? 0,
+    };
+    process.stderr.write(
+      `latency-v2-run: ${spec.variant} N=${spec.conc} rep ${spec.rep} failed; journal ${JSON.stringify(journal)}` +
+        `${refused === undefined ? '' : `; first refused call ${refused.call} after ${r3(refused.ms)} ms`}\n`,
+    );
+    // Only a refusal the journal counts as a durable-wait timeout is the environment's; anything else is an error.
+    if (refused !== undefined && journal.durableTimeouts > 0) {
+      throw new EnvironmentRefused({ refusedCall: refused.call, refusedAfterMs: r3(refused.ms), journal });
+    }
+    throw error;
   } finally {
-    await harness.close();
+    if (!closed) await harness.close();
   }
 }
 
@@ -264,6 +316,10 @@ main().then(
     process.stdout.write(`${JSON.stringify(result)}\n`, () => process.exit(0));
   },
   (error: unknown) => {
+    if (error instanceof EnvironmentRefused) {
+      process.stdout.write(`${JSON.stringify({ environment: error.refusal })}\n`, () => process.exit(ENVIRONMENT_EXIT_CODE));
+      return;
+    }
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`, () =>
       process.exit(error instanceof EraError ? ERA_EXIT_CODE : 1),
     );

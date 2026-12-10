@@ -166,6 +166,7 @@ import { W1_ARG_BYTES, w1Args } from './corpus.js';
 import {
   DURABLE_LABEL,
   ENDPOINT,
+  ENVIRONMENT_EXIT_CODE,
   ERA_EXIT_CODE,
   EraError,
   PROTOCOL,
@@ -197,16 +198,20 @@ import {
   LIMITS_DECISION,
   LIMITS_PROFILES,
   LIMITS_PROFILE_ABOUT,
+  durableCellKey,
   durableJudgeability,
   durableLimit,
+  environmentLine,
   gatedLimit,
   gatedPlan,
+  isInvalidCell,
   isLimitsProfile,
   judgeDurable,
   judgeGated,
+  readEnvironmentRefusal,
   stubDelayBeyondLimit,
 } from './latency-gated.js';
-import type { DurableVerdict, GatedVerdict, JudgedVariant, LimitsProfile } from './latency-gated.js';
+import type { DurableCell, EnvironmentRefusal, GatedVerdict, JudgedVariant, LimitsProfile } from './latency-gated.js';
 import { QUICK_REFERENCE_SAMPLES, REFERENCE_SAMPLES, fsyncReference, sessionFsyncP99 } from './fsync-reference.js';
 import type { FsyncReference } from './fsync-reference.js';
 import {
@@ -370,6 +375,13 @@ function childEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+/** A durable run the gate refused for a durable wait past the timeout, confirmed by its journal (19-16, Option B). */
+class EnvironmentRefusalError extends Error {
+  constructor(readonly refusal: EnvironmentRefusal) {
+    super('environment refusal');
+  }
+}
+
 interface RunRecord extends ChildResult {
   /** Position in the session's run order (0-based). */
   seq: number;
@@ -389,7 +401,7 @@ async function runChild(
   seq: number,
   execArgv: readonly string[],
   childPath = CHILD_PATH,
-  options: { readonly timeoutMs?: number; readonly raw?: (parsed: unknown) => void } = {},
+  options: { readonly timeoutMs?: number; readonly raw?: (parsed: unknown) => void; readonly environment?: boolean } = {},
 ): Promise<RunRecord> {
   const label = runLabel(spec);
   const timeoutMs = options.timeoutMs ?? childTimeoutMs(spec.warm, spec.measured);
@@ -424,6 +436,16 @@ async function runChild(
   const processWallMs = Math.round(performance.now() - t0);
   if (timedOut) throw new Error(`latency-v2: the child for ${label} did not finish within ${timeoutMs} ms; killed, aborting the whole report`);
   if (code === ERA_EXIT_CODE) throw new EraError(`latency-v2: ${label} negotiated another era than ${PROTOCOL}; aborting the whole report (F-7)`);
+  // 19-16 (Option B): a durable child's refusal its journal confirms is the environment's, reported, not a crash.
+  if (code === ENVIRONMENT_EXIT_CODE && options.environment === true) {
+    let report: unknown;
+    try {
+      report = (JSON.parse(out.trim().split('\n').at(-1) ?? '') as { environment?: unknown }).environment;
+    } catch {
+      throw new Error(`latency-v2: the child for ${label} exited with ${code} without its refusal report; aborting the whole report`);
+    }
+    throw new EnvironmentRefusalError(readEnvironmentRefusal(report));
+  }
   if (code !== 0) throw new Error(`latency-v2: the child for ${label} exited with ${String(code)}`);
   const line = out.trim().split('\n').at(-1) ?? '';
   let parsed: unknown;
@@ -1118,12 +1140,16 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
 
     const runs: DurableRun[] = [];
     const probes: { variant: DurableVariant; conc: number; p99: number; probe: StatProbeResult }[] = [];
+    /** Option B (19-16): refused durable runs, by cell; and refused probe runs (reported). */
+    type Refused = { seq: number; rep: number; variant: DurableVariant; conc: number; refusal: EnvironmentRefusal };
+    const refusals: Refused[] = [];
+    const probeRefusals: Refused[] = [];
     /** One single-copy run: B1′, or G0′d or Gp′d over a journal in its own folder (removed after). */
     const single = async (
       key: { readonly variant: 'B1' | DurableVariant; readonly conc: number; readonly rep: number },
       seq: number,
       statProbe: boolean,
-    ): Promise<{ run: DurableRun; probe: StatProbeResult | null }> => {
+    ): Promise<{ run: DurableRun; probe: StatProbeResult | null } | { run: null; refusal: EnvironmentRefusal }> => {
       const loadAvg1m = runConditions().loadAvg1m;
       let raw: unknown;
       const keep = { raw: (parsed: unknown) => (raw = parsed) };
@@ -1149,7 +1175,13 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
           durable: { dir: runDir, fsyncStubMs, statProbe },
         };
         const asRun = spec as unknown as RunSpec;
-        const r = await runChild(asRun, seq, execArgv, CHILD_PATH, { ...keep, timeoutMs: durableTimeoutMs(fsyncStubMs) });
+        let r: RunRecord;
+        try {
+          r = await runChild(asRun, seq, execArgv, CHILD_PATH, { ...keep, timeoutMs: durableTimeoutMs(fsyncStubMs), environment: true });
+        } catch (error: unknown) {
+          if (error instanceof EnvironmentRefusalError) return { run: null, refusal: error.refusal };
+          throw error;
+        }
         const label = runLabel(asRun);
         const fields = raw as Record<string, unknown>;
         const journal = readJournal(fields.journal, label);
@@ -1201,7 +1233,15 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
     for (const [seq, step] of plan.entries()) {
       const tag = `[${seq + 1}/${total}] rep ${step.rep}`;
       if (step.kind === 'single') {
-        const { run } = await single(step, seq, false);
+        const outcome = await single(step, seq, false);
+        if (outcome.run === null) {
+          // Option B: the cell is invalid: environment; the session goes on.
+          const variant = step.variant as DurableVariant;
+          refusals.push({ seq, rep: step.rep, variant, conc: step.conc, refusal: outcome.refusal });
+          console.error(`${tag} ${environmentLine(`${DURABLE_LABEL[variant]} N=${step.conc}`, step.rep, outcome.refusal)}`);
+          continue;
+        }
+        const run = outcome.run;
         runs.push(run);
         console.error(
           `${tag} N=${run.conc} ${run.workload}/L1/${run.variant === 'B1' ? 'B1′' : DURABLE_LABEL[run.variant]}: p50 ${run.p50} p99 ${run.p99} ms, ` +
@@ -1253,11 +1293,18 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
     for (const variant of probeRuns === 0 ? [] : DURABLE_VARIANTS) {
       for (const conc of DURABLE_CONC) {
         const seq = plan.length + probes.length;
-        const { run, probe } = await single({ variant, conc, rep: 0 }, seq, true);
-        probes.push({ variant, conc, p99: run.p99, probe: probe! });
+        const outcome = await single({ variant, conc, rep: 0 }, seq, true);
+        if (outcome.run === null) {
+          // A reported run: its refusal is recorded and changes no exit code.
+          probeRefusals.push({ seq, rep: 0, variant, conc, refusal: outcome.refusal });
+          console.error(`[${seq + 1}/${total}] miss catch-up probe (reported) ${environmentLine(`${DURABLE_LABEL[variant]} N=${conc}`, 0, outcome.refusal)}`);
+          continue;
+        }
+        const probe = outcome.probe!;
+        probes.push({ variant, conc, p99: outcome.run.p99, probe });
         console.error(
-          `[${seq + 1}/${total}] miss catch-up probe ${DURABLE_LABEL[variant]} N=${conc} (reported): ${probe!.missStatsPerCall} get-stats a call, ` +
-            `stat p50 ${probe!.statUs.p50} µs, p99 ${probe!.statUs.p99} µs; ${probe!.flushStatsPerFlush} stats a flush`,
+          `[${seq + 1}/${total}] miss catch-up probe ${DURABLE_LABEL[variant]} N=${conc} (reported): ${probe.missStatsPerCall} get-stats a call, ` +
+            `stat p50 ${probe.statUs.p50} µs, p99 ${probe.statUs.p99} µs; ${probe.flushStatsPerFlush} stats a flush`,
         );
       }
     }
@@ -1275,13 +1322,19 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       }
       return rs.map((r) => r.p99);
     };
-    const judgement = judgeDurable(LIMITS_PROFILE, fsyncP99Ms, p99s, judgeability, QUICK);
+    const invalid = new Map<string, string>();
+    for (const r of refusals) {
+      const key = durableCellKey(r.variant, r.conc);
+      const line = environmentLine(`${DURABLE_LABEL[r.variant]} N=${r.conc}`, r.rep, r.refusal);
+      invalid.set(key, invalid.has(key) ? `${invalid.get(key)!}; ${line}` : line);
+    }
+    const judgement = judgeDurable(LIMITS_PROFILE, fsyncP99Ms, p99s, judgeability, QUICK, invalid);
     const twoCopy: TwoCopyCell[] = COPIES
       ? DURABLE_CONC.map((conc) =>
           twoCopyCell({
             conc,
             runs: twoCopyRuns,
-            oneCopy: p99s('G0d', conc),
+            oneCopy: invalid.has(durableCellKey('G0d', conc)) ? null : p99s('G0d', conc),
             b1: p99s('B1', conc),
             fsyncP99Ms,
             oneCopyLineMs: durableLimit(LIMITS_PROFILE, 'G0d', conc, fsyncP99Ms),
@@ -1291,7 +1344,10 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       : [];
     const busyIdle = busyIdleRuns.length > 0 ? busyIdleCell(busyIdleRuns) : null;
 
-    const describe = (v: DurableVerdict) => ({
+    const describe = (v: DurableCell) =>
+      isInvalidCell(v)
+        ? { verdict: v.status, limitMs: r3(v.limitMs), phase18LimitMs: v.baseLimitMs, fsyncP99Ms: v.fsyncP99Ms, blocking: true, note: v.note }
+        : {
       n: v.summary.n,
       differences: v.summary.differences.map(r3),
       hodgesLehmannMs: r3(v.summary.hodgesLehmann),
@@ -1302,12 +1358,15 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       blocking: true,
       verdict: v.status,
       ...(v.note === null ? {} : { note: v.note }),
-    });
+          };
     const describeCopies = (c: TwoCopyCell) => ({
       note: 'reported, not judged (D-19-45)',
       reps: c.reps,
       pairs: c.pairs,
-      twoCopies_minus_oneCopy: { hodgesLehmannMs: r3(c.vsOneCopy.hodgesLehmann), ci95: hlCi(c.vsOneCopy) },
+      twoCopies_minus_oneCopy:
+        c.vsOneCopy === null
+          ? 'not computed: the one-copy G0′d cell is invalid: environment'
+          : { hodgesLehmannMs: r3(c.vsOneCopy.hodgesLehmann), ci95: hlCi(c.vsOneCopy) },
       twoCopies_minus_B1: { hodgesLehmannMs: r3(c.vsB1.hodgesLehmann), ci95: hlCi(c.vsB1), oneCopyLineMs: r3(c.oneCopyLineMs), withinOneCopyLine: c.withinOneCopyLine },
       tm9: {
         waitStrategy: 'I-worker (the file store’s default write lock, src/journal/wait.ts; D-19-45)',
@@ -1335,9 +1394,18 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       busyHolderHoldP99Ms: busyHoldP99,
       busyHolderHoldOverF: ratio(busyHoldP99),
     };
+    // Every run that finished, an invalid cell's too (its data is kept, never judged).
     const cellOf = (variant: 'B1' | DurableVariant, conc: number) => {
-      const xs = p99s(variant, conc);
-      return { p99Median: r3(median(xs)), p99Min: Math.min(...xs), p99Max: Math.max(...xs) };
+      const xs = runs.filter((r) => r.variant === variant && r.conc === conc).map((r) => r.p99);
+      const key = variant === 'B1' ? undefined : durableCellKey(variant, conc);
+      if (xs.length === 0) return { runs: 0, ...(key !== undefined && invalid.has(key) ? { status: 'invalid: environment' } : {}) };
+      return {
+        runs: xs.length,
+        p99Median: r3(median(xs)),
+        p99Min: Math.min(...xs),
+        p99Max: Math.max(...xs),
+        ...(key !== undefined && invalid.has(key) ? { status: 'invalid: environment' } : {}),
+      };
     };
     const cells = Object.fromEntries([
       ...(['B1', ...DURABLE_VARIANTS] as const).flatMap((v) => DURABLE_CONC.map((c) => [`${v}@${c}`, cellOf(v, c)] as const)),
@@ -1381,6 +1449,12 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
             ],
           }
         : 'skipped (--no-copies)',
+      environment: {
+        note: 'Option B (19-16, CTO): a durable run the gate refused for a durable wait past the timeout, confirmed by its journal, makes its cell invalid: environment, never PASS',
+        invalidCells: [...invalid.keys()],
+        refusedRuns: refusals.map(({ seq, rep, variant, conc, refusal }) => ({ seq, rep, variant: DURABLE_LABEL[variant], conc, ...refusal })),
+        refusedProbeRuns: probeRefusals.map(({ seq, variant, conc, refusal }) => ({ seq, variant: DURABLE_LABEL[variant], conc, ...refusal })),
+      },
       missCatchUp: {
         note: "reported, never paired: 19-08's miss catch-up (a store read that misses catches up first: one synchronous stat when nothing is new), counted by caller in an instrumented run",
         runs: probes.map(({ variant, conc, p99, probe }) => ({ variant: DURABLE_LABEL[variant], conc, instrumentedP99Ms: p99, ...probe })),
@@ -1396,6 +1470,10 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
       '|---|---|---|---|---|---|---|---|',
       ...DURABLE_VARIANTS.flatMap((variant) =>
         judgement.verdicts[variant].map((v) => {
+          if (isInvalidCell(v)) {
+            const why = v.note.replaceAll('invalid: environment: ', '');
+            return `| ${DURABLE_LABEL[variant]} | ${LIMITS_PROFILE} | N=${v.conc} | ${fsyncP99Ms} | ${r3(v.limitMs)} | none | none | invalid: environment (${why}) |`;
+          }
           const ci = v.summary.ci.bounded ? `${r3(v.summary.ci.lower!)}–${r3(v.summary.ci.upper!)}` : `unbounded (n=${v.summary.n})`;
           const verdict = v.status === 'not judged' ? `not judged: ${v.note ?? ''}` : v.status;
           return `| ${DURABLE_LABEL[variant]} | ${LIMITS_PROFILE} | N=${v.conc} | ${fsyncP99Ms} | ${r3(v.limitMs)} | ${r3(v.summary.hodgesLehmann)} | ${ci} | ${verdict} |`;
@@ -1431,16 +1509,19 @@ async function durableMain(execArgv: readonly string[]): Promise<number> {
     console.log(rows.join('\n'));
 
     // ── Summary lines ──
-    const verdictLine = (variant: DurableVariant, vs: readonly DurableVerdict[]): string =>
+    const verdictLine = (variant: DurableVariant, vs: readonly DurableCell[]): string =>
       `durable ${DURABLE_LABEL[variant]} − B1′ (blocking, ${LIMITS_PROFILE} limits + 2 × fsync_p99 ${fsyncP99Ms} ms): ` +
       vs
         .map((v) => {
+          if (isInvalidCell(v)) return `N=${v.conc}: invalid: environment (limit ${r3(v.limitMs)} ms)`;
           const ci = v.summary.ci.bounded ? `95% CI ${r3(v.summary.ci.lower!)}–${r3(v.summary.ci.upper!)}` : `95% CI unbounded at n=${v.summary.n}`;
           return `N=${v.conc}: HL ${r3(v.summary.hodgesLehmann)} ms (${ci}; limit ${r3(v.limitMs)} ms) ${v.status}`;
         })
         .join('; ');
     console.log(verdictLine('G0d', judgement.verdicts.G0d));
     console.log(verdictLine('Gpd', judgement.verdicts.Gpd));
+    // Option B: one line per refused judged run; a FAIL elsewhere still exits 1, invalid cells alone exit ENVIRONMENT_EXIT_CODE.
+    for (const r of refusals) console.log(environmentLine(`${DURABLE_LABEL[r.variant]} N=${r.conc}`, r.rep, r.refusal));
     if (!judgeability.judged) console.log(`not judged: ${judgeability.reasons.join('; ')}`);
     if (COPIES) {
       console.log(
