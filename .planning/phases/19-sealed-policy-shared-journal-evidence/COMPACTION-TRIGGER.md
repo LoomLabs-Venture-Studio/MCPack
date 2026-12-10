@@ -15,6 +15,8 @@ Item 5 of the 19-15 follow-up. Prepared on `prep/19-compaction-trigger` (from c6
 
 Model: an ordinary gated call writes about 6.4 KB (the Gp′d workload). One compaction holds the write lock for about 22 ms plus 5.2 ms per MiB of snapshot (option B). The duty checks every 5 s. Measured on the 19-15 test machine.
 
+**Caveat (independent review, 2026-12-10):** the hold grows with the number of live records as well as their bytes. The 5.2 ms per MiB was measured with records of about 1 to 1.5 KB. For a live state of small (~690-byte) window records, the review measured about 10.7 ms per MiB on a faster CPU, so for window-heavy live states the times under the lock below are about twice those shown. The review's restart reads, on records of that size, were also a little longer: 2.0 s at 88.5 MiB and 3.4 s at 138 MiB, about 2.3 to 2.5 s at 100 MiB and 3.2 s at 131 MiB.
+
 | | 64 MiB, ×2 | **100 MiB, ×2 (decided)** |
 |---|---|---|
 | **Largest journal**, usual small live state | 67 MiB at 100 calls/s, 95 MiB at 1,000 | **103 MiB at 100 calls/s, 131 MiB at 1,000** |
@@ -87,7 +89,15 @@ Same model. The 64 MiB rows are the values as first presented.
 
 ## A limit no trigger changes
 
-Each compaction holds the write lock for about 22 ms plus 5.2 ms per MiB of live state (test machine). A trigger decides how often that happens, not how long it lasts. Past about 380 MiB of live state the hold exceeds `durableWaitTimeoutMs`'s 2 s default, so calls waiting through it get the generic refusal. Only a cheaper snapshot write would change that.
+Each compaction holds the write lock while it seals and writes the snapshot, so the hold grows with the live state. A trigger decides how often that happens, not how long it lasts. Calls that wait through a hold longer than `durableWaitTimeoutMs` (default 2 s) get the generic refusal.
+
+**How large a live state reaches 2 s:**
+- **Small window records (~690 bytes):** about 5.9 ms plus 10.7 ms per MiB, measured by the independent review on a fast desktop CPU (5.6 GHz). That reaches 2 s near **186 MiB** of live state, about 280,000 records. On a CPU half as fast it would be near 95 to 100 MiB.
+- **Larger records (~1 to 1.5 KB):** about 22 ms plus 5.2 ms per MiB on the 19-15 machine, reaching 2 s near 380 MiB. That was this note's earlier figure; it is optimistic for small-record states.
+
+The size trigger doesn't introduce this: the old 64 MiB rule had the same hold, and hit it every 5 s once it looped.
+
+**Carry item: incremental compaction (Phase 20).** Writing the snapshot in parts, so the hold no longer grows with the whole live state.
 
 ## What is prepared
 
@@ -96,7 +106,12 @@ Each compaction holds the write lock for about 22 ms plus 5.2 ms per MiB of live
   - `SIZE_TRIGGER`, the rule; nothing of the alternatives is in code;
   - a test-only `sizeTrigger` option of the duty.
 - **`src/journal/file-store.ts`:** `compactionStatus().snapshotBytes`, the size of the snapshot the current file starts with (0 for a file never compacted). It is computed from the file's batch index, the same in the compacting copy, a reloading copy and after a restart.
-- **`docs/journal.md`, the [DOCUMENTED] trigger text:** the decided rule, the disk to allow (about 400 MiB for the usual live state) and the restart read (about 2 s per 100 MiB of gated calls).
+- **A warning when low disk space skips a due compaction** ([DOCUMENTED]; the review found the skip silent). It is logged once when the skip starts, then at most once an hour while it lasts:
+  > MCPack: warning: compaction is due but skipped: the journal's filesystem has … free, and compaction needs the journal's size (…) plus 128 MiB. The journal keeps growing until there is room; with under 64 MiB free, gated calls are refused. Free some space or move the journal to a larger disk. This warning repeats at most once an hour while it lasts.
+- **`docs/journal.md`:**
+  - the [DOCUMENTED] trigger text: the decided rule, the disk to allow (about 400 MiB for the usual live state) and the restart read (about 2 to 2.5 s per 100 MiB of gated calls);
+  - the warning's line;
+  - how long one compaction holds the write lock.
 - **Tests (`test/compaction.test.ts`):**
   - the rule branch by branch on a fake clock, boundaries included (at 100 MiB, a 50 MiB snapshot is exactly half);
   - `snapshotBytes` in each copy and after a restart;
@@ -105,8 +120,10 @@ Each compaction holds the write lock for about 22 ms plus 5.2 ms per MiB of live
     - The number of compactions in an hour must lie within the bounds the rule gives for the bytes written.
     - The old rule compacts at every look; the rule in force 4 times in the hour.
   - Both rule tests fail with the old one-line rule restored.
+  - **The independent review's T1 to T4**, ported and credited: a snapshot of several batches; a torn tail right after a compaction; the kept file settled, then a live state that shrinks; the duty moving to a copy that hasn't caught up.
+  - **The low-disk warning:** its rate limit on a fake clock, and its exact text.
 - **The journal soak's bound, derived from the rule:** the larger of 100 MiB and twice a 2 MiB live state, plus 32 MiB of slack, so **132 MiB (it was 64 + 32 = 96 MiB)**.
   - The live-state bound is checked after the run.
   - The harness now also reads the file's size just before each look of the duty. Before, it read only after the look, missing the peak a compaction removes.
   - The quick soak's files grow about 1 MiB per 1,000 calls, so the size rule compacts them at about 100 MiB. Quick soak: largest journal 101.5 MiB, largest snapshot 0.9 MiB, PASS.
-- **Unchanged:** the hourly and daily triggers, the kept file, FU-08, the free-space check, the signed format. No public API, configuration key, message or metric.
+- **Unchanged:** the hourly and daily triggers, the kept file, FU-08, the free-space check itself, the signed format. No public API, configuration key or metric. One new message: the low-disk warning above.
