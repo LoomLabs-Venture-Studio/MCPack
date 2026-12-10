@@ -38,6 +38,7 @@ import { createBuildBackend } from '../../src/backend.js';
 import type { BuildToolDefinition } from '../../src/backend.js';
 import { loadManifest, manifestToolEntry } from '../../src/manifest/manifest.js';
 import { nodeRawFs } from '../../src/journal/fileops.js';
+import { JOURNAL_FILE } from '../../src/journal/file-store.js';
 import type { RawFs } from '../../src/journal/fileops.js';
 import type { DeploymentKeysConfig, KeyPurpose } from '../../src/keys/provider.js';
 import type { MCPackMetrics } from '../../src/metrics.js';
@@ -316,19 +317,32 @@ export function writeBenchManifest(
 }
 
 /**
- * LD-4's stub: a `RawFs` whose `fsync` resolves `delayMs` (rounded up to a
- * whole ms) after the real one. Every durable commit waits for an `fsync`, so
- * every call waits at least that long: a slower disk, not a blocked event
- * loop.
+ * LD-4's stub: a `RawFs` whose `fsync` of the journal file `journalPath`
+ * resolves `delayMs` (rounded up to a whole ms) after the real one. Every
+ * durable commit waits for that `fsync`, so every call waits at least that
+ * long: a slower disk, not a blocked event loop. Other `fsync`s (the startup
+ * probe's file, the directory) are not delayed. With `realFsync: false` (LD-4
+ * in process, a stubbed journal) no `fsync` touches the disk at all.
  */
-export function slowFsyncRawFs(delayMs: number): RawFs {
+export function slowFsyncRawFs(delayMs: number, journalPath: string, opts: { readonly realFsync?: boolean } = {}): RawFs {
   if (!(Number.isFinite(delayMs) && delayMs > 0)) throw new Error(`latency-v2: the fsync stub needs a delay above 0 ms, got ${delayMs}`);
   const wait = Math.ceil(delayMs);
+  const real = opts.realFsync !== false;
+  const journalFds = new Set<number>();
   return {
     ...nodeRawFs,
+    open: async (path: string, flags: Parameters<RawFs['open']>[1], mode?: number) => {
+      const fd = await nodeRawFs.open(path, flags, mode);
+      if (path === journalPath) journalFds.add(fd);
+      return fd;
+    },
+    close: async (fd: number) => {
+      journalFds.delete(fd);
+      await nodeRawFs.close(fd);
+    },
     fsync: async (fd: number) => {
-      await nodeRawFs.fsync(fd);
-      await new Promise<void>((done) => setTimeout(done, wait));
+      if (real) await nodeRawFs.fsync(fd);
+      if (journalFds.has(fd)) await new Promise<void>((done) => setTimeout(done, wait));
     },
   };
 }
@@ -345,6 +359,8 @@ export interface DurableSetup {
   readonly keys?: DeploymentKeysConfig;
   /** Shared by copies of one deployment; default a manifest written into `dir`. */
   readonly manifest?: ManifestConfig;
+  /** LD-4 in process only: the stub replaces the real `fsync` instead of following it, and tmpfs is accepted. */
+  readonly stubbedJournal?: boolean;
 }
 
 /** The durable part of a deployment's config (journal, manifest, keys) and its journal seams, undefined when none is set. */
@@ -359,8 +375,10 @@ export function durableDeployment(
 } {
   const manifest = setup.manifest ?? writeBenchManifest(setup.dir, deploymentId, tools, rulebook);
   const stub = setup.fsyncStubMs ?? 0;
+  const stubbed = setup.stubbedJournal === true;
   const io: JournalIo = {
-    ...(stub > 0 ? { raw: slowFsyncRawFs(stub) } : {}),
+    ...(stub > 0 ? { raw: slowFsyncRawFs(stub, join(setup.dir, JOURNAL_DIR_NAME, JOURNAL_FILE), { realFsync: !stubbed }) } : {}),
+    ...(stubbed ? { allowTmpfsForTests: true } : {}),
     ...(setup.flushStamps === undefined ? {} : { flushStamps: setup.flushStamps }),
   };
   return {
@@ -612,6 +630,15 @@ export interface ChildResult extends RunKey, LoopResult {
 
 /** The exit code a child uses for an era failure, so the parent aborts with EraError. */
 export const ERA_EXIT_CODE = 3;
+
+/**
+ * 19-16 (CTO decision, Option B): the exit code of a durable child whose call
+ * the gate refused for a durable wait past the timeout (D9 `slow`,
+ * `journal.durable_timeout`), confirmed by the journal's own counter. The
+ * orchestrator marks that run's cell "invalid: environment" and finishes the
+ * session; it exits with this code when that is the only problem.
+ */
+export const ENVIRONMENT_EXIT_CODE = 4;
 
 /** Whether a variant runs behind MCPack's edge and so needs the identity. */
 export const needsIdentity = (variant: Variant): boolean => variant === 'G0' || variant === 'W0';

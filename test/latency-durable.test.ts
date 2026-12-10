@@ -6,14 +6,19 @@
  * the judged run is `latency-v2.ts --durable`, on the board's machine
  * (19-18) and with the CI ceilings in the `latency` job.
  *
- * Two harness runs are spawned once, at the same time, through `npx tsx` (as
- * LC-3): a quick durable run with the copies (LD-3, T-M9) and the LD-4
- * self-test (six repetitions, no copies, G0′d's fsync stubbed past the board
- * limits; CTO decision 3). Gp′d's side of LD-4 is checked in process: the
- * same stub reaches every Gp′d call, and a Gp′d miss alone exits 1.
+ * One harness run is spawned, alone and never beside another spawn, through
+ * `npx tsx` (as LC-3; tsx is not a local dependency): a quick durable run with
+ * the copies (LD-3, T-M9). A refusal its journal confirms (the harness exits
+ * ENVIRONMENT_EXIT_CODE with an `invalid: environment` line; CTO decision,
+ * Option B) skips those two tests with that reason, and nothing else does;
+ * any other failure shows the child's whole stdout and stderr tails, its
+ * signal and any spawn error (the floor job's silent exit, CI run
+ * 48464653298). LD-4 runs in process on a stubbed journal (an `fsync` that
+ * never touches the disk, on tmpfs where there is one), so no disk stall
+ * reaches it; Gp′d's side is checked in process too.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, statfsSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statfsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -28,12 +33,16 @@ import {
   DURABLE_BASE,
   DURABLE_CONC,
   JUDGED_FSYNC_SAMPLES,
+  durableCellKey,
   durableExitCode,
   durableJudgeability,
   durableLimit,
   durableVerdict,
+  environmentLine,
+  isInvalidCell,
   judgeDurable,
   makeGatedDurable,
+  readEnvironmentRefusal,
   stubDelayBeyondLimit,
 } from './harness/latency-gated.js';
 import type { LimitsProfile } from './harness/latency-gated.js';
@@ -49,7 +58,7 @@ import {
 } from './harness/latency-copies.js';
 import type { CopiesAnalysis, CopyResult } from './harness/latency-copies.js';
 import { REFERENCE_SAMPLES, sessionFsyncP99 } from './harness/fsync-reference.js';
-import { ENDPOINT } from './harness/latency-variants.js';
+import { ENDPOINT, ENVIRONMENT_EXIT_CODE, closedLoop, makeBare, makeDurableNoPlan } from './harness/latency-variants.js';
 import type { DurableVariant } from './harness/latency-variants.js';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -60,23 +69,49 @@ const runsWith =
   (variant: 'B1' | DurableVariant, conc: number): number[] =>
     Array.from({ length: REPS }, (_, i) => 1 + (variant === 'B1' ? 0 : added[variant][conc]!) + i * 0.001);
 const FULL = durableJudgeability({ quick: false, references: [{ n: 1000 }, { n: 1000 }] });
+const shmIsTmpfs = process.platform === 'linux' && existsSync('/dev/shm') && statfsSync('/dev/shm').type >>> 0 === 0x01021994;
 
 interface Spawned {
   readonly status: number | null;
+  readonly signal: NodeJS.Signals | null;
+  /** A spawn error (`npx` not found, and the like), or null. */
+  readonly error: string | null;
   readonly stdout: string;
   readonly stderr: string;
 }
 
-/** The harness through `npx tsx`, as LC-3 runs it (tsx is not a dependency). */
+/** The harness through `npx tsx`, as LC-3 runs it (tsx is not a local dependency). */
 function harness(args: readonly string[]): Promise<Spawned> {
   return new Promise((done) => {
     const child = spawn('npx', ['--yes', 'tsx', 'test/harness/latency-v2.ts', ...args], { cwd: ROOT });
     let stdout = '';
     let stderr = '';
+    let error: string | null = null;
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk));
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
-    child.on('close', (status) => done({ status, stdout, stderr }));
+    child.on('error', (e) => (error = e.message));
+    child.on('close', (status, signal) => done({ status, signal, error, stdout, stderr }));
   });
+}
+
+/** Everything about a spawned run that failed, for the assertion message: exit, signal, spawn error, both tails. */
+function diagnosis(run: Spawned): string {
+  return [
+    `exit status ${String(run.status)}, signal ${String(run.signal)}, spawn error ${String(run.error)}`,
+    `stdout (${run.stdout.length} chars, tail): ${run.stdout.slice(-4000) || '(empty)'}`,
+    `stderr (${run.stderr.length} chars, tail): ${run.stderr.slice(-4000) || '(empty)'}`,
+  ].join('\n');
+}
+
+/**
+ * The reason to skip a test of the spawned run: only a refusal its journal
+ * confirmed, which the harness reports with ENVIRONMENT_EXIT_CODE and an
+ * `invalid: environment` line (CTO decision, Option B). Otherwise undefined.
+ */
+function environmentSkip(run: Spawned): string | undefined {
+  if (run.status !== ENVIRONMENT_EXIT_CODE) return undefined;
+  const line = run.stdout.split('\n').find((l) => l.startsWith('invalid: environment: '));
+  return line === undefined ? undefined : `the run's disk stalled past the durable-wait timeout (${line})`;
 }
 
 /** The report: the JSON object that starts durable mode's stdout. */
@@ -87,14 +122,10 @@ function reportOf(stdout: string): Record<string, unknown> {
 }
 
 let quickRun: Spawned;
-let stubRun: Spawned;
 
 beforeAll(async () => {
-  [quickRun, stubRun] = await Promise.all([
-    harness(['--durable', '--quick']),
-    // LD-4: the board limits explicitly; every journal fsync of G0′d waits that run's limit plus 3 ms (Gp′d runs unstubbed).
-    harness(['--durable', '--quick', '--reps', '6', '--no-copies', '--stub-beyond-limit-ms', '3', '--limits', 'board']),
-  ]);
+  // Alone: no other spawn runs beside it (CTO decision 5).
+  quickRun = await harness(['--durable', '--quick']);
 }, 1_800_000);
 
 describe('LD-1: durable limits (Q4 (a)) and the verdict', () => {
@@ -201,18 +232,93 @@ describe('LD-2: what cannot give a judged verdict', () => {
     await expect(checkDurableDirectory('/x', on(0xef53))).resolves.toEqual({ type: '0xef53', name: 'ext4' });
   });
 
-  const shmIsTmpfs = process.platform === 'linux' && existsSync('/dev/shm') && statfsSync('/dev/shm').type >>> 0 === 0x01021994;
   it.skipIf(!shmIsTmpfs)('LD-2: the harness refuses a tmpfs --dir before any run', () => {
     const run = spawnSync('npx', ['--yes', 'tsx', 'test/harness/latency-v2.ts', '--durable', '--quick', '--dir', '/dev/shm'], {
       cwd: ROOT,
       encoding: 'utf8',
       timeout: 120_000,
     });
-    expect(run.status).toBe(1);
-    expect(run.stderr).toMatch(/refused \(LD-2\).*tmpfs/);
+    const why = `status ${String(run.status)}, signal ${String(run.signal)}, error ${String(run.error?.message)}\nstdout: ${run.stdout.slice(-2000)}\nstderr: ${run.stderr.slice(-2000)}`;
+    expect(run.status, why).toBe(1);
+    expect(run.stderr, why).toMatch(/refused \(LD-2\).*tmpfs/);
     expect(run.stdout).not.toMatch(/durable G0′d/);
   });
 });
+
+describe('LD-2: a refused durable run is invalid: environment, never a latency sample (CTO decision, Option B)', () => {
+  const refusal = (durableTimeouts: number) => ({
+    refusedCall: 16_020,
+    refusedAfterMs: 2_001.5,
+    journal: { flushes: 16_000, flushP99Ms: 1.2, flushMaxMs: 2_300, lockWaitMaxMs: 0.9, durableWaitP99Ms: 1.4, durableTimeouts },
+  });
+
+  it('LD-2: a refusal the journal counts is read and reported on one line; one it does not count is an error', () => {
+    const r = readEnvironmentRefusal(refusal(1));
+    expect(r).toEqual(refusal(1));
+    expect(environmentLine('G0′d N=1', 0, r)).toBe(
+      'invalid: environment: G0′d N=1 rep 0: call 16020 refused after 2001.5 ms (durable-wait timeout; the journal counted 1); ' +
+        'flushes 16000, flush p99 1.2 ms, max 2300 ms, lock wait max 0.9 ms',
+    );
+    expect(() => readEnvironmentRefusal(refusal(0))).toThrow(/not an environment refusal/);
+    expect(() => readEnvironmentRefusal({ ...refusal(1), refusedAfterMs: Number.NaN })).toThrow(/refusedAfterMs/);
+    expect(() => readEnvironmentRefusal({ refusedCall: 1, refusedAfterMs: 1 })).toThrow(/needs/);
+    expect(() => readEnvironmentRefusal({ ...refusal(1), journal: { ...refusal(1).journal, flushMaxMs: -1 } })).toThrow(/flushMaxMs/);
+  });
+
+  it('LD-2: an invalid cell is never judged or PASS; alone it exits ENVIRONMENT_EXIT_CODE, beside a FAIL 1', () => {
+    expect(ENVIRONMENT_EXIT_CODE).toBe(4);
+    const fine = runsWith({ G0d: { 1: 0.5, 32: 1 }, Gpd: { 1: 1, 32: 5 } });
+    const invalid = new Map([[durableCellKey('G0d', 1), 'invalid: environment: G0′d N=1 rep 0: …']]);
+    // p99s is never asked for an invalid cell (the refused run's repetition is missing).
+    const asked: string[] = [];
+    const tracking = (variant: 'B1' | DurableVariant, conc: number) => {
+      asked.push(`${variant}@${conc}`);
+      return fine(variant, conc);
+    };
+    const j = judgeDurable('board', 0.5, tracking, FULL, false, invalid);
+    expect(asked).not.toContain('G0d@1');
+    const cell = j.verdicts.G0d[0]!;
+    expect(isInvalidCell(cell)).toBe(true);
+    expect(cell).toMatchObject({ variant: 'G0d', conc: 1, status: 'invalid: environment', limitMs: 2, baseLimitMs: 1 });
+    expect([...j.verdicts.G0d.slice(1), ...j.verdicts.Gpd].every((v) => v.status === 'PASS')).toBe(true);
+    expect(j.exitCode).toBe(ENVIRONMENT_EXIT_CODE);
+    // Beside a latency FAIL, the FAIL decides: exit 1.
+    const gpdFails = runsWith({ G0d: { 1: 0.5, 32: 1 }, Gpd: { 1: 1, 32: 25 } });
+    expect(judgeDurable('board', 0.5, gpdFails, FULL, false, invalid).exitCode).toBe(1);
+    // Without invalid cells, nothing changes.
+    expect(judgeDurable('board', 0.5, fine, FULL, false).exitCode).toBe(0);
+  });
+
+  it('LD-2: the two-copy cell does without its one-copy comparison when G0′d’s cell is invalid', () => {
+    const runs = Array.from({ length: REPS }, (_, rep) => ({ rep, conc: 1, analysis: twoCopyAnalysis(10 + rep * 0.01) }));
+    const cell = twoCopyCell({ conc: 1, runs, oneCopy: null, b1: Array.from({ length: REPS }, () => 5), fsyncP99Ms: 1, oneCopyLineMs: 3, reps: REPS });
+    expect(cell.vsOneCopy).toBeNull();
+    expect(cell.pairs[0]!.oneCopyP99).toBeNull();
+    expect(cell.vsB1.hodgesLehmann).toBeGreaterThan(4);
+  });
+});
+
+/** A minimal two-copy analysis with a pooled p99. */
+function twoCopyAnalysis(p99: number): CopiesAnalysis {
+  return {
+    copies: 2,
+    writers: [1, 2],
+    complete: true,
+    flushes: 1,
+    e2e: { n: 1, p50: p99, p99, max: p99 },
+    open: null,
+    busy: null,
+    lockWait: { n: 1, p50: 1, p99: 1, max: 1 },
+    hold: { n: 1, p50: 1, p99: 1, max: 1 },
+    handoff: null,
+    overtakes: null,
+    longestOpenMs: null,
+    crossCopyConflicts: 0,
+    refused: 0,
+    durableTimeouts: 0,
+    driftPpm: [0, 0],
+  };
+}
 
 /** A copy's result with flush stamps at ns offsets from `base` (and nothing else). */
 function copyResult(index: number, base: bigint, flushes: readonly [number, number, number][], extra: Partial<CopyResult> = {}): CopyResult {
@@ -305,7 +411,7 @@ describe('LD-3: the two-copy cell (reported, D-19-45)', () => {
       oneCopyLineMs: durableLimit('board', 'G0d', 32, 1),
       reps: REPS,
     });
-    expect(cell.vsOneCopy.hodgesLehmann).toBeCloseTo(2, 6);
+    expect(cell.vsOneCopy!.hodgesLehmann).toBeCloseTo(2, 6);
     expect(cell.vsB1.hodgesLehmann).toBeCloseTo(5, 6);
     expect(cell.oneCopyLineMs).toBe(4);
     expect(cell.withinOneCopyLine).toBe(false);
@@ -344,8 +450,10 @@ describe('LD-3: the two-copy cell (reported, D-19-45)', () => {
     expect(busyIdleCell([{ rep: 0, form: 'one-copy', analysis: idle(10, 0, 20) }, { rep: 0, form: 'two-copies', analysis: idle(14, 0, 2500) }]).starved).toBe(true);
   });
 
-  it('LD-3: a quick durable run starts two processes on one journal and reports lock wait and added p99', () => {
-    expect(quickRun.status, quickRun.stderr.slice(-3000)).toBe(0);
+  it('LD-3: a quick durable run starts two processes on one journal and reports lock wait and added p99', (ctx) => {
+    const skip = environmentSkip(quickRun);
+    if (skip !== undefined) return ctx.skip(skip);
+    expect(quickRun.status, diagnosis(quickRun)).toBe(0);
     const report = reportOf(quickRun.stdout);
     const copies = report.copies as { twoCopy: Record<string, Record<string, unknown>>; runs: { cell: string; writers: number[]; copies: number }[] };
     const twoCopyRuns = copies.runs.filter((r) => r.cell === 'two-copy');
@@ -369,8 +477,10 @@ describe('LD-3: the two-copy cell (reported, D-19-45)', () => {
     expect(quickRun.stdout).toMatch(/^durable G0′d − B1′ \(blocking, board limits .*N=1: .* not judged; N=32: .* not judged$/m);
   });
 
-  it('T-M9 (CI confirmation): the two-copy cell reports lock-wait p99 against ½ fsync_p99 with I-worker, the wait strategy 19-01 chose', () => {
-    expect(quickRun.status, quickRun.stderr.slice(-3000)).toBe(0);
+  it('T-M9 (CI confirmation): the two-copy cell reports lock-wait p99 against ½ fsync_p99 with I-worker, the wait strategy 19-01 chose', (ctx) => {
+    const skip = environmentSkip(quickRun);
+    if (skip !== undefined) return ctx.skip(skip);
+    expect(quickRun.status, diagnosis(quickRun)).toBe(0);
     const report = reportOf(quickRun.stdout);
     const F = (report.fsync as { sessionP99Ms: number }).sessionP99Ms;
     const cells = (report.copies as { twoCopy: Record<string, { tm9: { waitStrategy: string; lineMs: number; lockWaitP99: unknown; handoffP99: unknown } }> }).twoCopy;
@@ -391,24 +501,6 @@ describe('LD-4: self-test', () => {
     expect(() => stubDelayBeyondLimit('board', 'G0d', 1, 0.2, 0)).toThrow(/positive/);
   });
 
-  it('LD-4: a stub adding 3 ms beyond the limit to every durable commit of G0′d makes the harness exit non-zero', () => {
-    // Every G0′d call waits for at least one journal fsync, so every one takes longer than its limit plus 3 ms.
-    expect(stubRun.status, stubRun.stderr.slice(-3000)).toBe(1);
-    const line = stubRun.stdout.split('\n').find((l) => l.startsWith('durable G0′d − B1′ (blocking, board limits'));
-    expect(line, stubRun.stdout.slice(-3000)).toMatch(/N=1: HL [\d.]+ ms \(95% CI [\d.]+–[\d.]+; limit [\d.]+ ms\) FAIL/);
-    const [, hl, limit] = /N=1: HL ([\d.]+) ms \(95% CI [^;]+; limit ([\d.]+) ms\)/.exec(line!)!;
-    expect(Number(hl)).toBeGreaterThan(Number(limit));
-    expect(stubRun.stdout).toMatch(/^\| G0′d \| board \| N=1 \| .* \| FAIL \|$/m);
-    // Gp′d ran unstubbed and was judged by the same code.
-    expect(stubRun.stdout).toMatch(/^durable Gp′d − B1′ \(blocking, board limits .*N=1: HL .*N=32: HL /m);
-    const report = reportOf(stubRun.stdout);
-    expect(report.exitCode).toBe(1);
-    expect(report.copies).toBe('skipped (--no-copies)');
-    const runs = report.runs as { variant: string; fsyncStubMs: number }[];
-    expect(runs.filter((r) => r.variant === 'G0d').every((r) => r.fsyncStubMs > 3)).toBe(true);
-    expect(runs.filter((r) => r.variant === 'Gpd').every((r) => r.fsyncStubMs === 0)).toBe(true);
-  });
-
   it('LD-4: a Gp′d miss alone exits 1 through the same verdict code', () => {
     // G0′d well within its board limits; Gp′d 3 ms past its N=1 limit (1.5 ms + 2 × 0.5 ms).
     const gpdMiss = runsWith({ G0d: { 1: 0.5, 32: 1 }, Gpd: { 1: 2.5 + 3, 32: 5 } });
@@ -418,23 +510,74 @@ describe('LD-4: self-test', () => {
     expect(j.exitCode).toBe(1);
   });
 
-  describe('LD-4: the same stub reaches every Gp′d call (in process)', () => {
+  describe('LD-4: in process, on a stubbed journal (CTO decision 4)', () => {
     let issuers: IssuerServer;
-    let dir: string;
+    let root: string;
     beforeAll(async () => {
       issuers = await startIssuerServer();
-      dir = mkdtempSync(join(tmpdir(), 'mcpack-ld4-'));
+      // tmpfs where there is one: with an fsync that never touches the disk, no disk stall reaches these runs.
+      root = mkdtempSync(join(shmIsTmpfs ? '/dev/shm' : tmpdir(), 'mcpack-ld4-'));
     });
     afterAll(async () => {
       await issuers.close();
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     });
+    const identity = async (name: string) => {
+      const issuer = issuers.addIssuer(name);
+      const verifier = await createOidcVerifier({ issuers: [{ issuer: issuer.issuer, audiences: [ENDPOINT] }], allowInsecureLocalhost: true });
+      return { issuerUrl: issuer.issuer, verifier, token: issuer.mint({}, { aud: ENDPOINT, ttlSeconds: 600 }) };
+    };
+
+    it('LD-4: a stub adding 3 ms beyond the limit to every durable commit of G0′d fails its verdict and the exit code', async () => {
+      // A quick run's reference (F = 0.5 ms): G0′d's board limit at N=1 is 1 + 2 × 0.5 = 2 ms, so the stub is 5 ms.
+      const F = 0.5;
+      const delay = stubDelayBeyondLimit('board', 'G0d', 1, F, 3);
+      expect(delay).toBe(5);
+      const id = await identity('ld4-g0d');
+      const b1: number[] = [];
+      const g0d: number[] = [];
+      for (let rep = 0; rep < 6; rep++) {
+        // Paired by repetition, alternating order, as the harness runs them.
+        const runB1 = async () => {
+          const bare = await makeBare('L1');
+          try {
+            b1.push((await closedLoop((i) => bare.call(i), 1, 20, 150)).p99);
+          } finally {
+            await bare.close();
+          }
+        };
+        const runG0d = async () => {
+          const dir = join(root, `g0d-${rep}`);
+          mkdirSync(dir);
+          const g = await makeDurableNoPlan(id, { dir, fsyncStubMs: delay, stubbedJournal: true });
+          try {
+            g0d.push((await closedLoop((i) => g.call(i), 1, 20, 150)).p99);
+          } finally {
+            await g.close();
+          }
+        };
+        if (rep % 2 === 0) {
+          await runB1();
+          await runG0d();
+        } else {
+          await runG0d();
+          await runB1();
+        }
+      }
+      // Every G0′d call waits for one stubbed fsync of 5 ms: each run's p99 is past the limit plus 3 ms.
+      expect(g0d.every((p99) => p99 >= delay - 1)).toBe(true);
+      const quick = durableJudgeability({ quick: true, references: [{ n: 200 }, { n: 200 }] });
+      const v = durableVerdict('board', 'G0d', 1, F, b1, g0d, quick);
+      expect(v.limitMs).toBe(2);
+      expect(v.status).toBe('FAIL');
+      expect(v.note).toMatch(/not judged .*past the limit/);
+      expect(durableExitCode([v], quick, true)).toBe(1);
+    }, 120_000);
 
     it('LD-4: with every journal fsync 25 ms slower, every Gp′d call takes at least that long, through the journal', async () => {
-      const issuer = issuers.addIssuer('ld4');
-      const verifier = await createOidcVerifier({ issuers: [{ issuer: issuer.issuer, audiences: [ENDPOINT] }], allowInsecureLocalhost: true });
-      const token = issuer.mint({}, { aud: ENDPOINT, ttlSeconds: 600 });
-      const harness = await makeGatedDurable({ issuerUrl: issuer.issuer, verifier, token }, { totalCalls: 10, durable: { dir, fsyncStubMs: 25 } });
+      const dir = join(root, 'gpd');
+      mkdirSync(dir);
+      const harness = await makeGatedDurable(await identity('ld4-gpd'), { totalCalls: 10, durable: { dir, fsyncStubMs: 25, stubbedJournal: true } });
       try {
         const flushes0 = harness.journalMetrics()!.flushes;
         for (let i = 0; i < 4; i++) {

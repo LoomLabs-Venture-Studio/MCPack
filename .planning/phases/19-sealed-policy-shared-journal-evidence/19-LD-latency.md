@@ -16,7 +16,7 @@ The durable path's latency, measured by the board's method, in CI on every pull 
 - **G0′d:** G0′ with a journal (`config.journal`), a manifest and deployment keys. A role-only deployment with a journal keeps evidence (D-19-04), so each W1 call's `authorized` record is durable before dispatch and its `completed` record rides a later flush.
 - **Gp′d:** Gp′ with a journal instead of the test store. Its rulebook is sealed in the manifest, as enforce mode requires outside tests. Each Wg call's reservation (plan usage, cumulative window, rolling cap, operation record, `authorized` evidence) is one durable commit before dispatch.
 
-Both are built through `createMCPackServer`'s own path (assemble, startAssembled, servingSurface), with the product's defaults: the startup fsync probe, a 2,000 ms durable-wait timeout, the default evidence sink, and the file store's default write lock, I-worker. Each run's journal is a fresh folder in the session's directory, removed after the run.
+Both are built through `createMCPackServer`'s own path (assemble, startAssembled, servingSurface), with the product's defaults: the startup fsync probe, a 2,000 ms durable-wait timeout, the default evidence sink, and the file store's default write lock, I-worker. Each run's journal is a fresh folder in the session's directory, removed after the run. The only seam a judged run sets is `JournalIo.flushStamps`, with two comparisons per flush, to keep the longest flush and lock wait for a failed run's report (CTO decision 3).
 
 **Session**, per repetition and N (1 and 32): B1′, G0′d, Gp′d and the two-copy cell on even repetitions, the reverse on odd ones; 15 repetitions; 2,000 warm-up and 20,000 measured calls per run. In repetitions 0, 3, 6, 9 and 12, the one-busy-one-idle cell.
 
@@ -33,11 +33,26 @@ Both are built through `createMCPackServer`'s own path (assemble, startAssembled
 | G0′d | `ci` | 50 ms + 2F | 50 ms + 2F |
 | Gp′d | `ci` | 150 ms + 2F | 150 ms + 2F |
 
-**What can't give a judged verdict** (LD-2): a `--quick` run (F-15), a reference with fewer than 1,000 samples, or a missing reference. The verdict then reads "not judged" and never PASS, and a full run in that state exits 1. A CI bound past its limit still exits 1, even in a quick run. A session directory on tmpfs, ramfs, 9p (WSL2's Windows drives), overlayfs, NFS, SMB, CIFS, FUSE, Ceph or AFS is refused before any run (19-01's `statfs` list; Linux only). The report records the filesystem's type, never the path.
+**What can't give a judged verdict** (LD-2): a `--quick` run (F-15), a reference with fewer than 1,000 samples, or a missing reference. The verdict then reads "not judged" and never PASS, and a full run in that state exits 1. A CI bound past its limit still exits 1, even in a quick run.
 
-**Self-test** (LD-4, in the core job's test suite; CTO decision 3):
-- **End to end:** `--quick --reps 6 --no-copies --stub-beyond-limit-ms 3 --limits board`. Every journal `fsync` of G0′d waits that run's limit plus 3 ms. Every call waits for at least one `fsync`, so G0′d's N=1 verdict must FAIL and the harness must exit 1. Gp′d runs unstubbed in the same session and is judged by the same code.
-- **Gp′d, in process:** the same stub wiring (`durableDeployment`) on a Gp′d deployment makes every Gp′d call wait at least the stub's delay, through the journal. A Gp′d miss alone exits 1.
+**A run the gate refuses for a slow disk** (CTO decision, Option B, 2026-12-10). A durable run in which the gate refuses a call because its records weren't durable within the 2,000 ms durable-wait timeout (D9 `slow`, `journal.durable_timeout`) is the environment's. Only a refusal the run's own journal counts as a durable-wait timeout qualifies.
+- **The run:** it stops at that call. Its child closes the journal, so a stalled flush can land, and prints the journal on one line: flushes, flush p99 and maximum, longest lock wait, durable-wait p99, durable timeouts, and the refused call with its time. It exits with code 4.
+- **The cell:** it becomes **invalid: environment**, never PASS and never a latency FAIL, since an infrastructure refusal is not a latency sample. Its row and an `invalid: environment: …` line carry the details. The session finishes the other cells and keeps their data.
+- **The exit code:** 1 if any cell FAILs, or a full run can't be judged; otherwise 4 when there are invalid cells. Either way the job is red, as it would be today; Option B only adds the reason.
+- **No redo:** a refused run is never rerun. Option A, a redo, would change how the board method treats failed runs, and was not approved.
+- **Other cells:** if G0′d's cell at an N is invalid, the two-copy cell there skips its "minus one copy" comparison. A refused copies run or probe run is reported and never changes the exit code.
+- **Any other failure** of a durable run also prints its journal line, and aborts the session as before. A session directory on tmpfs, ramfs, 9p (WSL2's Windows drives), overlayfs, NFS, SMB, CIFS, FUSE, Ceph or AFS is refused before any run (19-01's `statfs` list; Linux only). The report records the filesystem's type, never the path.
+
+**Self-test** (LD-4, in the core job's test suite; CTO decisions 3 and 4). It runs in process on a **stubbed journal**: the journal file's `fsync` is only the stub, never a real disk flush, on tmpfs where there is one. No disk stall can reach it.
+- **G0′d:** six paired repetitions of B1′ and G0′d (150 measured calls at N=1, alternating order), with every journal `fsync` of G0′d waiting the limit plus 3 ms (F = 0.5 ms, so 5 ms). G0′d's verdict must FAIL, and the exit code must be 1.
+- **Gp′d:** the same stub wiring (`durableDeployment`) makes every Gp′d call wait at least the stub's delay, through the journal. A Gp′d miss alone exits 1.
+- The stub delays only the journal file's `fsync`, not the startup probe's or the directory's.
+- `--stub-beyond-limit-ms N` still drives the same stub end to end through the harness, for checks by hand. Above 2,000 ms it shows Option B end to end: the refused G0′d runs give invalid cells, and the harness exits 4.
+
+**The spawned run in the tests** (LD-3, T-M9; CTO decision 5). One quick durable run, `npx tsx test/harness/latency-v2.ts --durable --quick`, spawned alone, never beside another spawn of that file.
+- **The skip:** if it exits 4 with an `invalid: environment` line (a refusal its journal confirmed), LD-3 and T-M9 skip with that reason. Nothing else skips.
+- **Any other failure** shows the exit status, the signal, any spawn error, and the whole stdout and stderr tails.
+- **`npx` stays:** tsx isn't installed locally (it isn't a dependency), so `node --import tsx` from `node_modules` would need tsx as a new dev dependency, the board's call. Serializing the spawns and capturing everything was chosen instead.
 
 **Clock drift:** every run records wall clock against the monotonic clock over its loop (18-20's WSL2 finding), in ppm, outside the measured calls.
 
@@ -65,7 +80,24 @@ After the repetitions, one instrumented run per durable variant and N wraps `fs.
 
 **Job:** `latency` in `.github/workflows/ci.yml`, `ubuntu-24.04`. After the gated step (unchanged): `npx tsx test/harness/latency-v2.ts --durable --reps 15 --limits ci`. The job's structure, runner, timeout (90 min) and the workflow's concurrency group are unchanged.
 
-**First CI run: pending.** The branch isn't pushed (19-16 pushes nothing); the CTO's push of the phase branch or a PR starts it. Its rows go here, in this form:
+**First CI run, 48464653298 (the phase branch at 9a0e606): red in two jobs, no verdicts.**
+- **`latency`, the durable step:** it aborted on its second run, G0′d N=1 rep 0.
+  - 16,019 calls went through at about 1.5 ms each, 23 s into the run. Then call 16,020 waited more than 2 s for its records to be durable, and the gate refused it (D9 `slow`, "disk too slow").
+  - The fsync reference 30 s earlier: p50 0.30 ms, p99 1.10 ms, maximum 2.42 ms (1,000 samples). The stall was over 800 times that maximum.
+  - It was one event; the session stopped at it, so nothing shows whether more would have followed. The log can't show the stall's full length, since the run exited at the refusal without printing its journal; it does now.
+  - For scale, 19-01's linux-ci session (365 runs of `fsync`-ing writers, about 77 min) never held a flush over 83 ms, and no call reached 1 s.
+- **`core vs SDK 2.x floor`:** LD-3, T-M9 and LD-4 failed because their spawned runs exited 1. LD-3's run left stderr **empty**, so it failed before the harness printed its first line, or `npx` failed silently.
+  - It was not the latency job's refusal: a refused run prints the session and the D9 line.
+  - Two `npx --yes tsx` started at once on a fresh runner are one hypothesis, unconfirmed.
+  - Later spawns in the same job worked, and the other three core jobs passed the same file.
+  - Since then the spawns run one at a time, and a failure shows everything (above).
+
+**Second CI run, 48467357075 (332a2d8): the same stall**, G0′d N=1 rep 0 at call 17,429.
+- **Compaction at 64 MiB was refuted as its cause.** The journal grows 2,022 bytes a call and the sink 1,885, so a full G0′d run (22,000 calls) reaches neither 64 MiB trigger: compaction would come at about 33,200 calls and sink rotation at about 35,600. The journal was about 32–35 MB at the stalls.
+- **Disk-level stalls of 1.0–1.5 s under sustained `fsync` load** reproduce locally with no product trigger, and with no garbage-collection pause over 50 ms. The CI stalls are disk-level, and Option B covers them (CTO).
+- **Compaction itself, at 64 MiB** (local, N=32): call 35,648, 70.5 MB, longest lock wait 1,034 ms, slowest call 1.5 s, no refusal. On the 19-18 board list as an availability risk on slower disks.
+
+The next CI run's rows go here, in this form:
 
 | Variant | Profile | N | F (ms) | Limit (ms) | HL (ms) | 95% CI (ms) | Verdict |
 |---|---|---|---|---|---|---|---|
@@ -82,6 +114,12 @@ After the repetitions, one instrumented run per durable variant and N wraps `fs.
 3. LD-4's stub is the run's limit plus 3 ms, on G0′d only, with Gp′d's path checked in process.
 4. Refused calls in the copies cells are counted and shown, not fatal; an unexplained refusal still aborts.
 5. The one-busy-one-idle cell runs in five repetitions.
+6. **After CI run 48464653298:**
+   - Option B: a refused durable run makes its cell invalid: environment, with no redo and no board decision needed, since it loosens nothing.
+   - Failed runs print their journal.
+   - LD-4 runs in process on a stubbed journal.
+   - LD-3 and T-M9 run one spawned run, alone, and skip only on a journal-confirmed refusal.
+   - The next push reruns CI (Option D).
 
 **Task 2's verify and D-19-45.** The plan's Task 2 verify expects a `| PASS |` row for `two-copy` at N=1 and N=32, from the plan's text ("the two-copy cell is judged against the same limit as the one-copy N=32 cell"). The board's later D-19-45 makes the two-copy cell reported, not judged. Its rows therefore read "reported (D-19-45): within the one-copy line" or "over the one-copy line", never PASS or FAIL, and they never set the exit code. Task 2's acceptance allows "a board decision recorded in 19-LD-latency.md": D-19-45 is that decision for the two-copy rows. The G0′d and Gp′d rows are judged as the verify expects.
 
@@ -106,3 +144,8 @@ Every run's two copies opened two writer numbers, and no call was refused.
 - G0′d made no read that missed (0 to 0.001 `get` stats per call);
 - Gp′d made 4 per call, at 2.6–4.3 µs p50 and 15–17 µs p99 each, about 13–23 µs per call;
 - every flush made 2 journal `stat`s and 1 of the quarantine folder.
+
+**Option B, end to end** (2026-12-10, 03:59 UTC): `--durable --quick --no-copies --stub-beyond-limit-ms 2500`. The stub, over the 2,000 ms durable-wait timeout, refused G0′d's first call at both N, and the harness exited 4.
+- Each refused run printed its journal: 5 and 36 durable timeouts counted, flush maximum 2,536 and 2,548 ms. The stalled flushes landed while the runs closed.
+- The rows read `invalid: environment (…)`, with the one line each.
+- Gp′d was judged as usual (not judged, being a quick run).

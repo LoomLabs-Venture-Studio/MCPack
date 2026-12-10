@@ -593,10 +593,10 @@ export interface TwoCopyRun {
 export interface TwoCopyCell {
   readonly conc: number;
   readonly reps: number;
-  /** Per repetition: the pooled p99 of the two copies, and the one-copy G0′d and B1′ p99s of the same repetition. */
-  readonly pairs: readonly { readonly rep: number; readonly twoCopyP99: number; readonly oneCopyP99: number; readonly b1P99: number }[];
-  /** Two copies − one copy (G0′d), HL and exact 95% CI: the cost of the second busy copy. */
-  readonly vsOneCopy: PairedSummary;
+  /** Per repetition: the pooled p99 of the two copies, and the one-copy G0′d (null when that cell is invalid) and B1′ p99s. */
+  readonly pairs: readonly { readonly rep: number; readonly twoCopyP99: number; readonly oneCopyP99: number | null; readonly b1P99: number }[];
+  /** Two copies − one copy (G0′d), HL and exact 95% CI: the cost of the second busy copy; null when G0′d's cell is invalid: environment. */
+  readonly vsOneCopy: PairedSummary | null;
   /** Two copies − B1′ against the one-copy line (G0′d's durable limit at this N): reported, never a gate. */
   readonly vsB1: PairedSummary;
   readonly oneCopyLineMs: number;
@@ -627,14 +627,15 @@ const medianOf = (xs: readonly number[]): number | null => {
 export function twoCopyCell(opts: {
   readonly conc: number;
   readonly runs: readonly TwoCopyRun[];
-  readonly oneCopy: readonly number[];
+  /** G0′d's p99s by repetition, or null when its cell is invalid: environment (19-16, Option B). */
+  readonly oneCopy: readonly number[] | null;
   readonly b1: readonly number[];
   readonly fsyncP99Ms: number;
   readonly oneCopyLineMs: number;
   readonly reps: number;
 }): TwoCopyCell {
   const runs = [...opts.runs].filter((r) => r.conc === opts.conc).sort((a, b) => a.rep - b.rep);
-  if (runs.length !== opts.oneCopy.length || runs.length !== opts.b1.length || runs.some((r, i) => r.rep !== i)) {
+  if ((opts.oneCopy !== null && runs.length !== opts.oneCopy.length) || runs.length !== opts.b1.length || runs.some((r, i) => r.rep !== i)) {
     throw new Error(`latency-copies: the two-copy cell at N=${opts.conc} is not paired by repetition with G0′d and B1′`);
   }
   const p99 = (r: TwoCopyRun): number => {
@@ -647,8 +648,8 @@ export function twoCopyCell(opts: {
   return {
     conc: opts.conc,
     reps: runs.length,
-    pairs: runs.map((r, i) => ({ rep: r.rep, twoCopyP99: twoCopy[i]!, oneCopyP99: opts.oneCopy[i]!, b1P99: opts.b1[i]! })),
-    vsOneCopy: pairedSummary(opts.oneCopy, twoCopy, Number.POSITIVE_INFINITY, 0.05),
+    pairs: runs.map((r, i) => ({ rep: r.rep, twoCopyP99: twoCopy[i]!, oneCopyP99: opts.oneCopy === null ? null : opts.oneCopy[i]!, b1P99: opts.b1[i]! })),
+    vsOneCopy: opts.oneCopy === null ? null : pairedSummary(opts.oneCopy, twoCopy, Number.POSITIVE_INFINITY, 0.05),
     vsB1,
     oneCopyLineMs: opts.oneCopyLineMs,
     withinOneCopyLine: vsB1.ci.bounded ? vsB1.pass : null,
