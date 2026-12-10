@@ -227,8 +227,8 @@ export interface JournalIo {
   readonly exit?: (code: number) => void;
   /** How often a draining copy looks whether its tool calls in flight finished; default 50 ms. */
   readonly drainPollMs?: number;
-  /** Each flush's moments (ready to wait, lock taken, lock released) on `performance.now` (MC-5). */
-  readonly flushStamps?: (waitStart: number, acquired: number, released: number) => void;
+  /** Each flush's and each exclusive section's (compaction's) moments (ready to wait, lock taken, lock released) on `performance.now`, and which it was (MC-5). */
+  readonly flushStamps?: (waitStart: number, acquired: number, released: number, kind: 'flush' | 'exclusive') => void;
   /** Duties (19-12): the duties' timers and heartbeat seams; `timers: false` lets a test drive `tick()` and `beat()`. */
   readonly duties?: Partial<Pick<Parameters<typeof createDuties>[0], 'heartbeat' | 'wallNow' | 'timers' | 'heartbeatMs' | 'livenessMs' | 'retryMs'>>;
   /** The compaction duty's work (19-12 wires the duty); default 19-15's {@link createCompactionDuty}. */

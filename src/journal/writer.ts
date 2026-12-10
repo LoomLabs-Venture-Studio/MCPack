@@ -129,8 +129,16 @@ export interface WriterEntry {
 export interface WriterObserver {
   /** One flush: its lock wait (the fairness yield included) and its hold (from taking the lock to releasing it), in ms. */
   flushed(lockWaitMs: number, flushMs: number): void;
-  /** The same flush's moments on the writer's clock: ready to wait, the lock taken, the lock released (tests, MC-5). */
-  stamped?(waitStart: number, acquired: number, released: number): void;
+  /**
+   * One exclusive section ({@link JournalWriter.exclusive}: 19-15's compaction), which holds the lock as a flush
+   * does but is no flush: its lock wait and its hold, in ms.
+   */
+  exclusive?(lockWaitMs: number, holdMs: number): void;
+  /**
+   * A flush's or an exclusive section's moments on the writer's clock: ready to wait, the lock taken, the lock
+   * released (tests, MC-5).
+   */
+  stamped?(waitStart: number, acquired: number, released: number, kind: 'flush' | 'exclusive'): void;
 }
 
 /** @since v2.0 (Phase 19) */
@@ -363,6 +371,7 @@ export class JournalWriter {
     if (this.#failure !== null || this.#halted) return undefined;
     let result: T | undefined;
     const run = async (): Promise<void> => {
+      const waitStart = this.#timer();
       let acquired: boolean;
       try {
         acquired = await this.#lock.acquire({ signal: this.#abort.signal });
@@ -371,6 +380,7 @@ export class JournalWriter {
         return;
       }
       if (!acquired || this.#failure !== null) return;
+      const acquiredAt = this.#timer();
       let held = true;
       try {
         let prepend: readonly PreparedRecord[];
@@ -395,6 +405,9 @@ export class JournalWriter {
           held = false;
           this.#lock.release();
           this.#releasedAt = this.#timer();
+          // Measured and stamped apart from flushes (MC-5's diagnosis: compaction's hold, unseen until now).
+          this.#o.observer?.exclusive?.(acquiredAt - waitStart, this.#releasedAt - acquiredAt);
+          this.#o.observer?.stamped?.(waitStart, acquiredAt, this.#releasedAt, 'exclusive');
         }
       }
     };
@@ -528,7 +541,7 @@ export class JournalWriter {
     this.#lock.release();
     this.#releasedAt = this.#timer();
     this.#o.observer?.flushed(this.#lockWait, this.#releasedAt - this.#acquiredAt);
-    this.#o.observer?.stamped?.(this.#acquiredAt - this.#lockWait, this.#acquiredAt, this.#releasedAt);
+    this.#o.observer?.stamped?.(this.#acquiredAt - this.#lockWait, this.#acquiredAt, this.#releasedAt, 'flush');
   }
 
   /** The next flush's batches: decisions first, as many as fit one journal batch; at least one when any is queued. */
