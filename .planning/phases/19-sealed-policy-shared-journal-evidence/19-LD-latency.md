@@ -35,7 +35,9 @@ Both are built through `createMCPackServer`'s own path (assemble, startAssembled
 
 **What can't give a judged verdict** (LD-2): a `--quick` run (F-15), a reference with fewer than 1,000 samples, or a missing reference. The verdict then reads "not judged" and never PASS, and a full run in that state exits 1. A CI bound past its limit still exits 1, even in a quick run. A session directory on tmpfs, ramfs, 9p (WSL2's Windows drives), overlayfs, NFS, SMB, CIFS, FUSE, Ceph or AFS is refused before any run (19-01's `statfs` list; Linux only). The report records the filesystem's type, never the path.
 
-**Self-test** (LD-4, in the core job's test suite): `--quick --reps 6 --no-copies --stub-beyond-limit-ms 3 --limits board`. Every journal `fsync` of G0′d and Gp′d waits that run's limit plus 3 ms. Every call waits for at least one `fsync`, so both N=1 verdicts must FAIL and the harness must exit 1.
+**Self-test** (LD-4, in the core job's test suite; CTO decision 3):
+- **End to end:** `--quick --reps 6 --no-copies --stub-beyond-limit-ms 3 --limits board`. Every journal `fsync` of G0′d waits that run's limit plus 3 ms. Every call waits for at least one `fsync`, so G0′d's N=1 verdict must FAIL and the harness must exit 1. Gp′d runs unstubbed in the same session and is judged by the same code.
+- **Gp′d, in process:** the same stub wiring (`durableDeployment`) on a Gp′d deployment makes every Gp′d call wait at least the stub's delay, through the journal. A Gp′d miss alone exits 1.
 
 **Clock drift:** every run records wall clock against the monotonic clock over its loop (18-20's WSL2 finding), in ppm, outside the measured calls.
 
@@ -48,7 +50,7 @@ Both are built through `createMCPackServer`'s own path (assemble, startAssembled
   - the holders' hold (released − acquired: catch-up under the lock, the append and `fsync`).
   
   Flush moments come from the product's `JournalIo.flushStamps` and are converted to `process.hrtime`, the system-wide monotonic clock, so two processes' flushes compare directly. Handoff and overtakes use 19-01's registered definitions (`lock-handoff/run.ts`). Two copies must open two writer numbers, or the session aborts.
-- **Refused calls in these cells.** A call the gate refuses because its records weren't durable within `journal.durableWaitTimeoutMs` (D-19-11, 2,000 ms) is counted and kept in the samples, since that is what the caller saw. It doesn't stop the session, so a stall under contention (19-17 saw an idle copy wait 2.8 s in CI) is reported, not turned into a gate. A refusal the copy's own `durableTimeouts` doesn't account for is an error and aborts the session.
+- **Refused calls in these cells** (CTO decision 4). A call the gate refuses because its records weren't durable within `journal.durableWaitTimeoutMs` (D-19-11, 2,000 ms) is counted and kept in the samples, since that is what the caller saw. It doesn't stop the session, so a stall under contention (19-17 saw an idle copy wait 2.8 s in CI) is reported, not turned into a gate. The count is in every copies run's line, the copies tables' "Refused calls" column, the summary lines and the report. A refusal the copy's own `durableTimeouts` doesn't account for is an error and aborts the session.
 - **one-busy-one-idle** (T-M9's WB, MC-5's form). One copy with 32 busy workers and a caller at one call every 100 ms (20 warm-up, 300 measured), against two copies: one with the 32 workers, one with only the caller. Reported per repetition:
   - the idle copy's added p99;
   - its lock wait (p50, p99);
@@ -68,8 +70,18 @@ After the repetitions, one instrumented run per durable variant and N wraps `fs.
 | Variant | Profile | N | F (ms) | Limit (ms) | HL (ms) | 95% CI (ms) | Verdict |
 |---|---|---|---|---|---|---|---|
 
-| Cell | Profile | N | F (ms) | One-copy line (ms) | Two copies − B1′, HL [95% CI] (ms) | Two copies − one copy, HL [95% CI] (ms) | Lock wait p99, HL [95% CI] (ms) | Handoff p99, HL [95% CI] (ms) | ½F (ms) | Hold p50 / p99 (ms) | Status |
+| Cell | Profile | N | F (ms) | One-copy line (ms) | Two copies − B1′, HL [95% CI] (ms) | Two copies − one copy, HL [95% CI] (ms) | Lock wait p99, HL [95% CI] (ms) | Handoff p99, HL [95% CI] (ms) | ½F (ms) | Hold p50 / p99 (ms) | Refused calls | Status |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+
+| Cell | Profile | Rep | One copy: 100 ms caller p99 (ms) | Idle copy: p99 (ms) | Added (ms) | Idle lock wait p50 / p99 (ms) | Overtakes p99 / max | Longest idle call (ms) | Holder’s hold p50 / p99 (ms) | Refused calls | Status |
 |---|---|---|---|---|---|---|---|---|---|---|---|
+
+**CTO decisions (2026-12-10).**
+1. The two-copy rows are reported, never PASS (D-19-45). D-19-45 is the board decision Task 2's acceptance allows (below).
+2. F is the median of the references before and after the session, as ADR-002 §3 and T-M9 took it.
+3. LD-4's stub is the run's limit plus 3 ms, on G0′d only, with Gp′d's path checked in process.
+4. Refused calls in the copies cells are counted and shown, not fatal; an unexplained refusal still aborts.
+5. The one-busy-one-idle cell runs in five repetitions.
 
 **Task 2's verify and D-19-45.** The plan's Task 2 verify expects a `| PASS |` row for `two-copy` at N=1 and N=32, from the plan's text ("the two-copy cell is judged against the same limit as the one-copy N=32 cell"). The board's later D-19-45 makes the two-copy cell reported, not judged. Its rows therefore read "reported (D-19-45): within the one-copy line" or "over the one-copy line", never PASS or FAIL, and they never set the exit code. Task 2's acceptance allows "a board decision recorded in 19-LD-latency.md": D-19-45 is that decision for the two-copy rows. The G0′d and Gp′d rows are judged as the verify expects.
 
@@ -86,10 +98,11 @@ Pending (Task 2's checkpoint): one full board-profile pass, `--durable --reps 15
 | 01:00 | 7.71 / 8.86 | 8.35 / 16.93 | 8.47 / 32.03; 36.57 | 9.74 / 0.93; 4.14 | 34.9 / 75.0 |
 | 01:44 (first gate chain) | 9.76 / 10.86 | 11.24 / 19.35 | 10.42 / 23.95; 40.62 | 6.49 / 3.12; 5.15 | 27.5 / 32.5 |
 | 02:31 (final gate chain) | 16.31 / 29.81 (inflated by other loads) | 13.53 / 16.05 | 15.24 / 30.85; 66.12 | 9.21 / 2.90; 11.53 | 677.5 / 26.4: one call stalled, not on the lock (idle lock-wait p99 17.6 ms, overtakes p99 1, none refused) |
+| 02:59 (gate chain after CTO decisions 3 and 4) | 9.80 / 12.05 | 9.35 / 15.41 | 10.45 / 22.04; 41.85 | 11.69 / 4.88; 5.46 | 44.7 / 76.8 |
 
 Every run's two copies opened two writer numbers, and no call was refused.
 
-**Miss catch-up** (19-08), the same three runs:
+**Miss catch-up** (19-08), the first three runs:
 - G0′d made no read that missed (0 to 0.001 `get` stats per call);
 - Gp′d made 4 per call, at 2.6–4.3 µs p50 and 15–17 µs p99 each, about 13–23 µs per call;
 - every flush made 2 journal `stat`s and 1 of the quarantine folder.
