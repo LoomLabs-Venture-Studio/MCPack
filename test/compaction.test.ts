@@ -7,7 +7,7 @@
  * `test/multi-copy/compaction.multi.ts`; T-S1 is `test/harness/journal-soak.ts`.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
@@ -1482,4 +1482,170 @@ describe('item 5: the size trigger compares the journal with its snapshot', () =
     expect(a.count).toBeLessThan(60 / 4);
     await a.t.store.close();
   }, 60_000);
+});
+
+// ─── Item 5: snapshotBytes at the edges (from the independent review) ────────
+
+/**
+ * Ported from the independent review of `prep/19-compaction-trigger` (Gemini 4 Neon, stage 2, 2026-12-10:
+ * `review/test-stage2-trigger.ts`, T1 to T4), adapted to this file's helpers. They cover what the tests above
+ * didn't: a snapshot of several batches, a torn tail right after a compaction, the kept file settled and a live
+ * state that shrinks, and the duty moving to a copy that hasn't caught up.
+ */
+describe('item 5: snapshotBytes at the edges (the independent review\'s T1 to T4)', () => {
+  const KiB = 1024;
+  const MiB = 1024 * KiB;
+  /** About `targetBytes` of live state in records of about 10 KiB, 40 to a commit (about 400 KiB, well under a batch). */
+  const writeLive = async (store: FileStateStore, targetBytes: number, prefix: string): Promise<string[]> => {
+    const pad = 'x'.repeat(10_000);
+    const count = Math.max(1, Math.ceil(targetBytes / 10_400));
+    const keys: string[] = [];
+    for (let i = 0; i < count; i += 40) {
+      const put: Record<string, unknown> = {};
+      for (let j = i; j < Math.min(count, i + 40); j += 1) {
+        const k = `${prefix}/${j.toString().padStart(6, '0')}`;
+        keys.push(k);
+        put[k] = { v: 0, pad, idx: j };
+      }
+      expect(await store.commit({ put })).toEqual({ ok: true });
+    }
+    return keys;
+  };
+  const evidenceIn = async (store: FileStateStore, h: JournalHome): Promise<void> => {
+    const ev = buildClockEvidence({ clock: { event: 'raised', wall: h.clock.t, highWater: h.clock.t + 5_000, stepMs: 5_000 }, policyHash: POLICY });
+    expect(await store.commit({ put: { [evidenceKey(ev)]: ev } })).toEqual({ ok: true });
+  };
+  const compactOnce = (store: FileStateStore) => store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} });
+  /** The threshold scaled down 256 times, as in the loop test above. */
+  const scaled: SizeTrigger = { atBytes: SIZE_TRIGGER.atBytes / 256, snapshotFactor: SIZE_TRIGGER.snapshotFactor };
+
+  it('T1: a snapshot of several batches (over the 4 MiB batch payload) has its exact size in the compacting copy, after later batches, in a copy that reloads and writes, and after a restart', async () => {
+    const h = await home();
+    const locks = memoryLocks();
+    const a = storeOf(h, { locks });
+    await a.open();
+    const b = storeOf(h, { locks });
+    await b.open();
+    await writeLive(a, 6 * MiB, 'live/mb');
+    await evidenceIn(a, h);
+    await sinkAcked(a);
+    expect(a.compactionStatus().snapshotBytes).toBe(0);
+    expect(await compactOnce(a)).toMatchObject({ done: true });
+    const size = statSync(join(h.dir, JOURNAL_FILE)).size;
+    expect(size).toBeGreaterThan(5 * MiB);
+    expect(a.compactionStatus()).toMatchObject({ snapshotBytes: size, bytes: size, recordsSinceSnapshot: 0 });
+    // Later batches on A.
+    expect(await a.commit({ put: { 'live/post1': { v: 0, n: 1 } } })).toEqual({ ok: true });
+    expect(await a.commit({ put: { 'live/post2': { v: 0, n: 2 } } })).toEqual({ ok: true });
+    expect(a.compactionStatus().snapshotBytes).toBe(size);
+    expect(a.compactionStatus().bytes).toBeGreaterThan(size);
+    // B reloads the snapshot and the later batches, then writes one of its own.
+    await b.catchUp();
+    expect(b.compactionStatus()).toMatchObject({ snapshotBytes: size, bytes: a.compactionStatus().bytes });
+    expect(await b.commit({ put: { 'live/post3': { v: 0, n: 3 } } })).toEqual({ ok: true });
+    expect(b.compactionStatus().snapshotBytes).toBe(size);
+    await b.close();
+    await a.close();
+    // A restart: the same, its writer record after the snapshot.
+    const c = storeOf(h);
+    await c.open();
+    expect(c.compactionStatus().snapshotBytes).toBe(size);
+    expect(c.compactionStatus().bytes).toBeGreaterThan(size);
+    await c.close();
+  });
+
+  it('T2: a torn tail right after a compaction of several batches: the reopen repairs it and still reports the snapshot\'s exact size', async () => {
+    const h = await home();
+    const a = storeOf(h);
+    await a.open();
+    await writeLive(a, 5 * MiB, 'live/torn');
+    await evidenceIn(a, h);
+    await sinkAcked(a);
+    expect(await compactOnce(a)).toMatchObject({ done: true });
+    const size = statSync(join(h.dir, JOURNAL_FILE)).size;
+    await a.close();
+    // A crash left 512 bytes of a batch that never completed.
+    appendFileSync(join(h.dir, JOURNAL_FILE), Buffer.alloc(512, 0xaa));
+    expect(statSync(join(h.dir, JOURNAL_FILE)).size).toBe(size + 512);
+    const b = storeOf(h);
+    await b.open();
+    const status = b.compactionStatus();
+    expect(status.snapshotBytes).toBe(size);
+    expect(status.bytes).toBeGreaterThan(size);
+    expect(status.recordsSinceSnapshot).toBeGreaterThan(0);
+    await b.close();
+  });
+
+  it('T3: settling the kept file (a record written after the snapshot) leaves the snapshot\'s size alone; after the live state shrinks, the next compaction reports the smaller size, and so does a restart', async () => {
+    const h = await home();
+    const a = storeOf(h);
+    await a.open();
+    // Evidence the sink hasn't acknowledged: the first compaction keeps the replaced file.
+    await evidenceIn(a, h);
+    const keys = await writeLive(a, 1.2 * MiB, 'live/shrink');
+    const first = await compactOnce(a);
+    expect(first).toMatchObject({ done: true, keptFile: true });
+    const snap1 = statSync(join(h.dir, JOURNAL_FILE)).size;
+    expect(a.compactionStatus().snapshotBytes).toBe(snap1);
+    // The sink acknowledges; the duty's next look settles the kept file (mcpack/compaction rewritten after the snapshot).
+    await sinkAcked(a);
+    const duty = dutyOf(a, h, undefined, [], scaled);
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    expect(a.compactionStatus().snapshotBytes).toBe(snap1);
+    expect(a.compactionStatus().recordsSinceSnapshot).toBeGreaterThan(0);
+    // 90% of the live state goes, and one key is rewritten until the file is twice the first snapshot.
+    const gone = keys.slice(0, Math.floor(keys.length * 0.9));
+    for (let i = 0; i < gone.length; i += 50) {
+      const put: Record<string, null> = {};
+      for (const k of gone.slice(i, i + 50)) put[k] = null;
+      expect(await a.commit({ put })).toEqual({ ok: true });
+    }
+    for (let round = 0; a.compactionStatus().bytes < 2 * snap1; round += 1) {
+      expect(await a.commit({ put: { 'live/churn': { v: 0, round, pad: 'y'.repeat(10_000) } } })).toEqual({ ok: true });
+    }
+    await sinkAcked(a);
+    await duty.tick();
+    expect(a.journalMetrics().compactions).toBe(2);
+    const snap2 = statSync(join(h.dir, JOURNAL_FILE)).size;
+    expect(snap2).toBeLessThan(snap1 / 3);
+    expect(a.compactionStatus().snapshotBytes).toBe(snap2);
+    await a.close();
+    const b = storeOf(h);
+    await b.open();
+    expect(b.compactionStatus().snapshotBytes).toBe(snap2);
+    await b.close();
+  });
+
+  it('T4: the duty moving to a copy that hasn\'t caught up: its first look catches up, learns the snapshot\'s size and doesn\'t compact early; it compacts once the file is twice the snapshot', async () => {
+    const h = await home();
+    const locks = memoryLocks();
+    const a = storeOf(h, { locks });
+    await a.open();
+    const b = storeOf(h, { locks });
+    await b.open();
+    // A compacts 600 KiB of live state (past the scaled 400 KiB), then writes 200 KiB more: past the threshold, under twice.
+    await writeLive(a, 600 * KiB, 'live/failover');
+    await evidenceIn(a, h);
+    await sinkAcked(a);
+    expect(await compactOnce(a)).toMatchObject({ done: true });
+    const size = statSync(join(h.dir, JOURNAL_FILE)).size;
+    await writeLive(a, 200 * KiB, 'live/extra');
+    expect(a.compactionStatus().bytes).toBeGreaterThan(scaled.atBytes);
+    expect(a.compactionStatus().bytes).toBeLessThan(2 * size);
+    // B hasn't caught up: it still sees no snapshot. Its duty's look catches up first.
+    expect(b.compactionStatus().snapshotBytes).toBe(0);
+    const duty = dutyOf(b, h, undefined, [], scaled);
+    await duty.tick();
+    expect(b.compactionStatus().snapshotBytes).toBe(size);
+    expect(b.journalMetrics().compactions).toBe(0);
+    // A writes past twice the snapshot; B's next look compacts.
+    while (statSync(join(h.dir, JOURNAL_FILE)).size < 2 * size + 20 * KiB) {
+      expect(await a.commit({ put: { 'live/churn': { v: 0, pad: 'z'.repeat(10_000) } } })).toEqual({ ok: true });
+    }
+    await duty.tick();
+    expect(b.journalMetrics().compactions).toBe(1);
+    await b.close();
+    await a.close();
+  });
 });
