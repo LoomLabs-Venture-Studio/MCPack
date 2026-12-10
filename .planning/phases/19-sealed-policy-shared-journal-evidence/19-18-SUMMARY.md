@@ -56,7 +56,7 @@ Branch `plan/19-18-closeout`, cut from `feat/19-sealed-journal` at `aa8714a`, No
 4. `rc19-self-check`: 83 passed, 0 failed.
 5. `latency-v2.ts --gated --quick`: exit 0, not judged.
 
-**After the last commits** (docs and planning only), at the branch head: `cmp`, `check:invisible`, the verify's greps and `! node scripts/release-guard.mjs` again, and the privacy checks: the private-terms grep over `git ls-files` (0), over every commit message since `aa8714a` (0), and no `/Users/`, `/home/`, `/mnt/c/`, `/private/tmp`, `.nvm/versions` or `.claude/` in added lines (0).
+**After the last commits** (docs and planning only), at the branch head: `cmp`, `check:invisible`, the verify's greps and `! node scripts/release-guard.mjs` again, and the privacy checks: the private-terms grep over `git ls-files` (0), over every commit message since `aa8714a` (0), and no absolute local paths, home directories or tool folders in added lines (0).
 
 ## Decisions recorded (2026-12-10)
 
