@@ -8,7 +8,7 @@ MCPack doesn't ship an approval screen. It ships the pieces a screen is built on
 - **Hold events**: signed webhooks (or in-process subscribers) that tell a screen a hold needs attention. An event never approves anything.
 - **Approval connectors**: a small interface and a helper that wires any approval tool (a chat app, a ticket queue, an internal page) to a verified webhook receiver and the approver API in a few lines.
 
-> **Status.** v2.0 is in progress. Enforce mode with a rulebook needs the durable state journal, which arrives in the next phase; until then it runs only in MCPack's own tests. This page documents the interfaces as they stand.
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). A deployment with a rulebook keeps its holds, approvals and dead letters in [the journal](journal.md), so they survive restarts and are shared by every copy of the deployment on its machine; the rulebook itself is sealed in [the manifest](manifest.md).
 
 ## How a held call is approved
 
@@ -26,7 +26,9 @@ Nothing the agent sends can pick the plan, start the run or approve the hold.
 
 ```ts
 const server = await createMCPackServer({
-  name: 'payments', version: '1.0.0', tools, roles, rulebook, keys,
+  name: 'payments', version: '1.0.0', tools, roles, keys,
+  manifest,                                     // { file, hash }: the rulebook is the manifest's
+  journal: { dir: '/var/lib/mcpack/payments' }, // holds, approvals and dead letters
   identity: {
     issuers: [{ issuer: 'https://login.example.com', namespace: 'corp', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
     verifier,                                   // an OAuthTokenVerifier, e.g. from @llvs/mcpack-oidc
@@ -39,7 +41,7 @@ const server = await createMCPackServer({
 });
 
 const listener = await server.createApproverListener();
-// listener.address → { socketPath: '<os tmpdir>/mcpack-<uid>/approver.sock' }
+// listener.address → { socketPath: '/var/lib/mcpack/payments/approver/approver.sock' } (the deployment's default)
 ```
 
 - **A Unix socket by default**, at `<os tmpdir>/mcpack-<uid>/approver.sock`, or at `socketPath` (an absolute path of at most 103 bytes). With a journal the default is per deployment (see [Several copies](#several-copies)).
@@ -57,7 +59,7 @@ const listener = await server.createApproverListener();
 A deployment with a journal may run as several copies on one machine: Claude Desktop, for example, starts two processes for one stdio server, and some clients start a short-lived probe process first. Every copy can call `createApproverListener()`; one of them listens.
 
 - **The listener is a single duty.** `createApproverListener()` resolves at once in every copy. The copy holding the listener duty binds the socket, and its `listener.active` is `true`; the others stand by (`active` is `false`) and try again every 5 seconds. `handle.metrics().approverListener.active` reports the same.
-- **Takeover.** When the listening copy exits, a standby copy listens within one retry interval (5 seconds). When it is paused (stopped, or hung), another copy takes over once its heartbeat is 15 seconds old: it sends a health request to the socket, and replaces the socket only when that gets no answer. A socket file nobody answers on (a crashed copy's) is replaced; a live socket, or any other file, is left alone and logged. Approvals, dead-letter actions and holds work the same whichever copy listens: every copy reads and writes the same journal.
+- **Takeover.** When the listening copy exits, a standby copy listens within one retry interval (5 seconds). When it is paused (stopped, or hung), another copy takes over within about 20 seconds, once its heartbeat is over 15 seconds old and has stayed unchanged across two tries: it sends a health request to the socket, and replaces the socket only when that gets no answer. A socket file nobody answers on (a crashed copy's) is replaced; a live socket, or any other file, is left alone and logged. Approvals, dead-letter actions and holds work the same whichever copy listens: every copy reads and writes the same journal.
 - **The default socket** is the deployment's: `<journal.dir>/approver/approver.sock` when that path fits the 103-byte limit for socket paths, otherwise `<os tmpdir>/mcpack-<uid>/<deployment.id>.sock`. `mcpack-approve --journal <journal.dir>` follows the same rule.
 - **One listener per copy.** A second `createApproverListener()` in the same copy is refused until the first is closed. `listener.close()` gives the duty up, so another copy takes it at its next try.
 - **Reads catch up first.** Lists, single holds, dead-letter views, check-backs and `search_tools` read the journal as other copies left it. A copy that sees a higher configuration generation (a newer manifest started beside it) answers none of them (the API answers 503; a check-back or `search_tools` gets the generic refusal), gives up the listener at once, finishes its runs in flight and exits.
@@ -430,25 +432,26 @@ Enable the developer approver, start the approver listener on its default socket
 
 ```ts
 const server = await createMCPackServer({
-  name: 'payments', version: '1.0.0', tools, roles, rulebook, keys,
+  name: 'payments', version: '1.0.0', tools, roles, keys, manifest,
+  journal: { dir: '/var/lib/mcpack/payments' },
   identity: { static: { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: '["static","stdio"]', role: 'agent' } },
   developerApprover: {
     principal: { issuer: 'static', subject: 'dev-approver', tenant: 'local', userKey: '["static","dev-approver"]', role: 'finance' },
     tokenFile: '/path/to/approver.token',
   },
 });
-const listener = await server.createApproverListener(); // <os tmpdir>/mcpack-<uid>/approver.sock
+const listener = await server.createApproverListener(); // <journal.dir>/approver/approver.sock
 ```
 
-Run `mcpack-approve` as the same OS user. Without `--socket` it connects to the listener's default path, `<os tmpdir>/mcpack-<uid>/approver.sock`, computed by the same rule; if the deployment runs with a different `TMPDIR`, or names its own `socketPath`, pass `--socket`. For a deployment with a journal, pass `--journal <journal.dir>`: it finds the deployment's socket by the [same rule](#several-copies), whichever copy listens.
+Run `mcpack-approve` as the same OS user. For a deployment with a journal, as here, pass `--journal <journal.dir>`: it finds the deployment's socket by the [same rule](#several-copies), whichever copy listens. Without a journal, and without `--socket`, it connects to the listener's default path, `<os tmpdir>/mcpack-<uid>/approver.sock`, computed by the same rule; if the deployment runs with a different `TMPDIR`, or names its own `socketPath`, pass `--socket`.
 
 ### Commands
 
 ```sh
-mcpack-approve list --status pending --token-file approver.token
-mcpack-approve show hold_… --token-file approver.token
-mcpack-approve approve hold_… --digest sha384:… --token-file approver.token
-mcpack-approve deny hold_… --token-file approver.token
+mcpack-approve list --status pending --journal /var/lib/mcpack/payments --token-file approver.token
+mcpack-approve show hold_… --journal /var/lib/mcpack/payments --token-file approver.token
+mcpack-approve approve hold_… --digest sha384:… --journal /var/lib/mcpack/payments --token-file approver.token
+mcpack-approve deny hold_… --journal /var/lib/mcpack/payments --token-file approver.token
 ```
 
 | Command | What it does |

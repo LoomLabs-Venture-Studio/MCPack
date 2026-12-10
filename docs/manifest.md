@@ -7,14 +7,14 @@ That gives you two guarantees at startup:
 - **Only a reviewed rulebook runs.** Raising `refund_payment`'s automatic cap in a file nobody reviewed changes the hash, and the gate refuses to start until the reviewed file and its hash are updated together.
 - **Upstream tools can't change behind your back.** If a server you wrap or proxy changes a tool's input schema or description (a "rug pull" or tool-poisoning change), the gate refuses to start and prints the new entry for you to review and paste.
 
-> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). The `mcpack` command (`mcpack manifest hash` and `mcpack manifest check`) arrives later in this phase; until then, [read the hash from the startup refusal](#getting-the-hash). Enforce mode with a rulebook or a risk engine also needs the durable state journal, which arrives in this phase too.
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). A deployment with a rulebook or a risk engine also needs [the journal](journal.md) (`journal.dir`) and the deployment keys.
 
 ## When you need one
 
 | Deployment (enforce mode) | Manifest |
 |---|---|
 | With a rulebook, a risk engine, or both | **Required.** An inline `config.rulebook` is refused: the rulebook goes in the manifest. |
-| Roles only (no rulebook, no risk engine) | Optional. With one, the gate still pins the tools you serve. |
+| Roles only (no rulebook, no risk engine) | Optional, unless the deployment has a journal, which needs one. With one, the gate still pins the tools you serve. |
 
 `config.rulebook` and `config.manifest` together are refused: a sealed deployment's rulebook is the manifest's.
 
@@ -30,6 +30,7 @@ const server = await createMCPackServer({
     file: '/etc/mcpack/payments/manifest.json',   // an absolute path
     hash: 'sha384:4b1d0c…e92a',                    // as `mcpack manifest hash` prints it (96 hex digits)
   },
+  journal: { dir: '/var/lib/mcpack/payments' },    // required with a rulebook or a risk engine
   identity, roleMapping,
 });
 ```
@@ -64,7 +65,7 @@ Digests are shortened with `…` here; real ones are `sha384:` followed by 96 lo
 | `rulebook` | Exactly the rulebook you would have put in `config.rulebook`, or `null` without one (a risk engine alone, or roles only). Required. Validated at startup against the tools and roles, as before; a refusal names `manifest.rulebook…`. |
 | `tools` | Every tool the deployment serves, exactly: no more, no fewer. Required. See [Tool pins](#tool-pins). |
 
-Parsing is strict. The file is at most 4 MiB. Unknown keys are refused, and so is a key that appears twice in one object at any depth (also when spelled with escapes, such as `"id"` for `"id"`) and the names `__proto__`, `constructor` and `prototype` anywhere. Each refusal names the JSON path and the file:
+Parsing is strict. The file is at most 4 MiB. Unknown keys are refused, and so is a key that appears twice in one object at any depth (also when spelled with escapes, such as `"\u0069d"` for `"id"`) and the names `__proto__`, `constructor` and `prototype` anywhere. Each refusal names the JSON path and the file:
 
 ```
 MCPack: manifest.deployment.generation must be a positive integer, raised with every configuration change, but it is number 0 (in the manifest file "/etc/mcpack/payments/manifest.json").
@@ -141,7 +142,9 @@ MCPack: config.roleMapping is code, so the manifest must name its version in hoo
 
 ### Getting the hash
 
-Until the `mcpack` command ships, read the hash from the gate itself: pin any well-formed placeholder, for example `sha384:` followed by 96 zeros, and start. After checking the file, the gate refuses with the real hash:
+`mcpack manifest hash <file>` prints the hash, and `mcpack manifest check <file>` also checks the rulebook's structure and prints what the manifest declares (see [the `mcpack` command](journal.md#manifest-hash-and-manifest-check)). Both read the file exactly as the gate does.
+
+A gate started with a hash that doesn't match prints the file's own hash in its refusal:
 
 ```
 MCPack: the manifest's hash is sha384:4b1d0c…e92a but config.manifest.hash is sha384:000000…0000. If the change was reviewed, update config.manifest.hash.

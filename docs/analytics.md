@@ -2,7 +2,7 @@
 
 MCPack reports four event types — `search`, `call`, `denial`, `miss` — through the operator-only `MCPackHandle.getAnalytics()` method. Use the snapshot to spot dead tools (visible to a role but never called), hot tools (top-5 by call count), and under-served queries (search-misses).
 
-Since 2.0, calls and denials are read from MCPack's evidence records, the record every decision leaves: `getAnalytics()` is a view over them. Searches and misses are not decisions, so they have no record; they are kept in memory by the copy that served them, and query text never reaches evidence. The API and its shape are v1.1's; what a call and a denial are changed, as described below and in the CHANGELOG's 2.0 upgrade notes.
+Since 2.0, calls and denials are read from MCPack's evidence records, the record every decision leaves: `getAnalytics()` is a view over them. A roles-only deployment without a journal keeps no evidence records (it runs as 1.1 did; see [evidence](evidence.md)), so there calls and denials are counted at the decision itself, with the same meaning. Searches and misses are not decisions, so they have no record; they are kept in memory by the copy that served them, and query text never reaches evidence. The API and its shape are v1.1's; what a call and a denial are changed, as described below and in the CHANGELOG's 2.0 upgrade notes.
 
 > **Architectural invariant — never on the wire.** `getAnalytics()` lives on the returned server handle, NOT as a callable MCP tool. There is no JSON-RPC surface, no `tools/list` entry, no `tools/call` route. Agents that try `tools/call` with name `getAnalytics` receive the standard opaque-denial `"Unknown tool: getAnalytics"`. This is Phase 9 Gate 5; verified by `grep -E "setRequestHandler.*[Aa]nalytics" src/` returning zero matches.
 
@@ -166,7 +166,7 @@ if (cofounderDead.length > 0) {
 
 ## In memory; empty after a restart
 
-Per REQ-v11-analytics-storage, the events themselves are kept in memory by the engine: nothing is written for analytics, and a copy's view starts empty when it starts. Calls and denials are read from evidence records as they are written or read, not from the journal's history, so a restarted copy counts from its restart. `handle.destroy()` does not clear the events: it clears the session handles (and releases a wrapped server), and `getAnalytics()` still returns them afterwards.
+Per REQ-v11-analytics-storage, the events themselves are kept in memory by the engine: nothing is written for analytics, and a copy's view starts empty when it starts. Calls and denials are read from evidence records as they are written or read (in a roles-only deployment without a journal, taken at the decision), not from the journal's history, so a restarted copy counts from its restart. `handle.destroy()` does not clear the events: it clears the session handles (and releases a wrapped server), and `getAnalytics()` still returns them afterwards.
 
 The evidence records are the durable record of every decision: with a journal they are kept on disk (see [the journal](journal.md)). The snapshot is a summary over a bounded window of them. To keep analytics beyond that window, consume the snapshot and forward it to your own observability pipeline:
 

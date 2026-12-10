@@ -56,7 +56,7 @@ Never started. The board decided on 2026-11-30 that v2.0 is a secure MCP gate an
 - [x] **Phase 16: SDK 2.x and identity spike** - The 11 open questions answered with evidence; four ADRs, the threat model and the spike report accepted by the board (completed 2026-12-05)
 - [x] **Phase 17: SDK 2.x port and identity foundation** - MCPack on SDK 2.x for both protocol eras; callers verified through one identity hook; `call_tool` in the standard surface; principal-bound handles (merged to `main` 2026-12-07, PR #1)
 - [x] **Phase 18: Gate pipeline and declared plans** - Every call decided by one pipeline; `declare_intent` plans with budgets and targets; holds that run on approval at most once; approver API, hold events and dead letters (complete pending board merge, 2026-12-09) (merged to `main` 2026-12-09, PR #3)
-- [ ] **Phase 19: Sealed policy, shared journal and evidence** - Sealed rulebook; the durable journal shared by every server copy; evidence records, sinks and checkpoints; the durable latency budget met
+- [ ] **Phase 19: Sealed policy, shared journal and evidence** - Sealed rulebook; the durable journal shared by every server copy; evidence records, sinks and checkpoints; the durable latency budget met (complete pending the board's checkpoint and merge, 2026-12-10)
 - [ ] **Phase 20: Adapter conformance and end-to-end example** - Anyone can prove their own engine and sink behave; a credential-free end-to-end example in CI; ADR-004 revised once
 - [ ] **Phase 21: Response hook and watch-only mode** - Responses can only raise risk; watch-only mode; enforce mode requires a separate OS user; ADR-004 frozen
 - [ ] **Phase 22: Hardening, docs and the 2.0.0 release** - Threat-model audit and fuzzing, docs and migration guide, board checkpoint, publish 2.0.0
@@ -210,7 +210,45 @@ Plans:
   4. Records hold keyed hashes and only what the evidence profile allows (`facts` by default; byte scan RA-9 per profile); with a checkpoint store, a rolled-back or rewritten journal is refused (T-C4, T-C6, T-J1, T-J3); hash switches are one-way (T-S3, T-M5); sizes stay bounded (T-S1, T-S2); time never goes backwards (T-T1, T-T2, FU-07); compaction waits for acknowledgement (FU-08).
   5. The gate's added p99 latency, including the durable write, stays within 1 ms + 2 × fsync_p99 at 32 concurrent calls on the Phase 16 benchmark, checked in CI on Linux storage with a two-copy cell; the gate measures fsync at startup and warns above the configured ceiling.
 **Note** (board decision, 2026-12-06): evidence records name the upstream server for every forwarded call, even when there is only one, so v2.1's multi-server support doesn't change the record format.
-**Plans**: TBD
+**Note** (board decision D-19-44, 2026-12-09): copies of one deployment share one machine in 2.0; copies on several machines (a cluster mode) are the first item after 2.0.
+**Plans**: 18 plans in 8 waves (`19-PLAN-OUTLINE.md`); record in `19-PHASE-GATE.md`
+
+Plans:
+**Wave 1**
+- [x] 19-01-PLAN.md — (wave 1) ⏸ T-M9 lock-handoff decision test (board Q10: option (1) with I-worker, D-19-45)
+- [x] 19-02-PLAN.md — (wave 1) ⏸ Board sign-off of the format and configuration draft (done 2026-12-09)
+- [x] 19-03-PLAN.md — (wave 1) Journal I/O layer: FileOps and the failed state, directory rules, filesystem checks, fsync probe, lock module
+
+**Wave 2**
+- [x] 19-04-PLAN.md — (wave 2) Journal format, both hash chains, recovery and damage refusal
+- [x] 19-05-PLAN.md — (wave 2) Evidence records: the union, the profile, a record for every decision
+- [x] 19-06-PLAN.md — (wave 2) Sealed manifest, generation and configuration fingerprint
+
+**Wave 3**
+- [x] 19-07-PLAN.md — (wave 3) File store for one copy, group commit, durable wait, `handle.metrics()`
+- [x] 19-10-PLAN.md — (wave 3) Operator CLI `mcpack`
+
+**Wave 4**
+- [x] 19-08-PLAN.md — (wave 4) Several copies of one deployment on one journal
+- [x] 19-09-PLAN.md — (wave 4) Evidence sinks, the buffer and D9
+- [x] 19-11-PLAN.md — (wave 4) Analytics as a view over evidence
+
+**Wave 5**
+- [x] 19-12-PLAN.md — (wave 5) Single duties across copies (listener, events, drain, sweep, compaction)
+- [x] 19-13-PLAN.md — (wave 5) Checkpoints and tamper detection
+- [x] 19-14-PLAN.md — (wave 5) Gate time across copies, and FU-07 (`mcpack journal clock-reset`)
+
+**Wave 6**
+- [x] 19-15-PLAN.md — (wave 6) Compaction, size caps, key and method switches
+
+**Wave 7**
+- [x] 19-16-PLAN.md — (wave 7) ⏸ Durable latency in CI with a two-copy cell; the board's judged run (PASS, 2026-12-10)
+- [x] 19-17-PLAN.md — (wave 7) ⏸ Board-operated real-client re-run: Claude Desktop's two copies sharing one journal (5 PASS, 1 waived)
+
+**Wave 8**
+- [ ] 19-18-PLAN.md — (wave 8) ⏸ Close Phase 19: phase-gate record, docs and upgrade notes, release guard, board checkpoint, CI
+
+Fixes merged into the phase branch, outside the numbered plans: FIX-evidence-shape, FIX-surrogates, FIX-identity-surrogates, FIX-invisible-check, FIX-noplan-latency, FIX-mc5-fairness, FIX-iv14 (each with a `19-FIX-*-SUMMARY.md`).
 
 ### Phase 20: Adapter conformance and end-to-end example
 **Goal**: Anyone can plug in their own engine and sink and prove they behave, and the whole flow is shown end to end without credentials.
@@ -300,7 +338,7 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 16. SDK 2.x and identity spike | v2.0 | spike | Complete | 2026-12-05 |
 | 17. SDK 2.x port and identity foundation | v2.0 | 23/23 | Complete; merged to `main` (PR #1) | 2026-12-07 |
 | 18. Gate pipeline and declared plans | v2.0 | 22/22 | Complete; merged to `main` (PR #3) | 2026-12-09 |
-| 19. Sealed policy, shared journal and evidence | v2.0 | 0/TBD | Not started | - |
+| 19. Sealed policy, shared journal and evidence | v2.0 | 17/18 | Complete; awaiting the board's checkpoint and merge | - |
 | 20. Adapter conformance and end-to-end example | v2.0 | 0/TBD | Not started | - |
 | 21. Response hook and watch-only mode | v2.0 | 0/TBD | Not started | - |
 | 22. Hardening, docs and the 2.0.0 release | v2.0 | 0/TBD | Not started | - |
