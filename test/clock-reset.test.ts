@@ -54,6 +54,8 @@ import type { Assembled, JournalSetup, JournalSlot } from '../src/serve.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, CommitResult, EvidenceRecord, StateStore } from '../src/state/store.js';
 import type { MCPackConfig } from '../src/types.js';
+import { faultFs } from './support/fault-fs.js';
+import type { RawFs } from '../src/journal/fileops.js';
 import { firstCheckpoint, flipByte, gateRecord, JournalBuilder, stateRecord, writerRecord } from './support/journal-builder.js';
 
 // ── Fixtures ─────────────────────────────────────────────────────────────────
@@ -226,7 +228,7 @@ interface Deployment {
   readonly dir: string;
   readonly path: string;
   /** With `seam: false`, the operator log is the default (`console.warn` for a reset), not {@link Copy.log}. */
-  start(wall: number, options?: { readonly seam?: boolean }): Promise<Copy>;
+  start(wall: number, options?: { readonly seam?: boolean; readonly raw?: RawFs }): Promise<Copy>;
 }
 
 /** Served build-mode copies of one deployment, in process, on one journal, each with its own system clock. */
@@ -270,7 +272,13 @@ function deployment(): Deployment {
           serverInfo: { name: 'clock-test', version: '1.0.0' },
           // No sweep timer: only a clock reset's sweep expires holds here.
           holdSweepMs: 0,
-          journalIo: { allowTmpfsForTests: true, locks: table.provider(), exit: () => undefined, wall: () => copy.wall },
+          journalIo: {
+            allowTmpfsForTests: true,
+            locks: table.provider(),
+            exit: () => undefined,
+            wall: () => copy.wall,
+            ...(options.raw === undefined ? {} : { raw: options.raw }),
+          },
           ...(options.seam === false ? {} : { evidenceIo: { log: (line: string) => void log.push(line) } }),
         }),
       );
@@ -1068,5 +1076,43 @@ describe("offline batches after a clock reset carry the lowered time (readChain'
     const gap = (await batchesOf(path)).at(-1)!;
     expect(gap.header).toMatchObject({ writer: OFFLINE_WRITER, time: T0 + 2 * HOUR });
     expect(gap.records[0]).toMatchObject({ kind: 'evidence', record: { phase: 'gap', ts: T0 + 2 * HOUR } });
+  });
+});
+
+// ── CL-1 at close: a clock record decided while an earlier one is still being written ──
+
+describe('a clock record the gate logged is in the journal after a clean shutdown (CL-1, CTO follow-up)', () => {
+  it('cleared is logged while raised still waits in fsync; the copy then shuts down cleanly: the journal holds raised and cleared', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const fault = faultFs();
+    const d = deployment();
+    const a = await d.start(T0, { raw: fault.raw });
+    const store = a.assembled.journal!.store()!;
+    // Every fsync waits from now on; `entered` once a flush waits in one.
+    const gate = { open: (): void => undefined, entered: (): void => undefined };
+    const opened = new Promise<void>((resolve) => (gate.open = resolve));
+    const entered = new Promise<void>((resolve) => (gate.entered = resolve));
+    let holding = true;
+    fault.before('fsync', () => {
+      if (!holding) return undefined;
+      gate.entered();
+      return opened;
+    });
+    // The system clock steps 60 s back: the alarm is raised and logged; its record's flush waits in fsync.
+    a.wall = T0 - 60_000;
+    expect(a.assembled.gate.clockMetrics()).toMatchObject({ alarms: 1, active: true });
+    await entered;
+    // It catches up: the alarm clears and is logged; its record waits behind raised in the gate's order.
+    a.wall = T0;
+    expect(a.assembled.gate.clockMetrics()).toMatchObject({ alarms: 1, active: false });
+    expect(warn.mock.calls.map(([line]) => String(line).slice(0, 34))).toEqual(['MCPack: clock alarm: the system cl', 'MCPack: clock alarm cleared: the s']);
+    // A clean shutdown starts while raised is still in fsync; the disk answers once the store is closing.
+    a.assembled.handle.destroy();
+    const closing = a.assembled.journal!.close();
+    await vi.waitFor(() => expect(store.get('probe')).rejects.toThrow('the state store is closed'));
+    holding = false;
+    gate.open();
+    await closing;
+    expect((await clockRecords(d.path)).map((r) => r.clock.event)).toEqual(['raised', 'cleared']);
   });
 });
