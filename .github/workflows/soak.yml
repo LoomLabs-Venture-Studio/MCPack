@@ -1,0 +1,41 @@
+name: Soak
+
+# The full journal soak (19-15; ADR-001 §7 T-S1; FL-2): a journal over 2 GiB
+# reopens, and 10 M calls with compaction keep the journal and the memory
+# under the bound the harness prints before the run. About an hour of runner
+# time, so weekly and on demand only; CI's journal-multi job runs the quick
+# soak (100,000 calls) on every pull request. Uses no secrets.
+
+on:
+  schedule:
+    - cron: '17 3 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  journal-soak:
+    name: journal-soak (10 M calls, 2 GiB reopen, Node 22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: A journal over 2 GiB reopens
+        run: npx tsx test/harness/journal-soak.ts --reopen-2gib
+
+      - name: Journal soak, full (10,000,000 calls)
+        run: npx tsx test/harness/journal-soak.ts --full
