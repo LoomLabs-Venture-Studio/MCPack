@@ -175,9 +175,16 @@ class WriteGate {
   #pauseAfter: number | null;
   #blocked!: Promise<void>;
   #markBlocked!: () => void;
-  constructor(pauseAfter: number | null) {
+  readonly #pauseWhen: (() => boolean) | undefined;
+  constructor(pauseAfter: number | null, pauseWhen?: () => boolean) {
     this.#pauseAfter = pauseAfter;
+    this.#pauseWhen = pauseWhen;
     this.#arm();
+  }
+  /** Whether an attempt now is refused: paused, or `pauseWhen` holds (which then pauses until `resume()`). */
+  holds(): boolean {
+    if (!this.paused && this.#pauseWhen?.() === true) this.paused = true;
+    return this.paused;
   }
   #arm(): void {
     this.#blocked = new Promise<void>((resolve) => (this.#markBlocked = resolve));
@@ -199,9 +206,14 @@ class WriteGate {
     this.#arm();
     this.paused = true;
   }
+  #resumed = false;
   resume(): void {
     this.#pauseAfter = null;
+    this.#resumed = true;
     this.paused = false;
+  }
+  get resumed(): boolean {
+    return this.#resumed;
   }
 }
 
@@ -217,7 +229,7 @@ function lockTable(): { provider(writes?: WriteGate): TableLocks } {
     provider(writes) {
       const p: TableLocks = {
         tryExclusive(name) {
-          if (name === 'write' && writes?.paused === true) {
+          if (name === 'write' && writes !== undefined && !writes.resumed && writes.holds()) {
             writes.refused();
             return false;
           }
@@ -772,7 +784,8 @@ describe('FU-07: recovering from a forward clock step with mcpack journal clock-
     // Nothing that had expired at the old mark comes back: the 6 h plan, the 1 h plan, the held plan and its hold.
     expect(plain(await c.call('pay', { plan_handle: p4.plan_handle }))).toBe(PLAN_HINT_TEXTS.expired);
     expect(plain(await c.call('pay', { plan_handle: p1.plan_handle }))).toBe(PLAN_HINT_TEXTS.expired);
-    expect(await c.plan(p4.plan_handle!)).toMatchObject({ status: 'approved', expiresAt: T0 + 2 * HOUR + SECOND });
+    // Moved to the request's time (CL-4), when clock-reset ran.
+    expect(await c.plan(p4.plan_handle!)).toMatchObject({ status: 'approved', expiresAt: T0 + 2 * HOUR });
     expect(await c.hold(p2.hold_id!)).toMatchObject({ status: 'expired' });
     expect(await c.approve(p2.hold_id!)).not.toMatchObject({ status: 'approved' });
     expect(await c.plan(p2.plan_handle!)).not.toMatchObject({ status: 'approved' });
@@ -1001,7 +1014,7 @@ describe('applyClockReset: what it leaves alone, and what it refuses', () => {
 
   it("the operator line names the old time, the step and the count, in the singular for one", () => {
     expect(clockResetLine(T0 + DAY, T0, 1)).toBe(
-      `MCPack: clock reset: the gate's time was ${new Date(T0 + DAY).toISOString()}, ${DAY} ms ahead of the system clock ` +
+      `MCPack: clock reset: the gate's time was ${new Date(T0 + DAY).toISOString()}, ${DAY} ms ahead of the time it resets to ` +
         `(${new Date(T0).toISOString()}). 1 plan or hold that had expired by then stay expired; the gate's time is the system clock again.`,
     );
     expect(clockResetLine(T0, T0 + 5, 0)).toContain('0 ms ahead');
@@ -1360,56 +1373,98 @@ describe("CL-4 follow-up (CTO hypothesis): a copy can't pay with a plan that had
 
 // ── CL-4 follow-up 2: a backward step of the system clock between two copies' readings (WSL2 steps 2.6 s) ──
 
-describe('CL-4 follow-up 2: the system clock steps back between the copy that moves the expiries and the copy that writes the reset', () => {
-  it("X moves the plan's expiry to its reading; the clock steps back 2.6 s; Y, whose own move fails, writes the reset at its lower reading: no copy pays with the plan after the reset", async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+describe('CL-4 follow-up 2: two copies process one reset while the system clock steps back 2.6 s', () => {
+  /** Where the system clock steps back in the sequence (null: it only moves forward). */
+  type StepAt = 'after the request' | 'before Y takes the reset' | "between Y and X's moves" | "between X's moves and Y's reset" | 'after the reset' | null;
+
+  /**
+   * Two copies on one machine (one system clock, which both read) process one reset request: Y takes it first and
+   * waits at the write lock; X runs its own reset until its plan move is in the journal, then waits; Y writes the
+   * reset record; X is released. The system clock reads R (the request's time), then R + 1 s (Y takes the reset),
+   * R + 1.5 s (X), R + 2 s (Y finishes, then the calls), and steps back 2.6 s at `step`.
+   */
+  async function twoCopies(step: StepAt) {
     const d = deployment();
-    // A plan of 6 h at T0, then records a day ahead (no request yet).
     const z = await d.start(T0);
     const declared = await z.declare(2, 6 * 3_600);
     expect(declared.status).toBe('approved');
     z.wall = T0 + DAY;
     expect(await z.call('ping')).toBe('pong');
     await z.stop();
-    // Two copies on one machine: one system clock, which both read (set together below). Both start in the alarm.
-    const base = T0 + HOUR;
-    const held = new WriteGate(null);
-    const x = await d.start(base + 10 * SECOND, { durableWaitTimeoutMs: 60_000 });
-    const y = await d.start(base + 10 * SECOND, { writes: held, durableWaitTimeoutMs: 60_000 });
+    const R = T0 + HOUR + 10 * SECOND;
+    let back = 0;
+    const yWrites = new WriteGate(null);
+    // X's writes wait once its plan move is on disk: the plan's key once more in the journal than before the reset.
+    const plan = { key: '', base: 0 };
+    const mentions = (): number => readFileSync(d.path, 'latin1').split(`"key":"${plan.key}"`).length - 1;
+    const xWrites = new WriteGate(null, () => plan.key !== '' && mentions() > plan.base);
+    const x = await d.start(R, { writes: xWrites, durableWaitTimeoutMs: 60_000 });
+    const y = await d.start(R, { writes: yWrites, durableWaitTimeoutMs: 60_000 });
+    plan.key = planKeyOf(x.assembled.keys!.content, declared.plan_handle!);
+    plan.base = mentions();
     const system = (at: number): void => {
-      x.wall = at;
-      y.wall = at;
+      x.wall = at - back;
+      y.wall = at - back;
     };
-    // The request (written in process: offline tools need every copy stopped); both copies see it pending.
-    const request: ClockResetRequest = { v: 1, requestedAt: base, highWater: T0 + DAY, processed: null };
+    const stepHere = (at: StepAt): void => {
+      if (step === at) back = 2_600;
+    };
+    // The request, at R (written in process: offline tools need every copy stopped); both copies see it pending.
+    system(R);
+    const request: ClockResetRequest = { v: 1, requestedAt: R, highWater: T0 + DAY, processed: null };
     expect(await x.assembled.journal!.store()!.commit({ put: { [CLOCK_RESET_KEY]: request } })).toEqual({ ok: true });
     await y.assembled.journal!.store()!.catchUp();
-    const version = (await x.assembled.journal!.store()!.get(CLOCK_RESET_KEY))!.version;
-
-    // 10.0 s: Y takes the reset; its plan move is queued against the plan as it is, and waits at the lock.
-    system(base + 10 * SECOND);
-    held.pause();
+    // Both copies are in the alarm (the journal is a day ahead): one alarm each so far.
+    const alarmsBefore = [x, y].map((copy) => copy.assembled.gate.clockMetrics().alarms);
+    stepHere('after the request');
+    stepHere('before Y takes the reset');
+    // R + 1 s: Y takes the reset; its moves wait at the lock.
+    system(R + SECOND);
+    yWrites.pause();
     const yResetting = applyClockReset(y.assembled, y.assembled.journal!, { store: y.assembled.journal!.store()! });
-    await held.blocked;
-    // 10.5 s: X's moves (its applyClockReset's expiry step, at its reading) land: the plan now expires at 10.5 s.
-    system(base + 10 * SECOND + 500);
-    const mark = x.assembled.journal!.clock.now();
-    await x.assembled.gate.expireAtMark({ mark, to: base + 10 * SECOND + 500, guard: { key: CLOCK_RESET_KEY, version } });
-    expect(await x.plan(declared.plan_handle!)).toMatchObject({ expiresAt: base + 10 * SECOND + 500 });
-    // The system clock steps back 2.6 s (as this WSL2 machine's does every 32 s).
-    system(base + 10 * SECOND + 500 - 2_600);
-    // Y goes on: its move fails (the plan changed), and it writes the reset at max(its first reading, now) = 10.0 s.
-    held.resume();
+    await yWrites.blocked;
+    stepHere("between Y and X's moves");
+    // R + 1.5 s: X takes it too; its plan move lands, then its writes wait.
+    system(R + 1_500);
+    const xResetting = applyClockReset(x.assembled, x.assembled.journal!, { store: x.assembled.journal!.store()! });
+    await xWrites.blocked;
+    stepHere("between X's moves and Y's reset");
+    // R + 2 s: Y goes on (its plan move fails on the plan's version) and writes the reset; then X goes on.
+    system(R + 2 * SECOND);
+    yWrites.resume();
     await yResetting;
-    const reset = (await clockRecords(d.path)).filter((r) => r.clock.event === 'reset');
-    expect(reset.map((r) => r.clock.wall)).toEqual([base + 10 * SECOND]);
-    await x.assembled.journal!.store()!.catchUp();
-    // After the reset, every copy's gate time is at least the reset's time: the plan must read as expired.
+    xWrites.resume();
+    await xResetting;
+    stepHere('after the reset');
+    system(R + 2 * SECOND);
+    for (const copy of [x, y]) await copy.assembled.journal!.store()!.catchUp();
+    return { d, x, y, R, handle: declared.plan_handle!, alarmsBefore };
+  }
+
+  it.each<StepAt>([
+    'after the request',
+    'before Y takes the reset',
+    "between Y and X's moves",
+    "between X's moves and Y's reset",
+    'after the reset',
+    null,
+  ])('a 2.6 s backward step %s: no copy pays with the plan, no copy is in the clock alarm, the plan expires at the request\'s time', async (step) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { d, x, y, R, handle, alarmsBefore } = await twoCopies(step);
+    expect(alarmsBefore).toEqual([1, 1]);
     for (const copy of [y, x]) {
-      expect(copy.assembled.gate.clockMetrics().active).toBe(false);
-      expect(plain(await copy.call('pay', { plan_handle: declared.plan_handle }))).toBe(PLAN_HINT_TEXTS.expired);
+      // No false alarm: a clock up to 2.6 s behind the reset's time is within the 5 s tolerance; no new alarm is raised.
+      expect(copy.assembled.gate.clockMetrics()).toMatchObject({ active: false, alarms: 1 });
+      expect(plain(await copy.call('pay', { plan_handle: handle }))).toBe(PLAN_HINT_TEXTS.expired);
+      expect(copy.assembled.gate.now()).toBeGreaterThanOrEqual(R);
     }
+    // One reset, by Y, at a time no earlier than the request's; X's plan move (to the request's time) stands.
+    const resets = (await clockRecords(d.path)).filter((r) => r.clock.event === 'reset');
+    expect(resets).toHaveLength(1);
+    expect(resets[0]!.clock.wall).toBeGreaterThanOrEqual(R);
+    expect(await x.plan(handle)).toMatchObject({ expiresAt: R });
     await x.stop();
     await y.stop();
+    expect((await cli(['journal', 'verify', d.dir], R + HOUR)).code).toBe(MCPACK_EXIT.ok);
   });
 });

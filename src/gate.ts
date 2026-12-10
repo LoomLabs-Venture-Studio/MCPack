@@ -379,8 +379,9 @@ export interface Gate {
    * hold sweep runs at `mark`, the old high-water mark, whatever the clock
    * alarm: every hold past its expiry at `mark` expires with its normal
    * `expired` records and events, and what the sweep deletes at `mark` is
-   * deleted. Every plan expiring in (`to`, `mark`] gets `to`, the time the gate
-   * resets to, so it stays expired ({@link expirePlansAtReset}). Every batch
+   * deleted. Every plan expiring in (`to`, `mark`] gets `to` (the request's
+   * time; the gate resets to no earlier), so it stays expired
+   * ({@link expirePlansAtReset}). Every batch
    * also expects `guard`, the request's version: once another copy processed
    * the request, nothing more is written. Resolves with the plans and holds
    * it expired.

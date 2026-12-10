@@ -1563,7 +1563,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
  */
 export function clockResetLine(highWater: number, wall: number, expired: number): string {
   return (
-    `MCPack: clock reset: the gate's time was ${new Date(highWater).toISOString()}, ${Math.max(0, highWater - wall)} ms ahead of the system clock ` +
+    `MCPack: clock reset: the gate's time was ${new Date(highWater).toISOString()}, ${Math.max(0, highWater - wall)} ms ahead of the time it resets to ` +
     `(${new Date(wall).toISOString()}). ${expired} ${expired === 1 ? 'plan or hold' : 'plans and holds'} that had expired by then ` +
     "stay expired; the gate's time is the system clock again."
   );
@@ -1625,9 +1625,12 @@ const failureText = (error: unknown): string => (error instanceof Error ? error.
  * request ({@link CLOCK_RESET_KEY}); the first copy to start then:
  * 1. expires, at the old high-water mark, every plan and hold that had
  *    expired by then (`Gate.expireAtMark`: the hold sweep's normal records
- *    and events, and plans moved to the reset's time);
+ *    and events, and plans moved to the request's time, `requestedAt`);
  * 2. writes the `clock` reset record `{ event: 'reset', wall, highWater,
- *    stepMs, expiredAtReset }` and marks the request processed, in one batch
+ *    stepMs, expiredAtReset }`, where `wall` is the system clock but never
+ *    earlier than the request's time (CL-4: two copies may each do step 1,
+ *    and their clocks may differ or step back; one shared time keeps every
+ *    copy's clock at or after every expiry move), and marks the request processed, in one batch
  *    that expects the request's version, so two copies starting at once
  *    process it exactly once (CL-4);
  * 3. lowers its gate clock to the system clock: the file store does that as
@@ -1651,7 +1654,11 @@ export async function applyClockReset(assembled: Assembled, journal: JournalSetu
   // The system clock, read through the gate clock: the old mark, and how far the system clock is behind it.
   const systemNow = (): number => clock.now() - (clock.alarm()?.stepMs ?? 0);
   const mark = clock.now();
-  const to = systemNow();
+  // CL-4: expiries move to the request's time, the one time every copy shares (it is in the journal), never a
+  // copy's own reading; and the reset's time below is never earlier. So whichever copy moves an expiry and
+  // whichever writes the reset, and however the copies' system clocks differ or step back in between, every
+  // copy's clock drops to a time no earlier than any expiry move.
+  const to = found.value.requestedAt;
   const guard = { key: CLOCK_RESET_KEY, version: found.version };
   const dir = journal.config.dir;
   let expired: number;
@@ -1662,6 +1669,7 @@ export async function applyClockReset(assembled: Assembled, journal: JournalSetu
       cause: error,
     });
   }
+  // The reset's time: the system clock, never earlier than the request's time (CL-4).
   const wall = Math.max(to, systemNow());
   const record = buildClockEvidence({
     clock: { event: 'reset', wall, highWater: mark, stepMs: Math.max(0, mark - wall), expiredAtReset: expired },

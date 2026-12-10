@@ -138,7 +138,11 @@ export type EvidencePhase = CallerEvidencePhase | GateEvidencePhase;
  */
 export interface ClockEvidence {
   readonly event: 'raised' | 'cleared' | 'reset';
-  /** The system clock's reading. */
+  /**
+   * The system clock's reading. For `'reset'` (19-14, CL-4): the time every
+   * copy's clock drops to, the system clock but never earlier than the reset
+   * request's time, so no earlier than any expiry the reset moved.
+   */
   readonly wall: number;
   /** The gate's high-water mark: the gate's time, which held there. Also the record's `ts`. */
   readonly highWater: number;
