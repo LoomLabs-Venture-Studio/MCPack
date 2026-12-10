@@ -10,7 +10,10 @@
  * T-M9 judges the lock wait against (half of it).
  *
  * Used by the lock-handoff orchestrator (test/harness/lock-handoff/run.ts),
- * and on its own:
+ * by the durable latency session (`latency-v2.ts --durable`, 19-16: one
+ * reference before and one after the session, in the session's directory;
+ * F is the median of their p99s, as ADR-002 §3 and T-M9 took it), and on its
+ * own:
  *   npx tsx test/harness/fsync-reference.ts [--dir D] [--samples N]
  * which prints one JSON line (no path).
  *
@@ -23,6 +26,8 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const REFERENCE_SAMPLES = 1000;
+/** A quick (smoke) run's reference: too few samples for a judged verdict (ADR-002 §3: at least 1,000). */
+export const QUICK_REFERENCE_SAMPLES = 200;
 export const REFERENCE_WARMUP = 50;
 /** One W1 durable pair: the 200-byte reservation and the 600-byte authorized record. */
 export const REFERENCE_RECORD_BYTES = 800;
@@ -72,6 +77,23 @@ export async function fsyncReference(dir: string, samples = REFERENCE_SAMPLES, w
     maxMs: r4(times[times.length - 1]!),
     at: new Date().toISOString(),
   };
+}
+
+/**
+ * A session's F (19-16): the median of its references' p99s, the mean of the
+ * middle two for an even count (as ADR-002 §3's "median of 10 measurements
+ * taken before and after the session" and T-M9's §7). Throws without a
+ * reference or on a p99 that is not a finite number above 0.
+ */
+export function sessionFsyncP99(references: readonly Pick<FsyncReference, 'p99Ms'>[]): number {
+  if (references.length === 0) throw new Error('fsync-reference: a session needs at least one reference');
+  const p99s = references.map((r) => r.p99Ms);
+  if (p99s.some((x) => typeof x !== 'number' || !Number.isFinite(x) || x <= 0)) {
+    throw new Error(`fsync-reference: a reference p99 is not a finite number above 0 (${p99s.join(', ')})`);
+  }
+  const sorted = [...p99s].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return r4(sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2);
 }
 
 async function main(): Promise<void> {
