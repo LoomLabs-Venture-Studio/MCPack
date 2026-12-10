@@ -20,9 +20,9 @@
  *   clients, as Desktop speaks over stdio. Once the duties settle (each held
  *   by one copy), one copy listens, the other stands by, and the log says
  *   which. A32 reads the duties' history from the journal: each duty must
- *   have been claimed once while both copies lived. It fails when two copies
- *   starting at once both claim a duty (finding F-1 in 19-17-SUMMARY: a
- *   missing heartbeat file counts as stale). The RC19-1 flow goes through the
+ *   have been claimed once while both copies lived: it guards finding F-1
+ *   (19-17-SUMMARY; fixed at b3b8508), two copies starting at once both
+ *   claiming a duty. The RC19-1 flow goes through the
  *   copy without the listener: search, PLAN_REQUIRED, declare, staging runs,
  *   prod held; `mcpack-approve --journal` lists and approves it through the
  *   other copy's socket (in process and the built bin); the check-back returns
@@ -285,7 +285,8 @@ function statusOf(d: Deployment, s: Session): CopyStatus | undefined {
 
 /**
  * Each duty held by exactly one of `copies`, and the listener answering from the copy that holds its duty: the
- * settled state. Two copies starting at once can both hold a duty until the next retry (finding F-1, 19-17-SUMMARY).
+ * settled state, waited for before a flow (the listener binds after its duty is claimed). A32 checks separately that
+ * no duty was claimed twice (finding F-1, 19-17-SUMMARY).
  */
 function settled(d: Deployment, copies: readonly Session[]): boolean {
   const states = copies.map((s) => statusOf(d, s));
@@ -662,12 +663,13 @@ async function runA(d: Deployment): Promise<readonly [Session, Session]> {
     `node ${MCPACK_BIN} journal verify: exit 0${withCheckpoints === undefined ? ' (no checkpoints file yet)' : ', and with --checkpoints'}`,
     `${show(verify)}\n${withCheckpoints === undefined ? '' : show(withCheckpoints)}`,
   );
-  // 19-12: a duty moves only when its holder stops, or its heartbeat is over 15 s old. Both copies lived throughout.
+  // 19-12 with F-1's fix: a duty moves only when its holder stops or frees its lock, or its heartbeat stays stale past the
+  // liveness timeout (taken over within that plus one retry, about 20 s). Both copies lived and beat throughout.
   const claims = await dutyClaims(d);
   check(
     'A32',
     new Set(claims.map((c) => c.duty)).size === 5 && claims.every((c) => c.epoch === 1),
-    'each of the five duties was claimed once while both copies lived (no duty changed hands; finding F-1 when it fails)',
+    'each of the five duties was claimed once while both copies lived (no duty changed hands; guards finding F-1)',
     dutyHistory(d, claims),
   );
   return [holder, standby];
