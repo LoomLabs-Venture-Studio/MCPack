@@ -1,0 +1,5251 @@
+{
+  "quick": false,
+  "mode": "durable",
+  "method": "process-per-run, paired, alternating order, 15 reps, HL + exact Wilcoxon 95% CI (board 2026-12-07)",
+  "protocol": "2026-07-28",
+  "rule": "PASS only if the upper bound of the exact Wilcoxon 95% CI of the Hodges–Lehmann paired p99 difference (variant − B1′, W1/Wg, L1) is within the board durable limit: the Phase 18 limit of G0′ (for G0′d) or Gp′ (for Gp′d) at that N plus 2 × the session's fsync_p99; G0′d and Gp′d both block (a FAIL of either exits 1). The copies cells are reported, never judged (D-19-45)",
+  "limits": {
+    "profile": "board",
+    "about": "the judged limits on the board's machine (D-18-47) plus 2 × that session's fsync_p99 (Q4 (a))",
+    "decision": "board Q4 (a), D-19-08 (2026-12-09): each Phase 18 limit plus 2 × fsync_p99; ADR-002 §3 steps 1–3, decisions 4 and 6; D-18-47, D-18-48",
+    "fsyncP99Ms": 7.2443,
+    "G0d_ms": {
+      "N=1": 15.489,
+      "N=32": 16.489
+    },
+    "Gpd_ms": {
+      "N=1": 15.989,
+      "N=32": 34.489
+    },
+    "blocking": [
+      "G0′d",
+      "Gp′d"
+    ]
+  },
+  "judged": true,
+  "fsync": {
+    "before": {
+      "n": 1000,
+      "p50Ms": 4.3973,
+      "p99Ms": 7.2753,
+      "p999Ms": 9.7094,
+      "maxMs": 9.7094,
+      "at": "2026-12-10T14:50:20.319Z"
+    },
+    "after": {
+      "n": 1000,
+      "p50Ms": 4.2499,
+      "p99Ms": 7.2133,
+      "p999Ms": 406.3544,
+      "maxMs": 406.3544,
+      "at": "2026-12-10T16:44:27.086Z"
+    },
+    "sessionP99Ms": 7.2443,
+    "rule": "the median of the references’ p99s, one before and one after the session (ADR-002 §3, T-M9 §7)"
+  },
+  "session": {
+    "startedAt": "2026-12-10T14:50:15.318Z",
+    "mode": "durable",
+    "protocolRequired": "2026-07-28",
+    "quick": false,
+    "method": "process-per-run, paired, alternating order, 15 reps, HL + exact Wilcoxon 95% CI (board 2026-12-07)",
+    "limitsProfile": "board",
+    "node": "v22.23.3",
+    "os": "Linux 6.6.87.2-microsoft-standard-WSL2",
+    "arch": "x64",
+    "cpu": {
+      "model": "Intel(R) Core(TM) i7-14700KF",
+      "logicalCores": 24
+    },
+    "mcpack": "1.1.1",
+    "machineAtStart": {
+      "at": "2026-12-10T14:50:15.319Z",
+      "freeMemMiB": 36864,
+      "totalMemMiB": 45148,
+      "swap": {
+        "totalMiB": 0,
+        "usedMiB": 0
+      },
+      "loadAvg1m5m15m": [
+        1.4,
+        2.21,
+        2.14
+      ]
+    },
+    "clientTransport": {
+      "kind": "harness",
+      "note": "the SDK’s Client and StreamableHTTPClientTransport, through two public seams that keep per-request abort signals off the long-lived transport signal (no AbortSignal.any per request); same requests, headers and protocol pin (19-16 prep)"
+    },
+    "reps": 15,
+    "conc": [
+      1,
+      32
+    ],
+    "warm": 2000,
+    "measured": 20000,
+    "copies": {
+      "twoCopy": "two copies of one G0′d deployment on one journal, N/2 closed-loop workers each (1 + 1 at N=1), every repetition",
+      "oneBusyOneIdle": {
+        "reps": [
+          0,
+          3,
+          6,
+          9,
+          12
+        ],
+        "busyWorkers": 32,
+        "opener": {
+          "warm": 20,
+          "target": 300,
+          "intervalMs": 100
+        }
+      }
+    },
+    "fsyncReferenceSamples": 1000,
+    "directory": {
+      "filesystem": "ext4",
+      "statfsType": "0xef53",
+      "path": "not recorded"
+    },
+    "plannedRuns": 134,
+    "finishedAt": "2026-12-10T16:44:27.090Z",
+    "machineAtEnd": {
+      "at": "2026-12-10T16:44:27.090Z",
+      "freeMemMiB": 36913,
+      "totalMemMiB": 45148,
+      "swap": {
+        "totalMiB": 0,
+        "usedMiB": 0
+      },
+      "loadAvg1m5m15m": [
+        2.13,
+        2.01,
+        2
+      ]
+    },
+    "runsWallMs": 7142446
+  },
+  "cells": {
+    "B1@1": {
+      "runs": 15,
+      "p99Median": 0.457,
+      "p99Min": 0.395,
+      "p99Max": 0.601
+    },
+    "B1@32": {
+      "runs": 15,
+      "p99Median": 5.143,
+      "p99Min": 4.337,
+      "p99Max": 5.47
+    },
+    "G0d@1": {
+      "runs": 15,
+      "p99Median": 9.331,
+      "p99Min": 8.986,
+      "p99Max": 9.534
+    },
+    "G0d@32": {
+      "runs": 15,
+      "p99Median": 17.642,
+      "p99Min": 16.05,
+      "p99Max": 18.779
+    },
+    "Gpd@1": {
+      "runs": 15,
+      "p99Median": 9.533,
+      "p99Min": 9.334,
+      "p99Max": 12.313
+    },
+    "Gpd@32": {
+      "runs": 15,
+      "p99Median": 25.88,
+      "p99Min": 23.829,
+      "p99Max": 27.145
+    },
+    "two-copy@1": {
+      "pooledP99Median": 16.722
+    },
+    "two-copy@32": {
+      "pooledP99Median": 18.741
+    }
+  },
+  "durable_G0d_minus_B1": {
+    "N=1": {
+      "n": 15,
+      "differences": [
+        8.863,
+        8.878,
+        8.901,
+        8.971,
+        8.691,
+        8.994,
+        8.541,
+        9.077,
+        8.916,
+        9.011,
+        8.899,
+        8.787,
+        8.884,
+        8.562,
+        8.747
+      ],
+      "hodgesLehmannMs": 8.872,
+      "ci95": {
+        "lower": 8.756,
+        "upper": 8.939
+      },
+      "limitMs": 15.489,
+      "phase18LimitMs": 1,
+      "fsyncP99Ms": 7.2443,
+      "blocking": true,
+      "verdict": "PASS"
+    },
+    "N=32": {
+      "n": 15,
+      "differences": [
+        13.697,
+        11.176,
+        13.372,
+        12.678,
+        10.712,
+        13.29,
+        12.679,
+        12.442,
+        12.141,
+        11.139,
+        13.896,
+        12.181,
+        13.037,
+        12.697,
+        12.674
+      ],
+      "hodgesLehmannMs": 12.579,
+      "ci95": {
+        "lower": 11.927,
+        "upper": 13.037
+      },
+      "limitMs": 16.489,
+      "phase18LimitMs": 2,
+      "fsyncP99Ms": 7.2443,
+      "blocking": true,
+      "verdict": "PASS"
+    }
+  },
+  "durable_Gpd_minus_B1": {
+    "N=1": {
+      "n": 15,
+      "differences": [
+        9.072,
+        9.162,
+        9.016,
+        8.995,
+        8.885,
+        9.099,
+        11.868,
+        9.122,
+        8.897,
+        9.279,
+        10.032,
+        8.912,
+        8.903,
+        8.769,
+        9.197
+      ],
+      "hodgesLehmannMs": 9.071,
+      "ci95": {
+        "lower": 8.957,
+        "upper": 9.468
+      },
+      "limitMs": 15.989,
+      "phase18LimitMs": 1.5,
+      "fsyncP99Ms": 7.2443,
+      "blocking": true,
+      "verdict": "PASS"
+    },
+    "N=32": {
+      "n": 15,
+      "differences": [
+        19.911,
+        19.874,
+        21.5,
+        20.063,
+        20.775,
+        21.899,
+        19.624,
+        21.062,
+        21.64,
+        21.675,
+        19.293,
+        21.262,
+        20.737,
+        19.353,
+        22.065
+      ],
+      "hodgesLehmannMs": 20.723,
+      "ci95": {
+        "lower": 20.178,
+        "upper": 21.351
+      },
+      "limitMs": 34.489,
+      "phase18LimitMs": 20,
+      "fsyncP99Ms": 7.2443,
+      "blocking": true,
+      "verdict": "PASS"
+    }
+  },
+  "copies": {
+    "note": "reported, not judged (D-19-45)",
+    "twoCopy": {
+      "N=1": {
+        "note": "reported, not judged (D-19-45)",
+        "reps": 15,
+        "pairs": [
+          {
+            "rep": 0,
+            "twoCopyP99": 16.783,
+            "oneCopyP99": 9.326,
+            "b1P99": 0.463
+          },
+          {
+            "rep": 1,
+            "twoCopyP99": 16.798,
+            "oneCopyP99": 9.331,
+            "b1P99": 0.453
+          },
+          {
+            "rep": 2,
+            "twoCopyP99": 16.738,
+            "oneCopyP99": 9.347,
+            "b1P99": 0.446
+          },
+          {
+            "rep": 3,
+            "twoCopyP99": 16.847,
+            "oneCopyP99": 9.435,
+            "b1P99": 0.464
+          },
+          {
+            "rep": 4,
+            "twoCopyP99": 16.702,
+            "oneCopyP99": 9.292,
+            "b1P99": 0.601
+          },
+          {
+            "rep": 5,
+            "twoCopyP99": 16.636,
+            "oneCopyP99": 9.428,
+            "b1P99": 0.434
+          },
+          {
+            "rep": 6,
+            "twoCopyP99": 16.717,
+            "oneCopyP99": 8.986,
+            "b1P99": 0.445
+          },
+          {
+            "rep": 7,
+            "twoCopyP99": 15.83,
+            "oneCopyP99": 9.534,
+            "b1P99": 0.457
+          },
+          {
+            "rep": 8,
+            "twoCopyP99": 16.78,
+            "oneCopyP99": 9.353,
+            "b1P99": 0.437
+          },
+          {
+            "rep": 9,
+            "twoCopyP99": 15.78,
+            "oneCopyP99": 9.468,
+            "b1P99": 0.457
+          },
+          {
+            "rep": 10,
+            "twoCopyP99": 16.706,
+            "oneCopyP99": 9.294,
+            "b1P99": 0.395
+          },
+          {
+            "rep": 11,
+            "twoCopyP99": 16.722,
+            "oneCopyP99": 9.278,
+            "b1P99": 0.491
+          },
+          {
+            "rep": 12,
+            "twoCopyP99": 15.868,
+            "oneCopyP99": 9.402,
+            "b1P99": 0.518
+          },
+          {
+            "rep": 13,
+            "twoCopyP99": 16.826,
+            "oneCopyP99": 9.151,
+            "b1P99": 0.589
+          },
+          {
+            "rep": 14,
+            "twoCopyP99": 17.784,
+            "oneCopyP99": 9.304,
+            "b1P99": 0.557
+          }
+        ],
+        "twoCopies_minus_oneCopy": {
+          "hodgesLehmannMs": 7.412,
+          "ci95": "7.412 [6.929, 7.56]"
+        },
+        "twoCopies_minus_B1": {
+          "hodgesLehmannMs": 16.255,
+          "ci95": "16.255 [15.831, 16.327]",
+          "oneCopyLineMs": 15.489,
+          "withinOneCopyLine": false
+        },
+        "tm9": {
+          "waitStrategy": "I-worker (the file store’s default write lock, src/journal/wait.ts; D-19-45)",
+          "lineMs": 3.622,
+          "lockWaitP99": {
+            "hl_ci": "8.317 [8.103, 8.585]",
+            "withinHalfF": false
+          },
+          "handoffP99": {
+            "hl_ci": "0.553 [0.481, 0.613]",
+            "withinHalfF": true
+          }
+        },
+        "holdP50Ms": 5.087,
+        "holdP99Ms": 8.396,
+        "crossCopyConflicts": 0,
+        "refusedCalls": 0
+      },
+      "N=32": {
+        "note": "reported, not judged (D-19-45)",
+        "reps": 15,
+        "pairs": [
+          {
+            "rep": 0,
+            "twoCopyP99": 19.628,
+            "oneCopyP99": 18.779,
+            "b1P99": 5.082
+          },
+          {
+            "rep": 1,
+            "twoCopyP99": 18.117,
+            "oneCopyP99": 16.46,
+            "b1P99": 5.284
+          },
+          {
+            "rep": 2,
+            "twoCopyP99": 19.031,
+            "oneCopyP99": 17.709,
+            "b1P99": 4.337
+          },
+          {
+            "rep": 3,
+            "twoCopyP99": 19.831,
+            "oneCopyP99": 17.833,
+            "b1P99": 5.155
+          },
+          {
+            "rep": 4,
+            "twoCopyP99": 19.563,
+            "oneCopyP99": 16.05,
+            "b1P99": 5.338
+          },
+          {
+            "rep": 5,
+            "twoCopyP99": 18.002,
+            "oneCopyP99": 17.776,
+            "b1P99": 4.486
+          },
+          {
+            "rep": 6,
+            "twoCopyP99": 17.754,
+            "oneCopyP99": 17.578,
+            "b1P99": 4.899
+          },
+          {
+            "rep": 7,
+            "twoCopyP99": 18.741,
+            "oneCopyP99": 17.631,
+            "b1P99": 5.189
+          },
+          {
+            "rep": 8,
+            "twoCopyP99": 16.893,
+            "oneCopyP99": 17.248,
+            "b1P99": 5.107
+          },
+          {
+            "rep": 9,
+            "twoCopyP99": 17.3,
+            "oneCopyP99": 16.609,
+            "b1P99": 5.47
+          },
+          {
+            "rep": 10,
+            "twoCopyP99": 18.81,
+            "oneCopyP99": 18.432,
+            "b1P99": 4.536
+          },
+          {
+            "rep": 11,
+            "twoCopyP99": 17.579,
+            "oneCopyP99": 17.327,
+            "b1P99": 5.146
+          },
+          {
+            "rep": 12,
+            "twoCopyP99": 19.005,
+            "oneCopyP99": 18.18,
+            "b1P99": 5.143
+          },
+          {
+            "rep": 13,
+            "twoCopyP99": 19.086,
+            "oneCopyP99": 17.934,
+            "b1P99": 5.237
+          },
+          {
+            "rep": 14,
+            "twoCopyP99": 18.355,
+            "oneCopyP99": 17.642,
+            "b1P99": 4.968
+          }
+        ],
+        "twoCopies_minus_oneCopy": {
+          "hodgesLehmannMs": 0.843,
+          "ci95": "0.843 [0.471, 1.383]"
+        },
+        "twoCopies_minus_B1": {
+          "hodgesLehmannMs": 13.546,
+          "ci95": "13.546 [12.91, 14.068]",
+          "oneCopyLineMs": 16.489,
+          "withinOneCopyLine": true
+        },
+        "tm9": {
+          "waitStrategy": "I-worker (the file store’s default write lock, src/journal/wait.ts; D-19-45)",
+          "lineMs": 3.622,
+          "lockWaitP99": {
+            "hl_ci": "6.938 [6.702, 7.266]",
+            "withinHalfF": false
+          },
+          "handoffP99": {
+            "hl_ci": "0.919 [0.837, 1.047]",
+            "withinHalfF": true
+          }
+        },
+        "holdP50Ms": 5.131,
+        "holdP99Ms": 10.448,
+        "crossCopyConflicts": 0,
+        "refusedCalls": 0
+      }
+    },
+    "oneBusyOneIdle": {
+      "pairs": [
+        {
+          "rep": 0,
+          "oneCopyP99": 404.38,
+          "idleCopyP99": 28.44,
+          "addedMs": -375.94,
+          "idleLockWaitP50Ms": 3.561,
+          "idleLockWaitP99Ms": 10.843,
+          "overtakesP99": 1,
+          "overtakesMax": 1,
+          "longestIdleCallMs": 29.778,
+          "holderHoldP50Ms": 6.047,
+          "holderHoldP99Ms": 11.536,
+          "refused": 0
+        },
+        {
+          "rep": 3,
+          "oneCopyP99": 23.621,
+          "idleCopyP99": 28.923,
+          "addedMs": 5.302,
+          "idleLockWaitP50Ms": 2.106,
+          "idleLockWaitP99Ms": 9.96,
+          "overtakesP99": 1,
+          "overtakesMax": 1,
+          "longestIdleCallMs": 32.101,
+          "holderHoldP50Ms": 6.074,
+          "holderHoldP99Ms": 11.651,
+          "refused": 0
+        },
+        {
+          "rep": 6,
+          "oneCopyP99": 24.467,
+          "idleCopyP99": 29.472,
+          "addedMs": 5.005,
+          "idleLockWaitP50Ms": 1.773,
+          "idleLockWaitP99Ms": 9.641,
+          "overtakesP99": 1,
+          "overtakesMax": 1,
+          "longestIdleCallMs": 32.424,
+          "holderHoldP50Ms": 6.024,
+          "holderHoldP99Ms": 11.88,
+          "refused": 0
+        },
+        {
+          "rep": 9,
+          "oneCopyP99": 645.426,
+          "idleCopyP99": 714.409,
+          "addedMs": 68.983,
+          "idleLockWaitP50Ms": 3.002,
+          "idleLockWaitP99Ms": 11.618,
+          "overtakesP99": 1,
+          "overtakesMax": 1,
+          "longestIdleCallMs": 912.638,
+          "holderHoldP50Ms": 6.04,
+          "holderHoldP99Ms": 12.187,
+          "refused": 0
+        },
+        {
+          "rep": 12,
+          "oneCopyP99": 25.024,
+          "idleCopyP99": 115.219,
+          "addedMs": 90.195,
+          "idleLockWaitP50Ms": 1.547,
+          "idleLockWaitP99Ms": 39.923,
+          "overtakesP99": 1,
+          "overtakesMax": 1,
+          "longestIdleCallMs": 171.55,
+          "holderHoldP50Ms": 6.07,
+          "holderHoldP99Ms": 14.415,
+          "refused": 0
+        }
+      ],
+      "addedHodgesLehmannMs": 5.302,
+      "starved": false
+    },
+    "holder": {
+      "note": "19-08's carry (CTO review 2, item 5): append, fsync and release in the worker. A hold is the catch-up under the lock, the append and fsync; past fsync_p99, the rest is the copy’s event loop (every await in the hold waits behind its JavaScript), which the idea would take off the hold",
+      "fsyncP99Ms": 7.2443,
+      "oneCopyN32FlushP99Ms": 10.901,
+      "twoCopyN32HoldP99Ms": 10.448,
+      "twoCopyN32HoldOverF": 1.442,
+      "busyHolderHoldP99Ms": 11.88,
+      "busyHolderHoldOverF": 1.64
+    },
+    "runs": [
+      {
+        "cell": "two-copy",
+        "rep": 0,
+        "conc": 1,
+        "seq": 3,
+        "processWallMs": 137433,
+        "loadAvg1m": 1.77,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 20001,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.489,
+          "p99": 16.783,
+          "max": 920.088
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20001,
+          "p50": 4.515,
+          "p99": 8.681,
+          "max": 774.402
+        },
+        "hold": {
+          "n": 20001,
+          "p50": 5.103,
+          "p99": 8.409,
+          "max": 774.503
+        },
+        "handoff": {
+          "n": 19934,
+          "p50": 0.143,
+          "p99": 0.624,
+          "max": 12.632
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 2
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          53016,
+          53016
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 0,
+        "conc": 32,
+        "seq": 7,
+        "processWallMs": 10570,
+        "loadAvg1m": 1.93,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 1251,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.382,
+          "p99": 19.628,
+          "max": 533.036
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1251,
+          "p50": 1.817,
+          "p99": 7.113,
+          "max": 521.27
+        },
+        "hold": {
+          "n": 1251,
+          "p50": 5.142,
+          "p99": 10.45,
+          "max": 526.178
+        },
+        "handoff": {
+          "n": 1175,
+          "p50": 0.158,
+          "p99": 0.923,
+          "max": 4.367
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          7,
+          75
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 1,
+        "conc": 1,
+        "seq": 10,
+        "processWallMs": 133496,
+        "loadAvg1m": 2.1,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 20003,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.471,
+          "p99": 16.798,
+          "max": 783.635
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20003,
+          "p50": 4.514,
+          "p99": 8.683,
+          "max": 776.418
+        },
+        "hold": {
+          "n": 20003,
+          "p50": 5.089,
+          "p99": 8.357,
+          "max": 777.097
+        },
+        "handoff": {
+          "n": 19943,
+          "p50": 0.145,
+          "p99": 0.678,
+          "max": 13.993
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          40386,
+          40394
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 1,
+        "conc": 32,
+        "seq": 14,
+        "processWallMs": 9982,
+        "loadAvg1m": 1.86,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 1251,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.288,
+          "p99": 18.117,
+          "max": 25.021
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1251,
+          "p50": 1.798,
+          "p99": 7.81,
+          "max": 8.425
+        },
+        "hold": {
+          "n": 1251,
+          "p50": 5.123,
+          "p99": 11.082,
+          "max": 12.257
+        },
+        "handoff": {
+          "n": 1189,
+          "p50": 0.162,
+          "p99": 0.716,
+          "max": 2.656
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          24,
+          36
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 2,
+        "conc": 1,
+        "seq": 21,
+        "processWallMs": 133640,
+        "loadAvg1m": 1.81,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 20004,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.465,
+          "p99": 16.738,
+          "max": 779.087
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20004,
+          "p50": 4.48,
+          "p99": 8.432,
+          "max": 768.372
+        },
+        "hold": {
+          "n": 20004,
+          "p50": 5.088,
+          "p99": 8.416,
+          "max": 767.425
+        },
+        "handoff": {
+          "n": 19967,
+          "p50": 0.144,
+          "p99": 0.58,
+          "max": 12.668
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 2
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          54217,
+          54216
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 2,
+        "conc": 32,
+        "seq": 25,
+        "processWallMs": 10004,
+        "loadAvg1m": 1.93,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 1252,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.465,
+          "p99": 19.031,
+          "max": 27.448
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1252,
+          "p50": 1.855,
+          "p99": 6.884,
+          "max": 13.049
+        },
+        "hold": {
+          "n": 1252,
+          "p50": 5.149,
+          "p99": 10.357,
+          "max": 17.598
+        },
+        "handoff": {
+          "n": 1167,
+          "p50": 0.16,
+          "p99": 0.944,
+          "max": 2.58
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          66,
+          12
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 3,
+        "conc": 1,
+        "seq": 26,
+        "processWallMs": 132479,
+        "loadAvg1m": 1.94,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 20002,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.48,
+          "p99": 16.847,
+          "max": 1059.218
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20002,
+          "p50": 4.472,
+          "p99": 8.439,
+          "max": 1048.956
+        },
+        "hold": {
+          "n": 20002,
+          "p50": 5.097,
+          "p99": 8.396,
+          "max": 1049.795
+        },
+        "handoff": {
+          "n": 19961,
+          "p50": 0.145,
+          "p99": 0.54,
+          "max": 17.274
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          39354,
+          39365
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 3,
+        "conc": 32,
+        "seq": 30,
+        "processWallMs": 10269,
+        "loadAvg1m": 2.02,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 1251,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.439,
+          "p99": 19.831,
+          "max": 27.331
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1251,
+          "p50": 1.877,
+          "p99": 7.062,
+          "max": 12.874
+        },
+        "hold": {
+          "n": 1251,
+          "p50": 5.136,
+          "p99": 11.417,
+          "max": 17.508
+        },
+        "handoff": {
+          "n": 1184,
+          "p50": 0.159,
+          "p99": 0.983,
+          "max": 2.128
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 0
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          227228,
+          227352
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 4,
+        "conc": 1,
+        "seq": 39,
+        "processWallMs": 133561,
+        "loadAvg1m": 1.99,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 20018,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.473,
+          "p99": 16.702,
+          "max": 591.557
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20018,
+          "p50": 4.499,
+          "p99": 8.691,
+          "max": 582.454
+        },
+        "hold": {
+          "n": 20018,
+          "p50": 5.096,
+          "p99": 8.377,
+          "max": 582.974
+        },
+        "handoff": {
+          "n": 19937,
+          "p50": 0.143,
+          "p99": 0.699,
+          "max": 11.769
+        },
+        "overtakes": {
+          "p99": 1,
+          "max": 2
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          53060,
+          53071
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 4,
+        "conc": 32,
+        "seq": 43,
+        "processWallMs": 10155,
+        "loadAvg1m": 1.92,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 1252,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.422,
+          "p99": 19.563,
+          "max": 65.923
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1252,
+          "p50": 1.759,
+          "p99": 6.817,
+          "max": 56.201
+        },
+        "hold": {
+          "n": 1252,
+          "p50": 5.157,
+          "p99": 11.278,
+          "max": 59.648
+        },
+        "handoff": {
+          "n": 1131,
+          "p50": 0.159,
+          "p99": 1.119,
+          "max": 2.178
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 0
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          16,
+          -27
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 5,
+        "conc": 1,
+        "seq": 44,
+        "processWallMs": 134631,
+        "loadAvg1m": 2.09,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 20001,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.46,
+          "p99": 16.636,
+          "max": 951.354
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20001,
+          "p50": 4.484,
+          "p99": 7.893,
+          "max": 939.024
+        },
+        "hold": {
+          "n": 20001,
+          "p50": 5.087,
+          "p99": 8.412,
+          "max": 939.578
+        },
+        "handoff": {
+          "n": 19981,
+          "p50": 0.144,
+          "p99": 0.446,
+          "max": 12.87
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          38639,
+          38633
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 5,
+        "conc": 32,
+        "seq": 48,
+        "processWallMs": 9918,
+        "loadAvg1m": 1.8,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 1252,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.109,
+          "p99": 18.002,
+          "max": 21.048
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1252,
+          "p50": 1.768,
+          "p99": 6.85,
+          "max": 11.06
+        },
+        "hold": {
+          "n": 1252,
+          "p50": 5.084,
+          "p99": 10.805,
+          "max": 14.413
+        },
+        "handoff": {
+          "n": 1172,
+          "p50": 0.154,
+          "p99": 0.878,
+          "max": 1.976
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 0
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          246034,
+          246271
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 6,
+        "conc": 1,
+        "seq": 55,
+        "processWallMs": 133175,
+        "loadAvg1m": 2.04,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 20004,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.464,
+          "p99": 16.717,
+          "max": 939.638
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20004,
+          "p50": 4.483,
+          "p99": 7.774,
+          "max": 933.461
+        },
+        "hold": {
+          "n": 20004,
+          "p50": 5.089,
+          "p99": 8.31,
+          "max": 934.091
+        },
+        "handoff": {
+          "n": 19991,
+          "p50": 0.143,
+          "p99": 0.415,
+          "max": 8.485
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          39087,
+          39077
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 6,
+        "conc": 32,
+        "seq": 59,
+        "processWallMs": 10568,
+        "loadAvg1m": 1.68,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 1251,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.2,
+          "p99": 17.754,
+          "max": 527.264
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1251,
+          "p50": 1.812,
+          "p99": 6.769,
+          "max": 513.6
+        },
+        "hold": {
+          "n": 1251,
+          "p50": 5.147,
+          "p99": 10.236,
+          "max": 517.471
+        },
+        "handoff": {
+          "n": 1201,
+          "p50": 0.164,
+          "p99": 0.731,
+          "max": 3.484
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          -39,
+          40
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 7,
+        "conc": 1,
+        "seq": 62,
+        "processWallMs": 130312,
+        "loadAvg1m": 1.75,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 20004,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.476,
+          "p99": 15.83,
+          "max": 648.027
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20004,
+          "p50": 4.395,
+          "p99": 7.73,
+          "max": 640.252
+        },
+        "hold": {
+          "n": 20004,
+          "p50": 5.085,
+          "p99": 8.348,
+          "max": 640.816
+        },
+        "handoff": {
+          "n": 19984,
+          "p50": 0.15,
+          "p99": 0.428,
+          "max": 10.77
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          39204,
+          39205
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 7,
+        "conc": 32,
+        "seq": 66,
+        "processWallMs": 10470,
+        "loadAvg1m": 2.01,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 1251,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.424,
+          "p99": 18.741,
+          "max": 249.389
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1251,
+          "p50": 1.828,
+          "p99": 7.419,
+          "max": 237.924
+        },
+        "hold": {
+          "n": 1251,
+          "p50": 5.148,
+          "p99": 11.174,
+          "max": 242.106
+        },
+        "handoff": {
+          "n": 1170,
+          "p50": 0.161,
+          "p99": 0.866,
+          "max": 2.522
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          -27,
+          52
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 8,
+        "conc": 1,
+        "seq": 73,
+        "processWallMs": 134271,
+        "loadAvg1m": 2.06,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 20011,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.45,
+          "p99": 16.78,
+          "max": 670.275
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20011,
+          "p50": 4.493,
+          "p99": 8.643,
+          "max": 664.035
+        },
+        "hold": {
+          "n": 20011,
+          "p50": 5.082,
+          "p99": 9.172,
+          "max": 664.667
+        },
+        "handoff": {
+          "n": 19952,
+          "p50": 0.144,
+          "p99": 0.633,
+          "max": 11.94
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 2
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          50808,
+          50818
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 8,
+        "conc": 32,
+        "seq": 77,
+        "processWallMs": 10003,
+        "loadAvg1m": 2.04,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 1251,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.403,
+          "p99": 16.893,
+          "max": 22.251
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1251,
+          "p50": 1.762,
+          "p99": 6.156,
+          "max": 11.814
+        },
+        "hold": {
+          "n": 1251,
+          "p50": 5.131,
+          "p99": 9.43,
+          "max": 12.604
+        },
+        "handoff": {
+          "n": 1157,
+          "p50": 0.164,
+          "p99": 0.856,
+          "max": 4.444
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          49,
+          -27
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 9,
+        "conc": 1,
+        "seq": 78,
+        "processWallMs": 134457,
+        "loadAvg1m": 2.11,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 20004,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.464,
+          "p99": 15.78,
+          "max": 647.194
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20004,
+          "p50": 4.474,
+          "p99": 7.572,
+          "max": 638.121
+        },
+        "hold": {
+          "n": 20004,
+          "p50": 5.089,
+          "p99": 8.271,
+          "max": 638.471
+        },
+        "handoff": {
+          "n": 19993,
+          "p50": 0.143,
+          "p99": 0.409,
+          "max": 10.592
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          37890,
+          37890
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 9,
+        "conc": 32,
+        "seq": 82,
+        "processWallMs": 9490,
+        "loadAvg1m": 1.69,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 1251,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.318,
+          "p99": 17.3,
+          "max": 299.929
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1251,
+          "p50": 1.351,
+          "p99": 6.811,
+          "max": 291.275
+        },
+        "hold": {
+          "n": 1251,
+          "p50": 4.973,
+          "p99": 9.95,
+          "max": 294.247
+        },
+        "handoff": {
+          "n": 962,
+          "p50": 0.162,
+          "p99": 1.238,
+          "max": 8.486
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          244258,
+          244287
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 10,
+        "conc": 1,
+        "seq": 91,
+        "processWallMs": 137461,
+        "loadAvg1m": 1.87,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 20002,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.456,
+          "p99": 16.706,
+          "max": 825.576
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20002,
+          "p50": 4.471,
+          "p99": 8.249,
+          "max": 814.129
+        },
+        "hold": {
+          "n": 20002,
+          "p50": 5.087,
+          "p99": 8.649,
+          "max": 814.736
+        },
+        "handoff": {
+          "n": 19979,
+          "p50": 0.143,
+          "p99": 0.476,
+          "max": 12.765
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          37436,
+          37433
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 10,
+        "conc": 32,
+        "seq": 95,
+        "processWallMs": 9857,
+        "loadAvg1m": 1.97,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 1251,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.294,
+          "p99": 18.81,
+          "max": 25.218
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1251,
+          "p50": 1.808,
+          "p99": 7.248,
+          "max": 10.602
+        },
+        "hold": {
+          "n": 1251,
+          "p50": 5.122,
+          "p99": 10.289,
+          "max": 17.787
+        },
+        "handoff": {
+          "n": 1184,
+          "p50": 0.16,
+          "p99": 1.299,
+          "max": 3.177
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          36,
+          88
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 11,
+        "conc": 1,
+        "seq": 96,
+        "processWallMs": 129747,
+        "loadAvg1m": 1.98,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 20005,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.422,
+          "p99": 16.722,
+          "max": 773.462
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20005,
+          "p50": 4.457,
+          "p99": 8.585,
+          "max": 762.887
+        },
+        "hold": {
+          "n": 20005,
+          "p50": 5.068,
+          "p99": 8.366,
+          "max": 763.264
+        },
+        "handoff": {
+          "n": 19936,
+          "p50": 0.145,
+          "p99": 0.723,
+          "max": 11.694
+        },
+        "overtakes": {
+          "p99": 1,
+          "max": 2
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          38623,
+          38625
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 11,
+        "conc": 32,
+        "seq": 100,
+        "processWallMs": 9979,
+        "loadAvg1m": 1.98,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 1251,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.026,
+          "p99": 17.579,
+          "max": 24.239
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1251,
+          "p50": 1.8,
+          "p99": 6.265,
+          "max": 12.179
+        },
+        "hold": {
+          "n": 1251,
+          "p50": 5.111,
+          "p99": 10.051,
+          "max": 15.421
+        },
+        "handoff": {
+          "n": 1163,
+          "p50": 0.157,
+          "p99": 0.906,
+          "max": 2.764
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 0
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          222728,
+          222477
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 12,
+        "conc": 1,
+        "seq": 107,
+        "processWallMs": 132104,
+        "loadAvg1m": 1.75,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 20003,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.412,
+          "p99": 15.868,
+          "max": 869.222
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20003,
+          "p50": 4.495,
+          "p99": 8.059,
+          "max": 861.16
+        },
+        "hold": {
+          "n": 20003,
+          "p50": 5.064,
+          "p99": 8.25,
+          "max": 861.645
+        },
+        "handoff": {
+          "n": 19957,
+          "p50": 0.143,
+          "p99": 0.602,
+          "max": 16.815
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          51208,
+          51202
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 12,
+        "conc": 32,
+        "seq": 111,
+        "processWallMs": 10203,
+        "loadAvg1m": 1.94,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 1251,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.426,
+          "p99": 19.005,
+          "max": 23.432
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1251,
+          "p50": 1.868,
+          "p99": 8.112,
+          "max": 12.389
+        },
+        "hold": {
+          "n": 1251,
+          "p50": 5.128,
+          "p99": 11.362,
+          "max": 16.452
+        },
+        "handoff": {
+          "n": 1187,
+          "p50": 0.161,
+          "p99": 0.798,
+          "max": 2.705
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 0
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          -38,
+          36
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 13,
+        "conc": 1,
+        "seq": 114,
+        "processWallMs": 134905,
+        "loadAvg1m": 2.09,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 20015,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.445,
+          "p99": 16.826,
+          "max": 585.372
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20015,
+          "p50": 4.468,
+          "p99": 8.549,
+          "max": 570.043
+        },
+        "hold": {
+          "n": 20015,
+          "p50": 5.081,
+          "p99": 9.106,
+          "max": 570.64
+        },
+        "handoff": {
+          "n": 19972,
+          "p50": 0.143,
+          "p99": 0.481,
+          "max": 9.661
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          36662,
+          36657
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 13,
+        "conc": 32,
+        "seq": 118,
+        "processWallMs": 10100,
+        "loadAvg1m": 1.84,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 1252,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.405,
+          "p99": 19.086,
+          "max": 28.167
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1252,
+          "p50": 1.803,
+          "p99": 6.655,
+          "max": 14.429
+        },
+        "hold": {
+          "n": 1252,
+          "p50": 5.142,
+          "p99": 10.448,
+          "max": 16.478
+        },
+        "handoff": {
+          "n": 1187,
+          "p50": 0.157,
+          "p99": 1.014,
+          "max": 3.031
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          210902,
+          211009
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 14,
+        "conc": 1,
+        "seq": 125,
+        "processWallMs": 137007,
+        "loadAvg1m": 2.11,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 20010,
+        "e2e": {
+          "n": 20000,
+          "p50": 10.442,
+          "p99": 17.784,
+          "max": 672.76
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 20010,
+          "p50": 4.482,
+          "p99": 8.731,
+          "max": 666.466
+        },
+        "hold": {
+          "n": 20010,
+          "p50": 5.079,
+          "p99": 9.257,
+          "max": 667.387
+        },
+        "handoff": {
+          "n": 19980,
+          "p50": 0.143,
+          "p99": 0.527,
+          "max": 11.67
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          47347,
+          47340
+        ]
+      },
+      {
+        "cell": "two-copy",
+        "rep": 14,
+        "conc": 32,
+        "seq": 129,
+        "processWallMs": 9958,
+        "loadAvg1m": 1.86,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 1253,
+        "e2e": {
+          "n": 20000,
+          "p50": 11.341,
+          "p99": 18.355,
+          "max": 24.266
+        },
+        "open": null,
+        "busy": null,
+        "lockWait": {
+          "n": 1253,
+          "p50": 1.758,
+          "p99": 6.6,
+          "max": 11.788
+        },
+        "hold": {
+          "n": 1253,
+          "p50": 5.112,
+          "p99": 10.283,
+          "max": 13.157
+        },
+        "handoff": {
+          "n": 1159,
+          "p50": 0.159,
+          "p99": 0.801,
+          "max": 3.624
+        },
+        "overtakes": {
+          "p99": 0,
+          "max": 1
+        },
+        "longestOpenMs": null,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          -47,
+          -18
+        ]
+      },
+      {
+        "cell": "one-busy-one-idle",
+        "form": "one-copy",
+        "rep": 0,
+        "seq": 8,
+        "processWallMs": 32808,
+        "loadAvg1m": 2.1,
+        "copies": 1,
+        "writers": [
+          1
+        ],
+        "complete": true,
+        "flushes": 2492,
+        "e2e": null,
+        "open": {
+          "n": 300,
+          "p50": 12.452,
+          "p99": 404.38,
+          "max": 608.259
+        },
+        "busy": {
+          "n": 79680,
+          "p50": 11.537,
+          "p99": 18.029,
+          "max": 678.077
+        },
+        "lockWait": {
+          "n": 2492,
+          "p50": 0.122,
+          "p99": 6.125,
+          "max": 13.59
+        },
+        "hold": {
+          "n": 2492,
+          "p50": 5.999,
+          "p99": 11.816,
+          "max": 672.15
+        },
+        "handoff": null,
+        "overtakes": {
+          "p99": 0,
+          "max": 0
+        },
+        "longestOpenMs": 608.259,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          49708
+        ]
+      },
+      {
+        "cell": "one-busy-one-idle",
+        "form": "two-copies",
+        "rep": 0,
+        "seq": 9,
+        "processWallMs": 32848,
+        "loadAvg1m": 2.02,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 3024,
+        "e2e": null,
+        "open": {
+          "n": 300,
+          "p50": 17.175,
+          "p99": 28.44,
+          "max": 29.778
+        },
+        "busy": {
+          "n": 77536,
+          "p50": 12.04,
+          "p99": 19.354,
+          "max": 65.67
+        },
+        "lockWait": {
+          "n": 602,
+          "p50": 3.561,
+          "p99": 10.843,
+          "max": 57.443
+        },
+        "hold": {
+          "n": 2422,
+          "p50": 6.047,
+          "p99": 11.536,
+          "max": 58.624
+        },
+        "handoff": {
+          "n": 411,
+          "p50": 0.173,
+          "p99": 0.533,
+          "max": 2.923
+        },
+        "overtakes": {
+          "p99": 1,
+          "max": 1
+        },
+        "longestOpenMs": 29.778,
+        "crossCopyConflicts": 1,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          49858,
+          49885
+        ]
+      },
+      {
+        "cell": "one-busy-one-idle",
+        "form": "two-copies",
+        "rep": 3,
+        "seq": 34,
+        "processWallMs": 33009,
+        "loadAvg1m": 1.96,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 3032,
+        "e2e": null,
+        "open": {
+          "n": 300,
+          "p50": 17.08,
+          "p99": 28.923,
+          "max": 32.101
+        },
+        "busy": {
+          "n": 77120,
+          "p50": 12.112,
+          "p99": 20.514,
+          "max": 31.517
+        },
+        "lockWait": {
+          "n": 623,
+          "p50": 2.106,
+          "p99": 9.96,
+          "max": 12.049
+        },
+        "hold": {
+          "n": 2409,
+          "p50": 6.074,
+          "p99": 11.651,
+          "max": 21.39
+        },
+        "handoff": {
+          "n": 375,
+          "p50": 0.164,
+          "p99": 1.368,
+          "max": 3.831
+        },
+        "overtakes": {
+          "p99": 1,
+          "max": 1
+        },
+        "longestOpenMs": 32.101,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          1,
+          14
+        ]
+      },
+      {
+        "cell": "one-busy-one-idle",
+        "form": "one-copy",
+        "rep": 3,
+        "seq": 35,
+        "processWallMs": 33450,
+        "loadAvg1m": 1.88,
+        "copies": 1,
+        "writers": [
+          1
+        ],
+        "complete": true,
+        "flushes": 2506,
+        "e2e": null,
+        "open": {
+          "n": 300,
+          "p50": 10.301,
+          "p99": 23.621,
+          "max": 29.918
+        },
+        "busy": {
+          "n": 80192,
+          "p50": 11.734,
+          "p99": 18.074,
+          "max": 34.405
+        },
+        "lockWait": {
+          "n": 2506,
+          "p50": 0.126,
+          "p99": 6.241,
+          "max": 10.859
+        },
+        "hold": {
+          "n": 2506,
+          "p50": 6.066,
+          "p99": 12.088,
+          "max": 23.591
+        },
+        "handoff": null,
+        "overtakes": {
+          "p99": 0,
+          "max": 0
+        },
+        "longestOpenMs": 29.918,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          -28
+        ]
+      },
+      {
+        "cell": "one-busy-one-idle",
+        "form": "one-copy",
+        "rep": 6,
+        "seq": 60,
+        "processWallMs": 32813,
+        "loadAvg1m": 1.82,
+        "copies": 1,
+        "writers": [
+          1
+        ],
+        "complete": true,
+        "flushes": 2473,
+        "e2e": null,
+        "open": {
+          "n": 300,
+          "p50": 11.175,
+          "p99": 24.467,
+          "max": 49.783
+        },
+        "busy": {
+          "n": 79136,
+          "p50": 11.859,
+          "p99": 19.91,
+          "max": 72.069
+        },
+        "lockWait": {
+          "n": 2473,
+          "p50": 0.138,
+          "p99": 6.287,
+          "max": 8.992
+        },
+        "hold": {
+          "n": 2473,
+          "p50": 5.985,
+          "p99": 12.783,
+          "max": 65.124
+        },
+        "handoff": null,
+        "overtakes": {
+          "p99": 0,
+          "max": 0
+        },
+        "longestOpenMs": 49.783,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          47525
+        ]
+      },
+      {
+        "cell": "one-busy-one-idle",
+        "form": "two-copies",
+        "rep": 6,
+        "seq": 61,
+        "processWallMs": 32903,
+        "loadAvg1m": 1.61,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 2987,
+        "e2e": null,
+        "open": {
+          "n": 300,
+          "p50": 17.404,
+          "p99": 29.472,
+          "max": 32.424
+        },
+        "busy": {
+          "n": 75904,
+          "p50": 12.295,
+          "p99": 20.674,
+          "max": 37.531
+        },
+        "lockWait": {
+          "n": 616,
+          "p50": 1.773,
+          "p99": 9.641,
+          "max": 11.48
+        },
+        "hold": {
+          "n": 2371,
+          "p50": 6.024,
+          "p99": 11.88,
+          "max": 21.511
+        },
+        "handoff": {
+          "n": 360,
+          "p50": 0.171,
+          "p99": 1.515,
+          "max": 2.886
+        },
+        "overtakes": {
+          "p99": 1,
+          "max": 1
+        },
+        "longestOpenMs": 32.424,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          47086,
+          47066
+        ]
+      },
+      {
+        "cell": "one-busy-one-idle",
+        "form": "two-copies",
+        "rep": 9,
+        "seq": 86,
+        "processWallMs": 32997,
+        "loadAvg1m": 1.63,
+        "copies": 2,
+        "writers": [
+          1,
+          2
+        ],
+        "complete": true,
+        "flushes": 2870,
+        "e2e": null,
+        "open": {
+          "n": 300,
+          "p50": 17.209,
+          "p99": 714.409,
+          "max": 912.638
+        },
+        "busy": {
+          "n": 73376,
+          "p50": 12.233,
+          "p99": 21.18,
+          "max": 949.852
+        },
+        "lockWait": {
+          "n": 577,
+          "p50": 3.002,
+          "p99": 11.618,
+          "max": 893.957
+        },
+        "hold": {
+          "n": 2293,
+          "p50": 6.04,
+          "p99": 12.187,
+          "max": 942.323
+        },
+        "handoff": {
+          "n": 377,
+          "p50": 0.167,
+          "p99": 0.591,
+          "max": 2.487
+        },
+        "overtakes": {
+          "p99": 1,
+          "max": 1
+        },
+        "longestOpenMs": 912.638,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          -17,
+          -13
+        ]
+      },
+      {
+        "cell": "one-busy-one-idle",
+        "form": "one-copy",
+        "rep": 9,
+        "seq": 87,
+        "processWallMs": 32809,
+        "loadAvg1m": 1.64,
+        "copies": 1,
+        "writers": [
+          1
+        ],
+        "complete": true,
+        "flushes": 2477,
+        "e2e": null,
+        "open": {
+          "n": 300,
+          "p50": 13.351,
+          "p99": 645.426,
+          "max": 846.692
+        },
+        "busy": {
+          "n": 79232,
+          "p50": 11.532,
+          "p99": 17.987,
+          "max": 866.657
+        },
+        "lockWait": {
+          "n": 2477,
+          "p50": 0.121,
+          "p99": 6.033,
+          "max": 8.095
+        },
+        "hold": {
+          "n": 2477,
+          "p50": 6.01,
+          "p99": 11.783,
+          "max": 860.696
+        },
+        "handoff": null,
+        "overtakes": {
+          "p99": 0,
+          "max": 0
+        },
+        "longestOpenMs": 846.692,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          46535
+        ]
+      },
+      {
+        "cell": "one-busy-one-idle",
+        "form": "one-copy",
+        "rep": 12,
+        "seq": 112,
+        "processWallMs": 32807,
+        "loadAvg1m": 2.19,
+        "copies": 1,
+        "writers": [
+          1
+        ],
+        "complete": true,
+        "flushes": 2500,
+        "e2e": null,
+        "open": {
+          "n": 300,
+          "p50": 10.553,
+          "p99": 25.024,
+          "max": 113.212
+        },
+        "busy": {
+          "n": 79968,
+          "p50": 11.659,
+          "p99": 19.285,
+          "max": 111.877
+        },
+        "lockWait": {
+          "n": 2500,
+          "p50": 0.125,
+          "p99": 6.172,
+          "max": 9.167
+        },
+        "hold": {
+          "n": 2500,
+          "p50": 6.061,
+          "p99": 13.127,
+          "max": 105.586
+        },
+        "handoff": null,
+        "overtakes": {
+          "p99": 0,
+          "max": 0
+        },
+        "longestOpenMs": 113.212,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          45231
+        ]
+      },
+      {
+        "cell": "one-busy-one-idle",
+        "form": "two-copies",
+        "rep": 12,
+        "seq": 113,
+        "processWallMs": 33009,
+        "loadAvg1m": 2.17,
+        "copies": 2,
+        "writers": [
+          2,
+          1
+        ],
+        "complete": true,
+        "flushes": 2897,
+        "e2e": null,
+        "open": {
+          "n": 300,
+          "p50": 17.06,
+          "p99": 115.219,
+          "max": 171.55
+        },
+        "busy": {
+          "n": 72928,
+          "p50": 12.331,
+          "p99": 23.576,
+          "max": 177.437
+        },
+        "lockWait": {
+          "n": 619,
+          "p50": 1.547,
+          "p99": 39.923,
+          "max": 137.1
+        },
+        "hold": {
+          "n": 2278,
+          "p50": 6.07,
+          "p99": 14.415,
+          "max": 158.578
+        },
+        "handoff": {
+          "n": 366,
+          "p50": 0.172,
+          "p99": 1.606,
+          "max": 1.753
+        },
+        "overtakes": {
+          "p99": 1,
+          "max": 1
+        },
+        "longestOpenMs": 171.55,
+        "crossCopyConflicts": 0,
+        "refused": 0,
+        "durableTimeouts": 0,
+        "driftPpm": [
+          45773,
+          45776
+        ]
+      }
+    ]
+  },
+  "environment": {
+    "note": "Option B (19-16, CTO): a durable run the gate refused for a durable wait past the timeout, confirmed by its journal, makes its cell invalid: environment, never PASS",
+    "invalidCells": [],
+    "refusedRuns": [],
+    "refusedProbeRuns": []
+  },
+  "missCatchUp": {
+    "note": "reported, never paired: 19-08's miss catch-up (a store read that misses catches up first: one synchronous stat when nothing is new), counted by caller in an instrumented run",
+    "runs": [
+      {
+        "variant": "G0′d",
+        "conc": 1,
+        "instrumentedP99Ms": 9.4,
+        "calls": 20000,
+        "flushes": 20000,
+        "journalStats": {
+          "get": 8,
+          "scan": 0,
+          "beforeLock": 20000,
+          "locked": 20000,
+          "other": 32
+        },
+        "quarantineStats": 20000,
+        "statUs": {
+          "n": 40040,
+          "p50": 6.799,
+          "p99": 16.754,
+          "max": 355.468,
+          "mean": 6.62
+        },
+        "missStatsPerCall": 0,
+        "missStatUsPerCall": 0.003,
+        "flushStatsPerFlush": 2
+      },
+      {
+        "variant": "G0′d",
+        "conc": 32,
+        "instrumentedP99Ms": 18.19,
+        "calls": 20000,
+        "flushes": 625,
+        "journalStats": {
+          "get": 0,
+          "scan": 0,
+          "beforeLock": 625,
+          "locked": 625,
+          "other": 0
+        },
+        "quarantineStats": 625,
+        "statUs": {
+          "n": 1250,
+          "p50": 14.049,
+          "p99": 55.401,
+          "max": 141.075,
+          "mean": 16.28
+        },
+        "missStatsPerCall": 0,
+        "missStatUsPerCall": 0,
+        "flushStatsPerFlush": 2
+      },
+      {
+        "variant": "Gp′d",
+        "conc": 1,
+        "instrumentedP99Ms": 10.305,
+        "calls": 20000,
+        "flushes": 20000,
+        "journalStats": {
+          "get": 80005,
+          "scan": 0,
+          "beforeLock": 20000,
+          "locked": 20001,
+          "other": 33
+        },
+        "quarantineStats": 20001,
+        "statUs": {
+          "n": 120039,
+          "p50": 3.239,
+          "p99": 13.939,
+          "max": 1004.904,
+          "mean": 4.576
+        },
+        "missStatsPerCall": 4,
+        "missStatUsPerCall": 18.306,
+        "flushStatsPerFlush": 2
+      },
+      {
+        "variant": "Gp′d",
+        "conc": 32,
+        "instrumentedP99Ms": 30.782,
+        "calls": 20000,
+        "flushes": 629,
+        "journalStats": {
+          "get": 79628,
+          "scan": 0,
+          "beforeLock": 629,
+          "locked": 630,
+          "other": 1
+        },
+        "quarantineStats": 630,
+        "statUs": {
+          "n": 80888,
+          "p50": 1.476,
+          "p99": 11.602,
+          "max": 1636.033,
+          "mean": 2.108
+        },
+        "missStatsPerCall": 3.981,
+        "missStatUsPerCall": 8.395,
+        "flushStatsPerFlush": 2.002
+      }
+    ]
+  },
+  "runs": [
+    {
+      "seq": 0,
+      "rep": 0,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.084,
+      "p99": 0.463,
+      "p999": 1.671,
+      "max": 5.208,
+      "throughputPerSec": 8947,
+      "processWallMs": 3190,
+      "loadAvg1m": 1.45,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": -153,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 1,
+      "rep": 0,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.249,
+      "p99": 9.326,
+      "p999": 17.073,
+      "max": 898.537,
+      "throughputPerSec": 179,
+      "processWallMs": 124378,
+      "loadAvg1m": 1.65,
+      "eldMaxMs": 21.676,
+      "variant": "G0d",
+      "driftPpm": 48716,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 6.702,
+        "lockWaitP99Ms": 1.089,
+        "durableWaitP99Ms": 6.883,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 10.378
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 2,
+      "rep": 0,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 5.417,
+      "p99": 9.535,
+      "p999": 17.091,
+      "max": 527.746,
+      "throughputPerSec": 170,
+      "processWallMs": 131468,
+      "loadAvg1m": 1.79,
+      "eldMaxMs": 18.842,
+      "variant": "Gpd",
+      "driftPpm": 45848,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 8.682,
+        "lockWaitP99Ms": 1.224,
+        "durableWaitP99Ms": 8.825,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 8.168
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 4,
+      "rep": 0,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.931,
+      "p99": 5.082,
+      "p999": 9.142,
+      "max": 9.145,
+      "throughputPerSec": 13545,
+      "processWallMs": 2103,
+      "loadAvg1m": 2.03,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": -276,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 5,
+      "rep": 0,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.801,
+      "p99": 18.779,
+      "p999": 25.21,
+      "max": 25.21,
+      "throughputPerSec": 2651,
+      "processWallMs": 9414,
+      "loadAvg1m": 2.03,
+      "eldMaxMs": 25.068,
+      "variant": "G0d",
+      "driftPpm": 91,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 12.271,
+        "lockWaitP99Ms": 2.382,
+        "durableWaitP99Ms": 9.643,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 8.266
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 6,
+      "rep": 0,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 18.383,
+      "p99": 24.993,
+      "p999": 32.917,
+      "max": 32.917,
+      "throughputPerSec": 1703,
+      "processWallMs": 14102,
+      "loadAvg1m": 2.1,
+      "eldMaxMs": 35.553,
+      "variant": "Gpd",
+      "driftPpm": 121223,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 694,
+        "flushP99Ms": 14.192,
+        "lockWaitP99Ms": 8.247,
+        "durableWaitP99Ms": 17.027,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 7.176
+      },
+      "flushesPerCall": 0.032
+    },
+    {
+      "seq": 11,
+      "rep": 1,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 6.12,
+      "p99": 9.615,
+      "p999": 17.139,
+      "max": 547.686,
+      "throughputPerSec": 166,
+      "processWallMs": 134169,
+      "loadAvg1m": 2.18,
+      "eldMaxMs": 20.726,
+      "variant": "Gpd",
+      "driftPpm": 44589,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 7.604,
+        "lockWaitP99Ms": 1.144,
+        "durableWaitP99Ms": 7.691,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 7.293
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 12,
+      "rep": 1,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.258,
+      "p99": 9.331,
+      "p999": 16.177,
+      "max": 741.386,
+      "throughputPerSec": 177,
+      "processWallMs": 126336,
+      "loadAvg1m": 1.86,
+      "eldMaxMs": 21.119,
+      "variant": "G0d",
+      "driftPpm": 47557,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 7.556,
+        "lockWaitP99Ms": 1.29,
+        "durableWaitP99Ms": 7.852,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 8.239
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 13,
+      "rep": 1,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.084,
+      "p99": 0.453,
+      "p999": 1.576,
+      "max": 3.639,
+      "throughputPerSec": 8879,
+      "processWallMs": 3239,
+      "loadAvg1m": 1.86,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": -247,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 15,
+      "rep": 1,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 18.023,
+      "p99": 25.158,
+      "p999": 44.669,
+      "max": 44.673,
+      "throughputPerSec": 1716,
+      "processWallMs": 13992,
+      "loadAvg1m": 1.88,
+      "eldMaxMs": 35.914,
+      "variant": "Gpd",
+      "driftPpm": 20,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 691,
+        "flushP99Ms": 14.599,
+        "lockWaitP99Ms": 8.41,
+        "durableWaitP99Ms": 15.309,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.21
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 16,
+      "rep": 1,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.558,
+      "p99": 16.46,
+      "p999": 20.64,
+      "max": 20.643,
+      "throughputPerSec": 2708,
+      "processWallMs": 9213,
+      "loadAvg1m": 1.7,
+      "eldMaxMs": 24.592,
+      "variant": "G0d",
+      "driftPpm": 6,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 10.17,
+        "lockWaitP99Ms": 2.422,
+        "durableWaitP99Ms": 11.473,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 9.347
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 17,
+      "rep": 1,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.931,
+      "p99": 5.284,
+      "p999": 6.564,
+      "max": 6.604,
+      "throughputPerSec": 13570,
+      "processWallMs": 2114,
+      "loadAvg1m": 1.66,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 4202407,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 18,
+      "rep": 2,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.085,
+      "p99": 0.446,
+      "p999": 1.622,
+      "max": 3.497,
+      "throughputPerSec": 8756,
+      "processWallMs": 3252,
+      "loadAvg1m": 1.66,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 76,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 19,
+      "rep": 2,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.251,
+      "p99": 9.347,
+      "p999": 16.065,
+      "max": 23.178,
+      "throughputPerSec": 180,
+      "processWallMs": 124201,
+      "loadAvg1m": 1.61,
+      "eldMaxMs": 15.827,
+      "variant": "G0d",
+      "driftPpm": 35776,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 8.25,
+        "lockWaitP99Ms": 1.285,
+        "durableWaitP99Ms": 8.485,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 526.969
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 20,
+      "rep": 2,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 6.138,
+      "p99": 9.462,
+      "p999": 17.146,
+      "max": 650.272,
+      "throughputPerSec": 164,
+      "processWallMs": 135583,
+      "loadAvg1m": 1.62,
+      "eldMaxMs": 19.644,
+      "variant": "Gpd",
+      "driftPpm": 43925,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 13.332,
+        "lockWaitP99Ms": 1.142,
+        "durableWaitP99Ms": 13.457,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.183
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 22,
+      "rep": 2,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.991,
+      "p99": 4.337,
+      "p999": 6.332,
+      "max": 6.34,
+      "throughputPerSec": 13420,
+      "processWallMs": 2117,
+      "loadAvg1m": 2.11,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": -62,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 23,
+      "rep": 2,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.587,
+      "p99": 17.709,
+      "p999": 22.045,
+      "max": 22.046,
+      "throughputPerSec": 2702,
+      "processWallMs": 9210,
+      "loadAvg1m": 2.11,
+      "eldMaxMs": 21.545,
+      "variant": "G0d",
+      "driftPpm": -4,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 11.613,
+        "lockWaitP99Ms": 2.227,
+        "durableWaitP99Ms": 11.829,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 5.753
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 24,
+      "rep": 2,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 18.395,
+      "p99": 25.837,
+      "p999": 31.299,
+      "max": 31.3,
+      "throughputPerSec": 1696,
+      "processWallMs": 14471,
+      "loadAvg1m": 2.01,
+      "eldMaxMs": 36.569,
+      "variant": "Gpd",
+      "driftPpm": 119867,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 691,
+        "flushP99Ms": 14.425,
+        "lockWaitP99Ms": 9.313,
+        "durableWaitP99Ms": 15.97,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 530.584
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 27,
+      "rep": 3,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 6.073,
+      "p99": 9.459,
+      "p999": 17.197,
+      "max": 889.902,
+      "throughputPerSec": 164,
+      "processWallMs": 135625,
+      "loadAvg1m": 2.07,
+      "eldMaxMs": 14.631,
+      "variant": "Gpd",
+      "driftPpm": 43347,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 7.782,
+        "lockWaitP99Ms": 1.085,
+        "durableWaitP99Ms": 8.641,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 7.201
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 28,
+      "rep": 3,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.253,
+      "p99": 9.435,
+      "p999": 16.895,
+      "max": 962.599,
+      "throughputPerSec": 176,
+      "processWallMs": 126867,
+      "loadAvg1m": 1.84,
+      "eldMaxMs": 15.852,
+      "variant": "G0d",
+      "driftPpm": 46798,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 7.699,
+        "lockWaitP99Ms": 1.381,
+        "durableWaitP99Ms": 7.919,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.468
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 29,
+      "rep": 3,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.085,
+      "p99": 0.464,
+      "p999": 1.591,
+      "max": 3.016,
+      "throughputPerSec": 8726,
+      "processWallMs": 3266,
+      "loadAvg1m": 2.02,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 177,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 31,
+      "rep": 3,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 18.47,
+      "p99": 25.218,
+      "p999": 30.917,
+      "max": 30.919,
+      "throughputPerSec": 1685,
+      "processWallMs": 14310,
+      "loadAvg1m": 2.17,
+      "eldMaxMs": 35.815,
+      "variant": "Gpd",
+      "driftPpm": -9,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 692,
+        "flushP99Ms": 15.31,
+        "lockWaitP99Ms": 8.356,
+        "durableWaitP99Ms": 17.081,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 106.632
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 32,
+      "rep": 3,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.743,
+      "p99": 17.833,
+      "p999": 28.458,
+      "max": 28.458,
+      "throughputPerSec": 2674,
+      "processWallMs": 9346,
+      "loadAvg1m": 2.06,
+      "eldMaxMs": 21.496,
+      "variant": "G0d",
+      "driftPpm": -32,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 10.901,
+        "lockWaitP99Ms": 2.163,
+        "durableWaitP99Ms": 12.261,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 7.059
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 33,
+      "rep": 3,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.937,
+      "p99": 5.155,
+      "p999": 7.917,
+      "max": 7.943,
+      "throughputPerSec": 13488,
+      "processWallMs": 2116,
+      "loadAvg1m": 2.05,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": -461,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 36,
+      "rep": 4,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.086,
+      "p99": 0.601,
+      "p999": 1.732,
+      "max": 2.965,
+      "throughputPerSec": 8457,
+      "processWallMs": 3345,
+      "loadAvg1m": 1.91,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 874852,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 37,
+      "rep": 4,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.258,
+      "p99": 9.292,
+      "p999": 16.776,
+      "max": 662.247,
+      "throughputPerSec": 174,
+      "processWallMs": 127548,
+      "loadAvg1m": 1.91,
+      "eldMaxMs": 17.809,
+      "variant": "G0d",
+      "driftPpm": 46066,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 8.343,
+        "lockWaitP99Ms": 1.17,
+        "durableWaitP99Ms": 8.756,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 16.665
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 38,
+      "rep": 4,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 5.393,
+      "p99": 9.486,
+      "p999": 18.153,
+      "max": 669.471,
+      "throughputPerSec": 167,
+      "processWallMs": 132308,
+      "loadAvg1m": 1.84,
+      "eldMaxMs": 14.893,
+      "variant": "Gpd",
+      "driftPpm": 44439,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 7.903,
+        "lockWaitP99Ms": 1.109,
+        "durableWaitP99Ms": 8.007,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.081
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 40,
+      "rep": 4,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.918,
+      "p99": 5.338,
+      "p999": 7.249,
+      "max": 7.257,
+      "throughputPerSec": 13521,
+      "processWallMs": 2107,
+      "loadAvg1m": 2.28,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 6,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 41,
+      "rep": 4,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.583,
+      "p99": 16.05,
+      "p999": 26.113,
+      "max": 26.133,
+      "throughputPerSec": 2726,
+      "processWallMs": 10113,
+      "loadAvg1m": 2.18,
+      "eldMaxMs": 23.642,
+      "variant": "G0d",
+      "driftPpm": 36,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 10.845,
+        "lockWaitP99Ms": 2.605,
+        "durableWaitP99Ms": 9.63,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.318
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 42,
+      "rep": 4,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 18.434,
+      "p99": 26.113,
+      "p999": 44.915,
+      "max": 44.916,
+      "throughputPerSec": 1696,
+      "processWallMs": 14151,
+      "loadAvg1m": 2,
+      "eldMaxMs": 38.535,
+      "variant": "Gpd",
+      "driftPpm": 116184,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 697,
+        "flushP99Ms": 13.88,
+        "lockWaitP99Ms": 8.866,
+        "durableWaitP99Ms": 17.457,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.223
+      },
+      "flushesPerCall": 0.032
+    },
+    {
+      "seq": 45,
+      "rep": 5,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 5.984,
+      "p99": 9.533,
+      "p999": 20.066,
+      "max": 751.686,
+      "throughputPerSec": 166,
+      "processWallMs": 134316,
+      "loadAvg1m": 2.18,
+      "eldMaxMs": 18.661,
+      "variant": "Gpd",
+      "driftPpm": 43352,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 7.941,
+        "lockWaitP99Ms": 1.094,
+        "durableWaitP99Ms": 8.623,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 12.588
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 46,
+      "rep": 5,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.251,
+      "p99": 9.428,
+      "p999": 93.33,
+      "max": 725.061,
+      "throughputPerSec": 175,
+      "processWallMs": 127445,
+      "loadAvg1m": 1.94,
+      "eldMaxMs": 20.169,
+      "variant": "G0d",
+      "driftPpm": 45629,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 7.583,
+        "lockWaitP99Ms": 1.286,
+        "durableWaitP99Ms": 7.912,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.24
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 47,
+      "rep": 5,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.082,
+      "p99": 0.434,
+      "p999": 1.613,
+      "max": 2.682,
+      "throughputPerSec": 9012,
+      "processWallMs": 3210,
+      "loadAvg1m": 1.8,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 197,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 49,
+      "rep": 5,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 18.134,
+      "p99": 26.385,
+      "p999": 44.262,
+      "max": 44.264,
+      "throughputPerSec": 1705,
+      "processWallMs": 14018,
+      "loadAvg1m": 1.9,
+      "eldMaxMs": 37.224,
+      "variant": "Gpd",
+      "driftPpm": -25,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 696,
+        "flushP99Ms": 14.006,
+        "lockWaitP99Ms": 8.672,
+        "durableWaitP99Ms": 16.018,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.129
+      },
+      "flushesPerCall": 0.032
+    },
+    {
+      "seq": 50,
+      "rep": 5,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.54,
+      "p99": 17.776,
+      "p999": 24.815,
+      "max": 24.832,
+      "throughputPerSec": 2723,
+      "processWallMs": 9186,
+      "loadAvg1m": 1.78,
+      "eldMaxMs": 22.544,
+      "variant": "G0d",
+      "driftPpm": 15,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 10.801,
+        "lockWaitP99Ms": 2.393,
+        "durableWaitP99Ms": 9.492,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.306
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 51,
+      "rep": 5,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.928,
+      "p99": 4.486,
+      "p999": 7.506,
+      "max": 7.507,
+      "throughputPerSec": 13582,
+      "processWallMs": 2112,
+      "loadAvg1m": 1.81,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": -212,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 52,
+      "rep": 6,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.085,
+      "p99": 0.445,
+      "p999": 1.62,
+      "max": 5.289,
+      "throughputPerSec": 8809,
+      "processWallMs": 3245,
+      "loadAvg1m": 1.81,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 913795,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 53,
+      "rep": 6,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.246,
+      "p99": 8.986,
+      "p999": 16.411,
+      "max": 653.424,
+      "throughputPerSec": 178,
+      "processWallMs": 125113,
+      "loadAvg1m": 1.75,
+      "eldMaxMs": 17.727,
+      "variant": "G0d",
+      "driftPpm": 34014,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 7.802,
+        "lockWaitP99Ms": 1.228,
+        "durableWaitP99Ms": 7.974,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 10.192
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 54,
+      "rep": 6,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 6.128,
+      "p99": 12.313,
+      "p999": 188.092,
+      "max": 1202.637,
+      "throughputPerSec": 149,
+      "processWallMs": 148332,
+      "loadAvg1m": 1.96,
+      "eldMaxMs": 22.233,
+      "variant": "Gpd",
+      "driftPpm": 49040,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 137.26,
+        "lockWaitP99Ms": 1.152,
+        "durableWaitP99Ms": 137.424,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 8.353
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 56,
+      "rep": 6,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.946,
+      "p99": 4.899,
+      "p999": 6.271,
+      "max": 6.289,
+      "throughputPerSec": 13521,
+      "processWallMs": 2133,
+      "loadAvg1m": 2.14,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 221,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 57,
+      "rep": 6,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.532,
+      "p99": 17.578,
+      "p999": 25.461,
+      "max": 25.462,
+      "throughputPerSec": 2702,
+      "processWallMs": 9257,
+      "loadAvg1m": 2.13,
+      "eldMaxMs": 25.133,
+      "variant": "G0d",
+      "driftPpm": 17,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 11.683,
+        "lockWaitP99Ms": 1.96,
+        "durableWaitP99Ms": 9.576,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 8.243
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 58,
+      "rep": 6,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 18.339,
+      "p99": 24.523,
+      "p999": 40.326,
+      "max": 40.327,
+      "throughputPerSec": 1700,
+      "processWallMs": 14150,
+      "loadAvg1m": 1.8,
+      "eldMaxMs": 36.995,
+      "variant": "Gpd",
+      "driftPpm": 41,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 692,
+        "flushP99Ms": 13.79,
+        "lockWaitP99Ms": 8.751,
+        "durableWaitP99Ms": 16.001,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 7.198
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 63,
+      "rep": 7,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 6.08,
+      "p99": 9.579,
+      "p999": 17.063,
+      "max": 699.03,
+      "throughputPerSec": 165,
+      "processWallMs": 134993,
+      "loadAvg1m": 2.61,
+      "eldMaxMs": 15.925,
+      "variant": "Gpd",
+      "driftPpm": 53502,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 7.756,
+        "lockWaitP99Ms": 1.116,
+        "durableWaitP99Ms": 7.877,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.711
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 64,
+      "rep": 7,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.243,
+      "p99": 9.534,
+      "p999": 17.012,
+      "max": 893.799,
+      "throughputPerSec": 177,
+      "processWallMs": 125587,
+      "loadAvg1m": 2.09,
+      "eldMaxMs": 21.316,
+      "variant": "G0d",
+      "driftPpm": 33962,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 7.911,
+        "lockWaitP99Ms": 1.218,
+        "durableWaitP99Ms": 8.765,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 8.17
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 65,
+      "rep": 7,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.084,
+      "p99": 0.457,
+      "p999": 1.689,
+      "max": 3.247,
+      "throughputPerSec": 8895,
+      "processWallMs": 3219,
+      "loadAvg1m": 2.01,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 907705,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 67,
+      "rep": 7,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 18.022,
+      "p99": 26.251,
+      "p999": 42.92,
+      "max": 42.921,
+      "throughputPerSec": 1713,
+      "processWallMs": 13978,
+      "loadAvg1m": 2.57,
+      "eldMaxMs": 36.798,
+      "variant": "Gpd",
+      "driftPpm": -29,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 695,
+        "flushP99Ms": 14.011,
+        "lockWaitP99Ms": 8.255,
+        "durableWaitP99Ms": 17.757,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 7.263
+      },
+      "flushesPerCall": 0.032
+    },
+    {
+      "seq": 68,
+      "rep": 7,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.714,
+      "p99": 17.631,
+      "p999": 26.217,
+      "max": 26.218,
+      "throughputPerSec": 2685,
+      "processWallMs": 9285,
+      "loadAvg1m": 2.32,
+      "eldMaxMs": 21.791,
+      "variant": "G0d",
+      "driftPpm": 193499,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 11.716,
+        "lockWaitP99Ms": 2.132,
+        "durableWaitP99Ms": 14.117,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 7.175
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 69,
+      "rep": 7,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.935,
+      "p99": 5.189,
+      "p999": 5.935,
+      "max": 5.945,
+      "throughputPerSec": 13359,
+      "processWallMs": 2135,
+      "loadAvg1m": 2.19,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": -338,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 70,
+      "rep": 8,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.08,
+      "p99": 0.437,
+      "p999": 1.579,
+      "max": 2.73,
+      "throughputPerSec": 9172,
+      "processWallMs": 3135,
+      "loadAvg1m": 2.1,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": -232,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 71,
+      "rep": 8,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.249,
+      "p99": 9.353,
+      "p999": 29.652,
+      "max": 945.79,
+      "throughputPerSec": 174,
+      "processWallMs": 127458,
+      "loadAvg1m": 2.1,
+      "eldMaxMs": 18.285,
+      "variant": "G0d",
+      "driftPpm": 44852,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 8.723,
+        "lockWaitP99Ms": 1.251,
+        "durableWaitP99Ms": 8.921,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 8.418
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 72,
+      "rep": 8,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 5.686,
+      "p99": 9.334,
+      "p999": 16.002,
+      "max": 529.957,
+      "throughputPerSec": 170,
+      "processWallMs": 131358,
+      "loadAvg1m": 2.12,
+      "eldMaxMs": 19.251,
+      "variant": "Gpd",
+      "driftPpm": 43361,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 8.627,
+        "lockWaitP99Ms": 1.046,
+        "durableWaitP99Ms": 9.666,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.215
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 74,
+      "rep": 8,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.958,
+      "p99": 5.107,
+      "p999": 6.395,
+      "max": 6.395,
+      "throughputPerSec": 13440,
+      "processWallMs": 2115,
+      "loadAvg1m": 2.27,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 374,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 75,
+      "rep": 8,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.583,
+      "p99": 17.248,
+      "p999": 22.823,
+      "max": 22.824,
+      "throughputPerSec": 2710,
+      "processWallMs": 9212,
+      "loadAvg1m": 2.27,
+      "eldMaxMs": 21.922,
+      "variant": "G0d",
+      "driftPpm": -1,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 10.678,
+        "lockWaitP99Ms": 2.037,
+        "durableWaitP99Ms": 10.1,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.156
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 76,
+      "rep": 8,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 18.043,
+      "p99": 26.747,
+      "p999": 31.337,
+      "max": 31.337,
+      "throughputPerSec": 1708,
+      "processWallMs": 14069,
+      "loadAvg1m": 2.14,
+      "eldMaxMs": 35.946,
+      "variant": "Gpd",
+      "driftPpm": 113933,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 694,
+        "flushP99Ms": 15.01,
+        "lockWaitP99Ms": 7.956,
+        "durableWaitP99Ms": 22.013,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.301
+      },
+      "flushesPerCall": 0.032
+    },
+    {
+      "seq": 79,
+      "rep": 9,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 5.527,
+      "p99": 9.736,
+      "p999": 20.155,
+      "max": 531.59,
+      "throughputPerSec": 167,
+      "processWallMs": 133861,
+      "loadAvg1m": 2.15,
+      "eldMaxMs": 17.514,
+      "variant": "Gpd",
+      "driftPpm": 42249,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 10.982,
+        "lockWaitP99Ms": 1.095,
+        "durableWaitP99Ms": 11.088,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 8.304
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 80,
+      "rep": 9,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.247,
+      "p99": 9.468,
+      "p999": 92.333,
+      "max": 733.214,
+      "throughputPerSec": 174,
+      "processWallMs": 128066,
+      "loadAvg1m": 1.95,
+      "eldMaxMs": 20.726,
+      "variant": "G0d",
+      "driftPpm": 44303,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 8.38,
+        "lockWaitP99Ms": 1.627,
+        "durableWaitP99Ms": 8.796,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 14.514
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 81,
+      "rep": 9,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.086,
+      "p99": 0.457,
+      "p999": 1.668,
+      "max": 3.844,
+      "throughputPerSec": 8814,
+      "processWallMs": 3221,
+      "loadAvg1m": 1.75,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 92,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 83,
+      "rep": 9,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 17.85,
+      "p99": 27.145,
+      "p999": 49.999,
+      "max": 50,
+      "throughputPerSec": 1730,
+      "processWallMs": 13733,
+      "loadAvg1m": 1.96,
+      "eldMaxMs": 34.177,
+      "variant": "Gpd",
+      "driftPpm": -42,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 691,
+        "flushP99Ms": 14.528,
+        "lockWaitP99Ms": 8.997,
+        "durableWaitP99Ms": 19.5,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 5.72
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 84,
+      "rep": 9,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.631,
+      "p99": 16.609,
+      "p999": 21.081,
+      "max": 21.089,
+      "throughputPerSec": 2717,
+      "processWallMs": 9220,
+      "loadAvg1m": 1.81,
+      "eldMaxMs": 22.397,
+      "variant": "G0d",
+      "driftPpm": -73,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 10.723,
+        "lockWaitP99Ms": 2.219,
+        "durableWaitP99Ms": 8.72,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 7.086
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 85,
+      "rep": 9,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.93,
+      "p99": 5.47,
+      "p999": 6.045,
+      "max": 6.049,
+      "throughputPerSec": 13665,
+      "processWallMs": 2094,
+      "loadAvg1m": 1.69,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 299,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 88,
+      "rep": 10,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.081,
+      "p99": 0.395,
+      "p999": 1.625,
+      "max": 3.747,
+      "throughputPerSec": 9118,
+      "processWallMs": 3167,
+      "loadAvg1m": 1.76,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 47,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 89,
+      "rep": 10,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.237,
+      "p99": 9.294,
+      "p999": 16.101,
+      "max": 742.946,
+      "throughputPerSec": 178,
+      "processWallMs": 125569,
+      "loadAvg1m": 1.76,
+      "eldMaxMs": 14.934,
+      "variant": "G0d",
+      "driftPpm": 44825,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 7.923,
+        "lockWaitP99Ms": 1.177,
+        "durableWaitP99Ms": 8.748,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 10.237
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 90,
+      "rep": 10,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 6.074,
+      "p99": 10.427,
+      "p999": 19,
+      "max": 808.858,
+      "throughputPerSec": 165,
+      "processWallMs": 135337,
+      "loadAvg1m": 1.74,
+      "eldMaxMs": 19.956,
+      "variant": "Gpd",
+      "driftPpm": 41620,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 15.519,
+        "lockWaitP99Ms": 1.106,
+        "durableWaitP99Ms": 16,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.116
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 92,
+      "rep": 10,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.93,
+      "p99": 4.536,
+      "p999": 7.413,
+      "max": 7.418,
+      "throughputPerSec": 13771,
+      "processWallMs": 2079,
+      "loadAvg1m": 2.26,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 288,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 93,
+      "rep": 10,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.872,
+      "p99": 18.432,
+      "p999": 23.912,
+      "max": 23.912,
+      "throughputPerSec": 2661,
+      "processWallMs": 9361,
+      "loadAvg1m": 2.16,
+      "eldMaxMs": 22.282,
+      "variant": "G0d",
+      "driftPpm": -10,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 11.419,
+        "lockWaitP99Ms": 2.197,
+        "durableWaitP99Ms": 8.927,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.25
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 94,
+      "rep": 10,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 18.605,
+      "p99": 23.829,
+      "p999": 29.749,
+      "max": 29.75,
+      "throughputPerSec": 1693,
+      "processWallMs": 14141,
+      "loadAvg1m": 2.07,
+      "eldMaxMs": 35.226,
+      "variant": "Gpd",
+      "driftPpm": 112100,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 691,
+        "flushP99Ms": 13.565,
+        "lockWaitP99Ms": 8.382,
+        "durableWaitP99Ms": 15.524,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 7.315
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 97,
+      "rep": 11,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 6.108,
+      "p99": 9.403,
+      "p999": 17.015,
+      "max": 398.941,
+      "throughputPerSec": 165,
+      "processWallMs": 134728,
+      "loadAvg1m": 2.18,
+      "eldMaxMs": 16.703,
+      "variant": "Gpd",
+      "driftPpm": 41377,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 8.356,
+        "lockWaitP99Ms": 1.168,
+        "durableWaitP99Ms": 8.667,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 12.383
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 98,
+      "rep": 11,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.242,
+      "p99": 9.278,
+      "p999": 20,
+      "max": 556.414,
+      "throughputPerSec": 174,
+      "processWallMs": 127371,
+      "loadAvg1m": 1.92,
+      "eldMaxMs": 18.514,
+      "variant": "G0d",
+      "driftPpm": 43697,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 8.712,
+        "lockWaitP99Ms": 1.206,
+        "durableWaitP99Ms": 8.822,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 7.179
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 99,
+      "rep": 11,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.082,
+      "p99": 0.491,
+      "p999": 1.7,
+      "max": 3.105,
+      "throughputPerSec": 8905,
+      "processWallMs": 3243,
+      "loadAvg1m": 1.98,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": -87,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 101,
+      "rep": 11,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 17.937,
+      "p99": 26.408,
+      "p999": 540.544,
+      "max": 540.545,
+      "throughputPerSec": 1645,
+      "processWallMs": 14471,
+      "loadAvg1m": 2.07,
+      "eldMaxMs": 36.504,
+      "variant": "Gpd",
+      "driftPpm": 24,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 694,
+        "flushP99Ms": 13.855,
+        "lockWaitP99Ms": 8.372,
+        "durableWaitP99Ms": 534.495,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 10.5
+      },
+      "flushesPerCall": 0.032
+    },
+    {
+      "seq": 102,
+      "rep": 11,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.506,
+      "p99": 17.327,
+      "p999": 22.007,
+      "max": 22.007,
+      "throughputPerSec": 2727,
+      "processWallMs": 9152,
+      "loadAvg1m": 1.77,
+      "eldMaxMs": 22.725,
+      "variant": "G0d",
+      "driftPpm": -26,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 10.726,
+        "lockWaitP99Ms": 2.113,
+        "durableWaitP99Ms": 11.807,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 8.856
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 103,
+      "rep": 11,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.946,
+      "p99": 5.146,
+      "p999": 6.535,
+      "max": 6.542,
+      "throughputPerSec": 13519,
+      "processWallMs": 2121,
+      "loadAvg1m": 1.74,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 289,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 104,
+      "rep": 12,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.082,
+      "p99": 0.518,
+      "p999": 1.615,
+      "max": 2.847,
+      "throughputPerSec": 8901,
+      "processWallMs": 3214,
+      "loadAvg1m": 1.74,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 865278,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 105,
+      "rep": 12,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.241,
+      "p99": 9.402,
+      "p999": 44.465,
+      "max": 167.342,
+      "throughputPerSec": 176,
+      "processWallMs": 128057,
+      "loadAvg1m": 1.68,
+      "eldMaxMs": 15.663,
+      "variant": "G0d",
+      "driftPpm": 43401,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 7.021,
+        "lockWaitP99Ms": 1.328,
+        "durableWaitP99Ms": 7.714,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 9.305
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 106,
+      "rep": 12,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 6.122,
+      "p99": 9.421,
+      "p999": 16.869,
+      "max": 324.814,
+      "throughputPerSec": 166,
+      "processWallMs": 134723,
+      "loadAvg1m": 2.07,
+      "eldMaxMs": 14.721,
+      "variant": "Gpd",
+      "driftPpm": 40980,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 8.866,
+        "lockWaitP99Ms": 1.309,
+        "durableWaitP99Ms": 8.954,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.178
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 108,
+      "rep": 12,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.941,
+      "p99": 5.143,
+      "p999": 6.207,
+      "max": 6.216,
+      "throughputPerSec": 13616,
+      "processWallMs": 2110,
+      "loadAvg1m": 2.07,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": -540,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 109,
+      "rep": 12,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.647,
+      "p99": 18.18,
+      "p999": 21.976,
+      "max": 21.977,
+      "throughputPerSec": 2690,
+      "processWallMs": 9238,
+      "loadAvg1m": 2.07,
+      "eldMaxMs": 23.658,
+      "variant": "G0d",
+      "driftPpm": -33,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 10.753,
+        "lockWaitP99Ms": 2.165,
+        "durableWaitP99Ms": 9.91,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.531
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 110,
+      "rep": 12,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 18.089,
+      "p99": 25.88,
+      "p999": 36.67,
+      "max": 36.671,
+      "throughputPerSec": 1699,
+      "processWallMs": 14116,
+      "loadAvg1m": 1.91,
+      "eldMaxMs": 30.163,
+      "variant": "Gpd",
+      "driftPpm": 109757,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 700,
+        "flushP99Ms": 13.845,
+        "lockWaitP99Ms": 7.944,
+        "durableWaitP99Ms": 18.782,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.17
+      },
+      "flushesPerCall": 0.032
+    },
+    {
+      "seq": 115,
+      "rep": 13,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 5.532,
+      "p99": 9.358,
+      "p999": 16.971,
+      "max": 811.325,
+      "throughputPerSec": 165,
+      "processWallMs": 134739,
+      "loadAvg1m": 2.63,
+      "eldMaxMs": 16.482,
+      "variant": "Gpd",
+      "driftPpm": 40528,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 8.539,
+        "lockWaitP99Ms": 1.126,
+        "durableWaitP99Ms": 8.65,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 7.174
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 116,
+      "rep": 13,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.238,
+      "p99": 9.151,
+      "p999": 16.915,
+      "max": 837.243,
+      "throughputPerSec": 174,
+      "processWallMs": 127471,
+      "loadAvg1m": 1.86,
+      "eldMaxMs": 15.09,
+      "variant": "G0d",
+      "driftPpm": 42898,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 7.927,
+        "lockWaitP99Ms": 1.326,
+        "durableWaitP99Ms": 8.456,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 8.32
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 117,
+      "rep": 13,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.082,
+      "p99": 0.589,
+      "p999": 1.676,
+      "max": 3.148,
+      "throughputPerSec": 8657,
+      "processWallMs": 3305,
+      "loadAvg1m": 1.84,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 119,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 119,
+      "rep": 13,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 16.864,
+      "p99": 24.59,
+      "p999": 41.875,
+      "max": 41.876,
+      "throughputPerSec": 1842,
+      "processWallMs": 13148,
+      "loadAvg1m": 2.02,
+      "eldMaxMs": 36.897,
+      "variant": "Gpd",
+      "driftPpm": 16,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 696,
+        "flushP99Ms": 13.74,
+        "lockWaitP99Ms": 8.073,
+        "durableWaitP99Ms": 17.489,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 8.384
+      },
+      "flushesPerCall": 0.032
+    },
+    {
+      "seq": 120,
+      "rep": 13,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.5,
+      "p99": 17.934,
+      "p999": 25.326,
+      "max": 25.327,
+      "throughputPerSec": 2707,
+      "processWallMs": 9196,
+      "loadAvg1m": 1.87,
+      "eldMaxMs": 21.889,
+      "variant": "G0d",
+      "driftPpm": -8,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 11.787,
+        "lockWaitP99Ms": 2.081,
+        "durableWaitP99Ms": 14.712,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.281
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 121,
+      "rep": 13,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 1.884,
+      "p99": 5.237,
+      "p999": 6.393,
+      "max": 6.394,
+      "throughputPerSec": 13746,
+      "processWallMs": 2071,
+      "loadAvg1m": 1.74,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 448,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 122,
+      "rep": 14,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 0.087,
+      "p99": 0.557,
+      "p999": 1.656,
+      "max": 3.11,
+      "throughputPerSec": 8510,
+      "processWallMs": 3323,
+      "loadAvg1m": 1.74,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 769482,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 123,
+      "rep": 14,
+      "workload": "W1",
+      "conc": 1,
+      "p50": 5.234,
+      "p99": 9.304,
+      "p999": 19.873,
+      "max": 589.041,
+      "throughputPerSec": 177,
+      "processWallMs": 126729,
+      "loadAvg1m": 1.68,
+      "eldMaxMs": 14.901,
+      "variant": "G0d",
+      "driftPpm": 32027,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22001,
+        "flushP99Ms": 8.65,
+        "lockWaitP99Ms": 1.317,
+        "durableWaitP99Ms": 9.612,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 9.294
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 124,
+      "rep": 14,
+      "workload": "Wg",
+      "conc": 1,
+      "p50": 5.929,
+      "p99": 9.754,
+      "p999": 17.964,
+      "max": 288.983,
+      "throughputPerSec": 168,
+      "processWallMs": 132360,
+      "loadAvg1m": 1.77,
+      "eldMaxMs": 24.314,
+      "variant": "Gpd",
+      "driftPpm": 51554,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 22002,
+        "flushP99Ms": 9.119,
+        "lockWaitP99Ms": 1.26,
+        "durableWaitP99Ms": 9.231,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.304
+      },
+      "flushesPerCall": 1
+    },
+    {
+      "seq": 126,
+      "rep": 14,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 2.018,
+      "p99": 4.968,
+      "p999": 6.392,
+      "max": 6.4,
+      "throughputPerSec": 13110,
+      "processWallMs": 2172,
+      "loadAvg1m": 2.21,
+      "eldMaxMs": null,
+      "variant": "B1",
+      "driftPpm": 367,
+      "fsyncStubMs": 0,
+      "journal": null,
+      "flushesPerCall": null
+    },
+    {
+      "seq": 127,
+      "rep": 14,
+      "workload": "W1",
+      "conc": 32,
+      "p50": 11.661,
+      "p99": 17.642,
+      "p999": 104.983,
+      "max": 104.983,
+      "throughputPerSec": 2665,
+      "processWallMs": 9373,
+      "loadAvg1m": 2.21,
+      "eldMaxMs": 22.397,
+      "variant": "G0d",
+      "driftPpm": 62,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 689,
+        "flushP99Ms": 12.196,
+        "lockWaitP99Ms": 1.915,
+        "durableWaitP99Ms": 12.793,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.283
+      },
+      "flushesPerCall": 0.031
+    },
+    {
+      "seq": 128,
+      "rep": 14,
+      "workload": "Wg",
+      "conc": 32,
+      "p50": 18.482,
+      "p99": 27.033,
+      "p999": 30.718,
+      "max": 30.727,
+      "throughputPerSec": 1695,
+      "processWallMs": 14180,
+      "loadAvg1m": 2.1,
+      "eldMaxMs": 36.504,
+      "variant": "Gpd",
+      "driftPpm": 105936,
+      "fsyncStubMs": 0,
+      "journal": {
+        "flushes": 691,
+        "flushP99Ms": 15.84,
+        "lockWaitP99Ms": 8.682,
+        "durableWaitP99Ms": 16.254,
+        "durableTimeouts": 0,
+        "conflicts": {
+          "version": 0,
+          "crossCopy": 0
+        },
+        "probeFsyncP99Ms": 6.206
+      },
+      "flushesPerCall": 0.031
+    }
+  ],
+  "exitCode": 0
+}
