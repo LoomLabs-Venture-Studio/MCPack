@@ -32,8 +32,8 @@ hide:
     <div class="mp-card__icon mp-card__icon--modes">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M9.4 16.6 4.8 12l4.6-4.6L8 6l-6 6 6 6zm5.2 0 4.6-4.6-4.6-4.6L16 6l6 6-6 6z"/></svg>
     </div>
-    <h3 class="mp-card__title">Wrap or Build</h3>
-    <p class="mp-card__text">Wrap any existing MCP server in one line and add RBAC on top, or build a new server from scratch with roles baked in from the start.</p>
+    <h3 class="mp-card__title">Wrap, Proxy or Build</h3>
+    <p class="mp-card__text">Wrap any existing MCP server in one call and add RBAC on top, put MCPack in front of a server you start as a command (proxy mode), or build a new server from scratch with roles baked in from the start.</p>
   </div>
 </div>
 
@@ -48,7 +48,7 @@ hide:
   </div>
   <div class="mp-step">
     <h4 class="mp-step__title">Agents Search</h4>
-    <p class="mp-step__text"><code>tools/list</code> returns <code>search_tools</code> and <code>call_tool</code>. Agents query with natural language. Results are filtered by role and ranked by relevance.</p>
+    <p class="mp-step__text"><code>tools/list</code> returns <code>search_tools</code>, <code>declare_intent</code> and <code>call_tool</code>. Agents query with natural language. Results are filtered by role and ranked by relevance.</p>
   </div>
   <div class="mp-step">
     <h4 class="mp-step__title">Enforce on Execute</h4>
