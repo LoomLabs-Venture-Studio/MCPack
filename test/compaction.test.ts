@@ -870,6 +870,29 @@ describe('compaction: edges', () => {
     await store.close();
   });
 
+  it("the store: compaction's hold of the write lock is stamped and counted as an exclusive section, apart from flushes (MC-5's diagnosis)", async () => {
+    const h = await home();
+    // A timer that counts its readings: the stamps and the metrics then match exactly.
+    let t = 0;
+    const stamps: [number, number, number, 'flush' | 'exclusive'][] = [];
+    const store = storeOf(h, { timer: () => (t += 1), flushStamps: (w, a, r, kind) => void stamps.push([w, a, r, kind]) });
+    await store.open();
+    await fill(store);
+    await sinkAcked(store);
+    expect(store.journalMetrics().exclusive).toEqual({ holds: 0, maxHoldMs: 0, maxLockWaitMs: 0 });
+    expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+    const exclusive = stamps.filter(([, , , kind]) => kind === 'exclusive');
+    expect(exclusive).toHaveLength(1);
+    const [waitStart, acquired, released] = exclusive[0]!;
+    expect(waitStart).toBeLessThan(acquired);
+    expect(acquired).toBeLessThan(released);
+    const m = store.journalMetrics();
+    expect(m.exclusive).toEqual({ holds: 1, maxHoldMs: released - acquired, maxLockWaitMs: acquired - waitStart });
+    // No flush: every other stamp is one, and there are as many as the flushes counted.
+    expect(stamps.filter(([, , , kind]) => kind === 'flush')).toHaveLength(m.flushes);
+    await store.close();
+  });
+
   it('the store: a lost duty or nothing new compacts nothing; a failed snapshot write leaves the journal as it was; the switch API refuses misuse', async () => {
     const h = await home();
     const fault = faultFs();
