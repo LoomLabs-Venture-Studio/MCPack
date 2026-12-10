@@ -362,6 +362,18 @@ export interface Gate {
   /** Internal: the gate clock (ADR-001 §4.4; D-18-51), which the hold-event delivery duty reads too. */
   now(): number;
   /**
+   * Internal (19-14; CL-1): at a clean shutdown, before the journal's store
+   * closes. Every clock record the gate decided (and logged) but hasn't
+   * written is handed to the store now, in order, each its last try (a
+   * record waiting for its D-19-18 retry gets it here), so the store's close
+   * drain writes them; the write in flight is waited for. With `failed` (the
+   * store is in the failed state) nothing is tried. Resolves once each is
+   * written or refused, or `timeoutMs` (the close deadline) passed; whatever
+   * isn't confirmed written is counted in `clockMetrics().recordsLost` and
+   * named in the result. After it, a new clock record is counted as lost.
+   */
+  settleClockRecords(options: { readonly timeoutMs: number; readonly failed: boolean }): Promise<ClockSettled>;
+  /**
    * Internal (19-14; FU-07; board Q8 (a)): a clock reset's expiry, run by the
    * copy that processes an operator's reset request, before the reset. The
    * hold sweep runs at `mark`, the old high-water mark, whatever the clock
@@ -409,6 +421,19 @@ export interface Gate {
 }
 
 /**
+ * What {@link Gate.settleClockRecords} did: the clock records not confirmed
+ * written, and why (`failed`: the store had failed and they weren't tried;
+ * `timeout`: the close deadline passed; `refused`: the store refused them);
+ * `cause` is null when none was lost.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface ClockSettled {
+  readonly lost: number;
+  readonly cause: 'failed' | 'timeout' | 'refused' | null;
+}
+
+/**
  * Counters of the hold sweep (18-10). `errors` counts sweeps that failed and
  * records a sweep skipped after a failure; nothing from the records is logged.
  *
@@ -453,7 +478,9 @@ export interface ClockMetrics {
   /**
    * Internal (19-14; D-19-18), not in §8's `metrics().clock`: `raised` and
    * `cleared` records the store refused twice, when written and once more
-   * with the next batch.
+   * with the next batch; and, at a clean shutdown, those not confirmed
+   * written by the close deadline or not tried because the store had failed
+   * (CL-1).
    */
   readonly recordsLost: number;
 }
@@ -622,11 +649,19 @@ export function createGate(opts: GateOptions): Gate {
   // The clock alarm (D-18-51), watched on every read of the gate's time: one warning and one
   // 'clock' evidence record when it raises, and again when it clears; the counters are clockMetrics().
   const clockState = { alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0, recordsLost: 0 };
-  // The records are written in order, best effort (no notAfter: they reserve and start nothing). D-19-18: a
-  // record whose write fails waits for the next batch any module commits and is written again then, once;
-  // a second failure is counted (recordsLost). A durable-wait timeout is no failure: the batch stays queued.
-  let clockRecords: Promise<void> = Promise.resolve();
+  // The records are written one at a time, in order, best effort (no notAfter: they reserve and start
+  // nothing). D-19-18: a record whose write fails waits for the next batch any module commits and is written
+  // again then, once; a second failure is counted (recordsLost). A durable-wait timeout is no failure: the
+  // batch stays queued. 19-14 (CL-1): at a clean shutdown, settleClockRecords hands every record still
+  // waiting to the store before it closes, so a record the gate logged is never left behind.
+  /** Records decided and not yet handed to the store, in order; `retry`: their write failed once already. */
+  const clockQueue: { readonly record: GateEvidenceRecord; readonly retry: boolean }[] = [];
+  /** Records whose write failed once, waiting for the next batch. */
   let clockRetries: GateEvidenceRecord[] = [];
+  /** The write in flight: whether it was written. */
+  let clockCurrent: Promise<boolean> | null = null;
+  /** Set at shutdown: nothing more is written one at a time or retried; settleClockRecords accounts for the rest. */
+  let clockSettling = false;
   const commitClock = async (record: GateEvidenceRecord): Promise<boolean> => {
     try {
       const result = await composed.commit(withRecords({ put: {} }, { evidence: [record] }));
@@ -635,21 +670,43 @@ export function createGate(opts: GateOptions): Gate {
       return false;
     }
   };
-  const retryPending = async (): Promise<void> => {
-    const due = clockRetries;
+  /** The next record in order, once the one before it is written or failed. */
+  const pumpClock = (): void => {
+    if (clockCurrent !== null || clockSettling) return;
+    const next = clockQueue.shift();
+    if (next === undefined) return;
+    const current = commitClock(next.record);
+    clockCurrent = current;
+    void current.then((written) => {
+      clockCurrent = null;
+      if (clockSettling) return;
+      if (!written) {
+        if (next.retry) clockState.recordsLost += 1;
+        else clockRetries.push(next.record);
+      }
+      pumpClock();
+    });
+  };
+  /** Records waiting for their retry go first, so the journal keeps the alarm's order. */
+  const queueRetries = (): void => {
+    for (const record of clockRetries) clockQueue.push({ record, retry: true });
     clockRetries = [];
-    for (const record of due) if (!(await commitClock(record))) clockState.recordsLost += 1;
   };
   /** The next batch is being committed: the records waiting for their retry are written with it. */
   const retryClockRecords = (): void => {
-    if (clockRetries.length > 0) clockRecords = clockRecords.then(retryPending);
+    if (clockRetries.length === 0) return;
+    queueRetries();
+    pumpClock();
   };
   const writeClockRecord = (record: GateEvidenceRecord): void => {
-    clockRecords = clockRecords.then(async () => {
-      // Records waiting for their retry go first, so the journal keeps the alarm's order.
-      await retryPending();
-      if (!(await commitClock(record))) clockRetries.push(record);
-    });
+    // After shutdown began there is no store to write it to.
+    if (clockSettling) {
+      clockState.recordsLost += 1;
+      return;
+    }
+    queueRetries();
+    clockQueue.push({ record, retry: false });
+    pumpClock();
   };
   const clockChanged = (active: boolean, highWater: number, stepMs: number): void => {
     clockState.active = active;
@@ -1166,6 +1223,41 @@ export function createGate(opts: GateOptions): Gate {
       return Object.freeze({ ...clockState });
     },
     now,
+    settleClockRecords({ timeoutMs, failed }) {
+      clockSettling = true;
+      const waiting = [...clockQueue.map((item) => item.record), ...clockRetries];
+      clockQueue.length = 0;
+      clockRetries = [];
+      // The write in flight is waited for; the rest are handed to the store now, in order, each its last try,
+      // unless the store has failed: then they can't be written and aren't tried.
+      const handed: Promise<boolean>[] = clockCurrent === null ? [] : [clockCurrent];
+      if (!failed) for (const record of waiting) handed.push(commitClock(record));
+      const unhanded = failed ? waiting.length : 0;
+      return new Promise<ClockSettled>((resolve) => {
+        const written = handed.map(() => false);
+        let left = handed.length;
+        let done = false;
+        const finish = (timedOut: boolean): void => {
+          if (done) return;
+          done = true;
+          clearTimeout(deadline);
+          const lost = unhanded + written.filter((ok) => !ok).length;
+          clockState.recordsLost += lost;
+          resolve(Object.freeze({ lost, cause: lost === 0 ? null : failed ? 'failed' : timedOut ? 'timeout' : 'refused' }));
+        };
+        // Bounded: a stalled fsync or a store that never answers doesn't hold shutdown past its close deadline.
+        const deadline = setTimeout(() => finish(true), timeoutMs);
+        deadline.unref();
+        if (left === 0) finish(false);
+        handed.forEach((write, i) => {
+          void write.then((ok) => {
+            written[i] = ok;
+            left -= 1;
+            if (left === 0) finish(false);
+          });
+        });
+      });
+    },
     async expireAtMark({ mark, to, guard }) {
       // Every batch also expects the request's version, so a copy that lost the race writes nothing more (CL-4).
       const guarded = changingBatches(store, (batch) => ({ ...batch, expect: { ...batch.expect, [guard.key]: guard.version } }));

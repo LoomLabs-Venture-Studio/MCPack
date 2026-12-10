@@ -790,6 +790,8 @@ export function assemble(
   if (journal !== undefined) {
     JOURNAL_SLOTS.set(gate, journalSlot);
     EVIDENCE_IO.set(gate, evidenceIo);
+    // The store's close deadline is the durable-wait timeout (`closeTimeoutMs` isn't set): the same bound.
+    journalSlot.settleClock = () => settleClockRecords(gate, journalSlot, journal.config.durableWaitTimeoutMs, evidenceIo.log);
   }
 
   // handle.metrics() (19-07; board Q9 (a); §8): the sections every assembly reports; startAssembled adds the
@@ -1263,6 +1265,12 @@ export interface JournalSlot {
   locks?: LockProvider;
   probe?: FsyncProbeResult | null;
   closing?: Promise<void>;
+  /**
+   * 19-14 (CL-1): hands the clock records the gate logged but hasn't written
+   * to the store before it closes; resolves within the close deadline. Set by
+   * `assemble`.
+   */
+  settleClock?: () => Promise<void>;
   /** Evidence (19-09): the store's FileOps (statfs), whether startup wrote a gap, the drain and the sink. */
   fileOps?: ReturnType<typeof createFileOps>;
   startupGap?: boolean;
@@ -1339,10 +1347,39 @@ function closeJournal(slot: JournalSlot): Promise<void> {
     await slot.duties?.stop();
     await slot.drain?.stop();
     await slot.sink?.close().catch(() => undefined);
+    // 19-14 (CL-1): the clock records the gate logged but hasn't written go to the store while it is still
+    // open, so its close drain writes them; the wait for their outcome ends with the close deadline.
+    const clockRecords = slot.settleClock?.();
     await slot.store?.close().catch(() => undefined);
+    await clockRecords;
     slot.locks?.close();
   })();
   return slot.closing;
+}
+
+/**
+ * The operator line when clock records couldn't be written at a clean
+ * shutdown (19-14; CL-1) **[DOCUMENTED]**: how many, and why.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function clockRecordsLostLine(lost: number, cause: 'failed' | 'timeout' | 'refused', timeoutMs: number): string {
+  const them = lost === 1 ? 'it' : 'them';
+  const why =
+    cause === 'failed' ? 'the journal is in the failed state' : cause === 'timeout' ? `the journal didn't confirm ${them} within ${timeoutMs} ms` : `the journal refused ${them}`;
+  return `MCPack: at shutdown, ${lost} clock alarm ${lost === 1 ? 'record' : 'records'} couldn't be written to the journal (${why}).`;
+}
+
+/**
+ * At a clean shutdown, before the store closes (19-14; CL-1): the gate hands
+ * its unwritten clock records to the store at once (synchronously, while it
+ * is open), unless the store has failed; a loss is logged once.
+ */
+function settleClockRecords(gate: Gate, slot: JournalSlot, timeoutMs: number, log: ((line: string) => void) | undefined): Promise<void> {
+  const failed = slot.store?.journalMetrics().state === 'failed';
+  return gate.settleClockRecords({ timeoutMs, failed }).then((settled) => {
+    if (settled.cause !== null) (log ?? ((line: string) => console.error(line)))(clockRecordsLostLine(settled.lost, settled.cause, timeoutMs));
+  });
 }
 
 /** The shared presence lock, for the copy's lifetime (ADR-001 §4.7), waited for through `wait.ts` (19-08). */
