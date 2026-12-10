@@ -111,7 +111,7 @@ The journal, its locks and the approver socket are POSIX-only in 2.0, so on Wind
 }
 ```
 
-- Name your distribution after `-d`, and use a path on the Linux filesystem for the server and for `journal.dir` (not under `/mnt/c`, which is 9p and refused).
+- Name your distribution after `-d`, and use a path on the Linux filesystem for the server and for `journal.dir`, not a Windows drive under `/mnt/` (9p, refused).
 - `exec` hands stdio to the server, and nothing else may print to stdout: a shell profile or a version manager that writes a line there breaks the MCP stream. Send such output to `/dev/null`.
 - Clients that start the server twice (Claude Desktop does) get two copies of one deployment on one journal, which is supported (below); configure nothing per copy.
 - Run `mcpack` and `mcpack-approve` in a WSL terminal, as the user the server runs as.
