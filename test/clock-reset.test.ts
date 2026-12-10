@@ -162,8 +162,51 @@ async function expectTimesNeverDecrease(path: string): Promise<void> {
 
 type TableLocks = LockProvider;
 
+/**
+ * Holds one copy's journal writes (CL-4 follow-up): while paused, every
+ * write-lock attempt of that copy is refused (it waits at the lock, its
+ * batches queued). `pauseAfter`: pause by itself after that many
+ * acquisitions (null: only by `pause()`). `blocked` resolves at the first
+ * refused attempt of the current pause.
+ */
+class WriteGate {
+  acquired = 0;
+  paused = false;
+  #pauseAfter: number | null;
+  #blocked!: Promise<void>;
+  #markBlocked!: () => void;
+  constructor(pauseAfter: number | null) {
+    this.#pauseAfter = pauseAfter;
+    this.#arm();
+  }
+  #arm(): void {
+    this.#blocked = new Promise<void>((resolve) => (this.#markBlocked = resolve));
+  }
+  get blocked(): Promise<void> {
+    return this.#blocked;
+  }
+  refused(): void {
+    this.#markBlocked();
+  }
+  acquiredOne(): void {
+    this.acquired += 1;
+    if (this.#pauseAfter !== null && this.acquired >= this.#pauseAfter) {
+      this.#pauseAfter = null;
+      this.paused = true;
+    }
+  }
+  pause(): void {
+    this.#arm();
+    this.paused = true;
+  }
+  resume(): void {
+    this.#pauseAfter = null;
+    this.paused = false;
+  }
+}
+
 /** OS locks between in-process copies (catch-up.test.ts's table): an exclusive lock excludes every other holder. */
-function lockTable(): { provider(): TableLocks } {
+function lockTable(): { provider(writes?: WriteGate): TableLocks } {
   const holders = new Map<LockName, Map<TableLocks, LockMode>>();
   const on = (name: LockName): Map<TableLocks, LockMode> => {
     let map = holders.get(name);
@@ -171,12 +214,17 @@ function lockTable(): { provider(): TableLocks } {
     return map;
   };
   return {
-    provider() {
+    provider(writes) {
       const p: TableLocks = {
         tryExclusive(name) {
+          if (name === 'write' && writes?.paused === true) {
+            writes.refused();
+            return false;
+          }
           const map = on(name);
           if (map.size > 0) return false;
           map.set(p, 'exclusive');
+          if (name === 'write') writes?.acquiredOne();
           return true;
         },
         tryShared(name) {
@@ -228,7 +276,7 @@ interface Deployment {
   readonly dir: string;
   readonly path: string;
   /** With `seam: false`, the operator log is the default (`console.warn` for a reset), not {@link Copy.log}. */
-  start(wall: number, options?: { readonly seam?: boolean; readonly raw?: RawFs }): Promise<Copy>;
+  start(wall: number, options?: { readonly seam?: boolean; readonly raw?: RawFs; readonly writes?: WriteGate; readonly durableWaitTimeoutMs?: number }): Promise<Copy>;
 }
 
 /** Served build-mode copies of one deployment, in process, on one journal, each with its own system clock. */
@@ -261,7 +309,7 @@ function deployment(): Deployment {
         roleMapping: (p) => (p.subject.startsWith('approver') ? 'approver' : undefined),
         keys,
         manifest: { file, hash: loadManifest(file).hash },
-        journal: { dir, fsyncProbe: 'off' },
+        journal: { dir, fsyncProbe: 'off', ...(options.durableWaitTimeoutMs === undefined ? {} : { durableWaitTimeoutMs: options.durableWaitTimeoutMs }) },
       };
       const built = createBuildBackend(TOOLS());
       const copy = { wall } as Copy;
@@ -274,7 +322,7 @@ function deployment(): Deployment {
           holdSweepMs: 0,
           journalIo: {
             allowTmpfsForTests: true,
-            locks: table.provider(),
+            locks: table.provider(options.writes),
             exit: () => undefined,
             wall: () => copy.wall,
             ...(options.raw === undefined ? {} : { raw: options.raw }),
@@ -1228,5 +1276,84 @@ describe('a clock record the gate logged is in the journal after a clean shutdow
       "MCPack: at shutdown, 2 clock alarm records couldn't be written to the journal (the journal didn't confirm them within 2000 ms).",
     );
     expect(clockRecordsLostLine(1, 'refused', 100)).toBe("MCPack: at shutdown, 1 clock alarm record couldn't be written to the journal (the journal refused it).");
+  });
+});
+
+// ── CL-4 follow-up: can a copy that doesn't perform the reset decide a plan-gated call before the moves? ──
+
+describe("CL-4 follow-up (CTO hypothesis): a copy can't pay with a plan that had expired at the old mark while another copy's expiry moves aren't in the journal", () => {
+  /** A plan of 6 h declared at T0, then records a day ahead, then the reset request (system clock T0 + 1 h). */
+  async function aheadWithPlanAndRequest(d: Deployment): Promise<string> {
+    const z = await d.start(T0);
+    const declared = await z.declare(2, 6 * 3_600);
+    expect(declared.status).toBe('approved');
+    z.wall = T0 + DAY;
+    expect(await z.call('ping')).toBe('pong');
+    await z.stop();
+    expect((await cli(['journal', 'clock-reset', d.dir, '--yes'], T0 + HOUR)).code).toBe(MCPACK_EXIT.ok);
+    return declared.plan_handle!;
+  }
+
+  it('H1: A takes the reset and is held before its moves reach the journal; B, starting in that window, finds the request pending, performs the reset itself, and refuses the plan as expired', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const d = deployment();
+    const handle = await aheadWithPlanAndRequest(d);
+    // A: its startup batch is written, then every write waits at the lock (its moves, its reset).
+    const held = new WriteGate(1);
+    const starting = d.start(T0 + HOUR, { writes: held, durableWaitTimeoutMs: 60_000 });
+    await held.blocked;
+    // A has taken the reset: its own view shows the plan moved, from its queued (not yet written) batch.
+    // B starts in the window and serves.
+    const b = await d.start(T0 + HOUR + SECOND);
+    expect(b.log).toHaveLength(1);
+    expect(b.log[0]).toMatch(/^MCPack: clock reset: /);
+    expect(b.assembled.gate.clockMetrics().active).toBe(false);
+    expect(plain(await b.call('pay', { plan_handle: handle }))).toBe(PLAN_HINT_TEXTS.expired);
+    // A, released: its moves and reset are refused (the request was processed), and it runs on the system clock.
+    held.resume();
+    const a = await starting;
+    expect(a.log).toEqual([]);
+    await a.assembled.journal!.store()!.catchUp();
+    expect(a.assembled.gate.clockMetrics().active).toBe(false);
+    expect(plain(await a.call('pay', { plan_handle: handle }))).toBe(PLAN_HINT_TEXTS.expired);
+    await a.stop();
+    await b.stop();
+    expect((await clockRecords(d.path)).filter((r) => r.clock.event === 'reset')).toHaveLength(1);
+    expect((await cli(['journal', 'verify', d.dir], T0 + 2 * HOUR)).code).toBe(MCPACK_EXIT.ok);
+  });
+
+  it("H2: B is already serving when A takes the reset; while A's moves are held, B refuses the plan-gated call (clock alarm), and once they land B refuses it as expired", async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const d = deployment();
+    // The plan and the day-ahead records, without a request yet.
+    const z = await d.start(T0);
+    const declared = await z.declare(2, 6 * 3_600);
+    z.wall = T0 + DAY;
+    expect(await z.call('ping')).toBe('pong');
+    await z.stop();
+    // B serves on the true clock: the journal is a day ahead, so B is in the clock alarm.
+    const b = await d.start(T0 + HOUR);
+    expect(b.assembled.gate.clockMetrics().active).toBe(true);
+    // A starts and serves; the request appears (written in process: offline tools need every copy stopped), and A
+    // processes it with every write held from then on: its moves and its reset wait at the lock.
+    const held = new WriteGate(null);
+    const a = await d.start(T0 + HOUR, { writes: held, durableWaitTimeoutMs: 60_000 });
+    const request: ClockResetRequest = { v: 1, requestedAt: T0 + HOUR, highWater: T0 + DAY, processed: null };
+    expect(await a.assembled.journal!.store()!.commit({ put: { [CLOCK_RESET_KEY]: request } })).toEqual({ ok: true });
+    held.pause();
+    const resetting = applyClockReset(a.assembled, a.assembled.journal!, { store: a.assembled.journal!.store()! });
+    await held.blocked;
+    // The window: B has read the request (a fresh read), A's moves aren't in the journal. B decides nothing plan-gated.
+    await b.assembled.journal!.store()!.catchUp();
+    expect(plain(await b.call('pay', { plan_handle: declared.plan_handle }))).toBe(CLOCK_UNAVAILABLE_TEXT);
+    // A's moves and reset land; B reads them and refuses the plan as expired.
+    held.resume();
+    await resetting;
+    await b.assembled.journal!.store()!.catchUp();
+    expect(b.assembled.gate.clockMetrics().active).toBe(false);
+    expect(plain(await b.call('pay', { plan_handle: declared.plan_handle }))).toBe(PLAN_HINT_TEXTS.expired);
+    expect(plain(await a.call('pay', { plan_handle: declared.plan_handle }))).toBe(PLAN_HINT_TEXTS.expired);
+    await a.stop();
+    await b.stop();
   });
 });
