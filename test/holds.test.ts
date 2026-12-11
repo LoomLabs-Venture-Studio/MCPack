@@ -32,11 +32,13 @@ import {
   truncateResult,
   TRUNCATED_RESULT_TEXT,
 } from '../src/holds/hold-store.js';
-import type { CallHoldRecord, HoldStore, HoldStoreOptions, StoredRequest } from '../src/holds/hold-store.js';
+import type { CallHoldRecord, ExecutionRecord, HoldStore, HoldStoreOptions, StoredRequest } from '../src/holds/hold-store.js';
+import { dutyKey } from '../src/journal/duties.js';
 import { EMPTY_DEPLOYMENT, EMPTY_USER, pruneDeployment } from '../src/plans/admission.js';
 import { personDigest, principalDigest } from '../src/plans/plan-store.js';
 import { GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
 import { OPERATION_RETENTION_MS } from '../src/pipeline/reserve.js';
+import type { OperationRecord } from '../src/pipeline/reserve.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { snapshotRoleConfig } from '../src/roles.js';
@@ -971,5 +973,215 @@ describe('review round 1 (R1-C)', () => {
     const after = (await f.holdStore.read(id))!;
     expect(after.record.resultSeals).toBe(hold.record.resultSeals);
     expect(await f.holdStore.readResult(id, after)).toEqual(result);
+  });
+});
+
+// ─── 19-FIX-duties: the expiry sweep marks an execution uncertain once (I-2, M-1) ─────
+
+describe('the sweep and an execution past its deadline (19-FIX-duties I-2)', () => {
+  interface Running {
+    readonly holdId: string;
+    readonly key: string;
+    readonly executionId: string;
+    readonly opKey: string;
+  }
+
+  /** A held push made `executing`: one execution running until a second from now, with its operation record, as the run on approval leaves them. */
+  const running = async (f: HoldFixture, branch = 'run'): Promise<Running> => {
+    const plan = await f.plan(ALICE, ['push']);
+    const holdId = heldOf((await f.call(ALICE, 'push', { ...PUSH, branch, plan_handle: plan })).result).hold_id!;
+    const hold = (await f.holdStore.read(holdId))!;
+    const now = f.now();
+    const opKey = `op/${branch}`;
+    const execution: ExecutionRecord = { id: `exe_${branch}`, attempt: 1, startedAt: now, reservedAt: now, deadline: now + 1000, outcome: 'running', opKey };
+    const op: OperationRecord = {
+      v: 1,
+      status: 'running',
+      tool: 'push',
+      argHash: hold.record.contentHash,
+      decisionId: 'dec_run',
+      planId: hold.record.planId,
+      policyHash: hold.record.policyHash,
+      attempt: 1,
+      notAfter: null,
+      reservedAt: now,
+      keepUntil: null,
+      charges: { plan: null, windows: [] },
+      result: null,
+    };
+    const ok = await f.memory.commit({
+      expect: { [hold.key]: hold.version, [opKey]: 0 },
+      put: { [hold.key]: { ...hold.record, status: 'executing', executions: [execution] }, [opKey]: op },
+    });
+    expect(ok.ok).toBe(true);
+    return { holdId, key: hold.key, executionId: execution.id, opKey };
+  };
+
+  /** The run's own settlement at its handler timeout (`src/approvals/run.ts`, a tool with side effects): the operation and the execution in one batch. */
+  const timeoutSettles = (f: HoldFixture, run: Running): Promise<boolean> =>
+    f.quotas.settleOperation({
+      opKey: run.opKey,
+      now: f.now(),
+      change: (op) => ({ ...op, status: 'uncertain' }),
+      usage: () => 'keep',
+      extra: () =>
+        f.holdStore.executionParts({
+          holdId: run.holdId,
+          executionId: run.executionId,
+          outcome: 'uncertain',
+          errorClass: 'handler_timeout',
+          decisionId: 'dec_run',
+          late: false,
+          now: f.now(),
+        }),
+    });
+
+  const uncertainEvents = async (f: HoldFixture): Promise<HoldEvent[]> =>
+    (await f.records('outbox/')).map(([, v]) => v as HoldEvent).filter((e) => e.type === 'hold.uncertain');
+
+  it('two sweepers: the second read the execution running before the first marked it; it marks nothing more: one record, one event', async () => {
+    const f = holdFixture();
+    const run = await running(f);
+    f.advance(1000);
+    // The second sweeper has scanned `hold/` (the execution still running) and waits there.
+    let scanned!: () => void;
+    const atScan = new Promise<void>((resolve) => (scanned = resolve));
+    let resume!: () => void;
+    const resumed = new Promise<void>((resolve) => (resume = resolve));
+    const paused: StateStore = {
+      durability: f.memory.durability,
+      sharing: f.memory.sharing,
+      open: () => f.memory.open(),
+      get: (k, o) => f.memory.get(k, o),
+      commit: (b, o) => f.memory.commit(b, o),
+      close: () => f.memory.close(),
+      async *scan(prefix, o) {
+        yield* f.memory.scan(prefix, o);
+        if (prefix !== 'hold/') return;
+        scanned();
+        await resumed;
+      },
+    };
+    const second = createHoldStore({ store: paused, contentKey: () => f.holdStore.contentKey(), requestKey: () => f.holdStore.requestKey(), now: () => f.now() });
+    const late = second.sweep();
+    await atScan;
+    expect(await f.holdStore.sweep()).toMatchObject({ uncertain: 1, errors: 0 });
+    resume();
+    expect(await late).toMatchObject({ uncertain: 0, errors: 0 });
+    const record = (await f.holdStore.read(run.holdId))!.record;
+    expect([record.status, record.executions[0]!.outcome, record.executions[0]!.errorClass]).toEqual(['uncertain', 'uncertain', 'copy_died']);
+    expect(await evidenceOf(f, 'uncertain')).toHaveLength(1);
+    expect(await uncertainEvents(f)).toHaveLength(1);
+  });
+
+  it('M-1: the run\'s own timeout settles after the sweep marked its execution copy_died: nothing changes, the state a dead copy leaves', async () => {
+    const f = holdFixture();
+    const run = await running(f);
+    f.advance(1000);
+    expect((await f.holdStore.sweep()).uncertain).toBe(1);
+    const hold = await f.memory.get(run.key);
+    const op = await f.memory.get<OperationRecord>(run.opKey);
+    // The timeout's settlement is refused whole: neither the hold nor its operation record changes.
+    expect(await timeoutSettles(f, run)).toBe(false);
+    expect(await f.memory.get(run.key)).toEqual(hold);
+    expect(await f.memory.get(run.opKey)).toEqual(op);
+    // What a copy that died leaves: the hold a dead letter marked copy_died, its operation still running (charged).
+    expect(hold!.value).toMatchObject({ status: 'uncertain', executions: [{ outcome: 'uncertain', errorClass: 'copy_died' }] });
+    expect(op!.value.status).toBe('running');
+    expect(await evidenceOf(f, 'uncertain')).toHaveLength(1);
+    expect(await uncertainEvents(f)).toHaveLength(1);
+  });
+
+  it('M-1: the sweep commits between the timeout\'s read and its commit: the timeout\'s retry finds the execution uncertain and stops', async () => {
+    const f = holdFixture();
+    const run = await running(f);
+    f.advance(1000);
+    // The timeout's batch, built while the execution ran, waits at the store; the sweep commits first.
+    const pause = f.store.pauseNextCommit();
+    const settling = timeoutSettles(f, run);
+    await pause.reached;
+    expect((await f.holdStore.sweep()).uncertain).toBe(1);
+    pause.go();
+    expect(await settling).toBe(false);
+    expect((await f.memory.get<OperationRecord>(run.opKey))!.value.status).toBe('running');
+    expect((await f.holdStore.read(run.holdId))!.record.executions[0]!.errorClass).toBe('copy_died');
+    expect(await evidenceOf(f, 'uncertain')).toHaveLength(1);
+    expect(await uncertainEvents(f)).toHaveLength(1);
+  });
+
+  it('the timeout first: the execution is uncertain (handler_timeout) and the sweep leaves it', async () => {
+    const f = holdFixture();
+    const run = await running(f);
+    expect(await timeoutSettles(f, run)).toBe(true);
+    f.advance(1000);
+    expect((await f.holdStore.sweep()).uncertain).toBe(0);
+    expect((await f.holdStore.read(run.holdId))!.record.executions[0]!.errorClass).toBe('handler_timeout');
+    expect((await f.memory.get<OperationRecord>(run.opKey))!.value.status).toBe('uncertain');
+    expect(await evidenceOf(f, 'uncertain')).toHaveLength(1);
+    expect(await uncertainEvents(f)).toHaveLength(1);
+  });
+});
+
+describe('a fenced sweep (19-FIX-duties I-2)', () => {
+  /** Three pending holds past their expiry, a spent usage window, and the sweep duty's epoch record: its fence. */
+  const due = async (): Promise<{ readonly f: HoldFixture; readonly fence: Readonly<Record<string, number>>; readonly holds: string[] }> => {
+    const f = holdFixture({ holdTtlMs: 60_000 });
+    const plan = await f.plan(ALICE, ['push']);
+    const holds: string[] = [];
+    for (const branch of ['a', 'b', 'c']) holds.push(heldOf((await f.call(ALICE, 'push', { ...PUSH, branch, plan_handle: plan })).result).hold_id!);
+    expect((await f.memory.commit({ expect: { 'usage/spent': 0 }, put: { 'usage/spent': { v: 1, buckets: [], windowSeconds: 60 } } })).ok).toBe(true);
+    expect((await f.memory.commit({ put: { [dutyKey('sweep')]: { v: 0, epoch: 1, writer: 1, at: 0 } } })).ok).toBe(true);
+    const fence = { [dutyKey('sweep')]: (await f.memory.get(dutyKey('sweep')))!.version };
+    f.advance(60_001);
+    return { f, fence, holds };
+  };
+  const statuses = async (f: HoldFixture, holds: string[]): Promise<string[]> =>
+    Promise.all(holds.map(async (id) => (await f.holdStore.read(id))!.record.status));
+  const NOTHING = { expired: 0, uncertain: 0, deadLetters: 0, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 0 };
+
+  it('every commit carries the fence; while it holds, the sweep does everything', async () => {
+    const { f, fence, holds } = await due();
+    const commit = vi.spyOn(f.store, 'commit');
+    expect(await f.holdStore.sweep({ fence: () => fence })).toEqual({ ...NOTHING, expired: 3, windows: 1 });
+    expect(commit).toHaveBeenCalledTimes(4);
+    for (const [batch] of commit.mock.calls) expect(batch.expect).toMatchObject(fence);
+    expect(await statuses(f, holds)).toEqual(['expired', 'expired', 'expired']);
+  });
+
+  it('the fence reads null mid-sweep (the duty was lost): the sweep stops before its next commit, and counts no error', async () => {
+    const { f, fence, holds } = await due();
+    const commit = vi.spyOn(f.store, 'commit');
+    let reads = 0;
+    expect(await f.holdStore.sweep({ fence: () => (reads++ === 0 ? fence : null) })).toEqual({ ...NOTHING, expired: 1 });
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect((await statuses(f, holds)).sort()).toEqual(['expired', 'pending', 'pending']);
+    expect(await f.memory.get('usage/spent')).toBeDefined();
+    // Null from the start: nothing is committed.
+    expect(await f.holdStore.sweep({ fence: () => null })).toEqual(NOTHING);
+    expect(commit).toHaveBeenCalledTimes(1);
+  });
+
+  it('a commit refused on the fence (another copy wrote a newer epoch): the sweep stops there, and counts no error', async () => {
+    const { f, fence, holds } = await due();
+    const found = (await f.memory.get(dutyKey('sweep')))!;
+    expect((await f.memory.commit({ expect: { [dutyKey('sweep')]: found.version }, put: { [dutyKey('sweep')]: { v: 0, epoch: 2, writer: 2, at: 1 } } })).ok).toBe(true);
+    const commit = vi.spyOn(f.store, 'commit');
+    expect(await f.holdStore.sweep({ fence: () => fence })).toEqual(NOTHING);
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(await statuses(f, holds)).toEqual(['pending', 'pending', 'pending']);
+  });
+
+  it('a conflict on a record, not the fence, skips that record only', async () => {
+    const { f, fence, holds } = await due();
+    // The first hold's batch waits at the store while its dedupe entry changes: that batch conflicts.
+    const pause = f.store.pauseNextCommit();
+    const sweeping = f.holdStore.sweep({ fence: () => fence });
+    await pause.reached;
+    const first = (await callHolds(f)).find(([, r]) => r.status === 'pending')![1];
+    const entry = (await f.memory.get(first.dedupeKey))!;
+    expect((await f.memory.commit({ expect: { [first.dedupeKey]: entry.version }, put: { [first.dedupeKey]: entry.value } })).ok).toBe(true);
+    pause.go();
+    expect(await sweeping).toEqual({ ...NOTHING, expired: 2, windows: 1 });
+    expect((await statuses(f, holds)).sort()).toEqual(['expired', 'expired', 'pending']);
   });
 });
