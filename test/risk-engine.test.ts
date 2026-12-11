@@ -387,6 +387,18 @@ describe('P1-6: the built-in rule engine runs directly', () => {
     });
   });
 
+  it('20-09a (F4): under an already-aborted signal it throws, so runEngine fails it closed; without a signal, as the pipeline calls it, nothing changes', async () => {
+    const ctx = call('free', {});
+    const aborted = new AbortController();
+    aborted.abort(new Error('stopped'));
+    expect(() => engine.evaluateCall(ctx, aborted.signal)).toThrow('stopped');
+    expect(engine.evaluateCall(ctx, new AbortController().signal)).toEqual(engine.evaluateCall(ctx));
+    // The pipeline's direct call passes no signal (P1-6): its answer is unchanged.
+    expect(runRuleEngine(engine, ctx)).toMatchObject({ outcome: 'allow' });
+    // A copy of its members keeps the same evaluateCall, so it stops too.
+    expect(() => ({ ...engine }).evaluateCall(ctx, aborted.signal)).toThrow('stopped');
+  });
+
   it('in the pipeline, a configured engine keeps its timer and its output check after the rule engine', async () => {
     const pipelineFor = (configured: RiskEngine) =>
       createPipeline({

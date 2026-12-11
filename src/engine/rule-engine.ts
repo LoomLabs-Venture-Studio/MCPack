@@ -60,6 +60,10 @@ export interface RuleEngine extends RiskEngine {
  * plus the threshold keep the first 16; a deny's hits are all critical and
  * at most 16), each hit frozen.
  *
+ * Called with an already-aborted signal, it throws the signal's reason, as
+ * the conformance suite's F4 asks (20-09a). The pipeline calls it without a
+ * signal (P1-6), so its decisions there don't change.
+ *
  * @since v2.0 (Phase 18)
  */
 export function createRuleEngine(rulebook: NormalisedRulebook): RuleEngine {
@@ -76,7 +80,9 @@ export function createRuleEngine(rulebook: NormalisedRulebook): RuleEngine {
 
   const made: RuleEngine = Object.freeze({
     ...RULE_ENGINE,
-    evaluateCall(ctx: CallContext): Decision {
+    evaluateCall(ctx: CallContext, signal?: AbortSignal): Decision {
+      // An already-aborted signal stops it (ADR-004 v1 F4). The pipeline calls it without one (P1-6).
+      signal?.throwIfAborted();
       const rule = Object.hasOwn(rulebook.tools, ctx.tool.name) ? rulebook.tools[ctx.tool.name] : undefined;
       if (rule === undefined) return decide(ctx, 'deny', [{ id: 'rules.no_entry', severity: 'critical' }]);
       const measure = readMeasure(rule, ctx.args);

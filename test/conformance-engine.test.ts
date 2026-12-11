@@ -374,15 +374,15 @@ describe('checkRiskEngine: the reference engines (ROADMAP SC1)', () => {
     expect(report).toMatchObject({ subject: 'mcpack-rules@1', ok: true, notChecked: [] });
     expect(statuses(report)).toEqual({
       D1: 'pass', D2: 'pass', D3: 'pass', D5: 'pass', D4: 'pass', F1: 'pass', F2: 'pass', F3: 'pass',
-      // Advisory: the rule engine is synchronous and doesn't read the signal, so it answers allow under an aborted one.
-      F4: 'fail',
+      // Advisory: it throws under an already-aborted signal (20-09a); the pipeline never passes it one (P1-6).
+      F4: 'pass',
       F5: 'pass',
       PD1: 'skip', PD2: 'skip', PD3: 'skip', PF1: 'skip', PF2: 'skip', PF3: 'skip',
     });
     expect(result(report, 'PD1').message).toBe('not run: the engine has no evaluatePlan');
     // Only the built-in engine may fire core's rule IDs: a copy with its name and version fails F1.
     const copy = await checkRiskEngine({ ...RULE_ENGINE_REF }, { contexts: re5Corpus().slice(0, 40), roles: Object.keys(ROLES) });
-    expect(failing(copy)).toEqual(['F1', 'F4']);
+    expect(failing(copy)).toEqual(['F1']);
     expect(result(copy, 'F1').message).toContain(ENGINE_OUTPUT_PROBLEMS.reservedRuleId);
   });
 });
