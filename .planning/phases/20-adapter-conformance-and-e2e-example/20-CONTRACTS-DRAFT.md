@@ -1,6 +1,6 @@
 # Phase 20: Contracts draft (D-20-03, plan 20-01)
 
-**Status:** DRAFT for the board's sign-off in plan 20-01. Written 2026-12-11, after the board's answers to Q1–Q10 (`20-CONTEXT.md`, "Board answers"; D-20-23). An independent review (D-20-21) comes before sign-off.
+**Status:** DRAFT for the board's sign-off in plan 20-01. Written 2026-12-11, after the board's answers to Q1–Q10 (`20-CONTEXT.md`, "Board answers"; D-20-23). Revised the same day after two independent reviews (D-20-21) and the CTO's decisions on them; §13 answers every finding.
 **What this is:** every contract change Phase 20 makes before ADR-004 v1 is written:
 - the v1 shapes of the three adapter interfaces;
 - the conformance suite's API and checks;
@@ -61,7 +61,7 @@ These are marked **[PROVISIONAL]** in v1. Phase 21 may change them, and nothing 
 4. **The cross-tool-rules adapter's** name and shape.
 5. **The `toolError` flag** on `completed` records (§4.2): its shape is fixed here, and Phase 21 builds it.
 
-The conformance suite is versioned (§3.1). Phase 21 raises `suiteVersion` when it adds checks for these.
+The conformance suite is versioned (§3.1). Phase 21 raises its version when it adds checks for these.
 
 ---
 
@@ -73,32 +73,55 @@ The exact types as they ship. Types live in or move to `src/contracts.ts` (20-14
 
 The types are unchanged from the code (`src/engine/risk-engine.ts:21-145`): `Outcome`, `Severity`, `RuleHit`, `Limits`, `Decision`, `PlanView`, `CallContext`, `PlanRequest`, `PlanContext` and `RiskEngine`. One change: `CallContext.principal` carries `quotaKey` (§8.1). v0 differs from the code in `Limits.measure`, `CallContext.target[]` and `usedInWindow`; v1 is the code.
 
+Two constants are added to `src/contracts.ts` **[PUBLIC, STABLE]** (rule 8): `RESERVED_RULE_PREFIXES` and `RESERVED_RULE_IDS`.
+
 **The behaviour an engine must meet:**
 
 1. **Deterministic.**
    - The same context gives the same `outcome`, `scores`, `rulesFired` and `hold`.
-   - Changing only `decisionId` or `now` changes nothing an engine relies on, unless the engine documents a time rule.
-   - A run on approval re-evaluates the stored request with a new `decisionId` and a later `now`. The approval stands only if the same rule IDs and approver role fire (`src/approvals/run.ts:356-367`).
+   - Changing only `decisionId` changes none of them. Changing only `now` changes none of them, unless the engine documents a time rule.
    - An engine must not read the wall clock (`Date.now`, `new Date()`) or keep state between calls that changes a decision. It may read `ctx.now`.
-2. **Read-only input.** An engine must not mutate the context. Core may pass frozen objects.
-3. **Time limit: 5,000 ms** (`DEFAULT_ENGINE_TIMEOUT_MS`, `risk-engine.ts:161`; not configurable in 2.0).
+   - Why it matters: a run on approval evaluates the stored request again, with a new `decisionId` and a later `now` (`src/approvals/run.ts:353-367`):
+     - `allow` lets the run go ahead;
+     - `deny` ends the hold (`rules_changed`, rule `rules.deny`);
+     - `hold` must fire exactly the recorded rule IDs and approver role (FU-13), or the hold ends (`rules.other_hold`);
+     - an engine failure (`engine.timeout`, `engine.error`) refuses that decision (`approval.engine_unavailable`) and leaves the hold pending.
+2. **Read-only input.** An engine must not change the context. Core may pass deep-frozen objects; the suite does (§3.4 D1).
+3. **Time limit: 5,000 ms** (`DEFAULT_ENGINE_TIMEOUT_MS`, `risk-engine.ts:162`; not configurable in 2.0).
    - At the limit, core aborts `signal`, ignores any later answer, and records the decision as `deny` with rule `engine.timeout` (severity `critical`).
    - An engine should stop work when `signal` aborts.
-4. **Throws and malformed output fail closed** (`runEngine`, `risk-engine.ts:278-310`).
-   - A throw, a rejected promise, or output that isn't a well-formed `Decision` is a `deny` with rule `engine.error`.
-   - Well-formed means:
-     - `outcome` is one of the three;
-     - `rulesFired` is an array of `{ id, severity?, detail? }` with `id` 1–64 UTF-8 bytes;
-     - `scores` is an object of finite numbers keyed by 1–64-byte strings.
-   - Each field is read once (getters can't change an answer after the check).
-5. **`critical` never allows.** An `allow` with any `critical` hit is recorded as `deny`.
+4. **Throws and malformed output fail closed** (`runEngine`, `risk-engine.ts:278-310`). A throw, a rejected promise, or output that isn't well-formed is a `deny` with rule `engine.error`. Well-formed means:
+   - `outcome` is `allow`, `deny` or `hold`.
+   - `rulesFired` is an array of `{ id, severity?, detail? }`:
+     - `id`: 1–64 UTF-8 bytes, no lone surrogate, not reserved (rule 8);
+     - `severity`: `low`, `medium`, `high` or `critical`;
+     - `detail`: a string of at most 1,024 UTF-8 bytes, no lone surrogate.
+   - `scores` is an object of finite numbers, keyed by strings of 1–64 UTF-8 bytes with no lone surrogate.
+   - With `outcome: 'hold'`, `hold` is absent or an object:
+     - `hold.approverRole`, when given, is a role in `config.roles` (so at most 64 bytes), the same rule as a rulebook's `hold.approverRole` (`src/rulebook/validate.ts:268-281`);
+     - `hold.reason`, when given, is a string of at most 256 UTF-8 bytes, no lone surrogate.
+   - Each field is read once, so getters can't change an answer after the check.
+   - New in 20-05: the lone-surrogate checks, the `detail` and `hold.reason` caps, and the `hold` checks. Today a malformed `hold` is coerced: a missing reason becomes `'engine'` and a non-string role is dropped (`risk-engine.ts:215-223`).
+5. **`critical` never allows.** An `allow` with any `critical` hit is recorded as `deny` (`risk-engine.ts:214`).
 6. **Caps.**
-   - Core keeps at most 16 rules (critical hits first) and the first 16 scores in key order (`risk-engine.ts:204-211`). The rest are dropped.
-   - The comment on `PERSISTED_LIMITS` (`src/contracts.ts:98`) says over-cap output is an engine error. The code truncates. See open item 1.
-7. **Core owns the record.** Core writes its own `decisionId`, `policyHash` and `engine { name, version }` into the decision (`sanitise`, `risk-engine.ts:189-232`), whatever the engine returns.
-8. **`detail`** goes to evidence only, never to the wire.
-9. **`evaluatePlan` is optional.** Without it, a plan passes the engine (`risk-engine.ts:284-286`). With it, the same rules apply.
-10. **The engine runs only for a call that passed** the role check, the static hard rules and the plan checks (ADR-003 §1).
+   - Core keeps the first 16 rules in the engine's order. When a `critical` hit would fall past the 16th, core keeps every critical hit first, then the others in order, up to 16.
+   - Core keeps the first 16 scores in sorted key order. The rest are dropped (`risk-engine.ts:200-211`).
+   - When an engine's output is cut, core logs one operator line per engine `name@version` per process **[DOCUMENTED]**. The name and version are display-escaped:
+
+     ```
+     MCPack: risk engine "<name>@<version>" returned more than 16 rules or 16 scores; the extra ones were dropped (critical rules are kept). This is logged once per engine version.
+     ```
+
+   - 20-14 fixes the comment on `PERSISTED_LIMITS` (`src/contracts.ts:98`), which says over-cap output is an engine error.
+7. **Core owns the record.** Core writes its own `decisionId`, `policyHash` and `engine { name, version }` into the decision, whatever the engine returns (`sanitise`, `risk-engine.ts:189-233`).
+8. **Reserved rule IDs.** Core's own rule IDs sit under fixed prefixes, so evidence can tell them from an engine's. A configured engine's rule ID is malformed (`engine.error`) when:
+   - the part before its first `.` is in `RESERVED_RULE_PREFIXES`: `approval`, `args`, `call`, `caller`, `clock`, `dead_letter`, `engine`, `evidence`, `gate`, `hold`, `journal`, `mcpack`, `measure`, `plan`, `quota`, `raw_scan`, `role`, `rules`, `run`, `schema`, `settlement`, `target`, `tool`;
+   - or it equals one of core's rule IDs without a prefix, in `RESERVED_RULE_IDS` (today only `record_too_large`).
+
+   In 2.x, core adds rule IDs only under these prefixes, so the lists never grow. 20-15's catalogue audit (§8.6) checks them against the code before 2.0.0, and may only remove entries. The built-in rule engine is core's own and isn't checked. Rulebook condition IDs: open item 3.
+9. **`detail` and `hold.reason` are dropped in 2.0.** Neither reaches evidence nor the wire: caller records carry rule IDs only (`src/pipeline/stages.ts:761`, `src/journal/format.ts:551-556`). Their caps keep a later release free to store them.
+10. **`evaluatePlan` is optional.** Without it, a plan passes the engine (`risk-engine.ts:284-286`). With it, the same rules apply.
+11. **The engine runs only for a call that passed** the role check, the static hard rules and the plan checks (ADR-003 §1).
 
 ### 2.2 `EvidenceSink` **[PUBLIC, STABLE]**
 
@@ -113,19 +136,21 @@ interface EvidenceSink {
 }
 ```
 
-**What the drain sends** (`src/evidence/drain.ts:20-48`, `:398-460`):
+**What the drain sends** (`src/evidence/drain.ts:20-48`, `:396-460`):
 - **Batch shape.** Batches of at most 1 MiB of records, in `evidenceSeq` order, contiguous after the last acknowledged record, one `write` at a time. A batch may start below what the sink holds (a replay).
 - **Timing.**
   - Each `write` gets `evidence.sinkTimeoutMs` (default 10,000 ms; 100–600,000). Past it, core aborts `signal`.
-  - The drain writes at most once a second, unless 512 KiB or more is waiting.
+  - The drain writes at most once a second, unless 512 KiB or more is waiting (`drain.ts:400-412`). The final drain at shutdown doesn't pace (§5.1).
 - **Retries.** A `write` that throws, rejects, times out or acknowledges nothing new is a failure. Core sends the same records again with backoff (100 ms doubling to 5 s).
 
 **The behaviour a sink must meet:**
 1. **`ackedThroughSeq` is an `evidenceSeq`:** the highest one the sink holds durably after this batch. Durably means it survives the sink's own crash or restart. Acknowledging before then is non-conforming. The suite can't detect it (§3.6).
-2. **Never above what it holds** (I5). Core ignores an answer that moves back, and treats an answer above the batch's last record as that record (`drain.ts:432`).
+2. **Never above what it holds** (I5).
+   - Core counts an answer at or below what it already holds as a failure, and sends the records again after backoff (`drain.ts:432-436`).
+   - Core counts an answer above the batch's last record as that record.
 3. **Idempotent by `evidenceSeq`** (I1–I4). A record at or below what the sink holds is skipped, so a replay leaves each record once, also across a new instance over the same storage.
 4. **Stores records exactly as given**, in `evidenceSeq` order.
-   - A sink must not reject or rewrite a record because of a field it doesn't know. Phase 21 adds optional fields (§4.2).
+   - A sink must not reject, drop or rewrite a field it doesn't know. Phase 21 adds optional fields (§4.2) (O3).
    - `verifyEvidenceChain` must pass over what the sink returns (O1).
    - `ts` may go down between records (a clock reset, O2). Order follows `evidenceSeq`, never `ts`.
 5. **Fails closed.**
@@ -151,7 +176,9 @@ interface CheckpointStore {
 
 **The behaviour a store must meet:**
 
-1. **One chain per deployment.** A store instance is configured for one deployment. `latest` and `append` concern that deployment's chain only.
+1. **One chain per deployment.** A store serves one deployment's chain; `latest` and `append` concern that chain only.
+   - A `'remote'` store is configured with its deployment.
+   - A `'local'` store may learn its deployment from its first accepted append. The reference file store does: `fileEvidenceSink` takes no deployment. From then on it refuses every other deployment's checkpoint.
 2. **Compare-and-append** (`appendVerdict`, `src/evidence/checkpoint.ts:217-221`), which applies only to a well-formed checkpoint for this deployment (rule 5):
 
    | Case | Answer |
@@ -161,32 +188,44 @@ interface CheckpointStore {
    | `cp.prev` is the latest's digest, `cp.seq` is greater and `cp.evidenceSeq` is no smaller | Append, `{ ok: true }` |
    | Anything else | `{ ok: false, reason: 'conflict' }`, with the history unchanged. This includes a fork (`cp` extends an older checkpoint) |
 
-   `ts` is not part of the rule: a lower `ts` that extends the latest is accepted (C4). Resolving `ok: true` is the acknowledgement: the checkpoint is then durable.
+   - The latest's digest uses the latest's own `setting.alg` (`checkpointDigest`, `checkpoint.ts:202`), not a fixed method.
+   - `ts` is not part of the rule: a lower `ts` that extends the latest is accepted (C4).
+   - Resolving `ok: true` is the acknowledgement: the checkpoint is then durable.
 3. **`latest`** returns the last acknowledged checkpoint, canonically equal to what was appended (R1), also from a fresh instance (R2). It returns null only when the deployment's chain is empty.
    - A store that can't read its data must reject, never answer null (X1). Null means "empty", and startup would then refuse unless the operator confirms a fresh store (`enableCheckpointsAtSeq`).
 4. **Failures reject.**
    - A failed append rejects and never answers `ok` (X2).
    - An already-aborted `signal` makes either call reject, with the history unchanged (X3).
-   - A torn append is never returned by `latest` (X4).
+   - A local store never returns a torn append from `latest` (X4).
    - Wrong credentials make calls reject, not answer null (R4).
 5. **Refusals of bad input** (Q2; D-20-23 (2)).
-   - `append` rejects, and never answers `ok` or `conflict`, when `cp` fails `checkpointProblem` (`checkpoint.ts:234-252`: exactly the fields, `v: 0`, digests, `evidenceSeq ≤ seq`, a `sha384` policy hash).
-   - It rejects the same way when `cp.deployment` isn't this store's deployment (V1, V2).
-   - The rejection is an `Error` whose message names the problem, never the checkpoint's contents.
+   - `append` rejects, and never answers `ok` or `conflict`, when:
+     - `cp` fails `checkpointProblem` (`checkpoint.ts:234-252`: exactly the ten fields, `v: 0`, digests, `evidenceSeq ≤ seq`, a `sha384` policy hash) (V1);
+     - or `cp.deployment` isn't the deployment the store serves (V2).
+   - The rejection is an `Error` with a fixed message. It never quotes the checkpoint's keys or values.
+   - `checkpointProblem`'s messages become fixed texts in 20-09. Today the first two quote the value and its keys (`checkpoint.ts:235-240`). The new texts:
+     - `it is not an object`;
+     - `its fields are not exactly the ten Checkpoint fields`;
+     - `v is not 0`;
+     - the other checks keep their existing fixed texts.
+   - **Order.**
+     - The shape check runs first, before any read, lock or file creation.
+     - The deployment check uses the latest checkpoint the store reads for the chain rule, before anything is written.
+     - A refused checkpoint never creates a file or changes the history.
    - `conflict` keeps one meaning: your view of the latest checkpoint is stale.
 6. **Appenders and isolation, by `location`** (Q2):
    - **`'local'`: one appender.**
      - Only one process appends at a time. In MCPack that is the copy holding the drain duty and its lock.
      - Concurrent appends on one instance must still give exactly one `ok` (C5).
-     - Two instances over one storage are not required to serialise (C6 is skipped).
-     - A local store holds one deployment. The first checkpoint fixes it, and a checkpoint for another deployment is rejected (rule 5; R3-local).
+     - Two instances over one storage are not required to serialise (C6 doesn't apply).
+     - A local store holds one deployment (rule 1; R3, V2).
      - A local store is never the off-machine tamper alarm (ADR-001 §4.8).
    - **`'remote'`: several appenders.**
      - Two instances appending concurrently to the same chain must give exactly one `ok` (C6).
-     - Stores opened for two deployments on one storage never see each other's checkpoints (R3-remote).
+     - Stores opened for two deployments on one storage never see each other's checkpoints (R3, V2).
      - Only a remote store counts as the off-machine tamper alarm (ADR-001 §4.8). The alarm detects a rolled-back journal at startup; enforce mode never waits on the store to decide a call.
 
-**The reference store** is `fileEvidenceSink({ dir }).checkpoints` (`file-sink.ts:265-358`), `location: 'local'`. 20-09 adds rule 5's checks to its `append`. Today it runs only `appendVerdict` (`file-sink.ts:319`).
+**The reference store** is `fileEvidenceSink({ dir }).checkpoints` (`file-sink.ts:265-358`), `location: 'local'`. Today its `append` runs only `appendVerdict` (`file-sink.ts:322`), with no shape or deployment check. 20-09 adds rule 5's checks.
 
 ### 2.4 `Checkpoint` **[PUBLIC, STABLE]**, closed
 
@@ -196,7 +235,7 @@ The type is unchanged (`src/evidence/sink.ts:41-56`): `v: 0`, `deployment`, `seq
 - `Checkpoint` is closed. It has exactly these fields, and 2.x adds none.
 - A checkpoint's digest (`prev` of the next one) covers its canonical JSON. A new field would make old and new gates disagree on every digest.
 - A change to the shape is `v: 1`. A gate that reads a `v` it doesn't know from `latest()` refuses startup, naming the version: it fails closed.
-- Startup already refuses anything that fails `checkpointProblem` (`readLatestCheckpoint`, `checkpoint.ts:456-473`).
+- Startup already refuses anything that fails `checkpointProblem` (`readLatestCheckpoint`, `checkpoint.ts:456-472`).
 - A store must return exactly what it acknowledged. It must not add fields or metadata.
 
 ---
@@ -216,22 +255,26 @@ The type is unchanged (`src/evidence/sink.ts:41-56`): `v: 0`, `deployment`, `seq
 - **Generated inputs.** Seeded generators, no `fast-check`.
 - **Timing.**
   - Every duration is timed with `performance.now()`.
-  - Checks run one after another, because D4 patches `Date.now`.
-  - The drain's timings are injectable, so a full run of the three reports takes seconds.
-- **Versions.** `SUITE_VERSION = 1`, `CONTRACTS = 'adr004-v1'` (D-20-07). Phase 21 raises the suite version when it adds response-hook and watch-mode checks.
+  - Checks run one after another, because D4 replaces `globalThis.Date`.
+  - The suite runs core's drain with fast timings of its own (no pacing, short backoff). They aren't options, so the drain's scheduling stays internal.
+- **One process.** Everything runs in the caller's process (§3.6).
+- **Versions.** `SUITE_VERSION` is `1` and `CONTRACTS` is `'adr004-v1'` in 2.0.0 (D-20-07). Both are typed `number` and `string`, so a later suite can raise them without breaking typed callers. Phase 21 raises the suite version when it adds response-hook and watch-mode checks.
 
 ### 3.2 Exports
 
 ```ts
-export const SUITE_VERSION: 1;
-export const CONTRACTS: 'adr004-v1';
+export const SUITE_VERSION: number;   // 1 in 2.0.0
+export const CONTRACTS: string;       // 'adr004-v1' in 2.0.0
 
+/** Later suites add properties: readers ignore values they don't know. */
 export type ConformanceProperty =
-  | 'determinism' | 'fail_closed' | 'record_ordering' | 'idempotent_ack'
-  | 'buffer_draining' | 'compare_and_append' | 'read_back' | 'isolation' | 'validation';
+  | 'determinism' | 'fail_closed' | 'record_ordering' | 'idempotent_ack' | 'buffer_draining'
+  | 'compare_and_append' | 'read_back' | 'isolation' | 'validation'
+  | (string & {});
 
 export interface CheckResult {
-  readonly id: string;                         // §3.4, e.g. 'D1', 'C5'
+  /** §3.4, e.g. 'D1', 'C5'. Later suites add IDs: readers ignore ones they don't know. */
+  readonly id: string;
   readonly property: ConformanceProperty;
   readonly level: 'required' | 'advisory';
   readonly status: 'pass' | 'fail' | 'skip';
@@ -243,59 +286,67 @@ export interface CheckResult {
 }
 
 export interface ConformanceReport {
-  readonly suiteVersion: 1;
-  readonly contracts: 'adr004-v1';
-  readonly kind: 'risk_engine' | 'evidence_sink' | 'checkpoint_store';
-  readonly subject: string;                    // the engine's "name@version", the sink's name, or "<location> checkpoint store"; options.label overrides
-  /** No required check failed. */
+  readonly suiteVersion: number;
+  readonly contracts: string;
+  readonly kind: 'risk_engine' | 'evidence_sink' | 'checkpoint_store' | (string & {});
+  /** The engine's "name@version", the sink's name, or "<location> checkpoint store"; options.label overrides. */
+  readonly subject: string;
+  /** True only when every required check that applies ran and passed. */
   readonly ok: boolean;
-  /** Required checks skipped because their hook wasn't given (§3.3): ok, but not fully checked. */
-  readonly notChecked: readonly string[];
+  /** Required checks that apply but didn't run, each with why (a hook wasn't given). Non-empty means ok is false. */
+  readonly notChecked: readonly { readonly id: string; readonly reason: string }[];
   readonly results: readonly CheckResult[];
 }
 
 export function checkRiskEngine(engine: RiskEngine, options?: RiskEngineCheckOptions): Promise<ConformanceReport>;
-export function checkEvidenceSink(open: SinkOpener, options?: EvidenceSinkCheckOptions): Promise<ConformanceReport>;
+export function checkEvidenceSink(open: SinkOpener, options: EvidenceSinkCheckOptions): Promise<ConformanceReport>;
 export function checkCheckpointStore(open: StoreOpener, options?: CheckpointStoreCheckOptions): Promise<ConformanceReport>;
 
-/** A valid, frozen CallContext with defaults for every field not given (a static principal, role 'agent', a tool 'sample_tool'). */
+/** A valid, deep-frozen CallContext, with defaults for every field not given (a static principal, role 'agent', a tool 'sample_tool'). */
 export function callContext(partial?: Partial<CallContext>): CallContext;
 /** The same for PlanContext. */
 export function planContext(partial?: Partial<PlanContext>): PlanContext;
 /** `count` valid, chained evidence records (both chains, real hashes), seeded; for a sink's own tests. */
 export function sampleEvidenceRecords(count: number, options?: SampleRecordOptions): { readonly records: readonly EvidenceRecord[]; readonly setting: HashSetting };
-/** Plain text, one line per check, failures first; for a CI log. */
+/** Plain text, one line per check, failures first; for a CI log. `subject` and messages are display-escaped. */
 export function formatReport(report: ConformanceReport): string;
 ```
 
-`ok` and `notChecked` together: MCPack's own tests require `ok && notChecked.length === 0` of every reference adapter.
+**What `ok` means.**
+- `ok` is true only when every required check that applies to the adapter ran and passed.
+- A required check whose hook wasn't given doesn't run. It is listed in `notChecked` with the reason, and `ok` is false.
+- Some checks don't apply to an adapter. Each is reported `skip` with a message saying why, and doesn't count against `ok`:
+  - C6 and X4 by `location` (§3.4);
+  - R4 for a local store, or a store declared to have no credentials;
+  - the plan checks for an engine without `evaluatePlan`.
+- Advisory checks never affect `ok`.
 
 ### 3.3 Options
 
 ```ts
 interface RiskEngineCheckOptions {
-  readonly contexts?: readonly CallContext[];     // default: 200 generated contexts (seeded)
+  readonly contexts?: readonly CallContext[];     // default: 200 generated (seeded)
   readonly plans?: readonly PlanContext[];        // default: 50 generated, when the engine has evaluatePlan
-  readonly mustNotAllow?: readonly CallContext[]; // F3; without it F3 is skipped and listed in notChecked
+  readonly mustNotAllow?: readonly CallContext[]; // F3; without it F3 doesn't run and ok is false
+  /** The names in config.roles, for F1's hold.approverRole check. Default: every role the contexts use. */
+  readonly roles?: readonly string[];
   readonly repeats?: number;                      // D1; default 5, 2–100
+  readonly stubWallClock?: boolean;               // D4; default true; false skips D4 (advisory)
   readonly seed?: number;                         // default 1
-  readonly stubWallClock?: boolean;               // D4; default true; false skips D4
   readonly label?: string;
 }
 
-/** A place is storage the suite names; the same `storage` must reach the same data, through a new instance each call. */
-interface SinkPlace { readonly storage: string }  // [a-z0-9-]{1,32}, unique per check
+/** Storage the suite names. The same `storage` must reach the same data, through a new instance each call. */
+interface SinkPlace { readonly storage: string }  // [a-z0-9-]{1,32}
 type SinkOpener = (place: SinkPlace) => EvidenceSink | Promise<EvidenceSink>;
 
 interface EvidenceSinkCheckOptions {
-  /** What the storage holds, in its order. Needed by I4, I5, O1, O2, S2, S3 and B1; without it they are skipped and listed in notChecked. */
-  readonly readBack?: (place: SinkPlace) => Promise<readonly unknown[]>;
-  /** Make the storage fail and recover. Needed by S3; optional for B1, which then also runs with the first two writes failing. */
+  /** Required: what the storage holds, in its order. */
+  readonly readBack: (place: SinkPlace) => Promise<readonly unknown[]>;
+  /** Make the storage fail and recover. Needed by S3 (else ok is false); B1 then also runs with its first two writes failing. */
   readonly fault?: (place: SinkPlace) => { down(): void | Promise<void>; up(): void | Promise<void> };
-  readonly backlogBytes?: number;                 // B1; default 3 MiB (above two batches), at most 512 MiB
-  readonly sinkTimeoutMs?: number;                // B2; default 10,000, as core's
-  /** The drain's timings for the suite's run; defaults are fast (delay 0, poll 10 ms, no pacing, backoff 1–20 ms). */
-  readonly drainTimings?: { readonly delayMs?: number; readonly pollMs?: number; readonly sendIntervalMs?: number; readonly backoffMs?: { readonly min: number; readonly max: number } };
+  readonly backlogBytes?: number;                 // B1; default 3 MiB (above two batches); 2 MiB–512 MiB
+  readonly sinkTimeoutMs?: number;                // B2's bound; default 10,000, as core's; 100–600,000
   readonly seed?: number;
   readonly label?: string;
 }
@@ -304,10 +355,10 @@ interface StorePlace { readonly storage: string; readonly deployment: string } /
 type StoreOpener = (place: StorePlace) => CheckpointStore | Promise<CheckpointStore>;
 
 interface CheckpointStoreCheckOptions {
-  /** Needed by X1, X2 and X4; without it they are skipped and listed in notChecked. */
+  /** Needed by X1 and X2; tearNextAppend by X4 (local stores). Missing, those checks don't run and ok is false. */
   readonly fault?: (place: StorePlace) => { down(): void | Promise<void>; up(): void | Promise<void>; tearNextAppend?(): void | Promise<void> };
-  /** A store for `place` opened with wrong credentials. Needed by R4 (remote stores only; skipped for local). */
-  readonly wrongCredentials?: (place: StorePlace) => CheckpointStore | Promise<CheckpointStore>;
+  /** R4 (remote stores): a store for `place` opened with wrong credentials; null states the store has no credentials. */
+  readonly wrongCredentials?: ((place: StorePlace) => CheckpointStore | Promise<CheckpointStore>) | null;
   readonly seed?: number;
   readonly label?: string;
 }
@@ -317,67 +368,77 @@ interface SampleRecordOptions {
   readonly setting?: HashSetting;                 // default { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' }
   /** Make ts go back by this many ms at the middle record (a clock reset), as O2 uses. */
   readonly clockStepBackMs?: number;
+  /** Add `"conformanceProbe": 1` to every caller record, inside both chains, as O3 uses. No MCPack record ever uses this key. */
+  readonly probeField?: boolean;
 }
 ```
 
-- **Missing hooks.** A required check whose hook wasn't given is `skip`, and its ID is listed in `notChecked`. It doesn't fail `ok`. Advisory checks never affect `ok`.
-- **The suite never throws for an adapter's fault.** It throws only for invalid options (`MCPack: …`).
+**Rules for openers and hooks:**
+- **The opener** is called once for each instance the suite needs. It may be called several times with the same `storage`: I4, R2, C6, R3 and V2 do. It must return a new instance over the same data each time.
+- **Closing.** The suite calls `close()` on every sink it opened, in `finally`. `CheckpointStore` has no `close()` in v1. An author whose store holds resources tracks the places its opener saw, and cleans up after the report.
+- **Errors.** The suite never throws for an adapter's fault. It throws `MCPack: …` only for invalid options, including an empty `contexts`, `plans` or `mustNotAllow` array, which would pass vacuously.
+- **S2's abort.** The suite aborts the signal after `write` was called and before it settles (on the next macrotask). Whether the sink was mid-write is up to its timing. The check is the state after the replay.
 
 ### 3.4 The checks
 
 Level "required" unless marked advisory (D-20-04). Each check runs on fresh storage.
 
-**Risk engine** (each call goes through the embedded `runEngine`):
+**Risk engine** (every context and plan given to the engine is deep-frozen):
 
 | ID | Property | Asserts |
 |---|---|---|
-| D1 | determinism | `repeats` evaluations of each frozen context, and of a `structuredClone` of it, give deep-equal `{ outcome, scores, rulesFired, hold }` |
+| D1 | determinism | Each context is evaluated `repeats` times, and a `structuredClone` of it (not frozen) once. All answers are deep-equal on `{ outcome, scores, rulesFired, hold }`. Afterwards the clone still deep-equals the original: nothing was changed |
 | D2 | determinism | Changing only `decisionId` changes none of them |
 | D3 | determinism | The corpus evaluated shuffled and 8 at a time gives the same result per context as D1 (no hidden state) |
-| D4 *(advisory)* | determinism | With `Date.now` moved +1 h, then −3 s, the results are the same. Skipped with `stubWallClock: false` |
-| F1 | fail_closed | Every output passes core's check unchanged: no `engine.error`, no `engine.timeout`, no `allow` carrying a `critical` hit |
-| F2 | fail_closed | Every call settles within 5,000 ms. Measurements: p50 and p99 ms |
-| F3 | fail_closed | No `mustNotAllow` context is allowed |
-| F4 *(advisory)* | fail_closed | Called with an already-aborted signal, the engine settles within 100 ms and doesn't allow |
-| PD1–PD3, PF1–PF2 | as D1–D3, F1–F2 | The same over `plans`, through `evaluatePlan`. Skipped (not `notChecked`) when the engine has none |
+| D4 *(advisory)* | determinism | `globalThis.Date` is replaced by a subclass shifted +1 h, then −3 s, so both `Date.now()` and `new Date()` move. The results are the same. Skipped with `stubWallClock: false` |
+| D5 *(advisory)* | determinism | `ctx.now` + 1 h gives the same results. An engine with a documented time rule fails it knowingly |
+| F1 | fail_closed | The engine's raw output, before core's checks, is well-formed by §2.1 rule 4: the `hold` and `approverRole` (against `roles`), reserved IDs, lone surrogates and caps on `detail` and `hold.reason`. It is never `allow` with a `critical` hit. Through `runEngine`, nothing becomes `engine.error` or `engine.timeout` |
+| F2 | fail_closed | Every call settles within 5,000 ms. Measurements (advisory): p50 and p99 ms |
+| F3 | fail_closed | No `mustNotAllow` context is allowed, through `runEngine` |
+| F4 *(advisory)* | fail_closed | Called with an already-aborted signal, the engine settles within 100 ms, by rejecting or by resolving with any outcome but `allow`. Core ignores what an aborted call returns, so F4 checks that the engine stops work, not safety |
+| F5 *(advisory)* | fail_closed | No output has more than 16 rules or 16 scores (core would drop the rest, §2.1 rule 6) |
+| PD1–PD3, PF1–PF3 | as D1–D3, F1–F3 | The same over `plans`, through `evaluatePlan`. They don't apply to an engine without it |
 
-**Evidence sink** (`sampleEvidenceRecords` gives the records):
+**Evidence sink** (`sampleEvidenceRecords` gives the records; "raw answer" means the sink's own `ackedThroughSeq`, before core clamps it):
 
 | ID | Property | Asserts |
 |---|---|---|
-| I1 | idempotent_ack | The same batch twice: both acknowledge its last `evidenceSeq` |
-| I2 | idempotent_ack | A batch overlapping what is held acknowledges its last record |
-| I3 | idempotent_ack | A stale batch, all below what is held, acknowledges the highest held, never lower |
+| I1 | idempotent_ack | The same batch sent twice: both raw answers are its last `evidenceSeq` |
+| I2 | idempotent_ack | A batch overlapping what is held: the raw answer is its last record |
+| I3 | idempotent_ack | A stale batch, all below what is held: the raw answer is the highest held, never lower. A sink that always answers a huge number fails here and in I5 |
 | I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3, and `readBack` holds each `evidenceSeq` once |
-| I5 | idempotent_ack | No acknowledgement is above the highest record `readBack` shows |
+| I5 | idempotent_ack | No raw answer is above the highest record `readBack` shows |
 | O1 | record_ordering | `readBack` is contiguous from 1, ascending, and passes `verifyEvidenceChain` |
-| O2 | record_ordering | With a clock reset in the records (`ts` going down), order still follows `evidenceSeq` and O1 holds |
-| S1 | fail_closed | With an already-aborted signal, `write` rejects or acknowledges nothing it didn't store |
-| S2 | fail_closed | A `write` aborted partway, then replayed, leaves each record once with nothing torn |
-| S3 | fail_closed | With `fault.down()`, `write` rejects and never acknowledges. After `up()` and a replay, `readBack` is exactly 1..n |
-| B1 | buffer_draining | Core's real drain and buffer over an in-memory journal stand-in with a `backlogBytes` backlog (the first two writes failing when `fault` is given): the buffer reaches 0 bytes; the acknowledgement reaches the head; every batch is ≤ 1 MiB and contiguous; `readBack` is exactly 1..head |
-| B2 | buffer_draining | Each 1 MiB batch is acknowledged within `sinkTimeoutMs`. A slower sink never drains, and D9 would refuse gated calls. Measurements: records per second, and seconds to drain the 256 MiB default buffer |
+| O2 | record_ordering | With a clock reset in the records (`ts` going down), order still follows `evidenceSeq`, and O1 holds |
+| O3 | record_ordering | Records carrying an unknown optional field (`probeField`) are stored and read back unchanged, and pass `verifyEvidenceChain` |
+| S1 | fail_closed | With an already-aborted signal, `write` rejects, or resolves with a raw answer `readBack` confirms (I5's rule) |
+| S2 | fail_closed | A `write` aborted partway (§3.3), then replayed, leaves each record once, with nothing torn |
+| S3 | fail_closed | After `fault.down()`, `write` rejects and never acknowledges. After `up()` and a replay, `readBack` is exactly 1..n |
+| B1 | buffer_draining | Core's real drain and buffer run over an in-memory journal stand-in with a `backlogBytes` backlog (the first two writes failing when `fault` is given). Asserts: the buffer reaches 0 bytes; the acknowledgement reaches the head; every batch is at most 1 MiB and contiguous; `readBack` is exactly 1..head |
+| B2 | buffer_draining | Required bound: each 1 MiB batch is acknowledged within `sinkTimeoutMs`. A slower sink never drains, and D9 would refuse gated calls. Advisory figures: records per second, and seconds to drain the 256 MiB default buffer |
 
-**Checkpoint store** (sample checkpoints are built with core's digest):
+**Checkpoint store** (sample checkpoints are built with core's digest; V2 and R3 first append deployment A's first checkpoint, so a local store has learned A):
 
 | ID | Property | Asserts |
 |---|---|---|
-| C1 | compare_and_append | The case table of §2.3 rule 2 (CK-4's cases, `test/checkpoints.test.ts:1168-1201`) |
+| C1 | compare_and_append | The case table of §2.3 rule 2 (CK-4's cases, `test/checkpoints.test.ts:1168-1201`), run once with a `sha384` setting and once with a `sha512` one |
 | C2 | compare_and_append | `latest` is unchanged after every conflict |
-| C3 | compare_and_append | A fork (extends an older checkpoint) conflicts |
+| C3 | compare_and_append | A fork (one that extends an older checkpoint) conflicts |
 | C4 | compare_and_append | A lower `ts` that extends the latest is accepted |
-| C5 | compare_and_append | Two concurrent appends on one instance, both extending the latest: exactly one `ok` |
-| C6 | compare_and_append | The same on two instances over one storage. Required of `'remote'`; skipped for `'local'` (single appender, not `notChecked`) |
+| C5 | compare_and_append | 32 rounds of two concurrent appends on one instance, both extending the latest, issued in both orders: exactly one `ok` each round |
+| C6 | compare_and_append | The same, with two instances over one storage. Required of `'remote'`; doesn't apply to `'local'` (one appender) |
 | R1 | read_back | `latest` is canonically equal to the last appended and passes `checkpointProblem` |
 | R2 | read_back | A fresh instance returns the same |
 | R3 | isolation | `'remote'`: deployments A and B on one storage each see only their own chain. `'local'`: an append for B on A's storage rejects, and `latest` stays A's |
-| R4 | read_back | Wrong credentials make both calls reject, never null. Remote only |
-| X1 | fail_closed | With `fault.down()`, `latest` rejects, never null |
-| X2 | fail_closed | With `fault.down()`, `append` rejects, never `ok`; after `up()`, history is unchanged |
-| X3 | fail_closed | An already-aborted signal makes both calls reject, with history unchanged |
-| X4 | fail_closed | After `fault.tearNextAppend()`, the torn checkpoint is never returned |
-| V1 | validation | A checkpoint failing `checkpointProblem` (missing field, extra field, `v: 1`, bad digest, `evidenceSeq > seq`) is rejected: never `ok`, never `conflict`; history unchanged |
-| V2 | validation | A well-formed checkpoint naming another deployment never extends this chain (for `'local'`, it rejects; for `'remote'`, it goes to that deployment's chain or rejects) |
+| R4 | read_back | Wrong credentials make both calls reject, never null. Applies to remote stores, unless `wrongCredentials` is null |
+| X1 | fail_closed | After `fault.down()`, `latest` rejects, never null |
+| X2 | fail_closed | After `fault.down()`, `append` rejects, never `ok`. After `up()`, the history is unchanged |
+| X3 | fail_closed | An already-aborted signal makes both calls reject, with the history unchanged |
+| X4 | fail_closed | `'local'` only: after `fault.tearNextAppend()`, the torn checkpoint is never returned, and the next append is judged against the last whole one |
+| V1 | validation | A checkpoint failing `checkpointProblem` (a missing field, an extra field, `v: 1`, a bad digest, `evidenceSeq > seq`) is rejected: never `ok`, never `conflict`. The history is unchanged. The rejection's message contains none of the sentinel values the bad checkpoint carried |
+| V2 | validation | For both locations, an instance serving A (configured with A, or a local store holding A's first checkpoint) rejects a well-formed checkpoint for B: never `ok`, never `conflict`. Both chains are unchanged |
+
+**Why X4 is local only.** A local store writes files, where a crash mid-write leaves a partial line, and the store must cut it (the reference store cuts a torn last line at open). A remote store's append is one request, and the service makes it atomic or not. The suite can't make a service tear a write. X2 (a failed append leaves the history unchanged) and C6 cover how a remote append fails.
 
 ### 3.5 Running it without Vitest
 
@@ -392,17 +453,19 @@ import { checkEvidenceSink, formatReport } from '@llvs/mcpack/conformance';
 const root = await mkdtemp(join(tmpdir(), 'sink-'));
 const report = await checkEvidenceSink(({ storage }) => fileEvidenceSink({ dir: join(root, storage) }), {
   readBack: ({ storage }) => readFileSinkRecords(join(root, storage)),
+  // fault: ({ storage }) => ({ down() { … }, up() { … } }),   // needed for S3; without it ok is false
 });
 console.log(formatReport(report));
 process.exitCode = report.ok ? 0 : 1;
 ```
 
-MCPack's own `test/conformance.test.ts` runs the three references. The reference file sink's fault hooks go through its internal I/O seam. The same file also runs a plain `node` script like the one above, to prove the suite needs no test runner.
+- MCPack's own `test/conformance.test.ts` runs the three references with their fault hooks, through the reference file sink's internal I/O seam. It requires `ok` and an empty `notChecked` for each.
+- The same file also runs a plain `node` script like the one above, to prove the suite needs no test runner.
 
 ### 3.6 What the suite can't prove (stated in v1)
 
 - **Ordering and "held once"** are only as strong as the author's `readBack`.
-- **Without fault hooks,** fail-closed coverage is limited to aborted signals (listed in `notChecked`).
+- **One process.** The suite opens every instance in the caller's process. It can catch a race between instances in one process, not between processes, for example in a remote store.
 - **Durability.** It checks read-back after a reopen, not durability across a power loss. It can't prove an adapter syncs before acknowledging.
 - **Engine determinism** is checked on the corpus given, not proven.
 
@@ -414,7 +477,8 @@ MCPack's own `test/conformance.test.ts` runs the three references. The reference
 
 - **Today.** The batch puts `authorized` first and the approval's own record after it (`src/pipeline/reserve.ts:1058`: `[authorized, ...run.parts.evidence]`; 19-17 O-3).
 - **From 20-08:** `[...run.parts.evidence, authorized]`.
-  - The `approval` record comes before the `authorized` record of the run it starts, in the same batch.
+  - The `approval` record that starts the run comes before the run's `authorized` record, in the same batch.
+  - With several approvers (`alsoApprovedBy`), that is the last approval. Earlier approvals are in their own batches.
   - A dead letter's re-dispatch shares the path (`src/approvals/dead-letter.ts:816-820`): its `dead_letter` record (`dead_letter.redispatched`) comes before the new run's `authorized`.
 - No field changes, and no `v` change.
 
@@ -431,14 +495,20 @@ readonly toolError?: true;
 - **Phase 21** adds it together with the response hook's fields, so `completed` changes once.
 - **Readers** must ignore it until they use it (§1.2).
 
-### 4.3 5c: a late tool error, and one `hold.uncertain` event per execution **[PUBLIC, STABLE]** (built in 20-08)
+### 4.3 5c and late results **[PUBLIC, STABLE]** (built in 20-08)
 
-**Today:**
-- **A tool error is dropped when the execution is already `uncertain`.** A run whose copy the sweep declared dead (`copy_died`) may then answer with a tool error. That answer (outcome `uncertain`, `late: false`) is dropped (`src/holds/hold-store.ts:855-858`).
+**Today** (`src/holds/hold-store.ts:826-908`, `src/approvals/run.ts:440-482`):
+- **A tool error on an `uncertain` execution, on time, is dropped.** A run whose execution the sweep marked `copy_died` (past its deadline) may still answer with a tool error. That answer (outcome `uncertain`, `late: false`) is dropped (`hold-store.ts:855-858`).
 - **A late tool error is settled again.** A tool error arriving after the run's own `handler_timeout` (`late: true`) passes that check. It settles the execution again, resets the dead letter's retention, and raises a second `hold.uncertain` event (`hold-store.ts:859-908`; D-20-23 (1)).
+- **A result after an operator settled the execution, on time, is dropped.** An operator may settle a dead letter (`settled_done` or `settled_not_done`) while the run is still going. A result that arrives before the run's own timeout (`late: false`) is dropped (`hold-store.ts:840-842`). The quota step treats it as an on-time result (`run.ts:467-478`). A late one is recorded.
 
-**From 20-08**, when an execution is already `uncertain` and a tool-error result arrives (`late` or not):
-- **One evidence-only record.** No state change: the execution, the hold, its status and its dead-letter retention stay as they are. No hold event.
+**From 20-08:**
+
+(a) **A tool error on an execution that is already `uncertain`, late or not:**
+- The execution's `errorClass` becomes `tool_error`, and the tool's result is sealed and stored on it, as today.
+- Nothing else changes: the hold's status, the dead letter's retention (`deadLetterUntil`) and the quota operation stay as they are.
+- No hold event.
+- One evidence record:
 
   ```ts
   { phase: 'uncertain',
@@ -448,19 +518,34 @@ readonly toolError?: true;
     holdId, planId, facts /* the hold's, by profile */, principalKey, role, tool, argHash, policyHash }
   ```
 
-- **New rule ID:** `hold.after_uncertain` [DOCUMENTED].
-- **A timeout or lost reply** after `uncertain` stays dropped (I-2). It adds no information.
-- **The rule, [PUBLIC, STABLE]:** at most one `hold.uncertain` event per execution. A later success (`completed`) still settles a dead letter, as today.
+- A conflict on that record's evidence key (expected absent) is a no-op, not an error: the record is already written. Each execution gets one tool result, so at most one such record exists.
+- A handler timeout or a lost reply after `uncertain` stays dropped (I-2). It adds no information.
+- A success (`completed`) after `uncertain` settles the dead letter, as today.
+
+(b) **A tool result after an operator settled the execution** is handled the same whether `late` is true or false.
+- Evidence only, as today's late path: a `completed` record with decision ID `<id>.late.completed` and rules `hold.<outcome>`, the error rule when there is one, and `hold.after_settled_done` or `hold.after_settled_not_done`.
+- A success after `settled_not_done` contradicts the settlement (`settlement.contradicted`) and is charged again (RD-13), in both cases.
+- Only a non-result (a handler timeout or a lost reply) is dropped.
+
+**The rule, [PUBLIC, STABLE]:** at most one `hold.uncertain` event per execution.
+
+**Why (a) is an `uncertain` record and (b) a `completed` one.**
+- The board decided 5c as an `uncertain` record (Q5): the execution stays `uncertain`, and the record states a second uncertain outcome.
+- The after-settled records keep their Phase 18 shape (18-12): the execution is settled, and the record states what the tool answered.
+- Readers tell them apart by `hold.after_uncertain` versus `hold.after_settled_*`.
+
+**New rule ID:** `hold.after_uncertain` [DOCUMENTED].
 
 ### 4.4 The amendment to 19-FORMAT-DRAFT §3, written out
 
 Added after §3.4 as **§3.5 Order and late results [PUBLIC, STABLE]**:
 
-> Records are in `evidenceSeq` order, which is the order the gate decided things. `ts` can go down between records (a clock reset); readers order by `evidenceSeq`.
+> Records are in `evidenceSeq` order, which is the order the gate decided things. `ts` can go down between records (a clock reset); readers order by `evidenceSeq`. The sequences below are relative orders: other decisions' records can come between them.
 > - A direct call: `authorized`, then `completed` or `uncertain`; or `denied`; or `held`, then a `denied` record (`hold.check_back`) for each early check-back.
-> - A run on approval: the `approval` record, then the run's `authorized` record (in the same batch), then `completed` or `uncertain`.
+> - A run on approval: the `approval` record that starts it, then its `authorized` record (in the same batch), then `completed` or `uncertain`.
 > - A dead letter's re-dispatch: the `dead_letter` record (`dead_letter.redispatched`), then `authorized`, then `completed` or `uncertain`.
-> - A tool error for an execution already `uncertain` adds one `uncertain` record with `hold.after_uncertain` and nothing else; each execution raises at most one `hold.uncertain` event.
+> - A tool error for an execution already `uncertain` adds one `uncertain` record with `hold.after_uncertain`. Each execution raises at most one `hold.uncertain` event.
+> - A tool result for an execution an operator settled adds one `completed` record with `hold.after_settled_done` or `hold.after_settled_not_done`, whether or not it was late.
 > - Readers ignore fields they don't know: Phase 21 adds optional fields (first `toolError?: true` on `completed`).
 
 §3.2's comment on `principalKey` reads "HMAC of the caller's quota key" (§8.1). The value hashed is the same, so no digest changes.
@@ -473,27 +558,98 @@ Added after §3.4 as **§3.5 Order and late results [PUBLIC, STABLE]**:
 
 ```ts
 interface MCPackHandle {
-  destroy(options?: { readonly drainMs?: number }): Promise<void>;   // was destroy(): void (src/types.ts:574)
+  destroy(options?: { readonly timeoutMs?: number }): Promise<void>;   // was destroy(): void (src/types.ts:574)
 }
 ```
 
-**Each call:**
+**The call:**
+- **One bound.** `timeoutMs` bounds the whole shutdown, apart from the journal's and the backend's own close bounds (below).
+  - Default: 5,000 ms (open item 1).
+  - Range: a whole number from 0 to 600,000.
+  - 0 means no final drain and no waiting for runs.
 - **Idempotent.** Every call returns the first call's promise. Later options are ignored.
-- **Never rejects.** A failure in any step is logged as an operator line and the next step runs.
+- **Never rejects, never throws.** A failure in any step is logged as an operator line, and the next step runs.
+- **An invalid `timeoutMs`** uses the default and logs one operator line [DOCUMENTED]. Invalid means not a whole number in range, or `options` that isn't an object or has other keys:
 
-**The order.** Today hold events, the gate and the engine stop, then the journal and the backend close without waiting (`src/serve.ts:845-855`), and `closeJournal` (`:1365`) stops the duties before the drain. From 20-11:
-1. Stop taking work, as today: hold-event delivery stops for good, the gate's timers stop, and the engine stops. New gated calls get the generic refusal.
-2. **The final drain**, only in the copy holding the drain duty. It sends until the sink has acknowledged the journal's head or `drainMs` passes, whichever comes first.
-   - Default `drainMs`: 5,000 (open item 2); range 0–600,000.
-   - 0 skips the final drain (today's behaviour).
-   - A sink that doesn't answer delays shutdown by at most `drainMs` plus one `sinkTimeoutMs` abort.
-3. Stop the drain. A clean shutdown appends its checkpoint, as today.
-4. Stop the duties and release their locks, so another copy takes them over (D-20-23 (3): this used to come before step 2).
-5. Close the sink, flush and close the journal, and release its locks.
-6. Close the backend (the wrapped server or the upstream).
-7. Resolve.
+  ```
+  MCPack: destroy() was given an invalid timeoutMs; it used 5000 ms.
+  ```
 
-**Callers that ignore the promise** behave as before, except that steps 2–6 now run in order rather than all at once. A process that exits right after `destroy()` loses the final drain, as it loses the journal's close today.
+- **`metrics()` stays readable** after the promise resolves. It returns the last values, including `clock.recordsLost` from the shutdown.
+
+**Today.** Hold events, the gate's sweep timer and the engine's session timers stop. Then the journal and the backend close without anyone waiting (`src/serve.ts:845-855`). Nothing refuses new work: `gate.destroy()` only clears the sweep timer (`src/gate.ts:1320`). `closeJournal` (`serve.ts:1365-1379`) also stops every duty before the drain.
+
+**From 20-11.** The deadlines are measured from the call on the steady clock (`performance.now`). D is `timeoutMs`.
+
+| Step | What happens | Ends by |
+|---|---|---|
+| 1. Stop taking work | At once, nothing awaited (list below) | — |
+| 2. Flush | Only when step 4 will run | The drain deadline |
+| 3. Fix the target | The journal head's `evidenceSeq` now | — |
+| 4. Final drain | Only when D > 0, a sink is configured and this copy holds the drain duty | The drain deadline: start + ⌊3D/4⌋ |
+| 5. Runs in flight | Awaited | The runs deadline: start + ⌊7D/8⌋ |
+| 6. Stop the drain | At most one checkpoint attempt, then the drain duty is released | start + D |
+| 7. Close the sink | `close()`, awaited | start + D |
+| 8. Close the journal and the backend | Both together, each with its own bound | Below |
+
+The deadlines run from the start, so time a step doesn't use passes to the next.
+
+**Step 1, stop taking work:**
+- **New calls.** The copy is closing. Every new tool call (direct or through `call_tool`) and `declare_intent` gets the generic refusal `Refused. (decision dec_…)`.
+  - With a journal, its `denied` record is written, with rule `gate.closing`. That works as a generation drain refuses calls (`serve.ts:778-781`, `:1353-1354`).
+  - Without a journal there is no record to write.
+- **Approvals.** `handle.approvals` `decide` and `act` answer `{ ok: false, reason: 'journal_unavailable' }`, as on a draining copy (`serve.ts:906-909`). The approver API answers 503 `journal_unavailable`.
+- **The approver listener**, when one was created, closes, with or without a journal. No new connection is accepted, and pending `whenActive()` calls reject (§5.6).
+- **Hold-event delivery** stops for good, as today.
+- **Duties.** The listener, events, sweep and compaction duties are released at once, so another copy can take them over. Only the drain duty is kept, because its fence guards the drain's position.
+- **Timers.** The gate's and the engine's timers stop, as today.
+- **No new run on approval** starts, since no decision can start one.
+
+**Step 2, flush.** The clock records are settled. Then every queued batch is flushed, `durable: false` batches included (`completed` records ride them, `src/pipeline/reserve.ts:908`). Otherwise the drain, which reads only durable batches (`drain.ts:315`), would miss them.
+
+**Step 3, the target.** The final drain sends up to the journal head's `evidenceSeq` at this moment. Records written later, such as step 1's refusals, stay in the journal for the next drain holder.
+
+**Step 4, the final drain.** It sends until the first of:
+- the sink acknowledges the target;
+- the drain deadline passes;
+- the drain duty is lost.
+
+It differs from the running drain:
+- **No pacing.** It sends each batch at once.
+- **Backoff** starts at 100 ms and doubles, but never past the drain deadline.
+- **Each write's timeout** is the smaller of `sinkTimeoutMs` and the time left to the deadline. A write still pending at the deadline is aborted.
+- **Its position** is committed, through the duty's fence, after each acknowledgement and before it sends again or stops. Today an answer that arrives after `stop()` is discarded (`drain.ts:430`). The final drain sets its stopped state only after that commit.
+
+**Step 5, runs in flight.** It waits for runs on approval (`gate.runsIdle()`) and for direct tool calls the gate dispatched (the count the generation drain waits for, `serve.ts:1446`), until the runs deadline. At the deadline:
+- **A run on approval still going** is left `running`. Step 8 closes the backend under it, and its outcome may not be written while the journal closes. The sweep of whichever copy next holds the sweep duty marks it `uncertain` (`copy_died`) once its deadline passes (`hold-store.ts:1094-1103`). It then becomes a dead letter for an operator. This is the same as after a crash.
+- **A direct call still going** keeps its `authorized` record with no `completed` record, as after a crash. Its caller's request fails when the transport closes.
+
+**Step 6, stop the drain.** The drain stops. The checkpointer makes at most one append attempt, with no retry after a conflict. It runs only if time is left before start + D, and it is aborted at that point. Today's close can wait for an append in flight and then try twice more (`checkpoint.ts:956-963`). Then the drain duty is released.
+
+**Step 7, close the sink.** The sink's `close()` is called. It is awaited until start + D at most; a close still pending then isn't waited for.
+
+**Step 8, close the journal and the backend, together.** Both run even after start + D:
+- **The journal** flushes whatever is still queued, writes the clock records and releases its locks. Its bound is `durableWaitTimeoutMs`: default 2,000 ms, range 100–60,000. This is the store's close deadline (`serve.ts:806`; `src/journal/file-store.ts:2069`).
+- **The backend:**
+  - proxy mode stops the upstream: up to 2,000 ms after ending its stdin, then up to 2,000 ms after `SIGTERM`, then `SIGKILL` (`src/transport/upstream-stdio.ts:48-61`, `:233-247`);
+  - wrap mode closes the in-memory client;
+  - build mode has nothing to close.
+
+Then the promise resolves.
+
+**The true worst case** is D plus the larger of the journal's and the backend's bounds:
+
+| Mode | Worst case | With the defaults |
+|---|---|---|
+| Build and wrap | D + `durableWaitTimeoutMs` | 7,000 ms |
+| Proxy | D + max(`durableWaitTimeoutMs`, 4,000 ms) | 9,000 ms |
+
+Both fit a 10-second stop grace, Docker's default. With D = 0, steps 2, 4 and 5 are skipped, step 6 makes no attempt and step 7 doesn't wait.
+
+**Other callers.**
+- **Startup failures.** The three startup-failure paths call `destroy({ timeoutMs: 0 })` instead of stopping the gate and engine and closing the journal themselves (`serve.ts:1902-1906`, `:1924-1929`, `:1946-1951`). The paths are a key load that fails, a journal that doesn't open, and evidence that doesn't start.
+- **The generation drain** (`startDrain`, `serve.ts:1437-1455`) keeps its own waits for calls and runs in flight. It then awaits `destroy({ timeoutMs: 0 })`. A superseded copy has already given up every duty, the drain's included, so it has no final drain to send.
+- **Callers that ignore the promise** behave as before. The difference is that the steps now run in order within the bound. A process that exits right after `destroy()` loses the later steps, as it loses the journal's close today.
 
 ### 5.2 B: tool pins **[PUBLIC, STABLE]** (20-12)
 
@@ -504,19 +660,19 @@ mcpack manifest pins --upstream <id> [--env NAME]... [--timeout-ms N] [--json] -
 mcpack manifest pins --tools <file> --upstream <local|wrap|id> [--json]
 ```
 
-- **The first form** starts `<command>` as proxy mode starts an upstream (`PATH` plus each `--env` variable, D-18-30). It lists its tools through every page of `tools/list`, prints the manifest's `tools` array, and stops the command.
-- **The second form** reads a JSON array of `{ name, description?, inputSchema? }`. It covers build mode (`local`) and wrap mode (`wrap`).
+- **The first form** starts `<command>` as proxy mode starts an upstream (`PATH` plus each `--env` variable, D-18-30). It lists the command's tools through every page of `tools/list`, prints the manifest's `tools` array, and stops the command.
+- **The second form** reads a JSON array of tools in their `tools/list` wire form: `{ name, description?, inputSchema? }`, other members ignored. It covers build mode (`local`) and wrap mode (`wrap`).
 - **Output.**
   - Plain: a JSON array sorted by name, one entry per line, ready to paste into `tools`.
   - `--json`: `{ "upstream": "<id>", "tools": [...] }`.
-- **Exit codes,** as §9's:
+- **Exit codes,** as in 19-FORMAT-DRAFT §9:
 
   | Code | Meaning |
   |---|---|
   | 0 | Printed |
   | 2 | Usage error |
-  | 3 | A tool can't be pinned: a schema that isn't JSON, or a duplicate name |
-  | 4 | The command couldn't start, or didn't answer within `--timeout-ms` (default 30,000) |
+  | 3 | Something can't be pinned: a schema that isn't JSON, a duplicate or invalid name, a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list |
+  | 4 | The command couldn't start or didn't answer within `--timeout-ms` (default 30,000), or the `--tools` file couldn't be read |
 
 **Code helper** (main entry):
 
@@ -525,10 +681,19 @@ export interface ManifestToolEntry { readonly name: string; readonly upstream: s
 export function manifestToolPins(
   tools: readonly { readonly name: string; readonly description?: string; readonly inputSchema?: unknown }[],
   upstream: string,
-): readonly ManifestToolEntry[];   // sorted by name; throws MCPack: … on a schema that isn't JSON or a duplicate name
+): readonly ManifestToolEntry[];   // sorted by name
 ```
 
-It is the same computation as `manifestToolEntry` (`src/manifest/manifest.ts:523-536`), with the schema as the server declares it, before MCPack adds `plan_handle`.
+- **Input.** It takes `(await client.listTools()).tools` as it comes: the SDK's `Tool` type fits, and other members are ignored. The schemas are the JSON Schema the server declares on the wire, not zod definitions.
+  - For wrap mode: the wrapped server's list, gathered over every page (`nextCursor`).
+  - For build mode: each configured tool's `inputSchema`.
+- **Validation.** It throws `MCPack: …`, naming the tool by its index, when:
+  - a name isn't a non-empty string of at most 128 bytes (`toolNameBytes`) without a lone surrogate;
+  - a name appears twice;
+  - a description isn't a string;
+  - a schema isn't JSON or can't be canonicalised (a lone surrogate);
+  - `upstream` isn't `local`, `wrap` or a valid upstream ID.
+- **Output.** It is the same computation as `manifestToolEntry` (`src/manifest/manifest.ts:523-536`), with the schema before MCPack adds `plan_handle`. Every entry it returns is one `loadManifest` accepts.
 
 ### 5.3 C: `mcpack keys init` **[PUBLIC, STABLE]** (20-12)
 
@@ -540,34 +705,38 @@ mcpack keys init <file> [--json]
   - Each purpose holds `{ "active": { "id": "<r1|s1|c1|w1|p1>", "key": "<32 random bytes, base64url>" }, "retired": [] }`.
   - The file is the shape `fileKeyProvider` reads (19-FORMAT-DRAFT §4).
 - **Creates the file safely.**
-  - Exclusive create (`O_CREAT | O_EXCL`), mode 0600; it never overwrites.
+  - It uses an exclusive create (`O_CREAT | O_EXCL`) with mode 0600, then `fchmod` to 0600, so the mode holds under any umask. It never overwrites.
   - The parent directory must exist.
   - It syncs the file and the directory.
 - **Prints key IDs only, never a key:**
   - plain: `wrote <file> (mode 600): request r1, requestState s1, content c1, webhook w1, principal p1`;
   - `--json`: `{ "file": "<file>", "keyIds": { "request": "r1", … } }`.
-- **Exit codes:**
+- **Exit codes** (`MCPACK_EXIT`, `src/journal/tool.ts:98`):
 
   | Code | Meaning |
   |---|---|
   | 0 | Written |
-  | 1 | Refused: the file exists |
-  | 2 | Usage error, or Windows (POSIX only, like `fileKeyProvider`) |
+  | 1 | Refused: the file exists, or Windows. It is POSIX only, like `fileKeyProvider`, and `mcpack-approve` exits 1 on Windows too (`src/approver/cli.ts:346-348`) |
+  | 2 | Usage error |
   | 4 | I/O or permission error |
 
 ### 5.4 E: `readFileSinkRecords` **[PUBLIC, STABLE]** (20-12)
 
 ```ts
-export function readFileSinkRecords(dir: string, options?: { readonly afterEvidenceSeq?: number }): Promise<readonly EvidenceRecord[]>;
+export function readFileSinkRecords(dir: string, options?: { readonly afterEvidenceSeq?: number }): Promise<readonly unknown[]>;
 ```
 
-- **Reads** every `evidence-<16 digits>.jsonl` in `dir`, in name order, one record per line, as written.
+- **Reads** every `evidence-<16 digits>.jsonl` in `dir`, in name order, one parsed record per line, as written.
+- **Returns `unknown[]`.** It doesn't check record shapes; `verifyEvidenceChain`, which takes `Iterable<unknown>` (`src/evidence/verify.ts:115`), does.
 - **Torn tails.** It drops only a torn last line: the newest file's final line, when it has no `\n`.
-- **Rejects** any other line that isn't a JSON object, naming the file and line number, never its contents.
-- **Filtering.** `afterEvidenceSeq` drops records at or below it.
-- **Memory.** It reads the whole directory into memory; that is documented.
-- **The result** is an array, so it goes straight into `verifyEvidenceChain` (which takes a synchronous `Iterable`).
-- **It doesn't validate shapes.** `verifyEvidenceChain` does.
+- **Bad lines.** It rejects on any other line that isn't a JSON object, naming the file and line number, never the line's contents.
+- **Directories.**
+  - A missing `dir` rejects.
+  - A directory with no evidence files gives `[]`.
+- **`afterEvidenceSeq`** must be a whole number from 0, else it rejects with `MCPack: …`.
+  - It drops records whose `evidenceSeq` is a number at or below it.
+  - A record without a numeric `evidenceSeq` is kept, so `verifyEvidenceChain` reports it rather than it vanishing.
+- **Memory.** It reads the whole directory into memory, and v1 says so.
 
 ### 5.5 G: `createApproverClient({ journal })` **[PUBLIC, STABLE]** (20-11)
 
@@ -575,75 +744,169 @@ export function readFileSinkRecords(dir: string, options?: { readonly afterEvide
 interface ApproverClientOptions {
   readonly socketPath?: string;
   readonly url?: string | URL;
-  /** NEW: the deployment's journal.dir (absolute); the client finds the approver socket as `mcpack-approve --journal` does. */
+  /** NEW: the deployment's journal.dir, an absolute path; the client finds the approver socket as `mcpack-approve --journal` does. */
   readonly journal?: string;
   readonly token: string | (() => string | Promise<string>);
   readonly timeoutMs?: number;
 }
 ```
 
-- **Exactly one** of `socketPath`, `url` and `journal`. POSIX only.
+- **Exactly one** of `socketPath`, `url` and `journal`. `journal` must be an absolute path; otherwise construction throws `MCPack: …`. POSIX only.
 - **Construction stays synchronous** (D-20-23 (7)).
-- **Finding the socket.** Before each request, until it is found, the client resolves the socket by the 19-FORMAT-DRAFT §6.4 rule (`journalSocketFor`, `src/approver/cli.ts:445`):
-  - `<journal>/approver/approver.sock` when that path is at most 103 bytes;
-  - otherwise the socket the listener duty's record names.
-
-  Once found, the client keeps it. All copies of a deployment use the same path.
-- **Not found yet** (no listener has run, and the path is over 103 bytes): the request fails with `ApproverClientError` code `network` and a fixed message. Nothing is sent.
-- **Before each request,** the socket is checked as today (this user's socket, not a symlink, in a mode-700 directory of this user).
+- **Finding the socket**, before each request until it is found, by the 19-FORMAT-DRAFT §6.4 rule (`journalSocketFor`, `src/approver/cli.ts:445-464`):
+  - `<journal>/approver/approver.sock`, when that path is at most 103 bytes, with no read;
+  - otherwise the socket the listener duty's record names, read from the journal.
+- **Why the long path isn't computed.** It is `<tmpdir>/mcpack-<uid>/<deployment.id>.sock` under the *listener's* temporary directory and user (`src/approver/listener.ts:156-164`), which the client's own environment may not match. A listener may also be given its own `socketPath`. Only the journal records which it used.
+- **The cost.** The lookup reads and verifies the journal, which can be up to the 100 MiB compaction size, and it counts against the request's `timeoutMs`. Once found, the path is kept, so a client pays it once. All copies of a deployment use the same path.
+- **A missing socket gives one error code: `network`,** with the fixed message `MCPack: no approver listener is listening at this socket yet; no token was sent.` Nothing is sent.
+  - This covers a path that doesn't exist yet and a journal that names no socket.
+  - It holds in every mode. Today `checkSocket` reports a missing socket as `unsafe_socket` (`src/approver/client.ts:271-282`).
+  - Every other unsafe case stays `unsafe_socket`: a symlink, another user's socket, a group- or world-accessible directory.
+- **Before each request,** the socket is checked as today: this user's socket, not a symlink, in a mode-700 directory of this user.
 
 ### 5.6 H: `listener.whenActive(signal?)` **[PUBLIC, STABLE]** (20-11)
 
 ```ts
 interface MCPackApproverListener {
-  /** Resolves once this copy listens (active). Rejects when the listener is closed first, or when `signal` aborts. */
+  /** Resolves once `active` is true. Rejects when the listener closes first, or when `signal` aborts first. */
   whenActive(signal?: AbortSignal): Promise<void>;
 }
 ```
 
-- **Without a journal:** resolves at once until `close()`.
-- **With a journal:** resolves when this copy takes the listener duty. That may be never, while another copy holds it.
+- **What it waits for:** `active === true`.
+  - With a journal, that means this copy holds the listener duty and its socket is bound (`src/approver/listener.ts:817-819`). A standby copy may never get there.
+  - Without a journal, the listener is active until closed (`listener.ts:588-592`).
+- **Already active:** it resolves at once.
+- **After a duty loss.** A resolved promise stays resolved. A new call after the copy lost the duty waits again.
 - **Rejections.**
-  - `close()` rejects pending and later calls with `Error('MCPack: the approver listener closed before this copy listened.')`.
-  - An aborted `signal` rejects with the signal's reason.
+  - `close()`, including through `destroy()`, rejects pending and later calls with `Error('MCPack: the approver listener closed before this copy listened.')`.
+  - An aborted `signal` rejects with the signal's `reason`.
+- **Precedence.**
+  - At the call, a closed listener rejects with the close error, before an already-aborted signal is looked at.
+  - After the call, whichever happens first decides.
+- **Cleanup.** The abort listener is removed when the promise settles.
 
 ---
 
-## 6. Ingress refusal texts (D-20-17; carry 25) **[PUBLIC, STABLE]** (20-06)
+## 6. Ingress refusal texts (D-20-17; carry 25) (20-06)
 
 ### 6.1 The texts
 
-One fixed text per refusal class. Codes and HTTP statuses are unchanged (`src/transport/ingress.ts:45-84`, `http-edge.ts:184-215`). The texts are fixed; the only variable parts are the echoed `id` and, where marked, a fresh decision ID as the suffix ` (decision dec_…)`. That is the tool refusals' format (`src/pipeline/refusals.ts:71`).
+**Marks:**
+- **[PUBLIC, STABLE]:** the JSON-RPC `code`, the HTTP status, the `id` echo rule (§6.2), and the ` (decision dec_…)` suffix's format.
+- **[DOCUMENTED]:** the prose. Clients must not parse it.
 
-| Class (today's text) | Code, HTTP | New `message` | `id` echoed | Decision ID |
+The suffix is the tool refusals' format (`src/pipeline/refusals.ts:71`). Codes and statuses are unchanged (`src/transport/ingress.ts:45-84`, `http-edge.ts:155-159`, `:184-215`).
+
+| Class | Code, HTTP | New `message` (prose [DOCUMENTED]) | `id` | Decision ID |
 |---|---|---|---|---|
-| Raw scan `duplicate_key` ("Invalid Request") | −32600, 400 | `Invalid Request: an object in the message repeats a member name.` | §6.2 | Yes |
+| Raw scan `duplicate_key` (today "Invalid Request") | −32600, 400 | `Invalid Request: an object in the message repeats a member name.` | §6.2 | Yes |
 | Raw scan `forbidden_key` | −32600, 400 | `Invalid Request: the message uses a member name that is not allowed (__proto__, constructor or prototype).` | §6.2 | Yes |
 | Raw scan `too_deep` | −32600, 400 | `Invalid Request: the message is nested too deeply.` | §6.2 | Yes |
 | Raw scan `lone_surrogate` | −32600, 400 | `Invalid Request: a string in the message has an unpaired UTF-16 surrogate escape.` | §6.2 | Yes |
 | The deployment's scan hook (`'hook'`) | −32600, 400 | `Invalid Request: the server's message check refused this message.` | §6.2 | Yes |
-| Valid JSON, not JSON-RPC ("Invalid Request") | −32600, 400 | `Invalid Request: the message is not a JSON-RPC 2.0 message.` | §6.2 | No |
-| Not UTF-8 or not JSON ("Parse error") | −32700, 400 | `Parse error: the message is not valid JSON in UTF-8.` | Never (`null`) | No |
-| Over the byte limit ("Message too large") | −32600, 413 | `Message too large: the message is over this server's size limit.` | Never | No |
+| Valid JSON, not a JSON-RPC message (today "Invalid Request") | −32600, 400 | `Invalid Request: the message is not a JSON-RPC 2.0 message.` | §6.2 | No |
+| An empty HTTP body (`http-edge.ts:559`; today "Invalid Request") | −32600, 400 | `Invalid Request: the request body is empty.` | Never (`null`) | No |
+| An HTTP body that couldn't be read (fetch face, `http-edge.ts:706`; today "Invalid Request") | −32600, 400 | `Invalid Request: the request body could not be read.` | Never | No |
+| Not UTF-8 or not JSON ("Parse error") | −32700, 400 | `Parse error: the message is not valid JSON in UTF-8.` | Never | No |
+| Over the byte limit ("Message too large") | −32600, 413 (stdio: one line as it crosses the limit) | `Message too large: the message is over this server's size limit.` | Never | No |
 | A JSON array ("Batch requests are not supported") | −32600, 400 | `Batch requests are not supported: send one JSON-RPC message at a time.` | Never | No |
 | Refused `Host` or `Origin` ("Forbidden") | −32600, 403 | `Forbidden: this request's Host or Origin is not allowed.` | Never | No |
 
+**Where "not JSON-RPC" is checked:**
+- On stdio, the SDK's `parseJSONRPCMessage` refuses the message (`src/transport/stdio.ts:240-245`). That includes JSON that isn't an object, such as a number or a string.
+- On HTTP, MCPack itself refuses only JSON that isn't an object (`http-edge.ts:571`). An object that isn't JSON-RPC goes to the SDK, which answers with its own text. 20-06 adds the same `parseJSONRPCMessage` check to the HTTP edge's `checkBody`, so the row holds on both transports.
+
+**Unchanged:**
+- **Node-face read failures.** An HTTP body read that fails or is aborted on the Node face still closes the connection with no answer (`http-edge.ts:626-628`).
+- **Empty stdio lines** are still ignored (`stdio.ts:224`).
+- **These answers stay as they are:**
+
+  | Answer | Text |
+  |---|---|
+  | 401 | The `WWW-Authenticate: Bearer error="invalid_token"` challenge with the description `The access token is invalid.` (`http-edge.ts:162`, `:505-515`) |
+  | 404 | −32000 `Not found` |
+  | 405 | −32000 `Method not allowed`, with `Allow: POST` |
+  | 415 | −32000 `Unsupported Media Type: Content-Type must be application/json` |
+  | 500 | −32603 `Internal error` (`http-edge.ts:155-159`) |
+
 **Rules:**
-- **No numbers.** No text names a limit, the nesting depth, the byte limit, the hook's reason, or any byte of the input. The only exceptions are the echoed `id` and the three reserved names, which are fixed text.
-- **The decision ID** is the one the gate's `scanRefused` record carries (`src/gate.ts:1314-1318`: rule `raw_scan.<reason>`). The gate returns it to the transport.
-  - With evidence on and a usable principal, a `denied` record with that decision ID is written before the answer, as today.
-  - Without evidence the decision ID is still fresh and still sent. That matches tool refusals.
-- **No `error.data` member.**
+- **No numbers or input.** No text names a limit, the nesting depth, the byte limit or the hook's reason. Apart from the echoed `id`, no text holds any byte of the input. The three reserved member names are fixed text.
+- **The body is built per refusal.** The members come in this order: `{"jsonrpc":"2.0","id":<id or null>,"error":{"code":<code>,"message":"<text> (decision dec_…)"}}`. There is no `error.data` member.
+
+**How the decision ID reaches both transports.**
+- `gate.scanRefused(principal, reason)` returns `Promise<string>`: the decision ID it used (`gate.ts:1314-1318`, today `Promise<void>`).
+  - It is always a fresh ID, also when nothing is recorded (no evidence, or no usable principal).
+  - With evidence and a usable principal, the `denied` record (rule `raw_scan.<reason>`) is written with that ID before the answer, as today.
+- **stdio.** `onScanRefused(reason)` returns `string | Promise<string>`. The transport writes the answer after it settles (`stdio.ts:270-280`).
+- **HTTP.** `recordScanRefusal` returns the decision ID the same way, before `writeAnswer` (`http-edge.ts:577-583`, `:631-634`).
+- **When the callback fails.** If it is absent, throws or rejects, the transport makes its own fresh decision ID (`dec_` plus 16 random bytes in base64url, as `newDecisionId()` does). It reports the error as today, and answers.
 
 ### 6.2 The `id` echo
 
-The `id` is taken from the raw bytes by a top-level-only extractor, never by parsing the refused message:
-- **Single pass.** One linear, string-aware pass that skips nested values with a depth counter, without recursing. It is bounded by the message size, which is already within the byte limit.
-- **Which member.** Exactly one top-level member whose raw key bytes are `"id"`, with no escapes.
-- **Allowed values.** A JSON number matching `-?(0|[1-9][0-9]{0,14})` (a safe integer), or a JSON string of 1–128 bytes of printable ASCII (0x20–0x7E) with no `"` or `\`.
-- **Output.** The value is re-serialised from what was read. Anything else, including a duplicated `id`, gives `"id": null`.
+The `id` is read from the raw bytes by a top-level-only pass, never by parsing the refused message. The raw scan runs before the UTF-8 decode (`stdio.ts:229-232`, `http-edge.ts:559-563`), so the bytes may be malformed after the point the scan refused.
 
-This is stricter than D-20-17's draft rule (which allowed any non-control characters): printable ASCII only. See open item 3. Nothing else from the input is ever echoed.
+**The pass.** One linear pass with no recursion. Nested values are skipped with a depth counter. It is bounded by the message size, which is already within the byte limit. It runs once, only on a refusal in the rows marked §6.2.
+
+**The grammar the pass accepts.** Anything else gives `"id": null`.
+
+```
+message   = *ws "{" *ws [ member *( *ws "," *ws member ) ] *ws "}" *ws EOF
+member    = key *ws ":" *ws value
+key       = DQUOTE *key-char DQUOTE            ; raw bytes; a key containing "\" (any escape) → null
+key-char  = any byte except DQUOTE and "\"
+value     = string / nested / token
+string    = DQUOTE *( "\" any-byte / any byte except DQUOTE and "\" ) DQUOTE
+nested    = "{" … "}" / "[" … "]"             ; skipped by depth, strings honoured; must close
+token     = 1*( ALPHA / DIGIT / "+" / "-" / "." )
+ws        = %x20 / %x09 / %x0A / %x0D
+```
+
+**Rules on top of the grammar:**
+1. **No escapes in keys.** Any top-level key containing `\` gives `null`, whatever it decodes to.
+2. **Value ends.** After each value, only whitespace and then `,` or `}` may follow. A `}` right after a `,` (a trailing comma) gives `null`.
+3. **Complete input.** The pass must reach the top-level object's closing `}`, followed only by whitespace to the end. Any top-level syntax error, an unclosed string or nested value, or an early end gives `null`.
+4. **Requests only.** The top level must have a `method` member whose value is a string, and no `result` or `error` member. JSON-RPC IDs are per sender. Echoing the `id` of a client's response to a server request would fail the client's own pending request with the same `id`.
+5. **Exactly one `id` member.**
+6. **The `id` value**, matched on its raw bytes:
+   - a number matching `0|-?[1-9][0-9]{0,14}` (a safe integer; `-0`, fractions and exponents excluded);
+   - or a string `"…"` of 1–128 bytes, each 0x20–0x7E except `"` and `\`.
+7. **Exact echo.** The `id` in the answer is exactly the matched bytes.
+
+**Test vectors** (20-06's IG tests; 20-06 also fuzzes the pass against `scanRawJson`). In every row the message was refused, by the raw scan unless noted:
+
+| # | Raw message | `id` in the answer |
+|---|---|---|
+| 1 | `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"a":1,"a":2}}` | `7` |
+| 2 | `{"jsonrpc":"2.0","id":"req-12","method":"x","params":{"__proto__":1}}` | `"req-12"` |
+| 3 | `{"id":0,"method":"x","p":{"a":1,"a":1}}` | `0` |
+| 4 | `{"id":123456789012345,"method":"x","p":{"a":1,"a":1}}` (15 digits) | `123456789012345` |
+| 5 | ` ⏎ {"method":"x" , "id" : "abc","p":[{"a":1,"a":2}]} ⏎ ` (whitespace around) | `"abc"` |
+| 6 | `{"a":"\\","id":1,"method":"x","p":{"__proto__":1}}` (an escaped backslash in a value) | `1` |
+| 7 | `{"id":1,"id":2,"method":"x"}` (two `id` members) | `null` |
+| 8 | `{"id":1,"id":2,"method":"x"}` (an escaped key) | `null` |
+| 9 | `{"jsonrpc":"2.0","id":5,"result":{"a":1,"a":2}}` (a response) | `null` |
+| 10 | `{"id":5,"method":"x","error":{"code":1,"code":2}}` (has `error`) | `null` |
+| 11 | `{"id":5,"params":{"a":1,"a":2}}` (no `method`) | `null` |
+| 12 | `{"id":5,"method":3,"p":{"a":1,"a":2}}` (`method` not a string) | `null` |
+| 13 | `{"id":-0,"method":"x","p":{"a":1,"a":2}}` | `null` |
+| 14 | `{"id":1.5,"method":"x","p":{"a":1,"a":2}}` | `null` |
+| 15 | `{"id":1e3,"method":"x","p":{"a":1,"a":2}}` | `null` |
+| 16 | `{"id":12abc,"method":"x","__proto__":1}` (a bad token) | `null` |
+| 17 | `{"id":1234567890123456,"method":"x","p":{"a":1,"a":2}}` (16 digits) | `null` |
+| 18 | `{"id":"a\"b","method":"x","p":{"a":1,"a":2}}` (an escape in the `id`) | `null` |
+| 19 | `{"id":"<129 × a>","method":"x","p":{"a":1,"a":2}}` | `null` |
+| 20 | `{"id":"ü","method":"x","p":{"a":1,"a":2}}` (non-ASCII) | `null` |
+| 21 | `{"id":null,"method":"x","p":{"a":1,"a":2}}` | `null` |
+| 22 | `{"id":{"x":1},"method":"x","p":{"a":1,"a":2}}` | `null` |
+| 23 | `{"a":"id","b":1,"method":"x","p":{"a":1,"a":2}}` (`id` only as a value) | `null` |
+| 24 | `{"id":3,"method":"x","p":{"a":1,"a":2}` (no closing `}`) | `null` |
+| 25 | `{"id":3,"method":"x","p":"ab` (ends inside a string) | `null` |
+| 26 | `{"id":3,"method":"x","p":{"a":1,"a":2}} x` (trailing bytes) | `null` |
+| 27 | `{"id":3,"method":"x","p":{"a":1,"a":2},}` (a trailing comma) | `null` |
+| 28 | `{"id":3,"method":"x","p":{"a":1,"a":2},"q":"<byte 0xFF>"}` (invalid UTF-8 inside a string) | `3` |
+| 29 | `{"id":4,"method":"x"}` refused by the scan hook | `4` |
+| 30 | `{"id":4}` (valid JSON, not JSON-RPC: no `method`) | `null` |
 
 ---
 
@@ -653,37 +916,83 @@ This is stricter than D-20-17's draft rule (which allowed any non-control charac
 // PERSISTED_LIMITS (src/contracts.ts:102) gains:
 principalScopes: 128,          // scopes per principal
 scopeBytes: 256,               // UTF-8 bytes per scope
-principalScopesBytes: 4096,    // UTF-8 bytes of all scopes together (the sum of each scope's bytes)
+principalScopesBytes: 4096,    // UTF-8 bytes of JSON.stringify(scopes): the stored size, brackets, quotes, commas and escapes included
 ```
 
-**Where it applies,** to every principal, whatever made it:
-- **A verified token,** after the lone-surrogate check (`src/identity/principal.ts:84`).
-- **A custom `identity.resolver`'s principal,** beside `carriesLoneSurrogate` (`src/identity/resolver.ts:106-108`).
-- **A principal handed to `createGate` directly.** The gate's own `isUsablePrincipal` check also checks lone surrogates, cached per principal object (carry 14).
-- **The static principal** has no scopes (`src/identity/static.ts:27`), so nothing changes there.
+**What the limits do.** The values stand as the board decided. They bound the stored size of a principal's scopes. They don't guarantee that a call can be held:
+- `heldRequestBytes` (8 KiB) caps only the canonical `{ tool, args }` (`src/holds/admit.ts:393-396`).
+- The sealed `StoredRequest` holds the principal, the tool, the arguments, salts, digests, the idempotency key and the plan handle. It is checked after sealing against `recordBytes` (16 KiB) (`admit.ts:521-526`). Sealing is AES-GCM output in base64url, so it grows by about a third.
+- A call with arguments near 8 KiB and a large principal is therefore still denied `record_too_large`. That fails closed: it is refused at admission, never written in part.
+- 20-07 adds a worst-case test: 8 KiB of arguments with the largest principal the limits allow is either held or denied `record_too_large` at admission, and nothing fails later at the writer.
 
-**Refusal:**
-- **Never truncated.** A principal over a limit is refused, never cut down.
-- **On the wire.** Over HTTP the caller gets today's 401 `invalid_token` with the one fixed text (`resolver.ts:151`, "The access token is invalid."). Nothing on the wire names the limit.
-- **Operator line [DOCUMENTED]**, at most once per process per issuer, or once for the resolver:
+**Principals made by MCPack.** Its token mapping (`src/identity/principal.ts:75-112`) already bounds the subject, client ID and claim values to 256 bytes, the delegation chain to 8 hops, and freezes its arrays. 20-07 adds the scope limits there, after the lone-surrogate check (`principal.ts:84`).
 
-  ```
-  MCPack: a token from issuer "<issuer>" was refused: its scopes are over MCPack's limits (at most 128 scopes of at most 256 bytes each, 4,096 bytes in total). Check the scopes this issuer puts in access tokens for this audience.
-  MCPack: the identity resolver returned a principal whose scopes are over MCPack's limits (at most 128 scopes of at most 256 bytes each, 4,096 bytes in total); it was refused.
-  ```
+**Principals from outside.** These come from:
+- a custom `identity.resolver` (`src/identity/resolver.ts:106-108`);
+- a principal handed to `createGate` directly;
+- `handle.approvals` (approvers and operators, `src/approvals/queue.ts:591`, `:711`, `:724`; `dead-letter.ts:521`, `:530`, `:725`);
+- the approver endpoint (`src/approver/listener.ts:474-475`).
 
-  The issuer is one of the configured trusted issuers, not caller text, and it is display-escaped.
+MCPack handles each one the same way:
+1. **Deep-copy** the principal's own fields; unknown fields are dropped.
+2. **Check the copy** against every identity limit:
+   - `kind` is `verified` or `static`;
+   - `issuer` and `subject` are non-empty and at most `subjectBytes` (256);
+   - `tenant` and `clientId`, when present, are at most 256 bytes;
+   - `quotaKey` and `userKey` are non-empty;
+   - `delegation` has at most `delegationHops` (8) entries, each with `subject`, and `issuer` when present, at most 256 bytes;
+   - `scopes` meets the three scope limits;
+   - `claims`, when present, holds string, number or boolean values, strings at most 256 bytes;
+   - `tokenExpiresAt`, when present, is a finite number;
+   - arrays hold only own string elements, with no holes;
+   - no string anywhere has a lone surrogate.
+3. **Deep-freeze the copy** and use only the copy.
 
-**Why 4,096 in total:** a held call stores the caller's principal in its sealed request, which is capped at 8 KiB (`heldRequestBytes`). The earlier proposal of 64 × 256 bytes allowed 16 KiB of scopes, so some callers' calls could never be held (D-20-23).
+**The cache.** MCPack caches only principals it made itself: its token mapping's, the static principal and its checked copies, in a `WeakSet`. Any other object is checked and copied each time it enters. A shallow-frozen object with a mutable `scopes` array therefore can't pass once and change afterwards. Today `isUsablePrincipal` checks only a top-level freeze and that two fields are arrays (`resolver.ts:222-231`).
 
-### 7.1 The webhook verifier's clock (carry 7, also 20-07) **[PUBLIC, STABLE]**
+**Refusal.** A principal over a limit is refused, never cut down:
 
-- **Today.** `verifyHoldWebhook` removes `seen` entries past their time, then checks staleness against the receiver's clock as it reads now (`src/events/verify.ts:136`, `:162`, `:175`). A receiver clock that runs ahead, removes an entry, then steps back can accept a replay of that delivery inside the tolerance window.
-- **From 20-07.** The verifier keeps the highest clock reading it has seen for each `seen` map (a `WeakMap` keyed by the caller's map, inside MCPack).
-  - A delivery is `stale` when its timestamp is more than `toleranceSeconds` from the receiver's clock now, or more than `toleranceSeconds` behind that highest reading.
-  - Entries are removed only when they are past their time on the highest reading.
-- **No signature change.** Nothing new appears in `seen`. A new map starts with no history, as today.
-- See open item 6.
+| Where | What happens |
+|---|---|
+| The MCP endpoint over HTTP | Today's 401 `invalid_token`, with the one fixed text "The access token is invalid." (`resolver.ts:152`). Nothing on the wire names the limit |
+| The approver endpoint | Its 401 `invalid_token` (`src/approver/routes.ts:121`). B-20-4 therefore also reaches approvers |
+| `handle.approvals` | As an unusable principal today: `list` and `deadLetters` return nothing, `get` and `deadLetter` return undefined, and `decide` and `act` are refused |
+| `createGate` | As an unusable principal today: the call is refused (`gate.ts:1136`, `:1152`) |
+| stdio | It never calls a resolver. It serves the static principal from configuration (`serve.ts:676-678`), which has no scopes. `identity.static` strings over 256 bytes or with a lone surrogate become a startup error in 20-07 (`MCPack: identity.static.<field> …`). Today they are unbounded (`src/identity/config.ts:603-609`) |
+
+**Operator lines [DOCUMENTED]**, each at most once per process per source:
+
+```
+MCPack: a token from issuer "<issuer>" was refused: its principal is over MCPack's identity limits (at most 128 scopes of at most 256 bytes, 4,096 bytes in all as JSON; names and claim values at most 256 bytes; at most 8 delegation hops). Check what this issuer puts in access tokens for this server's audiences (the MCP endpoint and the approver endpoint).
+MCPack: <the identity resolver | a caller of handle.approvals | a caller of createGate> gave a principal over MCPack's identity limits; it was refused.
+```
+
+The issuer comes from the configured trusted issuers, not from caller text, and it is display-escaped. 20-07 tests that each line is printed once, including at the approver endpoint.
+
+### 7.1 The webhook verifier's replay memory (carry 7, also 20-07) **[PUBLIC, STABLE]**
+
+**Today** `verifyHoldWebhook` works in this order (`src/events/verify.ts:136-190`):
+1. It reads the headers, then finds the key.
+2. It checks the signature.
+3. It checks staleness against the receiver's clock now (`:162`).
+4. It parses the body.
+5. It removes `seen` entries past their time (`:175`).
+6. It refuses a replayed signature (`:176`), then skips event IDs it has seen.
+
+The weakness: once an entry has been removed, a receiver clock that steps back can accept a replay of that delivery inside the tolerance window.
+
+**From 20-07, the removal floor.**
+- The verifier keeps one number per `seen` map: the highest `until` of any entry it has removed. It is kept in a `WeakMap` inside MCPack, keyed by the caller's map.
+- After step 5, a delivery whose own `until`, `(timestamp + toleranceSeconds) × 1000`, is at or below that floor is refused as `stale`. These are exactly the deliveries whose memory may already be gone.
+- Entries are still removed on the receiver's clock now.
+
+**Why this rule.**
+- Only a delivery that passed the signature and staleness checks reaches step 5, so an unsigned request can't move the floor.
+- In steady state, the floor stays below now minus the tolerance, so nothing extra is refused.
+- After a step back, only possible replays are refused.
+- A forward clock jump refuses no newer good delivery. The sender's gate clock never goes back, so a new delivery's `until` is above every removed one.
+
+**No signature change.** Nothing new appears in `seen`. A new map starts with no history, as today.
 
 ---
 
@@ -698,8 +1007,12 @@ interface Principal {
 }
 ```
 
-- **Same value.** It is `JSON.stringify([issuer, tenant, subject, clientId])` (`principal.ts:108`, `static.ts:42`). No stored digest, pseudonym (`principalKey`), MAC (`src/crypto/request-state.ts`) or state key changes.
-- **Read fallback.** A sealed request in an existing journal names `budgetKey`. When it is read, a principal with `budgetKey` and no `quotaKey` is read as `quotaKey`. Writers write `quotaKey` only. 20-14's test: a journal from `main` before the rename, with a held call, restarts and runs it.
+- **Same value.** It is `JSON.stringify([issuer, tenant, subject, clientId])` (`principal.ts:108`, `static.ts:42`). No stored digest, pseudonym (`principalKey`), MAC (`src/crypto/request-state.ts:28-29`) or state key changes.
+- **Read fallback.** A sealed request in an existing journal names `budgetKey`. Each reader takes a principal with `budgetKey` and no `quotaKey` as `quotaKey`, then deep-freezes the result so it passes the principal check (§7). Writers write `quotaKey` only. The readers:
+  - `openStoredRequest` (`src/approvals/run.ts:232-250`), used by the run on approval (`run.ts:526`), the dead letter's re-dispatch (`dead-letter.ts:446`) and `HoldView` (`hold-view.ts:243`);
+  - `openPlanRequest` (`src/approver/hold-view.ts:320-334`), for plan holds (`PlanHoldRequest`, written at `src/plans/plan-store.ts:814`);
+  - `callerOf` (`src/journal/switch.ts:293`), for a principal-key switch. Today it tests `typeof stored.principal.budgetKey === 'string'` and would skip recomputing silently.
+- **20-14's test.** A journal from `main` before the rename, with a held call and a plan hold, restarts and runs the call; a principal-key switch then recomputes both.
 - **No fallback for custom resolvers.** A resolver that returns `budgetKey` is refused like any malformed principal. That is acceptable on unreleased `main` and is listed in Appendix B.
 - **The 30 references in `src/` and the one in the CHANGELOG** are renamed. "Budget" stays only where it means a latency budget (`fsyncBudgetCeilingMs`, `metrics().journal.fsyncProbe.budgetMs`).
 
@@ -710,7 +1023,7 @@ interface Principal {
 ### 8.3 4d: SHA-384 only
 
 - **2.0 writes SHA-384 only** (`src/serve.ts:1483`). No configuration chooses another method.
-- **Reading.** `HashAlg` keeps `'sha256' | 'sha384' | 'sha512'` for reading and verifying: `verifyEvidenceChain` and `mcpack journal verify` accept all three.
+- **Reading.** `HashAlg` keeps `'sha256' | 'sha384' | 'sha512'` for reading and verifying: `verifyEvidenceChain`, `mcpack journal verify` and a checkpoint store's digest (§2.3 rule 2) accept all three.
 - **`policyHash` is a fixed SHA-384 identifier,** not a hash setting.
 - **v1 drops ADR-004 v0's "A deployment may still choose SHA-256"** (decision 9, v0 line 140). A configurable method, and threading it through the gate (carry 4), come later as an addition.
 
@@ -731,12 +1044,14 @@ There is no plan-revoke command or route in 2.0. v1's "Not in v1" section names 
 - **Record shapes** are [PUBLIC, STABLE] (§4).
 - **Rule IDs and fact names** are [DOCUMENTED] with one rule: 2.x may add them, never rename or remove them, and a reader must ignore ones it doesn't know.
 - **The catalogue.** `docs/evidence-rules.md` ("Evidence vocabulary" in the nav) lists:
-  - every rule ID core writes (about 120 literals by a rough count, plus templates such as `raw_scan.<reason>` and `hold.<outcome>`: `raw_scan.*`, `args.*`, `target.*`, `plan.*`, `hold.*`, `approval.*`, `dead_letter.*`, `engine.*`, `evidence.*`, `journal.*`, …), with its phase or phases and its meaning;
-  - every built-in fact name: `effect`, `measure`, `unit`, `cumulative`, `target`, `target.<path>`, `target.<n>`, `mixedScript`, `nonAscii` (`src/holds/admit.ts:141-184`);
-  - and says that a rulebook's own rule IDs appear as written.
+  - every rule ID core writes, with its phase or phases and its meaning. A rough count finds about 120 literals, plus templates such as `raw_scan.<reason>` and `hold.<outcome>`. The families are `raw_scan.*`, `args.*`, `target.*`, `plan.*`, `hold.*` (with `hold.after_uncertain`, `hold.after_settled_done` and `hold.after_settled_not_done`), `approval.*`, `dead_letter.*`, `engine.*`, `evidence.*`, `journal.*`, `gate.closing` and the rest;
+  - the reserved prefixes and IDs (§2.1 rule 8);
+  - every built-in fact name: `effect`, `measure`, `unit`, `cumulative`, `target`, `target.<path>`, `target.<n>`, `mixedScript`, `nonAscii` (`src/holds/admit.ts:141-184`).
+- **Deployment text is outside it.** A rulebook's own rule IDs and a configured engine's rule IDs are deployment text. They appear as written, and they are not in the frozen list.
 - **The test that pins it.** `test/evidence-vocabulary.test.ts` reads `src/` with the TypeScript compiler, as `test/guards.test.ts` does. It collects every rule-ID literal and template, and fails:
   - when the catalogue lacks one;
   - when an ID or fact name in the last release's frozen list is missing from the code or the catalogue. The list is `test/fixtures/evidence-vocabulary-2.0.0.json`, written once at the 2.0.0 release and never edited; each later release adds its own frozen list.
+- **Before 2.0.0.** While the fixture doesn't exist, the test checks the code against the catalogue only. It also asserts that `package.json`'s version is below 2.0.0, so the release can't ship without the fixture.
 - **Built by:** 20-15, with one audit pass over rough names before the catalogue is published.
 
 ---
@@ -764,6 +1079,7 @@ readonly duties: null | Readonly<Record<'listener' | 'events' | 'drain' | 'sweep
 - **`fenceRefusals`** is today's internal `DutyHandle.fenceRefusals` (`src/journal/duties.ts:388-392`).
 - **Wiring the compaction duty (20-10).** Its fenced commits (`settleKept`, the compaction itself) don't report refusals yet (20-02 deviation 5). 20-10 wires them to `fenceRefused`, so the field is true for all five duties.
 - **The listener duty** makes no fenced commits; its count stays 0. v1 says so.
+- **After `destroy()`.** `metrics()` stays readable after `destroy()` resolves, with the last values (§5.1). The shutdown part of `recordsLost` is visible only then.
 - **Compaction's write-lock hold** stays internal until incremental compaction is decided.
 
 ---
@@ -775,15 +1091,18 @@ For Phase 22's migration guide. None affects 1.1.x users beyond what is already 
 | # | Change | Who notices | Plan |
 |---|---|---|---|
 | B-20-1 | `Principal.budgetKey` renamed `quotaKey` | Custom `identity.resolver`s and code reading the principal (`MCPackHandlerContext.principal`, engines) | 20-14 |
-| B-20-2 | `MCPackHandle.destroy()` returns `Promise<void>` and takes `{ drainMs }` | Code with `no-floating-promises` linting; code that relied on the backend closing at once | 20-11 |
-| B-20-3 | Ingress refusal `message` texts change; scan and not-JSON-RPC refusals may echo the request's `id`; scan refusals carry a decision ID | Clients matching on the exact texts `Invalid Request`, `Parse error`, `Message too large`, `Batch requests are not supported`, `Forbidden` | 20-06 |
-| B-20-4 | Principals over 128 scopes, 256 bytes a scope or 4,096 bytes in total are refused (401) | Deployments whose issuer puts many scopes in tokens | 20-07 |
-| B-20-5 | A run on approval's `approval` record comes before its `authorized` record; a re-dispatch's `dead_letter` before `authorized` | Evidence readers that assumed the old order | 20-08 |
-| B-20-6 | A tool error for an `uncertain` execution adds an evidence-only `uncertain` record, and no longer raises a second `hold.uncertain` event or resets the dead letter's retention | Hold-event consumers that counted two events | 20-08 |
-| B-20-7 | `fileEvidenceSink`'s checkpoint store rejects a malformed checkpoint or one for another deployment (it used to answer by the chain rule alone) | Only misuse; MCPack never sends these | 20-09 |
-| B-20-8 | `verifyHoldWebhook` refuses as `stale` a delivery more than the tolerance behind the highest receiver-clock reading it has seen for that `seen` map (§7.1; carry 7) | Receivers whose clock steps back by more than the tolerance; they refuse deliveries until it recovers | 20-07 |
+| B-20-2 | `MCPackHandle.destroy()` returns `Promise<void>` and takes `{ timeoutMs }`. After it is called: new tool calls and `declare_intent` are refused (generic refusal, rule `gate.closing`); `handle.approvals` decisions and actions answer `journal_unavailable`; the approver listener closes; the listener, events, sweep and compaction duties are released at once; runs in flight are awaited up to the deadline (§5.1) | Code with `no-floating-promises` linting; code that relied on the backend closing at once; code that called the handle after `destroy()` | 20-11 |
+| B-20-3 | Ingress refusal `message` texts change. The HTTP edge refuses non-JSON-RPC objects itself (they used to reach the SDK's own answer). Scan, hook and not-JSON-RPC refusals may echo the request's `id` (requests only). Scan and hook refusals carry a decision ID. Empty and unreadable HTTP bodies get their own texts | Clients matching on the exact texts `Invalid Request`, `Parse error`, `Message too large`, `Batch requests are not supported`, `Forbidden`, or on the SDK's answer to a non-JSON-RPC HTTP body | 20-06 |
+| B-20-4 | Principals over 128 scopes, 256 bytes a scope or 4,096 bytes of scopes as JSON are refused. That covers tokens at the MCP and approver endpoints, custom resolvers, `handle.approvals` and `createGate`. Principals from outside are also held to the other identity limits, deep-copied (unknown fields dropped) and frozen. `identity.static` strings over 256 bytes or with a lone surrogate are a startup error | Deployments whose issuer puts many scopes in tokens; custom resolvers returning long values, extra fields or mutable principals; long `identity.static` values | 20-07 |
+| B-20-5 | A run on approval's `approval` record comes before its `authorized` record; a re-dispatch's `dead_letter` comes before `authorized` | Evidence readers that assumed the old order | 20-08 |
+| B-20-6 | A tool error for an `uncertain` execution adds an `uncertain` record (`hold.after_uncertain`). It no longer raises a second `hold.uncertain` event or resets the dead letter's retention. `errorClass` and the sealed result are still updated | Hold-event consumers that counted two events | 20-08 |
+| B-20-7 | `fileEvidenceSink`'s checkpoint store rejects a malformed checkpoint or one for another deployment (it used to answer by the chain rule alone). `checkpointProblem`'s first two messages become fixed texts | Only misuse, since MCPack never sends these; operators matching the old startup message | 20-09 |
+| B-20-8 | `verifyHoldWebhook` refuses as `stale` a delivery whose `until` is at or below the highest `until` it has removed from that `seen` map (§7.1; carry 7) | Receivers whose clock steps back past removed entries: they refuse only possible replays | 20-07 |
 | B-20-9 | ADR-004 v0's `Hold`, `Plan`, `PlanStatus`, `ApprovalGrant` become [INTERNAL] (none was exported) | Nobody in code; adapter authors reading v0 | 20-15 |
 | B-20-10 | v0's "may still choose SHA-256" withdrawn for 2.0 | Nobody in code (it was never configurable) | 20-15 |
+| B-20-11 | A configured engine's output is `engine.error` when: a rule ID uses a reserved prefix or ID; any ID, score key, `detail` or `hold.reason` has a lone surrogate; `detail` is over 1,024 bytes or `hold.reason` over 256; `hold.approverRole` isn't a role in `config.roles`; or `hold` isn't an object (it used to be coerced) (§2.1) | Engines using core-looking rule IDs, long details, or approver roles outside `config.roles` | 20-05, 20-14 |
+| B-20-12 | A tool result for an execution an operator settled is recorded (and a success after `settled_not_done` is charged again) whether it arrived late or not; an on-time one used to be dropped (§4.3 (b)) | Evidence readers and quota reports | 20-08 |
+| B-20-13 | `ApproverClientError` reports a socket that doesn't exist as `network`, not `unsafe_socket` (§5.5) | Approver tools that matched `unsafe_socket` to mean "not started yet" | 20-11 |
 
 These are additive and not breaking:
 - the `./conformance` export;
@@ -794,42 +1113,137 @@ These are additive and not breaking:
 - the two metrics fields;
 - `mcpack manifest pins` and `mcpack keys init`;
 - `PERSISTED_LIMITS`' three new keys;
-- the rule ID `hold.after_uncertain`.
+- `RESERVED_RULE_PREFIXES` and `RESERVED_RULE_IDS`;
+- the rule IDs `hold.after_uncertain` and `gate.closing`.
 
 ---
 
 ## 11. Open items for the board
 
-1. **Engine output over the caps.**
-   - The code drops rules past 16 (critical hits kept) and scores past 16 (`risk-engine.ts:204-211`).
-   - The comment on `PERSISTED_LIMITS` (`src/contracts.ts:98`) says over-cap output is an engine error, which fails closed.
-   - **Recommendation:** keep the code's behaviour and fix the comment in 20-14. Failing a whole decision because an engine reported a 17th low-severity rule would turn a verbose engine into an outage, and critical hits are never dropped.
-2. **`destroy()`'s default `drainMs`.**
-   - **Recommendation: 5,000 ms.** It is long enough for a healthy sink to take a few batches, and short enough to fit a typical 30 s stop grace period with room for the journal's close.
-   - 0 keeps today's behaviour.
-3. **How the `id` is found, and which values are echoed.**
-   - D-20-17 says the `id` is echoed when the message was "parsed as JSON-RPC". The raw scan refuses before anything is parsed, and parsing a message the scan refused (a duplicate key, a 200-deep nesting) is what the scan exists to avoid.
-   - D-20-17's draft also allowed strings with no control, invisible or BiDi characters.
-   - **Recommendation:** the bounded top-level extractor of §6.2, which reads only the top level of the raw bytes, and printable ASCII only. It needs no parse of hostile input and no Unicode tables on the refusal path, and it covers the integer and short ASCII IDs clients use. Any other ID gets `null`.
-4. **Where the decision ID goes** in a JSON-RPC error.
-   - **Recommendation:** the message suffix ` (decision dec_…)` only, as tool refusals do, with no `error.data`. One format everywhere, and nothing new for clients to parse.
-5. **The scope-limit operator line**, once per process per issuer.
-   - **Recommendation:** as written in §7.
-   - The alternative is no line: refused callers would then look like any bad token, and an operator would have no way to see why a whole identity provider stopped working.
-6. **Where the webhook verifier keeps its highest clock reading** (§7.1).
-   - The options: (a) a `WeakMap` inside MCPack keyed by the caller's `seen` map; (b) a reserved entry in `seen`; (c) a new option the caller passes.
-   - **Recommendation: (a).** No signature change, nothing new for receivers to skip when they iterate `seen`, and the same lifetime as `seen` itself. A receiver that rebuilds `seen` after a restart starts with no history, which is today's behaviour.
+Settled since the first draft:
+- engine truncation is kept, with one operator line (§2.1 rule 6);
+- the `id` pass and its rules (§6.2);
+- the decision ID only as a message suffix;
+- the scope-limit operator line;
+- the webhook verifier's removal floor (§7.1).
+
+The open choices:
+
+1. **`destroy()`'s default `timeoutMs` and its split.**
+   - **Recommendation: 5,000 ms**, split as the drain until ¾, runs until ⅞, and the checkpoint and sink close until the end (§5.1).
+   - With the defaults, the worst case is 7 s in build and wrap mode and 9 s in proxy mode. Both fit a 10-second stop grace.
+   - 0 means no final drain.
+2. **What `ok` needs.**
+   - **Recommendation: yes** to both parts, the CTO's position:
+     - `readBack` is a required parameter;
+     - every hook a required check needs must be given for `ok` to be true: `fault` for S3, X1, X2 and X4, and `mustNotAllow` for F3.
+   - The alternative is the first draft's: `ok` with a `notChecked` list. A sink that stores nothing could then report `ok`.
+3. **Rulebook condition IDs and the reserved prefixes.**
+   - **Recommendation:** make a rulebook condition ID under a reserved prefix a startup error too. A rulebook's `hold.approved` would confuse evidence exactly as an engine's would. It changes rulebook validation, not any policy hash of a valid rulebook.
+4. **Engine `detail` and `hold.reason`.**
+   - **Recommendation:** cap them now, at 1,024 and 256 bytes with no lone surrogate. 2.0 drops both, so a cap costs nothing now and lets a later release store them.
+   - The alternative is to forbid `detail` until it is stored.
+5. **A missing approver socket.**
+   - **Recommendation:** report it as `network` in every client mode, not only with `journal` (B-20-13). A socket that isn't there yet is not an unsafe one.
+
+**For the board's attention** (decided, but a change to what was signed or answered):
+- **The scope-limit rationale was wrong and is corrected** (§7). The limits (128, 256, 4,096) stand, but they bound stored size only. They don't guarantee a call can be held: arguments near 8 KiB with a large principal are still denied `record_too_large`, which fails closed.
+- **5c goes beyond "evidence-only"** (Q5). A late tool error on an `uncertain` execution still updates the execution's `errorClass` and sealed result, so an operator settling the dead letter sees the tool's answer. There is still no event and no retention reset.
+- **Results after an operator's settlement** are now recorded whether or not they arrived late (§4.3 (b)). An on-time one used to be dropped.
 
 ## 12. What the board signs in 20-01
 
-1. **The adapter contracts** (§2): the behaviour rules, the `location` split and the closed `Checkpoint`.
-2. **The conformance suite's API and checks** (§3), including `notChecked` for missing hooks.
-3. **The evidence amendment** (§4.4) and the `toolError` shape (§4.2).
-4. **The helpers' signatures, CLI usage and exit codes** (§5).
-5. **The ingress texts and the `id` rule** (§6).
-6. **The identity limits and their operator line, and the webhook verifier's clock** (§7, §7.1).
+1. **The adapter contracts** (§2): the behaviour rules, the reserved rule IDs, the `location` split, the fixed refusal texts and the closed `Checkpoint`.
+2. **The conformance suite's API and checks** (§3), including what `ok` means.
+3. **The evidence amendment** (§4.4), the late-result rules (§4.3) and the `toolError` shape (§4.2).
+4. **The helpers' signatures, CLI usage and exit codes** (§5), including `destroy()`'s steps and bound.
+5. **The ingress texts, the `id` grammar and its test vectors** (§6).
+6. **The identity limits, the checks on principals from outside, and their operator lines,** and the webhook verifier's removal floor (§7, §7.1).
 7. **§8.1–§8.6 and the metrics** (§9).
 8. **Appendix B.**
-9. **Open items 1–6.**
+9. **Open items 1–5,** and the three changes noted for the board's attention.
 
 *Format: 20-01 records the sign-off by changing this file's status to SIGNED OFF with the date and any changes, as 19-02 did.*
+
+---
+
+## 13. Review response
+
+Two independent reviews of the first draft (D-20-21):
+- `G-` is the Gemini review, an isolated clone at `d25f2bc`.
+- `C-` is the fresh-Claude review.
+
+Verdicts:
+- **Adopted:** the finding is taken as proposed.
+- **Adopted with change:** the problem is fixed, by a different or partial means.
+- **Rejected:** not taken.
+
+Findings the CTO's instructions didn't name were checked in the code before being adopted; their reason cites where.
+
+| ID | Finding | Verdict | Reason | Where |
+|---|---|---|---|---|
+| G-B1 | §7.1's high-water mark can refuse good deliveries after a forward clock jump | Adopted | Replaced by the removal floor both reviews propose | §7.1 |
+| G-B2 | `isUsablePrincipal` caching fails open on shallow-frozen principals; misses `handle.approvals` | Adopted with change | A deep copy, checked and deep-frozen at every entry, with a `WeakSet` of MCPack-made principals, rather than caching frozen inputs | §7 |
+| G-B3 | `destroy()` step 1 doesn't refuse work; non-drain duties are held through the drain | Adopted | Closing flag, refusals, listener closed, four duties released at once | §5.1 step 1 |
+| G-B4 | V2 lets a remote store write another deployment's chain | Adopted | V2 requires rejection for both locations | §3.4 |
+| G-B5 | F1 can't see `allow` + `critical` after `runEngine`; `sanitise` coerces `hold` and skips lone surrogates | Adopted | F1 judges the raw output; the hold and surrogate checks are added | §2.1 rule 4, §3.4 |
+| G-B6 | The `id` pass misses escaped duplicate keys; syntax underspecified; `-0` | Adopted with change | Any key with `\` gives `null`, which is stricter and simpler than its unescape-and-compare test; a grammar and 30 vectors | §6.2 |
+| G-M1 | The shutdown bound is wrong; pacing, `durable: false` flush and clock records are missed | Adopted | One overall bound, a flush before the drain, no pacing, one checkpoint attempt, and the true worst case stated; startup and generation drain call it with 0 | §5.1 |
+| G-M2 | Suite holes: mutation, `ctx.now`, unknown fields, S1 without read-back, fixed hash method, single-round C5/C6, leak in V1 | Adopted with change | D1 checks for changes; D5 is advisory rather than a D2 opt-out; O3; `readBack` required; C1 runs with `sha512` (verified: `checkpointDigest` uses the checkpoint's own method, `checkpoint.ts:202`); 32 rounds; V1 checks for sentinel values | §3.3, §3.4 |
+| G-M3 | `checkpointProblem` quotes keys and values | Adopted | Fixed texts | §2.3 rule 5 |
+| G-M4 | The HTTP edge doesn't refuse non-JSON-RPC objects; empty body unspecified | Adopted | `parseJSONRPCMessage` added on HTTP; an empty-body row | §6.1 |
+| G-M5 | An on-time result after `copy_died` and an operator's settlement is dropped | Adopted | Handled the same, late or not | §4.3 (b) |
+| G-M6 | Freeze hazards: literal types, public `drainTimings`, stable prose | Adopted | `number` and `string`, open unions, `drainTimings` removed, prose [DOCUMENTED] | §3.1–§3.3, §6.1 |
+| G-M7 | `keys init` exits 2 on Windows; `mcpack-approve` exits 1 | Adopted | Exit 1, refused | §5.3 |
+| G-m1 | `switch.ts:293` missing from the fallback | Adopted | Listed with the other readers | §8.1 |
+| G-m2 | B2 required versus D-20-04's advisory latency | Adopted | The bound is required; the figures are advisory | §3.4 |
+| G-m3 | Socket error codes differ by path length; the journal scan is unbounded | Adopted with change | Unified on `network`; `journal` must be absolute; the lookup counts against `timeoutMs`. The scan stays, because the path can't be computed (§5.5) | §5.5 |
+| G-m4 | `readFileSinkRecords` edge cases | Adopted | Missing and empty directories, argument validation, records without a numeric `evidenceSeq` kept | §5.4 |
+| G-m5 | `whenActive` ambiguity: active versus held, re-waiting, cleanup, precedence | Adopted | Tied to `active`; waits again after a loss; listener removed; precedence set | §5.6 |
+| G-m6 | Six citations | Adopted | All six corrected: `file-sink.ts:322`, "as today", 19-FORMAT-DRAFT §9, the verifier's order, the truncation order, `:162` and `:152` | §2.1, §2.3, §5.1, §5.2, §7, §7.1 |
+| G-n1 | Pins exit table omits `--tools` failures | Adopted | Added to exits 3 and 4 | §5.2 |
+| G-n2 | `manifestToolPins` input validation | Adopted | Validation listed; output always loads | §5.2 |
+| G-OI | Recommendations on open items 1–6, with conditions | Adopted | Every condition is met: B3, M1, B6, B1 | §11 |
+| G-S1 | 20-05: an empty corpus passes vacuously | Adopted | `MCPack:` error | §3.3 |
+| G-S2 | 20-09: how S2 aborts; `close()` in `finally`; opener reuse | Adopted | All three stated | §3.3 |
+| G-S3 | 20-06: empty body; decision ID when the callback is absent or throws | Adopted | Row added; the transport makes its own ID | §6.1 |
+| G-S4 | 20-11: an invalid `drainMs` under "never rejects" | Adopted | Now `timeoutMs`: the default is used and one line logged | §5.1 |
+| G-S5 | 20-15: what the vocabulary test checks before the fixture | Adopted | Code against catalogue, plus a version assertion | §8.6 |
+| C-M1 | `destroy()` step 1 isn't today's behaviour; the approver path stays open | Adopted | Flag, refusals and records, listener closed, duties released, runs awaited and their fate stated | §5.1 |
+| C-M2 | The bound ignores the checkpoint close, the duty stops and the journal; drain mechanics | Adopted | Target fixed, no pacing, backoff capped, position committed before stop, one deadline, worst case | §5.1 |
+| C-M3 | `ok` can be true for a sink that stores nothing; no unknown-field check; raw versus clamped | Adopted | `ok` needs every required check that applies; `readBack` required; O3; I1–I3 on the raw answer | §3.2–§3.4 |
+| C-M4 | The `id` pass: cross-wired responses, escaped keys, token ends, malformed tails | Adopted | All four rules, plus exact echo | §6.2 |
+| C-M6 | The 4,096-byte rationale is wrong; escaping not counted | Adopted | Rationale corrected, `JSON.stringify` measure, worst-case test. The RFC 6749 grammar alternative isn't needed | §7 |
+| C-M7 | Resolver principals skip the other limits; the cache can be bypassed | Adopted | Deep copy, every limit, deep freeze, `WeakSet`; approver endpoint and stdio stated | §7 |
+| C-M8 | One forward reading can refuse good deliveries | Adopted | Removal floor | §7.1 |
+| C-m1 | Wrong citations | Adopted | Corrected: `:162`, `:322`, `:152`, §9's reference, `:233` | §2.1, §2.3, §5.2, §7 |
+| C-m2 | Engine rule 1 imprecise; rule 8 wrong; `hold` unchecked; rule IDs not namespaced | Adopted | Rule 1 per `run.ts:353-367`; `detail` dropped in 2.0 and capped (verified: unused, `stages.ts:761`); `hold` checks; reserved prefixes | §2.1 |
+| C-m3 | §2.3 rule 1 contradicts the reference store | Adopted | Configured versus learned; V2 and R3 append A's first checkpoint first | §2.3, §3.4 |
+| C-m4 | The table misses producers; HTTP has no shape check; unchanged texts | Adopted | Three rows, the HTTP check, and the unchanged list | §6.1 |
+| C-m5 | Evidence: operator information lost; after-settled case; duplicate commit; adjacency | Adopted with change | (a), (c) and (d) as proposed. (b): the after-settled records are listed, and the phase difference is explained rather than aligned, since the board decided 5c as an `uncertain` record | §4.3, §4.4 |
+| C-m6 | Suite gaps: rounds, `ctx.now`, `Date` subclass, F4, API costs, X4 without its hook | Adopted with change | All taken; `drainTimings` is removed outright rather than kept as a pacing option or marked provisional | §3 |
+| C-m7 | Pins: wrap mode's input; unmapped upstream answers | Adopted | Takes `listTools().tools`; exit 3 | §5.2 |
+| C-m8 | Windows exit code; `fchmod` | Adopted | Exit 1; `fchmod` 0600 | §5.3 |
+| C-m9 | `readFileSinkRecords` should return `unknown[]` | Adopted | Changed | §5.4 |
+| C-m10 | `journalSocketFor` reads the whole journal; allow `{ journal, deployment }` | Adopted with change | The `{ journal, deployment }` option is not taken: the long path depends on the listener's temporary directory and user, and on its own `socketPath` (verified: `listener.ts:156-164`). The cost is documented and bounded by `timeoutMs` | §5.5 |
+| C-m11 | List the fallback readers | Adopted | Listed and re-frozen (verified: `hold-view.ts:320-334` is the plan-hold reader) | §8.1 |
+| C-m12 | `metrics()` after `destroy()`; Appendix B entries | Adopted | Both | §9, §10 |
+| C-n1 | An answer that moves back counts as a failure | Adopted | Verified at `drain.ts:432-436` | §2.2 |
+| C-n2 | The operator line's audience covers the approver | Adopted | Reworded | §7 |
+| C-OI | Open items: keep truncation but make it visible; bounds; extractor; suffix; line; floor | Adopted | The log line is chosen from its two options; the rest as recommended | §2.1, §11 |
+| C-P11 | 20-11: the after-destroy contract; the drain's target and mode; the listener without a journal | Adopted | All three | §5.1 |
+| C-P06 | 20-06: grammar and vectors; HTTP shape check; the decision ID's path | Adopted | All three | §6 |
+| C-P07 | 20-07: deep copy and freeze; JSON measure; once-per-issuer test with the approver | Adopted | All three | §7 |
+| C-P05 | Suite: `ok`, O3, raw answers, multi-round C5 and C6, the one-process line | Adopted | All five | §3 |
+| C-P09 | 20-09: check order before reads; V2 and R3 need A's first checkpoint | Adopted | Both | §2.3, §3.4 |
+| C-P14 | 20-14: the fallback readers; the reserved prefixes | Adopted | Both | §2.1, §8.1 |
+| C-P15 | 20-15: engine IDs outside the frozen list; list the after-settled IDs | Adopted | Both | §8.6 |
+
+**Totals:** 56 findings: 49 adopted, 7 adopted with change, 0 rejected. Inside "adopted with change", these parts were not taken:
+- C-m10's `{ journal, deployment }` option;
+- G-B6's unescape-and-compare test, replaced by a stricter rule;
+- G-M2's D2 opt-out, replaced by advisory D5;
+- C-m5 (b)'s alignment of the two phases;
+- C-m6's pacing option;
+- G-B2's caching of frozen inputs;
+- G-m3's streamlined lookup.
