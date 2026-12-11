@@ -2391,7 +2391,16 @@ export function servingSurface(assembled: Assembled): ServingSurface {
       release,
     );
     if (stdio.implicitSession) implicitHandle = engine.mintSessionHandle(principal.budgetKey, { pinned: true });
-    const served = sdkServeStdio(() => gate.newServer(principal, { implicitHandle }), { transport });
+    // The MRTR guard reads the era the SDK serves and, on a 2025-era connection,
+    // the revision its initialize negotiated, as this transport recorded it (20-06).
+    const served = sdkServeStdio(
+      (ctx) =>
+        gate.newServer(principal, {
+          implicitHandle,
+          protocol: { era: ctx.era, negotiated: () => transport.negotiatedProtocolVersion },
+        }),
+      { transport },
+    );
     return Object.freeze({
       close: async () => {
         try {
@@ -2413,7 +2422,8 @@ export function servingSurface(assembled: Assembled): ServingSurface {
       throw new Error('MCPack: HTTP serving needs identity.verifier and identity.resources.mcp.');
     }
     const edge = await createHttpEdge({
-      factory: (ctx) => gate.newServer(principalFromAuthInfo(ctx.authInfo)),
+      // Each request gets its own instance; a 2025-era one has no handshake (20-06).
+      factory: (ctx) => gate.newServer(principalFromAuthInfo(ctx.authInfo), { protocol: { era: ctx.era } }),
       authenticate: runtime.authenticate,
       resourceUrl: resource,
       authorizationServers: identity.authorizationServers,

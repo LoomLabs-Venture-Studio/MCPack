@@ -107,6 +107,8 @@ export class MCPackStdioTransport implements Transport {
   private closed = false;
   /** An error line filled `output`: input is paused until `drain`. */
   private awaitingDrain = false;
+  /** The revision `initialize` negotiated on this connection (2025 era), once the SDK reports it. */
+  private negotiated: string | undefined;
 
   constructor(
     private readonly input: Readable,
@@ -140,6 +142,26 @@ export class MCPackStdioTransport implements Transport {
    */
   get bufferedCapacity(): number {
     return this.line.length;
+  }
+
+  /**
+   * The protocol revision this connection's `initialize` negotiated, as the
+   * SDK's `Server` reported it through {@link setProtocolVersion}; undefined
+   * before that, and on a 2026-07-28 connection, which has no handshake.
+   *
+   * @internal Read by the gate's MRTR guard (20-06, S3).
+   */
+  get negotiatedProtocolVersion(): string | undefined {
+    return this.negotiated;
+  }
+
+  /**
+   * `Transport.setProtocolVersion`: the SDK's `Server` calls it when it answers
+   * `initialize` (through `serveStdio`'s connection channel). Records the
+   * version; anything but a string is ignored.
+   */
+  setProtocolVersion(version: string): void {
+    if (typeof version === 'string') this.negotiated = version;
   }
 
   /**

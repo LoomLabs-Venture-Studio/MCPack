@@ -26,8 +26,8 @@ import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
 import type { SweepReport } from './holds/hold-store.js';
-import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPromptState } from './holds/mrtr.js';
-import type { HoldPromptCall } from './holds/mrtr.js';
+import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPromptState, servedRevision } from './holds/mrtr.js';
+import type { HoldPromptCall, ServedProtocol } from './holds/mrtr.js';
 import { createApprovalQueue } from './approvals/queue.js';
 import type { ApprovalQueue } from './approvals/queue.js';
 import type { ProofVerifier } from './approvals/dead-letter.js';
@@ -323,7 +323,9 @@ export interface GateOptions {
  *
  * - `newServer`: a fresh low-level `Server` for one connection or request,
  *   with only `tools/list` and `tools/call`. The principal is an argument;
- *   nothing is read from `initialize`, client info, session IDs or headers.
+ *   nothing is read from `initialize`, client info, session IDs or headers,
+ *   except the protocol revision the MRTR guard reads, which the transport
+ *   reports (`opts.protocol`, 20-06).
  * - `callTool`: exactly what the `tools/call` handler does, for a name and
  *   its raw arguments.
  * - `listTools`: the standard surface, the same for every caller.
@@ -331,7 +333,14 @@ export interface GateOptions {
  * @since v2.0 (Phase 17)
  */
 export interface Gate {
-  newServer(principal: Principal | null | undefined, opts?: { readonly implicitHandle?: string }): Server;
+  newServer(
+    principal: Principal | null | undefined,
+    opts?: {
+      readonly implicitHandle?: string;
+      /** The protocol the instance serves, from its transport (20-06): the MRTR guard reads it. */
+      readonly protocol?: ServedProtocol;
+    },
+  ): Server;
   callTool(
     principal: Principal | null | undefined,
     name: string,
@@ -1189,8 +1198,9 @@ export function createGate(opts: GateOptions): Gate {
     return callPath(principal, name, args, signal, operationId, callOpts?.prompt);
   };
 
-  const newServer = (principal: Principal | null | undefined, serverOpts?: { readonly implicitHandle?: string }): Server => {
+  const newServer: Gate['newServer'] = (principal, serverOpts) => {
     const implicitHandle = serverOpts?.implicitHandle;
+    const protocol = serverOpts?.protocol;
     const server = new Server({ ...serverInfo }, { capabilities: { tools: { listChanged: true } } });
     // The standard surface changed with declare_intent (D-18-01): tell a client
     // that may have cached the old list, where the connection allows a push.
@@ -1220,8 +1230,8 @@ export function createGate(opts: GateOptions): Gate {
         prompt === undefined ? { implicitHandle } : { implicitHandle, prompt },
       );
       const held = prompt?.held;
-      // getNegotiatedProtocolVersion is deprecated in SDK 2.4 but public and kept; the SDK's own seam reads the same value.
-      if (held !== undefined && canPromptHold(server.getNegotiatedProtocolVersion(), ctx.mcpReq.envelope)) {
+      // The served revision comes from the transport that built this instance (20-06, S3).
+      if (held !== undefined && canPromptHold(servedRevision(protocol, ctx.mcpReq.envelope), ctx.mcpReq.envelope)) {
         return holdPromptResult(mintHoldPromptState(requestStateKey(), held.holdId, held.principal, now(), held.expiresAt));
       }
       return server.projectCallToolResult(result, undefined);
