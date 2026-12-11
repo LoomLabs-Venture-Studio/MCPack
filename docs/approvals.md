@@ -52,7 +52,7 @@ const listener = await server.createApproverListener();
 - **Anything else is refused.** To serve approvers over a network, put a TLS-terminating proxy in front of a loopback listener and name its public host in `allowedHosts` (and `allowedOrigins`). Direct TLS on the listener is not in this release.
 - **POSIX only** in this release. On Windows, `createApproverListener` refuses to start (named pipes are planned).
 - Options: `maxBodyBytes` (default 64 KiB), `requestTimeoutMs` (30,000), `headersTimeoutMs` (15,000).
-- Without a journal, `handle.destroy()` doesn't close approver listeners: call `listener.close()`. With a journal, `handle.destroy()` also gives up the listener duty.
+- `handle.destroy()` closes every approver listener the handle created, with or without a journal, at the start of its shutdown ([Stopping a copy](journal.md#stopping-a-copy)); with a journal, another copy then takes the listener duty over. Calling `listener.close()` first is fine too.
 
 ### Several copies
 
