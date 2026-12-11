@@ -97,6 +97,9 @@ import type { ApproverAnswer } from './routes.js';
  */
 export const POSIX_ONLY_MESSAGE = 'MCPack: the approver API is POSIX-only in this release (named pipes are planned).';
 
+/** What `whenActive()` rejects with once the listener is closed (20-CONTRACTS-DRAFT §5.6): signed text. */
+const LISTENER_CLOSED_MESSAGE = 'MCPack: the approver listener closed before this copy listened.';
+
 /** Default body limit: decisions and actions are small (an attestation is at most 4 KiB). */
 export const DEFAULT_APPROVER_MAX_BODY_BYTES = 64 * 1024;
 
@@ -530,6 +533,49 @@ async function prepareApprover(input: ApproverListenerInput, env: ListenerEnviro
   return { options, place, newServer };
 }
 
+/**
+ * A listener's `whenActive()` (20-CONTRACTS-DRAFT §5.6): calls wait until the
+ * listener says `wake()` while `active()` holds, or until `close()` or their
+ * signal rejects them. At the call, the listener's own state decides first
+ * (closed rejects, active resolves); the signal only bounds a wait. After the
+ * call, the first event decides, and the abort listener is removed when the
+ * promise settles. Nothing is polled: the listener wakes the waiters when it
+ * binds.
+ */
+function activeWaiters(state: { readonly active: () => boolean; readonly closed: () => boolean }): {
+  whenActive(signal?: AbortSignal): Promise<void>;
+  wake(): void;
+  close(): void;
+} {
+  const waiting = new Set<{ readonly resolve: () => void; readonly reject: (error: unknown) => void }>();
+  const closedError = (): Error => new Error(LISTENER_CLOSED_MESSAGE);
+  return {
+    whenActive: (signal?: AbortSignal): Promise<void> => {
+      if (state.closed()) return Promise.reject(closedError());
+      if (state.active()) return Promise.resolve();
+      if (signal?.aborted === true) return Promise.reject(signal.reason);
+      return new Promise<void>((resolve, reject) => {
+        const settle = (finish: () => void): void => {
+          waiting.delete(waiter);
+          signal?.removeEventListener('abort', onAbort);
+          finish();
+        };
+        const waiter = { resolve: () => settle(resolve), reject: (error: unknown) => settle(() => reject(error)) };
+        const onAbort = (): void => waiter.reject(signal!.reason);
+        waiting.add(waiter);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    },
+    wake: () => {
+      if (!state.active()) return;
+      for (const waiter of [...waiting]) waiter.resolve();
+    },
+    close: () => {
+      for (const waiter of [...waiting]) waiter.reject(closedError());
+    },
+  };
+}
+
 /** Listen on a path or a loopback port; rejects with the §-style refusal. */
 function listen(server: Server, at: { readonly path: string } | { readonly port: number; readonly host: string }): Promise<void> {
   return new Promise<void>((resolve, reject) => {
@@ -587,13 +633,16 @@ export async function startApproverListener(
   }
   // One copy: this listener is the deployment's, so it is active until closed.
   let open = true;
+  const waiters = activeWaiters({ active: () => open, closed: () => !open });
   return Object.freeze({
     address,
     get active() {
       return open;
     },
+    whenActive: waiters.whenActive,
     close: () => {
       open = false;
+      waiters.close();
       return close();
     },
   });
@@ -698,6 +747,10 @@ export async function startApproverListenerDuty(
   let binding: Promise<void> | undefined;
   let duty: DutyHandle | undefined;
   let temps = 0;
+  let closing: Promise<void> | undefined;
+  /** `active`: this copy holds the listener duty and listens (19-12), until closed. */
+  const isActive = (): boolean => closing === undefined && duty?.held === true && bound !== undefined;
+  const waiters = activeWaiters({ active: isActive, closed: () => closing !== undefined });
 
   /** The socket file at the path, if it is still the one this copy bound. */
   const stillOurs = async (path: string, ino: number | undefined): Promise<boolean> => {
@@ -790,6 +843,8 @@ export async function startApproverListenerDuty(
       } finally {
         binding = undefined;
       }
+      // Every start and beat ends here: a copy that now listens wakes its whenActive() calls (§5.6).
+      waiters.wake();
     })();
     return binding;
   };
@@ -809,14 +864,20 @@ export async function startApproverListenerDuty(
     },
   };
   duty = host.register(work, place.kind === 'socket' ? place.path : undefined);
-  let closing: Promise<void> | undefined;
   return Object.freeze({
     get address() {
       return bound?.address ?? (place.kind === 'socket' ? Object.freeze({ socketPath: place.path }) : Object.freeze({ host: place.host, port: place.port }));
     },
     get active() {
-      return closing === undefined && duty?.held === true && bound !== undefined;
+      return isActive();
     },
-    close: () => (closing ??= host.unregister()),
+    whenActive: waiters.whenActive,
+    close: () => {
+      if (closing === undefined) {
+        closing = host.unregister();
+        waiters.close();
+      }
+      return closing;
+    },
   });
 }

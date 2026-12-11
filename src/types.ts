@@ -834,7 +834,27 @@ export interface MCPackApproverListener {
    * @since v2.0 (Phase 19)
    */
   readonly active: boolean;
-  /** Stop listening and drop open connections; the socket file is removed. With a journal, the listener duty is given up. */
+  /**
+   * Resolves once `active` is true. Rejects when the listener closes first, or when `signal` aborts first.
+   *
+   * - With a journal, `active` means this copy holds the listener duty and its socket is bound; a standby copy may
+   *   never get there. Without a journal, the listener is active until closed.
+   * - Already active: it resolves at once. A resolved promise stays resolved; a new call after this copy lost the
+   *   duty waits again.
+   * - `close()` (including through `destroy()`) rejects pending and later calls with
+   *   `Error('MCPack: the approver listener closed before this copy listened.')`. An aborted `signal` rejects with
+   *   the signal's `reason`.
+   * - At the call, the listener's state comes first: a closed listener rejects with the close error, and an active
+   *   one resolves, before an already-aborted signal is looked at. After the call, whichever happens first decides.
+   *   The abort listener is removed when the promise settles.
+   *
+   * @since v2.0 (Phase 20)
+   */
+  whenActive(signal?: AbortSignal): Promise<void>;
+  /**
+   * Stop listening and drop open connections; the socket file is removed. With a journal, the listener duty is given
+   * up. Pending and later `whenActive()` calls reject.
+   */
   close(): Promise<void>;
 }
 

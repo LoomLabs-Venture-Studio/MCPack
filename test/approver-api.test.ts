@@ -1276,8 +1276,8 @@ describe.skipIf(process.platform === 'win32')('listener.whenActive(signal?): set
 
   it('holding the duty is not enough: while a live socket keeps the path, it waits; the beat that binds wakes it', async () => {
     const s = await standbyListener();
-    // Another listener answers at the path (the last holder, still closing).
-    await fsp.mkdir(dirname(s.path), { mode: 0o700 });
+    // Another listener answers at the path (the last holder, still closing), in the directory the listener prepared.
+    expect((await fsp.stat(dirname(s.path))).mode & 0o777).toBe(0o700);
     const other = createHttpServer((req, res) => res.end('{}'));
     await new Promise<void>((resolve) => other.listen(s.path, resolve));
     const waiting = s.listener.whenActive();
