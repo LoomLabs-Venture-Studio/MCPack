@@ -29,9 +29,10 @@
  * runs it without the lock (below). Claiming then would give the duty two
  * holders, so in the step that takes the lock (no wait in between) a copy
  * decides whether the heartbeat may be such a copy's beat: it isn't when it
- * is missing, 0 (a clean stop), the copy's own last write, or one this copy
- * has read standing still for two beats of its steady clock; a copy that has
- * never read it goes by the wall clock (written more than two beats ago).
+ * is missing, 0 (a clean stop), a time this copy wrote itself (its own beats,
+ * or startup's extend under the drain duty's lock), or one this copy has read
+ * standing still for two beats of its steady clock; a copy that has never
+ * read it goes by the wall clock (written more than two beats ago).
  * Otherwise it **watches**: it keeps the lock, writes nothing, and reads the
  * heartbeat at its next beats. If the heartbeat moves, a copy beats without
  * the lock: this copy releases it, and the takeover holder takes it at its
@@ -250,18 +251,33 @@ export interface HeartbeatIo {
    * without waiting: the real one is synchronous, so a beat never queues behind the I/O thread pool.
    */
   touch(path: string, wallMs: number): void | Promise<void>;
-  /** The file's modification time in ms since the epoch, or null when it doesn't exist. */
+  /** The file's modification time in whole ms since the epoch, or null when it doesn't exist. */
   mtimeMs(path: string): Promise<number | null>;
   /**
    * The same, read at once: a copy that has just taken a duty's lock decides in that step whether to write the
    * heartbeat or watch it (I-4). Without it, the copy claims at once.
    */
   mtimeMsSync?(path: string): number | null;
+  /**
+   * The time this process last set on the file through this I/O, if any (I-4): its own write, such as startup's
+   * extend under the drain duty's lock, is never another copy's beat.
+   */
+  wrote?(path: string): number | undefined;
 }
 
 const codeOf = (error: unknown): unknown => (error as { code?: unknown } | null)?.code;
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/**
+ * The heartbeat times this process set through {@link nodeHeartbeatIo}, by
+ * file. A journal is opened by one process at a time (RT-17), so these are
+ * this copy's own writes.
+ */
+const written = new Map<string, number>();
+
+/** A file's time in whole ms: what was written (a whole ms) reads back as it was, not a microsecond off. */
+const wholeMs = (mtimeMs: number): number => Math.round(mtimeMs);
 
 /**
  * The real heartbeat files.
@@ -280,10 +296,11 @@ export const nodeHeartbeatIo: HeartbeatIo = Object.freeze({
       writeFileSync(path, '', { mode: 0o600, flag: 'a' });
       utimesSync(path, seconds, seconds);
     }
+    written.set(path, wallMs);
   },
   async mtimeMs(path: string): Promise<number | null> {
     try {
-      return (await fs.stat(path)).mtimeMs;
+      return wholeMs((await fs.stat(path)).mtimeMs);
     } catch (error: unknown) {
       if (codeOf(error) === 'ENOENT') return null;
       throw error;
@@ -291,12 +308,13 @@ export const nodeHeartbeatIo: HeartbeatIo = Object.freeze({
   },
   mtimeMsSync(path: string): number | null {
     try {
-      return statSync(path).mtimeMs;
+      return wholeMs(statSync(path).mtimeMs);
     } catch (error: unknown) {
       if (codeOf(error) === 'ENOENT') return null;
       throw error;
     }
   },
+  wrote: (path: string): number | undefined => written.get(path),
 });
 
 /**
@@ -651,7 +669,8 @@ export function createDuties(options: DutiesOptions): Duties {
     } catch {
       // Unreadable: claim, as without the reader.
     }
-    if (beatAt !== undefined && beatAt !== null && beatAt !== 0 && beatAt !== slot.wrote && mayBeBeating(slot, beatAt)) {
+    const own = beatAt === slot.wrote || beatAt === hb.wrote?.(slot.file);
+    if (beatAt !== undefined && beatAt !== null && beatAt !== 0 && !own && mayBeBeating(slot, beatAt)) {
       slot.watching = { beatAt };
       observe(slot, beatAt, monoNow());
       return;
