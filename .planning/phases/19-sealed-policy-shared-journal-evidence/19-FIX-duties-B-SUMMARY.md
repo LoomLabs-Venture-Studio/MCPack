@@ -34,9 +34,14 @@ This is the review's T3b.
 |---|---|
 | `781e655` | fix(19-FIX-duties): the kept file is deleted only by the compaction it belongs to (I-1), with its in-process tests |
 | `2d32910` | test(19-FIX-duties): I-1's T3b across real processes |
-| (this) | docs(19-FIX-duties): this summary |
+| `15b5727` | docs(19-FIX-duties): this summary |
+| `4a0bd1d` | fix(19-FIX-duties): a settle whose kept-file deletion fails logs it (follow-up 1, below) |
+| `7dfb0cf` | fix(19-FIX-duties): a restart behind two compactions accepts the alarm_gap in the kept file (follow-up 2: a pre-existing bug, outside I-1, below) |
+| (last) | docs(19-FIX-duties): this summary, updated for the follow-ups |
 
 Files: `src/journal/compaction.ts`, `src/journal/file-store.ts`, `test/compaction.test.ts`, `test/multi-copy/compaction-kept.multi.ts` (new). `src/journal/writer.ts` was not needed.
+
+The CTO accepted I-1 as built, including the `!needsKept` choice (unlink under the lock), and asked for the two follow-ups below on the same branch.
 
 ## Tests: failed on b9091b0, pass with the fix
 
@@ -97,11 +102,11 @@ Almost all of the extra hold is the directory `fsync`. It happens once per compa
 - **`!needsKept`:** I followed the decision (unlink under the lock, as Gemini proposed), not Claude's alternative of not creating the link when nothing waits. That alternative would save the 5 ms above. The measured cost is reported so the CTO can choose.
 - **Where the `!needsKept` unlink sits:** after the cursor update, not inside the `try` right after `renameDurably` as in Gemini's prototype. Both are under the lock and equivalent. Placed there, the copy already follows the new file when the unlink runs, and the `try`/`catch` that closes the new descriptor only covers the snapshot write.
 - **"Report":** the failure is reported as an operator log line through the store's `log`, not as a metric.
-- **Unchanged:** a settle's unlink error (now under the lock) still propagates, and the duty's tick swallows it silently, as before. The file then stays until the next compaction or start. Logging the same line there would be a one-line follow-up; I left it out of scope.
+- **Settle-path unlink errors:** I first left them as before (propagated, swallowed silently by the duty's tick). The CTO asked for them to be logged: follow-up 1 below.
 
 ## Doc text needed
 
-**New operator line [DOCUMENTED]** (`keptFileNotDeletedLine`; on stderr through the store's `log`). Exact text, where `<error>` is the error's message:
+**New operator line [DOCUMENTED]** (`keptFileNotDeletedLine`; on stderr through the store's `log`, or the compaction duty's `log` for a settle). It is logged when a kept file nothing waits for can't be deleted, either by a compaction that needed none or by a settle (follow-up 1). Exact text, where `<error>` is the error's message:
 
 ```
 MCPack: warning: compaction couldn't delete its kept file (journal.kept), which nothing waits for (<error>). The replaced journal, deleted data included, stays on disk until the next compaction or the next start deletes it.
@@ -115,19 +120,72 @@ MCPack: warning: compaction couldn't delete its kept file (journal.kept), which 
 
 > - Compaction's kept file (`journal.kept`) is deleted only under the journal's write lock and only by the compaction it belongs to. Before, a copy that paused between settling its kept file and deleting it could, on resuming, delete a newer kept file another copy had made, losing evidence not yet sent and making the next start refuse (duty review I-1).
 
-## Anything not settled
+## Follow-up 1: the settle's deletion failure is logged
 
-**A pre-existing gap, not I-1 (found while writing the deadline test; confirmed with a throwaway probe, not committed).** It needs one copy and no race:
-1. A kept file passes its raw-data deadline while the checkpoint store is unreachable, so the settle writes the `alarm_gap` and deletes the file.
-2. FU-08 then allows the next compaction while the store is still behind (`anchoredSeq: null`). That compaction makes a kept file waiting for checkpoints.
-3. If the copy restarts before the store holds a checkpoint at or after the second restatement, `checkBeforeJournal` refuses the start: "…its journal.kept file has another record at seq 1…".
+`settleKept`'s two deletions (normal, and after the `alarm_gap` at the deadline) go through one helper. It logs `keptFileNotDeletedLine` when `deleteKeptFile` throws, instead of letting the duty's tick swallow the error silently. Nothing else changes: the record stays `kept: null`, and the next compaction or start deletes the file.
 
-Two reasons:
-- The kept file (the first snapshot onward) starts after the store's latest.
-- `alarm_gap` records are consulted only when the kept file is missing, and only from the current file. This `alarm_gap` is inside the kept file.
+**Test** (`test/compaction.test.ts`): "a settle whose deletion fails, normally or at the raw-data deadline, logs the same line; the record stays cleared, and the next start deletes the file". An EIO on the settle's unlink, in both paths, logs the line exactly once. The test fails without the change (no line is logged) and on b9091b0, and passes now.
 
-The operator is told to restore a backup or start over with an empty checkpoint store. Possible fixes (CTO's call):
-- FU-08 holds the next compaction until the store anchors past the `alarm_gap`;
-- or startup accepts a kept file that starts with a snapshot and holds an `alarm_gap` naming exactly `latest + 1` to that snapshot's replaced head.
+## Follow-up 2: a pre-existing bug fix, outside I-1. A restart behind two compactions was refused
 
-Out of my scope; not changed.
+**The bug** (found while testing I-1's deadline path; it needs one copy and no race):
+1. A kept file passes its raw-data deadline while the checkpoint store is away. The settle writes an `alarm_gap` naming the stretch from the store's latest to that compaction's replaced head, then deletes the file (board decision 9).
+2. FU-08 lets the next compaction run while the store is still behind. That compaction's kept file starts with the first snapshot, after the store's latest.
+3. A restart before the store caught up was refused: "MCPack: the checkpoint store's latest checkpoint is seq 1, before the journal's first record (seq 33, a compaction snapshot), and its journal.kept file has another record at seq 1, …".
+
+`checkBeforeJournal` looked for the store's latest inside the kept file. It consulted `alarm_gap` records only when there was no kept file, and only in the current journal; this gap is inside the kept file.
+
+**The fix (option b, as the CTO decided).** `checkBeforeJournal` now handles the case where the store's latest predates the kept file, and the kept file starts with a snapshot at seq F, with `latest.seq < F - 1`. In that case:
+- the kept file must hold **exactly one** `alarm_gap` record;
+- it must name **exactly** seq `latest.seq + 1` to `F - 1`;
+- it must be in the kept file's verified chain. `inspectJournal` hands `onBatch` only records the chain verified, and the chain lets a file start after seq 1 only with a restatement.
+
+The kept file must still verify to the restatement's link and rebuild the snapshot, as always. The setting at `latest.seq` lies in the unverifiable stretch, so it isn't compared; the existing no-kept-file `alarm_gap` path doesn't compare it either. The function resolves `'kept_file_after_alarm_gap'`. File-store ignores the value.
+
+Everything else keeps the refusal:
+- no gap;
+- two gaps (even naming the same stretch);
+- a wider or narrower stretch at either end;
+- a gap only in the current journal, after the second snapshot;
+- a gap altered in the kept file, which takes it out of the chain.
+
+Two paths are unchanged:
+- the "kept file missing" path, where the journal's own `alarm_gap` must name `latest + 1` to the replaced head;
+- the path where the store's latest is inside the kept file.
+
+**Tests** (`test/compaction.test.ts`, describe "a restart while the checkpoint store is behind two compactions: the alarm_gap in the kept file (§8 decision 9)"):
+
+| Test | On b9091b0 | Now |
+|---|---|---|
+| The probe's sequence. The restart is accepted; its startup checkpoints bring the store past the second snapshot; the kept file then settles and goes; a later restart verifies as usual | refused | passes |
+| The store caught up before the restart (second restatement acknowledged): nothing in the kept file is needed | passes | passes (guard) |
+| Each wrong shape is refused with its reason (none, two, from − 1, from + 1, through − 1, through + 1, only in the journal, altered). A crafted exact gap is accepted as the control. With the kept file deleted, the no-kept-file rule refuses as before | fails (the exact-gap control is refused) | passes |
+
+The crafted gaps are committed the way the settle commits one, so they are in the chain. To get a kept file holding only the crafted gap, the first kept file settles normally, and the test then takes the store's checkpoint at its restatement back.
+
+**New refusal reasons.** These are inside the [DOCUMENTED] `keptFileRefusal` sentence. F is the kept file's first seq; `seq L+1–F-1` is the missing stretch:
+- `its journal.kept file starts after it too (at seq F, a snapshot) and no alarm_gap record in it names seq L+1–F-1`
+- `its journal.kept file starts after it too (at seq F, a snapshot) and it holds more than one alarm_gap record`
+- `its journal.kept file starts after it too (at seq F, a snapshot) and its alarm_gap record names another stretch than seq L+1–F-1`
+
+The first one replaces today's "has another record at seq L" in this case. That reason was always the refusal there, and it was misleading: the kept file has no record at L at all. The refusal itself is unchanged. I'm flagging the wording change in case you want today's text kept.
+
+**Doc text** (`docs/journal.md`, where the startup comparison with the checkpoint store and `alarm_gap` are described; suggested):
+
+> If the checkpoint store stays unreachable past a kept file's raw-data deadline, the kept file is deleted after an `alarm_gap` record names the stretch that can no longer be verified. A later compaction may run while the store is still away. A restart before the store catches up then verifies the newer kept file and accepts that one `alarm_gap` in it, which must name exactly the stretch from the store's latest checkpoint to the earlier snapshot. Anything else is refused as before.
+
+**CHANGELOG** (Phase 19 fixes, suggested):
+
+> - A restart no longer refuses to start when the checkpoint store was unreachable past a kept file's raw-data deadline and a later compaction ran before it came back. Startup accepts the `alarm_gap` record in the kept file when it names exactly the unverifiable stretch.
+
+**Residuals (by reading; not changed, your call):**
+- **The store's latest is exactly the earlier snapshot's replaced head** (`latest.seq === F - 1`, an empty stretch). This is still refused with "has another record". Accepting it safely needs the link check of the `'linked'` case, applied to the kept file's restatement. That is not done.
+- **The store was unreachable when a compaction ran.** That compaction records `anchoredSeq: null`, so if its kept file later goes at the deadline, its `alarm_gap` starts at seq 1. That is wider than `latest + 1`, so it is refused here, as it is on the existing no-kept-file path. So an outage that spans two deadlines (three compactions) still refuses a restart. Carrying the last known anchor into a compaction made while the store is away would close it.
+
+## Focused results after the follow-ups
+
+- `test/compaction.test.ts`: 57/57.
+- With the other compaction-related in-process files: 10 files, 419/419.
+- `npm run test:multi -- test/multi-copy/compaction-kept.multi.ts` (after rebuilding `dist/`): 1/1.
+- typecheck, typecheck:test and `check:invisible`: clean.
+- Every new statement is covered.
