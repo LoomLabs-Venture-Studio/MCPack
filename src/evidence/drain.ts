@@ -49,6 +49,7 @@
  *
  * @since v2.0 (Phase 19)
  */
+import { refusedOnFence } from '../journal/duties.js';
 import { JournalFailedError } from '../journal/fileops.js';
 import type { JournalRecord } from '../journal/format.js';
 import type { CommitBatch, CommitOptions, CommitResult, EvidenceRecord, Versioned } from '../state/store.js';
@@ -137,6 +138,11 @@ export interface DrainDuty {
   readonly lockHeld: boolean;
   /** The duty's fence for the position's compare-and-set; null when not held. */
   fence(): Readonly<Record<string, number>> | null;
+  /**
+   * Told when the position's commit is refused on the fence's key, or a fence read fresh to adopt a position is no
+   * longer current (carry 27, D-20-18; `DutyHandle.fenceRefused`): the duty re-reads its epoch record at once.
+   */
+  fenceRefused?(fence: Readonly<Record<string, number>>): void;
 }
 
 /**
@@ -356,11 +362,16 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       const current = await store.get<Position>(SINK_POSITION_KEY);
       // A position at or past this one is already there (a late landing): adopt it, and anchor it (the checkpoints),
       // only while this copy is still the duty's holder (review I-10). No commit checks the fence here, so it is read.
-      if (readPosition(current).evidenceSeq >= next.evidenceSeq) return await fenceCurrent(store, fence);
+      if (readPosition(current).evidenceSeq >= next.evidenceSeq) {
+        const still = await fenceCurrent(store, fence);
+        if (!still) options.duty?.fenceRefused?.(fence);
+        return still;
+      }
       const result = await store.commit(
         { expect: { ...fence, [SINK_POSITION_KEY]: current?.version ?? 0 }, put: { [SINK_POSITION_KEY]: { v: 0, ...next } } },
         { durable: false },
       );
+      if (refusedOnFence(fence, result)) options.duty?.fenceRefused?.(fence);
       return result.ok;
     } catch (error: unknown) {
       if (error instanceof JournalFailedError) buffer.markFailed();

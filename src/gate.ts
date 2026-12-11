@@ -303,6 +303,12 @@ export interface GateOptions {
    */
   readonly sweepFence?: (() => Readonly<Record<string, number>> | null) | undefined;
   /**
+   * Internal (carry 27, D-20-18): told when a sweep commit is refused on the
+   * sweep duty's fence (`SweepOptions.fenceRefused`), so the duty re-reads its
+   * epoch record at once. Only with `sweepFence`.
+   */
+  readonly sweepFenceRefused?: ((fence: Readonly<Record<string, number>>) => void) | undefined;
+  /**
    * Internal (plan 19-12; ADR-001 §4.7 items 2 and 10): asked before a read
    * that carries authority, `search_tools` and the check-back. It catches up
    * on other copies first, and answers false when this copy must not answer
@@ -842,7 +848,7 @@ export function createGate(opts: GateOptions): Gate {
           }
           // Its commits carry the duty's fence (19-FIX-duties I-2): a copy that lost the duty commits nothing.
           sweeping = holdStore
-            .sweep(fence === undefined ? {} : { fence })
+            .sweep(fence === undefined ? {} : { fence, ...(opts.sweepFenceRefused === undefined ? {} : { fenceRefused: opts.sweepFenceRefused }) })
             .then(
               (report) => countSweep(report),
               () => {

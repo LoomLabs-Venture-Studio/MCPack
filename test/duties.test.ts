@@ -2087,7 +2087,9 @@ function fakeHost(): ApproverDutyHost & { work?: DutyWork; held: boolean; socket
         },
         epoch: 1,
         takeovers: 0,
+        fenceRefusals: 0,
         fence: () => null,
+        fenceRefused: () => undefined,
       });
       return host.handle;
     },
@@ -2302,7 +2304,9 @@ describe('checkpoints go with the drain duty (19-13 carry)', () => {
         name: 'drain' as const,
         epoch: 1,
         takeovers: 0,
+        fenceRefusals: 0,
         fence: () => null,
+        fenceRefused: () => undefined,
         get held() {
           return duty.held;
         },

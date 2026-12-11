@@ -771,7 +771,11 @@ export function assemble(
     // reads catch up, and a superseded copy refuses them.
     ...(journalConfig === undefined
       ? {}
-      : { sweepFence: () => journalSlot.sweepDuty?.fence() ?? null, authorityRead: () => authorityRead(journalSlot) }),
+      : {
+          sweepFence: () => journalSlot.sweepDuty?.fence() ?? null,
+          sweepFenceRefused: (fence: Readonly<Record<string, number>>) => journalSlot.sweepDuty?.fenceRefused(fence),
+          authorityRead: () => authorityRead(journalSlot),
+        }),
     // D9 (19-09): a call that would run or be held asks the buffer first; a draining copy (19-08) refuses it.
     ...(buffer === undefined
       ? {}
@@ -1782,6 +1786,8 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
         return slot.drainDuty?.lockHeld === true;
       },
       fence: () => slot.drainDuty?.fence() ?? null,
+      // Carry 27: a refused fence is re-read at once.
+      fenceRefused: (fence: Readonly<Record<string, number>>) => slot.drainDuty?.fenceRefused(fence),
     },
     ...(reopen === undefined ? {} : { writeNeedsLock: true, beforeSending: reopen }),
   });
@@ -1832,6 +1838,8 @@ async function startHoldEvents(assembled: Assembled, keys: DeploymentKeys, slot:
       : {
           tail: { catchUp: () => fileStore.catchUp(), readAfter: (seq: number, o?: { readonly limit?: number }) => fileStore.readAfter(seq, o) },
           fence: () => journalSlot?.duties === undefined ? null : eventsFence(journalSlot),
+          // Carry 27: a refused fence is re-read at once.
+          fenceRefused: (fence: Readonly<Record<string, number>>) => journalSlot?.eventsDuty?.fenceRefused(fence),
         }),
   });
   slot.delivery = delivery;
@@ -2047,7 +2055,8 @@ export async function extendAsDrainHolder(
  * once. A `remote` store takes appends from a takeover holder too, so before
  * each one the duty's fence is read fresh from the journal (review I-10): a
  * paused holder that resumes appends nothing once another copy's newer epoch
- * is there, even before its own retry notices it lost the duty. (A slot
+ * is there, even before its own retry notices it lost the duty, and the
+ * duty is told (carry 27: it re-reads its epoch record at once). (A slot
  * without a store, in tests, skips that read.) Appends in flight are
  * tracked: the duty is released only once they settled.
  */
@@ -2057,7 +2066,9 @@ export function fencedCheckpoints(
 ): CheckpointStore {
   const appends = (slot.checkpointAppends ??= new Set());
   const currentHolder = async (fence: Readonly<Record<string, number>> | null): Promise<void> => {
-    if (fence === null || !(await fenceCurrent(slot.store!, fence))) throw new Error('the drain duty has moved to another copy (a newer epoch)');
+    if (fence !== null && (await fenceCurrent(slot.store!, fence))) return;
+    if (fence !== null) slot.drainDuty?.fenceRefused?.(fence);
+    throw new Error('the drain duty has moved to another copy (a newer epoch)');
   };
   return Object.freeze({
     location: store.location,
@@ -2088,6 +2099,8 @@ export interface SweepDuty {
   readonly work: DutyWork;
   /** The fence every sweep commit carries: the duty's, or null while this copy doesn't hold it or its work stops. */
   fence(): Readonly<Record<string, number>> | null;
+  /** A sweep commit was refused on that fence (carry 27): passed on to the duty ({@link DutyHandle.fenceRefused}). */
+  fenceRefused(fence: Readonly<Record<string, number>>): void;
 }
 
 /**
@@ -2100,7 +2113,9 @@ export interface SweepDuty {
  * after its last commit (N-3). The wait ends after `waitMs` all the same
  * (the journal's durable-wait timeout, which bounds a commit), so shutdown
  * never hangs on it: a commit still in flight then carries a fence that the
- * next holder's epoch makes stale.
+ * next holder's epoch makes stale. That bound's timer keeps the process
+ * alive (carry 29, R-1): unref'd, a sweep stalled on a promise no handle
+ * holds let the process exit with the stop unsettled.
  *
  * @since v2.0 (Phase 19)
  */
@@ -2116,15 +2131,13 @@ export function createSweepDuty(sweepIdle: () => Promise<void>, waitMs: number):
       stop: async () => {
         stopping = true;
         let timer: ReturnType<typeof setTimeout> | undefined;
-        const bound = new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, waitMs);
-          timer.unref();
-        });
+        const bound = new Promise<void>((resolve) => (timer = setTimeout(resolve, waitMs)));
         await Promise.race([sweepIdle(), bound]);
         clearTimeout(timer);
       },
     }),
     fence: () => (stopping || duty === undefined ? null : duty.fence()),
+    fenceRefused: (fence: Readonly<Record<string, number>>) => duty?.fenceRefused(fence),
   });
 }
 
