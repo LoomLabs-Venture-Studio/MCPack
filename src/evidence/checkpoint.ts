@@ -457,8 +457,14 @@ export interface ReadLatestOptions {
   readonly timer?: CheckpointTimer;
 }
 
-/** The `v` of an object whose `v` is a whole number from 1: a checkpoint of a later format (§2.4). */
-function laterVersion(value: unknown): number | undefined {
+/**
+ * The `v` of an object whose `v` is a whole number from 1: a checkpoint of a
+ * later format (§2.4), whatever its other fields. Startup refuses it by name;
+ * the file store's `latest` passes such a line on as it is, so it can.
+ *
+ * @internal
+ */
+export function laterCheckpointVersion(value: unknown): number | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const v = (value as { readonly v?: unknown }).v;
   return Number.isSafeInteger(v) && (v as number) >= 1 ? (v as number) : undefined;
@@ -483,7 +489,7 @@ export async function readLatestCheckpoint(store: CheckpointStore, options: Read
   }
   if (latest === null) return null;
   // §2.4: a later format is refused by name; anything else that isn't a checkpoint, by checkpointProblem's fixed texts.
-  const version = laterVersion(latest);
+  const version = laterCheckpointVersion(latest);
   if (version !== undefined) throw new Error(checkpointVersionUnknown(version));
   const problem = checkpointProblem(latest);
   if (problem !== null) throw new Error(checkpointStoreInvalid(problem));

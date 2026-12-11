@@ -205,6 +205,7 @@ The file sink's local store, and the file `mcpack journal verify --checkpoints` 
 - UTF-8, one checkpoint per line as its RFC 8785 canonical JSON, each line ended by `\n`, in the order they were appended. Blank lines are skipped.
 - The first line's `prev` is `null`; each later line's is the digest of the line before. `seq` rises and `evidenceSeq` never falls, all for one deployment.
 - A last line without its `\n` is an append that never completed, so was never acknowledged: it is ignored, and the next append cuts it.
+- A last line of a later checkpoint version (a whole-number `v` from 1, as a newer MCPack might write) is handed to startup as it is, and startup refuses, naming the version. The store appends nothing after such a line.
 
 ```
 $ mcpack journal verify /var/lib/mcpack/payments --checkpoints /var/lib/mcpack/payments/evidence/checkpoints.jsonl

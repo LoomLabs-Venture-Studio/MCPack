@@ -1227,7 +1227,7 @@ describe('CK-4: the reference store refuses a non-extending append and acknowled
     expect(readFileSync(file, 'utf8')).toBe(`${canonicalJson(first)}\n\n\n${canonicalJson(second)}\n`);
     writeFileSync(file, 'not json\n');
     await expect(store.latest(signal())).rejects.toThrow("the last line of checkpoints.jsonl isn't JSON");
-    writeFileSync(file, '{"v":1}\n');
+    writeFileSync(file, '{"v":0}\n');
     await expect(store.latest(signal())).rejects.toThrow("the last line of checkpoints.jsonl isn't a checkpoint: its fields are");
     writeFileSync(file, `${'x'.repeat(70_000)}\n`);
     await expect(store.latest(signal())).rejects.toThrow('checkpoints.jsonl has a line over 65536 bytes');
@@ -1324,6 +1324,45 @@ describe("B-20-7 (§2.3 rule 5): the reference store refuses a malformed checkpo
     expect(held.calls).toHaveLength(before);
     expect(readFileSync(join(heldDir, CHECKPOINTS_FILE), 'utf8')).toBe(`${canonicalJson(mine)}\n`);
     expect(await held.store.latest(signal())).toEqual(mine);
+  });
+
+  it("§2.4 through the file store: latest returns a later version's last line as it is; append still refuses it; other lines fail as before", async () => {
+    const dir = join(await tempDir(), 'later');
+    const file = join(dir, CHECKPOINTS_FILE);
+    const store = fileEvidenceSink({ dir }).checkpoints!;
+    mkdirSync(dir, { recursive: true });
+    // A later format's line, whatever its shape: the gate names its version (readLatestCheckpoint), not the store.
+    const later = { v: 2, deployment: DEPLOYMENT, addedInVersion2: S };
+    writeFileSync(file, `${canonicalJson(mine)}\n${canonicalJson(later)}\n`);
+    expect(await store.latest(signal())).toEqual(later);
+    writeFileSync(file, '{"v":1}\n');
+    expect(await store.latest(signal())).toEqual({ v: 1 });
+    // Appending is unchanged: a last line this store can't read refuses the append, and nothing is written.
+    await expect(store.append(mine, signal())).rejects.toThrow("MCPack: the last line of checkpoints.jsonl isn't a checkpoint: its fields are not exactly the ten Checkpoint fields.");
+    expect(readFileSync(file, 'utf8')).toBe('{"v":1}\n');
+    // Not a later version: v isn't a whole number from 1, or the line isn't a JSON object.
+    for (const line of ['{"v":"1"}', '{"v":1.5}', '{"v":-1}', '{"v":null}', '[1]']) {
+      writeFileSync(file, `${line}\n`);
+      await expect(store.latest(signal())).rejects.toThrow("MCPack: the last line of checkpoints.jsonl isn't a checkpoint: ");
+    }
+  });
+
+  it("§2.4 with the default file sink: a version 1 line from a newer MCPack makes startup refuse, naming version 1, and nothing is appended", async () => {
+    const d = await deployment();
+    const first = await d.start();
+    await ping(first);
+    await drained(first);
+    await stop(first);
+    const file = join(d.journalDir, 'evidence', CHECKPOINTS_FILE);
+    const written = parseCheckpointsFile(readFileSync(file, 'utf8'));
+    if ('problem' in written) throw new Error(written.problem);
+    const top = written.checkpoints[written.checkpoints.length - 1]!;
+    // What a newer MCPack's store might write: version 1, with a field version 0 doesn't know.
+    const later = canonicalJson({ ...top, v: 1, seq: top.seq + 100, prev: checkpointDigest(top), addedInVersion1: 'x' });
+    writeFileSync(file, `${readFileSync(file, 'utf8')}${later}\n`);
+    const before = readFileSync(file, 'utf8');
+    await expect(d.start()).rejects.toThrow(checkpointVersionUnknown(1));
+    expect(readFileSync(file, 'utf8')).toBe(before);
   });
 
   it('§2.4: a startup whose store holds a version 1 checkpoint refuses, naming version 1, and appends nothing', async () => {

@@ -39,7 +39,7 @@ import { isAbsolute, join } from 'node:path';
 import { canonicalJson } from '../journal/format.js';
 import { describeValue } from '../roles.js';
 import type { EvidenceRecord } from '../state/store.js';
-import { appendVerdict, checkpointProblem } from './checkpoint.js';
+import { appendVerdict, checkpointProblem, laterCheckpointVersion } from './checkpoint.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from './sink.js';
 
 /**
@@ -276,8 +276,12 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   // (checkpointProblem's answers are fixed too). Neither is `ok` or `conflict`, which keeps one meaning: a stale view.
   const OTHER_DEPLOYMENT = "MCPack: the checkpoint store holds another deployment's chain, so it refused this checkpoint.";
 
-  /** The last complete line and where the file's complete lines end; null when the file is missing or holds none. */
-  const tail = async (): Promise<{ readonly latest: Checkpoint | null; readonly end: number; readonly size: number } | null> => {
+  /**
+   * The last complete line and where the file's complete lines end; null when the file is missing or holds none.
+   * With `passLater`, a last line of a later checkpoint version (§2.4) is returned as it is, whatever its shape, for
+   * startup to refuse by name: only `latest` passes it; `append` refuses it, since it can't judge a successor.
+   */
+  const tail = async (passLater = false): Promise<{ readonly latest: Checkpoint | null; readonly end: number; readonly size: number } | null> => {
     let handle: FileHandle;
     try {
       handle = await io.open(checkpointsPath, 'r');
@@ -308,7 +312,9 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         throw new Error(`MCPack: the last line of ${CHECKPOINTS_FILE} isn't JSON.`);
       }
       const problem = checkpointProblem(value);
-      if (problem !== null) throw new Error(`MCPack: the last line of ${CHECKPOINTS_FILE} isn't a checkpoint: ${problem}.`);
+      if (problem !== null && !(passLater && laterCheckpointVersion(value) !== undefined)) {
+        throw new Error(`MCPack: the last line of ${CHECKPOINTS_FILE} isn't a checkpoint: ${problem}.`);
+      }
       return { latest: value as Checkpoint, end, size };
     } finally {
       await handle.close();
@@ -317,7 +323,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   const latest = async (signal: AbortSignal): Promise<Checkpoint | null> => {
     signal.throwIfAborted();
-    return (await tail())?.latest ?? null;
+    return (await tail(true))?.latest ?? null;
   };
 
   const append = async (cp: Checkpoint, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }> => {
