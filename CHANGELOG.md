@@ -263,6 +263,10 @@ Phase 19:
 - **Some startup refusals don't name the field:** a lone surrogate in `config.riskEngine`'s name or version gets `MCPack: canonical JSON (RFC 8785) refuses a string with a lone (unpaired) UTF-16 surrogate.` One in the rulebook, the manifest, `roles`, `roleMapping` or `identity` is refused by its field.
 - **Approval decisions under a call flood** each complete in under 2 s, with a p99 under 250 ms (15 to 25 ms measured), but wait behind the flood's flushes: about 1.8 to 2 times their unloaded time. A priority lane for decisions is planned.
 
+Phase 20:
+
+- **A held call's practical size is below `heldRequestBytes`.** A held call needs its sealed request (the arguments with the whole principal) and its worst-case records within `recordBytes` (16 KiB), so arguments near `heldRequestBytes` (8 KiB) are refused at admission (`record_too_large`, the generic refusal) even for a small principal. Measured on 2026-12-11: with an ordinary principal (about 300 bytes of JSON), a held request (the canonical `{ tool, args }`) of up to 7,364 bytes can be held, less about the size of the principal's delegation hops; with tiny arguments, a principal of up to 11,449 bytes of JSON can be, and the arguments and the principal share that room. The identity limits bound what a principal stores; they don't guarantee that a call can be held: a principal at every limit (about 48 KB of JSON) can't be.
+
 Setup errors and how to fix them (`…` stands for the names and values each message fills in):
 
 - `MCPack: config.roles is missing, so no caller could see any tool. …` or `MCPack: config.roles is empty, so no caller could see any tool. …`: define at least one role (a role whose `tools` are `'*'` sees every tool), or set `allowAll: true` to let every caller see every tool.
