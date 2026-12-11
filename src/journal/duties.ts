@@ -387,7 +387,8 @@ export interface DutyHandle {
   readonly takeovers: number;
   /**
    * Reported refusals the duty's re-read put down to the fence (carry 27): the record restated under another version,
-   * or another copy's claim. Internal (20-10 reads it); not in `metrics()`.
+   * or another copy's claim. Since this copy started; `metrics().duties.<name>.fenceRefusals` reads it (draft §9, 20-10).
+   * Every duty but the listener reports its refused commits; the listener makes no fenced commit, so its count stays 0.
    */
   readonly fenceRefusals: number;
   /**

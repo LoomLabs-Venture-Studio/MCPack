@@ -101,6 +101,7 @@ import { buildGateEvidence, evidenceKey } from '../state/records.js';
 import type { CommitBatch, CommitResult, HashSetting, Versioned } from '../state/store.js';
 import { CARRIED_KEY, digestOf, JournalChain, prepareRecord, recordBody, tagFits } from './chain.js';
 import type { ChainOptions, ChainStart, FoundTag, PreparedRecord, StateTags, UnchainedRecord } from './chain.js';
+import { refusedOnFence } from './duties.js';
 import type { DutyHandle, DutyStopReason, DutyWork } from './duties.js';
 import type { FileOps } from './fileops.js';
 import { canonicalJson, encodeBatch, encodeRecord, JournalLimitError, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, parseKeyedDigest } from './format.js';
@@ -976,7 +977,10 @@ export interface CompactOptions {
   readonly checkpoints: boolean;
   /** The checkpoint store's latest seq as last read. */
   readonly anchoredSeq: number | null;
-  /** The duty's fence: the compaction is skipped if the duty was lost. */
+  /**
+   * The duty's fence: the compaction is skipped if the duty was lost (`lost_duty`: the fence's record, checked under
+   * the write lock after catching up, is under another version; the duty reports it, carry 28).
+   */
   readonly fence: Readonly<Record<string, number>>;
   /**
    * Internal (tests, option B): runs after the draft, before the write lock is asked for. What it writes is the
@@ -1076,7 +1080,12 @@ function sinkEvidenceSeq(value: unknown): number {
 /**
  * The compaction duty (19-12 wires it; this is its work): every tick it
  * catches up, settles a waiting kept file, and otherwise compacts when a
- * trigger is due (module comment).
+ * trigger is due (module comment). Its commits and the compaction carry the
+ * duty's fence; one refused on the fence's key (another copy restated the
+ * duty's record, or claimed the duty) is reported to the duty
+ * ({@link DutyHandle.fenceRefused}), which reads its record again at once,
+ * as for the other duties (carry 28, 20-10; carry 27, D-20-18). A refusal
+ * for another reason isn't reported.
  *
  * @since v2.0 (Phase 19)
  */
@@ -1116,7 +1125,14 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     return { seq: readAnchorRecord(found?.value), version: found?.version ?? 0 };
   };
 
-  const settleKept = async (record: CompactionRecord, version: number, fence: Readonly<Record<string, number>>): Promise<void> => {
+  /** A commit under the duty's fence; refused on the fence's key, it is reported to the duty (carry 28). */
+  const fencedCommit = async (held: DutyHandle, fence: Readonly<Record<string, number>>, batch: CommitBatch): Promise<CommitResult> => {
+    const result = await store.commit(batch);
+    if (refusedOnFence(fence, result)) held.fenceRefused(fence);
+    return result;
+  };
+
+  const settleKept = async (record: CompactionRecord, version: number, held: DutyHandle, fence: Readonly<Record<string, number>>): Promise<void> => {
     const kept = record.kept!;
     const acked = sinkEvidenceSeq((await store.get('mcpack/sink'))?.value) >= kept.evidenceSeq;
     const latest = await latestSeq();
@@ -1133,7 +1149,7 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     const anchored = !kept.checkpoints || (known !== null && known >= kept.replacedHeadSeq);
     const now = options.gateNow();
     if (acked && anchored) {
-      const written = await store.commit({
+      const written = await fencedCommit(held, fence, {
         expect: { ...fence, [COMPACTION_KEY]: version, ...learned.expect },
         put: { [COMPACTION_KEY]: { ...record, kept: null }, ...learned.put },
       });
@@ -1143,7 +1159,7 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     }
     // Remember a newer anchor: an alarm_gap names the stretch after the latest checkpoint known.
     if (known !== null && known !== kept.anchoredSeq && known < kept.restatementSeq) {
-      await store.commit({
+      await fencedCommit(held, fence, {
         expect: { ...fence, [COMPACTION_KEY]: version, ...learned.expect },
         put: { [COMPACTION_KEY]: { ...record, kept: { ...kept, anchoredSeq: known } }, ...learned.put },
       });
@@ -1164,7 +1180,7 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
       unverifiable: { fromSeq: (known ?? 0) + 1, throughSeq: kept.replacedHeadSeq },
     } as never);
     // The anchor goes on to the next compaction, which may run while the store is still away (20-04).
-    const written = await store.commit({
+    const written = await fencedCommit(held, fence, {
       expect: { ...fence, [COMPACTION_KEY]: version, ...learned.expect },
       put: { [COMPACTION_KEY]: { ...record, kept: null }, [evidenceKey(gap)]: gap, ...learned.put },
     });
@@ -1179,7 +1195,7 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     const found = await store.get(COMPACTION_KEY);
     const record = readCompactionRecord(found?.value);
     if (record?.kept !== null && record !== undefined) {
-      await settleKept(record, found!.version, fence);
+      await settleKept(record, found!.version, held, fence);
       return;
     }
     warned = false;
@@ -1199,7 +1215,7 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     lowDiskWarnedAt = null;
     const retention = await outboxFloor(store, options.subscribers());
     const latest = await latestSeq();
-    await store.compact({
+    const outcome = await store.compact({
       eventsFloor: retention,
       checkpoints: options.checkpoints !== undefined,
       // The store's answer; while it gives none, the deployment's last known anchor (20-04), not nothing: an alarm_gap
@@ -1207,6 +1223,8 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
       anchoredSeq: typeof latest === 'number' ? latest : latest === undefined ? (await recordedAnchor()).seq : null,
       fence,
     });
+    // Refused on the fence under the write lock: reported, as a refused commit is (carry 28).
+    if (!outcome.done && outcome.reason === 'lost_duty') held.fenceRefused(fence);
   };
 
   const runTick = (): Promise<void> => {
