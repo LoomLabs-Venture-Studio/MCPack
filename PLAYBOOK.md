@@ -63,8 +63,8 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] Contracts draft (20-01) signed off by the board on 2026-12-11, as written, after two independent review rounds (round 1: 56 findings; round 2: 22, all adopted).
 - [x] PLAN files 20-05a to 20-15c written from the signed draft (21 plans after splits); QA plan check passed with fixes (`20-PLAN-CHECK.md`).
 - [x] Wave 2 merged into the phase branch: 20-05a/b (conformance package, engine checks), 20-06 (ingress), 20-07a/b (identity limits, webhook floor), 20-08 (evidence order), 20-15a (ADR revisions).
-- [ ] Wave 3: 20-10 and 20-11b merged; 20-09a/b, 20-11a, 20-12a in progress; 20-12b next.
-- [ ] Wave 4: 20-13a/b (example, CI job, walkthrough), 20-14a/b (quotaKey, contract move).
+- [x] Wave 3 merged: 20-09a/b (sink and store checks; SC1 met: every reference reports `ok`), 20-10 (metrics), 20-11a (`destroy()`), 20-11b (approver client), 20-12a (`manifest pins`), 20-12b (`keys init`, sink script).
+- [ ] Wave 4: 20-13a/b (example, CI job, walkthrough), 20-14a/b (quotaKey, contract move). 20-13a and 20-14a in progress.
 - [ ] Wave 5: 20-15c, 20-15b (ADR-004 v1, independent review), 20-16 close-out (judged latency, phase review, board merge approval).
 
 ### Sprint 3: Phase 19 (Sealed policy, shared journal and evidence) — DONE (merged 2026-12-11, PR #4)
