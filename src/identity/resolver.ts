@@ -10,7 +10,8 @@
  * Every refusal from `authenticate` is MCPack's own
  * `OAuthError(InvalidToken, 'The access token is invalid.')`, whatever failed
  * (a missing header, the verifier, the mapping, a PersonResolver, a custom
- * resolver, a lone surrogate in the principal), so the HTTP answer is always a
+ * resolver, a principal that fails the identity check: over a limit of draft
+ * §7, malformed, or with a lone surrogate), so the HTTP answer is always a
  * 401 and never a 500 (research Pitfall 6). The failure's own text is never
  * passed on.
  *
@@ -22,10 +23,10 @@ import {
   getOAuthProtectedResourceMetadataUrl,
   verifyBearerToken,
 } from '@modelcontextprotocol/server';
-import { hasLoneSurrogate } from '../canonical.js';
 import type { IdentityResolver, Principal, VerifiedToken } from '../contracts.js';
 import { resolveGateMode } from './config.js';
 import type { IdentitySnapshot, StaticPrincipalConfig } from './config.js';
+import { admitPrincipal, warnOverLimitOnce } from './limits.js';
 import { mapVerifiedToken } from './principal.js';
 import { assertStaticAllowed, createStaticPrincipal } from './static.js';
 
@@ -40,9 +41,11 @@ export interface IdentityRuntime {
   /**
    * The IdentityResolver: a verified token is mapped (by `identity.resolver`
    * when configured, else by the default mapping); without a token, only
-   * stdio at the mcp endpoint resolves, to the static principal. Returns null
-   * to refuse, also for a principal with a lone (unpaired) UTF-16 surrogate
-   * in any of its strings, whoever resolved it.
+   * stdio at the mcp endpoint resolves, to the static principal. Whoever
+   * resolved it, the principal goes through the identity check
+   * (src/identity/limits.ts) and only the checked copy is handed on. Returns
+   * null to refuse, also for a principal over a limit of draft §7, malformed,
+   * or with a lone (unpaired) UTF-16 surrogate in any of its strings.
    */
   resolve: IdentityResolver;
   /**
@@ -95,17 +98,19 @@ export function createIdentityRuntime(
     // R-21: over HTTP, identity comes only from a verified token.
     if (transport === 'http' && token === undefined) return null;
 
-    let principal: unknown;
+    let answer: unknown;
     try {
-      principal = await resolveWith(
+      answer = await resolveWith(
         token === undefined ? { transport, endpoint } : { transport, endpoint, token: token as VerifiedToken },
       );
     } catch {
       return null;
     }
-    if (!isUsablePrincipal(principal)) return null;
-    // Its strings go into evidence records, which canonical JSON (RFC 8785) must encode (19-FIX-identity-surrogates).
-    if (carriesLoneSurrogate(principal)) return null;
+    // Draft §7: copy, check, deep-freeze; from here on only the copy is used. MCPack's own principals (the default
+    // mapping's, the static principal) pass as they are. Its strings go into evidence records, which canonical JSON
+    // (RFC 8785) must encode, so a lone surrogate is refused too (19-FIX-identity-surrogates).
+    const principal = admitPrincipal(answer, () => warnOverLimitOnce('the identity resolver'));
+    if (principal === undefined) return null;
     if (principal.kind === 'static') {
       // D-17-18: never at the approver endpoint, never over HTTP in enforce mode.
       try {
@@ -167,55 +172,17 @@ function isEndpoint(value: unknown): value is 'mcp' | 'approver' {
   return value === 'mcp' || value === 'approver';
 }
 
-/** A string with a lone (unpaired) UTF-16 surrogate; anything else is not one. */
-function isLone(value: unknown): boolean {
-  return typeof value === 'string' && hasLoneSurrogate(value);
-}
-
-/** The principal's own string fields. */
-const PRINCIPAL_STRINGS: readonly string[] = ['issuer', 'subject', 'clientId', 'tenant', 'budgetKey', 'userKey'];
-
-/**
- * Whether any string a principal carries holds a lone (unpaired) UTF-16
- * surrogate: the issuer, subject, client ID, tenant, budgetKey and userKey;
- * each delegation hop's subject and issuer; each scope; and each allowlisted
- * claim's name and string value. Own properties only. It runs for every
- * principal; the default mapping refuses these at the token already, so what
- * it adds is a custom `identity.resolver`'s principal, otherwise checked only
- * for shape.
- */
-function carriesLoneSurrogate(principal: Principal): boolean {
-  for (const key of PRINCIPAL_STRINGS) {
-    if (isLone(own(principal, key))) return true;
-  }
-  // isUsablePrincipal has checked that both lists are own arrays; each slot is read as an own property.
-  const delegation = own(principal, 'delegation') as readonly unknown[];
-  for (let i = 0; i < delegation.length; i += 1) {
-    const hop = own(delegation, `${i}`);
-    if (isLone(hop) || (isObject(hop) && (isLone(own(hop, 'subject')) || isLone(own(hop, 'issuer'))))) return true;
-  }
-  const scopes = own(principal, 'scopes') as readonly unknown[];
-  for (let i = 0; i < scopes.length; i += 1) {
-    if (isLone(own(scopes, `${i}`))) return true;
-  }
-  const claims = own(principal, 'claims');
-  if (!isObject(claims)) return false;
-  for (const name of Object.keys(claims)) {
-    if (isLone(name) || isLone(own(claims, name))) return true;
-  }
-  return false;
-}
-
 function metadataUrlOf(identity: IdentitySnapshot, endpoint: 'mcp' | 'approver'): string | undefined {
   const resource = own(identity.resources, endpoint);
   return typeof resource === 'string' ? getOAuthProtectedResourceMetadataUrl(new URL(resource)) : undefined;
 }
 
 /**
- * What a resolver may hand on: a frozen principal of kind 'verified' or
- * 'static' with non-empty issuer, subject, budgetKey and userKey, and array
- * delegation and scopes, all own properties. Anything else, from a custom
- * resolver, is refused. The gate applies the same check to every caller.
+ * A frozen principal of kind 'verified' or 'static' with non-empty issuer,
+ * subject, budgetKey and userKey, and array delegation and scopes, all own
+ * properties. The gate and the approvals apply it to their callers until
+ * 20-07b moves them to the identity check (src/identity/limits.ts), which a
+ * resolver's principal already goes through.
  *
  * @since v2.0 (Phase 17)
  */

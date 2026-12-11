@@ -10,16 +10,20 @@
  * capped at VALUE_BYTES (QA W3-L2), and it, or any scope, holding a lone
  * (unpaired) UTF-16 surrogate refuses the token (19-FIX-identity-surrogates):
  * these strings go into evidence records, and canonical JSON (RFC 8785) refuses
- * one. Only own properties are read. The raw token never enters the
- * principal, and no claim value is ever logged.
+ * one. The principal is then held to every identity limit (draft §7,
+ * src/identity/limits.ts): one over a limit refuses the token, with one
+ * operator line per issuer. Only own properties are read. The raw token never
+ * enters the principal, and no claim value is ever logged.
  *
  * @since v2.0 (Phase 17)
  */
 import { hasLoneSurrogate } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { DelegationHop, Principal, VerifiedToken } from '../contracts.js';
+import { escapeForDisplay } from '../display.js';
 import { isClaimPersonSource } from './config.js';
 import type { FrozenIssuer, IdentitySnapshot } from './config.js';
+import { admitPrincipal, scopesWithinLimits } from './limits.js';
 
 // ─── Public API ───
 
@@ -40,10 +44,18 @@ import type { FrozenIssuer, IdentitySnapshot } from './config.js';
  * check of its own: a trusted issuer URL is printable ASCII and matched
  * exactly. A valid pair, such as an emoji, is accepted.
  *
+ * It also refuses a principal over MCPack's identity limits (draft §7): more
+ * than 128 scopes, a scope over 256 bytes or more than 4,096 bytes of scopes
+ * as JSON (checked before the PersonResolver is asked), and an issuer over
+ * 2,048 bytes or a `budgetKey` or `userKey` that JSON escaping grows past
+ * 2,048 (checked on the built principal). Each prints one operator line, at
+ * most once per process per issuer.
+ *
  * `budgetKey` is built from issuer, tenant, subject and client ID, and
  * `userKey` from issuer and person value, so a refreshed token keeps both
  * (TM-04). A PersonResolver is called only for a token that passed every
- * other check.
+ * other check. The principal returned is admitted (src/identity/limits.ts):
+ * it passes the check again without a copy.
  *
  * @since v2.0 (Phase 17)
  */
@@ -82,6 +94,10 @@ export async function mapVerifiedToken(
   if (typeof clientId !== 'string' || !isIdentityValue(clientId)) return null;
   const scopes = ownStrings(own(token, 'scopes'));
   if (scopes === undefined || scopes.some(hasLoneSurrogate)) return null;
+  if (!scopesWithinLimits(scopes)) {
+    warnOverLimit(config.issuer);
+    return null;
+  }
   const expiresAt = own(token, 'expiresAt');
   if (expiresAt !== undefined && !(typeof expiresAt === 'number' && Number.isFinite(expiresAt))) return null;
 
@@ -110,7 +126,8 @@ export async function mapVerifiedToken(
     ...(expiresAt !== undefined ? { tokenExpiresAt: expiresAt } : {}),
     claims: picked,
   };
-  return Object.freeze(principal);
+  // Draft §7: MCPack's own principals pass the same check as any other; over a limit, the token is refused.
+  return admitPrincipal(Object.freeze(principal), () => warnOverLimit(config.issuer)) ?? null;
 }
 
 // ─── Internal ───
@@ -241,6 +258,24 @@ async function personValue(
     return undefined;
   }
   return answer;
+}
+
+/**
+ * The issuers whose identity-limits line was printed in this process. Only a
+ * trusted issuer from configuration enters, never caller text, so the set is
+ * bounded by the issuers configured.
+ */
+const OVER_LIMIT_ISSUERS = new Set<string>();
+
+/** The signed operator line (draft §7), at most once per process per issuer; the issuer display-escaped. */
+function warnOverLimit(issuer: string): void {
+  if (OVER_LIMIT_ISSUERS.has(issuer)) return;
+  OVER_LIMIT_ISSUERS.add(issuer);
+  console.warn(
+    `MCPack: a token from issuer "${escapeForDisplay(issuer)}" was refused: its principal is over MCPack's identity limits ` +
+      '(PERSISTED_LIMITS; most often more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON). ' +
+      "Check what this issuer puts in access tokens for this server's audiences (the MCP endpoint and the approver endpoint).",
+  );
 }
 
 /** One line, with configuration names only: never the token, a claim value or the resolver's error. */
