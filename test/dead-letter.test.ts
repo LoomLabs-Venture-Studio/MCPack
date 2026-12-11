@@ -1328,7 +1328,7 @@ describe('late results and the idempotency key', () => {
     expect((await f.evidence('completed')).filter((e) => e.holdId === earlier.holdId).map((e) => e.rulesFired)).toEqual([
       ['hold.completed', 'settlement.contradicted', 'hold.earlier_execution'],
     ]);
-    // Only a late result can meet an operator's settlement.
+    // A non-result after an operator's settlement (here a second copy_died, with no answer) writes nothing (§4.3 (b)).
     const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.keys.request, now: () => f.now() });
     expect(await holds.executionParts({ holdId: done.holdId, executionId: (await f.record(done.holdId)).executions[0]!.id, outcome: 'uncertain', errorClass: 'copy_died', decisionId: 'dec_x', late: false, now: f.now() })).toBeUndefined();
   });

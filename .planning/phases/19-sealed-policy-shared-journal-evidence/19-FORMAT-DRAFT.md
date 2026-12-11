@@ -1,5 +1,6 @@
 # Phase 19: Format and configuration draft (D-19-03)
 
+**Amended** by 20-01 (signed 2026-12-11), built in 20-08: §3.5 "Order and late results" added, and §3.2's comment on `principalKey` reworded.
 **Status:** SIGNED OFF by the board on 2026-12-09 (plan 19-02), after a section-by-section walk-through. Changes at sign-off: §2.5 option (a) CRC-32; §9 exit codes aligned with `mcpack-approve` (0 done, 1 refused, 2 usage error, 3 damage, 4 I/O); §10 adds `verifyEvidenceChain` only (`memoryCheckpointStore` dropped). Board-visible items 7 (`node:sqlite`'s ExperimentalWarning) and 8 (the CI additions) accepted. Written 2026-12-09, after the board's answers to Q1–Q9 (`19-CONTEXT.md`).
 **What this is:** every on-disk format, configuration key, public type, command and message Phase 19 commits to. Code follows this text. A change after sign-off goes back to the board.
 
@@ -160,7 +161,7 @@ Phases: `authorized`, `completed`, `denied`, `held`, `uncertain`, `expired`, `pl
 ```ts
 type CallerEvidenceRecord = EvidenceBase & {
   readonly phase: 'authorized' | 'completed' | 'denied' | 'held' | 'uncertain' | 'expired' | 'plan' | 'approval' | 'dead_letter';
-  readonly principalKey: KeyedDigest;      // HMAC of the caller's budget key under the PRINCIPAL key: hmac-sha384:<principal key ID>:<hex>
+  readonly principalKey: KeyedDigest;      // HMAC of the caller's quota key under the PRINCIPAL key: hmac-sha384:<principal key ID>:<hex>
   readonly role: string | null;            // NEW (Q6a): the caller's role when decided; at most 64 bytes; null = no role
   readonly delegation?: readonly string[];
   readonly argHash: KeyedDigest | null;    // content key
@@ -216,6 +217,16 @@ No `principalKey`, `role`, tool, arguments, `outcome` or `rulesFired` (they were
 ```
 
 `EvidencePhase` is the union of both lists (13 values). `HashSetting` is `{ alg, contentKeyId, principalKeyId }` (ADR-004).
+
+### 3.5 Order and late results **[PUBLIC, STABLE]**
+
+Records are in `evidenceSeq` order, which is the order the gate decided things. `ts` can go down between records (a clock reset); readers order by `evidenceSeq`. The sequences below are relative orders: other decisions' records can come between them.
+- A direct call: `authorized`, then `completed` or `uncertain`; or `denied`; or `held`, then a `denied` record (`hold.check_back`) for each early check-back.
+- A run on approval: the `approval` record that starts it, then its `authorized` record (in the same batch), then `completed` or `uncertain`.
+- A dead letter's re-dispatch: the `dead_letter` record (`dead_letter.redispatched`), then `authorized`, then `completed` or `uncertain`.
+- A tool error for an execution already `uncertain` adds one `uncertain` record with `hold.after_uncertain`. Each execution raises at most one `hold.uncertain` event.
+- A tool result for an execution an operator settled adds one `completed` record, whether or not it was late. It carries `hold.after_settled_done` or `hold.after_settled_not_done`; a success after `settled_not_done` instead completes the execution, and its record carries `settlement.contradicted`.
+- Readers ignore fields they don't know: Phase 21 adds optional fields (first `toolError?: true` on `completed`).
 
 ---
 
