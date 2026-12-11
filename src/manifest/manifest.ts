@@ -20,7 +20,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { canonicalise } from '../canonical.js';
+import { canonicalise, fieldPath, findLoneSurrogate } from '../canonical.js';
 import type { Digest } from '../crypto/digest.js';
 import { describeValue } from '../roles.js';
 import { DEFAULT_MAX_DEPTH, scanRawJson } from '../transport/raw-scan.js';
@@ -314,16 +314,28 @@ export function parseManifest(bytes: Uint8Array, where: string): { readonly mani
   if (!scan.ok && scan.reason === 'too_deep') {
     throw new Error(`MCPack: the manifest file ${where} nests objects and arrays deeper than ${DEFAULT_MAX_DEPTH} levels.`);
   }
+  let parsed: unknown;
+  let parseError: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error: unknown) {
+    parseError = error;
+  }
   if (!scan.ok && scan.reason === 'lone_surrogate') {
+    // The field's path when the text parses (D-20-16); never the string itself.
+    const lone = parseError === undefined ? findLoneSurrogate(parsed) : undefined;
+    if (lone !== undefined) {
+      read.fail(
+        fieldPath('manifest', lone.path),
+        `has ${lone.inName ? 'a key' : 'a string'} with a lone (unpaired) UTF-16 surrogate escape, which canonical JSON (RFC 8785) refuses`,
+      );
+    }
     throw new Error(
       `MCPack: the manifest file ${where} has a string with a lone (unpaired) UTF-16 surrogate escape, which canonical JSON (RFC 8785) refuses.`,
     );
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (error: unknown) {
-    throw new Error(`MCPack: the manifest file ${where} isn't valid JSON (${(error as Error).message}).`);
+  if (parseError !== undefined) {
+    throw new Error(`MCPack: the manifest file ${where} isn't valid JSON (${(parseError as Error).message}).`);
   }
   if (!scan.ok) {
     const found = locateKey(text) ?? { path: 'manifest', key: '', duplicate: scan.reason === 'duplicate_key' };
@@ -526,6 +538,13 @@ export function manifestToolEntry(tool: ToolDefinition, upstream: string): Manif
     wire = JSON.parse(JSON.stringify(tool.inputSchema ?? null));
   } catch {
     throw new Error(`MCPack: tool ${q(tool.name)} has an inputSchema that isn't JSON, so the manifest can't pin it.`);
+  }
+  const lone = findLoneSurrogate(wire);
+  if (lone !== undefined) {
+    throw new Error(
+      `MCPack: tool ${q(tool.name)} has ${lone.inName ? 'a key' : 'a string'} with a lone (unpaired) UTF-16 surrogate at ` +
+        `${fieldPath('inputSchema', lone.path)}, which canonical JSON (RFC 8785) refuses, so the manifest can't pin it.`,
+    );
   }
   return Object.freeze({
     name: tool.name,

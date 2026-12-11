@@ -12,7 +12,7 @@
  * @since v2.0 (Phase 18)
  */
 import { createHash } from 'node:crypto';
-import { canonicalise } from '../canonical.js';
+import { canonicalise, fieldPath, findLoneSurrogate } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { GateMode } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
@@ -733,6 +733,14 @@ export function normaliseRulebook(raw: unknown, context: RulebookContext): Norma
   const path = context.path ?? 'config.rulebook';
   const ctx: Ctx = { roles: context.roles, warn: context.warn ?? ((message) => console.warn(message)), path };
   const top = readObject(raw, path, ['version', 'tools', 'planCaps', 'planApproverRole', 'rollingCaps', 'admission']);
+  // Canonical JSON refuses a lone surrogate, so the policy hash would: name the field, never the string (D-20-16).
+  const lone = findLoneSurrogate(top);
+  if (lone !== undefined) {
+    fail(
+      fieldPath(path, lone.path),
+      `has ${lone.inName ? 'a key' : 'a string'} with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.`,
+    );
+  }
   if (top.version !== 1) fail(`${path}.version`, `must be 1, but it is ${describeValue(top.version)}.`);
 
   const defs = new Map(context.tools.map((def) => [def.name, def]));

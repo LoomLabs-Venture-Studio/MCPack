@@ -11,6 +11,7 @@
  * @since v2.0 (Phase 17)
  */
 import type { OAuthTokenVerifier } from '@modelcontextprotocol/server';
+import { hasLoneSurrogate } from '../canonical.js';
 import type { IdentityResolver, PersonResolver } from '../contracts.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 
@@ -355,9 +356,19 @@ function nonEmptyString(value: unknown, where: string): string {
   throw new Error(`MCPack: ${where} must be a non-empty string, but it is ${describeValue(value)}.`);
 }
 
-/** A claim name: a non-empty string that is not an Object.prototype member name. */
+/**
+ * The refusal of a configured string with a lone (unpaired) UTF-16 surrogate,
+ * which canonical JSON refuses in the configuration fingerprint: it names the
+ * field, never the value (D-20-16).
+ */
+function loneSurrogateError(where: string): Error {
+  return new Error(`MCPack: ${where} has a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.`);
+}
+
+/** A claim name: a non-empty string that is not an Object.prototype member name and has no lone surrogate. */
 function claimName(value: unknown, where: string): string {
   const name = nonEmptyString(value, where);
+  if (hasLoneSurrogate(name)) throw loneSurrogateError(where);
   if (isPrototypeMemberName(name)) {
     throw new Error(
       `MCPack: ${where} is ${JSON.stringify(name)}, the name of an Object.prototype member, ` +
@@ -511,6 +522,7 @@ function snapshotPerson(value: unknown, field: string, q: string): PersonSource 
           `string that changes whenever the resolver's answers change. It is ${describeValue(version)}.`,
       );
     }
+    if (hasLoneSurrogate(version)) throw loneSurrogateError(`${field}.version of issuer ${q}`);
     return Object.freeze({ resolver: resolver as PersonResolver, version });
   }
   if (hasClaim) {

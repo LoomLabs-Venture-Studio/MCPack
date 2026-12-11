@@ -1,3 +1,4 @@
+import { fieldPath, hasLoneSurrogate } from './canonical.js';
 import { PERSISTED_LIMITS } from './contracts.js';
 import type { GateMode } from './contracts.js';
 import type { RoleConfig, RoleEntryV2, ToolIndexEntry } from './types.js';
@@ -229,8 +230,18 @@ function refusePrototypeToolNames(toolNames: readonly string[]): void {
   }
 }
 
-/** RR-2 and PERSISTED_LIMITS.roleBytes for one role name. */
+/**
+ * The refusal of a name with a lone (unpaired) UTF-16 surrogate, which canonical
+ * JSON refuses in the configuration fingerprint: it names the place, never the
+ * name (D-20-16).
+ */
+function loneSurrogateError(where: string, advice = ''): Error {
+  return new Error(`MCPack: ${where} has a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.${advice}`);
+}
+
+/** RR-2, no lone surrogate and PERSISTED_LIMITS.roleBytes for one role name. */
 function refuseBadRoleName(name: string): void {
+  if (hasLoneSurrogate(name)) throw loneSurrogateError('a role name in config.roles', ' Rename the role.');
   if (isPrototypeMemberName(name)) throw prototypeNameError(name, 'a role name', 'role');
   const bytes = Buffer.byteLength(name, 'utf8');
   if (bytes > PERSISTED_LIMITS.roleBytes) {
@@ -304,6 +315,10 @@ function nameList(role: string, field: string | undefined, expected: string, val
   const bad = list.findIndex((item) => typeof item !== 'string');
   if (bad !== -1) {
     throw entryError(role, field, expected, `an array whose entry ${bad} is ${describeValue(list[bad])}`);
+  }
+  const lone = list.findIndex((item) => hasLoneSurrogate(item as string));
+  if (lone !== -1) {
+    throw loneSurrogateError(fieldPath('config.roles', field === undefined ? [role, lone] : [role, field, lone]));
   }
   return list as string[];
 }

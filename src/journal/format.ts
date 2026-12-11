@@ -26,6 +26,7 @@
  *
  * @since v2.0 (Phase 19)
  */
+import { canonicalise, type CanonicalOptions } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import { HASH_ALGS, type Digest, type HashAlg } from '../crypto/digest.js';
 import { CALLER_PHASES, GATE_PHASES, type EvidencePhase, type HashSetting } from '../state/store.js';
@@ -222,71 +223,23 @@ export class JournalLimitError extends Error {
 
 // ── Canonical JSON: RFC 8785 (JCS) ───────────────────────────────────────────
 
-/** A lone UTF-16 surrogate: with the `u` flag, a surrogate pair is one code point and doesn't match. */
-const LONE_SURROGATE = /\p{Cs}/u;
-
-function refuseCanonical(what: string): never {
-  throw new TypeError(`MCPack: canonical JSON (RFC 8785) refuses ${what}.`);
-}
-
-function canonicalString(value: string): string {
-  // RFC 8785 §3.2.2.2: lone surrogates MUST stop the serialiser.
-  if (LONE_SURROGATE.test(value)) refuseCanonical('a string with a lone surrogate');
-  return JSON.stringify(value);
-}
-
-function canonicalValue(value: unknown): string {
-  switch (typeof value) {
-    case 'string':
-      return canonicalString(value);
-    case 'number':
-      // §3.2.2.3: ECMAScript's Number serialisation; NaN and the infinities MUST stop it.
-      if (!Number.isFinite(value)) refuseCanonical('a non-finite number');
-      return JSON.stringify(value);
-    case 'boolean':
-      return value ? 'true' : 'false';
-    case 'object': {
-      if (value === null) return 'null';
-      if (Array.isArray(value)) {
-        const parts: string[] = [];
-        // An index loop, so a hole is `undefined` and refused, never skipped.
-        for (let i = 0; i < value.length; i += 1) parts.push(canonicalValue(value[i]));
-        return `[${parts.join(',')}]`;
-      }
-      const proto: unknown = Object.getPrototypeOf(value);
-      if (proto !== Object.prototype && proto !== null) refuseCanonical('an object that is not plain JSON data');
-      const record = value as Record<string, unknown>;
-      const parts: string[] = [];
-      // Default sort: UTF-16 code units, as §3.2.3 requires.
-      for (const key of Object.keys(record).sort()) {
-        const member = record[key];
-        // Like JSON.stringify, a property whose value is undefined is absent from the JSON.
-        if (member === undefined) continue;
-        parts.push(`${canonicalString(key)}:${canonicalValue(member)}`);
-      }
-      return `{${parts.join(',')}}`;
-    }
-    default:
-      return refuseCanonical(`a value of type ${typeof value}`);
-  }
-}
+/** The journal's options: its records carry optional fields as `undefined`, which are left out. */
+const JOURNAL_FORM: CanonicalOptions = Object.freeze({ undefinedMembers: 'omit' });
 
 /**
- * The RFC 8785 (JCS) form of a JSON value (19-FORMAT-DRAFT §2.4): object keys
- * sorted by UTF-16 code unit at every depth, no whitespace, numbers in
- * ECMAScript form, strings escaped as `JSON.stringify` does. Refuses, with a
- * `TypeError`: non-finite numbers, lone surrogates (RFC 8785 §3.2.2.2),
- * `undefined` outside an object, functions, symbols, bigints and objects that
- * are not plain data. An object property whose value is `undefined` is left
- * out, as `JSON.stringify` does.
+ * The RFC 8785 (JCS) form of a journal value (19-FORMAT-DRAFT §2.4): MCPack's
+ * one canonicaliser, {@link canonicalise} (D-20-16), with an object member
+ * whose value is `undefined` left out, as `JSON.stringify` does. Everything
+ * else that isn't JSON data is refused with a `TypeError`.
  *
  * Its UTF-8 encoding is what is framed and hashed.
  *
- * @since v2.0 (Phase 19)
+ * Kept under this name for the journal's call sites; 20-14 moves them to
+ * `canonicalise(value, { undefinedMembers: 'omit' })` and removes it.
+ *
+ * @since v2.0 (Phase 19); `canonicalise` itself since Phase 20
  */
-export function canonicalJson(value: unknown): string {
-  return canonicalValue(value);
-}
+export const canonicalJson = (value: unknown): string => canonicalise(value, JOURNAL_FORM);
 
 /**
  * Whether valid JSON text has an object with the same key twice, compared
