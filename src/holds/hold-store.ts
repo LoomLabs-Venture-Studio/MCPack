@@ -58,6 +58,7 @@ import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, sealAd, SEAL_BLOCK, SealCounter, sealCounterKey, SealLimitError } from '../crypto/seal.js';
 import type { SealBlock, SealCounterOptions, SealCounterStore, SealedBlob } from '../crypto/seal.js';
+import { admitPrincipal } from '../identity/limits.js';
 import { ephemeralKeyRing, retiredRing } from '../keys/provider.js';
 import { CARRIED_KEY } from '../journal/chain.js';
 import { carriedIds } from '../journal/compaction.js';
@@ -361,6 +362,23 @@ export interface StoredRequest {
   readonly requestDigest: Digest;
   readonly requesterSalt: string;
   readonly requesterDigest: Digest;
+}
+
+/**
+ * A principal read back from a sealed request: a call hold's
+ * {@link StoredRequest} or a plan hold's `PlanHoldRequest` (contracts draft
+ * §8.1). It comes from storage, not from the principals MCPack made or
+ * admitted, so it goes through draft §7's check again (`admitPrincipal`:
+ * copy, check, deep-freeze). The checked copy, or undefined when it fails:
+ * a principal sealed before 20-07 can be over the identity limits, and its
+ * reader then treats the request as unreadable, which fails closed. No
+ * operator line: the hold's own refusal (`hold.request_unreadable`) records
+ * it.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function readStoredPrincipal(value: unknown): Principal | undefined {
+  return admitPrincipal(Object.freeze(value));
 }
 
 /** A stored result: sealed, with whether it was cut to `heldResultBytes` and its full length. */

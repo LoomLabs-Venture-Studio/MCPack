@@ -234,7 +234,8 @@ describe('a sealed principal over draft §7\'s limits fails closed (§8.1)', () 
     expect(g.calls).toEqual([]);
     expect(await g.record(held)).toMatchObject({ status: 'refused', refusal: 'request_unreadable' });
     await g.close();
-    expect(await rulesOf(h, keys, 'approval')).toContainEqual({ outcome: 'deny', rules: expect.arrayContaining(['hold.request_unreadable']) });
+    // The approval is recorded, then the hold's end: a `completed` record that denies, with the reason.
+    expect(await rulesOf(h, keys, 'completed')).toEqual([{ outcome: 'deny', rules: expect.arrayContaining(['hold.request_unreadable']) }]);
   });
 
   it('a dead letter\'s re-dispatch records the same refusal and runs nothing; the dead letter stays, and DeadLetterView shows it without its request', async () => {

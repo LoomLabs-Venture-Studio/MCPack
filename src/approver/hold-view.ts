@@ -51,7 +51,7 @@ import { open, sealAd } from '../crypto/seal.js';
 import { canonicalise } from '../canonical.js';
 import { escapeForDisplay, requestDisplay } from '../display.js';
 import type { PlanView } from '../engine/risk-engine.js';
-import { requestKeyOf } from '../holds/hold-store.js';
+import { readStoredPrincipal, requestKeyOf } from '../holds/hold-store.js';
 import type { HoldRefusal, HoldStore, ReadHold, RecordedDecision } from '../holds/hold-store.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { planKeyOf, requesterOf } from '../plans/plan-store.js';
@@ -316,7 +316,12 @@ async function planOf(holds: HoldStore, ring: LoadedKeyRing, handle: string, pla
   return plan !== undefined && plan.id === planId ? plan : undefined;
 }
 
-/** A plan hold's sealed request, opened under its associated data; undefined when gone, under a key this copy lacks, or not one. */
+/**
+ * A plan hold's sealed request, opened under its associated data, its
+ * principal checked again as it is read ({@link readStoredPrincipal}; draft
+ * §8.1). Undefined when it is gone, sealed under a key this copy lacks, not
+ * one, or its principal fails the check.
+ */
 async function openPlanRequest(
   holds: HoldStore,
   holdId: string,
@@ -329,7 +334,10 @@ async function openPlanRequest(
     const opened = JSON.parse(
       Buffer.from(open(holds.requestKey(), found.value, sealAd('request', holdId, record.contentHash))).toString('utf8'),
     ) as PlanHoldRequest;
-    return opened.v === 1 && typeof opened.requesterSalt === 'string' && typeof opened.requesterDigest === 'string' ? opened : undefined;
+    if (opened.v !== 1 || typeof opened.requesterSalt !== 'string' || typeof opened.requesterDigest !== 'string') return undefined;
+    // Only the checked copy of the sealed principal is used (draft §8.1).
+    const principal = readStoredPrincipal(opened.principal);
+    return principal === undefined ? undefined : { ...opened, principal };
   } catch {
     return undefined;
   }
