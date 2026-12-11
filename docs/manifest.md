@@ -90,7 +90,63 @@ Each entry pins one tool by name and by where it comes from:
 - `inputSchema` is the `sha384` of the canonical JSON of the tool's input schema **as its server declares it**, before MCPack adds `plan_handle` to the schema it shows agents. A tool without a schema pins the digest of `null`.
 - `description` is the `sha384` of the description's UTF-8 bytes; a tool without one pins the digest of `""`.
 
-You don't compute these by hand: **the gate prints every entry you need.** Start with an empty list, `"tools": []`, and the refusal lists each served tool with the entry to paste:
+You don't compute these by hand. Generate them (below), or let the gate print them.
+
+### Generating the pins
+
+**Proxy mode: `mcpack manifest pins`.** Give it the upstream's ID and, after `--`, the command your `config.upstreams[0]` runs:
+
+```
+$ mcpack manifest pins --upstream payments --env PAYMENTS_TOKEN -- node /srv/payments/server.js
+[
+  {"name":"list_invoices","upstream":"payments","inputSchema":"sha384:1f0c…","description":"sha384:9a2e…"},
+  {"name":"refund_payment","upstream":"payments","inputSchema":"sha384:77ab…","description":"sha384:c410…"}
+]
+```
+
+It starts the command as proxy mode starts an upstream (no shell; `PATH` plus each `--env` variable, the names in your upstream's `env`), lists its tools over every page of `tools/list` by the same rules as startup, prints the `tools` array, and stops the command (stdin closed, then `SIGTERM` after 2 s, then `SIGKILL` after 2 s more; it returns only once the command has exited). The output is a JSON array sorted by name, one entry per line, ready to paste into `"tools"`; names outside printable ASCII are written as `\u` escapes, which the manifest reads back exactly. The command's own stderr is passed through as it is.
+
+| Option | |
+|---|---|
+| `--upstream <id>` | Required. The upstream's `id`, which the entries are pinned under. |
+| `--env NAME` | A variable the command gets from your environment, besides `PATH`. Repeat it for each; a name, never `NAME=value`. |
+| `--timeout-ms N` | How long to wait for each answer: the handshake and each page of `tools/list`. Default 30,000; 1 to 600,000. |
+| `--json` | Print `{ "upstream": "<id>", "tools": [...] }` instead. |
+
+**Build and wrap mode: `manifestToolPins`.** The tools are in your code, so compute their pins there:
+
+```ts
+import { manifestToolPins } from '@llvs/mcpack';
+
+// Build mode: each configured tool's inputSchema, as you pass it to createMCPackServer.
+const pins = manifestToolPins(tools, 'local');
+
+// Wrap mode: the wrapped server's tools/list, gathered over every page (the SDK client
+// does this when listTools() is called without a cursor).
+const listed = (await client.listTools()).tools;
+const wrapPins = manifestToolPins(listed, 'wrap');
+
+console.log(JSON.stringify(pins, null, 2));
+```
+
+It is the computation startup uses, with the schema as the server declares it (JSON Schema, not a zod definition); the result is sorted by name and frozen, and other members of a tool are ignored. `mcpack manifest pins --tools <file> --upstream <local|wrap|id>` does the same for a JSON array of tools saved from `tools/list` (`{ name, description?, inputSchema? }`).
+
+Both refuse a list a deployment couldn't start with, naming the tool by its position (`tools[3]`), never by its value: a name that is empty, over 128 bytes in UTF-8, holds a lone surrogate, is an `Object.prototype` member name (such as `constructor`) or one of `search_tools`, `declare_intent` and `call_tool`, or is listed twice; a description that isn't a string; a schema that isn't JSON or holds a lone surrogate. `manifestToolPins` throws `MCPack: tools[3].name …`.
+
+**Exit codes** of `manifest pins`:
+
+| Code | Meaning |
+|---|---|
+| 0 | Printed |
+| 2 | Usage error (both forms at once, no `--`, a repeated `--upstream`, a bad `--upstream`, `--env` or `--timeout-ms`) |
+| 3 | Something can't be pinned: a refused tool (above), a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list |
+| 4 | The command couldn't start or didn't answer within `--timeout-ms`, or the `--tools` file couldn't be read |
+
+Unlike startup, `manifest pins` never takes a failed first page of `tools/list` for an empty list. When the upstream answers with a JSON-RPC error, the refusal prints the upstream's own message, escaped like every line `mcpack` prints and cut to 256 bytes (ending with "…" when cut).
+
+### Pins from a refusal
+
+The gate also prints every entry you need. Start with an empty list, `"tools": []`, and the refusal lists each served tool with the entry to paste:
 
 ```
 MCPack: tool surface drift in 2 entries:
@@ -130,14 +186,14 @@ MCPack: config.roleMapping is code, so the manifest must name its version in hoo
 
 ## The workflow
 
-1. **Write the manifest.** Move your rulebook from `config.rulebook` into `"rulebook"`, set the deployment ID and generation, add a `hooks` version for each code hook, and start with `"tools": []`.
+1. **Write the manifest.** Move your rulebook from `config.rulebook` into `"rulebook"`, set the deployment ID and generation, add a `hooks` version for each code hook, and fill `"tools"` with the entries [`mcpack manifest pins` or `manifestToolPins`](#generating-the-pins) give you, after reviewing the tools they pin (or start with `"tools": []` and take them from the refusal in step 4).
 2. **Hash it:**
    ```
    $ mcpack manifest hash /etc/mcpack/payments/manifest.json
    sha384:4b1d0c…e92a
    ```
 3. **Pin it:** set `config.manifest = { file, hash }` with that hash.
-4. **Start.** The gate prints the tool entries; review them, paste them into `"tools"`, and go back to step 2: the file changed, so its hash did.
+4. **Start.** With `"tools": []`, the gate prints the tool entries; review them, paste them into `"tools"`, and go back to step 2: the file changed, so its hash did.
 5. **For every later change** (a rulebook edit, a hook version, an upstream upgrade): edit the file, raise `deployment.generation`, have it reviewed, then hash and pin again. Never update `config.manifest.hash` for a file nobody reviewed: the hash is what makes the review stick.
 
 ### Getting the hash

@@ -19,6 +19,26 @@
  *   - `reserved-argument`: one more tool, whose schema declares `plan_handle`;
  *   - `reserved-name`: one more tool, named `call_tool`;
  *   - `stubborn`: ignores the end of its stdin and SIGTERM.
+ *
+ *   For `mcpack manifest pins` (20-12a), each only changes `tools/list`, except
+ *   `silent`:
+ *   - `paged`: lists its tools over three pages (cursors `p2` and `p3`). The
+ *     third page repeats `echo` with another description and names `p2` as
+ *     its next cursor again, so a client following proxy mode's rules stops
+ *     there and keeps the first `echo`;
+ *   - `endless`: every page lists one more tool and a new cursor, forever;
+ *   - `env-tools`: lists one tool per variable of its own environment, named
+ *     `env_<NAME>`;
+ *   - `duplicate-name`: lists `echo` twice on one page;
+ *   - `lone-surrogate`: one more tool, whose schema has a key with a lone
+ *     surrogate;
+ *   - `malformed-list`: a tool whose name is a number;
+ *   - `list-error`: answers `tools/list` with a JSON-RPC error, whose
+ *     message is the text of `--message-file=<file>` when given;
+ *   - `list-error-page-2`: answers the first page, then a JSON-RPC error;
+ *   - `exit-on-list`: exits (6) when `tools/list` arrives;
+ *   - `silent-list`: never answers `tools/list`;
+ *   - `silent`: answers nothing, not even `initialize` (it ends with its stdin).
  * - `--fail-first=<tool>`: the first call of that tool answers with a tool
  *   error (`isError: true`); later calls succeed.
  *
@@ -26,7 +46,7 @@
  * `env_report` (its own environment: the sorted names, and the values),
  * `die` (exits, 5, without answering), `issue_refund` and `note`.
  */
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const options = {};
@@ -63,7 +83,32 @@ function listedTools() {
   if (mode === 'no-tools') return [];
   if (mode === 'reserved-argument') return [...TOOLS, { name: 'pay', inputSchema: object({ plan_handle: { type: 'string' } }) }];
   if (mode === 'reserved-name') return [...TOOLS, { name: 'call_tool', inputSchema: object({}) }];
+  if (mode === 'env-tools') return Object.keys(process.env).sort().map((name) => ({ name: `env_${name}`, inputSchema: object({}) }));
+  if (mode === 'duplicate-name') return [...TOOLS, { ...TOOLS[0], description: 'Echo again' }];
+  if (mode === 'lone-surrogate') return [...TOOLS, { name: 'odd', inputSchema: object({ ['\ud800']: { type: 'string' } }) }];
+  if (mode === 'malformed-list') return [{ name: 7, inputSchema: object({}) }];
   return TOOLS;
+}
+
+/** One page of tools/list for the cursor asked for. */
+function listPage(id, params) {
+  const cursor = params?.cursor;
+  if (mode === 'exit-on-list') process.exit(6);
+  if (mode === 'silent-list') return;
+  if (mode === 'list-error' || (mode === 'list-error-page-2' && cursor !== undefined)) {
+    return fail(id, -32603, options['message-file'] === undefined ? 'tools/list refused' : readFileSync(options['message-file'], 'utf8'));
+  }
+  if (mode === 'list-error-page-2') return reply(id, { tools: TOOLS.slice(0, 2), nextCursor: 'p2' });
+  if (mode === 'paged') {
+    if (cursor === undefined) return reply(id, { tools: TOOLS.slice(0, 2), nextCursor: 'p2' });
+    if (cursor === 'p2') return reply(id, { tools: TOOLS.slice(2, 4), nextCursor: 'p3' });
+    return reply(id, { tools: [TOOLS[4], { ...TOOLS[0], description: 'Echo, changed on page 3' }], nextCursor: 'p2' });
+  }
+  if (mode === 'endless') {
+    const page = cursor === undefined ? 1 : Number(cursor.slice(1));
+    return reply(id, { tools: [{ name: `tool_${page}`, inputSchema: object({}) }], nextCursor: `c${page + 1}` });
+  }
+  return reply(id, { tools: listedTools() });
 }
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -97,6 +142,7 @@ lines.on('line', (line) => {
   const { id, method, params } = JSON.parse(line);
   // Notifications (no id) and responses (no method) need no answer.
   if (id === undefined || method === undefined) return;
+  if (mode === 'silent') return;
   if (method === 'initialize') {
     if (mode === 'exit-on-initialize') process.exit(4);
     if (mode === 'error-on-initialize') return fail(id, -32603, 'initialize refused');
@@ -107,7 +153,7 @@ lines.on('line', (line) => {
     });
   }
   if (method === 'ping') return reply(id, {});
-  if (method === 'tools/list') return reply(id, { tools: listedTools() });
+  if (method === 'tools/list') return listPage(id, params);
   if (method === 'tools/call') return call(id, params);
   return fail(id, -32601, 'Method not found');
 });

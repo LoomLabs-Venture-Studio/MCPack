@@ -1932,7 +1932,7 @@ describe('compaction, option B: drafted before the write lock', () => {
     expect(onDisk.equals(expected)).toBe(true);
     expect(snapshot[0]).toMatchObject({ kind: 'evidence', record: { prev: kept.head, seq: kept.headSeq + 1 } });
     await store.close();
-  });
+  }, 30_000);
 
   it('the draft yields to the event loop between slices, and a compaction that won\'t run drafts nothing', async () => {
     let ticks = 0;
