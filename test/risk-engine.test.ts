@@ -3,12 +3,15 @@
  * closed (RE-1, RE-2), a critical rule never allows (RE-3), outputs are capped
  * (RE-4); the rule-only reference engine is deterministic (RE-5) and
  * evaluates the shared Condition operators (RE-6) and absent pointers (RE-7).
+ * A configured engine's output rules (20-05a, B-20-11; draft §2.1 rules 4, 6
+ * and 8): EC-1 to EC-7.
  */
 import { describe, expect, it, vi } from 'vitest';
 import type { Principal } from '../src/contracts.js';
+import { RESERVED_RULE_PREFIXES } from '../src/contracts.js';
 import type { Digest, KeyedDigest } from '../src/crypto/digest.js';
 import { DEFAULT_ENGINE_TIMEOUT_MS, runEngine, runRuleEngine } from '../src/engine/risk-engine.js';
-import type { CallContext, Decision, PlanContext, RiskEngine } from '../src/engine/risk-engine.js';
+import type { CallContext, Decision, PlanContext, RiskEngine, RunEngineOptions } from '../src/engine/risk-engine.js';
 import { RULE_ENGINE, createRuleEngine } from '../src/engine/rule-engine.js';
 import { evaluateCondition } from '../src/rulebook/target.js';
 import type { NormalisedCondition, Rulebook } from '../src/rulebook/types.js';
@@ -396,6 +399,149 @@ describe('P1-6: the built-in rule engine runs directly', () => {
     expect(await run(stub(() => ({ outcome: 'maybe' }) as unknown as Decision))).toMatchObject({ stage: 7, rulesFired: ['engine.error'] });
     expect(await run(stub(() => ok({ rulesFired: [{ id: 'x'.repeat(65) }] })))).toMatchObject({ stage: 7, rulesFired: ['engine.error'] });
     expect(await run(stub(() => ok({})))).toMatchObject({ stage: 9, outcome: 'allow' });
+  });
+});
+
+describe('B-20-11: a configured engine\'s output (draft §2.1 rules 4, 6 and 8)', () => {
+  const ENGINE_ERROR = [{ id: 'engine.error', severity: 'critical' }];
+  const run = (d: Record<string, unknown>, options?: RunEngineOptions): Promise<Decision> =>
+    runEngine(stub(() => ok(d as Partial<Decision>)), call('free', {}), options);
+  const fired = async (d: Record<string, unknown>, options?: RunEngineOptions): Promise<readonly unknown[]> =>
+    (await run(d, options)).rulesFired;
+
+  it('EC-1: a rule ID under a reserved prefix, equal to a bare prefix, or a reserved ID is an engine error; look-alikes pass', async () => {
+    for (const id of ['hold.approved', 'hold', 'call_tool.x', 'call_tool', 'watch.x', 'response.x', 'record_too_large', 'engine.error', 'plan.x.y']) {
+      expect([id, await fired({ rulesFired: [{ id }] })]).toEqual([id, ENGINE_ERROR]);
+    }
+    for (const prefix of RESERVED_RULE_PREFIXES) {
+      expect([prefix, await fired({ rulesFired: [{ id: prefix }] })]).toEqual([prefix, ENGINE_ERROR]);
+      expect([prefix, await fired({ rulesFired: [{ id: `${prefix}.x` }] })]).toEqual([prefix, ENGINE_ERROR]);
+    }
+    // One reserved hit among good ones still fails the whole output.
+    expect(await fired({ outcome: 'deny', rulesFired: [{ id: 'mine.a' }, { id: 'hold.x' }] })).toEqual(ENGINE_ERROR);
+    for (const id of ['holdings.x', 'my_engine.hold', 'callx', 'Hold.x', 'record_too_large.x', 'x.record_too_large']) {
+      expect([id, await fired({ rulesFired: [{ id }] })]).toEqual([id, [{ id }]]);
+    }
+    // evaluatePlan is held to the same rule.
+    const plan = stub(() => ok({}), { evaluatePlan: () => ok({ outcome: 'hold', rulesFired: [{ id: 'approval.ok' }] }) });
+    expect((await runEngine(plan, planCtx)).rulesFired).toEqual(ENGINE_ERROR);
+  });
+
+  it('EC-2: a lone surrogate in a rule ID, a score key, a detail, hold.reason or hold.approverRole is an engine error; a pair passes', async () => {
+    for (const bad of [
+      { rulesFired: [{ id: 'a\ud800' }] },
+      { rulesFired: [{ id: '\udc00b' }] },
+      { scores: { ['k\ud800']: 1 } },
+      { rulesFired: [{ id: 'a', detail: 'x\udfff' }] },
+      { outcome: 'hold', hold: { reason: '\ud800' } },
+      { outcome: 'hold', hold: { reason: 'r', approverRole: 'lead\udc00' } },
+    ]) {
+      expect([bad, await fired(bad)]).toEqual([bad, ENGINE_ERROR]);
+    }
+    const paired = await run({ outcome: 'hold', rulesFired: [{ id: 'a.😀', detail: '😀' }], scores: { ['😀']: 1 }, hold: { reason: '😀' } });
+    expect(paired).toMatchObject({ outcome: 'hold', rulesFired: [{ id: 'a.😀', detail: '😀' }], scores: { ['😀']: 1 }, hold: { reason: '😀' } });
+  });
+
+  it('EC-3: detail is at most 1,024 UTF-8 bytes and hold.reason at most 256, counted in bytes with a multibyte character at the edge', async () => {
+    // U+1F600 is 4 UTF-8 bytes and 2 UTF-16 units: 1,025 bytes in 1,023 units.
+    const detail1024 = `${'a'.repeat(1020)}😀`;
+    const detail1025 = `${'a'.repeat(1021)}😀`;
+    expect(Buffer.byteLength(detail1025)).toBe(1025);
+    expect((await run({ rulesFired: [{ id: 'a', detail: detail1024 }] })).rulesFired).toEqual([{ id: 'a', detail: detail1024 }]);
+    expect(await fired({ rulesFired: [{ id: 'a', detail: detail1025 }] })).toEqual(ENGINE_ERROR);
+    const reason256 = `${'r'.repeat(252)}😀`;
+    const reason257 = `${'r'.repeat(253)}😀`;
+    expect((await run({ outcome: 'hold', hold: { reason: reason256 } })).hold).toEqual({ reason: reason256 });
+    expect(await fired({ outcome: 'hold', hold: { reason: reason257 } })).toEqual(ENGINE_ERROR);
+  });
+
+  it('EC-4: with outcome hold, a hold that is not an object, or a hold field of the wrong type, is an engine error (it used to be coerced)', async () => {
+    for (const hold of ['x', [], null, 7, true]) {
+      expect([hold, await fired({ outcome: 'hold', hold })]).toEqual([hold, ENGINE_ERROR]);
+    }
+    expect(await fired({ outcome: 'hold', hold: { reason: 7 } })).toEqual(ENGINE_ERROR);
+    expect(await fired({ outcome: 'hold', hold: { reason: 'r', approverRole: 7 } })).toEqual(ENGINE_ERROR);
+    // Absent stays allowed: the reason defaults to 'engine'.
+    expect((await run({ outcome: 'hold' })).hold).toEqual({ reason: 'engine' });
+    expect((await run({ outcome: 'hold', hold: {} })).hold).toEqual({ reason: 'engine' });
+    expect((await run({ outcome: 'hold', hold: { approverRole: 'lead' } })).hold).toEqual({ reason: 'engine', approverRole: 'lead' });
+    // hold is read only for outcome hold.
+    expect(await run({ outcome: 'deny', rulesFired: [{ id: 'mine.d' }], hold: 'x' })).toMatchObject({ outcome: 'deny', rulesFired: [{ id: 'mine.d' }] });
+  });
+
+  it('EC-5: hold.approverRole: its shape without roles; membership in the configured roles when they are given', async () => {
+    const holdFor = (approverRole: unknown): Record<string, unknown> => ({ outcome: 'hold', hold: { reason: 'r', approverRole } });
+    for (const role of ['lead', 'x'.repeat(64), 'é'.repeat(32)]) {
+      expect((await run(holdFor(role))).hold).toEqual({ reason: 'r', approverRole: role });
+    }
+    for (const role of ['', 'x'.repeat(65), 'é'.repeat(33), 'constructor', '__proto__', 'hasOwnProperty', 'toString']) {
+      expect([role, await fired(holdFor(role))]).toEqual([role, ENGINE_ERROR]);
+    }
+    const roles = new Set(['lead', 'owner']);
+    expect((await run(holdFor('lead'), { roles })).hold).toEqual({ reason: 'r', approverRole: 'lead' });
+    expect(await fired(holdFor('finance'), { roles })).toEqual(ENGINE_ERROR);
+    expect((await run({ outcome: 'hold', hold: { reason: 'r' } }, { roles })).hold).toEqual({ reason: 'r' });
+    // allowAll: no roles configured, so no engine approver role can name one.
+    expect(await fired(holdFor('lead'), { roles: new Set() })).toEqual(ENGINE_ERROR);
+    // The fail-closed hold keeps its configured approver role; it isn't engine output.
+    const failed = await runEngine(stub(() => ok(holdFor('nobody') as Partial<Decision>)), call('free', {}), {
+      roles, failClosed: 'hold', approverRole: 'owner',
+    });
+    expect(failed).toMatchObject({ outcome: 'hold', rulesFired: ENGINE_ERROR, hold: { reason: 'engine_unavailable', approverRole: 'owner' } });
+  });
+
+  it('EC-6: only an engine createRuleEngine made may fire reserved IDs; a copy with the same name and version may not', async () => {
+    const ping = call('ping', {});
+    expect(await runEngine(engine, ping)).toMatchObject({ outcome: 'hold', rulesFired: [{ id: 'hold.threshold' }] });
+    const copy = { ...engine };
+    expect(copy).toMatchObject({ name: engine.name, version: engine.version });
+    expect((await runEngine(copy, ping)).rulesFired).toEqual(ENGINE_ERROR);
+    expect((await runEngine({ ...RULE_ENGINE, evaluateCall: (ctx: CallContext) => engine.evaluateCall(ctx) }, ping)).rulesFired).toEqual(ENGINE_ERROR);
+    // The exemption is rule 8's only: every other output rule still applies to the built-in engine.
+    const roles = new Set(['lead']);
+    expect((await runEngine(engine, ping, { roles })).rulesFired).toEqual(ENGINE_ERROR);
+  });
+
+  it('EC-7: output cut to 16 rules or 16 scores logs one escaped line per engine name@version, at most once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const many = Array.from({ length: 17 }, (_, i) => ({ id: `r.${i}` }));
+      const scores17 = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`s${String(i).padStart(2, '0')}`, i]));
+      const named = (name: string, version: string, d: Partial<Decision>): RiskEngine => ({ name, version, evaluateCall: () => ok(d) });
+      const lines = (needle: string) => warn.mock.calls.map((args) => String(args[0])).filter((line) => line.includes(needle));
+      const first = named('ec7‮engine', '1', { rulesFired: many });
+      for (let i = 0; i < 100; i += 1) expect((await runEngine(first, call('free', {}))).rulesFired).toHaveLength(16);
+      expect(lines('ec7')).toEqual([
+        'MCPack: risk engine "ec7\\u{202e}engine@1" returned more than 16 rules or 16 scores; the extra ones were dropped (critical rules are kept). This is logged once per engine version.',
+      ]);
+      const second = named('ec7‮engine', '2​', { scores: scores17 });
+      for (let i = 0; i < 100; i += 1) expect(Object.keys((await runEngine(second, call('free', {}))).scores)).toHaveLength(16);
+      expect(lines('ec7')).toHaveLength(2);
+      expect(lines('ec7')[1]).toContain('"ec7\\u{202e}engine@2\\u{200b}"');
+      // Exactly 16 of each is not cut.
+      await runEngine(named('ec7-exact', '1', { rulesFired: many.slice(0, 16), scores: Object.fromEntries(Object.entries(scores17).slice(0, 16)) }), call('free', {}));
+      expect(lines('ec7-exact')).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('EC-7: the versions logged are bounded, so an engine whose version changes on every call doesn\'t grow memory', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const many = Array.from({ length: 17 }, (_, i) => ({ id: `r.${i}` }));
+      for (let i = 0; i < 100; i += 1) {
+        await runEngine({ name: 'ec7-bound', version: `v${i}`, evaluateCall: () => ok({ rulesFired: many }) }, call('free', {}));
+      }
+      const logged = warn.mock.calls.map((args) => String(args[0])).filter((line) => line.includes('ec7-bound@'));
+      // A few versions were logged earlier in this file; the rest of the 64 go to this engine's first versions.
+      expect(logged.length).toBeGreaterThan(50);
+      expect(logged.length).toBeLessThanOrEqual(64);
+      expect(logged[0]).toContain('"ec7-bound@v0"');
+      for (let i = 64; i < 100; i += 1) expect(logged.some((line) => line.includes(`"ec7-bound@v${i}"`))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

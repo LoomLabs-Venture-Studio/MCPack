@@ -643,7 +643,7 @@ describe('declare_intent: the configured engine and the store', () => {
           seen.push(ctx.caps);
           return {
             outcome, decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'e', version: '1' }, scores: {},
-            rulesFired: [{ id: 'engine.rule' }], ...(outcome === 'hold' ? { hold: { reason: 'r', ...(approverRole ? { approverRole } : {}) } } : {}),
+            rulesFired: [{ id: 'risk.rule' }], ...(outcome === 'hold' ? { hold: { reason: 'r', ...(approverRole ? { approverRole } : {}) } } : {}),
           };
         },
       },

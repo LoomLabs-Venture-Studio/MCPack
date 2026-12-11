@@ -1255,3 +1255,48 @@ describe('settling an execution', () => {
     await f.settled();
   });
 });
+
+describe('B-20-11: an engine approver role outside config.roles is an engine error wherever the gate runs the engine', () => {
+  it('EC-8: stage 7 refuses the call (engine.error), where it used to hold it for a role no one holds', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    const handle = await f.planHandle(['wire_funds']);
+    state.mode = 'hold';
+    state.role = 'nobody';
+    expect(plain(textOf(await f.call(ALICE, 'wire_funds', { amount: 100, plan_handle: handle })))).toBe(GENERIC_REFUSAL_TEXT);
+    expect((await f.evidence()).filter((e) => e.phase === 'denied').map((e) => e.rulesFired)).toEqual([['engine.error']]);
+    state.role = 'finance';
+    expect(json(await f.call(ALICE, 'wire_funds', { amount: 100, plan_handle: handle })).status).toBe('held');
+  });
+
+  it('EC-9: a run on approval\'s re-evaluation is engine_unavailable, and the hold stays pending', async () => {
+    const { engine, state } = testEngine();
+    const f = fixture({ riskEngine: engine });
+    state.mode = 'hold';
+    const handle = await f.planHandle(['wire_funds']);
+    const holdId = await f.held('wire_funds', { amount: 100, plan_handle: handle });
+    state.role = 'nobody';
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: false, reason: 'engine_unavailable' });
+    expect((await f.record(holdId)).status).toBe('pending');
+    state.role = 'finance';
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    expect(f.calls.map((c) => c.args.amount)).toEqual([100]);
+  });
+
+  it('EC-10: declare_intent\'s plan evaluation denies the plan (plan.engine_deny), where it used to hold it for a role no one holds', async () => {
+    let approverRole = 'nobody';
+    const answer = (ctx: { decisionId: string; policyHash: Decision['policyHash'] }, outcome: Decision['outcome']): Decision => ({
+      outcome, decisionId: ctx.decisionId, policyHash: ctx.policyHash, engine: { name: 'plan-engine', version: '1' }, scores: {},
+      rulesFired: outcome === 'hold' ? [{ id: 'risk.plan' }] : [],
+      ...(outcome === 'hold' ? { hold: { reason: 'r', approverRole } } : {}),
+    });
+    const engine: RiskEngine = { name: 'plan-engine', version: '1', evaluateCall: (ctx) => answer(ctx, 'allow'), evaluatePlan: (ctx) => answer(ctx, 'hold') };
+    const f = fixture({ riskEngine: engine });
+    const declare = () => f.call(ALICE, 'declare_intent', { goal: 'run it', tools: ['wire_funds'] });
+    expect(plain(textOf(await declare()))).toBe('Plan denied.');
+    expect((await f.evidence()).filter((e) => e.phase === 'denied').map((e) => e.rulesFired)).toEqual([['plan.engine_deny']]);
+    approverRole = 'lead';
+    expect(json(await declare()).status).toBe('held');
+  });
+});

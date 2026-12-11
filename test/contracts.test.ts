@@ -1,12 +1,15 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { PERSISTED_LIMITS, RESERVED_TOOLS } from '../src/contracts.js';
+import { PERSISTED_LIMITS, RESERVED_RULE_IDS, RESERVED_RULE_PREFIXES, RESERVED_TOOLS } from '../src/contracts.js';
+import * as root from '../src/index.js';
 
 // src/contracts.ts is the identity slice of ADR-004's accepted "Contracts (v0)"
 // block, copied word for word (D-17-12). These tests fail if a declaration in
 // it drifts from the ADR text: a renamed field, a changed optionality, an
 // edited or dropped JSDoc comment, or a declaration the slice must not hold.
+// Declarations the signed Phase 20 contracts draft adds or changes are listed
+// in PHASE_20_PENDING and tested by value instead, until ADR-004 v1 exists.
 
 const SOURCE = readFileSync(new URL('../src/contracts.ts', import.meta.url), 'utf8');
 const ADR = readFileSync(
@@ -26,7 +29,20 @@ const SLICE = [
   'CallToolArguments',
   'RESERVED_TOOLS',
   'PERSISTED_LIMITS',
+  'RESERVED_RULE_PREFIXES',
+  'RESERVED_RULE_IDS',
 ];
+
+/**
+ * Declarations the signed Phase 20 contracts draft (`20-CONTRACTS-DRAFT.md`, signed 2026-12-11) adds or changes, each
+ * with the section that defines it. ADR-004 v0 has no block for them, so each is tested by its exact value below
+ * instead of word for word against v0. 20-15b removes this map once `docs/contracts.md` holds the v1 block and this
+ * test compares against it.
+ */
+const PHASE_20_PENDING: Readonly<Record<string, string>> = {
+  RESERVED_RULE_PREFIXES: '§2.1 rule 8',
+  RESERVED_RULE_IDS: '§2.1 rule 8',
+};
 
 interface Declaration {
   readonly name: string;
@@ -96,8 +112,16 @@ describe('src/contracts.ts matches ADR-004 v0 (D-17-12)', () => {
       expect(exported, `${name} is exported`).toBe(true);
       if (ts.isVariableStatement(statement)) {
         expect(statement.declarationList.flags & ts.NodeFlags.Const, `${name} is const`).toBeTruthy();
-        const init = statement.declarationList.declarations[0]!.initializer;
-        const asConst = init !== undefined && ts.isAsExpression(init) && init.type.getText() === 'const';
+        let init = statement.declarationList.declarations[0]!.initializer;
+        // A frozen constant: `Object.freeze(<literal> as const)`, and nothing else around the literal.
+        if (
+          init !== undefined && ts.isCallExpression(init) && init.expression.getText() === 'Object.freeze'
+          && init.arguments.length === 1
+        ) {
+          init = init.arguments[0];
+        }
+        const asConst = init !== undefined && ts.isAsExpression(init) && init.type.getText() === 'const'
+          && (ts.isArrayLiteralExpression(init.expression) || ts.isObjectLiteralExpression(init.expression));
         expect(asConst, `${name} is an \`as const\` constant`).toBe(true);
       } else {
         expect(ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)).toBe(true);
@@ -105,7 +129,11 @@ describe('src/contracts.ts matches ADR-004 v0 (D-17-12)', () => {
     }
   });
 
-  it.each(SLICE)('%s is word for word the ADR-004 declaration, JSDoc included', (name) => {
+  it('every Phase 20 declaration is in the slice', () => {
+    for (const name of Object.keys(PHASE_20_PENDING)) expect(SLICE, name).toContain(name);
+  });
+
+  it.each(SLICE.filter((name) => !Object.hasOwn(PHASE_20_PENDING, name)))('%s is word for word the ADR-004 declaration, JSDoc included', (name) => {
     const ours = sourceDeclarations.get(name);
     const adr = adrDeclarations.get(name);
     expect(ours, `${name} is declared in src/contracts.ts`).toBeDefined();
@@ -120,6 +148,22 @@ describe('src/contracts.ts matches ADR-004 v0 (D-17-12)', () => {
 describe('contract constants', () => {
   it('RESERVED_TOOLS is the standard surface', () => {
     expect(RESERVED_TOOLS).toEqual(['search_tools', 'declare_intent', 'call_tool']);
+  });
+
+  it('RESERVED_RULE_PREFIXES and RESERVED_RULE_IDS are the signed lists, in order, frozen (draft §2.1 rule 8)', () => {
+    expect(RESERVED_RULE_PREFIXES).toEqual([
+      'approval', 'args', 'call', 'call_tool', 'caller', 'clock', 'dead_letter', 'engine', 'evidence', 'gate', 'hold',
+      'journal', 'mcpack', 'measure', 'plan', 'quota', 'raw_scan', 'response', 'role', 'rules', 'run', 'schema',
+      'settlement', 'target', 'tool', 'watch',
+    ]);
+    expect(RESERVED_RULE_IDS).toEqual(['record_too_large']);
+    expect(Object.isFrozen(RESERVED_RULE_PREFIXES)).toBe(true);
+    expect(Object.isFrozen(RESERVED_RULE_IDS)).toBe(true);
+    // Exported from the package root as values.
+    expect(root.RESERVED_RULE_PREFIXES).toBe(RESERVED_RULE_PREFIXES);
+    expect(root.RESERVED_RULE_IDS).toBe(RESERVED_RULE_IDS);
+    // isReservedRuleId matches a prefix by the ID's part before its first dot, so no prefix may hold a dot.
+    expect(RESERVED_RULE_PREFIXES.filter((prefix) => prefix.includes('.'))).toEqual([]);
   });
 
   it('PERSISTED_LIMITS holds the identity limits', () => {
