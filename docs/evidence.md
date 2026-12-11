@@ -173,7 +173,7 @@ MCPack: the checkpoint store has no checkpoint for the deployment "payments", bu
 
 If you are enabling checkpoints for this journal, set `evidence.enableCheckpointsAtSeq` to the seq the refusal prints, start once, then remove it. The gate records the confirmation in the journal (the state record `mcpack/checkpoints-enabled`, with that seq) and anchors the journal as it is. The value names the journal's last seq, so one left in the configuration confirms nothing later: a store emptied again later refuses again, with the new seq. (If that first start fails after it wrote its records, the journal's last seq has moved; the next refusal prints the new one.)
 
-If another copy of the deployment holds the drain duty when this one starts, this copy records the confirmation once it takes the drain duty over; until then the drain's holder anchors the journal as usual. If the record can't be written then, the gate logs this and tries again the next time the copy takes the duty:
+If another copy of the deployment holds the drain duty when this one starts, this copy records the confirmation once it takes the drain duty over; until then the drain's holder anchors the journal as usual. If the record can't be written then (for example because another copy's compaction made the duty's fence stale), the gate logs this, once each time the copy takes the duty, and tries again before each batch the drain sends while the copy holds the duty:
 
 ```
 MCPack: the record of config.evidence.enableCheckpointsAtSeq = 1342 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); this copy tries again the next time it takes the drain duty. Checkpoints are anchored meanwhile.

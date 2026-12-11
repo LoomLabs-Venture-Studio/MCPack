@@ -25,7 +25,10 @@ Branch `plan/20-04-checkpoints`, cut from `feat/20-conformance-e2e` at `9e35513`
 | `20f1865` | test(20-04): a confirmation commit refused on the drain duty's fence is reported to the duty (fails without the fix: `expected [] to deeply equal [ { 'mcpack/duty/drain': 3 } ]`) |
 | `b6225bc` | fix(20-04): report a confirmation commit refused on the drain duty's fence (carry 27) |
 | `3580067` | docs(20-04): the doc text, applied |
-| (last) | docs(20-04): this summary, updated for the follow-up |
+| `338128b` | docs(20-04): this summary, updated for the follow-up |
+| `d07c65a` | test(20-04): a confirmation refused on a stale fence is written on the drain's next send cycle, without a takeover (fails without the fix: `expected [] to deeply equal [ { v: +0, seq: 8, …(2) } ]`, and the log-once unit test `expected [ …(3) ] to deeply equal [ Array(1) ]`) |
+| `04fc246` | fix(20-04): retry an unwritten confirmation before each drain send while this copy holds the duty |
+| (last) | docs(20-04): the evidence doc's retry sentence, and this summary |
 
 No signed format changed: no field was added to or changed in a journal batch, an evidence record, a checkpoint or a snapshot restatement (19-FORMAT-DRAFT §2–§4). The one new state key, `mcpack/anchor`, is `[INTERNAL]` like every `mcpack/` key (§2.3). The board checkpoint was not reached.
 
@@ -184,7 +187,16 @@ Not run here: the judged latency runs (they need an idle machine), `ph2-timing` 
 - **Rebase** onto `feat/20-conformance-e2e` (`2555a2e`, 20-02's merge, which touched `src/serve.ts`, `src/evidence/drain.ts` and `src/journal/duties.ts`). No conflicts. 20-02's `fenceRefused` calls in `fencedCheckpoints`, the drain's position commit and its adopt path are unchanged.
   - The confirmation write now reports a refusal on the drain duty's fence too (deviation 8).
   - The anchor writes: `recordAnchor` carries no fence, so there is nothing to report. The compaction settles that carry `mcpack/anchor` use the compaction duty's fence, and 20-02 added no `fenceRefused` reporting to compaction's commits, so this plan adds none.
-- **Residual of deviation 8.** If the fence went stale because another copy's compaction restated the epoch record, the duty renews it and this copy keeps the duty, but the confirmation waits for this copy's next takeover. Until then the old store's `mcpack/anchor` stays, which fails closed (a refusal, never an acceptance). A retry point while the copy keeps the duty (for example the checkpointer's `onAnchored`, before the anchor write) would close that; I didn't add one.
+- **Residual of deviation 8, closed at the CTO's request (`d07c65a`, `04fc246`).** A confirmation commit refused on a stale fence used to wait for this copy's next takeover, even though the duty renews the fence and keeps the duty. Now, while `slot.confirmation` is unwritten and this copy holds the duty, the drain tries it again before each batch it sends.
+  - The retry uses the duty's current fence. It is one attempt per send cycle, and none once the record names the seq.
+  - The same rules apply: fenced, the record read first, a refusal on the fence reported.
+  - `slot.confirmation` is cleared once the record names the seq, whichever copy wrote it.
+  - The line is logged once per claim (the duty's start resets it). Attempts made at once share one.
+  - **Deviation 10:** this adds `DrainOptions.beforeEachSend` to `src/evidence/drain.ts`, which is outside `files_modified`. The drain owns the send cycle, so the hook goes there; sending is re-checked after it. I also updated the retry sentence in `docs/evidence.md`.
+  - **For the CTO:** the operator line still ends "this copy tries again the next time it takes the drain duty", which is now incomplete: the copy also tries again before each batch its drain sends. A suggested replacement for that clause: "this copy tries again before its drain's next send, and whenever it takes the drain duty". I didn't change the approved text.
+  - **Possibly uncovered:** the drain's re-check after the hook (`stopped || !sending()` true) has no test of its own.
+  - **A correction to the review's reasoning:** nothing at startup reads `mcpack/checkpoints-enabled` (only this writer reads it), so a missing record doesn't by itself refuse a restart. A store still empty at restart is refused either way, with or without the record. What the delay leaves is the old store's `mcpack/anchor`, which fails closed.
+  - **Gates at `04fc246`** (Node 22.23.3): typecheck, typecheck:test and build exit 0. The four files: 227 tests passed (checkpoints 45, compaction 63, duties 79, evidence-sink 40). `check:invisible`: 584 files clean. Because the drain changed, I also ran the full unit suite once (96 files, 4,224 passed) and the new served test three more times alone (all passed).
 - **Docs** applied in `3580067` (deviation 9). `cmp README.md docs/docs.md` still passes.
 - **Gates after the rebase, at `3580067`** (Node 22.23.3), as the CTO asked: `npm run typecheck`, `npm run typecheck:test`, `npm run build` exit 0. `npx vitest run test/compaction.test.ts test/checkpoints.test.ts test/duties.test.ts test/evidence-sink.test.ts`: 4 files, 225 tests passed (compaction 63, checkpoints 43, duties 79, evidence-sink 40). `npm run check:invisible`: 584 files clean. Coverage and `test:multi` were not run (the CTO runs them on the phase branch after the merge).
 
