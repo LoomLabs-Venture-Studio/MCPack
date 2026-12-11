@@ -193,8 +193,16 @@ Five jobs run in one copy at a time, whichever copy holds that **duty**:
 
   A copy that can't read the journal gives its duties up: `MCPack: gave up the drain duty at epoch 3: the journal couldn't be read (…); this copy stops its work and takes no duty until it can read the journal again.` A clean stop or a resignation logs nothing.
 - **When the sweep duty moves** to another copy, or the copy shuts down, the copy stops its sweep before its next write and waits for the write in flight, at most `durableWaitTimeoutMs`, before releasing the duty. Every sweep write carries the duty's epoch, so a copy that has lost the duty can't write a second `uncertain` record for an execution. `metrics().holds.sweeps` counts a sweep that stopped because this copy lost the duty (with what it did before stopping); `metrics().holds.sweepErrors` doesn't.
+- **A holder's claim survives another copy's compaction.** Compaction restates every record, so the duty's record gets a new version in the other copies while its epoch and writer stay the same. The holder takes the new version for its fence at its next beat once it has read the restated journal (a refused write has read it), and at its next retry at the latest; its refused writes go through again on their own retries. When it saw writes made with the old fence since its last look, it logs once while it holds the duty:
+
+  ```
+  MCPack: warning: the sweep duty's fence was refused while this copy held it (epoch 3): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty.
+  ```
+
+  The line is inferred from the fence having been handed out, not from the refusal itself, so in a rare case (a write made just before the restatement, which went through) it appears without an actual refusal. A record with this copy's epoch but another writer is another copy's claim: the copy gives the duty up.
 - `metrics().duties` shows, per duty, whether this copy holds it, the duty's epoch (raised at every change of holder) and how many times this copy took it over from a paused holder.
 - **A heartbeat file a copy can't write** (another OS user's file, a read-only disk) is logged once per duty: `MCPack: the drain duty's heartbeat file can't be written (EACCES). Until it can, this copy takes the duty over from no other copy, and while it holds the duty another copy may take it over. Check the owner and permissions of <journal.dir>/duties/drain.hb.` That copy takes no duty over until it can write the file again; while it holds a duty, a copy that can write the file may take that duty over.
+- **A narrow overlap at startup:** a copy that starts just as a paused drain holder dies, beside a copy that took the drain over, can claim the drain at once rather than waiting to see whether the other copy beats; both then hold it for up to 5 seconds, which the fences make harmless.
 
 ### A newer configuration
 
@@ -269,6 +277,7 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | A duty lost (at run time) | `MCPack: lost the drain duty: its epoch 3 was replaced by epoch 4 (writer 3); this copy stops its work and stands by.`, or `… its epoch 3 is no longer in the journal; …` |
 | A duty given up (at run time) | `MCPack: gave up the drain duty at epoch 3: the journal couldn't be read (…); this copy stops its work and takes no duty until it can read the journal again.` |
 | A heartbeat file that can't be written | `MCPack: the drain duty's heartbeat file can't be written (EACCES). Until it can, this copy takes the duty over from no other copy, and while it holds the duty another copy may take it over. Check the owner and permissions of <journal.dir>/duties/drain.hb.` (once per duty) |
+| A duty's fence refused while held (at run time) | `MCPack: warning: the sweep duty's fence was refused while this copy held it (epoch 3): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty.` (once while the copy holds the duty; inferred, so it can rarely appear without a refusal) |
 | A switch with copies running | `MCPack: a hash or key switch needs every other copy of this deployment stopped. Stop them (for a desktop client, quit it) and start again.` |
 | A weaker hash method | `MCPack: this copy's hash method is sha256, weaker than the journal's sha384: hash method switches are one-way (sha256, then sha384, then sha512). Start with sha384 or a stronger method.` |
 | A retired key made active again | `MCPack: this copy's active content key "c1" was retired by an earlier switch, and a retired key ID is never active again. The journal's active content key is "c2": start with it, or with a new key ID.` |
