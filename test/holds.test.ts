@@ -2,10 +2,16 @@
  * Hold admission, stage 8 (ADR-003 §5.1, §5.3; ADR-004 decision 12; 18-10):
  * GN-1, H-3, H-5, H-13, RA-10, VW-3 (deny part), AP-7, dedupe, admission
  * limits, seal accounting over the state store, the result size limit (G10)
- * and the sweep. Nothing here is synchronised by sleeps: concurrency is
+ * and the sweep, with the sweep duty's fence and stop (19-FIX-duties I-2,
+ * N-3). Nothing here is synchronised by sleeps: concurrency is
  * `Promise.all` over the compare-and-set store, and time is a hand-moved
- * gate clock.
+ * gate clock; the served copy's sweep waits on a held fsync.
  */
+import { randomBytes } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend } from '../src/backend.js';
@@ -32,22 +38,32 @@ import {
   truncateResult,
   TRUNCATED_RESULT_TEXT,
 } from '../src/holds/hold-store.js';
-import type { CallHoldRecord, HoldStore, HoldStoreOptions, StoredRequest } from '../src/holds/hold-store.js';
+import type { CallHoldRecord, ExecutionRecord, HoldStore, HoldStoreOptions, StoredRequest } from '../src/holds/hold-store.js';
+import { dutyKey } from '../src/journal/duties.js';
+import type { DutyHandle } from '../src/journal/duties.js';
+import { nodeRawFs } from '../src/journal/fileops.js';
+import type { RawFs } from '../src/journal/fileops.js';
+import type { LockName } from '../src/journal/locks.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { EMPTY_DEPLOYMENT, EMPTY_USER, pruneDeployment } from '../src/plans/admission.js';
 import { personDigest, principalDigest } from '../src/plans/plan-store.js';
 import { GENERIC_REFUSAL_TEXT } from '../src/pipeline/refusals.js';
 import { OPERATION_RETENTION_MS } from '../src/pipeline/reserve.js';
+import type { OperationRecord } from '../src/pipeline/reserve.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { snapshotRoleConfig } from '../src/roles.js';
+import { assemble, createSweepDuty, startAssembled } from '../src/serve.js';
+import type { Assembled } from '../src/serve.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
-import type { CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
+import type { CommitBatch, CallerEvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import { quotaFixture, testRing, textOf } from './support/counting-upstream.js';
 import type { QuotaFixture } from './support/counting-upstream.js';
 import { deepContains } from './support/canary.js';
 import { testPrincipal } from './support/gate-harness.js';
+import { lockTable } from './support/journal-gate.js';
 
 const ALICE = testPrincipal({ subject: 'person-a', clientId: 'oauth-a1' });
 const BOB = testPrincipal({ subject: 'person-b' });
@@ -197,8 +213,8 @@ const heldOf = (result: CallToolResult | { result: CallToolResult }): Record<str
 const callHolds = async (f: HoldFixture): Promise<[string, CallHoldRecord][]> =>
   (await f.records('hold/')).filter(([, v]) => (v as { kind: string }).kind === 'call') as [string, CallHoldRecord][];
 
-const evidenceOf = async (f: HoldFixture, phase: string): Promise<EvidenceRecord[]> =>
-  (await f.records('evidence/')).map(([, v]) => v as EvidenceRecord).filter((r) => r.phase === phase);
+const evidenceOf = async (f: HoldFixture, phase: string): Promise<CallerEvidenceRecord[]> =>
+  (await f.records('evidence/')).map(([, v]) => v as CallerEvidenceRecord).filter((r) => r.phase === phase);
 
 const PUSH = { repo: 'org/app', branch: 'feature', force: true };
 
@@ -234,7 +250,7 @@ describe('hold admission (stage 8)', () => {
     expect(keys.filter((k) => k.startsWith('hold-request/'))).toHaveLength(1);
     expect(keys.filter((k) => k.startsWith('hold-dedupe/'))).toHaveLength(1);
     expect(keys.filter((k) => k.startsWith('admission/'))).toHaveLength(2);
-    const evidence = keys.filter((k) => k.startsWith('evidence/')).map((k) => batch.put[k] as EvidenceRecord);
+    const evidence = keys.filter((k) => k.startsWith('evidence/')).map((k) => batch.put[k] as CallerEvidenceRecord);
     expect(evidence.map((e) => e.phase)).toEqual(['held']);
     expect(evidence[0]).toMatchObject({ outcome: 'hold', holdId: body.hold_id, rulesFired: ['push.force'] });
     expect(evidence[0]!.facts).toEqual({
@@ -320,7 +336,7 @@ describe('hold admission (stage 8)', () => {
     const batches = commit.mock.calls.map(([b]) => b as CommitBatch);
     const both = batches.filter((b) => Object.hasOwn(b.put, old.key));
     expect(both).toHaveLength(1);
-    const phases = Object.values(both[0]!.put).filter((v) => (v as EvidenceRecord | null)?.phase !== undefined).map((v) => (v as EvidenceRecord).phase);
+    const phases = Object.values(both[0]!.put).filter((v) => (v as CallerEvidenceRecord | null)?.phase !== undefined).map((v) => (v as CallerEvidenceRecord).phase);
     expect(phases.sort()).toEqual(['expired', 'held']);
     const types = Object.values(both[0]!.put).filter((v) => (v as HoldEvent | null)?.type !== undefined).map((v) => (v as HoldEvent).type);
     expect(types.sort()).toEqual(['hold.created', 'hold.expired']);
@@ -687,7 +703,13 @@ describe('holds through the gate, and the hold sweep', () => {
 
   /** A real gate over a memory store with a rulebook (or none); fake timers must already be on. */
   const gateFixture = (
-    input: { rulebook?: boolean; riskEngine?: RiskEngine; holdSweepMs?: number; wrap?: (store: MemoryStateStore) => StateStore } = {},
+    input: {
+      rulebook?: boolean;
+      riskEngine?: RiskEngine;
+      holdSweepMs?: number;
+      wrap?: (store: MemoryStateStore) => StateStore;
+      sweepFence?: () => Readonly<Record<string, number>> | null;
+    } = {},
   ) => {
     const effects: string[] = [];
     const { backend, toolDefinitions } = createBuildBackend([
@@ -725,6 +747,7 @@ describe('holds through the gate, and the hold sweep', () => {
       contentKey: () => content,
       requestKey: () => testRingFixed,
       ...(input.holdSweepMs === undefined ? {} : { holdSweepMs: input.holdSweepMs }),
+      ...(input.sweepFence === undefined ? {} : { sweepFence: input.sweepFence }),
     });
     gates.push(gate);
     const signal = new AbortController().signal;
@@ -801,7 +824,7 @@ describe('holds through the gate, and the hold sweep', () => {
     expect((await g.memory.get<CallHoldRecord>(holdKeyOf(g.content, pending)))!.value.status).toBe('expired');
     const events = (await g.records('outbox/')) as HoldEvent[];
     expect(events.filter((e) => e.type === 'hold.expired')).toEqual([expect.objectContaining({ holdId: pending, status: 'expired', kind: 'call' })]);
-    expect(((await g.records('evidence/')) as EvidenceRecord[]).filter((e) => e.phase === 'expired')).toHaveLength(1);
+    expect(((await g.records('evidence/')) as CallerEvidenceRecord[]).filter((e) => e.phase === 'expired')).toHaveLength(1);
     // The check-back now reads expired.
     expect((JSON.parse(textOf(await g.call('push', { hold_id: pending }))) as Record<string, string>).status).toBe('expired');
   });
@@ -911,6 +934,109 @@ describe('holds through the gate, and the hold sweep', () => {
     expect(gateFixture({ rulebook: false }).timersStarted).toBe(0);
   });
 
+  /** A gate whose store records each batch, with two pending holds past their expiry and the sweep duty's epoch record. */
+  const fencedGate = async (sweepFence: () => Readonly<Record<string, number>> | null) => {
+    const batches: CommitBatch[] = [];
+    const g = gateFixture({
+      holdSweepMs: 1000,
+      sweepFence,
+      wrap: (memory) => ({
+        durability: memory.durability,
+        sharing: memory.sharing,
+        open: () => memory.open(),
+        get: (k, o) => memory.get(k, o),
+        commit: (b, o) => {
+          batches.push(b);
+          return memory.commit(b, o);
+        },
+        close: () => memory.close(),
+        scan: (prefix, o) => memory.scan(prefix, o),
+      }),
+    });
+    const plan = await g.plan({ expires_in_seconds: 600 });
+    const holds: string[] = [];
+    for (const branch of ['a', 'b']) holds.push((JSON.parse(textOf(await g.call('push', { ...PUSH, branch, plan_handle: plan }))) as Record<string, string>).hold_id!);
+    expect((await g.memory.commit({ put: { [dutyKey('sweep')]: { v: 0, epoch: 1, writer: 1, at: 0 } } })).ok).toBe(true);
+    const fence = { [dutyKey('sweep')]: (await g.memory.get(dutyKey('sweep')))!.version };
+    vi.setSystemTime(Date.now() + 601_000);
+    batches.length = 0;
+    const statuses = async (): Promise<string[]> =>
+      Promise.all(holds.map(async (id) => (await g.memory.get<CallHoldRecord>(holdKeyOf(g.content, id)))!.value.status));
+    return { g, batches, fence, statuses };
+  };
+
+  it('19-FIX-duties I-2: a copy whose sweep fence reads null doesn\'t sweep; the holder\'s sweep commits carry its fence', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+    let current: Readonly<Record<string, number>> | null = null;
+    const { g, batches, fence, statuses } = await fencedGate(() => current);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 0, skipped: 0 });
+    expect(batches).toHaveLength(0);
+    current = fence;
+    await g.tick(1000);
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 1, expired: 2, errors: 0 });
+    expect(batches).toHaveLength(2);
+    for (const batch of batches) expect(batch.expect).toMatchObject(fence);
+    expect(await statuses()).toEqual(['expired', 'expired']);
+  });
+
+  it('19-FIX-duties I-2: the fence reads null in the middle of a sweep: it stops there, and no error is counted', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+    let reads = 0;
+    let fence: Readonly<Record<string, number>> = {};
+    // The tick's own read, the first commit's, then null: the duty was lost.
+    const { g, batches, fence: current, statuses } = await fencedGate(() => (reads++ < 2 ? fence : null));
+    fence = current;
+    reads = 0;
+    await g.tick(1000);
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 1, expired: 1, errors: 0 });
+    expect(batches).toHaveLength(1);
+    expect((await statuses()).sort()).toEqual(['expired', 'pending']);
+  });
+
+  it('19-FIX-duties N-3: sweepIdle resolves once the sweep in flight has finished, at once when none runs', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+    let release!: () => void;
+    const scanning = new Promise<void>((resolve) => (release = resolve));
+    let stalled = true;
+    const g = gateFixture({
+      holdSweepMs: 1000,
+      wrap: (memory) => ({
+        durability: memory.durability,
+        sharing: memory.sharing,
+        open: () => memory.open(),
+        get: (k, o) => memory.get(k, o),
+        commit: (b, o) => memory.commit(b, o),
+        close: () => memory.close(),
+        async *scan(prefix, o) {
+          if (stalled) await scanning;
+          yield* memory.scan(prefix, o);
+        },
+      }),
+    });
+    await g.gate.sweepIdle();
+    await vi.advanceTimersByTimeAsync(1000);
+    let idle = false;
+    const waiting = g.gate.sweepIdle().then(() => (idle = true));
+    for (let i = 0; i < 100; i += 1) await Promise.resolve();
+    expect(idle).toBe(false);
+    stalled = false;
+    release();
+    await waiting;
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 1, errors: 0 });
+  });
+
+  it('19-FIX-duties I-2: expireAtMark sweeps without the duty\'s fence (a clock reset runs before the duties start)', async () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 7, 12) });
+    const { g, statuses } = await fencedGate(() => null);
+    const guard = 'clock-reset/test';
+    expect((await g.memory.commit({ put: { [guard]: { v: 0 } } })).ok).toBe(true);
+    const version = (await g.memory.get(guard))!.version;
+    expect(await g.gate.expireAtMark({ mark: Date.now(), to: Date.now() - 601_000, guard: { key: guard, version } })).toBeGreaterThanOrEqual(2);
+    expect(await statuses()).toEqual(['expired', 'expired']);
+    expect(g.gate.holdMetrics()).toMatchObject({ sweeps: 1, expired: 2, errors: 0 });
+  });
+
   it('R1-B-7: a hold store built without a clock reads the wall clock', () => {
     const holdStore = createHoldStore({ store: createMemoryStateStore(), contentKey: () => testRing(), requestKey: () => testRing() });
     const before = Date.now();
@@ -929,7 +1055,9 @@ describe('review round 1 (R1-C)', () => {
     const held = heldOf((await f.call(ALICE, 'push', { ...PUSH, plan_handle: plan })).result);
     const [[, record]] = await callHolds(f);
     const ring = f.holdStore.contentKey();
-    expect(record.principalKey).toBe(principalDigest(ring, ALICE));
+    // The caller's pseudonym is keyed with the principal key (board Q6b; 19-05), the person key with the content key.
+    expect(record.principalKey).toBe(principalDigest(f.holdStore.principalKey(), ALICE));
+    expect(record.principalKey).not.toBe(principalDigest(ring, ALICE));
     expect(record.userKey).toBe(personDigest(ring, ALICE.userKey));
     // No stored hold record (call or plan hold) carries either raw key, anywhere in it.
     const holds = await f.records('hold/');
@@ -943,7 +1071,7 @@ describe('review round 1 (R1-C)', () => {
     // The expiry evidence names the same keyed digest as every other record of this principal.
     f.advance(DEFAULT_HOLD_TTL_MS + 1);
     expect((await f.holdStore.sweep()).expired).toBe(1);
-    expect((await evidenceOf(f, 'expired')).map((e) => e.principalKey)).toEqual([principalDigest(ring, ALICE)]);
+    expect((await evidenceOf(f, 'expired')).map((e) => e.principalKey)).toEqual([principalDigest(f.holdStore.principalKey(), ALICE)]);
   });
 
   it('R1-C-5: a result sealed after the request key changed its bytes under the same key ID takes a fresh seal, not a carried one', async () => {
@@ -969,5 +1097,372 @@ describe('review round 1 (R1-C)', () => {
     const after = (await f.holdStore.read(id))!;
     expect(after.record.resultSeals).toBe(hold.record.resultSeals);
     expect(await f.holdStore.readResult(id, after)).toEqual(result);
+  });
+});
+
+// ─── 19-FIX-duties: the expiry sweep marks an execution uncertain once (I-2, M-1) ─────
+
+describe('the sweep and an execution past its deadline (19-FIX-duties I-2)', () => {
+  interface Running {
+    readonly holdId: string;
+    readonly key: string;
+    readonly executionId: string;
+    readonly opKey: string;
+  }
+
+  /** A held push made `executing`: one execution running until a second from now, with its operation record, as the run on approval leaves them. */
+  const running = async (f: HoldFixture, branch = 'run'): Promise<Running> => {
+    const plan = await f.plan(ALICE, ['push']);
+    const holdId = heldOf((await f.call(ALICE, 'push', { ...PUSH, branch, plan_handle: plan })).result).hold_id!;
+    const hold = (await f.holdStore.read(holdId))!;
+    const now = f.now();
+    const opKey = `op/${branch}`;
+    const execution: ExecutionRecord = { id: `exe_${branch}`, attempt: 1, startedAt: now, reservedAt: now, deadline: now + 1000, outcome: 'running', opKey };
+    const op: OperationRecord = {
+      v: 1,
+      status: 'running',
+      tool: 'push',
+      argHash: hold.record.contentHash,
+      decisionId: 'dec_run',
+      planId: hold.record.planId,
+      policyHash: hold.record.policyHash,
+      attempt: 1,
+      notAfter: null,
+      reservedAt: now,
+      keepUntil: null,
+      charges: { plan: null, windows: [] },
+      result: null,
+    };
+    const ok = await f.memory.commit({
+      expect: { [hold.key]: hold.version, [opKey]: 0 },
+      put: { [hold.key]: { ...hold.record, status: 'executing', executions: [execution] }, [opKey]: op },
+    });
+    expect(ok.ok).toBe(true);
+    return { holdId, key: hold.key, executionId: execution.id, opKey };
+  };
+
+  /** The run's own settlement at its handler timeout (`src/approvals/run.ts`, a tool with side effects): the operation and the execution in one batch. */
+  const timeoutSettles = (f: HoldFixture, run: Running): Promise<boolean> =>
+    f.quotas.settleOperation({
+      opKey: run.opKey,
+      now: f.now(),
+      change: (op) => ({ ...op, status: 'uncertain' }),
+      usage: () => 'keep',
+      extra: () =>
+        f.holdStore.executionParts({
+          holdId: run.holdId,
+          executionId: run.executionId,
+          outcome: 'uncertain',
+          errorClass: 'handler_timeout',
+          decisionId: 'dec_run',
+          late: false,
+          now: f.now(),
+        }),
+    });
+
+  const uncertainEvents = async (f: HoldFixture): Promise<HoldEvent[]> =>
+    (await f.records('outbox/')).map(([, v]) => v as HoldEvent).filter((e) => e.type === 'hold.uncertain');
+
+  it('two sweepers: the second read the execution running before the first marked it; it marks nothing more: one record, one event', async () => {
+    const f = holdFixture();
+    const run = await running(f);
+    f.advance(1000);
+    // The second sweeper has scanned `hold/` (the execution still running) and waits there.
+    let scanned!: () => void;
+    const atScan = new Promise<void>((resolve) => (scanned = resolve));
+    let resume!: () => void;
+    const resumed = new Promise<void>((resolve) => (resume = resolve));
+    const paused: StateStore = {
+      durability: f.memory.durability,
+      sharing: f.memory.sharing,
+      open: () => f.memory.open(),
+      get: (k, o) => f.memory.get(k, o),
+      commit: (b, o) => f.memory.commit(b, o),
+      close: () => f.memory.close(),
+      async *scan(prefix, o) {
+        yield* f.memory.scan(prefix, o);
+        if (prefix !== 'hold/') return;
+        scanned();
+        await resumed;
+      },
+    };
+    const second = createHoldStore({ store: paused, contentKey: () => f.holdStore.contentKey(), requestKey: () => f.holdStore.requestKey(), now: () => f.now() });
+    const late = second.sweep();
+    await atScan;
+    expect(await f.holdStore.sweep()).toMatchObject({ uncertain: 1, errors: 0 });
+    resume();
+    expect(await late).toMatchObject({ uncertain: 0, errors: 0 });
+    const record = (await f.holdStore.read(run.holdId))!.record;
+    expect([record.status, record.executions[0]!.outcome, record.executions[0]!.errorClass]).toEqual(['uncertain', 'uncertain', 'copy_died']);
+    expect(await evidenceOf(f, 'uncertain')).toHaveLength(1);
+    expect(await uncertainEvents(f)).toHaveLength(1);
+  });
+
+  it('M-1: the run\'s own timeout settles after the sweep marked its execution copy_died: nothing changes, the state a dead copy leaves', async () => {
+    const f = holdFixture();
+    const run = await running(f);
+    f.advance(1000);
+    expect((await f.holdStore.sweep()).uncertain).toBe(1);
+    const hold = await f.memory.get(run.key);
+    const op = await f.memory.get<OperationRecord>(run.opKey);
+    // The timeout's settlement is refused whole: neither the hold nor its operation record changes.
+    expect(await timeoutSettles(f, run)).toBe(false);
+    expect(await f.memory.get(run.key)).toEqual(hold);
+    expect(await f.memory.get(run.opKey)).toEqual(op);
+    // What a copy that died leaves: the hold a dead letter marked copy_died, its operation still running (charged).
+    expect(hold!.value).toMatchObject({ status: 'uncertain', executions: [{ outcome: 'uncertain', errorClass: 'copy_died' }] });
+    expect(op!.value.status).toBe('running');
+    expect(await evidenceOf(f, 'uncertain')).toHaveLength(1);
+    expect(await uncertainEvents(f)).toHaveLength(1);
+  });
+
+  it('M-1: the sweep commits between the timeout\'s read and its commit: the timeout\'s retry finds the execution uncertain and stops', async () => {
+    const f = holdFixture();
+    const run = await running(f);
+    f.advance(1000);
+    // The timeout's batch, built while the execution ran, waits at the store; the sweep commits first.
+    const pause = f.store.pauseNextCommit();
+    const settling = timeoutSettles(f, run);
+    await pause.reached;
+    expect((await f.holdStore.sweep()).uncertain).toBe(1);
+    pause.go();
+    expect(await settling).toBe(false);
+    expect((await f.memory.get<OperationRecord>(run.opKey))!.value.status).toBe('running');
+    expect((await f.holdStore.read(run.holdId))!.record.executions[0]!.errorClass).toBe('copy_died');
+    expect(await evidenceOf(f, 'uncertain')).toHaveLength(1);
+    expect(await uncertainEvents(f)).toHaveLength(1);
+  });
+
+  it('the timeout first: the execution is uncertain (handler_timeout) and the sweep leaves it', async () => {
+    const f = holdFixture();
+    const run = await running(f);
+    expect(await timeoutSettles(f, run)).toBe(true);
+    f.advance(1000);
+    expect((await f.holdStore.sweep()).uncertain).toBe(0);
+    expect((await f.holdStore.read(run.holdId))!.record.executions[0]!.errorClass).toBe('handler_timeout');
+    expect((await f.memory.get<OperationRecord>(run.opKey))!.value.status).toBe('uncertain');
+    expect(await evidenceOf(f, 'uncertain')).toHaveLength(1);
+    expect(await uncertainEvents(f)).toHaveLength(1);
+  });
+});
+
+describe('a fenced sweep (19-FIX-duties I-2)', () => {
+  /** Three pending holds past their expiry, a spent usage window, and the sweep duty's epoch record: its fence. */
+  const due = async (): Promise<{ readonly f: HoldFixture; readonly fence: Readonly<Record<string, number>>; readonly holds: string[] }> => {
+    const f = holdFixture({ holdTtlMs: 60_000 });
+    const plan = await f.plan(ALICE, ['push']);
+    const holds: string[] = [];
+    for (const branch of ['a', 'b', 'c']) holds.push(heldOf((await f.call(ALICE, 'push', { ...PUSH, branch, plan_handle: plan })).result).hold_id!);
+    expect((await f.memory.commit({ expect: { 'usage/spent': 0 }, put: { 'usage/spent': { v: 1, buckets: [], windowSeconds: 60 } } })).ok).toBe(true);
+    expect((await f.memory.commit({ put: { [dutyKey('sweep')]: { v: 0, epoch: 1, writer: 1, at: 0 } } })).ok).toBe(true);
+    const fence = { [dutyKey('sweep')]: (await f.memory.get(dutyKey('sweep')))!.version };
+    f.advance(60_001);
+    return { f, fence, holds };
+  };
+  const statuses = async (f: HoldFixture, holds: string[]): Promise<string[]> =>
+    Promise.all(holds.map(async (id) => (await f.holdStore.read(id))!.record.status));
+  const NOTHING = { expired: 0, uncertain: 0, deadLetters: 0, results: 0, tombstones: 0, operations: 0, windows: 0, errors: 0 };
+
+  it('every commit carries the fence; while it holds, the sweep does everything', async () => {
+    const { f, fence, holds } = await due();
+    const commit = vi.spyOn(f.store, 'commit');
+    expect(await f.holdStore.sweep({ fence: () => fence })).toEqual({ ...NOTHING, expired: 3, windows: 1 });
+    expect(commit).toHaveBeenCalledTimes(4);
+    for (const [batch] of commit.mock.calls) expect(batch.expect).toMatchObject(fence);
+    expect(await statuses(f, holds)).toEqual(['expired', 'expired', 'expired']);
+  });
+
+  it('the fence reads null mid-sweep (the duty was lost): the sweep stops before its next commit, and counts no error', async () => {
+    const { f, fence, holds } = await due();
+    const commit = vi.spyOn(f.store, 'commit');
+    let reads = 0;
+    expect(await f.holdStore.sweep({ fence: () => (reads++ === 0 ? fence : null) })).toEqual({ ...NOTHING, expired: 1 });
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect((await statuses(f, holds)).sort()).toEqual(['expired', 'pending', 'pending']);
+    expect(await f.memory.get('usage/spent')).toBeDefined();
+    // Null from the start: nothing is committed.
+    expect(await f.holdStore.sweep({ fence: () => null })).toEqual(NOTHING);
+    expect(commit).toHaveBeenCalledTimes(1);
+  });
+
+  it('a commit refused on the fence (another copy wrote a newer epoch): the sweep stops there, and counts no error', async () => {
+    const { f, fence, holds } = await due();
+    const found = (await f.memory.get(dutyKey('sweep')))!;
+    expect((await f.memory.commit({ expect: { [dutyKey('sweep')]: found.version }, put: { [dutyKey('sweep')]: { v: 0, epoch: 2, writer: 2, at: 1 } } })).ok).toBe(true);
+    const commit = vi.spyOn(f.store, 'commit');
+    expect(await f.holdStore.sweep({ fence: () => fence })).toEqual(NOTHING);
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(await statuses(f, holds)).toEqual(['pending', 'pending', 'pending']);
+  });
+
+  it('a conflict on a record, not the fence, skips that record only', async () => {
+    const { f, fence, holds } = await due();
+    // The first hold's batch waits at the store while its dedupe entry changes: that batch conflicts.
+    const pause = f.store.pauseNextCommit();
+    const sweeping = f.holdStore.sweep({ fence: () => fence });
+    await pause.reached;
+    const first = (await callHolds(f)).find(([, r]) => r.status === 'pending')![1];
+    const entry = (await f.memory.get(first.dedupeKey))!;
+    expect((await f.memory.commit({ expect: { [first.dedupeKey]: entry.version }, put: { [first.dedupeKey]: entry.value } })).ok).toBe(true);
+    pause.go();
+    expect(await sweeping).toEqual({ ...NOTHING, expired: 2, windows: 1 });
+    expect((await statuses(f, holds)).sort()).toEqual(['expired', 'expired', 'pending']);
+  });
+});
+
+// ─── 19-FIX-duties N-3: the sweep duty's stop waits for a sweep in flight ─────
+
+describe('the sweep duty in a served copy (19-FIX-duties N-3)', () => {
+  const roots: string[] = [];
+  const closers: (() => Promise<void>)[] = [];
+  afterEach(async () => {
+    vi.useRealTimers();
+    for (const close of closers.splice(0)) await close();
+    for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+  });
+
+  interface Sweeper {
+    readonly started: Assembled;
+    /** Whether this copy holds `name` in the lock table. */
+    holds(name: LockName): boolean;
+    /** Hold this copy's next fsync of the journal file: `reached` once it waits, `release()` lets it go on. */
+    holdFsync(): { readonly reached: Promise<void>; release(): void };
+  }
+
+  /** One served copy on a journal (in-process locks; duties driven by the test), sweeping every 10 ms. */
+  const sweeper = async (): Promise<Sweeper> => {
+    const root = await mkdtemp(join(tmpdir(), 'mcpack-hsw-'));
+    roots.push(root);
+    const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
+    const tools: BuildToolDefinition[] = [{ name: 'ping', description: 'Ping', inputSchema: { type: 'object' }, handler: async () => 'pong' }];
+    const file = join(root, 'manifest.json');
+    writeFileSync(
+      file,
+      JSON.stringify({
+        mcpackManifest: 1,
+        deployment: { id: 'sweep-test', generation: 1 },
+        evidence: { profile: 'facts' },
+        hooks: {},
+        rulebook: { version: 1, tools: { ping: { needsPlan: false } }, planApproverRole: 'agent', planCaps: { '*': { tools: {}, maxExpiresInSeconds: 86_400 } } },
+        tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
+      }),
+    );
+    let hold: { readonly reached: () => void; readonly gate: Promise<void> } | undefined;
+    let releaseHeld = (): void => undefined;
+    const journalFds = new Set<number>();
+    const raw: RawFs = {
+      ...nodeRawFs,
+      open: async (path, flags, mode) => {
+        const fd = await nodeRawFs.open(path, flags, mode);
+        if (path.endsWith('/journal')) journalFds.add(fd);
+        return fd;
+      },
+      fsync: async (fd) => {
+        const held = hold;
+        if (held !== undefined && journalFds.has(fd)) {
+          hold = undefined;
+          held.reached();
+          await held.gate;
+        }
+        return nodeRawFs.fsync(fd);
+      },
+    };
+    const locks = lockTable().provider();
+    const assembled = assemble(
+      {
+        roles: { agent: { tools: '*' } },
+        defaultRole: 'agent',
+        keys: { request: k('r1'), requestState: k('s1'), content: k('c1'), webhook: k('w1'), principal: k('p1') },
+        manifest: { file, hash: loadManifest(file).hash },
+        journal: { dir: join(root, 'journal'), fsyncProbe: 'off', durableWaitTimeoutMs: 30_000 },
+      },
+      {
+        ...createBuildBackend(tools),
+        serverInfo: { name: 'sweep-test', version: '1.0.0' },
+        holdSweepMs: 10,
+        journalIo: { allowTmpfsForTests: true, locks, raw, exit: () => undefined, duties: { timers: false }, compactionTimers: false },
+        evidenceIo: { log: () => undefined },
+      },
+    );
+    const started = await startAssembled(assembled);
+    closers.push(async () => {
+      hold = undefined;
+      releaseHeld();
+      started.handle.destroy();
+      await started.journal?.close();
+    });
+    return {
+      started,
+      holds: (name) => locks.held(name) !== null,
+      holdFsync() {
+        let reached!: () => void;
+        let release!: () => void;
+        const arrived = new Promise<void>((resolve) => (reached = resolve));
+        hold = { reached, gate: new Promise<void>((resolve) => (release = resolve)) };
+        releaseHeld = () => release();
+        return { reached: arrived, release };
+      },
+    };
+  };
+
+  const handleWith = (fence: () => Readonly<Record<string, number>> | null): DutyHandle =>
+    ({ name: 'sweep', held: true, lockHeld: true, epoch: 1, takeovers: 0, fence }) as DutyHandle;
+
+  it('its fence: null until the duty starts, the duty\'s while held, null from the stop on, back at the next start', async () => {
+    let held: Readonly<Record<string, number>> | null = { [dutyKey('sweep')]: 3 };
+    const handle = handleWith(() => held);
+    let finish!: () => void;
+    let running = Promise.resolve();
+    const sweep = createSweepDuty(() => running, 60_000);
+    expect(sweep.fence()).toBeNull();
+    await sweep.work.start(handle);
+    expect(sweep.fence()).toEqual({ [dutyKey('sweep')]: 3 });
+    held = null;
+    expect(sweep.fence()).toBeNull();
+    held = { [dutyKey('sweep')]: 3 };
+    // The stop makes the fence null at once, and waits for the sweep in flight.
+    running = new Promise<void>((resolve) => (finish = resolve));
+    let stopped = false;
+    const stopping = Promise.resolve(sweep.work.stop('lost')).then(() => (stopped = true));
+    expect(sweep.fence()).toBeNull();
+    for (let i = 0; i < 100; i += 1) await Promise.resolve();
+    expect(stopped).toBe(false);
+    finish();
+    await stopping;
+    await sweep.work.start(handle);
+    expect(sweep.fence()).toEqual({ [dutyKey('sweep')]: 3 });
+  });
+
+  it('its stop waits for a sweep that never ends at most waitMs', async () => {
+    vi.useFakeTimers();
+    const sweep = createSweepDuty(() => new Promise<void>(() => undefined), 2_000);
+    await sweep.work.start(handleWith(() => ({ [dutyKey('sweep')]: 1 })));
+    let stopped = false;
+    const stopping = Promise.resolve(sweep.work.stop('stopped')).then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(stopped).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await stopping;
+    expect(stopped).toBe(true);
+  });
+
+  it('a stop with a sweep\'s commit in flight waits for it before the duty\'s lock is released', async () => {
+    const s = await sweeper();
+    const duties = s.started.journal!.duties()!;
+    expect(duties.held('sweep')).toBe(true);
+    // A spent usage window, for the next sweep to delete; that sweep's commit waits at its fsync.
+    expect((await s.started.journal!.store()!.commit({ expect: { 'usage/spent': 0 }, put: { 'usage/spent': { v: 1, buckets: [], windowSeconds: 60 } } })).ok).toBe(true);
+    const sweepFsync = s.holdFsync();
+    await sweepFsync.reached;
+    let stopped = false;
+    const stopping = duties.unregister('sweep').then(() => (stopped = true));
+    // Event-loop turns, not time: nothing but the held fsync can finish the sweep, so the stop must still wait.
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    expect(stopped).toBe(false);
+    expect(s.holds('duty-sweep')).toBe(true);
+    sweepFsync.release();
+    await stopping;
+    expect(s.holds('duty-sweep')).toBe(false);
+    expect(s.started.gate.holdMetrics()).toMatchObject({ windows: 1, errors: 0 });
   });
 });

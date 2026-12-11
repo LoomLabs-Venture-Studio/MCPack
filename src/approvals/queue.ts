@@ -65,7 +65,7 @@ import type { UserAdmission } from '../plans/admission.js';
 import { admissionKeyOfPerson, planHoldEvent, principalDigest } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
 import { newDecisionId } from '../pipeline/refusals.js';
-import { buildEvidenceRecord, buildHoldEvent, UNCHAINED, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, takesEvidence, toolRefOf, UNCHAINED, withRecords } from '../state/records.js';
 import type { ApprovalEvidence, CommitBatch, EvidenceRecord, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
 import type { Quotas } from '../pipeline/reserve.js';
 import type { NormalisedRulebook } from '../rulebook/types.js';
@@ -222,6 +222,9 @@ type AnyHold = ViewedHold;
 export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   const { holds, runner, resource } = opts;
   const { store } = holds;
+  // A role-only deployment's store takes no evidence (D-19-04): no refusal record is built. Holds need a rulebook or a
+  // risk engine, so such a deployment only ever refuses here.
+  const recording = takesEvidence(store);
   const selfApprovalRoles = opts.selfApprovalRoles ?? new Set<string>();
 
   const roleFor = (principal: Principal): string | undefined => opts.roleOf(principal);
@@ -262,10 +265,18 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     };
   };
 
-  /** What every evidence record and grant of a hold names. */
+  /** What every evidence record and grant of a hold names: its caller's pseudonym and role as stored with it (board Q6a), and a call hold's facts. */
   const subjectOf = (hold: AnyHold) => {
     const r = hold.kind === 'plan' ? hold.record : hold.read.record;
-    return { principalKey: r.principalKey, tool: r.tool, contentHash: r.contentHash, planId: r.planId, policyHash: r.policyHash };
+    return {
+      principalKey: r.principalKey,
+      role: r.callerRole ?? null,
+      tool: r.tool,
+      contentHash: r.contentHash,
+      planId: r.planId,
+      policyHash: r.policyHash,
+      facts: hold.kind === 'plan' ? null : hold.read.record.facts,
+    };
   };
 
   const approvalRecord = (
@@ -280,19 +291,21 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     approval: ApprovalEvidence,
   ): EvidenceRecord => {
     const subject = hold === undefined ? undefined : subjectOf(hold);
-    return buildEvidenceRecord({
+    return buildCallerEvidence({
       ts: now,
       phase: 'approval',
       decisionId,
-      principalKey: subject?.principalKey ?? principalDigest(ring, approver),
-      tool: subject?.tool ?? '',
+      // The hold's caller and role; for an attempt on no known hold, the approver's own pseudonym and no role.
+      principalKey: subject?.principalKey ?? principalDigest(holds.principalKey(), approver),
+      role: subject?.role ?? null,
+      ...(subject === undefined ? { tool: '' } : toolRefOf(ring, subject.tool)),
       argHash: subject?.contentHash ?? null,
       outcome,
       rulesFired: [...rules],
       planId: subject?.planId ?? null,
       holdId: hold === undefined ? null : holdId,
       policyHash: subject?.policyHash ?? UNCHAINED,
-      facts: null,
+      facts: subject?.facts ?? null,
       approval,
     });
   };
@@ -306,7 +319,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   const refusedRecord = (rule: string, ctx: AttemptContext): EvidenceRecord => {
     const approval: ApprovalEvidence = {
       decision: ctx.decision,
-      approverKey: approverKeyOf(ctx.ring, ctx.approver),
+      approverKey: approverKeyOf(holds.principalKey(), ctx.approver),
       approverRole: ctx.role ?? '',
       approverKind: ctx.approver.kind,
       selfApproval: false,
@@ -319,10 +332,11 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   /**
    * A refused attempt: one `approval` record naming the approver and the
    * rule; the hold is unchanged. Best effort: the answer is the same either
-   * way. An approver that is no usable principal has nothing to record.
+   * way. An approver that is no usable principal, or a deployment without
+   * evidence (D-19-04), has nothing to record.
    */
   const refused = async (reason: ApprovalRefusal, rule: string, ctx: AttemptContext): Promise<ApprovalDecisionResponse> => {
-    if (isUsablePrincipal(ctx.approver)) {
+    if (recording && isUsablePrincipal(ctx.approver)) {
       await store.commit(withRecords({ put: {} }, { evidence: [refusedRecord(rule, ctx)] })).catch(() => undefined);
     }
     return { ok: false, reason };
@@ -383,7 +397,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     const { read } = hold;
     const { record } = read;
     const { holdId, ring, approver, role, decisionId, now, request } = ctx;
-    const decided: RecordedDecision = { decision: request.decision, approverKey: approverKeyOf(ring, approver), approverRole: role, at: now };
+    const decided: RecordedDecision = { decision: request.decision, approverKey: approverKeyOf(holds.principalKey(), approver), approverRole: role, at: now };
     const action = signedAction({ resource, holdId, statementDigest: record.statementDigest, action: request.decision, notAfter: record.expiresAt });
     const approval: ApprovalEvidence = {
       decision: request.decision,
@@ -448,19 +462,20 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
           decided,
           ...finalTimes(record, now, holds.resultRetentionMs, holds.tombstoneMarginMs),
         };
-        const why = buildEvidenceRecord({
+        const why = buildCallerEvidence({
           ts: now,
           phase: 'completed',
           decisionId,
           principalKey: record.principalKey,
-          tool: record.tool,
+          role: record.callerRole ?? null,
+          ...toolRefOf(ring, record.tool),
           argHash: record.contentHash,
           outcome: 'deny',
           rulesFired: [`hold.${verdict.refusal}`, verdict.rule],
           planId: record.planId,
           holdId,
           policyHash: record.policyHash,
-          facts: null,
+          facts: record.facts,
         });
         return commitDecision(
           {
@@ -485,7 +500,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
   ): Promise<ApprovalDecisionResponse | undefined> => {
     const { record } = hold;
     const { holdId, ring, approver, role, decisionId, now, request } = ctx;
-    const decided: RecordedDecision = { decision: request.decision, approverKey: approverKeyOf(ring, approver), approverRole: role, at: now };
+    const decided: RecordedDecision = { decision: request.decision, approverKey: approverKeyOf(holds.principalKey(), approver), approverRole: role, at: now };
     const decisions = [...record.decisions, decided];
     const action = signedAction({ resource, holdId, statementDigest: record.statementDigest, action: request.decision, notAfter: record.expiresAt });
     const approval: ApprovalEvidence = {
@@ -586,6 +601,7 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
       if (hold === undefined) return refused('not_found', 'approval.unknown_hold', base);
       const verdict = ruleAR({
         ring,
+        principalRing: holds.principalKey(),
         approver,
         approverRole: role,
         decision: request.decision,

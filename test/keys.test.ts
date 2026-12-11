@@ -14,6 +14,7 @@ import {
   type KeyPurpose,
   type KeyRing,
 } from '../src/keys/index.js';
+import { retiredRing } from '../src/keys/provider.js';
 import * as publicApi from '../src/index.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
@@ -39,6 +40,7 @@ function configKeys(): DeploymentKeysConfig {
     requestState: { active: { id: 'rs-1', key: Buffer.from(fresh()).toString('base64') } },
     content: { active: { id: 'ct-1', key: Buffer.from(fresh()).toString('base64url') } },
     webhook: { active: { id: 'wh-1', key: fresh() } },
+    principal: { active: { id: 'pr-1', key: fresh() } },
   };
 }
 
@@ -49,6 +51,7 @@ function fileJson(): string {
     requestState: { active: { id: 's1', key: b64() } },
     content: { active: { id: 'c1', key: b64() } },
     webhook: { active: { id: 'w1', key: b64() } },
+    principal: { active: { id: 'p1', key: b64() } },
   });
 }
 
@@ -61,7 +64,7 @@ const goodRing = (): KeyRing => ({ active: { id: 'k1', key: fresh() }, retired: 
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 describe('deployment keys (18-03)', () => {
-  it('KP-1: config provider loads all four purposes with active and retired keys', async () => {
+  it('KP-1: config provider loads all five purposes with active and retired keys', async () => {
     const cfg = configKeys();
     const keys = await loadDeploymentKeys(configKeyProvider(cfg));
     expect(keys.provider).toBe('config');
@@ -296,19 +299,73 @@ describe('deployment keys (18-03)', () => {
   });
 });
 
+// ─── EVD-3: the fifth purpose, principal (19-05) ───────────────────────────────
+
+describe('EVD-3: the principal key (board Q6b; 19-FORMAT-DRAFT §4, §11.1)', () => {
+  const REFUSAL = 'MCPack: config.keys needs a principal key (keys.principal): it keys the pseudonyms in evidence.';
+  const withoutPrincipal = (): DeploymentKeysConfig => {
+    const { principal: _principal, ...four } = configKeys();
+    return four as DeploymentKeysConfig;
+  };
+
+  it('EVD-3: keys without a principal key are refused at startup, as config fields, a Phase 18 key file, a provider, and through the public entry', async () => {
+    expect(KEY_PURPOSES).toEqual(['request', 'requestState', 'content', 'webhook', 'principal']);
+    expect(() => configKeyProvider(withoutPrincipal())).toThrow(REFUSAL);
+    // The shape refusals name all five purposes.
+    expect(() => configKeyProvider(null as never)).toThrow(
+      'MCPack: config.keys must be an object with request, requestState, content, webhook and principal keys.',
+    );
+    await expect(loadDeploymentKeys(fileKeyProvider({ path: keyFile('[]') }))).rejects.toThrow(/failed to load/);
+    await expect(fileKeyProvider({ path: keyFile('[]') }).load('request', new AbortController().signal)).rejects.toThrow(
+      'MCPack: the key file must hold a JSON object with request, requestState, content, webhook and principal.',
+    );
+    // A Phase 18 key file names four purposes: refused with the same text, not the provider's generic one.
+    const phase18 = JSON.parse(fileJson()) as Record<string, unknown>;
+    delete phase18.principal;
+    await expect(loadDeploymentKeys(fileKeyProvider({ path: keyFile(JSON.stringify(phase18)) }))).rejects.toThrow(REFUSAL);
+    // A provider that has no principal ring.
+    const vault: KeyProvider = { name: 'vault', load: async (purpose) => (purpose === 'principal' ? undefined : goodRing()) as KeyRing };
+    await expect(loadDeploymentKeys(vault)).rejects.toThrow(REFUSAL);
+    await expect(loadDeploymentKeys({ name: 'vault', load: async (p) => (p === 'principal' ? null : goodRing()) as unknown as KeyRing })).rejects.toThrow(REFUSAL);
+    // Through the public entry, at startup.
+    await expect(
+      publicApi.createMCPackServer({
+        name: 'k', version: '1', allowAll: true, keys: withoutPrincipal(),
+        tools: [{ name: 'echo', inputSchema: { type: 'object', properties: {} }, handler: () => 'ok' }],
+      }),
+    ).rejects.toThrow(REFUSAL);
+  });
+
+  it('EVD-3: a key file with the principal key loads; it must not share bytes with another purpose', async () => {
+    const keys = await loadDeploymentKeys(fileKeyProvider({ path: keyFile(fileJson()) }));
+    expect(keys.principal.active.id).toBe('p1');
+    expect(keys.principal.active.checkValue).not.toBe(keys.content.active.checkValue);
+    const cfg = configKeys();
+    const shared = { ...cfg, principal: { active: { id: 'pr-1', key: cfg.webhook.active.key } } };
+    await expect(loadDeploymentKeys(configKeyProvider(shared))).rejects.toThrow(
+      'MCPack: key provider "config": the webhook and principal keys must use different key bytes, but keys "wh-1" and "pr-1" are the same. Give each purpose its own key.',
+    );
+  });
+});
+
 // ─── Review round 1, batch B (R1-B) ─────────────────────────────────────────────
 
 describe('review round 1 (R1-B)', () => {
-  it('R1-B-5: retired content keys are refused at load: every keyed lookup uses the active content key (D-18-43)', async () => {
+  it('R1-B-5, as 19-15 changed it: retired content keys load (D-18-43 lifted, board Q5 (a)); retiredRing keys only what it names', async () => {
     const cfg = configKeys();
-    cfg.content.retired = [{ id: 'ct-0', key: fresh() }];
-    const refused = loadDeploymentKeys(configKeyProvider(cfg));
-    await expect(refused).rejects.toThrow(/content keys.*retired key "ct-0"/);
-    await expect(refused).rejects.toThrow(/rotation/);
+    const old = fresh();
+    cfg.content.retired = [{ id: 'ct-0', key: old }];
+    const keys = await loadDeploymentKeys(configKeyProvider(cfg));
+    expect(keys.content.retired.map((k) => k.id)).toEqual(['ct-0']);
+    expect(keys.content.byId('ct-0')?.key).toEqual(old);
+    // A ring for reads of carried items: the retired key as its active one, nothing else.
+    const ring = retiredRing(keys.content, 'ct-0')!;
+    expect(ring.active.id).toBe('ct-0');
+    expect(ring.retired).toEqual([]);
+    expect([ring.byId('ct-0')?.id, ring.byId(keys.content.active.id)]).toEqual(['ct-0', undefined]);
+    expect(retiredRing(keys.content, keys.content.active.id)).toBeUndefined();
     // Retired keys of the other purposes still load.
-    const keys = await loadDeploymentKeys(configKeyProvider(configKeys()));
     expect(keys.request.retired.map((k) => k.id)).toEqual(['req-1']);
-    expect(keys.content.retired).toEqual([]);
   });
 
   it('R1-B-12: two purposes sharing key bytes are refused at load, active or retired, naming purposes and key IDs only', async () => {

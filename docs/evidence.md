@@ -1,0 +1,293 @@
+# Evidence: sinks, the buffer and D9 (v2.0)
+
+Every decision MCPack makes leaves an evidence record: each call it allows, holds or refuses, each plan, approval and dead-letter action. The record is written to [the journal](journal.md) and flushed to the disk before the decision takes effect: before the tool runs, and before a refusal is sent. From there, MCPack sends it on to an **evidence sink**: by default, files in the journal directory; or your own sink, such as a log pipeline or an object store.
+
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). This page covers what a record holds, the sink, the buffer, what happens when evidence can't be written (decision D9), and checkpoints, which anchor the journal in a store outside it.
+
+**Which deployments keep evidence.** Every deployment with a journal: one with a rulebook or a risk engine needs one, and a roles-only deployment may opt in by configuring `journal` (see [the journal](journal.md#when-you-need-one)). A roles-only deployment without a journal runs as 1.1 did: it writes no evidence record, and says so once at startup (`MCPack: no journal configured: decisions are not recorded.`).
+
+## What a record holds
+
+Each record is one JSON object. Every record carries the common fields: `v` (0), `seq` (its place in the journal), `ts` (the gate's time, whole milliseconds), `phase`, `decisionId`, `policyHash` (the hash of the rulebook in force), the two chain links `prev` and `evidenceSeq`/`evidencePrev`, and its own `hash`. Then there are two kinds:
+
+- **Caller records**, a decision about someone's request: `authorized` (a call may run), `completed`, `denied`, `held`, `uncertain`, `expired`, `plan` (a `declare_intent`), `approval` and `dead_letter`. They add who asked, as a pseudonym (`principalKey`, keyed with the deployment's `principal` key) and the caller's `role`; the tool (its name, or a keyed hash of a name the gate doesn't serve or one over 128 bytes); the arguments as a keyed hash (`argHash`); the `outcome` (`allow`, `deny` or `hold`) and the rule IDs that fired; the plan and hold IDs; and, in wrap and proxy mode, the `upstream` (`wrap`, or the upstream's ID).
+- **Gate records**, about the gate itself, with no caller fields: `checkpoint` (the first record, and each hash or key switch or compaction snapshot), `gap` (a repaired torn tail, an accepted truncation), `alarm_gap` (history a checkpoint store can no longer verify, after compaction) and `clock` (the clock alarm raised or cleared, or an operator's clock reset).
+
+**The evidence profile** (the manifest's `evidence.profile`) decides what a caller record may show in clear. Everything else is a keyed hash, which only the deployment's keys can match against a value:
+
+| Profile | `facts` | `args` |
+|---|---|---|
+| `minimal` | `null` | none |
+| `facts` (the default) | the facts the rulebook declares for the tool, computed by the gate: the target, the measure and its unit, the effect, the cumulative usage, and flags for mixed scripts and non-ASCII text | none |
+| `raw` | as `facts` | the call's arguments in canonical form, on the records that decide a call (`authorized`, `held`, `denied`) and on `plan` records |
+
+Facts are at most 1 KiB per record: a longer value is replaced by a `TruncatedFact` (`{ truncated: true, hash, bytes }`, the keyed hash of the value and its length), and a target with many elements becomes one `TruncatedFact` of their canonical JSON array, in order. A held call keeps the facts its approver saw, and is refused if they don't fit. Choose `raw` only if your sink may hold arguments.
+
+**Reading records.** Some conventions an auditor needs:
+
+- A check-back (the agent calling with `hold_id`) is a `denied` record with the rule `hold.check_back`, also when it returns the stored result: nothing ran.
+- Every `declare_intent` refusal is a `plan` record with outcome `deny`.
+- An approval or dead-letter action against a hold the gate doesn't know has `tool: ''`.
+- A message the raw-input scan refused is a `denied` record with `tool: null`.
+- A call refused because evidence couldn't be written names its cause in `rulesFired` (below).
+
+The record union is exported as the type `EvidenceRecord` (with `CallerEvidenceRecord` and `GateEvidenceRecord`).
+
+## How evidence travels
+
+1. **The journal.** A decision's record is part of the same batch as the state it changes, so the record and the decision reach the disk together. Each evidence record carries two chains: `prev` links it to the journal record before it, and `evidenceSeq` and `evidencePrev` link it to the evidence record before it, so a sink can check what it holds on its own.
+2. **The drain.** A background task reads the evidence the sink hasn't acknowledged yet, in the journal's order, and sends it in batches of at most 1 MiB. It runs off the calls' path: a slow or failed sink never delays a call.
+3. **The acknowledgement.** The sink answers with the highest `evidenceSeq` it now holds. The drain records that position in the journal; the records up to it have left the buffer.
+
+After a crash or a restart, the drain starts again from the recorded position. If the crash came between the sink's write and the recorded position, the sink gets some records a second time, and skips them.
+
+## Configuration
+
+```ts
+const server = await createMCPackServer({
+  name: 'payments', version: '1.0.0', tools,
+  keys, manifest,
+  journal: { dir: '/var/lib/mcpack/payments' },
+  evidence: {
+    sink: fileEvidenceSink({ dir: '/var/log/mcpack/payments-evidence' }),
+    bufferLimitBytes: 1024 * 1024 * 1024,   // 1 GiB
+  },
+});
+```
+
+`evidence` needs `journal`. Without `evidence`, a deployment with a journal uses the defaults and the file sink under `<journal.dir>/evidence`.
+
+| Key | Default | Range | Meaning |
+|---|---|---|---|
+| `sink` | `fileEvidenceSink({ dir: '<journal.dir>/evidence' })` | an `EvidenceSink` | Where evidence goes |
+| `bufferLimitBytes` | 268,435,456 (256 MiB) | 16 MiB – 64 GiB | The most evidence the journal keeps for a sink that hasn't acknowledged it (D9, below) |
+| `checkpointIntervalMs` | 5,000 | 1,000 – 600,000 | At most how often the drain appends a checkpoint after acknowledged evidence ([checkpoints](#checkpoints-and-tamper-evidence)) |
+| `sinkTimeoutMs` | 10,000 | 100 – 600,000 | A sink call (a write, or the drain's checkpoint append or read) taking longer than this counts as a failure and is retried. At startup, the checkpoint store gets 10 s per call |
+| `enableCheckpointsAtSeq` | none | the journal's last seq | The one-time confirmation that checkpoints are being enabled for an existing journal ([below](#enabling-checkpoints-for-an-existing-journal)); remove it once the gate has started |
+
+Not configurable: the reserves (below), the drain's batch size (1 MiB) and its retry backoff (100 ms doubling to 5 s).
+
+## The file sink
+
+```ts
+import { fileEvidenceSink } from '@llvs/mcpack';
+fileEvidenceSink({ dir: '/var/log/mcpack/payments-evidence', maxFileBytes: 64 * 1024 * 1024 });
+```
+
+- **Files.** One evidence record per line, as JSON, in `evidence-<first evidenceSeq, 16 digits>.jsonl`, for example `evidence-0000000000000001.jsonl`. A file is closed before the next line would take it past `maxFileBytes` (default 64 MiB), and the next one starts; a single record never spans two files.
+- **Durable before acknowledged.** The sink writes a batch's lines and `fsync`s the file (and the directory, when it created a file) before it acknowledges anything.
+- **Replays.** Records at or below the highest `evidenceSeq` the sink holds are skipped. A line cut short by a crash (written, never acknowledged) is removed the next time the sink opens.
+- **The directory** is created with mode 0700, and the files with mode 0600.
+- **Retention is yours.** Move or delete old files as your retention rules say, but never the newest one: the sink appends to it. A batch that doesn't continue what the sink holds (because files were removed by hand) starts a new file, so the break shows.
+- **Checkpoints.** The sink keeps `checkpoints.jsonl` in the same directory as its checkpoint store, with `location: 'local'` ([format](#checkpointsjsonl)). A local store is not tamper evidence: whoever can rewrite the journal can rewrite it too. Tamper evidence needs a store the operator can't rewrite, off the machine. It still catches mistakes, such as an older journal put back in place. **Don't delete or edit it**, and keep it with the journal when you back up and restore; it grows by one line (about 600 bytes) at most every `checkpointIntervalMs` while calls are made: up to about 10 MB a day under continuous load at the default 5 s. 2.0 doesn't rotate it.
+
+To check what a sink holds, read its records in order and pass them to `verifyEvidenceChain`:
+
+```ts
+import { verifyEvidenceChain } from '@llvs/mcpack';
+const result = verifyEvidenceChain(records, { setting: { alg: 'sha384', contentKeyId: 'c3', principalKeyId: 'p1' } });
+// { ok: true, records, last, setting } or { ok: false, index, evidenceSeq, problem, message }
+```
+
+It checks that `evidenceSeq` is contiguous, that each `evidencePrev` is the previous record's `hash`, and recomputes each `hash`. Deleting, reordering or editing a record shows. For a file that doesn't start at `evidenceSeq` 1, pass the record before it as `after: { evidenceSeq, hash }`.
+
+### Several copies
+
+With several copies of a deployment on one machine, one copy sends evidence at a time: the one holding the **drain duty**, a single duty of the deployment like the [approver listener](approvals.md#several-copies). Every copy still measures the buffer, so D9 decides the same in each.
+
+- **The file sink and `checkpoints.jsonl` take one writer.** The copy holding the drain duty writes them only while it also holds the duty's lock. A sink configured as `config.evidence.sink = fileEvidenceSink({ dir })` gets the same protection as the default one: only the drain duty's holder writes it, and only while it holds the duty's lock. It reads its files again before it starts sending, so a copy that regains the drain duty never writes a line another copy already wrote.
+- **Other sinks and remote checkpoint stores** are written by whichever copy holds the duty, since a sink's skipping by `evidenceSeq` and a store's compare-and-append keep them right. A custom sink must be idempotent by `evidenceSeq`: during a takeover's short overlap, a batch can be sent twice.
+- **A copy that has lost the drain duty but hasn't noticed yet** no longer appends to a remote checkpoint store, and no longer adopts or anchors a position another copy recorded: before each such step it reads the duty's epoch fresh from the journal. A local checkpoint store (`checkpoints.jsonl`) is still guarded by the drain duty's lock.
+- **Startup's checkpoint extend** runs under the drain duty's lock, and the copy keeps that duty's heartbeat while it does, every second. A slow checkpoint store at startup no longer lets another copy take the drain duty over.
+- **A stopped copy holding the drain duty delays the local file sink until it is gone.** If that copy is stopped (`SIGSTOP`, a debugger, a frozen container) without exiting, another copy takes the duty over about 15 to 16 seconds after its last beat (see [single duties](journal.md#single-duties)), but the stopped copy still holds the duty's lock. Until it resumes or dies, no copy writes the file sink or `checkpoints.jsonl`. Evidence stays in the journal and the buffer grows meanwhile: calls go on until the buffer reaches its limit, and then [D9](#the-buffer-and-when-evidence-cant-be-written-d9) refuses them. When the stopped copy resumes, it gives the duty up within 5 seconds; when it dies, its lock frees at once.
+- **After the last copy stops, the sink can be a few records behind the journal.** The copy holding the drain duty picks up the evidence other copies wrote at its next try (every 5 seconds when it is idle), and a copy that stops doesn't send evidence another copy wrote in its last seconds. Those records are durable in the journal, and the sink gets them when a copy runs again. To check a sink against the journal, compare while a copy runs.
+
+## Writing a sink
+
+```ts
+interface EvidenceSink {
+  readonly name: string;
+  write(batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
+  readonly checkpoints?: CheckpointStore;
+  close(): Promise<void>;
+}
+```
+
+- `write` gets at most 1 MiB of records, in `evidenceSeq` order, starting right after the last position the drain recorded. Store them durably, then resolve with `ackedThroughSeq`: **the highest `evidenceSeq` you hold**, not a journal `seq`.
+- **Be idempotent by `evidenceSeq`.** After a crash, or during a takeover's short overlap between two copies, you may get records you already hold. Skip them and acknowledge as usual.
+- A `write` that throws, rejects, takes longer than `sinkTimeoutMs` (the `signal` is aborted then) or acknowledges nothing new counts as a failure, and the same records are sent again later. An acknowledgement lower than an earlier one is ignored; one past the batch's last record counts as that record.
+- `close` is called when the server shuts down.
+- **`checkpoints`**, optional, is a `CheckpointStore`; give one only if your store follows its rules (next section).
+- The records are the evidence record union of the format (`EvidenceRecord`: caller records and gate records). Under the `facts` profile (the default), a caller record carries the rulebook's declared facts in clear; under `raw`, the call's arguments too. Send them only where that is acceptable.
+
+## Checkpoints and tamper evidence
+
+A **checkpoint** anchors both chains of the journal in a store outside it: the journal's record at `seq` and its hash (`head`), the evidence record at `evidenceSeq` and its hash (`evidenceHead`), the policy hash, and the hash setting for the records after `seq`. The store keeps one chain of checkpoints per deployment, each naming the one before it by digest (`prev`).
+
+```ts
+interface Checkpoint {
+  readonly v: 0;
+  readonly deployment: string;   // the manifest's deployment.id
+  readonly seq: number; readonly head: Digest;
+  readonly evidenceSeq: number; readonly evidenceHead: Digest;
+  readonly policyHash: Digest;
+  readonly setting: HashSetting; // { alg, contentKeyId, principalKeyId } for the records after seq
+  readonly ts: number;
+  readonly prev: Digest | null;  // the previous checkpoint's digest; null on the deployment's first
+}
+
+interface CheckpointStore {
+  readonly location: 'local' | 'remote';
+  append(cp: Checkpoint, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }>;
+  latest(signal: AbortSignal): Promise<Checkpoint | null>;
+}
+```
+
+**A store's rules.** `latest` answers the latest checkpoint it acknowledged for this deployment, or `null`; nothing for another deployment. `append` is a **compare-and-append**: it accepts `cp` only if `cp.prev` is the digest of its latest (null when it has none), `cp.seq` is greater than the latest's and `cp.evidenceSeq` no smaller; a `cp` equal to its latest is acknowledged again; anything else answers `conflict` and changes nothing. Resolving `ok: true` is the acknowledgement. A checkpoint's digest is `<alg>:<lowercase hex>` of the RFC 8785 canonical JSON of the checkpoint, with the method its own `setting.alg` names. A store that can only append blindly doesn't count. `location: 'remote'` says the store is off this machine.
+
+### When checkpoints are appended
+
+- **At startup**, after the comparison below: every `checkpoint` record of the journal after the store's latest (the deployment's first record; later, a hash or key switch, or a compaction's restatement), each extending the one before.
+- **While serving**, by the drain: after the sink acknowledged evidence, a checkpoint naming the last acknowledged evidence record, at most once every `checkpointIntervalMs` (5 s by default). The sink holds the record a routine checkpoint names.
+- **At a clean shutdown** (`handle.destroy()`), one more for what was acknowledged since.
+
+None of this is on a call's path. A failed or conflicting append is retried at the next interval and counted in `metrics().evidence.checkpointFailures`. If a conflict shows the store holding a checkpoint this journal doesn't match (another process wrote for this deployment, or the journal was changed), the copy stops appending checkpoints and logs it once on stderr; the next start refuses.
+
+### The startup check
+
+When the sink keeps checkpoints, every start, in watch mode as in enforce mode, before anything is served or sent:
+
+1. **Read** the store's latest checkpoint, within 10 seconds (each startup append gets 10 seconds too). A read that fails or times out, or that answers something that isn't a checkpoint for this deployment, **refuses startup**: falling back would let anyone who can block the store silence it.
+2. **Compare** it with the journal, after the journal's own recovery and before this copy writes anything. Startup **refuses** if the journal ends before the checkpoint's `seq`, or its evidence chain before its `evidenceSeq` (an acknowledged tail was lost, or an older journal was put back); if the record at `seq`, or the evidence record at `evidenceSeq`, has another hash (the journal was rewritten, even to the same length); or if the hash setting after `seq` differs. A refused journal is left as it was.
+3. **Extend**: only then are the journal's unacknowledged checkpoint records appended. If the store moved on in the meantime (a conflict), the copy reads it again, compares the whole journal with the new latest, and goes on from there; after three conflicts it refuses.
+
+**What it can't see.** Records after the latest acknowledged checkpoint aren't anchored yet: a rewrite of that tail goes unnoticed until a checkpoint covers it, at most `checkpointIntervalMs` plus the sink's delay. And it is **tamper evidence only with a store the operator can't rewrite**, off the machine. The file sink's local `checkpoints.jsonl` is no alarm: whoever can rewrite the journal can rewrite it too. Even a remote store detects a rollback or rewrite after the fact; it doesn't stop an agent that can act as the gate's OS user, which is why enforce mode needs a separate OS user for the gate (a later phase).
+
+### Enabling checkpoints for an existing journal
+
+A store **you configured** (`evidence.sink.checkpoints`) that holds no checkpoint for a journal that has records refuses startup: the store was reset, or it is configured for another deployment.
+
+```
+MCPack: the checkpoint store has no checkpoint for the deployment "payments", but the journal already holds records up to seq 1342: the store was reset, or it names another deployment. If checkpoints are being enabled for this existing journal, confirm it once with config.evidence.enableCheckpointsAtSeq = 1342, start, then remove it.
+```
+
+If you are enabling checkpoints for this journal, set `evidence.enableCheckpointsAtSeq` to the seq the refusal prints, start once, then remove it. The gate records the confirmation in the journal (the state record `mcpack/checkpoints-enabled`, with that seq) and anchors the journal as it is. The value names the journal's last seq, so one left in the configuration confirms nothing later: a store emptied again later refuses again, with the new seq. (If that first start fails after it wrote its records, the journal's last seq has moved; the next refusal prints the new one.)
+
+The file sink's own local store, used when no sink is configured, isn't declared and is no alarm: when it is empty, the gate starts anchoring the journal as it is, without a confirmation.
+
+### Recovering from a refusal
+
+- **Behind the store** (`the journal ends at seq …, but the checkpoint store's latest checkpoint is seq …`): restore a backup of the journal taken after that seq (`mcpack journal restore`, see [the journal](journal.md#recovering-a-damaged-journal)). With the file sink's local store, restoring the whole journal directory from one backup restores `checkpoints.jsonl` with it.
+- **Rewritten, or a different setting**: restore a backup taken after the checkpoint's seq. `mcpack journal verify <dir> --checkpoints <file>` shows the first checkpoint the journal diverges from.
+- **Accepting the loss** (the refusal's second path). To go on without the lost records, start the store's history again: give the deployment an empty checkpoint store (for the default file sink, move `evidence/checkpoints.jsonl` in the journal directory aside, and keep it; for a remote store, as its operator allows) and, for a store you configured, confirm once with `enableCheckpointsAtSeq` as above (the refusal then prints the seq to give). The old store keeps the history that was lost. `mcpack journal accept-truncation` doesn't apply here: it cuts a damaged journal, and this one isn't damaged.
+
+### `checkpoints.jsonl`
+
+The file sink's local store, and the file `mcpack journal verify --checkpoints` reads:
+
+- UTF-8, one checkpoint per line as its RFC 8785 canonical JSON, each line ended by `\n`, in the order they were appended. Blank lines are skipped.
+- The first line's `prev` is `null`; each later line's is the digest of the line before. `seq` rises and `evidenceSeq` never falls, all for one deployment.
+- A last line without its `\n` is an append that never completed, so was never acknowledged: it is ignored, and the next append cuts it.
+
+```
+$ mcpack journal verify /var/lib/mcpack/payments --checkpoints /var/lib/mcpack/payments/evidence/checkpoints.jsonl
+journal: 18,224 records in 2,113 batches, seq 1–18224, evidence 1–6031; setting sha384 c3/p1 since seq 1
+damage: none
+checkpoints: 1,204 checkpoints in /var/lib/mcpack/payments/evidence/checkpoints.jsonl, seq 1–18224; the journal matches every one
+```
+
+The file is read first, line by line, then the journal; each checkpoint is compared with the journal as the startup check compares the latest. On a divergence, a `divergence:` line names the file's line, the checkpoint's seq and what differs (`the record at seq 1342 has the hash sha384:…, but the checkpoint names sha384:…`), and the exit code is 3. A line that isn't a checkpoint, or doesn't extend the line before, exits 3 with its line number; a missing file exits 4. Checkpoints before the journal's first record (after compaction) are counted, not compared.
+
+With `--json`, the output gains a `checkpoints` key (only with the flag):
+
+```json
+{
+  "checkpoints": {
+    "file": "/var/lib/mcpack/payments/evidence/checkpoints.jsonl",
+    "count": 1204,
+    "seq": { "first": 1, "last": 18224 },
+    "notCompared": 0,
+    "tornLine": false,
+    "divergence": null
+  }
+}
+```
+
+`divergence` is `null`, or `{ line, kind, seq, evidenceSeq, expected, found, description }`, where `kind` is `behind`, `evidence_behind`, `head`, `evidence_head` or `setting`, `expected` is what the checkpoint names (a seq, an evidenceSeq, a hash or a setting) and `found` what the journal has there.
+
+## The buffer, and when evidence can't be written (D9)
+
+The **buffer** is the evidence in the journal the sink hasn't acknowledged, counted in bytes: each record's JSON, as the file sink writes it. While the sink is down, decisions go on and the buffer grows. `metrics().evidence.bufferBytes` shows it.
+
+MCPack keeps two reserves, so that refusals can still be recorded when the buffer or the disk runs out:
+
+- when the buffer is within **1 MiB** of `bufferLimitBytes`;
+- when the journal's filesystem has under **64 MiB** free (read at most once a second);
+- and when the journal has **failed** (a write or `fsync` to it failed),
+
+MCPack stops writing records that **start** something: a call allowed to run (`authorized`), a call held for approval (`held`), and a plan, approval or dead-letter action that allows or holds. Everything else still goes in: refusals, what calls already running leave behind (`completed`, `uncertain`), gate records such as `gap`, and the drain's own position. Nothing the journal accepted is ever dropped: the buffer is the journal itself, and the sink gets every record once it is back.
+
+**In enforce mode**, while that lasts:
+
+- A call that would run or be held gets the generic refusal, `Refused. (decision dec_…)`, and doesn't run. Its own `denied` record is written, naming the cause in `rulesFired`: `evidence.buffer_full`, `journal.disk_low` or `journal.failed`. The caller sees nothing about storage.
+- Calls refused for other reasons are refused and recorded as before.
+- The approver API answers decisions and dead-letter actions with `503 {"error":"journal_unavailable"}`, before it reads or writes anything; the hold stays pending, and the decision can be made again later. In process, `handle.approvals` answers `{ ok: false, reason: 'journal_unavailable' }`, and so does the approver client (`createApproverClient`) for that 503. An approval connector (`runApprovalConnector`) treats it as retryable, as it does `clock_unavailable`: the webhook delivery fails, and the sender's retry presents the hold again. Reading holds still works.
+- The server logs one line per minute per cause, on stderr:
+
+  ```
+  MCPack: evidence can't be written (buffer at its limit); gated calls are refused.
+  ```
+
+  The cause is `buffer at its limit`, `disk nearly full`, `journal failed`, or `disk too slow` (a call whose records didn't reach the disk within `journal.durableWaitTimeoutMs`; see [the journal](journal.md)).
+- `metrics().decisions.refusedD9` counts these refusals, and `metrics().evidence.atLimit` is true.
+
+It ends by itself when the sink acknowledges enough or the disk has room again. A **failed journal** doesn't recover: the copy refuses every gated call until it is restarted, and the restart repairs the journal's last, torn batch (see [the journal](journal.md#when-the-disk-is-slow-or-fails)). Nothing that wasn't written is counted then: quotas count only the calls whose records reached the disk.
+
+**Things to know:**
+
+- **Refusals still fill the buffer.** Every refusal is recorded, at the rate callers send requests, including while D9 lasts. A caller flooding the gate with refused requests while the sink is down pushes the buffer past its limit into the reserve, and then the disk, until the disk is full and the journal fails. Size the disk for it, and watch `bufferBytes`.
+- **A slow disk can make a refusal wait twice.** A call whose reservation timed out waits again, up to `durableWaitTimeoutMs`, for its own `denied` record before the refusal is sent: every refusal is on disk before it is answered.
+
+## Metrics
+
+`handle.metrics().evidence` (null without a journal):
+
+| Field | Meaning |
+|---|---|
+| `profile` | The evidence profile: `minimal`, `facts` or `raw` (from the manifest) |
+| `headEvidenceSeq` | The last evidence record the drain has read from the journal |
+| `ackedThroughEvidenceSeq` | The last evidence record the sink acknowledged, as recorded |
+| `bufferBytes`, `bufferLimitBytes` | The buffer and its limit |
+| `atLimit` | True while records that start something can't be written (D9) |
+| `sinkWrites`, `sinkFailures` | Sink calls that were acknowledged, and that failed (threw, timed out or acknowledged nothing new) |
+| `lastAckAt` | When the position last moved (the gate's time, ms) |
+| `checkpoints`, `checkpointFailures` | Checkpoints this copy appended (at startup and while serving), and appends that failed, timed out or met a conflict |
+| `lastCheckpointSeq` | The `seq` of the last checkpoint this copy appended; null until it appends one, or when the sink keeps no checkpoints |
+| `gapRecords` | `gap` records this copy wrote (a repaired torn tail at startup) |
+| `unrecorded` | Decisions left unrecorded (only in watch mode, below) |
+
+## Watch mode (later)
+
+D9's other branch belongs to watch-only mode, which is public only in a later phase: there, when evidence can't be written, calls go on unrecorded, and once writing is possible again one `gap` record (`cause: 'unrecorded'`) states how many decisions, at least, went unrecorded. Enforce mode, the only mode today, always refuses.
+
+## Messages
+
+| Case | Text |
+|---|---|
+| `evidence` without `journal` | `MCPack: config.evidence needs config.journal: evidence is written to the journal first, and the sink receives it from there.` |
+| A number out of range | `MCPack: config.evidence.bufferLimitBytes must be a whole number of bytes from 16777216 to 68719476736, but it is number 1024.` (and the same form for the other keys) |
+| An unknown key | `MCPack: config.evidence has the unknown key "bufferLimit"; it accepts "sink", "bufferLimitBytes", "checkpointIntervalMs", "sinkTimeoutMs".` |
+| Not a sink | `MCPack: config.evidence.sink must be an EvidenceSink { name, write, close, checkpoints? }, …` |
+| D9, at run time | `MCPack: evidence can't be written (buffer at its limit); gated calls are refused.` (once a minute per cause) |
+| The store didn't answer | `MCPack: the checkpoint store didn't answer within 10 s; the gate won't start without comparing the journal with it.` |
+| The store's read failed | `MCPack: the checkpoint store's read failed (…); the gate won't start without comparing the journal with it.` |
+| Not a checkpoint | `MCPack: the checkpoint store's latest checkpoint isn't a valid checkpoint (…); the gate won't start without comparing the journal with it.` |
+| Another deployment's | `MCPack: the checkpoint store's latest checkpoint is for the deployment "…", but this deployment is "…": the store is configured for another deployment. …` |
+| Behind the store | `MCPack: the journal ends at seq 1200, but the checkpoint store's latest checkpoint is seq 1342: an acknowledged tail was lost or an older journal was restored. Restore a backup taken after seq 1342. If the loss is accepted instead, start the store's history again: give the deployment an empty checkpoint store (for the default file sink, move evidence/checkpoints.jsonl in the journal directory aside) and, for a store you configured, confirm once with config.evidence.enableCheckpointsAtSeq. See docs/evidence.md.` |
+| Evidence behind | `MCPack: the journal's evidence chain ends at evidenceSeq 5990, but the checkpoint store's latest checkpoint (seq 18224) covers evidenceSeq 6031: acknowledged evidence was removed from the journal. …` |
+| Rewritten | `MCPack: the journal's record at seq 1342 has the hash sha384:…, but the checkpoint store's latest checkpoint (seq 1342) names sha384:…: the journal was rewritten after the store anchored it. …` (and the same for the evidence record at its evidenceSeq) |
+| Another setting | `MCPack: the journal's hash setting after seq 1342 is sha384 c3/p1, but the checkpoint store's latest checkpoint names sha384 c2/p1: the journal's switch history was rewritten. …` |
+| Empty declared store | `MCPack: the checkpoint store has no checkpoint for the deployment "…", but the journal already holds records up to seq 1342: … confirm it once with config.evidence.enableCheckpointsAtSeq = 1342, start, then remove it.` |
+| A confirmation for another seq | `MCPack: config.evidence.enableCheckpointsAtSeq is 1200, but the journal's last seq is 1342: the confirmation must name the journal as it is now. …` |
+| Startup's append | `MCPack: the checkpoint store didn't acknowledge the checkpoint at seq 1 (…); the gate won't start until it holds it.`, or `… changed 3 times while this copy extended it …`, or `… went back from seq … to seq … while this copy extended it …` |
+| Diverged while serving | `MCPack: the checkpoint store moved on: … This copy appends no more checkpoints; the next start refuses.` (logged once) |

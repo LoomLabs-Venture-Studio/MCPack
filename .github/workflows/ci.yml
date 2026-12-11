@@ -139,6 +139,16 @@ jobs:
   # board decision. Pinned image so runs compare like with like. The
   # self-test (a 3 ms stub must fail under `board`) is LC-3 in the core job's
   # test suite.
+  #
+  # Durable latency (19-16; board Q4 (a), D-19-08), blocking: the same method
+  # for B1′, G0′d and Gp′d, G0′ and Gp′ through the file store (a journal on
+  # the runner's disk, never tmpfs), with `--limits ci`: fails when the CI's
+  # upper bound exceeds a ceiling plus 2 × the runner's own fsync_p99 (median
+  # of 1,000-sample references before and after the session). Reported, never
+  # judged (D-19-45): the two-copy cell (two copies on one journal, with
+  # T-M9's lock-wait and handoff lines) and the one-busy-one-idle cell. The
+  # self-test (a stub past the board limits must fail) is LD-4 in the core
+  # job's test suite. The judged run on the board's machine is 19-18's.
   latency:
     name: latency (gated, board method, Node 22)
     runs-on: ubuntu-24.04
@@ -156,6 +166,92 @@ jobs:
 
       - name: Latency, gated and ungated (fails past the CI ceilings, 150 ms with a plan, 50 ms without)
         run: npx tsx test/harness/latency-v2.ts --gated --reps 15 --limits ci
+
+      - name: Latency, durable through the file store, with the two-copy cell (fails past the CI ceilings + 2 × the runner's fsync_p99)
+        run: npx tsx test/harness/latency-v2.ts --durable --reps 15 --limits ci
+
+  # Phase 19's multi-process journal suites (19-07 on): test/multi-copy/*.multi.ts
+  # through `npm run test:multi` (vitest.multi.config.ts, 60 s per test). Real
+  # processes on the file store: clean restarts and kill -9 at named points
+  # (T-R1 = H-6, T-R2, RA-4, RA-5, RA-12(b)). Outside the coverage job: vitest
+  # doesn't count child processes, and the same logic is covered in process
+  # through injected FileOps (D-19-35). The children run dist/, so it builds
+  # first. Pinned image so runs compare like with like.
+  journal-multi:
+    name: journal-multi (restart, crash and several copies, Node 22)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build (the child processes run dist/)
+        run: npm run build
+
+      # T-D1's full-volume case (19-09, D9): a 32 MiB ext4, loop-mounted where
+      # test/multi-copy/d9-faults.multi.ts looks for it. Its RLIMIT_FSIZE case
+      # needs nothing here (the test runs the child under bash's ulimit -f).
+      - name: Loop-mounted 32 MiB ext4 for the full-volume test (T-D1)
+        run: |
+          truncate -s 32M "$RUNNER_TEMP/mcpack-d9.img"
+          mkfs.ext4 -q -m 0 -F "$RUNNER_TEMP/mcpack-d9.img"
+          sudo mkdir -p /mnt/mcpack-d9
+          sudo mount -o loop "$RUNNER_TEMP/mcpack-d9.img" /mnt/mcpack-d9
+          sudo chown "$(id -u):$(id -g)" /mnt/mcpack-d9
+          chmod 0700 /mnt/mcpack-d9
+          df -h /mnt/mcpack-d9
+
+      # T-D2 (19-08): the LD_PRELOAD shim that makes fsync fail with EIO,
+      # test-only, built with the runner's compiler where
+      # test/multi-copy/faults.multi.ts looks for it.
+      - name: Build the fsync EIO shim (T-D2)
+        run: cc -shared -fPIC -O2 -o "${TMPDIR:-/tmp}/mcpack-fsync-eio.so" test/support/fsync-eio.c -ldl
+
+      # T-L1's separate pid namespaces (19-08): the copies run in node:22
+      # containers sharing the journal volume; the image is pulled here so
+      # the test case runs instead of skipping.
+      - name: Pull node:22 for the pid-namespace case (T-L1)
+        run: docker pull node:22
+
+      - name: Multi-process journal tests
+        run: npm run test:multi
+
+      # T-S1, FL-2 (19-15): 100,000 calls with compaction; the journal and the memory stay under the bound
+      # the harness prints before the run.
+      - name: Journal soak, quick (100,000 calls)
+        run: npx tsx test/harness/journal-soak.ts --quick
+
+  # Several copies on macOS (19-08; board Q7 (a)): the lock exclusion and the
+  # shared quotas on APFS. The Linux-only cases (Docker, the fsync shim, the
+  # loop mount) stay in journal-multi. macos-15, as 19-01's T-M9 session:
+  # GitHub no longer offers macos-14.
+  journal-macos:
+    name: journal-macos (several copies on APFS, Node 22)
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build (the child processes run dist/)
+        run: npm run build
+
+      - name: Several copies (exclusion, shared quotas)
+        run: npm run test:multi -- test/multi-copy/exclusion.multi.ts test/multi-copy/shared-quota.multi.ts
 
   # MCPack's own SDK: the 2.x packages it declares as peers, at the declared
   # floor (server 2.4.0, client 2.4.0, node 2.1.2) and at the latest 2.x.

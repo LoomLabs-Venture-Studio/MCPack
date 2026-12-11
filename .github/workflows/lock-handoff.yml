@@ -1,0 +1,86 @@
+name: T-M9 lock handoff
+
+# Plan 19-01 (T-M9, D-19-01): the lock-handoff decision test, which decides
+# between a shared journal with a per-batch lock and relays to one gate
+# process. The rule is pre-registered in
+# .planning/phases/19-sealed-policy-shared-journal-evidence/19-TM9-lock-handoff.md.
+#
+# This workflow runs the judged Linux session (ubuntu-24.04, label linux-ci)
+# and the once-reported macOS session (macos-15, label macos; GitHub no longer
+# offers macos-14):
+# - Node 22.23.3; the full matrix (about two hours per runner).
+# - The JSON report is uploaded as an artifact. The verdict rows are copied
+#   into 19-TM9-lock-handoff.md by hand.
+# - A FAIL verdict is a result, not an error: only a session that aborts fails
+#   the job.
+#
+# Manual dispatch only. It never runs on a pull request or a push, so it
+# can't block one. Don't make it a required check. GitHub only offers
+# workflow_dispatch for a workflow file that is on the default branch; with
+# the file there, dispatch it against the branch under test with --ref.
+#
+# The `quick` input runs a smoke session with --self-check. Its numbers are
+# never judged.
+
+on:
+  workflow_dispatch:
+    inputs:
+      quick:
+        description: 'Smoke run only (--quick --self-check; never judged)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  tm9:
+    name: T-M9 (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    # One session per platform and branch at a time; a second waits rather than cancelling the first.
+    concurrency:
+      group: lock-handoff-${{ github.ref }}-${{ matrix.label }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            label: linux-ci
+          # GitHub no longer offers macos-14 ("configuration not supported", 2026-12-09).
+          - os: macos-15
+            label: macos
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # The judged Node version (19-TM9-lock-handoff.md §10); the harness refuses any other for a judged session.
+          node-version: '22.23.3'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      # The session directory is under $RUNNER_TEMP, on the runner's own disk.
+      # The harness refuses tmpfs, 9p, overlayfs and network filesystems.
+      - name: Lock-handoff session
+        env:
+          QUICK: ${{ inputs.quick }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          if [ "$QUICK" = "true" ]; then
+            npx tsx test/harness/lock-handoff/run.ts --quick --self-check --dir "$RUNNER_TEMP" --out "lock-handoff-$LABEL-quick.json"
+          else
+            npx tsx test/harness/lock-handoff/run.ts --platform "$LABEL" --dir "$RUNNER_TEMP" --out "lock-handoff-$LABEL.json"
+          fi
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lock-handoff-${{ matrix.label }}${{ inputs.quick && '-quick' || '' }}
+          path: lock-handoff-${{ matrix.label }}*.json
+          if-no-files-found: warn
+          retention-days: 90

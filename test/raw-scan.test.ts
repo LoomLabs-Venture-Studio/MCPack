@@ -263,6 +263,19 @@ const KEY_BYTES: readonly Uint8Array[] = [
   Uint8Array.of(0xff), Uint8Array.of(0xfe), Uint8Array.of(0xc3), Uint8Array.of(0x61, 0xff), Uint8Array.of(0xef, 0xbb, 0xbf, 0x61),
 ]);
 
+/** Whether the bytes parse as UTF-8 JSON with no lone surrogate in any string, keys included. */
+function parsesWithoutLoneSurrogate(input: Uint8Array): boolean {
+  const lone = (value: unknown): boolean =>
+    typeof value === 'string'
+      ? /\p{Cs}/u.test(value)
+      : typeof value === 'object' && value !== null && Object.entries(value).some(([key, item]) => lone(key) || lone(item));
+  try {
+    return !lone(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(input)));
+  } catch {
+    return false;
+  }
+}
+
 function scanCase(next: () => number): Uint8Array {
   const parts: number[] = [];
   const text = (t: string): void => {
@@ -332,9 +345,16 @@ describe('P1-8: the scan without a set per object or a decode per key', () => {
       const input = scanCase(next);
       const depth = n % 10 === 0 ? 2 : DEFAULT_MAX_DEPTH;
       const want = referenceScan(input, depth);
-      expect(scanRawJson(input, { maxDepth: depth }), Buffer.from(input).toString('latin1')).toEqual(want);
+      const got = scanRawJson(input, { maxDepth: depth });
       const label = want.ok ? 'ok' : want.reason;
       seen[label] = (seen[label] ?? 0) + 1;
+      // The lone-surrogate refusal (19-FIX-surrogates) is newer than the reference: a message it refuses must be one
+      // the parser refuses or one that really decodes to a lone surrogate. Every other answer is the reference's.
+      if (!got.ok && got.reason === 'lone_surrogate') {
+        expect(parsesWithoutLoneSurrogate(input), Buffer.from(input).toString('latin1')).toBe(false);
+        continue;
+      }
+      expect(got, Buffer.from(input).toString('latin1')).toEqual(want);
     }
     // The generator covered every answer.
     for (const label of ['ok', 'duplicate_key', 'forbidden_key', 'too_deep']) expect(seen[label]).toBeGreaterThan(100);

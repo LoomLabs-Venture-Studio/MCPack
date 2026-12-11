@@ -70,18 +70,32 @@ import { open, seal, SEAL_BLOCK, sealAd, SealCounter } from '../crypto/seal.js';
 import type { SealBlock, SealedBlob } from '../crypto/seal.js';
 import { stateSealCounterStore } from '../holds/hold-store.js';
 import type { BatchParts } from '../holds/hold-store.js';
-import { keyCheckValue } from '../keys/provider.js';
+import { ephemeralKeyRing, keyCheckValue, retiredRing } from '../keys/provider.js';
+import { CARRIED_KEY } from '../journal/chain.js';
+import { carriedIds } from '../journal/compaction.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { planKeyOf, principalDigest } from '../plans/plan-store.js';
 import type { PlanRecord } from '../plans/plan-store.js';
 import { targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
-import { buildEvidenceRecord, withRecords } from '../state/records.js';
-import type { ApprovalEvidence, CommitBatch, EvidencePhase, EvidenceRecord, Outcome, StateStore } from '../state/store.js';
+import type { EvidenceProfile } from '../evidence/profile.js';
+import { buildCallerEvidence, takesEvidence, toolRefOf, withRecords } from '../state/records.js';
+import type {
+  ApprovalEvidence,
+  CallerEvidencePhase,
+  CommitBatch,
+  CommitResult,
+  EvidenceRecord,
+  Facts,
+  Outcome,
+  StateStore,
+  TwoPhaseCommit,
+} from '../state/store.js';
+import { JournalFailedError } from '../journal/fileops.js';
 import { addTo, bucketOf, capHasRoom, EMPTY_WINDOW, rollingCapsFor, sumWindow } from './rolling.js';
 import type { WindowRecord } from './rolling.js';
 import { onceFor } from './stages.js';
-import type { PipelineHooks, Reserved, ReserveOutcome, Settlement, StagedCall, UsageRead, UsageView } from './stages.js';
+import type { DurableOutcome, PipelineHooks, Reserved, ReserveOutcome, Settlement, StagedCall, UsageRead, UsageView } from './stages.js';
 
 /** Largest result kept for a reconcile, as canonical JSON (bytes; G10). */
 export const KEPT_RESULT_BYTES = 8 * 1024;
@@ -258,6 +272,19 @@ export interface QuotaOptions {
   readonly store: StateStore;
   /** The content key ring; read on every use. */
   contentKey(): LoadedKeyRing;
+  /**
+   * The principal key ring (board Q6b; 19-FORMAT-DRAFT §4): the caller's and
+   * the operator's pseudonyms in evidence; read on every use. Default: a
+   * random per-process key (tests).
+   */
+  principalKey?(): LoadedKeyRing;
+  /**
+   * What evidence records disclose (19-05): the profile (`'raw'` adds the
+   * arguments to `authorized` records) and a call's declared facts (the gate
+   * passes `callFacts` of `src/evidence/profile.ts`; never asked under
+   * `'minimal'`). Default: `'facts'` with no facts.
+   */
+  readonly evidence?: { readonly profile: EvidenceProfile; facts(call: StagedCall): Facts | null } | undefined;
   readonly rulebook: NormalisedRulebook | undefined;
   readonly policyHash: Digest;
   /** Gate time for settlements and releases; default `Date.now`. */
@@ -328,6 +355,18 @@ export function idempotencyKeyOf(ring: LoadedKeyRing, principal: Principal, oper
 }
 
 /**
+ * The keyed hash (content key) of a call's canonical arguments, as its
+ * evidence records carry it: once per call, through its memo, for the
+ * reconcile, every attempt of the reservation and the gate's `denied`
+ * record (P1-7; 19-05).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function callArgHash(ring: LoadedKeyRing, call: StagedCall): KeyedDigest {
+  return onceFor(call.memo, ring, 'args', () => keyedDigest(ring, CALL_ARGS_LABEL, utf8(call.canonicalArgs)));
+}
+
+/**
  * The store key of an operation record: a keyed digest of the principal's
  * budget key and the operation ID under the content key. A hold's execution
  * is the operation named by its execution ID (18-11).
@@ -364,6 +403,60 @@ function keptJson(result: CallToolResult): string | null {
 const fitsRecord = (key: string, value: unknown): boolean =>
   Buffer.byteLength(JSON.stringify([key, value]), 'utf8') <= PERSISTED_LIMITS.recordBytes;
 
+/**
+ * The rules of a refusal that D9 covers (19-FORMAT-DRAFT §11.2): the
+ * journal didn't get the batch onto the disk within the durable-wait timeout
+ * (D-19-11), or it is in the failed state. The caller gets the generic
+ * refusal; the gate counts them in `metrics().decisions.refusedD9`.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const D9_RULES: Readonly<Record<string, string>> = Object.freeze({
+  durable_timeout: 'journal.durable_timeout',
+  journal_failed: 'journal.failed',
+});
+
+/** A store rejection as a conflict name: the journal's failed state, or any other error. */
+function rejectionConflict(error: unknown): string {
+  return error instanceof JournalFailedError ? 'journal_failed' : 'error';
+}
+
+/**
+ * Commit in two phases through the store's `onQueued` option, which every
+ * store wrapper passes on (D-19-09): `queued` settles once the batch is
+ * validated and queued, `durable` once it is on disk. A store without a queue
+ * (the in-memory store) settles both together, and so does a batch refused
+ * before it was queued. A rejection becomes `journal_failed` or `error`.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function commitInTwo(store: StateStore, batch: CommitBatch, onLate?: () => void): TwoPhaseCommit {
+  let markQueued!: (result: CommitResult) => void;
+  const queued = new Promise<CommitResult>((resolve) => (markQueued = resolve));
+  const durable = store
+    .commit(batch, { onQueued: (result) => markQueued(result), ...(onLate === undefined ? {} : { onLate }) })
+    .catch((error: unknown): CommitResult => ({ ok: false, conflict: rejectionConflict(error) }));
+  void durable.then(markQueued);
+  return { queued, durable };
+}
+
+/** Stage 9's answer to a conflict of the reservation batch (named by `opKey`). */
+function reserveRefusal(conflict: string, opKey: string): Exclude<ReserveOutcome, boolean | Reserved> {
+  if (conflict === `version:${opKey}`) return { kind: 'refused', rule: 'quota.operation_exists' };
+  if (conflict.startsWith('version:')) return { kind: 'retry' };
+  if (conflict === 'notAfter') return { kind: 'refused', rule: 'plan.expired_at_commit' };
+  // A record past the limit (the 'raw' profile's arguments, a run's approval): named, for direct calls too (19-05).
+  if (conflict === 'record_too_large') return { kind: 'refused', rule: 'record_too_large' };
+  return { kind: 'refused', rule: D9_RULES[conflict] ?? 'quota.store_refused' };
+}
+
+/** How a queued reservation ended, once on disk or not (D-19-09). */
+function landedAs(result: CommitResult, opKey: string): DurableOutcome {
+  if (result.ok) return { kind: 'ok' };
+  const refusal = reserveRefusal(result.conflict, opKey);
+  return refusal.kind === 'retry' ? refusal : { kind: 'refused', rule: refusal.kind === 'refused' ? refusal.rule : 'quota.store_refused' };
+}
+
 /** A random per-process request key ring, for quotas built without one. */
 function randomRing(): LoadedKeyRing {
   const key = new Uint8Array(randomBytes(32));
@@ -378,6 +471,8 @@ function randomRing(): LoadedKeyRing {
  */
 export function createQuotas(opts: QuotaOptions): Quotas {
   const { store, rulebook } = opts;
+  // A role-only deployment's store takes no evidence (D-19-04): build none.
+  const records = takesEvidence(store);
   const policy = opts.policyHash;
   const clock = opts.now ?? ((): number => Date.now());
 
@@ -388,8 +483,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
   const opKeyOf = operationKeyOf;
   // A call's argument hash and operation key: once per call, through its memo, for the reconcile
   // and every attempt of the reservation (P1-7).
-  const argHashOf = (ring: LoadedKeyRing, call: StagedCall): KeyedDigest =>
-    onceFor(call.memo, ring, 'args', () => digest(ring, CALL_ARGS_LABEL, call.canonicalArgs));
+  const argHashOf = callArgHash;
   const callOpKeyOf = (ring: LoadedKeyRing, call: StagedCall): string =>
     onceFor(call.memo, ring, 'op', () => opKeyOf(ring, call.principal, call.operationId));
 
@@ -429,36 +523,55 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     }
   };
 
+  // Evidence (19-05): pseudonyms under the principal key, the decided role, the call's declared facts
+  // (once per call, never under 'minimal'), and under 'raw' the arguments on `authorized` records.
+  let ownPrincipalRing: LoadedKeyRing | undefined;
+  const principalRing = (): LoadedKeyRing => opts.principalKey?.() ?? (ownPrincipalRing ??= ephemeralKeyRing());
+  const profile = opts.evidence?.profile ?? 'facts';
+  const factsOf = (ring: LoadedKeyRing, call: StagedCall): Facts | null =>
+    opts.evidence === undefined || profile === 'minimal' ? null : onceFor(call.memo, ring, 'facts', () => opts.evidence!.facts(call));
+  /** Under `raw`, a fresh copy of the call's canonical arguments for its `authorized` record. */
+  const argsOf = (call: StagedCall): { readonly args?: unknown } =>
+    profile === 'raw' ? { args: JSON.parse(call.canonicalArgs) as unknown } : {};
+
   const evidence = (
     ring: LoadedKeyRing,
     input: {
-      readonly phase: EvidencePhase;
+      readonly phase: CallerEvidencePhase;
       readonly decisionId: string;
       readonly principal: Principal;
+      readonly role: string | null | undefined;
       readonly tool: string;
       readonly argHash: KeyedDigest;
       readonly outcome: Outcome;
-      readonly rule: string;
+      /** The first rule fired; none for a call of a tool with no rule (19-05). */
+      readonly rule?: string;
       readonly planId: string | null;
       readonly now: number;
-      readonly facts?: Readonly<Record<string, string | number>>;
+      readonly facts?: Facts | null;
       /** Rules fired after `rule`. */
       readonly also?: readonly string[];
+      readonly args?: unknown;
+      readonly holdId?: string;
+      readonly approval?: ApprovalEvidence;
     },
   ): EvidenceRecord =>
-    buildEvidenceRecord({
+    buildCallerEvidence({
       ts: input.now,
       phase: input.phase,
       decisionId: input.decisionId,
-      principalKey: principalDigest(ring, input.principal),
-      tool: input.tool,
+      principalKey: principalDigest(principalRing(), input.principal),
+      role: input.role ?? null,
+      ...toolRefOf(ring, input.tool),
       argHash: input.argHash,
+      ...(input.args === undefined ? {} : { args: input.args }),
       outcome: input.outcome,
-      rulesFired: [input.rule, ...(input.also ?? [])],
+      rulesFired: input.rule === undefined ? [] : [input.rule, ...(input.also ?? [])],
       planId: input.planId,
-      holdId: null,
+      holdId: input.holdId ?? null,
       policyHash: policy,
       facts: input.facts ?? null,
+      ...(input.approval === undefined ? {} : { approval: input.approval }),
     });
 
   // ─── Usage (before stage 6) ──────────────────────────────────────────────────
@@ -491,12 +604,37 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       }
     }
     const windows: { key: string; windowSeconds: number; version: number; record: WindowRecord }[] = [];
-    const read = async (key: string, windowSeconds: number): Promise<number> => {
+    // Q5 (a), 19-15: after a content-key switch, the windows the switch carried under a retired key count too,
+    // until they end. Charges go to the active key's window only; an old one only ever shrinks, so it needs no expect.
+    const carried = ring.retired.length === 0 ? undefined : carriedIds((await store.get(CARRIED_KEY))?.value);
+    const olderKeys = (prefix: string, label: string, value: unknown): string[] => {
+      if (carried === undefined || carried.size === 0) return [];
+      const keys: string[] = [];
+      for (const retired of ring.retired) {
+        const key = `${prefix}${digest(retiredRing(ring, retired.id)!, label, value)}`;
+        if (carried.has(key)) keys.push(key);
+      }
+      return keys;
+    };
+    const older = async (keys: readonly string[], windowSeconds: number): Promise<{ calls: number; measure: number }> => {
+      let calls = 0;
+      let measure = 0;
+      for (const key of keys) {
+        const got = await store.get<WindowRecord>(key, { fresh: true });
+        if (got === undefined) continue;
+        const sum = sumWindow(got.value, call.now, windowSeconds);
+        calls += sum.calls;
+        measure += Math.max(0, sum.measure - (own?.get(key) ?? 0));
+      }
+      return { calls, measure };
+    };
+    const read = async (key: string, windowSeconds: number, old: readonly string[] = []): Promise<number> => {
       const got = await store.get<WindowRecord>(key, { fresh: true });
       const record = got?.value ?? EMPTY_WINDOW;
       windows.push({ key, windowSeconds, version: got?.version ?? 0, record });
       const used = sumWindow(record, call.now, windowSeconds).measure;
-      return own === undefined ? used : Math.max(0, used - (own.get(key) ?? 0));
+      const mine = own === undefined ? used : Math.max(0, used - (own.get(key) ?? 0));
+      return mine + (await older(old, windowSeconds)).measure;
     };
 
     // The cumulative window behind the approval threshold.
@@ -510,12 +648,18 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         const used =
           tracked === undefined
             ? 0
-            : await read(`usage/${keyed(`usage\n${target}`, USAGE_LABEL, [person, call.tool, target])}`, tracked);
+            : await read(
+                `usage/${keyed(`usage\n${target}`, USAGE_LABEL, [person, call.tool, target])}`,
+                tracked,
+                olderKeys('usage/', USAGE_LABEL, [person, call.tool, target]),
+              );
         entries.push({ hash: keyed(`target\n${target}`, TARGET_LABEL, [call.tool, target]), usedInWindow: used });
       }
       view = { target: entries };
     } else if (tracked !== undefined) {
-      view = { usedInWindow: await read(`usage/${keyed('usage', USAGE_LABEL, [person, call.tool, null])}`, tracked) };
+      view = {
+        usedInWindow: await read(`usage/${keyed('usage', USAGE_LABEL, [person, call.tool, null])}`, tracked, olderKeys('usage/', USAGE_LABEL, [person, call.tool, null])),
+      };
     }
 
     // The per-person rolling caps.
@@ -524,7 +668,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const key = `rolling/${keyed(`rolling\n${cap.id}`, ROLLING_LABEL, [person, cap.id])}`;
       await read(key, cap.windowSeconds);
       const entry = windows[windows.length - 1]!;
-      if (!capHasRoom(cap, sumWindow(entry.record, call.now, cap.windowSeconds), call.measure)) capsHaveRoom = false;
+      const now = sumWindow(entry.record, call.now, cap.windowSeconds);
+      const old = await older(olderKeys('rolling/', ROLLING_LABEL, [person, cap.id]), cap.windowSeconds);
+      if (!capHasRoom(cap, { calls: now.calls + old.calls, measure: now.measure + old.measure }, call.measure)) capsHaveRoom = false;
     }
     const snapshot: Snapshot = { ring, windows };
     return { ok: true, view: Object.freeze(view), snapshot, capsHaveRoom };
@@ -545,10 +691,11 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     now: number,
     durable: boolean,
     extra?: (before: OperationRecord, next: OperationRecord) => Promise<BatchParts | undefined>,
+    drop?: (next: OperationRecord) => boolean,
   ): Promise<OperationRecord | undefined> => {
     // Best effort: a store failure here never loses the caller's answer.
     try {
-      return await attempts(opKey, change, usage, record, now, durable, extra);
+      return await attempts(opKey, change, usage, record, now, durable, extra, drop);
     } catch {
       return undefined;
     }
@@ -562,6 +709,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     now: number,
     durable: boolean,
     extra?: (before: OperationRecord, next: OperationRecord) => Promise<BatchParts | undefined>,
+    drop?: (next: OperationRecord) => boolean,
   ): Promise<OperationRecord | undefined> => {
     for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt += 1) {
       const got = await store.get<OperationRecord>(opKey, { fresh: true });
@@ -573,7 +721,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
       const added = extra === undefined ? undefined : await extra(got.value, next);
       if (extra !== undefined && added === undefined) return undefined;
       const expect: Record<string, number> = { ...added?.expect, [opKey]: got.version };
-      const put: Record<string, unknown> = { ...added?.put, [opKey]: next };
+      // A record nothing can read again is deleted in the batch that settles it (19-15; ADR-001 §4.6).
+      const put: Record<string, unknown> = { ...added?.put, [opKey]: drop?.(next) === true ? null : next };
       const mode = usage(got.value);
       if (mode !== 'keep') {
         // A charge again records what happened: past the plan's limit or a cap if need be (ADR-003 §5.4).
@@ -613,7 +762,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           put[charge.key] = window;
         }
       }
-      const evidence = [...(record === undefined ? [] : [record(got.value, next)]), ...(added?.evidence ?? [])];
+      const evidence = [...(record === undefined || !records ? [] : [record(got.value, next)]), ...(added?.evidence ?? [])];
       const committed = await store.commit(withRecords({ expect, put }, { evidence, events: added?.events ?? [] }), { durable });
       if (committed.ok) return next;
       if (!committed.conflict.startsWith('version:')) return undefined;
@@ -635,14 +784,26 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     sideEffects: NormalisedToolRule['sideEffects'],
   ): Reserved['settle'] => {
     const note =
-      (phase: EvidencePhase, outcome: Outcome, rule: string, now: number, also?: readonly string[]) =>
+      (phase: CallerEvidencePhase, outcome: Outcome, rule: string, now: number, also?: readonly string[]) =>
       (): EvidenceRecord =>
         evidence(ring, {
-          phase, decisionId: call.decisionId, principal: call.principal, tool: call.tool, argHash, outcome, rule, planId, now,
+          phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash, outcome, rule, planId, now,
+          facts: factsOf(ring, call),
           ...(also === undefined ? {} : { also }),
         });
     // Only an operation ID MCPack set can be asked again, so only then is a result kept (D-18-44).
     const keeps = call.operationId !== call.decisionId;
+    /**
+     * 19-15 (CTO decision; ADR-001 §4.6 "committed and reconciled op: records
+     * are pruned"): an operation named by its decision ID that settles as
+     * completed or failed is deleted in its settlement's batch. No request can
+     * name it again (only MCPack sets an operation ID, D-18-44), and nothing
+     * reads a settled record. Uncertain and reserved records stay (TM-16), so
+     * do released ones, MCPack-named ones (for their retention) and a hold's
+     * executions (`keepUntil: null`).
+     */
+    const settledAway = (next: OperationRecord): boolean =>
+      !keeps && next.keepUntil !== null && (next.status === 'completed' || next.status === 'failed');
     const kept = (result: CallToolResult): Promise<SealedBlob | null> =>
       keeps ? sealResult(opKey, argHash, result) : Promise.resolve(null);
     const mine = (op: OperationRecord): boolean => op.decisionId === call.decisionId;
@@ -663,6 +824,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
             note('completed', 'allow', 'quota.completed_late', now, before.status === 'released' ? ['settlement.contradicted'] : undefined)(),
           now,
           false,
+          undefined,
+          settledAway,
         );
         return undefined;
       }
@@ -676,6 +839,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           note('completed', failed ? 'deny' : 'allow', failed ? 'quota.failed' : 'quota.completed', now),
           now,
           false,
+          undefined,
+          settledAway,
         );
         return settlement.result;
       }
@@ -689,6 +854,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           note('completed', 'deny', `quota.failed_${rule}`, now),
           now,
           true,
+          undefined,
+          settledAway,
         );
         return fixed(QUOTA_TEXTS.failed, call.decisionId);
       }
@@ -712,13 +879,55 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     };
   };
 
+  // ─── A call with nothing to reserve (board Q2 (a); 19-05) ────────────────────
+
+  /**
+   * A call of a tool without a rulebook entry, and without an operation ID
+   * MCPack set: nothing to reserve and no handler timeout, but its
+   * `authorized` record is durable before it runs, and a `completed` record
+   * follows its answer without waiting for the disk (`durable: false`). A
+   * record the store refuses refuses the call. A dispatch that throws still
+   * gets its `completed` record, then rejects the call as before.
+   */
+  const authorizeUnreserved = async (call: StagedCall): Promise<ReserveOutcome> => {
+    const ring = opts.contentKey();
+    const argHash = argHashOf(ring, call);
+    const record = (phase: 'authorized' | 'completed', now: number, args: { readonly args?: unknown }): EvidenceRecord =>
+      evidence(ring, {
+        phase, decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
+        outcome: 'allow', planId: null, now, facts: factsOf(ring, call), ...args,
+      });
+    const committed = await commitInTwo(store, withRecords({ put: {} }, { evidence: [record('authorized', call.now, argsOf(call))] })).durable;
+    if (!committed.ok) {
+      return { kind: 'refused', rule: committed.conflict === 'record_too_large' ? 'record_too_large' : (D9_RULES[committed.conflict] ?? 'quota.store_refused') };
+    }
+    return {
+      kind: 'reserved',
+      timeoutMs: undefined,
+      settle: async (settlement) => {
+        await store.commit(withRecords({ put: {} }, { evidence: [record('completed', clock(), {})] }), { durable: false }).catch(() => undefined);
+        if (settlement.kind === 'error') throw settlement.error;
+        // No handler timeout, so no 'timeout' and no 'late' settlement.
+        return settlement.kind === 'timeout' ? undefined : settlement.result;
+      },
+    };
+  };
+
   // ─── Stage 9 ─────────────────────────────────────────────────────────────────
 
-  const reserve = async (call: StagedCall, raw?: unknown, run?: RunReservation): Promise<ReserveOutcome> => {
+  /**
+   * Stage 9. `queuedOnly` (the pipeline's hook, D-19-09): answer once the batch
+   * is queued, with the reservation's `durable` promise for stage 9 to wait on
+   * outside the person's turn. Otherwise (an approved hold's run) answer once
+   * it is on disk.
+   */
+  const reserve = async (call: StagedCall, raw?: unknown, run?: RunReservation, queuedOnly = false): Promise<ReserveOutcome> => {
     const rule = ruleOf(call.tool);
     // A tool without a rulebook entry has nothing to reserve and no handler
     // timeout; only an operation ID MCPack set is recorded, for reconcile.
-    if (rule === undefined && call.operationId === call.decisionId) return true;
+    // Its `authorized` record is still durable before it runs (board Q2 (a)),
+    // unless the deployment keeps no evidence (D-19-04): then it just runs.
+    if (rule === undefined && call.operationId === call.decisionId) return records ? authorizeUnreserved(call) : true;
     if (!isMeasure(call.measure)) return { kind: 'refused', rule: 'measure.invalid' };
     const snapshot = raw as Snapshot | undefined;
     const ring = snapshot?.ring ?? opts.contentKey();
@@ -777,58 +986,87 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     };
     put[opKey] = op;
     // Once per call, whatever the attempt (P1-7); keyed by the plan it names.
-    const authorized =
+    const authorizedOf = (): EvidenceRecord =>
       run === undefined
         ? onceFor(call.memo, ring, `authorized\n${op.planId}`, () =>
             evidence(ring, {
               phase: 'authorized',
               decisionId: call.decisionId,
               principal: call.principal,
+              role: call.role,
               tool: call.tool,
               argHash,
               outcome: 'allow',
               rule: 'quota.reserved',
               planId: op.planId,
               now: call.now,
+              facts: factsOf(ring, call),
+              ...argsOf(call),
             }),
           )
-        : // A hold's run: the record names the hold and carries the approval (ADR-004 decision 12).
-          buildEvidenceRecord({
-            ...evidence(ring, {
-              phase: 'authorized',
-              decisionId: call.decisionId,
-              principal: call.principal,
-              tool: call.tool,
-              argHash,
-              outcome: 'allow',
-              rule: 'hold.run',
-              planId: op.planId,
-              now: call.now,
-            }),
+        : // A hold's run: the record names the hold and carries the approval (ADR-004 decision 12); its role is the
+          // caller's stored one, never the approver's (board Q6a).
+          evidence(ring, {
+            phase: 'authorized',
+            decisionId: call.decisionId,
+            principal: call.principal,
+            role: call.role,
+            tool: call.tool,
+            argHash,
+            outcome: 'allow',
+            rule: 'hold.run',
+            planId: op.planId,
+            now: call.now,
+            facts: factsOf(ring, call),
+            ...argsOf(call),
             holdId: run.holdId,
             approval: run.approval,
           });
+    // None without evidence (D-19-04).
+    const authorized = records ? authorizedOf() : undefined;
     if (run !== undefined) {
       Object.assign(expect, run.parts.expect, { [opKey]: 0 });
       Object.assign(put, run.parts.put, { [opKey]: op });
       notAfter = notAfter === undefined ? run.notAfter : Math.min(notAfter, run.notAfter);
     }
     const batch: CommitBatch = notAfter === undefined ? { expect, put } : { expect, put, notAfter };
-    // Durable before dispatch (ADR-003 §4): the default commit waits for it.
-    const committed = await store
-      .commit(withRecords(batch, run === undefined ? { evidence: [authorized] } : { evidence: [authorized, ...run.parts.evidence], events: run.parts.events }))
-      .catch(() => ({ ok: false as const, conflict: 'error' }));
-    if (!committed.ok) {
-      if (committed.conflict === `version:${opKey}`) return { kind: 'refused', rule: 'quota.operation_exists' };
-      if (committed.conflict.startsWith('version:')) return { kind: 'retry' };
-      if (committed.conflict === 'notAfter') return { kind: 'refused', rule: 'plan.expired_at_commit' };
-      if (run !== undefined && committed.conflict === 'record_too_large') return { kind: 'refused', rule: 'record_too_large' };
-      return { kind: 'refused', rule: 'quota.store_refused' };
-    }
+    // A direct call's batch that lands after its durable wait timed out (D-19-11): the call was refused and never
+    // dispatched, but what it reserved stays charged, as uncertain, for an operator to release (TM-16).
+    const onLate =
+      run === undefined
+        ? () => {
+            const now = clock();
+            void update(
+              opKey,
+              (o) => (o.decisionId === call.decisionId && o.status === 'reserved' ? { ...o, status: 'uncertain', keepUntil: now + UNCERTAIN_RETENTION_MS } : undefined),
+              () => 'keep',
+              () =>
+                evidence(ring, {
+                  phase: 'uncertain', decisionId: call.decisionId, principal: call.principal, role: call.role, tool: call.tool, argHash,
+                  outcome: 'allow', rule: D9_RULES['durable_timeout']!, planId: op.planId, now, facts: factsOf(ring, call),
+                }),
+              now,
+              true,
+            );
+          }
+        : undefined;
+    // Durable before dispatch (ADR-003 §4): an approved hold's run waits for the disk here; the pipeline's
+    // call waits outside the person's turn (D-19-09).
+    const committed = commitInTwo(
+      store,
+      withRecords(batch, {
+        evidence: authorized === undefined ? [] : run === undefined ? [authorized] : [authorized, ...run.parts.evidence],
+        events: run?.parts.events ?? [],
+      }),
+      onLate,
+    );
+    const answer = await (queuedOnly ? committed.queued : committed.durable);
+    if (!answer.ok) return reserveRefusal(answer.conflict, opKey);
     return {
       kind: 'reserved',
       timeoutMs: rule?.handlerTimeoutMs,
       settle: settler(ring, call, opKey, argHash, op.planId, rule?.sideEffects ?? 'once'),
+      ...(queuedOnly ? { durable: committed.durable.then((result) => landedAs(result, opKey)) } : {}),
     };
   };
 
@@ -891,18 +1129,19 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           phase: 'authorized',
           decisionId: call.decisionId,
           principal: call.principal,
+          role: call.role,
           tool: call.tool,
           argHash,
           outcome: 'allow',
           rule: 'quota.reconcile',
           planId: op.planId,
           now: call.now,
+          facts: factsOf(ring, call),
+          ...argsOf(call),
         }),
       );
       const batch: CommitBatch = { expect, put: { [opKey]: claimed } };
-      const committed = await store
-        .commit(withRecords(op.notAfter === null ? batch : { ...batch, notAfter: op.notAfter }, { evidence: [authorized] }))
-        .catch(() => ({ ok: false as const, conflict: 'error' }));
+      const committed = await commitInTwo(store, withRecords(op.notAfter === null ? batch : { ...batch, notAfter: op.notAfter }, { evidence: [authorized] })).durable;
       if (committed.ok) {
         return {
           kind: 'reserved',
@@ -911,6 +1150,8 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         };
       }
       if (committed.conflict === 'notAfter') return refused('plan.expired_at_commit');
+      const d9 = D9_RULES[committed.conflict];
+      if (d9 !== undefined) return refused(d9);
       // The plan moved between the check and the claim: check again.
       if (charge !== null && committed.conflict === `version:${charge.key}`) continue;
       return refused('quota.operation_in_flight');
@@ -934,13 +1175,16 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           phase: 'completed',
           decisionId: `${op.decisionId}.release`,
           principal,
+          // An operator's action: no role is kept for it (the operation record keeps none, within its R1-C-10 bound).
+          role: null,
           tool: op.tool,
           argHash: op.argHash,
           outcome: 'deny',
           rule: 'quota.operator_release',
           planId: op.planId,
           now,
-          facts: { operatorKey: digest(ring, OPERATOR_LABEL, operator) },
+          // The operator's pseudonym, under the principal key like every pseudonym in evidence (19-FORMAT-DRAFT §4).
+          facts: { operatorKey: digest(principalRing(), OPERATOR_LABEL, operator) },
         }),
       now,
       true,
@@ -952,7 +1196,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
     (await update(opKey, change, change2, undefined, now, true, extra)) !== undefined;
 
   return {
-    hooks: Object.freeze({ reconcile, usage, reserve: (call: StagedCall, raw?: unknown) => reserve(call, raw) }),
+    hooks: Object.freeze({ reconcile, usage, reserve: (call: StagedCall, raw?: unknown) => reserve(call, raw, undefined, true) }),
     reserveRun: (call, snapshot, run) => reserve(call, snapshot, run),
     settleOperation,
     release,

@@ -12,7 +12,8 @@
     }
   },
   "bin": {
-    "mcpack-approve": "dist/bin/mcpack-approve.js"
+    "mcpack-approve": "dist/bin/mcpack-approve.js",
+    "mcpack": "dist/bin/mcpack.js"
   },
   "files": [
     "dist",
@@ -23,7 +24,8 @@
     "node": ">=22.13.0"
   },
   "mcpack": {
-    "enforceReady": false
+    "enforceReady": true,
+    "sameUserCheckReady": false
   },
   "scripts": {
     "build": "tsc",
@@ -33,6 +35,7 @@
     "test": "vitest run --reporter=verbose",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
+    "test:multi": "vitest run --config vitest.multi.config.ts",
     "harness": "npx tsx test/harness/stripe-harness.ts",
     "benchmark": "npx tsx test/harness/intent-benchmark.ts",
     "perf-bench": "npx tsx test/harness/perf-bench.ts",

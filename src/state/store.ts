@@ -3,8 +3,8 @@
  * (`.planning/phases/16-sdk2-identity-spike/ADR-004-interface-contracts-v0.md`, section "Contracts (v0)"):
  * `StateStore`, `CommitBatch`, `CommitResult`, `Versioned` and `RecoveryReport`, plus the `EvidenceRecord` and
  * `HoldEvent` shapes written in the same batch as the state change they describe (D-18-07, D-18-08). Every
- * declaration below is copied word for word from that block, with no shape change (D-18-14): a gap the in-memory
- * store finds is logged in the ADR-004 change log for Phase 20, never patched here.
+ * declaration below is copied word for word from that block, with no shape change (D-18-14), except the evidence
+ * record union, which follows `19-FORMAT-DRAFT.md` §3 as signed off by the board (19-05; ADR-004 change log item 21).
  * Types plus `as const` constants only; no runtime logic.
  *
  * @since v2.0 (Phase 18)
@@ -118,72 +118,136 @@ export interface HoldEvent {
   readonly at: number;
 }
 
-// ── Evidence (Phase 19) ──────────────────────────────────────────────────────
+// ── Evidence (19-FORMAT-DRAFT §3, signed off 2026-12-09) ─────────────────────
 
-/** `'clock'` is a Phase 18 addition (D-18-51; ADR-004 change log for Phase 20): the gate's clock alarm raised or cleared. */
-export type EvidencePhase = 'authorized' | 'completed' | 'denied' | 'held' | 'uncertain' | 'expired' | 'plan' | 'approval' | 'dead_letter' | 'gap' | 'alarm_gap' | 'checkpoint' | 'clock';
+/** Phases of a caller record: a decision about someone's request (19-FORMAT-DRAFT §3.2). */
+export const CALLER_PHASES = ['authorized', 'completed', 'denied', 'held', 'uncertain', 'expired', 'plan', 'approval', 'dead_letter'] as const;
+export type CallerEvidencePhase = typeof CALLER_PHASES[number];
+
+/** Phases of a gate record: about the gate, with no caller (19-FORMAT-DRAFT §3.4; D-19-41). */
+export const GATE_PHASES = ['checkpoint', 'gap', 'alarm_gap', 'clock'] as const;
+export type GateEvidencePhase = typeof GATE_PHASES[number];
+
+/** Both lists, 13 values. `'clock'` was a Phase 18 addition (D-18-51). */
+export type EvidencePhase = CallerEvidencePhase | GateEvidencePhase;
 
 /**
- * What a `'clock'` evidence record carries (D-18-51; ADR-004 change log for Phase 20): the gate's clock alarm raised
- * (the system clock more than 5 s behind the gate's high-water mark) or cleared (within 5 s again). Times are whole
- * milliseconds since the epoch.
+ * What a `'clock'` evidence record carries (D-18-51; 19-FORMAT-DRAFT §3.4): the gate's clock alarm raised (the system
+ * clock more than 5 s behind the gate's high-water mark) or cleared (within 5 s again), or an operator's reset (board
+ * Q8, 19-14). Times are whole milliseconds since the epoch.
  */
 export interface ClockEvidence {
-  readonly event: 'raised' | 'cleared';
-  /** The system clock's reading. */
+  readonly event: 'raised' | 'cleared' | 'reset';
+  /**
+   * The system clock's reading. For `'reset'` (19-14, CL-4): the time every
+   * copy's clock drops to, the system clock but never earlier than the reset
+   * request's time, so no earlier than any expiry the reset moved.
+   */
   readonly wall: number;
   /** The gate's high-water mark: the gate's time, which held there. Also the record's `ts`. */
   readonly highWater: number;
   /** `highWater - wall`: how far the system clock was behind; 0 when it had caught up. */
   readonly stepMs: number;
+  /** `'reset'` only: the plans and holds expired at the old high-water mark before the reset (19-14). */
+  readonly expiredAtReset?: number;
 }
 
-export interface EvidenceRecord {
+/** Fields every evidence record has (19-FORMAT-DRAFT §3.1). */
+export interface EvidenceBase {
   readonly v: 0;
+  /** Journal sequence number. */
   readonly seq: number;
+  /** The gate's time, whole ms since the epoch. */
   readonly ts: number;
   readonly phase: EvidencePhase;
+  /** `dec_…` for calls; a plan, hold, `clk_`, `gap_` or `cp_` ID for others. */
   readonly decisionId: string;
-  /** Pseudonymous: a keyed hash of the principal's budget key, not the raw subject (QA L-14). */
-  readonly principalKey: KeyedDigest;
-  readonly delegation?: readonly string[];
-  readonly tool: string;
-  /** Byte length of the original name. Present only when `tool` holds a keyed hash (content key) of an over-long or unknown name instead of the name (ADR-001 §4.6). A reader tells a hashed tool name from a real one only by the presence of `toolBytes`, never by the name's text, because tool names may contain colons. Phase 19 turns this into a discriminated union. */
-  readonly toolBytes?: number;
-  /** Keyed hash of the canonical arguments with the deployment key. Null when there are no arguments. */
-  readonly argHash: KeyedDigest | null;
-  /** Raw arguments, only under the 'raw' evidence profile (ADR-004 decision 7). */
-  readonly args?: unknown;
-  readonly outcome: Outcome;
-  readonly rulesFired: readonly string[];
-  readonly scores?: Readonly<Record<string, number>>;
-  readonly planId: string | null;
-  readonly holdId: string | null;
+  /** The rulebook in force. */
   readonly policyHash: Digest;
-  readonly engine?: { readonly name: string; readonly version: string };
-  /** Proxy mode only (18-18; D-18-09): the configured ID of the upstream that serves `tool`. Absent in build and wrap mode, and on records about no upstream tool (a plan's `declare_intent`). Added when the record is committed. */
-  readonly upstream?: string;
-  /** The facts the deployment's evidence profile discloses (ADR-004 decision 7): null under 'minimal'; the rulebook's declared facts under 'facts' and 'raw', for example the amount and the limit it was checked against. */
-  readonly facts: Facts | null;
-  /** For 'gap' records: a lower bound on unrecorded decisions (D9). */
-  readonly gapCount?: number;
-  /** For 'alarm_gap' records: the stretch of journal history the tamper alarm can no longer verify, because compaction's kept file was deleted on schedule while the checkpoint store was unreachable (ADR-001 §4.6, board decision 9). */
-  readonly unverifiable?: { readonly fromSeq: number; readonly throughSeq: number };
-  /** On 'approval' and 'dead_letter' records, and on the 'authorized' record of a call run on approval or re-dispatched: who decided, and the opaque attestation unchanged (ADR-004 decisions 10 and 12). */
-  readonly approval?: ApprovalEvidence;
-  /** Only on a 'clock' record (D-18-51; a Phase 18 addition, ADR-004 change log for Phase 20). Such a record is about the gate, not a caller: its `principalKey` is the all-zero keyed digest, `tool` is empty and `argHash` null. */
-  readonly clock?: ClockEvidence;
-  /** Only on a 'checkpoint' record: the deployment's first record (the starting setting), a switch announcement, or the first record of a compaction snapshot (a restatement of the active setting). Each is appended to the checkpoint store as a Checkpoint whose `setting` is this value; at startup the gate first verifies the journal against the store's latest checkpoint, then re-sends what the store hasn't acknowledged (ADR-001 §4.5; ADR-004 decision 9). Switches happen only at startup: the gate serves no call until the store acknowledges this checkpoint, or, if the sink has no `checkpoints`, logs that the switch isn't anchored outside. `alg` may only stay the same or get stronger. Phase 19 turns this into a discriminated union. */
-  readonly nextHash?: HashSetting;
   /** The previous record's `hash`, method name included; after a switch it still carries the old tag. Only the deployment's very first record has an all-zero `prev`: the method name, a colon, then zeros as long as its hex output (96 for sha384). A snapshot's first record links to the head of the journal it replaces. */
   readonly prev: Digest;
   /** Evidence-only chain (ADR-001 §4.4): this record's position among evidence records alone, contiguous and never restarted, not even by compaction. */
   readonly evidenceSeq: number;
   /** The `hash` of the previous evidence record, method name included; after a switch it still carries the old tag, as `prev` does. The sink receives only evidence records, so this is the chain it can verify by itself. All-zero only on the deployment's very first record, as for `prev`. */
   readonly evidencePrev: Digest;
-  /** Covers every field above, both links and method names included, so a method name can't be swapped without breaking either chain. */
+  /** Covers every field, both links and method names included, so a method name can't be swapped without breaking either chain (19-FORMAT-DRAFT §2.4). */
   readonly hash: Digest;
 }
+
+/**
+ * How a caller record names the tool (19-FORMAT-DRAFT §3.2). A reader tells a hashed name from a real one only by
+ * `toolBytes`, never by the name's text, because tool names may contain colons.
+ *
+ * - the name itself, at most `PERSISTED_LIMITS.toolNameBytes` (128) UTF-8 bytes;
+ * - an over-long or unknown name: its keyed hash under the content key, and its UTF-8 byte length (ADR-001 §4.6);
+ * - `null`, only on a `denied` record: a message refused before it was parsed (the raw scan; D-19-41, carry C6).
+ */
+export type ToolRef =
+  | { readonly tool: string; readonly toolBytes?: never }
+  | { readonly tool: KeyedDigest; readonly toolBytes: number }
+  | { readonly tool: null; readonly toolBytes?: never; readonly phase: 'denied' };
+
+/** A decision about someone's request (19-FORMAT-DRAFT §3.2). */
+export type CallerEvidenceRecord = EvidenceBase & {
+  readonly phase: CallerEvidencePhase;
+  /** Pseudonymous (QA L-14): HMAC of the caller's budget key under the principal key, `hmac-sha384:<principal key ID>:<hex>` (board Q6b; §4). */
+  readonly principalKey: KeyedDigest;
+  /** The caller's role when decided, at most `PERSISTED_LIMITS.roleBytes` (64) bytes; null = no role (board Q6a). On `approval` and `dead_letter` records, the role of the hold's caller as stored with the hold; the approver's is `approval.approverRole`. */
+  readonly role: string | null;
+  readonly delegation?: readonly string[];
+  /** Keyed hash of the canonical arguments under the content key. Null when there are none, or they never parsed. */
+  readonly argHash: KeyedDigest | null;
+  /** The arguments, only under the `'raw'` evidence profile (ADR-004 decision 7). */
+  readonly args?: unknown;
+  readonly outcome: Outcome;
+  /** At most 16 rule IDs of at most 64 bytes. */
+  readonly rulesFired: readonly string[];
+  readonly scores?: Readonly<Record<string, number>>;
+  readonly planId: string | null;
+  readonly holdId: string | null;
+  readonly engine?: { readonly name: string; readonly version: string };
+  /** Proxy mode: the upstream's configured ID; wrap mode: `'wrap'`; absent in build mode, and on records about no upstream tool (a plan's `declare_intent`, a hashed name). Added when the record is committed (D-19-39). */
+  readonly upstream?: string;
+  /** The facts the evidence profile discloses (ADR-004 decision 7): null under `'minimal'`; the rulebook's declared facts under `'facts'` and `'raw'`, or null on a record with none to give (a refusal before the arguments parsed, a plan). */
+  readonly facts: Facts | null;
+  /** On `approval` and `dead_letter` records, and on the `authorized` record of a call run on approval or re-dispatched: who decided, and the opaque attestation unchanged (ADR-004 decisions 10 and 12). */
+  readonly approval?: ApprovalEvidence;
+} & ToolRef;
+
+/** A gate record: about the gate, with no caller, tool, arguments, outcome or rules (19-FORMAT-DRAFT §3.4; D-19-41). */
+export type GateEvidenceRecord = EvidenceBase &
+  (
+    | {
+        /** The deployment's first record, a hash or key switch (startup only), or the first record of a compaction snapshot; also appended to the checkpoint store. */
+        readonly phase: 'checkpoint';
+        readonly reason: 'first' | 'switch' | 'restatement';
+        readonly nextHash: HashSetting;
+      }
+    | {
+        /** A torn tail repaired, an operator-accepted truncation, or decisions D9's watch branch couldn't record. */
+        readonly phase: 'gap';
+        readonly cause: 'torn_tail' | 'accepted_truncation' | 'unrecorded';
+        readonly lastGoodSeq?: number;
+        readonly discardedBytes?: number;
+        readonly discarded?: { readonly fromSeq: number; readonly throughSeq: number };
+        readonly quarantineFile?: string;
+        /** `'unrecorded'`: a lower bound on unrecorded decisions (D9). */
+        readonly gapCount?: number;
+      }
+    | {
+        /** Compaction's kept file was deleted at the raw-data deadline while the checkpoint store was unreachable (ADR-001 §4.6, board decision 9). */
+        readonly phase: 'alarm_gap';
+        readonly unverifiable: { readonly fromSeq: number; readonly throughSeq: number };
+      }
+    | {
+        /** The clock alarm changed (D-18-51), or an operator's reset (board Q8). */
+        readonly phase: 'clock';
+        readonly clock: ClockEvidence;
+      }
+  );
+
+/** ADR-004's `EvidenceRecord` as the union its Consequences section asks for (19-FORMAT-DRAFT §3). Sinks receive these objects exactly. */
+export type EvidenceRecord = CallerEvidenceRecord | GateEvidenceRecord;
 
 // ── State (D8, ADR-001) ──────────────────────────────────────────────────────
 
@@ -201,7 +265,83 @@ export interface CommitBatch {
   readonly notAfter?: number;
 }
 
-export type CommitResult = { readonly ok: true } | { readonly ok: false; readonly conflict: string };
+/**
+ * `seq` (D-19-16; 19-07): the journal store's highest sequence number in the
+ * batch, on results that report it ({@link TwoPhaseCommit.durable}); absent
+ * from the in-memory store and from `commit`, whose answer stays `{ ok: true }`.
+ */
+export type CommitResult = { readonly ok: true; readonly seq?: number } | { readonly ok: false; readonly conflict: string };
+
+/**
+ * The conflicts the journal store names (D-19-16; 19-07; logged for Phase 20,
+ * ADR-004 change-log item 20). The in-memory store names the first five.
+ *
+ * - `version:<key>`: an `expect` version doesn't match the copy's view (its
+ *   queued batches included), or a batch it depended on failed at the flush
+ *   (the cascade, D-19-09): read again and retry.
+ * - `notAfter`: the gate's time reached `notAfter`, checked when the batch is
+ *   queued and again when it is appended under the write lock.
+ * - `record_invalid`: a value with no JSON form, a lone surrogate, an
+ *   evidence record or event of the wrong shape, or tags the hash setting
+ *   doesn't allow.
+ * - `record_too_large`, `batch_too_large`: past `PERSISTED_LIMITS` or the
+ *   journal's batch limits.
+ * - `durable_timeout`: not on disk within the durable-wait timeout (D-19-11);
+ *   the batch stays queued and may still land.
+ * - `cross_copy`: reserved for 19-08 (another copy's batch at the flush).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export type ConflictCode =
+  | `version:${string}`
+  | 'notAfter'
+  | 'record_invalid'
+  | 'record_too_large'
+  | 'batch_too_large'
+  | 'durable_timeout'
+  | 'cross_copy';
+
+/**
+ * Options of {@link StateStore.commit}. **[INTERNAL]**
+ *
+ * @since v2.0 (Phase 18); `onQueued` and `onLate` since Phase 19
+ */
+export interface CommitOptions {
+  /** `false`: a post-dispatch record; resolves once queued and rides the next flush (ADR-001 §4.1). */
+  readonly durable?: boolean;
+  /**
+   * D-19-09: called once the batch is validated against the copy's view (its
+   * queued batches included) and queued, before it is on disk, with that
+   * result. A store without a queue (the in-memory store) never calls it; its
+   * commit settles at once.
+   */
+  readonly onQueued?: (result: CommitResult) => void;
+  /** D-19-11: called when a batch whose durable wait timed out (`durable_timeout`) reaches the disk after all. */
+  readonly onLate?: () => void;
+}
+
+/**
+ * Options of {@link StateStore.scan} (D-19-16): `fresh` catches up on other
+ * copies first (19-08; one copy has nothing to catch up on).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface ScanOptions {
+  readonly limit?: number;
+  readonly fresh?: boolean;
+}
+
+/**
+ * A commit in two phases (D-19-09): `queued` settles once the batch is
+ * validated and queued, `durable` once it is on disk (or its durable wait
+ * timed out). A conflict found at validation settles both with it.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface TwoPhaseCommit {
+  readonly queued: Promise<CommitResult>;
+  readonly durable: Promise<CommitResult>;
+}
 
 export interface RecoveryReport {
   readonly records: number;
@@ -238,7 +378,7 @@ export interface StateStore {
   open(): Promise<RecoveryReport>;
   /** May be one catch-up behind other copies; `fresh` catches up first. A stale read can only make a later commit conflict. */
   get<T>(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<T> | undefined>;
-  commit(batch: CommitBatch, opts?: { readonly durable?: boolean }): Promise<CommitResult>;
-  scan(prefix: string, opts?: { readonly limit?: number }): AsyncIterable<readonly [string, Versioned<unknown>]>;
+  commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
+  scan(prefix: string, opts?: ScanOptions): AsyncIterable<readonly [string, Versioned<unknown>]>;
   close(): Promise<void>;
 }

@@ -17,7 +17,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { promises as fsp } from 'node:fs';
+import { lstatSync, promises as fsp } from 'node:fs';
 import { request } from 'node:http';
 import type { IncomingHttpHeaders } from 'node:http';
 import { createConnection, createServer as createNetServer } from 'node:net';
@@ -31,18 +31,21 @@ import type { DeadLetterRefusal } from '../src/approvals/dead-letter.js';
 import type { ApprovalQueue } from '../src/approvals/queue.js';
 import { DEFAULT_APPROVER_RESOURCE } from '../src/approvals/statement.js';
 import type { HoldView } from '../src/approver/hold-view.js';
-import { POSIX_ONLY_MESSAGE, readDeveloperToken, startApproverListener } from '../src/approver/listener.js';
+import { POSIX_ONLY_MESSAGE, probeApproverSocket, readDeveloperToken, startApproverListener, startApproverListenerDuty } from '../src/approver/listener.js';
+import type { ApproverDutyHost } from '../src/approver/listener.js';
 import { ANSWERS, matchRoute, REFUSAL_STATUS, runRoute } from '../src/approver/routes.js';
 import type { ApproverRoute } from '../src/approver/routes.js';
 import { createStaticPrincipal } from '../src/identity/static.js';
+import type { DutyHandle, DutyWork } from '../src/journal/duties.js';
 import { holdKeyOf } from '../src/plans/plan-store.js';
 import type { IdentityConfig, StaticPrincipalConfig } from '../src/identity/config.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
-import type { CommitBatch, CommitResult, EvidenceRecord, StateStore } from '../src/state/store.js';
+import type { CommitBatch, CommitResult, CallerEvidenceRecord, StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { ApproverListenerOptions, MCPackApproverListener, MCPackConfig, MCPackServer } from '../src/types.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer, TestIssuer } from './support/identity-kit.js';
@@ -100,6 +103,7 @@ function configKeys(): DeploymentKeysConfig {
     requestState: { active: { id: 'rs-1', key: randomBytes(32) } },
     content: { active: { id: 'ct-1', key: randomBytes(32) } },
     webhook: { active: { id: 'wh-1', key: randomBytes(32) } },
+    principal: { active: { id: 'pr-1', key: randomBytes(32) } },
   };
 }
 
@@ -159,8 +163,25 @@ interface DeploymentInput {
   readonly extra?: Partial<MCPackConfig>;
   /** Start the approver listener with these options (default: a socket in a fresh directory); false: none. */
   readonly listener?: ApproverListenerOptions | false;
-  /** Wrap the store (a test store, so the guard takes it). */
+  /**
+   * Wrap the store in one that claims to be durable, so the guard takes it. It is then no test store, so the
+   * rulebook is sealed in a manifest (19-06, board Q3 (b)).
+   */
   readonly failing?: boolean;
+}
+
+/** The rulebook sealed in a manifest file with these tools pinned, as enforce mode needs outside the test store (19-06). */
+async function sealedManifest(tools: readonly BuildToolDefinition[]): Promise<NonNullable<MCPackConfig['manifest']>> {
+  const file = join(await tempDir(), 'manifest.json');
+  const manifest = {
+    mcpackManifest: 1,
+    deployment: { id: 'approver-api-test', generation: 1 },
+    hooks: { roleMapping: 'test' },
+    rulebook: RULEBOOK,
+    tools: tools.map((tool) => manifestToolEntry(tool, 'local')),
+  };
+  await fsp.writeFile(file, JSON.stringify(manifest));
+  return { file, hash: loadManifest(file).hash };
 }
 
 type Json = Record<string, unknown>;
@@ -188,7 +209,7 @@ async function deployment(input: DeploymentInput = {}) {
   const store = input.failing === true ? failingStore(memory) : memory;
   const config: MCPackConfig = {
     roles: ROLES,
-    rulebook: RULEBOOK,
+    ...(input.failing === true ? { manifest: await sealedManifest(tools) } : { rulebook: RULEBOOK }),
     keys: configKeys(),
     identity: input.identity ?? {
       issuers: [{ issuer: issuer.issuer, namespace: 'a', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
@@ -247,9 +268,9 @@ async function deployment(input: DeploymentInput = {}) {
       return holdId;
     },
     api: (method: string, target: string, opts: RequestOptions = {}) => api(listener!.address, method, target, opts),
-    async evidence(): Promise<EvidenceRecord[]> {
-      const out: EvidenceRecord[] = [];
-      for await (const [, entry] of memory.scan('evidence/')) out.push(entry.value as EvidenceRecord);
+    async evidence(): Promise<CallerEvidenceRecord[]> {
+      const out: CallerEvidenceRecord[] = [];
+      for await (const [, entry] of memory.scan('evidence/')) if ('principalKey' in (entry.value as object)) out.push(entry.value as CallerEvidenceRecord);
       return out;
     },
   };
@@ -784,6 +805,7 @@ describe('CN-2: HTTP statuses (ADR-004 decision 10)', () => {
       caller_check_unavailable: 503,
       clock_unavailable: 503,
       engine_unavailable: 503,
+      journal_unavailable: 503,
       attestation_invalid: 400,
     };
     expect(REFUSAL_STATUS).toEqual(expected);
@@ -818,7 +840,9 @@ describe('CN-2: HTTP statuses (ADR-004 decision 10)', () => {
       const answering = { decide: async () => ({ ok: false, reason }), act: async () => ({ ok: false, reason }) } as unknown as ApprovalQueue;
       for (const route of [routes[2]!, routes[5]!]) {
         const answer = await runRoute(answering, principal, route, {});
-        expect([reason, answer.status, JSON.parse(answer.body)]).toEqual([reason, REFUSAL_STATUS[reason], { ok: false, reason }]);
+        // D9 (19-09): 19-FORMAT-DRAFT §11.2's fixed body.
+        const body = reason === 'journal_unavailable' ? { error: 'journal_unavailable' } : { ok: false, reason };
+        expect([reason, answer.status, JSON.parse(answer.body)]).toEqual([reason, REFUSAL_STATUS[reason], body]);
       }
     }
     // A POST route without a parsed body is 400 (the listener never sends one).
@@ -1054,6 +1078,64 @@ describe('AP-12 (server side): a static approver only with the developer approve
         deployment({ identity: { static: CALLER }, extra: { developerApprover: developerApprover as never }, listener: false }),
       ).rejects.toThrow(message);
     }
+  });
+});
+
+// ─── Several copies: two listener duty holders binding at once (19-12; review I-7) ──
+
+/** A host that holds the listener duty and calls the work's hooks on demand. */
+function heldHost(): ApproverDutyHost & { work?: DutyWork; handle?: DutyHandle } {
+  const host: ApproverDutyHost & { work?: DutyWork; handle?: DutyHandle } = {
+    register(work) {
+      host.work = work;
+      host.handle = Object.freeze({ name: 'listener' as const, held: true, lockHeld: true, epoch: 1, takeovers: 0, fence: () => null });
+      return host.handle;
+    },
+    unregister: async () => undefined,
+  };
+  return host;
+}
+
+describe('I-7: two listener duty holders binding at once (several copies)', () => {
+  it("I-7: the one whose socket was replaced records its own socket's inode, so its stop leaves the other's live socket in place", async () => {
+    const root = await tempDir();
+    const path = join(root, 'approver', 'approver.sock');
+    const env = { platform: 'linux' as const, uid: process.getuid!(), tmpdir: root };
+    const input = { queue: {} as ApprovalQueue, authenticate: () => Promise.reject(new Error('no')), defaultSocketPath: path };
+    const hosts = [heldHost(), heldHost()] as const;
+    const listeners = [];
+    for (const host of hosts) listeners.push(await startApproverListenerDuty(input, host, env, { healthTimeoutMs: 200, log: () => undefined }));
+    cleanups.push(() => Promise.all(hosts.map((host) => host.work!.stop('stopped'))));
+    // In one process both listeners would pick the same temporary name: the second binds and gives the path back once.
+    await hosts[1].work!.start(hosts[1].handle!);
+    await hosts[1].work!.stop('stopped');
+    // Both find the path free and bind; the first rename waits for the second. Then the first lands, the second
+    // lands over it, and only then does the first go on (two processes racing, in that order).
+    const rename = fsp.rename.bind(fsp);
+    const renamed: { readonly from: string; readonly ino: number }[] = [];
+    let first: { readonly from: string; readonly to: string; readonly go: () => void } | undefined;
+    vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+      if (first === undefined) {
+        await new Promise<void>((go) => (first = { from: String(from), to: String(to), go }));
+        return;
+      }
+      for (const [source, target] of [[first.from, first.to], [String(from), String(to)]] as const) {
+        renamed.push({ from: source, ino: lstatSync(source).ino });
+        await rename(source, target);
+      }
+      first.go();
+    });
+    await Promise.all(hosts.map((host) => host.work!.start(host.handle!)));
+    vi.restoreAllMocks();
+    expect(renamed).toHaveLength(2);
+    const [loser, winner] = renamed.map((r) => (r.from.endsWith('1') ? 0 : 1));
+    expect(lstatSync(path).ino).toBe(renamed[1]!.ino);
+    expect(listeners[winner!]!.active).toBe(true);
+    // The copy whose socket was replaced stops (it lost the duty): the other's socket stays, and answers.
+    await hosts[loser!].work!.stop('lost');
+    expect(lstatSync(path, { throwIfNoEntry: false })?.ino).toBe(renamed[1]!.ino);
+    expect(await probeApproverSocket(path, 500)).toBe('alive');
+    expect(listeners[winner!]!.active).toBe(true);
   });
 });
 

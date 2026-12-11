@@ -122,6 +122,18 @@ describe('validateChildResult (QA W8-M1, W8-L8)', () => {
     expect(() => check(raw)).toThrow(/malformed jwksFetches/);
   });
 
+  it('passes eldMaxMs through when a child reports it (19-16 prep; reported only), and rejects a malformed one', () => {
+    expect(check({ ...good(), eldMaxMs: 11.55 })).toEqual({ ...good(), eldMaxMs: 11.55 });
+    expect(check({ ...good(), eldMaxMs: 0 })).toEqual({ ...good(), eldMaxMs: 0 });
+    // null: the monitor took no sample (the run never returned to the event loop).
+    expect(check({ ...good(), eldMaxMs: null })).toEqual({ ...good(), eldMaxMs: null });
+    // Absent (a child that does not take it): absent from the record.
+    expect(check(good())).not.toHaveProperty('eldMaxMs');
+    expect(() => check({ ...good(), eldMaxMs: -1 })).toThrow(/malformed eldMaxMs -1/);
+    expect(() => check({ ...good(), eldMaxMs: Number.NaN })).toThrow(/malformed eldMaxMs/);
+    expect(() => check({ ...good(), eldMaxMs: '12' })).toThrow(/malformed eldMaxMs/);
+  });
+
   it.each([
     ['null', null],
     ['an array', []],

@@ -40,6 +40,7 @@ function configKeys(): DeploymentKeysConfig {
     requestState: { active: { id: 'rs-1', key: randomBytes(32).toString('base64') } },
     content: { active: { id: 'ct-1', key: randomBytes(32).toString('base64url') } },
     webhook: { active: { id: 'wh-1', key: randomBytes(32) } },
+    principal: { active: { id: 'pr-1', key: randomBytes(32) } },
   };
 }
 
@@ -98,7 +99,7 @@ describe('KP-8: config.keys', () => {
     await expect(start(entry, { allowAll: true, keys: configKeys() })).resolves.toBeDefined();
     const provider = countingProvider();
     await expect(start(entry, { allowAll: true, keys: provider })).resolves.toBeDefined();
-    expect([...provider.loads].sort()).toEqual(['content', 'request', 'requestState', 'webhook']);
+    expect([...provider.loads].sort()).toEqual(['content', 'principal', 'request', 'requestState', 'webhook']);
   });
 
   it.each<Entry>(['build', 'wrap'])('KP-8 (%s): the misspelled key "key" is refused by the allow-list', async (entry) => {
@@ -240,7 +241,7 @@ describe('KP-9: keys are loaded exactly once per process', () => {
   it.each<Entry>(['build', 'wrap'])('KP-9 (%s): 100 requests after startup make no further loads', async (entry) => {
     const provider = countingProvider();
     const surface = await start(entry, { allowAll: true, keys: provider });
-    expect(provider.loads).toHaveLength(4);
+    expect(provider.loads).toHaveLength(5);
     const pair = createStdioPair();
     const served = await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
     const client = new Client({ name: 'kp9', version: '1.0.0' });
@@ -253,6 +254,6 @@ describe('KP-9: keys are loaded exactly once per process', () => {
       const result = await client.callTool({ name: 'search_tools', arguments: { query: 'echo' } });
       expect(result.isError).not.toBe(true);
     }
-    expect(provider.loads).toHaveLength(4);
+    expect(provider.loads).toHaveLength(5);
   });
 });

@@ -11,9 +11,14 @@ import { isToolAllowed, resolveRoleAccess } from './roles.js';
 /**
  * In-memory bounded store for tool-usage analytics events.
  *
- * Captures four event types — `search`, `call`, `denial`, `miss` — at decision
- * points inside MCPackEngine (wired in Plan 09-02). Resets on process restart;
- * never persisted to disk or sent over the network (REQ-v11-analytics-storage).
+ * Holds any of the four event types — `search`, `call`, `denial`, `miss` —
+ * and computes snapshots. Since 2.0 the engine records only `search` and
+ * `miss` here, at `search_tools` (they are not decisions, so no evidence
+ * record exists for them, and query text never reaches evidence). Calls and
+ * denials come from the evidence records (`src/evidence/analytics-view.ts`,
+ * D-19-33) and join a snapshot through its `usage` argument. Resets on
+ * process restart; never persisted to disk or sent over the network
+ * (REQ-v11-analytics-storage).
  *
  * Internal to the package — NOT exported from src/index.ts (Phase 02 DEC: engine
  * internals stay internal). Phase 9 surfaces snapshots via MCPackHandle.getAnalytics,
@@ -49,19 +54,15 @@ export class AnalyticsStore {
    * Pre-push check guarantees `events.length <= maxEvents` always (Pitfall 4
    * mitigation — no transient overshoot).
    *
-   * WR-06 note (v1.2 concern): `maxEvents` bounds event COUNT but not event
-   * SIZE. A noisy or malformed agent calling `tools/call` with a multi-MB
-   * `name` argument (or `search_tools` with a multi-MB `query`) creates events
-   * that retain those strings until eviction. With maxEvents=10000, a 1MB
-   * query in every event consumes ~10GB of resident memory. This interacts
-   * badly with the in-memory durability model: a single noisy day can OOM the
-   * host process even though `maxEvents` looks bounded.
-   *
-   * Phase 9 does NOT enforce per-field length caps — the typical MCP traffic
-   * envelope stays well under reasonable lengths and trusted hosts won't see
-   * this. v1.2 will add per-field truncation at emission time (e.g.,
-   * `tool: name.slice(0, 256)`, `query: query.slice(0, 1024)`) as
-   * defense-in-depth for hosts running MCPack against untrusted agent traffic.
+   * WR-06 note: `maxEvents` bounds event COUNT but not event SIZE. Since
+   * 2.0 the tool names of calls and denials are bounded: they come from
+   * evidence records, which keep a name of at most 128 bytes and hash any
+   * other (D-19-33). Query text is still unbounded: a noisy or malformed
+   * agent calling `search_tools` with a multi-MB `query` creates `search`
+   * and `miss` events that retain it until eviction (with maxEvents=10000,
+   * a 1MB query in every event consumes ~10GB of resident memory). Per-field
+   * truncation of `query` at emission time remains a defense-in-depth
+   * candidate for hosts running MCPack against untrusted agent traffic.
    *
    * @param event - One of the four AnalyticsEvent variants.
    */
@@ -80,6 +81,10 @@ export class AnalyticsStore {
    * @param index       - Engine's full tool index; consumed by resolveRoleAccess
    *                      to compute the role's visible tool surface.
    * @param options     - Optional `{ role?: string }`.
+   * @param usage       - Events kept elsewhere that join this snapshot as if
+   *                      recorded here, after the store's own: the engine
+   *                      passes the evidence view's calls and denials
+   *                      (D-19-33). Default none.
    *
    * Operator-unscoped (no `options.role`): returns ALL events; `summary.byRole`
    * is populated for every role appearing in any event PLUS every role in
@@ -101,17 +106,22 @@ export class AnalyticsStore {
     rolesConfig: RoleConfig | undefined,
     index: ToolIndexEntry[],
     options?: AnalyticsOptions,
+    usage: readonly AnalyticsEvent[] = [],
   ): AnalyticsSnapshot {
     // WR-02 carry-forward: runtime input validation. Coerce non-string options.role
     // to undefined (operator-unscoped) rather than throwing or NaN-style failure.
     const scopeRole =
       typeof options?.role === 'string' ? options.role : undefined;
 
-    // Build the visible-event set: full slice when unscoped, filtered when scoped.
+    // Every event of the snapshot: the store's own, then `usage`. concat copies,
+    // for stability against further records during the snapshot.
+    const all: readonly AnalyticsEvent[] = this.events.concat(usage);
+
+    // Build the visible-event set: every event when unscoped, filtered when scoped.
     const filtered =
       scopeRole === undefined
-        ? this.events.slice() // copy for stability against further records during snapshot
-        : this.events.filter((e) =>
+        ? all
+        : all.filter((e) =>
             this.eventVisibleTo(e, scopeRole, rolesConfig),
           );
 
@@ -140,14 +150,14 @@ export class AnalyticsStore {
     // such as "toString" that has no summary must read as undefined.
     const byRole: Record<string, AnalyticsByRoleSummary> = Object.create(null);
     const rolesToSummarize =
-      scopeRole !== undefined ? [scopeRole] : this.collectRoles(rolesConfig);
+      scopeRole !== undefined ? [scopeRole] : this.collectRoles(rolesConfig, all);
     for (const r of rolesToSummarize) {
       // Each role's summary uses the FULL event log so unscoped operators see
       // accurate per-role counts even when an event's role mismatches its tool's
       // visibility for some other role. (For role-scoped queries the filter has
       // already pruned events; summarizeForRole still re-applies role predicates
       // for safety — same predicate twice is idempotent.)
-      byRole[r] = this.summarizeForRole(r, rolesConfig, index, this.events);
+      byRole[r] = this.summarizeForRole(r, rolesConfig, index, all);
     }
 
     return { searches, calls, denials, misses, summary: { byRole } };
@@ -238,7 +248,7 @@ export class AnalyticsStore {
     role: string,
     rolesConfig: RoleConfig | undefined,
     index: ToolIndexEntry[],
-    events: AnalyticsEvent[],
+    events: readonly AnalyticsEvent[],
   ): AnalyticsByRoleSummary {
     let searchCount = 0;
     let callCount = 0;
@@ -291,8 +301,8 @@ export class AnalyticsStore {
    *
    * Union of: roles appearing in any event + roles defined in rolesConfig,
    * EXCLUDING the empty string. Empty-string role is the `role ?? ''`
-   * normalization convention used at every emission site (core.ts, wrap.ts,
-   * build.ts) when no `defaultRole` is configured. It is NOT a real role
+   * normalization convention for a caller with no role (core.ts for
+   * searches; the evidence view for a record's `role: null`). It is NOT a real role
    * name — exposing it as a `byRole[""]` key produces non-obvious JSON
    * output (`"": {...}`) and pollutes the role list when `rolesConfig` is
    * undefined (every event has `role: ''` and the empty key is the only key).
@@ -306,9 +316,9 @@ export class AnalyticsStore {
    * (`getAnalytics({ role: '' })`) are still honored verbatim — operator
    * intent is unambiguous in that case.
    */
-  private collectRoles(rolesConfig: RoleConfig | undefined): string[] {
+  private collectRoles(rolesConfig: RoleConfig | undefined, events: readonly AnalyticsEvent[]): string[] {
     const set = new Set<string>();
-    for (const e of this.events) {
+    for (const e of events) {
       if (e.role !== '') set.add(e.role);
     }
     if (rolesConfig) {

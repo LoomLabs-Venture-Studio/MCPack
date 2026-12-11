@@ -14,16 +14,18 @@ import type { RiskEngine } from './engine/risk-engine.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { createPipeline, createReservationQueue, reservedArgumentOf } from './pipeline/stages.js';
 import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
-import { newDecisionId } from './pipeline/refusals.js';
-import { randomBytes } from 'node:crypto';
-import { keyCheckValue } from './keys/provider.js';
-import type { LoadedKey, LoadedKeyRing } from './keys/provider.js';
+import { genericRefusal, newDecisionId } from './pipeline/refusals.js';
+import { ephemeralKeyRing } from './keys/provider.js';
+import type { LoadedKeyRing } from './keys/provider.js';
+import { callFacts, DEFAULT_EVIDENCE_PROFILE, rawArgs, withEvidenceProfile } from './evidence/profile.js';
+import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
-import { createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
-import { createPlanStore } from './plans/plan-store.js';
+import { D9_RULES, callArgHash, createQuotas, idempotencyKeyOf } from './pipeline/reserve.js';
+import { createPlanStore, expirePlansAtReset, principalDigest } from './plans/plan-store.js';
 import { createHoldAdmission } from './holds/admit.js';
 import { createCheckBack } from './holds/check-back.js';
 import { createHoldStore, deadLetterRetentionMs } from './holds/hold-store.js';
+import type { SweepReport } from './holds/hold-store.js';
 import { canPromptHold, heldHoldOf, holdIdOfState, holdPromptResult, mintHoldPromptState } from './holds/mrtr.js';
 import type { HoldPromptCall } from './holds/mrtr.js';
 import { createApprovalQueue } from './approvals/queue.js';
@@ -38,8 +40,8 @@ import type { PlanMetrics } from './plans/plan-store.js';
 import type { UnusedBurstSetting } from './plans/admission.js';
 import { CLOCK_TOLERANCE_MS, createGateClock, createMemoryStateStore } from './state/memory-store.js';
 import type { GateClock } from './state/memory-store.js';
-import { buildClockEvidence, withRecords } from './state/records.js';
-import type { StateStore } from './state/store.js';
+import { buildCallerEvidence, buildClockEvidence, commitDenied, mapEvidence, toolRefOf, withoutEvidence, withRecords } from './state/records.js';
+import type { CommitBatch, GateEvidenceRecord, StateStore } from './state/store.js';
 import { NO_RULEBOOK_POLICY_HASH } from './pipeline/stages.js';
 
 // The gate uses the low-level `Server`, not `McpServer`: McpServer dispatches
@@ -215,6 +217,28 @@ export interface GateOptions {
    */
   readonly contentKey?: (() => LoadedKeyRing | undefined) | undefined;
   /**
+   * The principal key ring (board Q6b; 19-FORMAT-DRAFT §4), read on every
+   * use like `contentKey`: every pseudonym in evidence (`principalKey`,
+   * `approval.approverKey`) and the caller's pseudonym on plans and holds.
+   * Undefined: a random per-process key.
+   */
+  readonly principalKey?: (() => LoadedKeyRing | undefined) | undefined;
+  /**
+   * Internal (19-05): what evidence records may disclose (ADR-004 decision
+   * 7), applied to every record the gate's store commits; default `'facts'`.
+   */
+  readonly evidenceProfile?: EvidenceProfile | undefined;
+  /**
+   * Internal (board Q1 (b), D-19-04): whether the gate keeps evidence;
+   * default true. False for a role-only deployment (`serve.ts`: no journal,
+   * no rulebook, no risk engine), which runs as v1.1 did: the gate's store
+   * takes no evidence record ({@link withoutEvidence}), no module builds one,
+   * and analytics get each call and denial at the decision that would have
+   * recorded it (`engine.analyticsView.note`). Refused with a rulebook or a
+   * risk engine.
+   */
+  readonly recordsEvidence?: boolean | undefined;
+  /**
    * The request key ring (sealing held requests and results, 18-10), read on
    * every use like `contentKey`. Undefined: a random per-process key.
    */
@@ -269,6 +293,23 @@ export interface GateOptions {
   readonly holdPrompt?: 'none' | 'mrtr' | undefined;
   /** The `requestState` key ring (18-17), read on every use like `contentKey`. Undefined: a random per-process key. */
   readonly requestStateKey?: (() => LoadedKeyRing | undefined) | undefined;
+  /**
+   * Internal (plan 19-12; ADR-001 §4.7 item 8; 19-FIX-duties I-2): the sweep
+   * duty's fence, null when this copy doesn't hold the duty. With several
+   * copies only the holder's timer sweeps (the others' ticks do nothing),
+   * and every commit of its sweep carries the fence, read before each one
+   * (`SweepOptions` in `src/holds/hold-store.ts`): a sweep stops once it
+   * reads null. Undefined: this gate sweeps, unfenced (one copy).
+   */
+  readonly sweepFence?: (() => Readonly<Record<string, number>> | null) | undefined;
+  /**
+   * Internal (plan 19-12; ADR-001 §4.7 items 2 and 10): asked before a read
+   * that carries authority, `search_tools` and the check-back. It catches up
+   * on other copies first, and answers false when this copy must not answer
+   * (a higher configuration generation started): the generic refusal then.
+   * Undefined: always answers.
+   */
+  readonly authorityRead?: (() => Promise<boolean>) | undefined;
 }
 
 /**
@@ -324,14 +365,78 @@ export interface Gate {
   /** Internal: the gate clock (ADR-001 §4.4; D-18-51), which the hold-event delivery duty reads too. */
   now(): number;
   /**
+   * Internal (19-14; CL-1): at a clean shutdown, before the journal's store
+   * closes. Every clock record the gate decided (and logged) but hasn't
+   * written is handed to the store now, in order, each its last try (a
+   * record waiting for its D-19-18 retry gets it here), so the store's close
+   * drain writes them; the write in flight is waited for. With `failed` (the
+   * store is in the failed state) nothing is tried. Resolves once each is
+   * written or refused, or `timeoutMs` (the close deadline) passed; whatever
+   * isn't confirmed written is counted in `clockMetrics().recordsLost` and
+   * named in the result. After it, a new clock record is counted as lost.
+   */
+  settleClockRecords(options: { readonly timeoutMs: number; readonly failed: boolean }): Promise<ClockSettled>;
+  /**
+   * Internal (19-14; FU-07; board Q8 (a)): a clock reset's expiry, run by the
+   * copy that processes an operator's reset request, before the reset. The
+   * hold sweep runs at `mark`, the old high-water mark, whatever the clock
+   * alarm: every hold past its expiry at `mark` expires with its normal
+   * `expired` records and events, and what the sweep deletes at `mark` is
+   * deleted. Every plan expiring in (`to`, `mark`] gets `to` (the request's
+   * time; the gate resets to no earlier), so it stays expired
+   * ({@link expirePlansAtReset}). Every batch
+   * also expects `guard`, the request's version: once another copy processed
+   * the request, nothing more is written. Resolves with the plans and holds
+   * it expired.
+   */
+  expireAtMark(input: { readonly mark: number; readonly to: number; readonly guard: { readonly key: string; readonly version: number } }): Promise<number>;
+  /**
+   * Internal (19-14; CTO decision 2): the open plans (approved or pending)
+   * and pending holds created after `at` and still unexpired then. After a
+   * clock reset to `at`, these were created during the jump: their expiry is
+   * later than `at` plus their own lifetime (`expiresAt − createdAt`), which a
+   * reset leaves as it was. Read-only; plan IDs and hold IDs only (`(unreadable)`
+   * for a hold whose sealed ID doesn't open), never their contents.
+   */
+  openCreatedAfter(at: number): Promise<{ readonly plans: readonly string[]; readonly holds: readonly string[] }>;
+  /** Internal (19-07): this gate's tool-call decisions, for `metrics().decisions` (§8). */
+  decisionMetrics(): DecisionMetrics;
+  /** Internal (19-07): what the gate counts for `metrics().records` (§8): shortened facts and `record_too_large` refusals. */
+  recordMetrics(): RecordMetrics;
+  /**
    * The in-process approval contract (ADR-004 `ApprovalQueue`; 18-11): decide
    * a hold as a verified approver. Never exposed over MCP.
    */
   readonly approvals: ApprovalQueue;
   /** Internal: resolves once every run on approval in flight has written its outcome (tests). */
   runsIdle(): Promise<void>;
+  /** Internal (19-FIX-duties N-3): resolves once no hold sweep runs; the sweep duty's stop waits for it. */
+  sweepIdle(): Promise<void>;
+  /**
+   * Internal (19-05; carry C6): record a message the ingress scan refused
+   * before it was parsed (`reason`: the raw scan's, or `'hook'` for the
+   * deployment's scan hook) as a tool-less `denied` record of `principal`,
+   * the static or verified caller. Resolves once it is committed or failed;
+   * never rejects. Nothing for a caller that is no usable principal; without
+   * evidence (D-19-04), no record, and a tool-less refusal is no analytics
+   * event.
+   */
+  scanRefused(principal: Principal | null | undefined, reason: string): Promise<void>;
   /** Stop the gate's timers (the hold sweep). Idempotent. */
   destroy(): void;
+}
+
+/**
+ * What {@link Gate.settleClockRecords} did: the clock records not confirmed
+ * written, and why (`failed`: the store had failed and they weren't tried;
+ * `timeout`: the close deadline passed; `refused`: the store refused them);
+ * `cause` is null when none was lost.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface ClockSettled {
+  readonly lost: number;
+  readonly cause: 'failed' | 'timeout' | 'refused' | null;
 }
 
 /**
@@ -351,7 +456,11 @@ export interface HoldMetrics {
   readonly deadLetters: number;
   readonly results: number;
   readonly tombstones: number;
-  /** Operation records deleted past their retention (D-18-44). */
+  /**
+   * Operation records the sweep deleted past their retention (D-18-44). Since
+   * 19-15 an operation named by its decision ID is deleted when it completes
+   * or fails, not here, so this counts MCPack-named, released and uncertain ones.
+   */
   readonly operations: number;
   /** Usage-window and rolling-cap records deleted once every bucket left the window. */
   readonly windows: number;
@@ -376,7 +485,49 @@ export interface ClockMetrics {
   readonly refusals: number;
   /** Hold-sweep ticks skipped while it was active: nothing expires or is decided then. */
   readonly sweepsPaused: number;
+  /**
+   * Internal (19-14; D-19-18), not in §8's `metrics().clock`: `raised` and
+   * `cleared` records the store refused twice, when written and once more
+   * with the next batch; and, at a clean shutdown, those not confirmed
+   * written by the close deadline or not tried because the store had failed
+   * (CL-1).
+   */
+  readonly recordsLost: number;
 }
+
+/**
+ * Tool-call decisions (19-07; 19-FORMAT-DRAFT §8 `decisions`): every call
+ * through the call path, direct or through `call_tool`, counted once by its
+ * outcome. `refusedD9` and `refusedClock` are refusals also counted in
+ * `denied`: the journal couldn't record the call in time or failed (D9), or
+ * the clock alarm refused a plan-gated call.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface DecisionMetrics {
+  readonly allowed: number;
+  readonly denied: number;
+  readonly held: number;
+  readonly refusedD9: number;
+  readonly refusedClock: number;
+}
+
+/**
+ * The gate's part of `metrics().records` (19-07; §8; ADR-001 §4.6): fact
+ * values committed as a `TruncatedFact`, calls refused because their records
+ * wouldn't fit at hold time (stage 8) and at decision time (stage 9, and an
+ * approver's decision).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface RecordMetrics {
+  readonly truncatedFacts: number;
+  readonly recordTooLargeAtHold: number;
+  readonly recordTooLargeAtDecision: number;
+}
+
+/** Rules of a D9 refusal (`src/pipeline/reserve.ts`). */
+const D9_REFUSALS: ReadonlySet<string> = new Set(Object.values(D9_RULES));
 
 /** Default interval of the hold sweep. */
 export const DEFAULT_HOLD_SWEEP_MS = 60_000;
@@ -385,25 +536,43 @@ export const DEFAULT_HOLD_SWEEP_MS = 60_000;
 export const OPERATION_META_KEY = 'mcpack/operation-id';
 
 /**
+ * `store`, with each batch passed through `change` as it is committed: the
+ * clock records' retry rides the next batch (D-19-18), and the clock reset's
+ * sweep guards every batch with the request's version (19-14). Keeps the
+ * store's gate clock, which the gate and `notAfter` read.
+ *
+ * Exported for tests only; never part of the public API.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function changingBatches(store: StateStore, change: (batch: CommitBatch) => CommitBatch): StateStore {
+  const changed: StateStore = {
+    durability: store.durability,
+    sharing: store.sharing,
+    open: () => store.open(),
+    get: (key, opts) => store.get(key, opts),
+    commit: (batch, opts) => store.commit(change(batch), opts),
+    scan: (prefix, opts) => store.scan(prefix, opts),
+    close: () => store.close(),
+  };
+  const clock: unknown = (store as { readonly clock?: unknown }).clock;
+  return clock === undefined ? changed : Object.assign(changed, { clock });
+}
+
+/**
  * The gate's time (ADR-001 §4.4; D-18-51): the store's own gate clock when it
  * has one, the clock its `notAfter` checks use, else a fresh one. Plans,
  * quotas, holds and the pipeline all read it, never `Date.now`. A store clock
  * without `alarm` (one written before D-18-51) is used as it is, with no
- * alarm: its own rule keeps its time from going backwards.
+ * alarm: its own rule keeps its time from going backwards. The gate never
+ * resets its clock: the file store does, on a clock reset record (19-14).
  */
-function gateClockOf(store: StateStore): GateClock {
+function gateClockOf(store: StateStore): Omit<GateClock, 'reset'> {
   const clock = (store as { readonly clock?: Partial<GateClock> }).clock;
   if (typeof clock?.now !== 'function' || typeof clock.observe !== 'function') return createGateClock();
   if (typeof clock.alarm === 'function') return clock as GateClock;
   const { now, observe } = clock as Pick<GateClock, 'now' | 'observe'>;
   return Object.freeze({ now: () => now.call(clock), observe: (ts: number) => observe.call(clock, ts), alarm: () => undefined });
-}
-
-/** A random per-process content key ring, for a gate without deployment keys. */
-function ephemeralRing(): LoadedKeyRing {
-  const key = new Uint8Array(randomBytes(32));
-  const active: LoadedKey = Object.freeze({ id: 'ephemeral', key, checkValue: keyCheckValue(key) });
-  return Object.freeze({ active, retired: Object.freeze([]), byId: (id: string) => (id === active.id ? active : undefined) });
 }
 
 /**
@@ -414,7 +583,8 @@ function ephemeralRing(): LoadedKeyRing {
  * Every tool call, direct or through `call_tool`, goes through one call path
  * with one refusal condition: no usable principal, a reserved name, a name
  * outside the snapshot, or a name the caller's role can't see. Each refusal
- * records one `denial` event and returns exactly `Unknown tool: <name>`.
+ * returns exactly `Unknown tool: <name>`; each with a caller writes one
+ * `denied` record, which analytics count as a denial (19-11).
  *
  * A usable principal is what the identity hook itself accepts
  * (`isUsablePrincipal`): `undefined`, `null` (the IdentityResolver's refusal
@@ -441,15 +611,113 @@ export function createGate(opts: GateOptions): Gate {
     engine.advertisePlanHandle(Object.keys(rulebook.tools).filter((tool) => rulebook.tools[tool]!.needsPlan));
   }
   let fallbackRing: LoadedKeyRing | undefined;
-  const contentKey = (): LoadedKeyRing => opts.contentKey?.() ?? (fallbackRing ??= ephemeralRing());
-  const store = opts.store ?? createMemoryStateStore();
+  const contentKey = (): LoadedKeyRing => opts.contentKey?.() ?? (fallbackRing ??= ephemeralKeyRing());
+  let fallbackPrincipalRing: LoadedKeyRing | undefined;
+  const principalKey = (): LoadedKeyRing => opts.principalKey?.() ?? (fallbackPrincipalRing ??= ephemeralKeyRing());
+  // Every evidence record any module writes passes the profile as the store commits it (19-05).
+  const profile = opts.evidenceProfile ?? DEFAULT_EVIDENCE_PROFILE;
+  // Metrics (19-07): the decisions, and what the records committed show (§8).
+  const decisionCounts = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0 };
+  const recordCounts = { truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 };
+  /** Calls in hold admission (stage 8), and the rule of the refusal admission recorded for each. */
+  const admitting = new Map<string, string | undefined>();
+  // Board Q1 (b), D-19-04: only a deployment with no rulebook and no risk engine (and no journal, which
+  // serve.ts checks) may run without evidence.
+  const records = opts.recordsEvidence !== false;
+  if (!records && (rulebook !== undefined || opts.riskEngine !== undefined)) {
+    throw new Error('MCPack: internal: a gate with a rulebook or a risk engine keeps evidence (D-19-04).');
+  }
+  const base = opts.store ?? createMemoryStateStore();
+  // Without evidence, the store leaves every evidence record out and the view hears of decisions from the
+  // gate (D-19-04). With it, analytics' calls and denials are read from the records this store commits (19-11, D-19-33).
+  const composed = records
+    ? engine.analyticsView.observe(
+        withEvidenceProfile(
+          mapEvidence(base, (record) => {
+            if (!('principalKey' in record)) return record;
+            if (record.facts !== null) {
+              for (const value of Object.values(record.facts)) if (typeof value === 'object' && value !== null) recordCounts.truncatedFacts += 1;
+            }
+            if (record.phase === 'denied' && admitting.has(record.decisionId)) admitting.set(record.decisionId, record.rulesFired[0]);
+            return record;
+          }),
+          profile,
+        ),
+      )
+    : withoutEvidence(base);
+  // D-19-18: a clock record whose write failed is retried once, with the next batch any module commits.
+  const store = records
+    ? changingBatches(composed, (batch) => {
+        retryClockRecords();
+        return batch;
+      })
+    : composed;
   const clock = gateClockOf(store);
   const policy = opts.policyHash ?? NO_RULEBOOK_POLICY_HASH;
+  const ruleOf = (tool: string) => (rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined);
 
   // The clock alarm (D-18-51), watched on every read of the gate's time: one warning and one
   // 'clock' evidence record when it raises, and again when it clears; the counters are clockMetrics().
-  const clockState = { alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0 };
-  let clockRecords: Promise<void> = Promise.resolve();
+  const clockState = { alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0, recordsLost: 0 };
+  // The records are written one at a time, in order, best effort (no notAfter: they reserve and start
+  // nothing). D-19-18: a record whose write fails waits for the next batch any module commits and is written
+  // again then, once; a second failure is counted (recordsLost). A durable-wait timeout is no failure: the
+  // batch stays queued. 19-14 (CL-1): at a clean shutdown, settleClockRecords hands every record still
+  // waiting to the store before it closes, so a record the gate logged is never left behind.
+  /** Records decided and not yet handed to the store, in order; `retry`: their write failed once already. */
+  const clockQueue: { readonly record: GateEvidenceRecord; readonly retry: boolean }[] = [];
+  /** Records whose write failed once, waiting for the next batch. */
+  let clockRetries: GateEvidenceRecord[] = [];
+  /** The write in flight: whether it was written. */
+  let clockCurrent: Promise<boolean> | null = null;
+  /** Set at shutdown: nothing more is written one at a time or retried; settleClockRecords accounts for the rest. */
+  let clockSettling = false;
+  const commitClock = async (record: GateEvidenceRecord): Promise<boolean> => {
+    try {
+      const result = await composed.commit(withRecords({ put: {} }, { evidence: [record] }));
+      return result.ok || result.conflict === 'durable_timeout';
+    } catch {
+      return false;
+    }
+  };
+  /** The next record in order, once the one before it is written or failed. */
+  const pumpClock = (): void => {
+    if (clockCurrent !== null || clockSettling) return;
+    const next = clockQueue.shift();
+    if (next === undefined) return;
+    const current = commitClock(next.record);
+    clockCurrent = current;
+    void current.then((written) => {
+      clockCurrent = null;
+      if (clockSettling) return;
+      if (!written) {
+        if (next.retry) clockState.recordsLost += 1;
+        else clockRetries.push(next.record);
+      }
+      pumpClock();
+    });
+  };
+  /** Records waiting for their retry go first, so the journal keeps the alarm's order. */
+  const queueRetries = (): void => {
+    for (const record of clockRetries) clockQueue.push({ record, retry: true });
+    clockRetries = [];
+  };
+  /** The next batch is being committed: the records waiting for their retry are written with it. */
+  const retryClockRecords = (): void => {
+    if (clockRetries.length === 0) return;
+    queueRetries();
+    pumpClock();
+  };
+  const writeClockRecord = (record: GateEvidenceRecord): void => {
+    // After shutdown began there is no store to write it to.
+    if (clockSettling) {
+      clockState.recordsLost += 1;
+      return;
+    }
+    queueRetries();
+    clockQueue.push({ record, retry: false });
+    pumpClock();
+  };
   const clockChanged = (active: boolean, highWater: number, stepMs: number): void => {
     clockState.active = active;
     if (active) {
@@ -461,14 +729,10 @@ export function createGate(opts: GateOptions): Gate {
     } else {
       console.warn(`MCPack: clock alarm cleared: the system clock is within ${CLOCK_TOLERANCE_MS} ms of the gate's time again.`);
     }
+    // Without evidence (D-19-04), the warning is all.
+    if (!records) return;
     const event = { event: active ? ('raised' as const) : ('cleared' as const), wall: highWater - stepMs, highWater, stepMs };
-    // Best effort and in order, like a refused decision's record. No notAfter: it reserves and starts nothing.
-    clockRecords = clockRecords
-      .then(async () => {
-        const record = buildClockEvidence({ clock: event, keyId: contentKey().active.id, policyHash: policy });
-        await store.commit(withRecords({ put: {} }, { evidence: [record] }));
-      })
-      .catch(() => undefined);
+    writeClockRecord(buildClockEvidence({ clock: event, policyHash: policy }));
   };
   const now = (): number => {
     const t = clock.now();
@@ -487,25 +751,24 @@ export function createGate(opts: GateOptions): Gate {
   };
   // Holds and the check-back are live by default (18-10).
   let fallbackRequestRing: LoadedKeyRing | undefined;
-  const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralRing());
+  const requestKey = (): LoadedKeyRing => opts.requestKey?.() ?? (fallbackRequestRing ??= ephemeralKeyRing());
   // The MRTR hold prompt (18-17): off unless 'mrtr'; its requestState key, like the others.
   const promptHolds = opts.holdPrompt === 'mrtr';
   let fallbackStateRing: LoadedKeyRing | undefined;
-  const requestStateKey = (): LoadedKeyRing => opts.requestStateKey?.() ?? (fallbackStateRing ??= ephemeralRing());
+  const requestStateKey = (): LoadedKeyRing => opts.requestStateKey?.() ?? (fallbackStateRing ??= ephemeralKeyRing());
   // A dead letter keeps its request for its tool's retention (ADR-003 §5.10; 18-12).
-  const holdStore = createHoldStore({
-    store,
-    contentKey,
-    requestKey,
-    now,
-    deadLetterMs: (tool) => deadLetterRetentionMs(rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined),
-  });
+  const deadLetterMs = (tool: string): number =>
+    deadLetterRetentionMs(rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined);
+  const holdStore = createHoldStore({ store, contentKey, principalKey, requestKey, now, deadLetterMs });
   // What hold statements and signed actions name (18-11).
   const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
   // Kept results are sealed under the request key, from the hold store's seal block (D-18-44).
   const quotas = createQuotas({
     store,
     contentKey,
+    principalKey,
+    // The declared facts of a call's records, bounded (`src/evidence/profile.ts`).
+    evidence: { profile, facts: (call) => callFacts(ruleOf(call.tool), call, contentKey()) },
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     now,
@@ -515,6 +778,8 @@ export function createGate(opts: GateOptions): Gate {
   const planStore = createPlanStore({
     store,
     contentKey,
+    principalKey,
+    evidenceProfile: profile,
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     riskEngine: opts.riskEngine,
@@ -525,24 +790,47 @@ export function createGate(opts: GateOptions): Gate {
     clockRefuses,
     holds: { resource, sealRequest: (holdId, contentHash, plaintext) => holdStore.sealRequest(holdId, contentHash, plaintext) },
   });
+  const admitHold = createHoldAdmission(holdStore, {
+    rulebook,
+    policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
+    approverResource: resource,
+    evidenceProfile: profile,
+  });
+  const checkBack = createCheckBack(holdStore);
+  // Plan 19-12: the check-back carries authority (a stored result), so it reads after a catch-up, and a
+  // superseded copy answers it with the generic refusal.
+  const authorityRead = opts.authorityRead;
   const holdHooks: PipelineHooks = {
-    admitHold: createHoldAdmission(holdStore, {
-      rulebook,
-      policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
-      approverResource: resource,
-    }),
-    checkBack: createCheckBack(holdStore),
+    admitHold,
+    checkBack:
+      authorityRead === undefined
+        ? checkBack
+        : async (input) => ((await authorityRead()) ? checkBack(input) : genericRefusal(input.decisionId)),
   };
 
   // The hold sweep: one unref'd timer with a rulebook or a risk engine (whose holds and MCPack-named
   // operations need it too; R1-C-6), one sweep at a time (Phase 19: the journal's compaction).
   const sweepCounts = { sweeps: 0, skipped: 0, errors: 0, expired: 0, uncertain: 0, deadLetters: 0, results: 0, tombstones: 0, operations: 0, windows: 0 };
-  let sweeping = false;
+  /** The sweep running now, settled once it has counted. */
+  let sweeping: Promise<void> | undefined;
+  const countSweep = (report: SweepReport): void => {
+    sweepCounts.expired += report.expired;
+    sweepCounts.uncertain += report.uncertain;
+    sweepCounts.deadLetters += report.deadLetters;
+    sweepCounts.results += report.results;
+    sweepCounts.tombstones += report.tombstones;
+    sweepCounts.operations += report.operations;
+    sweepCounts.windows += report.windows;
+    sweepCounts.errors += report.errors;
+  };
   const sweepMs = opts.holdSweepMs ?? DEFAULT_HOLD_SWEEP_MS;
   const sweepTimer =
     (rulebook !== undefined || opts.riskEngine !== undefined) && sweepMs > 0
       ? setInterval(() => {
-          if (sweeping) {
+          // Plan 19-12: with several copies, only the sweep duty's holder sweeps; the others' ticks do nothing.
+          const fence = opts.sweepFence;
+          if (fence !== undefined && fence() === null) return;
+          if (sweeping !== undefined) {
             sweepCounts.skipped += 1;
             return;
           }
@@ -552,27 +840,18 @@ export function createGate(opts: GateOptions): Gate {
             clockState.sweepsPaused += 1;
             return;
           }
-          sweeping = true;
-          void holdStore
-            .sweep()
+          // Its commits carry the duty's fence (19-FIX-duties I-2): a copy that lost the duty commits nothing.
+          sweeping = holdStore
+            .sweep(fence === undefined ? {} : { fence })
             .then(
-              (report) => {
-                sweepCounts.expired += report.expired;
-                sweepCounts.uncertain += report.uncertain;
-                sweepCounts.deadLetters += report.deadLetters;
-                sweepCounts.results += report.results;
-                sweepCounts.tombstones += report.tombstones;
-                sweepCounts.operations += report.operations;
-                sweepCounts.windows += report.windows;
-                sweepCounts.errors += report.errors;
-              },
+              (report) => countSweep(report),
               () => {
                 sweepCounts.errors += 1;
               },
             )
             .finally(() => {
               sweepCounts.sweeps += 1;
-              sweeping = false;
+              sweeping = undefined;
             });
         }, sweepMs)
       : undefined;
@@ -588,28 +867,99 @@ export function createGate(opts: GateOptions): Gate {
     }
   };
 
-  /** The one refusal: one `denial` event and the opaque answer. */
-  const deny = (name: string, role: string | undefined): CallToolResult => {
-    engine.analytics.record({ type: 'denial', tool: name, role: role ?? '', ts: Date.now() });
-    return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };
+  /**
+   * The opaque refusal. Analytics count a denial from its `denied` record
+   * (19-11), so a request with no usable principal, which has no caller to
+   * record, is no denial there.
+   */
+  const deny = (name: string): CallToolResult => ({ content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true });
+
+  /**
+   * The `denied` record of a refusal the gate answers (board Q2 (a); 19-05):
+   * the caller's pseudonym and role; the tool, a name outside the snapshot
+   * as its keyed hash (`known: false`), or none for a message refused before
+   * it parsed; and once the arguments parsed, their hash, the declared facts
+   * and, under `raw`, a copy. Committed, durable, before the refusal is sent;
+   * a store that refuses it changes nothing about the answer. Without
+   * evidence (D-19-04), no record: analytics get the refusal as its record
+   * would have given it (19-11).
+   */
+  const recordDenied = async (input: {
+    readonly principal: Principal;
+    readonly role: string | undefined;
+    readonly decisionId: string;
+    readonly tool: string | null;
+    readonly known: boolean;
+    readonly rulesFired: readonly string[];
+    readonly call?: StagedCall | undefined;
+  }): Promise<void> => {
+    const ring = contentKey();
+    const { call } = input;
+    if (!records) {
+      engine.analyticsView.note({
+        phase: 'denied',
+        outcome: 'deny',
+        tool: input.tool === null ? null : toolRefOf(ring, input.tool, input.known).tool,
+        role: input.role ?? null,
+        ts: call?.now ?? now(),
+        rulesFired: input.rulesFired,
+      });
+      return;
+    }
+    const record = buildCallerEvidence({
+      ts: call?.now ?? now(),
+      phase: 'denied',
+      decisionId: input.decisionId,
+      principalKey: principalDigest(principalKey(), input.principal),
+      role: input.role ?? null,
+      ...(input.tool === null ? { tool: null } : toolRefOf(ring, input.tool, input.known)),
+      argHash: call === undefined ? null : callArgHash(ring, call),
+      ...(call !== undefined && profile === 'raw' ? { args: rawArgs(call) } : {}),
+      outcome: 'deny',
+      rulesFired: input.rulesFired,
+      planId: call?.plan?.id ?? null,
+      holdId: null,
+      policyHash: policy,
+      facts: call === undefined || profile === 'minimal' ? null : callFacts(ruleOf(call.tool), call, ring),
+    });
+    await commitDenied(store, record);
   };
 
-  /** Send an allowed call to the backend with its frozen handler context; a throw becomes the tool's failure. */
+  /**
+   * Send an allowed call to the backend with its frozen handler context; a throw becomes the tool's failure.
+   * Analytics count the call from its `completed` record (19-11), whatever the tool answered (without
+   * evidence, from the pipeline's dispatch below).
+   */
   const toBackend = async (call: StagedCall, ctx: GateHandlerContext): Promise<CallToolResult> => {
-    let result: CallToolResult;
     try {
       // A fresh copy of the arguments: the backend never holds the pipeline's frozen object. A call
       // that went straight to dispatch already has its own copy, as sent (P1-5).
       const args = call.argsAsSent === true ? (call.args as Record<string, unknown>) : (JSON.parse(call.canonicalArgs) as Record<string, unknown>);
-      result = await backend.call(call.tool, args, ctx);
+      return await backend.call(call.tool, args, ctx);
     } catch (error: unknown) {
       return toolFailure(call.tool, error);
     }
-    if (result.isError !== true) {
-      engine.analytics.record({ type: 'call', tool: call.tool, role: call.role ?? '', ts: Date.now() });
-    }
-    return result;
   };
+
+  /** Stage 8 as `admit`, watched: a refusal it records is a denial, not a hold (metrics). */
+  const withAdmissionWatch = (hooks: PipelineHooks, admit: NonNullable<PipelineHooks['admitHold']>): PipelineHooks => ({
+    ...hooks,
+    admitHold: async (call, decision) => {
+      admitting.set(call.decisionId, undefined);
+      try {
+        return await admit(call, decision);
+      } finally {
+        const refused = admitting.get(call.decisionId);
+        admitting.delete(call.decisionId);
+        if (refused !== undefined) {
+          decisionCounts.denied += 1;
+          if (refused === 'record_too_large') recordCounts.recordTooLargeAtHold += 1;
+        } else {
+          decisionCounts.held += 1;
+        }
+      }
+    },
+  });
 
   // One person's turns (D-18-46), shared by the pipeline and the run on approval (18-11).
   const queue = createReservationQueue();
@@ -624,15 +974,18 @@ export function createGate(opts: GateOptions): Gate {
     riskEngine: opts.riskEngine,
     plans: opts.plans ?? planStore,
     queue,
+    // D-19-04: without evidence, a call with nothing to reserve goes straight to dispatch.
+    recordsEvidence: records,
     // Reservations (18-09), holds and the check-back (18-10) are on by default; a test may replace any hook.
-    hooks: { ...quotas.hooks, ...holdHooks, ...opts.hooks },
+    // Stage 8 always has one: an admitHold given as undefined keeps the gate's own.
+    hooks: withAdmissionWatch({ ...quotas.hooks, ...holdHooks, ...opts.hooks }, opts.hooks?.admitHold ?? admitHold),
     dispatch: (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
       // An operation MCPack named carries its idempotency key on every attempt
       // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
       // deduplicate a retried run. A call without MCPack's operation ID has
       // none, so nothing the agent sends can carry one (RA-11).
       const named = call.operationId !== call.decisionId;
-      return toBackend(
+      const answer = toBackend(
         call,
         Object.freeze({
           toolName: call.tool,
@@ -642,6 +995,16 @@ export function createGate(opts: GateOptions): Gate {
           ...(named ? { idempotencyKey: idempotencyKeyOf(contentKey(), call.principal, call.operationId) } : {}),
         }),
       );
+      if (records) return answer;
+      // Without evidence (D-19-04): the call counts once the tool has answered, as its `completed` record
+      // (outcome allow, at the gate time it settled) would have, whatever the tool answered (19-11). toBackend
+      // answers every backend failure as the tool's own, so the answer always comes.
+      return answer.then((result) => {
+        engine.analyticsView.note({
+          phase: 'completed', outcome: 'allow', tool: toolRefOf(contentKey(), call.tool).tool, role: call.role ?? null, ts: now(), rulesFired: [],
+        });
+        return result;
+      });
     },
   });
 
@@ -692,6 +1055,16 @@ export function createGate(opts: GateOptions): Gate {
     clockRefuses,
   });
 
+  // An approver's decision refused because the run's records wouldn't fit: `record_too_large` at decision time (§8).
+  const countedApprovals: ApprovalQueue = Object.freeze({
+    ...approvals,
+    decide: async (...args: Parameters<ApprovalQueue['decide']>) => {
+      const response = await approvals.decide(...args);
+      if (!response.ok && response.reason === 'record_too_large') recordCounts.recordTooLargeAtDecision += 1;
+      return response;
+    },
+  });
+
   /**
    * The single call path for a direct call and for `call_tool`'s inner call:
    * stage 1's identity check, the name snapshot, then the pipeline.
@@ -713,10 +1086,20 @@ export function createGate(opts: GateOptions): Gate {
   ): Promise<CallToolResult> => {
     const caller = isUsablePrincipal(principal) ? principal : undefined;
     const role = caller === undefined ? undefined : roleFor(caller);
-    if (caller === undefined || RESERVED.has(name) || !toolNames.has(name)) return deny(name, role);
+    // No usable principal: no caller to record (stage 1).
+    if (caller === undefined) {
+      decisionCounts.denied += 1;
+      return deny(name);
+    }
+    const decisionId = newDecisionId();
+    if (RESERVED.has(name) || !toolNames.has(name)) {
+      decisionCounts.denied += 1;
+      await recordDenied({ principal: caller, role, decisionId, tool: name, known: false, rulesFired: ['role.unknown_tool'] });
+      return deny(name);
+    }
     const retry = prompt !== undefined && prompt.requestState !== undefined;
     const outcome = await pipeline({
-      decisionId: newDecisionId(),
+      decisionId,
       principal: caller,
       role,
       tool: name,
@@ -725,7 +1108,16 @@ export function createGate(opts: GateOptions): Gate {
       // Without MCPack's key, the pipeline uses the fresh decision ID.
       ...(operationId === undefined ? {} : { operationId }),
     });
-    if (outcome.stage === 2) return deny(name, role);
+    // Every refusal's record, before it is answered (stage 8 writes its own and is counted there).
+    if (outcome.outcome === 'allow') decisionCounts.allowed += 1;
+    if (outcome.outcome === 'deny') {
+      decisionCounts.denied += 1;
+      if (outcome.rulesFired.some((rule) => D9_REFUSALS.has(rule))) decisionCounts.refusedD9 += 1;
+      if (outcome.rulesFired.includes('clock.unavailable')) decisionCounts.refusedClock += 1;
+      if (outcome.stage === 9 && outcome.rulesFired.includes('record_too_large')) recordCounts.recordTooLargeAtDecision += 1;
+      await recordDenied({ principal: caller, role, decisionId, tool: name, known: true, rulesFired: outcome.rulesFired, call: outcome.call });
+    }
+    if (outcome.stage === 2) return deny(name);
     if (prompt !== undefined && !retry && outcome.stage === 8) {
       const held = heldHoldOf(outcome.result);
       if (held !== undefined) prompt.held = { ...held, principal: caller };
@@ -735,7 +1127,7 @@ export function createGate(opts: GateOptions): Gate {
 
   /** declare_intent, direct or through call_tool: the same path and the same answer. */
   const declareIntent = (principal: Principal | null | undefined, args: unknown): Promise<CallToolResult> => {
-    if (!isUsablePrincipal(principal)) return Promise.resolve(deny('declare_intent', undefined));
+    if (!isUsablePrincipal(principal)) return Promise.resolve(deny('declare_intent'));
     return planStore.declare({ decisionId: newDecisionId(), principal, role: roleFor(principal), args });
   };
 
@@ -751,7 +1143,9 @@ export function createGate(opts: GateOptions): Gate {
       : undefined;
     const operationId = typeof metaId === 'string' && metaId.length > 0 && metaId.length <= 128 ? metaId : undefined;
     if (name === 'search_tools') {
-      if (!isUsablePrincipal(principal)) return deny(name, undefined);
+      if (!isUsablePrincipal(principal)) return deny(name);
+      // Plan 19-12: what a role may see is authority; a superseded copy (old roles) answers nothing.
+      if (authorityRead !== undefined && !(await authorityRead())) return genericRefusal(newDecisionId());
       const result = await engine.searchTools(args, {
         role: roleFor(principal),
         owner: principal.budgetKey,
@@ -762,7 +1156,15 @@ export function createGate(opts: GateOptions): Gate {
     if (name === 'declare_intent') return declareIntent(principal, args);
     if (name === 'call_tool') {
       const inner = parseCallToolArguments(args);
-      if (inner === undefined) return { content: [{ type: 'text', text: CALL_TOOL_SHAPE_ERROR }], isError: true };
+      if (inner === undefined) {
+        decisionCounts.denied += 1;
+        if (isUsablePrincipal(principal)) {
+          await recordDenied({
+            principal, role: roleFor(principal), decisionId: newDecisionId(), tool: 'call_tool', known: true, rulesFired: ['call_tool.shape'],
+          });
+        }
+        return { content: [{ type: 'text', text: CALL_TOOL_SHAPE_ERROR }], isError: true };
+      }
       // declare_intent is the one standard tool reachable as an inner name, with
       // the same validation and result as a direct call (D-18-01).
       if (inner.name === 'declare_intent') return declareIntent(principal, inner.arguments);
@@ -833,8 +1235,82 @@ export function createGate(opts: GateOptions): Gate {
       return Object.freeze({ ...clockState });
     },
     now,
-    approvals,
+    settleClockRecords({ timeoutMs, failed }) {
+      clockSettling = true;
+      const waiting = [...clockQueue.map((item) => item.record), ...clockRetries];
+      clockQueue.length = 0;
+      clockRetries = [];
+      // The write in flight is waited for; the rest are handed to the store now, in order, each its last try,
+      // unless the store has failed: then they can't be written and aren't tried.
+      const handed: Promise<boolean>[] = clockCurrent === null ? [] : [clockCurrent];
+      if (!failed) for (const record of waiting) handed.push(commitClock(record));
+      const unhanded = failed ? waiting.length : 0;
+      return new Promise<ClockSettled>((resolve) => {
+        const written = handed.map(() => false);
+        let left = handed.length;
+        let done = false;
+        const finish = (timedOut: boolean): void => {
+          if (done) return;
+          done = true;
+          clearTimeout(deadline);
+          const lost = unhanded + written.filter((ok) => !ok).length;
+          clockState.recordsLost += lost;
+          resolve(Object.freeze({ lost, cause: lost === 0 ? null : failed ? 'failed' : timedOut ? 'timeout' : 'refused' }));
+        };
+        // Bounded: a stalled fsync or a store that never answers doesn't hold shutdown past its close deadline.
+        const deadline = setTimeout(() => finish(true), timeoutMs);
+        deadline.unref();
+        if (left === 0) finish(false);
+        handed.forEach((write, i) => {
+          void write.then((ok) => {
+            written[i] = ok;
+            left -= 1;
+            if (left === 0) finish(false);
+          });
+        });
+      });
+    },
+    async expireAtMark({ mark, to, guard }) {
+      // Every batch also expects the request's version, so a copy that lost the race writes nothing more (CL-4).
+      const guarded = changingBatches(store, (batch) => ({ ...batch, expect: { ...batch.expect, [guard.key]: guard.version } }));
+      // The hold sweep at the old mark, whatever the alarm: its normal expired records and events (FU-07). Without
+      // the sweep duty's fence (19-FIX-duties I-2): it runs before the duties start, and the request's version guards it.
+      const report = await createHoldStore({ store: guarded, contentKey, principalKey, requestKey, now: () => mark, deadLetterMs }).sweep();
+      sweepCounts.sweeps += 1;
+      countSweep(report);
+      return report.expired + (await expirePlansAtReset(guarded, { mark, to }));
+    },
+    async openCreatedAfter(at) {
+      const after = (record: { readonly createdAt?: unknown; readonly expiresAt?: unknown }): boolean =>
+        typeof record.createdAt === 'number' && record.createdAt > at && typeof record.expiresAt === 'number' && record.expiresAt > at;
+      const plans: string[] = [];
+      for await (const [, entry] of store.scan('plan/')) {
+        const plan = entry.value as { readonly id?: unknown; readonly status?: unknown; readonly createdAt?: unknown; readonly expiresAt?: unknown };
+        if (plan.status !== 'closed' && after(plan) && typeof plan.id === 'string') plans.push(plan.id);
+      }
+      const holds: string[] = [];
+      for await (const [key, entry] of store.scan('hold/')) {
+        const hold = entry.value as Parameters<typeof holdStore.holdIdOf>[1] & { readonly status?: unknown; readonly createdAt?: unknown; readonly expiresAt?: unknown };
+        if (hold.status !== 'pending' || !after(hold)) continue;
+        try {
+          holds.push(holdStore.holdIdOf(key, hold));
+        } catch {
+          holds.push('(unreadable)');
+        }
+      }
+      return { plans, holds };
+    },
+    decisionMetrics: () => Object.freeze({ ...decisionCounts }),
+    recordMetrics: () => Object.freeze({ ...recordCounts }),
+    approvals: countedApprovals,
     runsIdle: () => runner.idle(),
+    sweepIdle: () => sweeping ?? Promise.resolve(),
+    scanRefused: async (principal, reason) => {
+      if (!isUsablePrincipal(principal)) return;
+      await recordDenied({
+        principal, role: roleFor(principal), decisionId: newDecisionId(), tool: null, known: false, rulesFired: [`raw_scan.${reason}`],
+      });
+    },
     destroy: () => clearInterval(sweepTimer),
   };
 }

@@ -33,12 +33,23 @@
  * code. `stubDelayMs` (`--stub-delay-ms`) makes Gp′'s handler block the
  * event loop that long per call: the self-test (LC-3).
  *
+ * 19-16 (durable mode, `latency-v2.ts --durable`): Gp′d is Gp′ with a journal
+ * instead of the test store (its rulebook sealed in the deployment's
+ * manifest, as enforce mode requires outside tests), so every reservation is
+ * a durable commit through the file store. Its limits follow board Q4 (a)
+ * (D-19-08): each Phase 18 limit of this file's profiles plus 2 × the
+ * session's fsync_p99 ({@link durableLimit}); the profiles themselves are
+ * unchanged. A durable verdict counts only from a full run with at least
+ * 1,000 fsync samples per reference ({@link durableJudgeability}, LD-2).
+ *
  * @since v2.0 (Phase 18, plan 18-19)
  */
 
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import type { Client } from '@modelcontextprotocol/client';
+import { connectBenchClient, selectClientTransport } from './client-transport.js';
+import type { ClientTransportKind } from './client-transport.js';
 import { assemble, servingSurface, startAssembled } from '../../src/serve.js';
 import { createBuildBackend } from '../../src/backend.js';
 import type { BuildToolDefinition } from '../../src/backend.js';
@@ -52,13 +63,17 @@ import { randomBytes } from 'node:crypto';
 import { BENCH_TOOL, NOOP_TEXT, buildSyntheticTools, w1Args } from './corpus.js';
 import {
   ENDPOINT,
+  ENVIRONMENT_EXIT_CODE,
   ERA_EXIT_CODE,
   EraError,
   PROTOCOL,
   closedLoop,
+  durableDeployment,
   runConditions,
+  startLoopDelay,
 } from './latency-variants.js';
-import type { ChildResult, Harness, IdentitySetup, RunConditions } from './latency-variants.js';
+import type { ChildResult, DurableHarness, DurableSetup, DurableVariant, Harness, IdentitySetup, RunConditions } from './latency-variants.js';
+import { REFERENCE_SAMPLES } from './fsync-reference.js';
 import { pairedSummary } from './stats.js';
 import type { PairedSummary } from './stats.js';
 
@@ -167,17 +182,13 @@ export function gatedArgs(i: number, planHandle: string): Record<string, unknown
 /** Fresh random deployment keys for one run (never written anywhere). */
 function runKeys(): DeploymentKeysConfig {
   const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
-  return { request: k('req-1'), requestState: k('rs-1'), content: k('ct-1'), webhook: k('wh-1') };
+  return { request: k('req-1'), requestState: k('rs-1'), content: k('ct-1'), webhook: k('wh-1'), principal: k('pr-1') };
 }
 
 /** An SDK 2.x client pinned to 2026-07-28, in process into `face` (L1), with the bearer token. */
 async function connectPinned(face: (request: Request) => Promise<Response>, token: string): Promise<{ client: Client; protocol: string }> {
-  const client = new Client({ name: 'latency-gated', version: '0' }, { versionNegotiation: { mode: { pin: PROTOCOL } } });
-  const transport = new StreamableHTTPClientTransport(new URL(ENDPOINT), {
-    fetch: (u: string | URL, init?: RequestInit) => face(new Request(u, init)),
-    requestInit: { headers: { authorization: `Bearer ${token}` } },
-  });
-  await client.connect(transport);
+  // 19-16 prep: the selected benchmark client transport (client-transport.ts); the SDK's requests either way.
+  const client = await connectBenchClient(new URL(ENDPOINT), { name: 'latency-gated', protocol: PROTOCOL, face, token });
   const protocol = client.getNegotiatedProtocolVersion() ?? '(none)';
   if (protocol !== PROTOCOL) {
     await client.close().catch(() => undefined);
@@ -195,6 +206,22 @@ export interface GatedHarness extends Harness {
   /** The run's store, for tests: holds the plan and every reservation. */
   readonly store: MemoryStateStore;
   readonly planHandle: string;
+}
+
+/** Declares the run's plan through `declare_intent` (once, before the warm-up) and returns its handle; throws unless approved. */
+async function declarePlan(client: Client, totalCalls: number): Promise<string> {
+  const declared = await client.callTool({ name: 'declare_intent', arguments: gatedPlanRequest(totalCalls) });
+  let plan: { status?: unknown; plan_handle?: unknown } = {};
+  try {
+    plan = JSON.parse(textOf(declared)) as typeof plan;
+  } catch {
+    // refused below
+  }
+  const planHandle = plan.plan_handle;
+  if (declared.isError || plan.status !== 'approved' || typeof planHandle !== 'string') {
+    throw new Error(`latency-gated: the plan was not approved: ${textOf(declared).slice(0, 200)}`);
+  }
+  return planHandle;
 }
 
 /**
@@ -247,18 +274,7 @@ export async function makeGated(
   try {
     listener = await mcpack.createHttpListener({ allowedHosts: ['127.0.0.1'] });
     const { client, protocol } = await connectPinned(listener.fetch, identity.token);
-    const declared = await client.callTool({ name: 'declare_intent', arguments: gatedPlanRequest(opts.totalCalls) });
-    let plan: { status?: unknown; plan_handle?: unknown } = {};
-    try {
-      plan = JSON.parse(textOf(declared)) as typeof plan;
-    } catch {
-      // refused below
-    }
-    const planHandle = plan.plan_handle;
-    if (declared.isError || plan.status !== 'approved' || typeof planHandle !== 'string') {
-      throw new Error(`latency-gated: the plan was not approved: ${textOf(declared).slice(0, 200)}`);
-    }
-    const handle = planHandle;
+    const handle = await declarePlan(client, opts.totalCalls);
     const opened = listener;
     return {
       protocol,
@@ -274,6 +290,67 @@ export async function makeGated(
   } catch (error: unknown) {
     await listener?.close().catch(() => undefined);
     mcpack.handle.destroy();
+    throw error;
+  }
+}
+
+/**
+ * Gp′d (19-16): Gp′ through the file store. The same tools, roles, edge,
+ * token, OIDC verifier, role mapping and plan, with `config.journal`, a
+ * manifest holding {@link gatedRulebook} (enforce mode seals the rulebook
+ * outside tests) and fresh deployment keys, instead of the test store. Each
+ * call's reservation (plan usage, cumulative window, rolling cap, operation
+ * record, `authorized` evidence) is one durable commit before dispatch.
+ */
+export async function makeGatedDurable(
+  identity: IdentitySetup,
+  opts: { readonly totalCalls: number; readonly durable: DurableSetup },
+): Promise<DurableHarness & { readonly planHandle: string }> {
+  const handler = async () => NOOP_TEXT;
+  const tools = [...CORPUS, BENCH_TOOL].map((tool) => ({ ...tool, handler })) as unknown as BuildToolDefinition[];
+  const durable = durableDeployment(opts.durable, 'latency-gpd', tools, gatedRulebook() as unknown as Readonly<Record<string, unknown>>);
+  const assembled = assemble(
+    {
+      roles: { bench: '*', approver: '*' },
+      identity: {
+        issuers: [{ issuer: identity.issuerUrl, namespace: 'bench', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
+        resources: { mcp: ENDPOINT },
+        verifier: identity.verifier,
+      },
+      roleMapping: [{ when: { subject: 'user-1' }, role: 'bench' }],
+      ...durable.config,
+    },
+    {
+      ...createBuildBackend(tools),
+      serverInfo: { name: 'gpd-mcpack', version: '2.0.0' },
+      ...(durable.journalIo === undefined ? {} : { journalIo: durable.journalIo }),
+    },
+  );
+  const started = await startAssembled(assembled);
+  const mcpack = servingSurface(started);
+  let listener: MCPackHttpListener | undefined;
+  try {
+    listener = await mcpack.createHttpListener({ allowedHosts: ['127.0.0.1'] });
+    const { client, protocol } = await connectPinned(listener.fetch, identity.token);
+    const handle = await declarePlan(client, opts.totalCalls);
+    const opened = listener;
+    return {
+      protocol,
+      planHandle: handle,
+      call: (i) => client.callTool({ name: BENCH_TOOL.name, arguments: gatedArgs(i, handle) }) as Promise<{ isError?: unknown }>,
+      journalMetrics: () => mcpack.handle.metrics().journal,
+      writer: () => mcpack.handle.metrics().copy.writer,
+      close: async () => {
+        await client.close();
+        await opened.close();
+        mcpack.handle.destroy();
+        await started.journal?.close();
+      },
+    };
+  } catch (error: unknown) {
+    await listener?.close().catch(() => undefined);
+    mcpack.handle.destroy();
+    await started.journal?.close().catch(() => undefined);
     throw error;
   }
 }
@@ -362,6 +439,255 @@ export function judgeGated(
   return { profile, verdicts: { [GATED_VARIANT]: gated, G0: ungated }, exitCode: gatedExitCode([...gated, ...ungated], quick) };
 }
 
+// ─── Durable limits and verdicts (19-16; board Q4 (a), D-19-08) ─────────────
+
+export const DURABLE_VARIANTS: readonly DurableVariant[] = Object.freeze(['G0d', 'Gpd']);
+/** The durable concurrencies: the Phase 18 ones. */
+export const DURABLE_CONC: readonly number[] = GATED_CONC;
+/** The Phase 18 variant whose limit each durable variant carries: G0′d no plan (G0′), Gp′d a plan (Gp′). */
+export const DURABLE_BASE: Readonly<Record<DurableVariant, JudgedVariant>> = Object.freeze({ G0d: 'G0', Gpd: GATED_VARIANT });
+export const DURABLE_LIMITS_DECISION =
+  'board Q4 (a), D-19-08 (2026-12-09): each Phase 18 limit plus 2 × fsync_p99; ADR-002 §3 steps 1–3, decisions 4 and 6; D-18-47, D-18-48';
+/** What each profile is in durable mode, for the report. */
+export const DURABLE_PROFILE_ABOUT: Readonly<Record<LimitsProfile, string>> = Object.freeze({
+  board: "the judged limits on the board's machine (D-18-47) plus 2 × that session's fsync_p99 (Q4 (a))",
+  ci: "the ceilings on GitHub's runners (D-18-48) plus 2 × the runner's fsync_p99 (Q4 (a))",
+});
+/** ADR-002 §3 step 3: a session's fsync reference needs at least this many samples for a judged verdict (LD-2). */
+export const JUDGED_FSYNC_SAMPLES = REFERENCE_SAMPLES;
+
+/**
+ * The durable limit (LD-1): the profile's Phase 18 limit for the variant's
+ * base at that N, plus 2 × the session's fsync_p99. Throws for an N the
+ * profile has no limit for, or an fsync_p99 that is not a finite number
+ * above 0.
+ */
+export function durableLimit(profile: LimitsProfile, variant: DurableVariant, conc: number, fsyncP99Ms: number): number {
+  if (typeof fsyncP99Ms !== 'number' || !Number.isFinite(fsyncP99Ms) || fsyncP99Ms <= 0) {
+    throw new Error(`latency-gated: a durable limit needs the session's fsync_p99 as a finite number above 0, got ${String(fsyncP99Ms)}`);
+  }
+  return gatedLimit(profile, DURABLE_BASE[variant], conc) + 2 * fsyncP99Ms;
+}
+
+/** Whether a durable session can give a judged verdict, and if not, why (LD-2). */
+export interface Judgeability {
+  readonly judged: boolean;
+  readonly reasons: readonly string[];
+}
+
+/**
+ * LD-2: a durable session is judged only when it is a full run (not
+ * `--quick`, F-15) whose fsync references (before and after the session)
+ * each have at least {@link JUDGED_FSYNC_SAMPLES} samples. A directory on
+ * tmpfs, 9p, overlayfs or a network filesystem never gets this far: the
+ * harness refuses it before any run (`checkDurableDirectory`).
+ */
+export function durableJudgeability(opts: { readonly quick: boolean; readonly references: readonly { readonly n: number }[] }): Judgeability {
+  const reasons: string[] = [];
+  if (opts.quick) reasons.push('a quick run (smoke only, F-15)');
+  if (opts.references.length < 2) reasons.push(`${opts.references.length} fsync reference(s), not one before and one after the session`);
+  const short = opts.references.filter((r) => !(Number.isInteger(r.n) && r.n >= JUDGED_FSYNC_SAMPLES)).map((r) => String(r.n));
+  if (short.length > 0) {
+    reasons.push(`fsync reference samples ${short.join(', ')} (at least ${JUDGED_FSYNC_SAMPLES} each needed, ADR-002 §3)`);
+  }
+  return { judged: reasons.length === 0, reasons };
+}
+
+export type DurableStatus = 'PASS' | 'FAIL' | 'not judged';
+
+export interface DurableVerdict extends GatedVerdict {
+  readonly variant: DurableVariant;
+  /** The Phase 18 part of the limit (the profile's), before 2 × fsync_p99. */
+  readonly baseLimitMs: number;
+  readonly fsyncP99Ms: number;
+  readonly status: DurableStatus;
+  readonly note: string | null;
+}
+
+/**
+ * One durable verdict (LD-1): `gatedVerdict` (the board method: PASS only if
+ * the exact 95% CI is bounded and its upper bound is within the limit)
+ * against {@link durableLimit}. Without judgeability the status is
+ * "not judged", except that a bounded CI past the limit is still a FAIL: a
+ * slow durable path fails even a smoke run (LD-4).
+ */
+export function durableVerdict(
+  profile: LimitsProfile,
+  variant: DurableVariant,
+  conc: number,
+  fsyncP99Ms: number,
+  baselineP99: readonly number[],
+  treatmentP99: readonly number[],
+  judgeability: Judgeability,
+): DurableVerdict {
+  const base = gatedVerdict(conc, baselineP99, treatmentP99, durableLimit(profile, variant, conc, fsyncP99Ms));
+  const bounded = base.summary.ci.bounded;
+  let status: DurableStatus;
+  let note: string | null = null;
+  if (bounded && !base.pass) {
+    status = 'FAIL';
+    if (!judgeability.judged) note = `not judged (${judgeability.reasons.join('; ')}), but the CI's upper bound is past the limit`;
+  } else if (!judgeability.judged) {
+    status = 'not judged';
+    note = judgeability.reasons.join('; ');
+  } else if (!bounded) {
+    status = 'FAIL';
+    note = `the CI is unbounded at n=${base.summary.n} in a full run`;
+  } else {
+    status = 'PASS';
+  }
+  return { ...base, variant, baseLimitMs: gatedLimit(profile, DURABLE_BASE[variant], conc), fsyncP99Ms, status, note };
+}
+
+/**
+ * The durable exit code: 1 when any verdict is a FAIL (a bounded CI past its
+ * limit, in any run; an unbounded CI in a judged run), or when a full run
+ * can't be judged. A quick run whose CIs are unbounded or within their
+ * limits exits 0 without a judged verdict.
+ */
+export function durableExitCode(verdicts: readonly DurableVerdict[], judgeability: Judgeability, quick: boolean): 0 | 1 {
+  if (verdicts.some((v) => v.status === 'FAIL')) return 1;
+  if (!quick && !judgeability.judged) return 1;
+  return 0;
+}
+
+/**
+ * A durable cell with a run the gate refused for a durable wait past the
+ * timeout (D9 `slow`), confirmed by the journal's own counter (19-16, CTO
+ * decision: Option B). Never PASS, never a latency FAIL: an infrastructure
+ * refusal is not a latency sample. The session finishes the other cells.
+ */
+export interface InvalidCell {
+  readonly variant: DurableVariant;
+  readonly conc: number;
+  readonly limitMs: number;
+  readonly baseLimitMs: number;
+  readonly fsyncP99Ms: number;
+  readonly status: 'invalid: environment';
+  readonly note: string;
+}
+
+export type DurableCell = DurableVerdict | InvalidCell;
+
+export const isInvalidCell = (cell: DurableCell): cell is InvalidCell => cell.status === 'invalid: environment';
+
+/** The key of a durable cell (variant and N), as {@link judgeDurable}'s `invalid` map uses it. */
+export const durableCellKey = (variant: DurableVariant, conc: number): string => `${variant}@${conc}`;
+
+export interface DurableJudgement {
+  readonly profile: LimitsProfile;
+  readonly fsyncP99Ms: number;
+  readonly judgeability: Judgeability;
+  /** Per durable variant, one cell per N of {@link DURABLE_CONC}, against B1′: a verdict, or invalid. Both variants block. */
+  readonly verdicts: Readonly<Record<DurableVariant, readonly DurableCell[]>>;
+  /** 1: a FAIL, or a full run that can't be judged; ENVIRONMENT_EXIT_CODE: invalid cells only; 0: neither. */
+  readonly exitCode: 0 | 1 | typeof ENVIRONMENT_EXIT_CODE;
+}
+
+/**
+ * Durable mode's verdicts and exit code: G0′d − B1′ (W1) and Gp′d − B1′ (Wg)
+ * at every N, each against its durable limit. A cell in `invalid` (keyed by
+ * {@link durableCellKey}, valued by its reason) is "invalid: environment" and
+ * is not judged; `p99s` is not asked for it.
+ */
+export function judgeDurable(
+  profile: LimitsProfile,
+  fsyncP99Ms: number,
+  p99s: (variant: 'B1' | DurableVariant, conc: number) => readonly number[],
+  judgeability: Judgeability,
+  quick: boolean,
+  invalid: ReadonlyMap<string, string> = new Map(),
+): DurableJudgement {
+  const judge = (variant: DurableVariant): DurableCell[] =>
+    DURABLE_CONC.map((c): DurableCell => {
+      const note = invalid.get(durableCellKey(variant, c));
+      if (note === undefined) return durableVerdict(profile, variant, c, fsyncP99Ms, p99s('B1', c), p99s(variant, c), judgeability);
+      return {
+        variant,
+        conc: c,
+        limitMs: durableLimit(profile, variant, c, fsyncP99Ms),
+        baseLimitMs: gatedLimit(profile, DURABLE_BASE[variant], c),
+        fsyncP99Ms,
+        status: 'invalid: environment',
+        note,
+      };
+    });
+  const verdicts = { G0d: judge('G0d'), Gpd: judge('Gpd') };
+  const all = [...verdicts.G0d, ...verdicts.Gpd];
+  const judged = all.filter((cell): cell is DurableVerdict => !isInvalidCell(cell));
+  const base = durableExitCode(judged, judgeability, quick);
+  const exitCode = base !== 0 ? base : judged.length < all.length ? ENVIRONMENT_EXIT_CODE : 0;
+  return { profile, fsyncP99Ms, judgeability, verdicts, exitCode };
+}
+
+/** A failed durable run's journal, as its child reports it (19-16, CTO decision 3). */
+export interface FailedRunJournal {
+  readonly flushes: number;
+  readonly flushP99Ms: number;
+  /** The longest flush (lock taken to released) and lock wait the run saw, from the flush stamps. */
+  readonly flushMaxMs: number;
+  readonly lockWaitMaxMs: number;
+  readonly durableWaitP99Ms: number;
+  readonly durableTimeouts: number;
+}
+
+/** A durable child's report of a refusal its journal confirms (D9 `slow`): the refused call, its time, the journal. */
+export interface EnvironmentRefusal {
+  /** The refused call's number in the run (warm-up included), and how long it took. */
+  readonly refusedCall: number;
+  readonly refusedAfterMs: number;
+  readonly journal: FailedRunJournal;
+}
+
+const finiteField = (record: Record<string, unknown>, field: string, where: string): number => {
+  const value = record[field];
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new Error(`latency-gated: ${where}.${field} is ${JSON.stringify(value) ?? String(value)}, not a finite number of at least 0`);
+  }
+  return value;
+};
+
+/**
+ * Checks and rebuilds a child's environment refusal (its `environment`
+ * member). Throws unless every field is a finite number of at least 0 and the
+ * journal counted at least one durable-wait timeout: a refusal the journal
+ * doesn't confirm is an error, never "environment".
+ */
+export function readEnvironmentRefusal(raw: unknown): EnvironmentRefusal {
+  const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
+  if (!isRecord(raw) || !isRecord(raw.journal)) throw new Error('latency-gated: an environment refusal needs refusedCall, refusedAfterMs and journal');
+  const j = raw.journal;
+  const journal: FailedRunJournal = {
+    flushes: finiteField(j, 'flushes', 'journal'),
+    flushP99Ms: finiteField(j, 'flushP99Ms', 'journal'),
+    flushMaxMs: finiteField(j, 'flushMaxMs', 'journal'),
+    lockWaitMaxMs: finiteField(j, 'lockWaitMaxMs', 'journal'),
+    durableWaitP99Ms: finiteField(j, 'durableWaitP99Ms', 'journal'),
+    durableTimeouts: finiteField(j, 'durableTimeouts', 'journal'),
+  };
+  if (journal.durableTimeouts < 1) throw new Error('latency-gated: a refusal the journal does not count as a durable-wait timeout is not an environment refusal');
+  return { refusedCall: finiteField(raw, 'refusedCall', 'refusal'), refusedAfterMs: finiteField(raw, 'refusedAfterMs', 'refusal'), journal };
+}
+
+/** The one line an environment refusal is reported with. */
+export function environmentLine(cell: string, rep: number, r: EnvironmentRefusal): string {
+  return (
+    `invalid: environment: ${cell} rep ${rep}: call ${r.refusedCall} refused after ${r.refusedAfterMs} ms ` +
+    `(durable-wait timeout; the journal counted ${r.journal.durableTimeouts}); flushes ${r.journal.flushes}, ` +
+    `flush p99 ${r.journal.flushP99Ms} ms, max ${r.journal.flushMaxMs} ms, lock wait max ${r.journal.lockWaitMaxMs} ms`
+  );
+}
+
+/**
+ * LD-4's stub delay for one durable run: its limit (from the session's first
+ * fsync reference) plus `beyondMs`. Every call waits for at least one journal
+ * `fsync`, so every call takes longer than the limit plus `beyondMs`.
+ */
+export function stubDelayBeyondLimit(profile: LimitsProfile, variant: DurableVariant, conc: number, fsyncP99Ms: number, beyondMs: number): number {
+  if (!(Number.isFinite(beyondMs) && beyondMs > 0)) throw new Error(`latency-gated: the stub needs a positive number of ms beyond the limit, got ${beyondMs}`);
+  return durableLimit(profile, variant, conc, fsyncP99Ms) + beyondMs;
+}
+
 // ─── The child: one Gp′ run per process ─────────────────────────────────────
 
 /** What the orchestrator sends a Gp′ child on stdin. */
@@ -370,6 +696,8 @@ export interface GatedRunSpec extends GatedRunKey {
   readonly measured: number;
   readonly stubDelayMs: number;
   readonly identity: { readonly issuerUrl: string; readonly token: string };
+  /** 19-16 prep: the benchmark's client transport (client-transport.ts); absent: `harness`. */
+  readonly clientTransport?: ClientTransportKind;
 }
 
 async function readStdin(): Promise<string> {
@@ -381,6 +709,7 @@ async function readStdin(): Promise<string> {
 async function runGatedChild(): Promise<ChildResult> {
   const spec = JSON.parse(await readStdin()) as GatedRunSpec;
   if (spec.variant !== GATED_VARIANT) throw new Error(`latency-gated: this child runs ${GATED_VARIANT} only, not ${spec.variant}`);
+  selectClientTransport(spec.clientTransport);
   const verifier = await createOidcVerifier({
     issuers: [{ issuer: spec.identity.issuerUrl, audiences: [ENDPOINT] }],
     allowInsecureLocalhost: true,
@@ -390,8 +719,10 @@ async function runGatedChild(): Promise<ChildResult> {
   const identity: IdentitySetup = { issuerUrl: spec.identity.issuerUrl, verifier, token: spec.identity.token };
   const harness = await makeGated(identity, { totalCalls: spec.warm + spec.measured, stubDelayMs: spec.stubDelayMs });
   try {
+    const loopDelay = startLoopDelay();
     const conditions: RunConditions = runConditions();
     const result = await closedLoop((i) => harness.call(i), spec.conc, spec.warm, spec.measured);
+    const eldMaxMs = loopDelay();
     return {
       // ChildResult's key types name the ungated variants; the orchestrator validates against the gated key.
       workload: spec.workload as ChildResult['workload'],
@@ -403,6 +734,7 @@ async function runGatedChild(): Promise<ChildResult> {
       ...result,
       conditions,
       jwksFetches: verifier.fetchCounts().jwks,
+      eldMaxMs,
     };
   } finally {
     await harness.close();

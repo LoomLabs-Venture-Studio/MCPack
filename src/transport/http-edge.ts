@@ -29,6 +29,7 @@ import {
 } from './ingress.js';
 import type { IngressScan, ReadBodyResult } from './ingress.js';
 import { scanRawJson } from './raw-scan.js';
+import type { RawScanReason } from './raw-scan.js';
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 
@@ -101,6 +102,13 @@ export interface HttpEdgeOptions {
   allowedOrigins?: readonly string[];
   /** Raw-byte scan run on every body before parsing. Default: accept everything. */
   scan?: IngressScan;
+  /**
+   * Internal (19-05; carry C6): called once per body the scan refused, with the
+   * authenticated caller and the raw scan's reason or `'hook'`, never with the
+   * bytes. The 400 is written once it settles, so the `denied` evidence record
+   * is committed before the refusal is sent. Default: none.
+   */
+  onScanRefused?: (principal: Principal, reason: RawScanReason | 'hook') => void | Promise<void>;
   /** Loads `@modelcontextprotocol/node`. Injectable so a missing package can be tested. */
   importNode?: () => Promise<NodeAdapterModule>;
 }
@@ -379,8 +387,8 @@ interface Refusal {
   readonly answer: Answer;
 }
 
-/** A parsed body. */
-type Parsed = { readonly ok: true; readonly parsed: object } | Refusal;
+/** A parsed body; a refusal by the scan names its reason. */
+type Parsed = { readonly ok: true; readonly parsed: object } | (Refusal & { readonly scan?: RawScanReason | 'hook' });
 
 /** What the checks before authentication need: no body byte is read for them. */
 interface RequestHead {
@@ -421,7 +429,7 @@ function originFormPath(target: string | undefined): string | undefined {
  *    (over the limit → 413 with `Connection: close`; the request stays paused and the
  *    connection lingers, then closes);
  *    then empty → 400 `-32600`; scan refusal (anything but `{ ok: true }`, or a throw)
- *    → 400 `-32600`; invalid UTF-8 or JSON → 400 `-32700`; a JSON array → 400
+ *    → 400 `-32600`, once `onScanRefused` has recorded it (19-05); invalid UTF-8 or JSON → 400 `-32700`; a JSON array → 400
  *    `-32600` (batch); any other non-object → 400 `-32600`.
  *
  * So a caller without a valid token never has its body read, buffered or parsed.
@@ -454,6 +462,8 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
   const allowedHosts = opts.allowedHosts === undefined ? defaultHosts : stringList('allowedHosts', opts.allowedHosts);
   const allowedOrigins = opts.allowedOrigins === undefined ? defaultOrigins : stringList('allowedOrigins', opts.allowedOrigins);
   if (opts.scan !== undefined) requireFunction('scan', opts.scan);
+  if (opts.onScanRefused !== undefined) requireFunction('onScanRefused', opts.onScanRefused);
+  const onScanRefused = opts.onScanRefused;
   if (opts.importNode !== undefined) requireFunction('importNode', opts.importNode);
   const scan: IngressScan = opts.scan ?? noopScan;
   const authenticate = opts.authenticate.bind(opts);
@@ -529,24 +539,26 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
     return undefined;
   };
 
-  /** Only a result whose `ok` is exactly `true` passes; a throw is a refusal. */
-  const scanAccepts = (bytes: Uint8Array): boolean => {
+  /** Why the scan refused the body, or undefined when it passes. Only a result whose `ok` is exactly `true` passes; a throw is a refusal. */
+  const scanRefusal = (bytes: Uint8Array): RawScanReason | 'hook' | undefined => {
     // The built-in raw scan (ADR-003 §5a) always runs first; the hook can only add refusals.
-    if (!scanRawJson(bytes).ok) return false;
+    const scanned = scanRawJson(bytes);
+    if (!scanned.ok) return scanned.reason;
     let result: unknown;
     try {
       result = scan(bytes, 'http');
     } catch {
       warnOnce('scan', 'MCPack: the ingress scan hook threw; the request was refused.');
-      return false;
+      return 'hook';
     }
-    return typeof result === 'object' && result !== null && (result as { ok?: unknown }).ok === true;
+    return typeof result === 'object' && result !== null && (result as { ok?: unknown }).ok === true ? undefined : 'hook';
   };
 
   /** Step 6 after the read: empty, scan, then UTF-8, JSON, batch and object checks. */
   const checkBody = (bytes: Uint8Array): Parsed => {
     if (bytes.length === 0) return { ok: false, answer: INVALID_REQUEST };
-    if (!scanAccepts(bytes)) return { ok: false, answer: INVALID_REQUEST };
+    const refused = scanRefusal(bytes);
+    if (refused !== undefined) return { ok: false, answer: INVALID_REQUEST, scan: refused };
     const text = decodeUtf8Strict(bytes);
     if (text === undefined) return { ok: false, answer: PARSE_ERROR };
     let parsed: unknown;
@@ -558,6 +570,16 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
     if (Array.isArray(parsed)) return { ok: false, answer: BATCH_REFUSED };
     if (typeof parsed !== 'object' || parsed === null) return { ok: false, answer: INVALID_REQUEST };
     return { ok: true, parsed };
+  };
+
+  /** A scan refusal's `denied` record (19-05), before its answer; a callback that fails changes nothing about the answer. */
+  const recordScanRefusal = async (auth: AuthInfo, body: Parsed): Promise<void> => {
+    if (body.ok || body.scan === undefined || onScanRefused === undefined) return;
+    try {
+      await onScanRefused(principalFromAuthInfo(auth)!, body.scan);
+    } catch {
+      warnOnce('scan-record', 'MCPack: a scan refusal could not be recorded; the request was refused.');
+    }
   };
 
   /** Step 5: the token-free AuthInfo for the caller, or undefined (answer 401). */
@@ -599,7 +621,7 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
    * written. The raw bytes live only in this frame, so they are garbage once the SDK
    * has the request.
    */
-  const readNodeBody = async (req: IncomingMessage, res: ServerResponse): Promise<object | undefined> => {
+  const readNodeBody = async (req: IncomingMessage, res: ServerResponse, auth: AuthInfo): Promise<object | undefined> => {
     const read = await readLimitedBody(req, maxBodyBytes);
     if (!read.ok) {
       if (read.reason === 'too_large') answerTooLarge(req, res);
@@ -608,6 +630,7 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
     }
     const body = checkBody(read.bytes);
     if (!body.ok) {
+      await recordScanRefusal(auth, body);
       writeAnswer(res, body.answer);
       return undefined;
     }
@@ -648,7 +671,7 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
       }
       // Only an authenticated caller that sent `Expect: 100-continue` is told to send its body.
       if (awaitingContinue.has(req)) res.writeContinue();
-      const parsedBody = await readNodeBody(req, res);
+      const parsedBody = await readNodeBody(req, res, auth);
       if (parsedBody === undefined) return;
       const headers: Record<string, string | string[] | undefined> = { ...req.headers };
       delete headers.authorization;
@@ -699,7 +722,10 @@ export async function createHttpEdge(opts: HttpEdgeOptions): Promise<HttpEdge> {
       const auth = await authenticateCaller(request.headers.get('authorization') ?? undefined);
       if (auth === undefined) return answerFetchBeforeBody(request, CHALLENGE);
       const body = await readFetchFaceBody(request);
-      if (!body.ok) return toResponse(body.answer);
+      if (!body.ok) {
+        await recordScanRefusal(auth, body);
+        return toResponse(body.answer);
+      }
       // The SDK takes the body from `parsedBody` and never reads the Request's own
       // (on the Node face the stream refuses to be read). So the forwarded Request
       // carries no body: nothing is serialized again or wrapped in a stream per

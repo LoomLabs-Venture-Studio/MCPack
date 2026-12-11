@@ -6,6 +6,8 @@ import type { Gate } from '../src/gate.js';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { snapshotRoleConfig } from '../src/roles.js';
+import { ephemeralKeyRing } from '../src/keys/provider.js';
+import { toolRefOf } from '../src/state/records.js';
 import type { Principal } from '../src/contracts.js';
 import type { RoleConfig } from '../src/types.js';
 import { connectGate, testPrincipal } from './support/gate-harness.js';
@@ -33,6 +35,11 @@ const ROLES: RoleConfig = {
 };
 
 const TOOL_NAMES = ['list_payments', 'get_balance', 'create_customer', 'delete_account'];
+
+/** One content key for every side, so a name the gate doesn't serve has the same keyed hash both ways (19-11). */
+const CONTENT_KEY = ephemeralKeyRing();
+/** How a denial names a tool outside the snapshot: its keyed hash (19-11). */
+const hashed = (name: string): string => toolRefOf(CONTENT_KEY, name, false).tool;
 
 /** What the test expects each principal may call, worked out independently of the gate. */
 const VISIBLE = new Map<Principal, ReadonlySet<string>>([
@@ -91,6 +98,7 @@ async function makeSide(opts: { allowAll?: boolean } = {}): Promise<Side> {
     backend,
     toolNames: new Set(TOOL_NAMES),
     serverInfo: { name: 'call-tool-test', version: '0.0.0' },
+    contentKey: () => CONTENT_KEY,
   });
   const clients = new Map<Principal, GateClient>();
   for (const principal of PRINCIPALS) {
@@ -206,7 +214,7 @@ describe('call_tool is gated exactly like a direct call', () => {
     expect(absent.result).toEqual(unknownTool('delete_acount'));
     // Byte for byte, as the server sent them, apart from the name itself.
     expect(placeholder(absent.wire, 'delete_acount')).toBe(placeholder(hidden.wire, 'delete_account'));
-    expect(absentEvents).toEqual([{ type: 'denial', tool: 'delete_acount', role: 'reader' }]);
+    expect(absentEvents).toEqual([{ type: 'denial', tool: hashed('delete_acount'), role: 'reader' }]);
     expect(hiddenEvents).toEqual([{ type: 'denial', tool: 'delete_account', role: 'reader' }]);
 
     // And an unknown name is the same both ways.
@@ -223,7 +231,7 @@ describe('call_tool is gated exactly like a direct call', () => {
 
       expect(await client.callTool('call_tool', { name, arguments: inner })).toEqual(unknownTool(name));
       expect(side.payloads).toEqual([]);
-      expect(events(side.engine)).toEqual([{ type: 'denial', tool: name, role: 'writer' }]);
+      expect(events(side.engine)).toEqual([{ type: 'denial', tool: hashed(name), role: 'writer' }]);
     },
   );
 
@@ -368,8 +376,8 @@ async function runProperty(opts: { seed: number; cases: number; allowAll: boolea
   expect(events(viaCallTool.engine)).toEqual(events(direct.engine));
   expect(viaCallTool.payloads).toEqual(direct.payloads);
   expect(direct.payloads).toHaveLength(seen.visible - seen.refused);
-  // declare_intent records no analytics event.
-  expect(events(direct.engine)).toHaveLength(opts.cases - seen.refused - seen.declare);
+  // declare_intent records no analytics event; a refused call is a denial, as its denied record is (19-11).
+  expect(events(direct.engine)).toHaveLength(opts.cases - seen.declare);
   return seen;
 }
 

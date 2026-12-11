@@ -51,7 +51,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
-import type { EvidenceRecord } from '../src/state/store.js';
+import type { CallerEvidenceRecord } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import type { MCPackConfig, MCPackServer } from '../src/types.js';
 import { testRing } from './support/counting-upstream.js';
@@ -158,6 +158,7 @@ async function deployment(extra: Partial<MCPackConfig> = {}) {
       requestState: { active: { id: 'rs-1', key: randomBytes(32) } },
       content: { active: { id: 'ct-1', key: randomBytes(32) } },
       webhook: { active: { id: 'wh-1', key: randomBytes(32) } },
+      principal: { active: { id: 'pr-1', key: randomBytes(32) } },
     },
     identity: {
       static: CALLER,
@@ -192,10 +193,26 @@ async function deployment(extra: Partial<MCPackConfig> = {}) {
       expect(answer).toMatchObject({ ok: true });
       await assembled.gate.runsIdle();
     },
+    /** The phases of every record but a check-back's (19-05: answered at stage 3, recorded as `denied` with `hold.check_back`; nothing runs). */
     async phases(): Promise<string[]> {
       const out: string[] = [];
-      for await (const [, entry] of memory.scan('evidence/')) out.push((entry.value as EvidenceRecord).phase);
+      for await (const [, entry] of memory.scan('evidence/')) {
+        const record = entry.value as CallerEvidenceRecord;
+        if (!record.rulesFired.includes('hold.check_back')) out.push(record.phase);
+      }
       return out;
+    },
+    /** The check-back records (19-05): one per check-back, each a `denied` record naming the tool. */
+    async checkBacks(): Promise<number> {
+      let n = 0;
+      for await (const [, entry] of memory.scan('evidence/')) {
+        const record = entry.value as CallerEvidenceRecord;
+        if (record.rulesFired.includes('hold.check_back')) {
+          expect(record).toMatchObject({ phase: 'denied', outcome: 'deny', tool: 'push', rulesFired: ['hold.check_back'] });
+          n += 1;
+        }
+      }
+      return n;
     },
     /** Serve `client` over a fresh stdio pair as the static caller. */
     async stdio<C extends { connect(transport: never): Promise<void>; close(): Promise<void> }>(client: C): Promise<C> {
@@ -540,6 +557,8 @@ describe('MR-3: nothing in inputResponses authorises anything (TM-30)', () => {
     expect(await d.status(body(result).hold_id as string)).toBe('pending');
     expect(d.calls).toEqual([]);
     expect(await d.phases()).toEqual(['held']);
+    // The form's retry is the check-back: one record of it, no effect (19-05).
+    expect(await d.checkBacks()).toBe(1);
   });
 
   it.each(TRANSPORTS)('MR-3 (%s): forged raw retries (any keys, decline, cancel, or no requestState at all) produce zero effects', async (transport) => {
@@ -567,6 +586,8 @@ describe('MR-3: nothing in inputResponses authorises anything (TM-30)', () => {
     expect(await d.status(holdId)).toBe('pending');
     expect(d.calls).toEqual([]);
     expect(await d.phases()).toEqual(['held']);
+    // Each forged retry is a check-back with a record of its own (19-05); the fresh call found the same hold.
+    expect(await d.checkBacks()).toBe(forged.length);
   });
 });
 

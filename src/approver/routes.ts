@@ -19,7 +19,8 @@
  * `stale_statement`, `stale_execution`, `attempt_limit`; 410 `expired`,
  * `request_deleted`; 413 `attestation_too_large`, `record_too_large`; 503
  * `request_key_unavailable`, `caller_check_unavailable`, `engine_unavailable`,
- * `clock_unavailable` (D-18-51);
+ * `clock_unavailable` (D-18-51), and `journal_unavailable` (D9, 19-09),
+ * whose body is 19-FORMAT-DRAFT §11.2's `{"error":"journal_unavailable"}`;
  * 400 `attestation_invalid`; otherwise 200, including an approval whose run
  * was refused at its checks (`ok: true, status: 'refused'`). A malformed
  * query, body or action (the queue's `TypeError`) is 400; a store refusal or a
@@ -81,6 +82,7 @@ export const REFUSAL_STATUS: Readonly<Record<DeadLetterRefusal, number>> = Objec
   caller_check_unavailable: 503,
   engine_unavailable: 503,
   clock_unavailable: 503,
+  journal_unavailable: 503,
   attestation_invalid: 400,
 });
 
@@ -112,6 +114,8 @@ export const ANSWERS = Object.freeze({
   holdNotFound: jsonAnswer(404, { error: 'not_found' }),
   invalidRequest: jsonAnswer(400, { error: 'invalid_request' }),
   unavailable: jsonAnswer(503, { error: 'unavailable' }),
+  /** D9 (19-09): the journal can't take a decision; the hold stays pending (§11.2's wire text). */
+  journalUnavailable: jsonAnswer(503, { error: 'journal_unavailable' }),
   unauthorized: jsonAnswer(
     401,
     { error: 'invalid_token' },
@@ -212,6 +216,12 @@ function failure(error: unknown): ApproverAnswer {
   return error instanceof TypeError && error.message.startsWith('MCPack: ') ? ANSWERS.invalidRequest : ANSWERS.unavailable;
 }
 
+/** A decision's or action's answer: 200, a refusal at its status, or D9's fixed 503 (§11.2). */
+function refusalAnswer(answer: { readonly ok: true } | { readonly ok: false; readonly reason: DeadLetterRefusal }): ApproverAnswer {
+  if (answer.ok) return jsonAnswer(200, answer);
+  return answer.reason === 'journal_unavailable' ? ANSWERS.journalUnavailable : jsonAnswer(REFUSAL_STATUS[answer.reason], answer);
+}
+
 /**
  * Run a matched route as `principal`. `body` is the parsed JSON object of a
  * POST (the listener refuses any other body). Never throws.
@@ -235,8 +245,7 @@ export async function runRoute(queue: ApprovalQueue, principal: Principal, route
       }
       case 'decision': {
         if (body === undefined || !onlyDecisionKeys(body)) return ANSWERS.invalidRequest;
-        const answer = await queue.decide(principal, route.holdId, body as ApprovalDecisionRequest);
-        return jsonAnswer(answer.ok ? 200 : REFUSAL_STATUS[answer.reason], answer);
+        return refusalAnswer(await queue.decide(principal, route.holdId, body as ApprovalDecisionRequest));
       }
       case 'deadLetters': {
         const query = readQuery(route.query, ['cursor', 'limit']);
@@ -250,8 +259,7 @@ export async function runRoute(queue: ApprovalQueue, principal: Principal, route
       }
       case 'action': {
         if (body === undefined) return ANSWERS.invalidRequest;
-        const answer = await queue.act(principal, route.holdId, body as DeadLetterAction);
-        return jsonAnswer(answer.ok ? 200 : REFUSAL_STATUS[answer.reason], answer);
+        return refusalAnswer(await queue.act(principal, route.holdId, body as DeadLetterAction));
       }
     }
   } catch (error: unknown) {

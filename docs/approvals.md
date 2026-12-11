@@ -8,7 +8,7 @@ MCPack doesn't ship an approval screen. It ships the pieces a screen is built on
 - **Hold events**: signed webhooks (or in-process subscribers) that tell a screen a hold needs attention. An event never approves anything.
 - **Approval connectors**: a small interface and a helper that wires any approval tool (a chat app, a ticket queue, an internal page) to a verified webhook receiver and the approver API in a few lines.
 
-> **Status.** v2.0 is in progress. Enforce mode with a rulebook needs the durable state journal, which arrives in the next phase; until then it runs only in MCPack's own tests. This page documents the interfaces as they stand.
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). A deployment with a rulebook keeps its holds, approvals and dead letters in [the journal](journal.md), so they survive restarts and are shared by every copy of the deployment on its machine; the rulebook itself is sealed in [the manifest](manifest.md).
 
 ## How a held call is approved
 
@@ -26,7 +26,9 @@ Nothing the agent sends can pick the plan, start the run or approve the hold.
 
 ```ts
 const server = await createMCPackServer({
-  name: 'payments', version: '1.0.0', tools, roles, rulebook, keys,
+  name: 'payments', version: '1.0.0', tools, roles, keys,
+  manifest,                                     // { file, hash }: the rulebook is the manifest's
+  journal: { dir: '/var/lib/mcpack/payments' }, // holds, approvals and dead letters
   identity: {
     issuers: [{ issuer: 'https://login.example.com', namespace: 'corp', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
     verifier,                                   // an OAuthTokenVerifier, e.g. from @llvs/mcpack-oidc
@@ -39,18 +41,30 @@ const server = await createMCPackServer({
 });
 
 const listener = await server.createApproverListener();
-// listener.address → { socketPath: '<os tmpdir>/mcpack-<uid>/approver.sock' }
+// listener.address → { socketPath: '/var/lib/mcpack/payments/approver/approver.sock' } (the deployment's default)
 ```
 
-- **A Unix socket by default**, at `<os tmpdir>/mcpack-<uid>/approver.sock`, or at `socketPath` (an absolute path of at most 103 bytes).
+- **A Unix socket by default**, at `<os tmpdir>/mcpack-<uid>/approver.sock`, or at `socketPath` (an absolute path of at most 103 bytes). With a journal the default is per deployment (see [Several copies](#several-copies)).
   - The socket's directory is created with mode `0700` when missing. An existing one must be a real directory (not a symlink), owned by the process user, with no group or other permission bits; anything else refuses startup. Node can't see which user connects to a socket, so the directory's permissions decide who can.
   - The socket is set to `0600` and removed on `close()`.
-  - A file already at the path is removed only if it is a socket nobody answers on (a leftover). A live socket, or any other file, refuses startup and is left alone. So two processes can't share one socket path.
+  - A file already at the path is removed only if it is a socket nobody answers on (a leftover). Without a journal, a live socket or any other file refuses startup and is left alone, so two processes can't share one socket path. With a journal, the copies of a deployment share it (below).
 - **Loopback TCP only when asked for**: `createApproverListener({ tcp: { host: '127.0.0.1', port: 0 } })` (`127.x.x.x`, `::1` or `localhost`). `Host` and `Origin` are checked (default: the loopback names). Any local process can take a loopback port before you do (TM-62), so prefer the socket.
 - **Anything else is refused.** To serve approvers over a network, put a TLS-terminating proxy in front of a loopback listener and name its public host in `allowedHosts` (and `allowedOrigins`). Direct TLS on the listener is not in this release.
 - **POSIX only** in this release. On Windows, `createApproverListener` refuses to start (named pipes are planned).
 - Options: `maxBodyBytes` (default 64 KiB), `requestTimeoutMs` (30,000), `headersTimeoutMs` (15,000).
-- `handle.destroy()` doesn't close approver listeners: call `listener.close()`.
+- Without a journal, `handle.destroy()` doesn't close approver listeners: call `listener.close()`. With a journal, `handle.destroy()` also gives up the listener duty.
+
+### Several copies
+
+A deployment with a journal may run as several copies on one machine: Claude Desktop, for example, starts two processes for one stdio server, and some clients start a short-lived probe process first. Every copy can call `createApproverListener()`; one of them listens.
+
+- **The listener is a single duty.** `createApproverListener()` resolves at once in every copy. The copy holding the listener duty binds the socket, and its `listener.active` is `true`; the others stand by (`active` is `false`) and try again every 5 seconds. `handle.metrics().approverListener.active` reports the same.
+- **Takeover.** When the listening copy exits, a standby copy listens within one retry interval (5 seconds). When it is paused (stopped, or hung), another copy takes over about 15 to 16 seconds after its last beat, once its heartbeat has stood still for 15 seconds on that copy's own steady clock (a copy that has just started waits a full 15 seconds first): it sends a health request to the socket, and replaces the socket only when that gets no answer. A socket file nobody answers on (a crashed copy's) is replaced; a live socket, or any other file, is left alone and logged. Approvals, dead-letter actions and holds work the same whichever copy listens: every copy reads and writes the same journal.
+- **Two copies binding at once.** When two copies bind the approver socket at the same moment (a takeover's short overlap), the one whose socket was replaced no longer removes the other's socket when it stops. A narrower race remains: another copy renaming its socket into place between the check and the removal. It costs that copy its socket until its next heartbeat (at most about 1 second), when it binds again.
+- **Over loopback TCP, use a fixed `port` with several copies.** With `port: 0`, two copies holding the listener duty at the same moment (a takeover's overlap) each listen, on two different ports.
+- **The default socket** is the deployment's: `<journal.dir>/approver/approver.sock` when that path fits the 103-byte limit for socket paths, otherwise `<os tmpdir>/mcpack-<uid>/<deployment.id>.sock`. `mcpack-approve --journal <journal.dir>` follows the same rule.
+- **One listener per copy.** A second `createApproverListener()` in the same copy is refused until the first is closed. `listener.close()` gives the duty up, so another copy takes it at its next try.
+- **Reads catch up first.** Lists, single holds, dead-letter views, check-backs and `search_tools` read the journal as other copies left it. A copy that sees a higher configuration generation (a newer manifest started beside it) answers none of them (the API answers 503; a check-back or `search_tools` gets the generic refusal), gives up the listener at once, finishes its runs in flight and exits.
 
 ### Who may call it
 
@@ -221,7 +235,7 @@ holdEvents: {
 - **Scope.** Each webhook or subscriber hears only about holds in its tenant whose roles include one of its `roles` (each must be one of `roles`): the same filter the approver API applies. A dead letter also reaches the tool's dead-letter and override roles. Holds with no tenant reach no one.
 - **URL.** `https:`, or `http:` to a loopback host only: even hold IDs and timing tell an observer about approval activity. A URL can carry credentials, so it is never repeated in a refusal, a name or a metric.
 - **Names.** At most 128 characters, unique across webhooks and subscribers; a name keys the subscriber's stored delivery position. A webhook's default name is `webhook <origin>` (scheme, host and port only), so two webhooks to one origin need names.
-- **Lifecycle.** One delivery duty per process starts once the keys load and stops with `handle.destroy()`.
+- **Lifecycle.** Delivery starts once the keys load and stops with `handle.destroy()`. With a journal it is a single duty across the deployment's copies: the copy holding it reads only the journal entries after the stored positions and delivers; when another copy takes the duty over, it goes on from the stored positions, so a subscriber may get an event again under the same `eventId`.
 
 ### Events
 
@@ -420,25 +434,26 @@ Enable the developer approver, start the approver listener on its default socket
 
 ```ts
 const server = await createMCPackServer({
-  name: 'payments', version: '1.0.0', tools, roles, rulebook, keys,
+  name: 'payments', version: '1.0.0', tools, roles, keys, manifest,
+  journal: { dir: '/var/lib/mcpack/payments' },
   identity: { static: { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: '["static","stdio"]', role: 'agent' } },
   developerApprover: {
     principal: { issuer: 'static', subject: 'dev-approver', tenant: 'local', userKey: '["static","dev-approver"]', role: 'finance' },
     tokenFile: '/path/to/approver.token',
   },
 });
-const listener = await server.createApproverListener(); // <os tmpdir>/mcpack-<uid>/approver.sock
+const listener = await server.createApproverListener(); // <journal.dir>/approver/approver.sock
 ```
 
-Run `mcpack-approve` as the same OS user. Without `--socket` it connects to the listener's default path, `<os tmpdir>/mcpack-<uid>/approver.sock`, computed by the same rule; if the deployment runs with a different `TMPDIR`, or names its own `socketPath`, pass `--socket`.
+Run `mcpack-approve` as the same OS user. For a deployment with a journal, as here, pass `--journal <journal.dir>`: it finds the deployment's socket by the [same rule](#several-copies), whichever copy listens. Without a journal, and without `--socket`, it connects to the listener's default path, `<os tmpdir>/mcpack-<uid>/approver.sock`, computed by the same rule; if the deployment runs with a different `TMPDIR`, or names its own `socketPath`, pass `--socket`.
 
 ### Commands
 
 ```sh
-mcpack-approve list --status pending --token-file approver.token
-mcpack-approve show hold_… --token-file approver.token
-mcpack-approve approve hold_… --digest sha384:… --token-file approver.token
-mcpack-approve deny hold_… --token-file approver.token
+mcpack-approve list --status pending --journal /var/lib/mcpack/payments --token-file approver.token
+mcpack-approve show hold_… --journal /var/lib/mcpack/payments --token-file approver.token
+mcpack-approve approve hold_… --digest sha384:… --journal /var/lib/mcpack/payments --token-file approver.token
+mcpack-approve deny hold_… --journal /var/lib/mcpack/payments --token-file approver.token
 ```
 
 | Command | What it does |
@@ -452,6 +467,7 @@ mcpack-approve deny hold_… --token-file approver.token
 |---|---|
 | `--token-file <path>` | Required. The file holding the approver token, verified or the developer approver's (rules below). |
 | `--socket <path>` | The approver socket. Default: the listener's default path. |
+| `--journal <dir>` | The approver socket of the deployment whose journal directory this is: `<dir>/approver/approver.sock`, or, when that path is over 103 bytes, the per-deployment socket its listener recorded in the journal. Exits 1 when no listener has recorded one yet. |
 | `--url <url>` | The approver API at `https:` (a TLS proxy in front of the listener), or `http:` on a loopback host (the listener's opt-in TCP), instead of the socket. The client's URL rule applies unchanged. |
 | `--status <status>` | `list` only: one `HoldStatus` (`pending`, `approved`, `executing`, `completed`, …). |
 | `--limit <n>` | `list` only: 1 to 100 holds per page (default 50). |
@@ -488,8 +504,8 @@ Every string that comes from the API, including hold IDs, tool names, reasons an
 | Code | Meaning |
 |---|---|
 | `0` | Done: listed or shown; the decision is recorded (and, for an approval, its run has started). Also a repeat of the decision you already made. |
-| `1` | Refused or failed: an unknown hold (or not yours), a `--digest` that isn't the hold's, a decision the API refused (`already_decided`, `self_approval`, `expired`, `stale_statement`, …), an approval whose run was refused at its checks, an unsafe socket or token file, the API refusing the token (401), the API unreachable or answering unexpectedly, or Windows. |
-| `2` | Usage error: no command or an unknown one, a missing or extra argument, an invalid hold ID, an unknown, repeated, empty or inapplicable option, a bad `--status` or `--limit`, `--socket` with `--url`, a `--url` the client refuses, or no `--token-file`. Nothing is sent. |
+| `1` | Refused or failed: an unknown hold (or not yours), a `--digest` that isn't the hold's, a decision the API refused (`already_decided`, `self_approval`, `expired`, `stale_statement`, …), an approval whose run was refused at its checks, an unsafe socket or token file, a `--journal` whose listener recorded no socket yet, the API refusing the token (401), the API unreachable or answering unexpectedly, or Windows. |
+| `2` | Usage error: no command or an unknown one, a missing or extra argument, an invalid hold ID, an unknown, repeated, empty or inapplicable option, a bad `--status` or `--limit`, more than one of `--socket`, `--journal` and `--url`, a `--url` the client refuses, or no `--token-file`. Nothing is sent. |
 
 Errors go to stderr, each line starting with `mcpack-approve: `.
 

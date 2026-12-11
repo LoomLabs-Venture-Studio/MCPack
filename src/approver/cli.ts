@@ -16,7 +16,9 @@
  * (both visible to other processes), and no output or error repeats it.
  *
  * **The socket** (`--socket`, default {@link defaultApproverSocketPath}, the
- * listener's own rule) is checked before the token file is read, and again by
+ * listener's own rule; with `--journal <dir>`, a deployment's per-deployment
+ * socket by 19-FORMAT-DRAFT §6.4's rule, {@link journalSocketFor}) is checked
+ * before the token file is read, and again by
  * the client before each request: a socket of this user, not a symlink, in a
  * directory of this user with mode 700. `--url` takes the client's URL rule
  * instead (`https:`, or `http:` to a loopback host).
@@ -40,7 +42,7 @@
  *
  * @since v2.0 (Phase 18)
  */
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { HOLD_PAGE_MAX, HOLD_STATUSES } from '../approvals/queue.js';
 import type { ApprovalDecisionResponse } from '../approvals/queue.js';
@@ -49,7 +51,10 @@ import { escapeForDisplay } from '../display.js';
 import type { HoldStatus } from '../state/store.js';
 import { checkSocket, createApproverClient, isBearer, isHoldId, MAX_TOKEN_CHARS } from './client.js';
 import type { ApproverClient } from './client.js';
-import { currentEnvironment, defaultApproverSocketPath, POSIX_ONLY_MESSAGE, readPrivateTokenFile } from './listener.js';
+import { DUTY_KEY_PREFIX, readDutyRecord } from '../journal/duties.js';
+import { createFileOps } from '../journal/fileops.js';
+import { inspectJournal } from '../journal/recover.js';
+import { currentEnvironment, defaultApproverSocketPath, journalSocketPath, POSIX_ONLY_MESSAGE, readPrivateTokenFile } from './listener.js';
 import type { ListenerEnvironment } from './listener.js';
 
 /**
@@ -86,6 +91,10 @@ Options:
                        read from arguments or the environment.
   --socket <path>      The approver socket (default:
                        <os tmpdir>/mcpack-<uid>/approver.sock)
+  --journal <dir>      The approver socket of the deployment whose journal
+                       directory this is: <dir>/approver/approver.sock, or
+                       the per-deployment socket its listener recorded when
+                       that path is over 103 bytes
   --url <url>          The approver API at an https: URL, or http: on a
                        loopback host, instead of the socket
   --status <status>    list: only holds with this status, e.g. pending
@@ -114,6 +123,7 @@ export interface ApproveCliIo {
 const OPTIONS = {
   'token-file': { type: 'string' },
   socket: { type: 'string' },
+  journal: { type: 'string' },
   url: { type: 'string' },
   status: { type: 'string' },
   limit: { type: 'string' },
@@ -123,7 +133,7 @@ const OPTIONS = {
 } as const;
 
 /** Options every command takes. */
-const COMMON: readonly string[] = ['token-file', 'socket', 'url'];
+const COMMON: readonly string[] = ['token-file', 'socket', 'journal', 'url'];
 
 /** Each command: whether it takes a hold ID, and its own options. */
 const COMMANDS: ReadonlyMap<string, { readonly hold: boolean; readonly options: readonly string[] }> = new Map([
@@ -321,6 +331,9 @@ async function run(argv: readonly string[], io: ApproveCliIo, fail: Fail): Promi
     if (!COMMON.includes(name) && !spec.options.includes(name)) return usage(`--${name} does not apply to ${command}`);
   }
   if (values.socket !== undefined && values.url !== undefined) return usage('give --socket or --url, not both');
+  if (values.journal !== undefined && (values.socket !== undefined || values.url !== undefined)) {
+    return usage('give --journal, --socket or --url, not more than one');
+  }
   const tokenFile = values['token-file'];
   if (tokenFile === undefined) return usage('--token-file is required: the file holding your approver token, mode 600');
   if (values.status !== undefined && !HOLD_STATUSES.has(values.status)) {
@@ -335,7 +348,17 @@ async function run(argv: readonly string[], io: ApproveCliIo, fail: Fail): Promi
   if (env.platform === 'win32') return fail(POSIX_ONLY_MESSAGE.slice(LIBRARY_PREFIX.length));
 
   // 3. The socket, before the token file is even read; the client checks it again before each request.
-  const socketPath = values.url === undefined ? resolve(values.socket ?? defaultApproverSocketPath(env)) : undefined;
+  let socketPath: string | undefined;
+  if (values.journal !== undefined) {
+    socketPath = await journalSocketFor(resolve(values.journal));
+    if (socketPath === undefined) {
+      return fail(
+        "no approver listener has run on this journal yet, and its socket path would be over 103 bytes, so the socket is named after the deployment's ID: give --socket",
+      );
+    }
+  } else if (values.url === undefined) {
+    socketPath = resolve(values.socket ?? defaultApproverSocketPath(env));
+  }
   if (socketPath !== undefined) await checkSocket(socketPath, env.uid);
   // 4. The token, from its file only: a private file holding one bearer token, verified or the developer approver's.
   const token = await readPrivateTokenFile(tokenFile, env.uid);
@@ -406,4 +429,36 @@ async function decide(
   }
   out(`${decision === 'approve' ? 'Approved' : 'Denied'} hold ${holdId}; its status is now ${text(answer.status)}.`);
   return APPROVE_EXIT.ok;
+}
+
+/**
+ * The approver socket of the deployment whose journal directory is
+ * `journalDir` (19-FORMAT-DRAFT §6.4; plan 19-12): `<dir>/approver/approver.sock`
+ * when that path is at most 103 bytes. Otherwise the listener's socket is
+ * `<os tmpdir>/mcpack-<uid>/<deployment.id>.sock`; the journal doesn't name
+ * the deployment, so the path the listener duty last recorded in its epoch
+ * record (`mcpack/duty/listener`) is read from the journal's complete
+ * batches, without writing. Undefined when no listener recorded one.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function journalSocketFor(journalDir: string): Promise<string | undefined> {
+  const inJournal = journalSocketPath(journalDir);
+  if (inJournal !== undefined) return inJournal;
+  let socket: string | undefined;
+  const key = `${DUTY_KEY_PREFIX}listener`;
+  try {
+    await inspectJournal(join(journalDir, 'journal'), createFileOps(), {
+      onBatch: (batch) => {
+        for (const record of batch.records) {
+          if (record.kind !== 'state' || record.key !== key) continue;
+          const found = readDutyRecord(record.value)?.socket;
+          if (typeof found === 'string') socket = found;
+        }
+      },
+    });
+  } catch {
+    // An unreadable journal names no socket.
+  }
+  return socket;
 }

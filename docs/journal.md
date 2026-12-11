@@ -1,0 +1,515 @@
+# The journal (v2.0)
+
+The journal is a directory on the gate's machine where MCPack keeps everything a decision depends on: plans, quotas and rolling caps, holds and approvals, reservations, and the evidence record of every decision. It is append-only, written in batches that are flushed to the disk (`fsync`) before the gate acts on them, and chained with hashes so a changed or missing record shows.
+
+With a journal:
+
+- **Restarts lose nothing.** A spent quota stays spent and a used approval stays used after a clean restart or a crash (`kill -9`, power loss).
+- **Every decision is on disk before it takes effect.** A call's `authorized` record is durable before the tool runs, and a refusal's `denied` record before the refusal is sent (board decision Q2 (a)).
+- **The gate's clock never goes backwards**, across restarts and across copies: startup restores the highest time the journal has seen, and every copy reads the times the others write (see [the gate's clock](#the-gates-clock)).
+
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). This page covers the journal's directory and storage, [several copies of one deployment](#several-copies-of-a-deployment), compaction, key switches, recovery and the `mcpack` command. Where evidence goes from the journal (the sink, the buffer, checkpoints) is in [evidence](evidence.md).
+>
+> **One machine.** Every copy of a deployment must run on the same machine and share its journal directory. A hosted server runs one copy. See [Copies on one machine only](#copies-on-one-machine-only).
+
+## When you need one
+
+| Deployment (enforce mode) | Journal |
+|---|---|
+| With a rulebook, a risk engine, or both | **Required** (`journal.dir`). Without it, startup refuses. |
+| Roles only (no rulebook, no risk engine) | Optional. Without one, the deployment runs as v1.1 did and says so once at startup: `MCPack: no journal configured: decisions are not recorded.` |
+
+A journal also needs `config.keys` (the journal's hash chain and the pseudonyms in its evidence are keyed) and `config.manifest` (the journal records the deployment's configuration generation and manifest hash; see [the manifest](manifest.md)).
+
+## Configuration
+
+```ts
+import { createMCPackServer, fileKeyProvider } from '@llvs/mcpack';
+
+const server = await createMCPackServer({
+  name: 'payments', version: '1.0.0', tools,
+  keys: fileKeyProvider({ path: '/etc/mcpack/payments/keys.json' }),
+  manifest: { file: '/etc/mcpack/payments/manifest.json', hash: 'sha384:4b1d0c…e92a' },
+  journal: { dir: '/var/lib/mcpack/payments' },
+  identity, roleMapping,
+});
+```
+
+`journal` works the same way in build, wrap and proxy mode.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `dir` | (required) | Absolute path of the journal directory. |
+| `durableWaitTimeoutMs` | 2,000 (100–60,000) | How long a gated call may wait for its records to reach the disk (the write lock, the write and the `fsync`). Past it, the call gets the generic refusal. |
+| `fsyncBudgetCeilingMs` | 25 (1–10,000) | Startup warning when 1 ms + 2 × the measured `fsync` p99 is above this. |
+| `fsyncProbe` | `'startup'` | `'off'` skips the startup measurement and its warning. |
+
+Not configurable: the 5 s clock tolerance between copies, the reserved disk space ([evidence](evidence.md#the-buffer-and-when-evidence-cant-be-written-d9)), the [duty timings](#single-duties) and the [compaction triggers](#compaction).
+
+## The directory
+
+```
+/var/lib/mcpack/payments/          journal.dir (mode 0700)
+  journal                           the journal: state and evidence, append-only
+  journal.damaged-<unix ms>         only after `mcpack journal restore`: the replaced journal, kept for forensics
+  journal.restore.tmp               only while `mcpack journal restore` runs: the verified copy of the backup
+  journal.kept                      only after a compaction: the replaced journal, until it is no longer needed
+  journal.compact.tmp               only while a compaction writes its snapshot
+  quarantine/                       bytes cut from the journal (a repaired torn tail, an accepted truncation)
+  locks/                            lock files; only MCPack's lock module opens anything here
+  duties/                           one heartbeat file per single duty (<name>.hb), touched every second, never flushed
+  approver/                         the approver socket (approver.sock), when the listener is on its default path
+  evidence/                         the default evidence sink's files and checkpoints.jsonl (see evidence.md)
+  fsync-probe.tmp                   exists only during the startup fsync measurement
+```
+
+`approver/` and `evidence/` are created when first needed, with the same rules as the others.
+
+The directory is created with mode 0700 when it is missing. An existing one must belong to the gate's user and have mode 0700; anything else (another owner, a wider mode, a symbolic link) refuses startup.
+
+- **Back it up** by copying the whole directory while the gate is stopped, or the `journal` file alone at any time. A copy taken while the gate writes may end in a torn batch, which recovery repairs.
+- **Never open or copy anything in `locks/` from inside the gate's process.** Other processes, such as backup tools, may.
+
+## Storage
+
+Every gated call waits for one `fsync`, shared with the calls queued beside it (group commit). How long that takes is the storage's, so the latency budget is per machine: **1 ms + 2 × the `fsync` p99 of the journal's directory** (ADR-002). At startup the gate measures it (at most 64 samples or 500 ms) and warns when the budget is above `fsyncBudgetCeilingMs`:
+
+```
+MCPack: warning: fsync p99 in the journal directory is 31.2 ms (64 samples), so the latency budget here is 63.4 ms, above the 25 ms ceiling. See docs/journal.md (storage).
+```
+
+The numbers are in `handle.metrics().journal.fsyncProbe`.
+
+- **Use local storage with a low `fsync` latency:** local NVMe with power-loss protection, or a provisioned low-latency disk.
+- **Avoid shared or virtualised network volumes.** Their `fsync` tail can reach hundreds of milliseconds; the durable-wait timeout turns a stall into refusals, not hung calls.
+- **Never a container's own filesystem.** It is lost on every redeploy, which would refill quotas and forget approvals. Mount a volume.
+- **WSL:** put the journal on the Linux filesystem (for example under your home directory), never on a Windows drive mounted under `/mnt/`.
+
+### Refused filesystems
+
+Startup refuses a journal directory on (Linux, detected from `statfs`):
+
+- network or virtual filesystems, where locks and flushes aren't reliable: NFS, SMB/CIFS, 9p (including the Windows drives WSL mounts), FUSE, Ceph and AFS;
+- tmpfs and ramfs, which are lost at reboot.
+
+overlayfs (a container's writable layer) starts with a warning. macOS isn't checked: don't put the journal on a network filesystem there either.
+
+**Native Windows** is refused: run the server inside WSL. A deployment with a rulebook or a risk engine refuses to start on native Windows even without `journal.dir`, with the same pointer.
+
+### Windows through WSL
+
+The journal, its locks and the approver socket are POSIX-only in 2.0, so on Windows the server runs inside WSL (WSL 2), and a Windows client starts it through `wsl.exe`. For a stdio server in Claude Desktop or Cursor, the entry runs a shell inside the distribution, changes to the server's directory and starts it:
+
+```json
+{
+  "mcpServers": {
+    "payments": {
+      "command": "wsl.exe",
+      "args": ["-d", "Ubuntu", "--", "bash", "-lc", "cd /opt/payments-gate && exec node server.js"]
+    }
+  }
+}
+```
+
+- Name your distribution after `-d`, and use a path on the Linux filesystem for the server and for `journal.dir`, not a Windows drive under `/mnt/` (9p, refused).
+- `exec` hands stdio to the server, and nothing else may print to stdout: a shell profile or a version manager that writes a line there breaks the MCP stream. Send such output to `/dev/null`.
+- Clients that start the server twice (Claude Desktop does) get two copies of one deployment on one journal, which is supported (below); configure nothing per copy.
+- Run `mcpack` and `mcpack-approve` in a WSL terminal, as the user the server runs as.
+- WSL 2's virtual disk has a slow `fsync` tail: a startup warning above the 25 ms ceiling is common there (see [Storage](#storage)), and under heavy load single flushes have taken hundreds of milliseconds. Fine for development; for production, prefer a Linux machine with local NVMe.
+
+## What startup does
+
+In this order, refusing with an `MCPack: …` message at the first problem:
+
+1. checks the filesystem (before anything is created on it);
+2. creates or checks the directory and its subdirectories;
+3. opens the lock files and takes the shared presence lock, then checks in a child process that the locks hold (on Node 22, Node prints an `ExperimentalWarning` for SQLite, which the locks use; it is harmless);
+4. measures `fsync` (unless `fsyncProbe: 'off'`);
+5. reads the journal from the start, batch by batch, verifying every checksum and both hash chains, and restores the gate's clock to the highest time it holds (since the last clock reset, if there was one);
+6. repairs a torn last batch (a crash during a write), copying the cut bytes to `quarantine/` and recording a `gap` record; **any other damage refuses startup** and prints both ways to recover (see [Recovering a damaged journal](#recovering-a-damaged-journal));
+7. when the evidence sink keeps checkpoints, compares the journal with the checkpoint store's latest checkpoint, read before the journal's write lock is taken, and refuses on any mismatch (see [evidence](evidence.md#the-startup-check));
+8. compares this copy's configuration generation and fingerprint with the journal's (below); a copy whose keys or hash method differ from the journal's [switches](#switching-keys-or-the-hash-method) them;
+9. appends this copy's `writer` record;
+10. performs a clock reset an operator requested, if one is waiting (see [Recovering from a clock jump](#recovering-from-a-clock-jump)), anchors the journal's new checkpoint records in the checkpoint store, then serves.
+
+### Configuration generations
+
+The manifest's `deployment.generation` only goes up: raise it with every configuration change. Each start records it with a fingerprint of the configuration (roles, identity, keys, approvers, the manifest hash, …). Against the highest generation in the journal:
+
+| This copy's generation | Startup |
+|---|---|
+| Higher | Starts. |
+| The same, same configuration | Starts. |
+| The same, another configuration | Refused: `MCPack: another configuration already runs as generation 7. Raise deployment.generation in the manifest for a configuration change.` |
+| Lower | Refused: `MCPack: this copy's configuration generation is 6, but the journal's is 7. A copy with an older configuration can't start; start it with the current manifest.` |
+
+A refused copy appends nothing to the journal.
+
+## When the disk is slow or fails
+
+- **A slow disk:** a call whose records aren't on disk within `durableWaitTimeoutMs` gets the generic refusal (`Refused. (decision dec_…)`) and doesn't run. If its records reach the disk later after all, what it reserved stays charged, marked uncertain, for an operator to release. These refusals count in `metrics().decisions.refusedD9` and `metrics().journal.durableTimeouts`.
+- **A write or `fsync` error** puts the journal in the failed state: nothing more is written or acknowledged, gated calls are refused, and `metrics().journal.state` is `'failed'`. `fsync` is never retried, because after a failed `fsync` the data's state is unknown. Restart the gate once the disk is fixed; recovery checks the journal before serving again.
+
+## Several copies of a deployment
+
+Some clients start a stdio server more than once: Claude Desktop keeps two copies running, and some clients start a short-lived probe copy first. A server may also run several processes. Every copy of one deployment shares its journal, so plans, quotas and rolling caps, holds and approvals, and the evidence chain belong to the deployment, whichever copy a call or an approval reaches. Nothing is configured per copy: give every copy the same configuration and manifest.
+
+### Copies on one machine only
+
+The journal's locks are the machine's own file locks, so **every copy of a deployment must run on the same machine, with the same `journal.dir`**. A hosted server runs one copy.
+
+Copies on several machines, for example behind a load balancer, would each keep a journal of their own. Caps, plans and holds would be split between them: a person could spend each cap once per machine, and a hold made through one machine couldn't be approved through another. Nothing on one machine can see that; only a remote checkpoint store shared by the deployment detects it, because the journals' checkpoints don't match. Copies on several machines (a cluster mode, with a shared database as the lock and the journal) are planned as the first item after 2.0.
+
+### How copies share the journal
+
+- **One writer at a time, per batch.** A copy takes the journal's write lock for each batch it writes. Under the lock it first reads what the other copies wrote since its last batch (catch-up) and checks its batch against that, then appends, flushes and releases. A copy's calls are queued and written together (group commit), so a busy copy takes the lock about once per flush, not once per call. The lock's connection waits in a worker thread, so waiting for it doesn't block the copy's event loop.
+- **Reads that decide catch up first.** Plan and quota checks, approver reads, check-backs and `search_tools` read what the other copies wrote before they answer.
+- **Conflicts are decided again, never charged twice.** When two copies change the same plan or quota at once, the copy that writes second finds its batch out of date at its flush; those calls go through the plan checks, rules, hold admission and reservation again on the new state. `metrics().journal.conflicts.crossCopy` counts them.
+- **Fairness.** A busy copy that writes batch after batch gives the lock up for 0.2 ms after a flush when another copy has written in the last 5 seconds, so an occasional copy isn't kept waiting. A copy alone never waits.
+- **Gate time** is shared too: see [the gate's clock](#the-gates-clock).
+
+### Single duties
+
+Five jobs run in one copy at a time, whichever copy holds that **duty**:
+
+| Duty | What it does |
+|---|---|
+| `listener` | Listens on the approver socket ([approvals](approvals.md#several-copies)) |
+| `events` | Delivers hold events to webhooks and subscribers ([approvals](approvals.md)) |
+| `drain` | Sends evidence to the sink, and appends checkpoints ([evidence](evidence.md#several-copies)) |
+| `sweep` | Expires plans and holds, and deletes what is past its retention |
+| `compaction` | [Compacts](#compaction) the journal |
+
+- A duty's holder touches its heartbeat file, `duties/<name>.hb`, every second. The other copies read it every second too, and try for the duty every 5 seconds.
+- **A holder that exits or is killed** frees its lock, and another copy takes the duty at its next try: within 5 seconds. If the duty had been taken over from a paused copy, the copy that gets the freed lock first checks whether the takeover holder still beats (up to two seconds) and leaves the duty to it.
+- **A holder that is paused** (stopped, under a debugger, hung) is taken over once its heartbeat has stood still for 15 seconds, timed by the other copy's own steady clock (a wall-clock step neither hastens nor delays it): about 15 to 16 seconds after its last beat. A copy that has just started waits a full 15 seconds of its own before it takes anything over. Its writes as holder are refused from then on, and when it resumes it gives the duty up within 5 seconds. While a paused copy still holds the `drain` duty's lock, no copy writes the local evidence files ([evidence](evidence.md#several-copies)).
+- Two copies starting at the same moment never both take a duty, and a copy beats from the moment it takes a duty's lock, however slow its first round of work.
+- **Every change of holder is logged** on the copies involved:
+
+  ```
+  MCPack: took over the drain duty at epoch 4 from writer 2, whose heartbeat hadn't moved for 15.2 s.
+  MCPack: lost the drain duty: its epoch 3 was replaced by epoch 4 (writer 3); this copy stops its work and stands by.
+  ```
+
+  A copy that can't read the journal gives its duties up: `MCPack: gave up the drain duty at epoch 3: the journal couldn't be read (…); this copy stops its work and takes no duty until it can read the journal again.` A clean stop or a resignation logs nothing.
+- **When the sweep duty moves** to another copy, or the copy shuts down, the copy stops its sweep before its next write and waits for the write in flight, at most `durableWaitTimeoutMs`, before releasing the duty. Every sweep write carries the duty's epoch, so a copy that has lost the duty can't write a second `uncertain` record for an execution. `metrics().holds.sweeps` counts a sweep that stopped because this copy lost the duty (with what it did before stopping); `metrics().holds.sweepErrors` doesn't.
+- **A holder's claim survives another copy's compaction.** Compaction restates every record, so the duty's record gets a new version in the other copies while its epoch and writer stay the same. The holder takes the new version for its fence at its next beat once it has read the restated journal (a refused write has read it), and at its next retry at the latest; its refused writes go through again on their own retries. When it had handed out fences since its last look, it logs once while it holds the duty:
+
+  ```
+  MCPack: warning: the sweep duty's fence went stale while this copy held it (epoch 3): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.
+  ```
+
+  The line is inferred from fences handed out, not from a refusal. Fences are also handed out just to check that the copy still holds the duty (the sweep's timer and the compaction check do), so the line can appear without any refusal. A record with this copy's epoch but another writer is another copy's claim: the copy gives the duty up.
+- `metrics().duties` shows, per duty, whether this copy holds it, the duty's epoch (raised at every change of holder) and how many times this copy took it over from a paused holder.
+- **A heartbeat file a copy can't write** (another OS user's file, a read-only disk) is logged once per duty: `MCPack: the drain duty's heartbeat file can't be written (EACCES). Until it can, this copy takes the duty over from no other copy, and while it holds the duty another copy may take it over. Check the owner and permissions of <journal.dir>/duties/drain.hb.` That copy takes no duty over until it can write the file again; while it holds a duty, a copy that can write the file may take that duty over.
+- **A narrow overlap at startup:** a copy that starts just as a paused drain holder dies, beside a copy that took the drain over, can claim the drain at once rather than waiting to see whether the other copy beats; both then hold it for up to 5 seconds, which the fences make harmless.
+
+### A newer configuration
+
+A copy with a higher `deployment.generation` (a new manifest) can start beside running copies ([configuration generations](#configuration-generations)). A running copy that sees it **drains**:
+
+```
+MCPack: generation 8 started; this copy (generation 7) stops taking new calls, finishes 1 run in flight, and exits.
+```
+
+It refuses new calls with the generic refusal (its `denied` records name the rule `journal.superseded`), refuses approver reads with 503 and decisions with `journal_unavailable`, gives up its duties at once, finishes the runs it has in flight, and **exits with code 75** (`EX_TEMPFAIL`), so a process supervisor restarts it with the current configuration. A desktop client sees its server exit: restart the client.
+
+### When a copy stops writing
+
+A copy that finds, while catching up, that the journal is damaged, shorter than it was, written under its own writer number by someone else, switched to another hash setting while it runs, or unreadable, stops writing at once. It keeps the write lock, so no copy writes past the problem, refuses gated calls and logs once:
+
+```
+MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: …
+```
+
+Stop every copy and start again: recovery checks the journal before anything is served, and repairs it or refuses with both ways to recover ([below](#recovering-a-damaged-journal)). A journal replaced by compaction is not a problem: copies reload it.
+
+### What a second busy copy costs
+
+Copies take turns at the write lock, so a copy can wait for another copy's flush. Measured with the board's method on 2026-12-10, for a call of a tool without a plan, as the latency added at p99 (the Hodges–Lehmann estimate over 15 paired repetitions; 5 for the last row):
+
+| | The board's machine (WSL 2 disk, `fsync` p99 7.2 ms) | CI runner (`fsync` p99 0.36 ms) |
+|---|---|---|
+| Two busy copies with 1 caller each, against one copy with 1 caller | +7.4 ms | +1.5 ms |
+| Two busy copies with 16 callers each, against one copy with 32 | +0.8 ms | +2.3 ms |
+| Two busy copies with 16 callers each, against the one-copy budget at 32 callers (2 ms + 2 × `fsync` p99) | 13.5 ms, within 16.5 ms | 13.3 ms, within the CI ceiling |
+| An occasional caller (one call every 100 ms) in a second copy, beside a copy with 32 busy callers, against the same caller in the busy copy | +5.3 ms; never starved, none refused | +23.3 ms; never starved, none refused |
+
+So expect a second busy copy to add up to about one flush (`fsync` p99 plus the holder's own work) to a call's tail. With one caller per copy, two copies sat 0.8 ms over the one-copy budget on the board's machine. On a slow or virtual disk, a single stalled flush delays every copy waiting for the lock; `durableWaitTimeoutMs` bounds how long a call waits.
+
+### Stopping a copy
+
+`handle.destroy()` starts the journal's close: the copy gives up its duties, flushes what is queued, appends a last checkpoint and releases its locks. In 2.0 it doesn't return a promise, so a process that calls `process.exit()` right after it can cut the close short. That is safe (the operating system frees the locks, and the next start repairs a torn last batch), but prefer letting the process end by itself once it has stopped serving.
+
+## The gate's clock
+
+Plans, holds, quotas and rolling caps run on the gate's time, never on the raw system clock. The gate's time is the system clock in whole milliseconds, but never earlier than the highest time the gate has seen (its high-water mark). Every batch in the journal carries the gate's time of the copy that wrote it, and every copy reads every batch's time: at startup, so the mark survives a restart, and whenever it catches up on the batches other copies wrote. A copy writes a batch only after catching up, so batch times in the journal never go down.
+
+**Keep the system clocks of every copy within 5 s of each other** (time sync, such as NTP or chrony; copies on one machine share its clock unless a container or VM keeps its own). A copy whose system clock is more than 5 s behind the gate's time is in the **clock alarm**:
+
+- it logs `MCPack: clock alarm: the system clock is 61234 ms behind the gate's time (the tolerance is 5000 ms). Approval decisions, dead-letter actions, plan-gated calls and declare_intent are refused until it catches up; holds stay pending.` and writes a `clock` evidence record (`event: 'raised'`);
+- plan-gated calls and `declare_intent` get `CLOCK_UNAVAILABLE: The server's clock is being checked. Try this call again later.`, and approval decisions and dead-letter actions are refused with `clock_unavailable` (the approver API answers 503); nothing expires while it lasts, and holds stay pending. Tools without a plan, check-backs and views still answer;
+- `metrics().clock` shows `active: true`, and how far behind in `stepMs`;
+- once the system clock is within 5 s again, it logs `MCPack: clock alarm cleared: the system clock is within 5000 ms of the gate's time again.`, writes a `clock` record (`event: 'cleared'`), and everything works again.
+
+So a copy whose clock runs more than 5 s ahead puts the other copies in the alarm as soon as they read its batches, and the alarm clears when their clocks catch up. A system clock that steps back (by an hour, say) doesn't take the gate's time back with it: expired plans and holds stay expired, and the alarm lasts until the system clock reaches the gate's time again. A `clock` record whose write fails is written again once, with the next batch. At a clean shutdown, the `clock` records not yet written are written before the journal closes, within its close deadline (`durableWaitTimeoutMs`). If that can't be done, because the journal is in the failed state, refuses them, or doesn't confirm them in time, the copy says so once: `MCPack: at shutdown, 1 clock alarm record couldn't be written to the journal (the journal didn't confirm it within 2000 ms).`
+
+A clock that jumps ahead can't be told from real time while it lasts; recover from one with `mcpack journal clock-reset` (below).
+
+## Messages
+
+| Case | Text |
+|---|---|
+| Journal missing | `MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.` |
+| Not absolute | `MCPack: config.journal.dir must be an absolute path, but it is "…".` |
+| Ownership or mode | `MCPack: the journal directory must belong to this user with mode 0700, but it has mode 0755.` |
+| Network or virtual filesystem | `MCPack: the journal directory is on a network or virtual filesystem (9p), where locks and flushes aren't reliable. Use a local disk (for example ext4, xfs or APFS).` |
+| tmpfs or ramfs | `MCPack: the journal directory is on tmpfs, which is lost at reboot. Use a local disk.` |
+| Native Windows | `MCPack: the durable journal isn't available on native Windows in 2.0. Run the server inside WSL; see docs/journal.md.` |
+| Lock self-check | `MCPack: the journal lock self-check failed: a lock this process holds didn't block another process. The journal's filesystem can't hold the journal.` |
+| Without a manifest | `MCPack: config.journal needs config.manifest: …` |
+| Without keys | `MCPack: config.journal needs config.keys: …` |
+| An offline command is running | `MCPack: the journal is in use by an offline command (mcpack journal …) or a copy switching keys; start again when it has finished.` |
+| A damaged journal | `MCPack: the journal is damaged and the gate won't start.`, followed by where, what a truncation would discard, and the commands for both ways to recover. |
+| A newer generation started (at run time) | `MCPack: generation 8 started; this copy (generation 7) stops taking new calls, finishes 1 run in flight, and exits.` (then exit code 75) |
+| A copy stopped writing (at run time) | `MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: …` |
+| A duty taken over (at run time) | `MCPack: took over the drain duty at epoch 4 from writer 2, whose heartbeat hadn't moved for 15.2 s.` (`from a copy with no epoch record`, or `from writer unknown`, when the record doesn't name one) |
+| A duty lost (at run time) | `MCPack: lost the drain duty: its epoch 3 was replaced by epoch 4 (writer 3); this copy stops its work and stands by.`, or `… its epoch 3 is no longer in the journal; …` |
+| A duty given up (at run time) | `MCPack: gave up the drain duty at epoch 3: the journal couldn't be read (…); this copy stops its work and takes no duty until it can read the journal again.` |
+| A heartbeat file that can't be written | `MCPack: the drain duty's heartbeat file can't be written (EACCES). Until it can, this copy takes the duty over from no other copy, and while it holds the duty another copy may take it over. Check the owner and permissions of <journal.dir>/duties/drain.hb.` (once per duty) |
+| A duty's fence gone stale while held (at run time) | `MCPack: warning: the sweep duty's fence went stale while this copy held it (epoch 3): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.` (once while the copy holds the duty; inferred from fences handed out, so it can appear without any refusal) |
+| A switch with copies running | `MCPack: a hash or key switch needs every other copy of this deployment stopped. Stop them (for a desktop client, quit it) and start again.` |
+| A weaker hash method | `MCPack: this copy's hash method is sha256, weaker than the journal's sha384: hash method switches are one-way (sha256, then sha384, then sha512). Start with sha384 or a stronger method.` |
+| A retired key made active again | `MCPack: this copy's active content key "c1" was retired by an earlier switch, and a retired key ID is never active again. The journal's active content key is "c2": start with it, or with a new key ID.` |
+| A switch without checkpoints | `MCPack: warning: the journal switched from … to …, but the evidence sink keeps no checkpoints, so the switch isn't anchored outside the journal.` |
+| A checkpoint older than the snapshot, unverified | `MCPack: the checkpoint store's latest checkpoint is seq 1200, before the journal's first record (seq 1342, a compaction snapshot), and its journal.kept file is missing and no alarm_gap record names seq 1201–1341, so the journal can't be compared with it. …` |
+| A checkpoint older than a kept file that starts after it | The same refusal, naming the kept file: `… and its journal.kept file starts after it too (at seq 1342, a snapshot) and no alarm_gap record in it names seq 1201–1341, so the journal can't be compared with it. …` (or `… and it holds more than one alarm_gap record`, or `… and its alarm_gap record names another stretch than seq 1201–1341`) |
+| A kept file that couldn't be deleted | `MCPack: warning: compaction couldn't delete its kept file (journal.kept), which nothing waits for (…). The replaced journal, deleted data included, stays on disk until the next compaction or the next start deletes it.` |
+| A kept file past its deadline | `MCPack: warning: compaction's kept file (journal.kept) is past its raw-data deadline, but the evidence sink has acknowledged evidence only through … of the … it holds; …` |
+| Compaction skipped for lack of space | `MCPack: warning: compaction is due but skipped: the journal's filesystem has 90 MiB free, and compaction needs the journal's size (100.4 MiB) plus 128 MiB. The journal keeps growing until there is room; with under 64 MiB free, gated calls are refused. Free some space or move the journal to a larger disk. This warning repeats at most once an hour while it lasts.` |
+
+## Compaction
+
+The journal only grows, so MCPack compacts it. One copy of the deployment does it (the compaction duty) when one of these is due (not configurable). It prepares the snapshot first, while every copy goes on writing, and holds the write lock only to add what was written meanwhile and write the snapshot out:
+
+- the journal file has reached 100 MiB and twice the size of the snapshot it starts with. A file that was never compacted has no snapshot, so only its size counts;
+- an hour has passed since the file started and it holds deleted sealed data (requests and results of finished holds, kept results of operations; deleting an operation record that kept no result doesn't count);
+- a day has passed since the file started.
+
+Comparing the file with its own snapshot means a large live state can't make compaction run at every check: compaction by size waits until at least as much has been written since the snapshot as the snapshot holds. The file stays under 100 MiB or twice the live state, whichever is larger, plus the few seconds of writes before the next check (about 30 MiB at 1,000 calls a second). Compaction wants that much free space plus 128 MiB, and `journal.kept` takes as much again while it waits (below). Without the room, a due compaction is skipped and the journal keeps growing: the gate logs a warning when that starts, then at most once an hour while it lasts. For the usual small live state, allow about 400 MiB for the journal directory. A restart after a crash reads the whole file: about 2 to 2.5 seconds for 100 MiB of gated calls on a fast machine with the file in the page cache, longer on a slower CPU or from a cold disk.
+
+**How long the write lock is held.** One compaction holds the write lock while it seals and writes the snapshot, so every copy's writes wait for a time that grows with the live state, with the number of records as well as their bytes. On a fast desktop CPU that is about 5.9 ms plus 10.7 ms per MiB of small (about 690-byte) window records. It reaches `durableWaitTimeoutMs`'s 2 s default near 186 MiB of such live state there, and earlier on slower CPUs. Calls that wait through it get the generic refusal.
+
+Compaction writes a **snapshot**: every key of the live state (plans, holds and their tombstones, quotas and rolling caps, reservations, seal counters, duty records, the sink's position), without what is no longer needed (closed plans no dead letter refers to, hold events every configured subscriber acknowledged, holds closed by a key switch with the records of their runs, operation records past their retention). It starts with a `checkpoint` record that continues both hash chains from the end of the replaced journal, so the chain verifies across it. The snapshot is written to `journal.compact.tmp`, flushed, and renamed over `journal`; the replaced file stays as `journal.kept`. Every other copy notices the new file and reloads it before its next write.
+
+**The kept file** is deleted once it is no longer needed:
+
+- the evidence sink has acknowledged every evidence record in it (the drain reads them from it until then), and
+- when the sink keeps checkpoints, the checkpoint store holds a checkpoint at or after the snapshot's first record.
+
+Without a checkpoint store, and with nothing left to send, it is deleted at once. **If the checkpoint store stays unreachable,** the kept file is deleted anyway a day after the oldest deleted sealed data in it (the raw-data deadline), and the gate writes an `alarm_gap` evidence record naming the stretch of history the checkpoint store can no longer verify. A kept file whose evidence the sink hasn't acknowledged is not deleted at the deadline: evidence is never dropped unsent (see [when the disk is slow or fails](#when-the-disk-is-slow-or-fails)), and a warning is logged. No second compaction starts while a kept file waits.
+
+The kept file is deleted only while the journal's write lock is held, and only by the compaction that made it: the copy deleting it first catches up and checks that the compaction record still names that compaction and that nothing waits for the file. A copy that paused after settling a kept file (stopped, frozen) therefore never deletes a newer kept file another copy made meanwhile. When nothing waits for the kept file at all, compaction deletes it before releasing the write lock; this adds one directory sync, a few milliseconds, to compaction's hold. If that deletion fails, compaction still completes and logs a warning, and the next compaction or start deletes the file:
+
+```
+MCPack: warning: compaction couldn't delete its kept file (journal.kept), which nothing waits for (EIO: i/o error, unlink). The replaced journal, deleted data included, stays on disk until the next compaction or the next start deletes it.
+```
+
+**At startup,** when the checkpoint store's latest checkpoint is older than the snapshot, the gate compares it with `journal.kept` (which must verify up to the snapshot and reproduce the snapshot's records exactly) or with an `alarm_gap` record naming exactly the stretch after it. Otherwise startup is refused. A backup of the journal directory taken with its `journal.kept` file restores cleanly. If the checkpoint store stayed unreachable past a kept file's raw-data deadline, that kept file was deleted after an `alarm_gap` record named the stretch that can no longer be verified, and a later compaction may have run while the store was still away. A restart before the store catches up then verifies the newer kept file and accepts the one `alarm_gap` record in it, which must name exactly the stretch from the store's latest checkpoint to the earlier snapshot. Anything else (no such record, two of them, another stretch) is refused as before.
+
+A crash during compaction leaves either the old journal (and `journal.compact.tmp`, removed at the next start) or the new one; a crash between the hard link and the rename leaves two names on the old file, and startup removes the extra one.
+
+## Record sizes
+
+Every record is at most 16 KiB. `handle.metrics().records` reports the p99 record size, how many records passed 80% of the limit (`nearCap`), shortened facts, and `record_too_large` refusals at hold time and at decision time. When the p99 passes 80% of the limit, the gate logs once:
+
+`MCPack: warning: journal records are near their size limit: the p99 record is 13400 bytes of 16384 (82%; 12 records past 80% so far). Calls whose records would pass the limit are refused (record_too_large); look at large facts, approver attestations, held requests and the 'raw' evidence profile. See docs/journal.md (record sizes).`
+
+## Switching keys or the hash method
+
+Changing the active content key, the principal key or the hash method is a **switch**, which the journal records. (In 2.0 the hash method is SHA-384 and can't be configured, so in practice a switch is a key rotation.) It happens at startup, with every other copy of the deployment stopped:
+
+1. A copy whose keys differ from the journal's asks for the presence lock exclusively. While other copies run it retries for 10 s, reading the journal's setting again each time (another copy starting with the same new keys may switch first, and then this one starts normally), and then refuses to start.
+2. For a content-key or method change, it closes every live hold and plan made under the old key: a pending hold is closed and its stored request deleted; a hold whose call was running becomes a dead letter; a plan is closed (the agent declares a new one). This is written in batches of at most 128 items; a switch stopped partway is continued by the next start.
+3. Dead letters, and every running rolling cap, usage window and admission counter, are **carried**: they keep their old-key names, and the retired key reads them until their windows end, so a rotation never resets a limit (board decision Q5 (a)). Keep the old content key in the key file's `retired` list until the longest window has ended and every dead letter is settled.
+4. The switch's `checkpoint` record is appended to the checkpoint store, and the copy serves only once it is acknowledged.
+
+A principal-key change alone closes nothing: each hold's stored pseudonym is recomputed from its stored request, and older pseudonyms still verify under the retired principal key, which should stay in the `retired` list. Switches are one-way: a weaker hash method, or a retired key ID made active again, refuses startup.
+
+## Recovering a damaged journal
+
+When the journal is damaged beyond a torn last batch (a batch that fails its checksum with valid batches after it, a CRLF conversion, a chain fork, a repeated sequence number), the gate refuses to start and prints what a truncation would discard and both ways out:
+
+```
+MCPack: the journal is damaged and the gate won't start.
+  Damage: journal, byte offset 1048576: batch seq 2040–2047 from writer 3 fails its checksum, and valid batches follow it.
+  Accepting a truncation discards 3 acknowledged batches, seq 2048–2101 (writers 3 and 4):
+    41 calls, 2 holds, 1 approval, 12 quota changes. IDs: mcpack journal verify /var/lib/mcpack/payments
+    Discard-list digest: sha384:6c0e…
+  Option 1, restore from a backup, then start again:
+    mcpack journal restore /var/lib/mcpack/payments --from BACKUP_DIR
+  Option 2, accept exactly the listed truncation, then start again:
+    mcpack journal accept-truncation /var/lib/mcpack/payments --after-seq 2039 --discard-digest sha384:6c0e…
+```
+
+A torn last batch (a crash in the middle of a write) is not damage: the next start copies it to `quarantine/torn-<first seq>-<unix ms>.bin`, cuts it off and records a `gap` record, without asking.
+
+**Look first.** `mcpack journal verify <dir>` prints the same damage, then every discarded batch with the IDs it recorded: the decision IDs of calls and approvals, the hold IDs and the quota keys. It only reads, so it is safe while copies run.
+
+Both options change the journal, so **every copy of the deployment must be stopped** (for a desktop client, quit it): the command takes the journal's presence lock exclusively and refuses while any copy holds it. Run it as the user the gate runs as; the journal directory must belong to that user with mode 0700, as at startup.
+
+### Option 1: restore a backup
+
+```
+mcpack journal restore /var/lib/mcpack/payments --from /backups/payments-2026-12-08
+```
+
+`--from` names a directory holding a copy of the journal as `journal` (a copy of the whole journal directory, or of the `journal` file alone, taken at any time). The command:
+
+1. copies the backup's journal next to the journal (as `journal.restore.tmp`), `fsync`s it and verifies the copy: a damaged or empty backup is refused (exit 3) and nothing changes. A backup taken while copies were writing may end in an incomplete batch; that is accepted, and the next start repairs it;
+2. shows the backup, the current journal and what will happen, and asks for "yes" (or takes `--yes`);
+3. keeps the current journal as `journal.damaged-<unix ms>`, for forensics, and puts the copy in its place, `fsync`ing the directory. A `journal` exists at every step, so an interruption never leaves a partial one.
+
+Everything recorded after the backup was taken is gone. A checkpoint store that holds a checkpoint after the backup's last seq will still refuse startup, by design: the backup is older than evidence already anchored outside the journal.
+
+### Option 2: accept the listed truncation
+
+```
+mcpack journal accept-truncation /var/lib/mcpack/payments --after-seq 2039 --discard-digest sha384:6c0e…
+```
+
+Copy both values from the refusal (or from `verify`). The command recomputes the list of batches after `--after-seq` and **refuses (exit 1) unless its digest is the one given**: the digest covers every listed batch, the cut point and the file's length, so a journal that changed since the list was shown (another batch, other bytes) is never truncated on the strength of an old list. Then it:
+
+1. copies every byte after the cut point to `quarantine/accepted-<after seq>-<unix ms>.bin` and `fsync`s it;
+2. writes a `gap` evidence record at the cut point (`cause: 'accepted_truncation'`, `lastGoodSeq`, `discardedBytes`, `discarded: { fromSeq, throughSeq }` and `quarantineFile`), `fsync`s it, and only then cuts the file after it. An interruption between the two leaves a journal the next start refuses again (run the new refusal's command), never one that looks clean without its gap record.
+
+The gap record's batch carries writer number 0 and the gate's time (the system clock, never below the time the journal holds: its highest batch time, or a clock reset's time after one). Its `policyHash` is the last one recorded before the cut.
+
+**Writer 0 is reserved for offline operator tools.** Every batch the gate writes carries the writer number of the copy that wrote it, and a `writer` record names that copy; copies number themselves from 1. Batches the `mcpack` command writes carry 0, with no `writer` record, so a reader can tell them apart from any copy's.
+
+**When the first batch is damaged** (for example, after a CRLF conversion), a truncation would keep nothing: the refusal and `verify` say Option 2 isn't available and offer a new history instead, and `accept-truncation` refuses `--after-seq 0` (exit 1). Restore a backup, or, to start a new history, stop every copy and move the journal directory away.
+
+## Recovering from a clock jump
+
+A system clock that jumps **ahead** (a misconfigured time server sets it a day forward, say) looks like real time while it lasts: plans and holds expire early, which refuses more, never less. But records written then carry the future time, and the gate's time never goes back, so once the clock is fixed every copy holds the gate's time at the future time and stays in the clock alarm until the system clock gets there: up to the size of the jump.
+
+To recover in minutes instead (board decision Q8 (a)):
+
+1. Stop every copy of the deployment (for a desktop client, quit it).
+2. With the clock fixed, run `mcpack journal clock-reset <dir>`. It prints the gate's time and the system clock, asks for "yes" (or takes `--yes`), and records a reset request in the journal (a batch under writer 0). It refuses (exit 1) while any copy runs, when the system clock isn't behind the gate's time, and when the journal ends in an incomplete batch (start one copy and stop it to repair the tail, then run it again); a damaged journal exits 3.
+3. Start the gate again. Before it serves, the first copy to start:
+   - expires, at the old gate time, every plan and hold that had expired by then: holds get their usual `expired` evidence records and `hold.expired` events, and plans are set to expire at the request's time (when `clock-reset` ran), so nothing comes back to life when the gate's time goes back;
+   - writes a `clock` evidence record, `{ event: 'reset', wall, highWater, stepMs, expiredAtReset }`, and logs `MCPack: clock reset: the gate's time was 2026-12-10T09:00:00.000Z, 79200000 ms ahead of the time it resets to (2026-12-09T11:00:00.000Z). 3 plans and holds that had expired by then stay expired; the gate's time is the system clock again.`;
+   - from then on runs on the system clock. Every other copy does the same where it reads the record: at startup, or while catching up. When two copies start at once, one of them performs the reset and the other reads it.
+
+The time the gate resets to (the record's `wall`) is the system clock, but never earlier than the request's time. Every copy that takes part moves expiries to that one recorded time, not to its own clock reading, so every copy's clock drops to a time no earlier than any expiry move. That holds even when two copies take part and their system clocks differ or step back between their readings (some virtual machines step the clock back by seconds). A copy whose clock is behind the request's time by less than 5 s raises no clock alarm; its gate time holds at the reset's time until its clock passes it.
+
+`mcpack journal verify` accepts a batch time lower than the one before it only in the batch holding a reset record and in the batch right after it.
+
+**A limit of 2.0: plans and holds created during the jump keep their later expiry.** A plan declared while the clock was a day ahead was given an expiry a day ahead too, and a reset doesn't shorten it: after the reset it stays usable for up to the size of the jump longer than its requested lifetime. The same goes for a hold made then. So the copy that performs the reset lists every such plan and hold that is still open, by count and ID only:
+
+```
+MCPack: warning: 2 plans and 1 hold still open were created during the clock jump (after 2026-12-09T11:00:00.000Z), so they expire later than their lifetime allowed, by up to 79200000 ms: plans plan_x0R…, plan_Qm9…; holds hold_b2F…. An approver can deny a hold that shouldn't stay open (mcpack-approve deny <hold>). Approved plans stay usable until they expire.
+```
+
+At most 20 IDs of each kind are listed, then how many more. Review them: deny the holds that shouldn't stay open (denying a plan's hold also closes that plan). An approved plan can't be closed by an operator in 2.0: it is used up or expires.
+
+Also left as they were: rolling caps, usage windows and per-person counters that started during the jump keep counting until the system clock passes them, so they refuse more, not less. `expiredAtReset` counts what the copy that wrote the record expired; when two copies start at once, the other may have expired some first.
+
+If the copy can't complete the reset (the journal refuses its record or fails), it doesn't start: `MCPack: the clock reset requested with mcpack journal clock-reset couldn't be recorded (the journal refused it: …), so the gate won't start. Check the journal with mcpack journal verify <dir>, then start again.`
+
+## The `mcpack` command
+
+`mcpack` is installed with the package, beside `mcpack-approve`. `<dir>` is the deployment's `journal.dir`.
+
+| Command | Copies stopped | Does |
+|---|---|---|
+| `mcpack journal verify <dir> [--json] [--checkpoints <file>]` | No | Checks framing, checksums, both hash chains, the hash-setting history and header times; prints the summary, or the first damage with its discard list and both options. With `--checkpoints`, also compares the journal with a `checkpoints.jsonl` and prints the first checkpoint it diverges from (see [evidence](evidence.md#checkpointsjsonl)) |
+| `mcpack journal restore <dir> --from <backup dir> [--yes]` | Yes | Option 1 above |
+| `mcpack journal accept-truncation <dir> --after-seq <n> --discard-digest <digest> [--yes]` | Yes | Option 2 above |
+| `mcpack journal clock-reset <dir> [--yes]` | Yes | Records a clock reset request, which the next copy to start performs (see [Recovering from a clock jump](#recovering-from-a-clock-jump)). The request's time is the time expired plans are set to, and the gate resets to no earlier |
+| `mcpack manifest hash <file>` | — | Validates the manifest's structure as the gate reads it and prints its hash, the value for `config.manifest.hash` |
+| `mcpack manifest check <file> [--json]` | — | As `hash`, plus the rulebook's checks that need no tool schemas; prints the hash, deployment ID, generation, evidence profile and counts |
+| `mcpack --help`, `mcpack --version` | — | — |
+
+Without `--yes`, `restore`, `accept-truncation` and `clock-reset` ask for "yes" on the terminal; with no terminal (a script, a pipe) they refuse before reading anything.
+
+**Exit codes:**
+
+| Code | Meaning |
+|---|---|
+| 0 | Done, or verified clean |
+| 1 | Refused: another copy is running, the discard digest doesn't match, or `--yes` is missing with no terminal to confirm on (also: a declined confirmation, `--after-seq 0`, an `--after-seq` that isn't a verified batch end, nothing after `--after-seq`; `clock-reset` with nothing to reset, an empty journal, or an incomplete last batch) |
+| 2 | Usage error |
+| 3 | Damage, mismatch or invalid input found (`verify`, including a checkpoint the journal diverges from, `restore`'s backup, `clock-reset` on a damaged journal, `manifest hash` and `check`) |
+| 4 | I/O or permission error (a missing journal or file included) |
+
+Every line printed is escaped for the terminal: control, BiDi and invisible characters from a journal, a manifest or an argument appear as `\u{…}`. `--json` output is ASCII, other characters written as JSON `\u` escapes. On Node 22, `restore`, `accept-truncation` and `clock-reset` may print Node's `ExperimentalWarning` for SQLite, which MCPack's locks use; it is harmless.
+
+### `journal verify`
+
+```
+$ mcpack journal verify /var/lib/mcpack/payments
+journal: 18,224 records in 2,113 batches, seq 1–18224, evidence 1–6031; setting sha384 c3/p1 since seq 1
+damage: none
+```
+
+After a hash or key switch the setting reads `setting sha384 c2/p1 since seq 1, then sha384 c3/p1 since seq 9001`. An incomplete last batch adds a `tail:` line and still exits 0: while copies run it is a write in progress, and after a crash it is a torn tail the next start repairs. If compaction replaces the journal during the read, the read starts again (at most three times). With damage, the summary is followed by the damage, the discard list batch by batch with its IDs, the digest and both commands, and the exit code is 3.
+
+#### `journal verify --json`
+
+```json
+{
+  "records": 18224,
+  "batches": 2113,
+  "seq": { "first": 1, "last": 18224 },
+  "evidenceSeq": { "first": 1, "last": 6031 },
+  "settings": [
+    { "fromSeq": 1, "alg": "sha384", "contentKeyId": "c3", "principalKeyId": "p1", "reason": "first" }
+  ],
+  "tail": null,
+  "damage": null
+}
+```
+
+| Key | Value |
+|---|---|
+| `records`, `batches` | Counts in the valid batches read |
+| `seq`, `evidenceSeq` | `{ first, last }` of the valid batches read; `null` when none is valid |
+| `settings` | The hash-setting history: the file's first setting, then each switch from the seq it applies (`reason` is `first`, `restatement` or `switch`) |
+| `tail` | `{ offset, bytes, afterSeq }` of an incomplete last batch, or `null` |
+| `damage` | `null`, or the first damage: `offset`, `kind`, `batch` (`{ firstSeq, lastSeq, writer }` or `null`), `afterSeq`, `description`, `discardDigest`, and `discard`, the discard list as its digest covers it (`v`, `journal`, `afterSeq`, `truncateAt`, `fileBytes`, and `batches`, each with `offset`, `bytes`, `firstSeq`, `lastSeq`, `writer`, `time`, `payloadCrc`, `calls`, `holds`, `approvals`, `quotaChanges`) |
+
+### `manifest hash` and `manifest check`
+
+```
+$ mcpack manifest hash /etc/mcpack/payments/manifest.json
+sha384:4b1d0c…e92a
+$ mcpack manifest check /etc/mcpack/payments/manifest.json
+manifest: sha384:4b1d0c…e92a
+deployment: payments-prod, generation 7
+evidence profile: facts
+tools: 2 (payments: 2)
+rulebook: version 1, 1 tool rule, plan approver role "finance-lead"
+hooks: roleMapping 2026-12-01, riskEngine rules-1.4
+Startup also checks the rulebook against the served tools and the roles, and the pins against the tools served.
+```
+
+An invalid manifest exits 3 with the JSON path of the first problem (`mcpack: manifest.deployment.generation must be a positive integer, …`); a missing or unreadable file exits 4.
+
+`check` is structural. Its rulebook checks are the ones that need neither the tools' input schemas nor the roles: only known keys, `version` 1, every `tools` entry an object for a tool the manifest pins, `planApproverRole` a non-empty string, and the types of `planCaps`, `rollingCaps` and `admission`. **The full validation happens at startup**: each rule against its tool's input schema, every role name against the roles, the pins against the tools actually served, and a version for each code hook. A manifest `check` accepts can still be refused there.
+
+#### `manifest check --json`
+
+```json
+{
+  "hash": "sha384:4b1d0c77e92a",
+  "deployment": { "id": "payments-prod", "generation": 7 },
+  "profile": "facts",
+  "tools": 2,
+  "rulebook": { "version": 1, "rules": 1 },
+  "hooks": { "roleMapping": "2026-12-01", "riskEngine": "rules-1.4" }
+}
+```
+
+`rulebook` is `null` without a rulebook; `hooks` holds the version of each code hook the manifest names.

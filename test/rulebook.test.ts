@@ -4,8 +4,10 @@
  * canonicalisation (SP-4, GN-5, RB-17), conditions on canonical values (GN-6),
  * plan-cap tables (FU-16, RB-21) and the startup wiring (VW-3, AP-15).
  */
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { ToolBackend } from '../src/backend.js';
+import { canonicalise } from '../src/canonical.js';
 import type { KeyProvider } from '../src/keys/provider.js';
 import { canonicaliseTarget, evaluateCondition, forwardTarget, MAX_ROLLING_CAPS_PER_TOOL, MAX_TARGET_ELEMENTS, MISSING, readMeasure, resolvePointer, targetOfCall, toPointer, applySteps, groupCount } from '../src/rulebook/target.js';
 import type { NormalisedRulebook, Rulebook } from '../src/rulebook/types.js';
@@ -554,7 +556,8 @@ describe('rulebook: policy hash', () => {
   it('RB-10: the hash is stable under key order and changes on any value', () => {
     const { rb } = load();
     const hash = policyHash(rb);
-    expect(hash).toMatch(/^sha384:[A-Za-z0-9_-]{64}$/);
+    // D-19-05 (19-06): lowercase hex, as every other digest (ADR-004 decision 9); Phase 18 wrote base64url.
+    expect(hash).toMatch(/^sha384:[0-9a-f]{96}$/);
     const reverse = (value: unknown): unknown => {
       if (Array.isArray(value)) return value.map(reverse);
       if (typeof value === 'object' && value !== null) {
@@ -585,6 +588,15 @@ describe('rulebook: policy hash', () => {
     explicit.tools.push.handlerTimeoutMs = 30_000;
     explicit.planCaps['*'].aboveCapPerDay = 3;
     expect(policyHash(load(explicit).rb)).toBe(hash);
+  });
+
+  it('SL-4: the policy hash is sha384 and the lowercase hex of the canonical rulebook; no rulebook hashes null', () => {
+    const { rb } = load();
+    const hash = policyHash(rb);
+    expect(hash).toMatch(/^sha384:[0-9a-f]{96}$/);
+    expect(hash).toBe(`sha384:${createHash('sha384').update(canonicalise(rb), 'utf8').digest('hex')}`);
+    expect(policyHash(null)).toBe(`sha384:${createHash('sha384').update('null').digest('hex')}`);
+    expect(policyHash(null)).toMatch(/^sha384:[0-9a-f]{96}$/);
   });
 });
 
@@ -720,9 +732,25 @@ describe('rulebook: startup (assemble)', () => {
     plain.handle.destroy();
   });
 
-  it('config.rulebook triggers the store guard (D-18-36) and the keys requirement (rule 10)', () => {
+  it('19-06: a rulebook from the manifest names manifest.rulebook in every refusal', () => {
+    const context = { tools: TOOLS, roles: ROLES, mode: 'enforce', keys: true, path: 'manifest.rulebook', warn: () => undefined } as const;
+    expect(() => normaliseRulebook({ ...clone(), version: 2 }, context)).toThrow('MCPack: manifest.rulebook.version must be 1');
+    expect(() => normaliseRulebook(clone(), { ...context, keys: false })).toThrow(
+      'MCPack: manifest.rulebook is set in enforce mode, but config.keys is missing',
+    );
+    const capped = clone();
+    capped.planCaps['*'].tools.nowhere = { calls: 1 };
+    expect(() => normaliseRulebook(capped, context)).toThrow('which has no entry in manifest.rulebook.tools.');
+    const rolling = clone();
+    rolling.rollingCaps[0].tools = ['nowhere'];
+    expect(() => normaliseRulebook(rolling, context)).toThrow('which has no entry in manifest.rulebook.tools.');
+    // The default path stays config.rulebook.
+    expect(() => normaliseRulebook(rolling, { ...context, path: undefined })).toThrow('which has no entry in config.rulebook.tools.');
+  });
+
+  it('config.rulebook triggers the journal requirement (D-18-36; 19-07) and the keys requirement (rule 10)', () => {
     const { store: _store, ...noStore } = input();
-    expect(() => assemble({ roles: ROLES, keys, rulebook: EXAMPLE }, noStore)).toThrow('in-memory state store is for tests only');
+    expect(() => assemble({ roles: ROLES, keys, rulebook: EXAMPLE }, noStore)).toThrow('config.journal.dir is required');
     expect(() => assemble({ roles: ROLES, rulebook: EXAMPLE }, input())).toThrow(
       'MCPack: config.rulebook is set in enforce mode, but config.keys is missing',
     );

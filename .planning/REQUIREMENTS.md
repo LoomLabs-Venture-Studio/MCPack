@@ -66,11 +66,11 @@ All ten met on 2026-12-09, pending the board's merge; test and doc references pe
 
 ### Phase 19: Sealed policy and evidence plumbing
 
-- [ ] **REQ-v2-sealed-rulebook**: The rulebook (roles, tool rules, caps, targets, approval thresholds, evidence profile) is loaded by hash; the gate refuses to start on an unsealed or mismatched rulebook, and the configuration fingerprint covers it.
-- [ ] **REQ-v2-deployment-manifest**: A deployment manifest and authorized-path schemas describe what the deployment may reach.
-- [ ] **REQ-v2-evidence-failure**: Decision D9 (what happens when evidence can't be written) holds: at the buffer limit or on a disk failure, enforce mode refuses gated calls with a generic refusal and an alert, and never drops an accepted record; watch-only mode carries on and writes a gap record with a lower-bound count; space is reserved for refusal and gap records; a durable-wait timeout turns a stalled device into the D9 refusal.
-- [ ] **REQ-v2-analytics-view**: v1.1's usage analytics become a view over evidence records; the public analytics API (search, call, denial, miss) keeps working in 2.0, or every change is listed in the migration guide.
-- [ ] **REQ-v2-latency-durable-ci**: The durable path meets the per-machine latency budget, at most 1 ms + 2 × fsync_p99 added at p99 on the Phase 16 benchmark at 32 concurrent calls, after the write-path changes ADR-002 §3 requires (completion records deferred in sequence order without breaking the chain; the extra wait at 32 concurrent calls removed). CI measures its own fsync_p99 with at least 1,000 samples, uses full-length cells, and includes a two-copy cell.
+- [x] **REQ-v2-sealed-rulebook**: The rulebook (roles, tool rules, caps, targets, approval thresholds, evidence profile) is loaded by hash; the gate refuses to start on an unsealed or mismatched rulebook, and the configuration fingerprint covers it.
+- [x] **REQ-v2-deployment-manifest**: A deployment manifest and authorized-path schemas describe what the deployment may reach.
+- [x] **REQ-v2-evidence-failure**: Decision D9 (what happens when evidence can't be written) holds: at the buffer limit or on a disk failure, enforce mode refuses gated calls with a generic refusal and an alert, and never drops an accepted record; watch-only mode carries on and writes a gap record with a lower-bound count; space is reserved for refusal and gap records; a durable-wait timeout turns a stalled device into the D9 refusal.
+- [x] **REQ-v2-analytics-view**: v1.1's usage analytics become a view over evidence records; the public analytics API (search, call, denial, miss) keeps working in 2.0, or every change is listed in the migration guide.
+- [x] **REQ-v2-latency-durable-ci**: The durable path meets the per-machine latency budget, at most 1 ms + 2 × fsync_p99 added at p99 on the Phase 16 benchmark at 32 concurrent calls, after the write-path changes ADR-002 §3 requires (completion records deferred in sequence order without breaking the chain; the extra wait at 32 concurrent calls removed). CI measures its own fsync_p99 with at least 1,000 samples, uses full-length cells, and includes a two-copy cell.
 
 ### Phase 20: Adapter conformance and end-to-end example
 
@@ -135,18 +135,18 @@ All eighteen met on 2026-12-09, pending the board's merge (`18-PHASE-GATE.md`). 
 
 ### Owned by Phase 19
 
-- [ ] **R-3** *Recovery before calls*: only a defined torn tail is repaired (quarantined, then truncated); every other kind of damage stops startup, and the refusal presents both recovery options. [TM-41]
-- [ ] **R-10** *Evidence*: a record is durable before its decision takes effect; arguments are keyed hashes; the evidence profile declares what may be in clear (`facts` by default); chain and checkpoints sit behind `EvidenceSink`. [TM-40 to TM-45]
-- [ ] **R-12** *Serialised writers*: an OS advisory lock on the journal for each write batch, released by the kernel on death; lock files in a dedicated directory with one opener each; every copy catches up before it writes; sequence continuity and the chain detect a writer that bypassed the lock; network filesystems refused. [TM-46, TM-55, TM-57]
-- [ ] **R-13** *Short writes*: every append writes all bytes or the journal fails closed; nothing is acknowledged before all bytes are written and flushed. [TM-40, TM-45]
-- [ ] **R-14** *Size*: caps on every caller-controlled persisted field and on growing state; per-record and per-batch limits; operational metrics for the caps; streaming recovery; compaction before the first gated release. [TM-49]
-- [ ] **R-17** *Hashes at rest*: every persisted content hash keyed; principal keys in evidence pseudonymous. [TM-43, TM-44]
-- [ ] **R-18** *State integrity*: the hash chain covers state records as well as evidence records. [TM-42]
-- [ ] **R-19** *Hash agility*: every persisted hash names its method and key; unknown methods rejected; switches one-way and pinned to a sequence number. [TM-42, TM-43, TM-44, TM-54]
-- [ ] **R-20** *Several copies*: plans, holds, approvals, budgets, grants, rolling caps and the evidence chain are shared by every copy of a deployment; single duties held by one copy at a time; copies that would decide differently can't run on one configuration generation. [TM-55, TM-56, TM-57]
-- [ ] **R-29** *Storage latency visible*: the gate measures fsync latency in the journal directory at startup, logs and reports it, and warns when the budget formula passes a configured ceiling. [TM-47]
-- [ ] **R-30** *The outside anchor can be checked*: a checkpoint-capable sink offers an authenticated read of its latest checkpoint and a compare-and-append; startup compares before it re-sends; compaction keeps the replaced file until its restatement is acknowledged or the raw-data deadline passes. [TM-41, TM-42, TM-54]
-- [ ] **R-33** *Time*: every batch that reserves budget, starts a run or activates a plan carries a `notAfter`; expiry checks and timestamps use the gate's time, which never goes backwards. [TM-14, TM-38, TM-60, TM-72]
+- [x] **R-3** *Recovery before calls*: only a defined torn tail is repaired (quarantined, then truncated); every other kind of damage stops startup, and the refusal presents both recovery options. [TM-41]
+- [x] **R-10** *Evidence*: a record is durable before its decision takes effect; arguments are keyed hashes; the evidence profile declares what may be in clear (`facts` by default); chain and checkpoints sit behind `EvidenceSink`. [TM-40 to TM-45]
+- [x] **R-12** *Serialised writers*: an OS advisory lock on the journal for each write batch, released by the kernel on death; lock files in a dedicated directory with one opener each; every copy catches up before it writes; sequence continuity and the chain detect a writer that bypassed the lock; network filesystems refused. [TM-46, TM-55, TM-57]
+- [x] **R-13** *Short writes*: every append writes all bytes or the journal fails closed; nothing is acknowledged before all bytes are written and flushed. [TM-40, TM-45]
+- [x] **R-14** *Size*: caps on every caller-controlled persisted field and on growing state; per-record and per-batch limits; operational metrics for the caps; streaming recovery; compaction before the first gated release. [TM-49]
+- [x] **R-17** *Hashes at rest*: every persisted content hash keyed; principal keys in evidence pseudonymous. [TM-43, TM-44]
+- [x] **R-18** *State integrity*: the hash chain covers state records as well as evidence records. [TM-42]
+- [x] **R-19** *Hash agility*: every persisted hash names its method and key; unknown methods rejected; switches one-way and pinned to a sequence number. [TM-42, TM-43, TM-44, TM-54]
+- [x] **R-20** *Several copies*: plans, holds, approvals, budgets, grants, rolling caps and the evidence chain are shared by every copy of a deployment; single duties held by one copy at a time; copies that would decide differently can't run on one configuration generation. [TM-55, TM-56, TM-57]
+- [x] **R-29** *Storage latency visible*: the gate measures fsync latency in the journal directory at startup, logs and reports it, and warns when the budget formula passes a configured ceiling. [TM-47]
+- [x] **R-30** *The outside anchor can be checked*: a checkpoint-capable sink offers an authenticated read of its latest checkpoint and a compare-and-append; startup compares before it re-sends; compaction keeps the replaced file until its restatement is acknowledged or the raw-data deadline passes. [TM-41, TM-42, TM-54]
+- [x] **R-33** *Time*: every batch that reserves budget, starts a run or activates a plan carries a `notAfter`; expiry checks and timestamps use the gate's time, which never goes backwards. [TM-14, TM-38, TM-60, TM-72]
 
 ### Owned by Phase 21
 
@@ -166,8 +166,8 @@ The spike report (§4, §7) lists what Phase 16 left open for Phase 17 and later
 | **FU-04** | A `call_tool` chat run over stdio on Cursor (optional) | Report §4, §7 | 17 (waived by the board, 2026-12-07) |
 | **FU-05** | Choose the default tool surface: whether to list each caller's role-visible tools in addition to `call_tool` (a question of token cost for clients without their own deferred tool loading) | Report §4, §7; ADR-002 §1 | 17 (met 2026-12-07) |
 | **FU-06** | QA LOW-2, on red-team finding RT-18: the raw scan compares keys after JSON unescaping, so `"amount"` duplicates `amount` and `"__proto__"` is `__proto__`; both go into Phase 18's test 7 | Report §7 | 18 (met 2026-12-09) |
-| **FU-07** | QA LOW-3, on RT-20: a forward system-clock step is permanent because the gate's time never comes back down; cap how far the gate's time may lead the system clock, or document an operator recovery procedure | Report §7 | 19 |
-| **FU-08** | QA LOW-4, on RT-02: block compaction while a restatement is unacknowledged, so a second compaction can't overwrite the kept file | Report §7 | 19 |
+| **FU-07** | QA LOW-3, on RT-20: a forward system-clock step is permanent because the gate's time never comes back down; cap how far the gate's time may lead the system clock, or document an operator recovery procedure | Report §7 | 19 (met 2026-12-10) |
+| **FU-08** | QA LOW-4, on RT-02: block compaction while a restatement is unacknowledged, so a second compaction can't overwrite the kept file | Report §7 | 19 (met 2026-12-10) |
 | **FU-09** | QA LOW-5, on RT-10: escaping invisible characters doesn't catch look-alike letters (a Cyrillic "і" in an invoice ID); consider flagging targets that mix scripts in the approver view | Report §7 | 18 (met 2026-12-09) |
 | **FU-10** | QA LOW-6: TM-33 is still labelled "tested" although the gate's own `requestState` codec lacks principal binding; add tests AV-1 to AV-3 and CB-5 (proposed for prototype findings P-07, P-08, P-10, P-11) to an ADR test list | Report §7 | 18 (met 2026-12-09) |
 | **FU-11** | QA LOW-A, on RT-04 and RT-13: a re-dispatch is blocked by its own earlier charge in the cumulative window; exclude the hold's own executions from its re-check window | Report §7 | 18 (met 2026-12-09) |
@@ -249,60 +249,60 @@ Tracked, not in the v2.0 roadmap. From the roadmap draft §5 and the board's lis
 | FU-05 | Phase 17 | Complete |
 | FU-18 | Phase 17 | Complete |
 | FU-19 | Phase 17 | Complete |
-| REQ-v2-decision-pipeline | Phase 18 | Met (board merge pending) |
-| REQ-v2-risk-engine | Phase 18 | Met (board merge pending) |
-| REQ-v2-declare-intent | Phase 18 | Met (board merge pending) |
-| REQ-v2-rolling-caps | Phase 18 | Met (board merge pending) |
-| REQ-v2-forward-canonical | Phase 18 | Met (board merge pending) |
-| REQ-v2-direct-call-reconcile | Phase 18 | Met (board merge pending) |
-| REQ-v2-proxy-upstreams | Phase 18 | Met (board merge pending) |
-| REQ-v2-mrtr-optional | Phase 18 | Met (board merge pending) |
-| REQ-v2-dev-approver | Phase 18 | Met (board merge pending) |
-| REQ-v2-latency-cpu-ci | Phase 18 | Met (board merge pending) |
-| R-2 | Phase 18 | Met (board merge pending) |
-| R-4 | Phase 18 | Met (board merge pending) |
-| R-5 | Phase 18 | Met (board merge pending) |
-| R-6 | Phase 18 | Met (board merge pending) |
-| R-7 | Phase 18 | Met (board merge pending) |
-| R-9 | Phase 18 | Met (board merge pending) |
-| R-15 | Phase 18 | Met (board merge pending) |
-| R-16 | Phase 18 | Met (board merge pending) |
-| R-22 | Phase 18 | Met (board merge pending) |
-| R-23 | Phase 18 | Met (board merge pending) |
-| R-24 | Phase 18 | Met (board merge pending) |
-| R-25 | Phase 18 | Met (board merge pending) |
-| R-26 | Phase 18 | Met (board merge pending) |
-| R-27 | Phase 18 | Met (board merge pending) |
-| R-28 | Phase 18 | Met (board merge pending) |
-| R-31 | Phase 18 | Met (board merge pending) |
-| R-32 | Phase 18 | Met (board merge pending) |
-| R-35 | Phase 18 | Met (board merge pending) |
-| FU-06 | Phase 18 | Met (board merge pending) |
-| FU-09 | Phase 18 | Met (board merge pending) |
-| FU-10 | Phase 18 | Met (board merge pending) |
-| FU-11 | Phase 18 | Met (board merge pending) |
-| FU-12 | Phase 18 | Met (board merge pending) |
-| FU-13 | Phase 18 | Met (board merge pending) |
-| FU-16 | Phase 18 | Met (board merge pending) |
-| REQ-v2-sealed-rulebook | Phase 19 | Pending |
-| REQ-v2-deployment-manifest | Phase 19 | Pending |
-| REQ-v2-evidence-failure | Phase 19 | Pending |
-| REQ-v2-analytics-view | Phase 19 | Pending |
-| REQ-v2-latency-durable-ci | Phase 19 | Pending |
-| R-3 | Phase 19 | Pending |
-| R-10 | Phase 19 | Pending |
-| R-12 | Phase 19 | Pending |
-| R-13 | Phase 19 | Pending |
-| R-14 | Phase 19 | Pending |
-| R-17 | Phase 19 | Pending |
-| R-18 | Phase 19 | Pending |
-| R-19 | Phase 19 | Pending |
-| R-20 | Phase 19 | Pending |
-| R-29 | Phase 19 | Pending |
-| R-30 | Phase 19 | Pending |
-| R-33 | Phase 19 | Pending |
-| FU-07 | Phase 19 | Pending |
-| FU-08 | Phase 19 | Pending |
+| REQ-v2-decision-pipeline | Phase 18 | Complete |
+| REQ-v2-risk-engine | Phase 18 | Complete |
+| REQ-v2-declare-intent | Phase 18 | Complete |
+| REQ-v2-rolling-caps | Phase 18 | Complete |
+| REQ-v2-forward-canonical | Phase 18 | Complete |
+| REQ-v2-direct-call-reconcile | Phase 18 | Complete |
+| REQ-v2-proxy-upstreams | Phase 18 | Complete |
+| REQ-v2-mrtr-optional | Phase 18 | Complete |
+| REQ-v2-dev-approver | Phase 18 | Complete |
+| REQ-v2-latency-cpu-ci | Phase 18 | Complete |
+| R-2 | Phase 18 | Complete |
+| R-4 | Phase 18 | Complete |
+| R-5 | Phase 18 | Complete |
+| R-6 | Phase 18 | Complete |
+| R-7 | Phase 18 | Complete |
+| R-9 | Phase 18 | Complete |
+| R-15 | Phase 18 | Complete |
+| R-16 | Phase 18 | Complete |
+| R-22 | Phase 18 | Complete |
+| R-23 | Phase 18 | Complete |
+| R-24 | Phase 18 | Complete |
+| R-25 | Phase 18 | Complete |
+| R-26 | Phase 18 | Complete |
+| R-27 | Phase 18 | Complete |
+| R-28 | Phase 18 | Complete |
+| R-31 | Phase 18 | Complete |
+| R-32 | Phase 18 | Complete |
+| R-35 | Phase 18 | Complete |
+| FU-06 | Phase 18 | Complete |
+| FU-09 | Phase 18 | Complete |
+| FU-10 | Phase 18 | Complete |
+| FU-11 | Phase 18 | Complete |
+| FU-12 | Phase 18 | Complete |
+| FU-13 | Phase 18 | Complete |
+| FU-16 | Phase 18 | Complete |
+| REQ-v2-sealed-rulebook | Phase 19 | Met (board merge pending) |
+| REQ-v2-deployment-manifest | Phase 19 | Met (board merge pending) |
+| REQ-v2-evidence-failure | Phase 19 | Met (board merge pending) |
+| REQ-v2-analytics-view | Phase 19 | Met (board merge pending) |
+| REQ-v2-latency-durable-ci | Phase 19 | Met (board merge pending) |
+| R-3 | Phase 19 | Met (board merge pending) |
+| R-10 | Phase 19 | Met (board merge pending) |
+| R-12 | Phase 19 | Met (board merge pending) |
+| R-13 | Phase 19 | Met (board merge pending) |
+| R-14 | Phase 19 | Met (board merge pending) |
+| R-17 | Phase 19 | Met (board merge pending) |
+| R-18 | Phase 19 | Met (board merge pending) |
+| R-19 | Phase 19 | Met (board merge pending) |
+| R-20 | Phase 19 | Met (board merge pending) |
+| R-29 | Phase 19 | Met (board merge pending) |
+| R-30 | Phase 19 | Met (board merge pending) |
+| R-33 | Phase 19 | Met (board merge pending) |
+| FU-07 | Phase 19 | Met (board merge pending) |
+| FU-08 | Phase 19 | Met (board merge pending) |
 | REQ-v2-conformance-suite | Phase 20 | Pending |
 | REQ-v2-e2e-example | Phase 20 | Pending |
 | REQ-v2-adr004-v1 | Phase 20 | Pending |
@@ -332,11 +332,11 @@ Tracked, not in the v2.0 roadmap. From the roadmap draft §5 and the board's lis
 - **R-34** (separate OS user for enforce mode) names Phase 18 as owner through threat TM-64. Phase 21 owns it because the startup check's fallback is watch mode, which Phase 21 builds; Phase 18 still applies TM-64's rules for the developer approver (R-25, REQ-v2-dev-approver).
 
 **Coverage:**
-- Product requirements: 48 total, all mapped (4 complete: Phase 16's 1, Phase 17's 3; Phase 18's 10 met, board merge pending)
-- Security requirements R-1 to R-36: 36 total, all mapped (Phase 17: 5, Phase 18: 18, Phase 19: 12, Phase 21: 1); Phase 17's 5 complete; Phase 18's 18 met, board merge pending
-- Follow-ups FU-01 to FU-19: 19 total, all mapped (7 complete: FU-17 and Phase 17's FU-01, FU-02, FU-03, FU-05, FU-18, FU-19; FU-04 waived by the board; Phase 18's 7 met, board merge pending; FU-13 by documenting the strict re-check)
+- Product requirements: 48 total, all mapped (14 complete: Phase 16's 1, Phase 17's 3, Phase 18's 10; Phase 19's 5 met, board merge pending)
+- Security requirements R-1 to R-36: 36 total, all mapped (Phase 17: 5, Phase 18: 18, Phase 19: 12, Phase 21: 1); Phase 17's 5 and Phase 18's 18 complete; Phase 19's 12 met, board merge pending
+- Follow-ups FU-01 to FU-19: 19 total, all mapped (7 complete: FU-17 and Phase 17's FU-01, FU-02, FU-03, FU-05, FU-18, FU-19; FU-04 waived by the board; Phase 18's 7 complete, FU-13 by documenting the strict re-check; Phase 19's FU-07 and FU-08 met, board merge pending)
 - Unmapped: 0
 
 ---
 *Requirements defined: 2026-12-05*
-*Last updated: 2026-12-09, Phase 18 close-out (plan 18-21): Phase 18's 35 requirements met, pending the board's merge; Phase 17's ticked where `17-PHASE-GATE.md` records them met*
+*Last updated: 2026-12-10, Phase 19 close-out (plan 19-18, Task 1): Phase 19's 19 requirements met, pending the board's merge (`19-PHASE-GATE.md`); Phase 18's 35 complete (merged 2026-12-09, PR #3); Phase 17's ticked where `17-PHASE-GATE.md` records them met*

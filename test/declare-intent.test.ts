@@ -27,7 +27,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
-import type { EvidenceRecord } from '../src/state/store.js';
+import type { CallerEvidenceRecord } from '../src/state/store.js';
 import { quotaFixture } from './support/counting-upstream.js';
 import { connectGate, testPrincipal } from './support/gate-harness.js';
 
@@ -295,7 +295,7 @@ describe('declare_intent: strict request validation', () => {
     expect(parsePlanRequest(args)).toBeUndefined();
     expect(norm(textOf(await declare(AGENT, args)))).toBe(PLAN_DENIED);
     expect(await records(store, 'plan/')).toEqual([]);
-    const evidence = await records<EvidenceRecord>(store, 'evidence/');
+    const evidence = await records<CallerEvidenceRecord>(store, 'evidence/');
     expect(evidence.map((e) => e.rulesFired)).toEqual([['plan.invalid_request']]);
   });
 
@@ -808,8 +808,17 @@ describe('review round 1 (R1-B)', () => {
     let wall = Date.UTC(2031, 0, 1, 9);
     const store = createMemoryStateStore({ clock: createGateClock({ wall: () => wall }) });
     const roles = snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false });
+    // The operation record, read while the call runs: a settled call named by its decision ID leaves none (19-15).
+    const inFlight: { reservedAt: number }[] = [];
     const { backend, toolDefinitions } = createBuildBackend(
-      NAMES.map((name) => ({ name, inputSchema: SCHEMAS[name] as BuildToolDefinition['inputSchema'], handler: () => `ran ${name}` })),
+      NAMES.map((name) => ({
+        name,
+        inputSchema: SCHEMAS[name] as BuildToolDefinition['inputSchema'],
+        handler: async () => {
+          inFlight.push(...((await records(store, 'op/')) as { reservedAt: number }[]));
+          return `ran ${name}`;
+        },
+      })),
     );
     const rb = normaliseRulebook(RULEBOOK, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
     const engine = new MCPackEngine(toolDefinitions, { roles });
@@ -823,8 +832,8 @@ describe('review round 1 (R1-B)', () => {
     expect(reply.expires_at).toBe(new Date(wall + 60_000).toISOString());
     const args = { table: 'orders', rows: 1, plan_handle: reply.plan_handle };
     expect(textOf(await gate.callTool(AGENT, 'delete_rows', args, signal))).toBe('ran delete_rows');
-    const ops: { reservedAt: number }[] = await records(store, 'op/');
-    expect(ops.map((op) => op.reservedAt)).toEqual([wall]);
+    expect(inFlight.map((op) => op.reservedAt)).toEqual([wall]);
+    expect(await records(store, 'op/')).toEqual([]);
     // Gate time passes the plan's expiry while the wall clock does not.
     wall += 61_000;
     expect(norm(textOf(await gate.callTool(AGENT, 'delete_rows', args, signal)))).toBe(hint('expired'));

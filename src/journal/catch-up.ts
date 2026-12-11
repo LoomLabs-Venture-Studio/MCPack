@@ -1,0 +1,298 @@
+/**
+ * Catch-up: a copy reads the batches other copies appended to the shared
+ * journal (ADR-001 §4.5 "With several copies", §4.7 items 2, 3, 5, 6 and 9,
+ * §4.8 "A batch under one's own writer number"; D-19-09, D-19-17, D-19-18;
+ * plan 19-08).
+ *
+ * A copy keeps a {@link JournalCursor}: its open descriptor, that file's
+ * device and inode, how far it has read (`offset`) and the verified chain up
+ * to there. Two ways to move it forward:
+ *
+ * - **Under the write lock** ({@link catchUpLocked}), before every batch this
+ *   copy writes: reads every batch after `offset` and validates it as
+ *   recovery does (CRC, framing, sequence continuity, both chains, record
+ *   shapes), through 19-04's `recover` with `resume`. A torn tail a dead
+ *   writer left is repaired as recovery repairs it (quarantine, truncate),
+ *   and its `gap` record is returned for this copy to append first. Any
+ *   other damage throws {@link JournalDamagedError}: the caller enters the
+ *   failed state.
+ * - **Fresh, without the lock** ({@link catchUpFresh}): reads only complete,
+ *   valid batches and stops at the first incomplete one (it may be a batch
+ *   another copy is writing right now). It never repairs. A batch whose
+ *   checksums are valid but which fails validation (a forged line, T-J1) is
+ *   damage either way, and throws.
+ *
+ * **File identity** (ADR-001 §4.7 item 9). Both start with one `stat` of the
+ * journal's path: a different device or inode means compaction (19-15)
+ * replaced the file, so the cursor reopens the path and the caller rebuilds
+ * its view from the start of the new file ({@link CatchUpHooks.onReplaced}).
+ * The same identity and size mean nothing to read: that `stat` is the whole
+ * cost of an uncontended catch-up (ADR-001 §4.7 item 11). A file shorter than
+ * `offset` lost bytes this copy had already applied: damage.
+ *
+ * What a batch means to the copy's view is the caller's
+ * ({@link CatchUpHooks.onBatch}); it may throw to refuse the batch (a batch
+ * under this copy's own writer number, T-J3).
+ *
+ * @since v2.0 (Phase 19)
+ */
+import { statSync } from 'node:fs';
+import { JournalChain } from './chain.js';
+import type { ChainOptions } from './chain.js';
+import type { FileOps } from './fileops.js';
+import { decodeHeader, decodePayload, HEADER_BYTES } from './format.js';
+import { JournalDamagedError, recover } from './recover.js';
+import type { GapInput, RecoveredBatch } from './recover.js';
+
+/**
+ * A file's identity: what `rename` over the journal path changes.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface FileIdentity {
+  readonly dev: number;
+  readonly ino: number;
+}
+
+/**
+ * The journal file as one copy follows it (module comment). Mutated by
+ * catch-up and by the writer after each batch it writes.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface JournalCursor {
+  /** The open descriptor (`r+`) this copy reads and writes through. */
+  fd: number;
+  /** The identity of the file behind {@link fd}. */
+  identity: FileIdentity;
+  /** Bytes read, validated and applied: where the next batch starts. */
+  offset: number;
+  /** The verified chain after those bytes. */
+  chain: JournalChain;
+}
+
+/**
+ * The journal path's identity and size, read without opening it. Default
+ * `fs.statSync`: about a microsecond, so a fresh read on the call path costs
+ * no thread-pool round trip.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export type JournalStat = (path: string) => { readonly dev: number; readonly ino: number; readonly size: number };
+
+/** @since v2.0 (Phase 19) */
+export interface CatchUpHooks {
+  /** One valid batch, in order, after the chain accepted it. Throwing stops catch-up (the failed state). */
+  onBatch(batch: RecoveredBatch): void;
+  /** The file was replaced: drop the view before the new file's batches arrive from its start. */
+  onReplaced(): void;
+}
+
+/** @since v2.0 (Phase 19) */
+export interface CatchUpOptions extends CatchUpHooks {
+  readonly path: string;
+  readonly fileOps: FileOps;
+  /** Default {@link nodeJournalStat}. */
+  readonly stat?: JournalStat;
+  /** Unix ms for a quarantine file's name; default `Date.now`. */
+  readonly now?: () => number;
+  /** The chain's options (19-15: the store's state tag source), for a replaced file's new chain. */
+  readonly chainOptions?: ChainOptions;
+}
+
+/**
+ * What a catch-up did.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface CatchUpResult {
+  /** Batches applied. */
+  readonly batches: number;
+  /** The file was replaced and the view rebuilt from its start. */
+  readonly replaced: boolean;
+  /** Under the lock only: a dead writer's torn tail was repaired; append this `gap` record first. */
+  readonly gap: GapInput | null;
+}
+
+/**
+ * Catch-up refused the journal: the copy enters the failed state. `code` is
+ * `JOURNAL_DAMAGED` (damage other than a torn tail; `damage` has recovery's
+ * report) or `JOURNAL_SHRANK` (the file lost bytes this copy had applied).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export class CatchUpError extends Error {
+  readonly code: 'JOURNAL_DAMAGED' | 'JOURNAL_SHRANK';
+  constructor(code: CatchUpError['code'], message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'CatchUpError';
+    this.code = code;
+  }
+}
+
+/**
+ * The default {@link JournalStat}.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const nodeJournalStat: JournalStat = (path) => {
+  const s = statSync(path);
+  return { dev: s.dev, ino: s.ino, size: s.size };
+};
+
+const NOTHING: CatchUpResult = Object.freeze({ batches: 0, replaced: false, gap: null });
+
+function sameFile(a: FileIdentity, b: FileIdentity): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/** Wraps a batch callback so it counts what it applied. */
+function counting(onBatch: CatchUpHooks['onBatch']): { readonly onBatch: CatchUpHooks['onBatch']; readonly count: () => number } {
+  let n = 0;
+  return {
+    onBatch(batch) {
+      onBatch(batch);
+      n += 1;
+    },
+    count: () => n,
+  };
+}
+
+/** The damaged-journal refusal as a {@link CatchUpError}; anything else passes through. */
+function asCatchUpError(error: unknown): unknown {
+  if (error instanceof JournalDamagedError) {
+    return new CatchUpError('JOURNAL_DAMAGED', `MCPack: catch-up found the journal damaged: ${error.damage.description}.`, { cause: error });
+  }
+  return error;
+}
+
+/**
+ * The file was replaced (module comment): open the new one, rebuild from its
+ * start (under the lock, `recover` may repair its tail), then close the old
+ * descriptor. `stat` is the new file's (read once, before opening).
+ */
+async function reopen(
+  cursor: JournalCursor,
+  options: CatchUpOptions,
+  stat: ReturnType<JournalStat>,
+  repair: boolean,
+): Promise<CatchUpResult> {
+  const fd = await options.fileOps.open(options.path, 'r+');
+  const tally = counting(options.onBatch);
+  options.onReplaced();
+  let offset: number;
+  let chain: JournalChain;
+  let gap: GapInput | null = null;
+  try {
+    if (repair) {
+      const result = await recover(options.path, options.fileOps, {
+        onBatch: tally.onBatch,
+        now: options.now ?? Date.now,
+        ...(options.chainOptions === undefined ? {} : { chainOptions: options.chainOptions }),
+      });
+      offset = result.bytes;
+      chain = result.chain;
+      gap = result.gap;
+    } else {
+      chain = JournalChain.empty(options.chainOptions);
+      offset = await readComplete(options.fileOps, fd, 0, stat.size, chain, tally.onBatch);
+    }
+  } catch (error) {
+    await options.fileOps.close(fd).catch(() => undefined);
+    throw asCatchUpError(error);
+  }
+  const old = cursor.fd;
+  cursor.fd = fd;
+  cursor.identity = { dev: stat.dev, ino: stat.ino };
+  cursor.offset = offset;
+  cursor.chain = chain;
+  await options.fileOps.close(old).catch(() => undefined);
+  return { batches: tally.count(), replaced: true, gap };
+}
+
+/**
+ * Catch-up under the write lock (module comment). The caller holds the lock.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function catchUpLocked(cursor: JournalCursor, options: CatchUpOptions): Promise<CatchUpResult> {
+  const stat = (options.stat ?? nodeJournalStat)(options.path);
+  if (!sameFile(stat, cursor.identity)) return reopen(cursor, options, stat, true);
+  if (stat.size === cursor.offset) return NOTHING;
+  if (stat.size < cursor.offset) {
+    throw new CatchUpError('JOURNAL_SHRANK', `MCPack: the journal is ${stat.size} bytes, shorter than the ${cursor.offset} bytes this copy has read.`);
+  }
+  const tally = counting(options.onBatch);
+  let result: Awaited<ReturnType<typeof recover>>;
+  try {
+    result = await recover(options.path, options.fileOps, {
+      resume: { offset: cursor.offset, chain: cursor.chain },
+      onBatch: tally.onBatch,
+      now: options.now ?? Date.now,
+    });
+  } catch (error) {
+    throw asCatchUpError(error);
+  }
+  cursor.offset = result.bytes;
+  return { batches: tally.count(), replaced: false, gap: result.gap };
+}
+
+/**
+ * A fresh catch-up without the write lock (module comment): complete, valid
+ * batches only; never repairs.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function catchUpFresh(cursor: JournalCursor, options: CatchUpOptions): Promise<CatchUpResult> {
+  const stat = (options.stat ?? nodeJournalStat)(options.path);
+  if (!sameFile(stat, cursor.identity)) return reopen(cursor, options, stat, false);
+  if (stat.size <= cursor.offset) {
+    if (stat.size < cursor.offset) {
+      throw new CatchUpError('JOURNAL_SHRANK', `MCPack: the journal is ${stat.size} bytes, shorter than the ${cursor.offset} bytes this copy has read.`);
+    }
+    return NOTHING;
+  }
+  const tally = counting(options.onBatch);
+  cursor.offset = await readComplete(options.fileOps, cursor.fd, cursor.offset, stat.size, cursor.chain, tally.onBatch);
+  return { batches: tally.count(), replaced: false, gap: null };
+}
+
+/**
+ * Reads complete batches from `offset` up to `size`, each verified by
+ * `chain` (advanced in place) and handed to `onBatch`. Stops at the first
+ * batch that isn't complete yet (a missing or unreadable header, or a payload
+ * cut short or failing its checksum): another copy may be writing it.
+ * Throws {@link CatchUpError} for a complete batch the chain refuses.
+ * Resolves with the offset after the last batch applied.
+ */
+async function readComplete(
+  fileOps: FileOps,
+  fd: number,
+  offset: number,
+  size: number,
+  chain: JournalChain,
+  onBatch: CatchUpHooks['onBatch'],
+): Promise<number> {
+  const head = new Uint8Array(HEADER_BYTES);
+  let at = offset;
+  while (at + HEADER_BYTES <= size) {
+    if ((await fileOps.readAt(fd, head, at)) < HEADER_BYTES) break;
+    const decoded = decodeHeader(head);
+    if (!decoded.ok) break;
+    const header = decoded.header;
+    const payload = new Uint8Array(header.payloadBytes);
+    if ((await fileOps.readAt(fd, payload, at + HEADER_BYTES)) < header.payloadBytes) break;
+    const frames = decodePayload(header, payload);
+    if (!frames.ok) break;
+    const check = chain.acceptBatch(header, frames.frames);
+    if (!check.ok) {
+      throw new CatchUpError(
+        'JOURNAL_DAMAGED',
+        `MCPack: catch-up found the journal damaged: batch seq ${header.firstSeq} from writer ${header.writer} at byte ${at} ${check.problem.detail}.`,
+      );
+    }
+    onBatch({ offset: at, header, records: check.records });
+    at += HEADER_BYTES + header.payloadBytes;
+  }
+  return at;
+}

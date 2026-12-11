@@ -12,7 +12,23 @@
  *   the socket itself is set to 0600. A file already at the socket path is
  *   removed only when it is a socket and a connection to it fails (a
  *   leftover); a live socket, or anything else, refuses startup untouched.
- *   Default path: `<os tmpdir>/mcpack-<uid>/approver.sock`.
+ *   Default path: `<os tmpdir>/mcpack-<uid>/approver.sock`; with a journal,
+ *   the per-deployment path of 19-FORMAT-DRAFT §6.4
+ *   ({@link journalApproverSocketPath}).
+ *
+ * **Several copies** (plan 19-12; D-19-22; ADR-004 decision 10 "Several
+ * copies"). With a journal the listener is a single duty
+ * ({@link startApproverListenerDuty}): `createApproverListener()` resolves
+ * at once in every copy, and only the copy holding the listener duty binds
+ * the socket (`active`). The others stand by and take over within the duty's
+ * retry interval when the holder exits, or after the liveness timeout when it
+ * is paused: a socket file left at the path is removed only after a
+ * connection to it fails, and a paused holder's socket is replaced only after
+ * a health request gets no answer and the duty's liveness timeout passed.
+ * The holder listens on a temporary name in the same 0700 directory and
+ * renames it into place, so closing an old holder's server never removes
+ * the new holder's socket; every heartbeat it checks that the path is still
+ * its own, and binds again if not.
  * - **TCP on loopback**, only when asked for (`tcp`); `Host` and `Origin` are
  *   validated there (default: the loopback names). A loopback port can be
  *   taken first by any local process (TM-62).
@@ -53,7 +69,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import { createServer } from 'node:http';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { connect, isIPv4 } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -69,6 +85,7 @@ import type { ApprovalQueue } from '../approvals/queue.js';
 import { isUsablePrincipal } from '../identity/resolver.js';
 import { decodeUtf8Strict, readLimitedBody } from '../transport/ingress.js';
 import { scanRawJson } from '../transport/raw-scan.js';
+import type { DutyHandle, DutyWork } from '../journal/duties.js';
 import type { ApproverListenerOptions, MCPackApproverListener } from '../types.js';
 import { ANSWERS, matchRoute, runRoute } from './routes.js';
 import type { ApproverAnswer } from './routes.js';
@@ -129,6 +146,35 @@ export function defaultApproverSocketPath(env: Pick<ListenerEnvironment, 'uid' |
 }
 
 /**
+ * The approver socket's default path with a journal (19-FORMAT-DRAFT §6.4;
+ * D-19-22): `<journal.dir>/approver/approver.sock` when that path is at most
+ * 103 bytes, otherwise `<os tmpdir>/mcpack-<uid>/<deployment.id>.sock`.
+ * `mcpack-approve --journal` follows the same rule.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function journalApproverSocketPath(
+  journalDir: string,
+  deploymentId: string,
+  env: Pick<ListenerEnvironment, 'uid' | 'tmpdir'>,
+): string {
+  const inJournal = journalSocketPath(journalDir);
+  if (inJournal !== undefined) return inJournal;
+  return join(env.tmpdir, `mcpack-${env.uid ?? 'user'}`, `${deploymentId}.sock`);
+}
+
+/**
+ * `<journal.dir>/approver/approver.sock`, or undefined when it is over the
+ * 103-byte limit (§6.4).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function journalSocketPath(journalDir: string): string | undefined {
+  const path = join(journalDir, 'approver', 'approver.sock');
+  return Buffer.byteLength(path, 'utf8') <= MAX_SOCKET_PATH_BYTES ? path : undefined;
+}
+
+/**
  * What a listener serves.
  *
  * @since v2.0 (Phase 18)
@@ -140,6 +186,8 @@ export interface ApproverListenerInput {
   /** The developer approver, when the deployment enables it: its static principal and its token file. */
   readonly developer?: { readonly principal: Principal; readonly tokenFile: string } | undefined;
   readonly options?: ApproverListenerOptions | undefined;
+  /** The socket path without `socketPath` (plan 19-12: the per-deployment path, §6.4); default {@link defaultApproverSocketPath}. */
+  readonly defaultSocketPath?: string | undefined;
 }
 
 /** Where a listener listens, as validated. */
@@ -189,7 +237,7 @@ function isLoopback(host: string): boolean {
 }
 
 /** Validate the options: where to listen, the allowlists and the limits. */
-function readListenerOptions(raw: unknown, env: ListenerEnvironment) {
+function readListenerOptions(raw: unknown, env: ListenerEnvironment, defaultSocketPath?: string) {
   const options = readObject(raw, OPTION_KEYS, 'createApproverListener options');
   if (options.socketPath !== undefined && options.tcp !== undefined) {
     throw new Error('MCPack: createApproverListener takes socketPath or tcp, not both.');
@@ -210,7 +258,7 @@ function readListenerOptions(raw: unknown, env: ListenerEnvironment) {
     }
     place = { kind: 'tcp', host, port };
   } else {
-    const path = options.socketPath ?? defaultApproverSocketPath(env);
+    const path = options.socketPath ?? defaultSocketPath ?? defaultApproverSocketPath(env);
     if (typeof path !== 'string' || !isAbsolute(path)) {
       throw new Error(`MCPack: createApproverListener options.socketPath must be an absolute path, but it is ${describe(path)}.`);
     }
@@ -249,7 +297,26 @@ const codeOf = (error: unknown): string =>
  * leftover socket removed only after a connection to it fails.
  */
 async function prepareSocket(path: string, uid: number | undefined): Promise<void> {
-  const dir = dirname(path);
+  await prepareSocketDir(dirname(path), uid);
+  let existing;
+  try {
+    existing = await fs.lstat(path);
+  } catch (error: unknown) {
+    if (codeOf(error) === 'ENOENT') return;
+    throw new Error(`MCPack: the approver socket path could not be checked (${codeOf(error)}).`);
+  }
+  if (!existing.isSocket()) {
+    throw new Error('MCPack: something other than a socket is at the approver socket path; it was left as it is.');
+  }
+  if (await accepts(path)) {
+    throw new Error('MCPack: another process is listening on the approver socket; stop it or name another socketPath.');
+  }
+  // A leftover from a process that ended without closing it, inside the 0700 directory.
+  await fs.unlink(path);
+}
+
+/** The socket's directory: created with mode 0700 when missing, else checked (ADR-004 decision 10). */
+async function prepareSocketDir(dir: string, uid: number | undefined): Promise<void> {
   try {
     await fs.mkdir(dir, { mode: 0o700 });
   } catch (error: unknown) {
@@ -267,21 +334,6 @@ async function prepareSocket(path: string, uid: number | undefined): Promise<voi
   if (uid !== undefined && stats.uid !== uid) {
     throw new Error("MCPack: the approver socket's directory is owned by another user; it must be this process's user's.");
   }
-  let existing;
-  try {
-    existing = await fs.lstat(path);
-  } catch (error: unknown) {
-    if (codeOf(error) === 'ENOENT') return;
-    throw new Error(`MCPack: the approver socket path could not be checked (${codeOf(error)}).`);
-  }
-  if (!existing.isSocket()) {
-    throw new Error('MCPack: something other than a socket is at the approver socket path; it was left as it is.');
-  }
-  if (await accepts(path)) {
-    throw new Error('MCPack: another process is listening on the approver socket; stop it or name another socketPath.');
-  }
-  // A leftover from a process that ended without closing it, inside the 0700 directory.
-  await fs.unlink(path);
 }
 
 /**
@@ -395,20 +447,17 @@ function parseBody(bytes: Uint8Array): object | undefined {
   }
 }
 
-/**
- * Start the approver API's listener; resolves once it is listening. Refuses
- * with `MCPack: …` on Windows, for unsafe or unknown options, an unsafe socket
- * directory, a live or foreign file at the socket path, or an unsafe
- * developer token file.
- *
- * @since v2.0 (Phase 18)
- */
-export async function startApproverListener(
-  input: ApproverListenerInput,
-  env: ListenerEnvironment = currentEnvironment(),
-): Promise<MCPackApproverListener> {
+/** A listener's validated options, its request handler and a server factory (both modes). */
+interface Approver {
+  readonly options: ReturnType<typeof readListenerOptions>;
+  readonly place: Place;
+  newServer(): Server;
+}
+
+/** Validate the options and read the developer token once; refusals as {@link startApproverListener}'s. */
+async function prepareApprover(input: ApproverListenerInput, env: ListenerEnvironment): Promise<Approver> {
   if (env.platform === 'win32') throw new Error(POSIX_ONLY_MESSAGE);
-  const options = readListenerOptions(input.options, env);
+  const options = readListenerOptions(input.options, env, input.defaultSocketPath);
   const { place } = options;
   const developer = input.developer;
   const developerToken = developer === undefined ? undefined : sha256(await readDeveloperToken(developer.tokenFile, env.uid));
@@ -466,38 +515,62 @@ export async function startApproverListener(
     write(res, await runRoute(input.queue, principal, match.route, body));
   };
 
-  if (place.kind === 'socket') await prepareSocket(place.path, env.uid);
-  const server = createServer(
-    {
-      requestTimeout: options.requestTimeout,
-      headersTimeout: options.headersTimeout,
-      connectionsCheckingInterval: Math.min(1_000, Math.ceil(options.headersTimeout / 2)),
-    },
-    (req, res) => {
-      // Every step answers for itself; anything unforeseen drops the connection.
-      handle(req, res).catch(() => res.destroy());
-    },
-  );
+  const newServer = (): Server =>
+    createServer(
+      {
+        requestTimeout: options.requestTimeout,
+        headersTimeout: options.headersTimeout,
+        connectionsCheckingInterval: Math.min(1_000, Math.ceil(options.headersTimeout / 2)),
+      },
+      (req, res) => {
+        // Every step answers for itself; anything unforeseen drops the connection.
+        handle(req, res).catch(() => res.destroy());
+      },
+    );
+  return { options, place, newServer };
+}
 
-  await new Promise<void>((resolve, reject) => {
+/** Listen on a path or a loopback port; rejects with the §-style refusal. */
+function listen(server: Server, at: { readonly path: string } | { readonly port: number; readonly host: string }): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
     const onError = (error: unknown): void => reject(new Error(`MCPack: the approver API could not listen (${codeOf(error)}).`));
     server.once('error', onError);
     const ready = (): void => {
       server.off('error', onError);
       resolve();
     };
-    if (place.kind === 'socket') server.listen(place.path, ready);
-    else server.listen(place.port, place.host, ready);
+    if ('path' in at) server.listen(at.path, ready);
+    else server.listen(at.port, at.host, ready);
   });
+}
+
+/** Close a server and drop its connections. */
+function closeServer(server: Server): Promise<void> {
+  return new Promise<void>((resolve) => {
+    server.closeAllConnections();
+    server.close(() => resolve());
+  });
+}
+
+/**
+ * Start the approver API's listener; resolves once it is listening. Refuses
+ * with `MCPack: …` on Windows, for unsafe or unknown options, an unsafe socket
+ * directory, a live or foreign file at the socket path, or an unsafe
+ * developer token file.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export async function startApproverListener(
+  input: ApproverListenerInput,
+  env: ListenerEnvironment = currentEnvironment(),
+): Promise<MCPackApproverListener> {
+  const { place, newServer } = await prepareApprover(input, env);
+  if (place.kind === 'socket') await prepareSocket(place.path, env.uid);
+  const server = newServer();
+  await listen(server, place.kind === 'socket' ? { path: place.path } : { port: place.port, host: place.host });
   let closing: Promise<void> | undefined;
-  const close = (): Promise<void> => {
-    // Node removes the socket file when the server closes.
-    closing ??= new Promise<void>((resolve) => {
-      server.closeAllConnections();
-      server.close(() => resolve());
-    });
-    return closing;
-  };
+  // Node removes the socket file when the server closes.
+  const close = (): Promise<void> => (closing ??= closeServer(server));
   let address: MCPackApproverListener['address'];
   if (place.kind === 'socket') {
     try {
@@ -512,5 +585,238 @@ export async function startApproverListener(
     const bound = server.address() as { address: string; port: number };
     address = Object.freeze({ host: bound.address, port: bound.port });
   }
-  return Object.freeze({ address, close });
+  // One copy: this listener is the deployment's, so it is active until closed.
+  let open = true;
+  return Object.freeze({
+    address,
+    get active() {
+      return open;
+    },
+    close: () => {
+      open = false;
+      return close();
+    },
+  });
+}
+
+// ─── The listener duty (plan 19-12) ─────────────────────────────────────────────
+
+/**
+ * How long a health request to an existing socket may go unanswered before
+ * its listener counts as paused (plan 19-12).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const APPROVER_HEALTH_TIMEOUT_MS = 2_000;
+
+/**
+ * What a health request to a socket found: `refused` (nothing listens: a
+ * leftover file, or none), `alive` (an HTTP answer came) or `silent`
+ * (connected, but no answer within the timeout, or another failure).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export type SocketProbe = 'refused' | 'alive' | 'silent';
+
+/**
+ * Send one health request (`GET /v1/health`, which the routes answer without
+ * authentication) to the socket at `path` and report what came back. Any
+ * HTTP answer proves a live listener; only `ECONNREFUSED` or `ENOENT` prove
+ * there is none.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function probeApproverSocket(path: string, timeoutMs = APPROVER_HEALTH_TIMEOUT_MS): Promise<SocketProbe> {
+  return new Promise((resolve) => {
+    const socket = connect(path);
+    // Called once per probe in practice (the socket is destroyed with the first answer); a second resolve is a no-op.
+    const done = (answer: SocketProbe): void => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(answer);
+    };
+    const timer = setTimeout(() => done('silent'), timeoutMs);
+    timer.unref();
+    socket.once('connect', () => {
+      socket.write('GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+    });
+    socket.once('data', () => done('alive'));
+    socket.once('error', (error: unknown) => {
+      const code = codeOf(error);
+      done(code === 'ECONNREFUSED' || code === 'ENOENT' ? 'refused' : 'silent');
+    });
+  });
+}
+
+/**
+ * Where the listener duty registers its work: the deployment's duties
+ * (`src/journal/duties.ts`), as `src/serve.ts` connects them.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface ApproverDutyHost {
+  /** Register the listener duty's work; `socket` is recorded in its epoch record (§6.4, `mcpack-approve --journal`). */
+  register(work: DutyWork, socket: string | undefined): DutyHandle;
+  /** Stop the work and release the duty. */
+  unregister(): Promise<void>;
+}
+
+/** Test seams of the listener duty. @since v2.0 (Phase 19) */
+export interface ApproverDutyOptions {
+  readonly healthTimeoutMs?: number;
+  /** The operator log; default `console.error`. */
+  readonly log?: (line: string) => void;
+}
+
+/**
+ * The approver listener as a single duty (plan 19-12; D-19-22; module
+ * comment): validates its options, the socket directory and the developer
+ * token as {@link startApproverListener} does (the same refusals), then
+ * resolves at once. `active` is true while this copy holds the listener duty
+ * and listens; `close()` gives the duty up, so another copy takes it at its
+ * next try.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function startApproverListenerDuty(
+  input: ApproverListenerInput,
+  host: ApproverDutyHost,
+  env: ListenerEnvironment = currentEnvironment(),
+  dutyOptions: ApproverDutyOptions = {},
+): Promise<MCPackApproverListener> {
+  const { place, newServer } = await prepareApprover(input, env);
+  if (place.kind === 'socket') await prepareSocketDir(dirname(place.path), env.uid);
+  const log = dutyOptions.log ?? ((line: string) => console.error(line));
+  const healthTimeoutMs = dutyOptions.healthTimeoutMs ?? APPROVER_HEALTH_TIMEOUT_MS;
+  let lastLine: string | undefined;
+  const logOnce = (line: string): void => {
+    if (line !== lastLine) log(line);
+    lastLine = line;
+  };
+
+  let bound: { readonly server: Server; readonly ino: number | undefined; readonly address: MCPackApproverListener['address'] } | undefined;
+  let binding: Promise<void> | undefined;
+  let duty: DutyHandle | undefined;
+  let temps = 0;
+
+  /** The socket file at the path, if it is still the one this copy bound. */
+  const stillOurs = async (path: string, ino: number | undefined): Promise<boolean> => {
+    try {
+      return (await fs.lstat(path)).ino === ino;
+    } catch {
+      return false;
+    }
+  };
+
+  const unbind = async (): Promise<void> => {
+    const current = bound;
+    if (current === undefined) return;
+    bound = undefined;
+    // Remove the path only while it is still this copy's socket; the server's own (temporary) name is gone already.
+    // Another copy renaming its socket into place between the check and the removal loses it until its next beat
+    // (it binds again then); renaming the path away to check it would take a live socket from its clients.
+    if (place.kind === 'socket' && (await stillOurs(place.path, current.ino))) await fs.rm(place.path, { force: true });
+    await closeServer(current.server);
+  };
+
+  /** Whether the socket path is free to take: nothing there, a leftover, or a paused holder's socket. */
+  const pathFree = async (path: string): Promise<boolean> => {
+    let existing;
+    try {
+      existing = await fs.lstat(path);
+    } catch (error: unknown) {
+      if (codeOf(error) === 'ENOENT') return true;
+      logOnce(`MCPack: the approver socket path could not be checked (${codeOf(error)}).`);
+      return false;
+    }
+    if (!existing.isSocket()) {
+      logOnce('MCPack: something other than a socket is at the approver socket path; it was left as it is.');
+      return false;
+    }
+    const probe = await probeApproverSocket(path, healthTimeoutMs);
+    // A live listener (the last holder, closing) keeps it; a leftover or a paused holder's gives it up.
+    return probe !== 'alive';
+  };
+
+  const bindOnce = async (): Promise<void> => {
+    if (bound !== undefined || duty?.held !== true) return;
+    const server = newServer();
+    if (place.kind === 'tcp') {
+      // A fixed port is the setup for several copies: one holder binds it. With port 0, two copies holding the duty
+      // at once (a takeover's short overlap) would each listen, on two ports.
+      try {
+        await listen(server, { port: place.port, host: place.host });
+      } catch (error: unknown) {
+        logOnce(error instanceof Error ? error.message : String(error));
+        return;
+      }
+      const at = server.address() as { address: string; port: number };
+      bound = { server, ino: undefined, address: Object.freeze({ host: at.address, port: at.port }) };
+      return;
+    }
+    if (!(await pathFree(place.path)) || duty?.held !== true) return;
+    // A temporary name in the same 0700 directory, renamed into place: the server's own name is the temporary one.
+    temps += 1;
+    const temp = join(dirname(place.path), `.l${process.pid.toString(36)}${temps.toString(36)}`);
+    try {
+      await fs.rm(temp, { force: true });
+      await listen(server, { path: temp });
+      await fs.chmod(temp, 0o600);
+      // This copy's own socket, read before the rename (review I-7): read at the path after it, it could be another
+      // copy's that a rename at the same moment put there, and this copy's stop would then remove that live socket.
+      const ino = (await fs.lstat(temp)).ino;
+      await fs.rename(temp, place.path);
+      bound = { server, ino, address: Object.freeze({ socketPath: place.path }) };
+      lastLine = undefined;
+      // A duty lost meanwhile: the duty's stop() unbinds once this bind settled.
+    } catch (error: unknown) {
+      await closeServer(server);
+      await fs.rm(temp, { force: true });
+      logOnce(`MCPack: the approver API could not listen (${codeOf(error)}).`);
+    }
+  };
+
+  /** One bind or check at a time. */
+  const settle = (): Promise<void> => {
+    binding ??= (async () => {
+      try {
+        if (bound !== undefined && place.kind === 'socket' && !(await stillOurs(place.path, bound.ino))) {
+          // Another copy's socket replaced this one's (or it was removed): bind again while the duty is this copy's.
+          const stale = bound;
+          bound = undefined;
+          await closeServer(stale.server);
+        }
+        await bindOnce();
+      } finally {
+        binding = undefined;
+      }
+    })();
+    return binding;
+  };
+
+  const work: DutyWork = {
+    start: async (handle) => {
+      duty = handle;
+      await settle();
+    },
+    beat: async (handle) => {
+      duty = handle;
+      await settle();
+    },
+    stop: async () => {
+      await binding;
+      await unbind();
+    },
+  };
+  duty = host.register(work, place.kind === 'socket' ? place.path : undefined);
+  let closing: Promise<void> | undefined;
+  return Object.freeze({
+    get address() {
+      return bound?.address ?? (place.kind === 'socket' ? Object.freeze({ socketPath: place.path }) : Object.freeze({ host: place.host, port: place.port }));
+    },
+    get active() {
+      return closing === undefined && duty?.held === true && bound !== undefined;
+    },
+    close: () => (closing ??= host.unregister()),
+  });
 }

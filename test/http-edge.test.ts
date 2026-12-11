@@ -1823,7 +1823,7 @@ describe('IG-8 (HTTP): the scan hook sees the raw bytes before any parsing', () 
         return { ok: true };
       },
     });
-    const body = JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'whoami', arguments: { note: 'é ✓  ' } } });
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'whoami', arguments: { note: 'é ✓ \u2028' } } });
     const reply = await send(h.port, { body });
     expect(reply.status).toBe(200);
     expect(calls).toHaveLength(1);

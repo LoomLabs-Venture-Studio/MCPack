@@ -52,7 +52,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
-import type { CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
+import type { CommitBatch, CallerEvidenceRecord, EvidenceRecord, GateEvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import type { MCPackHandlerContext } from '../src/types.js';
 import { testRing, textOf } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
@@ -163,6 +163,8 @@ function fixture(input: FixtureInput = {}) {
   const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const content = testRing();
   const request = testRing();
+  // The pseudonyms in evidence and on holds are keyed with the principal key (board Q6b; 19-05).
+  const principal = testRing();
   const roleMap: Record<string, string> = { 'person-a': 'agent', 'person-b': 'finance', 'person-c': 'lead', 'person-d': 'controller' };
   const options: GateOptions = {
     engine,
@@ -176,6 +178,7 @@ function fixture(input: FixtureInput = {}) {
     policyHash: policyHash(rb),
     store: input.wrap === undefined ? memory : input.wrap(memory),
     contentKey: () => content,
+    principalKey: () => principal,
     requestKey: () => request,
     holdSweepMs: 0,
     ...(input.callerStatus === undefined ? {} : { callerStatus: input.callerStatus }),
@@ -191,6 +194,7 @@ function fixture(input: FixtureInput = {}) {
     gate,
     memory,
     content,
+    principal,
     request,
     roleMap,
     calls,
@@ -226,8 +230,9 @@ function fixture(input: FixtureInput = {}) {
       for await (const [key, entry] of memory.scan(prefix)) out.push([key, entry.value as T]);
       return out;
     },
-    async evidence(): Promise<EvidenceRecord[]> {
-      return (await f.scan<EvidenceRecord>('evidence/')).map(([, value]) => value);
+    /** The caller records (19-05: gate records, such as the clock alarm's, have no caller). */
+    async evidence(): Promise<CallerEvidenceRecord[]> {
+      return (await f.scan<EvidenceRecord>('evidence/')).map(([, value]) => value).filter((e): e is CallerEvidenceRecord => 'principalKey' in e);
     },
     async events(): Promise<HoldEvent[]> {
       return (await f.scan<HoldEvent>('outbox/')).map(([, value]) => value);
@@ -271,9 +276,9 @@ describe('rule AR: who may decide', () => {
     }
     // Pseudonymous names: the approver's keyed digest, the caller's principal digest.
     expect(approval.approval).toMatchObject({ decision: 'approve', approverRole: 'finance', approverKind: 'verified', selfApproval: false });
-    expect(approval.approval!.approverKey).toBe(approverKeyOf(f.content, BOB));
-    expect(approval.principalKey).toBe(principalDigest(f.content, ALICE));
-    expect(authorized.principalKey).toBe(principalDigest(f.content, ALICE));
+    expect(approval.approval!.approverKey).toBe(approverKeyOf(f.principal, BOB));
+    expect(approval.principalKey).toBe(principalDigest(f.principal, ALICE));
+    expect(authorized.principalKey).toBe(principalDigest(f.principal, ALICE));
     expect(JSON.stringify(evidence)).not.toContain('person-b');
     expect(grant).toMatchObject({ holdId, planId: expect.any(String), decision: 'approve' });
     // Each record carrying it fits the record limit, also with the raw arguments in evidence.
@@ -309,7 +314,7 @@ describe('rule AR: who may decide', () => {
     expect(await f.memory.get(holdKeyOf(f.content, holdId))).toEqual(before);
     const [record] = (await f.evidence()).filter((e) => e.phase === 'approval');
     expect(record).toMatchObject({ outcome: 'deny', rulesFired: ['approval.role'], holdId });
-    expect(record!.approval).toMatchObject({ approverKey: approverKeyOf(f.content, CAROL), approverRole: 'lead' });
+    expect(record!.approval).toMatchObject({ approverKey: approverKeyOf(f.principal, CAROL), approverRole: 'lead' });
     // alsoApprovedBy: the controller may approve it.
     expect(await f.decide(DAVE, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
     await f.idle();
@@ -1282,7 +1287,8 @@ describe('plan holds are cleaned up (review round 1)', () => {
     expect((await f.evidence()).find((e) => e.phase === 'expired' && e.holdId === swept)).toMatchObject({
       tool: 'declare_intent',
       rulesFired: ['hold.expired'],
-      principalKey: principalDigest(f.content, ALICE),
+      principalKey: principalDigest(f.principal, ALICE),
+      role: 'agent',
     });
     expect((await f.events()).filter((e) => e.type === 'hold.expired' && e.holdId === swept)).toEqual([
       expect.objectContaining({ kind: 'plan', status: 'expired', approverRoles: ['finance'] }),
@@ -1392,9 +1398,10 @@ describe('plan holds are cleaned up (review round 1)', () => {
 describe('D-18-51: the gate clock alarm', () => {
   /** Let the alarm's evidence write (best effort, queued after its warning) land. */
   const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+  type ClockRecord = Extract<GateEvidenceRecord, { readonly phase: 'clock' }>;
   /** The 'clock' records in commit order (the store's version): raised before cleared. */
-  const clockRecords = async (f: ReturnType<typeof fixture>): Promise<EvidenceRecord[]> => {
-    const found: [number, EvidenceRecord][] = [];
+  const clockRecords = async (f: ReturnType<typeof fixture>): Promise<ClockRecord[]> => {
+    const found: [number, ClockRecord][] = [];
     for await (const [, entry] of f.memory.scan('evidence/')) {
       const record = entry.value as EvidenceRecord;
       if (record.phase === 'clock') found.push([entry.version, record]);
@@ -1415,12 +1422,12 @@ describe('D-18-51: the gate clock alarm', () => {
       // The short plan expired at the gate's time; this call puts the high-water mark at T0 + 61 s.
       const expiredCall = { invoice_id: 'inv-7', amount: 5, plan_handle: short.plan_handle };
       expect(plain(textOf(await f.call(ALICE, 'issue_refund', expiredCall)))).toBe(PLAN_HINT_TEXTS.expired);
-      expect(f.gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0 });
+      expect(f.gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0, recordsLost: 0 });
 
       // The system clock steps back 60 s: the gate's time stays at the mark.
       f.advance(-60_000);
       expect(f.gate.now()).toBe(T0 + 61_000);
-      expect(f.gate.clockMetrics()).toEqual({ alarms: 1, active: true, stepMs: 60_000, largestStepMs: 60_000, refusals: 0, sweepsPaused: 0 });
+      expect(f.gate.clockMetrics()).toEqual({ alarms: 1, active: true, stepMs: 60_000, largestStepMs: 60_000, refusals: 0, sweepsPaused: 0, recordsLost: 0 });
       expect(warn.mock.calls).toEqual([
         [
           "MCPack: clock alarm: the system clock is 60000 ms behind the gate's time (the tolerance is 5000 ms). " +
@@ -1429,22 +1436,19 @@ describe('D-18-51: the gate clock alarm', () => {
       ]);
       await settle();
       const raised = await clockRecords(f);
+      // A gate record (D-19-41; 19-05): no placeholder principal, tool, outcome or rules, as Phase 18 wrote.
       expect(raised).toEqual([
         expect.objectContaining({
           v: 0,
           ts: T0 + 61_000,
           phase: 'clock',
-          principalKey: `hmac-sha384:${f.content.active.id}:${'0'.repeat(96)}`,
-          tool: '',
-          argHash: null,
-          outcome: 'deny',
-          rulesFired: ['clock.alarm_raised'],
-          planId: null,
-          holdId: null,
-          facts: null,
+          policyHash: expect.stringMatching(/^sha384:/),
           clock: { event: 'raised', wall: T0 + 1_000, highWater: T0 + 61_000, stepMs: 60_000 },
         }),
       ]);
+      for (const field of ['principalKey', 'role', 'tool', 'argHash', 'outcome', 'rulesFired', 'planId', 'holdId', 'facts']) {
+        expect(raised[0]).not.toHaveProperty(field);
+      }
       expect(raised[0]!.decisionId).toMatch(/^clk_[A-Za-z0-9_-]{22}$/);
 
       // Refused, temporarily: a decision (before the hold is read), plan-gated calls with and without a
@@ -1471,13 +1475,18 @@ describe('D-18-51: the gate clock alarm', () => {
       // The system clock catches up to within 5 s: the alarm clears; the gate's time is still the mark.
       f.advance(55_000);
       expect(f.gate.now()).toBe(T0 + 61_000);
-      expect(f.gate.clockMetrics()).toEqual({ alarms: 1, active: false, stepMs: 5_000, largestStepMs: 60_000, refusals: 5, sweepsPaused: 0 });
+      expect(f.gate.clockMetrics()).toEqual({ alarms: 1, active: false, stepMs: 5_000, largestStepMs: 60_000, refusals: 5, sweepsPaused: 0, recordsLost: 0 });
       expect(warn.mock.calls[1]).toEqual(["MCPack: clock alarm cleared: the system clock is within 5000 ms of the gate's time again."]);
       await settle();
-      expect((await clockRecords(f)).map((e) => [e.outcome, e.rulesFired, e.ts, e.clock])).toEqual([
-        ['deny', ['clock.alarm_raised'], T0 + 61_000, { event: 'raised', wall: T0 + 1_000, highWater: T0 + 61_000, stepMs: 60_000 }],
-        ['allow', ['clock.alarm_cleared'], T0 + 61_000, { event: 'cleared', wall: T0 + 56_000, highWater: T0 + 61_000, stepMs: 5_000 }],
+      const records = await clockRecords(f);
+      expect(records.map((e) => [e.ts, e.clock])).toEqual([
+        [T0 + 61_000, { event: 'raised', wall: T0 + 1_000, highWater: T0 + 61_000, stepMs: 60_000 }],
+        [T0 + 61_000, { event: 'cleared', wall: T0 + 56_000, highWater: T0 + 61_000, stepMs: 5_000 }],
       ]);
+      // D-19-41 (19-05): a gate record names no caller, tool, arguments, outcome or rules; Phase 18 carried placeholders.
+      for (const e of records) {
+        expect(Object.keys(e).sort()).toEqual(['clock', 'decisionId', 'evidencePrev', 'evidenceSeq', 'hash', 'phase', 'policyHash', 'prev', 'seq', 'ts', 'v']);
+      }
 
       // The same actions work again; the expired plan is still expired (nothing un-expired).
       expect(plain(textOf(await f.call(ALICE, 'issue_refund', expiredCall)))).toBe(PLAN_HINT_TEXTS.expired);
@@ -1505,7 +1514,7 @@ describe('D-18-51: the gate clock alarm', () => {
       await f.idle();
       expect(textOf(await f.call(ALICE, 'issue_refund', { invoice_id: 'inv-43', amount: 5, plan_handle: handle }))).toBe('done issue_refund');
       expect((await f.declare(ALICE, ['issue_refund'])).status).toBe('approved');
-      expect(f.gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 3_000, largestStepMs: 3_000, refusals: 0, sweepsPaused: 0 });
+      expect(f.gate.clockMetrics()).toEqual({ alarms: 0, active: false, stepMs: 3_000, largestStepMs: 3_000, refusals: 0, sweepsPaused: 0, recordsLost: 0 });
       f.advance(3_500);
       expect(f.gate.now()).toBe(T0 + 500);
       expect(f.gate.clockMetrics()).toMatchObject({ alarms: 0, stepMs: 0, largestStepMs: 3_000 });
@@ -1517,7 +1526,7 @@ describe('D-18-51: the gate clock alarm', () => {
     }
   });
 
-  it('its evidence record is best effort: a store that refuses the raise record leaves the warning, the metric and the refusals; the clear record is still written', async () => {
+  it('its evidence record is retried once with the next batch (D-19-18): a store that refuses the raise record leaves the warning, the metric and the refusals; the raise is written again, before the clear record', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       let refuseClock = true;
@@ -1548,7 +1557,9 @@ describe('D-18-51: the gate clock alarm', () => {
       f.advance(60_000);
       expect(f.gate.clockMetrics()).toMatchObject({ alarms: 1, active: false, refusals: 1 });
       await settle();
-      expect((await clockRecords(f)).map((e) => e.clock?.event)).toEqual(['cleared']);
+      // D-19-18 (19-14): the refused raise rides the next batch, here the clear record's, and goes first.
+      expect((await clockRecords(f)).map((e) => e.clock.event)).toEqual(['raised', 'cleared']);
+      expect(f.gate.clockMetrics().recordsLost).toBe(0);
       expect(warn).toHaveBeenCalledTimes(2);
     } finally {
       warn.mockRestore();

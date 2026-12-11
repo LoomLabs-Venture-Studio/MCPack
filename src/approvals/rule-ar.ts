@@ -56,7 +56,7 @@ import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
 import { keyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
-import { callerKeysOf } from '../holds/hold-store.js';
+import { callerKeysFor } from '../holds/hold-store.js';
 import type { CallerKeys, RecordedDecision } from '../holds/hold-store.js';
 import { isUsablePrincipal } from '../identity/resolver.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
@@ -79,7 +79,13 @@ export type ApprovalRefusal =
   | 'caller_check_unavailable'
   | 'engine_unavailable'
   /** D-18-51 (a Phase 18 addition, ADR-004 change log for Phase 20): the gate's clock alarm is active; retry later, the hold stays pending. */
-  | 'clock_unavailable';
+  | 'clock_unavailable'
+  /**
+   * D9 (19-09; 19-FORMAT-DRAFT §10, §11.2): the journal can't take a decision now (the evidence buffer at its limit, its
+   * disk nearly full, or the journal failed); nothing was read or written, the hold stays pending. Retry later. The
+   * approver API answers HTTP 503 `{"error":"journal_unavailable"}`.
+   */
+  | 'journal_unavailable';
 
 /**
  * An approver's decision on a hold (ADR-004 `ApprovalDecisionRequest`).
@@ -119,7 +125,8 @@ const APPROVER_LABEL = 'mcpack-approver-key-v1';
 
 /**
  * The approver's pseudonymous key in evidence and on the hold: a keyed digest
- * of their person key (ADR-004 `ApprovalEvidence.approverKey`).
+ * of their person key (ADR-004 `ApprovalEvidence.approverKey`) under the
+ * principal key, so pass the principal ring (board Q6b; 19-FORMAT-DRAFT §4).
  *
  * @since v2.0 (Phase 18)
  */
@@ -220,7 +227,9 @@ export function actorRules(input: {
   // 4. No self-approval or self-action, unless the rulebook allows it for the role.
   let selfApproval = false;
   if (input.self) {
-    const overlap = identityOverlap(callerKeysOf(input.ring, actor), input.callerKeys);
+    // 19-15: under the key the hold's keys were made with; a key no longer loaded fails closed as ambiguous.
+    const mine = callerKeysFor(input.ring, actor, input.callerKeys);
+    const overlap = mine === undefined ? 'ambiguous' : identityOverlap(mine, input.callerKeys);
     if (overlap !== 'none') {
       if (!input.selfApprovalRoles.has(role)) {
         return { ok: false, reason: 'self_approval', rule: `${prefix}.${overlap === 'ambiguous' ? 'identity_ambiguous' : 'self_approval'}` };
@@ -238,6 +247,8 @@ export function actorRules(input: {
  */
 export function ruleAR(input: {
   readonly ring: LoadedKeyRing;
+  /** The principal key ring, which keys the approver's pseudonym (`approverKey`; 19-05). */
+  readonly principalRing: LoadedKeyRing;
   readonly approver: Principal;
   readonly approverRole: string | undefined;
   readonly decision: 'approve' | 'deny';
@@ -270,7 +281,7 @@ export function ruleAR(input: {
   const { role: approverRole, selfApproval } = actor;
 
   // 6, before 5: a decided hold answers already_decided (or, to a repeat, its status) even once expired.
-  const key = approverKeyOf(input.ring, approver);
+  const key = approverKeyOf(input.principalRing, approver);
   if (hold.decisions.some((d) => d.approverKey === key && d.approverRole === approverRole && d.decision === input.decision)) {
     return { ok: 'repeat' };
   }

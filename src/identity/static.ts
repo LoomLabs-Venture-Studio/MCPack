@@ -6,10 +6,13 @@
  *
  * Configuration is read as own properties only and validated before use:
  * every refusal throws `MCPack: …` at startup and quotes names with
- * JSON.stringify.
+ * JSON.stringify. A field with a lone (unpaired) UTF-16 surrogate is refused
+ * by name, without its value: the principal's strings and role go into
+ * evidence records, and canonical JSON (RFC 8785) refuses one.
  *
  * @since v2.0 (Phase 17)
  */
+import { hasLoneSurrogate } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
@@ -47,8 +50,8 @@ export function createStaticPrincipal(cfg: StaticPrincipalConfig): Principal {
  * The v1 stdio shorthand: `defaultRole` becomes a static principal with
  * issuer `'static'`, subject `'stdio'`, tenant `'local'` and person key
  * `["static","stdio"]`. Undefined gives undefined. A role name that is empty,
- * not a string, over 64 bytes, or an Object.prototype member (RR-2) is
- * refused at startup.
+ * not a string, over 64 bytes, an Object.prototype member (RR-2) or holds a
+ * lone UTF-16 surrogate is refused at startup.
  *
  * @since v2.0 (Phase 17)
  */
@@ -111,10 +114,10 @@ export function assertStaticAllowed(input: {
 
 /**
  * Validate a static principal configuration (SR-5): every field a non-empty
- * string within its byte limit, the tenant in canonical form (`<namespace>`
- * or `<namespace>/<label>`), no unknown keys, and a role that is not an
- * Object.prototype member name and, unless `roles` is undefined (allowAll),
- * is one of the configured roles.
+ * string within its byte limit and with no lone UTF-16 surrogate, the tenant
+ * in canonical form (`<namespace>` or `<namespace>/<label>`), no unknown keys,
+ * and a role that is not an Object.prototype member name and, unless `roles`
+ * is undefined (allowAll), is one of the configured roles.
  *
  * @since v2.0 (Phase 17)
  */
@@ -153,10 +156,16 @@ function own(source: object, key: string): unknown {
   return Object.hasOwn(source, key) ? (source as Record<string, unknown>)[key] : undefined;
 }
 
+/** The refusal of a field with a lone surrogate: it names the field, never the value. */
+function loneSurrogateError(field: string, advice = ''): Error {
+  return new Error(`MCPack: ${field} has a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.${advice}`);
+}
+
 function boundedString(value: unknown, field: string, maxBytes: number): string {
   if (typeof value !== 'string' || value === '') {
     throw new Error(`MCPack: the static principal's ${field} must be a non-empty string, but it is ${describeValue(value)}.`);
   }
+  if (hasLoneSurrogate(value)) throw loneSurrogateError(`the static principal's ${field}`);
   const bytes = Buffer.byteLength(value, 'utf8');
   if (bytes > maxBytes) {
     throw new Error(`MCPack: the static principal's ${field} is ${bytes} bytes long; it may be at most ${maxBytes} bytes (UTF-8).`);
@@ -164,11 +173,15 @@ function boundedString(value: unknown, field: string, maxBytes: number): string 
   return value;
 }
 
-/** A role name: a non-empty string of at most 64 bytes that is not an Object.prototype member (RR-2). */
+/**
+ * A role name: a non-empty string of at most 64 bytes that is not an
+ * Object.prototype member (RR-2) and has no lone UTF-16 surrogate.
+ */
 function checkRoleName(role: unknown, field: string): string {
   if (typeof role !== 'string' || role === '') {
     throw new Error(`MCPack: ${field} must be a non-empty role name, but it is ${describeValue(role)}.`);
   }
+  if (hasLoneSurrogate(role)) throw loneSurrogateError(field, ' Rename the role.');
   if (isPrototypeMemberName(role)) {
     throw new Error(
       `MCPack: ${field} is ${JSON.stringify(role)}, the name of an Object.prototype member, which MCPack refuses as a ` +

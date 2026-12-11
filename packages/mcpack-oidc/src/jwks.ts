@@ -7,7 +7,18 @@
  *   a minimum interval during which an unknown `kid` is refused without
  *   fetching. Random `kid` values therefore cannot drive a refetch storm.
  * - Keys older than the maximum age are never served, so a retired key
- *   disappears once the cache refreshes (or stops working if it can't).
+ *   disappears once the cache refreshes (or stops working if it can't). A key
+ *   set's age counts from the moment its fetch started, the earliest its
+ *   content can date from, so a key retired while a fetch is in flight is
+ *   never served past one maximum age from that request (fix/19-iv14, R2).
+ * - Ages are measured on two clocks, and the larger counts (fix/19-iv14,
+ *   R1): the system clock `now()`, which never goes backwards here (never
+ *   below the latest value read, the gate clock's rule, D-18-51), and the
+ *   monotonic clock. A backward step of the system clock (WSL2's time sync
+ *   steps it back about 2.6 s every 32 s) can't shorten a key's age: the
+ *   monotonic clock keeps counting. A forward step or a suspend (the
+ *   monotonic clock stops) still ages keys through the system clock. Where
+ *   the monotonic clock runs fast, keys expire early, which fails closed.
  * - Fetches are HTTPS-only (loopback HTTP only behind an explicit test
  *   switch), refuse redirects, have a hard timeout covering the body too,
  *   cap the body size and require a JSON media type and strict UTF-8 JSON.
@@ -262,6 +273,15 @@ function readKeySet(value: unknown, algorithms: readonly JwsAlgorithm[]): Map<st
 
 // ─── JwksCache ───
 
+/** A moment on the cache's two clocks (R1). */
+interface Instant {
+  readonly system: number;
+  readonly monotonic: number;
+}
+
+/** Before any fetch: every age since it is +Infinity. */
+const NEVER: Instant = Object.freeze({ system: Number.NEGATIVE_INFINITY, monotonic: Number.NEGATIVE_INFINITY });
+
 /**
  * Options for `JwksCache`. Times are in milliseconds; `now()` returns
  * milliseconds since the epoch.
@@ -270,7 +290,10 @@ function readKeySet(value: unknown, algorithms: readonly JwsAlgorithm[]): Map<st
 export interface JwksCacheOptions {
   jwksUri: string;
   fetch: typeof fetch;
+  /** The system clock; the cache never reads less than the latest value it has read (see the module comment). */
   now: () => number;
+  /** The monotonic clock (ms); default `performance.now()`. Ages count by the larger of the two (R1). */
+  monotonic?: () => number;
   /** After any fetch, misses are refused without fetching for this long. */
   minRefetchIntervalMs: number;
   /** Keys loaded longer ago than this are never served. */
@@ -311,9 +334,13 @@ export class JwksCache {
   readonly #maxBytes: number;
   readonly #algorithms: readonly JwsAlgorithm[];
   readonly #issuer: string;
+  readonly #monotonic: () => number;
   #keys: ReadonlyMap<string, readonly CachedKey[]> = new Map();
-  #loadedAt = Number.NEGATIVE_INFINITY;
-  #lastFetchAt = Number.NEGATIVE_INFINITY;
+  /** When the fetch that loaded `#keys` started (R2). */
+  #loadedAt: Instant = NEVER;
+  #lastFetchAt: Instant = NEVER;
+  /** The latest system time read (R1). */
+  #highWater = Number.NEGATIVE_INFINITY;
   #inflight: Promise<void> | undefined;
   #fetchCount = 0;
   readonly #onKeysChanging: () => void;
@@ -336,6 +363,10 @@ export class JwksCache {
     if (typeof opts.fetch !== 'function' || typeof opts.now !== 'function') {
       throw new Error('MCPack: JwksCache fetch and now must be functions.');
     }
+    if (opts.monotonic !== undefined && typeof opts.monotonic !== 'function') {
+      throw new Error('MCPack: JwksCache monotonic must be a function.');
+    }
+    this.#monotonic = opts.monotonic ?? ((): number => performance.now());
     if (opts.onKeysChanging !== undefined && typeof opts.onKeysChanging !== 'function') {
       throw new Error('MCPack: JwksCache onKeysChanging must be a function.');
     }
@@ -368,7 +399,7 @@ export class JwksCache {
         if (hit !== undefined) return hit;
       }
       // A miss or stale keys: join the fetch in flight, or start one if the interval allows.
-      if (this.#inflight === undefined && this.#now() - this.#lastFetchAt < this.#minRefetchIntervalMs) return undefined;
+      if (this.#inflight === undefined && this.#since(this.#lastFetchAt) < this.#minRefetchIntervalMs) return undefined;
       this.#inflight ??= this.#refresh().finally(() => {
         this.#inflight = undefined;
       });
@@ -380,7 +411,20 @@ export class JwksCache {
   }
 
   #fresh(): boolean {
-    return this.#now() - this.#loadedAt < this.#maxAgeMs;
+    return this.#since(this.#loadedAt) < this.#maxAgeMs;
+  }
+
+  /** Now on both clocks (R1): the system clock never below the latest value read, and the monotonic clock. */
+  #instant(): Instant {
+    const now = this.#now();
+    if (now > this.#highWater) this.#highWater = now;
+    return { system: this.#highWater, monotonic: this.#monotonic() };
+  }
+
+  /** Time since `then`, by whichever clock says more (R1); +Infinity since `NEVER`. */
+  #since(then: Instant): number {
+    const now = this.#instant();
+    return Math.max(now.system - then.system, now.monotonic - then.monotonic);
   }
 
   #select(kid: string, alg: JwsAlgorithm): KeyObject | undefined {
@@ -392,7 +436,9 @@ export class JwksCache {
   }
 
   async #refresh(): Promise<void> {
-    this.#lastFetchAt = this.#now();
+    // R2: the keys this fetch returns are as old as the request, not the response.
+    const startedAt = this.#instant();
+    this.#lastFetchAt = startedAt;
     this.#fetchCount += 1;
     this.#onKeysChanging();
     const result = await fetchJson(this.#jwksUri, { fetch: this.#fetch, timeoutMs: this.#timeoutMs, maxBytes: this.#maxBytes });
@@ -407,7 +453,7 @@ export class JwksCache {
     }
     this.#onKeysChanging();
     this.#keys = keys;
-    this.#loadedAt = this.#now();
+    this.#loadedAt = startedAt;
   }
 
   #report(failure: FetchFailure): void {

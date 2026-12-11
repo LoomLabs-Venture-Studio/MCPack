@@ -62,19 +62,19 @@ describe('mixed script', () => {
 describe('review round 1 (R1-A)', () => {
   it('R1-A-11: U+180F, U+17B4, U+17B5 and U+2800 are escaped; neighbours that show are not', () => {
     const table: [string, string][] = [
-      ['᠏', '\\u{180f}'], // MONGOLIAN FREE VARIATION SELECTOR FOUR
-      ['឴', '\\u{17b4}'], // KHMER VOWEL INHERENT AQ
-      ['឵', '\\u{17b5}'], // KHMER VOWEL INHERENT AA
-      ['⠀', '\\u{2800}'], // BRAILLE PATTERN BLANK
-      ['᠋', '\\u{180b}'],
-      ['͏', '\\u{34f}'],
-      ['ﾠ', '\\u{ffa0}'],
+      ['\u180F', '\\u{180f}'], // MONGOLIAN FREE VARIATION SELECTOR FOUR
+      ['\u17B4', '\\u{17b4}'], // KHMER VOWEL INHERENT AQ
+      ['\u17B5', '\\u{17b5}'], // KHMER VOWEL INHERENT AA
+      ['\u2800', '\\u{2800}'], // BRAILLE PATTERN BLANK
+      ['\u180B', '\\u{180b}'],
+      ['\u034F', '\\u{34f}'],
+      ['\uFFA0', '\\u{ffa0}'],
       ['⠁', '⠁'], // a Braille dot shows
       ['ា', 'ា'], // a Khmer vowel sign that shows
     ];
     for (const [input, shown] of table) expect(escapeForDisplay(input)).toBe(shown);
-    expect(escapeForDisplay('prod⠀db')).not.toBe(escapeForDisplay('prod db'));
-    expect(requestDisplay({ id: 'a឴b' })).toBe('{"id":"a\\u{17b4}b"}');
+    expect(escapeForDisplay('prod\u2800db')).not.toBe(escapeForDisplay('prod db'));
+    expect(requestDisplay({ id: 'a\u17B4b' })).toBe('{"id":"a\\u{17b4}b"}');
   });
 
   it('R1-A-11: hasNonAscii flags a whole-word look-alike in another script, which isMixedScript cannot', () => {
@@ -82,7 +82,7 @@ describe('review round 1 (R1-A)', () => {
     expect(isMixedScript(lookalike)).toBe(false);
     expect(hasNonAscii(lookalike)).toBe(true);
     expect(hasNonAscii('café')).toBe(true);
-    expect(hasNonAscii(' ')).toBe(true);
+    expect(hasNonAscii('\u00A0')).toBe(true);
     expect(hasNonAscii('prod-db_01/a b~\u007F')).toBe(false);
     expect(hasNonAscii('')).toBe(false);
   });

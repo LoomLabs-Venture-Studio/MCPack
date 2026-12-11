@@ -56,7 +56,7 @@ import type { Rulebook } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
-import type { CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
+import type { CommitBatch, CallerEvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import type { MCPackHandlerContext, ToolDefinition } from '../src/types.js';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
 import { testRing, textOf } from './support/counting-upstream.js';
@@ -187,7 +187,8 @@ interface Shared {
   readonly memory: MemoryStateStore;
   readonly time: { t: number };
   readonly content: LoadedKeyRing;
-  readonly keys: { request: LoadedKeyRing };
+  /** `principal` keys the pseudonyms in evidence and on holds (board Q6b; 19-05). */
+  readonly keys: { request: LoadedKeyRing; principal: LoadedKeyRing };
   readonly roleMap: Record<string, string>;
   readonly clientRoles: Record<string, string>;
 }
@@ -254,7 +255,7 @@ function fixture(input: FixtureInput = {}) {
     memory: createMemoryStateStore({ clock: createGateClock({ wall: () => time.t }) }),
     time,
     content: testRing(),
-    keys: { request: testRing() },
+    keys: { request: testRing(), principal: testRing() },
     roleMap: { 'person-a': 'agent', 'person-b': 'finance', 'person-c': 'lead', 'person-d': 'ops', 'person-e': 'ops-lead', 'person-g': 'ops', 'person-h': 'ops' },
     clientRoles: {},
   };
@@ -271,6 +272,7 @@ function fixture(input: FixtureInput = {}) {
     policyHash: policyHash(rb),
     store: input.wrap === undefined ? memory : input.wrap(memory),
     contentKey: () => content,
+    principalKey: () => keys.principal,
     requestKey: () => keys.request,
     holdSweepMs: 0,
     ...(input.callerStatus === undefined ? {} : { callerStatus: input.callerStatus }),
@@ -367,6 +369,7 @@ function fixture(input: FixtureInput = {}) {
       return createHoldStore({
         store: memory,
         contentKey: () => content,
+        principalKey: () => keys.principal,
         requestKey: () => keys.request,
         now: () => time.t,
         deadLetterMs: (tool) => deadLetterRetentionMs(rb.tools[tool]),
@@ -377,17 +380,17 @@ function fixture(input: FixtureInput = {}) {
       for await (const [key, entry] of memory.scan(prefix)) out.push([key, entry.value as T]);
       return out;
     },
-    async evidence(phase?: string): Promise<EvidenceRecord[]> {
-      return (await f.scan<EvidenceRecord>('evidence/')).map(([, v]) => v).filter((e) => phase === undefined || e.phase === phase);
+    async evidence(phase?: string): Promise<CallerEvidenceRecord[]> {
+      return (await f.scan<CallerEvidenceRecord>('evidence/')).map(([, v]) => v).filter((e) => phase === undefined || e.phase === phase);
     },
     /**
      * Evidence records written since the last call, of `phase` if given.
      * (Keys order by random decision IDs, not by time, so a test asks for
      * what is new.)
      */
-    async fresh(phase?: string): Promise<EvidenceRecord[]> {
-      const out: EvidenceRecord[] = [];
-      for (const [key, record] of await f.scan<EvidenceRecord>('evidence/')) {
+    async fresh(phase?: string): Promise<CallerEvidenceRecord[]> {
+      const out: CallerEvidenceRecord[] = [];
+      for (const [key, record] of await f.scan<CallerEvidenceRecord>('evidence/')) {
         if (seen.has(key)) continue;
         seen.add(key);
         if (phase === undefined || record.phase === phase) out.push(record);
@@ -643,7 +646,7 @@ describe('settling a dead letter', () => {
       decision: 'settle_done',
       executionId: record.executions[0]!.id,
       resultRef: 're_3Kx9:refund/42',
-      approverKey: approverKeyOf(f.content, OPERATOR),
+      approverKey: approverKeyOf(f.keys.principal, OPERATOR),
       approverRole: 'ops',
       approverKind: 'verified',
       selfApproval: false,
@@ -709,7 +712,7 @@ describe('settling a dead letter', () => {
     expect(await f.act(OVERRIDER, holdId, { action: 'settle_not_done', reason })).toEqual({ ok: true, status: 'not_done' });
     const record = (await f.fresh('dead_letter'))[0]!;
     expect(record.rulesFired).toEqual(['dead_letter.settled_not_done', 'dead_letter.override']);
-    expect(record.approval).toMatchObject({ decision: 'settle_not_done', override: true, reason: `${'r'.repeat(499)}\\u{200b}`, approverKey: approverKeyOf(f.content, OVERRIDER), approverRole: 'ops-lead' });
+    expect(record.approval).toMatchObject({ decision: 'settle_not_done', override: true, reason: `${'r'.repeat(499)}\\u{200b}`, approverKey: approverKeyOf(f.keys.principal, OVERRIDER), approverRole: 'ops-lead' });
     expect(record.approval!.proofVerified).toBeUndefined();
     expect((await f.plan(handle)).used.issue_refund.calls).toBe(0);
   });
@@ -1206,15 +1209,16 @@ describe('retention and the sweep', () => {
     expect(await marked()).toBeUndefined();
   });
 
-  it('RD-10 (Phase 18 form): a content-key switch is refused at key load (D-18-43); across a request-key rotation a dead letter is read and settled with its idempotency key unchanged, and a copy that lacks its key refuses a re-dispatch and can\'t list it', async () => {
+  it('RD-10 (Phase 18 form): retired content keys load since 19-15 (D-18-43 lifted; the switch forms are test/switch.test.ts); across a request-key rotation a dead letter is read and settled with its idempotency key unchanged, and a copy that lacks its key refuses a re-dispatch and can\'t list it', async () => {
     const fresh = (): Uint8Array => Uint8Array.from(randomBytes(32));
     const keys = {
       request: { active: { id: 'req-1', key: fresh() } },
       requestState: { active: { id: 'rs-1', key: fresh() } },
       content: { active: { id: 'ct-2', key: fresh() }, retired: [{ id: 'ct-1', key: fresh() }] },
       webhook: { active: { id: 'wh-1', key: fresh() } },
+      principal: { active: { id: 'pr-1', key: fresh() } },
     };
-    await expect(loadDeploymentKeys(configKeyProvider(keys))).rejects.toThrow(/content keys include retired key "ct-1"/);
+    expect((await loadDeploymentKeys(configKeyProvider(keys))).content.retired.map((k) => k.id)).toEqual(['ct-1']);
 
     const f = fixture();
     const { holdId } = await f.deadLetter();

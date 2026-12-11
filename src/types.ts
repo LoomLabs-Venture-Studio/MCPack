@@ -10,6 +10,9 @@ import type { HoldEventSubscriber } from './events/delivery.js';
 import type { RoleMappingRule } from './identity/role-mapping.js';
 import type { Rulebook } from './rulebook/types.js';
 import type { RiskEngine } from './engine/risk-engine.js';
+import type { Digest } from './crypto/digest.js';
+import type { MCPackMetrics } from './metrics.js';
+import type { EvidenceSink } from './evidence/sink.js';
 
 // ─── Public Types ───────────────────────────────────────────────────────────
 
@@ -73,11 +76,13 @@ export interface MCPackConfig {
    */
   stdio?: { maxMessageBytes?: number; implicitSession?: boolean };
   /**
-   * The deployment keys (request, requestState, content, webhook): written as
-   * config fields, or a `KeyProvider` such as `fileKeyProvider(...)`. They are
-   * loaded once, during the async startup step, before anything is served; a
-   * provider that throws or does not resolve within 10 s refuses startup.
-   * Optional until a rulebook is configured.
+   * The deployment keys (request, requestState, content, webhook, principal):
+   * written as config fields, or a `KeyProvider` such as
+   * `fileKeyProvider(...)`. They are loaded once, during the async startup
+   * step, before anything is served; a provider that throws or does not
+   * resolve within 10 s refuses startup, and so do keys without `principal`,
+   * which keys the pseudonyms in evidence (19-05). Optional until a rulebook
+   * is configured.
    *
    * @since v2.0 (Phase 18)
    */
@@ -87,6 +92,8 @@ export interface MCPackConfig {
    * apply (`18-RULEBOOK-DRAFT.md`). Validated at startup against the tools and
    * roles; a refusal names the path. In enforce mode every tool needs an entry
    * (`{ needsPlan: false }` for a harmless one) and `keys` must be set.
+   * Since Phase 19, enforce mode refuses an inline rulebook: it goes in the
+   * manifest (`manifest`), so only a reviewed rulebook runs.
    *
    * @since v2.0 (Phase 18)
    */
@@ -177,6 +184,109 @@ export interface MCPackConfig {
       keywordWeight: number;
     };
   };
+  /**
+   * The deployment manifest (`docs/manifest.md`): the file that holds the
+   * rulebook, the deployment ID and generation, the evidence profile, the
+   * code-hook versions and a pin for every served tool, and its expected hash.
+   * The gate refuses to start on any other bytes, on a served tool that
+   * differs from its pin, or on a code hook without a version. Required in
+   * enforce mode with a rulebook or a risk engine.
+   *
+   * @since v2.0 (Phase 19)
+   */
+  manifest?: ManifestConfig;
+  /**
+   * The durable journal (`docs/journal.md`; 19-FORMAT-DRAFT §1, §6.1): where
+   * quotas, holds, approvals and evidence are kept, so they survive restarts
+   * and are shared by every copy of the deployment on one machine. Required in
+   * enforce mode with a rulebook or a risk engine (board Q1 (b)); a roles-only
+   * deployment may opt in. Needs `keys` and `manifest`. Not on native Windows
+   * (run the server inside WSL).
+   *
+   * @since v2.0 (Phase 19)
+   */
+  journal?: JournalConfig;
+  /**
+   * Where evidence goes, and how much the journal keeps for a sink that is
+   * down (19-FORMAT-DRAFT §6.1; D9). Needs `journal`. Without it, a
+   * deployment with a journal sends its evidence to
+   * `fileEvidenceSink({ dir: '<journal.dir>/evidence' })` with the defaults.
+   *
+   * @since v2.0 (Phase 19)
+   */
+  evidence?: EvidenceConfig;
+}
+
+/**
+ * Where evidence goes (19-FORMAT-DRAFT §6.1). Every record is written to the
+ * journal first; the drain sends it to the sink and records what the sink
+ * acknowledged. The evidence the sink hasn't acknowledged is the **buffer**.
+ * When it comes within 1 MiB of `bufferLimitBytes`, when the journal's
+ * filesystem has under 64 MiB free, or when the journal has failed, enforce
+ * mode refuses gated calls with the generic refusal (D9); refusals are still
+ * recorded. Those reserves aren't configurable.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface EvidenceConfig {
+  /** Where evidence goes. Default: `fileEvidenceSink({ dir: '<journal.dir>/evidence' })`. */
+  sink?: EvidenceSink;
+  /** The D9 buffer: evidence bytes in the journal the sink hasn't acknowledged. Default 268,435,456 (256 MiB); 16 MiB–64 GiB. */
+  bufferLimitBytes?: number;
+  /** How often the drain appends a checkpoint after acknowledged evidence. Default 5,000 ms; 1,000–600,000. */
+  checkpointIntervalMs?: number;
+  /** A sink write or checkpoint call taking longer than this counts as a failure and is retried. Default 10,000 ms; 100–600,000. */
+  sinkTimeoutMs?: number;
+  /**
+   * The one-time confirmation that checkpoints are being enabled for an
+   * existing journal (19-13): the journal's last seq, as the startup refusal
+   * prints it. A sink's checkpoint store that is empty while the journal has
+   * records refuses startup without it (the store was reset, or names another
+   * deployment). Bound to that seq, so a value left here confirms nothing
+   * later; remove it once the gate has started. See docs/evidence.md.
+   */
+  enableCheckpointsAtSeq?: number;
+}
+
+/**
+ * The journal's configuration (19-FORMAT-DRAFT §6.1). The rest (the reserved
+ * space, duty timings, compaction triggers, the 5 s clock tolerance) isn't
+ * configurable.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface JournalConfig {
+  /**
+   * Absolute path of the journal directory (§1). Created with mode 0700 when
+   * missing; an existing one must belong to the gate's user with mode 0700.
+   * On a local filesystem: network and virtual filesystems, tmpfs and ramfs
+   * are refused. Required in enforce mode with a rulebook or a risk engine
+   * (board Q1 (b)).
+   */
+  dir: string;
+  /**
+   * How long a gated call may wait for its records to reach the disk (lock
+   * wait, write and `fsync`) before the generic refusal (D9). Default 2,000
+   * ms; 100–60,000.
+   */
+  durableWaitTimeoutMs?: number;
+  /** Startup warning when 1 ms + 2 × the measured fsync p99 exceeds this. Default 25 ms; 1–10,000. */
+  fsyncBudgetCeilingMs?: number;
+  /** The startup fsync probe (at most 64 samples or 500 ms). Default `'startup'`; `'off'` also turns off the warning. */
+  fsyncProbe?: 'startup' | 'off';
+}
+
+/**
+ * Where the deployment manifest is and what it must hash to (19-FORMAT-DRAFT
+ * §5, §6.1).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface ManifestConfig {
+  /** Absolute path of the manifest file. */
+  file: string;
+  /** Its expected hash, as `mcpack manifest hash` prints it: `sha384:` and 96 lowercase hex digits. */
+  hash: Digest;
 }
 
 /**
@@ -496,6 +606,17 @@ export interface MCPackHandle {
    * @since v2.0 (Phase 18)
    */
   readonly approvals: ApprovalQueue;
+  /**
+   * One frozen snapshot of this copy's operating numbers (board Q9 (a);
+   * 19-FORMAT-DRAFT §8): decisions, plans, holds, the clock, the journal,
+   * record sizes and hold-event delivery. Counts and timings only: no
+   * tokens, request contents, arguments, identities, pseudonyms or hold IDs.
+   * Sections are `null` when their feature isn't configured. Like
+   * `getAnalytics`, reachable only from host-process code holding the handle.
+   *
+   * @since v2.0 (Phase 19)
+   */
+  metrics(): MCPackMetrics;
 }
 
 /**
@@ -521,6 +642,11 @@ export interface MCPackServer {
    * or loopback TCP; POSIX only. Approvers present bearer tokens for
    * `identity.resources.approver`, verified by `identity.verifier`, or the
    * developer approver's token. Refused without either.
+   *
+   * With a journal (Phase 19; D-19-22) the listener is a single duty across
+   * the deployment's copies: it resolves at once in every copy, and only one
+   * copy listens at a time (`active`); the others stand by and take over. One
+   * listener per copy.
    *
    * @since v2.0 (Phase 18)
    */
@@ -664,10 +790,12 @@ export interface MCPackHttpListener {
  * Options for `createApproverListener`.
  *
  * - `socketPath`: an absolute path for the Unix socket (default
- *   `<os tmpdir>/mcpack-<uid>/approver.sock`). Its directory is created with
- *   mode 0700 when missing; an existing one must be this user's with mode
- *   0700. A leftover socket there is removed only when a connection to it
- *   fails.
+ *   `<os tmpdir>/mcpack-<uid>/approver.sock`; with a journal,
+ *   `<journal.dir>/approver/approver.sock`, or
+ *   `<os tmpdir>/mcpack-<uid>/<deployment.id>.sock` when that is over 103
+ *   bytes: 19-FORMAT-DRAFT §6.4). Its directory is created with mode 0700
+ *   when missing; an existing one must be this user's with mode 0700. A
+ *   leftover socket there is removed only when a connection to it fails.
  * - `tcp`: listen on loopback TCP instead (`host` 127.0.0.1 by default, `::1`
  *   or `localhost`; `port` 0 by default, any free port). Any other host is
  *   refused: put a TLS-terminating proxy in front of a loopback listener.
@@ -696,7 +824,17 @@ export interface ApproverListenerOptions {
 export interface MCPackApproverListener {
   /** The socket path, or the loopback address and port it is bound to. */
   readonly address: { readonly socketPath: string } | { readonly host: string; readonly port: number };
-  /** Stop listening and drop open connections; the socket file is removed. */
+  /**
+   * Whether this copy listens now (19-FORMAT-DRAFT §6.4; D-19-22). With a
+   * journal the listener is a single duty across the deployment's copies: the
+   * copy that holds it is active, the others stand by and take over within
+   * the duty's retry interval (5 s) when it exits, or its liveness timeout
+   * (15 s) when it is paused. Without a journal, true until `close()`.
+   *
+   * @since v2.0 (Phase 19)
+   */
+  readonly active: boolean;
+  /** Stop listening and drop open connections; the socket file is removed. With a journal, the listener duty is given up. */
   close(): Promise<void>;
 }
 

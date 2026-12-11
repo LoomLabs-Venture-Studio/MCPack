@@ -373,6 +373,16 @@ class ReadonlyMetadataMap extends Map<string, OidcIssuerMetadata> {
 
 // ─── createOidcVerifier ───
 
+/** `now`, never below the latest value it has returned (fix/19-iv14). */
+function nonDecreasing(now: () => number): () => number {
+  let highWater = Number.NEGATIVE_INFINITY;
+  return () => {
+    const time = now();
+    if (time > highWater) highWater = time;
+    return highWater;
+  };
+}
+
 /**
  * Build a token verifier for the configured issuers.
  *
@@ -404,6 +414,9 @@ export async function createOidcVerifier(opts: OidcVerifierOptions): Promise<Oid
     }),
   );
 
+  // The verifier's clock (fix/19-iv14): `now`, never below the latest value it returned (the gate clock's rule,
+  // D-18-51). A backward step of the system clock can't make an expired token or a verified signature valid again.
+  const now = nonDecreasing(settings.now);
   // One verified-signature cache per verifier, cleared whenever any key set is fetched.
   const signatures = settings.verifiedTokenCache === false ? undefined : new SignatureCache(settings.verifiedTokenCache);
   const onKeysChanging = (): void => signatures?.clear();
@@ -430,7 +443,7 @@ export async function createOidcVerifier(opts: OidcVerifierOptions): Promise<Oid
       new JwksCache({
         jwksUri,
         fetch: settings.fetch,
-        now: settings.now,
+        now,
         minRefetchIntervalMs: settings.minRefetchIntervalMs,
         maxAgeMs: settings.maxKeyAgeMs,
         timeoutMs: settings.timeoutMs,
@@ -453,7 +466,7 @@ export async function createOidcVerifier(opts: OidcVerifierOptions): Promise<Oid
     keyFor,
     algorithms: settings.algorithms,
     clockSkewSeconds: settings.clockSkewSeconds,
-    now: settings.now,
+    now,
     maxTokenBytes: settings.maxTokenBytes,
   });
 

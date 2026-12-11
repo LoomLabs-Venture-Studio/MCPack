@@ -342,7 +342,8 @@ export async function createMCPackProxy(config: MCPackProxyConfig): Promise<MCPa
       toolDefinitions: proxied.toolDefinitions,
       serverInfo: proxied.serverInfo,
       configKeys: PROXY_CONFIG_KEYS,
-      upstream: proxied.upstream,
+      // The validated entry: its ID names evidence and the manifest's pins; its route is in the fingerprint (19-06).
+      upstream,
     });
     return servingSurface(await startAssembled(assembled));
   } catch (error: unknown) {

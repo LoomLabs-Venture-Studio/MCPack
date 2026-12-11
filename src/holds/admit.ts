@@ -66,11 +66,16 @@ import {
   requesterOf,
   userAdmissionKeyOf,
 } from '../plans/plan-store.js';
+import type { EvidenceProfile } from '../evidence/profile.js';
 import { genericRefusal } from '../pipeline/refusals.js';
 import type { StagedCall } from '../pipeline/stages.js';
 import { targetOfCall, pointerTokens } from '../rulebook/target.js';
-import { buildEvidenceRecord, buildHoldEvent, withRecords } from '../state/records.js';
-import type { EvidenceRecord, HoldEvent } from '../state/store.js';
+import { buildCallerEvidence, buildHoldEvent, commitDenied, toolRefOf, withRecords } from '../state/records.js';
+import type { EvidenceRecord, Facts, HoldEvent, StateStore } from '../state/store.js';
+import { CARRIED_KEY } from '../journal/chain.js';
+import { retiredRing } from '../keys/provider.js';
+import type { LoadedKeyRing } from '../keys/provider.js';
+import { carriedIds } from '../journal/compaction.js';
 import {
   callerKeysOf,
   contentHashOf,
@@ -125,6 +130,8 @@ export interface HoldAdmissionOptions {
   readonly holdTtlMs?: number;
   /** The approver API's resource identifier, which hold statements name (default {@link DEFAULT_APPROVER_RESOURCE}). */
   readonly approverResource?: string;
+  /** What evidence records may disclose (19-05); default `'facts'`. Under `'raw'`, `held` and `denied` records carry the arguments. */
+  readonly evidenceProfile?: EvidenceProfile;
 }
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
@@ -182,15 +189,17 @@ const MAX_DIGEST: Digest = `sha512:${'0'.repeat(128)}`;
 const MAX_ID = 'x'.repeat(PERSISTED_LIMITS.ruleIdBytes);
 const MAX_RULES = Array.from({ length: PERSISTED_LIMITS.rulesFired }, () => MAX_ID);
 
-/** The worst-case `authorized` record of this call (ADR-003 §5.1; RA-10). */
+/** The worst-case `authorized` record of this call (ADR-003 §5.1; RA-10): its tool as the longer of a name and a hashed name, the longest role, the arguments as under `raw`. */
 function worstAuthorized(call: StagedCall, facts: Record<string, unknown>, policyHash: Digest): EvidenceRecord {
-  return buildEvidenceRecord({
+  return buildCallerEvidence({
     ts: Number.MAX_SAFE_INTEGER,
     phase: 'authorized',
     decisionId: `${call.decisionId}.authorized`,
     principalKey: MAX_KEYED,
+    role: 'r'.repeat(PERSISTED_LIMITS.roleBytes),
     delegation: call.principal.delegation.map((hop) => JSON.stringify([hop.issuer ?? null, hop.subject])),
-    tool: call.tool,
+    tool: MAX_KEYED,
+    toolBytes: Number.MAX_SAFE_INTEGER,
     argHash: MAX_KEYED,
     args: call.args,
     outcome: 'allow',
@@ -200,7 +209,7 @@ function worstAuthorized(call: StagedCall, facts: Record<string, unknown>, polic
     holdId: MAX_ID,
     policyHash,
     engine: { name: MAX_ID, version: MAX_ID },
-    facts: facts as EvidenceRecord['facts'],
+    facts: facts as Facts,
     approval: {
       decision: 'approve',
       executionId: MAX_ID,
@@ -236,6 +245,7 @@ function worstHold(record: CallHoldRecord): CallHoldRecord {
       opKey: `op/${MAX_KEYED}`,
     })),
     decided: { decision: 'approve', approverKey: MAX_KEYED, approverRole: 'r'.repeat(PERSISTED_LIMITS.roleBytes), at: Number.MAX_SAFE_INTEGER },
+    callerRole: 'r'.repeat(PERSISTED_LIMITS.roleBytes),
     deadLetterUntil: Number.MAX_SAFE_INTEGER,
     refusal: 'request_unreadable',
     genericAnswer: true,
@@ -250,6 +260,52 @@ function tokensAt(user: UserAdmission, limits: AdmissionLimits, now: number): nu
   if (user.rate.tokens < 0) return limits.burst;
   const refill = ((now - user.rate.at) * limits.perMinute) / 60_000;
   return Math.min(limits.burst, user.rate.tokens + Math.max(0, refill));
+}
+
+/**
+ * A person's admission counters the switch carried under retired content keys
+ * (19-15; board Q5 (a)): read only, never written.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function carriedAdmission(store: Pick<StateStore, 'get'>, ring: LoadedKeyRing, userKey: string): Promise<UserAdmission[]> {
+  if (ring.retired.length === 0) return [];
+  const carried = carriedIds((await store.get(CARRIED_KEY))?.value);
+  const out: UserAdmission[] = [];
+  for (const retired of ring.retired) {
+    const key = userAdmissionKeyOf(retiredRing(ring, retired.id)!, userKey);
+    if (!carried.has(key)) continue;
+    const found = await store.get<UserAdmission>(key, { fresh: true });
+    if (found !== undefined) out.push(found.value);
+  }
+  return out;
+}
+
+/**
+ * A person's admission record with the carried old ones added (19-15): every
+ * listed instant counts, and the creation rate has the fewest tokens of any.
+ * For decisions only.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function mergeAdmission(user: UserAdmission, older: readonly UserAdmission[], limits: AdmissionLimits, now: number): UserAdmission {
+  let rate = user.rate;
+  let tokens = tokensAt(user, limits, now);
+  for (const old of older) {
+    const t = tokensAt(old, limits, now);
+    if (t < tokens) {
+      tokens = t;
+      rate = { tokens: t, at: now };
+    }
+  }
+  return {
+    ...user,
+    open: [...user.open, ...older.flatMap((o) => o.open)],
+    holds: [...user.holds, ...older.flatMap((o) => o.holds)],
+    aboveCap: [...user.aboveCap, ...older.flatMap((o) => o.aboveCap)],
+    unused: [...user.unused, ...older.flatMap((o) => o.unused)],
+    rate,
+  };
 }
 
 /**
@@ -296,6 +352,15 @@ export function createHoldAdmission(
   const resource = opts.approverResource ?? DEFAULT_APPROVER_RESOURCE;
   const ruleOf = (tool: string): NormalisedToolRule | undefined =>
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
+  const raw = opts.evidenceProfile === 'raw';
+  /** The caller fields of this call's records: the pseudonym (principal key), role, tool and, under `raw`, the arguments. */
+  const callerOf = (call: StagedCall) => ({
+    principalKey: principalDigest(holds.principalKey(), call.principal),
+    role: call.role ?? null,
+    ...toolRefOf(holds.contentKey(), call.tool),
+    // A fresh copy of the canonical arguments, never the object the tool receives.
+    ...(raw ? { args: JSON.parse(call.canonicalArgs) as unknown } : {}),
+  });
 
   /** The `denied` evidence record; best effort, the answer is the same either way. */
   const deny = async (
@@ -304,12 +369,11 @@ export function createHoldAdmission(
     facts: Record<string, string | number | boolean> | null,
   ): Promise<CallToolResult> => {
     const ring = holds.contentKey();
-    const record = buildEvidenceRecord({
+    const record = buildCallerEvidence({
       ts: call.now,
       phase: 'denied',
       decisionId: call.decisionId,
-      principalKey: principalDigest(ring, call.principal),
-      tool: call.tool,
+      ...callerOf(call),
       argHash: contentHashOf(ring, call.tool, call.canonicalArgs),
       outcome: 'deny',
       rulesFired: [rule],
@@ -318,7 +382,7 @@ export function createHoldAdmission(
       policyHash,
       facts,
     });
-    await store.commit(withRecords({ put: {} }, { evidence: [record] })).catch(() => undefined);
+    await commitDenied(store, record);
     return genericRefusal(call.decisionId);
   };
 
@@ -366,12 +430,15 @@ export function createHoldAdmission(
 
       const userRec = await store.get<UserAdmission>(userKey, { fresh: true });
       const deployRec = await store.get<DeploymentAdmission>(DEPLOYMENT_KEY, { fresh: true });
-      const admitted = admitCallHold(
-        userRec?.value ?? EMPTY_USER,
-        pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now),
-        limits,
-        { expiresAt, now },
-      );
+      const deployment = pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now);
+      // Q5 (a), 19-15: after a content-key switch, the person's carried counters under a retired key count too, until
+      // they end; only the active key's record is written.
+      const older = await carriedAdmission(store, ring, call.principal.userKey);
+      if (older.length > 0) {
+        const merged = admitCallHold(mergeAdmission(userRec?.value ?? EMPTY_USER, older, limits, now), deployment, limits, { expiresAt, now });
+        if (!merged.ok) return deny(call, merged.rule, facts);
+      }
+      const admitted = admitCallHold(userRec?.value ?? EMPTY_USER, deployment, limits, { expiresAt, now });
       if (!admitted.ok) return deny(call, admitted.rule, facts);
 
       let seals;
@@ -425,9 +492,10 @@ export function createHoldAdmission(
         v: 1,
         kind: 'call',
         status: 'pending',
-        // Keyed digests, never the raw keys (R1-B-6 for call holds; R1-C-4).
-        principalKey: principalDigest(ring, call.principal),
+        // Keyed digests, never the raw keys (R1-B-6 for call holds; R1-C-4); the pseudonym under the principal key.
+        principalKey: principalDigest(holds.principalKey(), call.principal),
         userKey: personDigest(ring, call.principal.userKey),
+        callerRole: call.role ?? null,
         tool: call.tool,
         contentHash,
         planId,
@@ -481,12 +549,11 @@ export function createHoldAdmission(
         events.push(parts.event);
       }
       evidence.push(
-        buildEvidenceRecord({
+        buildCallerEvidence({
           ts: now,
           phase: 'held',
           decisionId: call.decisionId,
-          principalKey: principalDigest(ring, call.principal),
-          tool: call.tool,
+          ...callerOf(call),
           argHash: contentHash,
           outcome: 'hold',
           rulesFired: holdRules,

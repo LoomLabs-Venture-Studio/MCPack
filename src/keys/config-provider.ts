@@ -14,7 +14,7 @@ import { KEY_PURPOSES, ringFromConfig, type DeploymentKeysConfig, type KeyProvid
  */
 export function configKeyProvider(keys: DeploymentKeysConfig): KeyProvider {
   if (typeof keys !== 'object' || keys === null || Array.isArray(keys)) {
-    throw new Error('MCPack: config.keys must be an object with request, requestState, content and webhook keys.');
+    throw new Error('MCPack: config.keys must be an object with request, requestState, content, webhook and principal keys.');
   }
   const rings = new Map<string, KeyRing>();
   for (const purpose of KEY_PURPOSES) {

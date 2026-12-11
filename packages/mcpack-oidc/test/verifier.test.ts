@@ -301,6 +301,19 @@ describe('IV-15: discovery through createOidcVerifier', () => {
 // ─── End to end ───
 
 describe('verifier: end to end over the loopback issuer server', () => {
+  it('verifier: an expired token stays refused when the system clock steps back (fix/19-iv14)', async () => {
+    const s = await kitServer();
+    const kit = s.addIssuer('step');
+    let t = Date.now();
+    const verifier = await loopbackVerifier([kit], { now: () => t, clockSkewSeconds: 0 });
+    const token = kit.mint({}, { nowSeconds: Math.floor(t / 1000), ttlSeconds: 60 });
+    expect((await verifier.verifyAccessToken(token)).extra).toMatchObject({ iss: kit.issuer });
+    t += 61_000;
+    await expectRefusal(verifier.verifyAccessToken(token), 'token expired');
+    t -= 30_000; // the system clock steps back inside the token's lifetime: the verifier's clock holds
+    await expectRefusal(verifier.verifyAccessToken(token), 'token expired');
+  });
+
   it('verifier: tokens from an ES256 and an RS256 issuer verify through verifyAccessToken', async () => {
     const s = await kitServer();
     const es = s.addIssuer('es');

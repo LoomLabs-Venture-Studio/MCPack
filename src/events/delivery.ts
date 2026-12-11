@@ -40,14 +40,28 @@
  *
  * Events carry no authority (TM-65): nothing here changes hold state.
  *
- * Phase 18 has no read-after-version in `StateStore`, so each poll scans
- * `outbox/` and keeps the entries past what it has read; the outbox is never
- * pruned until Phase 19's compaction.
+ * **Reading** (D-19-23; plan 19-12). On the journal, the duty tails it: each
+ * poll catches up on other copies' batches and reads only the records after
+ * its position (`readAfter`), never the whole outbox, across restarts too
+ * (the position is the lowest acknowledged one). On a store without a tail
+ * (the in-memory store of a deployment without a journal) each poll scans
+ * `outbox/` and keeps the entries past what it has read, as in Phase 18.
+ *
+ * **One copy at a time** (ADR-001 §4.7 item 8). With a journal, delivery is a
+ * single duty (`src/journal/duties.ts`): the copy that holds it delivers;
+ * when it loses the duty the delivery is suspended, and taken up again from
+ * the stored positions when it holds it again. Its position commits carry
+ * the duty's fence, so a copy that lost the duty can't move a position.
+ *
+ * **Pruning** is compaction's (19-15): {@link outboxRetention} gives the
+ * lowest position the configured subscribers acknowledged; positions of
+ * subscribers no longer configured are ignored.
  *
  * @since v2.0 (Phase 18)
  */
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { CallHoldRecord } from '../holds/hold-store.js';
+import type { JournalRecord } from '../journal/format.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { holdKeyOf } from '../plans/plan-store.js';
 import type { PlanHoldRecord } from '../plans/plan-store.js';
@@ -100,6 +114,30 @@ export interface HoldEventDeliveryOptions {
   readonly backlog?: number;
   /** Most events per delivery (one batch's events are never split). Default 100. */
   readonly maxBatch?: number;
+  /**
+   * The journal's tail (plan 19-12; D-19-23): each poll catches up, then
+   * reads only the records after its position. Without it, each poll scans
+   * `outbox/` (the in-memory store).
+   */
+  readonly tail?: HoldEventTail;
+  /**
+   * The delivery duty's fence (plan 19-12): added to every position's
+   * compare-and-set; null when this copy doesn't hold the duty, and then no
+   * position is stored.
+   */
+  readonly fence?: () => Readonly<Record<string, number>> | null;
+}
+
+/**
+ * What the delivery reads of the journal (plan 19-12).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface HoldEventTail {
+  /** Catch up on other copies' batches. */
+  catchUp(): Promise<void>;
+  /** Durable records after `seq`, in order, at most `limit`. */
+  readAfter(seq: number, opts?: { readonly limit?: number }): Promise<readonly JournalRecord[]>;
 }
 
 /**
@@ -148,6 +186,13 @@ export interface HoldEventDelivery {
   poll(): Promise<void>;
   /** Stop for good: timers cleared, deliveries in flight aborted; resolves once positions being stored are written. */
   stop(): Promise<void>;
+  /**
+   * Pause (the copy lost the delivery duty, plan 19-12): timers cleared,
+   * deliveries in flight aborted, queues dropped, positions being stored
+   * awaited. A later {@link HoldEventDelivery.start} loads the stored
+   * positions again and goes on from there. Counters are kept.
+   */
+  suspend(): Promise<void>;
   status(): HoldEventDeliveryStatus;
 }
 
@@ -195,6 +240,13 @@ const NAME_MAX = 128;
 const TENANT_BYTES = 32 + 1 + PERSISTED_LIMITS.subjectBytes;
 /** Tries to store an acknowledged position against concurrent writers. */
 const CURSOR_ATTEMPTS = 4;
+/** Journal records per tail read. */
+const TAIL_PAGE = 1_024;
+
+/** A journal record's seq, whatever its kind. */
+function seqOfRecord(record: JournalRecord): number {
+  return record.kind === 'evidence' ? record.record.seq : record.seq;
+}
 
 // ─── Events ─────────────────────────────────────────────────────────────────────
 
@@ -355,6 +407,7 @@ export function createHoldEventDelivery(
   const deliveryTimeoutMs = positive(options.deliveryTimeoutMs, HOLD_EVENT_DEFAULTS.deliveryTimeoutMs, 'deliveryTimeoutMs');
   const backlog = positive(options.backlog, HOLD_EVENT_DEFAULTS.backlog, 'backlog');
   const maxBatch = positive(options.maxBatch, HOLD_EVENT_DEFAULTS.maxBatch, 'maxBatch');
+  const tail = options.tail;
 
   const lanes: Lane[] = subs.map(({ subscriber, scope }) => ({
     subscriber,
@@ -376,6 +429,8 @@ export function createHoldEventDelivery(
 
   let stopped = false;
   let started = false;
+  /** Paused (plan 19-12): this copy lost the delivery duty. A send that finishes then hands nothing on. */
+  let suspended = false;
   let readThrough = 0;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let loading: Promise<void> | undefined;
@@ -405,8 +460,11 @@ export function createHoldEventDelivery(
     for (let attempt = 0; attempt < CURSOR_ATTEMPTS; attempt += 1) {
       const found = await store.get(lane.cursorKey, { fresh: true });
       if (storedSeq(found?.value) >= lane.acked) return;
+      // The duty's fence (plan 19-12): a copy that lost the duty stores no position.
+      const fence = options.fence?.() ?? (options.fence === undefined ? {} : null);
+      if (fence === null) throw new Error('not the delivery duty');
       const done = await store.commit({
-        expect: { [lane.cursorKey]: found?.version ?? 0 },
+        expect: { ...fence, [lane.cursorKey]: found?.version ?? 0 },
         put: { [lane.cursorKey]: { v: 1, seq: lane.acked } },
       });
       if (done.ok) return;
@@ -451,18 +509,34 @@ export function createHoldEventDelivery(
   // ── Reading the outbox ──
 
   const read = async (): Promise<void> => {
-    if (stopped) return;
+    if (stopped || suspended) return;
     const fresh: Queued[] = [];
     let top = readThrough;
     let malformed = 0;
     const scoped: [Queued, Audience | undefined][] = [];
     try {
-      for await (const [, entry] of store.scan(OUTBOX_PREFIX)) {
-        if (entry.version <= readThrough) continue;
-        top = Math.max(top, entry.version);
-        const event = parseHoldEvent(entry.value, entry.version);
-        if (event === undefined) malformed += 1;
-        else fresh.push({ seq: entry.version, event });
+      if (tail !== undefined) {
+        // The journal's tail (D-19-23): only what follows the position, never the whole outbox.
+        await tail.catchUp();
+        for (;;) {
+          const records = await tail.readAfter(top, { limit: TAIL_PAGE });
+          for (const record of records) {
+            top = seqOfRecord(record);
+            if (record.kind !== 'event') continue;
+            const event = parseHoldEvent(record.event, record.seq);
+            if (event === undefined) malformed += 1;
+            else fresh.push({ seq: record.seq, event });
+          }
+          if (records.length < TAIL_PAGE || stopped) break;
+        }
+      } else {
+        for await (const [, entry] of store.scan(OUTBOX_PREFIX)) {
+          if (entry.version <= readThrough) continue;
+          top = Math.max(top, entry.version);
+          const event = parseHoldEvent(entry.value, entry.version);
+          if (event === undefined) malformed += 1;
+          else fresh.push({ seq: entry.version, event });
+        }
       }
       fresh.sort((a, b) => a.seq - b.seq || (a.event.eventId < b.event.eventId ? -1 : 1));
       // Every audience first: a failed read hands nothing out and is read again whole.
@@ -471,7 +545,7 @@ export function createHoldEventDelivery(
       counters.readFailures += 1;
       return;
     }
-    if (stopped) return;
+    if (stopped || suspended) return;
     readThrough = top;
     counters.malformed += malformed;
     for (const [item, audience] of scoped) {
@@ -516,7 +590,7 @@ export function createHoldEventDelivery(
   };
 
   const pump = (lane: Lane): void => {
-    if (stopped || lane.busy || lane.retry !== undefined) return;
+    if (stopped || suspended || lane.busy || lane.retry !== undefined) return;
     if (lane.queue.length === 0 && lane.missed === 0) return;
     void send(lane);
   };
@@ -566,7 +640,7 @@ export function createHoldEventDelivery(
       lane.controller = undefined;
       lane.busy = false;
     }
-    if (stopped) return;
+    if (stopped || suspended) return;
     if (acked === undefined) {
       lane.failures += 1;
       restore(lane, chunk, missed);
@@ -602,30 +676,52 @@ export function createHoldEventDelivery(
   };
 
   const schedule = (): void => {
-    if (stopped) return;
+    if (stopped || suspended) return;
     pollTimer = setTimeout(() => {
       void poll().then(schedule);
     }, pollIntervalMs);
     pollTimer.unref?.();
   };
 
+  /** Timers cleared and deliveries in flight aborted; resolves once positions being stored are written. */
+  const halt = async (): Promise<void> => {
+    clearTimeout(pollTimer);
+    pollTimer = undefined;
+    for (const lane of lanes) {
+      clearTimeout(lane.retry);
+      lane.retry = undefined;
+      lane.controller?.abort();
+    }
+    await Promise.all(lanes.map((l) => l.saving));
+  };
+
   return Object.freeze({
     async start(): Promise<void> {
       if (started || stopped) return;
       started = true;
+      suspended = false;
       await poll();
       schedule();
     },
     poll,
     async stop(): Promise<void> {
       stopped = true;
-      clearTimeout(pollTimer);
+      await halt();
+    },
+    async suspend(): Promise<void> {
+      if (stopped) return;
+      suspended = true;
+      started = false;
+      await halt();
+      // A read never rejects: it counts its own failures.
+      await reading;
+      // The next start reads the stored positions again: what another copy acknowledged meanwhile counts.
+      loading = undefined;
       for (const lane of lanes) {
-        clearTimeout(lane.retry);
-        lane.retry = undefined;
-        lane.controller?.abort();
+        lane.queue = [];
+        lane.missed = 0;
+        lane.failuresInARow = 0;
       }
-      await Promise.all(lanes.map((l) => l.saving));
     },
     status(): HoldEventDeliveryStatus {
       return Object.freeze({
@@ -647,4 +743,30 @@ export function createHoldEventDelivery(
       });
     },
   });
+}
+
+/**
+ * What compaction may drop from the outbox (D-19-23; plan 19-12, for 19-15):
+ * the lowest position the configured subscribers acknowledged, read from
+ * their stored positions (`outbox-cursor/<name>`). A subscriber with no
+ * stored position counts as 0; positions of subscribers no longer configured
+ * are ignored. Events at or below `ackedThroughSeq` every configured
+ * subscriber acknowledged. Events outside a subscriber's bounded backlog
+ * (`backlog` events in its scope after its position) may be dropped too;
+ * that needs each event's scope, which compaction reads with the hold
+ * records it keeps.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function outboxRetention(
+  store: Pick<StateStore, 'get'>,
+  subscriberNames: readonly string[],
+): Promise<{ readonly ackedThroughSeq: number; readonly subscribers: Readonly<Record<string, number>> }> {
+  const subscribers: Record<string, number> = {};
+  for (const name of subscriberNames) {
+    const seq = (((await store.get(`${CURSOR_PREFIX}${encodeURIComponent(name)}`))?.value as { seq?: unknown } | undefined)?.seq);
+    subscribers[name] = Number.isSafeInteger(seq) && (seq as number) > 0 ? (seq as number) : 0;
+  }
+  const values = Object.values(subscribers);
+  return Object.freeze({ ackedThroughSeq: values.length === 0 ? 0 : Math.min(...values), subscribers: Object.freeze(subscribers) });
 }

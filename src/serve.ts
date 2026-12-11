@@ -28,7 +28,7 @@ import {
   validateStaticConfig,
 } from './identity/static.js';
 import { describeValue, snapshotRoleConfig } from './roles.js';
-import type { StateStore } from './state/store.js';
+import type { CommitResult, StateStore } from './state/store.js';
 import { assertStoreAllowed } from './state/test-only.js';
 import { principalFromAuthInfo } from './transport/auth-info.js';
 import { createHttpEdge, createHttpServer } from './transport/http-edge.js';
@@ -39,21 +39,72 @@ import type { DeploymentKeys, DeploymentKeysConfig, KeyProvider, LoadedKeyRing }
 import type { Digest } from './crypto/digest.js';
 import { normaliseRulebook, policyHash } from './rulebook/validate.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
+import { configFingerprint } from './manifest/fingerprint.js';
+import {
+  RULEBOOK_BESIDE_MANIFEST,
+  UNSEALED_RISK_ENGINE,
+  UNSEALED_RULEBOOK,
+  checkHookVersions,
+  checkToolSurface,
+  readManifestConfig,
+  sealManifest,
+} from './manifest/manifest.js';
+import type { LoadedManifest, ManifestHook, ToolSource } from './manifest/manifest.js';
 import type { RiskEngine } from './engine/risk-engine.js';
 import { MCPackStdioTransport } from './transport/stdio.js';
 import type { MCPackStdioTransportOptions } from './transport/stdio.js';
 import type { CallerStatusCheck } from './approvals/caller-status.js';
+import type { ApprovalQueue } from './approvals/queue.js';
 import type { ProofVerifier } from './approvals/dead-letter.js';
 import { deadLetterRolesOf } from './approvals/dead-letter.js';
-import { POSIX_ONLY_MESSAGE, startApproverListener } from './approver/listener.js';
+import { currentEnvironment, journalApproverSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty } from './approver/listener.js';
+// Single duties across copies (19-12).
+import { createDuties, DUTY_HEARTBEAT_MS, heartbeatFile, nodeHeartbeatIo } from './journal/duties.js';
+import type { Duties, DutyHandle, DutyWork, HeartbeatIo } from './journal/duties.js';
+import type { CheckpointStore } from './evidence/sink.js';
 import { checkScope, createHoldEventDelivery } from './events/delivery.js';
 import type { HoldEventDelivery, HoldEventSubscriber } from './events/delivery.js';
 import { holdWebhookUrl, webhookSubscriber } from './events/webhook.js';
-import { createMemoryStateStore } from './state/memory-store.js';
-import { withUpstreamEvidence } from './state/records.js';
+import { createGateClock, createMemoryStateStore } from './state/memory-store.js';
+import type { GateClock } from './state/memory-store.js';
+import { isAbsolute } from 'node:path';
+import { checkJournalFilesystem } from './journal/fs-check.js';
+import { NATIVE_WINDOWS_REFUSAL, prepareJournalDir } from './journal/dir.js';
+import { createFileOps } from './journal/fileops.js';
+import type { RawFs } from './journal/fileops.js';
+import { openJournalLocks } from './journal/locks.js';
+import type { JournalLocksOptions, LockProvider } from './journal/locks.js';
+import { waitForLock } from './journal/wait.js';
+import { DEFAULT_FSYNC_BUDGET_CEILING_MS, probeFsync } from './journal/fsync-probe.js';
+import type { FsyncProbeResult } from './journal/fsync-probe.js';
+import { CLOCK_RESET_KEY, createFileStateStore, DEFAULT_DURABLE_WAIT_TIMEOUT_MS, isPendingClockReset, JOURNAL_FILE, SwitchNeededError } from './journal/file-store.js';
+import type { ClockResetRequest, FileStateStore } from './journal/file-store.js';
+import { createCompactionDuty } from './journal/compaction.js';
+import type { CompactionDuty } from './journal/compaction.js';
+import { readJournalSetting, runStartupSwitch, takePresenceForSwitch } from './journal/switch.js';
+import type { SwitchReport } from './journal/switch.js';
+import { createMetricsRegistry } from './metrics.js';
+import type { MetricsRegistry } from './metrics.js';
+import { buildClockEvidence, withRecords, withUpstreamEvidence } from './state/records.js';
+import { DEFAULT_EVIDENCE_PROFILE } from './evidence/profile.js';
+import type { EvidenceProfile } from './evidence/profile.js';
+// Evidence sinks and D9 (19-09).
+import { join } from 'node:path';
+import { readEvidenceConfig } from './evidence/sink.js';
+import type { EvidenceSink, ResolvedEvidenceConfig } from './evidence/sink.js';
+import { fileEvidenceSink, fileSinkReopen } from './evidence/file-sink.js';
+import { EVIDENCE_UNAVAILABLE, EvidenceBuffer, guardApprovals, isOrdinaryBatch } from './evidence/buffer.js';
+import { createEvidenceDrain, fenceCurrent, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
+import type { EvidenceDrain } from './evidence/drain.js';
+// Checkpoints (19-13).
+import { compareJournalFile, createCheckpointer, readEnableCheckpointsAtSeq, readStartupAnchor, splitCheckpointConfirmation } from './evidence/checkpoint.js';
+import type { CheckpointTimer } from './evidence/checkpoint.js';
+import type { Checkpoint } from './evidence/sink.js';
+import type { HashSetting, RecoveryReport } from './state/store.js';
 import type {
   ApproverListenerOptions,
   HttpListenerOptions,
+  JournalConfig,
   MCPackApproverListener,
   MCPackConfig,
   MCPackHandle,
@@ -99,7 +150,10 @@ export interface Assembled {
   readonly keys?: DeploymentKeys | undefined;
   /** The validated, normalised `config.rulebook`, or undefined without one (18-06). */
   readonly rulebook: NormalisedRulebook | undefined;
-  /** {@link policyHash} of {@link rulebook}, or undefined without one. */
+  /**
+   * {@link policyHash} of {@link rulebook} (lowercase hex since Phase 19); of
+   * `null` with a risk engine and no rulebook; undefined with neither.
+   */
   readonly policyHash: Digest | undefined;
   /** `config.riskEngine`, shape-checked, or undefined. */
   readonly riskEngine: RiskEngine | undefined;
@@ -107,8 +161,155 @@ export interface Assembled {
   readonly developer: DeveloperApprover | undefined;
   /** `config.holdEvents`, validated, or undefined (18-15). The duty starts in {@link startAssembled}. */
   readonly holdEvents: HoldEventsSetup | undefined;
+  /** What evidence records disclose (ADR-004 decision 7; 19-05): the manifest's `evidence.profile`, else `'facts'`. */
+  readonly evidenceProfile: EvidenceProfile;
+  /**
+   * Whether the deployment keeps evidence (board Q1 (b), D-19-04): with a
+   * journal (or, in tests, an injected store in its place), a rulebook or a
+   * risk engine. A role-only deployment has none of them and runs as v1.1
+   * did: no evidence record is built or written, and startup says so once
+   * ({@link NO_JOURNAL_NOTICE}).
+   */
+  readonly recordsEvidence: boolean;
   /** The hold-event delivery duty, set only on the assembly {@link startAssembled} returns, when `holdEvents` is set. */
   readonly holdEventDelivery?: HoldEventDelivery | undefined;
+  /** The sealed manifest (19-06): loaded, its hash checked, its tools matched with the served ones; undefined without `config.manifest`. */
+  readonly manifest: LoadedManifest | undefined;
+  /** The role snapshot the engine and the gate share (19-06: the configuration fingerprint reads it). */
+  readonly roles: RoleConfig | undefined;
+  /** Where the served tools come from (19-06): `'local'`, `'wrap'`, or the proxy upstream with its route. */
+  readonly toolSource: ToolSource;
+  /**
+   * The configuration fingerprint (ADR-001 §4.7 item 10; 19-06), for the
+   * `writer` record (19-07). Set by {@link assemble} for a deployment without
+   * keys, and by {@link startAssembled} once the keys load.
+   */
+  readonly fingerprint?: Digest | undefined;
+  /** `config.journal` as assembled (19-07): opened by {@link startAssembled}; undefined without a journal. */
+  readonly journal: JournalSetup | undefined;
+  /** The providers of `handle.metrics()` (19-07; §8). Later plans register their sections here. */
+  readonly metrics: MetricsRegistry;
+}
+
+/**
+ * `config.journal` with its defaults (19-FORMAT-DRAFT §6.1).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface ResolvedJournalConfig {
+  readonly dir: string;
+  readonly durableWaitTimeoutMs: number;
+  readonly fsyncBudgetCeilingMs: number;
+  readonly fsyncProbe: 'startup' | 'off';
+}
+
+/**
+ * Internal (tests): the journal's I/O seams (D-19-35). Never reachable from a
+ * public entry point.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface JournalIo {
+  /** A `RawFs` with injected faults. */
+  readonly raw?: RawFs;
+  /** Accept tmpfs and ramfs (D-19-13): tests only. */
+  readonly allowTmpfsForTests?: boolean;
+  /** The lock self-check's child process (19-03). */
+  readonly probe?: JournalLocksOptions['probe'];
+  /** Replaces the OS lock files (in-process tests). */
+  readonly locks?: LockProvider & { selfCheck?(): Promise<void> };
+  /** How long startup retries the shared presence lock; default 10 s. */
+  readonly presenceWaitMs?: number;
+  /**
+   * A drained copy's exit (19-08; ADR-001 §4.7 item 10), once its runs in
+   * flight finished and the journal is closed; default `process.exit`.
+   */
+  readonly exit?: (code: number) => void;
+  /** How often a draining copy looks whether its tool calls in flight finished; default 50 ms. */
+  readonly drainPollMs?: number;
+  /** Each flush's and each exclusive section's (compaction's) moments (ready to wait, lock taken, lock released) on `performance.now`, and which it was (MC-5). */
+  readonly flushStamps?: (waitStart: number, acquired: number, released: number, kind: 'flush' | 'exclusive') => void;
+  /** Duties (19-12): the duties' timers and heartbeat seams; `timers: false` lets a test drive `tick()` and `beat()`. */
+  readonly duties?: Partial<Pick<Parameters<typeof createDuties>[0], 'heartbeat' | 'wallNow' | 'timers' | 'heartbeatMs' | 'livenessMs' | 'retryMs'>>;
+  /** The compaction duty's work (19-12 wires the duty); default 19-15's {@link createCompactionDuty}. */
+  readonly compaction?: DutyWork;
+  /** 19-15: run the default compaction duty's timer (default true); tests tick it through {@link JournalSetup.compaction}. */
+  readonly compactionTimers?: boolean;
+  /** 19-15 (T-S3): runs before each closing batch of a startup switch; a throw stops the switch there. */
+  readonly beforeClosingBatch?: (index: number) => void | Promise<void>;
+  /** 19-15: items per closing batch (tests); default `CLOSE_BATCH_ITEMS`. */
+  readonly switchBatchItems?: number;
+  /** 19-15: how long a copy needing a switch waits for the other copies to stop; default 10 s. */
+  readonly switchWaitMs?: number;
+  /** The listener duty's health-request timeout (19-12); default 2 s. */
+  readonly approverHealthTimeoutMs?: number;
+  /** The system clock the journal's gate clock reads (19-14: clock tests, never a real clock change); default `Date.now`. */
+  readonly wall?: () => number;
+}
+
+/**
+ * Internal (tests; 19-09): the evidence side's seams. Never reachable from a
+ * public entry point.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface EvidenceIo {
+  /** Free bytes on the journal's filesystem; default `statfs` through the journal's FileOps (`bavail × bsize`). */
+  readonly freeBytes?: (dir: string) => Promise<number>;
+  /** The buffer limit without §6.1's 16 MiB floor. */
+  readonly bufferLimitBytes?: number;
+  /** The reserves (§6.1: 1 MiB and 64 MiB, not configurable). */
+  readonly reserveBytes?: number;
+  readonly reserveFreeBytes?: number;
+  /** D9's watch branch (D-19-25): calls continue unrecorded. Public only in Phase 21; never a config value. */
+  readonly watch?: boolean;
+  /** The operator log; default `console.error`. */
+  readonly log?: (line: string) => void;
+  /** The drain's timings and its SK-1 crash point. */
+  readonly drainDelayMs?: number;
+  readonly drainPollMs?: number;
+  readonly drainIntervalMs?: number;
+  readonly drainBackoffMs?: { readonly min: number; readonly max: number };
+  readonly beforeAck?: (evidenceSeq: number) => Promise<void>;
+  /** The checkpoint store's read timeout at startup (19-13; T-C4 (f)): the timer that fires it, default `setTimeout`. */
+  readonly checkpointTimer?: CheckpointTimer;
+}
+
+/**
+ * The journal of one assembly (19-07): its configuration, the store once
+ * open, its locks and the startup fsync probe; and its evidence (19-09): the
+ * resolved `config.evidence`, the D9 buffer and the drain once running.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface JournalSetup {
+  readonly config: ResolvedJournalConfig;
+  readonly io: JournalIo;
+  /** The gate clock the file store stamps and the gate reads. */
+  readonly clock: GateClock;
+  /** The open store; undefined until {@link startAssembled} opens it. */
+  readonly store: () => FileStateStore | undefined;
+  /** Evidence (19-09): `config.evidence` with its defaults, the D9 buffer, and the drain once the journal is open. */
+  readonly evidence: {
+    readonly config: ResolvedEvidenceConfig;
+    readonly buffer: EvidenceBuffer;
+    readonly drain: () => EvidenceDrain | undefined;
+    /** `config.evidence.enableCheckpointsAtSeq` (19-13): the one-time confirmation for an empty checkpoint store. */
+    readonly enableCheckpointsAtSeq: number | undefined;
+    /**
+     * When `config.evidence.sink` is a reference file sink (`fileEvidenceSink`), its reopen (19-12; review I-5): the
+     * adapter `readEvidenceConfig` makes of it doesn't carry it.
+     */
+    readonly configuredFileSinkReopen: (() => Promise<void>) | undefined;
+  };
+  /** Single duties (19-12): this copy's, once started; tests drive their retries and heartbeats through it. */
+  readonly duties: () => Duties | undefined;
+  /** The default compaction duty (19-15), once started; tests tick it. */
+  readonly compaction: () => CompactionDuty | undefined;
+  /** What this copy's startup switch did (19-15), or undefined when none ran. */
+  readonly switched: () => SwitchReport | undefined;
+  /** Stop the drain and close the sink, flush and close the store, then release the locks. Idempotent. */
+  close(): Promise<void>;
 }
 
 /**
@@ -173,6 +374,9 @@ const CONFIG_KEYS = [
   'index',
   'session',
   'embeddings',
+  'manifest',
+  'journal',
+  'evidence',
 ] as const satisfies readonly (keyof MCPackConfig)[];
 
 // Fails to compile if MCPackConfig gains a key that CONFIG_KEYS lacks.
@@ -285,20 +489,34 @@ export function assertUniqueToolNames(names: readonly string[]): void {
  * 0. the top-level keys: anything outside `input.configKeys` (default
  *    {@link BUILD_CONFIG_KEYS}) is refused, so a misspelled key never falls
  *    back to a default silently (W6-L1);
- * 1. the gate mode (`'watch'` is refused, D-17-20), then the state store:
- *    enforce mode with a rulebook (`config.rulebook`, or `input.rulebook`)
- *    refuses the in-memory store outside tests (D-18-07, D-18-36);
+ * 1. the gate mode (`'watch'` is refused, D-17-20); then `config.manifest`
+ *    (19-06; 19-FORMAT-DRAFT §5.4 steps 1 and 2): the file is read and
+ *    validated and its hash must be `config.manifest.hash`, and
+ *    `config.rulebook` beside it is refused; then `config.journal` (19-07,
+ *    §6.1): native Windows is refused (board Q7 (a)), and enforce mode with a
+ *    rulebook (`config.rulebook`, the manifest's, or `input.rulebook`) or a
+ *    risk engine needs `journal.dir` unless a store is injected (board Q1
+ *    (b)); an injected store is guarded as before (the in-memory store only
+ *    from the test factory; D-18-07, D-18-36); then sealing (board Q3 (b)):
+ *    outside tests, enforce mode refuses an inline `config.rulebook`, and a
+ *    risk engine without a manifest; then a journal needs the manifest and
+ *    `config.keys`;
  * 2. server name and version, a non-empty tool list with unique names, no
  *    reserved names (D-17-08) and no schema declaring a reserved argument,
  *    `plan_handle` or `hold_id` (D-18-17);
  * 3. the role snapshot (RR-1 to RR-4), shared by the engine and the gate,
- *    then `config.rulebook` against the tools and roles (18-06; in enforce
- *    mode every tool needs an entry and `config.keys` must be set);
+ *    then the rulebook (`config.rulebook` or `manifest.rulebook`) against the
+ *    tools and roles (18-06; in enforce mode every tool needs an entry and
+ *    `config.keys` must be set); then the manifest's tool pins against the
+ *    served tools (§5.4 step 4), under `input.upstream`'s ID, else
+ *    `input.toolUpstream`, else `'local'`;
  * 4. `defaultRole` together with `identity` (ambiguous; refused);
  * 5. the identity snapshot; the static principal configuration
  *    (`identity.static`, else the `defaultRole` shorthand) validated against
  *    the roles; the role mapping; the identity runtime;
- * 6. `config.stdio`;
+ * 6. `config.stdio`; with a manifest, a version in its `hooks` for every
+ *    code hook (§5.4 step 5): a role-mapping function, an identity or person
+ *    resolver, `config.callerStatus`, `config.riskEngine`;
  * 7. the approvals (18-13): `config.callerStatus` (a function),
  *    `config.proofVerifiers` (a function per tool that has a rulebook
  *    `deadLetter`), `config.developerApprover` (refused with
@@ -327,17 +545,83 @@ export function assemble(
     readonly serverInfo: { readonly name: string; readonly version: string };
     /** The top-level config keys this entry point accepts; default {@link BUILD_CONFIG_KEYS}. */
     readonly configKeys?: readonly string[];
-    /** The state store; default the in-memory store until Phase 19's durable journal. */
+    /**
+     * The state store (tests), in the journal's place: its deployment keeps evidence (D-19-04). Default the journal
+     * (`config.journal`), else the in-memory store of a roles-only deployment, which keeps none.
+     */
     readonly store?: StateStore;
     /** A rulebook for the store guard only (tests); `config.rulebook` is validated and also guarded. */
     readonly rulebook?: unknown;
-    /** Proxy mode (18-18): the upstream every tool comes from. Evidence records about its tools name it. */
-    readonly upstream?: { readonly id: string };
+    /**
+     * Proxy mode (18-18): the upstream every tool comes from. Evidence records about its tools name it, and the
+     * manifest pins them under its ID; its route (command, arguments, variable names) is in the fingerprint (19-06).
+     */
+    readonly upstream?: { readonly id: string } & Partial<NonNullable<ToolSource['route']>>;
+    /** Wrap mode (19-06): `'wrap'`, the upstream the manifest pins the wrapped server's tools under. */
+    readonly toolUpstream?: string;
+    /** Internal (tests): the journal's I/O seams (D-19-35). */
+    readonly journalIo?: JournalIo;
+    /** Internal (tests): the evidence side's seams, D9's watch branch among them (19-09). */
+    readonly evidenceIo?: EvidenceIo;
+    /** Internal (tests): the hold sweep's interval (`GateOptions.holdSweepMs`); default 60 s. */
+    readonly holdSweepMs?: number;
   },
 ): Assembled {
   readOptions(config, input.configKeys ?? BUILD_CONFIG_KEYS, 'config');
   const mode = resolveGateMode(config.mode);
-  assertStoreAllowed({ mode, rulebook: input.rulebook ?? config.rulebook, riskEngine: config.riskEngine, store: input.store });
+  // The manifest (19-06; §5.4 steps 1–2): validated and checked against its pinned hash first.
+  const manifestConfig = readManifestConfig(config.manifest);
+  if (manifestConfig !== undefined && config.rulebook !== undefined) throw new Error(RULEBOOK_BESIDE_MANIFEST);
+  const sealed = manifestConfig === undefined ? undefined : sealManifest(manifestConfig);
+  const rulebookSource = config.rulebook ?? sealed?.manifest.rulebook ?? undefined;
+  // The journal (19-07; board Q1 (b), Q7 (a)): required in enforce mode with a rulebook or a risk engine,
+  // unless a store is injected (tests); never on native Windows. Then the store guard (D-18-07) for an
+  // injected store, then sealing, then what a journal needs.
+  const journalConfig = readJournalConfig(config.journal);
+  const gated = mode === 'enforce' && (input.rulebook ?? rulebookSource ?? config.riskEngine) !== undefined;
+  if (input.store !== undefined && journalConfig !== undefined) {
+    throw new Error('MCPack: internal: an injected store and config.journal exclude each other.');
+  }
+  if (process.platform === 'win32' && (journalConfig !== undefined || (gated && input.store === undefined))) {
+    throw new Error(NATIVE_WINDOWS_REFUSAL);
+  }
+  if (gated && input.store === undefined && journalConfig === undefined) throw new Error(JOURNAL_REQUIRED);
+  // Evidence (19-09; §6.1): only with a journal, which buffers what the sink hasn't acknowledged. D9 guards the
+  // gate's commits through the buffer from assembly on.
+  // 19-13: `enableCheckpointsAtSeq`, the one-time confirmation that checkpoints are being enabled for an existing
+  // journal (CK-3), is the checkpoint module's to read; readEvidenceConfig reads §6.1's keys.
+  const evidenceSplit = splitCheckpointConfirmation(config.evidence);
+  const evidenceConfig = readEvidenceConfig(evidenceSplit.rest, journalConfig !== undefined);
+  // 19-12 (review I-5): a configured reference file sink is reopened before sending, as the default one is. The
+  // adapter above doesn't carry its reopen, so it is looked up on the configured object, at assembly like the adapter.
+  const configuredFileSinkReopen =
+    evidenceConfig?.sink === undefined ? undefined : fileSinkReopen((evidenceSplit.rest as { readonly sink: unknown }).sink);
+  const enableCheckpointsAtSeq = evidenceConfig === undefined ? undefined : readEnableCheckpointsAtSeq(evidenceSplit.enableAtSeq);
+  if (enableCheckpointsAtSeq !== undefined && evidenceConfig?.sink !== undefined && evidenceConfig.sink.checkpoints === undefined) {
+    throw new Error(ENABLE_CHECKPOINTS_NEEDS_STORE);
+  }
+  const evidenceIo = input.evidenceIo ?? {};
+  const buffer =
+    evidenceConfig === undefined
+      ? undefined
+      : new EvidenceBuffer({
+          limitBytes: evidenceIo.bufferLimitBytes ?? evidenceConfig.bufferLimitBytes,
+          ...(evidenceIo.reserveBytes === undefined ? {} : { reserveBytes: evidenceIo.reserveBytes }),
+          ...(evidenceIo.reserveFreeBytes === undefined ? {} : { reserveFreeBytes: evidenceIo.reserveFreeBytes }),
+          ...(evidenceIo.log === undefined ? {} : { log: evidenceIo.log }),
+          watch: evidenceIo.watch === true,
+        });
+  const wall = input.journalIo?.wall;
+  const journalClock = journalConfig === undefined ? undefined : createGateClock(wall === undefined ? {} : { wall });
+  const journalSlot: JournalSlot = {};
+  const journalStore =
+    journalClock === undefined || buffer === undefined ? undefined : journalSlotStore(journalSlot, journalClock, buffer);
+  assertStoreAllowed({ mode, rulebook: input.rulebook ?? rulebookSource, riskEngine: config.riskEngine, store: input.store ?? journalStore });
+  assertSealed({ mode, rulebook: config.rulebook, riskEngine: config.riskEngine, manifest: sealed, store: input.store });
+  if (journalConfig !== undefined) {
+    if (sealed === undefined) throw new Error(JOURNAL_NEEDS_MANIFEST);
+    if (config.keys === undefined) throw new Error(JOURNAL_NEEDS_KEYS);
+  }
   const serverInfo = { name: input.serverInfo.name, version: input.serverInfo.version };
   if (!serverInfo.name) throw new Error('MCPack: config.name is required');
   if (!serverInfo.version) throw new Error('MCPack: config.version is required');
@@ -352,14 +636,30 @@ export function assemble(
   // One role snapshot, given to both the engine and the gate.
   const roles = snapshotRoleConfig(config.roles, names, { mode, allowAll: config.allowAll === true });
   const rulebook =
-    config.rulebook === undefined
+    rulebookSource === undefined
       ? undefined
-      : normaliseRulebook(config.rulebook, {
+      : normaliseRulebook(rulebookSource, {
           tools: input.toolDefinitions,
           roles,
           mode,
           keys: config.keys !== undefined,
+          path: config.rulebook === undefined ? 'manifest.rulebook' : 'config.rulebook',
         });
+  // The tool pins (§5.4 step 4): taken from the definitions as served, before the engine adds plan_handle.
+  const toolSource: ToolSource = Object.freeze({
+    upstream: input.upstream?.id ?? input.toolUpstream ?? 'local',
+    ...(input.upstream?.command === undefined
+      ? {}
+      : {
+          route: Object.freeze({
+            command: input.upstream.command,
+            args: Object.freeze([...(input.upstream.args ?? [])]),
+            env: Object.freeze([...(input.upstream.env ?? [])]),
+            ...(input.upstream.cwd === undefined ? {} : { cwd: input.upstream.cwd }),
+          }),
+        }),
+  });
+  if (sealed !== undefined) checkToolSurface(sealed.manifest, input.toolDefinitions, toolSource.upstream);
 
   if (config.defaultRole !== undefined && config.identity !== undefined) {
     throw new Error('MCPack: use identity.static.role instead of defaultRole when identity is configured.');
@@ -378,12 +678,29 @@ export function assemble(
     runtime.staticPrincipal ??
     (roles === undefined && config.identity === undefined ? createStaticPrincipal(LOCAL_STATIC_CONFIG) : undefined);
 
-  const rulebookHash = rulebook === undefined ? undefined : policyHash(rulebook);
+  // D-19-05: lowercase hex; a risk engine without a rulebook decides under the hash of null (§7).
+  const rulebookHash =
+    rulebook !== undefined ? policyHash(rulebook) : riskEngine !== undefined ? policyHash(null) : undefined;
   const callerStatus = readCallerStatus(config.callerStatus);
+  // §5.4 step 5: every code hook has a version in the manifest.
+  if (sealed !== undefined) checkHookVersions(sealed.manifest, codeHooks(config, identity, callerStatus, riskEngine));
   const proofVerifiers = readProofVerifiers(config.proofVerifiers, names, rulebook);
   const developer = readDeveloperApprover(config.developerApprover, roles, identity);
   const holdEvents = readHoldEvents(config.holdEvents, roles, config.keys !== undefined);
   const holdPrompt = readHoldPrompt(config.holdPrompt);
+  // What evidence records disclose (ADR-004 decision 7): the manifest's profile, else the default (19-05).
+  const evidenceProfile: EvidenceProfile = sealed?.manifest.evidence.profile ?? DEFAULT_EVIDENCE_PROFILE;
+  // Board Q1 (b), D-19-04: a role-only deployment (no journal, no rulebook, no risk engine) keeps no evidence. An
+  // injected store (tests) stands in for the journal, so its deployment keeps evidence as with one.
+  const recordsEvidence = journalConfig !== undefined || input.store !== undefined || rulebook !== undefined || riskEngine !== undefined;
+  // Without keys, the fingerprint is known now; with keys, startAssembled computes it once they load (19-06).
+  const fingerprint =
+    keyProvider === undefined
+      ? configFingerprint(
+          { config, roles, identity, manifest: sealed, policyHash: rulebookHash, developer, rulebook, riskEngine, toolSource },
+          undefined,
+        )
+      : undefined;
 
   // Every refusal is above this line: the engine may call the embedding provider.
   const engine = new MCPackEngine(input.toolDefinitions, { ...config, roles });
@@ -398,18 +715,35 @@ export function assemble(
   // The content and request keys arrive with startAssembled; the gate reads them through this slot (18-08, 18-10).
   const contentKeySlot: KeySlot = {};
   // One store for the gate and the hold-event duty, which reads the outbox the gate writes (18-15).
-  const baseStore = input.store ?? createMemoryStateStore();
-  // Proxy mode (18-18): every evidence record about one of the upstream's tools names the upstream.
-  const upstreamId = input.upstream?.id;
+  const baseStore = input.store ?? journalStore ?? createMemoryStateStore();
+  // Proxy and wrap mode (18-18; D-19-39): every evidence record about one of the upstream's tools names the upstream.
+  // Proxy mode: the upstream's ID; wrap mode: 'wrap' (D-19-39); build mode: none, though the manifest pins 'local'.
+  const upstreamId = input.upstream?.id ?? input.toolUpstream;
   const upstreamTools = new Set(names);
   const store =
-    upstreamId === undefined
+    upstreamId === undefined || !recordsEvidence
       ? baseStore
       : withUpstreamEvidence(baseStore, (tool) => (upstreamTools.has(tool) ? upstreamId : undefined));
   const eventSlot: HoldEventSlot = { store, destroyed: false };
+  // 19-08: with a journal, the tool calls in flight are counted, so a copy that drains finishes them first.
+  const backend: ToolBackend =
+    journalConfig === undefined
+      ? input.backend
+      : Object.freeze({
+          call: (name: string, args: Record<string, unknown>, ctx: Parameters<ToolBackend['call']>[2]) => {
+            journalSlot.inFlight = (journalSlot.inFlight ?? 0) + 1;
+            return input.backend.call(name, args, ctx).finally(() => {
+              journalSlot.inFlight = (journalSlot.inFlight ?? 1) - 1;
+            });
+          },
+          ...(input.backend.close === undefined ? {} : { close: () => input.backend.close!() }),
+        });
   const gate = createGate({
     store,
     contentKey: () => contentKeySlot.ring,
+    principalKey: () => contentKeySlot.principal,
+    evidenceProfile,
+    recordsEvidence,
     requestKey: () => contentKeySlot.request,
     // The MRTR hold prompt and its requestState key (18-17).
     holdPrompt,
@@ -417,12 +751,13 @@ export function assemble(
     engine,
     roles,
     roleOf,
-    backend: input.backend,
+    backend,
     toolNames: new Set(names),
     serverInfo,
     schemas: new Map(input.toolDefinitions.map((tool) => [tool.name, tool.inputSchema as StrictSchema])),
     rulebook,
-    policyHash: rulebookHash,
+    // Every served gate decides under a hex policy hash, null's without a rulebook or a risk engine (D-19-05).
+    policyHash: rulebookHash ?? policyHash(null),
     riskEngine,
     // Approvals (18-11, 18-12, 18-13): what statements name, the hooks, the developer approver.
     approverResource: identity.resources.approver,
@@ -431,9 +766,77 @@ export function assemble(
     developerApprover: developer !== undefined,
     // The hold-event duty's status, beside the gate's other operator metrics (18-15).
     holdEventStatus: () => eventSlot.delivery?.status(),
+    ...(input.holdSweepMs === undefined ? {} : { holdSweepMs: input.holdSweepMs }),
+    // Several copies (19-12): only the sweep duty's holder sweeps, its commits fenced (19-FIX-duties I-2); authority
+    // reads catch up, and a superseded copy refuses them.
+    ...(journalConfig === undefined
+      ? {}
+      : { sweepFence: () => journalSlot.sweepDuty?.fence() ?? null, authorityRead: () => authorityRead(journalSlot) }),
+    // D9 (19-09): a call that would run or be held asks the buffer first; a draining copy (19-08) refuses it.
+    ...(buffer === undefined
+      ? {}
+      : { hooks: { journal: () => (journalSlot.draining === undefined ? buffer.verdict() : { rule: SUPERSEDED_RULE, watch: false }) } }),
   });
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
   HOLD_EVENT_SLOTS.set(gate, eventSlot);
+  // D9 (19-09; §11.2): approvers get journal_unavailable while the journal can't take a decision, and
+  // while this copy drains (19-08: it decides no approval once a higher generation started).
+  const approvals = buffer === undefined ? gate.approvals : guardDraining(guardApprovals(gate.approvals, buffer), journalSlot);
+
+  const journal: JournalSetup | undefined =
+    journalConfig === undefined || journalClock === undefined || evidenceConfig === undefined || buffer === undefined
+      ? undefined
+      : Object.freeze({
+          config: journalConfig,
+          io: input.journalIo ?? {},
+          clock: journalClock,
+          store: () => journalSlot.store,
+          evidence: Object.freeze({ config: evidenceConfig, buffer, drain: () => journalSlot.drain, enableCheckpointsAtSeq, configuredFileSinkReopen }),
+          duties: () => journalSlot.duties,
+          compaction: () => journalSlot.compaction,
+          switched: () => journalSlot.switchReport,
+          close: () => closeJournal(journalSlot),
+        });
+  if (journal !== undefined) {
+    JOURNAL_SLOTS.set(gate, journalSlot);
+    EVIDENCE_IO.set(gate, evidenceIo);
+    // The store's close deadline is the durable-wait timeout (`closeTimeoutMs` isn't set): the same bound.
+    journalSlot.settleClock = () => settleClockRecords(gate, journalSlot, journal.config.durableWaitTimeoutMs, evidenceIo.log);
+  }
+
+  // handle.metrics() (19-07; board Q9 (a); §8): the sections every assembly reports; startAssembled adds the
+  // journal and hold-event delivery, later plans theirs.
+  const copy = { startedAt: gate.now() };
+  COPY_STATES.set(gate, copy);
+  const generation = sealed?.manifest.deployment.generation ?? null;
+  const metrics = createMetricsRegistry(
+    () => gate.now(),
+    {
+      copy: () => ({ writer: journalSlot.store?.writerNumber ?? null, generation, startedAt: copy.startedAt }),
+      // D9 (19-09): the buffer's refusals (evidence.buffer_full, journal.disk_low) join the gate's own.
+      decisions: () => {
+        const d = gate.decisionMetrics();
+        return buffer === undefined ? d : { ...d, refusedD9: d.refusedD9 + buffer.refusedD9 };
+      },
+      plans: () => {
+        const p = gate.planMetrics();
+        return { approved: p.plansApproved, held: p.plansHeld, unusedBursts: p.unusedBursts, refusals: { ...p.refusals } };
+      },
+      holds: () => {
+        const h = gate.holdMetrics();
+        return {
+          sweeps: h.sweeps, sweepErrors: h.errors, expired: h.expired, uncertain: h.uncertain, deadLetters: h.deadLetters,
+          results: h.results, tombstones: h.tombstones, operations: h.operations, windows: h.windows,
+        };
+      },
+      clock: () => {
+        const c = gate.clockMetrics();
+        return { alarms: c.alarms, active: c.active, stepMs: c.stepMs, largestStepMs: c.largestStepMs, refusals: c.refusals, sweepsPaused: c.sweepsPaused };
+      },
+      // Record sizes are the journal's to measure: nothing is persisted without one (0 with no samples, §8).
+      records: () => ({ ...(journalSlot.store?.recordMetrics() ?? { sizeP99Bytes: 0, nearCap: 0 }), ...gate.recordMetrics() }),
+    },
+  );
 
   const handle: MCPackHandle = Object.freeze({
     destroy: () => {
@@ -442,13 +845,16 @@ export function assemble(
       void eventSlot.delivery?.stop();
       gate.destroy();
       engine.destroy();
+      // The journal: queued records flushed, then the file and the locks closed.
+      void journal?.close();
       void Promise.resolve()
         .then(() => input.backend.close?.())
         .catch(() => undefined);
     },
     stats: () => engine.stats(),
     getAnalytics: (options?: Parameters<MCPackHandle['getAnalytics']>[0]) => engine.getAnalytics(options),
-    approvals: gate.approvals,
+    approvals,
+    metrics: () => metrics.snapshot(),
   });
 
   return Object.freeze({
@@ -468,7 +874,79 @@ export function assemble(
     riskEngine,
     developer,
     holdEvents,
+    manifest: sealed,
+    roles,
+    toolSource,
+    fingerprint,
+    evidenceProfile,
+    recordsEvidence,
+    journal,
+    metrics,
   });
+}
+
+/**
+ * The approval queue of a copy with a journal (19-08): `decide` and `act`
+ * answer `journal_unavailable` while it drains (ADR-001 §4.7 item 10: it
+ * stops deciding approvals), before anything is read or written. Reads
+ * (19-12) catch up first, and are refused once the copy drains (the approver
+ * API's 503).
+ */
+function guardDraining(queue: ApprovalQueue, slot: JournalSlot): ApprovalQueue {
+  // 19-12 (ADR-001 §4.7 items 2 and 10): reads carry authority, so they catch up first; a superseded copy refuses them.
+  const fresh = async (): Promise<void> => {
+    if (!(await authorityRead(slot))) throw new Error(SUPERSEDED_READ);
+  };
+  return Object.freeze({
+    list: async (approver, filter) => (await fresh(), queue.list(approver, filter)),
+    get: async (approver, holdId) => (await fresh(), queue.get(approver, holdId)),
+    decide: (approver, holdId, request) => (slot.draining === undefined ? queue.decide(approver, holdId, request) : Promise.resolve(DRAINING_APPROVAL)),
+    deadLetters: async (operator, filter) => (await fresh(), queue.deadLetters(operator, filter)),
+    deadLetter: async (operator, holdId) => (await fresh(), queue.deadLetter(operator, holdId)),
+    act: (operator, holdId, action) => (slot.draining === undefined ? queue.act(operator, holdId, action) : Promise.resolve(DRAINING_APPROVAL)),
+  } satisfies ApprovalQueue);
+}
+
+/**
+ * Sealing (board Q3 (b); 19-FORMAT-DRAFT §5.3): in enforce mode, outside
+ * tests, an inline `config.rulebook` is refused (the rulebook goes in the
+ * manifest), and so is a risk engine without a manifest.
+ *
+ * Runs right after the journal requirement and {@link assertStoreAllowed}:
+ * in enforce mode with a rulebook or a risk engine, an injected store is
+ * either the test store or neither memory nor process-shared, and without an
+ * injected store there is a journal (19-07). So a memory or process-shared
+ * store here is the test store, where inline rulebooks stay allowed (Phase
+ * 18's tests); `store` undefined is the journal or a roles-only deployment.
+ */
+function assertSealed(input: {
+  readonly mode: 'enforce';
+  readonly rulebook: unknown;
+  readonly riskEngine: unknown;
+  readonly manifest: LoadedManifest | undefined;
+  readonly store: StateStore | undefined;
+}): void {
+  const { store } = input;
+  if (input.mode !== 'enforce' || (store !== undefined && (store.durability === 'memory' || store.sharing === 'process'))) return;
+  if (input.rulebook !== undefined) throw new Error(UNSEALED_RULEBOOK);
+  if (input.riskEngine !== undefined && input.manifest === undefined) throw new Error(UNSEALED_RISK_ENGINE);
+}
+
+/** The hooks configured as code, each with the config path that configures it (§5.2 `hooks`). */
+function codeHooks(
+  config: MCPackConfig,
+  identity: IdentitySnapshot,
+  callerStatus: CallerStatusCheck | undefined,
+  riskEngine: RiskEngine | undefined,
+): { readonly hook: ManifestHook; readonly where: string }[] {
+  const hooks: { hook: ManifestHook; where: string }[] = [];
+  if (typeof config.roleMapping === 'function') hooks.push({ hook: 'roleMapping', where: 'config.roleMapping' });
+  if (identity.resolver !== undefined) hooks.push({ hook: 'identityResolver', where: 'config.identity.resolver' });
+  const person = [...identity.issuers.values()].findIndex((issuer) => 'resolver' in issuer.person);
+  if (person >= 0) hooks.push({ hook: 'personResolver', where: `config.identity.issuers[${person}].person.resolver` });
+  if (callerStatus !== undefined) hooks.push({ hook: 'callerStatus', where: 'config.callerStatus' });
+  if (riskEngine !== undefined) hooks.push({ hook: 'riskEngine', where: 'config.riskEngine' });
+  return hooks;
 }
 
 /** A config value's kind for a refusal, never the value itself: a webhook URL may carry credentials. */
@@ -689,8 +1167,8 @@ function resolveKeyProvider(keys: DeploymentKeysConfig | KeyProvider | undefined
   return configKeyProvider(keys as DeploymentKeysConfig);
 }
 
-/** The key rings the gate reads after startup: content, request and requestState (18-17). */
-type KeySlot = { ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing };
+/** The key rings the gate reads after startup: content, request, requestState (18-17) and principal (19-05). */
+type KeySlot = { ring?: LoadedKeyRing; request?: LoadedKeyRing; requestState?: LoadedKeyRing; principal?: LoadedKeyRing };
 
 /** Each assembled gate's key slot, filled by {@link startAssembled}. */
 const CONTENT_KEY_SLOTS = new WeakMap<Gate, KeySlot>();
@@ -705,6 +1183,629 @@ interface HoldEventSlot {
 /** Each assembled gate's hold-event slot, filled by {@link startAssembled}. */
 const HOLD_EVENT_SLOTS = new WeakMap<Gate, HoldEventSlot>();
 
+// ─── The journal (19-07) ────────────────────────────────────────────────────────
+
+/** §11.1 "Journal missing" (board Q1 (b)). @since v2.0 (Phase 19) */
+export const JOURNAL_REQUIRED =
+  'MCPack: config.journal.dir is required in enforce mode when a rulebook or a risk engine is configured: quotas, holds and evidence are kept on disk.';
+
+/** `config.evidence.enableCheckpointsAtSeq` with a sink that keeps no checkpoints (19-13). @since v2.0 (Phase 19) */
+export const ENABLE_CHECKPOINTS_NEEDS_STORE =
+  'MCPack: config.evidence.enableCheckpointsAtSeq confirms a checkpoint store, but config.evidence.sink keeps no checkpoints (it has no checkpoints store).';
+
+/** A journal records the deployment's generation and manifest hash (§5.3: with a journal, the manifest is required). @since v2.0 (Phase 19) */
+export const JOURNAL_NEEDS_MANIFEST =
+  "MCPack: config.journal needs config.manifest: the journal records the deployment's configuration generation and manifest hash. See docs/manifest.md.";
+
+/** The journal's chains and evidence pseudonyms are keyed. @since v2.0 (Phase 19) */
+export const JOURNAL_NEEDS_KEYS =
+  "MCPack: config.journal needs config.keys: the journal's hash setting names the content and principal keys, and its evidence is keyed with them.";
+
+/** An offline command or a switching copy holds the presence lock exclusively. @since v2.0 (Phase 19) */
+export const PRESENCE_BUSY =
+  'MCPack: the journal is in use by an offline command (mcpack journal …) or a copy switching keys; start again when it has finished.';
+
+/** The role-only startup notice (board Q1 (b)): logged once per process. @since v2.0 (Phase 19) */
+export const NO_JOURNAL_NOTICE = 'MCPack: no journal configured: decisions are not recorded.';
+
+/** How long startup waits for the shared presence lock, and how often it tries (19-08: `waitForLock`). */
+const PRESENCE_WAIT_MS = 10_000;
+const PRESENCE_RETRY_MS = 50;
+
+/**
+ * §11.2 "Copy draining" **[DOCUMENTED]** (19-08; ADR-001 §4.7 item 10):
+ * logged once when a copy reads a higher configuration generation.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function drainingLine(newer: number, mine: number, runs: number): string {
+  return (
+    `MCPack: generation ${newer} started; this copy (generation ${mine}) stops taking new calls, ` +
+    `finishes ${runs} ${runs === 1 ? 'run' : 'runs'} in flight, and exits.`
+  );
+}
+
+/** The rule a draining copy's refusals record (19-08): a higher generation decides now. @since v2.0 (Phase 19) */
+export const SUPERSEDED_RULE = 'journal.superseded';
+
+/**
+ * A drained copy's exit code (19-08): EX_TEMPFAIL, so a client or supervisor
+ * that restarts failed servers starts it again with the current configuration.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const SUPERSEDED_EXIT_CODE = 75;
+
+/** A decision or dead-letter action on a draining copy (§10 `journal_unavailable`; the approver API's 503). */
+const DRAINING_APPROVAL = Object.freeze({ ok: false as const, reason: 'journal_unavailable' as const });
+
+let noJournalNoticed = false;
+
+/** `config.journal` (§6.1): an object with an absolute `dir` and the optional keys in range; anything else is refused. */
+function readJournalConfig(value: unknown): ResolvedJournalConfig | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(
+      `MCPack: config.journal must be an object { dir, durableWaitTimeoutMs?, fsyncBudgetCeilingMs?, fsyncProbe? }, but it is ${describeValue(value)}.`,
+    );
+  }
+  const options = readOptions(value, ['dir', 'durableWaitTimeoutMs', 'fsyncBudgetCeilingMs', 'fsyncProbe'], 'config.journal');
+  const dir = options.dir;
+  if (typeof dir !== 'string' || !isAbsolute(dir)) {
+    throw new Error(`MCPack: config.journal.dir must be an absolute path, but it is ${typeof dir === 'string' ? JSON.stringify(dir) : describeValue(dir)}.`);
+  }
+  const wait = options.durableWaitTimeoutMs ?? DEFAULT_DURABLE_WAIT_TIMEOUT_MS;
+  if (typeof wait !== 'number' || !Number.isSafeInteger(wait) || wait < 100 || wait > 60_000) {
+    throw new Error(`MCPack: config.journal.durableWaitTimeoutMs must be a whole number of milliseconds from 100 to 60000, but it is ${describeValue(wait)}.`);
+  }
+  const ceiling = options.fsyncBudgetCeilingMs ?? DEFAULT_FSYNC_BUDGET_CEILING_MS;
+  if (typeof ceiling !== 'number' || !Number.isFinite(ceiling) || ceiling < 1 || ceiling > 10_000) {
+    throw new Error(`MCPack: config.journal.fsyncBudgetCeilingMs must be a number of milliseconds from 1 to 10000, but it is ${describeValue(ceiling)}.`);
+  }
+  const probe = options.fsyncProbe ?? 'startup';
+  if (probe !== 'startup' && probe !== 'off') {
+    throw new Error(`MCPack: config.journal.fsyncProbe must be 'startup' or 'off', but it is ${describeValue(probe)}.`);
+  }
+  return Object.freeze({ dir, durableWaitTimeoutMs: wait, fsyncBudgetCeilingMs: ceiling, fsyncProbe: probe });
+}
+
+/** What startAssembled fills in for one journal. @since v2.0 (Phase 19) */
+export interface JournalSlot {
+  store?: FileStateStore;
+  locks?: LockProvider;
+  probe?: FsyncProbeResult | null;
+  closing?: Promise<void>;
+  /**
+   * 19-14 (CL-1): hands the clock records the gate logged but hasn't written
+   * to the store before it closes; resolves within the close deadline. Set by
+   * `assemble`.
+   */
+  settleClock?: () => Promise<void>;
+  /** Evidence (19-09): the store's FileOps (statfs), whether startup wrote a gap, the drain and the sink. */
+  fileOps?: ReturnType<typeof createFileOps>;
+  startupGap?: boolean;
+  drain?: EvidenceDrain;
+  sink?: EvidenceSink;
+  /** Checkpoints (19-13): the hash setting this copy writes under, and the store's latest once startup extended it. */
+  setting?: HashSetting;
+  anchored?: Checkpoint | null;
+  anchorAppended?: { readonly count: number; readonly lastSeq: number | null };
+  /** Tool calls the gate dispatched that haven't answered yet (19-08: what a draining copy finishes). */
+  inFlight?: number;
+  /** Set once a higher configuration generation was read (19-08): the copy drains, then exits. */
+  draining?: { readonly generation: number; readonly done: Promise<void> };
+  /** Single duties (19-12): this copy's duties, the drain duty as the drain and its checkpoints see it, and the listener's. */
+  duties?: Duties;
+  drainDuty?: DutyHandle;
+  eventsDuty?: DutyHandle;
+  /** The sweep duty's work, and the fence the gate's sweep commits carry (19-FIX-duties I-2, N-3). */
+  sweepDuty?: SweepDuty;
+  /** Checkpoint appends in flight (19-12): the drain duty is released only once they settled. */
+  checkpointAppends?: Set<Promise<unknown>>;
+  /** Whether this copy has an approver listener (one per copy with duties). */
+  approverListener?: boolean;
+  /** The default compaction duty (19-15) and this copy's startup switch, if one ran. */
+  compaction?: CompactionDuty;
+  switchReport?: SwitchReport;
+}
+
+/** Each assembled gate's journal slot. */
+const JOURNAL_SLOTS = new WeakMap<Gate, JournalSlot>();
+
+/** Each assembled gate's evidence seams (19-09; tests). */
+const EVIDENCE_IO = new WeakMap<Gate, EvidenceIo>();
+
+/** Each assembly's `copy` metrics. */
+const COPY_STATES = new WeakMap<Gate, { startedAt: number }>();
+
+/**
+ * The store the gate holds from assembly on: it forwards to the file store
+ * once {@link startAssembled} opens it, and refuses before. Its `clock` is the
+ * file store's, so the gate reads the time recovery restored (D-19-18). Every
+ * commit goes through D9 (19-09: {@link EvidenceBuffer.commit}).
+ *
+ * Exported for tests only (19-09: the forwarders are covered there); never
+ * part of the public API.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function journalSlotStore(slot: JournalSlot, clock: GateClock, buffer: EvidenceBuffer): StateStore & { readonly clock: GateClock } {
+  const real = (): FileStateStore => {
+    if (slot.store === undefined) throw new Error("MCPack: internal: the journal isn't open yet.");
+    return slot.store;
+  };
+  return Object.freeze({
+    durability: 'durable' as const,
+    sharing: 'host' as const,
+    clock,
+    open: async () => real().open(),
+    get: async <T>(key: string, opts?: { readonly fresh?: boolean }) => real().get<T>(key, opts),
+    commit: async (batch: Parameters<StateStore['commit']>[0], opts?: Parameters<StateStore['commit']>[1]) => {
+      // A draining copy (19-08) starts nothing new: what lets a call run or holds it is refused, as under D9.
+      if (slot.draining !== undefined && isOrdinaryBatch(batch)) return Object.freeze({ ok: false as const, conflict: EVIDENCE_UNAVAILABLE });
+      return buffer.commit(real(), batch, opts);
+    },
+    scan: async function* (prefix: string, opts?: Parameters<StateStore['scan']>[1]) {
+      yield* real().scan(prefix, opts);
+    },
+    close: async () => slot.store?.close(),
+  });
+}
+
+/** Stop the evidence drain and close the sink (19-09), flush and close the journal's store, then release its locks; once. */
+function closeJournal(slot: JournalSlot): Promise<void> {
+  slot.closing ??= (async () => {
+    // 19-12: every duty's work stopped and its lock released first, so another copy takes them over.
+    await slot.duties?.stop();
+    await slot.drain?.stop();
+    await slot.sink?.close().catch(() => undefined);
+    // 19-14 (CL-1): the clock records the gate logged but hasn't written go to the store while it is still
+    // open, so its close drain writes them; the wait for their outcome ends with the close deadline.
+    const clockRecords = slot.settleClock?.();
+    await slot.store?.close().catch(() => undefined);
+    await clockRecords;
+    slot.locks?.close();
+  })();
+  return slot.closing;
+}
+
+/**
+ * The operator line when clock records couldn't be written at a clean
+ * shutdown (19-14; CL-1) **[DOCUMENTED]**: how many, and why.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function clockRecordsLostLine(lost: number, cause: 'failed' | 'timeout' | 'refused', timeoutMs: number): string {
+  const them = lost === 1 ? 'it' : 'them';
+  const why =
+    cause === 'failed' ? 'the journal is in the failed state' : cause === 'timeout' ? `the journal didn't confirm ${them} within ${timeoutMs} ms` : `the journal refused ${them}`;
+  return `MCPack: at shutdown, ${lost} clock alarm ${lost === 1 ? 'record' : 'records'} couldn't be written to the journal (${why}).`;
+}
+
+/**
+ * At a clean shutdown, before the store closes (19-14; CL-1): the gate hands
+ * its unwritten clock records to the store at once (synchronously, while it
+ * is open), unless the store has failed; a loss is logged once.
+ */
+function settleClockRecords(gate: Gate, slot: JournalSlot, timeoutMs: number, log: ((line: string) => void) | undefined): Promise<void> {
+  const failed = slot.store?.journalMetrics().state === 'failed';
+  return gate.settleClockRecords({ timeoutMs, failed }).then((settled) => {
+    if (settled.cause !== null) (log ?? ((line: string) => console.error(line)))(clockRecordsLostLine(settled.lost, settled.cause, timeoutMs));
+  });
+}
+
+/** The shared presence lock, for the copy's lifetime (ADR-001 §4.7), waited for through `wait.ts` (19-08). */
+/**
+ * The startup warning when a switch can't be anchored outside the journal
+ * (ADR-004 decision 9 "A sink without checkpoints can still switch") **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function unanchoredSwitchWarning(report: SwitchReport): string {
+  return (
+    `MCPack: warning: the journal switched from ${report.from.alg} with content key "${report.from.contentKeyId}" and principal key ` +
+    `"${report.from.principalKeyId}" to ${report.to.alg} with "${report.to.contentKeyId}" and "${report.to.principalKeyId}", but the ` +
+    "evidence sink keeps no checkpoints, so the switch isn't anchored outside the journal."
+  );
+}
+
+async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Promise<void> {
+  if (!(await waitForLock(() => locks.tryShared('presence'), { timeoutMs: waitMs, stepMs: PRESENCE_RETRY_MS }))) {
+    throw new Error(PRESENCE_BUSY);
+  }
+}
+
+/**
+ * The generation drain (19-08; ADR-001 §4.7 item 10, T-M5): this copy read
+ * a `writer` record with a higher configuration generation. From now on it
+ * takes no new gated call (generic refusal, rule {@link SUPERSEDED_RULE}),
+ * writes nothing that lets a call run or holds it, and decides no approval or
+ * dead-letter action (`journal_unavailable`). It logs §11.2's line, finishes
+ * the tool calls it already dispatched and every run on approval's outcome,
+ * flushes and closes the journal, and exits ({@link SUPERSEDED_EXIT_CODE}):
+ * two rulebooks must not decide side by side.
+ */
+function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, generation: number): void {
+  if (slot.draining !== undefined) return;
+  // 19-12: a superseded copy gives up its duties at once (the listener among them); it takes none again.
+  void slot.duties?.resign();
+  const io = journal.io;
+  const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line));
+  log(drainingLine(generation, assembled.manifest?.manifest.deployment.generation ?? 0, slot.inFlight ?? 0));
+  const done = (async (): Promise<void> => {
+    try {
+      while ((slot.inFlight ?? 0) > 0) await new Promise((resolve) => setTimeout(resolve, io.drainPollMs ?? 50));
+      await assembled.gate.runsIdle();
+      assembled.handle.destroy();
+      await journal.close();
+    } finally {
+      (io.exit ?? ((code: number) => process.exit(code)))(SUPERSEDED_EXIT_CODE);
+    }
+  })();
+  slot.draining = { generation, done: done.catch(() => undefined) };
+}
+
+/**
+ * Open the journal (19-03's startup order, then 19-07's): the filesystem
+ * check (nothing is created on a refused one), the directory, the lock files,
+ * the shared presence lock, the lock self-check, the fsync probe on the
+ * store's own FileOps (an fsync error there fails the journal before
+ * serving), then the store: recovery, the generation and fingerprint check,
+ * and the `writer` record.
+ *
+ * Checkpoints (19-13; ADR-001 §4.5), when the sink keeps them: the sink is
+ * built here, the store's latest checkpoint is read before the store opens
+ * (1, within 10 s), compared with the journal inside `open` before this
+ * copy writes (2), and extended once the journal is open (3), all before the
+ * drain sends anything.
+ */
+async function openJournal(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, keys: DeploymentKeys, fingerprint: Digest): Promise<void> {
+  const { config, io } = journal;
+  const fileOps = createFileOps(io.raw);
+  slot.fileOps = fileOps;
+  await checkJournalFilesystem(config.dir, { fileOps, allowTmpfsForTests: io.allowTmpfsForTests === true });
+  const dir = await prepareJournalDir(config.dir, { fileOps });
+  const locks = io.locks ?? (await openJournalLocks(dir, io.probe === undefined ? {} : { probe: io.probe }));
+  slot.locks = locks;
+  await takePresence(locks, io.presenceWaitMs);
+  await (locks as { selfCheck?(): Promise<void> }).selfCheck?.();
+  slot.probe = await probeFsync(dir, { fileOps, mode: config.fsyncProbe, ceilingMs: config.fsyncBudgetCeilingMs });
+  const manifest = assembled.manifest!;
+  const setting: HashSetting = { alg: 'sha384', contentKeyId: keys.content.active.id, principalKeyId: keys.principal.active.id };
+  slot.setting = setting;
+  // The sink (19-09: configured, else the reference file sink), built now: its checkpoint store is read before the journal opens.
+  const sink = journal.evidence.config.sink ?? fileEvidenceSink({ dir: join(config.dir, 'evidence') });
+  slot.sink = sink;
+  const checkpointTimer = EVIDENCE_IO.get(assembled.gate)?.checkpointTimer;
+  const readAnchor = async () =>
+    sink.checkpoints === undefined
+      ? undefined
+      : await readStartupAnchor({
+          store: sink.checkpoints,
+          deployment: manifest.manifest.deployment.id,
+          declared: journal.evidence.config.sink !== undefined,
+          ...(checkpointTimer === undefined ? {} : { timer: checkpointTimer }),
+          ...(journal.evidence.enableCheckpointsAtSeq === undefined ? {} : { enableAtSeq: journal.evidence.enableCheckpointsAtSeq }),
+        });
+  const log = EVIDENCE_IO.get(assembled.gate)?.log;
+  const makeStore = (startupCheck: Awaited<ReturnType<typeof readAnchor>>): FileStateStore =>
+    createFileStateStore({
+      dir,
+      fileOps,
+      locks,
+      clock: journal.clock,
+      setting,
+      identity: { generation: manifest.manifest.deployment.generation, fingerprint, manifest: manifest.hash, mode: assembled.mode },
+      policyHash: assembled.policyHash ?? policyHash(null),
+      durableWaitTimeoutMs: config.durableWaitTimeoutMs,
+      ...(startupCheck === undefined ? {} : { startupCheck }),
+      // Several copies (19-08): other copies' calls and denials reach this copy's analytics (19-11, D-19-33);
+      // a higher generation drains this copy; a tail catch-up repaired counts as a gap record (§8).
+      onCaughtUp: (records) => assembled.engine.analyticsView.applyJournal(records),
+      onSuperseded: (generation) => startDrain(assembled, journal, slot, generation),
+      onGap: () => journal.evidence.buffer.countStartupGap(),
+      ...(journal.io.flushStamps === undefined ? {} : { flushStamps: journal.io.flushStamps }),
+      ...(log === undefined ? {} : { log }),
+    });
+  let anchor = await readAnchor();
+  let store = makeStore(anchor);
+  let report: RecoveryReport;
+  let switching = false;
+  try {
+    report = await store.open();
+  } catch (error: unknown) {
+    if (!(error instanceof SwitchNeededError)) throw error;
+    // 19-15 (ADR-001 §4.7 item 10, QA L12, RT-17): a switch runs alone. Never upgrade the shared presence lock: let
+    // it go, ask for it exclusively, and read the journal's setting again on every busy retry.
+    locks.release('presence');
+    const got = await takePresenceForSwitch(locks, {
+      setting,
+      readSetting: () => readJournalSetting(join(dir, JOURNAL_FILE), fileOps),
+      ...(io.switchWaitMs === undefined ? {} : { waitMs: io.switchWaitMs }),
+    });
+    if (got === 'switched') await takePresence(locks, io.presenceWaitMs);
+    switching = got === 'exclusive';
+    // A fresh read of the checkpoint store and a fresh store: the first open's observations are dropped with it.
+    anchor = await readAnchor();
+    store = makeStore(anchor);
+    report = await store.open({ switching });
+  }
+  slot.store = store;
+  if (switching) {
+    // ADR-004 decision 9 steps 1–2: closing records in bounded batches, then the carried list and the announcement.
+    slot.switchReport = await runStartupSwitch(store, {
+      now: () => journal.clock.now(),
+      keys: { content: keys.content, principal: keys.principal, request: keys.request },
+      ...(io.beforeClosingBatch === undefined ? {} : { beforeClosingBatch: io.beforeClosingBatch }),
+      ...(io.switchBatchItems === undefined ? {} : { batchItems: io.switchBatchItems }),
+    });
+    if (anchor === undefined) (log ?? ((line: string) => console.error(line)))(unanchoredSwitchWarning(slot.switchReport));
+  }
+  const opened = store;
+  const anchoring = anchor;
+  // Step 3: the announcement appended and acknowledged before this copy's writer record and before serving.
+  slot.anchored = await extendAsDrainHolder(
+    locks,
+    anchoring,
+    () =>
+      anchoring!.extend({
+        commit: (put) => opened.commit({ put }),
+        journalPath: join(dir, JOURNAL_FILE),
+        fileOps,
+        gateNow: () => assembled.gate.now(),
+      }),
+    // The drain duty's heartbeat, as the duties write it (their seams: tests never touch the disk).
+    {
+      path: heartbeatFile(config.dir, 'drain'),
+      io: journal.io.duties?.heartbeat ?? nodeHeartbeatIo,
+      wallNow: journal.io.duties?.wallNow ?? Date.now,
+      everyMs: journal.io.duties?.heartbeatMs ?? DUTY_HEARTBEAT_MS,
+    },
+  );
+  if (switching) {
+    await store.writeWriterRecord();
+    // Alone no more: the exclusive presence lock becomes this copy's shared one.
+    locks.release('presence');
+    await takePresence(locks, io.presenceWaitMs);
+  }
+  slot.anchorAppended = anchor?.appended;
+  // A repaired torn tail's gap record (19-09: metrics().evidence.gapRecords).
+  slot.startupGap = report.tornTailBytes > 0;
+}
+
+// ─── A clock reset (19-14) ──────────────────────────────────────────────────────
+
+/**
+ * The operator line when this copy performed a clock reset (19-14; FU-07)
+ * **[DOCUMENTED]**: the old gate time, how far ahead of the system clock it
+ * was, and how many plans and holds that had expired by then stay expired.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function clockResetLine(highWater: number, wall: number, expired: number): string {
+  return (
+    `MCPack: clock reset: the gate's time was ${new Date(highWater).toISOString()}, ${Math.max(0, highWater - wall)} ms ahead of the time it resets to ` +
+    `(${new Date(wall).toISOString()}). ${expired} ${expired === 1 ? 'plan or hold' : 'plans and holds'} that had expired by then ` +
+    "stay expired; the gate's time is the system clock again."
+  );
+}
+
+/** The IDs a warning lists, at most this many of each kind; the rest are counted. */
+const LISTED_IDS = 20;
+
+/**
+ * The warning after a reset (19-14; CTO decision 2) **[DOCUMENTED]**: the
+ * open plans and pending holds created during the jump (after `wall`, the
+ * reset's time) keep their later expiry, by up to `stepMs`. Counts and IDs
+ * only (at most 20 of each kind listed), never what a plan or hold contains.
+ * Undefined when there are none.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function clockJumpWarning(wall: number, stepMs: number, open: { readonly plans: readonly string[]; readonly holds: readonly string[] }): string | undefined {
+  const { plans, holds } = open;
+  if (plans.length === 0 && holds.length === 0) return undefined;
+  const count = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+  const ids = (list: readonly string[]): string =>
+    list.length <= LISTED_IDS ? list.join(', ') : `${list.slice(0, LISTED_IDS).join(', ')} and ${list.length - LISTED_IDS} more`;
+  const what = [plans.length > 0 ? count(plans.length, 'plan', 'plans') : '', holds.length > 0 ? count(holds.length, 'hold', 'holds') : ''].filter(Boolean).join(' and ');
+  const lists = [plans.length > 0 ? `plans ${ids(plans)}` : '', holds.length > 0 ? `holds ${ids(holds)}` : ''].filter(Boolean).join('; ');
+  const next = [
+    holds.length > 0 ? `An approver can deny a hold that shouldn't stay open (mcpack-approve deny <hold>).` : '',
+    plans.length > 0 ? 'Approved plans stay usable until they expire.' : '',
+  ].filter(Boolean);
+  return (
+    `MCPack: warning: ${what} still open ${plans.length + holds.length === 1 ? 'was' : 'were'} created during the clock jump ` +
+    `(after ${new Date(wall).toISOString()}), so ${plans.length + holds.length === 1 ? 'it expires' : 'they expire'} later than ` +
+    `${plans.length + holds.length === 1 ? 'its' : 'their'} lifetime allowed, by up to ${stepMs} ms: ${lists}. ${next.join(' ')}`
+  );
+}
+
+/**
+ * The startup refusal when a clock reset couldn't be completed (19-14; CTO
+ * decision 4) **[DOCUMENTED]**: what asked for it, what failed, and the next
+ * step. `failed` is the middle of the sentence: what couldn't be done and why.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function clockResetRefusal(dir: string, failed: string): string {
+  const word = /^[A-Za-z0-9_/.,:@%+=-]+$/.test(dir) ? dir : `'${dir.replace(/'/g, `'\\''`)}'`;
+  return (
+    `MCPack: the clock reset requested with mcpack journal clock-reset ${failed}, so the gate won't start. ` +
+    `Check the journal with mcpack journal verify ${word}, then start again.`
+  );
+}
+
+/** An error's text for a refusal: MCPack's without its prefix and final period. */
+const failureText = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/^MCPack: /, '').replace(/\.$/, '');
+
+/**
+ * Process an operator's clock reset request (19-14; FU-07; board Q8 (a);
+ * 19-FORMAT-DRAFT §9), once the journal is open and before anything is
+ * served. With every copy stopped, `mcpack journal clock-reset` wrote the
+ * request ({@link CLOCK_RESET_KEY}); the first copy to start then:
+ * 1. expires, at the old high-water mark, every plan and hold that had
+ *    expired by then (`Gate.expireAtMark`: the hold sweep's normal records
+ *    and events, and plans moved to the request's time, `requestedAt`);
+ * 2. writes the `clock` reset record `{ event: 'reset', wall, highWater,
+ *    stepMs, expiredAtReset }`, where `wall` is the system clock but never
+ *    earlier than the request's time (CL-4: two copies may each do step 1,
+ *    and their clocks may differ or step back; one shared time keeps every
+ *    copy's clock at or after every expiry move), and marks the request processed, in one batch
+ *    that expects the request's version, so two copies starting at once
+ *    process it exactly once (CL-4);
+ * 3. lowers its gate clock to the system clock: the file store does that as
+ *    the batch lands (`GateClock.reset`), and every other copy does the same
+ *    when it reads the record.
+ *
+ * A copy that loses the race writes nothing more: its expiry's batches and
+ * its record expect the request's version, and it applied the winner's reset
+ * when it caught up.
+ *
+ * Exported for tests only (CL-4's race, the refusals); never part of the
+ * public API.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function applyClockReset(assembled: Assembled, journal: JournalSetup, slot: JournalSlot): Promise<void> {
+  const store = slot.store!;
+  const found = await store.get<ClockResetRequest>(CLOCK_RESET_KEY, { fresh: true });
+  if (found === undefined || !isPendingClockReset(found.value)) return;
+  const clock = journal.clock;
+  // The system clock, read through the gate clock: the old mark, and how far the system clock is behind it.
+  const systemNow = (): number => clock.now() - (clock.alarm()?.stepMs ?? 0);
+  const mark = clock.now();
+  // CL-4: expiries move to the request's time, the one time every copy shares (it is in the journal), never a
+  // copy's own reading; and the reset's time below is never earlier. So whichever copy moves an expiry and
+  // whichever writes the reset, and however the copies' system clocks differ or step back in between, every
+  // copy's clock drops to a time no earlier than any expiry move.
+  const to = found.value.requestedAt;
+  const guard = { key: CLOCK_RESET_KEY, version: found.version };
+  const dir = journal.config.dir;
+  let expired: number;
+  try {
+    expired = await assembled.gate.expireAtMark({ mark, to, guard });
+  } catch (error: unknown) {
+    throw new Error(clockResetRefusal(dir, `couldn't be completed (the journal failed while plans and holds were expired at the old time: ${failureText(error)})`), {
+      cause: error,
+    });
+  }
+  // The reset's time: the system clock, never earlier than the request's time (CL-4).
+  const wall = Math.max(to, systemNow());
+  const record = buildClockEvidence({
+    clock: { event: 'reset', wall, highWater: mark, stepMs: Math.max(0, mark - wall), expiredAtReset: expired },
+    policyHash: assembled.policyHash ?? policyHash(null),
+  });
+  const processed: ClockResetRequest = { ...found.value, processed: { at: wall, decisionId: record.decisionId } };
+  let committed: CommitResult;
+  try {
+    committed = await store.commit(withRecords({ expect: { [CLOCK_RESET_KEY]: found.version }, put: { [CLOCK_RESET_KEY]: processed } }, { evidence: [record] }));
+  } catch (error: unknown) {
+    throw new Error(clockResetRefusal(dir, `couldn't be recorded (the journal failed: ${failureText(error)})`), { cause: error });
+  }
+  if (committed.ok) {
+    const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.warn(line));
+    log(clockResetLine(mark, wall, expired));
+    // CTO decision 2: what was created during the jump keeps its later expiry; the operator gets the list.
+    const warning = clockJumpWarning(wall, Math.max(0, mark - wall), await assembled.gate.openCreatedAfter(wall));
+    if (warning !== undefined) log(warning);
+    return;
+  }
+  // Another copy processed it first (its reset applied as this copy caught up), or the batch is still queued
+  // (a durable-wait timeout: the reset applies when it lands).
+  if (committed.conflict.startsWith('version:') || committed.conflict === 'durable_timeout') return;
+  throw new Error(clockResetRefusal(dir, `couldn't be recorded (the journal refused it: ${committed.conflict})`));
+}
+
+// ─── Evidence: the sink, the drain and D9's buffer (19-09) ─────────────────────
+
+/**
+ * Start the evidence side once the journal is open (19-09; D-19-24): the
+ * sink {@link openJournal} built (`config.evidence.sink`, else the reference
+ * file sink under `<journal.dir>/evidence`), the drain's checkpoints when the
+ * sink keeps them (19-13), the buffer's first free-space reading and the
+ * drain's stored position, every evidence record after it measured, then the
+ * drain. Registers §8's `evidence` section.
+ */
+async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: JournalSlot): Promise<void> {
+  const io = EVIDENCE_IO.get(assembled.gate) ?? {};
+  const store = slot.store!;
+  const fileOps = slot.fileOps!;
+  const { buffer, config } = journal.evidence;
+  const sink = slot.sink!;
+  // 19-13: the drain's checkpoints, from the store's latest as startup left it.
+  const journalPath = join(journal.config.dir, JOURNAL_FILE);
+  const checkpoints =
+    sink.checkpoints === undefined
+      ? undefined
+      : createCheckpointer({
+          // 19-12 (19-13 carry): only the drain duty's holder, with its lock, appends checkpoints.
+          store: fencedCheckpoints(sink.checkpoints, slot),
+          deployment: assembled.manifest!.manifest.deployment.id,
+          setting: slot.setting!,
+          intervalMs: config.checkpointIntervalMs,
+          timeoutMs: config.sinkTimeoutMs,
+          latest: slot.anchored ?? null,
+          ...(slot.anchorAppended === undefined ? {} : { appended: slot.anchorAppended }),
+          gateNow: () => assembled.gate.now(),
+          verify: (cp) => compareJournalFile(journalPath, fileOps, [cp]),
+          ...(io.log === undefined ? {} : { log: io.log }),
+        });
+  const freeBytes =
+    io.freeBytes === undefined
+      ? async (): Promise<number> => {
+          const fs = await fileOps.statfs(journal.config.dir);
+          return Number(fs.bavail) * Number(fs.bsize);
+        }
+      : () => io.freeBytes!(journal.config.dir);
+  // 19-12 (review I-5): any reference file sink, the default or a configured one, is reopened before this copy sends.
+  const reopen = fileSinkReopen(sink) ?? journal.evidence.configuredFileSinkReopen;
+  const drain = createEvidenceDrain({
+    store,
+    sink,
+    buffer,
+    sinkTimeoutMs: config.sinkTimeoutMs,
+    gateNow: () => assembled.gate.now(),
+    ...(io.drainDelayMs === undefined ? {} : { delayMs: io.drainDelayMs }),
+    ...(io.drainPollMs === undefined ? {} : { pollMs: io.drainPollMs }),
+    ...(io.drainIntervalMs === undefined ? {} : { sendIntervalMs: io.drainIntervalMs }),
+    ...(io.drainBackoffMs === undefined ? {} : { backoffMs: io.drainBackoffMs }),
+    ...(io.beforeAck === undefined ? {} : { beforeAck: io.beforeAck }),
+    ...(checkpoints === undefined ? {} : { checkpoints }),
+    // 19-12: one sender per deployment, the drain duty's holder; every copy keeps its meter. A reference file sink's
+    // files take one appender at a time: its holder also needs the duty's lock, and reads the files again first.
+    duty: {
+      get held() {
+        return slot.drainDuty?.held === true;
+      },
+      get lockHeld() {
+        return slot.drainDuty?.lockHeld === true;
+      },
+      fence: () => slot.drainDuty?.fence() ?? null,
+    },
+    ...(reopen === undefined ? {} : { writeNeedsLock: true, beforeSending: reopen }),
+  });
+  // One read of the position, for the buffer and the drain alike (the timing audit): read twice, another copy's
+  // drain could acknowledge in between, and the drain would measure from past what the buffer thinks acknowledged.
+  const position = readPosition(await store.get(SINK_POSITION_KEY));
+  await buffer.start({
+    store,
+    freeBytes,
+    gateNow: () => assembled.gate.now(),
+    policyHash: assembled.policyHash ?? policyHash(null),
+    ackedEvidenceSeq: position.evidenceSeq,
+  });
+  if (slot.startupGap === true) buffer.countStartupGap();
+  buffer.onCommitted = () => drain.notify();
+  slot.drain = drain;
+  await drain.start(position);
+  // §8's checkpoint fields are the checkpointer's (19-13), in their places.
+  assembled.metrics.register('evidence', () => {
+    const section = buffer.metrics(assembled.evidenceProfile, drain.status());
+    return checkpoints === undefined ? section : { ...section, ...checkpoints.metrics() };
+  });
+}
+
 /**
  * Build and start the hold-event delivery duty (ADR-004 decision 11; 18-15):
  * each webhook signs with the deployment's `webhook` key ring (D-18-43: no
@@ -712,8 +1813,10 @@ const HOLD_EVENT_SLOTS = new WeakMap<Gate, HoldEventSlot>();
  * store under the content key, with the gate clock, and adds each tool's
  * dead-letter and override roles to a dead letter's audience.
  */
-async function startHoldEvents(assembled: Assembled, keys: DeploymentKeys, slot: HoldEventSlot): Promise<HoldEventDelivery> {
+async function startHoldEvents(assembled: Assembled, keys: DeploymentKeys, slot: HoldEventSlot, journalSlot?: JournalSlot): Promise<HoldEventDelivery> {
   const setup = assembled.holdEvents!;
+  // 19-12: with a journal, delivery tails it and is a single duty, started by startDuties when this copy holds it.
+  const fileStore = journalSlot?.store;
   const now = (): number => assembled.gate.now();
   const subscribers: HoldEventSubscriber[] = [
     ...setup.webhooks.map(({ name, url, scope }) => webhookSubscriber({ name, url, scope, keyRing: keys.webhook, now })),
@@ -724,15 +1827,30 @@ async function startHoldEvents(assembled: Assembled, keys: DeploymentKeys, slot:
     contentKey: () => keys.content,
     now,
     deadLetterRoles: (tool) => deadLetterRolesOf(rulebook, tool),
+    ...(fileStore === undefined
+      ? {}
+      : {
+          tail: { catchUp: () => fileStore.catchUp(), readAfter: (seq: number, o?: { readonly limit?: number }) => fileStore.readAfter(seq, o) },
+          fence: () => journalSlot?.duties === undefined ? null : eventsFence(journalSlot),
+        }),
   });
   slot.delivery = delivery;
-  await delivery.start();
+  if (fileStore === undefined) await delivery.start();
   return delivery;
+}
+
+/** The events duty's fence (19-12), or null when this copy doesn't hold it. */
+function eventsFence(slot: JournalSlot): Readonly<Record<string, number>> | null {
+  return slot.eventsDuty?.fence() ?? null;
 }
 
 /**
  * The async startup step (D-18-28): load the deployment keys once, before
- * anything is served, and return the assembly with them frozen on it. A
+ * anything is served, open the journal (19-07: the filesystem check, the
+ * directory, the locks and their self-check, the fsync probe, recovery, the
+ * generation check and the `writer` record), and return the assembly with
+ * them frozen on it. A roles-only deployment without a journal logs
+ * {@link NO_JOURNAL_NOTICE} once per process. A
  * provider that throws, returns a bad ring or does not resolve within
  * `timeoutMs` (default 10 s) rejects startup; the gate (its hold-sweep timer)
  * and the engine are destroyed so no background work outlives the refusal. The caller closes its backend.
@@ -747,6 +1865,13 @@ export async function startAssembled(
   assembled: Assembled,
   options: { readonly keyLoadTimeoutMs?: number } = {},
 ): Promise<Assembled> {
+  // Board Q1 (b), D-19-04: a roles-only deployment without a journal runs as v1.1 did, without evidence, and says
+  // so once. Not stdout: a stdio server's stdout is the protocol.
+  if (!assembled.recordsEvidence && !noJournalNoticed) {
+    noJournalNoticed = true;
+    console.warn(NO_JOURNAL_NOTICE);
+  }
+  // A journal needs keys (assemble refuses one without), so a keyless deployment has nothing more to start.
   if (assembled.keyProvider === undefined) return assembled;
   let keys: DeploymentKeys;
   try {
@@ -757,19 +1882,346 @@ export async function startAssembled(
     assembled.engine.destroy();
     throw error;
   }
+  // The fingerprint with the key IDs and check values (19-06), before any duty starts.
+  const fingerprint = configFingerprint(assembled, keys);
   const slot = CONTENT_KEY_SLOTS.get(assembled.gate);
   if (slot !== undefined) {
     slot.ring = keys.content;
     slot.request = keys.request;
     slot.requestState = keys.requestState;
+    slot.principal = keys.principal;
+  }
+  // The journal (19-07), before anything that reads the store: hold-event delivery reads the outbox.
+  const journal = assembled.journal;
+  const journalSlot = JOURNAL_SLOTS.get(assembled.gate);
+  if (journal !== undefined && journalSlot !== undefined) {
+    try {
+      await openJournal(assembled, journal, journalSlot, keys, fingerprint);
+      // 19-14 (FU-07): an operator's clock reset request, processed before anything reads the time or serves.
+      await applyClockReset(assembled, journal, journalSlot);
+    } catch (error: unknown) {
+      assembled.gate.destroy();
+      assembled.engine.destroy();
+      await journal.close();
+      throw error;
+    }
+    const store = journalSlot.store!;
+    // §8's journal section, in its order; the startup probe is the assembly's.
+    assembled.metrics.register('journal', () => {
+      const j = store.journalMetrics();
+      return {
+        state: j.state, headSeq: j.headSeq, bytes: j.bytes, fsyncProbe: journalSlot.probe ?? null,
+        flushes: j.flushes, flushP99Ms: j.flushP99Ms, lockWaitP99Ms: j.lockWaitP99Ms, durableWaitP99Ms: j.durableWaitP99Ms,
+        durableTimeouts: j.durableTimeouts, conflicts: j.conflicts,
+        compactions: j.compactions, lastCompactionAt: j.lastCompactionAt, keptFile: j.keptFile,
+      };
+    });
+    // The copy started when its journal opened, at the gate time recovery restored.
+    const copy = COPY_STATES.get(assembled.gate);
+    if (copy !== undefined) copy.startedAt = assembled.gate.now();
+    // Evidence (19-09): the sink, the buffer and the drain, before anything is served.
+    try {
+      await startEvidence(assembled, journal, journalSlot);
+    } catch (error: unknown) {
+      assembled.gate.destroy();
+      assembled.engine.destroy();
+      await journal.close();
+      throw error;
+    }
   }
   // Hold events start only now: webhooks sign with the webhook key and the duty reads under the content key.
   const events = HOLD_EVENT_SLOTS.get(assembled.gate);
   const holdEventDelivery =
     assembled.holdEvents !== undefined && events !== undefined && !events.destroyed
-      ? await startHoldEvents(assembled, keys, events)
+      ? await startHoldEvents(assembled, keys, events, journalSlot)
       : undefined;
-  return Object.freeze({ ...assembled, keys, holdEventDelivery });
+  if (holdEventDelivery !== undefined) {
+    // §8 holdEvents: the delivery duty's status, field by field (Phase 18's holdEventMetrics feeds it unchanged).
+    assembled.metrics.register('holdEvents', () => {
+      const status = holdEventDelivery.status();
+      return {
+        readThroughSeq: status.readThroughSeq,
+        unscoped: status.unscoped,
+        malformed: status.malformed,
+        readFailures: status.readFailures,
+        cursorFailures: status.cursorFailures,
+        subscribers: status.subscribers.map((sub) => ({
+          name: sub.name, queued: sub.queued, missed: sub.missed, ackedThroughSeq: sub.ackedThroughSeq,
+          delivering: sub.delivering, delivered: sub.delivered, failures: sub.failures,
+        })),
+      };
+    });
+  }
+  // Single duties (19-12), once everything they run exists: a lone copy holds them all when this resolves.
+  if (journal !== undefined && journalSlot?.store !== undefined) await startDuties(assembled, journal, journalSlot, holdEventDelivery);
+  return Object.freeze({ ...assembled, keys, holdEventDelivery, fingerprint });
+}
+
+// ─── Single duties (19-12) ──────────────────────────────────────────────────────
+
+/**
+ * A read on a superseded copy (19-12; ADR-001 §4.7 item 10): refused; the
+ * approver API answers 503.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const SUPERSEDED_READ = 'MCPack: this copy is draining because a higher configuration generation started; it answers no more reads.';
+
+/**
+ * One listener per copy with a journal (19-12): the listener is a single duty.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export const ONE_APPROVER_LISTENER =
+  'MCPack: this copy already has an approver listener; with a journal the listener is a single duty of the deployment, one per copy. Close it first.';
+
+/**
+ * A read that carries authority (19-12; ADR-001 §4.7 items 2 and 10): catch
+ * up on other copies first, then answer only if this copy isn't superseded.
+ * A journal in the failed state still answers from what it read.
+ */
+async function authorityRead(slot: JournalSlot): Promise<boolean> {
+  try {
+    await slot.store?.catchUp();
+  } catch {
+    // The failed state refuses gated calls (D9); what it read stays readable.
+  }
+  return slot.draining === undefined;
+}
+
+/**
+ * Exported for tests only (review I-9); never part of the public API.
+ *
+ * Startup's extend of the checkpoint store (19-13), under the drain duty's
+ * lock (19-12; 19-13 carry): two copies starting at once never append to a
+ * local `checkpoints.jsonl` side by side. When another copy holds the drain
+ * duty, its holder keeps the store, and this copy only notes the latest it
+ * read.
+ *
+ * While it holds the lock, this copy writes the drain duty's heartbeat as a
+ * holder does (review I-9): in the step that takes the lock, then every
+ * heartbeat until the extend settles. A standby that finds the lock busy
+ * then sees a live holder, not a paused one, however long a remote store or
+ * a slow disk keeps the extend. A failed write is ignored (a missed beat
+ * costs at most a takeover, which the epoch makes safe). The timer stops
+ * before the lock is released, and the heartbeat isn't set back: this
+ * copy's duties claim the drain duty next.
+ */
+export async function extendAsDrainHolder(
+  locks: Pick<LockProvider, 'tryExclusive' | 'release'>,
+  anchor: { readonly latest: Checkpoint | null } | undefined,
+  extend: () => Promise<Checkpoint | null>,
+  heartbeat: { readonly path: string; readonly io: Pick<HeartbeatIo, 'touch'>; readonly wallNow: () => number; readonly everyMs: number },
+): Promise<Checkpoint | null | undefined> {
+  if (anchor === undefined) return undefined;
+  // One try: a copy holding the drain duty keeps it for its lifetime, and then keeps the store too.
+  if (!locks.tryExclusive('duty-drain')) return anchor.latest;
+  const beat = (): void => {
+    try {
+      // Never waited on (the real write is synchronous); a rejection is dropped like a throw.
+      void Promise.resolve(heartbeat.io.touch(heartbeat.path, heartbeat.wallNow())).catch(() => undefined);
+    } catch {
+      // Ignored: see above.
+    }
+  };
+  beat();
+  const timer = setInterval(beat, heartbeat.everyMs);
+  timer.unref();
+  try {
+    return await extend();
+  } finally {
+    clearInterval(timer);
+    locks.release('duty-drain');
+  }
+}
+
+/**
+ * Exported for tests only (19-12); never part of the public API.
+ *
+ * The sink's checkpoint store as the drain's checkpointer uses it (19-12;
+ * 19-13 carry): appends only while this copy holds the drain duty, and for
+ * a `local` store (the file sink's `checkpoints.jsonl`, whose
+ * check-then-append isn't atomic across processes) its lock too. A copy that
+ * took the duty over from a paused holder appends nothing there until that
+ * holder's lock frees, so no two processes append to one local store at
+ * once. A `remote` store takes appends from a takeover holder too, so before
+ * each one the duty's fence is read fresh from the journal (review I-10): a
+ * paused holder that resumes appends nothing once another copy's newer epoch
+ * is there, even before its own retry notices it lost the duty. (A slot
+ * without a store, in tests, skips that read.) Appends in flight are
+ * tracked: the duty is released only once they settled.
+ */
+export function fencedCheckpoints(
+  store: CheckpointStore,
+  slot: Pick<JournalSlot, 'drainDuty' | 'checkpointAppends'> & Partial<Pick<JournalSlot, 'store'>>,
+): CheckpointStore {
+  const appends = (slot.checkpointAppends ??= new Set());
+  const currentHolder = async (fence: Readonly<Record<string, number>> | null): Promise<void> => {
+    if (fence === null || !(await fenceCurrent(slot.store!, fence))) throw new Error('the drain duty has moved to another copy (a newer epoch)');
+  };
+  return Object.freeze({
+    location: store.location,
+    latest: (signal: AbortSignal) => store.latest(signal),
+    append: (cp: Parameters<CheckpointStore['append']>[0], signal: AbortSignal) => {
+      const duty = slot.drainDuty;
+      if (duty?.held !== true || (store.location === 'local' && !duty.lockHeld)) {
+        return Promise.reject(new Error("this copy doesn't hold the drain duty (or, for a local store, its lock)"));
+      }
+      const appending =
+        store.location === 'local' || slot.store === undefined
+          ? store.append(cp, signal)
+          : currentHolder(duty.fence?.() ?? null).then(() => store.append(cp, signal));
+      appends.add(appending);
+      void appending.catch(() => undefined).finally(() => appends.delete(appending));
+      return appending;
+    },
+  });
+}
+
+/**
+ * The sweep duty as the gate and the duties see it ({@link createSweepDuty}).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface SweepDuty {
+  /** The duty's work, to register. */
+  readonly work: DutyWork;
+  /** The fence every sweep commit carries: the duty's, or null while this copy doesn't hold it or its work stops. */
+  fence(): Readonly<Record<string, number>> | null;
+}
+
+/**
+ * Exported for tests only (19-FIX-duties); never part of the public API.
+ *
+ * The sweep duty's work (19-12). The gate's timer sweeps only in the duty's
+ * holder, every commit carrying {@link SweepDuty.fence} (I-2). `stop` makes
+ * the fence null, so a sweep in flight stops before its next commit, and
+ * waits for that sweep (`sweepIdle`), so the duty's lock is released only
+ * after its last commit (N-3). The wait ends after `waitMs` all the same
+ * (the journal's durable-wait timeout, which bounds a commit), so shutdown
+ * never hangs on it: a commit still in flight then carries a fence that the
+ * next holder's epoch makes stale.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function createSweepDuty(sweepIdle: () => Promise<void>, waitMs: number): SweepDuty {
+  let duty: DutyHandle | undefined;
+  let stopping = false;
+  return Object.freeze({
+    work: Object.freeze({
+      start: (handle: DutyHandle) => {
+        duty = handle;
+        stopping = false;
+      },
+      stop: async () => {
+        stopping = true;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const bound = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+          timer.unref();
+        });
+        await Promise.race([sweepIdle(), bound]);
+        clearTimeout(timer);
+      },
+    }),
+    fence: () => (stopping || duty === undefined ? null : duty.fence()),
+  });
+}
+
+/**
+ * Start this copy's duties (19-12; ADR-001 §4.7 item 8; D-19-21): the drain
+ * (its checkpoints with it), the sweep (the gate's timer runs only in its
+ * holder, its commits fenced), hold-event delivery when configured, and
+ * compaction (the hook; the work is 19-15's). The listener duty registers
+ * when `createApproverListener()` is called. Registers §8's `duties`.
+ */
+async function startDuties(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, delivery: HoldEventDelivery | undefined): Promise<void> {
+  const store = slot.store!;
+  const log = EVIDENCE_IO.get(assembled.gate)?.log;
+  const duties = createDuties({
+    journalDir: journal.config.dir,
+    locks: slot.locks!,
+    store,
+    writer: () => store.writerNumber,
+    gateNow: () => assembled.gate.now(),
+    ...(log === undefined ? {} : { log }),
+    ...journal.io.duties,
+  });
+  slot.duties = duties;
+  const drain = slot.drain;
+  slot.drainDuty = duties.register('drain', {
+    start: () => drain?.dutyStarted(),
+    stop: async (reason) => {
+      // A clean stop is the drain's own (its shutdown checkpoint, as holder); otherwise it stands by.
+      if (reason === 'stopped') await drain?.stop();
+      else await drain?.dutyStopped();
+      // The lock is released after this: no checkpoint append may still be writing then.
+      await Promise.allSettled([...(slot.checkpointAppends ?? [])]);
+    },
+  });
+  // The gate's sweep: fenced; its stop waits for a sweep in flight, at most the durable-wait timeout (19-FIX-duties).
+  slot.sweepDuty = createSweepDuty(() => assembled.gate.sweepIdle(), journal.config.durableWaitTimeoutMs);
+  duties.register('sweep', slot.sweepDuty.work);
+  if (delivery !== undefined) {
+    slot.eventsDuty = duties.register('events', { start: () => delivery.start(), stop: () => delivery.suspend() });
+  }
+  // 19-15: compaction, kept file, alarm_gap (src/journal/compaction.ts).
+  let compaction = journal.io.compaction;
+  if (compaction === undefined) {
+    const names = [...(assembled.holdEvents?.webhooks.map((w) => w.name) ?? []), ...(assembled.holdEvents?.subscribers.map((sub) => sub.name) ?? [])];
+    slot.compaction = createCompactionDuty({
+      store,
+      ...(slot.sink?.checkpoints === undefined ? {} : { checkpoints: slot.sink.checkpoints }),
+      deployment: assembled.manifest!.manifest.deployment.id,
+      subscribers: () => names,
+      gateNow: () => assembled.gate.now(),
+      policyHash: assembled.policyHash ?? policyHash(null),
+      ...(journal.io.compactionTimers === undefined ? {} : { timers: journal.io.compactionTimers }),
+      ...(log === undefined ? {} : { log }),
+    });
+    compaction = slot.compaction;
+  }
+  duties.register('compaction', compaction);
+  assembled.metrics.register('duties', () => duties.metrics());
+  // A copy that already drains (a higher generation read while starting) takes no duty.
+  await (slot.draining === undefined ? duties.start() : duties.resign());
+}
+
+/**
+ * The approver listener as a single duty (19-12; D-19-22; §6.4): the
+ * per-deployment default socket, standby in every copy that doesn't hold
+ * the duty, one listener per copy.
+ */
+async function startApproverDuty(
+  assembled: Assembled,
+  journal: JournalSetup,
+  slot: JournalSlot,
+  input: Parameters<typeof startApproverListener>[0],
+): Promise<MCPackApproverListener> {
+  if (slot.approverListener === true) throw new Error(ONE_APPROVER_LISTENER);
+  const duties = slot.duties!;
+  const env = currentEnvironment();
+  slot.approverListener = true;
+  try {
+    return await startApproverListenerDuty(
+      { ...input, defaultSocketPath: journalApproverSocketPath(journal.config.dir, assembled.manifest!.manifest.deployment.id, env) },
+      {
+        register: (work, socket) => duties.register('listener', work, socket === undefined ? {} : { socket }),
+        unregister: async () => {
+          await duties.unregister('listener');
+          slot.approverListener = false;
+        },
+      },
+      env,
+      {
+        ...(journal.io.approverHealthTimeoutMs === undefined ? {} : { healthTimeoutMs: journal.io.approverHealthTimeoutMs }),
+        ...(EVIDENCE_IO.get(assembled.gate)?.log === undefined ? {} : { log: EVIDENCE_IO.get(assembled.gate)!.log! }),
+      },
+    );
+  } catch (error: unknown) {
+    slot.approverListener = false;
+    throw error;
+  }
 }
 
 // ─── Serving ────────────────────────────────────────────────────────────────────
@@ -837,7 +2289,8 @@ export function servingSurface(assembled: Assembled): ServingSurface {
     const transport = new ConnectionStdioTransport(
       input,
       output,
-      { maxMessageBytes: stdio.maxMessageBytes, scan: noopScan },
+      // A message the scan refuses is recorded as the stdio principal's tool-less denial (19-05; carry C6).
+      { maxMessageBytes: stdio.maxMessageBytes, scan: noopScan, onScanRefused: (reason) => gate.scanRefused(principal, reason) },
       release,
     );
     if (stdio.implicitSession) implicitHandle = engine.mintSessionHandle(principal.budgetKey, { pinned: true });
@@ -868,6 +2321,8 @@ export function servingSurface(assembled: Assembled): ServingSurface {
       resourceUrl: resource,
       authorizationServers: identity.authorizationServers,
       scan: noopScan,
+      // A body the scan refuses is recorded as the verified caller's tool-less denial (19-05; carry C6).
+      onScanRefused: (principal, reason) => gate.scanRefused(principal, reason),
       allowedHosts: options.allowedHosts as readonly string[] | undefined,
       allowedOrigins: options.allowedOrigins as readonly string[] | undefined,
       maxBodyBytes: options.maxBodyBytes as number | undefined,
@@ -905,15 +2360,24 @@ export function servingSurface(assembled: Assembled): ServingSurface {
         'MCPack: the approver API needs identity.verifier and identity.resources.approver (its own audience), or config.developerApprover.',
       );
     }
-    return startApproverListener({
-      queue: gate.approvals,
+    const input = {
+      // The handle's queue: through D9 when there is a journal (19-09; journal_unavailable).
+      queue: assembled.handle.approvals,
       // Endpoint 'approver': the approver API's own audience, so an MCP token is refused (AP-6).
       authenticate: verifying
-        ? (authorization) => runtime.authenticate('approver', authorization)
+        ? (authorization: string | undefined) => runtime.authenticate('approver', authorization)
         : () => Promise.reject(new Error('MCPack: no approver token verifier.')),
       developer: developer === undefined ? undefined : { principal: developer.principal, tokenFile: developer.tokenFile },
       options: opts,
-    });
+    };
+    const slot = JOURNAL_SLOTS.get(gate);
+    const listener =
+      assembled.journal === undefined || slot?.duties === undefined
+        ? await startApproverListener(input)
+        : await startApproverDuty(assembled, assembled.journal, slot, input);
+    // §8 approverListener (19-12): whether this copy listens now.
+    assembled.metrics.register('approverListener', () => ({ active: listener.active }));
+    return listener;
   };
 
   return Object.freeze({ handle: assembled.handle, serveStdio, createHttpListener, createApproverListener });

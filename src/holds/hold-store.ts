@@ -34,6 +34,11 @@
  * as a tombstone until the later of that and its plan's expiry plus a margin
  * (default 24 h); after that the hold ID is unknown (ADR-003 §5.5).
  *
+ * With several copies the sweep runs in one at a time, the sweep duty's
+ * holder (plan 19-12), and every commit it makes carries the duty's fence
+ * ({@link SweepOptions}); an execution is marked `uncertain` once, however
+ * many sweeps and settlements meet it (19-FIX-duties I-2).
+ *
  * Plan holds (18-08, 18-11) live under the same `hold/` keys. The sweep moves a
  * pending one past its expiry to `expired` ({@link HoldStore.planExpireParts}),
  * and deletes a finished one (approved, denied or expired) once its tombstone
@@ -53,11 +58,14 @@ import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, sealAd, SEAL_BLOCK, SealCounter, sealCounterKey, SealLimitError } from '../crypto/seal.js';
 import type { SealBlock, SealCounterOptions, SealCounterStore, SealedBlob } from '../crypto/seal.js';
+import { ephemeralKeyRing, retiredRing } from '../keys/provider.js';
+import { CARRIED_KEY } from '../journal/chain.js';
+import { carriedIds } from '../journal/compaction.js';
 import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { HOLD_ID_PREFIX, holdKeyOf, planHoldEvent, principalDigest } from '../plans/plan-store.js';
 import type { PlanHoldRecord } from '../plans/plan-store.js';
-import { buildEvidenceRecord, buildHoldEvent, withRecords } from '../state/records.js';
-import type { EvidenceRecord, Facts, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
+import { buildCallerEvidence, buildHoldEvent, toolRefOf, withRecords } from '../state/records.js';
+import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, Facts, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
 import type { OperationRecord } from '../pipeline/reserve.js';
 import { isSpent } from '../pipeline/rolling.js';
 import type { WindowRecord } from '../pipeline/rolling.js';
@@ -190,6 +198,35 @@ export function callerKeysOf(ring: LoadedKeyRing, principal: Principal): CallerK
   };
 }
 
+/**
+ * The {@link CallerKeys} of `principal` made comparable with `stored` (19-15):
+ * under the key `stored` names, active or retired, so rule AR's
+ * self-approval and self-action check (ADR-003 §5.2 rule 4) still matches
+ * after a key switch. Undefined when that key isn't loaded: the caller then
+ * fails closed (ADR-004 decision 9: "if it is gone, an action on such a hold
+ * is refused").
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function callerKeysFor(ring: LoadedKeyRing, principal: Principal, stored: CallerKeys): CallerKeys | undefined {
+  const id = /^hmac-[a-z0-9]+:([A-Za-z0-9_-]{1,32}):/.exec(stored.person)?.[1];
+  if (id === undefined || id === ring.active.id) return callerKeysOf(ring, principal);
+  const old = retiredRing(ring, id);
+  return old === undefined ? undefined : callerKeysOf(old, principal);
+}
+
+/**
+ * A hold's content hash as an evidence record may carry it (19-15; ADR-004
+ * decision 9): the hash when the active content key made it, else null. A
+ * dead letter carried across a content-key switch keeps its old hash in its
+ * own record only; evidence about it after the switch names no argument hash.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function fittingArgHash(ring: LoadedKeyRing, hash: KeyedDigest): KeyedDigest | null {
+  return hash.startsWith(`hmac-sha384:${ring.active.id}:`) ? hash : null;
+}
+
 /** Why a run's outcome is unknown (ADR-004 `ExecutionErrorClass`); coarse, never upstream text. */
 export type ExecutionErrorClass = 'handler_timeout' | 'lost_reply' | 'copy_died' | 'switch' | 'tool_error';
 
@@ -254,6 +291,8 @@ export interface CallHoldRecord {
   readonly principalKey: KeyedDigest;
   /** The keyed digest of the caller's `userKey` (`personDigest`); never the raw key (R1-C-4). */
   readonly userKey: KeyedDigest;
+  /** The caller's role when the call was held, null for none: the `role` of every evidence record about the hold, approvals and dead-letter actions included (board Q6a; 19-FORMAT-DRAFT §3.2). */
+  readonly callerRole: string | null;
   readonly tool: string;
   readonly contentHash: KeyedDigest;
   readonly planId: string | null;
@@ -414,6 +453,12 @@ export interface HoldStoreOptions {
   readonly store: StateStore;
   /** The content key ring (hold keys, content hashes, caller keys); read on every use. */
   contentKey(): LoadedKeyRing;
+  /**
+   * The principal key ring (board Q6b; 19-FORMAT-DRAFT §4): the caller's
+   * pseudonym on holds and in evidence, and the approver's; read on every
+   * use. Default: a random per-store key (tests).
+   */
+  principalKey?(): LoadedKeyRing;
   /** The request key ring (sealing); read on every use. */
   requestKey(): LoadedKeyRing;
   /** Gate time; default `Date.now`. */
@@ -442,6 +487,8 @@ export interface ReadHold {
 export interface HoldStore {
   readonly store: StateStore;
   contentKey(): LoadedKeyRing;
+  /** The principal key ring: the caller's and the approver's pseudonyms (19-05). */
+  principalKey(): LoadedKeyRing;
   requestKey(): LoadedKeyRing;
   now(): number;
   readonly resultRetentionMs: number;
@@ -492,7 +539,9 @@ export interface HoldStore {
    * The batch parts that settle one execution of a run (ADR-003 §5.4,
    * §5.10), read fresh; undefined when the hold has no such execution, or it
    * is no longer `running` or `uncertain` (a late result after something else
-   * settled it). See {@link ExecutionSettlement}.
+   * settled it), or it is `uncertain` already and this settlement, not a late
+   * result, would mark it so again (19-FIX-duties I-2). See
+   * {@link ExecutionSettlement}.
    */
   executionParts(input: ExecutionSettlement): Promise<BatchParts | undefined>;
   /**
@@ -502,9 +551,28 @@ export interface HoldStore {
    * the hold a tombstone; ADR-003 §5.10); delete results past retention and
    * tombstones past their end, each with its executions' operation records;
    * delete operation records past their retention and spent usage windows.
-   * Never runs or settles anything.
+   * Never runs or settles anything. Reads `hold/` fresh (other copies'
+   * batches first); `opts.fence` fences every commit.
    */
-  sweep(): Promise<SweepReport>;
+  sweep(opts?: SweepOptions): Promise<SweepReport>;
+}
+
+/**
+ * Options of {@link HoldStore.sweep} (19-FIX-duties I-2).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface SweepOptions {
+  /**
+   * The sweep duty's fence (plan 19-12; `DutyHandle.fence`), read before
+   * each commit and added to its `expect`, so a copy that lost the duty
+   * commits nothing. Once it reads null, or a commit is refused on it,
+   * another copy holds the duty: the sweep stops there, and its report
+   * counts what it did, with no error. Omitted: unfenced (one copy, or
+   * `Gate.expireAtMark` at a clock reset, which runs before the duties
+   * start).
+   */
+  readonly fence?: () => Readonly<Record<string, number>> | null;
 }
 
 /**
@@ -520,6 +588,14 @@ export interface HoldStore {
  * Only the latest execution changes the hold's status and deletes its stored
  * request; a late result of an earlier one settles that execution alone
  * (red team RT-21).
+ *
+ * **Marked uncertain once** (19-FIX-duties I-2). Only a late result (a
+ * tool error after the timeout) marks an execution that is `uncertain`
+ * already. When the sweep marked it `copy_died` before the run's own timeout
+ * settled (that commit delayed past the deadline), or two sweeping copies
+ * met it, the second settlement writes nothing: no second record or event.
+ * Its operation record then stays as the run left it, as a copy that died
+ * leaves it; the dead letter's operator settles both.
  *
  * **A late result after an operator settled the execution** (ADR-003 §5.4;
  * 18-12). After `settled_done`, or a late error after `settled_not_done`, it
@@ -579,7 +655,7 @@ export interface SweepReport {
 export interface ExpireParts {
   readonly expect: Readonly<Record<string, number>>;
   readonly put: Readonly<Record<string, unknown>>;
-  readonly evidence: ReturnType<typeof buildEvidenceRecord>;
+  readonly evidence: CallerEvidenceRecord;
   readonly event: ReturnType<typeof buildHoldEvent>;
 }
 
@@ -636,6 +712,8 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
   const blockSize = opts.sealBlock ?? SEAL_BLOCK;
   const counter = new SealCounter(stateSealCounterStore(store), opts.sealCounter);
   let block: SealBlock | undefined;
+  let ownPrincipalRing: LoadedKeyRing | undefined;
+  const principalKey = (): LoadedKeyRing => opts.principalKey?.() ?? (ownPrincipalRing ??= ephemeralKeyRing());
 
   const readByKey = async (key: string, o: { readonly fresh?: boolean } = {}): Promise<ReadHold | undefined> => {
     const found = await store.get<CallHoldRecord | { readonly kind: 'plan' }>(key, o);
@@ -686,21 +764,23 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     now: number,
     rule: string,
     also: readonly string[] = [],
-  ): ReturnType<typeof buildEvidenceRecord> =>
-    buildEvidenceRecord({
+  ): CallerEvidenceRecord =>
+    buildCallerEvidence({
       ts: now,
       phase,
       decisionId: `${decisionId}.${phase}`,
-      // The record keeps the principal's keyed digest, as every evidence record carries it.
+      // The hold keeps the caller's keyed digest and role, as every evidence record about it carries them.
       principalKey: record.principalKey,
-      tool: record.tool,
-      argHash: record.contentHash,
+      role: record.callerRole ?? null,
+      ...toolRefOf(opts.contentKey(), record.tool),
+      argHash: fittingArgHash(opts.contentKey(), record.contentHash),
       outcome: phase === 'expired' || phase === 'dead_letter' ? 'deny' : 'allow',
       rulesFired: [rule, ...also],
       planId: record.planId,
       holdId,
       policyHash: record.policyHash,
-      facts: null,
+      // The hold's own facts; the evidence profile decides whether they are written (19-05).
+      facts: record.facts,
     });
 
   /**
@@ -721,9 +801,26 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     return { stored: { sealed, truncated: cut.truncated, bytes: cut.bytes }, resultSeals: own ? record.resultSeals - 1 : record.resultSeals };
   };
 
+  /**
+   * A hold by its ID: under the active content key, else, for a dead letter a
+   * content-key switch carried (19-15; ADR-004 decision 9, RT-16), under the
+   * retired key it was made under. Only carried holds are found that way.
+   */
+  const readById = async (holdId: string, o?: { readonly fresh?: boolean }): Promise<ReadHold | undefined> => {
+    const ring = opts.contentKey();
+    const found = await readByKey(holdKeyOf(ring, holdId), o);
+    if (found !== undefined || ring.retired.length === 0) return found;
+    const carried = carriedIds((await store.get(CARRIED_KEY))?.value);
+    for (const retired of ring.retired) {
+      const key = holdKeyOf(retiredRing(ring, retired.id)!, holdId);
+      if (carried.has(key)) return readByKey(key, o);
+    }
+    return undefined;
+  };
+
   const executionParts: HoldStore['executionParts'] = async (input) => {
     const { holdId, executionId, outcome, now } = input;
-    const hold = await readByKey(holdKeyOf(opts.contentKey(), holdId), { fresh: true });
+    const hold = await readById(holdId, { fresh: true });
     if (hold === undefined) return undefined;
     const { key, version, record } = hold;
     const at = record.executions.findIndex((e) => e.id === executionId);
@@ -748,6 +845,9 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
         };
       }
     } else if (execution.outcome !== 'running' && execution.outcome !== 'uncertain') {
+      return undefined;
+    } else if (execution.outcome === 'uncertain' && outcome === 'uncertain' && !input.late) {
+      // Marked uncertain once (I-2): the run's own timeout after the sweep's copy_died, or a second sweeping copy.
       return undefined;
     }
     const settled: ExecutionRecord = {
@@ -812,13 +912,14 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       expect: { [key]: version },
       put: { [key]: next, [requestKeyOf(key)]: null },
       evidence: [
-        buildEvidenceRecord({
+        buildCallerEvidence({
           ts: now,
           phase: 'expired',
           decisionId: `${decisionId}.expired`,
           principalKey: record.principalKey,
+          role: record.callerRole ?? null,
           tool: record.tool,
-          argHash: record.contentHash,
+          argHash: fittingArgHash(opts.contentKey(), record.contentHash),
           outcome: 'deny',
           rulesFired: ['hold.expired'],
           planId: record.planId,
@@ -858,11 +959,12 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
   return {
     store,
     contentKey: () => opts.contentKey(),
+    principalKey,
     requestKey: () => opts.requestKey(),
     now: clock,
     resultRetentionMs: retention,
     tombstoneMarginMs: margin,
-    read: (holdId, o) => readByKey(holdKeyOf(opts.contentKey(), holdId), o),
+    read: (holdId, o) => readById(holdId, o),
     readByKey,
     takeSeals,
     holdIdOf,
@@ -875,7 +977,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
     },
 
     async recordResult({ holdId, result, status, decisionId }) {
-      const hold = await readByKey(holdKeyOf(opts.contentKey(), holdId), { fresh: true });
+      const hold = await readById(holdId, { fresh: true });
       if (hold === undefined || (hold.record.status !== 'executing' && hold.record.status !== 'uncertain')) return false;
       const { key, version, record } = hold;
       const now = clock();
@@ -919,22 +1021,52 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       return seal(opts.requestKey(), plaintext, sealAd('request', holdId, contentHash), seals);
     },
 
-    async sweep() {
+    async sweep(sweepOpts = {}) {
       const now = clock();
       let expired = 0;
       let uncertain = 0;
       let deadLetters = 0;
       let results = 0;
       let tombstones = 0;
+      let operations = 0;
+      let windows = 0;
       let errors = 0;
+      /** Set once another copy holds the sweep duty: nothing more is committed. */
+      let lost = false;
+      /**
+       * One commit with the duty's fence in its `expect` (I-2): whether it was made. A null fence, or a commit refused
+       * on it, means another copy holds the duty now: the sweep stops, which is no error.
+       */
+      const commit = async (batch: CommitBatch): Promise<boolean> => {
+        const fence = sweepOpts.fence === undefined ? {} : sweepOpts.fence();
+        if (fence === null) {
+          lost = true;
+          return false;
+        }
+        const done = await store.commit({ ...batch, expect: { ...fence, ...batch.expect } });
+        if (!done.ok && Object.keys(fence).some((key) => done.conflict === `version:${key}`)) lost = true;
+        return done.ok;
+      };
+      /** Each item in turn, until the duty is lost; a failure (an unreadable sealed ID, a store error) skips the item and is counted. */
+      const each = async <T>(items: readonly T[], one: (item: T) => Promise<void>): Promise<void> => {
+        for (const item of items) {
+          if (lost) return;
+          try {
+            await one(item);
+          } catch {
+            errors += 1;
+          }
+        }
+      };
       const found: [string, number, CallHoldRecord][] = [];
       const planHolds: [string, number, PlanHoldRecord][] = [];
-      for await (const [key, entry] of store.scan('hold/')) {
+      // Fresh (I-2): what another copy changed is seen before anything is decided from it.
+      for await (const [key, entry] of store.scan('hold/', { fresh: true })) {
         const value = entry.value as CallHoldRecord | PlanHoldRecord;
         if (value.kind === 'call') found.push([key, entry.version, value]);
         else planHolds.push([key, entry.version, value]);
       }
-      /** One record; a failure (an unreadable sealed ID, a store error) skips it and is counted. */
+      /** One call hold. */
       const one = async (key: string, version: number, record: CallHoldRecord): Promise<void> => {
         if (record.status === 'pending') {
           if (now < record.expiresAt) return;
@@ -947,8 +1079,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
             put[record.dedupeKey] = null;
             expect[record.dedupeKey] = dedupe.version;
           }
-          const ok = await store.commit(withRecords({ expect, put }, { evidence: [parts.evidence], events: [parts.event] }));
-          if (ok.ok) expired += 1;
+          if (await commit(withRecords({ expect, put }, { evidence: [parts.evidence], events: [parts.event] }))) expired += 1;
           return;
         }
         const latest = record.executions[record.executions.length - 1];
@@ -965,7 +1096,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
             late: false,
             now,
           });
-          if (parts !== undefined && (await store.commit(withRecords({ expect: parts.expect, put: parts.put }, parts))).ok) uncertain += 1;
+          if (parts !== undefined && (await commit(withRecords({ expect: parts.expect, put: parts.put }, parts)))) uncertain += 1;
           return;
         }
         if (record.status === 'uncertain' && record.tombstoneUntil === undefined) {
@@ -975,13 +1106,13 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           if (now < (record.deadLetterUntil ?? Number.POSITIVE_INFINITY)) return;
           const holdId = holdIdOf(key, record);
           const next: CallHoldRecord = { ...record, tombstoneUntil: finalTimes(record, now, retention, margin).tombstoneUntil };
-          const ok = await store.commit(
+          const ok = await commit(
             withRecords(
               { expect: { [key]: version }, put: { [key]: next, [requestKeyOf(key)]: null, [resultKeyOf(key)]: null } },
               { evidence: [evidenceFor(holdId, record, 'dead_letter', `swp_${randomBytes(16).toString('base64url')}`, now, 'dead_letter.expired')] },
             ),
           );
-          if (ok.ok) deadLetters += 1;
+          if (ok) deadLetters += 1;
           return;
         }
         if (record.tombstoneUntil !== undefined && now >= record.tombstoneUntil) {
@@ -995,70 +1126,51 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
             [actionKeyOf(key)]: null,
           };
           for (const execution of record.executions) put[execution.opKey] = null;
-          const ok = await store.commit({ expect: { [key]: version }, put });
-          if (ok.ok) tombstones += 1;
+          if (await commit({ expect: { [key]: version }, put })) tombstones += 1;
           return;
         }
         if (record.resultUntil !== undefined && now >= record.resultUntil) {
           const result = await store.get(resultKeyOf(key));
           if (result === undefined) return;
-          const ok = await store.commit({ expect: { [resultKeyOf(key)]: result.version }, put: { [resultKeyOf(key)]: null } });
-          if (ok.ok) results += 1;
+          if (await commit({ expect: { [resultKeyOf(key)]: result.version }, put: { [resultKeyOf(key)]: null } })) results += 1;
         }
       };
-      for (const [key, version, record] of found) {
-        try {
-          await one(key, version, record);
-        } catch {
-          errors += 1;
-        }
-      }
+      await each(found, ([key, version, record]) => one(key, version, record));
       /** One plan hold: expire it past its expiry, or delete it, its request and its grants past its tombstone. */
       const onePlan = async (key: string, version: number, record: PlanHoldRecord): Promise<void> => {
         if (record.status === 'pending') {
           if (now < record.expiresAt) return;
           const parts = planExpireParts(holdIdOf(key, record), { key, version, record }, now, `swp_${randomBytes(16).toString('base64url')}`);
-          if ((await store.commit(withRecords({ expect: parts.expect, put: parts.put }, parts))).ok) expired += 1;
+          if (await commit(withRecords({ expect: parts.expect, put: parts.put }, parts))) expired += 1;
           return;
         }
         if (record.tombstoneUntil === undefined || now < record.tombstoneUntil) return;
         const put: Record<string, unknown> = { [key]: null, [requestKeyOf(key)]: null };
         for (let i = 0; i < record.approverRoles.length; i += 1) put[grantKeyOf(key, i)] = null;
-        if ((await store.commit({ expect: { [key]: version }, put })).ok) tombstones += 1;
+        if (await commit({ expect: { [key]: version }, put })) tombstones += 1;
       };
-      for (const [key, version, record] of planHolds) {
-        try {
-          await onePlan(key, version, record);
-        } catch {
-          errors += 1;
-        }
-      }
+      await each(planHolds, ([key, version, record]) => onePlan(key, version, record));
 
       // Operation records past their retention, and spent usage windows (D-18-44).
       // Each delete expects the version read, so a record changed meanwhile stays.
-      const remove = async (key: string, version: number): Promise<boolean> => {
-        try {
-          return (await store.commit({ expect: { [key]: version }, put: { [key]: null } })).ok;
-        } catch {
-          errors += 1;
-          return false;
-        }
-      };
+      const remove = (key: string, version: number): Promise<boolean> => commit({ expect: { [key]: version }, put: { [key]: null } });
       const stale: [string, number][] = [];
       for await (const [key, entry] of store.scan('op/')) {
         const keepUntil = (entry.value as Partial<OperationRecord>).keepUntil;
         if (typeof keepUntil === 'number' && now >= keepUntil) stale.push([key, entry.version]);
       }
-      let operations = 0;
-      for (const [key, version] of stale) if (await remove(key, version)) operations += 1;
+      await each(stale, async ([key, version]) => {
+        if (await remove(key, version)) operations += 1;
+      });
       const spent: [string, number][] = [];
       for (const prefix of ['usage/', 'rolling/']) {
         for await (const [key, entry] of store.scan(prefix)) {
           if (isSpent(entry.value as WindowRecord, now)) spent.push([key, entry.version]);
         }
       }
-      let windows = 0;
-      for (const [key, version] of spent) if (await remove(key, version)) windows += 1;
+      await each(spent, async ([key, version]) => {
+        if (await remove(key, version)) windows += 1;
+      });
       return { expired, uncertain, deadLetters, results, tombstones, operations, windows, errors };
     },
   };

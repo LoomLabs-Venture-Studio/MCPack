@@ -1,0 +1,938 @@
+/**
+ * Evidence records (19-05): the union of 19-FORMAT-DRAFT §3 as signed off,
+ * `role` on every caller record (board Q6a), every pseudonym under the
+ * principal key (Q6b), gate records with no caller fields (D-19-41), a record
+ * for every decision (Q2 (a)), the upstream on wrap and proxy records
+ * (D-19-39), and the caller-field caps (T-S2).
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { PassThrough } from 'node:stream';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/client';
+import { Server } from '@modelcontextprotocol/server';
+import type { CallToolResult } from '@modelcontextprotocol/server';
+import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
+import { createBuildBackend, createWrapBackend } from '../src/backend.js';
+import type { BuildToolDefinition } from '../src/backend.js';
+import type { StrictSchema } from '../src/canonical.js';
+import { PERSISTED_LIMITS } from '../src/contracts.js';
+import type { Principal } from '../src/contracts.js';
+import { MCPackEngine } from '../src/core.js';
+import { keyedDigest } from '../src/crypto/digest.js';
+import type { RiskEngine } from '../src/engine/risk-engine.js';
+import { createGate } from '../src/gate.js';
+import type { GateOptions } from '../src/gate.js';
+import { holdKeyOf } from '../src/holds/hold-store.js';
+import type { CallHoldRecord } from '../src/holds/hold-store.js';
+import type { StaticPrincipalConfig } from '../src/identity/config.js';
+import { ephemeralKeyRing, keyCheckValue } from '../src/keys/provider.js';
+import type { LoadedKey, LoadedKeyRing } from '../src/keys/provider.js';
+import { approverKeyOf } from '../src/approvals/rule-ar.js';
+import { principalDigest } from '../src/plans/plan-store.js';
+import { GENERIC_REFUSAL_TEXT, PLAN_HINT_TEXTS, PLAN_REQUIRED_TEXT } from '../src/pipeline/refusals.js';
+import { createProxyBackend, readUpstreams } from '../src/proxy.js';
+import { snapshotRoleConfig } from '../src/roles.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
+import { assemble, PROXY_CONFIG_KEYS, servingSurface, startAssembled, WRAP_CONFIG_KEYS } from '../src/serve.js';
+import type { Assembled } from '../src/serve.js';
+import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
+import {
+  buildCallerEvidence,
+  buildClockEvidence,
+  buildGateEvidence,
+  toolRefOf,
+  UNCHAINED,
+  withRecords,
+  withUpstreamEvidence,
+} from '../src/state/records.js';
+import type { CallerEvidenceInput, GateEvidenceInput } from '../src/state/records.js';
+import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, KeyedDigest, StateStore } from '../src/state/store.js';
+import { createTestMemoryStateStore } from '../src/state/test-only.js';
+import { createHttpEdge } from '../src/transport/http-edge.js';
+import { MCPackStdioTransport } from '../src/transport/stdio.js';
+import type { MCPackConfig } from '../src/types.js';
+import { testPrincipal } from './support/gate-harness.js';
+import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
+import { createStdioPair } from './support/line-transport.js';
+
+type Json = Record<string, unknown>;
+const textOf = (result: CallToolResult): string => (result.content[0] as { text: string }).text;
+const json = (result: CallToolResult): Json => JSON.parse(textOf(result)) as Json;
+const plain = (text: string): string => text.replace(/ \(decision dec_[A-Za-z0-9_-]+\)$/, '');
+
+const cleanups: (() => unknown)[] = [];
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!();
+});
+
+/** A key ring with the key ID given, so a keyed digest shows which purpose keyed it. */
+function ring(id: string): LoadedKeyRing {
+  const key = new Uint8Array(randomBytes(32));
+  const active: LoadedKey = Object.freeze({ id, key, checkValue: keyCheckValue(key) });
+  return Object.freeze({ active, retired: Object.freeze([]), byId: (k: string) => (k === id ? active : undefined) });
+}
+
+const ISS = 'https://issuer.test.invalid';
+const TENANT = 'corp/t1';
+const person = (subject: string): Principal =>
+  testPrincipal({ kind: 'verified', issuer: ISS, subject, clientId: `${subject}-app`, tenant: TENANT });
+/** ALICE asks (agent); BOB approves (finance); IVY is an intern; OLIVER works dead letters (ops); NOBODY has no role. */
+const ALICE = person('person-a');
+const BOB = person('person-b');
+const IVY = person('person-i');
+const OLIVER = person('person-o');
+const NOBODY = person('person-n');
+const ROLE_OF: Readonly<Record<string, string>> = { 'person-a': 'agent', 'person-b': 'finance', 'person-i': 'intern', 'person-o': 'ops' };
+
+const SCHEMAS: Record<string, StrictSchema> = {
+  issue_refund: {
+    type: 'object',
+    properties: { invoice_id: { type: 'string' }, amount: { type: 'integer' }, note: { type: 'string' } },
+    required: ['invoice_id', 'amount'],
+  },
+  send_email: { type: 'object', properties: { to: { type: 'array', items: { type: 'string' } } }, required: ['to'] },
+  note: { type: 'object', properties: { text: { type: 'string' } } },
+  audit_log: { type: 'object', properties: {} },
+};
+const NAMES = Object.keys(SCHEMAS);
+
+/** Every stage can refuse: 4 (intern), 5 (arguments), 6 (plans), 7 (`denyIf`), 9 (the rolling cap on `note`). */
+const RULEBOOK: Rulebook = {
+  version: 1,
+  tools: {
+    issue_refund: {
+      needsPlan: true,
+      effect: 'refund',
+      measure: { arg: '/amount', unit: 'USD cents' },
+      target: { arg: '/invoice_id', canonicalise: ['trim', 'casefold'], pattern: '^inv-[0-9]+$' },
+      hold: { approvalThreshold: 10_000, approverRole: 'finance' },
+      forbiddenFor: ['intern'],
+      denyIf: [{ id: 'refund.too_large', arg: '/amount', op: 'gt', value: 1_000_000 }],
+      sideEffects: 'once',
+      deadLetter: { role: 'ops' },
+      handlerTimeoutMs: 50,
+    },
+    send_email: { needsPlan: false, effect: 'notify', target: { arg: '/to', each: true, canonicalise: [], pattern: '^[a-z0-9.]+@[a-z.]+$' } },
+    note: { needsPlan: false },
+    audit_log: { needsPlan: false },
+  },
+  planApproverRole: 'finance',
+  planCaps: { '*': { tools: { issue_refund: { calls: 20, measure: 5_000_000 } }, maxExpiresInSeconds: 86_400 } },
+  rollingCaps: [{ id: 'notes-day', tools: ['note'], windowSeconds: 86_400, calls: 2 }],
+};
+const ROLES = {
+  agent: { tools: ['issue_refund', 'send_email', 'note'] },
+  intern: { tools: ['issue_refund'] },
+  finance: { tools: ['note', 'audit_log'] },
+  ops: { tools: ['note'] },
+};
+const T0 = Date.UTC(2026, 11, 9, 9);
+
+interface FixtureInput {
+  readonly wrap?: (store: StateStore) => StateStore;
+  readonly roleOf?: GateOptions['roleOf'];
+}
+
+/** A gate with the rulebook above, its content key `c1`, principal key `p1` and request key `r1`. */
+function fixture(input: FixtureInput = {}) {
+  const calls: { tool: string; args: Json }[] = [];
+  const hanging = new Set<string>();
+  const tools: BuildToolDefinition[] = NAMES.map((name) => ({
+    name,
+    inputSchema: SCHEMAS[name] as BuildToolDefinition['inputSchema'],
+    handler: async (args: Record<string, unknown>) => {
+      calls.push({ tool: name, args });
+      if (hanging.has(name)) await new Promise(() => undefined);
+      return `done ${name}`;
+    },
+  }));
+  const { backend, toolDefinitions } = createBuildBackend(tools);
+  const roles = snapshotRoleConfig(ROLES, NAMES, { mode: 'enforce', allowAll: false });
+  const rb = normaliseRulebook(RULEBOOK, { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
+  const engine = new MCPackEngine(toolDefinitions, { roles });
+  cleanups.push(() => engine.destroy());
+  let t = T0;
+  const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
+  const content = ring('c1');
+  const principal = ring('p1');
+  const request = ring('r1');
+  const gate = createGate({
+    engine,
+    roles,
+    roleOf: input.roleOf ?? ((p) => ROLE_OF[p.subject]),
+    backend,
+    toolNames: new Set(NAMES),
+    serverInfo: { name: 'evidence-test', version: '0.0.0' },
+    schemas: new Map(Object.entries(SCHEMAS)),
+    rulebook: rb,
+    policyHash: policyHash(rb),
+    store: input.wrap === undefined ? memory : input.wrap(memory),
+    contentKey: () => content,
+    principalKey: () => principal,
+    requestKey: () => request,
+    holdSweepMs: 0,
+  });
+  cleanups.push(() => gate.destroy());
+  const signal = new AbortController().signal;
+  const f = {
+    gate,
+    memory,
+    content,
+    principal,
+    calls,
+    hanging,
+    policy: policyHash(rb),
+    advance: (ms: number) => void (t += ms),
+    call: (who: Principal, tool: string, args: Json = {}) => gate.callTool(who, tool, args, signal),
+    async planHandle(who: Principal = ALICE): Promise<string> {
+      const reply = json(await f.call(who, 'declare_intent', { goal: 'refund a customer', tools: ['issue_refund'] }));
+      expect(reply.status).toBe('approved');
+      return reply.plan_handle as string;
+    },
+    async held(handle: string, amount = 20_000): Promise<string> {
+      const reply = json(await f.call(ALICE, 'issue_refund', { invoice_id: 'inv-42', amount, plan_handle: handle }));
+      expect(reply.status).toBe('held');
+      return reply.hold_id as string;
+    },
+    async hold(holdId: string): Promise<CallHoldRecord> {
+      return (await memory.get<CallHoldRecord>(holdKeyOf(content, holdId)))!.value;
+    },
+    async all(): Promise<EvidenceRecord[]> {
+      const out: [number, EvidenceRecord][] = [];
+      for await (const [, entry] of memory.scan('evidence/')) out.push([entry.version, entry.value as EvidenceRecord]);
+      return out.sort(([a], [b]) => a - b).map(([, record]) => record);
+    },
+    async callers(): Promise<CallerEvidenceRecord[]> {
+      return (await f.all()).filter((e): e is CallerEvidenceRecord => 'principalKey' in e);
+    },
+  };
+  return f;
+}
+type Fixture = ReturnType<typeof fixture>;
+
+const CALLER_FIELDS = ['principalKey', 'role', 'tool', 'toolBytes', 'argHash', 'args', 'outcome', 'rulesFired', 'planId', 'holdId', 'facts'];
+
+/** The union's invariants, for every record a test wrote (EVD-1). */
+function checkShape(records: readonly EvidenceRecord[], f: Pick<Fixture, 'content' | 'principal'>): void {
+  for (const record of records) {
+    if (!('principalKey' in record)) {
+      for (const field of CALLER_FIELDS) expect(record).not.toHaveProperty(field);
+      continue;
+    }
+    expect(record.principalKey).toMatch(new RegExp(`^hmac-sha384:${f.principal.active.id}:[0-9a-f]{96}$`));
+    expect(record).toHaveProperty('role');
+    if (record.toolBytes !== undefined) expect(record.tool).toMatch(new RegExp(`^hmac-sha384:${f.content.active.id}:[0-9a-f]{96}$`));
+    if (record.tool === null) expect(record.phase).toBe('denied');
+    if (typeof record.tool === 'string' && record.toolBytes === undefined) {
+      expect(Buffer.byteLength(record.tool)).toBeLessThanOrEqual(PERSISTED_LIMITS.toolNameBytes);
+    }
+  }
+}
+
+// ─── EVD-1: the union ─────────────────────────────────────────────────────────
+
+describe('EVD-1: caller records and gate records (19-FORMAT-DRAFT §3; D-19-41)', () => {
+  it('EVD-1: a gate record carries no caller fields; a caller record must; toolBytes only with a hashed tool; tool: null only on denied', async () => {
+    const clock = buildClockEvidence({ clock: { event: 'raised', wall: 1, highWater: 61_001, stepMs: 61_000 }, policyHash: UNCHAINED });
+    expect(Object.keys(clock).sort()).toEqual(['clock', 'decisionId', 'evidencePrev', 'evidenceSeq', 'hash', 'phase', 'policyHash', 'prev', 'seq', 'ts', 'v']);
+    expect(clock).toMatchObject({ v: 0, ts: 61_001, phase: 'clock', policyHash: UNCHAINED, seq: 0, prev: UNCHAINED });
+    expect(clock.decisionId).toMatch(/^clk_[A-Za-z0-9_-]{22}$/);
+    expect(Object.isFrozen(clock)).toBe(true);
+    const gap = buildGateEvidence({ ts: 1, phase: 'gap', decisionId: 'gap_1', policyHash: UNCHAINED, cause: 'unrecorded', gapCount: 3 });
+    const checkpoint = buildGateEvidence({
+      ts: 1, phase: 'checkpoint', decisionId: 'cp_1', policyHash: UNCHAINED, reason: 'first', nextHash: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' },
+    });
+    const alarm = buildGateEvidence({ ts: 1, phase: 'alarm_gap', decisionId: 'gap_2', policyHash: UNCHAINED, unverifiable: { fromSeq: 1, throughSeq: 9 } });
+    for (const record of [clock, gap, checkpoint, alarm]) for (const field of CALLER_FIELDS) expect(record).not.toHaveProperty(field);
+
+    // The type refuses the mixed shapes (checked by typecheck:test).
+    const base = { ts: 1, decisionId: 'dec_x', policyHash: UNCHAINED, principalKey: `hmac-sha384:p1:${'a'.repeat(96)}` as KeyedDigest, role: null, argHash: null, outcome: 'deny', rulesFired: [], planId: null, holdId: null, facts: null } as const;
+    // @ts-expect-error a tool-less record is a refusal before parsing: 'denied' only
+    const notDenied: CallerEvidenceInput = { ...base, phase: 'authorized', tool: null };
+    // @ts-expect-error toolBytes names a hashed tool, never a plain name
+    const plainBytes: CallerEvidenceInput = { ...base, phase: 'denied', tool: 'refund', toolBytes: 6 };
+    // @ts-expect-error a caller record has its caller
+    const callerless: CallerEvidenceInput = { ts: 1, phase: 'denied', decisionId: 'dec_x', policyHash: UNCHAINED, tool: 'x', argHash: null, outcome: 'deny', rulesFired: [], planId: null, holdId: null, facts: null };
+    // @ts-expect-error a gate record has no caller
+    const withCaller: GateEvidenceInput = { ts: 1, phase: 'gap', decisionId: 'gap_1', policyHash: UNCHAINED, cause: 'unrecorded', principalKey: base.principalKey };
+    void [notDenied, plainBytes, callerless, withCaller];
+
+    // A hashed name: the content key's digest and the byte length; a plain name: the name.
+    const content = ring('c1');
+    expect(toolRefOf(content, 'issue_refund')).toEqual({ tool: 'issue_refund' });
+    const unknown = toolRefOf(content, 'issue_refund', false);
+    expect(unknown).toEqual({ tool: keyedDigest(content, 'mcpack-tool-name-v1', Buffer.from('issue_refund')), toolBytes: 12 });
+    expect(toolRefOf(content, 'é'.repeat(65))).toMatchObject({ toolBytes: 130 });
+    expect(toolRefOf(content, 'a'.repeat(128))).toEqual({ tool: 'a'.repeat(128) });
+    // The builder never writes an over-long name in clear.
+    expect(() => buildCallerEvidence({ ...base, phase: 'denied', tool: 'a'.repeat(129) })).toThrow(/more than 128 bytes in clear/);
+    expect(buildCallerEvidence({ ...base, phase: 'denied', ...toolRefOf(content, 'a'.repeat(129)) })).toMatchObject({ toolBytes: 129 });
+
+    // Through the gate: every record of a run of decisions keeps the invariants.
+    const f = fixture();
+    await f.call(ALICE, 'note', { text: 'hi' });
+    await f.call(ALICE, 'no_such_tool', {});
+    await f.gate.scanRefused(ALICE, 'duplicate_key');
+    const handle = await f.planHandle();
+    await f.held(handle);
+    f.advance(-60_000);
+    f.gate.now();
+    await new Promise((resolve) => setImmediate(resolve));
+    const records = await f.all();
+    expect(records.map((e) => e.phase).sort()).toEqual(['authorized', 'clock', 'completed', 'denied', 'denied', 'held', 'plan']);
+    checkShape(records, f);
+    expect(records.find((e) => e.phase === 'clock')).toMatchObject({ clock: { event: 'raised', stepMs: 60_000 } });
+  });
+});
+
+// ─── EVD-2: role ──────────────────────────────────────────────────────────────
+
+describe('EVD-2: role on every caller record (board Q6a)', () => {
+  it('EVD-2: every caller record carries the role decided; approval, run and dead-letter records carry the caller\'s stored role, not the approver\'s or operator\'s', async () => {
+    const f = fixture();
+    f.hanging.add('issue_refund');
+    const handle = await f.planHandle();
+    const holdId = await f.held(handle);
+    await f.call(ALICE, 'note', { text: 'a' });
+    await f.call(NOBODY, 'note', { text: 'b' });
+    const statementDigest = (await f.hold(holdId)).statementDigest;
+    expect(await f.gate.approvals.decide(BOB, holdId, { decision: 'approve', statementDigest })).toEqual({ ok: true, status: 'executing' });
+    await f.gate.runsIdle();
+    const hold = await f.hold(holdId);
+    expect(hold).toMatchObject({ status: 'uncertain', callerRole: 'agent' });
+    const settled = await f.gate.approvals.act(OLIVER, holdId, {
+      action: 'settle_done', executionId: hold.executions.at(-1)!.id, statementDigest: hold.statementDigest, resultRef: 'txn-1',
+    });
+    expect(settled).toMatchObject({ ok: true });
+
+    const records = await f.callers();
+    checkShape(records, f);
+    const byPhase = (phase: string) => records.filter((e) => e.phase === phase);
+    // ALICE's own decisions.
+    for (const phase of ['plan', 'held', 'authorized', 'uncertain', 'completed']) {
+      expect(byPhase(phase).length, phase).toBeGreaterThan(0);
+      for (const e of byPhase(phase)) {
+        if (e.principalKey === principalDigest(f.principal, ALICE)) expect(e.role, phase).toBe('agent');
+      }
+    }
+    // BOB approved and OLIVER settled, but the records name the hold's caller and role; theirs are in `approval`.
+    const [approval] = byPhase('approval');
+    expect(approval).toMatchObject({ role: 'agent', principalKey: principalDigest(f.principal, ALICE), approval: { approverRole: 'finance' } });
+    const [deadLetter] = byPhase('dead_letter');
+    expect(deadLetter).toMatchObject({ role: 'agent', principalKey: principalDigest(f.principal, ALICE), approval: { approverRole: 'ops', decision: 'settle_done' } });
+    const run = byPhase('authorized').find((e) => e.holdId === holdId)!;
+    expect(run).toMatchObject({ role: 'agent', approval: { approverRole: 'finance' } });
+    // A caller with no role: null.
+    const nobody = records.find((e) => e.principalKey === principalDigest(f.principal, NOBODY))!;
+    expect(nobody).toMatchObject({ phase: 'denied', role: null, rulesFired: ['role.not_visible'] });
+    // Every caller record has the field; at most 64 bytes.
+    for (const e of records) expect(e.role === null || Buffer.byteLength(e.role) <= PERSISTED_LIMITS.roleBytes).toBe(true);
+  });
+});
+
+// ─── EVD-3: the principal key ─────────────────────────────────────────────────
+
+describe('EVD-3: every pseudonym under the principal key (board Q6b; 19-FORMAT-DRAFT §4)', () => {
+  it('EVD-3: principalKey and approverKey are tagged with the principal key\'s ID, never the content key\'s', async () => {
+    const f = fixture();
+    const holdId = await f.held(await f.planHandle());
+    const statementDigest = (await f.hold(holdId)).statementDigest;
+    await f.gate.approvals.decide(BOB, holdId, { decision: 'deny', statementDigest });
+    const records = await f.callers();
+    expect(records.length).toBeGreaterThan(2);
+    for (const e of records) {
+      expect(e.principalKey.startsWith('hmac-sha384:p1:')).toBe(true);
+      if (e.approval !== undefined) expect(e.approval.approverKey.startsWith('hmac-sha384:p1:')).toBe(true);
+    }
+    const approval = records.find((e) => e.phase === 'approval')!;
+    expect(approval.approval!.approverKey).toBe(approverKeyOf(f.principal, BOB));
+    expect(approval.approval!.approverKey).not.toBe(approverKeyOf(f.content, BOB));
+    // The hold stores the same pseudonym (a principal-key switch recomputes stored caller keys, 19-15); the person key stays a content-key digest.
+    const hold = await f.hold(holdId);
+    expect(hold.principalKey).toBe(principalDigest(f.principal, ALICE));
+    expect(hold.userKey.startsWith('hmac-sha384:c1:')).toBe(true);
+    expect(hold.decided!.approverKey).toBe(approverKeyOf(f.principal, BOB));
+    // Without deployment keys each purpose gets its own random ring, named 'ephemeral'.
+    const ephemeral = ephemeralKeyRing();
+    expect(ephemeral.byId('ephemeral')).toBe(ephemeral.active);
+    expect(ephemeral.byId('p1')).toBeUndefined();
+    expect(ephemeralKeyRing().active.checkValue).not.toBe(ephemeral.active.checkValue);
+  });
+});
+
+// ─── EVD-4: a record for every refusal ────────────────────────────────────────
+
+describe('EVD-4: every refusal writes exactly one denied record before it is answered (board Q2 (a))', () => {
+  it('EVD-4: stages 1 to 7, 9 and the role denial each write one denied record with the stage\'s rule IDs; the wire text is unchanged', async () => {
+    const f = fixture();
+    const handle = await f.planHandle();
+    const refund = (amount: number, extra: Json = {}) => ({ invoice_id: 'inv-42', amount, plan_handle: handle, ...extra });
+    const cases: { readonly who: Principal; readonly tool: string; readonly args: Json; readonly rules: readonly string[]; readonly text: string; readonly known?: boolean }[] = [
+      // Role: a tool outside the role, and a name outside the snapshot.
+      { who: ALICE, tool: 'audit_log', args: {}, rules: ['role.not_visible'], text: 'Unknown tool: audit_log' },
+      { who: ALICE, tool: 'no_such_tool', args: {}, rules: ['role.unknown_tool'], text: 'Unknown tool: no_such_tool', known: false },
+      // 3: the check-back of an unknown hold.
+      { who: ALICE, tool: 'issue_refund', args: { hold_id: 'hold_unknown' }, rules: ['hold.check_back'], text: GENERIC_REFUSAL_TEXT },
+      // 4: a hard rule.
+      { who: IVY, tool: 'issue_refund', args: refund(5), rules: ['rules.forbidden'], text: GENERIC_REFUSAL_TEXT },
+      // 5: the arguments.
+      { who: ALICE, tool: 'issue_refund', args: refund(5, { extra: 1 }), rules: ['args.unknown_key'], text: GENERIC_REFUSAL_TEXT },
+      // 6: plans.
+      { who: ALICE, tool: 'issue_refund', args: { invoice_id: 'inv-42', amount: 5 }, rules: ['plan.required'], text: PLAN_REQUIRED_TEXT },
+      { who: ALICE, tool: 'issue_refund', args: refund(5, { plan_handle: 'pln_nope' }), rules: ['plan.unknown'], text: PLAN_HINT_TEXTS.invalid },
+      // 7: an argument-dependent hard rule.
+      { who: ALICE, tool: 'issue_refund', args: refund(2_000_000), rules: ['refund.too_large'], text: GENERIC_REFUSAL_TEXT },
+    ];
+    for (const c of cases) {
+      const before = (await f.callers()).length;
+      const answer = await f.call(c.who, c.tool, c.args);
+      expect(answer.isError, c.rules[0]).toBe(true);
+      expect(plain(textOf(answer)), c.rules[0]).toBe(c.text);
+      const added = (await f.callers()).slice(before);
+      expect(added, c.rules[0]).toHaveLength(1);
+      expect(added[0], c.rules[0]).toMatchObject({
+        phase: 'denied', outcome: 'deny', rulesFired: c.rules, role: ROLE_OF[c.who.subject], principalKey: principalDigest(f.principal, c.who), holdId: null,
+      });
+      if (c.known === false) expect(added[0]).toMatchObject({ tool: toolRefOf(f.content, c.tool, false).tool, toolBytes: c.tool.length });
+      else expect(added[0]).toMatchObject({ tool: c.tool });
+      expect(added[0]!.toolBytes === undefined).toBe(c.known !== false);
+      // The decision ID the caller sees names its record.
+      const id = /\(decision (dec_[A-Za-z0-9_-]+)\)$/.exec(textOf(answer))?.[1];
+      if (id !== undefined) expect(added[0]!.decisionId).toBe(id);
+    }
+    // 9: the rolling cap (two notes a day): the third is refused, recorded with its argument hash and facts.
+    await f.call(ALICE, 'note', { text: '1' });
+    await f.call(ALICE, 'note', { text: '2' });
+    const before = (await f.callers()).length;
+    expect(plain(textOf(await f.call(ALICE, 'note', { text: '3' })))).toBe(GENERIC_REFUSAL_TEXT);
+    const [capped] = (await f.callers()).slice(before);
+    expect(capped).toMatchObject({ phase: 'denied', rulesFired: ['quota.rolling_cap'], tool: 'note', role: 'agent', facts: {} });
+    expect(capped!.argHash).toMatch(/^hmac-sha384:c1:/);
+    // Stage 7 and later name the parsed call: its argument hash and declared facts.
+    const tooLarge = (await f.callers()).find((e) => e.rulesFired[0] === 'refund.too_large')!;
+    expect(tooLarge.argHash).toMatch(/^hmac-sha384:c1:/);
+    expect(tooLarge.facts).toMatchObject({ measure: 2_000_000, unit: 'USD cents', target: 'inv-42', effect: 'refund' });
+    expect(tooLarge.planId).toMatch(/^plan_/);
+    // Before parsing there is nothing to hash.
+    expect((await f.callers()).find((e) => e.rulesFired[0] === 'args.unknown_key')).toMatchObject({ argHash: null, facts: null });
+    // A malformed call_tool, and no usable principal: the shape error is recorded; nobody to record for the other.
+    const n = (await f.callers()).length;
+    expect(textOf(await f.call(ALICE, 'call_tool', { name: 1 }))).toMatch(/^call_tool requires/);
+    expect(textOf(await f.gate.callTool(undefined, 'note', {}, new AbortController().signal))).toBe('Unknown tool: note');
+    expect(textOf(await f.gate.callTool(undefined, 'call_tool', { name: 1 }, new AbortController().signal))).toMatch(/^call_tool requires/);
+    await f.gate.scanRefused(undefined, 'duplicate_key');
+    expect((await f.callers()).slice(n).map((e) => [e.tool, e.rulesFired])).toEqual([['call_tool', ['call_tool.shape']]]);
+    checkShape(await f.all(), f);
+  });
+
+  it('EVD-4: every declare_intent refusal is recorded, during the clock alarm too (board Q2 (a) over R1-B-15\'s recording limit)', async () => {
+    const f = fixture();
+    const N = 5;
+    for (let i = 0; i < N; i++) expect(textOf(await f.call(ALICE, 'declare_intent', { goal: 'g', tools: [] }))).toMatch(/^Plan denied/);
+    f.advance(-60_000);
+    f.gate.now();
+    for (let i = 0; i < N; i++) {
+      expect(textOf(await f.call(ALICE, 'declare_intent', { goal: 'refunds', tools: ['issue_refund'] }))).toMatch(/^CLOCK_UNAVAILABLE/);
+    }
+    const plans = (await f.callers()).filter((e) => e.phase === 'plan');
+    expect(plans.map((e) => e.rulesFired[0])).toEqual([...Array(N).fill('plan.invalid_request'), ...Array(N).fill('clock.unavailable')]);
+    for (const e of plans) {
+      expect(e).toMatchObject({ outcome: 'deny', tool: 'declare_intent', role: 'agent', principalKey: principalDigest(f.principal, ALICE) });
+    }
+    // During the alarm nothing is read: the request isn't hashed.
+    expect(plans.slice(N).every((e) => e.argHash === null)).toBe(true);
+  });
+
+  it('EVD-4: a refusal is answered only once its denied record is committed; a store that refuses the record changes nothing about the answer', async () => {
+    let pause: { arrived: () => void; go: Promise<void> } | undefined;
+    let fail = false;
+    const f = fixture({
+      wrap: (inner) => ({
+        ...inner,
+        commit: async (batch: CommitBatch, opts) => {
+          const held = pause;
+          pause = undefined;
+          if (held !== undefined) {
+            held.arrived();
+            await held.go;
+          }
+          if (fail) throw new Error('disk full');
+          return inner.commit(batch, opts);
+        },
+        get: (k, o) => inner.get(k, o),
+        scan: (p, o) => inner.scan(p, o),
+      }),
+    });
+    let release!: () => void;
+    const reached = new Promise<void>((arrived) => {
+      pause = { arrived, go: new Promise<void>((go) => (release = go)) };
+    });
+    let answered = false;
+    const answer = f.call(ALICE, 'audit_log', {}).then((r) => ((answered = true), r));
+    await reached;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(answered).toBe(false);
+    release();
+    expect(textOf(await answer)).toBe('Unknown tool: audit_log');
+    expect((await f.callers()).map((e) => e.rulesFired)).toEqual([['role.not_visible']]);
+    fail = true;
+    expect(textOf(await f.call(ALICE, 'audit_log', {}))).toBe('Unknown tool: audit_log');
+    await f.gate.scanRefused(ALICE, 'too_deep');
+  });
+});
+
+// ─── EVD-5: raw-scan refusals ─────────────────────────────────────────────────
+
+describe('EVD-5: a message the raw scan refuses leaves a tool-less denied record of its caller (carry C6)', () => {
+  const CALLER: StaticPrincipalConfig = { issuer: 'static', subject: 'stdio', tenant: 'local', userKey: '["static","stdio"]', role: 'agent' };
+  const DUPLICATE = '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"note","name":"audit_log","arguments":{}}}';
+
+  async function served() {
+    const issuers = await startIssuerServer();
+    cleanups.push(() => issuers.close());
+    const issuer = issuers.addIssuer('e');
+    const verifier = await createOidcVerifier({ issuers: [{ issuer: issuer.issuer, audiences: [AUDIENCE_MCP, AUDIENCE_APPROVER] }], allowInsecureLocalhost: true });
+    let pause: { arrived: () => void; go: Promise<void> } | undefined;
+    const memory = createTestMemoryStateStore();
+    const store: StateStore = {
+      ...memory,
+      get: (k, o) => memory.get(k, o),
+      scan: (p, o) => memory.scan(p, o),
+      commit: async (batch, opts) => {
+        const held = pause;
+        pause = undefined;
+        if (held !== undefined) {
+          held.arrived();
+          await held.go;
+        }
+        return memory.commit(batch, opts);
+      },
+    };
+    const config: MCPackConfig = {
+      roles: { agent: { tools: ['note'] }, finance: { tools: ['note'] } },
+      keys: {
+        request: { active: { id: 'req-1', key: randomBytes(32) } },
+        requestState: { active: { id: 'rs-1', key: randomBytes(32) } },
+        content: { active: { id: 'ct-1', key: randomBytes(32) } },
+        webhook: { active: { id: 'wh-1', key: randomBytes(32) } },
+        principal: { active: { id: 'pr-1', key: randomBytes(32) } },
+      },
+      identity: {
+        static: CALLER,
+        issuers: [{ issuer: issuer.issuer, namespace: 'local', tenant: 'single', person: { claim: 'oid' } }],
+        resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
+        verifier,
+      },
+      roleMapping: () => 'finance',
+    };
+    const tools: BuildToolDefinition[] = [{ name: 'note', inputSchema: { type: 'object', properties: {} }, handler: () => 'noted' }];
+    const assembled = await startAssembled(assemble(config, { ...createBuildBackend(tools), serverInfo: { name: 'evd5', version: '1.0.0' }, store }));
+    const surface = servingSurface(assembled);
+    cleanups.push(() => surface.handle.destroy());
+    return {
+      assembled,
+      surface,
+      token: () => issuer.mint({ sub: 'alice', oid: 'alice', client_id: 'alice-app' }, { aud: AUDIENCE_MCP }),
+      pauseNextCommit(): { reached: Promise<void>; release: () => void } {
+        let release!: () => void;
+        const reached = new Promise<void>((arrived) => {
+          pause = { arrived, go: new Promise<void>((go) => (release = go)) };
+        });
+        return { reached, release: () => release() };
+      },
+      async denied(): Promise<CallerEvidenceRecord[]> {
+        const out: CallerEvidenceRecord[] = [];
+        for await (const [, entry] of memory.scan('evidence/')) out.push(entry.value as CallerEvidenceRecord);
+        return out.filter((e) => e.phase === 'denied');
+      },
+    };
+  }
+
+  it('EVD-5 (stdio): a duplicate key refuses the line; its record names the static caller and no tool, and is committed before the error line', async () => {
+    const d = await served();
+    const pair = createStdioPair();
+    const conn = await d.surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+    cleanups.push(() => conn.close());
+    const lines: string[] = [];
+    pair.serverOutput.on('data', (chunk: Buffer) => lines.push(...chunk.toString('utf8').split('\n').filter((l) => l !== '')));
+    const paused = d.pauseNextCommit();
+    pair.serverInput.write(`${DUPLICATE}\n`);
+    await paused.reached;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(lines).toEqual([]);
+    paused.release();
+    await vi.waitFor(() => expect(lines).toHaveLength(1));
+    expect(lines[0]).toBe('{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}');
+    const records = await d.denied();
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      tool: null, role: 'agent', rulesFired: ['raw_scan.duplicate_key'], argHash: null, facts: null, outcome: 'deny',
+      principalKey: principalDigest(d.assembled.keys!.principal, d.assembled.stdioPrincipal!),
+    });
+    expect(records[0]!.principalKey.startsWith('hmac-sha384:pr-1:')).toBe(true);
+    expect(records[0]).not.toHaveProperty('toolBytes');
+    expect(records[0]).not.toHaveProperty('upstream');
+    // The connection carries on.
+    pair.serverInput.write('{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"x","arguments":{"__proto__":{}}}}\n');
+    await vi.waitFor(() => expect(lines).toHaveLength(2));
+    expect((await d.denied()).map((e) => e.rulesFired)).toEqual(expect.arrayContaining([['raw_scan.duplicate_key'], ['raw_scan.forbidden_key']]));
+  });
+
+  it('EVD-5 (http): a duplicate key refuses the body with 400; its record names the verified caller and no tool, and is committed before the answer', async () => {
+    const d = await served();
+    const listener = await d.surface.createHttpListener({ allowedHosts: ['127.0.0.1'] });
+    await new Promise<void>((resolve) => listener.server.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => listener.close());
+    const url = `http://127.0.0.1:${(listener.server.address() as AddressInfo).port}/mcp`;
+    const token = d.token();
+    const paused = d.pauseNextCommit();
+    let answered = false;
+    const response = fetch(url, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: DUPLICATE,
+    }).then((r) => ((answered = true), r));
+    await paused.reached;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(answered).toBe(false);
+    paused.release();
+    const res = await response;
+    expect(res.status).toBe(400);
+    expect(await res.text()).toBe('{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}');
+    const caller = await d.assembled.runtime.authenticate('mcp', `Bearer ${token}`);
+    const records = await d.denied();
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      tool: null, role: 'finance', rulesFired: ['raw_scan.duplicate_key'], principalKey: principalDigest(d.assembled.keys!.principal, caller),
+    });
+    // The same through the edge's fetch face.
+    const again = await listener.fetch(
+      new Request(url, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: '{"a":{"constructor":1}}',
+      }),
+    );
+    expect(again.status).toBe(400);
+    expect((await d.denied()).map((e) => e.rulesFired[0]).sort()).toEqual(['raw_scan.duplicate_key', 'raw_scan.forbidden_key']);
+  });
+});
+
+describe('EVD-5: the transports answer a scan refusal even when its record fails', () => {
+  it('EVD-5 (stdio transport): a callback that throws or rejects is reported and the line still answered, in order; a transport closed meanwhile writes nothing', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const errors: string[] = [];
+    let later!: () => void;
+    const answers = [
+      () => {
+        throw new Error('sync');
+      },
+      () => Promise.reject(new Error('async')),
+      () => new Promise<void>((resolve) => (later = resolve)),
+    ];
+    let n = 0;
+    const transport = new MCPackStdioTransport(input, output, { onScanRefused: () => answers[n++]!() });
+    transport.onerror = (error) => errors.push(error.message);
+    const lines: string[] = [];
+    output.on('data', (chunk: Buffer) => lines.push(...chunk.toString('utf8').split('\n').filter((l) => l !== '')));
+    await transport.start();
+    input.write('{"a":1,"a":2}\n{"b":{"__proto__":1}}\n');
+    await vi.waitFor(() => expect(lines).toHaveLength(2));
+    expect(errors).toEqual(['sync', 'async']);
+    // A refusal whose record is still pending when the transport closes: no line after the close.
+    input.write('{"c":1,"c":2}\n');
+    await vi.waitFor(() => expect(n).toBe(3));
+    await transport.close();
+    later();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(lines).toHaveLength(2);
+  });
+
+  it('EVD-5 (http edge): a callback that rejects is warned about once and the 400 still sent', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    cleanups.push(() => warn.mockRestore());
+    const caller = testPrincipal({ kind: 'verified', subject: 'alice' });
+    const edge = await createHttpEdge({
+      factory: () => new Server({ name: 'x', version: '1' }, { capabilities: { tools: {} } }) as never,
+      authenticate: async () => caller,
+      resourceUrl: 'http://localhost/mcp',
+      authorizationServers: ['https://issuer.test.invalid'],
+      onScanRefused: () => Promise.reject(new Error('disk full')),
+    });
+    cleanups.push(() => edge.close());
+    const post = () =>
+      edge.fetch(new Request('http://localhost/mcp', {
+        method: 'POST',
+        headers: { authorization: 'Bearer t', 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+        body: '{"a":1,"a":2}',
+      }));
+    expect((await post()).status).toBe(400);
+    expect((await post()).status).toBe(400);
+    expect(warn.mock.calls.filter(([text]) => String(text).includes('scan refusal could not be recorded'))).toEqual([
+      ['MCPack: a scan refusal could not be recorded; the request was refused.'],
+    ]);
+  });
+});
+
+// ─── EVD-6: allowed calls of a tool with no rule ──────────────────────────────
+
+describe('EVD-6: a call of a tool with no rule writes authorized before its handler runs and completed after (board Q2 (a))', () => {
+  /** A gate without a rulebook; the handler looks for its own authorized record. */
+  function noRule(opts: { riskEngine?: RiskEngine; failRecords?: boolean | 'throw' } = {}) {
+    const seen: (string | undefined)[] = [];
+    const commits: { phases: string[]; durable: boolean | undefined }[] = [];
+    const memory = createMemoryStateStore();
+    const store: StateStore = {
+      ...memory,
+      get: (k, o) => memory.get(k, o),
+      scan: (p, o) => memory.scan(p, o),
+      commit: async (batch, o) => {
+        const phases = Object.keys(batch.put).filter((k) => k.startsWith('evidence/')).map((k) => k.split('/').at(-1)!);
+        commits.push({ phases, durable: o?.durable });
+        if (opts.failRecords === true && phases.length > 0) return { ok: false, conflict: 'record_too_large' };
+        if (opts.failRecords === 'throw' && phases.length > 0) throw new Error('disk gone');
+        return memory.commit(batch, o);
+      },
+    };
+    const tools: BuildToolDefinition[] = [
+      {
+        name: 'echo',
+        inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
+        handler: async () => {
+          const found: string[] = [];
+          for await (const [key] of memory.scan('evidence/')) found.push(key.split('/').at(-1)!);
+          seen.push(found.join(','));
+          return 'echoed';
+        },
+      },
+    ];
+    const { backend, toolDefinitions } = createBuildBackend(tools);
+    const roles = snapshotRoleConfig({ agent: { tools: ['echo'] } }, ['echo'], { mode: 'enforce', allowAll: false });
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    cleanups.push(() => engine.destroy());
+    const principal = ring('p1');
+    const gate = createGate({
+      engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(['echo']), serverInfo: { name: 'evd6', version: '0' },
+      schemas: new Map([['echo', toolDefinitions[0]!.inputSchema as StrictSchema]]), store, contentKey: () => ring('c1'), principalKey: () => principal,
+      ...(opts.riskEngine === undefined ? {} : { riskEngine: opts.riskEngine }),
+    });
+    cleanups.push(() => gate.destroy());
+    const records = async (): Promise<CallerEvidenceRecord[]> => {
+      const out: CallerEvidenceRecord[] = [];
+      for await (const [, entry] of memory.scan('evidence/')) out.push(entry.value as CallerEvidenceRecord);
+      return out;
+    };
+    return { gate, seen, commits, records, principal };
+  }
+  const allowAll: RiskEngine = {
+    name: 'allow', version: '1',
+    evaluateCall: (ctx) => ({ decisionId: ctx.decisionId, policyHash: ctx.policyHash, outcome: 'allow', rulesFired: [], scores: {}, engine: { name: 'allow', version: '1' } }),
+  };
+
+  it.each([
+    ['the P1-5 fast path', {}],
+    ['with a risk engine', { riskEngine: allowAll }],
+  ] as const)('EVD-6 (%s): authorized durable before the handler, completed after without waiting for the disk', async (_name, opts) => {
+    const n = noRule(opts);
+    const answer = await n.gate.callTool(ALICE, 'echo', { text: 'hi' }, new AbortController().signal);
+    expect(textOf(answer)).toBe('echoed');
+    expect(n.seen).toEqual(['authorized']);
+    const [authorized, completed] = (await n.records()).sort((a, b) => (a.phase < b.phase ? -1 : 1));
+    expect(authorized).toMatchObject({ phase: 'authorized', outcome: 'allow', tool: 'echo', role: 'agent', rulesFired: [], planId: null, holdId: null, facts: {} });
+    expect(completed).toMatchObject({ phase: 'completed', outcome: 'allow', tool: 'echo', role: 'agent', decisionId: authorized!.decisionId });
+    expect(authorized!.argHash).toBe(completed!.argHash);
+    expect(authorized!.principalKey).toBe(principalDigest(n.principal, ALICE));
+    expect(n.commits.filter((c) => c.phases.length > 0)).toEqual([
+      { phases: ['authorized'], durable: undefined },
+      { phases: ['completed'], durable: false },
+    ]);
+  });
+
+  it.each([[true], ['throw']] as const)('EVD-6: a call whose authorized record the store refuses (%s) never runs', async (failRecords) => {
+    const n = noRule({ failRecords });
+    const answer = await n.gate.callTool(ALICE, 'echo', { text: 'hi' }, new AbortController().signal);
+    expect(plain(textOf(answer))).toBe(GENERIC_REFUSAL_TEXT);
+    expect(n.seen).toEqual([]);
+  });
+
+  it('EVD-6: a dispatch that throws still gets its completed record, then rejects the call as before', async () => {
+    const { createPipeline } = await import('../src/pipeline/stages.js');
+    const { createQuotas } = await import('../src/pipeline/reserve.js');
+    const memory = createMemoryStateStore();
+    const quotas = createQuotas({ store: memory, contentKey: () => ring('c1'), rulebook: undefined, policyHash: UNCHAINED });
+    const pipeline = createPipeline({
+      schemas: new Map(), isVisible: () => true, hooks: quotas.hooks, now: () => T0,
+      dispatch: () => Promise.reject(new Error('boom')),
+    });
+    await expect(pipeline({ decisionId: 'dec_x', principal: ALICE, role: 'agent', tool: 'echo', args: {}, signal: new AbortController().signal })).rejects.toThrow('boom');
+    const phases: string[] = [];
+    for await (const [key] of memory.scan('evidence/')) phases.push(key);
+    expect(phases.sort()).toEqual(['evidence/dec_x/authorized', 'evidence/dec_x/completed']);
+  });
+});
+
+// ─── EVD-8: the upstream ──────────────────────────────────────────────────────
+
+describe('EVD-8: wrap-mode records carry upstream "wrap", proxy records the upstream ID, build mode none (D-19-39)', () => {
+  const TOOL = { name: 'echo', description: 'Echo', inputSchema: { type: 'object' as const, properties: {} } };
+  const roles = { agent: { tools: ['echo'] } };
+
+  // Each deployment is assembled as mcpack() and createMCPackServer() assemble it, with an injected test store in
+  // the journal's place: a role-only deployment keeps no evidence (D-19-04; test/no-evidence.test.ts).
+  async function served(assembled: Assembled, store: StateStore) {
+    const surface = servingSurface(assembled);
+    cleanups.push(() => surface.handle.destroy());
+    const pair = createStdioPair();
+    const conn = await surface.serveStdio({ input: pair.serverInput, output: pair.serverOutput });
+    const client = new Client({ name: 'evd8', version: '1.0.0' });
+    await client.connect(pair.client as never);
+    cleanups.push(async () => {
+      await client.close();
+      await conn.close();
+    });
+    await client.callTool({ name: 'echo', arguments: {} });
+    await client.callTool({ name: 'nope', arguments: {} });
+    const out: CallerEvidenceRecord[] = [];
+    for await (const [, entry] of store.scan('evidence/')) out.push(entry.value as CallerEvidenceRecord);
+    return out;
+  }
+
+  it('EVD-8 (wrap): every record about a wrapped tool names upstream "wrap"; a hashed name names none', async () => {
+    const server = new Server({ name: 'wrapped', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', async () => ({ tools: [TOOL] }));
+    server.setRequestHandler('tools/call', async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+    const store = createTestMemoryStateStore();
+    const wrapped = await createWrapBackend(server);
+    const assembled = await startAssembled(assemble({ roles, defaultRole: 'agent' }, { ...wrapped, configKeys: WRAP_CONFIG_KEYS, toolUpstream: 'wrap', store }));
+    const records = await served(assembled, store);
+    expect(records.map((e) => [e.phase, e.tool === 'echo' ? 'echo' : 'hashed', e.upstream]).sort()).toEqual([
+      ['authorized', 'echo', 'wrap'],
+      ['completed', 'echo', 'wrap'],
+      ['denied', 'hashed', undefined],
+    ]);
+  });
+
+  it('EVD-8 (build): no record names an upstream', async () => {
+    const store = createTestMemoryStateStore();
+    const assembled = await startAssembled(
+      assemble({ roles, defaultRole: 'agent' }, { ...createBuildBackend([{ ...TOOL, handler: () => 'ok' }]), serverInfo: { name: 'b', version: '1.0.0' }, store }),
+    );
+    const records = await served(assembled, store);
+    expect(records).toHaveLength(3);
+    for (const e of records) expect(e).not.toHaveProperty('upstream');
+  });
+
+  it('EVD-8 (proxy): records about the upstream\'s tools name its ID', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mcpack-evd8-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const fixturePath = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
+    const proxied = await createProxyBackend(
+      readUpstreams([{ id: 'payments', transport: 'stdio', command: process.execPath, args: [fixturePath, `--log=${join(dir, 'up.log')}`] }]),
+    );
+    cleanups.push(() => proxied.backend.close?.());
+    const store = createTestMemoryStateStore();
+    const assembled = await startAssembled(
+      assemble(
+        { roles: { agent: { tools: ['echo'] } }, defaultRole: 'agent' },
+        { backend: proxied.backend, toolDefinitions: proxied.toolDefinitions, serverInfo: proxied.serverInfo, configKeys: PROXY_CONFIG_KEYS, upstream: proxied.upstream, store },
+      ),
+    );
+    const records = await served(assembled, store);
+    expect(records.filter((e) => e.tool === 'echo').map((e) => [e.phase, e.upstream]).sort()).toEqual([
+      ['authorized', 'payments'],
+      ['completed', 'payments'],
+    ]);
+  }, 30_000);
+
+  it('EVD-8: the stamp skips hashed names, tool-less refusals and gate records', async () => {
+    const memory = createMemoryStateStore();
+    const store = withUpstreamEvidence(memory, (tool) => (tool === 'echo' ? 'up' : undefined));
+    const content = ring('c1');
+    const base = { ts: 1, decisionId: 'dec_1', policyHash: UNCHAINED, principalKey: `hmac-sha384:p1:${'a'.repeat(96)}` as KeyedDigest, role: null, argHash: null, outcome: 'deny', rulesFired: [], planId: null, holdId: null, facts: null } as const;
+    const records = [
+      buildCallerEvidence({ ...base, phase: 'denied', tool: 'echo' }),
+      buildCallerEvidence({ ...base, decisionId: 'dec_2', phase: 'denied', ...toolRefOf(content, 'echo', false) }),
+      buildCallerEvidence({ ...base, decisionId: 'dec_3', phase: 'denied', tool: null }),
+      buildClockEvidence({ clock: { event: 'cleared', wall: 1, highWater: 1, stepMs: 0 }, policyHash: UNCHAINED }),
+    ];
+    expect(await store.commit(withRecords({ put: { 'evidence/x': null } }, { evidence: records }))).toEqual({ ok: true });
+    const out: EvidenceRecord[] = [];
+    for await (const [, entry] of memory.scan('evidence/')) out.push(entry.value as EvidenceRecord);
+    expect(out.map((e) => ('upstream' in e ? e.upstream : undefined))).toEqual(expect.arrayContaining(['up', undefined, undefined, undefined]));
+    expect(out.filter((e) => 'upstream' in e)).toHaveLength(1);
+  });
+});
+
+// ─── T-S2: caller fields within PERSISTED_LIMITS ──────────────────────────────
+
+describe('T-S2: caller-controlled sizes are bounded or refused before persisting (TM-49)', () => {
+  it('T-S2: an over-long or unknown tool name is stored hashed with its byte length; a configured over-long name too', async () => {
+    const f = fixture();
+    const long = 'x'.repeat(5_000);
+    expect(textOf(await f.call(ALICE, long, {}))).toBe(`Unknown tool: ${long}`);
+    const [record] = await f.callers();
+    expect(record).toMatchObject({ toolBytes: 5_000, tool: toolRefOf(f.content, long, false).tool });
+    expect(JSON.stringify(record)).not.toContain('xxxxxxxxxx');
+
+    // A served tool whose name is over 128 bytes: its own records hash it too.
+    const name = `t_${'n'.repeat(140)}`;
+    const memory = createMemoryStateStore();
+    const { backend, toolDefinitions } = createBuildBackend([{ name, inputSchema: { type: 'object', properties: {} }, handler: () => 'ok' }]);
+    const engine = new MCPackEngine(toolDefinitions, { roles: undefined });
+    cleanups.push(() => engine.destroy());
+    const content = ring('c1');
+    const gate = createGate({
+      engine, roles: undefined, roleOf: () => undefined, backend, toolNames: new Set([name]), serverInfo: { name: 'ts2', version: '0' },
+      store: memory, contentKey: () => content,
+    });
+    cleanups.push(() => gate.destroy());
+    expect(textOf(await gate.callTool(ALICE, name, {}, new AbortController().signal))).toBe('ok');
+    const out: CallerEvidenceRecord[] = [];
+    for await (const [, entry] of memory.scan('evidence/')) out.push(entry.value as CallerEvidenceRecord);
+    expect(out).toHaveLength(2);
+    for (const e of out) expect(e).toMatchObject({ tool: toolRefOf(content, name).tool, toolBytes: 142, role: null });
+  });
+
+  it('T-S2: role names over 64 bytes and raw names over 128 bytes are refused by the builder; more than 16 rules keep the first 16', () => {
+    const base = { ts: 1, phase: 'denied', decisionId: 'dec_1', policyHash: UNCHAINED, principalKey: `hmac-sha384:p1:${'a'.repeat(96)}` as KeyedDigest, tool: 'note', argHash: null, outcome: 'deny', planId: null, holdId: null, facts: null } as const;
+    expect(() => buildCallerEvidence({ ...base, role: 'r'.repeat(65), rulesFired: [] })).toThrow(/role is more than 64 bytes/);
+    expect(buildCallerEvidence({ ...base, role: 'r'.repeat(64), rulesFired: [] }).role).toHaveLength(64);
+    const rules = Array.from({ length: 20 }, (_, i) => `rule.${i}`);
+    expect(buildCallerEvidence({ ...base, role: null, rulesFired: rules }).rulesFired).toEqual(rules.slice(0, 16));
+  });
+
+  it('T-S2: an engine firing its 16 rules at stage 7: the denied record keeps them, within the cap', async () => {
+    const sixteen = (prefix: string) => Array.from({ length: 16 }, (_, i) => ({ id: `${prefix}.${i}` }));
+    const denyAll: RiskEngine = {
+      name: 'deny', version: '1',
+      evaluateCall: (ctx) => ({ decisionId: ctx.decisionId, policyHash: ctx.policyHash, outcome: 'deny', rulesFired: sixteen('risk'), scores: {}, engine: { name: 'deny', version: '1' } }),
+    };
+    const memory = createMemoryStateStore();
+    const { backend, toolDefinitions } = createBuildBackend([{ name: 'echo', inputSchema: { type: 'object', properties: {} }, handler: () => 'ok' }]);
+    const engine = new MCPackEngine(toolDefinitions, { roles: undefined });
+    cleanups.push(() => engine.destroy());
+    const gate = createGate({ engine, roles: undefined, roleOf: () => undefined, backend, toolNames: new Set(['echo']), serverInfo: { name: 'ts2', version: '0' }, store: memory, riskEngine: denyAll });
+    cleanups.push(() => gate.destroy());
+    expect(plain(textOf(await gate.callTool(ALICE, 'echo', {}, new AbortController().signal)))).toBe(GENERIC_REFUSAL_TEXT);
+    const out: CallerEvidenceRecord[] = [];
+    for await (const [, entry] of memory.scan('evidence/')) out.push(entry.value as CallerEvidenceRecord);
+    expect(out).toHaveLength(1);
+    expect(out[0]!.rulesFired).toEqual(sixteen('risk').map((r) => r.id));
+  });
+
+  it('T-S2: a check-back with a garbage hold ID never stores the ID it was sent', async () => {
+    const f = fixture();
+    const garbage = `hold_${'z'.repeat(4_000)}`;
+    await f.call(ALICE, 'issue_refund', { hold_id: garbage });
+    const [record] = await f.callers();
+    expect(record).toMatchObject({ phase: 'denied', holdId: null, rulesFired: ['hold.check_back'] });
+    expect(JSON.stringify(record)).not.toContain('zzzz');
+  });
+});
