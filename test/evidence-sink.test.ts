@@ -18,7 +18,7 @@ import { createMCPackServer } from '../src/build.js';
 import { EvidenceBuffer } from '../src/evidence/buffer.js';
 import { createEvidenceDrain, DRAIN_BATCH_BYTES, readPosition, SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { DrainStore } from '../src/evidence/drain.js';
-import { CHECKPOINTS_FILE, createFileEvidenceSink, DEFAULT_MAX_FILE_BYTES, evidenceFileName, fileEvidenceSink } from '../src/evidence/file-sink.js';
+import { CHECKPOINTS_FILE, createFileEvidenceSink, DEFAULT_MAX_FILE_BYTES, evidenceFileName, fileEvidenceSink, fileSinkReopen } from '../src/evidence/file-sink.js';
 import type { FileSinkIo } from '../src/evidence/file-sink.js';
 import {
   DEFAULT_BUFFER_LIMIT_BYTES,
@@ -29,12 +29,13 @@ import {
 } from '../src/evidence/sink.js';
 import type { Checkpoint, EvidenceSink } from '../src/evidence/sink.js';
 import { verifyEvidenceChain } from '../src/evidence/verify.js';
+import { dutyKey } from '../src/journal/duties.js';
 import { JournalFailedError } from '../src/journal/fileops.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, startAssembled } from '../src/serve.js';
-import type { Assembled, EvidenceIo } from '../src/serve.js';
+import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { CommitBatch, EvidenceRecord, HashSetting, Versioned } from '../src/state/store.js';
 import type { EvidenceConfig, MCPackConfig } from '../src/types.js';
@@ -89,7 +90,7 @@ interface Deployment {
   readonly root: string;
   readonly journalDir: string;
   readonly calls: { count: number };
-  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo }): Promise<Assembled>;
+  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: JournalIo }): Promise<Assembled>;
 }
 
 async function deployment(): Promise<Deployment> {
@@ -120,7 +121,7 @@ async function deployment(): Promise<Deployment> {
       const assembled = assemble(config, {
         ...createBuildBackend(tools(calls)),
         serverInfo: { name: 'sink-test', version: '1.0.0' },
-        journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' },
+        journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', ...over.journal },
         evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, ...over.io },
       });
       const started = await startAssembled(assembled);
@@ -391,6 +392,40 @@ describe('fileEvidenceSink (§6.3)', () => {
     await reopened.close();
     expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3, 4]);
     expect(readdirSync(dir)).toEqual([evidenceFileName(1)]);
+  });
+
+  it('I-5: its internal reopen reads the files again with the same options and I/O; only a reference file sink has one', async () => {
+    const dir = join(await tempDir(), 'sink');
+    const opened: string[] = [];
+    const io: FileSinkIo = {
+      mkdir: (path, options) => fsp.mkdir(path, options),
+      readdir: (path) => fsp.readdir(path),
+      open: (path, flags, mode) => (opened.push(`${flags} ${path.slice(dir.length + 1)}`), fsp.open(path, flags, mode)),
+    };
+    const line = Buffer.byteLength(`${JSON.stringify(fakeRecord(1))}\n`);
+    const sink = createFileEvidenceSink({ dir, maxFileBytes: 3 * line }, io);
+    const reopen = fileSinkReopen(sink)!;
+    expect(await sink.write([fakeRecord(1), fakeRecord(2)], signal())).toEqual({ ackedThroughSeq: 2 });
+    // Another process's sink appends 3 meanwhile; this one still holds 2 in memory.
+    const other = fileEvidenceSink({ dir });
+    await other.write([fakeRecord(3)], signal());
+    await other.close();
+    await reopen();
+    opened.length = 0;
+    // Read again: 3 is held, 4 starts the next file (maxFileBytes kept), through the same I/O.
+    expect(await sink.write([fakeRecord(2), fakeRecord(3), fakeRecord(4)], signal())).toEqual({ ackedThroughSeq: 4 });
+    expect(opened).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`, `a ${evidenceFileName(4)}`, 'r ']);
+    await reopen();
+    await sink.close();
+    expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3, 4]);
+    // Nothing else is one: another sink, the adapter of a configured one, and anything that isn't an object.
+    expect(fileSinkReopen(fakeSink())).toBeUndefined();
+    expect(fileSinkReopen(readEvidenceConfig({ sink }, true)!.sink)).toBeUndefined();
+    expect(fileSinkReopen(undefined)).toBeUndefined();
+    expect(fileSinkReopen(null)).toBeUndefined();
+    expect(fileSinkReopen('file')).toBeUndefined();
+    expect(Object.getOwnPropertySymbols(sink)).toEqual([]);
+    expect(Object.keys(sink).sort()).toEqual(['checkpoints', 'close', 'name', 'write']);
   });
 
   it('cuts a torn last line (an unacknowledged write) when it opens', async () => {
@@ -808,6 +843,47 @@ describe('the drain', () => {
     await stopping;
     expect(store.state.get(SINK_POSITION_KEY)).toBeUndefined();
   });
+});
+
+// ─── Several copies: every reference file sink (19-12; I-5) ────────────────────
+
+describe('I-5: a configured fileEvidenceSink has the default sink\'s protection across copies (19-12)', () => {
+  it.each(['configured', 'default'] as const)(
+    'I-5 (%s sink): a copy that regains the drain duty reads the files again, so what another copy wrote meanwhile is not written twice',
+    async (which) => {
+      const d = await deployment();
+      const dir = which === 'configured' ? join(d.root, 'configured-evidence') : join(d.journalDir, 'evidence');
+      const started = await d.start({
+        ...(which === 'configured' ? { evidence: { sink: fileEvidenceSink({ dir }) } } : {}),
+        // The test drives the duties' retries.
+        journal: { duties: { timers: false } },
+      });
+      const duties = started.journal!.duties()!;
+      const store = started.journal!.store()!;
+      await ping(started);
+      const first = await drained(started);
+      // Another copy takes the drain duty (a higher epoch): this copy stands by at its next retry.
+      const epoch = (await store.get<{ epoch: number }>(dutyKey('drain')))!.value.epoch;
+      await store.commit({ put: { [dutyKey('drain')]: { v: 0, epoch: epoch + 1, writer: 99, at: 1 } } });
+      await duties.tick();
+      expect(duties.held('drain')).toBe(false);
+      await ping(started);
+      await ping(started);
+      const head = await measured(started);
+      // The other copy sends what followed to the same files, then stops before its position is recorded.
+      const other = fileEvidenceSink({ dir });
+      await other.write((await journalEvidence(started)).filter((r) => r.evidenceSeq > first), signal());
+      await other.close();
+      expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual(Array.from({ length: head }, (_, i) => i + 1));
+      // The duty comes back: this copy sends again from the stored position, and its sink skips what the files hold.
+      await duties.tick();
+      expect(duties.held('drain')).toBe(true);
+      const last = await drained(started);
+      expect(last).toBeGreaterThanOrEqual(head);
+      expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual(Array.from({ length: last }, (_, i) => i + 1));
+      expect(verifyEvidenceChain(sinkRecords(dir), { setting: SETTING }).ok).toBe(true);
+    },
+  );
 });
 
 // ─── config.evidence (§6.1) ────────────────────────────────────────────────────

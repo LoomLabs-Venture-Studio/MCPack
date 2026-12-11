@@ -92,7 +92,7 @@ import type { EvidenceProfile } from './evidence/profile.js';
 import { join } from 'node:path';
 import { readEvidenceConfig } from './evidence/sink.js';
 import type { EvidenceSink, ResolvedEvidenceConfig } from './evidence/sink.js';
-import { fileEvidenceSink } from './evidence/file-sink.js';
+import { fileEvidenceSink, fileSinkReopen } from './evidence/file-sink.js';
 import { EVIDENCE_UNAVAILABLE, EvidenceBuffer, guardApprovals, isOrdinaryBatch } from './evidence/buffer.js';
 import { createEvidenceDrain, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
@@ -296,6 +296,11 @@ export interface JournalSetup {
     readonly drain: () => EvidenceDrain | undefined;
     /** `config.evidence.enableCheckpointsAtSeq` (19-13): the one-time confirmation for an empty checkpoint store. */
     readonly enableCheckpointsAtSeq: number | undefined;
+    /**
+     * When `config.evidence.sink` is a reference file sink (`fileEvidenceSink`), its reopen (19-12; review I-5): the
+     * adapter `readEvidenceConfig` makes of it doesn't carry it.
+     */
+    readonly configuredFileSinkReopen: (() => Promise<void>) | undefined;
   };
   /** Single duties (19-12): this copy's, once started; tests drive their retries and heartbeats through it. */
   readonly duties: () => Duties | undefined;
@@ -587,6 +592,10 @@ export function assemble(
   // journal (CK-3), is the checkpoint module's to read; readEvidenceConfig reads §6.1's keys.
   const evidenceSplit = splitCheckpointConfirmation(config.evidence);
   const evidenceConfig = readEvidenceConfig(evidenceSplit.rest, journalConfig !== undefined);
+  // 19-12 (review I-5): a configured reference file sink is reopened before sending, as the default one is. The
+  // adapter above doesn't carry its reopen, so it is looked up on the configured object, at assembly like the adapter.
+  const configuredFileSinkReopen =
+    evidenceConfig?.sink === undefined ? undefined : fileSinkReopen((evidenceSplit.rest as { readonly sink: unknown }).sink);
   const enableCheckpointsAtSeq = evidenceConfig === undefined ? undefined : readEnableCheckpointsAtSeq(evidenceSplit.enableAtSeq);
   if (enableCheckpointsAtSeq !== undefined && evidenceConfig?.sink !== undefined && evidenceConfig.sink.checkpoints === undefined) {
     throw new Error(ENABLE_CHECKPOINTS_NEEDS_STORE);
@@ -781,7 +790,7 @@ export function assemble(
           io: input.journalIo ?? {},
           clock: journalClock,
           store: () => journalSlot.store,
-          evidence: Object.freeze({ config: evidenceConfig, buffer, drain: () => journalSlot.drain, enableCheckpointsAtSeq }),
+          evidence: Object.freeze({ config: evidenceConfig, buffer, drain: () => journalSlot.drain, enableCheckpointsAtSeq, configuredFileSinkReopen }),
           duties: () => journalSlot.duties,
           compaction: () => journalSlot.compaction,
           switched: () => journalSlot.switchReport,
@@ -1462,8 +1471,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   const setting: HashSetting = { alg: 'sha384', contentKeyId: keys.content.active.id, principalKeyId: keys.principal.active.id };
   slot.setting = setting;
   // The sink (19-09: configured, else the reference file sink), built now: its checkpoint store is read before the journal opens.
-  // 19-12: the reference file sink is reopened from its files each time this copy starts sending (the drain duty).
-  const sink = journal.evidence.config.sink ?? reopeningFileSink(join(config.dir, 'evidence'));
+  const sink = journal.evidence.config.sink ?? fileEvidenceSink({ dir: join(config.dir, 'evidence') });
   slot.sink = sink;
   const checkpointTimer = EVIDENCE_IO.get(assembled.gate)?.checkpointTimer;
   const readAnchor = async () =>
@@ -1737,6 +1745,8 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
           return Number(fs.bavail) * Number(fs.bsize);
         }
       : () => io.freeBytes!(journal.config.dir);
+  // 19-12 (review I-5): any reference file sink, the default or a configured one, is reopened before this copy sends.
+  const reopen = fileSinkReopen(sink) ?? journal.evidence.configuredFileSinkReopen;
   const drain = createEvidenceDrain({
     store,
     sink,
@@ -1749,7 +1759,7 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
     ...(io.drainBackoffMs === undefined ? {} : { backoffMs: io.drainBackoffMs }),
     ...(io.beforeAck === undefined ? {} : { beforeAck: io.beforeAck }),
     ...(checkpoints === undefined ? {} : { checkpoints }),
-    // 19-12: one sender per deployment, the drain duty's holder; every copy keeps its meter. The reference file sink's
+    // 19-12: one sender per deployment, the drain duty's holder; every copy keeps its meter. A reference file sink's
     // files take one appender at a time: its holder also needs the duty's lock, and reads the files again first.
     duty: {
       get held() {
@@ -1760,7 +1770,7 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
       },
       fence: () => slot.drainDuty?.fence() ?? null,
     },
-    ...(isReopening(sink) ? { writeNeedsLock: true, beforeSending: () => sink.reopen() } : {}),
+    ...(reopen === undefined ? {} : { writeNeedsLock: true, beforeSending: reopen }),
   });
   // One read of the position, for the buffer and the drain alike (the timing audit): read twice, another copy's
   // drain could acknowledge in between, and the drain would measure from past what the buffer thinks acknowledged.
@@ -1986,42 +1996,6 @@ async function extendAsDrainHolder(
   } finally {
     locks.release('duty-drain');
   }
-}
-
-/** The reference file sink, reopened from its files on demand (19-12). */
-interface ReopeningSink extends EvidenceSink {
-  reopen(): Promise<void>;
-}
-
-const REOPENING = new WeakSet<EvidenceSink>();
-
-function isReopening(sink: EvidenceSink): sink is ReopeningSink {
-  return REOPENING.has(sink);
-}
-
-/**
- * The reference file sink (19-09) in `dir`, which a copy that starts sending
- * reopens (19-12): another copy may have appended since this copy's sink
- * last read its files, and the file sink keeps the highest `evidenceSeq` it
- * holds in memory. Its checkpoint store reads its file's tail on every call.
- */
-function reopeningFileSink(dir: string): ReopeningSink {
-  let inner = fileEvidenceSink({ dir });
-  const checkpoints = inner.checkpoints;
-  const sink: ReopeningSink = Object.freeze({
-    name: inner.name,
-    write: (batch: Parameters<EvidenceSink['write']>[0], signal: AbortSignal) => inner.write(batch, signal),
-    ...(checkpoints === undefined ? {} : { checkpoints }),
-    close: () => inner.close(),
-    async reopen() {
-      const old = inner;
-      inner = fileEvidenceSink({ dir });
-      // The file sink's close swallows its own errors.
-      await old.close();
-    },
-  });
-  REOPENING.add(sink);
-  return sink;
 }
 
 /**
