@@ -1289,21 +1289,28 @@ function readDestroyTimeout(options: unknown, log: (line: string) => void): numb
 }
 
 /**
- * Waits for `work` until `deadline` (steady clock): true when it settled
- * first. Never rejects. The timer is not unref'd: a shutdown in progress
+ * Waits for `work` until `deadline` (steady clock): true when it succeeded
+ * first, false when the deadline came first (a failure after it isn't
+ * waited for). When it failed first, rejects with its error, so the
+ * {@link step} logs it. The timer is not unref'd: a shutdown in progress
  * keeps the process alive until its bound.
  */
-function within(deadline: number, work: Promise<unknown> | undefined): Promise<boolean> {
-  if (work === undefined) return Promise.resolve(true);
+async function within(deadline: number, work: Promise<unknown> | undefined): Promise<boolean> {
+  if (work === undefined) return true;
+  let failure: { readonly error: unknown } | undefined;
   const settled = work.then(
     () => true,
-    () => true,
+    (error: unknown) => {
+      failure = { error };
+      return true;
+    },
   );
   const left = deadline - performance.now();
-  if (left <= 0) return Promise.race([settled, Promise.resolve(false)]);
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), left)));
-  return Promise.race([settled, expired]).finally(() => clearTimeout(timer));
+  const expired = left <= 0 ? Promise.resolve(false) : new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), left)));
+  const done = await Promise.race([settled, expired]).finally(() => clearTimeout(timer));
+  if (done && failure !== undefined) throw failure.error;
+  return done;
 }
 
 /** Run one step; a failure is logged and the shutdown goes on (draft §5.1 "Never rejects, never throws"). */

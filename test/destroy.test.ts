@@ -30,7 +30,7 @@ import type { DeploymentKeysConfig, KeyProvider } from '../src/keys/provider.js'
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { createMCPackProxy } from '../src/proxy.js';
-import { assemble, clockRecordsLostLine, servingSurface, startAssembled } from '../src/serve.js';
+import { assemble, clockRecordsLostLine, servingSurface, shutdownStepFailedLine, startAssembled } from '../src/serve.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import { EVIDENCE_PREFIX } from '../src/state/records.js';
 import type { CallerEvidenceRecord, Digest, EvidenceRecord, StateStore } from '../src/state/store.js';
@@ -691,6 +691,32 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     // Step 8 waited for it until start + D, then went on.
     expect(took).toBeGreaterThanOrEqual(1_000 - 10);
     expect(took).toBeLessThan(1_000 + 2_000 + 2_000);
+  }, 60_000);
+
+  it('a step that fails is logged once, and the next steps still run: the promise resolves and the journal closes', async () => {
+    const sink = Object.assign(testSink(), {
+      close: (): Promise<void> => {
+        throw new Error('the sink broke');
+      },
+    });
+    const d = await deployment({
+      evidence: { sink },
+      journalIo: { compaction: { start: () => undefined, stop: () => Promise.reject(new Error('the compaction broke')) } },
+    });
+    expect(textOf(await call(d, 'ping', { n: 1 }))).toBe('done');
+    await d.started.handle.destroy({ timeoutMs: 500 });
+    const failed = d.logs.filter((line) => line.startsWith('MCPack: at shutdown, '));
+    expect(failed).toEqual(
+      expect.arrayContaining([
+        shutdownStepFailedLine('closing the evidence sink', new Error('the sink broke')),
+      ]),
+    );
+    for (const line of failed) expect(line).toMatch(/^MCPack: at shutdown, .+ failed \(.+\); the shutdown went on\.$/);
+    expect(new Set(failed).size).toBe(failed.length);
+    // The steps after them ran: the final drain sent everything, and the journal closed (its locks are free).
+    expect(sorted(sink.seen)).toEqual(through(Math.max(...(await evidenceOnDisk(d.journalDir!)).map((r) => r.evidenceSeq))));
+    const again = await deployment({ root: d.root, keys: d.keys });
+    expect(textOf(await call(again, 'ping', { n: 2 }))).toBe('done');
   }, 60_000);
 
   it('a compaction in progress is awaited to its end, past D: its tick first waits up to 10 s for the checkpoint store', async () => {
