@@ -129,7 +129,7 @@ The plan's whole Task 1 verify ran inside the chain and passed, ending with the 
 | T-J3 | 19-08 | `test/catch-up.test.ts`, `faults.multi.ts` (and its residual: a forged `writer` record is accepted, as ADR-001 §8 decision 11 says) | PASS (local; CI) |
 | T-R1 (= H-6) | 19-07 | `restart.multi.ts` (clean restart and `kill -9`); RC19-5 on a real client | PASS (local; CI; the board's run) |
 | T-R2 | 19-07 | `restart.multi.ts` | PASS (local; CI) |
-| T-S1 | 19-15 | `test/harness/journal-soak.ts`: `--quick` in CI `journal-multi`; `--reopen-2gib` (2,113.9 MiB reopened in 16.3 s, 19-15); `--full` (10 M calls) in `soak.yml` | PASS: the quick soak (CI) and the 2 GiB reopen (19-15). **The 10 M soak hasn't run:** `soak.yml` is weekly and on dispatch, and GitHub registers a workflow only once it is on the default branch (board review list) |
+| T-S1 | 19-15 | `test/harness/journal-soak.ts`: `--quick` in CI `journal-multi`; `--reopen-2gib` (2,113.9 MiB reopened in 16.3 s, 19-15); `--full` (10 M calls) in `soak.yml` | PASS: the quick soak (CI) and the 2 GiB reopen (19-15). **The 10 M soak: PASS** on `main` (b444e33), dispatched right after the merge on 2026-12-11 (run 48802570413, about 25 min): 10,000,000 calls in 1,406 s, 100 compactions, largest journal 102.2 MiB (bound 132 MiB), largest snapshot 0.9 MiB (bound 2 MiB), resident memory growth 99.3 MiB (bound 256 MiB); the 2 GiB reopen on the runner took 23.6 s (2,113.9 MiB, peak memory 65.8 MiB above before the open). It runs weekly from now on |
 | T-S2 | 19-05 | `test/evidence-records.test.ts`, `test/evidence-profile.test.ts`, identity tests | PASS (local; CI) |
 | T-S3 | 19-15 | `test/switch.test.ts` | PASS (local; CI) |
 | T-T1 | 19-14 | `clock.multi.ts` (direct call and a plan hold's approval at `notAfter`), `test/reservation.test.ts` | PASS (local; CI) |
@@ -468,7 +468,7 @@ Every item the board must accept or decide, the recommendation first.
 13. **Evidence format questions:** an optional tool-error flag on `completed` evidence (19-11); whether a run on approval's `authorized` record should come after its `approval` record in the chain (19-17 O-3).
 14. **Identity and time:** a byte cap on scopes; `isUsablePrincipal` checking lone surrogates for principals handed to `createGate` directly; the session-handle TTL and duty liveness on the wall clock; the SDK's auth-info expiry check (19-FIX-iv14, 19-FIX-identity-surrogates).
 15. **Roles-only deployments run no hold sweep** (Phase 18 behaviour; bounded by operation IDs and plans, not calls).
-16. **The 10 M soak:** dispatch `soak.yml` once right after the merge to `main` and record the run (the board's decision on item 13); it runs weekly after that.
+16. **The 10 M soak:** done. Dispatched once right after the merge to `main` and passed (2026-12-11; numbers in the T-S1 row above). It runs weekly from now on; Phase 20 only watches the weekly runs.
 17. **The RC19 test server's start-up line** ("another copy holds the listener duty" while its own claim is still running): one line in `test/harness/rc19-server.ts`.
 18. **`tsx` as a dev dependency** (19-16 deviation 11: the spawned latency runs use `npx`); a board call if wanted.
 19. **N-2, a holder noticing its own pause** (Claude's M-3): the beat timer sees that it fired late (a steady-clock gap above the liveness timeout) and checks the duty's epoch at once. Since the DU-6 fix the overdue retry already does this in effect (about 0.1 s measured); the direct check would make it a rule rather than a timer effect.
@@ -497,3 +497,7 @@ Every item the board must accept or decide, the recommendation first.
 - **`test/release-guard.test.ts` is unchanged.** Its 13 tests pass against the fixed guard. When Task 2 changes the file for item 9, a test that the guard never calls `process.exit` (as the invisible check's slow-reader test) could join it.
 - **Task 2's text changes after the board:** done for `package.json`, `scripts/release-guard.mjs`, `test/release-guard.test.ts`, the CHANGELOG's "Release guard" bullet and the "Release guard decision" section. Still to do after the merge: `STATE.md`, ROADMAP's 19-18 tick and Phase 19's line. `CLAUDE.md` still says the guard blocks publishing "until Phase 19 sets `mcpack.enforceReady: true`"; it is the CTO's file to update.
 - **The README example** now seals its rulebook in a manifest with a journal; its manifest passes `mcpack manifest hash` as written (`"tools": []`, so the first start prints the pins, as `docs/manifest.md`'s workflow says).
+
+## Merge (2026-12-11)
+
+At the board's "merge", Phase 19 was squash-merged to `main` as **b444e33** (PR #4). The PR's final commit (36e27c3) passed all 12 CI jobs, as did `main` after the CLAUDE.md refresh (824d5eb, PR #6). The 10 M soak passed on `main` (T-S1 above). The phase branch `feat/19-sealed-journal` was deleted after the merge; its full history stays on GitHub at `refs/pull/4/head`.

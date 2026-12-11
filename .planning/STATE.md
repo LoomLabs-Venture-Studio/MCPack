@@ -2,13 +2,13 @@
 gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
-status: verifying
-stopped_at: Phase 19 complete pending the board's merge approval (19-18 Task 2: board decisions recorded 2026-12-10/11; final CI run next)
-last_updated: "2026-12-11T12:00:00.000Z"
-last_activity: 2026-12-11 -- Phase 19's board decisions recorded (19-PHASE-GATE.md); merge approval requested next
+status: planning
+stopped_at: Phase 19 merged to main 2026-12-11 (PR #4, b444e33); Phase 20 not yet planned
+last_updated: "2026-12-11T15:30:00.000Z"
+last_activity: 2026-12-11 -- Phase 19 merged to main (PR #4); CI green on main; 10 M soak passed
 progress:
   total_phases: 7
-  completed_phases: 3
+  completed_phases: 4
   total_plans: 63
   completed_plans: 62
   percent: 29
@@ -21,11 +21,11 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-05)
 
 **Core value:** Every tool call an agent makes through MCPack is decided against who is calling, what the agent declared it would do, and a sealed rulebook, and every decision can be proven afterwards.
-**Current focus:** Phase 19 close-out (the board's merge approval of the Phase 19 PR), then Phase 20 — Adapter conformance and end-to-end example
+**Current focus:** Phase 20 — Adapter conformance and end-to-end example (not yet planned)
 
 ## Current Position
 
-Phase: 19 of 16–22 (Sealed policy, shared journal and evidence) — **complete, pending the board's merge approval**
+Phase: 19 of 16–22 (Sealed policy, shared journal and evidence) — **complete, merged to `main` 2026-12-11** (PR #4, squash b444e33; CLAUDE.md refreshed in PR #6, 824d5eb). CI green on `main` (all 12 jobs); the 10 M-call soak passed on `main` (T-S1).
 Plan: 17 of 18 merged into `feat/19-sealed-journal`, with the fixes (FIX-evidence-shape, FIX-surrogates, FIX-identity-surrogates, FIX-invisible-check, FIX-noplan-latency, FIX-mc5-fairness, FIX-iv14, FIX-duties A to D). 19-18: Task 1 (phase-gate record, docs, upgrade notes, requirements) and Task 2's board checkpoint done; the merge approval is requested next, after the final CI run.
 Record: `phases/19-sealed-policy-shared-journal-evidence/19-PHASE-GATE.md` (SC1–SC5, the 19 requirements, every T-* test, the judged durable run, the real-client run, the duty review, the ADR change log 20–139, the board's decisions, the Phase 20 and Phase 21 carry lists).
 **The board's decisions (2026-12-10/11, all 14 review items):** the release guard has two switches (`enforceReady: true`; `sameUserCheckReady: false` until Phase 21's separate-OS-user check, so nothing is published before it); the record accepted; the 19-01 remote branch deleted; "evidence first" accepted (carry unconfirmed evidence forward at compaction: Phase 20); compaction at 100 MiB and twice the snapshot; the benchmark client accepted; the SDK issue later (root cause in Node's `AbortSignal.any` cleanup); all security fixes accepted (F-1 with the duty review; descriptive ingress refusals to Phase 20); all known limits and public additions accepted; metrics kept internal until the Phase 20 ADR-004 revision (with a fence-refusal count); the deployment docs accepted; the 10 M soak dispatched once right after the merge to `main`, then weekly; the duty review's fixes accepted as built.
@@ -40,7 +40,7 @@ Status: Phase 17 complete and merged to `main` (PR #1, squash `dfae37b`, 2026-12
 QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
 Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
 
-Progress: [███░░░░] 3 of 7 phases merged (Phase 18 merged 2026-12-09); Phase 19 complete, pending the board's merge approval
+Progress: [████░░░] 4 of 7 phases merged (Phase 19 merged 2026-12-11); Phase 20 next
 
 ## Performance Metrics
 
@@ -285,10 +285,12 @@ Carried forward from the 17-15 fix and its QA (CTO, 2026-12-07):
 ## Session Continuity
 
 Last session: 2026-12-11
-Stopped at: 19-18 Task 2: the board's decisions recorded on `plan/19-18-closeout` (merged into `feat/19-sealed-journal` by the CTO); nothing pushed by the engineer
+Stopped at: Phase 19 merged to `main` (PR #4) at the board's "merge"; the phase branch and its worktrees are removed; reviews and scratch are archived outside the repo
 Resume file: None
 
-**Next action when resuming (Phase 19):** the final CI run on the Phase 19 PR (every job, including `journal-multi`, `journal-macos` and `latency`), recorded in `19-PHASE-GATE.md`; the board approves the merge to `main`; then dispatch `soak.yml` once on `main` (board, item 13) and plan Phase 20.
+**Next action when resuming (Phase 20):** plan Phase 20 (`/gsd-plan-phase 20`) from ROADMAP Phase 20 and `19-PHASE-GATE.md`'s "Phase 20 carry list" (items 1–30).
+
+**Earlier (Phase 19, done 2026-12-11):** the final CI run on the PR (all 12 jobs green on 36e27c3), the board's merge (PR #4, b444e33), CI on `main` (all 12 jobs green on 824d5eb), and `soak.yml` dispatched once on `main` (T-S1 PASS; board, item 13).
 
 **Earlier (Phase 18):** the CTO runs the private-content check, pushes, and updates draft PR #3; CI on all jobs (including `latency` and `ph2-timing`) is recorded in `18-PHASE-GATE.md` "CI run"; the board reviews the board-visible items and approves the merge to `main`. Then plan Phase 19.
 
