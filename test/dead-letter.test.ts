@@ -29,6 +29,7 @@ import type { CallerStatusCheck } from '../src/approvals/caller-status.js';
 import { askProofVerifier, DEAD_LETTER_PAGE, DEAD_LETTER_PAGE_MAX, deadLetterRolesOf, PROOF_VERIFIER_TIMEOUT_MS } from '../src/approvals/dead-letter.js';
 import type { DeadLetterAction, DeadLetterView, ProofVerifier } from '../src/approvals/dead-letter.js';
 import { approverKeyOf } from '../src/approvals/rule-ar.js';
+import { RUN_DEADLINE_MARGIN_MS } from '../src/approvals/run.js';
 import { actionDigestOf, jsonDigest, signedAction, statementDigestOf } from '../src/approvals/statement.js';
 import type { Decision, RiskEngine } from '../src/engine/risk-engine.js';
 import { HOLD_TEXTS } from '../src/holds/check-back.js';
@@ -39,6 +40,7 @@ import {
   deadLetterRetentionMs,
   holdKeyOf,
   requestKeyOf,
+  RESULT_RETENTION_MS,
   resultKeyOf,
 } from '../src/holds/hold-store.js';
 import type { CallHoldRecord, StoredRequest } from '../src/holds/hold-store.js';
@@ -1476,6 +1478,263 @@ describe('EO: a re-dispatch writes its dead_letter record before the new run\'s 
     expect(authorized.record).toMatchObject({ outcome: 'allow', rulesFired: ['hold.run'] });
     expect(authorized.record['evidenceSeq']).toBe((redispatched.record['evidenceSeq'] as number) + 1);
     expect(authorized.batch).toBe(redispatched.batch);
+    expect(chain).toMatchObject({ ok: true });
+    expect(verifyExit).toBe(MCPACK_EXIT.ok);
+  });
+});
+
+// ─── Results after uncertain or an operator's settlement (20-08; contracts draft §4.3, B-20-6, B-20-12) ───
+
+const toolError = (text: string): CallToolResult => ({ content: [{ type: 'text', text }], isError: true });
+
+/**
+ * The dead-letter rulebook with slower runs: a sweep can mark a run
+ * copy_died before its own timer fires. `purge_cache` declares
+ * `sideEffects: 'none'` (so it has no dead-letter role), or, under
+ * `purgeOnce`, is a once tool with the ops dead-letter role: a newer policy
+ * another copy runs.
+ */
+function slowRuns(ms: number, purgeOnce = false): Rulebook {
+  const purge = purgeOnce
+    ? { ...RULEBOOK.tools.purge_cache!, deadLetter: { role: 'ops' }, handlerTimeoutMs: ms }
+    : { ...RULEBOOK.tools.purge_cache!, sideEffects: 'none' as const, handlerTimeoutMs: ms };
+  return { ...RULEBOOK, tools: { ...RULEBOOK.tools, issue_refund: { ...RULEBOOK.tools.issue_refund!, handlerTimeoutMs: ms }, purge_cache: purge } };
+}
+
+/** A hold approved whose run hangs (answering `answer` once released), then marked copy_died by the sweep past its deadline. */
+async function swept(f: Fixture, timeoutMs: number, opts: { tool?: 'issue_refund' | 'purge_cache'; answer?: unknown; args?: Json } = {}) {
+  const tool = opts.tool ?? 'issue_refund';
+  f.hang(tool, opts.answer);
+  const handle = await f.planHandle([tool]);
+  const holdId = await f.held(tool, { ...(opts.args ?? ARGS[tool]), plan_handle: handle });
+  expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+  f.advance(timeoutMs + RUN_DEADLINE_MARGIN_MS);
+  expect((await f.sweep()).uncertain).toBe(1);
+  expect((await f.record(holdId)).executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'copy_died' });
+  return { holdId, handle };
+}
+
+/** The text of the result stored for the hold, if any. */
+async function storedText(f: Fixture, holdId: string): Promise<string | undefined> {
+  const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.keys.request, now: () => f.now() });
+  const key = holdKeyOf(f.content, holdId);
+  const found = await f.memory.get<CallHoldRecord>(key);
+  const result = await holds.readResult(holdId, { key, version: found!.version, record: found!.value });
+  return result === undefined ? undefined : textOf(result);
+}
+
+/** The run's decision ID: its first authorized record's. */
+async function runDecision(f: Fixture, holdId: string): Promise<string> {
+  return (await f.evidence('authorized')).find((e) => e.holdId === holdId)!.decisionId;
+}
+
+describe('EO: results after uncertain and after an operator\'s settlement (§4.3)', () => {
+  it('EO-guard: an earlier execution\'s late tool error adds hold.earlier_execution and leaves the latest\'s stored result; after the dead letter expired, no result is written', async () => {
+    const f = fixture();
+    const { holdId } = await f.deadLetter({ answer: toolError('first declined') });
+    const first = await runDecision(f, holdId);
+    // A re-dispatch whose tool error comes at once: the latest execution, a dead letter again, its error stored.
+    f.behave.issue_refund = () => toolError('second declined');
+    expect(await f.act(OPERATOR, holdId, { action: 'redispatch' })).toMatchObject({ ok: true, status: 'executing' });
+    await f.settled();
+    const before = await f.record(holdId);
+    expect(before.executions.map((e) => [e.outcome, e.errorClass])).toEqual([['uncertain', 'handler_timeout'], ['uncertain', 'tool_error']]);
+    const result = await f.memory.get(resultKeyOf(holdKeyOf(f.content, holdId)));
+    expect(await storedText(f, holdId)).toBe('second declined');
+    const events = (await f.events()).length;
+    f.advance(HOUR);
+    f.release();
+    await f.settled();
+    const after = await f.record(holdId);
+    expect(after.executions.map((e) => [e.outcome, e.errorClass])).toEqual([['uncertain', 'tool_error'], ['uncertain', 'tool_error']]);
+    expect([after.status, after.deadLetterUntil]).toEqual(['uncertain', before.deadLetterUntil]);
+    expect(await f.memory.get(resultKeyOf(holdKeyOf(f.content, holdId)))).toEqual(result);
+    expect((await f.events()).length).toBe(events);
+    const late = (await f.evidence('uncertain')).filter((e) => e.holdId === holdId && e.decisionId === `${first}.late.uncertain`);
+    expect(late.map((e) => e.rulesFired)).toEqual([['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain', 'hold.earlier_execution']]);
+
+    // A dead letter past its retention: the sweep deleted its request and result; a late tool error writes none back.
+    const g = fixture();
+    const { holdId: expired } = await g.deadLetter({ answer: toolError('declined after expiry') });
+    g.advance(DEAD_LETTER_RETENTION_MS);
+    expect((await g.sweep()).deadLetters).toBe(1);
+    const tomb = await g.record(expired);
+    expect(tomb.tombstoneUntil).toBeDefined();
+    const tombEvents = (await g.events()).length;
+    g.release();
+    await g.settled();
+    expect(await g.memory.get(resultKeyOf(holdKeyOf(g.content, expired)))).toBeUndefined();
+    const afterTomb = await g.record(expired);
+    expect(afterTomb).toMatchObject({ status: 'uncertain', deadLetterUntil: tomb.deadLetterUntil, tombstoneUntil: tomb.tombstoneUntil, resultSeals: tomb.resultSeals });
+    expect(afterTomb.executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'tool_error' });
+    expect((await g.events()).length).toBe(tombEvents);
+    expect((await g.evidence('uncertain')).filter((e) => e.holdId === expired).map((e) => e.rulesFired)).toEqual(
+      expect.arrayContaining([['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain']]),
+    );
+  });
+
+  it('EO-settled: after settled_done and after settled_not_done, an on-time result (dropped before) and a late one each add one completed record <id>.late.completed with hold.after_settled_*; the execution, the hold and the operation stay as settled', async () => {
+    const f = fixture({ rulebook: slowRuns(60_000) });
+    // On time, after settled_done: a success.
+    const done = await swept(f, 60_000, { answer: 'refunded after all' });
+    expect(await f.act(OPERATOR, done.holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+    let events = (await f.events()).length;
+    f.release();
+    await f.settled();
+    let record = await f.record(done.holdId);
+    expect([record.status, record.executions[0]!.outcome]).toEqual(['completed', 'settled_done']);
+    expect((await f.op(done.holdId, 0))!.status).toBe('completed');
+    expect((await f.plan(done.handle)).used.issue_refund!.calls).toBe(1);
+    expect(await f.memory.get(resultKeyOf(holdKeyOf(f.content, done.holdId)))).toBeUndefined();
+    expect((await f.events()).length).toBe(events);
+    expect((await f.evidence('completed')).filter((e) => e.holdId === done.holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${await runDecision(f, done.holdId)}.late.completed`, ['hold.completed', 'hold.after_settled_done']],
+    ]);
+
+    // On time, after settled_not_done: a tool error.
+    const notDone = await swept(f, 60_000, { answer: toolError('declined'), args: { invoice_id: 'inv-5', amount: 20_000 } });
+    expect(await f.act(OVERRIDER, notDone.holdId, OVERRIDE)).toEqual({ ok: true, status: 'not_done' });
+    events = (await f.events()).length;
+    f.release();
+    await f.settled();
+    record = await f.record(notDone.holdId);
+    expect([record.status, record.executions[0]!.outcome]).toEqual(['not_done', 'settled_not_done']);
+    expect((await f.op(notDone.holdId, 0))!.status).toBe('released');
+    expect((await f.plan(notDone.handle)).used.issue_refund!.calls).toBe(0);
+    expect((await f.events()).length).toBe(events);
+    expect((await f.evidence('completed')).filter((e) => e.holdId === notDone.holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${await runDecision(f, notDone.holdId)}.late.completed`, ['hold.uncertain', 'hold.tool_error', 'hold.after_settled_not_done']],
+    ]);
+
+    // Late (after the run's own 50 ms timeout), after either settlement: the same record.
+    const g = fixture();
+    const lateDone = await g.deadLetter({ answer: 'late answer' });
+    expect(await g.act(OPERATOR, lateDone.holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+    g.release();
+    await g.settled();
+    const lateNotDone = await g.deadLetter({ args: { invoice_id: 'inv-6', amount: 20_000 }, answer: toolError('declined late') });
+    expect(await g.act(OVERRIDER, lateNotDone.holdId, OVERRIDE)).toEqual({ ok: true, status: 'not_done' });
+    g.release();
+    await g.settled();
+    expect((await g.evidence('completed')).filter((e) => e.holdId === lateDone.holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${await runDecision(g, lateDone.holdId)}.late.completed`, ['hold.completed', 'hold.after_settled_done']],
+    ]);
+    expect((await g.evidence('completed')).filter((e) => e.holdId === lateNotDone.holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${await runDecision(g, lateNotDone.holdId)}.late.completed`, ['hold.uncertain', 'hold.tool_error', 'hold.after_settled_not_done']],
+    ]);
+  });
+
+  it('EO-contradicted: after settled_not_done, an on-time success completes the execution and the hold (one hold.completed event, the result stored), carries settlement.contradicted, and is charged again (RD-13)', async () => {
+    const f = fixture({ rulebook: slowRuns(60_000) });
+    const { holdId, handle } = await swept(f, 60_000, { answer: 'refunded on time' });
+    expect(await f.act(OVERRIDER, holdId, OVERRIDE)).toEqual({ ok: true, status: 'not_done' });
+    expect((await f.op(holdId, 0))!.status).toBe('released');
+    expect((await f.plan(handle)).used.issue_refund).toEqual({ calls: 0, measure: 0 });
+    const completions = async () => (await f.events()).filter((e) => e.holdId === holdId && e.type === 'hold.completed').map((e) => e.status);
+    expect(await completions()).toEqual(['not_done']);
+    f.release();
+    await f.settled();
+    const record = await f.record(holdId);
+    expect(record.status).toBe('completed');
+    expect(record.executions[0]).toMatchObject({ outcome: 'completed', errorClass: 'copy_died' });
+    expect((await f.op(holdId, 0))!.status).toBe('completed');
+    expect((await f.plan(handle)).used.issue_refund).toEqual({ calls: 1, measure: 20_000 });
+    expect((await completions()).sort()).toEqual(['completed', 'not_done']);
+    expect((await f.evidence('completed')).filter((e) => e.holdId === holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${await runDecision(f, holdId)}.late.completed`, ['hold.completed', 'settlement.contradicted']],
+    ]);
+    expect(textOf(await f.call(ALICE, 'issue_refund', { hold_id: holdId }))).toBe('refunded on time');
+  });
+
+  it('EO-keep: after settled_done, a failed result from a sideEffects none tool leaves the charge kept (it used to release it)', async () => {
+    // A none tool has no dead-letter role, so its operator acts through a copy under a newer policy that gives it one.
+    // The run's own timer (the subject: 1.5 s) fires after the sweep and the operator; its failed answer comes late.
+    const f = fixture({ rulebook: slowRuns(1_500) });
+    const newer = fixture({ rulebook: slowRuns(1_500, true), share: f.shared });
+    const { holdId, handle } = await swept(f, 1_500, { tool: 'purge_cache', answer: toolError('purge failed') });
+    expect(await newer.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+    expect((await f.plan(handle)).used.purge_cache!.calls).toBe(1);
+    const evidence = (await f.evidence()).length;
+    // The timeout: no answer, nothing recorded or released.
+    await f.settled();
+    expect((await f.evidence()).length).toBe(evidence);
+    expect((await f.plan(handle)).used.purge_cache!.calls).toBe(1);
+    f.release();
+    await f.settled();
+    expect((await f.plan(handle)).used.purge_cache!.calls).toBe(1);
+    expect((await f.op(holdId, 0))!.status).toBe('completed');
+    const record = await f.record(holdId);
+    expect([record.status, record.executions[0]!.outcome]).toEqual(['completed', 'settled_done']);
+    expect((await f.evidence('completed')).filter((e) => e.holdId === holdId).map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${await runDecision(f, holdId)}.late.completed`, ['hold.failed', 'hold.after_settled_done']],
+    ]);
+  });
+
+  it('a contradicted success after the settled hold\'s resultUntil (before its tombstoneUntil) stores a new result with a fresh resultUntil, which the sweep deletes on time; after the hold is gone it writes nothing', async () => {
+    const f = fixture();
+    const { holdId } = await f.deadLetter({ answer: 'refunded at last' });
+    expect(await f.act(OVERRIDER, holdId, OVERRIDE)).toEqual({ ok: true, status: 'not_done' });
+    const settled = await f.record(holdId);
+    expect(settled.resultUntil!).toBeLessThan(settled.tombstoneUntil!);
+    f.advance(settled.resultUntil! - f.now() + 1);
+    await f.sweep();
+    f.release();
+    await f.settled();
+    const record = await f.record(holdId);
+    expect(record.status).toBe('completed');
+    expect(record.resultUntil).toBe(f.now() + RESULT_RETENTION_MS);
+    expect(textOf(await f.call(ALICE, 'issue_refund', { hold_id: holdId }))).toBe('refunded at last');
+    f.advance(RESULT_RETENTION_MS - 1);
+    await f.sweep();
+    expect(await f.memory.get(resultKeyOf(holdKeyOf(f.content, holdId)))).toBeDefined();
+    f.advance(1);
+    await f.sweep();
+    expect(await f.memory.get(resultKeyOf(holdKeyOf(f.content, holdId)))).toBeUndefined();
+
+    // After the settled hold's tombstone: the hold, its operation and its keys are gone; the late success writes nothing.
+    const g = fixture();
+    const { holdId: gone } = await g.deadLetter({ answer: 'too late' });
+    expect(await g.act(OVERRIDER, gone, OVERRIDE)).toEqual({ ok: true, status: 'not_done' });
+    g.advance((await g.record(gone)).tombstoneUntil! - g.now());
+    expect((await g.sweep()).tombstones).toBe(1);
+    const before = (await g.scan('')).map(([k]) => k).sort();
+    g.release();
+    await g.settled();
+    expect((await g.scan('')).map(([k]) => k).sort()).toEqual(before);
+  });
+});
+
+describe('EO: the new records on a real journal (§4.3)', () => {
+  it('EO-journal: a late tool error after uncertain and a result after settled_done write their records into a chain that verifies, with one hold.uncertain event per execution', async () => {
+    let next: unknown = 'done issue_refund';
+    const { home, keys, g } = await journalGate({ answer: () => next });
+    next = toolError('declined, late');
+    const errored = await g.deadLetter();
+    g.release();
+    await g.settled();
+    expect((await g.record(errored))?.executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'tool_error' });
+    next = 'refunded after all';
+    const settled = await g.deadLetter({ invoice_id: 'inv-8', amount: 12_345 });
+    expect(await g.act(J_OPS, settled, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+    g.release();
+    await g.settled();
+    let uncertainEvents = 0;
+    for await (const [, entry] of g.store.scan('outbox/')) {
+      const event = entry.value as HoldEvent;
+      if (event.type === 'hold.uncertain' && (event.holdId === errored || event.holdId === settled)) uncertainEvents += 1;
+    }
+    expect(uncertainEvents).toBe(2);
+    await g.close();
+    const { records, chain, verifyExit } = await journalEvidence(home, keys);
+    const of = (holdId: string) => records.filter((r) => r.record['holdId'] === holdId).map((r) => [r.record['phase'], r.record['rulesFired']]);
+    expect(of(errored).slice(-2)).toEqual([
+      ['uncertain', ['hold.uncertain', 'hold.handler_timeout']],
+      ['uncertain', ['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain']],
+    ]);
+    expect(of(settled).slice(-2)).toEqual([
+      ['dead_letter', ['dead_letter.settled_done']],
+      ['completed', ['hold.completed', 'hold.after_settled_done']],
+    ]);
     expect(chain).toMatchObject({ ok: true });
     expect(verifyExit).toBe(MCPACK_EXIT.ok);
   });

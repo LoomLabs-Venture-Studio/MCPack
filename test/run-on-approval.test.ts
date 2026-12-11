@@ -1328,3 +1328,184 @@ describe('EO: a run on approval writes its approval record before its authorized
     expect(verifyExit).toBe(MCPACK_EXIT.ok);
   });
 });
+
+// ─── A tool error for an execution already uncertain (20-08; contracts draft §4.3 (a), B-20-6) ───
+
+const toolError = (text: string): CallToolResult => ({ content: [{ type: 'text', text }], isError: true });
+
+/** The run rulebook with longer handler timeouts: a sweep can mark a run copy_died before its own timer fires. */
+function slowRuns(ms: number): Rulebook {
+  return {
+    ...RULEBOOK,
+    tools: {
+      ...RULEBOOK.tools,
+      issue_refund: { ...RULEBOOK.tools.issue_refund!, handlerTimeoutMs: ms },
+      export_customers: { ...RULEBOOK.tools.export_customers!, handlerTimeoutMs: ms },
+    },
+  };
+}
+
+/** The text of the result stored for the hold, if any. */
+async function storedText(f: ReturnType<typeof fixture>, holdId: string): Promise<string | undefined> {
+  const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.request, now: () => f.now() });
+  const key = holdKeyOf(f.content, holdId);
+  const found = await f.memory.get<CallHoldRecord>(key);
+  const result = await holds.readResult(holdId, { key, version: found!.version, record: found!.value });
+  return result === undefined ? undefined : textOf(result);
+}
+
+/** The hold's records of a phase, and its hold.uncertain events. */
+async function about(f: ReturnType<typeof fixture>, holdId: string) {
+  const evidence = (await f.evidence()).filter((e) => e.holdId === holdId);
+  return {
+    authorized: evidence.filter((e) => e.phase === 'authorized'),
+    uncertain: evidence.filter((e) => e.phase === 'uncertain').sort((a, b) => a.ts - b.ts),
+    completed: evidence.filter((e) => e.phase === 'completed'),
+    uncertainEvents: (await f.events()).filter((e) => e.holdId === holdId && e.type === 'hold.uncertain'),
+  };
+}
+
+/** A hold approved whose run hangs (answering `answer` once released), then marked copy_died by the sweep past its deadline. */
+async function swept(
+  f: ReturnType<typeof fixture>,
+  tool: 'issue_refund' | 'export_customers',
+  answer: unknown,
+  timeoutMs: number,
+  behave: () => void = () => f.hang(tool, answer),
+) {
+  behave();
+  const handle = tool === 'issue_refund' ? await f.planHandle() : await f.planHandle(['export_customers']);
+  const holdId = tool === 'issue_refund' ? await f.held(tool, REFUND(handle)) : await f.held(tool, { segment: 'all', plan_handle: handle });
+  expect(await f.decide(tool === 'issue_refund' ? BOB : CAROL, holdId)).toEqual({ ok: true, status: 'executing' });
+  const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.request, now: () => f.now() });
+  f.advance(timeoutMs + RUN_DEADLINE_MARGIN_MS);
+  expect((await holds.sweep()).uncertain).toBe(1);
+  expect((await f.record(holdId)).executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'copy_died' });
+  return { holdId, handle };
+}
+
+describe('EO: a tool error for an execution already uncertain adds one uncertain record and no event (§4.3 (a), B-20-6)', () => {
+  it('EO-uncertain-late: a run times out (one hold.uncertain event), then its tool error arrives late: still one event, deadLetterUntil unchanged, errorClass tool_error, the error kept for the operator, and one record <id>.late.uncertain with hold.after_uncertain', async () => {
+    const f = fixture();
+    f.hang('issue_refund', toolError('card declined, late'));
+    const handle = await f.planHandle();
+    const holdId = await f.held('issue_refund', REFUND(handle));
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    const before = await f.record(holdId);
+    expect(before.executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'handler_timeout' });
+    expect((await about(f, holdId)).uncertainEvents).toHaveLength(1);
+    // Time passes on the gate clock, so a second retention would show.
+    f.advance(60_000);
+    f.release();
+    await f.settled();
+    // At most one hold.uncertain event per execution (D-20-23 (1)).
+    const { authorized, uncertain, uncertainEvents } = await about(f, holdId);
+    expect(uncertainEvents).toHaveLength(1);
+    const after = await f.record(holdId);
+    expect(after.status).toBe('uncertain');
+    expect(after.deadLetterUntil).toBe(before.deadLetterUntil);
+    expect(after.executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'tool_error' });
+    expect(uncertain.map((e) => [e.decisionId, e.rulesFired, e.outcome])).toEqual([
+      [`${authorized[0]!.decisionId}.uncertain`, ['hold.uncertain', 'hold.handler_timeout'], 'allow'],
+      [`${authorized[0]!.decisionId}.late.uncertain`, ['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain'], 'allow'],
+    ]);
+    // The latest execution, its dead letter live: the error is stored for the operator. The operation stays uncertain and charged.
+    expect(await storedText(f, holdId)).toBe('card declined, late');
+    expect((await f.memory.get<OperationRecord>(after.executions[0]!.opKey))!.value.status).toBe('uncertain');
+    expect((await f.plan(handle)).used.issue_refund).toEqual({ calls: 1, measure: 20_000 });
+  });
+
+  it('EO-uncertain-ontime: the sweep marks a run copy_died, then its tool error arrives on time: errorClass tool_error, the error kept, one record <id>.late.uncertain, no second event (it was dropped before)', async () => {
+    const f = fixture({ rulebook: slowRuns(60_000) });
+    const { holdId, handle } = await swept(f, 'issue_refund', toolError('card declined'), 60_000);
+    const before = await f.record(holdId);
+    f.release();
+    await f.settled();
+    const after = await f.record(holdId);
+    expect(after.status).toBe('uncertain');
+    expect(after.deadLetterUntil).toBe(before.deadLetterUntil);
+    expect(after.executions[0]).toMatchObject({ outcome: 'uncertain', errorClass: 'tool_error' });
+    const { authorized, uncertain, uncertainEvents } = await about(f, holdId);
+    expect(uncertainEvents).toHaveLength(1);
+    const late = uncertain.filter((e) => e.rulesFired.includes('hold.after_uncertain'));
+    expect(late.map((e) => [e.decisionId, e.rulesFired])).toEqual([
+      [`${authorized[0]!.decisionId}.late.uncertain`, ['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain']],
+    ]);
+    expect(uncertain.map((e) => e.rulesFired)).toEqual([['hold.uncertain', 'hold.copy_died'], ['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain']]);
+    expect(await storedText(f, holdId)).toBe('card declined');
+    expect((await f.memory.get<OperationRecord>(after.executions[0]!.opKey))!.value.status).toBe('uncertain');
+    expect((await f.plan(handle)).used.issue_refund!.calls).toBe(1);
+  });
+
+  it('EO-none: for a sideEffects none tool, a tool error after uncertain maps to failed and settles the dead letter as failed, as before', async () => {
+    const f = fixture({ rulebook: slowRuns(60_000) });
+    const { holdId, handle } = await swept(f, 'export_customers', toolError('export failed'), 60_000);
+    f.release();
+    await f.settled();
+    const after = await f.record(holdId);
+    expect(after.status).toBe('failed');
+    expect(after.executions[0]).toMatchObject({ outcome: 'failed', errorClass: 'copy_died' });
+    const { authorized, completed, uncertainEvents } = await about(f, holdId);
+    expect(uncertainEvents).toHaveLength(1);
+    expect(completed.map((e) => [e.decisionId, e.rulesFired])).toEqual([[`${authorized[0]!.decisionId}.completed`, ['hold.failed']]]);
+    expect(await f.call(ALICE, 'export_customers', { hold_id: holdId })).toEqual(toolError('export failed'));
+    expect((await f.plan(handle)).used.export_customers).toEqual({ calls: 0, measure: 0 });
+    expect((await f.events()).filter((e) => e.holdId === holdId && e.type === 'hold.completed').map((e) => e.status)).toEqual(['failed']);
+  });
+
+  it('EO-drop: after uncertain, the run\'s own handler timeout and a lost reply stay dropped (I-2): no record, no event, nothing changed', async () => {
+    // The run's own timer fires after the sweep marked it copy_died (the subject is that timeout: 1.5 s).
+    const f = fixture({ rulebook: slowRuns(1_500) });
+    const { holdId } = await swept(f, 'issue_refund', 'never sent', 1_500);
+    const before = await f.record(holdId);
+    const evidence = (await f.evidence()).length;
+    await f.settled();
+    expect(await f.record(holdId)).toEqual(before);
+    expect((await f.evidence()).length).toBe(evidence);
+    expect((await about(f, holdId)).uncertainEvents).toHaveLength(1);
+
+    // A lost reply (the dispatch rejects) after copy_died.
+    const g = fixture({ rulebook: slowRuns(60_000) });
+    let lose: ((error: Error) => void) | undefined;
+    const { holdId: lost } = await swept(g, 'issue_refund', undefined, 60_000, () => {
+      g.behave.issue_refund = () => new Promise((_, reject) => (lose = reject));
+    });
+    const sweptRecord = await g.record(lost);
+    const count = (await g.evidence()).length;
+    lose!(new Error('connection lost'));
+    await g.settled();
+    expect(await g.record(lost)).toEqual(sweptRecord);
+    expect((await g.evidence()).length).toBe(count);
+    expect((await about(g, lost)).uncertainEvents).toHaveLength(1);
+  });
+
+  it('EO-noop: a conflict on the new record\'s evidence key (expected absent) is a no-op, not an error: nothing is written', async () => {
+    let injected = false;
+    const f = fixture({
+      wrap: (memory) =>
+        around(memory, async (batch) => {
+          // Another writer commits the record's key between the read and this batch.
+          const key = Object.keys(batch.put).find((k) => k.endsWith('.late.uncertain/uncertain'));
+          if (key !== undefined && !injected) {
+            injected = true;
+            await memory.commit({ expect: { [key]: 0 }, put: { [key]: { already: true } } });
+          }
+        }),
+    });
+    f.hang('issue_refund', toolError('declined'));
+    const holdId = await f.held('issue_refund', REFUND(await f.planHandle()));
+    expect(await f.decide(BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await f.settled();
+    const before = await f.record(holdId);
+    const op = await f.memory.get(before.executions[0]!.opKey);
+    const events = (await f.events()).length;
+    f.release();
+    await f.settled();
+    expect(injected).toBe(true);
+    expect(await f.record(holdId)).toEqual(before);
+    expect(await f.memory.get(before.executions[0]!.opKey)).toEqual(op);
+    expect((await f.events()).length).toBe(events);
+    expect(await f.memory.get(resultKeyOf(holdKeyOf(f.content, holdId)))).toBeUndefined();
+  });
+});
