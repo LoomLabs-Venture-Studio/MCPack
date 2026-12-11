@@ -13,7 +13,9 @@ The conformance suite now checks checkpoint stores. `checkCheckpointStore(open, 
 - `1ab4140` feat(20-09b): checkCheckpointStore, the store checks (Task 2)
 - `0d4b6b7` test(20-09b): the references pass the suite together (Task 3, SC1)
 - `c8490ff` docs(20-09b): CHANGELOG: the @llvs/mcpack/conformance subpath
-- this summary
+- `a0f811f` this summary (updated after the CTO's review)
+- `68b1971` fix(20-09b): the file store hands startup a later checkpoint version (§2.4)
+- `011f96f` docs(20-09b): a store that never answers takes about 2.5 minutes to report
 
 ## Task 1: the reference store's refusals (B-20-7)
 
@@ -23,8 +25,13 @@ The conformance suite now checks checkpoint stores. `checkCheckpointStore(open, 
   `MCPack: the checkpoint store's latest checkpoint has version 1, which this gate can't read (it reads version 0); the gate won't start without comparing the journal with it.`
 
   Other values of `v` (-1, 1.5, `'1'`, 2^53, null) still get `checkpointStoreInvalid('v is not 0')`. Through `anchoredSink` over a store holding a `v: 1` checkpoint, startup rejects with this message and appends nothing.
+- **The file store passes a later version on (`68b1971`, after the CTO's review).** Its `latest()` used to check its last line's whole shape, so a `v: 1` line written by a newer MCPack failed as `the last line of checkpoints.jsonl isn't a checkpoint: …` and startup never named the version. Now `latest()` returns a last line whose `v` is a whole number from 1 as it is, whatever its other fields, and startup refuses with the message above.
+  - The test for a later version is the one startup uses (`laterCheckpointVersion`, now exported from `checkpoint.ts`, `@internal`), so the store passes on exactly what startup names.
+  - A line that isn't a JSON object, or whose `v` isn't a whole number from 1, fails as before.
+  - `append` is unchanged: it still refuses after such a line, and B-20-7 still refuses a malformed checkpoint.
+  - Fail-first tests: a served deployment's `checkpoints.jsonl` with a `v: 1` line appended makes the restart refuse with this message, and leaves the file as it was. The store returns later lines, refuses to append after them, and rejects the other bad lines.
 - **The file store's `append`** (`src/evidence/file-sink.ts`) runs `checkpointProblem` first, before any read, lock or file creation, and refuses a malformed checkpoint with `MCPack: the checkpoint store refused a checkpoint that isn't valid: <fixed text>.` A counted I/O seam shows zero I/O calls and no file created. After reading its tail, and before `appendVerdict`, it refuses a checkpoint for a deployment other than its chain's with `MCPack: the checkpoint store holds another deployment's chain, so it refused this checkpoint.` Nothing is written. An empty store still takes any deployment's first checkpoint.
-- **CHANGELOG:** a B-20-7 entry (fixed texts, the named version, and who must change). **docs/evidence.md:** a Messages-table row for the version message.
+- **CHANGELOG:** a B-20-7 entry (fixed texts, the named version and the file store's part in it, and who must change). **docs/evidence.md:** a Messages-table row for the version message, and a `checkpoints.jsonl` bullet for a later version's line.
 
 ## Task 2: the store checks
 
@@ -96,16 +103,16 @@ The CTO's override of plan check n1: §3.5's plain-node runs live here.
 
 ## Where the plan or draft and the build differ
 
-- **R4 without `wrongCredentials`** (remote) is `notChecked`. §3.2 names only `fault` and `tearNextAppend` as hooks whose absence lists a check, so R4's case isn't stated. R4's row says it applies to remote stores unless `wrongCredentials` is null. §3.2's rule says `ok` needs every required check that applies. A skip would let a remote store be `ok` without R4 ever running.
+- **R4 without `wrongCredentials`** (remote) is `notChecked`; the CTO confirmed this reading. §3.2's hook list names only `fault` and `tearNextAppend`, but R4's row says it applies to remote stores unless `wrongCredentials` is null, and `ok` needs every required check that applies.
 - **X4 runs on the same instance.** The torn append itself must reject (§2.3 rule 4), and the next append must be ok.
 - **V2, remote:** "both chains are unchanged" is judged by comparing B's `latest` before and after the refused appends.
-- **A store that never answers** costs about one deadline per check: roughly 2.5 min at core's 10 s. There is no stall shortcut like the sink's. Every call is judged as core would judge it.
+- **A store that never answers** costs about one deadline per check: about 2.5 minutes at core's 10 s. There is no stall shortcut like the sink's. The CTO decided to keep judging every call. This is stated in `checkCheckpointStore`'s doc comment and the CHANGELOG entry (`011f96f`). The suite's docs page is 20-15b's `docs/contracts.md`, which doesn't exist yet; it should carry the sentence too.
 - **`checkCheckpointStoreWithin(deadlineMs, …)`**, a test seam, is exported from `src/conformance/store.ts` (`@internal`) but not from the entry, so the tests run in milliseconds.
-- **The file store and later versions:** its own tail check refuses a `v: 1` line before startup can name the version. Startup fails closed with `MCPack: the checkpoint store's read failed (MCPack: the last line of checkpoints.jsonl isn't a checkpoint: v is not 0.); …`. This is unchanged here; it is a follow-up candidate.
+- **The file store and later versions:** fixed in `68b1971` (Task 1 above). The CTO's instruction said "an integer `v` other than 0". I used startup's own test (a whole number from 1), so the store never passes on a line that startup wouldn't name. A `v: -1` line fails in the store, as before, instead of in startup's shape check; both refuse startup.
 
 ## Files outside `files_modified`, and why
 
-- `docs/evidence.md`: the new startup message in the Messages table.
+- `docs/evidence.md`: the new startup message in the Messages table, and the `checkpoints.jsonl` bullet.
 - `test/conformance-engine.test.ts`: its export-list test now names `checkCheckpointStore`. Its plain-node tests moved to `test/conformance.test.ts`, and its reference-engine setup to the new `test/support/conformance-references.ts`, which both files import.
 
 ## Gates
@@ -123,3 +130,12 @@ On this machine (Node 22.23.3, WSL 2, 2026-12-11), on `feat/20-conformance-e2e` 
 | `cmp README.md docs/docs.md` | Identical |
 | Latency | Not run locally (CTO's instruction); nothing here is on the call path |
 | Private terms, every file in the diff | 0 hits |
+
+After the fix and the docs sentence (`68b1971`, `011f96f`), as the CTO asked (no full coverage run):
+
+| Step | Result |
+|---|---|
+| `npm run typecheck`, `npm run typecheck:test`, `npm run build` | Exit 0 |
+| `npx vitest run test/checkpoints.test.ts test/conformance-store.test.ts test/conformance.test.ts test/evidence-sink.test.ts test/cli-mcpack.test.ts` | 5 files, 318 passed, 1 todo; the reference store's conformance checks still pass |
+| `npm run check:invisible` | Exit 0, 626 files clean |
+| `cmp README.md docs/docs.md` | Identical |
