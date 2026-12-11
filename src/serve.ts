@@ -59,8 +59,8 @@ import type { ProofVerifier } from './approvals/dead-letter.js';
 import { deadLetterRolesOf } from './approvals/dead-letter.js';
 import { currentEnvironment, journalApproverSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty } from './approver/listener.js';
 // Single duties across copies (19-12).
-import { createDuties } from './journal/duties.js';
-import type { Duties, DutyHandle, DutyWork } from './journal/duties.js';
+import { createDuties, DUTY_HEARTBEAT_MS, heartbeatFile, nodeHeartbeatIo } from './journal/duties.js';
+import type { Duties, DutyHandle, DutyWork, HeartbeatIo } from './journal/duties.js';
 import type { CheckpointStore } from './evidence/sink.js';
 import { checkScope, createHoldEventDelivery } from './events/delivery.js';
 import type { HoldEventDelivery, HoldEventSubscriber } from './events/delivery.js';
@@ -1541,13 +1541,23 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   const opened = store;
   const anchoring = anchor;
   // Step 3: the announcement appended and acknowledged before this copy's writer record and before serving.
-  slot.anchored = await extendAsDrainHolder(locks, anchoring, () =>
-    anchoring!.extend({
-      commit: (put) => opened.commit({ put }),
-      journalPath: join(dir, JOURNAL_FILE),
-      fileOps,
-      gateNow: () => assembled.gate.now(),
-    }),
+  slot.anchored = await extendAsDrainHolder(
+    locks,
+    anchoring,
+    () =>
+      anchoring!.extend({
+        commit: (put) => opened.commit({ put }),
+        journalPath: join(dir, JOURNAL_FILE),
+        fileOps,
+        gateNow: () => assembled.gate.now(),
+      }),
+    // The drain duty's heartbeat, as the duties write it (their seams: tests never touch the disk).
+    {
+      path: heartbeatFile(config.dir, 'drain'),
+      io: journal.io.duties?.heartbeat ?? nodeHeartbeatIo,
+      wallNow: journal.io.duties?.wallNow ?? Date.now,
+      everyMs: journal.io.duties?.heartbeatMs ?? DUTY_HEARTBEAT_MS,
+    },
   );
   if (switching) {
     await store.writeWriterRecord();
@@ -1977,23 +1987,47 @@ async function authorityRead(slot: JournalSlot): Promise<boolean> {
 }
 
 /**
+ * Exported for tests only (review I-9); never part of the public API.
+ *
  * Startup's extend of the checkpoint store (19-13), under the drain duty's
  * lock (19-12; 19-13 carry): two copies starting at once never append to a
  * local `checkpoints.jsonl` side by side. When another copy holds the drain
  * duty, its holder keeps the store, and this copy only notes the latest it
  * read.
+ *
+ * While it holds the lock, this copy writes the drain duty's heartbeat as a
+ * holder does (review I-9): in the step that takes the lock, then every
+ * heartbeat until the extend settles. A standby that finds the lock busy
+ * then sees a live holder, not a paused one, however long a remote store or
+ * a slow disk keeps the extend. A failed write is ignored (a missed beat
+ * costs at most a takeover, which the epoch makes safe). The timer stops
+ * before the lock is released, and the heartbeat isn't set back: this
+ * copy's duties claim the drain duty next.
  */
-async function extendAsDrainHolder(
-  locks: LockProvider,
+export async function extendAsDrainHolder(
+  locks: Pick<LockProvider, 'tryExclusive' | 'release'>,
   anchor: { readonly latest: Checkpoint | null } | undefined,
   extend: () => Promise<Checkpoint | null>,
+  heartbeat: { readonly path: string; readonly io: Pick<HeartbeatIo, 'touch'>; readonly wallNow: () => number; readonly everyMs: number },
 ): Promise<Checkpoint | null | undefined> {
   if (anchor === undefined) return undefined;
   // One try: a copy holding the drain duty keeps it for its lifetime, and then keeps the store too.
   if (!locks.tryExclusive('duty-drain')) return anchor.latest;
+  const beat = (): void => {
+    try {
+      // Never waited on (the real write is synchronous); a rejection is dropped like a throw.
+      void Promise.resolve(heartbeat.io.touch(heartbeat.path, heartbeat.wallNow())).catch(() => undefined);
+    } catch {
+      // Ignored: see above.
+    }
+  };
+  beat();
+  const timer = setInterval(beat, heartbeat.everyMs);
+  timer.unref();
   try {
     return await extend();
   } finally {
+    clearInterval(timer);
     locks.release('duty-drain');
   }
 }

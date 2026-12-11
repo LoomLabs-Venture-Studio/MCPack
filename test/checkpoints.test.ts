@@ -55,15 +55,15 @@ import { CHECKPOINTS_FILE, createFileEvidenceSink, fileEvidenceSink } from '../s
 import type { FileSinkIo } from '../src/evidence/file-sink.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
 import type { EvidenceBody, UnchainedRecord } from '../src/journal/chain.js';
-import { dutyKey } from '../src/journal/duties.js';
+import { dutyKey, heartbeatFile } from '../src/journal/duties.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import { canonicalJson, type JournalRecord } from '../src/journal/format.js';
 import { inspectJournal } from '../src/journal/recover.js';
 import { MCPACK_EXIT, runMcpackCli } from '../src/journal/tool.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, ENABLE_CHECKPOINTS_NEEDS_STORE, fencedCheckpoints, startAssembled } from '../src/serve.js';
-import type { Assembled, EvidenceIo } from '../src/serve.js';
+import { assemble, ENABLE_CHECKPOINTS_NEEDS_STORE, extendAsDrainHolder, fencedCheckpoints, startAssembled } from '../src/serve.js';
+import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { EvidenceRecord, HashSetting } from '../src/state/store.js';
 import type { EvidenceConfig, MCPackConfig } from '../src/types.js';
@@ -163,7 +163,7 @@ function deploymentKeys(principal = 'p1'): DeploymentKeysConfig {
 interface Deployment {
   readonly journalDir: string;
   readonly journalPath: string;
-  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo }): Promise<Assembled>;
+  start(over?: { evidence?: EvidenceConfig; io?: EvidenceIo; journal?: JournalIo }): Promise<Assembled>;
 }
 
 async function deployment(options: { generation?: number; keys?: DeploymentKeysConfig } = {}): Promise<Deployment> {
@@ -193,7 +193,7 @@ async function deployment(options: { generation?: number; keys?: DeploymentKeysC
       const assembled = assemble(config, {
         ...createBuildBackend(tools()),
         serverInfo: { name: 'cp-test', version: '1.0.0' },
-        journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' },
+        journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', ...over.journal },
         evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, log: () => undefined, ...over.io },
       });
       const started = await startAssembled(assembled);
@@ -1129,5 +1129,98 @@ describe('I-10: a remote checkpoint store takes appends only from the drain duty
     expect(await fencedCheckpoints(remote, bare).append(cp(6), signal())).toEqual({ ok: true });
     expect(appended).toEqual([1, 5, 6]);
     expect(freshReads).toHaveLength(reads);
+  });
+});
+
+describe("I-9: startup's extend, under the drain duty's lock, keeps the duty's heartbeat", () => {
+  it('I-9: the heartbeat is written when the lock is taken and every heartbeat while the extend runs, never set back; then it stops', async () => {
+    const store = memoryCheckpointStore();
+    let reached!: () => void;
+    const extending = new Promise<void>((resolve) => (reached = resolve));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    // Startup's extend appends the first checkpoint: a slow store (a remote one) holds it there.
+    store.beforeAppend = () => {
+      reached();
+      return held;
+    };
+    const touches: (readonly [string, number])[] = [];
+    let wall = 1_000_000;
+    const d = await deployment();
+    const starting = d.start({
+      evidence: { sink: anchoredSink(store) },
+      journal: { duties: { timers: false, heartbeatMs: 5, wallNow: () => wall, heartbeat: { touch: (path, ms) => void touches.push([path, ms]), mtimeMs: async () => null } } },
+    });
+    await extending;
+    const drainBeat = heartbeatFile(d.journalDir, 'drain');
+    expect(touches).toContainEqual([drainBeat, 1_000_000]);
+    wall = 1_000_100;
+    await vi.waitFor(() => expect(touches).toContainEqual([drainBeat, 1_000_100]), { timeout: 5_000, interval: 5 });
+    release();
+    const started = await starting;
+    expect(store.held).toHaveLength(1);
+    // The duties claimed the drain duty after the extend (their first round, no timers here); then nothing beats.
+    expect(started.journal!.duties()!.held('drain')).toBe(true);
+    const count = touches.length;
+    wall = 1_000_200;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(touches).toHaveLength(count);
+    expect(touches.filter(([, ms]) => ms === 0)).toEqual([]);
+  });
+
+  it('I-9: no lock, no heartbeat; a failed write is ignored; the timer stops before the lock is released, also when the extend fails', async () => {
+    const events: string[] = [];
+    let busy = false;
+    const locks = {
+      tryExclusive: (name: string) => (events.push(`try ${name}`), !busy),
+      release: (name: string) => void events.push(`release ${name}`),
+    };
+    let wall = 7;
+    let fail: 'throw' | 'reject' | undefined;
+    const io = {
+      touch: (path: string, ms: number): void | Promise<void> => {
+        events.push(`touch ${path} ${ms}`);
+        if (fail === 'throw') throw new Error('EACCES');
+        if (fail === 'reject') return Promise.reject(new Error('EACCES'));
+      },
+    };
+    const heartbeat = { path: 'drain.hb', io, wallNow: () => wall, everyMs: 2 };
+    const latest = { seq: 1 } as Checkpoint;
+    // No checkpoint store: nothing to extend, no lock.
+    expect(await extendAsDrainHolder(locks, undefined, async () => latest, heartbeat)).toBeUndefined();
+    expect(events).toEqual([]);
+    // Another copy holds the drain duty: this one notes the latest it read, and writes no heartbeat.
+    busy = true;
+    expect(await extendAsDrainHolder(locks, { latest }, async () => Promise.reject(new Error('never')), heartbeat)).toBe(latest);
+    expect(events).toEqual(['try duty-drain']);
+    busy = false;
+    events.length = 0;
+    // A slow extend: the heartbeat at once, then every heartbeat, until it settles; then the lock goes, and nothing beats.
+    let finish!: (cp: Checkpoint) => void;
+    const extending = extendAsDrainHolder(locks, { latest }, () => new Promise<Checkpoint>((resolve) => (finish = resolve)), heartbeat);
+    expect(events).toEqual(['try duty-drain', 'touch drain.hb 7']);
+    wall = 8;
+    await vi.waitFor(() => expect(events.filter((e) => e === 'touch drain.hb 8').length).toBeGreaterThan(1), { timeout: 5_000, interval: 1 });
+    const extended = { seq: 2 } as Checkpoint;
+    finish(extended);
+    expect(await extending).toBe(extended);
+    expect(events.at(-1)).toBe('release duty-drain');
+    const settled = events.length;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(events).toHaveLength(settled);
+    // Writes that throw or reject are ignored; an extend that fails still stops the timer and releases the lock.
+    for (const failure of ['throw', 'reject'] as const) {
+      fail = failure;
+      events.length = 0;
+      let refuse!: (error: Error) => void;
+      const failing = extendAsDrainHolder(locks, { latest }, () => new Promise<Checkpoint>((_, reject) => (refuse = reject)), heartbeat);
+      await vi.waitFor(() => expect(events.filter((e) => e.startsWith('touch')).length).toBeGreaterThan(1), { timeout: 5_000, interval: 1 });
+      refuse(new Error('the store refused'));
+      await expect(failing).rejects.toThrow('the store refused');
+      expect(events.at(-1)).toBe('release duty-drain');
+      const after = events.length;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(events).toHaveLength(after);
+    }
   });
 });
