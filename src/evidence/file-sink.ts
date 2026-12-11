@@ -126,7 +126,9 @@ const REOPEN = new WeakMap<object, () => Promise<void>>();
  * one appender at a time, and the highest `evidenceSeq` it holds is kept in
  * memory, so a copy that starts sending reopens it first: the handle closes,
  * and the next write reads the newest file again, with the same `dir`,
- * `maxFileBytes` and `io`. Only `src/serve.ts` calls it.
+ * `maxFileBytes` and `io`. `src/evidence/sink.ts` calls it to recognise a
+ * configured one, which it returns as it is (carry 22, 20-02), and
+ * `src/serve.ts` to reopen the sink before sending.
  *
  * @since v2.0 (Phase 19)
  */

@@ -165,6 +165,7 @@ A value for which `fileSinkReopen` finds a reopen is a reference file sink, reco
    - `test/multi-copy/evidence-review.multi.ts`: carry 22's change is in-process identity, which no child can observe. T3d already covers a configured file sink across real copies and passes unchanged.
 5. **Compaction duty not wired as a reporter.** The compacting copy keeps its own old versions as aliases (CP-1), so its fence doesn't go stale from its own compaction. If another copy compacts while this copy holds compaction (only after a handover), its fenced commits still renew at the next beat or retry, as before. They aren't reported.
 6. **Not fail-first: `1c1eb27`'s two tests.** They cover the new re-read's guard paths (an unreadable record; a duty unregistered while the re-read waits). On the base they fail only because the method doesn't exist.
+7. **Docs follow-up (asked by the CTO after review).** A `docs(20-02)` commit brings the out-of-date docs from §5 in line with the code: `CHANGELOG.md` (the known-limits bullet, and the Phase 19 bullet "A duty holder's claim survives another copy's compaction", which said the same), `docs/journal.md` (the duty paragraph, the note after the line, and the operator-messages table), and the `fileSinkReopen` comment in `src/evidence/file-sink.ts`. `README.md` and `docs/docs.md` are untouched.
 
 ## 5. For the CTO
 
