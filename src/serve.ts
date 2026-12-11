@@ -97,7 +97,15 @@ import { EVIDENCE_UNAVAILABLE, EvidenceBuffer, guardApprovals, isOrdinaryBatch }
 import { createEvidenceDrain, fenceCurrent, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
 // Checkpoints (19-13).
-import { compareJournalFile, createCheckpointer, readEnableCheckpointsAtSeq, readStartupAnchor, recordAnchor, splitCheckpointConfirmation } from './evidence/checkpoint.js';
+import {
+  compareJournalFile,
+  createCheckpointer,
+  readEnableCheckpointsAtSeq,
+  readStartupAnchor,
+  recordAnchor,
+  splitCheckpointConfirmation,
+  writeCheckpointConfirmation,
+} from './evidence/checkpoint.js';
 import type { CheckpointTimer } from './evidence/checkpoint.js';
 import type { Checkpoint } from './evidence/sink.js';
 import type { HashSetting, RecoveryReport } from './state/store.js';
@@ -1285,6 +1293,8 @@ export interface JournalSlot {
   setting?: HashSetting;
   anchored?: Checkpoint | null;
   anchorAppended?: { readonly count: number; readonly lastSeq: number | null };
+  /** 20-04 (carry 11): the one-time confirmation this copy verified but didn't write (it skipped the extend), until it does. */
+  confirmation?: { readonly seq: number; readonly evidenceSeq: number } | null;
   /** Tool calls the gate dispatched that haven't answered yet (19-08: what a draining copy finishes). */
   inFlight?: number;
   /** Set once a higher configuration generation was read (19-08): the copy drains, then exits. */
@@ -1564,6 +1574,8 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
     await takePresence(locks, io.presenceWaitMs);
   }
   slot.anchorAppended = anchor?.appended;
+  // 20-04 (carry 11): written once this copy holds the drain duty (startDuties).
+  slot.confirmation = anchor?.unwrittenConfirmation ?? null;
   // A repaired torn tail's gap record (19-09: metrics().evidence.gapRecords).
   slot.startupGap = report.tornTailBytes > 0;
 }
@@ -2138,6 +2150,49 @@ export function createSweepDuty(sweepIdle: () => Promise<void>, waitMs: number):
 }
 
 /**
+ * The operator line when a copy holding the drain duty couldn't write the
+ * one-time confirmation it verified at startup (20-04) **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function confirmationNotWrittenLine(seq: number, error?: unknown): string {
+  const why = error === undefined ? 'another write kept conflicting' : error instanceof Error ? error.message : String(error);
+  return (
+    `MCPack: the record of config.evidence.enableCheckpointsAtSeq = ${seq} (mcpack/checkpoints-enabled) couldn't be written yet (${why}); ` +
+    'this copy tries again the next time it takes the drain duty. Checkpoints are anchored meanwhile.'
+  );
+}
+
+/**
+ * Exported for tests only (20-04); never part of the public API.
+ *
+ * The one-time confirmation this copy verified at startup but couldn't
+ * write there (another copy held the drain duty, so it skipped the extend;
+ * carry 11), written now that it holds that duty, fenced by it, before its
+ * drain sends anything. Exactly once across copies
+ * ({@link writeCheckpointConfirmation}). A failure is logged, and the copy
+ * tries again the next time it takes the duty.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export async function writeUnwrittenConfirmation(
+  slot: Pick<JournalSlot, 'confirmation' | 'drainDuty'>,
+  store: Parameters<typeof writeCheckpointConfirmation>[0],
+  gateNow: () => number,
+  log: (line: string) => void,
+): Promise<void> {
+  const enable = slot.confirmation;
+  const fence = slot.drainDuty?.fence();
+  if (enable == null || fence == null) return;
+  try {
+    if (await writeCheckpointConfirmation(store, enable, gateNow(), fence)) slot.confirmation = null;
+    else log(confirmationNotWrittenLine(enable.seq));
+  } catch (error: unknown) {
+    log(confirmationNotWrittenLine(enable.seq, error));
+  }
+}
+
+/**
  * Start this copy's duties (19-12; ADR-001 §4.7 item 8; D-19-21): the drain
  * (its checkpoints with it), the sweep (the gate's timer runs only in its
  * holder, its commits fenced), hold-event delivery when configured, and
@@ -2159,7 +2214,10 @@ async function startDuties(assembled: Assembled, journal: JournalSetup, slot: Jo
   slot.duties = duties;
   const drain = slot.drain;
   slot.drainDuty = duties.register('drain', {
-    start: () => drain?.dutyStarted(),
+    start: async () => {
+      await writeUnwrittenConfirmation(slot, store, () => assembled.gate.now(), log ?? ((line: string) => console.error(line)));
+      await drain?.dutyStarted();
+    },
     stop: async (reason) => {
       // A clean stop is the drain's own (its shutdown checkpoint, as holder); otherwise it stands by.
       if (reason === 'stopped') await drain?.stop();

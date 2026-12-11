@@ -51,6 +51,7 @@ import {
   rewrittenAtCheckpoint,
   settingDiffersAtCheckpoint,
   StartupAnchor,
+  writeCheckpointConfirmation,
 } from '../src/evidence/checkpoint.js';
 import type { CheckpointTimer } from '../src/evidence/checkpoint.js';
 import * as fsp from 'node:fs/promises';
@@ -65,7 +66,7 @@ import { inspectJournal } from '../src/journal/recover.js';
 import { MCPACK_EXIT, runMcpackCli } from '../src/journal/tool.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, ENABLE_CHECKPOINTS_NEEDS_STORE, extendAsDrainHolder, fencedCheckpoints, startAssembled } from '../src/serve.js';
+import { assemble, confirmationNotWrittenLine, ENABLE_CHECKPOINTS_NEEDS_STORE, extendAsDrainHolder, fencedCheckpoints, startAssembled, writeUnwrittenConfirmation } from '../src/serve.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { EvidenceRecord, HashSetting } from '../src/state/store.js';
@@ -959,6 +960,87 @@ describe("20-04: the one-time confirmation in a copy that skipped startup's exte
     await stop(c);
     expect(await confirmations()).toHaveLength(1);
   }, 60_000);
+
+  /** A journal's get and commit over the confirmation's key; the first `winners.length` commits lose a race to a copy that writes the record naming that seq. */
+  function journal(start?: unknown, winners: readonly number[] = []) {
+    let held: { version: number; value: unknown } | undefined = start === undefined ? undefined : { version: 4, value: start };
+    const commits: { expect?: Readonly<Record<string, number>>; put: Readonly<Record<string, unknown>> }[] = [];
+    const losing = [...winners];
+    return {
+      commits,
+      value: () => held?.value,
+      get: async (_key: string, opts?: { readonly fresh?: boolean }) => {
+        expect(opts).toEqual({ fresh: true });
+        return held;
+      },
+      commit: async (batch: { readonly expect?: Readonly<Record<string, number>>; readonly put: Readonly<Record<string, unknown>> }) => {
+        commits.push(batch);
+        const winner = losing.shift();
+        if (winner !== undefined) {
+          held = { version: (held?.version ?? 0) + 1, value: { v: 0, seq: winner, evidenceSeq: 1, ts: 1 } };
+          return { ok: false as const, conflict: `version:${CHECKPOINTS_ENABLED_KEY}` };
+        }
+        held = { version: (held?.version ?? 0) + 1, value: batch.put[CHECKPOINTS_ENABLED_KEY] };
+        return { ok: true as const };
+      },
+    };
+  }
+
+  it('writeCheckpointConfirmation: nothing when the record already names the seq; else a fenced compare-and-set that also clears the last known anchor, read again after a conflict, at most three times', async () => {
+    const enable = { seq: 9, evidenceSeq: 4 };
+    const fence = { 'mcpack/duty/drain': 3 };
+    const already = journal({ v: 0, seq: 9, evidenceSeq: 4, ts: 1 });
+    expect(await writeCheckpointConfirmation(already, enable, 7, fence)).toBe(true);
+    expect(already.commits).toEqual([]);
+    const absent = journal();
+    expect(await writeCheckpointConfirmation(absent, enable, 7, fence)).toBe(true);
+    expect(absent.commits).toEqual([{ expect: { ...fence, [CHECKPOINTS_ENABLED_KEY]: 0 }, put: { [CHECKPOINTS_ENABLED_KEY]: { v: 0, seq: 9, evidenceSeq: 4, ts: 7 }, [ANCHOR_KEY]: null } }]);
+    // An older confirmation (another seq) is replaced, at its version.
+    const older = journal({ v: 0, seq: 2, evidenceSeq: 1, ts: 1 });
+    expect(await writeCheckpointConfirmation(older, enable, 7, fence)).toBe(true);
+    expect(older.commits[0]!.expect).toEqual({ ...fence, [CHECKPOINTS_ENABLED_KEY]: 4 });
+    expect(older.value()).toEqual({ v: 0, seq: 9, evidenceSeq: 4, ts: 7 });
+    // Another copy wrote this very confirmation meanwhile: read again, and nothing more written.
+    const raced = journal(undefined, [9]);
+    expect(await writeCheckpointConfirmation(raced, enable, 7, fence)).toBe(true);
+    expect(raced.commits).toHaveLength(1);
+    // Three lost races (a fence this copy no longer holds conflicts the same way): not written.
+    const busy = journal(undefined, [1, 2, 3]);
+    expect(await writeCheckpointConfirmation(busy, enable, 7, fence)).toBe(false);
+    expect(busy.commits).toHaveLength(3);
+  });
+
+  it('the drain duty\'s start: writes a confirmation left unwritten, then forgets it; without one or without the duty, nothing; a failure is logged and kept for the next time', async () => {
+    const lines: string[] = [];
+    const log = (line: string) => lines.push(line);
+    const duty = (fence: Record<string, number> | null) => ({ fence: () => fence }) as never;
+    const slot: { confirmation?: { seq: number; evidenceSeq: number } | null; drainDuty?: never } = { confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: duty({ e: 1 }) };
+    const j = journal();
+    await writeUnwrittenConfirmation(slot, j, () => 7, log);
+    expect(j.value()).toEqual({ v: 0, seq: 9, evidenceSeq: 4, ts: 7 });
+    expect(slot.confirmation).toBeNull();
+    await writeUnwrittenConfirmation(slot, j, () => 8, log);
+    expect(j.commits).toHaveLength(1);
+    // Not the holder (no fence): nothing.
+    const notHolder = { confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: duty(null) };
+    await writeUnwrittenConfirmation(notHolder, journal(), () => 7, log);
+    expect(notHolder.confirmation).not.toBeNull();
+    // Conflicts each time: logged, kept.
+    const busy = { confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: duty({ e: 1 }) };
+    await writeUnwrittenConfirmation(busy, journal(undefined, [1, 2, 3]), () => 7, log);
+    expect(busy.confirmation).not.toBeNull();
+    // A journal that fails: logged, kept.
+    const failing = { get: async () => Promise.reject(new Error('the journal failed')), commit: async () => ({ ok: true as const }) };
+    await writeUnwrittenConfirmation(busy, failing, () => 7, log);
+    await writeUnwrittenConfirmation(busy, { ...failing, get: async () => Promise.reject('down') }, () => 7, log);
+    expect(lines).toEqual([confirmationNotWrittenLine(9), confirmationNotWrittenLine(9, new Error('the journal failed')), confirmationNotWrittenLine(9, 'down')]);
+    expect(lines[0]).toBe(
+      "MCPack: the record of config.evidence.enableCheckpointsAtSeq = 9 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); " +
+        'this copy tries again the next time it takes the drain duty. Checkpoints are anchored meanwhile.',
+    );
+    expect(lines[1]).toContain("couldn't be written yet (the journal failed);");
+    expect(lines[2]).toContain("couldn't be written yet (down);");
+  });
 });
 
 describe('CK-4: the reference store refuses a non-extending append and acknowledges an equal one again', () => {

@@ -36,8 +36,11 @@
  * journal: `config.evidence.enableCheckpointsAtSeq` set to the journal's last
  * seq, which the refusal prints. It then writes the state record
  * `mcpack/checkpoints-enabled` ({@link CHECKPOINTS_ENABLED_KEY}) and anchors
- * the journal's checkpoint records. Bound to the journal's last seq, a value
- * left in the configuration confirms nothing later.
+ * the journal's checkpoint records. A copy that verified it but skipped the
+ * extend, because another copy held the drain duty, writes the record once
+ * it takes that duty over ({@link writeCheckpointConfirmation}, 20-04).
+ * Bound to the journal's last seq, a value left in the configuration
+ * confirms nothing later.
  *
  * **While serving**, the drain anchors acknowledged evidence
  * ({@link createCheckpointer}): after the sink acknowledged a batch, at most
@@ -139,6 +142,43 @@ export async function recordAnchor(journal: AnchorJournal, seq: number): Promise
       return;
     }
   }
+}
+
+/**
+ * The one-time confirmation's batch: its {@link CHECKPOINTS_ENABLED_KEY}
+ * record, and the last known anchor cleared (it named the store this empty
+ * one replaced; 20-04).
+ */
+function confirmationPut(enable: { readonly seq: number; readonly evidenceSeq: number }, ts: number): Record<string, unknown> {
+  return { [CHECKPOINTS_ENABLED_KEY]: { v: 0, ...enable, ts }, [ANCHOR_KEY]: null };
+}
+
+/**
+ * 20-04 (carry 11): writes the one-time confirmation's record for a copy
+ * that verified it at startup but skipped the extend (another copy held the
+ * drain duty), once this copy holds that duty: exactly once across copies.
+ * The record is read afresh, and nothing is written when it already names
+ * `enable.seq`; otherwise a compare-and-set, with `fence` (the drain duty's),
+ * read again after a conflict, at most three times. Resolves true once the
+ * record names `enable.seq`, false when it couldn't be written (this copy
+ * tries again the next time it takes the duty).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export async function writeCheckpointConfirmation(
+  journal: AnchorJournal,
+  enable: { readonly seq: number; readonly evidenceSeq: number },
+  ts: number,
+  fence: Readonly<Record<string, number>>,
+): Promise<boolean> {
+  for (let attempt = 0; attempt < ANCHOR_RECORD_TRIES; attempt += 1) {
+    const found = await journal.get(CHECKPOINTS_ENABLED_KEY, { fresh: true });
+    const value = found?.value;
+    if (typeof value === 'object' && value !== null && (value as { seq?: unknown }).seq === enable.seq) return true;
+    const written = await journal.commit({ expect: { ...fence, [CHECKPOINTS_ENABLED_KEY]: found?.version ?? 0 }, put: confirmationPut(enable, ts) });
+    if (written.ok) return true;
+  }
+  return false;
 }
 
 // ─── The checkpoint chain ───────────────────────────────────────────────────────
@@ -646,6 +686,8 @@ export class StartupAnchor {
   /** `checkpoint` records after the latest's seq, in order, with the setting after each. */
   readonly #pending: { readonly record: EvidenceRecord; readonly setting: HashSetting }[] = [];
   #enable: { readonly seq: number; readonly evidenceSeq: number } | null = null;
+  /** Whether {@link extend} wrote the confirmation's record. */
+  #confirmed = false;
   #verified = false;
   #appended = 0;
   #lastAppendedSeq: number | null = null;
@@ -659,6 +701,16 @@ export class StartupAnchor {
   /** The store's latest checkpoint as this copy last read or extended it. */
   get latest(): Checkpoint | null {
     return this.#latest;
+  }
+
+  /**
+   * 20-04 (carry 11): the confirmation this copy verified and {@link extend}
+   * didn't write (this copy skipped it: another copy held the drain duty),
+   * or null. {@link writeCheckpointConfirmation} writes it once this copy
+   * holds that duty.
+   */
+  get unwrittenConfirmation(): { readonly seq: number; readonly evidenceSeq: number } | null {
+    return this.#confirmed ? null : this.#enable;
   }
 
   /** How many checkpoints {@link extend} appended, and the last one's seq (null for none): §8's counts start there. */
@@ -713,10 +765,9 @@ export class StartupAnchor {
     const timeoutMs = this.#options.timeoutMs ?? CHECKPOINT_READ_TIMEOUT_MS;
     const timer = this.#options.timer ?? realTimer;
     if (this.#enable !== null) {
-      // 20-04: the last known anchor named the store this empty one replaced.
-      const put = { [CHECKPOINTS_ENABLED_KEY]: { v: 0, ...this.#enable, ts: context.gateNow() }, [ANCHOR_KEY]: null };
-      const written = await context.commit(put);
+      const written = await context.commit(confirmationPut(this.#enable, context.gateNow()));
       if (!written.ok) throw new Error('MCPack: internal: the journal refused the checkpoints-enabled record.');
+      this.#confirmed = true;
     }
     let conflicts = 0;
     let next = 0;
