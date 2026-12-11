@@ -88,11 +88,12 @@ On this machine (Node 22.23.3, WSL 2, 2026-12-11):
 4. **`readEngineOutput(raw, engine, roles)`**, not `(raw, roles)`: the brand is read from the engine. It, `ENGINE_OUTPUT_PROBLEMS` and the two byte caps are exported from `risk-engine.ts` for 20-05b, not from the package root.
 5. **`hold: null` with outcome `hold` is refused** (B-20-11's "isn't an object"); an absent `hold` is allowed.
 6. **The `unreadable` problem text** for a throwing getter is new. Such output was `engine.error` before too.
+7. **The log-once set is bounded at 64 engine versions**, after which nothing more is logged (the plan's example). The signed rule 6 doesn't bound it; unbounded, an engine whose version changes on every call would grow memory. **Accepted by the CTO** (plan check, m8); 20-15b puts the bound in v1 §2.1.
 
 ## ADR change log (for the Phase 20 revision)
 
 - **ADR-004 v1, `RiskEngine` rule 4:** the refusals in the table above; `approverRole` is checked against `config.roles` (none under `allowAll`) at stage 7, the run on approval and `declare_intent`.
-- **Rule 6:** the signed line, once per escaped `name@version` per process, at most 64 versions remembered.
+- **Rule 6:** the signed line, once per escaped `name@version` per process, at most 64 versions remembered (deviation 7, accepted by the CTO; 20-15b adds the bound to v1 §2.1).
 - **Rule 8:** the lists are exported as `RESERVED_RULE_PREFIXES` and `RESERVED_RULE_IDS`. "The built-in rule engine is core's own and isn't checked" becomes: an engine made by `createRuleEngine` is exempt from rule 8 only, by a brand that can't be copied.
 - **Rulebook (new):** a condition or rolling cap ID that MCPack reserves is a startup error.
 
