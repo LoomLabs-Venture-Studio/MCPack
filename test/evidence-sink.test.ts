@@ -158,6 +158,19 @@ async function measured(started: Assembled): Promise<number> {
   return head;
 }
 
+/**
+ * Wait until the journal holds `count` evidence records and the drain has read them all. A call's `completed`
+ * record is committed after its answer with `durable: false` (src/pipeline/reserve.ts): it becomes readable at the
+ * next durable batch or the writer's idle flush (IDLE_FLUSH_MS, 20 ms), after the call returned. A test that needs
+ * a settled journal waits for it.
+ */
+async function measuredThrough(started: Assembled, count: number): Promise<void> {
+  await vi.waitFor(async () => {
+    expect((await journalEvidence(started)).length).toBe(count);
+    expect(evidence(started).headEvidenceSeq).toBe(count);
+  }, { timeout: 30_000, interval: 5 });
+}
+
 /** Wait until the sink has acknowledged everything in the journal. */
 async function drained(started: Assembled): Promise<number> {
   let head = 0;
@@ -912,8 +925,12 @@ describe('I-5: a configured fileEvidenceSink has the default sink\'s protection 
       });
       const duties = started.journal!.duties()!;
       const store = started.journal!.store()!;
+      // The journal's evidence: the startup checkpoint, then each ping's authorized and completed records (the
+      // completed one lands after the answer, so it is waited for: nothing else writes evidence here).
       await ping(started);
+      await measuredThrough(started, 3);
       const first = await drained(started);
+      expect(first).toBe(3);
       // Another copy takes the drain duty (a higher epoch): this copy stands by at its next retry.
       const epoch = (await store.get<{ epoch: number }>(dutyKey('drain')))!.value.epoch;
       await store.commit({ put: { [dutyKey('drain')]: { v: 0, epoch: epoch + 1, writer: 99, at: 1 } } });
@@ -921,7 +938,8 @@ describe('I-5: a configured fileEvidenceSink has the default sink\'s protection 
       expect(duties.held('drain')).toBe(false);
       await ping(started);
       await ping(started);
-      const head = await measured(started);
+      const head = 7;
+      await measuredThrough(started, head);
       // The other copy sends what followed to the same files, then stops before its position is recorded.
       const other = fileEvidenceSink({ dir });
       await other.write((await journalEvidence(started)).filter((r) => r.evidenceSeq > first), signal());
@@ -930,9 +948,8 @@ describe('I-5: a configured fileEvidenceSink has the default sink\'s protection 
       // The duty comes back: this copy sends again from the stored position, and its sink skips what the files hold.
       await duties.tick();
       expect(duties.held('drain')).toBe(true);
-      const last = await drained(started);
-      expect(last).toBeGreaterThanOrEqual(head);
-      expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual(Array.from({ length: last }, (_, i) => i + 1));
+      expect(await drained(started)).toBe(head);
+      expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual(Array.from({ length: head }, (_, i) => i + 1));
       expect(verifyEvidenceChain(sinkRecords(dir), { setting: SETTING }).ok).toBe(true);
     },
   );
