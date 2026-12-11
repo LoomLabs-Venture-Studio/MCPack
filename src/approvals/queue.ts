@@ -58,7 +58,7 @@ import type {
   ReadHold,
   RecordedDecision,
 } from '../holds/hold-store.js';
-import { isUsablePrincipal } from '../identity/resolver.js';
+import { isUsablePrincipal, principalAtEntry } from '../identity/resolver.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { releaseHold } from '../plans/admission.js';
 import type { UserAdmission } from '../plans/admission.js';
@@ -578,7 +578,9 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
 
   // ─── decide ──────────────────────────────────────────────────────────────────
 
-  const decide: ApprovalQueue['decide'] = async (approver, holdId, request) => {
+  const decide: ApprovalQueue['decide'] = async (given, holdId, request) => {
+    // Draft §7: only the checked copy from here on; one that fails is answered as an unusable approver.
+    const approver = principalAtEntry(given, 'a caller of handle.approvals');
     if (!isRecord(request) || (request.decision !== 'approve' && request.decision !== 'deny')) {
       throw new TypeError('MCPack: a decision must be { decision: "approve" | "deny", statementDigest, attestation? }.');
     }
@@ -707,7 +709,8 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     return { selfApproval: !asApproval.ok && asApproval.reason === 'self_approval' };
   };
 
-  const get: ApprovalQueue['get'] = async (approver, holdId) => {
+  const get: ApprovalQueue['get'] = async (given, holdId) => {
+    const approver = principalAtEntry(given, 'a caller of handle.approvals');
     if (typeof holdId !== 'string' || !isUsablePrincipal(approver)) return undefined;
     const ring = holds.contentKey();
     const hold = await readHold(ring, holdId, holds.now());
@@ -716,7 +719,8 @@ export function createApprovalQueue(opts: ApprovalQueueOptions): ApprovalQueue {
     return seen === undefined ? undefined : readHoldView({ holds, resource }, holdId, hold, seen.selfApproval);
   };
 
-  const list: ApprovalQueue['list'] = async (approver, filter) => {
+  const list: ApprovalQueue['list'] = async (given, filter) => {
+    const approver = principalAtEntry(given, 'a caller of handle.approvals');
     const status: unknown = isRecord(filter) ? filter.status : undefined;
     if (status !== undefined && (typeof status !== 'string' || !HOLD_STATUSES.has(status))) {
       throw new TypeError('MCPack: a hold list filter\'s status must be a hold status, such as "pending".');

@@ -78,7 +78,7 @@ import type {
   ReadHold,
   StoredRequest,
 } from '../holds/hold-store.js';
-import { isUsablePrincipal } from '../identity/resolver.js';
+import { isUsablePrincipal, principalAtEntry } from '../identity/resolver.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { planKeyOf, requesterOf } from '../plans/plan-store.js';
 import type { PlanHoldRecord, PlanRecord } from '../plans/plan-store.js';
@@ -517,7 +517,9 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     });
   };
 
-  const deadLetter: DeadLetters['deadLetter'] = async (operator, holdId) => {
+  const deadLetter: DeadLetters['deadLetter'] = async (given, holdId) => {
+    // Draft §7: only the checked copy from here on; one that fails is answered as an unusable operator.
+    const operator = principalAtEntry(given, 'a caller of handle.approvals');
     if (typeof holdId !== 'string' || !isUsablePrincipal(operator)) return undefined;
     const now = holds.now();
     const ring = holds.contentKey();
@@ -526,7 +528,8 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     return viewOf(ring, holdId, read);
   };
 
-  const deadLetters: DeadLetters['deadLetters'] = async (operator, filter) => {
+  const deadLetters: DeadLetters['deadLetters'] = async (given, filter) => {
+    const operator = principalAtEntry(given, 'a caller of handle.approvals');
     if (!isUsablePrincipal(operator)) return { items: [] };
     const now = holds.now();
     const ring = holds.contentKey();
@@ -711,7 +714,8 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
     return ok ? { ok: true, status: next.status } : undefined;
   };
 
-  const act: DeadLetters['act'] = async (operator, holdId, raw) => {
+  const act: DeadLetters['act'] = async (given, holdId, raw) => {
+    const operator = principalAtEntry(given, 'a caller of handle.approvals');
     const action = parseAction(raw);
     const decisionId = newDecisionId();
     // One caller-status answer per action, reused across its retries (ADR-003 §5.4).

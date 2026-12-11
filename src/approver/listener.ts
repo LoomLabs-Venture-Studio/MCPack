@@ -82,7 +82,7 @@ import {
 } from '@modelcontextprotocol/server';
 import type { Principal } from '../contracts.js';
 import type { ApprovalQueue } from '../approvals/queue.js';
-import { isUsablePrincipal } from '../identity/resolver.js';
+import { admitPrincipal } from '../identity/limits.js';
 import { decodeUtf8Strict, readLimitedBody } from '../transport/ingress.js';
 import { scanRawJson } from '../transport/raw-scan.js';
 import type { DutyHandle, DutyWork } from '../journal/duties.js';
@@ -465,17 +465,20 @@ async function prepareApprover(input: ApproverListenerInput, env: ListenerEnviro
   const developer = input.developer;
   const developerToken = developer === undefined ? undefined : sha256(await readDeveloperToken(developer.tokenFile, env.uid));
 
-  /** The developer approver's token, else the identity hook; any failure, or no usable principal, is undefined. */
+  /**
+   * The developer approver's token, else the identity hook; any failure, or a principal that fails the
+   * identity check (draft §7), is undefined. Only the checked copy is used; one MCPack made or admitted
+   * (the identity runtime's, the developer approver's static principal) is used as it is.
+   */
   const authenticate = async (authorization: string | undefined): Promise<Principal | undefined> => {
     if (typeof authorization !== 'string') return undefined;
     if (developerToken !== undefined) {
       // The scheme is case-insensitive (RFC 7235); the token is compared in constant time.
       const presented = /^Bearer ([A-Za-z0-9_-]+)$/i.exec(authorization)?.[1];
-      if (presented !== undefined && timingSafeEqual(sha256(presented), developerToken)) return developer!.principal;
+      if (presented !== undefined && timingSafeEqual(sha256(presented), developerToken)) return admitPrincipal(developer!.principal);
     }
     try {
-      const principal = await input.authenticate(authorization);
-      return isUsablePrincipal(principal) ? principal : undefined;
+      return admitPrincipal(await input.authenticate(authorization));
     } catch {
       return undefined;
     }

@@ -26,7 +26,8 @@ import {
 import type { IdentityResolver, Principal, VerifiedToken } from '../contracts.js';
 import { resolveGateMode } from './config.js';
 import type { IdentitySnapshot, StaticPrincipalConfig } from './config.js';
-import { admitPrincipal, warnOverLimitOnce } from './limits.js';
+import { admitPrincipal, isAdmittedPrincipal, warnOverLimitOnce } from './limits.js';
+import type { PrincipalSource } from './limits.js';
 import { mapVerifiedToken } from './principal.js';
 import { assertStaticAllowed, createStaticPrincipal } from './static.js';
 
@@ -178,21 +179,32 @@ function metadataUrlOf(identity: IdentitySnapshot, endpoint: 'mcp' | 'approver')
 }
 
 /**
- * A frozen principal of kind 'verified' or 'static' with non-empty issuer,
- * subject, budgetKey and userKey, and array delegation and scopes, all own
- * properties. The gate and the approvals apply it to their callers until
- * 20-07b moves them to the identity check (src/identity/limits.ts), which a
- * resolver's principal already goes through.
+ * A principal MCPack made or admitted (draft §7): its token mapping's, the
+ * static principal, or a checked copy of a principal from outside
+ * (src/identity/limits.ts). The gate and the approvals take a principal from
+ * outside through {@link principalAtEntry}, so the checks after entry (rule
+ * AR, the refused-attempt records) can't accept an object that skipped the
+ * identity check.
  *
  * @since v2.0 (Phase 17)
  */
 export function isUsablePrincipal(value: unknown): value is Principal {
-  if (!isObject(value) || !Object.isFrozen(value)) return false;
-  const kind = own(value, 'kind');
-  if (kind !== 'verified' && kind !== 'static') return false;
-  for (const key of ['issuer', 'subject', 'budgetKey', 'userKey']) {
-    const field = own(value, key);
-    if (typeof field !== 'string' || field === '') return false;
-  }
-  return Array.isArray(own(value, 'delegation')) && Array.isArray(own(value, 'scopes'));
+  return isAdmittedPrincipal(value);
+}
+
+/** What a principal that fails the identity check becomes at an entry point: frozen, empty, never admitted. */
+const NOT_ADMITTED = Object.freeze(Object.create(null) as object) as Principal;
+
+/**
+ * A principal from outside at an entry point of the gate or the approvals
+ * (draft §7, 20-07b): its checked, deep-frozen copy (a principal MCPack made
+ * or admitted is returned as it is), or, when it fails the check, a
+ * principal no check accepts, so the caller is answered exactly as for an
+ * unusable principal. Over an identity limit, `source`'s operator line, once
+ * per process.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function principalAtEntry(value: unknown, source: PrincipalSource): Principal {
+  return admitPrincipal(value, () => warnOverLimitOnce(source)) ?? NOT_ADMITTED;
 }

@@ -5,7 +5,7 @@ import type { GateHandlerContext, ToolBackend } from './backend.js';
 import { RESERVED_TOOLS } from './contracts.js';
 import type { CallToolArguments, Principal } from './contracts.js';
 import type { MCPackEngine } from './core.js';
-import { isUsablePrincipal } from './identity/resolver.js';
+import { isUsablePrincipal, principalAtEntry } from './identity/resolver.js';
 import { isToolAllowed } from './roles.js';
 import type { RoleConfig, ToolCallResult, ToolDefinition } from './types.js';
 import type { StrictSchema } from './canonical.js';
@@ -330,6 +330,12 @@ export interface GateOptions {
  * - `callTool`: exactly what the `tools/call` handler does, for a name and
  *   its raw arguments.
  * - `listTools`: the standard surface, the same for every caller.
+ *
+ * A principal handed to `callTool` (and so to `newServer`'s handlers) or
+ * `scanRefused` goes through the identity check (draft §7): only its checked,
+ * deep-frozen copy is used, one MCPack made or admitted is used as it is, and
+ * one that fails is refused as an unusable principal, with an operator line
+ * once per process when it is over a limit.
  *
  * @since v2.0 (Phase 17)
  */
@@ -1157,12 +1163,14 @@ export function createGate(opts: GateOptions): Gate {
   };
 
   const callTool = async (
-    principal: Principal | null | undefined,
+    given: Principal | null | undefined,
     name: string,
     args: unknown,
     signal: AbortSignal,
     callOpts?: { readonly implicitHandle?: string; readonly meta?: Readonly<Record<string, unknown>>; readonly prompt?: HoldPromptCall },
   ): Promise<CallToolResult> => {
+    // Draft §7: from here on only the checked copy; one MCPack made or admitted is a WeakSet lookup.
+    const principal = principalAtEntry(given, 'a caller of createGate');
     const metaId = callOpts?.meta !== undefined && Object.hasOwn(callOpts.meta, OPERATION_META_KEY)
       ? callOpts.meta[OPERATION_META_KEY]
       : undefined;
@@ -1331,8 +1339,9 @@ export function createGate(opts: GateOptions): Gate {
     approvals: countedApprovals,
     runsIdle: () => runner.idle(),
     sweepIdle: () => sweeping ?? Promise.resolve(),
-    scanRefused: async (principal, reason) => {
+    scanRefused: async (given, reason) => {
       const decisionId = newDecisionId();
+      const principal = principalAtEntry(given, 'a caller of createGate');
       if (!isUsablePrincipal(principal)) return decisionId;
       await recordDenied({
         principal, role: roleFor(principal), decisionId, tool: null, known: false, rulesFired: [`raw_scan.${reason}`],
