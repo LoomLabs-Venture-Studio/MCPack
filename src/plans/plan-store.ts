@@ -44,7 +44,7 @@ import type { SealedBlob } from '../crypto/seal.js';
 import { callerKeysOf, requestKeyOf } from '../holds/hold-store.js';
 import type { CallerKeys, RecordedDecision } from '../holds/hold-store.js';
 import { runEngine } from '../engine/risk-engine.js';
-import type { Limits, PlanContext, PlanRequest, PlanView, RiskEngine } from '../engine/risk-engine.js';
+import type { Limits, PlanContext, PlanRequest, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
 import { ephemeralKeyRing } from '../keys/provider.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import type { EvidenceProfile } from '../evidence/profile.js';
@@ -267,6 +267,8 @@ export interface PlanStoreOptions {
   readonly rulebook: NormalisedRulebook | undefined;
   readonly policyHash: Digest;
   readonly riskEngine?: RiskEngine | undefined;
+  /** How the configured engine runs: the configured role names its hold may name (20-05a). Default none given. */
+  readonly engineOptions?: RunEngineOptions | undefined;
   /** Whether the role sees the tool (the gate's stage-2 check), and the startup name snapshot. */
   isVisible(tool: string, role: string | undefined): boolean;
   readonly toolNames: ReadonlySet<string>;
@@ -752,7 +754,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         mode: 'enforce' as const,
         now,
       });
-      const decision = await runEngine(opts.riskEngine, ctx);
+      const decision = await runEngine(opts.riskEngine, ctx, opts.engineOptions);
       for (const hit of decision.rulesFired) fired.push(hit.id);
       if (decision.outcome === 'deny') return deny(ring, base, 'plan.engine_deny');
       if (decision.outcome === 'hold' && !held) {

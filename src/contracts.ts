@@ -3,7 +3,9 @@
  * (`.planning/phases/16-sdk2-identity-spike/ADR-004-interface-contracts-v0.md`, section "Contracts (v0)").
  * Every declaration below is copied word for word from that block (D-17-12); test/contracts.test.ts fails if one drifts.
  * Types plus `as const` constants only; no runtime logic.
- * Any change here is an ADR-004 change, due at its one planned revision in Phase 20.
+ * Any change here is an ADR-004 change, due at its one planned revision in Phase 20. The Phase 20 additions
+ * (`RESERVED_RULE_PREFIXES`, `RESERVED_RULE_IDS`) come from the signed contracts draft (§2.1 rule 8) and join
+ * ADR-004 v1's block when it is written.
  */
 
 // ── Identity (D6: MCPack verifies callers, never issues identity) ────────────
@@ -91,6 +93,20 @@ export interface CallToolArguments {
 
 /** Reserved names. `RESERVED_TOOLS` is the standard surface every caller sees in tools/list. `RESERVED_ARGS` are reserved on every tool, gated or not; a tool schema that declares one stops startup (ADR-003 §2). */
 export const RESERVED_TOOLS = ['search_tools', 'declare_intent', 'call_tool'] as const;
+
+/**
+ * Prefixes of MCPack's own rule IDs (ADR-004 v1, risk engine rule 8), so evidence can tell core's rules from an engine's
+ * or a rulebook's. A configured engine's rule ID that equals an entry, or starts with an entry followed by `.`, is
+ * malformed (`engine.error`); a rulebook rule ID under one is a startup error. Until 2.0.0 the rule-ID catalogue's audit
+ * may add or remove entries. From 2.0.0 entries are only added, never removed, and a new one is named in the CHANGELOG.
+ */
+export const RESERVED_RULE_PREFIXES = Object.freeze(['approval', 'args', 'call', 'call_tool', 'caller', 'clock', 'dead_letter', 'engine', 'evidence', 'gate', 'hold', 'journal', 'mcpack', 'measure', 'plan', 'quota', 'raw_scan', 'response', 'role', 'rules', 'run', 'schema', 'settlement', 'target', 'tool', 'watch'] as const);
+
+/**
+ * MCPack's own rule IDs without a prefix (ADR-004 v1, risk engine rule 8). A configured engine's rule ID equal to one is
+ * malformed (`engine.error`); a rulebook rule ID equal to one is a startup error. Changes as RESERVED_RULE_PREFIXES does.
+ */
+export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
 
 /**
  * Caps on what the gate persists (ADR-001 §4.6, QA F-6). A held call's request and result are capped before sealing

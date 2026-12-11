@@ -10,7 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Principal } from '../src/contracts.js';
 import { RESERVED_RULE_PREFIXES } from '../src/contracts.js';
 import type { Digest, KeyedDigest } from '../src/crypto/digest.js';
-import { DEFAULT_ENGINE_TIMEOUT_MS, runEngine, runRuleEngine } from '../src/engine/risk-engine.js';
+import { DEFAULT_ENGINE_TIMEOUT_MS, ENGINE_OUTPUT_PROBLEMS, readEngineOutput, runEngine, runRuleEngine } from '../src/engine/risk-engine.js';
 import type { CallContext, Decision, PlanContext, RiskEngine, RunEngineOptions } from '../src/engine/risk-engine.js';
 import { RULE_ENGINE, createRuleEngine } from '../src/engine/rule-engine.js';
 import { evaluateCondition } from '../src/rulebook/target.js';
@@ -500,6 +500,44 @@ describe('B-20-11: a configured engine\'s output (draft §2.1 rules 4, 6 and 8)'
     // The exemption is rule 8's only: every other output rule still applies to the built-in engine.
     const roles = new Set(['lead']);
     expect((await runEngine(engine, ping, { roles })).rulesFired).toEqual(ENGINE_ERROR);
+  });
+
+  it('readEngineOutput: the one output check names each problem with a fixed text, reads raw output uncapped, and never throws', () => {
+    const custom = stub(() => ok({}));
+    const read = (raw: unknown, roles?: ReadonlySet<string>, who: RiskEngine = custom) => readEngineOutput(raw, who, roles);
+    const problem = (raw: unknown, roles?: ReadonlySet<string>) => {
+      const reading = read(raw, roles);
+      return reading.ok ? undefined : reading.problem;
+    };
+    expect(problem(null)).toBe(ENGINE_OUTPUT_PROBLEMS.notObject);
+    expect(problem(ok({ outcome: 'maybe' as Decision['outcome'] }))).toBe(ENGINE_OUTPUT_PROBLEMS.outcome);
+    expect(problem(ok({ rulesFired: {} as [] }))).toBe(ENGINE_OUTPUT_PROBLEMS.rulesFired);
+    expect(problem(ok({ rulesFired: ['x' as unknown as { id: string }] }))).toBe(ENGINE_OUTPUT_PROBLEMS.ruleId);
+    expect(problem(ok({ rulesFired: [{ id: 'hold.x' }] }))).toBe(ENGINE_OUTPUT_PROBLEMS.reservedRuleId);
+    expect(problem(ok({ rulesFired: [{ id: 'a', severity: 'big' as 'low' }] }))).toBe(ENGINE_OUTPUT_PROBLEMS.severity);
+    expect(problem(ok({ rulesFired: [{ id: 'a', detail: 'x'.repeat(1025) }] }))).toBe(ENGINE_OUTPUT_PROBLEMS.detail);
+    expect(problem(ok({ scores: null as unknown as Record<string, number> }))).toBe(ENGINE_OUTPUT_PROBLEMS.scores);
+    expect(problem(ok({ scores: { '': 1 } }))).toBe(ENGINE_OUTPUT_PROBLEMS.scoreKey);
+    expect(problem(ok({ scores: { a: Infinity } }))).toBe(ENGINE_OUTPUT_PROBLEMS.scoreValue);
+    expect(problem(ok({ outcome: 'hold', hold: [] as unknown as Decision['hold'] }))).toBe(ENGINE_OUTPUT_PROBLEMS.hold);
+    expect(problem(ok({ outcome: 'hold', hold: { reason: 'r'.repeat(257) } }))).toBe(ENGINE_OUTPUT_PROBLEMS.holdReason);
+    expect(problem(ok({ outcome: 'hold', hold: { reason: 'r', approverRole: 'valueOf' } }))).toBe(ENGINE_OUTPUT_PROBLEMS.approverRole);
+    expect(problem(ok({ outcome: 'hold', hold: { reason: 'r', approverRole: 'lead' } }), new Set(['owner']))).toBe(
+      ENGINE_OUTPUT_PROBLEMS.approverRoleNotConfigured,
+    );
+    const throwing = new Proxy({}, { get: () => { throw new Error('getter'); } });
+    expect(problem(throwing)).toBe(ENGINE_OUTPUT_PROBLEMS.unreadable);
+    // Fixed texts: none quotes the output.
+    for (const text of Object.values(ENGINE_OUTPUT_PROBLEMS)) expect(text).not.toMatch(/"/);
+    // Raw output is read, not capped or mapped: 20 rules, 20 scores and an allow with a critical hit are well-formed.
+    const many = Array.from({ length: 20 }, (_, i) => ({ id: `r.${i}`, severity: 'critical' as const }));
+    const raw = read(ok({ rulesFired: many, scores: Object.fromEntries(many.map((hit, i) => [hit.id, i])) }));
+    expect(raw).toMatchObject({ ok: true, output: { outcome: 'allow' } });
+    expect(raw.ok && [raw.output.rules.length, raw.output.scores.length]).toEqual([20, 20]);
+    // The built-in rule engine's reserved IDs pass; the same output from another engine doesn't.
+    const builtIn = engine.evaluateCall(call('ping', {}));
+    expect(read(builtIn, undefined, engine).ok).toBe(true);
+    expect(read(builtIn, undefined, { ...engine }).ok).toBe(false);
   });
 
   it('EC-7: output cut to 16 rules or 16 scores logs one escaped line per engine name@version, at most once', async () => {

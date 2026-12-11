@@ -10,7 +10,7 @@ import { isToolAllowed } from './roles.js';
 import type { RoleConfig, ToolCallResult, ToolDefinition } from './types.js';
 import type { StrictSchema } from './canonical.js';
 import type { Digest } from './crypto/digest.js';
-import type { RiskEngine } from './engine/risk-engine.js';
+import type { RiskEngine, RunEngineOptions } from './engine/risk-engine.js';
 import type { NormalisedRulebook } from './rulebook/types.js';
 import { createPipeline, createReservationQueue, reservedArgumentOf } from './pipeline/stages.js';
 import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js';
@@ -610,6 +610,8 @@ export function createGate(opts: GateOptions): Gate {
 
   const listTools = (): ToolDefinition[] => [engine.searchToolDefinition, DECLARE_INTENT_DEFINITION, CALL_TOOL_DEFINITION];
   const isVisible = (tool: string, role: string | undefined): boolean => isToolAllowed(tool, role, roles);
+  // A configured engine's hold.approverRole must be a configured role (20-05a, B-20-11); none under allowAll.
+  const engineOptions: RunEngineOptions = Object.freeze({ roles: new Set(roles === undefined ? [] : Object.keys(roles)) });
 
   // search_tools advertises plan_handle on the tools that need a plan (ADR-003 §6, D-18-17).
   const rulebook = opts.rulebook;
@@ -789,6 +791,7 @@ export function createGate(opts: GateOptions): Gate {
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     riskEngine: opts.riskEngine,
+    engineOptions,
     isVisible,
     toolNames,
     unusedBurst: opts.unusedBurst,
@@ -978,6 +981,7 @@ export function createGate(opts: GateOptions): Gate {
     rulebook,
     policyHash: opts.policyHash,
     riskEngine: opts.riskEngine,
+    engineOptions,
     plans: opts.plans ?? planStore,
     queue,
     // D-19-04: without evidence, a call with nothing to reserve goes straight to dispatch.
@@ -1023,6 +1027,7 @@ export function createGate(opts: GateOptions): Gate {
     rulebook,
     policyHash: opts.policyHash ?? NO_RULEBOOK_POLICY_HASH,
     riskEngine: opts.riskEngine,
+    engineOptions,
     isVisible,
     roleOf: (principal) => roleFor(principal),
     queue,
