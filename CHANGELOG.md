@@ -237,6 +237,11 @@ Phase 20 (adapter conformance and the end-to-end example):
   - **Safely:** an exclusive create with mode 600, then `fchmod` to 600, so the mode holds under any umask; the file and its directory are `fsync`ed. It never overwrites: anything at the path is refused (exit 1) and left as it was. The directory must exist (exit 4). A file it created but couldn't finish is removed.
   - **POSIX only**, like `fileKeyProvider`: exit 1 on Windows, as `mcpack-approve`.
   - **`mcpack`'s usage errors** now list the `keys` command: `a command is needed: …; keys init` and `unknown command "…"; the commands are journal, manifest and keys` (both exit 2, as before).
+- **`readFileSinkRecords(dir, { afterEvidenceSeq? })` (Q3 E; new export, additive):** the file sink's records, in order, for `verifyEvidenceChain`. See [`docs/evidence.md`](./docs/evidence.md#the-file-sink).
+  - **It reads** every `evidence-<16 digits>.jsonl` in `dir`, in name order, one record per line, and returns them unchecked (`unknown[]`). It drops only a torn last line (the newest file's final line, when it has no line end); any other line that isn't a JSON object rejects, naming the file and the line number, never its contents. A missing directory rejects; one without evidence files gives `[]`.
+  - **`afterEvidenceSeq`**, a whole number from 0, leaves out records whose `evidenceSeq` is a number at or below it; a record without a numeric `evidenceSeq` is kept.
+  - **It reads the whole directory into memory.**
+  - **§3.5's sink script runs as signed:** `checkEvidenceSink` over `fileEvidenceSink`, with `readBack` from `readFileSinkRecords`, exits 1 from a plain `node` script with S3 alone in `notChecked` and every other check passing (MCPack's own tests run it).
 
 **Known limits**
 

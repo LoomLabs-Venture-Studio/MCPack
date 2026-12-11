@@ -92,15 +92,25 @@ fileEvidenceSink({ dir: '/var/log/mcpack/payments-evidence', maxFileBytes: 64 * 
 - **Retention is yours.** Move or delete old files as your retention rules say, but never the newest one: the sink appends to it. A batch that doesn't continue what the sink holds (because files were removed by hand) starts a new file, so the break shows.
 - **Checkpoints.** The sink keeps `checkpoints.jsonl` in the same directory as its checkpoint store, with `location: 'local'` ([format](#checkpointsjsonl)). A local store is not tamper evidence: whoever can rewrite the journal can rewrite it too. Tamper evidence needs a store the operator can't rewrite, off the machine. It still catches mistakes, such as an older journal put back in place. **Don't delete or edit it**, and keep it with the journal when you back up and restore; it grows by one line (about 600 bytes) at most every `checkpointIntervalMs` while calls are made: up to about 10 MB a day under continuous load at the default 5 s. 2.0 doesn't rotate it.
 
-To check what a sink holds, read its records in order and pass them to `verifyEvidenceChain`:
+To check what a sink holds, read its records in order and pass them to `verifyEvidenceChain`. For the file sink, `readFileSinkRecords` reads them:
 
 ```ts
-import { verifyEvidenceChain } from '@llvs/mcpack';
+import { readFileSinkRecords, verifyEvidenceChain } from '@llvs/mcpack';
+const records = await readFileSinkRecords('/var/log/mcpack/payments-evidence');
 const result = verifyEvidenceChain(records, { setting: { alg: 'sha384', contentKeyId: 'c3', principalKeyId: 'p1' } });
 // { ok: true, records, last, setting } or { ok: false, index, evidenceSeq, problem, message }
 ```
 
 It checks that `evidenceSeq` is contiguous, that each `evidencePrev` is the previous record's `hash`, and recomputes each `hash`. Deleting, reordering or editing a record shows. For a file that doesn't start at `evidenceSeq` 1, pass the record before it as `after: { evidenceSeq, hash }`.
+
+**`readFileSinkRecords(dir, { afterEvidenceSeq? })`** reads every `evidence-<16 digits>.jsonl` in `dir`, in name order (which is `evidenceSeq` order), one record per line, as written. Other files, `checkpoints.jsonl` among them, are left alone.
+
+- **It returns the records unchecked** (`unknown[]`): `verifyEvidenceChain` checks their shape and their chain.
+- **A torn last line is dropped.** The newest file's final line, when it has no line end, is a write the sink never acknowledged (the sink cuts it itself when it next opens). Read while the sink writes, a write in progress looks the same and is dropped too.
+- **Any other line that isn't a JSON object rejects**, naming the file and the line number, never the line's contents. That includes an empty line, bytes that aren't UTF-8, and an older file's last line cut short.
+- **A missing directory rejects**; a directory without evidence files gives `[]`.
+- **`afterEvidenceSeq`** (a whole number from 0) leaves out records whose `evidenceSeq` is a number at or below it. A record without a numeric `evidenceSeq` is kept, so `verifyEvidenceChain` reports it. To verify what it returns, pass `verifyEvidenceChain` the record whose `evidenceSeq` is `afterEvidenceSeq` as `after: { evidenceSeq, hash }`.
+- **It reads the whole directory into memory**: up to `maxFileBytes` (64 MiB by default) per file, for every file in the directory. For a large history, move old files aside (your retention) or read a copy of the newest ones.
 
 ### Several copies
 

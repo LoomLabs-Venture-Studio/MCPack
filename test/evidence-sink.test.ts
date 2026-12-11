@@ -1410,4 +1410,131 @@ describe('readFileSinkRecords (20-CONTRACTS-DRAFT §5.4)', () => {
     expect(error?.message).toBe(`MCPack: line 2 of the evidence file ${JSON.stringify(file)} isn't a JSON object.`);
     expect(String(error?.stack)).not.toContain('SENTINEL');
   });
+
+  /** The rejection of `promise`, which must reject. */
+  const rejection = (promise: Promise<unknown>): Promise<Error> =>
+    promise.then(
+      () => {
+        throw new Error('expected a rejection');
+      },
+      (e: unknown) => e as Error,
+    );
+
+  it('FR-3: a served deployment\'s records, written through several files, read back in order and pass verifyEvidenceChain', async () => {
+    const d = await deployment();
+    const dir = join(d.root, 'sink');
+    const started = await d.start({ evidence: { sink: fileEvidenceSink({ dir, maxFileBytes: 4_096 }) } });
+    for (let i = 0; i < 12; i += 1) await ping(started, i);
+    const head = await drained(started);
+    expect(readdirSync(dir).filter((name) => name.startsWith('evidence-')).length).toBeGreaterThan(2);
+    const records = await readFileSinkRecords(dir);
+    expect(seqs(records)).toEqual(Array.from({ length: head }, (_, i) => i + 1));
+    expect(records).toEqual(sinkRecords(dir));
+    expect(verifyEvidenceChain(records, { setting: SETTING })).toMatchObject({ ok: true, records: head });
+    expect(Object.isFrozen(records)).toBe(true);
+    // From a later point: the rest, which verify after the record before them.
+    const k = 5;
+    const rest = await readFileSinkRecords(dir, { afterEvidenceSeq: k });
+    expect(seqs(rest)).toEqual(Array.from({ length: head - k }, (_, i) => k + 1 + i));
+    const before = records[k - 1] as EvidenceRecord;
+    expect(verifyEvidenceChain(rest, { setting: SETTING, after: { evidenceSeq: before.evidenceSeq, hash: before.hash } })).toMatchObject({ ok: true, records: head - k });
+    expect(await readFileSinkRecords(dir, { afterEvidenceSeq: head })).toEqual([]);
+    // The public entry exports it.
+    expect(readFileSinkRecords).toBe((await import('../src/evidence/file-sink-reader.js')).readFileSinkRecords);
+  });
+
+  it('FR-4: files are read in name order; only the newest file\'s unended last line is dropped, an older file\'s is read as a line', async () => {
+    const dir = await tempDir();
+    const line = (seq: number): string => `${JSON.stringify(fakeRecord(seq))}\n`;
+    // Written newest first: the order is the names', not the files' creation.
+    writeFileSync(join(dir, evidenceFileName(10)), `${line(10)}${line(11)}${JSON.stringify(fakeRecord(12))}`);
+    writeFileSync(join(dir, evidenceFileName(4)), `${line(4)}${line(5)}${line(6)}`);
+    // An older file whose last line is whole but has no line end: kept (it is a JSON object).
+    writeFileSync(join(dir, evidenceFileName(1)), `${line(1)}${line(2)}${JSON.stringify(fakeRecord(3))}`);
+    // CRLF line ends parse too (JSON allows the \r).
+    writeFileSync(join(dir, evidenceFileName(7)), `${JSON.stringify(fakeRecord(7))}\r\n${line(8)}${line(9)}`);
+    // The newest file's whole but unended last record (12) is dropped, as the sink would cut it.
+    expect(seqs(await readFileSinkRecords(dir))).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    // Torn mid-way in an older file: refused, by its own line number.
+    const older = join(dir, evidenceFileName(4));
+    writeFileSync(older, `${line(4)}${line(5)}{"evidenceSeq":6,"pad":"SENTINEL-older-tail`);
+    const error = await rejection(readFileSinkRecords(dir));
+    expect(error.message).toBe(`MCPack: line 3 of the evidence file ${JSON.stringify(older)} isn't a JSON object.`);
+    expect([error.cause, String(error.stack).includes('SENTINEL')]).toEqual([undefined, false]);
+  });
+
+  it('FR-5: any line that isn\'t a JSON object rejects, naming the file and line only; the line\'s contents never appear', async () => {
+    const bad: [string, Uint8Array | string][] = [
+      ['an array', '["SENTINEL-array"]'],
+      ['a string', '"SENTINEL-string"'],
+      ['a number', '12345'],
+      ['null', 'null'],
+      ['an empty line', ''],
+      ['not JSON', '{SENTINEL-not-json}'],
+      ['two values', '{"a":"SENTINEL-two"} {"b":1}'],
+      ['a byte order mark', '\ufeff{"a":"SENTINEL-bom"}'],
+      ['bytes that are not UTF-8', Buffer.concat([Buffer.from('{"a":"SENTINEL-'), Buffer.from([0xc3, 0x28]), Buffer.from('"}')])],
+    ];
+    for (const [what, content] of bad) {
+      for (const where of ['newest', 'older'] as const) {
+        const dir = await tempDir();
+        const target = join(dir, evidenceFileName(where === 'older' ? 1 : 3));
+        writeFileSync(join(dir, evidenceFileName(1)), `${JSON.stringify(fakeRecord(1))}\n`);
+        writeFileSync(join(dir, evidenceFileName(3)), `${JSON.stringify(fakeRecord(3))}\n`);
+        writeFileSync(target, Buffer.concat([readFileSync(target), Buffer.from(content), Buffer.from('\n'), Buffer.from(`${JSON.stringify(fakeRecord(9))}\n`)]));
+        const error = await rejection(readFileSinkRecords(dir));
+        expect(error.message, `${what} in the ${where} file`).toBe(`MCPack: line 2 of the evidence file ${JSON.stringify(target)} isn't a JSON object.`);
+        expect(String(error.stack)).not.toContain('SENTINEL');
+        expect(error.cause).toBeUndefined();
+      }
+    }
+  });
+
+  it('FR-6: a missing or unreadable directory rejects; one without evidence files gives []; other files are ignored', async () => {
+    const dir = await tempDir();
+    const missing = join(dir, 'missing');
+    expect((await rejection(readFileSinkRecords(missing))).message).toBe(`MCPack: the evidence directory ${JSON.stringify(missing)} doesn't exist.`);
+    const plain = join(dir, 'plain');
+    writeFileSync(plain, 'x');
+    expect((await rejection(readFileSinkRecords(plain))).message).toBe(`MCPack: the evidence directory ${JSON.stringify(plain)} can't be read (ENOTDIR).`);
+    expect(await readFileSinkRecords(dir)).toEqual([]);
+    // checkpoints.jsonl, names with other digit counts, other names: never read, whatever they hold.
+    writeFileSync(join(dir, CHECKPOINTS_FILE), 'not a record\n');
+    for (const name of ['evidence-1.jsonl', 'evidence-00000000000000001.jsonl', 'evidence-0000000000000001.json', 'notes.txt', `${evidenceFileName(1)}.bak`]) writeFileSync(join(dir, name), 'SENTINEL\n');
+    expect(await readFileSinkRecords(dir)).toEqual([]);
+    // An evidence name that isn't a readable file.
+    mkdirSync(join(dir, evidenceFileName(1)));
+    expect((await rejection(readFileSinkRecords(dir))).message).toBe(`MCPack: the evidence file ${JSON.stringify(join(dir, evidenceFileName(1)))} can't be read (EISDIR).`);
+  });
+
+  it('FR-7: afterEvidenceSeq is a whole number from 0; records without a numeric evidenceSeq are kept', async () => {
+    const dir = await tempDir();
+    writeFileSync(join(dir, evidenceFileName(1)), [1, 2, 3].map((seq) => `${JSON.stringify(fakeRecord(seq))}\n`).join('') + '{"evidenceSeq":"2"}\n{"note":"no seq"}\n');
+    expect(seqs(await readFileSinkRecords(dir, { afterEvidenceSeq: 0 }))).toEqual([1, 2, 3, '2', undefined]);
+    expect(seqs(await readFileSinkRecords(dir, {}))).toEqual([1, 2, 3, '2', undefined]);
+    expect(seqs(await readFileSinkRecords(dir, { afterEvidenceSeq: 2 }))).toEqual([3, '2', undefined]);
+    expect(seqs(await readFileSinkRecords(dir, { afterEvidenceSeq: 100 }))).toEqual(['2', undefined]);
+    const refused: [unknown, string][] = [
+      [-1, 'number -1'],
+      [1.5, 'number 1.5'],
+      ['3', 'the string "3"'],
+      [Number.NaN, 'number NaN'],
+      [Number.POSITIVE_INFINITY, 'number Infinity'],
+      [2 ** 53, 'number 9007199254740992'],
+      [null, 'null'],
+    ];
+    for (const [value, described] of refused) {
+      const error = await rejection(readFileSinkRecords(dir, { afterEvidenceSeq: value as number }));
+      expect(error).toBeInstanceOf(TypeError);
+      expect(error.message).toBe(`MCPack: readFileSinkRecords' afterEvidenceSeq must be a whole number from 0, but it is ${described}.`);
+    }
+    for (const [options, described] of [[null, 'null'], [5, 'number 5'], [[], 'an array']] as const) {
+      expect((await rejection(readFileSinkRecords(dir, options as never))).message).toBe(
+        `MCPack: readFileSinkRecords' options must be an object { afterEvidenceSeq? }, but they are ${described}.`,
+      );
+    }
+    for (const [value, described] of [['', 'the string ""'], [undefined, 'undefined'], [7, 'number 7']] as const) {
+      expect((await rejection(readFileSinkRecords(value as never))).message).toBe(`MCPack: readFileSinkRecords needs dir, the file sink's directory, but it is ${described}.`);
+    }
+  });
 });
