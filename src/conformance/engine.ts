@@ -173,7 +173,7 @@ function shiftedDate(Base: DateConstructor, offsetMs: number): DateConstructor {
 
 /** D1 (PD1): each item `repeats` times, then a structuredClone once; the clone must come back unchanged. */
 async function repeated(engine: RiskEngine, side: Side, repeats: number, run: RunEngineOptions): Promise<CheckOutcome> {
-  if (side.stalledAt !== undefined) return stalled(side);
+  // D1 (PD1) is the first check on its side, so nothing has stalled yet.
   const differ = new Tally();
   const changed = new Tally();
   for (let i = 0; i < side.items.length; i += 1) {
