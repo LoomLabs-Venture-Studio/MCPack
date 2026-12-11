@@ -271,6 +271,32 @@ describe('ID-L-10: malformed principals are refused as unusable, silently', () =
   });
 });
 
+// ─── ID-L-16: the lower edges (the plan check's m9) ───────────────────────────────
+
+describe('ID-L-16: the lower edges: a required string of one byte passes and an empty one is refused; kind is verified or static', () => {
+  it.each([
+    ['issuer', (v: string) => ({ issuer: v })],
+    ['subject', (v: string) => ({ subject: v })],
+    ['budgetKey', (v: string) => ({ budgetKey: v })],
+    ['userKey', (v: string) => ({ userKey: v })],
+    ['a hop subject', (v: string) => ({ delegation: [{ subject: v }] })],
+    ['a hop issuer', (v: string) => ({ delegation: [{ subject: 'a', issuer: v }] })],
+  ])('%s: one byte passes, empty is refused as unusable', (_field, put) => {
+    expect(outcome(input(put('a')))).toMatchObject({ kind: 'verified' });
+    expect(outcome(input(put('')))).toBe('unusable');
+  });
+
+  it('kind: verified and static pass; any other value, or none, is refused as unusable', () => {
+    expect(outcome(input({ kind: 'verified' }))).toMatchObject({ kind: 'verified' });
+    expect(outcome(input({ kind: 'static' }))).toMatchObject({ kind: 'static' });
+    for (const kind of ['admin', '', 'Verified', 'static ', 1, null, undefined]) expect(outcome(input({ kind }))).toBe('unusable');
+  });
+
+  it('the optional strings have no lower edge: an empty clientId, tenant or scope is admitted as it is (draft §7 sets only their maximum)', () => {
+    expect(outcome(input({ clientId: '', tenant: '', scopes: [''] }))).toMatchObject({ clientId: '', tenant: '', scopes: [''] });
+  });
+});
+
 // ─── ID-L-11: lone surrogates ──────────────────────────────────────────────────
 
 describe('ID-L-11: a lone surrogate in any string is refused; a valid pair passes', () => {
