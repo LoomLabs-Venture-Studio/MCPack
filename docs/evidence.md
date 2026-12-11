@@ -176,7 +176,7 @@ If you are enabling checkpoints for this journal, set `evidence.enableCheckpoint
 If another copy of the deployment holds the drain duty when this one starts, this copy records the confirmation once it takes the drain duty over; until then the drain's holder anchors the journal as usual. If the record can't be written then (for example because another copy's compaction made the duty's fence stale), the gate logs this, once each time the copy takes the duty, and tries again before each batch the drain sends while the copy holds the duty:
 
 ```
-MCPack: the record of config.evidence.enableCheckpointsAtSeq = 1342 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); this copy tries again the next time it takes the drain duty. Checkpoints are anchored meanwhile.
+MCPack: the record of config.evidence.enableCheckpointsAtSeq = 1342 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); this copy tries again before its drain's next send, and whenever it takes the drain duty. Checkpoints are anchored meanwhile.
 ```
 
 The file sink's own local store, used when no sink is configured, isn't declared and is no alarm: when it is empty, the gate starts anchoring the journal as it is, without a confirmation.
@@ -295,6 +295,6 @@ D9's other branch belongs to watch-only mode, which is public only in a later ph
 | Another setting | `MCPack: the journal's hash setting after seq 1342 is sha384 c3/p1, but the checkpoint store's latest checkpoint names sha384 c2/p1: the journal's switch history was rewritten. …` |
 | Empty declared store | `MCPack: the checkpoint store has no checkpoint for the deployment "…", but the journal already holds records up to seq 1342: … confirm it once with config.evidence.enableCheckpointsAtSeq = 1342, start, then remove it.` |
 | A confirmation for another seq | `MCPack: config.evidence.enableCheckpointsAtSeq is 1200, but the journal's last seq is 1342: the confirmation must name the journal as it is now. …` |
-| A confirmation not yet recorded, at run time | `MCPack: the record of config.evidence.enableCheckpointsAtSeq = 1342 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); this copy tries again the next time it takes the drain duty. Checkpoints are anchored meanwhile.` (or the journal's error in the parentheses) |
+| A confirmation not yet recorded, at run time | `MCPack: the record of config.evidence.enableCheckpointsAtSeq = 1342 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); this copy tries again before its drain's next send, and whenever it takes the drain duty. Checkpoints are anchored meanwhile.` (or the journal's error in the parentheses) |
 | Startup's append | `MCPack: the checkpoint store didn't acknowledge the checkpoint at seq 1 (…); the gate won't start until it holds it.`, or `… changed 3 times while this copy extended it …`, or `… went back from seq … to seq … while this copy extended it …` |
 | Diverged while serving | `MCPack: the checkpoint store moved on: … This copy appends no more checkpoints; the next start refuses.` (logged once) |

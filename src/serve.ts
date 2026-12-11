@@ -2166,7 +2166,7 @@ export function confirmationNotWrittenLine(seq: number, error?: unknown): string
   const why = error === undefined ? 'another write kept conflicting' : error instanceof Error ? error.message : String(error);
   return (
     `MCPack: the record of config.evidence.enableCheckpointsAtSeq = ${seq} (mcpack/checkpoints-enabled) couldn't be written yet (${why}); ` +
-    'this copy tries again the next time it takes the drain duty. Checkpoints are anchored meanwhile.'
+    "this copy tries again before its drain's next send, and whenever it takes the drain duty. Checkpoints are anchored meanwhile."
   );
 }
 

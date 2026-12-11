@@ -85,7 +85,7 @@ If an outage then spans a raw-data deadline, the `alarm_gap` names a wider stret
 - `writeCheckpointConfirmation(journal, enable, ts, fence)`: exactly once across copies. It reads the record afresh. Nothing is written when the record already names this seq. Otherwise it writes a compare-and-set on the record's version, with the drain duty's fence, in the same batch as `extend`'s (`confirmationPut`: the record, and `mcpack/anchor` cleared). After a conflict it reads again, at most three times.
 - `src/serve.ts`: `openJournal` keeps `slot.confirmation`. The drain duty's `start` calls `writeUnwrittenConfirmation` before `drain.dutyStarted()`. A copy that doesn't hold the duty (no fence) writes nothing. On success the slot forgets it. On failure it logs a new operator line and tries again the next time it takes the duty:
 
-  `MCPack: the record of config.evidence.enableCheckpointsAtSeq = 1342 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); this copy tries again the next time it takes the drain duty. Checkpoints are anchored meanwhile.`
+  `MCPack: the record of config.evidence.enableCheckpointsAtSeq = 1342 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); this copy tries again before its drain's next send, and whenever it takes the drain duty. Checkpoints are anchored meanwhile.`
 
   The text in parentheses is the error's message when the journal fails.
 
@@ -193,7 +193,7 @@ Not run here: the judged latency runs (they need an idle machine), `ph2-timing` 
   - `slot.confirmation` is cleared once the record names the seq, whichever copy wrote it.
   - The line is logged once per claim (the duty's start resets it). Attempts made at once share one.
   - **Deviation 10:** this adds `DrainOptions.beforeEachSend` to `src/evidence/drain.ts`, which is outside `files_modified`. The drain owns the send cycle, so the hook goes there; sending is re-checked after it. I also updated the retry sentence in `docs/evidence.md`.
-  - **For the CTO:** the operator line still ends "this copy tries again the next time it takes the drain duty", which is now incomplete: the copy also tries again before each batch its drain sends. A suggested replacement for that clause: "this copy tries again before its drain's next send, and whenever it takes the drain duty". I didn't change the approved text.
+  - **The operator line, changed at the CTO's request (the last commit):** it used to end "this copy tries again the next time it takes the drain duty", which was incomplete once the copy also retried before each batch its drain sends. It now reads "… this copy tries again before its drain's next send, and whenever it takes the drain duty. Checkpoints are anchored meanwhile." The change is in the code, its test, `docs/evidence.md` (the code block and the messages table) and this summary.
   - **Possibly uncovered:** the drain's re-check after the hook (`stopped || !sending()` true) has no test of its own.
   - **A correction to the review's reasoning:** nothing at startup reads `mcpack/checkpoints-enabled` (only this writer reads it), so a missing record doesn't by itself refuse a restart. A store still empty at restart is refused either way, with or without the record. What the delay leaves is the old store's `mcpack/anchor`, which fails closed.
   - **Gates at `04fc246`** (Node 22.23.3): typecheck, typecheck:test and build exit 0. The four files: 227 tests passed (checkpoints 45, compaction 63, duties 79, evidence-sink 40). `check:invisible`: 584 files clean. Because the drain changed, I also ran the full unit suite once (96 files, 4,224 passed) and the new served test three more times alone (all passed).
@@ -228,5 +228,5 @@ Step numbers are ADR-001's own: §4.5 "Checking against the checkpoint store" st
 > If another copy of the deployment holds the drain duty when this one starts, this copy records the confirmation once it takes the drain duty over. Until then the drain's holder anchors the journal as usual. If the record can't be written then, the gate logs the line below and tries again the next time it takes the duty:
 >
 > ```
-> MCPack: the record of config.evidence.enableCheckpointsAtSeq = 1342 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); this copy tries again the next time it takes the drain duty. Checkpoints are anchored meanwhile.
+> MCPack: the record of config.evidence.enableCheckpointsAtSeq = 1342 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); this copy tries again before its drain's next send, and whenever it takes the drain duty. Checkpoints are anchored meanwhile.
 > ```

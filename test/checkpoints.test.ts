@@ -1095,7 +1095,7 @@ describe("20-04: the one-time confirmation in a copy that skipped startup's exte
     expect(lines).toEqual([confirmationNotWrittenLine(9), confirmationNotWrittenLine(9, new Error('the journal failed')), confirmationNotWrittenLine(9, 'down')]);
     expect(lines[0]).toBe(
       "MCPack: the record of config.evidence.enableCheckpointsAtSeq = 9 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); " +
-        'this copy tries again the next time it takes the drain duty. Checkpoints are anchored meanwhile.',
+        "this copy tries again before its drain's next send, and whenever it takes the drain duty. Checkpoints are anchored meanwhile.",
     );
     expect(lines[1]).toContain("couldn't be written yet (the journal failed);");
     expect(lines[2]).toContain("couldn't be written yet (down);");

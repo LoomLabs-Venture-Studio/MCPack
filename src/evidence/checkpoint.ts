@@ -164,8 +164,8 @@ function confirmationPut(enable: { readonly seq: number; readonly evidenceSeq: n
  * refused on the fence's key is reported to `fenceRefused` (carry 27: the
  * duty re-reads its epoch record at once) and not tried again with that
  * fence. Resolves true once the record names `enable.seq`, false when it
- * couldn't be written (this copy tries again the next time it takes the
- * duty).
+ * couldn't be written (this copy tries again before its drain's next send,
+ * and whenever it takes the duty).
  *
  * @since v2.0 (Phase 20)
  */
