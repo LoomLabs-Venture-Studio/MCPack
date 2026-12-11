@@ -185,6 +185,11 @@ export interface DrainOptions {
   readonly writeNeedsLock?: boolean;
   /** Called each time this copy starts sending after it didn't (plan 19-12: the reference file sink reads its files again). */
   readonly beforeSending?: () => Promise<void>;
+  /**
+   * Called before each batch this copy sends, once per send cycle (20-04: the one-time confirmation the duty's
+   * holder still owes, tried again with the duty's current fence). Sending goes on whatever it does; it must not throw.
+   */
+  readonly beforeEachSend?: () => Promise<void>;
 }
 
 /**
@@ -404,6 +409,10 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
         paced.unref();
       }
       return false;
+    }
+    if (options.beforeEachSend !== undefined) {
+      await options.beforeEachSend();
+      if (stopped || !sending()) return false;
     }
     sentAt = performance.now();
     const batch = window.slice();

@@ -1295,6 +1295,10 @@ export interface JournalSlot {
   anchorAppended?: { readonly count: number; readonly lastSeq: number | null };
   /** 20-04 (carry 11): the one-time confirmation this copy verified but didn't write (it skipped the extend), until it does. */
   confirmation?: { readonly seq: number; readonly evidenceSeq: number } | null;
+  /** 20-04: whether a failed attempt at {@link JournalSlot.confirmation} was logged since this copy last claimed the drain duty. */
+  confirmationLogged?: boolean;
+  /** 20-04: the attempt at {@link JournalSlot.confirmation} in flight: the duty's start and a send cycle share it. */
+  confirmationWrite?: Promise<void>;
   /** Tool calls the gate dispatched that haven't answered yet (19-08: what a draining copy finishes). */
   inFlight?: number;
   /** Set once a higher configuration generation was read (19-08): the copy drains, then exits. */
@@ -1798,6 +1802,9 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
       fenceRefused: (fence: Readonly<Record<string, number>>) => slot.drainDuty?.fenceRefused(fence),
     },
     ...(reopen === undefined ? {} : { writeNeedsLock: true, beforeSending: reopen }),
+    // 20-04: a confirmation the duty's holder still owes (its first attempt refused, e.g. on a fence another copy's
+    // compaction made stale) is tried again before each batch, with the duty's current fence.
+    beforeEachSend: () => writeUnwrittenConfirmation(slot, store, () => assembled.gate.now(), io.log ?? ((line: string) => console.error(line))),
   });
   // One read of the position, for the buffer and the drain alike (the timing audit): read twice, another copy's
   // drain could acknowledge in between, and the drain would measure from past what the buffer thinks acknowledged.
@@ -2168,30 +2175,49 @@ export function confirmationNotWrittenLine(seq: number, error?: unknown): string
  *
  * The one-time confirmation this copy verified at startup but couldn't
  * write there (another copy held the drain duty, so it skipped the extend;
- * carry 11), written now that it holds that duty, fenced by it, before its
- * drain sends anything. Exactly once across copies
- * ({@link writeCheckpointConfirmation}). A commit refused on the fence is
- * reported to the duty (carry 27). A failure is logged, and the copy tries
- * again the next time it takes the duty.
+ * carry 11), written while this copy holds that duty, fenced by it: at the
+ * duty's start, then before each batch its drain sends until the record
+ * names the seq (an attempt refused on a fence another copy's compaction
+ * made stale is tried again with the renewed one, without a takeover).
+ * Exactly once across copies ({@link writeCheckpointConfirmation}); the
+ * slot forgets the confirmation once the record names it, whichever copy
+ * wrote it. A commit refused on the fence is reported to the duty (carry
+ * 27). A failure is logged once per claim (the duty's start resets
+ * {@link JournalSlot.confirmationLogged}). Attempts made at once share one.
  *
  * @since v2.0 (Phase 20)
  */
-export async function writeUnwrittenConfirmation(
-  slot: Pick<JournalSlot, 'confirmation' | 'drainDuty'>,
+export function writeUnwrittenConfirmation(
+  slot: Pick<JournalSlot, 'confirmation' | 'drainDuty' | 'confirmationLogged' | 'confirmationWrite'>,
   store: Parameters<typeof writeCheckpointConfirmation>[0],
   gateNow: () => number,
   log: (line: string) => void,
 ): Promise<void> {
   const enable = slot.confirmation;
+  if (enable == null) return Promise.resolve();
+  if (slot.confirmationWrite !== undefined) return slot.confirmationWrite;
   const fence = slot.drainDuty?.fence();
-  if (enable == null || fence == null) return;
-  try {
-    const refused = (stale: Readonly<Record<string, number>>): void => slot.drainDuty?.fenceRefused?.(stale);
-    if (await writeCheckpointConfirmation(store, enable, gateNow(), fence, refused)) slot.confirmation = null;
-    else log(confirmationNotWrittenLine(enable.seq));
-  } catch (error: unknown) {
+  if (fence == null) return Promise.resolve();
+  const failed = (error?: unknown): void => {
+    if (slot.confirmationLogged === true) return;
+    slot.confirmationLogged = true;
     log(confirmationNotWrittenLine(enable.seq, error));
-  }
+  };
+  const run = async (): Promise<void> => {
+    try {
+      const refused = (stale: Readonly<Record<string, number>>): void => slot.drainDuty?.fenceRefused?.(stale);
+      if (await writeCheckpointConfirmation(store, enable, gateNow(), fence, refused)) slot.confirmation = null;
+      else failed();
+    } catch (error: unknown) {
+      failed(error);
+    }
+  };
+  // Cleared in a reaction, so always after it is set below.
+  const attempt: Promise<void> = run().finally(() => {
+    if (slot.confirmationWrite === attempt) slot.confirmationWrite = undefined;
+  });
+  slot.confirmationWrite = attempt;
+  return attempt;
 }
 
 /**
@@ -2217,6 +2243,8 @@ async function startDuties(assembled: Assembled, journal: JournalSetup, slot: Jo
   const drain = slot.drain;
   slot.drainDuty = duties.register('drain', {
     start: async () => {
+      // A new claim: a failed attempt at the confirmation is logged again (once).
+      slot.confirmationLogged = false;
       await writeUnwrittenConfirmation(slot, store, () => assembled.gate.now(), log ?? ((line: string) => console.error(line)));
       await drain?.dutyStarted();
     },
