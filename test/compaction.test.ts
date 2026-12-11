@@ -67,7 +67,7 @@ import type { JournalRecord } from '../src/journal/format.js';
 import { createRecordSizes, NEAR_CAP_BYTES, NEAR_CAP_MIN_SAMPLES, nearCapWarning } from '../src/journal/sizes.js';
 import { requesterOf } from '../src/plans/plan-store.js';
 import { createGateClock } from '../src/state/memory-store.js';
-import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
+import { buildClockEvidence, buildGateEvidence, evidenceKey } from '../src/state/records.js';
 import type { HashSetting } from '../src/state/store.js';
 import { ALICE, BOB, journalBytes, journalHome, key, memoryLocks, OPS, ring, startGate, T0 } from './support/journal-gate.js';
 import type { GateKeys, JournalHome } from './support/journal-gate.js';
@@ -999,6 +999,145 @@ describe('T-C4 (d): compaction against the checkpoint store', () => {
     await expect(checkBeforeJournal({ ...args, latest: { ...latest, evidenceHead: `sha384:${'9'.repeat(96)}` } })).rejects.toThrow(/another evidence record/);
     await expect(checkBeforeJournal({ ...args, latest: { ...latest, setting: { ...SETTING, principalKeyId: 'p9' } } })).rejects.toThrow(/hash setting at seq/);
     await expect(checkBeforeJournal({ ...args, snapshot: { ...snapshot, restatement: { ...(r.record as object), evidencePrev: `sha384:${'9'.repeat(96)}` } as never } })).rejects.toThrow(/evidence chain doesn't reach/);
+  });
+});
+
+// ─── A restart behind two compactions: the alarm_gap in the kept file (2026-12-10) ───
+
+describe('a restart while the checkpoint store is behind two compactions: the alarm_gap in the kept file (§8 decision 9)', () => {
+  type Stretch = { readonly fromSeq: number; readonly throughSeq: number };
+
+  /** An `alarm_gap` record naming `stretch`, committed as the settle commits one (so it is in the chain). */
+  async function commitGap(store: FileStateStore, stretch: Stretch): Promise<void> {
+    const gap = buildGateEvidence({ ts: T0, phase: 'alarm_gap', decisionId: `gap_${randomBytes(16).toString('base64url')}`, policyHash: POLICY, unverifiable: stretch } as never);
+    expect(await store.commit({ put: { [evidenceKey(gap)]: gap } })).toEqual({ ok: true });
+  }
+
+  /**
+   * Two compactions while the checkpoint store stays at `latest`, its first checkpoint. The first compaction's kept
+   * file goes either at its raw-data deadline with the store away, after the `alarm_gap` naming the stretch `missing`
+   * (seq latest + 1 to its replaced head: `settle: 'deadline'`, the real sequence), or, for crafted gaps, once the
+   * store acknowledged its restatement, a checkpoint the store then loses (`settle: 'anchored'`: no `alarm_gap`).
+   * `inKept` gaps are committed before the second compaction, so they are in its kept file; `inJournal` gaps after
+   * it. The second compaction's kept file (the first snapshot onward) waits for the store, which is away.
+   */
+  async function behindTwice(options: { readonly settle: 'deadline' | 'anchored'; readonly inKept?: (missing: Stretch) => Stretch[]; readonly inJournal?: (missing: Stretch) => Stretch[] }) {
+    const h = await home();
+    const cps = checkpointStore();
+    const anchor = await readStartupAnchor({ store: cps, deployment: DEPLOYMENT, declared: true });
+    const store = storeOf(h, { startupCheck: anchor });
+    await store.open();
+    await anchor.extend({ commit: (put) => store.commit({ put }), journalPath: join(h.dir, JOURNAL_FILE), fileOps: createFileOps(), gateNow: () => T0 });
+    const latest = cps.held.at(-1)!;
+    await fill(store);
+    await sinkAcked(store);
+    dayLater(h);
+    const duty = dutyOf(store, h, cps);
+    await duty.tick();
+    const missing = { fromSeq: latest.seq + 1, throughSeq: readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.restatementSeq - 1 };
+    await sinkAcked(store);
+    if (options.settle === 'deadline') {
+      cps.down = true;
+      h.clock.t += RAW_DATA_DEADLINE_MS + 1;
+      await duty.tick();
+    } else {
+      await anchorRestatement(store, cps);
+      await duty.tick();
+      cps.held.pop();
+      cps.down = true;
+    }
+    expect(existsSync(keptPath(h))).toBe(false);
+    for (const stretch of options.inKept?.(missing) ?? []) await commitGap(store, stretch);
+    expect(await store.commit({ put: { k: 7 } })).toEqual({ ok: true });
+    await sinkAcked(store);
+    dayLater(h);
+    await duty.tick();
+    expect(store.journalMetrics().compactions).toBe(2);
+    expect(existsSync(keptPath(h))).toBe(true);
+    const second = readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.restatementSeq;
+    for (const stretch of options.inJournal?.(missing) ?? []) await commitGap(store, stretch);
+    await store.close();
+    cps.down = false;
+    return { h, cps, latest, missing, second };
+  }
+
+  /** A start with the startup comparison and its checkpoints, as a served copy starts. */
+  async function restart(h: JournalHome, cps: CheckpointStore): Promise<FileStateStore> {
+    const anchor = await readStartupAnchor({ store: cps, deployment: DEPLOYMENT, declared: true });
+    const store = storeOf(h, { startupCheck: anchor });
+    await store.open();
+    await anchor.extend({ commit: (put) => store.commit({ put }), journalPath: join(h.dir, JOURNAL_FILE), fileOps: createFileOps(), gateNow: () => T0 });
+    return store;
+  }
+
+  it('the store away past the first kept file\'s deadline, then a second compaction: a restart accepts the alarm_gap in the kept file; the store then catches up, the kept file settles, and later restarts verify as usual', async () => {
+    const b = await behindTwice({ settle: 'deadline' });
+    expect(b.cps.held.at(-1)).toBe(b.latest);
+    const store = await restart(b.h, b.cps);
+    // Its startup checkpoints reached the store, past the second snapshot.
+    expect(b.cps.held.at(-1)!.seq).toBeGreaterThanOrEqual(b.second);
+    await sinkAcked(store);
+    await dutyOf(store, b.h, b.cps).tick();
+    expect(existsSync(keptPath(b.h))).toBe(false);
+    await store.close();
+    const again = await restart(b.h, b.cps);
+    expect((await again.get('k'))?.value).toBe(7);
+    await again.close();
+  });
+
+  it('with the store caught up before the restart (the second restatement acknowledged), nothing in the kept file is needed', async () => {
+    const b = await behindTwice({ settle: 'deadline' });
+    const running = storeOf(b.h);
+    await running.open();
+    await anchorRestatement(running, b.cps);
+    await running.close();
+    const store = await restart(b.h, b.cps);
+    expect((await store.get('k'))?.value).toBe(7);
+    await store.close();
+  });
+
+  it('anything but exactly one alarm_gap in the kept file naming exactly the missing stretch is refused: none, two, wider or narrower at either end, one only in the journal, one altered; with the kept file gone, the journal\'s own alarm_gap rule is as before', async () => {
+    type Behind = Awaited<ReturnType<typeof behindTwice>>;
+    const refusal = (b: Behind, why: string): string =>
+      keptFileRefusal(b.latest.seq, b.second, `its ${KEPT_FILE} file starts after it too (at seq ${b.missing.throughSeq + 1}, a snapshot) and ${why}`);
+    const stretch = (b: Behind): string => `seq ${b.missing.fromSeq}–${b.missing.throughSeq}`;
+
+    // The crafted gaps' control: exactly one, naming exactly the stretch, is accepted wherever it came from.
+    const exact = await behindTwice({ settle: 'anchored', inKept: (m) => [m] });
+    await (await restart(exact.h, exact.cps)).close();
+
+    const none = await behindTwice({ settle: 'anchored' });
+    await expect(restart(none.h, none.cps)).rejects.toThrow(refusal(none, `no alarm_gap record in it names ${stretch(none)}`));
+    // The deadline's own alarm_gap and a second one, even naming the same stretch.
+    const two = await behindTwice({ settle: 'deadline', inKept: (m) => [m] });
+    await expect(restart(two.h, two.cps)).rejects.toThrow(refusal(two, 'it holds more than one alarm_gap record'));
+    const shapes: ((m: Stretch) => Stretch)[] = [
+      (m) => ({ ...m, fromSeq: m.fromSeq - 1 }),
+      (m) => ({ ...m, fromSeq: m.fromSeq + 1 }),
+      (m) => ({ ...m, throughSeq: m.throughSeq - 1 }),
+      (m) => ({ ...m, throughSeq: m.throughSeq + 1 }),
+    ];
+    for (const shape of shapes) {
+      const b = await behindTwice({ settle: 'anchored', inKept: (m) => [shape(m)] });
+      await expect(restart(b.h, b.cps)).rejects.toThrow(refusal(b, `its alarm_gap record names another stretch than ${stretch(b)}`));
+    }
+    // Exactly the stretch, but in the journal after the second snapshot, not in the kept file.
+    const journalOnly = await behindTwice({ settle: 'anchored', inJournal: (m) => [m] });
+    await expect(restart(journalOnly.h, journalOnly.cps)).rejects.toThrow(refusal(journalOnly, `no alarm_gap record in it names ${stretch(journalOnly)}`));
+    // The deadline's alarm_gap altered in the kept file: out of the chain.
+    const altered = await behindTwice({ settle: 'deadline' });
+    const bytes = readFileSync(keptPath(altered.h));
+    const at = bytes.indexOf(Buffer.from(`"fromSeq":${altered.missing.fromSeq},"throughSeq":${altered.missing.throughSeq}`));
+    expect(at).toBeGreaterThan(0);
+    bytes[at + '"fromSeq":'.length] += 1;
+    writeFileSync(keptPath(altered.h), bytes);
+    await expect(restart(altered.h, altered.cps)).rejects.toThrow(/its journal\.kept file doesn't verify up to the snapshot's link/);
+    // The kept file gone: the journal's alarm_gap must name seq latest + 1 to the second snapshot's replaced head, as before.
+    const gone = await behindTwice({ settle: 'deadline' });
+    rmSync(keptPath(gone.h));
+    await expect(restart(gone.h, gone.cps)).rejects.toThrow(
+      keptFileRefusal(gone.latest.seq, gone.second, `its ${KEPT_FILE} file is missing and no alarm_gap record names seq ${gone.latest.seq + 1}–${gone.second - 1}`),
+    );
   });
 });
 
