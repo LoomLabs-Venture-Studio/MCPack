@@ -713,6 +713,8 @@ export async function startApproverListenerDuty(
     if (current === undefined) return;
     bound = undefined;
     // Remove the path only while it is still this copy's socket; the server's own (temporary) name is gone already.
+    // Another copy renaming its socket into place between the check and the removal loses it until its next beat
+    // (it binds again then); renaming the path away to check it would take a live socket from its clients.
     if (place.kind === 'socket' && (await stillOurs(place.path, current.ino))) await fs.rm(place.path, { force: true });
     await closeServer(current.server);
   };
@@ -740,6 +742,8 @@ export async function startApproverListenerDuty(
     if (bound !== undefined || duty?.held !== true) return;
     const server = newServer();
     if (place.kind === 'tcp') {
+      // A fixed port is the setup for several copies: one holder binds it. With port 0, two copies holding the duty
+      // at once (a takeover's short overlap) would each listen, on two ports.
       try {
         await listen(server, { port: place.port, host: place.host });
       } catch (error: unknown) {
@@ -758,8 +762,10 @@ export async function startApproverListenerDuty(
       await fs.rm(temp, { force: true });
       await listen(server, { path: temp });
       await fs.chmod(temp, 0o600);
+      // This copy's own socket, read before the rename (review I-7): read at the path after it, it could be another
+      // copy's that a rename at the same moment put there, and this copy's stop would then remove that live socket.
+      const ino = (await fs.lstat(temp)).ino;
       await fs.rename(temp, place.path);
-      const ino = (await fs.lstat(place.path)).ino;
       bound = { server, ino, address: Object.freeze({ socketPath: place.path }) };
       lastLine = undefined;
       // A duty lost meanwhile: the duty's stop() unbinds once this bind settled.
