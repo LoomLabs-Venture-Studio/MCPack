@@ -44,6 +44,7 @@ import {
   createDuties,
   DUTY_KEY_PREFIX,
   DUTY_NAMES,
+  dutyFenceLine,
   dutyHeartbeatLine,
   dutyKey,
   dutyLockName,
@@ -974,6 +975,68 @@ describe('handing duties over (19-FIX-duties)', () => {
     });
   }
 
+  it('DU-6: a retry that lands while a standby\'s beat reads the heartbeat waits for that beat, then tries: a killed holder\'s duty isn\'t held back a whole retry interval', async () => {
+    const w = dutyWorld();
+    let reading: Promise<void> | undefined;
+    let open!: () => void;
+    // B's heartbeat reads wait while `reading` is set: the beat's stat still on the I/O thread pool when the retry timer fires.
+    const heartbeat: HeartbeatIo = {
+      touch: (path, ms) => w.hb.touch(path, ms),
+      mtimeMs: async (path) => {
+        if (reading !== undefined) await reading;
+        return w.hb.mtimeMs(path);
+      },
+      mtimeMsSync: (path) => w.hb.mtimeMsSync(path),
+    };
+    const a = w.copy(1);
+    a.register('listener', recorder());
+    await a.start();
+    const b = w.copy(2, { heartbeat });
+    const hb = b.register('listener', recorder());
+    await b.start();
+    for (let i = 0; i < 3; i += 1) await second(w, [a, b]);
+    // A is killed right after a beat; B reads the heartbeat still for three beats.
+    a.locks.close();
+    for (let i = 0; i < 3; i += 1) await second(w, [b]);
+    // B's next beat is reading the heartbeat when its retry comes.
+    reading = new Promise<void>((resolve) => (open = resolve));
+    const beating = b.beat();
+    const trying = b.tick();
+    await ticks();
+    open();
+    reading = undefined;
+    await beating;
+    await trying;
+    expect([hb.held, hb.lockHeld, hb.takeovers, hb.epoch]).toEqual([true, true, 0, 2]);
+  });
+
+  it('a retry that lands while a holder\'s work checks itself at a beat waits for it, then reads the epoch: a lost duty is still noticed at that retry', async () => {
+    const w = dutyWorld();
+    let checking: Promise<void> | undefined;
+    let open!: () => void;
+    const work: DutyWork & { readonly events: string[] } = {
+      events: [],
+      start: () => undefined,
+      stop: (reason) => void work.events.push(`stop ${reason}`),
+      beat: () => checking,
+    };
+    const a = w.copy(1);
+    const ha = a.register('listener', work);
+    await a.start();
+    // Another copy took the duty over (a newer epoch in the journal) while A wasn't looking.
+    const key = dutyKey('listener');
+    expect((await w.store.commit({ expect: { [key]: w.store.map.get(key)!.version }, put: { [key]: { v: 0, epoch: 2, writer: 2, at: w.wall } } })).ok).toBe(true);
+    checking = new Promise<void>((resolve) => (open = resolve));
+    const beating = a.beat();
+    const trying = a.tick();
+    await ticks();
+    open();
+    await beating;
+    await trying;
+    expect([ha.held, work.events]).toEqual([false, ['stop lost']]);
+    expect(a.locks.held(dutyLockName('listener'))).toBeNull();
+  });
+
   it('I-4: a copy starting after a killed holder watches a heartbeat written within two beats, then claims; one written longer ago it claims at once', async () => {
     const w = dutyWorld();
     const a = w.copy(1);
@@ -1286,6 +1349,145 @@ describe('handing duties over (19-FIX-duties)', () => {
       "MCPack: gave up the drain duty at epoch 2: the journal couldn't be read (journal failed); this copy stops its work and takes no duty until it can read the journal again.",
     );
     expect(hb.held).toBe(false);
+  });
+});
+
+// ─── A duty's fence across another copy's compaction (NEW-1) ─────────────────
+
+describe("a duty's fence across another copy's compaction (NEW-1)", () => {
+  /** Two copies on one journal: file stores and duties over one lock table, with injected heartbeat I/O and clocks. */
+  async function twoCopies() {
+    const dir = await prepareJournalDir(join(await tempRoot(), 'journal'), { fileOps: createFileOps() });
+    const table = lockTable();
+    const heartbeat = memoryHeartbeat();
+    const clock = { wall: 1_000_000, mono: 0 };
+    const copy = async () => {
+      const store = createFileStateStore({ dir, fileOps: createFileOps(), locks: table.provider(), setting: SETTING, identity: IDENTITY, policyHash: POLICY });
+      await store.open();
+      cleanups.push(() => store.close());
+      const logs: string[] = [];
+      const duties = createDuties({
+        journalDir: dir,
+        locks: table.provider(),
+        store,
+        writer: () => store.writerNumber,
+        gateNow: () => clock.wall,
+        heartbeat,
+        wallNow: () => clock.wall,
+        monoNow: () => clock.mono,
+        timers: false,
+        log: (line) => void logs.push(line),
+      });
+      cleanups.push(() => duties.stop());
+      return { store, duties, logs };
+    };
+    return { a: await copy(), b: await copy() };
+  }
+
+  const compact = async (store: FileStateStore, fence: Readonly<Record<string, number>>): Promise<void> => {
+    for (let i = 0; i < 5; i += 1) expect((await store.commit({ put: { [`filler/${randomBytes(4).toString('hex')}`]: { i } } })).ok).toBe(true);
+    await store.catchUp();
+    expect(await store.compact({ eventsFloor: Number.MAX_SAFE_INTEGER, checkpoints: false, anchoredSeq: null, fence })).toMatchObject({ done: true });
+  };
+
+  /** Copy A holds compaction, copy B the sweep; B's fenced commit, then (`beatBefore`) a beat of B's; A compacts. */
+  async function split(beatBefore = false) {
+    const { a, b } = await twoCopies();
+    const hc = a.duties.register('compaction', recorder());
+    const hs = b.duties.register('sweep', recorder());
+    await a.duties.start();
+    await b.duties.start();
+    expect([hc.held, hs.held]).toEqual([true, true]);
+    let n = 0;
+    const fenced = async (): Promise<boolean> => (await b.store.commit({ expect: { ...hs.fence()! }, put: { [`sweep/${(n += 1)}`]: { n } } })).ok;
+    expect(await fenced()).toBe(true);
+    if (beatBefore) await b.duties.beat();
+    await compact(a.store, hc.fence()!);
+    return { a, b, hs, fenced };
+  }
+
+  const FENCE_LINE =
+    "MCPack: warning: the sweep duty's fence was refused while this copy held it (epoch 1): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty.";
+
+  it('NEW-1: duties split across two copies; one compacts; the other\'s fenced commits are refused until its next retry renews the fence (same epoch, the restated version), then go through; one warning', async () => {
+    const { a, b, hs, fenced } = await split();
+    // B reads the restated journal, where its duty record has a new version: its fenced commit is refused.
+    expect(await fenced()).toBe(false);
+    // B's next retry renews the fence: still epoch 1, still held, and its commits go through again.
+    await b.duties.tick();
+    expect([hs.held, hs.epoch, hs.takeovers]).toEqual([true, 1, 0]);
+    expect(await fenced()).toBe(true);
+    expect(b.logs).toEqual([FENCE_LINE]);
+    expect(dutyFenceLine('sweep', 1)).toBe(FENCE_LINE);
+    expect(a.logs).toEqual([]);
+  });
+
+  it('NEW-1: a commit refused for a stale fence has read the restated journal, so the holder\'s next beat renews the fence without a catch-up', async () => {
+    const { b, fenced } = await split();
+    expect(await fenced()).toBe(false);
+    const catchUp = vi.spyOn(b.store, 'catchUp');
+    await b.duties.beat();
+    expect(catchUp).not.toHaveBeenCalled();
+    expect(await fenced()).toBe(true);
+    expect(b.logs).toEqual([FENCE_LINE]);
+  });
+
+  it('NEW-1: a compaction while the holder commits nothing (no fence handed out since its last beat) renews the fence silently', async () => {
+    const { b, hs } = await split(true);
+    await b.store.catchUp();
+    await b.duties.tick();
+    expect((await b.store.commit({ expect: { ...hs.fence()! }, put: { quiet: 1 } })).ok).toBe(true);
+    expect(b.logs).toEqual([]);
+  });
+
+  it('NEW-1: the warning is logged once per claim: a second restatement while held logs nothing; a new claim may log again', async () => {
+    const w = dutyWorld();
+    const b = w.copy(2);
+    const hs = b.register('sweep', recorder());
+    await b.start();
+    const key = dutyKey('sweep');
+    /** Another copy's compaction, as this copy reads it: the same record under a new version. */
+    const restate = (): void => {
+      const found = w.store.map.get(key)!;
+      w.store.map.set(key, { version: found.version + 100, value: found.value });
+    };
+    hs.fence();
+    restate();
+    await b.beat();
+    expect(hs.fence()).toEqual({ [key]: w.store.map.get(key)!.version });
+    restate();
+    await b.tick();
+    expect(hs.fence()).toEqual({ [key]: w.store.map.get(key)!.version });
+    expect(b.logs.filter((line) => line.includes('fence was refused'))).toHaveLength(1);
+    // B loses the duty and claims it again (epoch 3): the next stale fence is logged again.
+    const found = w.store.map.get(key)!;
+    w.store.map.set(key, { version: found.version + 1, value: { v: 0, epoch: 2, writer: 7, at: 1 } });
+    await b.tick();
+    expect(hs.held).toBe(false);
+    await b.tick();
+    expect([hs.held, hs.epoch]).toEqual([true, 3]);
+    hs.fence();
+    restate();
+    await b.beat();
+    expect(b.logs.filter((line) => line.includes('fence was refused'))).toEqual([
+      "MCPack: warning: the sweep duty's fence was refused while this copy held it (epoch 1): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty.",
+      "MCPack: warning: the sweep duty's fence was refused while this copy held it (epoch 3): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty.",
+    ]);
+  });
+
+  it('NEW-1: the same epoch under another writer is not this copy\'s claim: the holder gives the duty up', async () => {
+    const { b } = await twoCopies();
+    const work = recorder();
+    const hs = b.duties.register('sweep', work);
+    await b.duties.start();
+    const key = dutyKey('sweep');
+    const found = (await b.store.get<unknown>(key))!;
+    expect((await b.store.commit({ expect: { [key]: found.version }, put: { [key]: { ...(found.value as object), writer: 99 } } })).ok).toBe(true);
+    await b.duties.beat();
+    expect(hs.held).toBe(true);
+    await b.duties.tick();
+    expect([hs.held, work.events]).toEqual([false, ['start 1', 'stop lost']]);
+    expect(b.logs).toEqual(['MCPack: lost the sweep duty: its epoch 1 was replaced by epoch 1 (writer 99); this copy stops its work and stands by.']);
   });
 });
 

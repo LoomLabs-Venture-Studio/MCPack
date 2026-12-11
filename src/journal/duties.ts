@@ -6,7 +6,9 @@
  * listener, hold-event delivery, the evidence drain (with its checkpoints),
  * the expiry sweep and compaction. Each is a **duty** with
  * - a duty lock (the lock module's `duty-<name>` lock, §1), tried every
- *   {@link DUTY_RETRY_MS} (never waited on: try-locks only, D-19-02);
+ *   {@link DUTY_RETRY_MS} (never waited on: try-locks only, D-19-02). One
+ *   operation runs on a duty at a time; a retry that comes while a beat runs
+ *   waits for that beat, so no retry is lost to one (DU-6);
  * - a heartbeat file, `duties/<name>.hb`, whose modification time the holder
  *   sets every {@link DUTY_HEARTBEAT_MS} (`utimes`, never `fsync`ed). Each
  *   write sets a time later than the copy's last one (the wall clock, or 1 ms
@@ -91,15 +93,26 @@
  *
  * **Losing it.** Every retry interval a holder catches up (so an idle holder
  * also notices a higher configuration generation, ADR-001 §4.7 item 10) and
- * reads the epoch. On a newer one it stops its work, then releases the lock.
+ * reads the epoch record. Its claim is the record's epoch and writer: a claim
+ * always writes a higher epoch, so a record with another epoch or another
+ * writer is another copy's, and the holder stops its work, then releases the
+ * lock. **The fence follows the record** (NEW-1): another copy's compaction
+ * restates every key, and a copy that reads the restated journal sees this
+ * copy's unchanged record under a new version. A holder that finds its own
+ * claim under a new version takes that version for its fence, at its retry
+ * and at every beat (from what the copy has already read, so a commit that
+ * was refused for it renews the fence within a beat). If a fence was handed
+ * out since the holder last looked, commits made with it were refused:
+ * logged once while the copy holds the duty ({@link dutyFenceLine}).
  * A clean stop sets the heartbeat back to 0, so a standby doesn't wait for the
  * liveness timeout behind a lock a paused copy holds; it does so only if the
  * journal's epoch is still this copy's (N-1): a copy that lost the duty
  * without noticing yet must not reset the new holder's heartbeat.
  *
  * **The operator lines** **[DOCUMENTED]** (C4): a takeover
- * ({@link dutyTakeoverLine}), a lost duty ({@link dutyLostLine}), and a
- * heartbeat that can't be written ({@link dutyHeartbeatLine}, once per duty).
+ * ({@link dutyTakeoverLine}), a lost duty ({@link dutyLostLine}), a
+ * heartbeat that can't be written ({@link dutyHeartbeatLine}, once per duty),
+ * and a fence refused while held ({@link dutyFenceLine}).
  *
  * Duties are idempotent where they can run twice for a moment (a takeover and
  * the old holder's last steps): sink writes by `evidenceSeq`, hold events by
@@ -229,6 +242,25 @@ export function dutyHeartbeatLine(name: DutyName, file: string, detail: string):
 }
 
 /**
+ * The operator warning when a duty's fence went stale while this copy held
+ * the duty (NEW-1) **[DOCUMENTED]**: its epoch record was restated under a new
+ * version (another copy's compaction), and a fence was handed out since the
+ * holder last looked (its last beat), so commits made with it after the
+ * restatement were refused on the fence. The fence is renewed. Logged once
+ * while this copy holds the duty (at most once per claim). A commit made in
+ * the same beat just before the restatement went through, yet is counted the
+ * same: the line can come without a refusal in that narrow case.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function dutyFenceLine(name: DutyName, epoch: number): string {
+  return (
+    `MCPack: warning: the ${name} duty's fence was refused while this copy held it (epoch ${epoch}): its epoch record was restated under a new version, ` +
+    "as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty."
+  );
+}
+
+/**
  * What duties need of the file store.
  *
  * @since v2.0 (Phase 19)
@@ -332,7 +364,10 @@ export interface DutyHandle {
   readonly epoch: number;
   /** Takeovers this copy made (§8). */
   readonly takeovers: number;
-  /** The epoch record's version for a commit's `expect`, so a lost duty can't commit as holder; null when not held. */
+  /**
+   * The epoch record's version for a commit's `expect`, so a lost duty can't commit as holder; null when not held.
+   * It follows the record when another copy's compaction restates it (NEW-1).
+   */
   fence(): Readonly<Record<string, number>> | null;
 }
 
@@ -433,8 +468,13 @@ interface Slot {
   epoch: number;
   version: number;
   takeovers: number;
-  /** One operation at a time per duty; a round finding one running skips it. */
-  busy: boolean;
+  /**
+   * What runs on the duty: one operation at a time. A beat finding one running skips its turn; a retry waits for a
+   * beat, and skips its turn behind a retry or a stop.
+   */
+  busy: 'retry' | 'beat' | 'stop' | undefined;
+  /** Resolves when the running operation ends. */
+  idle: Promise<void>;
   removed: boolean;
   /** What a try last saw while the lock was busy (F-1): the epoch record's version, the heartbeat's time, and since when (steady clock). */
   seen: { readonly version: number; readonly beatAt: number | null; readonly since: number } | undefined;
@@ -446,6 +486,10 @@ interface Slot {
   claiming: boolean;
   /** The last heartbeat time this copy wrote (I-6: each write is later, so every beat moves the heartbeat). */
   wrote: number;
+  /** A fence was handed out since the holder last looked at its record (NEW-1). */
+  fenced: boolean;
+  /** The fence-refused warning was logged for this claim (NEW-1). */
+  fenceWarned: boolean;
 }
 
 /**
@@ -583,6 +627,8 @@ export function createDuties(options: DutiesOptions): Duties {
     slot.held = true;
     slot.seen = undefined;
     slot.reading = undefined;
+    slot.fenced = false;
+    slot.fenceWarned = false;
     // Counted with the epoch, before the work starts (the listener's may wait on a health request).
     if (takeover !== undefined) {
       slot.takeovers += 1;
@@ -599,6 +645,26 @@ export function createDuties(options: DutiesOptions): Duties {
       logOnce(`MCPack: the ${slot.name} duty couldn't start: ${messageOf(error)}`);
     }
     return true;
+  };
+
+  /** Whether `record` is this copy's claim: its epoch and its writer (a claim always writes a higher epoch). */
+  const ours = (slot: Slot, record: DutyRecord | undefined): record is DutyRecord =>
+    record !== undefined && record.epoch === slot.epoch && record.writer === options.writer();
+
+  /**
+   * The journal has this copy's claim under `version` (NEW-1): the fence
+   * follows it. Another copy's compaction restates the record under a new
+   * version; a fence handed out since the last look was refused if a commit
+   * used it after that, which is logged once while this copy holds the duty.
+   */
+  const renew = (slot: Slot, version: number): void => {
+    const handedOut = slot.fenced;
+    slot.fenced = false;
+    if (version === slot.version) return;
+    slot.version = version;
+    if (!handedOut || slot.fenceWarned) return;
+    slot.fenceWarned = true;
+    log(dutyFenceLine(slot.name, slot.epoch));
   };
 
   /**
@@ -706,20 +772,22 @@ export function createDuties(options: DutiesOptions): Duties {
     if (slot.held) {
       // Duty holders poll: catch up (a higher generation drains this copy), then compare epochs.
       let current: DutyRecord | undefined;
+      let version: number;
       try {
         await store.catchUp();
-        current = (await readRecord(slot)).record;
+        ({ record: current, version } = await readRecord(slot));
       } catch (error: unknown) {
         // The journal failed: this copy can't hold a duty.
         log(dutyLostLine(slot.name, slot.epoch, { error: messageOf(error) }));
         await giveUp(slot, 'lost');
         return;
       }
-      if (current?.epoch !== slot.epoch) {
+      if (!ours(slot, current)) {
         log(dutyLostLine(slot.name, slot.epoch, { record: current }));
         await giveUp(slot, 'lost');
         return;
       }
+      renew(slot, version);
       if (!slot.lockHeld && tryLock(slot)) slot.lockHeld = true;
       return;
     }
@@ -770,6 +838,14 @@ export function createDuties(options: DutiesOptions): Duties {
     if (resigned || closed || slot.removed) return;
     if (slot.held) {
       if (!slot.lockHeld && tryLock(slot)) slot.lockHeld = true;
+      // NEW-1: the fence follows a restated record from what this copy has read, without a catch-up (a commit refused
+      // for a stale fence read the restated journal first). Another epoch is the retry's to act on.
+      try {
+        const found = await store.get<unknown>(dutyKey(slot.name));
+        if (found !== undefined && ours(slot, readDutyRecord(found.value))) renew(slot, found.version);
+      } catch {
+        // The retry reads it again.
+      }
       try {
         await slot.work.beat?.(slot.handle);
       } catch {
@@ -795,25 +871,39 @@ export function createDuties(options: DutiesOptions): Duties {
     await retry(slot);
   };
 
-  /** Run `op` on the slot unless an operation is running there. */
-  const exclusive = async (slot: Slot, op: (slot: Slot) => Promise<void>): Promise<void> => {
-    if (slot.busy) return;
-    slot.busy = true;
+  /** Run `op` on the slot as `kind` unless an operation is running there. */
+  const exclusive = async (slot: Slot, kind: 'retry' | 'beat' | 'stop', op: (slot: Slot) => Promise<void>): Promise<void> => {
+    if (slot.busy !== undefined) return;
+    slot.busy = kind;
+    let done!: () => void;
+    slot.idle = new Promise<void>((resolve) => (done = resolve));
     try {
       await op(slot);
     } finally {
-      slot.busy = false;
+      slot.busy = undefined;
+      done();
     }
   };
 
-  /** Wait for a running operation, then run `op`. */
+  /** Wait for whatever runs on the slot, then stop it with `op`. */
   const after = async (slot: Slot, op: (slot: Slot) => Promise<void>): Promise<void> => {
-    while (slot.busy) await new Promise((resolve) => setTimeout(resolve, 5));
-    await exclusive(slot, op);
+    while (slot.busy !== undefined) await slot.idle;
+    await exclusive(slot, 'stop', op);
+  };
+
+  /**
+   * One retry. A beat running on the slot (a standby's heartbeat read, a holder's work check) is waited for, then
+   * the retry runs: a retry is never lost to a beat. The heartbeat timer starts before the retry timer (I-3), so
+   * every fifth beat comes just ahead of a retry; skipping that retry held a killed holder's duty back a whole retry
+   * interval (DU-6). A retry or a stop running already does the retry's work, or makes it moot.
+   */
+  const retryAfterBeat = async (slot: Slot): Promise<void> => {
+    while (slot.busy === 'beat') await slot.idle;
+    await exclusive(slot, 'retry', retry);
   };
 
   const tick = async (): Promise<void> => {
-    await Promise.all([...slots.values()].map((slot) => exclusive(slot, retry)));
+    await Promise.all([...slots.values()].map(retryAfterBeat));
   };
 
   const beat = async (): Promise<void> => {
@@ -821,7 +911,7 @@ export function createDuties(options: DutiesOptions): Duties {
     if (!resigned && !closed) {
       for (const slot of slots.values()) if (slot.held || slot.claiming) touch(slot);
     }
-    await Promise.all([...slots.values()].map((slot) => exclusive(slot, beatOne)));
+    await Promise.all([...slots.values()].map((slot) => exclusive(slot, 'beat', beatOne)));
   };
 
   const stopTimers = (): void => {
@@ -845,13 +935,16 @@ export function createDuties(options: DutiesOptions): Duties {
         epoch: 0,
         version: 0,
         takeovers: 0,
-        busy: false,
+        busy: undefined,
+        idle: Promise.resolve(),
         removed: false,
         seen: undefined,
         reading: undefined,
         watching: undefined,
         claiming: false,
         wrote: 0,
+        fenced: false,
+        fenceWarned: false,
       };
       (slot as { handle: DutyHandle }).handle = Object.freeze({
         name,
@@ -867,10 +960,14 @@ export function createDuties(options: DutiesOptions): Duties {
         get takeovers() {
           return slot.takeovers;
         },
-        fence: () => (slot.held ? Object.freeze({ [dutyKey(name)]: slot.version }) : null),
+        fence: () => {
+          if (!slot.held) return null;
+          slot.fenced = true;
+          return Object.freeze({ [dutyKey(name)]: slot.version });
+        },
       });
       slots.set(name, slot);
-      if (started && !resigned && !closed) void exclusive(slot, retry);
+      if (started && !resigned && !closed) void exclusive(slot, 'retry', retry);
       return slot.handle;
     },
     async unregister(name) {

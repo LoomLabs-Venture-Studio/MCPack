@@ -15,7 +15,14 @@ Commits on `fix/19-duties-a` (from b9091b0), not pushed:
 - `283017f` fix(19-FIX-duties): I-4 with I-9: a heartbeat time this process wrote is its own, so a copy's drain claim after its startup extend doesn't watch
 - `332d472` test(19-FIX-duties): duty handovers across real copies at 1:5 timings (C1, C2, I-3, I-4, I-6, I-8)
 - `06e39fd` merge: `feat/19-sealed-journal` again (engineer B)
-- this summary
+- `30125ea` this summary
+- `e02ba60` merge: `feat/19-sealed-journal` (C's CL-1 test fix)
+- `540e894` fix(19-FIX-duties): DU-6: a retry that comes while a beat runs on the duty waits for it, so a killed holder's duty isn't held back a whole retry interval
+- `3fc30b9` the commit adding section 7
+- `d247646` merge: `feat/19-sealed-journal` (cc53068)
+- `0298d63` fix(19-FIX-duties): NEW-1: a held duty's fence follows its record when another copy's compaction restates it; a fence refused while held is logged once per claim
+- `c151345` test(19-FIX-duties): NEW-1 across real copies: duties split, one copy compacts, the other's sweep, drain and events keep committing under renewed fences
+- the commit adding section 8 (NEW-1)
 
 Only `src/journal/duties.ts`, `test/duties.test.ts` and the new `test/multi-copy/duties-review.multi.ts` changed. `src/journal/tool.ts` didn't need to change: there is no new record field.
 
@@ -192,3 +199,118 @@ A clean stop, an unregistered duty and a resignation log none of these.
   - the ~5 s overlap after SIGCONT (N-2/M-3, Phase 20);
   - Gemini's note that a claim's `durable_timeout` can leave a phantom epoch record;
   - the standby's per-beat read uses the async `fs.promises.stat`, which can lag behind slow fsyncs. A lag only delays a takeover; it never hastens one.
+
+## 7. Follow-up: DU-6's skipped retry (traced by engineer C)
+
+**The regression.** From 0a5710d on, about 2 in 10 DU-6 runs moved the listener in about 10 s against the 7.5 s line, after a probe copy was killed.
+- **The cause** (C's §7): `tick()` ran each duty's retry through `exclusive()`, which skips a busy duty.
+- **Why the beat was there:** I-3 starts the heartbeat timer before the retry timer, so every fifth beat fires just ahead of a retry.
+- **Why it was still running:** with I-6, a standby's beat holds the duty across an async `stat` of the heartbeat. The standby's first retry after the kill was skipped, and the duty moved a retry interval late.
+- **The same could hit a holder:** a beat running its work's check (the listener's) could swallow a retry, delaying the epoch check that notices a lost duty.
+
+**The fix: C's first option.** A retry that finds a beat running waits for it, then runs.
+- Each duty records what runs on it (`retry`, `beat` or `stop`) and a promise that resolves when it ends.
+- A retry that finds a retry or a stop running still leaves it to that one, and a beat that finds anything running still skips its turn.
+- Stop, resign and unregister wait on the same promise instead of polling every 5 ms.
+
+**Why not the second option** (a standby's heartbeat read that doesn't hold the duty):
+- It would let reads interleave with a retry's look and a claim. That is safe for stillness, since a stale read can only restart the count, but it weakens "one operation per duty at a time".
+- It wouldn't cover the holder's case: a slow `work.beat()` would still swallow the epoch check.
+
+**What still holds:**
+- one operation per duty at a time, so claims never overlap;
+- the waiting retry starts in the same step the beat's end wakes it, so no wake-up is lost;
+- I-4, I-6, I-8 and N-1 are untouched (every in-process test of them passes).
+
+**Tests** (both failed before the fix, as required):
+- a retry that lands while a standby's beat is reading the heartbeat claims a killed holder's freed lock once the beat ends (before: `[held false, epoch 1]`);
+- a retry that lands while a holder's work checks itself at a beat still reads the newer epoch and gives the duty up (before: still held, no stop).
+
+`duties.ts` stays at 100% statements and branches from `test/duties.test.ts`.
+
+**Verification on `540e894`:**
+- **Focused in process:** 365 passed (the same 10 files as section 3).
+- **DU-6 under load:** `approver-duty.multi.ts -t DU-6`, 20 recorded runs with 4 CPU hogs running. I added two temporary `console.log`s to the test to record each handover time, then reverted them with `git checkout`.
+  - All 20 passed.
+  - Killed-probe handover: 5,026 to 5,042 ms; no run near 10 s.
+  - Clean-stop handover: 2,913 to 3,935 ms.
+  - Ten earlier unrecorded runs under the same load also passed.
+
+  | Run | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | killed (ms) | 5027 | 5032 | 5042 | 5031 | 5038 | 5032 | 5032 | 5034 | 5033 | 5030 |
+  | clean (ms) | 2918 | 3928 | 2922 | 3928 | 3927 | 2917 | 3927 | 2921 | 3928 | 2917 |
+
+  | Run | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | killed (ms) | 5034 | 5042 | 5026 | 5034 | 5036 | 5029 | 5038 | 5032 | 5036 | 5033 |
+  | clean (ms) | 2916 | 3925 | 2922 | 3935 | 3931 | 2919 | 2913 | 2919 | 2918 | 3927 |
+
+- `duties-review.multi.ts` 5 times: 9 of 9 each run. `duties.multi.ts` (T-M6) 5 times: 1 of 1 each run.
+- Full `npm run test:multi` twice: each run 17 files, 61 passed and 1 skipped (115 s and 118 s).
+
+## 8. Follow-up: NEW-1, a stale fence after another copy's compaction (the Claude re-test)
+
+**The problem** (`CLAUDE-RETEST.md`, NEW-1; pre-existing, widened by I-2 and I-10).
+- A compaction restates every key. The compacting copy keeps its versions (CP-1), but a copy that reads the restated journal sees each duty record under a new version.
+- A duty held in that copy kept the version from its claim, and its retry compared epochs only.
+- So every commit under its fence was refused from then on:
+  - the sweep stopped, silently;
+  - the drain's position went unrecorded, and evidence buffered toward D9's refusals;
+  - delivery's cursors never persisted;
+  - remote checkpoint appends were blocked (I-10).
+- It needs the compacting copy and another duty's holder to be different copies.
+
+**The fix** (the reviewer's prototype, extended):
+- **A holder's claim is its record's epoch and writer.** At each retry, after its catch-up, a holder that finds its own claim under a new version takes that version for its fence.
+- **It also checks at every beat,** from what the copy has already read (no catch-up). A commit refused for a stale fence read the restated journal before its expectations were checked, so the holder's next beat, at most a second later, renews the fence.
+- **A record with this copy's epoch but another writer** is now another copy's: the holder gives the duty up. Before, the epoch alone kept it.
+
+**Why epoch plus writer can't keep a copy that truly lost the duty.** I checked every path that writes or changes a duty record:
+- `claim()` in `duties.ts` is the only writer (the code is the evidence; `src/approver/cli.ts` only reads the listener's record). It writes epoch + 1 by compare-and-set against the version it read, so two claims can never write the same epoch, and every takeover or acquisition writes a higher epoch than the one it replaced.
+- **Compaction's restatement** writes each key's latest value unchanged (`buildSnapshot`), so epoch and writer survive and only the version moves. That is exactly the case the renewal is for.
+- **The offline journal tools** (`mcpack journal`, `tool.ts`) need exclusive presence, so no copy runs then.
+- **A copy's writer number** is set once at open, as the highest writer seen plus one, so it is unique in the journal and fixed for the store's life (`file-store.ts`).
+
+So "same epoch and same writer" can only be the record this copy's own claim wrote. A copy that lost the duty sees a higher epoch, or another writer, and gives it up. The renewal never moves a fence backwards to a claim that isn't this copy's.
+
+**An immediate re-read when a fenced commit is refused** (the coordinator's question). Doing it exactly would need each fenced caller to report its refusals to the duty:
+- the sweep's commit helper (`hold-store.ts`, through `gate.ts` and `serve.ts`);
+- the drain (`drain.ts`);
+- delivery (`delivery.ts`);
+- the checkpoint fence (`serve.ts`).
+
+All of these are outside my files, so I didn't change them. The beat renewal gets close without them: the refused commit has already read the restated journal, so the fence is renewed within a beat (≤1 s), with no extra journal I/O. Every fenced work retries anyway (the drain with backoff, delivery at its next poll, the sweep at its next run). If an exact re-read is wanted, the duties side would be a handle method the callers call on a refusal on the fence key; that is a small follow-up across those four files.
+
+**The warning** (no `metrics()` field, as asked). **[DOCUMENTED]**, logged at most once per claim:
+
+`MCPack: warning: the <duty> duty's fence was refused while this copy held it (epoch <epoch>): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty.`
+
+- **When:** a renewal finds that a fence was handed out since the holder's last look (its last beat or retry). Only the callers know their commit results, so duties judge from fence hand-outs.
+- **One imprecision:** a commit made in the same beat just before the restatement went through, yet is counted the same, so the line can come without a refusal in that narrow case.
+- **When it stays silent:** a restatement with no fence handed out since the last look renews the fence without a line.
+
+**Docs note: the I-9 own-write rule (the re-test's NEW-3), for the residuals.**
+- **The case:** a copy's startup extend writes the drain duty's heartbeat under the drain lock, and its duties treat that time as their own. If a takeover holder is beating without the lock while the extend runs, and the copy's own write is still the latest when its drain claim takes the freed lock, that claim goes ahead at once instead of watching. The result is an overlap of up to 5 s beside a live takeover holder, until that holder's next retry sees the newer epoch and gives the duty up.
+- **What it needs:** the drain's paused holder died less than a beat before the copy started, beside a live takeover holder.
+- **Why it is harmless:** after the other fixes, commits are fenced, and the local sink and checkpoint writes need the lock.
+
+Suggested sentence for `docs/journal.md`'s limits:
+> In a narrow case a copy that starts just as a paused drain holder dies, beside a copy that took the drain over, can claim the drain at once rather than waiting to see whether the other copy beats; both then hold it for up to 5 seconds, which the fences make harmless.
+
+**Tests** (the first two failed before the fix):
+- **Split duties over two file stores, with a real compaction:** the sweep holder's fenced commit is refused after the compaction and still refused after its retry (before the fix). With the fix, the retry renews the fence, the commit goes through, the epoch is unchanged, and the warning is logged once.
+- **The same epoch under another writer:** before the fix the copy kept the duty; now it gives it up.
+- **Renewal at a beat** without a catch-up, after a refused commit.
+- **A silent renewal** when nothing was committed since the last beat.
+- **The warning once per claim:** a second restatement logs nothing, and a new claim logs again.
+- **Multi-process, in `duties-review.multi.ts`:** copy A holds compaction, copy B holds the sweep, drain and events. After A compacts, B's fenced commits for all three go through again within a beat or a retry, with unchanged epochs. On the build before the fix, the sweep's commits stayed refused.
+
+`duties.ts` stays at 100% statements and branches from `test/duties.test.ts`.
+
+**Verification on `c151345`:** 
+- **Focused in-process tests:** 370 passed (the same 10 files as section 3).
+- **`duties-review.multi.ts`, 5 times:** 10 of 10 each run.
+- **`approver-duty.multi.ts`, 5 times:** 4 of 4 each run.
+- **Full `npm run test:multi`, once:** 17 files, 62 passed and 1 skipped (115 s).
+
