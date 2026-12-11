@@ -8,16 +8,18 @@ board_checkpoint: not triggered (Task 3's stop went to the CTO, who ruled it wit
 
 `PERSISTED_LIMITS` has the eight signed identity limits, and every principal MCPack takes from a token, a custom `identity.resolver` or a static configuration goes through one check, `admitPrincipal` in `src/identity/limits.ts`. The check reads each field once into a copy, checks the copy against every limit, deep-freezes it, and hands on only the copy. A principal over a limit is refused, never cut down. MCPack's own principals (the token mapping's, the static principal) are admitted when they are made, so they pass again without a copy. A token whose principal would be over a limit gets today's 401 `invalid_token` at both endpoints, and the operator sees the signed line once per issuer. Held calls are held, or refused `record_too_large` at admission. The journal writer refuses no batch, which needed a one-line fix in `src/holds/admit.ts` (Task 3).
 
-**Commits** (`plan/20-07-identity`, from `feat/20-conformance-e2e` at 576920b):
-- `8f97583` test(20-07a): the identity limits at their edges, before the check (Task 1);
-- `5392966` feat(20-07a): the eight identity limits and the one check on principals (Task 1);
-- `35fd398` test(20-07a): tokens, static principals, the claims allowlist and resolvers held to the identity limits (Task 2);
-- `eaac0e1` feat(20-07a): MCPack's own principals and custom resolvers pass the identity check (Task 2);
-- `2aaa768` docs(20-07a): upgrade note for the identity limits (B-20-4's parts here);
-- `e50aea8` test(20-07a): the worst-case held call, held or refused at admission, never by the writer (Task 3);
-- `115d9bd` fix(20-07a): hold admission measures the sealed request as the writer does (Task 3);
-- `38f43bc` docs(20-07a): known limit: a held call's practical size, measured;
-- this summary.
+**Commits** (`plan/20-07-identity`, started from `feat/20-conformance-e2e` at 576920b; rebased onto 4eabe56 and then 0ef46d0, so these are the hashes on 0ef46d0):
+- `0c4b225` test(20-07a): the identity limits at their edges, before the check (Task 1);
+- `4fd7967` feat(20-07a): the eight identity limits and the one check on principals (Task 1);
+- `d7292bb` test(20-07a): tokens, static principals, the claims allowlist and resolvers held to the identity limits (Task 2);
+- `d6183d9` feat(20-07a): MCPack's own principals and custom resolvers pass the identity check (Task 2);
+- `459b43d` docs(20-07a): upgrade note for the identity limits (B-20-4's parts here);
+- `8fb3153` test(20-07a): the worst-case held call, held or refused at admission, never by the writer (Task 3);
+- `30ef3ac` fix(20-07a): hold admission measures the sealed request as the writer does (Task 3);
+- `07e08f0` docs(20-07a): known limit: a held call's practical size, measured;
+- `ae3ca94` docs(20-07a): summary;
+- `fe19399` test(20-07a): the lower edges as pairs: required strings, kind, optional empties (the CTO's review, m9: ID-L-16);
+- this update.
 
 Each `test` commit was seen to fail before its `feat` or `fix` commit: Task 1's because `limits.js` was missing and the `PERSISTED_LIMITS` exact-value test failed; Task 2's 19 new tests; Task 3's boundary pair (b).
 
@@ -35,7 +37,7 @@ Array lengths are checked before any element is read, so a length of 1e9 is refu
 
 ## Task 1: the eight limits
 
-`PERSISTED_LIMITS` gains `principalScopes` 128, `scopeBytes` 256, `principalScopesBytes` 4,096 (UTF-8 of `JSON.stringify(scopes)`), `issuerBytes` 2,048, `tenantBytes` 289, `principalKeyBytes` 2,048 (`budgetKey`, and `userKey`), `principalClaims` 64 and `claimNameBytes` 256. A claim value is held to 256 bytes too, as the token mapping already did, and a hop's subject and issuer to `subjectBytes`. `test/contracts.test.ts` has the `PHASE_20_PENDING` map in 20-05a's shape (`{ PERSISTED_LIMITS: '§7' }`). The word-for-word test skips the declaration; a new test parses ADR-004 v0's block and asserts that every v0 key keeps its value and the eight new keys have exactly the signed values. `test/identity-limits.test.ts` (ID-L-1 to ID-L-15) tests every limit at its edge with multibyte characters there, scopes JSON grown by escapes, malformed fields, holes (also with `Array.prototype` polluted), lone surrogates in every string, the deep copy and freeze, getters read once, the cache, and the three operator lines.
+`PERSISTED_LIMITS` gains `principalScopes` 128, `scopeBytes` 256, `principalScopesBytes` 4,096 (UTF-8 of `JSON.stringify(scopes)`), `issuerBytes` 2,048, `tenantBytes` 289, `principalKeyBytes` 2,048 (`budgetKey`, and `userKey`), `principalClaims` 64 and `claimNameBytes` 256. A claim value is held to 256 bytes too, as the token mapping already did, and a hop's subject and issuer to `subjectBytes`. `test/contracts.test.ts` has the `PHASE_20_PENDING` map in 20-05a's shape (`{ PERSISTED_LIMITS: '§7' }`). The word-for-word test skips the declaration; a new test parses ADR-004 v0's block and asserts that every v0 key keeps its value and the eight new keys have exactly the signed values. `test/identity-limits.test.ts` (ID-L-1 to ID-L-16) tests every limit at its edge as an at-limit and over-limit pair (m9), with multibyte characters there, scopes JSON grown by escapes, malformed fields, holes (also with `Array.prototype` polluted), lone surrogates in every string, the deep copy and freeze, getters read once, the cache, and the three operator lines. ID-L-16 (m9) pairs the lower edges: each required string (issuer, subject, `budgetKey`, `userKey`, a hop's subject and issuer) passes at one character and is refused empty; `kind` passes as `verified` or `static` only; an empty `clientId`, tenant or scope is admitted. When 0ef46d0 brought 20-05a's own `PHASE_20_PENDING` entries (`RESERVED_RULE_PREFIXES`, `RESERVED_RULE_IDS`, `'§2.1 rule 8'`), the rebase merged the two maps and loosened this plan's section-format check to allow text after the section number.
 
 ## Task 2: where principals enter
 
@@ -46,7 +48,7 @@ Array lengths are checked before any element is read, so a length of 1e9 is refu
 | `identity.static`, `config.developerApprover.principal` | `readStaticConfig` refuses a derived `budgetKey` over 2,048 bytes; `createStaticPrincipal` admits its result | Startup: `MCPack: the static principal's budgetKey (the JSON of its issuer, tenant, subject and clientId) is 2049 bytes long; it may be at most 2048 bytes (UTF-8, PERSISTED_LIMITS.principalKeyBytes). JSON writes a control character as six bytes: shorten these fields, or take the control characters out.` (the developer approver's prefixed `MCPack: config.developerApprover.principal: `) | n/a |
 | `identity.issuers[].claims` | More than 64 distinct names; a name over 256 bytes | Startup: `MCPack: identity.issuers[0].claims of issuer "<issuer>" names 65 claims; a principal holds at most 64 (PERSISTED_LIMITS.principalClaims), so every token carrying them would be refused.`; `MCPack: identity.issuers[0].claims[1] of issuer "<issuer>" is 257 bytes long; claim names are at most 256 bytes (UTF-8, PERSISTED_LIMITS.claimNameBytes).` (never the name) | n/a |
 
-`isUsablePrincipal` is unchanged for the gate and the approvals (20-07b). Over real HTTP (`test/identity-http.test.ts`), tokens with 129 scopes, a 257-byte scope or 4,097 bytes of scopes get 401 at the MCP endpoint and at an approver listener on a Unix socket. At the limits, both endpoints serve. The lines printed are exactly one per issuer.
+`isUsablePrincipal` was left unchanged here; 20-07b makes it mean "made or admitted by MCPack". Over real HTTP (`test/identity-http.test.ts`), tokens with 129 scopes, a 257-byte scope or 4,097 bytes of scopes get 401 at the MCP endpoint and at an approver listener on a Unix socket. At the limits, both endpoints serve. The lines printed are exactly one per issuer.
 
 ## Task 3: the worst-case held call
 
@@ -71,16 +73,16 @@ The test asserts the signed property for every cell (the CTO's ruling; the plan'
 
 At every boundary, the hold approved with a 4 KiB attestation ran once. No realistic token comes near (b). `heldRequestBytes` (8 KiB) itself never binds first: a request between 7,365 bytes and 8 KiB is refused `record_too_large`, and only one over 8 KiB gets `hold.request_too_large`.
 
-**Found and fixed: the writer refused some batches.** Admission checked the sealed request as `JSON.stringify(value)`. The file store measures `JSON.stringify([key, value])` (`recordBytes`, `src/journal/file-store.ts:641`), and the `hold-request/hmac-…` key is about 125 bytes. A sealed request within that margin passed admission and was refused at commit, about 130 bytes of principal or arguments above (b), and above 7,136 with 4,096 bytes of scopes. A probe saw 17 such refusals. Admission then answered `record_too_large` (`admit.ts:583`). The batch was atomic, so the caller saw the signed refusal and nothing was written in part, but the limit failed closed at the writer. `115d9bd` counts the key (`recordBytesOf`), so admission refuses exactly the calls the writer did. (b) failed before the fix and passes after; no other test changed.
+**Found and fixed: the writer refused some batches.** Admission checked the sealed request as `JSON.stringify(value)`. The file store measures `JSON.stringify([key, value])` (`recordBytes`, `src/journal/file-store.ts:641`), and the `hold-request/hmac-…` key is about 125 bytes. A sealed request within that margin passed admission and was refused at commit, about 130 bytes of principal or arguments above (b), and above 7,136 with 4,096 bytes of scopes. A probe saw 17 such refusals. Admission then answered `record_too_large` (`admit.ts:583`). The batch was atomic, so the caller saw the signed refusal and nothing was written in part, but the limit failed closed at the writer. `30ef3ac` counts the key (`recordBytesOf`), so admission refuses exactly the calls the writer did. (b) failed before the fix and passes after; no other test changed.
 
 ## Files outside `files_modified`, and why
 
-- `src/holds/admit.ts` (`115d9bd`, one check and its helper): the plan's done criterion, "the limits fail closed at admission, never at the writer", was false without it (above). No limit, refusal text or caller outcome changed. `worstHold` and `worstAuthorized` still don't count their keys. They bound records written later at their worst case, with larger margins (sha512 digests with 32-byte key IDs, 64-byte IDs, `MAX_SAFE_INTEGER` times). Counting the evidence key in `worstAuthorized` would move (a) by about 70 bytes and refuse calls that run today, so I left that decision to the CTO.
+- `src/holds/admit.ts` (`30ef3ac`, one check and its helper): the plan's done criterion, "the limits fail closed at admission, never at the writer", was false without it (above). No limit, refusal text or caller outcome changed. `worstHold` and `worstAuthorized` still don't count their keys. They bound records written later at their worst case, with larger margins (sha512 digests with 32-byte key IDs, 64-byte IDs, `MAX_SAFE_INTEGER` times). Counting the evidence key in `worstAuthorized` would move (a) by about 70 bytes and refuse calls that run today, so I left that decision to the CTO.
 - `test/identity-approver.test.ts`: two assertions expected a custom resolver's principal to be handed on as the same object (`toBe`); §7 hands on a copy (`toEqual`).
 
 ## Gates
 
-On this machine (Node 22.23.3, WSL 2), 2026-12-11, after `38f43bc`:
+On this machine (Node 22.23.3, WSL 2), 2026-12-11, after `07e08f0` (then `38f43bc`, on 576920b):
 
 | Step | Result |
 |---|---|
@@ -92,6 +94,8 @@ On this machine (Node 22.23.3, WSL 2), 2026-12-11, after `38f43bc`:
 | Latency harness | Not run locally (as instructed); principals made by MCPack stay on the cached path |
 
 **Trial merge** onto the phase branch as it is now (`4eabe56`, with 20-08), in a detached scratch worktree since removed: no conflicts (`CHANGELOG.md` auto-merged), both typechecks exit 0, and 98 files, 4,345 tests passed.
+
+**Rebases.** Onto 4eabe56 (20-08): clean. Onto 0ef46d0 (20-05a, 20-05b, 20-06, 20-15a): two conflicts, `test/contracts.test.ts` (both plans' `PHASE_20_PENDING`, above) and, in 20-07b's commit, `scanRefused` in `src/gate.ts` (20-06 made it return a decision ID). After the rebase, with 20-07b on top, all gates pass; the figures are in `20-07b-SUMMARY.md`.
 
 ## Deviations
 
