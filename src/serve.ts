@@ -59,8 +59,8 @@ import type { ProofVerifier } from './approvals/dead-letter.js';
 import { deadLetterRolesOf } from './approvals/dead-letter.js';
 import { currentEnvironment, journalApproverSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty } from './approver/listener.js';
 // Single duties across copies (19-12).
-import { createDuties } from './journal/duties.js';
-import type { Duties, DutyHandle, DutyWork } from './journal/duties.js';
+import { createDuties, DUTY_HEARTBEAT_MS, heartbeatFile, nodeHeartbeatIo } from './journal/duties.js';
+import type { Duties, DutyHandle, DutyWork, HeartbeatIo } from './journal/duties.js';
 import type { CheckpointStore } from './evidence/sink.js';
 import { checkScope, createHoldEventDelivery } from './events/delivery.js';
 import type { HoldEventDelivery, HoldEventSubscriber } from './events/delivery.js';
@@ -92,9 +92,9 @@ import type { EvidenceProfile } from './evidence/profile.js';
 import { join } from 'node:path';
 import { readEvidenceConfig } from './evidence/sink.js';
 import type { EvidenceSink, ResolvedEvidenceConfig } from './evidence/sink.js';
-import { fileEvidenceSink } from './evidence/file-sink.js';
+import { fileEvidenceSink, fileSinkReopen } from './evidence/file-sink.js';
 import { EVIDENCE_UNAVAILABLE, EvidenceBuffer, guardApprovals, isOrdinaryBatch } from './evidence/buffer.js';
-import { createEvidenceDrain, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
+import { createEvidenceDrain, fenceCurrent, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
 // Checkpoints (19-13).
 import { compareJournalFile, createCheckpointer, readEnableCheckpointsAtSeq, readStartupAnchor, splitCheckpointConfirmation } from './evidence/checkpoint.js';
@@ -296,6 +296,11 @@ export interface JournalSetup {
     readonly drain: () => EvidenceDrain | undefined;
     /** `config.evidence.enableCheckpointsAtSeq` (19-13): the one-time confirmation for an empty checkpoint store. */
     readonly enableCheckpointsAtSeq: number | undefined;
+    /**
+     * When `config.evidence.sink` is a reference file sink (`fileEvidenceSink`), its reopen (19-12; review I-5): the
+     * adapter `readEvidenceConfig` makes of it doesn't carry it.
+     */
+    readonly configuredFileSinkReopen: (() => Promise<void>) | undefined;
   };
   /** Single duties (19-12): this copy's, once started; tests drive their retries and heartbeats through it. */
   readonly duties: () => Duties | undefined;
@@ -587,6 +592,10 @@ export function assemble(
   // journal (CK-3), is the checkpoint module's to read; readEvidenceConfig reads §6.1's keys.
   const evidenceSplit = splitCheckpointConfirmation(config.evidence);
   const evidenceConfig = readEvidenceConfig(evidenceSplit.rest, journalConfig !== undefined);
+  // 19-12 (review I-5): a configured reference file sink is reopened before sending, as the default one is. The
+  // adapter above doesn't carry its reopen, so it is looked up on the configured object, at assembly like the adapter.
+  const configuredFileSinkReopen =
+    evidenceConfig?.sink === undefined ? undefined : fileSinkReopen((evidenceSplit.rest as { readonly sink: unknown }).sink);
   const enableCheckpointsAtSeq = evidenceConfig === undefined ? undefined : readEnableCheckpointsAtSeq(evidenceSplit.enableAtSeq);
   if (enableCheckpointsAtSeq !== undefined && evidenceConfig?.sink !== undefined && evidenceConfig.sink.checkpoints === undefined) {
     throw new Error(ENABLE_CHECKPOINTS_NEEDS_STORE);
@@ -758,10 +767,11 @@ export function assemble(
     // The hold-event duty's status, beside the gate's other operator metrics (18-15).
     holdEventStatus: () => eventSlot.delivery?.status(),
     ...(input.holdSweepMs === undefined ? {} : { holdSweepMs: input.holdSweepMs }),
-    // Several copies (19-12): only the sweep duty's holder sweeps; authority reads catch up, and a superseded copy refuses them.
+    // Several copies (19-12): only the sweep duty's holder sweeps, its commits fenced (19-FIX-duties I-2); authority
+    // reads catch up, and a superseded copy refuses them.
     ...(journalConfig === undefined
       ? {}
-      : { sweepDuty: () => journalSlot.duties?.held('sweep') === true, authorityRead: () => authorityRead(journalSlot) }),
+      : { sweepFence: () => journalSlot.sweepDuty?.fence() ?? null, authorityRead: () => authorityRead(journalSlot) }),
     // D9 (19-09): a call that would run or be held asks the buffer first; a draining copy (19-08) refuses it.
     ...(buffer === undefined
       ? {}
@@ -781,7 +791,7 @@ export function assemble(
           io: input.journalIo ?? {},
           clock: journalClock,
           store: () => journalSlot.store,
-          evidence: Object.freeze({ config: evidenceConfig, buffer, drain: () => journalSlot.drain, enableCheckpointsAtSeq }),
+          evidence: Object.freeze({ config: evidenceConfig, buffer, drain: () => journalSlot.drain, enableCheckpointsAtSeq, configuredFileSinkReopen }),
           duties: () => journalSlot.duties,
           compaction: () => journalSlot.compaction,
           switched: () => journalSlot.switchReport,
@@ -1288,6 +1298,8 @@ export interface JournalSlot {
   duties?: Duties;
   drainDuty?: DutyHandle;
   eventsDuty?: DutyHandle;
+  /** The sweep duty's work, and the fence the gate's sweep commits carry (19-FIX-duties I-2, N-3). */
+  sweepDuty?: SweepDuty;
   /** Checkpoint appends in flight (19-12): the drain duty is released only once they settled. */
   checkpointAppends?: Set<Promise<unknown>>;
   /** Whether this copy has an approver listener (one per copy with duties). */
@@ -1462,8 +1474,7 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   const setting: HashSetting = { alg: 'sha384', contentKeyId: keys.content.active.id, principalKeyId: keys.principal.active.id };
   slot.setting = setting;
   // The sink (19-09: configured, else the reference file sink), built now: its checkpoint store is read before the journal opens.
-  // 19-12: the reference file sink is reopened from its files each time this copy starts sending (the drain duty).
-  const sink = journal.evidence.config.sink ?? reopeningFileSink(join(config.dir, 'evidence'));
+  const sink = journal.evidence.config.sink ?? fileEvidenceSink({ dir: join(config.dir, 'evidence') });
   slot.sink = sink;
   const checkpointTimer = EVIDENCE_IO.get(assembled.gate)?.checkpointTimer;
   const readAnchor = async () =>
@@ -1533,13 +1544,23 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   const opened = store;
   const anchoring = anchor;
   // Step 3: the announcement appended and acknowledged before this copy's writer record and before serving.
-  slot.anchored = await extendAsDrainHolder(locks, anchoring, () =>
-    anchoring!.extend({
-      commit: (put) => opened.commit({ put }),
-      journalPath: join(dir, JOURNAL_FILE),
-      fileOps,
-      gateNow: () => assembled.gate.now(),
-    }),
+  slot.anchored = await extendAsDrainHolder(
+    locks,
+    anchoring,
+    () =>
+      anchoring!.extend({
+        commit: (put) => opened.commit({ put }),
+        journalPath: join(dir, JOURNAL_FILE),
+        fileOps,
+        gateNow: () => assembled.gate.now(),
+      }),
+    // The drain duty's heartbeat, as the duties write it (their seams: tests never touch the disk).
+    {
+      path: heartbeatFile(config.dir, 'drain'),
+      io: journal.io.duties?.heartbeat ?? nodeHeartbeatIo,
+      wallNow: journal.io.duties?.wallNow ?? Date.now,
+      everyMs: journal.io.duties?.heartbeatMs ?? DUTY_HEARTBEAT_MS,
+    },
   );
   if (switching) {
     await store.writeWriterRecord();
@@ -1737,6 +1758,8 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
           return Number(fs.bavail) * Number(fs.bsize);
         }
       : () => io.freeBytes!(journal.config.dir);
+  // 19-12 (review I-5): any reference file sink, the default or a configured one, is reopened before this copy sends.
+  const reopen = fileSinkReopen(sink) ?? journal.evidence.configuredFileSinkReopen;
   const drain = createEvidenceDrain({
     store,
     sink,
@@ -1749,7 +1772,7 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
     ...(io.drainBackoffMs === undefined ? {} : { backoffMs: io.drainBackoffMs }),
     ...(io.beforeAck === undefined ? {} : { beforeAck: io.beforeAck }),
     ...(checkpoints === undefined ? {} : { checkpoints }),
-    // 19-12: one sender per deployment, the drain duty's holder; every copy keeps its meter. The reference file sink's
+    // 19-12: one sender per deployment, the drain duty's holder; every copy keeps its meter. A reference file sink's
     // files take one appender at a time: its holder also needs the duty's lock, and reads the files again first.
     duty: {
       get held() {
@@ -1760,7 +1783,7 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
       },
       fence: () => slot.drainDuty?.fence() ?? null,
     },
-    ...(isReopening(sink) ? { writeNeedsLock: true, beforeSending: () => sink.reopen() } : {}),
+    ...(reopen === undefined ? {} : { writeNeedsLock: true, beforeSending: reopen }),
   });
   // One read of the position, for the buffer and the drain alike (the timing audit): read twice, another copy's
   // drain could acknowledge in between, and the drain would measure from past what the buffer thinks acknowledged.
@@ -1967,61 +1990,49 @@ async function authorityRead(slot: JournalSlot): Promise<boolean> {
 }
 
 /**
+ * Exported for tests only (review I-9); never part of the public API.
+ *
  * Startup's extend of the checkpoint store (19-13), under the drain duty's
  * lock (19-12; 19-13 carry): two copies starting at once never append to a
  * local `checkpoints.jsonl` side by side. When another copy holds the drain
  * duty, its holder keeps the store, and this copy only notes the latest it
  * read.
+ *
+ * While it holds the lock, this copy writes the drain duty's heartbeat as a
+ * holder does (review I-9): in the step that takes the lock, then every
+ * heartbeat until the extend settles. A standby that finds the lock busy
+ * then sees a live holder, not a paused one, however long a remote store or
+ * a slow disk keeps the extend. A failed write is ignored (a missed beat
+ * costs at most a takeover, which the epoch makes safe). The timer stops
+ * before the lock is released, and the heartbeat isn't set back: this
+ * copy's duties claim the drain duty next.
  */
-async function extendAsDrainHolder(
-  locks: LockProvider,
+export async function extendAsDrainHolder(
+  locks: Pick<LockProvider, 'tryExclusive' | 'release'>,
   anchor: { readonly latest: Checkpoint | null } | undefined,
   extend: () => Promise<Checkpoint | null>,
+  heartbeat: { readonly path: string; readonly io: Pick<HeartbeatIo, 'touch'>; readonly wallNow: () => number; readonly everyMs: number },
 ): Promise<Checkpoint | null | undefined> {
   if (anchor === undefined) return undefined;
   // One try: a copy holding the drain duty keeps it for its lifetime, and then keeps the store too.
   if (!locks.tryExclusive('duty-drain')) return anchor.latest;
+  const beat = (): void => {
+    try {
+      // Never waited on (the real write is synchronous); a rejection is dropped like a throw.
+      void Promise.resolve(heartbeat.io.touch(heartbeat.path, heartbeat.wallNow())).catch(() => undefined);
+    } catch {
+      // Ignored: see above.
+    }
+  };
+  beat();
+  const timer = setInterval(beat, heartbeat.everyMs);
+  timer.unref();
   try {
     return await extend();
   } finally {
+    clearInterval(timer);
     locks.release('duty-drain');
   }
-}
-
-/** The reference file sink, reopened from its files on demand (19-12). */
-interface ReopeningSink extends EvidenceSink {
-  reopen(): Promise<void>;
-}
-
-const REOPENING = new WeakSet<EvidenceSink>();
-
-function isReopening(sink: EvidenceSink): sink is ReopeningSink {
-  return REOPENING.has(sink);
-}
-
-/**
- * The reference file sink (19-09) in `dir`, which a copy that starts sending
- * reopens (19-12): another copy may have appended since this copy's sink
- * last read its files, and the file sink keeps the highest `evidenceSeq` it
- * holds in memory. Its checkpoint store reads its file's tail on every call.
- */
-function reopeningFileSink(dir: string): ReopeningSink {
-  let inner = fileEvidenceSink({ dir });
-  const checkpoints = inner.checkpoints;
-  const sink: ReopeningSink = Object.freeze({
-    name: inner.name,
-    write: (batch: Parameters<EvidenceSink['write']>[0], signal: AbortSignal) => inner.write(batch, signal),
-    ...(checkpoints === undefined ? {} : { checkpoints }),
-    close: () => inner.close(),
-    async reopen() {
-      const old = inner;
-      inner = fileEvidenceSink({ dir });
-      // The file sink's close swallows its own errors.
-      await old.close();
-    },
-  });
-  REOPENING.add(sink);
-  return sink;
 }
 
 /**
@@ -2033,11 +2044,21 @@ function reopeningFileSink(dir: string): ReopeningSink {
  * check-then-append isn't atomic across processes) its lock too. A copy that
  * took the duty over from a paused holder appends nothing there until that
  * holder's lock frees, so no two processes append to one local store at
- * once. Appends in flight are tracked: the duty is released only once they
- * settled.
+ * once. A `remote` store takes appends from a takeover holder too, so before
+ * each one the duty's fence is read fresh from the journal (review I-10): a
+ * paused holder that resumes appends nothing once another copy's newer epoch
+ * is there, even before its own retry notices it lost the duty. (A slot
+ * without a store, in tests, skips that read.) Appends in flight are
+ * tracked: the duty is released only once they settled.
  */
-export function fencedCheckpoints(store: CheckpointStore, slot: Pick<JournalSlot, 'drainDuty' | 'checkpointAppends'>): CheckpointStore {
+export function fencedCheckpoints(
+  store: CheckpointStore,
+  slot: Pick<JournalSlot, 'drainDuty' | 'checkpointAppends'> & Partial<Pick<JournalSlot, 'store'>>,
+): CheckpointStore {
   const appends = (slot.checkpointAppends ??= new Set());
+  const currentHolder = async (fence: Readonly<Record<string, number>> | null): Promise<void> => {
+    if (fence === null || !(await fenceCurrent(slot.store!, fence))) throw new Error('the drain duty has moved to another copy (a newer epoch)');
+  };
   return Object.freeze({
     location: store.location,
     latest: (signal: AbortSignal) => store.latest(signal),
@@ -2046,7 +2067,10 @@ export function fencedCheckpoints(store: CheckpointStore, slot: Pick<JournalSlot
       if (duty?.held !== true || (store.location === 'local' && !duty.lockHeld)) {
         return Promise.reject(new Error("this copy doesn't hold the drain duty (or, for a local store, its lock)"));
       }
-      const appending = store.append(cp, signal);
+      const appending =
+        store.location === 'local' || slot.store === undefined
+          ? store.append(cp, signal)
+          : currentHolder(duty.fence?.() ?? null).then(() => store.append(cp, signal));
       appends.add(appending);
       void appending.catch(() => undefined).finally(() => appends.delete(appending));
       return appending;
@@ -2055,11 +2079,61 @@ export function fencedCheckpoints(store: CheckpointStore, slot: Pick<JournalSlot
 }
 
 /**
+ * The sweep duty as the gate and the duties see it ({@link createSweepDuty}).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface SweepDuty {
+  /** The duty's work, to register. */
+  readonly work: DutyWork;
+  /** The fence every sweep commit carries: the duty's, or null while this copy doesn't hold it or its work stops. */
+  fence(): Readonly<Record<string, number>> | null;
+}
+
+/**
+ * Exported for tests only (19-FIX-duties); never part of the public API.
+ *
+ * The sweep duty's work (19-12). The gate's timer sweeps only in the duty's
+ * holder, every commit carrying {@link SweepDuty.fence} (I-2). `stop` makes
+ * the fence null, so a sweep in flight stops before its next commit, and
+ * waits for that sweep (`sweepIdle`), so the duty's lock is released only
+ * after its last commit (N-3). The wait ends after `waitMs` all the same
+ * (the journal's durable-wait timeout, which bounds a commit), so shutdown
+ * never hangs on it: a commit still in flight then carries a fence that the
+ * next holder's epoch makes stale.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function createSweepDuty(sweepIdle: () => Promise<void>, waitMs: number): SweepDuty {
+  let duty: DutyHandle | undefined;
+  let stopping = false;
+  return Object.freeze({
+    work: Object.freeze({
+      start: (handle: DutyHandle) => {
+        duty = handle;
+        stopping = false;
+      },
+      stop: async () => {
+        stopping = true;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const bound = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+          timer.unref();
+        });
+        await Promise.race([sweepIdle(), bound]);
+        clearTimeout(timer);
+      },
+    }),
+    fence: () => (stopping || duty === undefined ? null : duty.fence()),
+  });
+}
+
+/**
  * Start this copy's duties (19-12; ADR-001 §4.7 item 8; D-19-21): the drain
  * (its checkpoints with it), the sweep (the gate's timer runs only in its
- * holder), hold-event delivery when configured, and compaction (the hook;
- * the work is 19-15's). The listener duty registers when
- * `createApproverListener()` is called. Registers §8's `duties`.
+ * holder, its commits fenced), hold-event delivery when configured, and
+ * compaction (the hook; the work is 19-15's). The listener duty registers
+ * when `createApproverListener()` is called. Registers §8's `duties`.
  */
 async function startDuties(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, delivery: HoldEventDelivery | undefined): Promise<void> {
   const store = slot.store!;
@@ -2085,7 +2159,9 @@ async function startDuties(assembled: Assembled, journal: JournalSetup, slot: Jo
       await Promise.allSettled([...(slot.checkpointAppends ?? [])]);
     },
   });
-  duties.register('sweep', { start: () => undefined, stop: () => undefined });
+  // The gate's sweep: fenced; its stop waits for a sweep in flight, at most the durable-wait timeout (19-FIX-duties).
+  slot.sweepDuty = createSweepDuty(() => assembled.gate.sweepIdle(), journal.config.durableWaitTimeoutMs);
+  duties.register('sweep', slot.sweepDuty.work);
   if (delivery !== undefined) {
     slot.eventsDuty = duties.register('events', { start: () => delivery.start(), stop: () => delivery.suspend() });
   }

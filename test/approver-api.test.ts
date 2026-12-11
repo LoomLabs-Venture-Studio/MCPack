@@ -17,7 +17,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { promises as fsp } from 'node:fs';
+import { lstatSync, promises as fsp } from 'node:fs';
 import { request } from 'node:http';
 import type { IncomingHttpHeaders } from 'node:http';
 import { createConnection, createServer as createNetServer } from 'node:net';
@@ -31,10 +31,12 @@ import type { DeadLetterRefusal } from '../src/approvals/dead-letter.js';
 import type { ApprovalQueue } from '../src/approvals/queue.js';
 import { DEFAULT_APPROVER_RESOURCE } from '../src/approvals/statement.js';
 import type { HoldView } from '../src/approver/hold-view.js';
-import { POSIX_ONLY_MESSAGE, readDeveloperToken, startApproverListener } from '../src/approver/listener.js';
+import { POSIX_ONLY_MESSAGE, probeApproverSocket, readDeveloperToken, startApproverListener, startApproverListenerDuty } from '../src/approver/listener.js';
+import type { ApproverDutyHost } from '../src/approver/listener.js';
 import { ANSWERS, matchRoute, REFUSAL_STATUS, runRoute } from '../src/approver/routes.js';
 import type { ApproverRoute } from '../src/approver/routes.js';
 import { createStaticPrincipal } from '../src/identity/static.js';
+import type { DutyHandle, DutyWork } from '../src/journal/duties.js';
 import { holdKeyOf } from '../src/plans/plan-store.js';
 import type { IdentityConfig, StaticPrincipalConfig } from '../src/identity/config.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
@@ -1076,6 +1078,64 @@ describe('AP-12 (server side): a static approver only with the developer approve
         deployment({ identity: { static: CALLER }, extra: { developerApprover: developerApprover as never }, listener: false }),
       ).rejects.toThrow(message);
     }
+  });
+});
+
+// ─── Several copies: two listener duty holders binding at once (19-12; review I-7) ──
+
+/** A host that holds the listener duty and calls the work's hooks on demand. */
+function heldHost(): ApproverDutyHost & { work?: DutyWork; handle?: DutyHandle } {
+  const host: ApproverDutyHost & { work?: DutyWork; handle?: DutyHandle } = {
+    register(work) {
+      host.work = work;
+      host.handle = Object.freeze({ name: 'listener' as const, held: true, lockHeld: true, epoch: 1, takeovers: 0, fence: () => null });
+      return host.handle;
+    },
+    unregister: async () => undefined,
+  };
+  return host;
+}
+
+describe('I-7: two listener duty holders binding at once (several copies)', () => {
+  it("I-7: the one whose socket was replaced records its own socket's inode, so its stop leaves the other's live socket in place", async () => {
+    const root = await tempDir();
+    const path = join(root, 'approver', 'approver.sock');
+    const env = { platform: 'linux' as const, uid: process.getuid!(), tmpdir: root };
+    const input = { queue: {} as ApprovalQueue, authenticate: () => Promise.reject(new Error('no')), defaultSocketPath: path };
+    const hosts = [heldHost(), heldHost()] as const;
+    const listeners = [];
+    for (const host of hosts) listeners.push(await startApproverListenerDuty(input, host, env, { healthTimeoutMs: 200, log: () => undefined }));
+    cleanups.push(() => Promise.all(hosts.map((host) => host.work!.stop('stopped'))));
+    // In one process both listeners would pick the same temporary name: the second binds and gives the path back once.
+    await hosts[1].work!.start(hosts[1].handle!);
+    await hosts[1].work!.stop('stopped');
+    // Both find the path free and bind; the first rename waits for the second. Then the first lands, the second
+    // lands over it, and only then does the first go on (two processes racing, in that order).
+    const rename = fsp.rename.bind(fsp);
+    const renamed: { readonly from: string; readonly ino: number }[] = [];
+    let first: { readonly from: string; readonly to: string; readonly go: () => void } | undefined;
+    vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+      if (first === undefined) {
+        await new Promise<void>((go) => (first = { from: String(from), to: String(to), go }));
+        return;
+      }
+      for (const [source, target] of [[first.from, first.to], [String(from), String(to)]] as const) {
+        renamed.push({ from: source, ino: lstatSync(source).ino });
+        await rename(source, target);
+      }
+      first.go();
+    });
+    await Promise.all(hosts.map((host) => host.work!.start(host.handle!)));
+    vi.restoreAllMocks();
+    expect(renamed).toHaveLength(2);
+    const [loser, winner] = renamed.map((r) => (r.from.endsWith('1') ? 0 : 1));
+    expect(lstatSync(path).ino).toBe(renamed[1]!.ino);
+    expect(listeners[winner!]!.active).toBe(true);
+    // The copy whose socket was replaced stops (it lost the duty): the other's socket stays, and answers.
+    await hosts[loser!].work!.stop('lost');
+    expect(lstatSync(path, { throwIfNoEntry: false })?.ino).toBe(renamed[1]!.ino);
+    expect(await probeApproverSocket(path, 500)).toBe('alive');
+    expect(listeners[winner!]!.active).toBe(true);
   });
 });
 
