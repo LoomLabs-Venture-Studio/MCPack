@@ -11,11 +11,21 @@ import type { MCPackStdioTransportOptions } from '../src/transport/stdio.js';
 import {
   BATCH_REFUSED_BODY,
   DEFAULT_MAX_MESSAGE_BYTES,
-  INVALID_REQUEST_BODY,
   PARSE_ERROR_BODY,
   TOO_LARGE_BODY,
 } from '../src/transport/ingress.js';
 import type { IngressScan } from '../src/transport/ingress.js';
+import {
+  BATCH_ANSWER,
+  DECISION_ID,
+  HOOK_MARK,
+  PARSE_ERROR_ANSWER,
+  TOO_LARGE_ANSWER,
+  decisionIdOf,
+  notJsonRpcAnswer,
+  refusedCases,
+  scanRefusal,
+} from './support/ingress-answers.js';
 import { createStdioPair } from './support/line-transport.js';
 
 // ─── Test Helpers ──────────────────────────────────────────────────────────────
@@ -263,9 +273,9 @@ describe('MCPackStdioTransport: framing and parsing', () => {
     ['whitespace only', Buffer.from('   '), PARSE_ERROR_BODY],
     ['invalid UTF-8 inside a JSON string', Buffer.from([0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d]), PARSE_ERROR_BODY],
     ['a leading byte-order mark', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify(INITIALIZED))]), PARSE_ERROR_BODY],
-    ['valid JSON that is not JSON-RPC', Buffer.from('{"hello":"world"}'), INVALID_REQUEST_BODY],
-    ['a JSON scalar', Buffer.from('42'), INVALID_REQUEST_BODY],
-    ['a JSON-RPC message with the wrong version', Buffer.from('{"jsonrpc":"1.0","method":"ping","id":1}'), INVALID_REQUEST_BODY],
+    ['valid JSON that is not JSON-RPC', Buffer.from('{"hello":"world"}'), notJsonRpcAnswer(null)],
+    ['a JSON scalar', Buffer.from('42'), notJsonRpcAnswer(null)],
+    ['a JSON-RPC message with the wrong version', Buffer.from('{"jsonrpc":"1.0","method":"ping","id":1}'), notJsonRpcAnswer('1')],
     ['a JSON array (batch)', Buffer.from(`[${JSON.stringify(INITIALIZED)}]`), BATCH_REFUSED_BODY],
     ['an empty JSON array', Buffer.from('[]'), BATCH_REFUSED_BODY],
   ])('IG-7: %s gets exactly one fixed error, then the next message is read', async (_label, bad, expected) => {
@@ -282,7 +292,7 @@ describe('MCPackStdioTransport: framing and parsing', () => {
     const marker = 'CANARY-7f3a';
     input.write(`{"${marker}":\n{"${marker}":1}\n[{"${marker}":1}]\n${marker.repeat(20)}\n`);
     await settle();
-    expect(reader.lines).toEqual([PARSE_ERROR_BODY, INVALID_REQUEST_BODY, BATCH_REFUSED_BODY, TOO_LARGE_BODY]);
+    expect(reader.lines).toEqual([PARSE_ERROR_BODY, notJsonRpcAnswer(null), BATCH_REFUSED_BODY, TOO_LARGE_BODY]);
     for (const l of reader.lines) expect(l).not.toContain(marker);
   });
 
@@ -306,7 +316,7 @@ describe('MCPackStdioTransport: framing and parsing', () => {
 // ─── IG-8: the scan hook ───────────────────────────────────────────────────────
 
 describe('MCPackStdioTransport: scan hook', () => {
-  it('IG-8: the scan sees every message\'s exact bytes with "stdio"; a refused message gets INVALID_REQUEST_BODY and never reaches the server', async () => {
+  it('IG-8: the scan sees every message\'s exact bytes with "stdio"; a refused message gets the hook refusal and never reaches the server', async () => {
     const seen: Array<{ raw: Buffer; transport: string }> = [];
     const scan: IngressScan = (raw, transport) => {
       seen.push({ raw: Buffer.from(raw), transport });
@@ -324,7 +334,7 @@ describe('MCPackStdioTransport: scan hook', () => {
     await reader.waitFor(withId(1));
     input.write(sentLines[1] + '\r\n');
     input.write(sentLines[2] + '\n');
-    expect(await reader.waitFor((l) => l === INVALID_REQUEST_BODY)).toBe(INVALID_REQUEST_BODY);
+    const refusal = await reader.waitFor((l) => scanRefusal('hook', '2').test(l));
     input.write(sentLines[3] + '\n');
     const answered = JSON.parse(await reader.waitFor(withId(3)));
     expect(answered.result.content).toEqual([{ type: 'text', text: 'allowed' }]);
@@ -332,9 +342,9 @@ describe('MCPackStdioTransport: scan hook', () => {
     // Exact bytes, without the line terminator (\n or \r\n), in order.
     expect(seen.map((s) => s.raw.toString('utf8'))).toEqual(sentLines);
     expect(seen.every((s) => s.transport === 'stdio')).toBe(true);
-    // The server's handler never saw the refused call, and nothing answered id 2.
+    // The server's handler never saw the refused call, and only the refusal answered id 2 (draft §6.2).
     expect(received).toEqual(['allowed']);
-    expect(reader.lines.some(withId(2))).toBe(false);
+    expect(reader.lines.filter(withId(2))).toEqual([refusal]);
   });
 
   it('IG-8: the scan runs before UTF-8 and JSON checks, on the raw bytes', async () => {
@@ -360,7 +370,7 @@ describe('MCPackStdioTransport: scan hook', () => {
     });
     input.write(line(INITIALIZED));
     await settle();
-    expect(reader.lines).toEqual([INVALID_REQUEST_BODY]);
+    expect(reader.lines).toEqual([expect.stringMatching(scanRefusal('hook'))]);
     expect(messages).toEqual([]);
     expect(errors.map((e) => e.message)).toEqual(['scan broke']);
   });
@@ -377,6 +387,147 @@ describe('MCPackStdioTransport: scan hook', () => {
     expect(errors[0]).toBeInstanceOf(Error);
     expect(errors[0]!.message).toBe('not an error object');
   });
+});
+
+// ─── IG-11 to IG-15 (stdio): the signed answers (draft §6.1 and §6.2, 20-06) ───
+
+/** Builds a message from ASCII text: what the tests send is exactly these bytes. */
+const ascii = (text: string): Buffer => Buffer.from(text, 'latin1');
+
+/** A scan hook that refuses only the messages carrying {@link HOOK_MARK}. */
+const markHook: IngressScan = (raw) => (Buffer.from(raw).includes(HOOK_MARK) ? { ok: false } : { ok: true });
+
+/** Writes each message on its own line, then waits for `count` answer lines. */
+async function answersTo(
+  opts: MCPackStdioTransportOptions,
+  messages: readonly Buffer[],
+  count = messages.length,
+): Promise<{ lines: string[]; errors: Error[]; delivered: JSONRPCMessage[] }> {
+  const { input, reader, errors, messages: delivered } = await harness(opts);
+  input.write(Buffer.concat(messages.flatMap((m) => [m, Buffer.from('\n')])));
+  await vi.waitFor(() => expect(reader.lines.length).toBeGreaterThanOrEqual(count), { timeout: 10_000 });
+  await settle();
+  return { lines: reader.lines, errors, delivered };
+}
+
+describe('IG-11 (stdio): every §6.1 row answers its code and exact text, with the id and decision ID the row says', () => {
+  it('IG-11 (stdio): the four scan reasons, the hook, not JSON-RPC, parse error, batch and too large, in order on one connection', async () => {
+    const rows: Array<[string, Buffer, string | RegExp]> = [
+      ['duplicate_key', ascii('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"a":1,"a":2}}'), scanRefusal('duplicate_key', '1')],
+      ['forbidden_key', ascii('{"jsonrpc":"2.0","id":"two","method":"x","params":{"__proto__":1}}'), scanRefusal('forbidden_key', '"two"')],
+      ['too_deep', ascii(`{"jsonrpc":"2.0","id":3,"method":"x","params":${'['.repeat(70)}${']'.repeat(70)}}`), scanRefusal('too_deep', '3')],
+      ['lone_surrogate', ascii('{"jsonrpc":"2.0","id":4,"method":"x","params":{"s":"\\ud800"}}'), scanRefusal('lone_surrogate', '4')],
+      ['hook', ascii(`{"jsonrpc":"2.0","id":5,"method":"${HOOK_MARK}"}`), scanRefusal('hook', '5')],
+      ['not JSON-RPC', ascii('{"jsonrpc":"1.0","id":6,"method":"ping"}'), notJsonRpcAnswer('6')],
+      ['not JSON-RPC, a scalar', ascii('"text"'), notJsonRpcAnswer(null)],
+      ['parse error (never an id)', ascii('{"jsonrpc":"2.0","id":8,"method":"x"'), PARSE_ERROR_ANSWER],
+      ['batch (never an id)', ascii('[{"jsonrpc":"2.0","id":9,"method":"ping"}]'), BATCH_ANSWER],
+      ['too large (never an id)', ascii(`{"jsonrpc":"2.0","id":10,"method":"x","params":"${'z'.repeat(300)}"}`), TOO_LARGE_ANSWER],
+    ];
+    const { lines, errors, delivered } = await answersTo({ scan: markHook, maxMessageBytes: 256 }, [...rows.map((r) => r[1]), ascii(JSON.stringify(INITIALIZED))], rows.length);
+    expect(lines).toHaveLength(rows.length);
+    rows.forEach(([label, , expected], i) => {
+      if (typeof expected === 'string') expect(lines[i], label).toBe(expected);
+      else expect(lines[i], label).toMatch(expected);
+    });
+    expect(delivered).toEqual([INITIALIZED]);
+    expect(errors).toEqual([]);
+    // Each refusal with a decision ID has a fresh one.
+    const ids = lines.map(decisionIdOf).filter((id) => id !== undefined);
+    expect(ids).toHaveLength(5);
+    expect(new Set(ids).size).toBe(5);
+  });
+});
+
+describe('IG-12 (stdio): the decision ID comes from onScanRefused, or is fresh when it fails', () => {
+  const REFUSED = ascii('{"jsonrpc":"2.0","id":1,"method":"x","params":{"a":1,"a":2}}');
+  const GIVEN = 'dec_GivenByTheRecord00000';
+
+  it('IG-12 (stdio): the ID onScanRefused returns, at once or once its promise settles, is the one the answer carries', async () => {
+    const { lines } = await answersTo({ onScanRefused: () => GIVEN }, [REFUSED]);
+    expect(decisionIdOf(lines[0]!)).toBe(GIVEN);
+    let resolve!: (id: string) => void;
+    const { input, reader } = await harness({ onScanRefused: () => new Promise<string>((r) => (resolve = r)) });
+    input.write(Buffer.concat([REFUSED, Buffer.from('\n')]));
+    await settle();
+    expect(reader.lines).toEqual([]);
+    resolve(GIVEN);
+    await vi.waitFor(() => expect(reader.lines).toHaveLength(1));
+    expect(reader.lines[0]).toMatch(scanRefusal('duplicate_key', '1'));
+    expect(decisionIdOf(reader.lines[0]!)).toBe(GIVEN);
+  });
+
+  const FAILING: Array<[string, MCPackStdioTransportOptions['onScanRefused'], number]> = [
+    ['is absent', undefined, 0],
+    [
+      'throws',
+      () => {
+        throw new Error('record failed');
+      },
+      1,
+    ],
+    ['rejects', () => Promise.reject(new Error('record failed')), 1],
+    ['returns no decision ID', () => 'not a decision id', 0],
+    ['resolves to no decision ID', () => Promise.resolve('dec_"quoted"'), 0],
+  ];
+
+  it.each(FAILING)('IG-12 (stdio): a callback that %s still gets a well-formed, fresh decision ID', async (_label, onScanRefused, reported) => {
+    const { lines, errors } = await answersTo({ onScanRefused }, [REFUSED, REFUSED]);
+    expect(lines).toEqual([expect.stringMatching(scanRefusal('duplicate_key', '1')), expect.stringMatching(scanRefusal('duplicate_key', '1'))]);
+    const ids = lines.map((l) => decisionIdOf(l)!);
+    for (const id of ids) expect(id).toMatch(DECISION_ID);
+    expect(ids[0]).not.toBe(ids[1]);
+    expect(errors).toHaveLength(2 * reported);
+  });
+});
+
+describe('IG-13 (stdio): signed vectors 1, 29 and 30 end to end', () => {
+  it('IG-13 (stdio): vector 1 echoes 7, vector 29 (refused by the hook) echoes 4, vector 30 (not JSON-RPC) echoes nothing', async () => {
+    const { lines } = await answersTo({ scan: (raw) => (Buffer.from(raw).equals(ascii('{"id":4,"method":"x"}')) ? { ok: false } : { ok: true }) }, [
+      ascii('{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"a":1,"a":2}}'),
+      ascii('{"id":4,"method":"x"}'),
+      ascii('{"id":4}'),
+    ]);
+    expect(lines[0]).toMatch(scanRefusal('duplicate_key', '7'));
+    expect(lines[1]).toMatch(scanRefusal('hook', '4'));
+    expect(lines[2]).toBe(notJsonRpcAnswer(null));
+  });
+});
+
+describe('IG-14 (stdio): hostile ids are never echoed', () => {
+  const DUP = ascii(',"p":{"a":1,"a":2}}');
+  const withIdBytes = (id: Buffer): Buffer => Buffer.concat([ascii('{"method":"x","id":'), id, DUP]);
+  it.each([
+    ['a control byte', withIdBytes(Buffer.concat([ascii('"a'), Buffer.from([0x01]), ascii('b"')]))],
+    ['the unit separator', withIdBytes(Buffer.concat([ascii('"a'), Buffer.from([0x1f]), ascii('"')]))],
+    ['DEL', withIdBytes(Buffer.concat([ascii('"a'), Buffer.from([0x7f]), ascii('"')]))],
+    ['a right-to-left override (U+202E as UTF-8)', withIdBytes(Buffer.concat([ascii('"a'), Buffer.from([0xe2, 0x80, 0xae]), ascii('b"')]))],
+    ['a zero-width space (U+200B as UTF-8)', withIdBytes(Buffer.concat([ascii('"a'), Buffer.from([0xe2, 0x80, 0x8b]), ascii('b"')]))],
+    ['129 bytes', withIdBytes(ascii(`"${'a'.repeat(129)}"`))],
+    ['a nested object', withIdBytes(ascii('{"id":1}'))],
+    ['an array', withIdBytes(ascii('[1]'))],
+  ])('IG-14 (stdio): an id with %s gives "id":null', async (_label, message) => {
+    const { lines } = await answersTo({}, [message]);
+    expect(lines).toEqual([expect.stringMatching(scanRefusal('duplicate_key', null))]);
+  });
+});
+
+describe('IG-15 (stdio): no answer holds any input byte outside an echoed id (T-20-06-01)', () => {
+  it('IG-15 (stdio): 400 seeded refused messages carrying a sentinel', async () => {
+    const SENTINEL = 'Sntl9q';
+    const cases = refusedCases(0x20_06_15, 400, SENTINEL);
+    const { lines } = await answersTo({ scan: markHook }, cases.map((c) => c.bytes));
+    expect(lines).toHaveLength(cases.length);
+    cases.forEach((c, i) => {
+      const answer = lines[i]!;
+      const parsed = JSON.parse(answer) as { id: unknown };
+      const echoed = parsed.id === null ? null : JSON.stringify(parsed.id);
+      expect(echoed, c.bytes.toString('latin1')).toBe(c.echo);
+      expect(answer.replace(`"id":${c.echo ?? 'null'}`, '"id":null'), c.bytes.toString('latin1')).not.toContain(SENTINEL);
+    });
+    // Every row turned up.
+    expect(new Set(cases.map((c) => c.row))).toEqual(new Set(['scan', 'hook', 'not_json_rpc', 'parse_error', 'batch']));
+  }, 30_000);
 });
 
 // ─── AV-4 (stdio) and the three clients through serveStdio ─────────────────────
@@ -689,7 +840,7 @@ describe('MCPackStdioTransport: scan results (QA L-3)', () => {
     const { input, reader, messages, errors } = await harness({ scan: () => verdict as unknown as { ok: true } });
     input.write(line(INITIALIZED));
     await settle();
-    expect(reader.lines).toEqual([INVALID_REQUEST_BODY]);
+    expect(reader.lines).toEqual([expect.stringMatching(scanRefusal('hook'))]);
     expect(messages).toEqual([]);
     expect(errors).toEqual([]);
   });

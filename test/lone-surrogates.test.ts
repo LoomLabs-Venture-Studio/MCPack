@@ -42,6 +42,7 @@ import { createTestMemoryStateStore } from '../src/state/test-only.js';
 import { scanRawJson } from '../src/transport/raw-scan.js';
 import type { MCPackConfig } from '../src/types.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
+import { scanRefusal } from './support/ingress-answers.js';
 import { createStdioPair, LineClientTransport } from './support/line-transport.js';
 
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
@@ -52,7 +53,8 @@ afterEach(async () => {
 const dir = mkdtempSync(join(tmpdir(), 'mcpack-surrogates-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-const INVALID_REQUEST = '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}';
+/** Every case is a request with id 7: its refusal echoes it (draft §6.1 and §6.2). */
+const LONE_REFUSAL = scanRefusal('lone_surrogate', '7');
 const LONE_REFUSED = 'MCPack: canonical JSON (RFC 8785) refuses a string with a lone (unpaired) UTF-16 surrogate.';
 
 /** The UTF-8 bytes of JSON text written in this file (escapes stay escapes). */
@@ -282,25 +284,25 @@ function expectScanDenied(records: CallerEvidenceRecord[], count: number, role: 
 }
 
 describe('lone surrogates: both edges refuse them, with a tool-less denied record (19-05)', () => {
-  it('stdio: every case is answered with the fixed Invalid Request, one denied record each, and the connection carries on', async () => {
+  it('stdio: every case is answered with the lone-surrogate refusal, one denied record each, and the connection carries on', async () => {
     const d = await served();
     const io = await stdio(d);
     for (const [, text] of LONE_CASES) io.write(text);
     await until(() => io.lines.length === LONE_CASES.length);
-    expect(io.lines).toEqual(LONE_CASES.map(() => INVALID_REQUEST));
+    expect(io.lines).toEqual(LONE_CASES.map(() => expect.stringMatching(LONE_REFUSAL)));
     expectScanDenied(await d.records(), LONE_CASES.length, 'agent');
     const denied = (await d.records()).filter((e) => e.phase === 'denied');
     expect(new Set(denied.map((e) => e.principalKey)).size).toBe(1);
   });
 
-  it('http: every case is answered 400 with the fixed Invalid Request, one denied record each, with the verified caller', async () => {
+  it('http: every case is answered 400 with the lone-surrogate refusal, one denied record each, with the verified caller', async () => {
     const d = await served();
     const url = await http(d);
     const token = d.token();
     for (const [, text] of LONE_CASES) {
       const res = await post(url, token, text);
       expect(res.status).toBe(400);
-      expect(await res.text()).toBe(INVALID_REQUEST);
+      expect(await res.text()).toMatch(LONE_REFUSAL);
     }
     expectScanDenied(await d.records(), LONE_CASES.length, 'finance');
   });
