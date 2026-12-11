@@ -767,10 +767,11 @@ export function assemble(
     // The hold-event duty's status, beside the gate's other operator metrics (18-15).
     holdEventStatus: () => eventSlot.delivery?.status(),
     ...(input.holdSweepMs === undefined ? {} : { holdSweepMs: input.holdSweepMs }),
-    // Several copies (19-12): only the sweep duty's holder sweeps; authority reads catch up, and a superseded copy refuses them.
+    // Several copies (19-12): only the sweep duty's holder sweeps, its commits fenced (19-FIX-duties I-2); authority
+    // reads catch up, and a superseded copy refuses them.
     ...(journalConfig === undefined
       ? {}
-      : { sweepDuty: () => journalSlot.duties?.held('sweep') === true, authorityRead: () => authorityRead(journalSlot) }),
+      : { sweepFence: () => journalSlot.sweepDuty?.fence() ?? null, authorityRead: () => authorityRead(journalSlot) }),
     // D9 (19-09): a call that would run or be held asks the buffer first; a draining copy (19-08) refuses it.
     ...(buffer === undefined
       ? {}
@@ -1297,6 +1298,8 @@ export interface JournalSlot {
   duties?: Duties;
   drainDuty?: DutyHandle;
   eventsDuty?: DutyHandle;
+  /** The sweep duty's work, and the fence the gate's sweep commits carry (19-FIX-duties I-2, N-3). */
+  sweepDuty?: SweepDuty;
   /** Checkpoint appends in flight (19-12): the drain duty is released only once they settled. */
   checkpointAppends?: Set<Promise<unknown>>;
   /** Whether this copy has an approver listener (one per copy with duties). */
@@ -2076,11 +2079,61 @@ export function fencedCheckpoints(
 }
 
 /**
+ * The sweep duty as the gate and the duties see it ({@link createSweepDuty}).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface SweepDuty {
+  /** The duty's work, to register. */
+  readonly work: DutyWork;
+  /** The fence every sweep commit carries: the duty's, or null while this copy doesn't hold it or its work stops. */
+  fence(): Readonly<Record<string, number>> | null;
+}
+
+/**
+ * Exported for tests only (19-FIX-duties); never part of the public API.
+ *
+ * The sweep duty's work (19-12). The gate's timer sweeps only in the duty's
+ * holder, every commit carrying {@link SweepDuty.fence} (I-2). `stop` makes
+ * the fence null, so a sweep in flight stops before its next commit, and
+ * waits for that sweep (`sweepIdle`), so the duty's lock is released only
+ * after its last commit (N-3). The wait ends after `waitMs` all the same
+ * (the journal's durable-wait timeout, which bounds a commit), so shutdown
+ * never hangs on it: a commit still in flight then carries a fence that the
+ * next holder's epoch makes stale.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function createSweepDuty(sweepIdle: () => Promise<void>, waitMs: number): SweepDuty {
+  let duty: DutyHandle | undefined;
+  let stopping = false;
+  return Object.freeze({
+    work: Object.freeze({
+      start: (handle: DutyHandle) => {
+        duty = handle;
+        stopping = false;
+      },
+      stop: async () => {
+        stopping = true;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const bound = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+          timer.unref();
+        });
+        await Promise.race([sweepIdle(), bound]);
+        clearTimeout(timer);
+      },
+    }),
+    fence: () => (stopping || duty === undefined ? null : duty.fence()),
+  });
+}
+
+/**
  * Start this copy's duties (19-12; ADR-001 §4.7 item 8; D-19-21): the drain
  * (its checkpoints with it), the sweep (the gate's timer runs only in its
- * holder), hold-event delivery when configured, and compaction (the hook;
- * the work is 19-15's). The listener duty registers when
- * `createApproverListener()` is called. Registers §8's `duties`.
+ * holder, its commits fenced), hold-event delivery when configured, and
+ * compaction (the hook; the work is 19-15's). The listener duty registers
+ * when `createApproverListener()` is called. Registers §8's `duties`.
  */
 async function startDuties(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, delivery: HoldEventDelivery | undefined): Promise<void> {
   const store = slot.store!;
@@ -2106,7 +2159,9 @@ async function startDuties(assembled: Assembled, journal: JournalSetup, slot: Jo
       await Promise.allSettled([...(slot.checkpointAppends ?? [])]);
     },
   });
-  duties.register('sweep', { start: () => undefined, stop: () => undefined });
+  // The gate's sweep: fenced; its stop waits for a sweep in flight, at most the durable-wait timeout (19-FIX-duties).
+  slot.sweepDuty = createSweepDuty(() => assembled.gate.sweepIdle(), journal.config.durableWaitTimeoutMs);
+  duties.register('sweep', slot.sweepDuty.work);
   if (delivery !== undefined) {
     slot.eventsDuty = duties.register('events', { start: () => delivery.start(), stop: () => delivery.suspend() });
   }

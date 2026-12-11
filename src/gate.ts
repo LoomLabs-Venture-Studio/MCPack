@@ -294,11 +294,14 @@ export interface GateOptions {
   /** The `requestState` key ring (18-17), read on every use like `contentKey`. Undefined: a random per-process key. */
   readonly requestStateKey?: (() => LoadedKeyRing | undefined) | undefined;
   /**
-   * Internal (plan 19-12; ADR-001 §4.7 item 8): whether this copy holds the
-   * sweep duty. With several copies only the holder's timer sweeps; the
-   * others' ticks do nothing. Undefined: this gate sweeps (one copy).
+   * Internal (plan 19-12; ADR-001 §4.7 item 8; 19-FIX-duties I-2): the sweep
+   * duty's fence, null when this copy doesn't hold the duty. With several
+   * copies only the holder's timer sweeps (the others' ticks do nothing),
+   * and every commit of its sweep carries the fence, read before each one
+   * (`SweepOptions` in `src/holds/hold-store.ts`): a sweep stops once it
+   * reads null. Undefined: this gate sweeps, unfenced (one copy).
    */
-  readonly sweepDuty?: (() => boolean) | undefined;
+  readonly sweepFence?: (() => Readonly<Record<string, number>> | null) | undefined;
   /**
    * Internal (plan 19-12; ADR-001 §4.7 items 2 and 10): asked before a read
    * that carries authority, `search_tools` and the check-back. It catches up
@@ -407,6 +410,8 @@ export interface Gate {
   readonly approvals: ApprovalQueue;
   /** Internal: resolves once every run on approval in flight has written its outcome (tests). */
   runsIdle(): Promise<void>;
+  /** Internal (19-FIX-duties N-3): resolves once no hold sweep runs; the sweep duty's stop waits for it. */
+  sweepIdle(): Promise<void>;
   /**
    * Internal (19-05; carry C6): record a message the ingress scan refused
    * before it was parsed (`reason`: the raw scan's, or `'hook'` for the
@@ -806,7 +811,8 @@ export function createGate(opts: GateOptions): Gate {
   // The hold sweep: one unref'd timer with a rulebook or a risk engine (whose holds and MCPack-named
   // operations need it too; R1-C-6), one sweep at a time (Phase 19: the journal's compaction).
   const sweepCounts = { sweeps: 0, skipped: 0, errors: 0, expired: 0, uncertain: 0, deadLetters: 0, results: 0, tombstones: 0, operations: 0, windows: 0 };
-  let sweeping = false;
+  /** The sweep running now, settled once it has counted. */
+  let sweeping: Promise<void> | undefined;
   const countSweep = (report: SweepReport): void => {
     sweepCounts.expired += report.expired;
     sweepCounts.uncertain += report.uncertain;
@@ -822,8 +828,9 @@ export function createGate(opts: GateOptions): Gate {
     (rulebook !== undefined || opts.riskEngine !== undefined) && sweepMs > 0
       ? setInterval(() => {
           // Plan 19-12: with several copies, only the sweep duty's holder sweeps; the others' ticks do nothing.
-          if (opts.sweepDuty !== undefined && !opts.sweepDuty()) return;
-          if (sweeping) {
+          const fence = opts.sweepFence;
+          if (fence !== undefined && fence() === null) return;
+          if (sweeping !== undefined) {
             sweepCounts.skipped += 1;
             return;
           }
@@ -833,9 +840,9 @@ export function createGate(opts: GateOptions): Gate {
             clockState.sweepsPaused += 1;
             return;
           }
-          sweeping = true;
-          void holdStore
-            .sweep()
+          // Its commits carry the duty's fence (19-FIX-duties I-2): a copy that lost the duty commits nothing.
+          sweeping = holdStore
+            .sweep(fence === undefined ? {} : { fence })
             .then(
               (report) => countSweep(report),
               () => {
@@ -844,7 +851,7 @@ export function createGate(opts: GateOptions): Gate {
             )
             .finally(() => {
               sweepCounts.sweeps += 1;
-              sweeping = false;
+              sweeping = undefined;
             });
         }, sweepMs)
       : undefined;
@@ -1266,7 +1273,8 @@ export function createGate(opts: GateOptions): Gate {
     async expireAtMark({ mark, to, guard }) {
       // Every batch also expects the request's version, so a copy that lost the race writes nothing more (CL-4).
       const guarded = changingBatches(store, (batch) => ({ ...batch, expect: { ...batch.expect, [guard.key]: guard.version } }));
-      // The hold sweep at the old mark, whatever the alarm: its normal expired records and events (FU-07).
+      // The hold sweep at the old mark, whatever the alarm: its normal expired records and events (FU-07). Without
+      // the sweep duty's fence (19-FIX-duties I-2): it runs before the duties start, and the request's version guards it.
       const report = await createHoldStore({ store: guarded, contentKey, principalKey, requestKey, now: () => mark, deadLetterMs }).sweep();
       sweepCounts.sweeps += 1;
       countSweep(report);
@@ -1296,6 +1304,7 @@ export function createGate(opts: GateOptions): Gate {
     recordMetrics: () => Object.freeze({ ...recordCounts }),
     approvals: countedApprovals,
     runsIdle: () => runner.idle(),
+    sweepIdle: () => sweeping ?? Promise.resolve(),
     scanRefused: async (principal, reason) => {
       if (!isUsablePrincipal(principal)) return;
       await recordDenied({

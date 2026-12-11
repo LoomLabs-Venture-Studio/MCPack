@@ -34,6 +34,11 @@
  * as a tombstone until the later of that and its plan's expiry plus a margin
  * (default 24 h); after that the hold ID is unknown (ADR-003 §5.5).
  *
+ * With several copies the sweep runs in one at a time, the sweep duty's
+ * holder (plan 19-12), and every commit it makes carries the duty's fence
+ * ({@link SweepOptions}); an execution is marked `uncertain` once, however
+ * many sweeps and settlements meet it (19-FIX-duties I-2).
+ *
  * Plan holds (18-08, 18-11) live under the same `hold/` keys. The sweep moves a
  * pending one past its expiry to `expired` ({@link HoldStore.planExpireParts}),
  * and deletes a finished one (approved, denied or expired) once its tombstone
@@ -60,7 +65,7 @@ import type { LoadedKey, LoadedKeyRing } from '../keys/provider.js';
 import { HOLD_ID_PREFIX, holdKeyOf, planHoldEvent, principalDigest } from '../plans/plan-store.js';
 import type { PlanHoldRecord } from '../plans/plan-store.js';
 import { buildCallerEvidence, buildHoldEvent, toolRefOf, withRecords } from '../state/records.js';
-import type { CallerEvidenceRecord, EvidenceRecord, Facts, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
+import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, Facts, HoldEvent, HoldStatus, StateStore } from '../state/store.js';
 import type { OperationRecord } from '../pipeline/reserve.js';
 import { isSpent } from '../pipeline/rolling.js';
 import type { WindowRecord } from '../pipeline/rolling.js';
@@ -534,7 +539,9 @@ export interface HoldStore {
    * The batch parts that settle one execution of a run (ADR-003 §5.4,
    * §5.10), read fresh; undefined when the hold has no such execution, or it
    * is no longer `running` or `uncertain` (a late result after something else
-   * settled it). See {@link ExecutionSettlement}.
+   * settled it), or it is `uncertain` already and this settlement, not a late
+   * result, would mark it so again (19-FIX-duties I-2). See
+   * {@link ExecutionSettlement}.
    */
   executionParts(input: ExecutionSettlement): Promise<BatchParts | undefined>;
   /**
@@ -544,9 +551,28 @@ export interface HoldStore {
    * the hold a tombstone; ADR-003 §5.10); delete results past retention and
    * tombstones past their end, each with its executions' operation records;
    * delete operation records past their retention and spent usage windows.
-   * Never runs or settles anything.
+   * Never runs or settles anything. Reads `hold/` fresh (other copies'
+   * batches first); `opts.fence` fences every commit.
    */
-  sweep(): Promise<SweepReport>;
+  sweep(opts?: SweepOptions): Promise<SweepReport>;
+}
+
+/**
+ * Options of {@link HoldStore.sweep} (19-FIX-duties I-2).
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface SweepOptions {
+  /**
+   * The sweep duty's fence (plan 19-12; `DutyHandle.fence`), read before
+   * each commit and added to its `expect`, so a copy that lost the duty
+   * commits nothing. Once it reads null, or a commit is refused on it,
+   * another copy holds the duty: the sweep stops there, and its report
+   * counts what it did, with no error. Omitted: unfenced (one copy, or
+   * `Gate.expireAtMark` at a clock reset, which runs before the duties
+   * start).
+   */
+  readonly fence?: () => Readonly<Record<string, number>> | null;
 }
 
 /**
@@ -562,6 +588,14 @@ export interface HoldStore {
  * Only the latest execution changes the hold's status and deletes its stored
  * request; a late result of an earlier one settles that execution alone
  * (red team RT-21).
+ *
+ * **Marked uncertain once** (19-FIX-duties I-2). Only a late result (a
+ * tool error after the timeout) marks an execution that is `uncertain`
+ * already. When the sweep marked it `copy_died` before the run's own timeout
+ * settled (that commit delayed past the deadline), or two sweeping copies
+ * met it, the second settlement writes nothing: no second record or event.
+ * Its operation record then stays as the run left it, as a copy that died
+ * leaves it; the dead letter's operator settles both.
  *
  * **A late result after an operator settled the execution** (ADR-003 §5.4;
  * 18-12). After `settled_done`, or a late error after `settled_not_done`, it
@@ -812,6 +846,9 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       }
     } else if (execution.outcome !== 'running' && execution.outcome !== 'uncertain') {
       return undefined;
+    } else if (execution.outcome === 'uncertain' && outcome === 'uncertain' && !input.late) {
+      // Marked uncertain once (I-2): the run's own timeout after the sweep's copy_died, or a second sweeping copy.
+      return undefined;
     }
     const settled: ExecutionRecord = {
       ...execution,
@@ -984,22 +1021,52 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       return seal(opts.requestKey(), plaintext, sealAd('request', holdId, contentHash), seals);
     },
 
-    async sweep() {
+    async sweep(sweepOpts = {}) {
       const now = clock();
       let expired = 0;
       let uncertain = 0;
       let deadLetters = 0;
       let results = 0;
       let tombstones = 0;
+      let operations = 0;
+      let windows = 0;
       let errors = 0;
+      /** Set once another copy holds the sweep duty: nothing more is committed. */
+      let lost = false;
+      /**
+       * One commit with the duty's fence in its `expect` (I-2): whether it was made. A null fence, or a commit refused
+       * on it, means another copy holds the duty now: the sweep stops, which is no error.
+       */
+      const commit = async (batch: CommitBatch): Promise<boolean> => {
+        const fence = sweepOpts.fence === undefined ? {} : sweepOpts.fence();
+        if (fence === null) {
+          lost = true;
+          return false;
+        }
+        const done = await store.commit({ ...batch, expect: { ...fence, ...batch.expect } });
+        if (!done.ok && Object.keys(fence).some((key) => done.conflict === `version:${key}`)) lost = true;
+        return done.ok;
+      };
+      /** Each item in turn, until the duty is lost; a failure (an unreadable sealed ID, a store error) skips the item and is counted. */
+      const each = async <T>(items: readonly T[], one: (item: T) => Promise<void>): Promise<void> => {
+        for (const item of items) {
+          if (lost) return;
+          try {
+            await one(item);
+          } catch {
+            errors += 1;
+          }
+        }
+      };
       const found: [string, number, CallHoldRecord][] = [];
       const planHolds: [string, number, PlanHoldRecord][] = [];
-      for await (const [key, entry] of store.scan('hold/')) {
+      // Fresh (I-2): what another copy changed is seen before anything is decided from it.
+      for await (const [key, entry] of store.scan('hold/', { fresh: true })) {
         const value = entry.value as CallHoldRecord | PlanHoldRecord;
         if (value.kind === 'call') found.push([key, entry.version, value]);
         else planHolds.push([key, entry.version, value]);
       }
-      /** One record; a failure (an unreadable sealed ID, a store error) skips it and is counted. */
+      /** One call hold. */
       const one = async (key: string, version: number, record: CallHoldRecord): Promise<void> => {
         if (record.status === 'pending') {
           if (now < record.expiresAt) return;
@@ -1012,8 +1079,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
             put[record.dedupeKey] = null;
             expect[record.dedupeKey] = dedupe.version;
           }
-          const ok = await store.commit(withRecords({ expect, put }, { evidence: [parts.evidence], events: [parts.event] }));
-          if (ok.ok) expired += 1;
+          if (await commit(withRecords({ expect, put }, { evidence: [parts.evidence], events: [parts.event] }))) expired += 1;
           return;
         }
         const latest = record.executions[record.executions.length - 1];
@@ -1030,7 +1096,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
             late: false,
             now,
           });
-          if (parts !== undefined && (await store.commit(withRecords({ expect: parts.expect, put: parts.put }, parts))).ok) uncertain += 1;
+          if (parts !== undefined && (await commit(withRecords({ expect: parts.expect, put: parts.put }, parts)))) uncertain += 1;
           return;
         }
         if (record.status === 'uncertain' && record.tombstoneUntil === undefined) {
@@ -1040,13 +1106,13 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           if (now < (record.deadLetterUntil ?? Number.POSITIVE_INFINITY)) return;
           const holdId = holdIdOf(key, record);
           const next: CallHoldRecord = { ...record, tombstoneUntil: finalTimes(record, now, retention, margin).tombstoneUntil };
-          const ok = await store.commit(
+          const ok = await commit(
             withRecords(
               { expect: { [key]: version }, put: { [key]: next, [requestKeyOf(key)]: null, [resultKeyOf(key)]: null } },
               { evidence: [evidenceFor(holdId, record, 'dead_letter', `swp_${randomBytes(16).toString('base64url')}`, now, 'dead_letter.expired')] },
             ),
           );
-          if (ok.ok) deadLetters += 1;
+          if (ok) deadLetters += 1;
           return;
         }
         if (record.tombstoneUntil !== undefined && now >= record.tombstoneUntil) {
@@ -1060,70 +1126,51 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
             [actionKeyOf(key)]: null,
           };
           for (const execution of record.executions) put[execution.opKey] = null;
-          const ok = await store.commit({ expect: { [key]: version }, put });
-          if (ok.ok) tombstones += 1;
+          if (await commit({ expect: { [key]: version }, put })) tombstones += 1;
           return;
         }
         if (record.resultUntil !== undefined && now >= record.resultUntil) {
           const result = await store.get(resultKeyOf(key));
           if (result === undefined) return;
-          const ok = await store.commit({ expect: { [resultKeyOf(key)]: result.version }, put: { [resultKeyOf(key)]: null } });
-          if (ok.ok) results += 1;
+          if (await commit({ expect: { [resultKeyOf(key)]: result.version }, put: { [resultKeyOf(key)]: null } })) results += 1;
         }
       };
-      for (const [key, version, record] of found) {
-        try {
-          await one(key, version, record);
-        } catch {
-          errors += 1;
-        }
-      }
+      await each(found, ([key, version, record]) => one(key, version, record));
       /** One plan hold: expire it past its expiry, or delete it, its request and its grants past its tombstone. */
       const onePlan = async (key: string, version: number, record: PlanHoldRecord): Promise<void> => {
         if (record.status === 'pending') {
           if (now < record.expiresAt) return;
           const parts = planExpireParts(holdIdOf(key, record), { key, version, record }, now, `swp_${randomBytes(16).toString('base64url')}`);
-          if ((await store.commit(withRecords({ expect: parts.expect, put: parts.put }, parts))).ok) expired += 1;
+          if (await commit(withRecords({ expect: parts.expect, put: parts.put }, parts))) expired += 1;
           return;
         }
         if (record.tombstoneUntil === undefined || now < record.tombstoneUntil) return;
         const put: Record<string, unknown> = { [key]: null, [requestKeyOf(key)]: null };
         for (let i = 0; i < record.approverRoles.length; i += 1) put[grantKeyOf(key, i)] = null;
-        if ((await store.commit({ expect: { [key]: version }, put })).ok) tombstones += 1;
+        if (await commit({ expect: { [key]: version }, put })) tombstones += 1;
       };
-      for (const [key, version, record] of planHolds) {
-        try {
-          await onePlan(key, version, record);
-        } catch {
-          errors += 1;
-        }
-      }
+      await each(planHolds, ([key, version, record]) => onePlan(key, version, record));
 
       // Operation records past their retention, and spent usage windows (D-18-44).
       // Each delete expects the version read, so a record changed meanwhile stays.
-      const remove = async (key: string, version: number): Promise<boolean> => {
-        try {
-          return (await store.commit({ expect: { [key]: version }, put: { [key]: null } })).ok;
-        } catch {
-          errors += 1;
-          return false;
-        }
-      };
+      const remove = (key: string, version: number): Promise<boolean> => commit({ expect: { [key]: version }, put: { [key]: null } });
       const stale: [string, number][] = [];
       for await (const [key, entry] of store.scan('op/')) {
         const keepUntil = (entry.value as Partial<OperationRecord>).keepUntil;
         if (typeof keepUntil === 'number' && now >= keepUntil) stale.push([key, entry.version]);
       }
-      let operations = 0;
-      for (const [key, version] of stale) if (await remove(key, version)) operations += 1;
+      await each(stale, async ([key, version]) => {
+        if (await remove(key, version)) operations += 1;
+      });
       const spent: [string, number][] = [];
       for (const prefix of ['usage/', 'rolling/']) {
         for await (const [key, entry] of store.scan(prefix)) {
           if (isSpent(entry.value as WindowRecord, now)) spent.push([key, entry.version]);
         }
       }
-      let windows = 0;
-      for (const [key, version] of spent) if (await remove(key, version)) windows += 1;
+      await each(spent, async ([key, version]) => {
+        if (await remove(key, version)) windows += 1;
+      });
       return { expired, uncertain, deadLetters, results, tombstones, operations, windows, errors };
     },
   };
