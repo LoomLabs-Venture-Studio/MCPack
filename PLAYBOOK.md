@@ -59,7 +59,8 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] Research (branch `plan/20-planning`): conformance suite, end-to-end example, ADR-004 revision, carry-list triage (`20-RESEARCH.md`).
 - [x] Draft context (D-20-01 to D-20-22, board questions Q1–Q10) and plan outline (16 plans, 5 waves): `20-CONTEXT.md`, `20-PLAN-OUTLINE.md`.
 - [ ] Board decides Q1–Q10.
-- [ ] PLAN files and plan check; phase branch opened.
+- [x] Phase branch `feat/20-conformance-e2e` opened; PLAN files for 20-02 (duty and drain fixes), 20-03 (one canonicaliser), 20-04 (checkpoint residuals) written; those three started (they need no board answer).
+- [ ] PLAN files for 20-01 and 20-05 to 20-16 after the board's answers; plan check.
 
 ### Sprint 3: Phase 19 (Sealed policy, shared journal and evidence) — DONE (merged 2026-12-11, PR #4)
 **Priority:** P0
