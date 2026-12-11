@@ -13,6 +13,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHash, randomBytes } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 import { OAuthError, OAuthErrorCode, Server, bearerAuthChallengeResponse } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend, createWrapBackend, EXECUTION_META_KEY, IDEMPOTENCY_META_KEY } from '../src/backend.js';
@@ -63,6 +64,9 @@ import { testRing, textOf } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
 import { dedupingUpstream, testProofVerifier } from './support/proof-verifier.js';
+import { journalEvidence, journalHome, key as jkey, OPS as J_OPS, ring as jring, startGate } from './support/journal-gate.js';
+import type { JournalGate } from './support/journal-gate.js';
+import { MCPACK_EXIT } from '../src/journal/tool.js';
 
 const ISS = 'https://issuer.example.com';
 const TENANT = 'corp/t1';
@@ -1430,4 +1434,49 @@ describe('late results and the idempotency key', () => {
       }
     }
   }, 120_000);
+});
+
+// ─── The evidence order of a re-dispatch (20-08; contracts draft §4.1, 19-FORMAT-DRAFT §3.5) ───
+
+const homes: string[] = [];
+afterEach(async () => {
+  for (const root of homes.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+/** A gate over a real journal (`test/support/journal-gate.ts`), with fixed key IDs. */
+async function journalGate(options: { rulebook?: Rulebook; answer?: (tool: string) => unknown } = {}) {
+  const home = await journalHome('mcpack-eo-dl-');
+  homes.push(home.root);
+  const keys = { content: jring(jkey('ct-1')), principal: jring(jkey('pr-1')), request: jring(jkey('req-1')) };
+  const g = await startGate(home, { keys, ...options });
+  return { home, keys, g };
+}
+
+/** Until the hold's latest execution has the outcome (the run's 50 ms handler timeout decides it), checked every 5 ms. */
+async function untilLatest(g: JournalGate, holdId: string, outcome: string): Promise<void> {
+  for (let i = 0; i < 400 && (await g.record(holdId))?.executions.at(-1)?.outcome !== outcome; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect((await g.record(holdId))?.executions.at(-1)?.outcome).toBe(outcome);
+}
+
+describe('EO: a re-dispatch writes its dead_letter record before the new run\'s authorized record (B-20-5)', () => {
+  it('EO-3: the dead_letter record (dead_letter.redispatched) comes directly before the new execution\'s authorized record, in the same batch; the chain and mcpack journal verify pass', async () => {
+    const { home, keys, g } = await journalGate();
+    const holdId = await g.deadLetter();
+    expect(await g.act(J_OPS, holdId, { action: 'redispatch' })).toMatchObject({ ok: true, status: 'executing' });
+    await untilLatest(g, holdId, 'uncertain');
+    await g.close();
+    const { records, chain, verifyExit } = await journalEvidence(home, keys);
+    const mine = records.filter((r) => r.record['holdId'] === holdId);
+    expect(mine.map((r) => r.record['phase'])).toEqual(['held', 'approval', 'authorized', 'uncertain', 'dead_letter', 'authorized', 'uncertain']);
+    const redispatched = mine[4]!;
+    const authorized = mine[5]!;
+    expect(redispatched.record).toMatchObject({ outcome: 'allow', rulesFired: ['dead_letter.redispatched'] });
+    expect(authorized.record).toMatchObject({ outcome: 'allow', rulesFired: ['hold.run'] });
+    expect(authorized.record['evidenceSeq']).toBe((redispatched.record['evidenceSeq'] as number) + 1);
+    expect(authorized.batch).toBe(redispatched.batch);
+    expect(chain).toMatchObject({ ok: true });
+    expect(verifyExit).toBe(MCPACK_EXIT.ok);
+  });
 });

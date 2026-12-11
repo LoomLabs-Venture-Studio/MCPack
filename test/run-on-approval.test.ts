@@ -11,6 +11,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend, createWrapBackend, EXECUTION_META_KEY, IDEMPOTENCY_META_KEY } from '../src/backend.js';
@@ -45,8 +46,20 @@ import { createGateClock, createMemoryStateStore } from '../src/state/memory-sto
 import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, CallerEvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import type { MCPackHandlerContext, ToolDefinition } from '../src/types.js';
+import { MCPACK_EXIT } from '../src/journal/tool.js';
 import { testRing, textOf } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
+import {
+  BOB as J_BOB,
+  LEAD as J_LEAD,
+  RULEBOOK as J_RULEBOOK,
+  journalEvidence,
+  journalHome,
+  key as jkey,
+  ring as jring,
+  startGate,
+} from './support/journal-gate.js';
+import type { JournalEvidence } from './support/journal-gate.js';
 
 const ISS = 'https://issuer.example.com';
 const TENANT = 'corp/t1';
@@ -1253,5 +1266,65 @@ describe('settling an execution', () => {
     expect(await f.memory.get(opKey)).toEqual(before);
     f.release();
     await f.settled();
+  });
+});
+
+// ─── The evidence order of a run on approval (20-08; contracts draft §4.1, 19-FORMAT-DRAFT §3.5) ───
+
+const homes: string[] = [];
+afterEach(async () => {
+  for (const root of homes.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+/** A gate over a real journal (`test/support/journal-gate.ts`), with fixed key IDs. */
+async function journalGate(options: { rulebook?: Rulebook; answer?: (tool: string) => unknown } = {}) {
+  const home = await journalHome('mcpack-eo-');
+  homes.push(home.root);
+  const keys = { content: jring(jkey('ct-1')), principal: jring(jkey('pr-1')), request: jring(jkey('req-1')) };
+  const g = await startGate(home, { keys, ...options });
+  return { home, keys, g };
+}
+
+describe('EO: a run on approval writes its approval record before its authorized record (B-20-5)', () => {
+  it('EO-1: the approval record that starts a run comes directly before the run\'s authorized record, in the same batch, then completed; the chain and mcpack journal verify pass', async () => {
+    const { home, keys, g } = await journalGate();
+    const holdId = await g.held('issue_refund', { invoice_id: 'inv-42', amount: 20_000, plan_handle: await g.planHandle() });
+    expect(await g.decide(J_BOB, holdId)).toEqual({ ok: true, status: 'executing' });
+    await g.settled();
+    await g.close();
+    const { records, chain, verifyExit, verifyErr } = await journalEvidence(home, keys);
+    const mine = records.filter((r) => r.record['holdId'] === holdId);
+    expect(mine.map((r) => r.record['phase'])).toEqual(['held', 'approval', 'authorized', 'completed']);
+    const [, approval, authorized] = mine as [JournalEvidence, JournalEvidence, JournalEvidence];
+    expect(approval.record).toMatchObject({ outcome: 'allow', rulesFired: ['approval.approved'] });
+    expect(authorized.record).toMatchObject({ outcome: 'allow', rulesFired: ['hold.run'] });
+    expect(authorized.record['evidenceSeq']).toBe((approval.record['evidenceSeq'] as number) + 1);
+    expect(authorized.batch).toBe(approval.batch);
+    expect(chain).toMatchObject({ ok: true });
+    expect([verifyExit, verifyErr]).toEqual([MCPACK_EXIT.ok, '']);
+  });
+
+  it('EO-2: with two approver roles (alsoApprovedBy), the record before authorized is the approval that started the run; the earlier attempt is in its own batch', async () => {
+    const base = J_RULEBOOK.tools.issue_refund!;
+    const rulebook: Rulebook = { ...J_RULEBOOK, tools: { ...J_RULEBOOK.tools, issue_refund: { ...base, hold: { ...base.hold!, alsoApprovedBy: ['lead'] } } } };
+    const { home, keys, g } = await journalGate({ rulebook });
+    const holdId = await g.held('issue_refund', { invoice_id: 'inv-42', amount: 20_000, plan_handle: await g.planHandle() });
+    // The finance approver decides on a statement that isn't the hold's: refused, recorded, the hold still pending.
+    expect(await g.decide(J_BOB, holdId, 'approve', { statementDigest: `sha384:${'0'.repeat(96)}` })).toMatchObject({ ok: false, reason: 'stale_statement' });
+    expect(await g.decide(J_LEAD, holdId)).toEqual({ ok: true, status: 'executing' });
+    await g.settled();
+    await g.close();
+    const { records, chain, verifyExit } = await journalEvidence(home, keys);
+    const mine = records.filter((r) => r.record['holdId'] === holdId);
+    expect(mine.map((r) => r.record['phase'])).toEqual(['held', 'approval', 'approval', 'authorized', 'completed']);
+    const [, earlier, last, authorized] = mine as [JournalEvidence, JournalEvidence, JournalEvidence, JournalEvidence];
+    expect(earlier.record).toMatchObject({ outcome: 'deny', approval: expect.objectContaining({ approverRole: 'finance' }) });
+    expect(last.record).toMatchObject({ outcome: 'allow', approval: expect.objectContaining({ approverRole: 'lead' }) });
+    expect(authorized.record['evidenceSeq']).toBe((last.record['evidenceSeq'] as number) + 1);
+    expect(authorized.batch).toBe(last.batch);
+    expect(earlier.batch).not.toBe(authorized.batch);
+    expect(records.filter((r) => r.batch === earlier.batch).map((r) => r.record['phase'])).toEqual(['approval']);
+    expect(chain).toMatchObject({ ok: true });
+    expect(verifyExit).toBe(MCPACK_EXIT.ok);
   });
 });

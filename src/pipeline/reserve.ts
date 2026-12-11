@@ -1051,11 +1051,12 @@ export function createQuotas(opts: QuotaOptions): Quotas {
           }
         : undefined;
     // Durable before dispatch (ADR-003 §4): an approved hold's run waits for the disk here; the pipeline's
-    // call waits outside the person's turn (D-19-09).
+    // call waits outside the person's turn (D-19-09). A run's own records come first: the approval that starts it,
+    // or a re-dispatch's dead_letter record, then its authorized record, in this one batch (20-08; 19-FORMAT-DRAFT §3.5).
     const committed = commitInTwo(
       store,
       withRecords(batch, {
-        evidence: authorized === undefined ? [] : run === undefined ? [authorized] : [authorized, ...run.parts.evidence],
+        evidence: authorized === undefined ? [] : run === undefined ? [authorized] : [...run.parts.evidence, authorized],
         events: run?.parts.events ?? [],
       }),
       onLate,
