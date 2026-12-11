@@ -184,7 +184,7 @@ interface CheckpointStore {
    - **`'remote'`: several appenders.**
      - Two instances appending concurrently to the same chain must give exactly one `ok` (C6).
      - Stores opened for two deployments on one storage never see each other's checkpoints (R3-remote).
-     - Only a remote store counts as the tamper alarm. It is never a basis for enforce mode.
+     - Only a remote store counts as the off-machine tamper alarm (ADR-001 §4.8). The alarm detects a rolled-back journal at startup; enforce mode never waits on the store to decide a call.
 
 **The reference store** is `fileEvidenceSink({ dir }).checkpoints` (`file-sink.ts:265-358`), `location: 'local'`. 20-09 adds rule 5's checks to its `append`. Today it runs only `appendVerdict` (`file-sink.ts:319`).
 
@@ -736,7 +736,7 @@ There is no plan-revoke command or route in 2.0. v1's "Not in v1" section names 
   - and says that a rulebook's own rule IDs appear as written.
 - **The test that pins it.** `test/evidence-vocabulary.test.ts` reads `src/` with the TypeScript compiler, as `test/guards.test.ts` does. It collects every rule-ID literal and template, and fails:
   - when the catalogue lacks one;
-  - when the catalogue drops one present in the previous release's list (`docs/evidence-rules.md`'s own table, checked in).
+  - when an ID or fact name in the last release's frozen list is missing from the code or the catalogue. The list is `test/fixtures/evidence-vocabulary-2.0.0.json`, written once at the 2.0.0 release and never edited; each later release adds its own frozen list.
 - **Built by:** 20-15, with one audit pass over rough names before the catalogue is published.
 
 ---
