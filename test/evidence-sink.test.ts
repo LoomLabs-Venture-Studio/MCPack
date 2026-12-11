@@ -431,9 +431,10 @@ describe('fileEvidenceSink (§6.3)', () => {
     await reopen();
     await sink.close();
     expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3, 4]);
-    // Nothing else is one: another sink, the adapter of a configured one, and anything that isn't an object.
+    // Configured, it is read as it is, so its reopen is found (carry 22). Nothing else is one: another sink, and
+    // anything that isn't an object.
+    expect(fileSinkReopen(readEvidenceConfig({ sink }, true)!.sink)).toBe(reopen);
     expect(fileSinkReopen(fakeSink())).toBeUndefined();
-    expect(fileSinkReopen(readEvidenceConfig({ sink }, true)!.sink)).toBeUndefined();
     expect(fileSinkReopen(undefined)).toBeUndefined();
     expect(fileSinkReopen(null)).toBeUndefined();
     expect(fileSinkReopen('file')).toBeUndefined();
@@ -887,6 +888,35 @@ describe('the drain', () => {
     expect(sink.seen.flat()).toEqual(Array.from({ length: 80 }, (_, i) => i + 1));
   });
 
+  it('carry 22 (b): a reopen that fails once is tried again before the next send, so the file sink reads its files again and the drain delivers every record once', async () => {
+    const dir = join(await tempDir(), 'sink');
+    const sink = fileEvidenceSink({ dir });
+    const reopen = fileSinkReopen(sink)!;
+    // This copy's sink wrote 1 and 2 (it holds 2 in memory); another copy's then appended 3 to the same files.
+    expect(await sink.write([fakeRecord(1), fakeRecord(2)], signal())).toEqual({ ackedThroughSeq: 2 });
+    const other = fileEvidenceSink({ dir });
+    await other.write([fakeRecord(3)], signal());
+    await other.close();
+    // This copy's drain starts sending from the stored position, 2. Its first reopen fails.
+    const store = standInStore(4);
+    store.state.set(SINK_POSITION_KEY, { version: 1, value: { v: 0, evidenceSeq: 2, seq: 4 } });
+    let reopens = 0;
+    const { buffer, drain } = drainOf(store, sink, {
+      beforeSending: async () => {
+        reopens += 1;
+        if (reopens === 1) throw new Error('reopen failed');
+        await reopen();
+      },
+    });
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(4), { timeout: 30_000, interval: 5 });
+    // Tried again, and the files were read again: 3 is skipped, 4 appended. Every record once.
+    expect(reopens).toBe(2);
+    expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3, 4]);
+    await sink.close();
+  });
+
   it('stopping during the acknowledgement records nothing', async () => {
     const store = standInStore(1);
     let release!: () => void;
@@ -953,6 +983,54 @@ describe('I-5: a configured fileEvidenceSink has the default sink\'s protection 
       expect(verifyEvidenceChain(sinkRecords(dir), { setting: SETTING }).ok).toBe(true);
     },
   );
+});
+
+describe('carry 22 (a): a configured fileEvidenceSink is served as it is (20-02)', () => {
+  it('carry 22 (a): readEvidenceConfig returns the reference file sink itself, so the drain finds its reopen; and a copy that regains the drain duty reopens it with no reopen kept beside it', async () => {
+    const d = await deployment();
+    const dir = join(d.root, 'configured-evidence');
+    const opened: string[] = [];
+    const io: FileSinkIo = {
+      mkdir: (path, options) => fsp.mkdir(path, options),
+      readdir: (path) => fsp.readdir(path),
+      open: (path, flags, mode) => (opened.push(`${flags} ${path.slice(dir.length + 1)}`), fsp.open(path, flags, mode)),
+    };
+    const sink = createFileEvidenceSink({ dir }, io);
+    const started = await d.start({ evidence: { sink }, journal: { duties: { timers: false } } });
+    expect(started.journal!.evidence.config.sink).toBe(sink);
+    expect(Object.keys(started.journal!.evidence)).not.toContain('configuredFileSinkReopen');
+    const duties = started.journal!.duties()!;
+    const store = started.journal!.store()!;
+    await ping(started);
+    await measuredThrough(started, 3);
+    expect(await drained(started)).toBe(3);
+    // Another copy takes the drain duty; this copy stands by, then regains it.
+    const epoch = (await store.get<{ epoch: number }>(dutyKey('drain')))!.value.epoch;
+    await store.commit({ put: { [dutyKey('drain')]: { v: 0, epoch: epoch + 1, writer: 99, at: 1 } } });
+    await duties.tick();
+    expect(duties.held('drain')).toBe(false);
+    await duties.tick();
+    expect(duties.held('drain')).toBe(true);
+    opened.length = 0;
+    await ping(started);
+    await measuredThrough(started, 5);
+    expect(await drained(started)).toBe(5);
+    // Reopened before its first send: the newest file is read again (r+, its torn tail cut), then appended to.
+    expect(opened.slice(0, 2)).toEqual([`r+ ${evidenceFileName(1)}`, `a ${evidenceFileName(1)}`]);
+    expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('carry 22 (a): only the reference file sink is read as it is: an object with its fields copied is a sink of the user\'s, read into an adapter', () => {
+    const sink = fileEvidenceSink({ dir: join(tmpdir(), 'mcpack-never-written') });
+    const read = readEvidenceConfig({ sink }, true)!.sink!;
+    expect(read).toBe(sink);
+    expect(fileSinkReopen(read)).toBeDefined();
+    const lookalike = { ...sink };
+    const adapted = readEvidenceConfig({ sink: lookalike }, true)!.sink!;
+    expect(adapted).not.toBe(lookalike);
+    expect(Object.isFrozen(adapted)).toBe(true);
+    expect(fileSinkReopen(adapted)).toBeUndefined();
+  });
 });
 
 // ─── config.evidence (§6.1) ────────────────────────────────────────────────────

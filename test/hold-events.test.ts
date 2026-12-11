@@ -1012,7 +1012,7 @@ describe('webhookSubscriber', () => {
     await expect(tls.deliver(delivery, new AbortController().signal)).rejects.toThrow();
   });
 
-  it('refuses URLs other than https: or http: to a loopback host, without repeating them; checks the key, the clock and the scope; names itself by origin and path', () => {
+  it('refuses URLs other than https: or http: to a loopback host, without repeating them; checks the key, the clock and the scope; names itself by origin only, never the path (20-02)', () => {
     const keyRing = testRing();
     const make = (o: Record<string, unknown>) => () => webhookSubscriber({ url: 'https://example.com/hook', scope, keyRing, now: () => T0, ...o } as Parameters<typeof webhookSubscriber>[0]);
     expect(make({ url: 'not a url, secret-token' })).toThrow(/^MCPack: the hold-event webhook URL is not a valid URL\.$/);
@@ -1021,7 +1021,8 @@ describe('webhookSubscriber', () => {
     for (const url of ['http://localhost:9/x', 'http://127.0.0.2:9/x', 'http://[::1]:9/x', new URL('https://example.com/a')]) {
       expect(make({ url })).not.toThrow();
     }
-    expect(make({ url: 'https://user:pw@example.com/hook?token=abc#f' })().name).toBe('webhook https://example.com/hook');
+    expect(make({ url: 'https://user:pw@example.com/hook?token=abc#f' })().name).toBe('webhook https://example.com');
+    expect(make({ url: 'https://example.com:8443/hooks/s3cr3t-path' })().name).toBe('webhook https://example.com:8443');
     expect(make({ name: 'mine' })().name).toBe('mine');
     expect(make({ keyRing: undefined })).toThrow('keyRing.active must have an id');
     expect(make({ keyRing: { active: { id: 'bad id', key: keyRing.active.key }, retired: [] } })).toThrow('must have an id');
