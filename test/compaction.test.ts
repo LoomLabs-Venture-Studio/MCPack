@@ -5,6 +5,9 @@
  * injected clock, the compaction duty is ticked by the test, the checkpoint
  * store is a reference compare-and-append store. T-M4 is
  * `test/multi-copy/compaction.multi.ts`; T-S1 is `test/harness/journal-soak.ts`.
+ * I-1 (the duty review, 2026-12-10: the kept file is deleted only by the
+ * compaction it belongs to) is here too; its multi-process form (T3b) is
+ * `test/multi-copy/compaction-kept.multi.ts`.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -21,7 +24,7 @@ import { CARRIED_KEY, JournalChain, prepareRecord } from '../src/journal/chain.j
 import { createFileDurably } from '../src/journal/dir.js';
 import { JournalWriter } from '../src/journal/writer.js';
 import type { WriteLock } from '../src/journal/wait.js';
-import { faultFs } from './support/fault-fs.js';
+import { faultFs, sysError } from './support/fault-fs.js';
 import { textOf } from './support/counting-upstream.js';
 import { firstCheckpoint, stateRecord } from './support/journal-builder.js';
 import {
@@ -37,6 +40,7 @@ import {
   draftSnapshot,
   KEPT_FILE,
   keptFileDeadline,
+  keptFileNotDeletedLine,
   LOW_DISK_WARNING_MS,
   keptFileRefusal,
   keptPastDeadlineLine,
@@ -355,6 +359,338 @@ describe('compaction: the kept file', () => {
   });
 });
 
+// ─── I-1: the kept file is deleted only by the compaction it belongs to ─────────
+
+/** A promise and its resolver. */
+function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => (resolve = r));
+  return { promise, resolve };
+}
+
+/**
+ * The compaction duty of copy A over `store`, which stalls after its settle commit, right before it deletes the kept
+ * file (a SIGSTOP, a cgroup freeze): `reached` resolves there, and the deletion goes on once `resume` is called.
+ * `results` has what each deletion resolved with.
+ */
+function stalledDuty(store: FileStateStore, h: JournalHome, cps?: CheckpointStore) {
+  const reached = deferred();
+  const resumed = deferred();
+  const results: boolean[] = [];
+  const stalling: CompactingStore = {
+    get: (k, o) => store.get(k, o),
+    commit: (b) => store.commit(b),
+    catchUp: () => store.catchUp(),
+    compactionStatus: () => store.compactionStatus(),
+    compact: (o) => store.compact(o),
+    freeBytes: () => store.freeBytes(),
+    async deleteKeptFile(expectedRestatementSeq) {
+      reached.resolve();
+      await resumed.promise;
+      const deleted = await store.deleteKeptFile(expectedRestatementSeq);
+      results.push(deleted);
+      return deleted;
+    },
+  };
+  const duty = createCompactionDuty({
+    store: stalling,
+    ...(cps === undefined ? {} : { checkpoints: cps }),
+    deployment: DEPLOYMENT,
+    subscribers: () => [],
+    gateNow: () => store.clock.now(),
+    policyHash: POLICY,
+    timers: false,
+    log: (line) => h.logs.push(line),
+  });
+  duty.start(handle());
+  return { duty, reached: reached.promise, resume: resumed.resolve, results };
+}
+
+/** An evidence record committed in `store` that no sink has yet; resolves with its decision ID. */
+async function unsentEvidence(store: FileStateStore): Promise<string> {
+  const record = buildClockEvidence({ clock: { event: 'raised', wall: T0, highWater: T0 + 7_000, stepMs: 7_000 }, policyHash: POLICY });
+  expect(await store.commit({ put: { [evidenceKey(record)]: record } })).toEqual({ ok: true });
+  return record.decisionId;
+}
+
+/** Whether the drain, reading after the sink's position as `store` does, finds the evidence record `decisionId`. */
+async function drainFinds(store: FileStateStore, decisionId: string): Promise<boolean> {
+  const position = (await store.get<{ seq: number }>('mcpack/sink'))?.value.seq ?? 0;
+  const records = await store.readAfter(position, { limit: 1_000_000 });
+  return records.some((r) => r.kind === 'evidence' && (r.record as unknown as { decisionId: string }).decisionId === decisionId);
+}
+
+/** The checkpoint store acknowledges a checkpoint at the current compaction's restatement. */
+async function anchorRestatement(store: FileStateStore, cps: ReturnType<typeof checkpointStore>): Promise<void> {
+  const restatement = readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.restatementSeq;
+  const r = (await store.readAfter(restatement - 1, { limit: 1 }))[0]!;
+  if (r.kind !== 'evidence') throw new Error('no restatement');
+  cps.held.push({ v: 0, deployment: DEPLOYMENT, seq: r.record.seq, head: r.record.hash, evidenceSeq: r.record.evidenceSeq, evidenceHead: r.record.hash, policyHash: POLICY, setting: SETTING, ts: T0, prev: null } as unknown as Checkpoint);
+}
+
+describe('I-1: the kept file is deleted only by the compaction it belongs to', () => {
+  it('T3b: a copy that stalls between its settle commit and the deletion leaves alone the kept file a newer compaction made meanwhile; the drain still reads its unsent evidence, a restart verifies it, and that compaction\'s own settle deletes it', async () => {
+    const h = await home();
+    const cps = checkpointStore();
+    const locks = memoryLocks();
+    const a = storeOf(h, { locks });
+    await a.open();
+    const b = storeOf(h, { locks });
+    await b.open();
+    await fill(a);
+    await sinkAcked(a);
+    dayLater(h);
+    // Copy A compacts; its kept file waits for the checkpoint store.
+    const stalled = stalledDuty(a, h, cps);
+    await stalled.duty.tick();
+    const first = readCompactionRecord((await a.get(COMPACTION_KEY))!.value)!;
+    expect(first.kept).not.toBeNull();
+    // The sink and the checkpoint store reach the restatement: A settles, commits `kept: null`, and stalls.
+    await sinkAcked(a);
+    await anchorRestatement(a, cps);
+    const settling = stalled.duty.tick();
+    await stalled.reached;
+    expect(readCompactionRecord((await b.get(COMPACTION_KEY, { fresh: true }))!.value)!.kept).toBeNull();
+
+    // Meanwhile the duty moved to copy B: evidence no sink has yet, then a compaction, so a new kept file holds it.
+    const unsent = await unsentEvidence(b);
+    expect(await b.compact({ eventsFloor: 0, checkpoints: true, anchoredSeq: cps.held.at(-1)!.seq, fence: {} })).toMatchObject({ done: true, keptFile: true });
+    const second = readCompactionRecord((await b.get(COMPACTION_KEY))!.value)!;
+    expect(second.restatementSeq).toBeGreaterThan(first.restatementSeq);
+    expect(second.kept).not.toBeNull();
+
+    // A resumes: under the write lock it finds a newer compaction, and leaves that compaction's file.
+    stalled.resume();
+    await settling;
+    expect(stalled.results).toEqual([false]);
+    expect(existsSync(keptPath(h))).toBe(true);
+    expect(await drainFinds(a, unsent)).toBe(true);
+    expect(await drainFinds(b, unsent)).toBe(true);
+    await a.close();
+    await b.close();
+
+    // A restart while the checkpoint store is still behind B's snapshot verifies it from the kept file.
+    const again = storeOf(h, { startupCheck: await readStartupAnchor({ store: cps, deployment: DEPLOYMENT, declared: true }) });
+    await again.open();
+    expect(existsSync(keptPath(h))).toBe(true);
+    expect(await drainFinds(again, unsent)).toBe(true);
+    // Once the sink and the checkpoint store have it, B's compaction's settle deletes it.
+    await sinkAcked(again);
+    await anchorRestatement(again, cps);
+    await dutyOf(again, h, cps).tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    expect(readCompactionRecord((await again.get(COMPACTION_KEY))!.value)!.kept).toBeNull();
+    await again.close();
+  });
+
+  it('T3b at the raw-data deadline: a copy that stalls between its alarm_gap commit and the deletion leaves alone the kept file a newer compaction made meanwhile', async () => {
+    const h = await home();
+    const cps = checkpointStore();
+    const locks = memoryLocks();
+    const a = storeOf(h, { locks });
+    await a.open();
+    const b = storeOf(h, { locks });
+    await b.open();
+    await fill(a);
+    await sinkAcked(a);
+    dayLater(h);
+    const stalled = stalledDuty(a, h, cps);
+    await stalled.duty.tick();
+    const first = readCompactionRecord((await a.get(COMPACTION_KEY))!.value)!;
+    expect(first.kept).not.toBeNull();
+    // The sink has everything, the checkpoint store is away, and the deadline passes: A writes the alarm_gap and stalls.
+    await sinkAcked(a);
+    cps.down = true;
+    h.clock.t += RAW_DATA_DEADLINE_MS + 1;
+    const settling = stalled.duty.tick();
+    await stalled.reached;
+    const gaps = (await a.readAfter(0, { limit: 10_000 })).filter((r) => r.kind === 'evidence' && r.record.phase === 'alarm_gap');
+    expect(gaps).toHaveLength(1);
+
+    // B compacts meanwhile with evidence no sink has: a new kept file.
+    const unsent = await unsentEvidence(b);
+    expect(await b.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true, keptFile: true });
+    expect(readCompactionRecord((await b.get(COMPACTION_KEY))!.value)!.restatementSeq).toBeGreaterThan(first.restatementSeq);
+
+    stalled.resume();
+    await settling;
+    expect(stalled.results).toEqual([false]);
+    expect(existsSync(keptPath(h))).toBe(true);
+    expect(await drainFinds(b, unsent)).toBe(true);
+    // B's settle, once the sink has it, deletes it.
+    await sinkAcked(b);
+    await dutyOf(b, h).tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    await a.close();
+    await b.close();
+  });
+
+  it('the kept file is deleted by the settle wherever it runs: in another copy than the compaction, and after a restart', async () => {
+    const h = await home();
+    const locks = memoryLocks();
+    const a = storeOf(h, { locks });
+    await a.open();
+    const b = storeOf(h, { locks });
+    await b.open();
+    // A compacts with evidence unsent: a kept file. B holds the duty next, and settles it once the sink has it.
+    await fill(a);
+    dayLater(h);
+    await dutyOf(a, h).tick();
+    expect(existsSync(keptPath(h))).toBe(true);
+    const dutyB = dutyOf(b, h);
+    await dutyB.tick();
+    expect(existsSync(keptPath(h))).toBe(true);
+    await sinkAcked(b);
+    await dutyB.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    // A compacts again; both stop; a restarted copy settles it.
+    expect(await a.commit({ put: { k: 3 } })).toEqual({ ok: true });
+    await unsentEvidence(a);
+    dayLater(h);
+    await dutyOf(a, h).tick();
+    expect(a.journalMetrics().compactions).toBe(2);
+    expect(existsSync(keptPath(h))).toBe(true);
+    await a.close();
+    await b.close();
+    const again = storeOf(h);
+    await again.open();
+    expect(existsSync(keptPath(h))).toBe(true);
+    await sinkAcked(again);
+    await dutyOf(again, h).tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    await again.close();
+  });
+
+  it('the deletion itself: nothing without a compaction, nothing while the record still waits for the file or names another compaction, the file once it names this one done', async () => {
+    const h = await home();
+    const store = storeOf(h);
+    await store.open();
+    expect(await store.deleteKeptFile(1)).toBe(false);
+    await fill(store);
+    const outcome = await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} });
+    expect(outcome).toMatchObject({ done: true, keptFile: true });
+    const seq = (outcome as { restatementSeq: number }).restatementSeq;
+    // The record still waits for it.
+    expect(await store.deleteKeptFile(seq)).toBe(false);
+    expect(existsSync(keptPath(h))).toBe(true);
+    const found = (await store.get(COMPACTION_KEY))!;
+    expect(await store.commit({ expect: { [COMPACTION_KEY]: found.version }, put: { [COMPACTION_KEY]: { ...(found.value as object), kept: null } } })).toEqual({ ok: true });
+    // Another compaction's seq.
+    expect(await store.deleteKeptFile(seq - 1)).toBe(false);
+    expect(await store.deleteKeptFile(seq + 1)).toBe(false);
+    expect(existsSync(keptPath(h))).toBe(true);
+    expect(await store.deleteKeptFile(seq)).toBe(true);
+    expect(existsSync(keptPath(h))).toBe(false);
+    expect(await store.deleteKeptFile(seq)).toBe(false);
+    await store.close();
+  });
+
+  it('with nothing to wait for, the kept file goes before compaction releases the write lock', async () => {
+    const h = await home();
+    const locks = memoryLocks();
+    const fault = faultFs();
+    let heldAtUnlink: (string | null)[] | null = null;
+    fault.before('unlink', (path) => {
+      if (path === keptPath(h)) heldAtUnlink?.push(locks.held('write'));
+    });
+    const store = storeOf(h, { locks, fileOps: createFileOps(fault.raw) });
+    await store.open();
+    await fill(store);
+    await sinkAcked(store);
+    heldAtUnlink = [];
+    expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true, keptFile: false });
+    expect(existsSync(keptPath(h))).toBe(false);
+    // Both of compaction's removals of the kept name (a stale one before the link, then its own after the rename) hold the lock.
+    expect(heldAtUnlink).toEqual(['exclusive', 'exclusive']);
+    await store.close();
+  });
+
+  it('with nothing to wait for, a copy that stalls at its kept file\'s deletion holds the write lock, so no compaction can make a new kept file under it meanwhile', async () => {
+    const h = await home();
+    const locks = memoryLocks();
+    const fault = faultFs();
+    const reached = deferred();
+    const resumed = deferred();
+    let unlinks: number | null = null;
+    fault.before('unlink', async (path) => {
+      // The second removal of the kept name in A's compaction: its own, after the rename.
+      if (path === keptPath(h) && unlinks !== null && ++unlinks === 2) {
+        reached.resolve();
+        await resumed.promise;
+      }
+    });
+    const a = storeOf(h, { locks, fileOps: createFileOps(fault.raw) });
+    await a.open();
+    // B's tries of the write lock: one that finds it busy means B waits for A.
+    const busy = deferred();
+    const bLocks = {
+      ...locks,
+      tryExclusive(name: Parameters<typeof locks.tryExclusive>[0]) {
+        const taken = locks.tryExclusive(name);
+        if (!taken && name === 'write') busy.resolve();
+        return taken;
+      },
+    };
+    const b = storeOf(h, { locks: bLocks });
+    await b.open();
+    await fill(a);
+    await sinkAcked(a);
+    unlinks = 0;
+    const compacting = a.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} });
+    await reached.promise;
+    // B writes evidence no sink has and compacts, making a kept file for it, unless A's stall holds it off.
+    let unsent = '';
+    const bWork = (async () => {
+      unsent = await unsentEvidence(b);
+      return b.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} });
+    })();
+    await Promise.race([bWork, busy.promise]);
+    resumed.resolve();
+    expect(await compacting).toMatchObject({ done: true, keptFile: false });
+    expect(await bWork).toMatchObject({ done: true, keptFile: true });
+    expect(existsSync(keptPath(h))).toBe(true);
+    expect(await drainFinds(b, unsent)).toBe(true);
+    await b.close();
+    await a.close();
+  });
+
+  it('with nothing to wait for, a kept file that can\'t be deleted is reported and doesn\'t fail the compaction: the copy follows the new file, and the next start deletes it', async () => {
+    const h = await home();
+    const fault = faultFs();
+    let unlinks: number | null = null;
+    fault.before('unlink', (path) => {
+      if (path === keptPath(h) && unlinks !== null && ++unlinks === 2) throw sysError('EIO', 'unlink');
+    });
+    const store = storeOf(h, { fileOps: createFileOps(fault.raw) });
+    await store.open();
+    await fill(store);
+    await sinkAcked(store);
+    unlinks = 0;
+    expect(await store.compact({ eventsFloor: 0, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true, keptFile: false });
+    expect(h.logs.filter((line) => line.includes(KEPT_FILE))).toEqual([keptFileNotDeletedLine(sysError('EIO', 'unlink'))]);
+    expect(existsSync(keptPath(h))).toBe(true);
+    // The view followed the new file (the after-release step ran): the snapshot's counts, the state, the next commit.
+    expect(store.journalMetrics()).toMatchObject({ state: 'ok', compactions: 1, keptFile: false });
+    expect(store.compactionStatus()).toMatchObject({ recordsSinceSnapshot: 0, snapshotBytes: statSync(join(h.dir, JOURNAL_FILE)).size });
+    expect((await store.get('k'))?.value).toBe(2);
+    expect(await store.commit({ put: { k: 4 } })).toEqual({ ok: true });
+    await store.close();
+    const again = storeOf(h);
+    await again.open();
+    expect(existsSync(keptPath(h))).toBe(false);
+    expect((await again.get('k'))?.value).toBe(4);
+    await again.close();
+  });
+
+  it('the line when a kept file nothing waits for can\'t be deleted [DOCUMENTED]: the file, the cause, and when it goes', () => {
+    expect(keptFileNotDeletedLine(new Error('EIO: i/o error, unlink'))).toBe(
+      "MCPack: warning: compaction couldn't delete its kept file (journal.kept), which nothing waits for (EIO: i/o error, unlink). " +
+        'The replaced journal, deleted data included, stays on disk until the next compaction or the next start deletes it.',
+    );
+    expect(keptFileNotDeletedLine('busy')).toContain('which nothing waits for (busy).');
+  });
+});
+
 // ─── CP-3 ────────────────────────────────────────────────────────────────────
 
 describe('record sizes', () => {
@@ -468,7 +804,7 @@ describe('compaction: when it runs', () => {
     expect(await store.commit({ put: { 'hold-request/x': null } })).toEqual({ ok: true });
     expect(store.compactionStatus().sealedDeletedAt).toBe(T0 + 1_000);
     // Not enough free space: no compaction (D9's reserve is never what it uses).
-    const tight: CompactingStore = { ...store, catchUp: () => store.catchUp(), get: (k, o) => store.get(k, o), commit: (b) => store.commit(b), compactionStatus: () => store.compactionStatus(), compact: (o) => store.compact(o), deleteKeptFile: () => store.deleteKeptFile(), freeBytes: async () => 0 };
+    const tight: CompactingStore = { ...store, catchUp: () => store.catchUp(), get: (k, o) => store.get(k, o), commit: (b) => store.commit(b), compactionStatus: () => store.compactionStatus(), compact: (o) => store.compact(o), deleteKeptFile: (seq) => store.deleteKeptFile(seq), freeBytes: async () => 0 };
     const duty = createCompactionDuty({ store: tight, deployment: DEPLOYMENT, subscribers: () => [], gateNow: () => store.clock.now(), policyHash: POLICY, timers: false });
     duty.start(handle());
     h.clock.t += SEALED_DATA_COMPACTION_MS;
@@ -924,7 +1260,8 @@ describe('compaction: edges', () => {
     await expect(store.announceSwitch({ carried: null })).rejects.toThrow('no startup switch is pending');
     await store.writeWriterRecord();
     expect(store.retiredKeys()).toEqual({ content: new Set(), principal: new Set() });
-    expect(await store.deleteKeptFile()).toBe(false);
+    // This compaction's file is gone already (nothing waited for it).
+    expect(await store.deleteKeptFile(readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.restatementSeq)).toBe(false);
     expect(await store.freeBytes()).toBeGreaterThan(0);
     expect(await store.commit({ put: { k: 3 } })).toEqual({ ok: true });
     fault.fail('write', 'ENOSPC');
@@ -1355,7 +1692,7 @@ describe('item 5: the size trigger compares the journal with its snapshot', () =
     let free = 0;
     const tight: CompactingStore = {
       catchUp: () => store.catchUp(), get: (k, o) => store.get(k, o), commit: (b) => store.commit(b),
-      compactionStatus: () => store.compactionStatus(), compact: (o) => store.compact(o), deleteKeptFile: () => store.deleteKeptFile(),
+      compactionStatus: () => store.compactionStatus(), compact: (o) => store.compact(o), deleteKeptFile: (seq) => store.deleteKeptFile(seq),
       freeBytes: async () => free,
     };
     const duty = createCompactionDuty({

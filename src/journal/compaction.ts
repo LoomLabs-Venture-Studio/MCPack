@@ -27,7 +27,19 @@
  *    it holds (the drain reads them from it: evidence is never dropped
  *    unsent), and the checkpoint store holds a checkpoint at or after the
  *    restatement. Without a checkpoint store, and with nothing unsent, it is
- *    deleted at once.
+ *    deleted at once, before the write lock is released.
+ *
+ *    **Only the compaction it belongs to deletes it** (I-1, 2026-12-10). The
+ *    file has a fixed name, and a copy can stall between clearing the record
+ *    and deleting the file (a `SIGSTOP`, a frozen cgroup) for long enough that
+ *    another copy takes the duty over and compacts, making a new kept file
+ *    with evidence not yet sent. So the deletion runs under the write lock,
+ *    after catching up, and only while {@link COMPACTION_KEY} still names the
+ *    same compaction (its restatement's seq, which every compaction raises)
+ *    with nothing waiting (`kept: null`); otherwise the file is the newer
+ *    compaction's and stays. The check reads the journal, not anything the
+ *    copy remembers, so a settle in another copy or after a restart deletes
+ *    the file as the compacting copy would.
  * 4. **The raw-data deadline wins** (§8 decision 9): once the deleted sealed
  *    data it holds is {@link RAW_DATA_DEADLINE_MS} old, a kept file whose
  *    evidence the sink has is deleted even while the checkpoint store is
@@ -875,8 +887,16 @@ export interface CompactingStore {
   compactionStatus(): CompactionStatus;
   /** Compact now (module comment); resolves with the outcome. */
   compact(options: CompactOptions): Promise<CompactOutcome>;
-  /** Delete the kept file (and `fsync` the directory); resolves false when there is none. */
-  deleteKeptFile(): Promise<boolean>;
+  /**
+   * Delete the kept file of the compaction whose restatement is at
+   * `expectedRestatementSeq` (and `fsync` the directory), once its record says
+   * nothing waits for it (I-1, module comment): under the write lock, after
+   * catching up, and only while {@link COMPACTION_KEY} still names that
+   * compaction with `kept: null`. Resolves false when there is no file, or
+   * when the record names another compaction or still waits (the file is
+   * left).
+   */
+  deleteKeptFile(expectedRestatementSeq: number): Promise<boolean>;
   /** Free bytes on the journal's filesystem. */
   freeBytes(): Promise<number>;
 }
@@ -946,6 +966,23 @@ export function keptPastDeadlineLine(acked: number, needed: number): string {
 }
 
 /**
+ * The operator line when a compaction whose kept file nothing waits for
+ * couldn't delete it **[DOCUMENTED]**. The deletion runs before the write
+ * lock is released (I-1), after the snapshot replaced the journal, so its
+ * failure doesn't fail the compaction: the file stays until the next
+ * compaction or the next start deletes it.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function keptFileNotDeletedLine(error: unknown): string {
+  const why = error instanceof Error ? error.message : String(error);
+  return (
+    `MCPack: warning: compaction couldn't delete its kept file (${KEPT_FILE}), which nothing waits for (${why}). ` +
+    `The replaced journal, deleted data included, stays on disk until the next compaction or the next start deletes it.`
+  );
+}
+
+/**
  * The operator line when a compaction is due but the journal's filesystem
  * hasn't the room it needs, so the duty skips it **[DOCUMENTED]**. Logged
  * once when that starts, then at most once every {@link LOW_DISK_WARNING_MS}
@@ -1006,7 +1043,8 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     const now = options.gateNow();
     if (acked && anchored) {
       const written = await store.commit({ expect: { ...fence, [COMPACTION_KEY]: version }, put: { [COMPACTION_KEY]: { ...record, kept: null } } });
-      if (written.ok) await store.deleteKeptFile();
+      // I-1: this compaction's file only; if this copy stalls here and another compacts meanwhile, the new file stays.
+      if (written.ok) await store.deleteKeptFile(record.restatementSeq);
       return;
     }
     // Remember a newer anchor: an alarm_gap names the stretch after the latest checkpoint known.
@@ -1032,7 +1070,7 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
       expect: { ...fence, [COMPACTION_KEY]: version },
       put: { [COMPACTION_KEY]: { ...record, kept: null }, [evidenceKey(gap)]: gap },
     });
-    if (written.ok) await store.deleteKeptFile();
+    if (written.ok) await store.deleteKeptFile(record.restatementSeq);
   };
 
   const tick = async (): Promise<void> => {
