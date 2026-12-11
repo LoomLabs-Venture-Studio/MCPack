@@ -14,11 +14,14 @@
  *   guard reads `src/conformance/engine.ts` to prove it judges with core's
  *   `runEngine` and `readEngineOutput` (D-20-05).
  *
+ * - Without Vitest (§3.5): a plain `node` script imports the suite from the
+ *   built package and checks an engine.
+ *
  * Tests that read `dist/` need a build: they fail with "run npm run build
  * first" when it is missing or older than `src/conformance/`.
  */
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -626,6 +629,37 @@ describe('D-20-05: the engine checks judge with core\'s code', () => {
     expect(scan.reserved).toEqual(['hold.x', 'engine.timeout', 'rules', 'a record_too_large']);
     expect(scan.caps).toEqual([1024, 256]);
   });
+});
+
+// ─── Without Vitest (draft §3.5) ──────────────────────────────────────────────
+
+describe('without Vitest (draft §3.5): a plain node script', () => {
+  const script = join(ROOT, 'test', 'fixtures', 'conformance', 'check-engine.mjs');
+  /** Run the script in a child with no test runner: none of Vitest's environment, no NODE_OPTIONS. */
+  const runScript = (broken: boolean) => {
+    builtConformance();
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'NODE_OPTIONS' && !key.startsWith('VITEST')));
+    return spawnSync(process.execPath, [script], { cwd: ROOT, encoding: 'utf8', timeout: 60_000, env: { ...env, CHECK_ENGINE_BROKEN: broken ? '1' : '0' } });
+  };
+
+  it('checks a good engine from the built package and exits 0', () => {
+    const child = runScript(false);
+    expect([child.status, child.stderr]).toEqual([0, '']);
+    const lines = child.stdout.trimEnd().split('\n');
+    expect(lines[0]).toBe('inline-engine@1.0.0: ok (risk_engine; conformance suite 1, adr004-v1)');
+    expect(lines).toHaveLength(1 + ORDER.length);
+    expect(lines.filter((l) => l.startsWith('FAIL'))).toEqual([]);
+    for (const id of ['D1', 'D2', 'D3', 'F1', 'F2']) expect(lines).toContainEqual(expect.stringMatching(new RegExp(`^PASS {8}${id} `)));
+    expect(lines).toContainEqual(expect.stringMatching(/^SKIP {8}F3 fail_closed, required, [\d.]+ ms: not run: mustNotAllow was not given/));
+  }, 60_000);
+
+  it('exits 1 for a broken engine (CHECK_ENGINE_BROKEN=1), naming F1', () => {
+    const child = runScript(true);
+    expect([child.status, child.stderr]).toEqual([1, '']);
+    const lines = child.stdout.trimEnd().split('\n');
+    expect(lines[0]).toBe('inline-engine@1.0.0: not ok (risk_engine; conformance suite 1, adr004-v1)');
+    expect(lines[1]).toMatch(/^FAIL {8}F1 fail_closed, required, [\d.]+ ms: 200 of 200 contexts gave output that isn't well-formed \(§2\.1 rule 4\); first: context 0: a rule ID is one of MCPack's reserved rule IDs, or under a reserved prefix$/);
+  }, 60_000);
 });
 
 // ─── The reference: the built-in rule engine over RE-5's rulebook and corpus ──
