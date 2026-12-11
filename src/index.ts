@@ -42,6 +42,10 @@ export type {
   EvidenceConfig,
 } from './types.js';
 
+// Phase 20 — tool pins for build and wrap mode's manifest (20-12a; 20-CONTRACTS-DRAFT §5.2, D-20-23 (6))
+export { manifestToolPins } from './manifest/manifest.js';
+export type { ManifestToolEntry } from './manifest/manifest.js';
+
 // Phase 19 — handle.metrics() (19-07; board Q9 (a), 19-FORMAT-DRAFT §8)
 export type { MCPackMetrics } from './metrics.js';
 

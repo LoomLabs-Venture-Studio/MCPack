@@ -3,20 +3,24 @@
  * D-19-07): sealing (SL-1), the manifest hash (SL-2), tool-surface pins in
  * build, wrap and proxy mode (SL-3), code-hook versions (SL-5) and parsing
  * (SL-6). The policy hash in hex (SL-4) is in test/rulebook.test.ts, with
- * its risk-engine-only form here.
+ * its risk-engine-only form here. `manifestToolPins` (20-12a;
+ * 20-CONTRACTS-DRAFT §5.2): the pins startup computes, for build and wrap
+ * mode's tools, and its refusals by index.
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Server } from '@modelcontextprotocol/server';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport, Server } from '@modelcontextprotocol/server';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition, ToolBackend } from '../src/backend.js';
 import { createMCPackServer } from '../src/build.js';
 import { canonicalise } from '../src/canonical.js';
 import type { RiskEngine } from '../src/engine/risk-engine.js';
+import * as publicApi from '../src/index.js';
 import { createMCPackProxy, mcpack } from '../src/index.js';
 import type { IdentityConfig } from '../src/identity/config.js';
 import type { KeyProvider } from '../src/keys/provider.js';
@@ -28,6 +32,7 @@ import {
   checkToolSurface,
   loadManifest,
   manifestToolEntry,
+  manifestToolPins,
   parseManifest,
   readManifestConfig,
 } from '../src/manifest/manifest.js';
@@ -684,6 +689,191 @@ describe('manifest: the tool surface (SL-3)', () => {
     },
     SPAWN_TIMEOUT,
   );
+});
+
+// ─── manifestToolPins (20-12a; 20-CONTRACTS-DRAFT §5.2) ─────────────────────────
+
+describe('manifestToolPins (§5.2): the pins startup computes, in code', () => {
+  const byName = (a: { name: string }, b: { name: string }): number => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+
+  /** Startup's own pins: with `"tools": []`, the refusal prints the entry of every tool it serves. */
+  function entriesIn(message: string): unknown[] {
+    return [...message.matchAll(/add this manifest entry: (\{.*\})/g)].map((m) => JSON.parse(m[1]!) as unknown);
+  }
+
+  it('is the public entry\'s export; build mode: config.tools under "local", sorted, frozen, entry for entry manifestToolEntry\'s', async () => {
+    expect(publicApi.manifestToolPins).toBe(manifestToolPins);
+    // Handlers and the rest of a build-mode definition are other members: ignored.
+    const pinned = manifestToolPins([...TOOLS].reverse(), 'local');
+    expect(pinned).toEqual([...pins('local')].sort(byName));
+    expect(Object.isFrozen(pinned)).toBe(true);
+    for (const entry of pinned) expect(Object.isFrozen(entry)).toBe(true);
+    // What startup computes for the same tools, and a manifest made from the helper starts.
+    const message = await build({ manifest: sealed(doc({ tools: [] })) }).then(
+      () => '',
+      (error: Error) => error.message,
+    );
+    expect(pinned).toEqual(entriesIn(message).sort(byName as never));
+    await build({ manifest: sealed(doc({ tools: pinned })) });
+  });
+
+  /** An SDK server listing `tools` two to a page, as a wrapped server may. */
+  function pagedServer(tools: readonly ToolDefinition[]): Server {
+    const server = new Server({ name: 'paged-upstream', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', async (request) => {
+      const at = Number(request.params?.cursor ?? '0');
+      const next = at + 2;
+      return { tools: tools.slice(at, next) as never, ...(next < tools.length ? { nextCursor: String(next) } : {}) };
+    });
+    server.setRequestHandler('tools/call', async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+    return server;
+  }
+
+  const object = (properties: Record<string, unknown>) => ({ type: 'object' as const, properties });
+  const WRAPPED: ToolDefinition[] = [
+    { name: 'void_invoice', description: 'Void an invoice', inputSchema: object({ invoice_id: { type: 'string' } }) },
+    ...TOOLS.map(({ handler: _h, ...definition }) => definition),
+    { name: 'Export', description: 'Export the ledger', inputSchema: object({}) },
+    { name: 'audit_log', inputSchema: object({ since: { type: 'string', format: 'date-time' } }) },
+  ];
+
+  it('wrap mode: the wrapped server\'s list over every page, as the SDK client returns it (its Tool type, no cast), pinned under "wrap"; the manifest starts', async () => {
+    const [toServer, toClient] = InMemoryTransport.createLinkedPair();
+    await pagedServer(WRAPPED).connect(toServer);
+    const client = new Client({ name: 'pins-test', version: '1.0.0' });
+    await client.connect(toClient);
+    // Without a cursor, the SDK client gathers every page (nextCursor).
+    const listed = (await client.listTools()).tools;
+    await client.close();
+    expect(listed.map((tool) => tool.name)).toEqual(WRAPPED.map((tool) => tool.name));
+
+    const pinned = manifestToolPins(listed, 'wrap');
+    expect(pinned.map((entry) => entry.name)).toEqual(['Export', 'audit_log', 'list_invoices', 'refund_payment', 'void_invoice']);
+    expect(pinned).toEqual(WRAPPED.map((tool) => manifestToolEntry(tool, 'wrap')).sort(byName));
+
+    const message = await mcpack(pagedServer(WRAPPED), { allowAll: true, manifest: sealed(doc({ tools: [] })) }).then(
+      () => '',
+      (error: Error) => error.message,
+    );
+    expect(pinned).toEqual(entriesIn(message).sort(byName as never));
+    const wrapped = await mcpack(pagedServer(WRAPPED), { allowAll: true, manifest: sealed(doc({ tools: pinned })) });
+    cleanups.push(() => wrapped.handle.destroy());
+  });
+
+  it('sorts by UTF-16 code unit, as canonical JSON sorts keys; other members of a tool are ignored', () => {
+    const tool = (name: string) => ({ name, inputSchema: { type: 'object' } });
+    // U+1F600 is the pair D83D DE00, so it sorts before U+FF5E by code unit (after it by code point).
+    const pinned = manifestToolPins([tool('b～'), tool('b\u{1f600}'), tool('a'), tool('B')], 'local');
+    expect(pinned.map((entry) => entry.name)).toEqual(['B', 'a', 'b\u{1f600}', 'b～']);
+
+    const bare = { name: 'bare', description: 'Bare', inputSchema: { type: 'object', properties: { a: { type: 'string' } } } };
+    const dressed = {
+      ...bare,
+      title: 'Dressed',
+      annotations: { readOnlyHint: true },
+      outputSchema: { type: 'object' },
+      _meta: { 'x/y': 1 },
+      handler: () => 'ignored',
+      inputSchema: { ...bare.inputSchema, description: undefined },
+    };
+    expect(manifestToolPins([dressed], 'payments')).toEqual(manifestToolPins([bare], 'payments'));
+    // No description pins the digest of ""; no schema, or null, the digest of null.
+    expect(manifestToolPins([{ name: 'n' }, { name: 'm', inputSchema: null, description: undefined }], 'local')).toEqual([
+      { name: 'm', upstream: 'local', inputSchema: sha384('null'), description: sha384('') },
+      { name: 'n', upstream: 'local', inputSchema: sha384('null'), description: sha384('') },
+    ]);
+    expect(manifestToolPins([], 'wrap')).toEqual([]);
+  });
+
+  it('accepts names up to 128 bytes in UTF-8, and local, wrap or any upstream ID', () => {
+    for (const name of ['a'.repeat(128), 'é'.repeat(64), `${'a'.repeat(124)}\u{1f600}`]) {
+      expect(manifestToolPins([{ name }], 'local')[0]!.name).toBe(name);
+    }
+    for (const upstream of ['local', 'wrap', 'payments', 'a', `a${'b'.repeat(63)}`, 'a-1_z']) {
+      expect(manifestToolPins([{ name: 't' }], upstream)[0]!.upstream).toBe(upstream);
+    }
+  });
+
+  // Each refusal names the tool by its index and nothing of its value.
+  const SENTINEL = 'sentinel_7f3a';
+  const ok = { name: 'ok_tool', description: 'fine', inputSchema: { type: 'object' } };
+  const cyclic: Record<string, unknown> = { type: 'object', title: SENTINEL };
+  cyclic.self = cyclic;
+  const throwing = Object.defineProperty({}, 'name', {
+    enumerable: true,
+    get: () => {
+      throw new Error(SENTINEL);
+    },
+  });
+  const sparse: unknown[] = [];
+  sparse[1] = ok;
+  const NAME = 'must be a non-empty string, but it is';
+  const REFUSALS: [string, unknown, string][] = [
+    ['tools that are not an array', SENTINEL, 'MCPack: tools must be an array of tools as tools/list lists them, but it is a string.'],
+    ['a tool that is not an object', [ok, SENTINEL], 'MCPack: tools[1] must be a tool object { name, description?, inputSchema? }, but it is a string.'],
+    ['a hole', sparse, 'MCPack: tools[0] must be a tool object { name, description?, inputSchema? }, but it is undefined.'],
+    ['a tool that is an array', [[SENTINEL]], 'MCPack: tools[0] must be a tool object { name, description?, inputSchema? }, but it is an array.'],
+    ['a member that can\'t be read', [ok, throwing], 'MCPack: tools[1] could not be read.'],
+    ['a missing name', [{ description: SENTINEL }], `MCPack: tools[0].name ${NAME} undefined.`],
+    ['an empty name', [{ ...ok, name: '', description: SENTINEL }], `MCPack: tools[0].name ${NAME} an empty string.`],
+    ['a name that is a number', [ok, { ...ok, name: 7 }], `MCPack: tools[1].name ${NAME} a number.`],
+    ['a name of 129 bytes', [{ ...ok, name: `${SENTINEL}${'a'.repeat(129 - SENTINEL.length)}` }], 'MCPack: tools[0].name is longer than 128 bytes in UTF-8, the most a tool name may be.'],
+    ['a name of 129 bytes in two-byte characters', [{ ...ok, name: `${'é'.repeat(64)}a` }], 'MCPack: tools[0].name is longer than 128 bytes in UTF-8, the most a tool name may be.'],
+    ['a name with a lone surrogate', [ok, { ...ok, name: `${SENTINEL}\ud800` }], 'MCPack: tools[1].name has a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.'],
+    ...['constructor', 'toString', '__proto__', 'prototype', 'hasOwnProperty'].map(
+      (name): [string, unknown, string] => [`the Object.prototype member name ${name}`, [ok, { ...ok, name }], 'MCPack: tools[1].name is an Object.prototype member name, which a rulebook can\'t name; rename the tool.'],
+    ),
+    ...['search_tools', 'declare_intent', 'call_tool'].map(
+      (name): [string, unknown, string] => [`the reserved name ${name}`, [{ ...ok, name }], 'MCPack: tools[0].name is reserved by MCPack\'s standard tool surface (search_tools, declare_intent, call_tool); rename the tool.'],
+    ),
+    ['a name listed twice', [ok, { name: 'other' }, { ...ok, description: SENTINEL }], 'MCPack: tools[2].name is also the name of tools[0]; each tool is listed once.'],
+    ['a description that is an object', [{ ...ok, description: { text: SENTINEL } }], 'MCPack: tools[0].description must be a string when given, but it is an object.'],
+    ['a null description', [ok, { name: 'x', description: null }], 'MCPack: tools[1].description must be a string when given, but it is null.'],
+    ['a schema with a bigint', [{ ...ok, inputSchema: { type: 'object', title: SENTINEL, maximum: 10n } }], 'MCPack: tools[0].inputSchema isn\'t JSON, so the manifest can\'t pin it.'],
+    ['a schema with a cycle', [{ ...ok, inputSchema: cyclic }], 'MCPack: tools[0].inputSchema isn\'t JSON, so the manifest can\'t pin it.'],
+    ['a schema that is a function', [{ ...ok, inputSchema: () => SENTINEL }], 'MCPack: tools[0].inputSchema isn\'t JSON, so the manifest can\'t pin it.'],
+    [
+      'a schema string with a lone surrogate',
+      [{ ...ok, inputSchema: { type: 'object', description: `${SENTINEL}\udc00` } }],
+      'MCPack: tools[0].inputSchema has a string with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses, so the manifest can\'t pin it.',
+    ],
+    [
+      'a schema key with a lone surrogate',
+      [{ ...ok, inputSchema: { type: 'object', properties: { [`${SENTINEL}\ud800`]: { type: 'string' } } } }],
+      'MCPack: tools[0].inputSchema has a key with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses, so the manifest can\'t pin it.',
+    ],
+  ];
+
+  it.each(REFUSALS)('refuses %s, naming the tool by its index, never its value', (_label, tools, message) => {
+    const text = refusal(() => manifestToolPins(tools as never, 'local'));
+    expect(text).toBe(message);
+    expect(text).not.toContain(SENTINEL);
+  });
+
+  it.each<unknown>(['', 'Local', '1payments', 'pay ments', `a${'b'.repeat(64)}`, `${SENTINEL}!`, undefined, 7])(
+    'refuses the upstream %j: local, wrap or a valid upstream ID',
+    (upstream) => {
+      const text = refusal(() => manifestToolPins([ok], upstream as never));
+      expect(text).toBe(
+        'MCPack: upstream must be "local" (build mode), "wrap" (wrap mode) or a proxy upstream\'s ID: a lowercase letter, then up to 63 lowercase letters, digits, "-" or "_".',
+      );
+      expect(text).not.toContain(SENTINEL);
+    },
+  );
+
+  it('every entry it returns is one loadManifest accepts and startup doesn\'t refuse by name', async () => {
+    const tools = [
+      { name: 'z' },
+      { name: 'a'.repeat(128), description: 'é' },
+      { name: 'list_invoices', description: 'List invoices', inputSchema: TOOLS[0]!.inputSchema },
+    ];
+    const pinned = manifestToolPins(tools, 'local');
+    expect(loadManifest(write(doc({ tools: pinned }))).manifest.tools).toEqual(pinned);
+    await build({
+      tools: tools.map((tool) => ({ inputSchema: { type: 'object' }, ...tool, handler: () => 'ok' }) as BuildToolDefinition),
+      manifest: sealed(doc({ tools: manifestToolPins(tools.map((tool) => ({ inputSchema: { type: 'object' }, ...tool })), 'local') })),
+    });
+  });
 });
 
 // ─── SL-5: code-hook versions ──────────────────────────────────────────────────
