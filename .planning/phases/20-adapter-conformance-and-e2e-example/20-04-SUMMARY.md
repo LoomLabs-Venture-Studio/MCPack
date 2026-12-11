@@ -1,7 +1,7 @@
 ---
 phase: 20-adapter-conformance-and-e2e-example
 plan: 04
-status: complete (awaiting CTO review)
+status: complete (CTO review 2026-12-11: approved; follow-up done, below)
 ---
 
 # 20-04 Summary: the checkpoint and compaction restart residuals (carry 21; carry 11's confirmation)
@@ -16,7 +16,16 @@ Branch `plan/20-04-checkpoints`, cut from `feat/20-conformance-e2e` at `9e35513`
 | `4528039` | fix(20-04): a checkpoint at the replaced head anchors the kept file; the last known anchor is recorded and carried |
 | `51c28f5` | test(20-04): the Task 2 test, failing on the base and on `4528039` |
 | `660ddf8` | fix(20-04): a copy that skipped startup's extend writes the confirmation once it holds the drain duty |
-| (last) | docs(20-04): this summary |
+| `9fc9992` | docs(20-04): this summary |
+
+**Rebased** (CTO follow-up, below) onto `feat/20-conformance-e2e` at `2555a2e` (20-02's merge), with no conflicts: `665074e` → `ad56735`, `4528039` → `b1b368d`, `51c28f5` → `8fb423b`, `660ddf8` → `b7470df`, `9fc9992` → `683ac0b`. The SHAs in the sections below are the ones the checks ran on before the rebase. After it:
+
+| Commit | Change |
+|---|---|
+| `20f1865` | test(20-04): a confirmation commit refused on the drain duty's fence is reported to the duty (fails without the fix: `expected [] to deeply equal [ { 'mcpack/duty/drain': 3 } ]`) |
+| `b6225bc` | fix(20-04): report a confirmation commit refused on the drain duty's fence (carry 27) |
+| `3580067` | docs(20-04): the doc text, applied |
+| (last) | docs(20-04): this summary, updated for the follow-up |
 
 No signed format changed: no field was added to or changed in a journal batch, an evidence record, a checkpoint or a snapshot restatement (19-FORMAT-DRAFT §2–§4). The one new state key, `mcpack/anchor`, is `[INTERNAL]` like every `mcpack/` key (§2.3). The board checkpoint was not reached.
 
@@ -159,14 +168,25 @@ Not run here: the judged latency runs (they need an idle machine), `ph2-timing` 
 4. **One existing exact assertion updated** (the confirmation's batch, above).
 5. **The confirmation clears `mcpack/anchor`.** Not asked for: without it, an anchor from the replaced store could make a later settle think a kept file is anchored, or name the wrong stretch. Either fails closed, but it is a false refusal after an operator replaced the store.
 6. **The two-copy test has an explicit 60 s timeout.** It starts three in-process copies with real drains, and the 5 s default is too tight on a loaded machine. It isn't a timeout test, so it gets a long one, per the timeout rule. The other new tests use the default.
-7. Docs (`docs/journal.md`, `docs/evidence.md`) are outside `files_modified`: suggested text below.
+7. Docs (`docs/journal.md`, `docs/evidence.md`) were outside `files_modified`. The CTO asked me to apply the text (follow-up, below).
+8. **After the rebase, a confirmation commit refused on the drain duty's fence is reported to the duty** (20-02's carry 27, `DutyHandle.fenceRefused`). `writeCheckpointConfirmation` takes an optional `fenceRefused` and stops there instead of retrying with the stale fence. A conflict on the record itself is still retried as before.
+9. **The doc text as applied differs from the suggestion below in three places.** The kept file's deletion bullet in `docs/journal.md` still said "at or after the snapshot's first record", which the fix made wrong, so I corrected it; the suggested "nothing between them needs verifying" sentence went into that bullet. The new operator line also went into `docs/evidence.md`'s messages table. README.md is untouched.
 
-## For the CTO to decide
+## CTO decisions (2026-12-11)
 
-1. **Accept the `mcpack/anchor` design** (an internal key, written on each checkpoint append, at startup and at settles), or narrow it to the compaction-only carry. The narrow form passes the plan's two acceptance tests, but not test 5 (an outage that starts while no kept file waits, which routine checkpoints make the common case).
-2. **The new operator line's text** and its [DOCUMENTED] mark.
-3. **Whether 20-15 folds the ADR-001 entries below** into ADR-001's revision section.
-4. **The suggested doc text below**, for whoever owns `docs/` in Phase 20.
+1. **The full `mcpack/anchor` design is kept** (deviation 1). The CTO adds it to the independent review at phase close.
+2. **The operator line is accepted as is**, marked [DOCUMENTED].
+3. **20-15 folds the ADR-001 entries below** into ADR-001's revision.
+4. **This plan applies the doc text** (follow-up, below).
+
+## Follow-up after the CTO review
+
+- **Rebase** onto `feat/20-conformance-e2e` (`2555a2e`, 20-02's merge, which touched `src/serve.ts`, `src/evidence/drain.ts` and `src/journal/duties.ts`). No conflicts. 20-02's `fenceRefused` calls in `fencedCheckpoints`, the drain's position commit and its adopt path are unchanged.
+  - The confirmation write now reports a refusal on the drain duty's fence too (deviation 8).
+  - The anchor writes: `recordAnchor` carries no fence, so there is nothing to report. The compaction settles that carry `mcpack/anchor` use the compaction duty's fence, and 20-02 added no `fenceRefused` reporting to compaction's commits, so this plan adds none.
+- **Residual of deviation 8.** If the fence went stale because another copy's compaction restated the epoch record, the duty renews it and this copy keeps the duty, but the confirmation waits for this copy's next takeover. Until then the old store's `mcpack/anchor` stays, which fails closed (a refusal, never an acceptance). A retry point while the copy keeps the duty (for example the checkpointer's `onAnchored`, before the anchor write) would close that; I didn't add one.
+- **Docs** applied in `3580067` (deviation 9). `cmp README.md docs/docs.md` still passes.
+- **Gates after the rebase, at `3580067`** (Node 22.23.3), as the CTO asked: `npm run typecheck`, `npm run typecheck:test`, `npm run build` exit 0. `npx vitest run test/compaction.test.ts test/checkpoints.test.ts test/duties.test.ts test/evidence-sink.test.ts`: 4 files, 225 tests passed (compaction 63, checkpoints 43, duties 79, evidence-sink 40). `npm run check:invisible`: 584 files clean. Coverage and `test:multi` were not run (the CTO runs them on the phase branch after the merge).
 
 ## ADR-001 change-log entries (§4.5, §4.6)
 
@@ -177,7 +197,7 @@ Step numbers are ADR-001's own: §4.5 "Checking against the checkpoint store" st
 - **§4.6 step 4, the raw-data deadline.** "from the store's latest acknowledged checkpoint" is, while the store is unreachable, the deployment's last known anchor: the internal state record `mcpack/anchor`, which every copy raises when it appends or reads a newer checkpoint (startup, the drain's checkpoints, the compaction duty's settles). A compaction made while the store is away takes it as its kept file's anchor, so across several deadlines each `alarm_gap` names the stretch after where the store stopped. A record that lags the store (a crash before it lands, an append whose answer was lost) gives a wider stretch, which step 2 refuses, as before.
 - **§4.5 step 3 (Then extend), the one-time confirmation.** A copy that verified `enableCheckpointsAtSeq` but skipped the extend (another copy held the drain duty) writes `mcpack/checkpoints-enabled` once it takes the drain duty: fenced by the duty, read first, at most once per seq. The confirmation clears `mcpack/anchor`.
 
-## Suggested doc text (outside this plan's files)
+## Suggested doc text (applied in `3580067`, with the changes in deviation 9)
 
 **`docs/journal.md`, "The kept file"**, after "…naming the stretch of history the checkpoint store can no longer verify.":
 
