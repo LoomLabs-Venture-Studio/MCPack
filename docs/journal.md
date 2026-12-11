@@ -35,7 +35,7 @@ const server = await createMCPackServer({
 });
 ```
 
-`journal` works the same way in build, wrap and proxy mode.
+`journal` works the same way in build, wrap and proxy mode. To make the key file `fileKeyProvider` reads, run `mcpack keys init /etc/mcpack/payments/keys.json` once (see [`keys init`](#keys-init)).
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -473,6 +473,7 @@ If the copy can't complete the reset (the journal refuses its record or fails), 
 | `mcpack journal clock-reset <dir> [--yes]` | Yes | Records a clock reset request, which the next copy to start performs (see [Recovering from a clock jump](#recovering-from-a-clock-jump)). The request's time is the time expired plans are set to, and the gate resets to no earlier |
 | `mcpack manifest hash <file>` | — | Validates the manifest's structure as the gate reads it and prints its hash, the value for `config.manifest.hash` |
 | `mcpack manifest check <file> [--json]` | — | As `hash`, plus the rulebook's checks that need no tool schemas; prints the hash, deployment ID, generation, evidence profile and counts |
+| `mcpack keys init <file> [--json]` | — | Writes a new key file for `fileKeyProvider`, mode 600, and prints its key IDs (see [`keys init`](#keys-init)) |
 | `mcpack --help`, `mcpack --version` | — | — |
 
 Without `--yes`, `restore`, `accept-truncation` and `clock-reset` ask for "yes" on the terminal; with no terminal (a script, a pipe) they refuse before reading anything.
@@ -482,10 +483,10 @@ Without `--yes`, `restore`, `accept-truncation` and `clock-reset` ask for "yes" 
 | Code | Meaning |
 |---|---|
 | 0 | Done, or verified clean |
-| 1 | Refused: another copy is running, the discard digest doesn't match, or `--yes` is missing with no terminal to confirm on (also: a declined confirmation, `--after-seq 0`, an `--after-seq` that isn't a verified batch end, nothing after `--after-seq`; `clock-reset` with nothing to reset, an empty journal, or an incomplete last batch) |
+| 1 | Refused: another copy is running, the discard digest doesn't match, or `--yes` is missing with no terminal to confirm on (also: a declined confirmation, `--after-seq 0`, an `--after-seq` that isn't a verified batch end, nothing after `--after-seq`; `clock-reset` with nothing to reset, an empty journal, or an incomplete last batch; `keys init` when something is at the path, or on Windows) |
 | 2 | Usage error |
 | 3 | Damage, mismatch or invalid input found (`verify`, including a checkpoint the journal diverges from, `restore`'s backup, `clock-reset` on a damaged journal, `manifest hash` and `check`) |
-| 4 | I/O or permission error (a missing journal or file included) |
+| 4 | I/O or permission error (a missing journal or file included, and `keys init`'s missing directory) |
 
 Every line printed is escaped for the terminal: control, BiDi and invisible characters from a journal, a manifest or an argument appear as `\u{…}`. `--json` output is ASCII, other characters written as JSON `\u` escapes. On Node 22, `restore`, `accept-truncation` and `clock-reset` may print Node's `ExperimentalWarning` for SQLite, which MCPack's locks use; it is harmless.
 
@@ -556,3 +557,26 @@ An invalid manifest exits 3 with the JSON path of the first problem (`mcpack: ma
 ```
 
 `rulebook` is `null` without a rulebook; `hooks` holds the version of each code hook the manifest names.
+
+### `keys init`
+
+```
+$ mcpack keys init /etc/mcpack/payments/keys.json
+wrote /etc/mcpack/payments/keys.json (mode 600): request r1, requestState s1, content c1, webhook w1, principal p1
+```
+
+Writes a new key file in the shape `fileKeyProvider` reads: the five purposes (`request`, `requestState`, `content`, `webhook` and `principal`), each with one active key and no retired ones. The key IDs are `r1`, `s1`, `c1`, `w1` and `p1`, and each key is 32 random bytes as base64url. It prints the file's absolute path and the key IDs, never a key.
+
+- **It never overwrites.** If anything is at the path (a file, a directory or a symbolic link), it refuses with exit 1 and changes nothing. A key file's keys open the deployment's sealed data and verify its evidence, so losing them can't be undone.
+- **Mode 600, whatever the umask.** It creates the file exclusively with mode 600 and sets 600 again on the open file, then writes the keys and `fsync`s the file and its directory. The directory must exist (exit 4 otherwise): create it yourself, readable by the gate's user only. If a write fails, the file it created is removed, so you can run it again.
+- **POSIX only**, like `fileKeyProvider`: on Windows it refuses with exit 1.
+- **Back the file up** where only the deployment's operators can read it. To rotate a key later, edit the file: move the active key to `retired` and add a new active key with a new ID (see [switching keys](#switching-keys-or-the-hash-method)).
+
+#### `keys init --json`
+
+```json
+{
+  "file": "/etc/mcpack/payments/keys.json",
+  "keyIds": { "request": "r1", "requestState": "s1", "content": "c1", "webhook": "w1", "principal": "p1" }
+}
+```

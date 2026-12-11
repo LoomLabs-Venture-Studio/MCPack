@@ -1,5 +1,6 @@
 import { describe, it, expect, afterAll, vi } from 'vitest';
-import { mkdtempSync, writeFileSync, chmodSync, symlinkSync, rmSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, chmodSync, symlinkSync, rmSync, mkdirSync, readFileSync, lstatSync, existsSync, constants } from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -20,6 +21,7 @@ import { createBuildBackend, type BuildToolDefinition } from '../src/backend.js'
 import { verifyEvidenceChain } from '../src/evidence/verify.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { runMcpackCli } from '../src/journal/tool.js';
+import { initKeyFile, INITIAL_KEY_IDS, KEY_FILE_MODE, KEYS_INIT_POSIX_ONLY, type KeyFileIo } from '../src/keys/init.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, startAssembled } from '../src/serve.js';
@@ -466,8 +468,164 @@ describe('KI: mcpack keys init (20-CONTRACTS-DRAFT §5.3)', () => {
       expect(records.length).toBeGreaterThan(0);
       expect(verifyEvidenceChain(records, { setting: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' } }).ok).toBe(true);
     } finally {
-      started.handle.destroy();
+      await started.handle.destroy();
       await started.journal?.close();
     }
   }, 30_000);
+
+  /** The key file's five keys, as written. */
+  const keysIn = (path: string): string[] => {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Record<string, { active: { key: string } }>;
+    return KEY_PURPOSES.map((purpose) => parsed[purpose]!.active.key);
+  };
+
+  it('KI-2: the file has the signed shape, purposes in order, each a fresh 32-byte base64url key; two runs share no key', async () => {
+    const home = mkdtempSync(join(dir, 'ki2-'));
+    const first = join(home, 'a.json');
+    const second = join(home, 'b.json');
+    expect(await initKeyFile(first)).toEqual({ status: 'ok', file: first, keyIds: INITIAL_KEY_IDS });
+    expect(await initKeyFile(second)).toMatchObject({ status: 'ok', file: second });
+    const parsed = JSON.parse(readFileSync(first, 'utf8')) as Record<string, unknown>;
+    expect(Object.keys(parsed)).toEqual([...KEY_PURPOSES]);
+    for (const purpose of KEY_PURPOSES) {
+      const ring = parsed[purpose] as { active: { id: string; key: string }; retired: unknown[] };
+      expect(Object.keys(ring)).toEqual(['active', 'retired']);
+      expect(Object.keys(ring.active)).toEqual(['id', 'key']);
+      expect(ring.active.id).toBe(INITIAL_KEY_IDS[purpose]);
+      expect(ring.retired).toEqual([]);
+      expect(ring.active.key).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(Buffer.from(ring.active.key, 'base64url')).toHaveLength(32);
+    }
+    expect(INITIAL_KEY_IDS).toEqual({ request: 'r1', requestState: 's1', content: 'c1', webhook: 'w1', principal: 'p1' });
+    // One purpose per line, as 19-FORMAT-DRAFT §4 shows the file; ten keys, all different.
+    expect(readFileSync(first, 'utf8').split('\n')).toHaveLength(KEY_PURPOSES.length + 3);
+    expect(new Set([...keysIn(first), ...keysIn(second)]).size).toBe(10);
+  });
+
+  it('KI-3: the file is mode 0600 whatever the umask (exclusive create with 0600, then fchmod), a regular file of this user\'s', async () => {
+    const home = mkdtempSync(join(dir, 'ki3-'));
+    const before = process.umask();
+    try {
+      for (const mask of [0o000, 0o077, 0o277]) {
+        process.umask(mask);
+        const path = join(home, `keys-${mask.toString(8)}.json`);
+        expect((await initKeyFile(path)).status).toBe('ok');
+        const stats = lstatSync(path);
+        expect([stats.isFile(), stats.mode & 0o777, stats.uid]).toEqual([true, 0o600, process.getuid!()]);
+      }
+    } finally {
+      process.umask(before);
+    }
+    expect(KEY_FILE_MODE).toBe(0o600);
+  });
+
+  it('KI-4: never overwrites: a file, a directory or a symbolic link at the path is refused and left as it was', async () => {
+    const home = mkdtempSync(join(dir, 'ki4-'));
+    const path = join(home, 'keys.json');
+    expect((await initKeyFile(path)).status).toBe('ok');
+    const bytes = readFileSync(path);
+    expect(await initKeyFile(path)).toEqual({ status: 'refused', message: `${JSON.stringify(path)} already exists, and keys init never overwrites a file: nothing was changed` });
+    expect(readFileSync(path)).toEqual(bytes);
+    // A symbolic link, to the key file or to nothing: O_EXCL refuses it, and nothing is written through it.
+    const link = join(home, 'link.json');
+    symlinkSync(path, link);
+    const dangling = join(home, 'dangling.json');
+    symlinkSync(join(home, 'nowhere.json'), dangling);
+    for (const at of [link, dangling, home]) expect(await initKeyFile(at)).toMatchObject({ status: 'refused' });
+    expect(readFileSync(path)).toEqual(bytes);
+    expect(existsSync(join(home, 'nowhere.json'))).toBe(false);
+  });
+
+  it('KI-5: a missing directory, or a path through a file, is an I/O error, and nothing is created', async () => {
+    const home = mkdtempSync(join(dir, 'ki5-'));
+    const missing = join(home, 'missing', 'keys.json');
+    expect(await initKeyFile(missing)).toEqual({
+      status: 'io',
+      message: `there is no directory ${JSON.stringify(join(home, 'missing'))} for the key file: create it first; nothing was written`,
+    });
+    expect(existsSync(join(home, 'missing'))).toBe(false);
+    writeFileSync(join(home, 'plain'), 'x');
+    const through = join(home, 'plain', 'keys.json');
+    expect(await initKeyFile(through)).toEqual({ status: 'io', message: `the key file ${JSON.stringify(through)} could not be created (ENOTDIR): nothing was written` });
+  });
+
+  it('KI-6: refused on Windows, POSIX only like fileKeyProvider; nothing is written', async () => {
+    const home = mkdtempSync(join(dir, 'ki6-'));
+    const path = join(home, 'keys.json');
+    expect(await initKeyFile(path, { platform: 'win32' })).toEqual({ status: 'refused', message: KEYS_INIT_POSIX_ONLY });
+    expect(KEYS_INIT_POSIX_ONLY).toBe(
+      'keys init is POSIX only, like fileKeyProvider, which reads the file it writes: on Windows supply keys as config fields or through a KeyProvider',
+    );
+    expect(existsSync(path)).toBe(false);
+    expect((await initKeyFile(path, { platform: 'linux' })).status).toBe('ok');
+  });
+
+  /** An io whose handles fail `method` (on the key file, or on its directory with `onDir`) with `code`; unlink may fail too. */
+  function failingIo(method: 'chmod' | 'writeFile' | 'sync' | 'close', code: string, options: { onDir?: boolean; unlink?: boolean } = {}): KeyFileIo & { calls: string[] } {
+    const calls: string[] = [];
+    return {
+      calls,
+      open: async (path, flags, mode) => {
+        const handle = await fsp.open(path, flags, mode);
+        const isDir = (flags & constants.O_CREAT) === 0;
+        calls.push(`${isDir ? 'dir' : 'file'} open`);
+        return new Proxy(handle, {
+          get(target, prop) {
+            const value = Reflect.get(target, prop) as unknown;
+            if (typeof value !== 'function') return value;
+            const method_ = (value as (...a: unknown[]) => Promise<unknown>).bind(target);
+            return async (...args: unknown[]) => {
+              calls.push(`${isDir ? 'dir' : 'file'} ${String(prop)}`);
+              if (prop === method && isDir === (options.onDir === true)) {
+                if (prop === 'close') await method_(...args);
+                throw Object.assign(new Error(`${code}: injected`), { code });
+              }
+              return method_(...args);
+            };
+          },
+        });
+      },
+      unlink: async (path) => {
+        calls.push('unlink');
+        if (options.unlink === false) throw Object.assign(new Error('EACCES: injected'), { code: 'EACCES' });
+        await fsp.unlink(path);
+      },
+    };
+  }
+
+  it('KI-7: a file this run created but could not finish is removed, so keys init can run again; its keys never appear', async () => {
+    const home = mkdtempSync(join(dir, 'ki7-'));
+    const cases: [Parameters<typeof failingIo>, string][] = [
+      [['chmod', 'EPERM'], 'EPERM'],
+      [['writeFile', 'ENOSPC'], 'ENOSPC'],
+      [['sync', 'EIO'], 'EIO'],
+      [['close', 'EIO'], 'EIO'],
+      [['sync', 'EIO', { onDir: true }], 'EIO'],
+      [['sync', 'EBADF', { onDir: true }], 'EBADF'],
+    ];
+    for (const [i, [args, code]] of cases.entries()) {
+      const path = join(home, `keys-${i}.json`);
+      const io = failingIo(...args);
+      expect(await initKeyFile(path, { io })).toEqual({ status: 'io', message: `the key file ${JSON.stringify(path)} could not be written (${code}), so it was removed: no key file was made` });
+      expect(existsSync(path)).toBe(false);
+      expect(io.calls).toContain('unlink');
+      // Every handle opened was closed.
+      expect(io.calls.filter((c) => c.endsWith(' close'))).toHaveLength(io.calls.filter((c) => c.endsWith(' open')).length);
+      expect((await initKeyFile(path)).status).toBe('ok');
+    }
+    // A filesystem that can't fsync a directory (EINVAL) is skipped, as the file sink skips it.
+    const skipped = join(home, 'einval.json');
+    expect(await initKeyFile(skipped, { io: failingIo('sync', 'EINVAL', { onDir: true }) })).toMatchObject({ status: 'ok' });
+    expect(keysIn(skipped)).toHaveLength(5);
+    // A file that can't be removed either: the operator is told to remove it.
+    const stuck = join(home, 'stuck.json');
+    expect(await initKeyFile(stuck, { io: failingIo('sync', 'EIO', { unlink: false }) })).toEqual({
+      status: 'io',
+      message: `the key file ${JSON.stringify(stuck)} could not be written (EIO), and it could not be removed: remove it before running keys init again`,
+    });
+    // An error without a code is named by its kind.
+    const odd = join(home, 'odd.json');
+    const io: KeyFileIo = { open: async () => Promise.reject(new RangeError('odd')), unlink: async () => undefined };
+    expect(await initKeyFile(odd, { io })).toEqual({ status: 'io', message: `the key file ${JSON.stringify(odd)} could not be created (RangeError): nothing was written` });
+  });
 });

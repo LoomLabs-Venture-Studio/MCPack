@@ -814,10 +814,18 @@ describe('BIN-3: every copy stopped, and a "yes"', () => {
 
 describe('BIN-4: usage errors, --help and --version', () => {
   it.each([
-    [[], 'a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash, check or pins'],
-    [['frob'], 'unknown command "frob"; the commands are journal and manifest'],
+    [[], 'a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash, check or pins; keys init'],
+    [['frob'], 'unknown command "frob"; the commands are journal, manifest and keys'],
     [['journal'], 'journal needs a command: verify, restore, accept-truncation or clock-reset'],
     [['manifest'], 'manifest needs a command: hash, check or pins'],
+    [['keys'], 'keys needs a command: init'],
+    [['keys', 'make'], 'unknown command "keys make"; keys\' command is init'],
+    [['keys', 'init'], 'keys init takes one key file'],
+    [['keys', 'init', 'a', 'b'], 'keys init takes one key file'],
+    [['keys', 'init', ''], 'the key file must not be empty'],
+    [['keys', 'init', 'k', '--yes'], '--yes does not apply to keys init'],
+    [['keys', 'init', 'k', '--json', '--json'], '--json is given more than once'],
+    [['keys', 'init', 'k', '--upstream', 'local'], '--upstream does not apply to keys init'],
     [['journal', 'clock'], 'unknown command "journal clock"; journal\'s commands are verify, restore, accept-truncation or clock-reset'],
     [['journal', 'verify'], 'journal verify takes one journal directory'],
     [['journal', 'verify', 'a', 'b'], 'journal verify takes one journal directory'],
@@ -848,7 +856,7 @@ describe('BIN-4: usage errors, --help and --version', () => {
     for (const argv of [['--help'], ['-h'], ['journal', 'verify', '--help'], ['--help', '--version']]) {
       expect(await cli(argv)).toEqual({ code: MCPACK_EXIT.ok, stdout: MCPACK_USAGE, stderr: '' });
     }
-    for (const command of ['journal verify', 'journal restore', 'journal accept-truncation', 'manifest hash', 'manifest check']) {
+    for (const command of ['journal verify', 'journal restore', 'journal accept-truncation', 'manifest hash', 'manifest check', 'keys init']) {
       expect(MCPACK_USAGE).toContain(`  ${command} <`);
     }
     expect(MCPACK_USAGE).toContain('Exit status: 0 done or clean; 1 refused');
@@ -874,7 +882,7 @@ describe('BIN-4: usage errors, --help and --version', () => {
       process.argv = [argv[0]!, 'mcpack', 'frobnicate'];
       await import('../src/bin/mcpack.js');
       expect(process.exitCode).toBe(MCPACK_EXIT.usage);
-      expect(written(err)).toBe('mcpack: unknown command "frobnicate"; the commands are journal and manifest (see mcpack --help)\n');
+      expect(written(err)).toBe('mcpack: unknown command "frobnicate"; the commands are journal, manifest and keys (see mcpack --help)\n');
       vi.resetModules();
       process.argv = [argv[0]!, 'mcpack', '--version'];
       await import('../src/bin/mcpack.js');
@@ -1643,5 +1651,91 @@ describe('BIN-8: manifest pins --tools', () => {
     await refused([...DEFINITIONS, { name: 'call_tool' }], 'can\'t be pinned: tools[2].name is reserved by MCPack\'s standard tool surface (search_tools, declare_intent, call_tool); rename the tool.');
     await refused([{ name: 'a', description: 5 }], 'can\'t be pinned: tools[0].description must be a string when given, but it is a number.');
     await refused('[{"name": "a", "inputSchema": {"type": "object", "title": "\\ud800"}}]', 'can\'t be pinned: tools[0].inputSchema has a string with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses, so the manifest can\'t pin it.');
+  });
+});
+
+// ── BIN-9: keys init (20-12b; 20-CONTRACTS-DRAFT §5.3) ───────────────────────
+
+describe('BIN-9: keys init', () => {
+  const KEYS = join(ROOT, 'keys');
+  mkdirSync(KEYS);
+  let files = 0;
+  const keyPath = (): string => join(KEYS, `keys-${++files}.json`);
+  /** The five keys in a key file, as written. */
+  const keysIn = (path: string): string[] => {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Record<string, { active: { key: string } }>;
+    return ['request', 'requestState', 'content', 'webhook', 'principal'].map((purpose) => parsed[purpose]!.active.key);
+  };
+  /** Neither stream holds any of the file's keys, each checked on its own. */
+  const noKey = (run: Run, path: string): void => {
+    for (const key of keysIn(path)) {
+      expect(run.stdout).not.toContain(key);
+      expect(run.stderr).not.toContain(key);
+    }
+  };
+
+  it('BIN-9: writes the file and prints its key IDs only (exit 0)', async () => {
+    const path = keyPath();
+    const run = await cli(['keys', 'init', path]);
+    expect(run).toEqual({
+      code: MCPACK_EXIT.ok,
+      stdout: `wrote ${path} (mode 600): request r1, requestState s1, content c1, webhook w1, principal p1\n`,
+      stderr: '',
+    });
+    noKey(run, path);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(keysIn(path).every((key) => Buffer.from(key, 'base64url').length === 32)).toBe(true);
+  });
+
+  it('BIN-9: --json prints { file, keyIds }, never a key', async () => {
+    const path = keyPath();
+    const run = await cli(['keys', 'init', '--json', path]);
+    expect([run.code, run.stderr]).toEqual([MCPACK_EXIT.ok, '']);
+    expect(run.stdout).toBe(`${asciiJson({ file: path, keyIds: { request: 'r1', requestState: 's1', content: 'c1', webhook: 'w1', principal: 'p1' } })}\n`);
+    expect(Object.keys(JSON.parse(run.stdout) as object)).toEqual(['file', 'keyIds']);
+    expect(documentedKeys('#### `keys init --json`')).toEqual(['file', 'keyIds']);
+    noKey(run, path);
+  });
+
+  it('BIN-9: a file that exists is refused (exit 1) and left byte for byte as it was, keys unprinted; also with --json', async () => {
+    const path = keyPath();
+    expect((await cli(['keys', 'init', path])).code).toBe(MCPACK_EXIT.ok);
+    const bytes = readFileSync(path);
+    for (const argv of [['keys', 'init', path], ['keys', 'init', path, '--json']]) {
+      const run = await cli(argv);
+      expect(run).toEqual({
+        code: MCPACK_EXIT.refused,
+        stdout: '',
+        stderr: `mcpack: ${JSON.stringify(path)} already exists, and keys init never overwrites a file: nothing was changed\n`,
+      });
+      noKey(run, path);
+      expect(readFileSync(path)).toEqual(bytes);
+    }
+  });
+
+  it('BIN-9: a missing directory is an I/O error (exit 4); nothing is created', async () => {
+    const dir = join(KEYS, 'missing');
+    const run = await cli(['keys', 'init', join(dir, 'keys.json')]);
+    expect(run).toEqual({ code: MCPACK_EXIT.io, stdout: '', stderr: `mcpack: there is no directory ${JSON.stringify(dir)} for the key file: create it first; nothing was written\n` });
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it('BIN-9: refused on Windows (exit 1), as mcpack-approve is; nothing is written', async () => {
+    const path = keyPath();
+    let stdout = '';
+    let stderr = '';
+    const code = await runMcpackCli(['keys', 'init', path], {
+      stdout: { write: (text: string) => (stdout += text) },
+      stderr: { write: (text: string) => (stderr += text) },
+      platform: 'win32',
+    });
+    expect({ code, stdout, stderr }).toEqual({
+      code: MCPACK_EXIT.refused,
+      stdout: '',
+      stderr: 'mcpack: keys init is POSIX only, like fileKeyProvider, which reads the file it writes: on Windows supply keys as config fields or through a KeyProvider\n',
+    });
+    expect(existsSync(path)).toBe(false);
+    // Usage is checked first: a usage error on Windows is still exit 2.
+    expect(await runMcpackCli(['keys', 'init'], { stdout: { write: () => true }, stderr: { write: () => true }, platform: 'win32' })).toBe(MCPACK_EXIT.usage);
   });
 });
