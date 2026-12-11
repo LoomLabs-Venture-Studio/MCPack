@@ -94,7 +94,7 @@ import { readEvidenceConfig } from './evidence/sink.js';
 import type { EvidenceSink, ResolvedEvidenceConfig } from './evidence/sink.js';
 import { fileEvidenceSink, fileSinkReopen } from './evidence/file-sink.js';
 import { EVIDENCE_UNAVAILABLE, EvidenceBuffer, guardApprovals, isOrdinaryBatch } from './evidence/buffer.js';
-import { createEvidenceDrain, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
+import { createEvidenceDrain, fenceCurrent, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
 // Checkpoints (19-13).
 import { compareJournalFile, createCheckpointer, readEnableCheckpointsAtSeq, readStartupAnchor, splitCheckpointConfirmation } from './evidence/checkpoint.js';
@@ -2007,11 +2007,21 @@ async function extendAsDrainHolder(
  * check-then-append isn't atomic across processes) its lock too. A copy that
  * took the duty over from a paused holder appends nothing there until that
  * holder's lock frees, so no two processes append to one local store at
- * once. Appends in flight are tracked: the duty is released only once they
- * settled.
+ * once. A `remote` store takes appends from a takeover holder too, so before
+ * each one the duty's fence is read fresh from the journal (review I-10): a
+ * paused holder that resumes appends nothing once another copy's newer epoch
+ * is there, even before its own retry notices it lost the duty. (A slot
+ * without a store, in tests, skips that read.) Appends in flight are
+ * tracked: the duty is released only once they settled.
  */
-export function fencedCheckpoints(store: CheckpointStore, slot: Pick<JournalSlot, 'drainDuty' | 'checkpointAppends'>): CheckpointStore {
+export function fencedCheckpoints(
+  store: CheckpointStore,
+  slot: Pick<JournalSlot, 'drainDuty' | 'checkpointAppends'> & Partial<Pick<JournalSlot, 'store'>>,
+): CheckpointStore {
   const appends = (slot.checkpointAppends ??= new Set());
+  const currentHolder = async (fence: Readonly<Record<string, number>> | null): Promise<void> => {
+    if (fence === null || !(await fenceCurrent(slot.store!, fence))) throw new Error('the drain duty has moved to another copy (a newer epoch)');
+  };
   return Object.freeze({
     location: store.location,
     latest: (signal: AbortSignal) => store.latest(signal),
@@ -2020,7 +2030,10 @@ export function fencedCheckpoints(store: CheckpointStore, slot: Pick<JournalSlot
       if (duty?.held !== true || (store.location === 'local' && !duty.lockHeld)) {
         return Promise.reject(new Error("this copy doesn't hold the drain duty (or, for a local store, its lock)"));
       }
-      const appending = store.append(cp, signal);
+      const appending =
+        store.location === 'local' || slot.store === undefined
+          ? store.append(cp, signal)
+          : currentHolder(duty.fence?.() ?? null).then(() => store.append(cp, signal));
       appends.add(appending);
       void appending.catch(() => undefined).finally(() => appends.delete(appending));
       return appending;

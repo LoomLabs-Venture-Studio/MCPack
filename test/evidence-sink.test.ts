@@ -710,6 +710,58 @@ describe('the drain', () => {
     await vi.waitFor(() => expect(second.buffer.cause()).toBe('failed'), { timeout: 30_000, interval: 5 });
   });
 
+  it("I-10: a position recorded past this copy's is adopted only while its fence is current (a fresh read); a stale holder anchors nothing", async () => {
+    const store = standInStore(3);
+    const dutyRecord = dutyKey('drain');
+    store.state.set(dutyRecord, { version: 5, value: { v: 0, epoch: 1 } });
+    const freshReads: string[] = [];
+    const get = store.get.bind(store);
+    store.get = async <T,>(key: string, opts?: { readonly fresh?: boolean }) => {
+      if (opts?.fresh === true) freshReads.push(key);
+      return get<T>(key);
+    };
+    const duty = { held: true, lockHeld: true, fence: (): Readonly<Record<string, number>> | null => ({ [dutyRecord]: 5 }) };
+    // While this copy's write is out, another copy takes the duty over (epoch 2) and records a position past it.
+    let meanwhile = (): void => {
+      store.state.set(dutyRecord, { version: 6, value: { v: 0, epoch: 2 } });
+      store.state.set(SINK_POSITION_KEY, { version: 90, value: { v: 0, evidenceSeq: 3, seq: 6 } });
+    };
+    const sink = fakeSink(async (batch) => {
+      meanwhile();
+      return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+    });
+    const acked: number[] = [];
+    const checkpoints = {
+      acked: (record: EvidenceRecord) => void acked.push(record.evidenceSeq),
+      close: async () => undefined,
+      metrics: () => ({ checkpoints: 0, checkpointFailures: 0, lastCheckpointSeq: null }),
+    };
+    const { buffer, drain } = drainOf(store, sink, { duty, checkpoints });
+    await startBuffer(buffer, store);
+    await drain.start();
+    // The stale holder's acknowledgement isn't recorded or adopted, and nothing is anchored: it tries again later.
+    await vi.waitFor(() => expect(sink.seen.length > 2 || acked.length > 0).toBe(true), { timeout: 30_000, interval: 5 });
+    expect(acked).toEqual([]);
+    expect(freshReads).toContain(dutyRecord);
+    expect(drain.status().position.evidenceSeq).toBe(0);
+    expect(buffer.ackedEvidenceSeq).toBe(0);
+    // Its fence current again (the record names its version): the late landing is adopted and anchored.
+    duty.fence = () => ({ [dutyRecord]: 6 });
+    await vi.waitFor(() => expect(acked).toEqual([3]), { timeout: 30_000, interval: 5 });
+    expect(drain.status().position).toEqual({ evidenceSeq: 3, seq: 6 });
+    expect(buffer.ackedEvidenceSeq).toBe(3);
+    // A fence that is gone (the duty lost) adopts nothing either, whatever position is stored.
+    duty.fence = () => null;
+    meanwhile = () => store.state.set(SINK_POSITION_KEY, { version: 91, value: { v: 0, evidenceSeq: 4, seq: 8 } });
+    const reads = freshReads.length;
+    store.addEvidence(1);
+    drain.notify();
+    await vi.waitFor(() => expect(sink.seen.filter((seen) => seen[0] === 4).length).toBeGreaterThan(2), { timeout: 30_000, interval: 5 });
+    expect(acked).toEqual([3]);
+    expect(drain.status().position.evidenceSeq).toBe(3);
+    expect(freshReads).toHaveLength(reads);
+  });
+
   it('a read that fails is retried; a journal that failed marks D9 failed', async () => {
     const store = standInStore(2);
     const sink = fakeSink();

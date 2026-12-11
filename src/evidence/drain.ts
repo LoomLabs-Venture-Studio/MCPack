@@ -88,14 +88,41 @@ export interface Position {
  *
  * @since v2.0 (Phase 19)
  */
-export interface DrainStore {
+export interface DrainStore extends FenceStore {
   readAfter(seq: number, opts?: { readonly limit?: number }): Promise<readonly JournalRecord[]>;
-  get<T>(key: string): Promise<Versioned<T> | undefined>;
   commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
   /** The last durable seq. */
   readonly headSeq: number;
   /** Catch up on other copies' batches (plan 19-12: every poll, so the meter is the deployment's). */
   catchUp?(): Promise<void>;
+}
+
+/**
+ * What {@link fenceCurrent} reads: the store's `get`, which with `fresh`
+ * catches up on other copies' batches first.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface FenceStore {
+  get<T>(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<T> | undefined>;
+}
+
+/**
+ * Whether a duty's fence is still current (plan 19-12; review I-10): every
+ * key it names still has the version it names, read fresh, so another
+ * copy's takeover (a newer epoch record) shows even before this copy's duty
+ * retry notices it. `fence()` alone only says this copy believes it holds
+ * the duty. For what isn't a commit (a commit's `expect` checks the fence
+ * itself): adopting a position recorded past this copy's, and an append to
+ * a remote checkpoint store.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export async function fenceCurrent(store: FenceStore, fence: Readonly<Record<string, number>>): Promise<boolean> {
+  for (const [key, version] of Object.entries(fence)) {
+    if (((await store.get(key, { fresh: true }))?.version ?? 0) !== version) return false;
+  }
+  return true;
 }
 
 /**
@@ -323,12 +350,13 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   /** Record the new position (compare-and-set); false to try again later. */
   const record = async (next: Position): Promise<boolean> => {
     try {
-      const current = await store.get<Position>(SINK_POSITION_KEY);
-      // A position at or past this one is already there (a late landing): adopt it.
-      if (readPosition(current).evidenceSeq >= next.evidenceSeq) return true;
-      // The duty's fence (plan 19-12): a copy that lost the duty records nothing.
+      // The duty's fence (plan 19-12): a copy that lost the duty records nothing, and adopts nothing either.
       const fence = options.duty === undefined ? {} : options.duty.fence();
       if (fence === null) return false;
+      const current = await store.get<Position>(SINK_POSITION_KEY);
+      // A position at or past this one is already there (a late landing): adopt it, and anchor it (the checkpoints),
+      // only while this copy is still the duty's holder (review I-10). No commit checks the fence here, so it is read.
+      if (readPosition(current).evidenceSeq >= next.evidenceSeq) return await fenceCurrent(store, fence);
       const result = await store.commit(
         { expect: { ...fence, [SINK_POSITION_KEY]: current?.version ?? 0 }, put: { [SINK_POSITION_KEY]: { v: 0, ...next } } },
         { durable: false },
