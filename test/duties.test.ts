@@ -974,6 +974,68 @@ describe('handing duties over (19-FIX-duties)', () => {
     });
   }
 
+  it('DU-6: a retry that lands while a standby\'s beat reads the heartbeat waits for that beat, then tries: a killed holder\'s duty isn\'t held back a whole retry interval', async () => {
+    const w = dutyWorld();
+    let reading: Promise<void> | undefined;
+    let open!: () => void;
+    // B's heartbeat reads wait while `reading` is set: the beat's stat still on the I/O thread pool when the retry timer fires.
+    const heartbeat: HeartbeatIo = {
+      touch: (path, ms) => w.hb.touch(path, ms),
+      mtimeMs: async (path) => {
+        if (reading !== undefined) await reading;
+        return w.hb.mtimeMs(path);
+      },
+      mtimeMsSync: (path) => w.hb.mtimeMsSync(path),
+    };
+    const a = w.copy(1);
+    a.register('listener', recorder());
+    await a.start();
+    const b = w.copy(2, { heartbeat });
+    const hb = b.register('listener', recorder());
+    await b.start();
+    for (let i = 0; i < 3; i += 1) await second(w, [a, b]);
+    // A is killed right after a beat; B reads the heartbeat still for three beats.
+    a.locks.close();
+    for (let i = 0; i < 3; i += 1) await second(w, [b]);
+    // B's next beat is reading the heartbeat when its retry comes.
+    reading = new Promise<void>((resolve) => (open = resolve));
+    const beating = b.beat();
+    const trying = b.tick();
+    await ticks();
+    open();
+    reading = undefined;
+    await beating;
+    await trying;
+    expect([hb.held, hb.lockHeld, hb.takeovers, hb.epoch]).toEqual([true, true, 0, 2]);
+  });
+
+  it('a retry that lands while a holder\'s work checks itself at a beat waits for it, then reads the epoch: a lost duty is still noticed at that retry', async () => {
+    const w = dutyWorld();
+    let checking: Promise<void> | undefined;
+    let open!: () => void;
+    const work: DutyWork & { readonly events: string[] } = {
+      events: [],
+      start: () => undefined,
+      stop: (reason) => void work.events.push(`stop ${reason}`),
+      beat: () => checking,
+    };
+    const a = w.copy(1);
+    const ha = a.register('listener', work);
+    await a.start();
+    // Another copy took the duty over (a newer epoch in the journal) while A wasn't looking.
+    const key = dutyKey('listener');
+    expect((await w.store.commit({ expect: { [key]: w.store.map.get(key)!.version }, put: { [key]: { v: 0, epoch: 2, writer: 2, at: w.wall } } })).ok).toBe(true);
+    checking = new Promise<void>((resolve) => (open = resolve));
+    const beating = a.beat();
+    const trying = a.tick();
+    await ticks();
+    open();
+    await beating;
+    await trying;
+    expect([ha.held, work.events]).toEqual([false, ['stop lost']]);
+    expect(a.locks.held(dutyLockName('listener'))).toBeNull();
+  });
+
   it('I-4: a copy starting after a killed holder watches a heartbeat written within two beats, then claims; one written longer ago it claims at once', async () => {
     const w = dutyWorld();
     const a = w.copy(1);
