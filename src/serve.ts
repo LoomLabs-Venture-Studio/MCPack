@@ -816,11 +816,8 @@ export function assemble(
     () => gate.now(),
     {
       copy: () => ({ writer: journalSlot.store?.writerNumber ?? null, generation, startedAt: copy.startedAt }),
-      // D9 (19-09): the buffer's refusals (evidence.buffer_full, journal.disk_low) join the gate's own.
-      decisions: () => {
-        const d = gate.decisionMetrics();
-        return buffer === undefined ? d : { ...d, refusedD9: d.refusedD9 + buffer.refusedD9 };
-      },
+      // The gate counts every D9 refusal itself, the evidence buffer's included (carry 12).
+      decisions: () => gate.decisionMetrics(),
       plans: () => {
         const p = gate.planMetrics();
         return { approved: p.plansApproved, held: p.plansHeld, unusedBursts: p.unusedBursts, refusals: { ...p.refusals } };
@@ -834,7 +831,10 @@ export function assemble(
       },
       clock: () => {
         const c = gate.clockMetrics();
-        return { alarms: c.alarms, active: c.active, stepMs: c.stepMs, largestStepMs: c.largestStepMs, refusals: c.refusals, sweepsPaused: c.sweepsPaused };
+        return {
+          alarms: c.alarms, active: c.active, stepMs: c.stepMs, largestStepMs: c.largestStepMs, refusals: c.refusals, sweepsPaused: c.sweepsPaused,
+          recordsLost: c.recordsLost,
+        };
       },
       // Record sizes are the journal's to measure: nothing is persisted without one (0 with no samples, §8).
       records: () => ({ ...(journalSlot.store?.recordMetrics() ?? { sizeP99Bytes: 0, nearCap: 0 }), ...gate.recordMetrics() }),

@@ -15,6 +15,7 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { createMCPackServer } from '../src/build.js';
 import type { HoldEventSubscriber } from '../src/events/delivery.js';
+import { d9AlertLine } from '../src/evidence/buffer.js';
 import type { EvidenceSink } from '../src/evidence/sink.js';
 import { DUTY_NAMES } from '../src/journal/duties.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
@@ -288,17 +289,22 @@ describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics
 
   it('carry 12: the evidence buffer\'s D9 refusals (evidence.buffer_full, journal.disk_low) are the gate\'s own count, which metrics() reports as it is', async () => {
     // The disk nearly full: journal.disk_low.
-    const low = await journalDeployment({ evidenceIo: { freeBytes: async () => 0, log: () => undefined } });
+    const lowLog: string[] = [];
+    const low = await journalDeployment({ evidenceIo: { freeBytes: async () => 0, log: (line) => void lowLog.push(line) } });
     expect((await pay(low)).isError).toBe(true);
+    expect(lowLog).toEqual([d9AlertLine('disk')]);
     expect(low.gate.decisionMetrics()).toMatchObject({ allowed: 0, denied: 1, refusedD9: 1 });
     expect(low.handle.metrics().decisions).toEqual(low.gate.decisionMetrics());
-    // The buffer at its limit, the sink down: evidence.buffer_full once the first call's records fill it.
+    // The buffer at its limit with the sink down (startup's own evidence fills a 1-byte buffer): evidence.buffer_full.
+    const fullLog: string[] = [];
     const down: EvidenceSink = { name: 'down', write: async () => Promise.reject(new Error('down')), close: async () => undefined };
-    const full = await journalDeployment({ config: { evidence: { sink: down } }, evidenceIo: { bufferLimitBytes: 1, reserveBytes: 0, log: () => undefined } });
-    const outcomes: boolean[] = [];
-    for (let amount = 1; amount <= 3; amount += 1) outcomes.push((await pay(full, amount)).isError === true);
-    expect(outcomes).toEqual([false, true, true]);
-    expect(full.gate.decisionMetrics()).toMatchObject({ allowed: 1, denied: 2, refusedD9: 2 });
+    const full = await journalDeployment({
+      config: { evidence: { sink: down } },
+      evidenceIo: { bufferLimitBytes: 1, reserveBytes: 0, log: (line) => void fullLog.push(line) },
+    });
+    for (let amount = 1; amount <= 3; amount += 1) expect((await pay(full, amount)).isError).toBe(true);
+    expect(fullLog).toEqual([d9AlertLine('buffer')]);
+    expect(full.gate.decisionMetrics()).toMatchObject({ allowed: 0, denied: 3, refusedD9: 3 });
     expect(full.handle.metrics().decisions).toEqual(full.gate.decisionMetrics());
   });
 });

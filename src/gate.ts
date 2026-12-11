@@ -17,6 +17,7 @@ import type { PipelineHooks, PlanLookup, StagedCall } from './pipeline/stages.js
 import { genericRefusal, newDecisionId } from './pipeline/refusals.js';
 import { ephemeralKeyRing } from './keys/provider.js';
 import type { LoadedKeyRing } from './keys/provider.js';
+import { D9_CAUSE_RULES } from './evidence/buffer.js';
 import { callFacts, DEFAULT_EVIDENCE_PROFILE, rawArgs, withEvidenceProfile } from './evidence/profile.js';
 import type { EvidenceProfile } from './evidence/profile.js';
 import { DECLARE_INTENT_DEFINITION } from './plans/declare.js';
@@ -502,11 +503,10 @@ export interface ClockMetrics {
   /** Hold-sweep ticks skipped while it was active: nothing expires or is decided then. */
   readonly sweepsPaused: number;
   /**
-   * Internal (19-14; D-19-18), not in §8's `metrics().clock`: `raised` and
-   * `cleared` records the store refused twice, when written and once more
-   * with the next batch; and, at a clean shutdown, those not confirmed
-   * written by the close deadline or not tried because the store had failed
-   * (CL-1).
+   * `raised` and `cleared` records the store refused twice, when written and
+   * once more with the next batch (19-14; D-19-18); and, at a clean shutdown,
+   * those not confirmed written by the close deadline or not tried because
+   * the store had failed (CL-1). `metrics().clock.recordsLost` (draft §9).
    */
   readonly recordsLost: number;
 }
@@ -515,8 +515,9 @@ export interface ClockMetrics {
  * Tool-call decisions (19-07; 19-FORMAT-DRAFT §8 `decisions`): every call
  * through the call path, direct or through `call_tool`, counted once by its
  * outcome. `refusedD9` and `refusedClock` are refusals also counted in
- * `denied`: the journal couldn't record the call in time or failed (D9), or
- * the clock alarm refused a plan-gated call.
+ * `denied`: evidence couldn't be recorded (D9: the buffer at its limit, the
+ * disk nearly full, the journal failed or too slow), or the clock alarm
+ * refused a plan-gated call. `metrics().decisions` is this, as it is.
  *
  * @since v2.0 (Phase 19)
  */
@@ -542,8 +543,11 @@ export interface RecordMetrics {
   readonly recordTooLargeAtDecision: number;
 }
 
-/** Rules of a D9 refusal (`src/pipeline/reserve.ts`). */
-const D9_REFUSALS: ReadonlySet<string> = new Set(Object.values(D9_RULES));
+/**
+ * Rules of a D9 refusal: the store's at stage 9 (`D9_RULES`, `src/pipeline/reserve.ts`) and the evidence buffer's
+ * before it (`D9_CAUSE_RULES`, `src/evidence/buffer.ts`). The gate counts them all itself (carry 12).
+ */
+const D9_REFUSALS: ReadonlySet<string> = new Set([...Object.values(D9_RULES), ...Object.values(D9_CAUSE_RULES)]);
 
 /** Default interval of the hold sweep. */
 export const DEFAULT_HOLD_SWEEP_MS = 60_000;

@@ -407,7 +407,12 @@ const fitsRecord = (key: string, value: unknown): boolean =>
  * The rules of a refusal that D9 covers (19-FORMAT-DRAFT §11.2): the
  * journal didn't get the batch onto the disk within the durable-wait timeout
  * (D-19-11), or it is in the failed state. The caller gets the generic
- * refusal; the gate counts them in `metrics().decisions.refusedD9`.
+ * refusal; the gate counts them in `metrics().decisions.refusedD9`. The
+ * evidence buffer's own rules, decided before stage 9 (the buffer at its
+ * limit, the disk nearly full), are `D9_CAUSE_RULES` in
+ * `src/evidence/buffer.ts`; they stay there because the buffer importing
+ * this module would close an import cycle through `journal/compaction.ts`.
+ * The gate counts both in the same counter (carry 12).
  *
  * @since v2.0 (Phase 19)
  */

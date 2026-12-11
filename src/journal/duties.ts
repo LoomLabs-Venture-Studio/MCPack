@@ -459,6 +459,18 @@ export interface DutiesOptions {
 }
 
 /**
+ * One duty in `metrics().duties` (§8; `fenceRefusals` since draft §9, 20-10).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface DutyMetrics {
+  readonly held: boolean;
+  readonly epoch: number;
+  readonly takeovers: number;
+  readonly fenceRefusals: number;
+}
+
+/**
  * The duties of one copy.
  *
  * @since v2.0 (Phase 19)
@@ -480,8 +492,8 @@ export interface Duties {
   resign(): Promise<void>;
   /** A clean stop: every duty's work stopped and released. Idempotent. */
   stop(): Promise<void>;
-  /** §8 `duties`. */
-  metrics(): Readonly<Record<DutyName, { readonly held: boolean; readonly epoch: number; readonly takeovers: number }>>;
+  /** §8 `duties`, with each handle's {@link DutyHandle.fenceRefusals} (draft §9). */
+  metrics(): Readonly<Record<DutyName, DutyMetrics>>;
 }
 
 /** The heartbeat's time as a copy last read it (I-6). */
@@ -1083,10 +1095,10 @@ export function createDuties(options: DutiesOptions): Duties {
       await Promise.all([...slots.values()].map((slot) => after(slot, (s) => giveUp(s, 'stopped'))));
     },
     metrics() {
-      const out = {} as Record<DutyName, { readonly held: boolean; readonly epoch: number; readonly takeovers: number }>;
+      const out = {} as Record<DutyName, DutyMetrics>;
       for (const name of DUTY_NAMES) {
         const slot = slots.get(name);
-        out[name] = Object.freeze({ held: slot?.held === true, epoch: slot?.epoch ?? 0, takeovers: slot?.takeovers ?? 0 });
+        out[name] = Object.freeze({ held: slot?.held === true, epoch: slot?.epoch ?? 0, takeovers: slot?.takeovers ?? 0, fenceRefusals: slot?.fenceRefusals ?? 0 });
       }
       return Object.freeze(out);
     },

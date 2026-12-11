@@ -301,7 +301,7 @@ describe('duties: locks, heartbeats, epochs (ADR-001 §4.7 item 8)', () => {
     expect(hc.epoch).toBe(3);
     expect(hc.takeovers).toBe(1);
     expect(hc.lockHeld).toBe(false);
-    expect(c.metrics().drain).toEqual({ held: true, epoch: 3, takeovers: 1 });
+    expect(c.metrics().drain).toEqual({ held: true, epoch: 3, takeovers: 1, fenceRefusals: 0 });
     expect(DUTY_NAMES.filter((name) => c.metrics()[name].held)).toEqual(['drain']);
     // B comes back: its retry reads epoch 3, it stops and releases; C takes the lock at its next heartbeat.
     await b.tick();
@@ -748,7 +748,7 @@ describe('duties: locks, heartbeats, epochs (ADR-001 §4.7 item 8)', () => {
     const b = w.copy(2);
     await b.stop();
     await b.start();
-    expect(b.metrics().drain).toEqual({ held: false, epoch: 0, takeovers: 0 });
+    expect(b.metrics().drain).toEqual({ held: false, epoch: 0, takeovers: 0, fenceRefusals: 0 });
   });
 
   it('a claim that ends after the copy stopped hands the duty straight back', async () => {
