@@ -61,6 +61,8 @@ interface Variant {
   readonly checksSignal?: boolean;
   /** While down: refuse (default), or something else. */
   readonly whileDown?: (storage: MemoryStorage, fresh: EvidenceRecord[], instance: Instance) => number | undefined;
+  /** While down, wait until the write's signal aborts, then refuse (a network sink waiting on its storage). */
+  readonly waitsWhileDown?: boolean;
   /** Before the write does anything (after the signal check). */
   readonly before?: (storage: MemoryStorage, instance: Instance) => Promise<void> | void;
   /** At close. */
@@ -72,11 +74,11 @@ interface Instance {
   pending: EvidenceRecord[];
 }
 
-const copy = (record: EvidenceRecord): EvidenceRecord => structuredClone(record) as EvidenceRecord;
-
+// The suite's records are deep-frozen, so storage keeps them as they are (no copy: a write's time is the sink's own);
+// readBack returns clones.
 function append(storage: MemoryStorage, fresh: readonly EvidenceRecord[]): void {
   for (const record of fresh) {
-    storage.records.push(copy(record));
+    storage.records.push(record);
     storage.held = Math.max(storage.held, record.evidenceSeq);
   }
 }
@@ -103,6 +105,11 @@ function harness(variant: Variant = {}): SinkHarness {
       name: variant.name ?? 'memory',
       async write(batch, signal) {
         if (variant.checksSignal !== false) signal.throwIfAborted();
+        if (storage.down && variant.waitsWhileDown === true) {
+          await new Promise<void>((resolve) => (signal.aborted ? resolve() : signal.addEventListener('abort', () => resolve(), { once: true })));
+          storage.refusedWhileDown += 1;
+          throw fail('timed out waiting on the storage');
+        }
         if (storage.down) {
           const answer = variant.whileDown?.(storage, batch.filter((r) => r.evidenceSeq > top()), instance);
           if (answer === undefined) {
@@ -148,6 +155,11 @@ export function memorySinks(): SinkHarness {
   return harness();
 }
 
+/** A correct sink that, while its storage is down, waits until the write's signal aborts, then rejects. */
+export function waitingSinks(): SinkHarness {
+  return harness({ waitsWhileDown: true });
+}
+
 /** Acknowledges five above what it holds: I1–I5 (draft §3.4 I3: "a sink that always answers a huge number fails here and in I5"). */
 export function tooHighSinks(): SinkHarness {
   return harness({ answer: (held) => held + 5 });
@@ -187,7 +199,7 @@ export function droppingSinks(): SinkHarness {
   return harness({
     store: (storage, fresh) => {
       for (const record of fresh) {
-        storage.records.push(Object.fromEntries(Object.entries(copy(record)).filter(([key]) => KNOWN.has(key))));
+        storage.records.push(Object.fromEntries(Object.entries(record).filter(([key]) => KNOWN.has(key))));
         storage.held = Math.max(storage.held, record.evidenceSeq);
       }
     },
@@ -200,7 +212,7 @@ export function byTsSinks(): SinkHarness {
     store: (storage, fresh) => {
       for (const record of fresh) {
         const at = storage.records.findIndex((held) => (held as EvidenceRecord).ts > record.ts);
-        storage.records.splice(at < 0 ? storage.records.length : at, 0, copy(record));
+        storage.records.splice(at < 0 ? storage.records.length : at, 0, record);
         storage.held = Math.max(storage.held, record.evidenceSeq);
       }
     },
@@ -218,7 +230,7 @@ export function tearingSinks(): SinkHarness {
     store: async (storage, fresh, signal) => {
       for (const record of fresh) {
         if (signal.aborted) {
-          const half = Object.fromEntries(Object.entries(copy(record)).slice(0, 4));
+          const half = Object.fromEntries(Object.entries(record).slice(0, 4));
           storage.records.push(half);
           storage.held = record.evidenceSeq;
           throw fail('aborted mid-write');
@@ -245,15 +257,16 @@ export function downAckingSinks(): SinkHarness {
 }
 
 /**
- * Its first write to a storage takes `delayMs`, more than the suite's sinkTimeoutMs in its test; it stores after the
- * wait, abort or not. Every later write is quick, so the drain's retry gets through: B2 only. (A sink this slow on
- * every batch never drains, so it fails B1 as well: the drain aborts each write at sinkTimeoutMs.)
+ * Its first large write (over 100 records: only B1's 1 MiB batches) takes `delayMs`, more than the suite's
+ * sinkTimeoutMs in its test; it stores after the wait, abort or not. Every later write is quick, so the drain's retry
+ * gets through: B2 only. (A sink this slow on every batch never drains, so it fails B1 as well: the drain aborts each
+ * write at sinkTimeoutMs.)
  */
 export function slowOnceSinks(delayMs: number): SinkHarness {
   const slowed = new WeakSet<MemoryStorage>();
   return harness({
     store: async (storage, fresh) => {
-      if (!slowed.has(storage)) {
+      if (fresh.length > 100 && !slowed.has(storage)) {
         slowed.add(storage);
         await sleep(delayMs);
       }

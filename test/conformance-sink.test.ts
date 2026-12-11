@@ -39,6 +39,7 @@ import {
   slowOnceSinks,
   tearingSinks,
   tooHighSinks,
+  waitingSinks,
 } from './support/broken-sinks.js';
 import type { SinkHarness } from './support/broken-sinks.js';
 
@@ -317,6 +318,15 @@ describe('checkEvidenceSink: sinks that keep the contract', () => {
     expect([...h.storages.values()].every((s) => s.refusedWhileDown === 0)).toBe(true);
   }, SUITE_MS);
 
+  it('a sink that waits on a down storage until the signal aborts (as core aborts past sinkTimeoutMs): ok', async () => {
+    const h = waitingSinks();
+    const report = await checkEvidenceSink(h.open, hooks(h, { sinkTimeoutMs: 500 }));
+    expect(report).toMatchObject({ ok: true, notChecked: [] });
+    // S3's write while down, and B1's first two, each waited until the signal aborted.
+    expect([...h.storages.entries()].find(([name]) => name.startsWith('b1-'))![1].refusedWhileDown).toBe(2);
+    expect([...h.storages.entries()].find(([name]) => name.startsWith('s3-'))![1].refusedWhileDown).toBe(1);
+  }, SUITE_MS);
+
   it('the same seed gives the same records; a backlog larger than the default makes more batches', async () => {
     const h = memorySinks();
     const report = await checkEvidenceSink(h.open, hooks(h, { seed: 42, backlogBytes: 5 * 1024 * 1024 }));
@@ -364,7 +374,8 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     ['ignores an already-aborted signal and acknowledges', abortIgnoringSinks, ['S1']],
     ['leaves a torn record after an abort', tearingSinks, ['S2']],
     ['acknowledges while its storage is down', downAckingSinks, ['S3']],
-    ['never holds more than 1,000 records, so never reaches the head', () => cappedSinks(1_000), ['B1'], { sinkTimeoutMs: 100 }],
+    // A generous bound: B2 must pass, so no write of this quick sink may come near it, even on a loaded machine.
+    ['never holds more than 1,000 records, so never reaches the head', () => cappedSinks(1_000), ['B1'], { sinkTimeoutMs: 1_000 }],
   ];
   for (const [what, make, expected, extra] of cases) {
     it(`a sink that ${what}: ${expected.join(', ')}`, async () => {
@@ -378,10 +389,11 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
   }
 
   it('a sink whose first write takes longer than sinkTimeoutMs: B2 (it waits its real bound)', async () => {
-    const h = slowOnceSinks(400);
-    const report = await checkEvidenceSink(h.open, hooks(h, { sinkTimeoutMs: 200 }));
+    // 1,500 ms against a 1,000 ms bound: the planted delay is the only write near it, even on a loaded machine.
+    const h = slowOnceSinks(1_500);
+    const report = await checkEvidenceSink(h.open, hooks(h, { sinkTimeoutMs: 1_000 }));
     expect(failing(report)).toEqual(['B2']);
-    expect(result(report, 'B2').message).toMatch(/^1 of \d+ writes took longer than sinkTimeoutMs \(200 ms\); first: write 1\. A slower sink never drains, and D9 would refuse gated calls$/);
+    expect(result(report, 'B2').message).toMatch(/^1 of \d+ writes took longer than sinkTimeoutMs \(1,000 ms\); first: write 1\. A slower sink never drains, and D9 would refuse gated calls$/);
     expect(result(report, 'B1').status).toBe('pass');
   }, 30_000);
 
@@ -478,16 +490,122 @@ describe('checkEvidenceSink: hooks and sinks that misbehave', () => {
 
   it('writes that reject: the check names which', async () => {
     const h = memorySinks();
-    const failing8: SinkOpener = async (place) => {
+    // Rejects every batch holding evidenceSeq 2: each check's first write.
+    const flaky: SinkOpener = async (place) => {
       const sink = await h.open(place);
-      return { name: 'flaky', write: (batch, signal) => (batch.some((r) => r.evidenceSeq === 8) ? Promise.reject(new Error('x')) : sink.write(batch, signal)), close: () => sink.close() };
+      // It throws synchronously, not by rejecting: the suite takes both alike.
+      const write = (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
+        if (batch.some((r) => r.evidenceSeq === 2)) throw new Error('x');
+        return sink.write(batch, signal);
+      };
+      return { name: 'flaky', write, close: () => sink.close() };
     };
-    const report = await checkEvidenceSink(failing8, { readBack: h.readBack, sinkTimeoutMs: 100 });
+    const report = await checkEvidenceSink(flaky, { readBack: h.readBack, fault: h.fault, sinkTimeoutMs: 100 });
     expect(result(report, 'I1').message).toBe('the first write rejected; the same batch sent again rejected');
-    expect(result(report, 'O1').message).toBe('batch 2 of 5 rejected');
+    expect(result(report, 'I5').message).toBe('2 of 4 writes rejected; first: write 1');
+    expect(result(report, 'O1').message).toBe('batch 1 of 5 rejected');
     expect(result(report, 'S1').message).toBe('the first write rejected, before the aborted one');
     expect(result(report, 'S2').message).toBe('the replay rejected');
-    expect(result(report, 'I5').message).toMatch(/^write 2 rejected/);
+    expect(result(report, 'S3').message).toBe('the first write rejected, before the storage went down');
+    expect(result(report, 'B1').message).toMatch(/^the acknowledgement stopped at evidenceSeq 0 of \d+: no progress for 1,300 ms; /);
+  }, SUITE_MS);
+
+  it('readBack values that are not records, or not JSON: counted, never quoted', async () => {
+    const h = memorySinks();
+    const throwing = new Proxy({}, { get: () => { throw new Error(SENTINEL); } });
+    const odd = async (place: SinkPlace): Promise<readonly unknown[]> => [...(await h.readBack(place)), null, 'text', { evidenceSeq: 1n }, throwing, { evidenceSeq: 99, x: 1n }];
+    const report = await checkEvidenceSink(h.open, { readBack: odd, fault: h.fault });
+    expect(result(report, 'I4').message).toBe('readBack holds 4 values that are not records; readBack holds 1 record that was never written; first: evidenceSeq 99');
+    expect(result(report, 'O1').message).toBe('readBack is not evidenceSeq 1..24 in order: index 24 holds a value that is not a record');
+    const changed = async (place: SinkPlace): Promise<readonly unknown[]> => (await h.readBack(place)).map((r) => ({ ...(r as object), extra: 1n }));
+    const s2 = await checkEvidenceSink(h.open, { readBack: changed, fault: h.fault });
+    expect(result(s2, 'S2').message).toBe('24 of 24 records were read back changed; first: evidenceSeq 1');
+    const short = async (place: SinkPlace): Promise<readonly unknown[]> => (await h.readBack(place)).slice(0, -1);
+    const o1 = await checkEvidenceSink(h.open, { readBack: short, fault: h.fault });
+    expect(result(o1, 'O1').message).toBe('readBack is not evidenceSeq 1..24 in order: index 23 holds nothing');
+    const twice = async (place: SinkPlace): Promise<readonly unknown[]> => {
+      const back = await h.readBack(place);
+      return [...back, ...back.slice(0, 2)];
+    };
+    const i4 = await checkEvidenceSink(h.open, { readBack: twice, fault: h.fault });
+    expect(result(i4, 'I4').message).toBe('2 records are held more than once; first: evidenceSeq 1');
+    expect(result(i4, 'O1').message).toBe('readBack is not evidenceSeq 1..24 in order: index 24 holds evidenceSeq 1');
+  }, SUITE_MS);
+
+  it('a readBack in order whose chain does not verify fails O1 with the problem code only', async () => {
+    const h = memorySinks();
+    const edited = async (place: SinkPlace): Promise<readonly unknown[]> => (await h.readBack(place)).map((r, i) => (i === 3 ? { ...(r as object), ts: 1 } : r));
+    const report = await checkEvidenceSink(h.open, { readBack: edited, fault: h.fault });
+    expect(result(report, 'O1').message).toBe('readBack fails verifyEvidenceChain at index 3 (hash)');
+  }, SUITE_MS);
+});
+
+describe('checkEvidenceSink: what an adapter can get wrong beyond a check', () => {
+  const thrower = (): never => {
+    throw new Error(SENTINEL);
+  };
+  const throwingObject = (): object => new Proxy({}, { get: thrower });
+
+  it('an answer, a sink or fault hooks whose properties throw on reading: taken as missing', async () => {
+    const h = memorySinks();
+    // Only ackedThroughSeq throws: an answer whose `then` throws is a rejection, by the Promise rules.
+    const answer = new Proxy({}, { get: (_target, prop) => (prop === 'ackedThroughSeq' ? thrower() : undefined) });
+    const answers: SinkOpener = async (place) => ({ ...(await h.open(place)), name: 'odd', write: async () => answer as never });
+    const report = await checkEvidenceSink(answers, { readBack: h.readBack, sinkTimeoutMs: 100 });
+    expect(result(report, 'I1').message).toBe('the first write answered without a whole-number ackedThroughSeq, not 8; the same batch sent again answered without a whole-number ackedThroughSeq, not 8');
+    const notThen = new Proxy({}, { get: (_target, prop) => (prop === 'then' ? undefined : thrower()) });
+    const sink = await checkEvidenceSink(() => notThen as never, { readBack: h.readBack, sinkTimeoutMs: 100 });
+    expect(result(sink, 'I1').message).toBe('the opener returned something that is not an EvidenceSink');
+    const named: SinkOpener = async (place) => {
+      const real = await h.open(place);
+      return new Proxy(real, { get: (target, prop) => (prop === 'name' ? thrower() : Reflect.get(target, prop)) });
+    };
+    expect((await checkEvidenceSink(named, hooks(h))).subject).toBe('a sink whose name is not a string');
+    const fault = await checkEvidenceSink(h.open, { readBack: h.readBack, fault: () => throwingObject() as never });
+    expect(result(fault, 'S3').message).toBe('the fault hook returned no { down, up }');
+  }, SUITE_MS);
+
+  it('a readBack array that throws when read: that check fails with the fixed text, and the run goes on', async () => {
+    const h = memorySinks();
+    const exploding = async (): Promise<readonly unknown[]> => new Proxy([], { get: (target, prop) => (prop === 'length' ? thrower() : Reflect.get(target, prop)) });
+    const report = await checkEvidenceSink(h.open, { readBack: exploding, fault: h.fault });
+    expect(result(report, 'I4')).toMatchObject({ status: 'fail', message: 'the check stopped on an error it did not expect' });
+    expect(result(report, 'I1').status).toBe('pass');
+    expect(h.counts.closed).toBe(h.counts.opened);
+  }, SUITE_MS);
+
+  it('a second instance over the same storage that cannot be opened: I4 says so', async () => {
+    const h = memorySinks();
+    const once = new Set<string>();
+    const open: SinkOpener = (place) => {
+      if (once.has(place.storage)) throw new Error(SENTINEL);
+      once.add(place.storage);
+      return h.open(place);
+    };
+    const report = await checkEvidenceSink(open, hooks(h));
+    expect(failing(report)).toEqual(['I4']);
+    expect(result(report, 'I4').message).toBe('the opener threw or rejected');
+  }, SUITE_MS);
+
+  it('a sink that never recovers after its storage was down: S3 names the replay, and B1 fails', async () => {
+    const h = memorySinks();
+    const broken = new Set<string>();
+    const open: SinkOpener = async (place) => {
+      const sink = await h.open(place);
+      const write = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
+        if (broken.has(place.storage)) throw new Error(SENTINEL);
+        try {
+          return await sink.write(batch, signal);
+        } catch (error: unknown) {
+          broken.add(place.storage);
+          throw error;
+        }
+      };
+      return { name: 'stuck', write, close: () => sink.close() };
+    };
+    const report = await checkEvidenceSink(open, hooks(h, { sinkTimeoutMs: 100 }));
+    expect(failing(report)).toEqual(['S3', 'B1']);
+    expect(result(report, 'S3').message).toBe('the replay after up() rejected');
   }, SUITE_MS);
 });
 
@@ -526,5 +644,30 @@ describe('checkEvidenceSink: a stalled sink costs one bound, not one per check',
     expect(result(reading, 'I1').status).toBe('pass');
     const upHangs = await checkEvidenceSink(h.open, { readBack: h.readBack, sinkTimeoutMs: 100, fault: (place) => ({ down: h.fault(place).down, up: never }) });
     expect(result(upHangs, 'S3').message).toBe("not run to the end: fault's up() didn't settle within 300 ms (see B2)");
+    // Only in B1: the checks before it stand, and B2 reports it.
+    const inB1 = await checkEvidenceSink(h.open, {
+      readBack: h.readBack,
+      sinkTimeoutMs: 100,
+      fault: (place) => (place.storage.startsWith('b1-') ? { down: h.fault(place).down, up: never } : h.fault(place)),
+    });
+    expect(failing(inB1)).toEqual(['B2']);
+    expect(result(inB1, 'B1').message).toBe("not run to the end: fault's up() didn't settle within 300 ms (see B2)");
+    expect(result(inB1, 'S3').status).toBe('pass');
+  }, SUITE_MS);
+
+  it('after a stall, close is still called on every sink, and its rejection is ignored', async () => {
+    const h = hangingSinks(0);
+    let closes = 0;
+    const open: SinkOpener = async (place) => ({
+      ...(await h.open(place)),
+      close: () => {
+        closes += 1;
+        return Promise.reject(new Error(SENTINEL));
+      },
+    });
+    const report = await checkEvidenceSink(open, hooks(h, { sinkTimeoutMs: 100 }));
+    expect(result(report, 'I1').status).toBe('skip');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(closes).toBe(1);
   }, SUITE_MS);
 });

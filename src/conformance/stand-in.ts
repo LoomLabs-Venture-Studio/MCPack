@@ -76,7 +76,7 @@ export interface StandInDrain {
  */
 export async function startStandInDrain(journal: readonly JournalRecord[], sink: EvidenceSink, sinkTimeoutMs: number): Promise<StandInDrain> {
   const store = journalStandIn(journal);
-  const buffer = new EvidenceBuffer({ limitBytes: Number.MAX_SAFE_INTEGER, log: () => undefined });
+  const buffer = new EvidenceBuffer({ limitBytes: Number.MAX_SAFE_INTEGER, log: () => {} });
   const gateNow = (): number => BASE_NOW;
   await buffer.start({ store, freeBytes: async () => Number.MAX_SAFE_INTEGER, gateNow, policyHash: POLICY_HASH, ackedEvidenceSeq: 0 });
   const drain = createEvidenceDrain({ store, sink, buffer, sinkTimeoutMs, gateNow, ...FAST_TIMINGS });
