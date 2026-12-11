@@ -71,6 +71,7 @@ import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { EvidenceRecord, HashSetting } from '../src/state/store.js';
 import type { EvidenceConfig, MCPackConfig } from '../src/types.js';
 import { callRecord, firstCheckpoint, JournalBuilder, POLICY_HASH, restatement, SETTING, switchCheckpoint, writerRecord } from './support/journal-builder.js';
+import { lockTable } from './support/journal-gate.js';
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -913,6 +914,51 @@ describe('20-04: the last known anchor (mcpack/anchor)', () => {
     expect(await anchorOf(confirmed)).toBe(fresh.held.at(-1)!.seq);
     await stop(confirmed);
   });
+});
+
+// ─── 20-04: the confirmation a copy writes without startup's extend (carry 11) ───
+
+describe("20-04: the one-time confirmation in a copy that skipped startup's extend (carry 11)", () => {
+  it('two copies: the second verifies the confirmation but skips the extend (the first holds the drain duty), writes the record once it takes that duty over, and never again', async () => {
+    const d = await deployment();
+    const table = lockTable();
+    // In-process copies on one lock table; their duties are ticked by the test.
+    const io = (): JournalIo => ({ locks: table.provider(), exit: () => undefined, duties: { timers: false } });
+    const store = memoryCheckpointStore();
+    const evidence = { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } as EvidenceConfig;
+    const a = await d.start({ evidence, journal: io() });
+    expect(a.handle.metrics().duties?.drain.held).toBe(true);
+    await drained(a);
+    // Whatever A queued reaches the disk, so the journal's last seq is the one B's confirmation must name.
+    expect(await a.journal!.store()!.commit({ put: { 'test/flushed': 1 } })).toEqual({ ok: true });
+    // The store is replaced by an empty one while A serves; the operator confirms it for B.
+    store.held.splice(0);
+    const head = (await readJournal(d.journalPath)).report.headSeq;
+    const b = await d.start({ evidence: confirming(evidence, head), journal: io() });
+    expect(b.handle.metrics().duties?.drain.held).toBe(false);
+    const confirmations = async (): Promise<unknown[]> =>
+      (await readJournal(d.journalPath)).batches.flatMap((batch) => batch.records.flatMap((r) => (r.kind === 'state' && r.key === CHECKPOINTS_ENABLED_KEY ? [r.value] : [])));
+    // B skipped the extend: nothing anchored, nothing written yet.
+    expect(store.held).toEqual([]);
+    expect(await confirmations()).toEqual([]);
+    // A stops; B takes the drain duty over and writes the confirmation it verified.
+    await stop(a);
+    await b.journal!.duties()!.tick();
+    expect(b.handle.metrics().duties?.drain.held).toBe(true);
+    const evidenceHead = (await journalEvidence(b)).filter((r) => r.seq <= head).pop()!;
+    await vi.waitFor(async () => expect(await confirmations()).toEqual([{ v: 0, seq: head, evidenceSeq: evidenceHead.evidenceSeq, ts: expect.any(Number) }]), { timeout: 30_000, interval: 10 });
+    // Once: more ticks while it holds the duty, its drain anchoring the journal, and a restart with the confirmation
+    // left in the configuration (the store is no longer empty) write nothing more.
+    await b.journal!.duties()!.tick();
+    await ping(b);
+    await drained(b);
+    await vi.waitFor(() => expect(store.held.length).toBeGreaterThan(0), { timeout: 30_000, interval: 10 });
+    await stop(b);
+    const c = await d.start({ evidence: confirming(evidence, head), journal: io() });
+    expect(c.handle.metrics().duties?.drain.held).toBe(true);
+    await stop(c);
+    expect(await confirmations()).toHaveLength(1);
+  }, 60_000);
 });
 
 describe('CK-4: the reference store refuses a non-extending append and acknowledges an equal one again', () => {
