@@ -61,6 +61,7 @@
  */
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { CallHoldRecord } from '../holds/hold-store.js';
+import { refusedOnFence } from '../journal/duties.js';
 import type { JournalRecord } from '../journal/format.js';
 import type { LoadedKeyRing } from '../keys/provider.js';
 import { holdKeyOf } from '../plans/plan-store.js';
@@ -126,6 +127,12 @@ export interface HoldEventDeliveryOptions {
    * position is stored.
    */
   readonly fence?: () => Readonly<Record<string, number>> | null;
+  /**
+   * Told when a position's commit is refused on the fence's key (carry 27,
+   * D-20-18; `DutyHandle.fenceRefused`): the duty re-reads its epoch record
+   * at once, so the next attempt carries a renewed fence.
+   */
+  readonly fenceRefused?: (fence: Readonly<Record<string, number>>) => void;
 }
 
 /**
@@ -468,6 +475,7 @@ export function createHoldEventDelivery(
         put: { [lane.cursorKey]: { v: 1, seq: lane.acked } },
       });
       if (done.ok) return;
+      if (refusedOnFence(fence, done)) options.fenceRefused?.(fence);
     }
     throw new Error('conflict');
   };

@@ -1088,7 +1088,7 @@ function heldHost(): ApproverDutyHost & { work?: DutyWork; handle?: DutyHandle }
   const host: ApproverDutyHost & { work?: DutyWork; handle?: DutyHandle } = {
     register(work) {
       host.work = work;
-      host.handle = Object.freeze({ name: 'listener' as const, held: true, lockHeld: true, epoch: 1, takeovers: 0, fence: () => null });
+      host.handle = Object.freeze({ name: 'listener' as const, held: true, lockHeld: true, epoch: 1, takeovers: 0, fenceRefusals: 0, fence: () => null, fenceRefused: () => undefined });
       return host.handle;
     },
     unregister: async () => undefined,

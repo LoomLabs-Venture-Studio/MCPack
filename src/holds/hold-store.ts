@@ -573,6 +573,12 @@ export interface SweepOptions {
    * start).
    */
   readonly fence?: () => Readonly<Record<string, number>> | null;
+  /**
+   * Told when a commit is refused on the fence's key (carry 27, D-20-18;
+   * `DutyHandle.fenceRefused`): the duty re-reads its epoch record at once,
+   * so the next sweep carries a renewed fence, or the duty is given up.
+   */
+  readonly fenceRefused?: (fence: Readonly<Record<string, number>>) => void;
 }
 
 /**
@@ -1044,7 +1050,10 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
           return false;
         }
         const done = await store.commit({ ...batch, expect: { ...fence, ...batch.expect } });
-        if (!done.ok && Object.keys(fence).some((key) => done.conflict === `version:${key}`)) lost = true;
+        if (!done.ok && Object.keys(fence).some((key) => done.conflict === `version:${key}`)) {
+          lost = true;
+          sweepOpts.fenceRefused?.(fence);
+        }
         return done.ok;
       };
       /** Each item in turn, until the duty is lost; a failure (an unreadable sealed ID, a store error) skips the item and is counted. */

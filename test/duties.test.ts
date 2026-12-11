@@ -53,8 +53,9 @@ import {
   heartbeatFile,
   nodeHeartbeatIo,
   readDutyRecord,
+  refusedOnFence,
 } from '../src/journal/duties.js';
-import type { DutiesOptions, DutyName, DutyStore, DutyWork, HeartbeatIo } from '../src/journal/duties.js';
+import type { DutiesOptions, DutyHandle, DutyName, DutyStore, DutyWork, HeartbeatIo } from '../src/journal/duties.js';
 import { createFileStateStore } from '../src/journal/file-store.js';
 import type { FileStateStore } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
@@ -63,7 +64,7 @@ import type { LockMode, LockName, LockProvider } from '../src/journal/locks.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { holdKeyOf } from '../src/plans/plan-store.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, fencedCheckpoints, ONE_APPROVER_LISTENER, servingSurface, startAssembled, SUPERSEDED_READ } from '../src/serve.js';
+import { assemble, createSweepDuty, fencedCheckpoints, ONE_APPROVER_LISTENER, servingSurface, startAssembled, SUPERSEDED_READ } from '../src/serve.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import { buildHoldEvent, withRecords } from '../src/state/records.js';
 import type { CommitBatch, EvidenceRecord, HashSetting, StateStore, Versioned } from '../src/state/store.js';
@@ -1409,7 +1410,7 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
   const FENCE_LINE =
     "MCPack: warning: the sweep duty's fence went stale while this copy held it (epoch 1): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.";
 
-  it('NEW-1: duties split across two copies; one compacts; the other\'s fenced commits are refused until its next retry renews the fence (same epoch, the restated version), then go through; one warning', async () => {
+  it('NEW-1: duties split across two copies; one compacts; the other\'s fenced commits are refused until its next retry renews the fence (same epoch, the restated version), then go through; a refusal nobody reported logs nothing (carry 27)', async () => {
     const { a, b, hs, fenced } = await split();
     // B reads the restated journal, where its duty record has a new version: its fenced commit is refused.
     expect(await fenced()).toBe(false);
@@ -1417,7 +1418,8 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
     await b.duties.tick();
     expect([hs.held, hs.epoch, hs.takeovers]).toEqual([true, 1, 0]);
     expect(await fenced()).toBe(true);
-    expect(b.logs).toEqual([FENCE_LINE]);
+    // The refusal wasn't reported to the duty (`fenceRefused`), so the renewal is silent: the warning is exact.
+    expect(b.logs).toEqual([]);
     expect(dutyFenceLine('sweep', 1)).toBe(FENCE_LINE);
     expect(a.logs).toEqual([]);
   });
@@ -1429,7 +1431,8 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
     await b.duties.beat();
     expect(catchUp).not.toHaveBeenCalled();
     expect(await fenced()).toBe(true);
-    expect(b.logs).toEqual([FENCE_LINE]);
+    // Not reported to the duty: renewed silently (carry 27).
+    expect(b.logs).toEqual([]);
   });
 
   it('NEW-1: a compaction while the holder commits nothing (no fence handed out since its last beat) renews the fence silently', async () => {
@@ -1451,12 +1454,17 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
       const found = w.store.map.get(key)!;
       w.store.map.set(key, { version: found.version + 100, value: found.value });
     };
-    hs.fence();
-    restate();
-    await b.beat();
+    /** A commit made with the fence after a restatement: refused on the fence key, and reported, as the duty's work does (carry 27). */
+    const refusedAndReported = async (): Promise<void> => {
+      const fence = hs.fence()!;
+      restate();
+      expect(await w.store.commit({ expect: { ...fence }, put: { [`sweep/${randomBytes(4).toString('hex')}`]: 1 } })).toEqual({ ok: false, conflict: `version:${key}` });
+      hs.fenceRefused(fence);
+      await ticks();
+    };
+    await refusedAndReported();
     expect(hs.fence()).toEqual({ [key]: w.store.map.get(key)!.version });
-    restate();
-    await b.tick();
+    await refusedAndReported();
     expect(hs.fence()).toEqual({ [key]: w.store.map.get(key)!.version });
     expect(b.logs.filter((line) => line.includes('fence went stale'))).toHaveLength(1);
     // B loses the duty and claims it again (epoch 3): the next stale fence is logged again.
@@ -1466,9 +1474,7 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
     expect(hs.held).toBe(false);
     await b.tick();
     expect([hs.held, hs.epoch]).toEqual([true, 3]);
-    hs.fence();
-    restate();
-    await b.beat();
+    await refusedAndReported();
     expect(b.logs.filter((line) => line.includes('fence went stale'))).toEqual([
       "MCPack: warning: the sweep duty's fence went stale while this copy held it (epoch 1): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.",
       "MCPack: warning: the sweep duty's fence went stale while this copy held it (epoch 3): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.",
@@ -1488,6 +1494,253 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
     await b.duties.tick();
     expect([hs.held, work.events]).toEqual([false, ['start 1', 'stop lost']]);
     expect(b.logs).toEqual(['MCPack: lost the sweep duty: its epoch 1 was replaced by epoch 1 (writer 99); this copy stops its work and stands by.']);
+  });
+
+  // ── Carry 27 (D-20-18): a refused fence is re-read at once ──
+
+  it('carry 27: refusedOnFence: a refused commit whose conflict names one of the fence\'s keys', () => {
+    const key = dutyKey('drain');
+    expect(refusedOnFence({ [key]: 4 }, { ok: false, conflict: `version:${key}` })).toBe(true);
+    expect(refusedOnFence({ [key]: 4 }, { ok: false, conflict: 'version:mcpack/sink' })).toBe(false);
+    expect(refusedOnFence({ [key]: 4 }, { ok: false, conflict: 'durable_timeout' })).toBe(false);
+    expect(refusedOnFence({ [key]: 4 }, { ok: true })).toBe(false);
+    expect(refusedOnFence({}, { ok: false, conflict: `version:${key}` })).toBe(false);
+  });
+
+  it('carry 27: a fenced commit refused on its fence key and reported renews the fence within one event-loop turn, with no beat, no retry and no catch-up; one warning', async () => {
+    const { a, b, hs } = await split();
+    const key = dutyKey('sweep');
+    const catchUp = vi.spyOn(b.store, 'catchUp');
+    const fence = hs.fence()!;
+    // The duties' timers are off: no beat and no retry runs unless the test calls one.
+    expect(await b.store.commit({ expect: { ...fence }, put: { 'sweep/refused': 1 } })).toMatchObject({ ok: false, conflict: `version:${key}` });
+    hs.fenceRefused(fence);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const restated = (await b.store.get<unknown>(key))!.version;
+    expect(restated).not.toBe(fence[key]);
+    expect(hs.fence()).toEqual({ [key]: restated });
+    expect(catchUp).not.toHaveBeenCalled();
+    expect((await b.store.commit({ expect: { ...hs.fence()! }, put: { 'sweep/after': 1 } })).ok).toBe(true);
+    expect([hs.held, hs.epoch, hs.takeovers, hs.fenceRefusals]).toEqual([true, 1, 0, 1]);
+    expect(b.logs).toEqual([FENCE_LINE]);
+    expect(a.logs).toEqual([]);
+  });
+
+  it('carry 27: the warning is exact: fences handed out before a restatement with no refusal renew silently; a refusal the fence didn\'t cause changes nothing; one refusal episode reported twice logs once', async () => {
+    const w = dutyWorld();
+    const b = w.copy(2);
+    const hs = b.register('sweep', recorder());
+    await b.start();
+    const key = dutyKey('sweep');
+    const restate = (): void => {
+      const found = w.store.map.get(key)!;
+      w.store.map.set(key, { version: found.version + 100, value: found.value });
+    };
+    // Fences handed out only to check the duty is held (the sweep timer, the compaction tick), then a restatement:
+    // the beat renews the fence, and nothing was refused, so nothing is logged (the inferred case is gone).
+    hs.fence();
+    hs.fence();
+    restate();
+    await b.beat();
+    expect(hs.fence()).toEqual({ [key]: w.store.map.get(key)!.version });
+    restate();
+    await b.tick();
+    expect(hs.fence()).toEqual({ [key]: w.store.map.get(key)!.version });
+    expect([b.logs, hs.fenceRefusals]).toEqual([[], 0]);
+    // A refusal on the fence key that the fence didn't cause (a batch it shared the key with failed): the record still
+    // has the fence's version, so nothing is renewed, counted or logged.
+    const current = hs.fence()!;
+    hs.fenceRefused(current);
+    await ticks();
+    expect([hs.fence(), b.logs, hs.fenceRefusals]).toEqual([current, [], 0]);
+    // Two commits in flight with the fence, both refused after a restatement and both reported: one line.
+    restate();
+    const refused = { ok: false, conflict: `version:${key}` };
+    expect(await Promise.all([1, 2].map((n) => w.store.commit({ expect: { ...current }, put: { [`sweep/${n}`]: n } })))).toEqual([refused, refused]);
+    hs.fenceRefused(current);
+    hs.fenceRefused(current);
+    await ticks();
+    expect(hs.fence()).toEqual({ [key]: w.store.map.get(key)!.version });
+    expect([b.logs, hs.fenceRefusals]).toEqual([[dutyFenceLine('sweep', 1)], 2]);
+    // A report naming another duty's key, or none, is not this duty's refusal.
+    hs.fenceRefused({ [dutyKey('drain')]: 1 });
+    hs.fenceRefused({});
+    await ticks();
+    expect(hs.fenceRefusals).toBe(2);
+  });
+
+  it('carry 27: a refusal whose re-read finds another copy\'s claim gives the duty up at once, before any retry; a report while not held, or of an earlier claim\'s fence, does nothing', async () => {
+    const w = dutyWorld();
+    const b = w.copy(2);
+    const work = recorder();
+    const hs = b.register('sweep', work);
+    await b.start();
+    const key = dutyKey('sweep');
+    const first = hs.fence()!;
+    // Another copy took the duty (epoch 2), as this copy's view shows it after its refused commit.
+    const found = w.store.map.get(key)!;
+    w.store.map.set(key, { version: found.version + 1, value: { v: 0, epoch: 2, writer: 7, at: 1 } });
+    hs.fenceRefused(first);
+    await ticks();
+    expect([hs.held, work.events, hs.fenceRefusals]).toEqual([false, ['start 1', 'stop lost'], 1]);
+    expect(b.locks.held(dutyLockName('sweep'))).toBeNull();
+    expect(b.logs).toEqual(['MCPack: lost the sweep duty: its epoch 1 was replaced by epoch 2 (writer 7); this copy stops its work and stands by.']);
+    // Not held: a late report does nothing.
+    hs.fenceRefused(first);
+    await ticks();
+    expect([b.logs.length, hs.fenceRefusals]).toEqual([1, 1]);
+    // It claims again (epoch 3). A report of the first claim's fence, after a restatement, is no refusal of this claim's.
+    await b.tick();
+    expect([hs.held, hs.epoch]).toEqual([true, 3]);
+    const mine = w.store.map.get(key)!;
+    w.store.map.set(key, { version: mine.version + 100, value: mine.value });
+    hs.fenceRefused(first);
+    await ticks();
+    expect([hs.held, hs.fence(), b.logs.length, hs.fenceRefusals]).toEqual([true, { [key]: mine.version }, 1, 1]);
+    // The same epoch under another writer is another copy's claim too (the rule retry() and the beat use).
+    const now = hs.fence()!;
+    w.store.map.set(key, { version: mine.version + 101, value: { ...(mine.value as object), writer: 99 } });
+    hs.fenceRefused(now);
+    await ticks();
+    expect([hs.held, work.events, hs.fenceRefusals]).toEqual([false, ['start 1', 'stop lost', 'start 3', 'stop lost'], 2]);
+    expect(b.logs.at(-1)).toBe('MCPack: lost the sweep duty: its epoch 3 was replaced by epoch 3 (writer 99); this copy stops its work and stands by.');
+  });
+
+  it('carry 27: one operation per duty: a refusal reported while a beat runs is re-read after it; a retry that lands while the re-read runs waits for it, then runs', async () => {
+    const w = dutyWorld();
+    const key = dutyKey('drain');
+    const calls: string[] = [];
+    let gate: Promise<void> | undefined;
+    const store: DutyStore = {
+      ...w.store,
+      get: async <T,>(k: string) => {
+        calls.push('get');
+        if (gate !== undefined) await gate;
+        return w.store.get<T>(k);
+      },
+      catchUp: async () => {
+        calls.push('catchUp');
+      },
+    };
+    const b = w.copy(2, { store });
+    const hd = b.register('drain', recorder());
+    await b.start();
+    const fence = hd.fence()!;
+    const found = w.store.map.get(key)!;
+    w.store.map.set(key, { version: found.version + 100, value: found.value });
+    // A beat starts and waits in its read of the record; the refusal is reported meanwhile.
+    let open!: () => void;
+    gate = new Promise<void>((resolve) => (open = resolve));
+    calls.length = 0;
+    const beating = b.beat();
+    await ticks();
+    hd.fenceRefused(fence);
+    await ticks();
+    expect(calls).toEqual(['get']);
+    open();
+    await beating;
+    await ticks();
+    // The beat renewed the fence (silently); the re-read after it found the refused fence stale: one line.
+    expect(calls).toEqual(['get', 'get']);
+    expect(hd.fence()).toEqual({ [key]: found.version + 100 });
+    expect([b.logs, hd.fenceRefusals]).toEqual([[dutyFenceLine('drain', 1)], 1]);
+    // A re-read waits in its read; a retry lands meanwhile: it waits for the re-read, then catches up and reads.
+    gate = new Promise<void>((resolve) => (open = resolve));
+    w.store.map.set(key, { version: found.version + 200, value: found.value });
+    calls.length = 0;
+    hd.fenceRefused(hd.fence()!);
+    await ticks();
+    const retrying = b.tick();
+    await ticks();
+    expect(calls).toEqual(['get']);
+    open();
+    await retrying;
+    expect(calls).toEqual(['get', 'catchUp', 'get']);
+    expect([hd.held, hd.fence(), hd.fenceRefusals]).toEqual([true, { [key]: found.version + 200 }, 2]);
+  });
+
+  it('carry 27: a re-read that can\'t read the record changes nothing; the next retry acts on the journal as before', async () => {
+    const w = dutyWorld();
+    const key = dutyKey('sweep');
+    let failGet = false;
+    const store: DutyStore = {
+      ...w.store,
+      get: async <T,>(k: string) => {
+        if (failGet) throw new Error('journal failed');
+        return w.store.get<T>(k);
+      },
+    };
+    const b = w.copy(2, { store });
+    const hs = b.register('sweep', recorder());
+    await b.start();
+    const fence = hs.fence()!;
+    const found = w.store.map.get(key)!;
+    w.store.map.set(key, { version: found.version + 100, value: found.value });
+    failGet = true;
+    hs.fenceRefused(fence);
+    await ticks();
+    expect([hs.held, hs.fence(), hs.fenceRefusals, b.logs]).toEqual([true, fence, 0, []]);
+    failGet = false;
+    await b.tick();
+    expect([hs.held, hs.fence(), b.logs]).toEqual([true, { [key]: found.version + 100 }, []]);
+  });
+
+  it('carry 27: a re-read waiting behind a beat while the duty is unregistered does nothing', async () => {
+    const w = dutyWorld();
+    let gate: Promise<void> | undefined;
+    const reads: string[] = [];
+    const store: DutyStore = {
+      ...w.store,
+      get: async <T,>(k: string) => {
+        reads.push(k);
+        if (gate !== undefined) await gate;
+        return w.store.get<T>(k);
+      },
+    };
+    const b = w.copy(2, { store });
+    const work = recorder();
+    const hs = b.register('sweep', work);
+    await b.start();
+    const fence = hs.fence()!;
+    let open!: () => void;
+    gate = new Promise<void>((resolve) => (open = resolve));
+    reads.length = 0;
+    const beating = b.beat();
+    await ticks();
+    hs.fenceRefused(fence);
+    const unregistering = b.unregister('sweep');
+    open();
+    await Promise.all([beating, unregistering]);
+    await ticks();
+    // The beat's read only: the re-read found the duty removed; the stop's own read (N-1) came after.
+    expect(reads.filter((k) => k === dutyKey('sweep'))).toHaveLength(2);
+    expect([hs.held, work.events, hs.fenceRefusals, b.logs]).toEqual([false, ['start 1', 'stop stopped'], 0, []]);
+  });
+
+  // ── Carry 24 (Gemini R-4): epochCurrent compares epoch and writer ──
+
+  it('carry 24 (R-4): epochCurrent compares epoch and writer: a holder whose epoch the journal shows under another writer leaves the heartbeat alone at its clean stop', async () => {
+    const w = dutyWorld();
+    const file = heartbeatFile('/j', 'drain');
+    const key = dutyKey('drain');
+    const b = w.copy(2);
+    const hb = b.register('drain', recorder());
+    await b.start();
+    w.wall += 1_000;
+    await b.beat();
+    const beat = w.hb.times.get(file);
+    expect(beat).toBe(w.wall);
+    // The journal now has epoch 1 under writer 99: not this copy's claim. A clean stop before its next retry.
+    const found = w.store.map.get(key)!;
+    w.store.map.set(key, { version: found.version + 1, value: { ...(found.value as object), writer: 99 } });
+    await b.stop();
+    expect([hb.held, w.hb.times.get(file)]).toEqual([false, beat]);
+    // Its own record (epoch and writer) is current: a clean stop sets the heartbeat back to 0, as before (N-1).
+    const c = w.copy(3);
+    const hc = c.register('events', recorder());
+    await c.start();
+    await c.stop();
+    expect([hc.held, w.hb.times.get(heartbeatFile('/j', 'events'))]).toEqual([false, 0]);
   });
 });
 
@@ -1629,6 +1882,78 @@ describe('hold-event delivery tails the journal (D-19-23)', () => {
     await d.stop();
     await d.suspend();
   });
+
+  it('carry 27: a position commit refused on the duty\'s fence key is reported, and the next attempt carries the renewed fence; a refusal on the position\'s own key is not reported', async () => {
+    const ring = testRing();
+    const fenceKey = dutyKey('events');
+    const cursorKey = `${CURSOR_PREFIX}fin`;
+    const holds = new Map<string, unknown>();
+    const state = new Map<string, Versioned<unknown>>([[fenceKey, { version: 6, value: { v: 0, epoch: 1, writer: 2, at: 1 } }]]);
+    const commits: CommitBatch[] = [];
+    /** One refusal on the cursor's own key, as when another write raced it. */
+    let raceCursor = false;
+    const store: StateStore = {
+      durability: 'durable',
+      sharing: 'host',
+      open: async () => ({ status: 'clean', headSeq: 0 }) as never,
+      get: async <T>(key: string) => (holds.has(key) ? ({ version: 1, value: holds.get(key) } as Versioned<T>) : (state.get(key) as Versioned<T> | undefined)),
+      commit: async (batch) => {
+        commits.push(batch);
+        if (raceCursor) {
+          raceCursor = false;
+          return { ok: false, conflict: `version:${cursorKey}` };
+        }
+        for (const [key, version] of Object.entries(batch.expect ?? {})) {
+          if ((state.get(key)?.version ?? 0) !== version) return { ok: false, conflict: `version:${key}` };
+        }
+        for (const [key, value] of Object.entries(batch.put)) state.set(key, { version: 100 + commits.length, value });
+        return { ok: true };
+      },
+      scan: async function* () {
+        // never used with a tail
+      },
+      close: async () => undefined,
+    };
+    const records: JournalRecord[] = [];
+    const push = (holdId: string, seq: number): void => {
+      records.push({ v: 0, kind: 'event', seq, event: buildHoldEvent({ eventId: `evt_${seq}`, type: 'hold.created', holdId, kind: 'call', status: 'pending', approverRole: 'finance', at: 1 }) } as unknown as JournalRecord);
+      holds.set(holdKeyOf(ring, holdId), { kind: 'call', tool: 't', approverRole: 'finance', tenant: 'corp/t1' });
+    };
+    push('hold_a', 1);
+    const tail = { catchUp: async () => undefined, readAfter: async (after: number) => records.filter((r) => (r as { seq: number }).seq > after) };
+    // The fence this copy holds names version 5; the record was restated under 6. A report renews it, as the duty does.
+    let fence: Readonly<Record<string, number>> = { [fenceKey]: 5 };
+    const reports: Readonly<Record<string, number>>[] = [];
+    const d = createHoldEventDelivery(
+      store,
+      [{ name: 'fin', scope: { tenant: 'corp/t1', roles: ['finance'] }, deliver: async ({ events }) => ({ ackedThroughSeq: events.at(-1)?.seq ?? 0 }) }],
+      {
+        contentKey: () => ring,
+        now: () => 2,
+        tail,
+        pollIntervalMs: 60_000,
+        fence: () => fence,
+        fenceRefused: (refused) => {
+          reports.push(refused);
+          fence = { [fenceKey]: state.get(fenceKey)!.version };
+        },
+      },
+    );
+    cleanups.push(() => d.stop());
+    await d.start();
+    await vi.waitFor(() => expect(state.get(cursorKey)?.value).toEqual({ v: 1, seq: 1 }));
+    expect(commits.map((c) => c.expect)).toEqual([
+      { [fenceKey]: 5, [cursorKey]: 0 },
+      { [fenceKey]: 6, [cursorKey]: 0 },
+    ]);
+    expect([reports, d.status().cursorFailures]).toEqual([[{ [fenceKey]: 5 }], 0]);
+    // A refusal on the position's own key is a race for the position, not the fence's: retried, not reported.
+    raceCursor = true;
+    push('hold_b', 2);
+    await d.poll();
+    await vi.waitFor(() => expect(state.get(cursorKey)?.value).toEqual({ v: 1, seq: 2 }));
+    expect([reports.length, d.status().cursorFailures]).toEqual([1, 0]);
+  });
 });
 
 // ─── The evidence drain as a duty ────────────────────────────────────────────
@@ -1730,6 +2055,60 @@ describe('the evidence drain as a duty (19-09 carry)', () => {
     await drain.stop();
     await drain.dutyStarted();
   });
+
+  it('carry 27: a position commit refused on the duty\'s fence key is reported to the duty, and the next attempt goes through with the renewed fence; a late landing adopted under a stale fence is reported too', async () => {
+    const key = dutyKey('drain');
+    const records: JournalRecord[] = [1, 2].map((e) => ({ v: 0, kind: 'evidence', record: evidence(e) }) as unknown as JournalRecord);
+    const state = new Map<string, Versioned<unknown>>([[key, { version: 6, value: { v: 0, epoch: 1, writer: 2, at: 1 } }]]);
+    const commits: CommitBatch[] = [];
+    const store: Omit<DrainStore, 'headSeq'> & { headSeq: number } = {
+      headSeq: 4,
+      readAfter: async (seq) => records.filter((r) => (r as unknown as { record: EvidenceRecord }).record.seq > seq),
+      get: async <T>(k: string) => state.get(k) as Versioned<T> | undefined,
+      commit: async (batch) => {
+        commits.push(batch);
+        for (const [k, v] of Object.entries(batch.expect ?? {})) if ((state.get(k)?.version ?? 0) !== v) return { ok: false, conflict: `version:${k}` };
+        for (const [k, v] of Object.entries(batch.put)) state.set(k, { version: 100 + commits.length, value: v });
+        return { ok: true };
+      },
+      catchUp: async () => undefined,
+    };
+    const sink: EvidenceSink = { name: 'test', write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }), close: async () => undefined };
+    const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
+    await buffer.start({ store: { commit: async () => ({ ok: true }) }, freeBytes: async () => 2 ** 40, gateNow: () => 1, policyHash: POLICY, ackedEvidenceSeq: 0 });
+    // The fence names version 5; the record was restated under 6 (another copy's compaction). A report renews it.
+    const reports: Readonly<Record<string, number>>[] = [];
+    let version = 5;
+    const duty = {
+      held: true,
+      lockHeld: true,
+      fence: (): Readonly<Record<string, number>> | null => ({ [key]: version }),
+      fenceRefused: (refused: Readonly<Record<string, number>>) => {
+        reports.push(refused);
+        version = state.get(key)!.version;
+      },
+    };
+    const drain = createEvidenceDrain({ store, sink, buffer, sinkTimeoutMs: 10_000, gateNow: () => 1, delayMs: 1, pollMs: 5, sendIntervalMs: 0, backoffMs: { min: 1, max: 2 }, duty });
+    cleanups.push(() => drain.stop());
+    await drain.start();
+    await drain.dutyStarted();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(2));
+    expect(commits.map((c) => c.expect)).toEqual([
+      { [key]: 5, [SINK_POSITION_KEY]: 0 },
+      { [key]: 6, [SINK_POSITION_KEY]: 0 },
+    ]);
+    expect(reports).toEqual([{ [key]: 5 }]);
+    // Another restatement, then evidence 3 whose position another copy already recorded: adopting it reads the fence,
+    // finds it stale and reports it; the adoption waits for the renewed fence.
+    state.set(key, { version: 7, value: state.get(key)!.value });
+    state.set(SINK_POSITION_KEY, { version: 200, value: { v: 0, evidenceSeq: 3, seq: 6 } });
+    records.push({ v: 0, kind: 'evidence', record: evidence(3) } as unknown as JournalRecord);
+    store.headSeq = 6;
+    drain.notify();
+    await vi.waitFor(() => expect(buffer.ackedEvidenceSeq).toBe(3));
+    expect(reports).toEqual([{ [key]: 5 }, { [key]: 6 }]);
+    expect(commits).toHaveLength(2);
+  });
 });
 
 // ─── The listener as a duty ──────────────────────────────────────────────────
@@ -1766,7 +2145,9 @@ function fakeHost(): ApproverDutyHost & { work?: DutyWork; held: boolean; socket
         },
         epoch: 1,
         takeovers: 0,
+        fenceRefusals: 0,
         fence: () => null,
+        fenceRefused: () => undefined,
       });
       return host.handle;
     },
@@ -1981,7 +2362,9 @@ describe('checkpoints go with the drain duty (19-13 carry)', () => {
         name: 'drain' as const,
         epoch: 1,
         takeovers: 0,
+        fenceRefusals: 0,
         fence: () => null,
+        fenceRefused: () => undefined,
         get held() {
           return duty.held;
         },
@@ -2013,6 +2396,36 @@ describe('checkpoints go with the drain duty (19-13 carry)', () => {
     await expect(failing).rejects.toThrow('disk');
     await ticks();
     expect((slot as { checkpointAppends?: Set<Promise<unknown>> }).checkpointAppends?.size).toBe(0);
+  });
+
+  it('carry 27: a remote append refused because the fence read fresh is no longer current reports the refusal to the duty; a null fence reports nothing', async () => {
+    const key = dutyKey('drain');
+    const reports: Readonly<Record<string, number>>[] = [];
+    let fence: Readonly<Record<string, number>> | null = { [key]: 5 };
+    const duty = {
+      name: 'drain' as const,
+      held: true,
+      lockHeld: true,
+      epoch: 1,
+      takeovers: 0,
+      fenceRefusals: 0,
+      fence: () => fence,
+      fenceRefused: (refused: Readonly<Record<string, number>>) => void reports.push(refused),
+    };
+    // The record was restated (another copy's compaction): version 6 now.
+    const journal = { get: async () => ({ version: 6, value: { v: 0, epoch: 1, writer: 2, at: 1 } }) };
+    const appended: number[] = [];
+    const remote = { location: 'remote' as const, latest: async () => null, append: async (cp: { seq: number }) => (appended.push(cp.seq), { ok: true as const }) };
+    const fenced = fencedCheckpoints(remote, { drainDuty: duty, store: journal } as unknown as Parameters<typeof fencedCheckpoints>[1]);
+    const signal = new AbortController().signal;
+    await expect(fenced.append({ seq: 1 } as never, signal)).rejects.toThrow('the drain duty has moved to another copy');
+    expect(reports).toEqual([{ [key]: 5 }]);
+    // Renewed (as the duty does on the report): the next append goes through.
+    fence = { [key]: 6 };
+    expect(await fenced.append({ seq: 2 } as never, signal)).toEqual({ ok: true });
+    fence = null;
+    await expect(fenced.append({ seq: 3 } as never, signal)).rejects.toThrow('moved to another copy');
+    expect([reports.length, appended]).toEqual([1, [2]]);
   });
 });
 
@@ -2261,6 +2674,59 @@ describe('served copies with duties', () => {
     await vi.waitFor(() => expect(b.handle.metrics().evidence!.ackedThroughEvidenceSeq).toBe(acked.evidenceSeq), { timeout: 5_000 });
     expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
   });
+
+  it('carry 27: the sweep duty passes a refusal the gate\'s sweep reports on to the duty it holds; before it holds one, nothing', async () => {
+    const reports: Readonly<Record<string, number>>[] = [];
+    const fence = { [dutyKey('sweep')]: 4 };
+    const handle = { fence: () => fence, fenceRefused: (refused: Readonly<Record<string, number>>) => void reports.push(refused) } as unknown as DutyHandle;
+    const sweep = createSweepDuty(async () => undefined, 1_000);
+    sweep.fenceRefused(fence);
+    expect(reports).toEqual([]);
+    await sweep.work.start(handle);
+    sweep.fenceRefused(fence);
+    expect(reports).toEqual([fence]);
+  });
+
+  it('carry 27: duties split across two served copies; one compacts; the other\'s drain, sweep and hold-event delivery report their refused commits and go on at once, with no beat or retry (timers off); one warning per duty', async () => {
+    const sink: EvidenceSink = { name: 'plain', write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }), close: async () => undefined };
+    const s = await servedCopies({ holdEvents: true, sink });
+    const a = await s.start();
+    const logs: string[] = [];
+    const b = await s.start(1, {}, { log: (line) => void logs.push(line), drainBackoffMs: { min: 5, max: 20 } });
+    // A holds every duty; it hands the drain, the sweep and delivery to B and keeps compaction.
+    for (const name of ['drain', 'sweep', 'events'] as const) await a.journal!.duties()!.unregister(name);
+    await b.journal!.duties()!.tick();
+    const held = (c: Assembled): DutyName[] => DUTY_NAMES.filter((name) => c.handle.metrics().duties![name].held);
+    expect([held(a), held(b)]).toEqual([['compaction'], ['events', 'drain', 'sweep']]);
+    // A compacts: B, reading the restated journal, finds each of its duty records under a new version.
+    const aStore = a.journal!.store()!;
+    for (let i = 0; i < 5; i += 1) expect((await aStore.commit({ put: { [`filler/${i}`]: { i } } })).ok).toBe(true);
+    await aStore.catchUp();
+    const compactionFence = { [dutyKey('compaction')]: (await aStore.get<unknown>(dutyKey('compaction')))!.version };
+    expect(await aStore.compact({ eventsFloor: Number.MAX_SAFE_INTEGER, checkpoints: false, anchoredSeq: null, fence: compactionFence })).toMatchObject({ done: true });
+    // B makes work for each duty: a held call (an event to deliver), evidence to send, a spent usage window to delete.
+    const signal = new AbortController().signal;
+    const hold = JSON.parse(textOf(await b.gate.callTool(b.stdioPrincipal, 'gated', { big: true }, signal))) as { hold_id: string };
+    expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    const bStore = b.journal!.store()!;
+    expect((await bStore.commit({ expect: { 'usage/spent': 0 }, put: { 'usage/spent': { v: 1, buckets: [], windowSeconds: 60 } } })).ok).toBe(true);
+    await vi.waitFor(
+      async () => {
+        const evidenceMetrics = b.handle.metrics().evidence!;
+        expect(evidenceMetrics.ackedThroughEvidenceSeq).toBe(evidenceMetrics.headEvidenceSeq);
+        expect(b.gate.holdMetrics().windows).toBe(1);
+        expect(s.delivered.map((e) => e.holdId)).toContain(hold.hold_id);
+        expect(((await bStore.get<{ seq: number }>(`${CURSOR_PREFIX}approvers`, { fresh: true }))?.value.seq ?? 0) > 0).toBe(true);
+      },
+      { timeout: 15_000, interval: 20 },
+    );
+    // Still B's, at the same epochs; each duty's refusal logged once.
+    const duties = b.handle.metrics().duties!;
+    expect([duties.events, duties.drain, duties.sweep].map((d) => [d.held, d.takeovers])).toEqual([[true, 0], [true, 0], [true, 0]]);
+    expect(logs.filter((line) => line.includes('fence went stale')).sort()).toEqual(
+      [dutyFenceLine('drain', duties.drain.epoch), dutyFenceLine('events', duties.events.epoch), dutyFenceLine('sweep', duties.sweep.epoch)].sort(),
+    );
+  }, 30_000);
 
   it('a copy that starts while another holds the drain duty leaves the checkpoint store to it; the fenced store refuses an append without the duty', async () => {
     const s = await servedCopies();
