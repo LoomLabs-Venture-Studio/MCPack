@@ -249,8 +249,10 @@ describe('the review findings across real copies: evidence, checkpoints, the app
     // A stops; B takes the lock, reads the files again and sends the rest: every record once, in order, verified.
     await a.close();
     const end = await drained(b);
+    // Every record once, in order, from 1: at least what B had read (a record landing after that read may follow it).
     const records = sinkRecords(d.evidenceDir);
-    expect(records.map((r) => r.evidenceSeq)).toEqual(Array.from({ length: end.evidence.headEvidenceSeq }, (_, i) => i + 1));
+    expect(records.map((r) => r.evidenceSeq)).toEqual(Array.from({ length: records.length }, (_, i) => i + 1));
+    expect(records.length).toBeGreaterThanOrEqual(end.evidence.headEvidenceSeq);
     expect(verifyEvidenceChain(records, { setting: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' } }).ok).toBe(true);
     await b.close();
   });
