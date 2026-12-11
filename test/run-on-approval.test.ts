@@ -1366,14 +1366,8 @@ async function about(f: ReturnType<typeof fixture>, holdId: string) {
 }
 
 /** A hold approved whose run hangs (answering `answer` once released), then marked copy_died by the sweep past its deadline. */
-async function swept(
-  f: ReturnType<typeof fixture>,
-  tool: 'issue_refund' | 'export_customers',
-  answer: unknown,
-  timeoutMs: number,
-  behave: () => void = () => f.hang(tool, answer),
-) {
-  behave();
+async function swept(f: ReturnType<typeof fixture>, tool: 'issue_refund' | 'export_customers', answer: unknown, timeoutMs: number) {
+  f.hang(tool, answer);
   const handle = tool === 'issue_refund' ? await f.planHandle() : await f.planHandle(['export_customers']);
   const holdId = tool === 'issue_refund' ? await f.held(tool, REFUND(handle)) : await f.held(tool, { segment: 'all', plan_handle: handle });
   expect(await f.decide(tool === 'issue_refund' ? BOB : CAROL, holdId)).toEqual({ ok: true, status: 'executing' });
@@ -1432,7 +1426,8 @@ describe('EO: a tool error for an execution already uncertain adds one uncertain
     expect(late.map((e) => [e.decisionId, e.rulesFired])).toEqual([
       [`${authorized[0]!.decisionId}.late.uncertain`, ['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain']],
     ]);
-    expect(uncertain.map((e) => e.rulesFired)).toEqual([['hold.uncertain', 'hold.copy_died'], ['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain']]);
+    // Both at the same gate time: by their rules.
+    expect(uncertain.map((e) => e.rulesFired).sort()).toEqual([['hold.uncertain', 'hold.copy_died'], ['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain']]);
     expect(await storedText(f, holdId)).toBe('card declined');
     expect((await f.memory.get<OperationRecord>(after.executions[0]!.opKey))!.value.status).toBe('uncertain');
     expect((await f.plan(handle)).used.issue_refund!.calls).toBe(1);
@@ -1465,19 +1460,15 @@ describe('EO: a tool error for an execution already uncertain adds one uncertain
     expect((await f.evidence()).length).toBe(evidence);
     expect((await about(f, holdId)).uncertainEvents).toHaveLength(1);
 
-    // A lost reply (the dispatch rejects) after copy_died.
-    const g = fixture({ rulebook: slowRuns(60_000) });
-    let lose: ((error: Error) => void) | undefined;
-    const { holdId: lost } = await swept(g, 'issue_refund', undefined, 60_000, () => {
-      g.behave.issue_refund = () => new Promise((_, reject) => (lose = reject));
-    });
-    const sweptRecord = await g.record(lost);
-    const count = (await g.evidence()).length;
-    lose!(new Error('connection lost'));
-    await g.settled();
-    expect(await g.record(lost)).toEqual(sweptRecord);
-    expect((await g.evidence()).length).toBe(count);
-    expect((await about(g, lost)).uncertainEvents).toHaveLength(1);
+    // A lost reply, or a second sweeping copy's copy_died, after uncertain: the settlement parts are none. (Through
+    // the gate a backend's rejection becomes a tool error, so a run settles as lost_reply only off the gate's path.)
+    const holds = createHoldStore({ store: f.memory, contentKey: () => f.content, requestKey: () => f.request, now: () => f.now() });
+    const executionId = before.executions[0]!.id;
+    for (const errorClass of ['lost_reply', 'copy_died', 'handler_timeout'] as const) {
+      for (const late of [false, true]) {
+        expect(await holds.executionParts({ holdId, executionId, outcome: 'uncertain', errorClass, decisionId: newDecisionId(), late, now: f.now() })).toBeUndefined();
+      }
+    }
   });
 
   it('EO-noop: a conflict on the new record\'s evidence key (expected absent) is a no-op, not an error: nothing is written', async () => {
