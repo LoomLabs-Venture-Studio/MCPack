@@ -58,6 +58,7 @@ import {
   WritersTally,
 } from '../src/journal/compaction.js';
 import type { CompactingStore, CompactionDuty, CompactionStatus, SizeTrigger } from '../src/journal/compaction.js';
+import { dutyKey } from '../src/journal/duties.js';
 import type { DutyHandle } from '../src/journal/duties.js';
 import { createFileStateStore, JOURNAL_FILE } from '../src/journal/file-store.js';
 import type { FileStateStore } from '../src/journal/file-store.js';
@@ -2509,5 +2510,136 @@ describe('item 5: snapshotBytes at the edges (the independent review\'s T1 to T4
     expect(b.journalMetrics().compactions).toBe(1);
     await b.close();
     await a.close();
+  });
+});
+
+describe('carry 28 (20-10): the compaction duty reports a commit refused on its fence', () => {
+  const KEY = dutyKey('compaction');
+
+  /** Two copies on one journal; B's claim of the compaction duty is in the journal, under version `claimed`. */
+  async function twoCopies(): Promise<{ h: JournalHome; a: FileStateStore; b: FileStateStore; claimed: number }> {
+    const h = await home();
+    const locks = memoryLocks();
+    const a = storeOf(h, { locks });
+    await a.open();
+    const b = storeOf(h, { locks });
+    await b.open();
+    expect(await b.commit({ expect: { [KEY]: 0 }, put: { [KEY]: { v: 0, epoch: 1, writer: b.writerNumber, at: T0 } } })).toEqual({ ok: true });
+    return { h, a, b, claimed: (await b.get(KEY))!.version };
+  }
+
+  /** `store` as the compaction duty sees it, with `overrides` in place of its own methods. */
+  function through(store: FileStateStore, overrides: Partial<CompactingStore> = {}): CompactingStore {
+    return {
+      get: (k, opts) => store.get(k, opts),
+      commit: (batch) => store.commit(batch),
+      catchUp: () => store.catchUp(),
+      compactionStatus: () => store.compactionStatus(),
+      compact: (o) => store.compact(o),
+      deleteKeptFile: (seq) => store.deleteKeptFile(seq),
+      freeBytes: () => store.freeBytes(),
+      ...overrides,
+    };
+  }
+
+  /**
+   * B's compaction duty, held under the fence `version()` names (renewing it is duties.ts's re-read; here the test
+   * moves it). Every fence the work reports refused is in `reports`.
+   */
+  function reportingDuty(b: FileStateStore, h: JournalHome, version: () => number, store: CompactingStore = through(b)) {
+    const reports: Readonly<Record<string, number>>[] = [];
+    const duty = createCompactionDuty({
+      store,
+      deployment: DEPLOYMENT,
+      subscribers: () => [],
+      gateNow: () => b.clock.now(),
+      policyHash: POLICY,
+      timers: false,
+      log: (line) => h.logs.push(line),
+    });
+    duty.start({ fence: () => ({ [KEY]: version() }), fenceRefused: (fence: Readonly<Record<string, number>>) => void reports.push(fence) } as unknown as DutyHandle);
+    return { duty, reports };
+  }
+
+  it('settling the kept file: a commit refused on the fence (another copy\'s compaction restated the duty\'s record) is reported once, with that fence; the kept file waits; under the renewed fence it settles, reporting nothing', async () => {
+    const { h, a, b, claimed } = await twoCopies();
+    // A compacts with evidence the sink hasn't acknowledged: a kept file, and B's duty record restated.
+    await fill(a);
+    dayLater(h);
+    await dutyOf(a, h).tick();
+    expect(existsSync(keptPath(h))).toBe(true);
+    await sinkAcked(b);
+    const restated = (await b.get(KEY))!.version;
+    expect(restated).not.toBe(claimed);
+    let fence = claimed;
+    const { duty, reports } = reportingDuty(b, h, () => fence);
+    await duty.tick();
+    expect(reports).toEqual([{ [KEY]: claimed }]);
+    expect(existsSync(keptPath(h))).toBe(true);
+    expect(readCompactionRecord((await b.get(COMPACTION_KEY))!.value)!.kept).not.toBeNull();
+    // The duty renews its fence (the re-read in duties.ts); the next look settles the kept file.
+    fence = restated;
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    expect(reports).toHaveLength(1);
+    await a.close();
+    await b.close();
+  });
+
+  it('a settle commit refused on another key (another copy settled the kept file between the read and the commit) is not reported', async () => {
+    const { h, a, b } = await twoCopies();
+    await fill(a);
+    dayLater(h);
+    await dutyOf(a, h).tick();
+    await sinkAcked(b);
+    const current = (await b.get(KEY))!.version;
+    let raced = false;
+    const racing = through(b, {
+      commit: async (batch) => {
+        // A settles first: B's commit then expects a compaction record that has changed.
+        await dutyOf(a, h).tick();
+        raced = true;
+        const result = await b.commit(batch);
+        expect(result).toEqual({ ok: false, conflict: `version:${COMPACTION_KEY}` });
+        return result;
+      },
+    });
+    const { duty, reports } = reportingDuty(b, h, () => current, racing);
+    await duty.tick();
+    expect(raced).toBe(true);
+    expect(reports).toEqual([]);
+    expect(existsSync(keptPath(h))).toBe(false);
+    await a.close();
+    await b.close();
+  });
+
+  it('the compaction itself: refused on the fence (lost_duty) is reported once, with that fence; kept_waiting and nothing are not; under the renewed fence it compacts', async () => {
+    const { h, a, b, claimed } = await twoCopies();
+    // A compacts with the sink caught up: no kept file, and B's duty record restated.
+    await fill(a);
+    await sinkAcked(a);
+    dayLater(h);
+    await dutyOf(a, h).tick();
+    expect(a.journalMetrics().compactions).toBe(1);
+    expect(existsSync(keptPath(h))).toBe(false);
+    // B writes after the snapshot and a day passes: B's look finds a compaction due, and asks for it under its fence.
+    expect(await b.commit({ put: { k: 3 } })).toEqual({ ok: true });
+    dayLater(h);
+    for (const reason of ['kept_waiting', 'nothing'] as const) {
+      const refused = reportingDuty(b, h, () => claimed, through(b, { compact: async () => ({ done: false, reason }) }));
+      await refused.duty.tick();
+      expect(refused.reports).toEqual([]);
+    }
+    let fence = claimed;
+    const { duty, reports } = reportingDuty(b, h, () => fence);
+    await duty.tick();
+    expect(reports).toEqual([{ [KEY]: claimed }]);
+    expect(b.journalMetrics().compactions).toBe(0);
+    fence = (await b.get(KEY))!.version;
+    await duty.tick();
+    expect(b.journalMetrics().compactions).toBe(1);
+    expect(reports).toHaveLength(1);
+    await a.close();
+    await b.close();
   });
 });
