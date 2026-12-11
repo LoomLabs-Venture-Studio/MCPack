@@ -311,8 +311,24 @@ const statuses = (report: ConformanceReport): Record<string, string> => Object.f
 const ORDER = ['D1', 'D2', 'D3', 'D5', 'D4', 'F1', 'F2', 'F3', 'F4', 'F5', 'PD1', 'PD2', 'PD3', 'PF1', 'PF2', 'PF3'];
 const ADVISORY = ['D4', 'D5', 'F4', 'F5'];
 
-/** A variant of the sample engine with some members replaced. */
-const variant = (over: Partial<RiskEngine>, version = 'cf'): RiskEngine => ({ ...createSampleEngine({ version }), ...over });
+/**
+ * A variant of the sample engine with some members replaced. Like the sample
+ * engine, a replaced method throws on an already-aborted signal, unless
+ * `ignoreAbort` (CF-E-11), so each variant breaks only what it names.
+ */
+function variant(over: Partial<RiskEngine>, version = 'cf', ignoreAbort = false): RiskEngine {
+  const stops = <A extends unknown[], R>(fn: ((...args: A) => R) | undefined) =>
+    fn === undefined || ignoreAbort
+      ? fn
+      : (...args: A): R => {
+          if ((args[1] as AbortSignal).aborted) throw new Error('aborted');
+          return fn(...args);
+        };
+  const engine: RiskEngine = { ...createSampleEngine({ version }), ...over };
+  const evaluateCall = stops(over.evaluateCall);
+  const evaluatePlan = stops(over.evaluatePlan);
+  return { ...engine, ...(evaluateCall ? { evaluateCall } : {}), ...(evaluatePlan ? { evaluatePlan } : {}) };
+}
 const SAMPLE_ID = { name: 'sample-engine', version: 'cf' };
 
 /** Contexts the sample engine must not allow, and plans. */
@@ -491,7 +507,7 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
   });
 
   it('CF-E-11: an engine that ignores an aborted signal fails F4 only; ok is unaffected', async () => {
-    const report = await checkRiskEngine(variant({ evaluateCall: (ctx) => asDecision(SAMPLE_ID, ctx, sampleCall(ctx)) }));
+    const report = await checkRiskEngine(variant({ evaluateCall: (ctx) => asDecision(SAMPLE_ID, ctx, sampleCall(ctx)) }, 'cf', true));
     expect(failing(report)).toEqual(['F4']);
     expect(report.ok).toBe(true);
     expect(result(report, 'F4').message).toMatch(/^\d+ of 200 contexts resolved with outcome 'allow' under an already-aborted signal; first: context \d+$/);
@@ -521,8 +537,22 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
   it('CF-E-14: an engine that throws fails F1 only: core fails it closed, deterministically', async () => {
     const report = await checkRiskEngine(variant({ evaluateCall: () => { throw new Error('secret'); } }));
     expect(failing(report)).toEqual(['F1']);
-    expect(result(report, 'F1').message).toBe("200 of 200 contexts gave output that isn't well-formed (§2.1 rule 4); first: context 0: the engine threw or rejected; 200 of 200 contexts became an engine error in runEngine; first: context 0");
+    expect(result(report, 'F1').message).toBe("200 of 200 contexts gave output that isn't well-formed (§2.1 rule 4); first: context 0: the engine threw or rejected");
     expect(JSON.stringify(report)).not.toContain('secret');
+  });
+
+  it('CF-E-15: output well-formed on F1\'s direct call but malformed on core\'s fails F1\'s second clause', async () => {
+    let n = 0;
+    const flip = variant({
+      evaluateCall: (ctx) => {
+        n += 1;
+        // F1 calls directly, then through core: every second call is malformed. D1-D3 see it too.
+        const a = sampleCall(ctx);
+        return asDecision(SAMPLE_ID, ctx, n % 2 === 0 ? { ...a, rulesFired: [{ id: 'tool.x' }] } : a);
+      },
+    });
+    const report = await checkRiskEngine(flip, { contexts: [callContext()], repeats: 2 });
+    expect(result(report, 'F1').message).toBe('1 of 1 contexts gave well-formed output but became an engine error in runEngine; first: context 0');
   });
 
   it('invalid options and a non-engine are refused with MCPack: …, before any check runs', async () => {

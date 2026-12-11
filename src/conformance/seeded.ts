@@ -94,6 +94,14 @@ const TARGETS = ['users', 'orders', 'invoices'] as const;
 const hex = (r: Seeded, bytes: number): string => Buffer.from(r.bytes(bytes)).toString('hex');
 const id = (r: Seeded, prefix: string): string => `${prefix}${Buffer.from(r.bytes(16)).toString('base64url')}`;
 
+/** A decision ID of the gate's form, `dec_` and 16 bytes in base64url, that isn't `current` (internal; D2). */
+export function otherDecisionId(r: Seeded, current: string): string {
+  for (;;) {
+    const next = id(r, 'dec_');
+    if (next !== current) return next;
+  }
+}
+
 function principal(r: Seeded): Principal {
   if (r.chance(0.5)) return STATIC_PRINCIPAL;
   const subject = `user-${r.int(40)}`;

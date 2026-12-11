@@ -173,6 +173,16 @@ export interface RunEngineOptions {
 /** Default engine timeout. */
 export const DEFAULT_ENGINE_TIMEOUT_MS = 5_000;
 
+/**
+ * The rule IDs {@link runEngine} fires when an engine fails: a throw or
+ * malformed output (`error`), or no answer in time (`timeout`). They are under
+ * a reserved prefix (rule 8), so no configured engine can fire them itself;
+ * the conformance suite reads a timeout by them (20-05b).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const ENGINE_FAILURE_RULES = Object.freeze({ error: 'engine.error', timeout: 'engine.timeout' } as const);
+
 const OUTCOMES: readonly Outcome[] = ['allow', 'deny', 'hold'];
 const SEVERITIES: readonly Severity[] = ['low', 'medium', 'high', 'critical'];
 
@@ -437,7 +447,7 @@ export function runRuleEngine(
   try {
     return engine.evaluateCall(ctx);
   } catch {
-    return failed(ctx, engine, 'engine.error', options);
+    return failed(ctx, engine, ENGINE_FAILURE_RULES.error, options);
   }
 }
 
@@ -471,11 +481,11 @@ export async function runEngine(
     const result = await Promise.race([run, timeout]);
     if (result === 'timeout') {
       controller.abort();
-      return failed(ctx, engine, 'engine.timeout', options);
+      return failed(ctx, engine, ENGINE_FAILURE_RULES.timeout, options);
     }
     return sanitise(result, ctx, engine, options.roles);
   } catch {
-    return failed(ctx, engine, 'engine.error', options);
+    return failed(ctx, engine, ENGINE_FAILURE_RULES.error, options);
   } finally {
     clearTimeout(timer);
   }
