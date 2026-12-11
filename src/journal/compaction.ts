@@ -27,7 +27,19 @@
  *    it holds (the drain reads them from it: evidence is never dropped
  *    unsent), and the checkpoint store holds a checkpoint at or after the
  *    restatement. Without a checkpoint store, and with nothing unsent, it is
- *    deleted at once.
+ *    deleted at once, before the write lock is released.
+ *
+ *    **Only the compaction it belongs to deletes it** (I-1, 2026-12-10). The
+ *    file has a fixed name, and a copy can stall between clearing the record
+ *    and deleting the file (a `SIGSTOP`, a frozen cgroup) for long enough that
+ *    another copy takes the duty over and compacts, making a new kept file
+ *    with evidence not yet sent. So the deletion runs under the write lock,
+ *    after catching up, and only while {@link COMPACTION_KEY} still names the
+ *    same compaction (its restatement's seq, which every compaction raises)
+ *    with nothing waiting (`kept: null`); otherwise the file is the newer
+ *    compaction's and stays. The check reads the journal, not anything the
+ *    copy remembers, so a settle in another copy or after a restart deletes
+ *    the file as the compacting copy would.
  * 4. **The raw-data deadline wins** (§8 decision 9): once the deleted sealed
  *    data it holds is {@link RAW_DATA_DEADLINE_MS} old, a kept file whose
  *    evidence the sink has is deleted even while the checkpoint store is
@@ -762,15 +774,22 @@ export interface SnapshotOnDisk {
  * - else the kept file must verify from `latest` to the restatement's link
  *   (both chains, the setting at `latest.seq`) and rebuild exactly the
  *   snapshot's records;
- * - else an `alarm_gap` record must name exactly the stretch from
- *   `latest.seq + 1` to the replaced head.
+ * - when `latest` predates the kept file too (it starts with an earlier
+ *   snapshot, whose own kept file went at its raw-data deadline while the
+ *   store was away: §8 decision 9), the kept file must instead hold exactly
+ *   one `alarm_gap` record, naming exactly the stretch from `latest.seq + 1`
+ *   to that earlier snapshot's replaced head, and still verify to the
+ *   restatement's link and rebuild the snapshot (the fix of 2026-12-10: a
+ *   restart was refused there);
+ * - else, with no kept file, an `alarm_gap` record in the journal must name
+ *   exactly the stretch from `latest.seq + 1` to the replaced head.
  * Throws the refusal otherwise. Resolves with how it verified.
  *
  * @since v2.0 (Phase 19)
  */
 export async function checkBeforeJournal(
   input: { readonly dir: string; readonly fileOps: FileOps; readonly latest: Checkpoint; readonly snapshot: SnapshotOnDisk },
-): Promise<'linked' | 'kept_file' | 'alarm_gap'> {
+): Promise<'linked' | 'kept_file' | 'kept_file_after_alarm_gap' | 'alarm_gap'> {
   const { latest, snapshot } = input;
   const r = snapshot.restatement;
   const replaced = r.seq - 1;
@@ -808,11 +827,21 @@ export async function checkBeforeJournal(
   const writers = new WritersTally();
   let atLatest: { hash?: string; setting?: HashSetting; evidenceHash?: string } = {};
   let setting: HashSetting | null = null;
+  // The seq of the kept file's first record when that is a snapshot's restatement (the chain starts a file after seq 1
+  // with nothing else), and every alarm_gap record in it. inspectJournal hands onBatch only records the chain verified.
+  let first = true;
+  let snapshotAt: number | null = null;
+  const gaps: unknown[] = [];
   const report = await inspectJournal(path, input.fileOps, {
     chainOptions: JOURNAL_CHAIN_OPTIONS,
     onBatch: (batch) => {
       writers.header(batch.header.writer);
       for (const record of batch.records) {
+        const seq = record.kind === 'evidence' ? record.record.seq : record.seq;
+        if (first && record.kind === 'evidence' && record.record.phase === 'checkpoint' && (record.record as unknown as { reason?: unknown }).reason === 'restatement') {
+          snapshotAt = seq;
+        }
+        first = false;
         if (record.kind === 'state') {
           if (record.value === null) state.delete(record.key);
           else state.set(record.key, record.value);
@@ -826,20 +855,35 @@ export async function checkBeforeJournal(
         } else if (record.kind === 'writer') {
           writers.writer(record as WriterRecord);
         } else {
-          const ev = record.record as unknown as { phase: string; nextHash?: HashSetting; evidenceSeq: number; hash: string };
+          const ev = record.record as unknown as { phase: string; nextHash?: HashSetting; evidenceSeq: number; hash: string; unverifiable?: unknown };
           if (ev.phase === 'checkpoint' && ev.nextHash !== undefined) setting = ev.nextHash;
+          if (ev.phase === 'alarm_gap') gaps.push(ev.unverifiable);
           if (ev.evidenceSeq === latest.evidenceSeq) atLatest = { ...atLatest, evidenceHash: ev.hash };
         }
-        const seq = record.kind === 'evidence' ? record.record.seq : record.seq;
         if (seq === latest.seq) atLatest = { ...atLatest, hash: record.kind === 'evidence' ? record.record.hash : record.hash, ...(setting === null ? {} : { setting }) };
       }
     },
   });
   if (report.damage !== null || report.headSeq !== replaced || report.head !== r.prev) return refuse(`its ${KEPT_FILE} file doesn't verify up to the snapshot's link`);
   if (report.evidenceSeq !== r.evidenceSeq - 1 || report.evidenceHead !== r.evidencePrev) return refuse(`its ${KEPT_FILE} file's evidence chain doesn't reach the snapshot's link`);
-  if (atLatest.hash !== latest.head) return refuse(`its ${KEPT_FILE} file has another record at seq ${latest.seq}`);
-  if (atLatest.evidenceHash !== undefined && atLatest.evidenceHash !== latest.evidenceHead) return refuse(`its ${KEPT_FILE} file has another evidence record at ${latest.evidenceSeq}`);
-  if (atLatest.setting === undefined || canonicalJson(atLatest.setting) !== canonicalJson(latest.setting)) return refuse(`its ${KEPT_FILE} file's hash setting at seq ${latest.seq} differs`);
+  const keptFrom: number | null = snapshotAt; // set in onBatch, which the compiler doesn't follow
+  const beforeKept = keptFrom !== null && latest.seq < keptFrom - 1;
+  if (beforeKept) {
+    // §8 decision 9: the stretch from latest to the kept file's own snapshot can't be verified, and the settle that
+    // deleted that snapshot's kept file at its deadline said so in the chain. Exactly one alarm_gap, naming exactly
+    // that stretch; anything else (none, two, wider, narrower) is refused as before. The setting at latest.seq lies in
+    // that stretch, so it isn't compared, as the journal's own alarm_gap (no kept file, above) doesn't compare it.
+    const after = `its ${KEPT_FILE} file starts after it too (at seq ${keptFrom}, a snapshot) and`;
+    const stretch = `seq ${latest.seq + 1}–${keptFrom - 1}`;
+    if (gaps.length === 0) return refuse(`${after} no alarm_gap record in it names ${stretch}`);
+    if (gaps.length > 1) return refuse(`${after} it holds more than one alarm_gap record`);
+    const gap = gaps[0] as { fromSeq?: unknown; throughSeq?: unknown } | null | undefined;
+    if (gap?.fromSeq !== latest.seq + 1 || gap.throughSeq !== keptFrom - 1) return refuse(`${after} its alarm_gap record names another stretch than ${stretch}`);
+  } else {
+    if (atLatest.hash !== latest.head) return refuse(`its ${KEPT_FILE} file has another record at seq ${latest.seq}`);
+    if (atLatest.evidenceHash !== undefined && atLatest.evidenceHash !== latest.evidenceHead) return refuse(`its ${KEPT_FILE} file has another evidence record at ${latest.evidenceSeq}`);
+    if (atLatest.setting === undefined || canonicalJson(atLatest.setting) !== canonicalJson(latest.setting)) return refuse(`its ${KEPT_FILE} file's hash setting at seq ${latest.seq} differs`);
+  }
 
   // The snapshot, rebuilt from the kept file with its recorded parameters.
   const rebuilt = buildSnapshot(
@@ -861,7 +905,7 @@ export async function checkBeforeJournal(
   if (onDisk.length !== expected.length || onDisk.some((body, i) => body !== expected[i])) {
     return refuse(`its ${KEPT_FILE} file doesn't reproduce the snapshot's records`);
   }
-  return 'kept_file';
+  return beforeKept ? 'kept_file_after_alarm_gap' : 'kept_file';
 }
 
 // ─── The duty ───────────────────────────────────────────────────────────────────
@@ -875,8 +919,16 @@ export interface CompactingStore {
   compactionStatus(): CompactionStatus;
   /** Compact now (module comment); resolves with the outcome. */
   compact(options: CompactOptions): Promise<CompactOutcome>;
-  /** Delete the kept file (and `fsync` the directory); resolves false when there is none. */
-  deleteKeptFile(): Promise<boolean>;
+  /**
+   * Delete the kept file of the compaction whose restatement is at
+   * `expectedRestatementSeq` (and `fsync` the directory), once its record says
+   * nothing waits for it (I-1, module comment): under the write lock, after
+   * catching up, and only while {@link COMPACTION_KEY} still names that
+   * compaction with `kept: null`. Resolves false when there is no file, or
+   * when the record names another compaction or still waits (the file is
+   * left).
+   */
+  deleteKeptFile(expectedRestatementSeq: number): Promise<boolean>;
   /** Free bytes on the journal's filesystem. */
   freeBytes(): Promise<number>;
 }
@@ -946,6 +998,23 @@ export function keptPastDeadlineLine(acked: number, needed: number): string {
 }
 
 /**
+ * The operator line when a kept file nothing waits for couldn't be deleted
+ * **[DOCUMENTED]**: by a compaction that needed none (before it releases the
+ * write lock, I-1, once the snapshot replaced the journal), or by the settle
+ * once its record is cleared. Neither fails for it: the file stays until the
+ * next compaction or the next start deletes it.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function keptFileNotDeletedLine(error: unknown): string {
+  const why = error instanceof Error ? error.message : String(error);
+  return (
+    `MCPack: warning: compaction couldn't delete its kept file (${KEPT_FILE}), which nothing waits for (${why}). ` +
+    `The replaced journal, deleted data included, stays on disk until the next compaction or the next start deletes it.`
+  );
+}
+
+/**
  * The operator line when a compaction is due but the journal's filesystem
  * hasn't the room it needs, so the duty skips it **[DOCUMENTED]**. Logged
  * once when that starts, then at most once every {@link LOW_DISK_WARNING_MS}
@@ -998,6 +1067,11 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     }
   };
 
+  /** Deletes the settled kept file (I-1: only its own compaction's); a failure is logged, and the next compaction or start deletes it. */
+  const deleteKept = async (restatementSeq: number): Promise<void> => {
+    await store.deleteKeptFile(restatementSeq).catch((error: unknown) => log(keptFileNotDeletedLine(error)));
+  };
+
   const settleKept = async (record: CompactionRecord, version: number, fence: Readonly<Record<string, number>>): Promise<void> => {
     const kept = record.kept!;
     const acked = sinkEvidenceSeq((await store.get('mcpack/sink'))?.value) >= kept.evidenceSeq;
@@ -1006,7 +1080,8 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     const now = options.gateNow();
     if (acked && anchored) {
       const written = await store.commit({ expect: { ...fence, [COMPACTION_KEY]: version }, put: { [COMPACTION_KEY]: { ...record, kept: null } } });
-      if (written.ok) await store.deleteKeptFile();
+      // I-1: this compaction's file only; if this copy stalls here and another compacts meanwhile, the new file stays.
+      if (written.ok) await deleteKept(record.restatementSeq);
       return;
     }
     // Remember a newer anchor: an alarm_gap names the stretch after the latest checkpoint known.
@@ -1032,7 +1107,7 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
       expect: { ...fence, [COMPACTION_KEY]: version },
       put: { [COMPACTION_KEY]: { ...record, kept: null }, [evidenceKey(gap)]: gap },
     });
-    if (written.ok) await store.deleteKeptFile();
+    if (written.ok) await deleteKept(record.restatementSeq);
   };
 
   const tick = async (): Promise<void> => {
