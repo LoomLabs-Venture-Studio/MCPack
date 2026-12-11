@@ -8,6 +8,7 @@ files_modified:
   - src/contracts.ts
   - src/index.ts
   - src/engine/risk-engine.ts
+  - src/engine/rule-engine.ts
   - src/plans/plan-store.ts
   - src/gate.ts
   - src/rulebook/validate.ts
@@ -25,7 +26,7 @@ must_haves:
     - "A configured engine's output is engine.error when a rule ID is reserved or equals a bare prefix, any ID, score key, detail or hold.reason has a lone surrogate, detail is over 1,024 bytes, hold.reason over 256, hold.approverRole isn't a role in config.roles, or hold isn't an object (B-20-11)"
     - "Output cut to 16 rules or 16 scores logs one display-escaped operator line per engine name@version per process (§2.1 rule 6)"
     - "A rulebook condition ID under a reserved prefix, or equal to a reserved ID, is a startup error at both readId call sites (open item 3); no valid rulebook's policy hash changes"
-    - "The built-in rule engine is untouched: it runs through runRuleEngine and is not checked against the reserved lists"
+    - "The built-in rule engine is exempt from rule 8 only (core's own, §2.1 rule 8): an engine object made by createRuleEngine carries a module-private brand, and runEngine skips the reserved-ID check for it alone, so P1-6's parity holds and 20-05b can run the rule engine as the reference engine (ROADMAP SC1)"
 ---
 
 <objective>
@@ -64,7 +65,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
 
 <task type="auto">
   <name>Task 1: The reserved lists and the engine output rules</name>
-  <files>src/contracts.ts, src/index.ts, src/engine/risk-engine.ts, src/plans/plan-store.ts, src/gate.ts, test/risk-engine.test.ts, test/contracts.test.ts</files>
+  <files>src/contracts.ts, src/index.ts, src/engine/risk-engine.ts, src/engine/rule-engine.ts, src/plans/plan-store.ts, src/gate.ts, test/risk-engine.test.ts, test/contracts.test.ts</files>
   <read_first>
     - Draft §2.1 rules 4–9, and B-20-11
     - `src/engine/risk-engine.ts`: `RunEngineOptions` (:152-159), `idOk` (:169-171), `readHit` (:174-181), `sanitise` (:189-233; the `hold` coercion at :215-223, critical-to-deny at :214, the caps at :200-211), `runEngine` (:278-310)
@@ -76,7 +77,15 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
        - `RESERVED_RULE_PREFIXES`: `approval`, `args`, `call`, `call_tool`, `caller`, `clock`, `dead_letter`, `engine`, `evidence`, `gate`, `hold`, `journal`, `mcpack`, `measure`, `plan`, `quota`, `raw_scan`, `response`, `role`, `rules`, `run`, `schema`, `settlement`, `target`, `tool`, `watch`;
        - `RESERVED_RULE_IDS`: `record_too_large`.
 
-       Add one internal helper beside them, `isReservedRuleId(id)`: true when `id` equals a prefix, starts with `<prefix>.`, or equals a reserved ID. Export both constants from `src/index.ts` as values.
+       Add one internal helper, `isReservedRuleId(id)`, in `src/engine/risk-engine.ts`, not in `src/contracts.ts`: `test/contracts.test.ts` requires that file to hold only exported types and `as const` constants. The helper is true when `id` equals a prefix, starts with `<prefix>.`, or equals a reserved ID. Export both constants from `src/index.ts` as values.
+
+       **The drift test.** `test/contracts.test.ts` checks that `src/contracts.ts` exports exactly ADR-004 v0's slice, each declaration word for word (`:79-118`). v0 has no block for the two lists, and v1 doesn't exist until 20-15b. So:
+       - add both names to `SLICE`;
+       - add a `PHASE_20_PENDING` map from each declaration that the signed draft adds or changes to its section (here `RESERVED_RULE_PREFIXES` and `RESERVED_RULE_IDS`, both §2.1 rule 8);
+       - for those, replace the word-for-word v0 comparison with an exact-value test;
+       - say in a comment that 20-15b removes the map once `docs/contracts.md` holds the v1 block.
+
+       20-07a adds `PERSISTED_LIMITS` to the map.
     2. **One output check.** In `src/engine/risk-engine.ts`, move the well-formedness rule into one internal function that `sanitise` uses and 20-05b's F1 imports. For example, `readEngineOutput(raw, roles)`, which returns the read fields or a fixed problem text. It must read each field once, as today (R1-A-10). It refuses, so `runEngine` records `engine.error`, when:
        - a `rulesFired` ID is reserved (`isReservedRuleId`) or has a lone surrogate;
        - a score key has a lone surrogate;
@@ -93,8 +102,11 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
        `MCPack: risk engine "<name>@<version>" returned more than 16 rules or 16 scores; the extra ones were dropped (critical rules are kept). This is logged once per engine version.`
 
        Keep the "seen" set bounded, for example at 64 entries, after which nothing more is logged. An engine whose version string changes on every call must not grow memory.
-    5. **The built-in rule engine** (`runRuleEngine`, `src/engine/rule-engine.ts`) is untouched. It fires `rules.no_entry`, `measure.missing` and `hold.threshold` by design (rule 8: "core's own and isn't checked"). The gate already runs it directly (P1-6, `stages.ts:760`, `run.ts:356`), so it never meets the new check in production.
-    6. **P1-6's parity test changes meaning** (`test/risk-engine.test.ts:353-375`). It asserts that `runRuleEngine` equals `runEngine` on the same engine. After this plan, `runEngine` refuses the rule engine's reserved IDs. Keep the parity assertion for the cases whose IDs aren't reserved (`free`, the `denyIf` cases with rulebook IDs, `wide`'s `w.n` and `d.n` hits). For `unknown`, the missing measure and the threshold, assert `runRuleEngine`'s own output, and that `runEngine` gives `engine.error` for the same input. That second assertion documents why the built-in engine must keep running directly. Say so in the summary: it is the one existing test whose assertion changes.
+    5. **The built-in rule engine is exempt from rule 8, and only from rule 8.** It fires `rules.no_entry`, `measure.missing` and `hold.threshold` by design, and rule 8 says it is "core's own and isn't checked". The gate already runs it directly (P1-6, `stages.ts:760`, `run.ts:356`). But ROADMAP SC1 needs it to pass the suite as "the reference engine", and the suite judges through `runEngine` (F1). So:
+       - `createRuleEngine` adds each engine it makes to a module-private `WeakSet` (a brand). Nothing outside `src/engine/` can add to it, and a configured engine can never carry it.
+       - The output check skips the reserved-ID test for a branded engine only. Every other rule 4 check still applies to it.
+       - P1-6's parity test (`test/risk-engine.test.ts:353-375`) then holds unchanged.
+       - A new test proves a copy of the rule engine's object (`{ ...ruleEngine }`), which has the same name and version but no brand, gets `engine.error` for `hold.threshold`. That shows the exemption can't be had by imitation.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npm run typecheck && npm run typecheck:test && npm run build && npx vitest run test/risk-engine.test.ts test/contracts.test.ts test/pipeline.test.ts test/run-on-approval.test.ts test/declare-intent.test.ts</automated>
@@ -108,8 +120,8 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
       - `hold: 'x'` and `hold: []` give `engine.error`, where today they are coerced;
       - `hold.approverRole` outside the configured roles gives `engine.error` at stage 7, at a run on approval's re-evaluation, and in `declare_intent`'s plan evaluation.
     - The truncation line: 17 rules from one engine version are logged once over 100 calls, and a second version logs once more. The name and version are escaped (a BiDi control in the name appears escaped).
-    - `test/contracts.test.ts` asserts the two exported lists equal the signed entries, in order.
-    - Existing engine and pipeline tests pass unchanged, including RE-1 to RE-5 and R1-A-10, except P1-6's parity test, changed as in step 6.
+    - `test/contracts.test.ts` asserts the two exported lists equal the signed entries, in order. Every other declaration is still compared word for word with v0.
+    - Existing engine and pipeline tests pass unchanged, including RE-1 to RE-5, R1-A-10 and P1-6.
   </acceptance_criteria>
   <done>A configured engine's output meets §2.1 rule 4 exactly, and the suite can import the same check.</done>
 </task>
@@ -150,6 +162,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
 | T-20-05a-02 | Tampering | Getters return one value to the check and another to the record | mitigate | Each field read once, in the one shared check (Task 1, step 2) |
 | T-20-05a-03 | Denial of service | An engine changes its version every call and grows the log-once set | mitigate | The set is bounded (Task 1, step 4) |
 | T-20-05a-04 | Elevation | An engine names an approver role that no one holds, or a role the operator never configured | mitigate | `approverRole` must be a configured role (Task 1, step 3) |
+| T-20-05a-05 | Spoofing | A configured engine imitates the built-in engine to use reserved IDs | mitigate | A module-private brand, not the name or version (Task 1, step 5) |
 </threat_model>
 
 <success_criteria>

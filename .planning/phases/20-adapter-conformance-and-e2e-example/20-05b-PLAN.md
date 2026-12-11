@@ -25,6 +25,7 @@ must_haves:
     - "checkRiskEngine runs D1–D5, F1–F5, PD1–PD3 and PF1–PF3 as §3.4 defines them, judging through core's runEngine and 20-05a's output check"
     - "ok is true only when every required check that applies ran and passed; F3 and PF3 skip without their input and don't count in notChecked; advisory checks never affect ok (§3.2, open item 2)"
     - "A plain node script imports the suite from the built package and checks an engine with no Vitest (§3.5)"
+    - "The reference engine, the built-in rule engine, reports ok: true with an empty notChecked (ROADMAP SC1)"
 ---
 
 <objective>
@@ -128,14 +129,14 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
        - **F5 (advisory):** no output has more than 16 rules or 16 scores.
        - **PD1–PD3 and PF1–PF3:** the same over `plans`, through `evaluatePlan`. PF3 uses `mustNotAllowPlans`. They are `skip` with a message for an engine without `evaluatePlan`, and don't count against `ok`.
     2. **Judge with core's code** (D-20-05): `runEngine` and the output check are imported from `src/engine/risk-engine.ts`, not copied. A guard test reads `src/conformance/engine.ts`, as `test/guards.test.ts` reads sources. It asserts that file imports both from `../engine/risk-engine.js` and has no reserved prefix or byte-cap literal of its own.
-    3. **The reference engine.** `test/support/sample-engine.ts` is an adapter-style engine with deterministic rules under its own prefix (`sample.`). It has `evaluatePlan`, and an approver role from the test's roles. It is the reference that must report `ok: true` with an empty `notChecked`, with and without `roles`, `mustNotAllow` and `mustNotAllowPlans`.
-    4. **The built-in rule engine is not a reference.** It fires reserved IDs by design (§2.1 rule 8). Lift RE-5 by running it through the suite and asserting D1–D3 and D5 `pass`, F2 `pass`, and F1 `fail` with the reserved-ID message only. That documents the exemption, and keeps RE-5's determinism coverage in the suite.
+    3. **The reference engine (ROADMAP SC1) is the built-in rule engine.** 20-05a brands it, so the output check exempts it from rule 8's reserved IDs, as core does, and from nothing else. MCPack's own test runs `checkRiskEngine` on `createRuleEngine` over a rulebook. Its `contexts` are RE-5's generated corpus, its `mustNotAllow` is the `denyIf` and R1-A-2 cases, and `roles` is the rulebook's roles. It must report `ok: true` with an empty `notChecked`. The plan checks are `skip`, since the rule engine has no `evaluatePlan`.
+    4. **A second, adapter-style engine.** `test/support/sample-engine.ts` has deterministic rules under its own prefix (`sample.`) and an `evaluatePlan`. It must also report `ok: true` with an empty `notChecked`, with and without `roles`, `mustNotAllow` and `mustNotAllowPlans`, so the plan checks are covered too. A copy of it that fires `hold.x` fails F1: only the built-in engine is exempt.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npm run typecheck && npm run typecheck:test && npm run build && npx vitest run test/conformance-engine.test.ts test/risk-engine.test.ts</automated>
   </verify>
   <acceptance_criteria>
-    - The sample engine reports `ok: true` with an empty `notChecked`.
+    - The built-in rule engine (the reference, SC1) and the sample engine each report `ok: true` with an empty `notChecked`.
     - Broken engines (family `CF-E-n`) each fail exactly the matching checks, with `ok` as stated:
       - one that keeps a call counter fails D1 and D3, `ok: false`;
       - one that reads `Date.now()` fails D4 only, `ok` unaffected;
@@ -191,7 +192,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
 </threat_model>
 
 <success_criteria>
-SC1's engine half: an adapter author can check a risk engine against ADR-004 v1 with the published suite, without a test runner.
+SC1's engine half: the reference engine passes the suite, and an adapter author can check a risk engine against ADR-004 v1 with the published suite, without a test runner.
 </success_criteria>
 
 <output>
