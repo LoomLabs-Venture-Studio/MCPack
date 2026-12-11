@@ -97,7 +97,7 @@ import { EVIDENCE_UNAVAILABLE, EvidenceBuffer, guardApprovals, isOrdinaryBatch }
 import { createEvidenceDrain, fenceCurrent, readPosition, SINK_POSITION_KEY } from './evidence/drain.js';
 import type { EvidenceDrain } from './evidence/drain.js';
 // Checkpoints (19-13).
-import { compareJournalFile, createCheckpointer, readEnableCheckpointsAtSeq, readStartupAnchor, splitCheckpointConfirmation } from './evidence/checkpoint.js';
+import { compareJournalFile, createCheckpointer, readEnableCheckpointsAtSeq, readStartupAnchor, recordAnchor, splitCheckpointConfirmation } from './evidence/checkpoint.js';
 import type { CheckpointTimer } from './evidence/checkpoint.js';
 import type { Checkpoint } from './evidence/sink.js';
 import type { HashSetting, RecoveryReport } from './state/store.js';
@@ -1744,8 +1744,12 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
           ...(slot.anchorAppended === undefined ? {} : { appended: slot.anchorAppended }),
           gateNow: () => assembled.gate.now(),
           verify: (cp) => compareJournalFile(journalPath, fileOps, [cp]),
+          // 20-04: every checkpoint the store holds becomes the deployment's last known anchor.
+          onAnchored: (cp) => recordAnchor(store, cp.seq),
           ...(io.log === undefined ? {} : { log: io.log }),
         });
+  // 20-04: so does the latest startup read or appended (a compaction made while the store is away carries it).
+  if (checkpoints !== undefined && slot.anchored != null) await recordAnchor(store, slot.anchored.seq);
   const freeBytes =
     io.freeBytes === undefined
       ? async (): Promise<number> => {

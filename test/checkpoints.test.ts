@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import {
+  ANCHOR_KEY,
   appendVerdict,
   behindCheckpointStore,
   CHECKPOINT_READ_TIMEOUT_MS,
@@ -43,8 +44,10 @@ import {
   MAX_STARTUP_CONFLICTS,
   parseCheckpointsFile,
   readEnableCheckpointsAtSeq,
+  readAnchorRecord,
   readLatestCheckpoint,
   readStartupAnchor,
+  recordAnchor,
   rewrittenAtCheckpoint,
   settingDiffersAtCheckpoint,
   StartupAnchor,
@@ -792,6 +795,126 @@ describe('CK-3: an empty declared store with a non-empty journal is refused unti
   });
 });
 
+// ─── 20-04: the deployment's last known anchor (carry 21) ────────────────────
+
+describe('20-04: the last known anchor (mcpack/anchor)', () => {
+  const L0: Checkpoint = { v: 0, deployment: DEPLOYMENT, seq: 1, head: `sha384:${'01'.repeat(48)}`, evidenceSeq: 1, evidenceHead: `sha384:${'01'.repeat(48)}`, policyHash: POLICY_HASH, setting: SETTING, ts: 0, prev: null };
+  const rec = (seq: number): EvidenceRecord => ({ seq, evidenceSeq: seq, hash: `sha384:${seq.toString(16).padStart(2, '0').repeat(48)}`, policyHash: POLICY_HASH, ts: seq }) as unknown as EvidenceRecord;
+
+  /**
+   * A journal's get and commit over one key, as the file store answers them: the first `winners.length` commits each
+   * lose a race to another copy, which records the seq `winners` names.
+   */
+  function journal(winners: readonly number[] = []) {
+    let held: { version: number; value: unknown } | undefined;
+    const log: string[] = [];
+    const losing = [...winners];
+    return {
+      log,
+      value: () => held?.value,
+      get: async (key: string, opts?: { readonly fresh?: boolean }) => {
+        log.push(`get ${key}${opts?.fresh === true ? ' fresh' : ''}`);
+        return held;
+      },
+      commit: async (batch: { readonly expect?: Readonly<Record<string, number>>; readonly put: Readonly<Record<string, unknown>> }, opts?: { readonly durable?: boolean }) => {
+        log.push(`commit ${JSON.stringify(batch.put[ANCHOR_KEY])}${opts?.durable === false ? ' queued' : ''}`);
+        const winner = losing.shift();
+        if (winner !== undefined) {
+          held = { version: (held?.version ?? 0) + 1, value: { v: 0, seq: winner } };
+          return { ok: false as const, conflict: `version:${ANCHOR_KEY}` };
+        }
+        if ((batch.expect?.[ANCHOR_KEY] ?? -1) !== (held?.version ?? 0)) return { ok: false as const, conflict: `version:${ANCHOR_KEY}` };
+        held = { version: (held?.version ?? 0) + 1, value: batch.put[ANCHOR_KEY] };
+        return { ok: true as const };
+      },
+    };
+  }
+
+  it('readAnchorRecord: the seq of { v: 0, seq }, null for anything else', () => {
+    expect(readAnchorRecord({ v: 0, seq: 0 })).toBe(0);
+    expect(readAnchorRecord({ v: 0, seq: 12 })).toBe(12);
+    for (const bad of [undefined, null, 'x', [], {}, { v: 1, seq: 3 }, { v: 0, seq: -1 }, { v: 0, seq: 1.5 }, { v: 0, seq: '3' }]) expect(readAnchorRecord(bad)).toBeNull();
+  });
+
+  it('recordAnchor: a compare-and-set that rides the next flush, never back, tried afresh after a conflict at most three times, never throwing', async () => {
+    const j = journal();
+    await recordAnchor(j, 7);
+    expect(j.value()).toEqual({ v: 0, seq: 7 });
+    await recordAnchor(j, 7);
+    await recordAnchor(j, 5);
+    expect(j.value()).toEqual({ v: 0, seq: 7 });
+    expect(j.log).toEqual([`get ${ANCHOR_KEY}`, 'commit {"v":0,"seq":7} queued', `get ${ANCHOR_KEY}`, `get ${ANCHOR_KEY}`]);
+    // Another copy recorded an older one meanwhile: read again (fresh), and recorded.
+    const raced = journal([4]);
+    await recordAnchor(raced, 9);
+    expect(raced.value()).toEqual({ v: 0, seq: 9 });
+    expect(raced.log).toEqual([`get ${ANCHOR_KEY}`, 'commit {"v":0,"seq":9} queued', `get ${ANCHOR_KEY} fresh`, 'commit {"v":0,"seq":9} queued']);
+    // …or a later one: left as it is.
+    const passed = journal([50]);
+    await recordAnchor(passed, 40);
+    expect(passed.value()).toEqual({ v: 0, seq: 50 });
+    expect(passed.log.filter((l) => l.startsWith('commit'))).toHaveLength(1);
+    // Three lost races: given up, the record as the last winner left it.
+    const busy = journal([1, 2, 3]);
+    await recordAnchor(busy, 9);
+    expect(busy.log.filter((l) => l.startsWith('commit'))).toHaveLength(3);
+    expect(busy.value()).toEqual({ v: 0, seq: 3 });
+    // A journal that throws (closed, failed): nothing recorded, nothing thrown.
+    await expect(recordAnchor({ get: async () => Promise.reject(new Error('closed')), commit: async () => ({ ok: true }) }, 3)).resolves.toBeUndefined();
+  });
+
+  it("the drain's checkpointer tells the journal each checkpoint the store holds, appended or adopted after a conflict; a throw there is ignored", async () => {
+    const store = memoryCheckpointStore([L0]);
+    const told: number[] = [];
+    let fail = true;
+    const c = createCheckpointer({
+      store, deployment: DEPLOYMENT, setting: SETTING, intervalMs: 0, timeoutMs: 10_000, latest: L0, gateNow: () => 9, verify: async () => null,
+      onAnchored: (cp) => {
+        told.push(cp.seq);
+        if (fail) throw new Error('journal closed');
+      },
+    });
+    c.acked(rec(2));
+    await vi.waitFor(() => expect(store.held.map((x) => x.seq)).toEqual([1, 2]));
+    expect(told).toEqual([2]);
+    fail = false;
+    // Another writer moved the store on to 5: adopted, and told.
+    const other = { ...L0, seq: 5, evidenceSeq: 5, head: rec(5).hash, evidenceHead: rec(5).hash, prev: checkpointDigest(store.held[1]!) };
+    store.beforeAppend = (cp) => {
+      if (cp.seq === 4) store.held.push(other);
+    };
+    c.acked(rec(4));
+    await vi.waitFor(() => expect(told).toEqual([2, 5]));
+    await c.close();
+    expect(c.metrics()).toMatchObject({ checkpoints: 1, checkpointFailures: 1 });
+  });
+
+  it('served: startup\'s anchor and every checkpoint the drain appends become the last known anchor, the shutdown\'s too; a confirmation for a new, empty store clears what the old one held', async () => {
+    const d = await deployment();
+    const store = memoryCheckpointStore();
+    const started = await d.start({ evidence: { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } });
+    const anchorOf = async (a: Assembled) => readAnchorRecord((await a.journal!.store()!.get(ANCHOR_KEY))?.value);
+    expect(await anchorOf(started)).toBe(1);
+    await ping(started);
+    const first = await drained(started);
+    await vi.waitFor(async () => expect(await anchorOf(started)).toBe(first.seq), { timeout: 30_000, interval: 10 });
+    await ping(started);
+    const last = await drained(started);
+    await stop(started);
+    expect(store.held.at(-1)!.seq).toBe(last.seq);
+    const again = await d.start({ evidence: { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } });
+    expect(await anchorOf(again)).toBe(last.seq);
+    await stop(again);
+    // The store replaced by an empty one, confirmed once: the anchor names the new store's latest, not the old one's.
+    const head = (await readJournal(d.journalPath)).report.headSeq;
+    const fresh = memoryCheckpointStore();
+    const confirmed = await d.start({ evidence: confirming({ sink: anchoredSink(fresh), checkpointIntervalMs: 600_000 }, head) });
+    expect(fresh.held.at(-1)!.seq).toBeLessThan(last.seq);
+    expect(await anchorOf(confirmed)).toBe(fresh.held.at(-1)!.seq);
+    await stop(confirmed);
+  });
+});
+
 describe('CK-4: the reference store refuses a non-extending append and acknowledges an equal one again', () => {
   const head = (fill: string) => `sha384:${fill.repeat(48)}` as const;
   const first: Checkpoint = { v: 0, deployment: DEPLOYMENT, seq: 10, head: head('aa'), evidenceSeq: 4, evidenceHead: head('ab'), policyHash: POLICY_HASH, setting: SETTING, ts: 1, prev: null };
@@ -1074,7 +1197,8 @@ describe('startup anchor: the extend step', () => {
     for (const r of confirmed.b.batches.flatMap((x) => x.records)) confirm.observe(r);
     confirm.verify({ status: 'clean', headSeq: 4, evidenceSeq: 3 });
     await confirm.extend({ ...confirmed.context, commit: async (put) => (puts.push(put), { ok: true }) });
-    expect(puts).toEqual([{ [CHECKPOINTS_ENABLED_KEY]: { v: 0, seq: 4, evidenceSeq: 3, ts: 5 } }]);
+    // 20-04: and it clears the last known anchor, which named the store this empty one replaced.
+    expect(puts).toEqual([{ [CHECKPOINTS_ENABLED_KEY]: { v: 0, seq: 4, evidenceSeq: 3, ts: 5 }, [ANCHOR_KEY]: null }]);
     const refused = new StartupAnchor({ store: memoryCheckpointStore(), deployment: DEPLOYMENT, declared: true, enableAtSeq: 4 }, null);
     refused.verify({ status: 'clean', headSeq: 4, evidenceSeq: 3 });
     await expect(refused.extend({ ...confirmed.context, commit: async () => ({ ok: false }) })).rejects.toThrow('the journal refused the checkpoints-enabled record');
