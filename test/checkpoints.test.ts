@@ -225,9 +225,14 @@ async function journalEvidence(started: Assembled): Promise<EvidenceRecord[]> {
   return records.filter((r): r is Extract<JournalRecord, { kind: 'evidence' }> => r.kind === 'evidence').map((r) => r.record as unknown as EvidenceRecord);
 }
 
-/** Waits until the sink acknowledged every evidence record; resolves with the last one. */
-async function drained(started: Assembled): Promise<EvidenceRecord> {
+/**
+ * Waits until the sink acknowledged every evidence record; resolves with the last one. A call's completed record
+ * rides the next flush: with `flush` (the default) it is on disk first, so it is the last one (20-11a: a shutdown's
+ * final drain sends it); without, the last is what the first acknowledgement covers (the first checkpoint's).
+ */
+async function drained(started: Assembled, flush = true): Promise<EvidenceRecord> {
   let last!: EvidenceRecord;
+  if (flush) await started.journal!.store()!.flush();
   await vi.waitFor(async () => {
     const all = await journalEvidence(started);
     last = all[all.length - 1]!;
@@ -545,7 +550,7 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     const store = memoryCheckpointStore();
     const started = await d.start({ evidence: { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } });
     await ping(started);
-    const first = await drained(started);
+    const first = await drained(started, false);
     await vi.waitFor(() => expect(store.held.map((c) => c.seq)).toEqual([1, first.seq]), { timeout: 30_000, interval: 10 });
     for (let i = 0; i < 5; i += 1) await ping(started);
     const last = await drained(started);
@@ -560,7 +565,7 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     const store = memoryCheckpointStore();
     const started = await d.start({ evidence: { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } });
     await ping(started);
-    const first = await drained(started);
+    const first = await drained(started, false);
     await vi.waitFor(() => expect(store.held.map((c) => c.seq)).toEqual([1, first.seq]), { timeout: 30_000, interval: 10 });
     await ping(started);
     await ping(started);
@@ -979,7 +984,7 @@ describe('20-04: the last known anchor (mcpack/anchor)', () => {
     const anchorOf = async (a: Assembled) => readAnchorRecord((await a.journal!.store()!.get(ANCHOR_KEY))?.value);
     expect(await anchorOf(started)).toBe(1);
     await ping(started);
-    const first = await drained(started);
+    const first = await drained(started, false);
     await vi.waitFor(async () => expect(await anchorOf(started)).toBe(first.seq), { timeout: 30_000, interval: 10 });
     await ping(started);
     const last = await drained(started);

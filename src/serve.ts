@@ -311,7 +311,10 @@ export interface JournalSetup {
   readonly compaction: () => CompactionDuty | undefined;
   /** What this copy's startup switch did (19-15), or undefined when none ran. */
   readonly switched: () => SwitchReport | undefined;
-  /** Stop the drain and close the sink, flush and close the store, then release the locks. Idempotent. */
+  /**
+   * The copy's shutdown with nothing waited for (20-11a: `handle.destroy({ timeoutMs: 0 })`, whose last step
+   * closes the journal); a shutdown already running is the one returned. Idempotent.
+   */
   close(): Promise<void>;
 }
 
@@ -798,13 +801,25 @@ export function assemble(
           duties: () => journalSlot.duties,
           compaction: () => journalSlot.compaction,
           switched: () => journalSlot.switchReport,
-          close: () => closeJournal(journalSlot),
+          // 20-11a: the journal closes as the last step of the copy's shutdown; this one waits for nothing first.
+          close: () => destroy({ timeoutMs: 0 }),
         });
   if (journal !== undefined) {
     JOURNAL_SLOTS.set(gate, journalSlot);
     EVIDENCE_IO.set(gate, evidenceIo);
-    // The store's close deadline is the durable-wait timeout (`closeTimeoutMs` isn't set): the same bound.
-    journalSlot.settleClock = () => settleClockRecords(gate, journalSlot, journal.config.durableWaitTimeoutMs, evidenceIo.log);
+    // The store's close deadline is the durable-wait timeout (`closeTimeoutMs` isn't set): the same bound. Once: a
+    // shutdown settles them before its final drain (20-11a, step 3), or else as the store closes.
+    let clockSettled: Promise<void> | undefined;
+    journalSlot.settleClock = () => (clockSettled ??= settleClockRecords(gate, journalSlot, journal.config.durableWaitTimeoutMs, evidenceIo.log));
+  }
+
+  // 20-11a (draft §5.1): one shutdown, its promise returned to every call; it never throws or rejects.
+  function destroy(options?: { readonly timeoutMs?: number }): Promise<void> {
+    shutdown.promise ??= runShutdown(
+      { gate, engine, eventSlot, shutdown, journalSlot: journal === undefined ? undefined : journalSlot, backend: input.backend, log },
+      readDestroyTimeout(options, log),
+    );
+    return shutdown.promise;
   }
 
   // handle.metrics() (19-07; board Q9 (a); §8): the sections every assembly reports; startAssembled adds the
@@ -843,12 +858,7 @@ export function assemble(
 
   const log = (line: string): void => (evidenceIo.log ?? ((text: string) => console.error(text)))(line);
   const handle: MCPackHandle = Object.freeze({
-    // 20-11a (draft §5.1): one shutdown, its promise returned to every call; it never throws or rejects.
-    destroy: (options?: { readonly timeoutMs?: number }) =>
-      (shutdown.promise ??= runShutdown(
-        { gate, engine, eventSlot, shutdown, journal, journalSlot: journal === undefined ? undefined : journalSlot, backend: input.backend, log },
-        readDestroyTimeout(options, log),
-      )),
+    destroy,
     stats: () => engine.stats(),
     getAnalytics: (options?: Parameters<MCPackHandle['getAnalytics']>[0]) => engine.getAnalytics(options),
     approvals,
@@ -1250,7 +1260,6 @@ interface ShutdownContext {
   readonly engine: MCPackEngine;
   readonly eventSlot: HoldEventSlot;
   readonly shutdown: ShutdownState;
-  readonly journal: JournalSetup | undefined;
   readonly journalSlot: JournalSlot | undefined;
   readonly backend: ToolBackend;
   readonly log: (line: string) => void;
@@ -1343,21 +1352,65 @@ async function workIdle(c: ShutdownContext): Promise<void> {
 }
 
 /**
+ * Step 3 (draft §5.1): the clock records are handed to the store, then
+ * every batch queued is flushed, `durable: false` ones included, so the
+ * final drain, which reads only what is on disk, finds them.
+ */
+async function flushForDrain(slot: JournalSlot): Promise<void> {
+  void slot.settleClock?.();
+  await slot.store?.flush();
+}
+
+/**
+ * The journal's close (19-07; 19-14 CL-1): the clock records the gate logged
+ * but hasn't written go to the store while it is still open (unless step 3
+ * handed them over), so its close drain writes them; the store closes within
+ * its own bound (`durableWaitTimeoutMs`), the wait for the clock records'
+ * outcome ends with it; then the locks are released.
+ */
+async function closeStore(slot: JournalSlot): Promise<void> {
+  const clockRecords = slot.settleClock?.();
+  await slot.store?.close().catch(() => undefined);
+  await clockRecords;
+  slot.locks?.close();
+}
+
+/**
  * `handle.destroy()` (draft §5.1): the steps in order, the deadlines measured
- * from the call on the steady clock. Never rejects.
+ * from the call on the steady clock (D = `timeoutMs`). Never rejects.
  */
 async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void> {
   const start = performance.now();
   const runsBy = start + Math.floor(timeoutMs / 2);
+  const drainBy = start + Math.floor((7 * timeoutMs) / 8);
   const endBy = start + timeoutMs;
+  const slot = c.journalSlot;
   // Step 1: at once.
   const stops = stopTakingWork(c);
   // Step 2: runs on approval and dispatched calls, until the runs deadline.
   if (timeoutMs > 0) await step(c, 'waiting for the work in flight', () => within(runsBy, workIdle(c)));
-  await within(endBy, Promise.all(stops));
+  // Steps 3 to 5: the flush, the target and the final drain, when this copy holds the drain duty and has a sink.
+  const drain = slot?.drain;
+  if (timeoutMs > 0 && drain !== undefined && slot?.sink !== undefined && slot.drainDuty?.held === true) {
+    await step(c, 'the final drain', () => within(drainBy, drain.finish({ deadline: drainBy, flush: () => flushForDrain(slot) })));
+  }
+  if (slot !== undefined) {
+    // Step 6: the drain stops (at most one checkpoint attempt, by start + D), then the drain duty is released.
+    await step(c, 'stopping the evidence drain', () => within(endBy, drain?.stop({ deadline: endBy })));
+    await step(c, 'releasing the drain duty', () => within(endBy, slot.duties?.stop()));
+    // Step 7: the sink's close, waited for until start + D.
+    const sink = slot.sink;
+    if (sink !== undefined) await step(c, 'closing the evidence sink', () => within(endBy, Promise.resolve().then(() => sink.close())));
+  }
+  // Step 8: nothing is recorded from here on; step 1's duty stops until start + D, but a compaction in progress to
+  // its end; then the journal and the backend close together, each within its own bound.
   c.gate.stopRecording();
-  await step(c, 'closing the journal', () => c.journal?.close());
-  await step(c, 'closing the backend', () => c.backend.close?.());
+  await within(endBy, Promise.all(stops));
+  await step(c, 'waiting for the compaction in progress', () => slot?.compaction?.inProgress());
+  await Promise.all([
+    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot)),
+    step(c, 'closing the backend', () => c.backend.close?.()),
+  ]);
 }
 
 // ─── The journal (19-07) ────────────────────────────────────────────────────────
@@ -1451,7 +1504,6 @@ export interface JournalSlot {
   store?: FileStateStore;
   locks?: LockProvider;
   probe?: FsyncProbeResult | null;
-  closing?: Promise<void>;
   /**
    * 19-14 (CL-1): hands the clock records the gate logged but hasn't written
    * to the store before it closes; resolves within the close deadline. Set by
@@ -1533,23 +1585,6 @@ export function journalSlotStore(slot: JournalSlot, clock: GateClock, buffer: Ev
   });
 }
 
-/** Stop the evidence drain and close the sink (19-09), flush and close the journal's store, then release its locks; once. */
-function closeJournal(slot: JournalSlot): Promise<void> {
-  slot.closing ??= (async () => {
-    // 19-12: every duty's work stopped and its lock released first, so another copy takes them over.
-    await slot.duties?.stop();
-    await slot.drain?.stop();
-    await slot.sink?.close().catch(() => undefined);
-    // 19-14 (CL-1): the clock records the gate logged but hasn't written go to the store while it is still
-    // open, so its close drain writes them; the wait for their outcome ends with the close deadline.
-    const clockRecords = slot.settleClock?.();
-    await slot.store?.close().catch(() => undefined);
-    await clockRecords;
-    slot.locks?.close();
-  })();
-  return slot.closing;
-}
-
 /**
  * The operator line when clock records couldn't be written at a clean
  * shutdown (19-14; CL-1) **[DOCUMENTED]**: how many, and why.
@@ -1619,8 +1654,9 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
     try {
       while (dispatched.count > 0) await new Promise((resolve) => setTimeout(resolve, io.drainPollMs ?? 50));
       await assembled.gate.runsIdle();
-      assembled.handle.destroy();
-      await journal.close();
+      // 20-11a (draft §5.1 "Other callers"): it has given up every duty, the drain's included, so there is no final
+      // drain to send and no duty stop to wait for.
+      await assembled.handle.destroy({ timeoutMs: 0 });
     } finally {
       (io.exit ?? ((code: number) => process.exit(code)))(SUPERSEDED_EXIT_CODE);
     }
@@ -2074,9 +2110,9 @@ export async function startAssembled(
   try {
     keys = await loadDeploymentKeys(assembled.keyProvider, options.keyLoadTimeoutMs ?? DEFAULT_KEY_LOAD_TIMEOUT_MS);
   } catch (error: unknown) {
-    // Stop the gate's timers (the hold sweep) and the engine's, so a retried startup accumulates nothing.
-    assembled.gate.destroy();
-    assembled.engine.destroy();
+    // 20-11a (draft §5.1 "Other callers"): the copy's shutdown, waiting for nothing, so a retried startup
+    // accumulates nothing (the gate's and the engine's timers stop).
+    await assembled.handle.destroy({ timeoutMs: 0 });
     throw error;
   }
   // The fingerprint with the key IDs and check values (19-06), before any duty starts.
@@ -2097,9 +2133,7 @@ export async function startAssembled(
       // 19-14 (FU-07): an operator's clock reset request, processed before anything reads the time or serves.
       await applyClockReset(assembled, journal, journalSlot);
     } catch (error: unknown) {
-      assembled.gate.destroy();
-      assembled.engine.destroy();
-      await journal.close();
+      await assembled.handle.destroy({ timeoutMs: 0 });
       throw error;
     }
     const store = journalSlot.store!;
@@ -2120,9 +2154,7 @@ export async function startAssembled(
     try {
       await startEvidence(assembled, journal, journalSlot);
     } catch (error: unknown) {
-      assembled.gate.destroy();
-      assembled.engine.destroy();
-      await journal.close();
+      await assembled.handle.destroy({ timeoutMs: 0 });
       throw error;
     }
   }

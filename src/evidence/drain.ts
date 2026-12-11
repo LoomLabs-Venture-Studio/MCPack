@@ -43,6 +43,17 @@
  *   (`src/evidence/checkpoint.ts`), which anchors the last acknowledged
  *   record at most once every `checkpointIntervalMs`, and once more when
  *   the drain stops (a clean shutdown).
+ * - **At shutdown** (20-11a; 20-CONTRACTS-DRAFT §5.1 steps 4 to 6). The
+ *   final drain ({@link EvidenceDrain.finish}) waits for the running drain
+ *   until its deadline, has the journal flushed, fixes the target (the
+ *   journal head's `evidenceSeq`), and sends without pacing until the sink
+ *   acknowledged it, the deadline passed, or the drain duty is lost: each
+ *   position committed durably through the duty's fence before the next
+ *   write; a failed write tried again after 100 ms, doubling, never past the
+ *   deadline; each write's timeout the smaller of `sinkTimeoutMs` and the
+ *   time left. The stop ({@link EvidenceDrain.stop}) then hands the last
+ *   acknowledged record to the checkpointer, whose close makes at most one
+ *   attempt before the shutdown's end.
  *
  * Nothing here is on a call's path, and a slow or failed sink never blocks a
  * call: the buffer grows, and D9 decides at its limit.
@@ -77,6 +88,14 @@ const DEFAULT_SEND_INTERVAL_MS = 1_000;
 
 /** Backoff after a failed write, read or acknowledgement. */
 const DEFAULT_BACKOFF = Object.freeze({ min: 100, max: 5_000 });
+
+/**
+ * The final drain's first wait after a failed write (draft §5.1 step 5): it
+ * doubles, never past the drain deadline.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const FINAL_DRAIN_BACKOFF_MS = 100;
 
 /** The stored position. @since v2.0 (Phase 19) */
 export interface Position {
@@ -208,13 +227,43 @@ export interface EvidenceDrain {
   start(position?: Position): Promise<void>;
   /** New durable records may be in the journal (a commit succeeded). */
   notify(): void;
-  /** Stop: timers cleared, a write in flight aborted; resolves once nothing runs. Idempotent. */
-  stop(): Promise<void>;
+  /**
+   * 20-11a (draft §5.1 steps 4 and 5): the final drain, at most once (a later
+   * call, or one after {@link EvidenceDrain.stop}, resolves the first's
+   * outcome). The running drain's timers stop and its work is waited for
+   * until `deadline` (`performance.now()`), a write still out then aborted;
+   * `flush` runs (the journal's queued batches, `durable: false` ones
+   * included); what is new is read, and the journal head's `evidenceSeq` is
+   * the target. Then the records through it are sent without pacing until
+   * the sink acknowledged the target, `deadline` passed, the drain duty is
+   * lost, or the journal failed. Never rejects: a read that fails ends it.
+   * Resolves the target and the position's `evidenceSeq` then.
+   */
+  finish(options: { readonly deadline: number; readonly flush?: () => Promise<void> }): Promise<FinalDrain>;
+  /**
+   * Stop: timers cleared, a write in flight aborted; resolves once nothing
+   * runs, or at `deadline` (`performance.now()`; 20-11a). Then the last
+   * record the final drain acknowledged goes to the checkpointer, and the
+   * checkpointer closes by the same deadline (at most one append). Every
+   * call returns the first call's promise.
+   */
+  stop(options?: { readonly deadline?: number }): Promise<void>;
   /** This copy took the drain duty (plan 19-12): read the stored position again and send from there. */
   dutyStarted(): Promise<void>;
   /** It lost or gave up the duty: a write in flight aborted, the window dropped; resolves once nothing sends. */
   dutyStopped(): Promise<void>;
   status(): DrainStatus & { readonly position: Position };
+}
+
+/**
+ * What the final drain did ({@link EvidenceDrain.finish}): its target, and
+ * the `evidenceSeq` the sink had acknowledged, as recorded, when it ended.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface FinalDrain {
+  readonly target: number;
+  readonly acked: number;
 }
 
 /** A record's seq, whatever its kind. */
@@ -240,16 +289,43 @@ export function readPosition(entry: Versioned<unknown> | undefined): Position {
   return { evidenceSeq: value.evidenceSeq, seq: value.seq };
 }
 
-/** Resolves with the write's answer, or rejects past `ms` (the controller is aborted then). */
+/**
+ * Resolves with the write's answer, or rejects past `ms` (the controller is
+ * aborted then) or once the controller is aborted (20-11a: a sink that
+ * ignores its signal holds no stop).
+ */
 function withTimeout<T>(run: Promise<T>, ms: number, controller: AbortController): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let aborted: (() => void) | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      controller.abort(new Error('MCPack: the evidence sink timed out.'));
-      reject(new Error('MCPack: the evidence sink timed out.'));
-    }, ms);
+    aborted = () => reject(new Error('MCPack: the evidence sink write was aborted.'));
+    if (controller.signal.aborted) aborted();
+    else controller.signal.addEventListener('abort', aborted, { once: true });
+    timer = setTimeout(() => controller.abort(new Error('MCPack: the evidence sink timed out.')), ms);
   });
-  return Promise.race([run, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([run, timeout]).finally(() => {
+    clearTimeout(timer);
+    controller.signal.removeEventListener('abort', aborted!);
+  });
+}
+
+/** Whether `work` settles by `deadline` (`performance.now()`); never rejects. */
+function settlesBy(work: Promise<unknown>, deadline: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settled = work.then(
+    () => true,
+    () => true,
+  );
+  const expired = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), Math.max(0, deadline - performance.now()));
+    timer.unref();
+  });
+  return Promise.race([settled, expired]).finally(() => clearTimeout(timer));
+}
+
+/** Waits `ms` (unref'd: the shutdown's own bound keeps the process alive). */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms).unref());
 }
 
 /**
@@ -276,6 +352,14 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   let beyond = false;
 
   let stopped = false;
+  /** 20-11a: the final drain began; the running drain sends no more, and its timers stay off. */
+  let final = false;
+  let finishing: Promise<FinalDrain> | undefined;
+  let stopping: Promise<void> | undefined;
+  /** The last record the final drain acknowledged, for the checkpointer at the stop (one attempt, then). */
+  let pendingAnchor: EvidenceRecord | undefined;
+  /** The journal failed under a commit of the position (the final drain ends: nothing more can be recorded). */
+  let journalFailed = false;
   let running: Promise<void> | undefined;
   let again = false;
   let wake: ReturnType<typeof setTimeout> | undefined;
@@ -348,6 +432,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   };
 
   const failed = (): void => {
+    if (final) return;
     retryAfter = performance.now() + wait;
     clearTimeout(retry);
     retry = setTimeout(() => {
@@ -358,7 +443,10 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     wait = Math.min(wait * 2, backoff.max);
   };
 
-  /** Record the new position (compare-and-set); false to try again later. */
+  /**
+   * Record the new position (compare-and-set); false to try again later. It rides the next flush, but the final
+   * drain's is durable (20-11a): on disk before the next write, and before the drain duty is released.
+   */
   const record = async (next: Position): Promise<boolean> => {
     try {
       // The duty's fence (plan 19-12): a copy that lost the duty records nothing, and adopts nothing either.
@@ -374,18 +462,25 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       }
       const result = await store.commit(
         { expect: { ...fence, [SINK_POSITION_KEY]: current?.version ?? 0 }, put: { [SINK_POSITION_KEY]: { v: 0, ...next } } },
-        { durable: false },
+        final ? {} : { durable: false },
       );
       if (refusedOnFence(fence, result)) options.duty?.fenceRefused?.(fence);
       return result.ok;
     } catch (error: unknown) {
-      if (error instanceof JournalFailedError) buffer.markFailed();
+      if (error instanceof JournalFailedError) {
+        buffer.markFailed();
+        journalFailed = true;
+      }
       return false;
     }
   };
 
-  /** Send the window once; true when it moved the position. */
-  const send = async (): Promise<boolean> => {
+  /**
+   * Send the window once; true when it moved the position. With `deadline` (the final drain, 20-11a): no pacing
+   * or backoff here (the final drain waits itself), and the write's timeout is the smaller of `sinkTimeoutMs` and
+   * the time left.
+   */
+  const send = async (deadline?: number): Promise<boolean> => {
     if (!sending()) {
       wasSending = false;
       return false;
@@ -395,25 +490,30 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       await options.beforeSending?.();
       wasSending = true;
     }
-    if (window.length === 0 && beyond) await refill();
-    if (window.length === 0 || performance.now() < retryAfter) return false;
-    // Pacing: half a batch or more goes at once; less waits until a second has passed since the last write.
-    const full = beyond || windowBytes >= DRAIN_BATCH_BYTES / 2;
-    const remaining = sentAt + sendIntervalMs - performance.now();
-    if (!full && remaining > 0) {
-      if (paced === undefined) {
-        paced = setTimeout(() => {
-          paced = undefined;
-          void pump();
-        }, remaining);
-        paced.unref();
+    if (window.length === 0 && (beyond || deadline !== undefined)) await refill();
+    if (window.length === 0) return false;
+    if (deadline === undefined) {
+      if (performance.now() < retryAfter) return false;
+      // Pacing: half a batch or more goes at once; less waits until a second has passed since the last write.
+      const full = beyond || windowBytes >= DRAIN_BATCH_BYTES / 2;
+      const remaining = sentAt + sendIntervalMs - performance.now();
+      if (!full && remaining > 0) {
+        if (paced === undefined) {
+          paced = setTimeout(() => {
+            paced = undefined;
+            void pump();
+          }, remaining);
+          paced.unref();
+        }
+        return false;
       }
-      return false;
     }
     if (options.beforeEachSend !== undefined) {
       await options.beforeEachSend();
       if (stopped || !sending()) return false;
     }
+    const timeoutMs = deadline === undefined ? options.sinkTimeoutMs : Math.min(options.sinkTimeoutMs, deadline - performance.now());
+    if (timeoutMs <= 0) return false;
     sentAt = performance.now();
     const batch = window.slice();
     const last = batch[batch.length - 1]!;
@@ -421,7 +521,7 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     inFlight = controller;
     let acked: unknown;
     try {
-      acked = (await withTimeout(sink.write(batch, controller.signal), options.sinkTimeoutMs, controller))?.ackedThroughSeq;
+      acked = (await withTimeout(sink.write(batch, controller.signal), timeoutMs, controller))?.ackedThroughSeq;
     } catch {
       acked = undefined;
     } finally {
@@ -448,8 +548,10 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     for (const bytes of windowSizes.splice(0, sent)) windowBytes -= bytes;
     position = next;
     buffer.ack(through);
-    // 19-13: acknowledged evidence may be anchored now (at most once a checkpoint interval).
-    options.checkpoints?.acked(acknowledged);
+    // 19-13: acknowledged evidence may be anchored now (at most once a checkpoint interval). The final drain's is
+    // anchored at the stop (20-11a: one attempt, step 6).
+    if (final) pendingAnchor = acknowledged;
+    else options.checkpoints?.acked(acknowledged);
     counts.lastAckAt = options.gateNow();
     wait = backoff.min;
     retryAfter = 0;
@@ -481,10 +583,10 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
           again = false;
           await readNew();
           if (!sending()) await adopt();
-          while (!stopped && (await send())) {
+          while (!stopped && !final && (await send())) {
             // Keep sending while the sink keeps up.
           }
-        } while (again && !stopped);
+        } while (again && !stopped && !final);
       } catch (error: unknown) {
         // A read failed (the journal failed or closed): try again later.
         if (error instanceof JournalFailedError) buffer.markFailed();
@@ -494,6 +596,64 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       }
     })();
     return running;
+  };
+
+  /** Stop the running drain's timers: the final drain and the stop send on their own (20-11a). */
+  const clearTimers = (): void => {
+    clearTimeout(wake);
+    clearTimeout(retry);
+    clearTimeout(paced);
+    clearInterval(poll);
+    wake = undefined;
+    retry = undefined;
+    paced = undefined;
+    poll = undefined;
+  };
+
+  /** The final drain (draft §5.1 steps 4 and 5; {@link EvidenceDrain.finish}). */
+  const finalDrain = async (deadline: number, flush: (() => Promise<void>) | undefined): Promise<FinalDrain> => {
+    final = true;
+    clearTimers();
+    // The running drain's work first, until the deadline: a write still out then is aborted, and no time is left.
+    if (running !== undefined && !(await settlesBy(running, deadline))) {
+      inFlight?.abort(new Error('MCPack: the evidence drain stopped at its shutdown deadline.'));
+      await settlesBy(running, Number.POSITIVE_INFINITY);
+      return { target: Math.max(buffer.headEvidenceSeq, position.evidenceSeq), acked: position.evidenceSeq };
+    }
+    let target = position.evidenceSeq;
+    const work = (async (): Promise<void> => {
+      try {
+        // Step 3's flush (the caller's), then step 4: what this copy and the others wrote is read, so the buffer's
+        // head is the journal head's evidenceSeq.
+        await flush?.();
+        await store.catchUp?.();
+        await readNew();
+        target = Math.max(buffer.headEvidenceSeq, position.evidenceSeq);
+        // Step 5: no pacing; 100 ms after a failure, doubling, never past the deadline.
+        let waitMs = FINAL_DRAIN_BACKOFF_MS;
+        while (!stopped && position.evidenceSeq < target && sending() && !journalFailed && performance.now() < deadline) {
+          if (await send(deadline)) {
+            waitMs = FINAL_DRAIN_BACKOFF_MS;
+            continue;
+          }
+          // A wait that would reach the deadline leaves no time for another write.
+          if (stopped || !sending() || journalFailed || waitMs >= deadline - performance.now()) break;
+          await sleep(waitMs);
+          waitMs *= 2;
+        }
+      } catch (error: unknown) {
+        // A read failed (the journal failed or closed): the next holder sends what is left.
+        if (error instanceof JournalFailedError) buffer.markFailed();
+      }
+    })();
+    // A duty lost meanwhile (`dutyStopped`) and the stop wait for it, as for the running drain.
+    running = work;
+    try {
+      await work;
+    } finally {
+      if (running === work) running = undefined;
+    }
+    return { target, acked: position.evidenceSeq };
   };
 
   return {
@@ -517,26 +677,33 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       void pump();
     },
     notify(): void {
-      if (wake !== undefined || stopped) return;
+      if (wake !== undefined || stopped || final) return;
       wake = setTimeout(() => {
         wake = undefined;
         void pump();
       }, delayMs);
       wake.unref();
     },
-    async stop(): Promise<void> {
-      stopped = true;
-      clearTimeout(wake);
-      clearTimeout(retry);
-      clearTimeout(paced);
-      clearInterval(poll);
-      inFlight?.abort(new Error('MCPack: the evidence drain stopped.'));
-      await running;
-      // 19-13: a clean shutdown anchors the last acknowledged evidence.
-      await options.checkpoints?.close();
+    finish({ deadline, flush }): Promise<FinalDrain> {
+      if (stopped && finishing === undefined) return Promise.resolve({ target: position.evidenceSeq, acked: position.evidenceSeq });
+      finishing ??= finalDrain(deadline, flush);
+      return finishing;
+    },
+    stop(stopOptions: { readonly deadline?: number } = {}): Promise<void> {
+      stopping ??= (async () => {
+        stopped = true;
+        clearTimers();
+        inFlight?.abort(new Error('MCPack: the evidence drain stopped.'));
+        if (running !== undefined) await settlesBy(running, stopOptions.deadline ?? Number.POSITIVE_INFINITY);
+        // 19-13: a clean shutdown anchors the last acknowledged evidence; 20-11a: the final drain's, at most once.
+        if (pendingAnchor !== undefined) options.checkpoints?.acked(pendingAnchor);
+        pendingAnchor = undefined;
+        await options.checkpoints?.close(stopOptions.deadline === undefined ? undefined : { deadline: stopOptions.deadline });
+      })();
+      return stopping;
     },
     async dutyStarted(): Promise<void> {
-      if (stopped) return;
+      if (stopped || final) return;
       await running;
       // What the last holder recorded: send from there (a replay the sink skips, at worst).
       const stored = readPosition(await store.get(SINK_POSITION_KEY));

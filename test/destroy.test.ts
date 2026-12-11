@@ -637,6 +637,8 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
       expect(textOf(await call(a, 'ping', { n }))).toBe('done');
       expect(textOf(await call(b, 'ping', { n }))).toBe('done');
     }
+    // B's last completed record is on disk before A fixes its target (A's flush is its own queue's).
+    await b.started.journal!.store()!.flush();
     // A's final drain sends; its write waits on the latch while B tries the duties.
     sink.up = true;
     const hold = latch();

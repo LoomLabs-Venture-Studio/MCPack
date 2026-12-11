@@ -393,6 +393,11 @@ export interface FileStateStore extends StateStore {
   readonly headSeq: number;
   /** Catch up on other copies' batches now, without the write lock (what `fresh` reads do first; 19-08). */
   catchUp(): Promise<void>;
+  /**
+   * Flush every batch queued now, `durable: false` ones included, without closing (20-11a: a shutdown's final
+   * drain reads only durable records). Resolves at once when the store isn't open or the journal failed.
+   */
+  flush(): Promise<void>;
   /** The highest configuration generation read above this copy's, or null (ADR-001 §4.7 item 10). */
   readonly supersededBy: number | null;
   journalMetrics(): JournalMetrics;
@@ -2096,6 +2101,9 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     async catchUp() {
       ensureOpen();
       await catchUp();
+    },
+    async flush() {
+      if (state === 'open') await writer!.flushQueued();
     },
     get writerNumber() {
       return writerNumber;

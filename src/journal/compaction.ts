@@ -1021,6 +1021,11 @@ export interface CompactionDuty extends DutyWork {
   tick(): Promise<void>;
   /** Whether the duty is held. */
   readonly held: boolean;
+  /**
+   * The tick running now, if any (20-11a: a shutdown waits for a compaction
+   * in progress to its end, as the store can't close under it).
+   */
+  inProgress(): Promise<void> | undefined;
 }
 
 /**
@@ -1254,6 +1259,7 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     get held() {
       return duty !== undefined;
     },
+    inProgress: () => running ?? undefined,
   };
 }
 

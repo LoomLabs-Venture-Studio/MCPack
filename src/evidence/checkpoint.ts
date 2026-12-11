@@ -431,21 +431,36 @@ const realTimer: CheckpointTimer = (ms, fire) => {
   return () => clearTimeout(timer);
 };
 
-/** Runs `call` with a signal aborted after `ms`; rejects with `timedOut()` then. */
-async function withDeadline<T>(call: (signal: AbortSignal) => Promise<T>, ms: number, timer: CheckpointTimer, timedOut: () => Error): Promise<T> {
+/**
+ * Runs `call` with a signal aborted after `ms`; rejects with `timedOut()`
+ * then, or as soon as `outer` aborts (20-11a: a shutdown's deadline), even
+ * when the call ignores its signal.
+ */
+async function withDeadline<T>(call: (signal: AbortSignal) => Promise<T>, ms: number, timer: CheckpointTimer, timedOut: () => Error, outer?: AbortSignal): Promise<T> {
   const controller = new AbortController();
   let cancel: (() => void) | undefined;
+  let aborted: (() => void) | undefined;
   const deadline = new Promise<never>((_, reject) => {
     cancel = timer(ms, () => {
       const error = timedOut();
       controller.abort(error);
       reject(error);
     });
+    if (outer !== undefined) {
+      aborted = () => {
+        const error = new Error('aborted at the shutdown deadline');
+        controller.abort(error);
+        reject(error);
+      };
+      if (outer.aborted) aborted();
+      else outer.addEventListener('abort', aborted, { once: true });
+    }
   });
   try {
     return await Promise.race([Promise.resolve().then(() => call(controller.signal)), deadline]);
   } finally {
     cancel!();
+    if (aborted !== undefined) outer?.removeEventListener('abort', aborted);
   }
 }
 
@@ -645,9 +660,15 @@ function checkpointAt(deployment: string, record: EvidenceRecord, setting: HashS
 }
 
 /** Appends `cp` within `timeoutMs`: the store's answer, or the failure's text. */
-async function appendWithin(store: CheckpointStore, cp: Checkpoint, timeoutMs: number, timer: CheckpointTimer): Promise<'ok' | 'conflict' | { readonly failed: string }> {
+async function appendWithin(
+  store: CheckpointStore,
+  cp: Checkpoint,
+  timeoutMs: number,
+  timer: CheckpointTimer,
+  outer?: AbortSignal,
+): Promise<'ok' | 'conflict' | { readonly failed: string }> {
   try {
-    const answer = await withDeadline((signal) => store.append(cp, signal), timeoutMs, timer, () => new Error(`no answer within ${timeoutMs / 1000} s`));
+    const answer = await withDeadline((signal) => store.append(cp, signal), timeoutMs, timer, () => new Error(`no answer within ${timeoutMs / 1000} s`), outer);
     if (answer?.ok === true) return 'ok';
     if (answer?.ok === false && answer.reason === 'conflict') return 'conflict';
     return { failed: `it answered ${describeValue(answer)}` };
@@ -879,8 +900,16 @@ export interface CheckpointerOptions {
 export interface Checkpointer {
   /** The sink acknowledged evidence through `record`, and the position is recorded. */
   acked(record: EvidenceRecord): void;
-  /** A clean shutdown: the last acknowledged record anchored now (a second try after a conflict or failure), then nothing more. Idempotent. */
-  close(): Promise<void>;
+  /**
+   * A clean shutdown (20-11a; draft §5.1 step 6): the interval's timer
+   * cancelled; an append in flight waited for until `deadline` (the
+   * checkpointer's `now()`), and aborted then; then at most one attempt at
+   * the newest acknowledged record, only with time left (its timeout the
+   * smaller of `timeoutMs` and the time left; aborted at `deadline`), and
+   * after a conflict nothing is read or tried again. Then nothing more.
+   * Every call returns the first call's promise.
+   */
+  close(options?: { readonly deadline?: number }): Promise<void>;
   /**
    * §8's checkpoint fields, this copy's: the checkpoints it appended (startup's
    * included), the appends that failed or met a conflict, and the seq of the
@@ -910,8 +939,11 @@ export function createCheckpointer(options: CheckpointerOptions): Checkpointer {
   let lastAppendAt = Number.NEGATIVE_INFINITY;
   let cancel: (() => void) | undefined;
   let running: Promise<void> | undefined;
+  /** The append in flight's abort (20-11a: the shutdown's deadline aborts it). */
+  let attempt: AbortController | undefined;
   let failed = false;
   let closed = false;
+  let closing: Promise<void> | undefined;
   const counts = { checkpoints: options.appended?.count ?? 0, checkpointFailures: 0 };
   /** The seq of the last checkpoint this copy appended (§8 `lastCheckpointSeq`, like `lastAckAt`: this copy's). */
   let lastAppendedSeq = options.appended?.lastSeq ?? null;
@@ -927,11 +959,21 @@ export function createCheckpointer(options: CheckpointerOptions): Checkpointer {
     }
   };
 
-  /** One append of the candidate; on a conflict, read the store again and compare. */
-  const appendOnce = async (): Promise<void> => {
+  /**
+   * One append of the candidate; on a conflict, read the store again and compare. The shutdown's attempt
+   * (`last`, 20-11a) has the time left as its timeout, and reads nothing again after a conflict.
+   */
+  const appendOnce = async (last?: { readonly timeoutMs: number }): Promise<void> => {
     const pending = candidate!;
     pending.built ??= checkpointAt(options.deployment, pending.record, options.setting, options.gateNow(), anchored);
-    const answer = await appendWithin(options.store, pending.built, options.timeoutMs, timer);
+    const controller = new AbortController();
+    attempt = controller;
+    let answer: Awaited<ReturnType<typeof appendWithin>>;
+    try {
+      answer = await appendWithin(options.store, pending.built, last?.timeoutMs ?? options.timeoutMs, timer, controller.signal);
+    } finally {
+      if (attempt === controller) attempt = undefined;
+    }
     lastAppendAt = now();
     if (answer === 'ok') {
       anchored = pending.built;
@@ -942,7 +984,7 @@ export function createCheckpointer(options: CheckpointerOptions): Checkpointer {
       return;
     }
     counts.checkpointFailures += 1;
-    if (answer !== 'conflict') return;
+    if (answer !== 'conflict' || last !== undefined) return;
     let latest: Checkpoint | null;
     try {
       latest = await readLatestCheckpoint(options.store, { deployment: options.deployment, timeoutMs: options.timeoutMs, timer });
@@ -974,20 +1016,44 @@ export function createCheckpointer(options: CheckpointerOptions): Checkpointer {
     cancel = timer(Math.max(0, lastAppendAt + options.intervalMs - now()), run);
   };
 
+  /** Whether `work` settles by `deadline` (`now()`), timed with the checkpointer's timer; never rejects. */
+  const settlesBy = (work: Promise<unknown>, deadline: number): Promise<boolean> => {
+    const settled = work.then(
+      () => true,
+      () => true,
+    );
+    if (deadline === Number.POSITIVE_INFINITY) return settled;
+    return new Promise<boolean>((resolve) => {
+      const stop = timer(Math.max(0, deadline - now()), () => resolve(false));
+      void settled.then(() => {
+        stop();
+        resolve(true);
+      });
+    });
+  };
+
   return {
     acked(record: EvidenceRecord): void {
       if (failed || closed || !newer(record) || (candidate !== null && record.seq <= candidate.record.seq)) return;
       candidate = { record };
       schedule();
     },
-    async close(): Promise<void> {
-      if (closed) return;
-      closed = true;
-      cancel?.();
-      cancel = undefined;
-      await running;
-      // One more try when the first met a conflict and adopted the store's new latest.
-      for (let attempt = 0; attempt < 2 && candidate !== null && !failed; attempt += 1) await appendOnce();
+    close(closeOptions: { readonly deadline?: number } = {}): Promise<void> {
+      closing ??= (async () => {
+        closed = true;
+        cancel?.();
+        cancel = undefined;
+        const deadline = closeOptions.deadline ?? Number.POSITIVE_INFINITY;
+        // An append in flight, until the deadline; aborted then, with nothing tried after it.
+        if (running !== undefined && !(await settlesBy(running, deadline))) {
+          attempt?.abort();
+          return;
+        }
+        const left = deadline - now();
+        if (candidate === null || failed || left <= 0) return;
+        await appendOnce({ timeoutMs: Math.min(options.timeoutMs, left) });
+      })();
+      return closing;
     },
     metrics() {
       return { ...counts, lastCheckpointSeq: lastAppendedSeq };

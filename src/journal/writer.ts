@@ -427,6 +427,20 @@ export class JournalWriter {
   }
 
   /**
+   * Flush everything queued now, `durable: false` batches included, without
+   * stopping (20-11a: a shutdown's final drain reads only what is on disk).
+   * Resolves once the flushes are done, at once when the writer stopped or
+   * failed. Batches queued meanwhile are flushed too.
+   */
+  async flushQueued(): Promise<void> {
+    clearTimeout(this.#idle);
+    this.#idle = undefined;
+    while (!this.#halted && (this.#flushing !== null || (this.#queue.length > 0 && this.#failure === null))) {
+      await (this.#flushing ?? this.#flush(true)).catch(() => undefined);
+    }
+  }
+
+  /**
    * Flush everything queued, `durable: false` batches included, and stop:
    * later batches fail. Resolves once the last flush is done. With
    * `timeoutMs`, a write lock that stays busy (another process holds it, or

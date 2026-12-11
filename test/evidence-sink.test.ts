@@ -174,6 +174,8 @@ async function measuredThrough(started: Assembled, count: number): Promise<void>
 /** Wait until the sink has acknowledged everything in the journal. */
 async function drained(started: Assembled): Promise<number> {
   let head = 0;
+  // A call's completed record rides the next flush: on disk now, so it is the head (20-11a: the shutdown sends it).
+  await started.journal!.store()!.flush();
   await vi.waitFor(async () => {
     const all = await journalEvidence(started);
     head = all[all.length - 1]!.evidenceSeq;
@@ -1031,13 +1033,13 @@ describe('20-11a: the final drain (draft §5.1 steps 4 and 5) and the stop (step
     const outcome = await drain.finish({ deadline: t0 + 1_000 });
     const took = performance.now() - t0;
     expect(outcome).toEqual({ target: 3, acked: 0 });
-    // At 0, 100, 300 and 700 ms; the next would be at 1,500, past the deadline.
+    // At 0, 100, 300 and 700 ms; the next would be at 1,500, past the deadline, so it ends there.
     expect(at).toHaveLength(4);
     const gaps = at.slice(1).map((t, i) => t - at[i]!);
     expect(gaps[0]).toBeGreaterThanOrEqual(95);
     expect(gaps[1]).toBeGreaterThanOrEqual(195);
     expect(gaps[2]).toBeGreaterThanOrEqual(395);
-    expect(took).toBeGreaterThanOrEqual(990);
+    expect(took).toBeGreaterThanOrEqual(690);
     expect(took).toBeLessThan(1_000 + 1_000);
     expect(drain.status().sinkFailures).toBe(5);
   });

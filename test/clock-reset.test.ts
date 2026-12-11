@@ -1248,8 +1248,9 @@ describe('a clock record the gate logged is in the journal after a clean shutdow
     a.wall = T0;
     expect(a.assembled.gate.clockMetrics()).toMatchObject({ alarms: 1, active: false });
     expect(warn.mock.calls.map(([line]) => String(line).slice(0, 34))).toEqual(['MCPack: clock alarm: the system cl', 'MCPack: clock alarm cleared: the s']);
-    // A clean shutdown starts while raised is still in fsync; the disk answers once the store is closing.
-    a.assembled.handle.destroy();
+    // A clean shutdown starts while raised is still in fsync; the disk answers once the store is closing. 20-11a:
+    // with no time for a final drain (its flush would wait in that fsync until the drain deadline).
+    a.assembled.handle.destroy({ timeoutMs: 0 });
     const closing = a.assembled.journal!.close();
     await vi.waitFor(() => expect(store.get('probe')).rejects.toThrow('the state store is closed'));
     holding = false;
