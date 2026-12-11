@@ -1004,7 +1004,7 @@ describe("20-04: the one-time confirmation in a copy that skipped startup's exte
     const raced = journal(undefined, [9]);
     expect(await writeCheckpointConfirmation(raced, enable, 7, fence)).toBe(true);
     expect(raced.commits).toHaveLength(1);
-    // Three lost races (a fence this copy no longer holds conflicts the same way): not written.
+    // Three lost races on the record: not written.
     const busy = journal(undefined, [1, 2, 3]);
     expect(await writeCheckpointConfirmation(busy, enable, 7, fence)).toBe(false);
     expect(busy.commits).toHaveLength(3);
@@ -1040,6 +1040,36 @@ describe("20-04: the one-time confirmation in a copy that skipped startup's exte
     );
     expect(lines[1]).toContain("couldn't be written yet (the journal failed);");
     expect(lines[2]).toContain("couldn't be written yet (down);");
+  });
+
+  it('a commit refused on the drain duty\'s fence (carry 27): reported to the duty at once and not tried again with that fence; the copy logs it and keeps the confirmation', async () => {
+    const fence = { 'mcpack/duty/drain': 3 };
+    const stale = () => {
+      const commits: unknown[] = [];
+      return {
+        commits,
+        get: async () => undefined,
+        commit: async (batch: unknown) => {
+          commits.push(batch);
+          return { ok: false as const, conflict: 'version:mcpack/duty/drain' };
+        },
+      };
+    };
+    const reported: Readonly<Record<string, number>>[] = [];
+    const j = stale();
+    expect(await writeCheckpointConfirmation(j, { seq: 9, evidenceSeq: 4 }, 7, fence, (f) => reported.push(f))).toBe(false);
+    expect(reported).toEqual([fence]);
+    expect(j.commits).toHaveLength(1);
+    // Without a listener, the same answer.
+    expect(await writeCheckpointConfirmation(stale(), { seq: 9, evidenceSeq: 4 }, 7, fence)).toBe(false);
+    // Through the drain duty's start: the duty is told; the line is logged; the confirmation waits for the next takeover.
+    const told: Readonly<Record<string, number>>[] = [];
+    const lines: string[] = [];
+    const slot = { confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: { fence: () => fence, fenceRefused: (f: Readonly<Record<string, number>>) => told.push(f) } as never };
+    await writeUnwrittenConfirmation(slot, stale(), () => 7, (line) => lines.push(line));
+    expect(told).toEqual([fence]);
+    expect(lines).toEqual([confirmationNotWrittenLine(9)]);
+    expect(slot.confirmation).not.toBeNull();
   });
 });
 
