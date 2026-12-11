@@ -36,8 +36,11 @@
  * journal: `config.evidence.enableCheckpointsAtSeq` set to the journal's last
  * seq, which the refusal prints. It then writes the state record
  * `mcpack/checkpoints-enabled` ({@link CHECKPOINTS_ENABLED_KEY}) and anchors
- * the journal's checkpoint records. Bound to the journal's last seq, a value
- * left in the configuration confirms nothing later.
+ * the journal's checkpoint records. A copy that verified it but skipped the
+ * extend, because another copy held the drain duty, writes the record once
+ * it takes that duty over ({@link writeCheckpointConfirmation}, 20-04).
+ * Bound to the journal's last seq, a value left in the configuration
+ * confirms nothing later.
  *
  * **While serving**, the drain anchors acknowledged evidence
  * ({@link createCheckpointer}): after the sink acknowledged a batch, at most
@@ -54,11 +57,12 @@
  */
 import { createHash } from 'node:crypto';
 import type { Digest } from '../crypto/digest.js';
+import { refusedOnFence } from '../journal/duties.js';
 import type { FileOps } from '../journal/fileops.js';
 import { canonicalJson, isHashSetting, parseDigest, type JournalRecord } from '../journal/format.js';
 import { inspectJournal } from '../journal/recover.js';
 import { describeValue } from '../roles.js';
-import type { EvidenceRecord, HashSetting } from '../state/store.js';
+import type { CommitBatch, CommitOptions, CommitResult, EvidenceRecord, HashSetting, Versioned } from '../state/store.js';
 import type { Checkpoint, CheckpointStore } from './sink.js';
 
 // ─── Constants ──────────────────────────────────────────────────────────────────
@@ -75,6 +79,24 @@ export const CHECKPOINT_READ_TIMEOUT_MS = 10_000;
  */
 export const CHECKPOINTS_ENABLED_KEY = 'mcpack/checkpoints-enabled';
 
+/**
+ * The deployment's last known anchor **[INTERNAL]** (20-04; carry 21):
+ * `{ v: 0, seq }`, the highest seq of a checkpoint the store is known to
+ * hold. Whichever copy learns of a higher one records it
+ * ({@link recordAnchor}): startup, the drain's checkpoints, the compaction
+ * duty when it reads the store. A compaction made while the store is away
+ * carries it, so the `alarm_gap` its kept file may need at the raw-data
+ * deadline names the stretch after it, not one from seq 1 (which a restart
+ * refuses). The one-time confirmation clears it: the store it named was
+ * replaced by an empty one.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const ANCHOR_KEY = 'mcpack/anchor';
+
+/** How many times {@link recordAnchor} tries after a conflict. */
+const ANCHOR_RECORD_TRIES = 3;
+
 /** How many conflicts startup's extend step accepts before it refuses. @since v2.0 (Phase 19) */
 export const MAX_STARTUP_CONFLICTS = 3;
 
@@ -84,6 +106,89 @@ const DEPLOYMENT_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const CHECKPOINT_KEYS: readonly string[] = Object.freeze(
   ['v', 'deployment', 'seq', 'head', 'evidenceSeq', 'evidenceHead', 'policyHash', 'setting', 'ts', 'prev'].sort(),
 );
+
+// ─── The last known anchor (20-04) ──────────────────────────────────────────────
+
+/** The seq an {@link ANCHOR_KEY} record names, or null for anything else. @since v2.0 (Phase 20) */
+export function readAnchorRecord(value: unknown): number | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const { v, seq } = value as Record<string, unknown>;
+  return v === 0 && typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq : null;
+}
+
+/** What {@link recordAnchor} needs of the journal: a store's `get` and `commit`. @since v2.0 (Phase 20) */
+export interface AnchorJournal {
+  get(key: string, opts?: { readonly fresh?: boolean }): Promise<Versioned<unknown> | undefined>;
+  commit(batch: CommitBatch, opts?: CommitOptions): Promise<CommitResult>;
+}
+
+/**
+ * Records `seq` as the deployment's last known anchor ({@link ANCHOR_KEY}),
+ * unless the record already names it or a later one: a compare-and-set,
+ * tried again (reading afresh) after a conflict, `durable: false` (it rides
+ * the next flush; a crash before it lands leaves an older anchor, and a
+ * restart after a long outage is then refused, as before 20-04). Never
+ * throws: a journal that refuses or fails leaves the record as it was.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export async function recordAnchor(journal: AnchorJournal, seq: number): Promise<void> {
+  for (let attempt = 0; attempt < ANCHOR_RECORD_TRIES; attempt += 1) {
+    try {
+      const found = await journal.get(ANCHOR_KEY, attempt === 0 ? undefined : { fresh: true });
+      if ((readAnchorRecord(found?.value) ?? -1) >= seq) return;
+      const written = await journal.commit({ expect: { [ANCHOR_KEY]: found?.version ?? 0 }, put: { [ANCHOR_KEY]: { v: 0, seq } } }, { durable: false });
+      if (written.ok) return;
+    } catch {
+      return;
+    }
+  }
+}
+
+/**
+ * The one-time confirmation's batch: its {@link CHECKPOINTS_ENABLED_KEY}
+ * record, and the last known anchor cleared (it named the store this empty
+ * one replaced; 20-04).
+ */
+function confirmationPut(enable: { readonly seq: number; readonly evidenceSeq: number }, ts: number): Record<string, unknown> {
+  return { [CHECKPOINTS_ENABLED_KEY]: { v: 0, ...enable, ts }, [ANCHOR_KEY]: null };
+}
+
+/**
+ * 20-04 (carry 11): writes the one-time confirmation's record for a copy
+ * that verified it at startup but skipped the extend (another copy held the
+ * drain duty), once this copy holds that duty: exactly once across copies.
+ * The record is read afresh, and nothing is written when it already names
+ * `enable.seq`; otherwise a compare-and-set, with `fence` (the drain duty's),
+ * read again after a conflict on the record, at most three times. A commit
+ * refused on the fence's key is reported to `fenceRefused` (carry 27: the
+ * duty re-reads its epoch record at once) and not tried again with that
+ * fence. Resolves true once the record names `enable.seq`, false when it
+ * couldn't be written (this copy tries again before its drain's next send,
+ * and whenever it takes the duty).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export async function writeCheckpointConfirmation(
+  journal: AnchorJournal,
+  enable: { readonly seq: number; readonly evidenceSeq: number },
+  ts: number,
+  fence: Readonly<Record<string, number>>,
+  fenceRefused?: (fence: Readonly<Record<string, number>>) => void,
+): Promise<boolean> {
+  for (let attempt = 0; attempt < ANCHOR_RECORD_TRIES; attempt += 1) {
+    const found = await journal.get(CHECKPOINTS_ENABLED_KEY, { fresh: true });
+    const value = found?.value;
+    if (typeof value === 'object' && value !== null && (value as { seq?: unknown }).seq === enable.seq) return true;
+    const written = await journal.commit({ expect: { ...fence, [CHECKPOINTS_ENABLED_KEY]: found?.version ?? 0 }, put: confirmationPut(enable, ts) });
+    if (written.ok) return true;
+    if (refusedOnFence(fence, written)) {
+      fenceRefused?.(fence);
+      return false;
+    }
+  }
+  return false;
+}
 
 // ─── The checkpoint chain ───────────────────────────────────────────────────────
 
@@ -590,6 +695,8 @@ export class StartupAnchor {
   /** `checkpoint` records after the latest's seq, in order, with the setting after each. */
   readonly #pending: { readonly record: EvidenceRecord; readonly setting: HashSetting }[] = [];
   #enable: { readonly seq: number; readonly evidenceSeq: number } | null = null;
+  /** Whether {@link extend} wrote the confirmation's record. */
+  #confirmed = false;
   #verified = false;
   #appended = 0;
   #lastAppendedSeq: number | null = null;
@@ -603,6 +710,16 @@ export class StartupAnchor {
   /** The store's latest checkpoint as this copy last read or extended it. */
   get latest(): Checkpoint | null {
     return this.#latest;
+  }
+
+  /**
+   * 20-04 (carry 11): the confirmation this copy verified and {@link extend}
+   * didn't write (this copy skipped it: another copy held the drain duty),
+   * or null. {@link writeCheckpointConfirmation} writes it once this copy
+   * holds that duty.
+   */
+  get unwrittenConfirmation(): { readonly seq: number; readonly evidenceSeq: number } | null {
+    return this.#confirmed ? null : this.#enable;
   }
 
   /** How many checkpoints {@link extend} appended, and the last one's seq (null for none): §8's counts start there. */
@@ -657,9 +774,9 @@ export class StartupAnchor {
     const timeoutMs = this.#options.timeoutMs ?? CHECKPOINT_READ_TIMEOUT_MS;
     const timer = this.#options.timer ?? realTimer;
     if (this.#enable !== null) {
-      const put = { [CHECKPOINTS_ENABLED_KEY]: { v: 0, ...this.#enable, ts: context.gateNow() } };
-      const written = await context.commit(put);
+      const written = await context.commit(confirmationPut(this.#enable, context.gateNow()));
       if (!written.ok) throw new Error('MCPack: internal: the journal refused the checkpoints-enabled record.');
+      this.#confirmed = true;
     }
     let conflicts = 0;
     let next = 0;
@@ -716,6 +833,12 @@ export interface CheckpointerOptions {
   readonly verify: (cp: Checkpoint) => Promise<Divergence | null>;
   /** The operator log; default `console.error`. */
   readonly log?: (line: string) => void;
+  /**
+   * 20-04: the store holds `cp` (appended, or adopted after a conflict): the
+   * deployment's last known anchor ({@link recordAnchor}). Awaited; a throw
+   * is ignored.
+   */
+  readonly onAnchored?: (cp: Checkpoint) => void | Promise<void>;
   /** A monotonic millisecond clock for the interval; default `performance.now`. */
   readonly now?: () => number;
   readonly timer?: CheckpointTimer;
@@ -768,6 +891,15 @@ export function createCheckpointer(options: CheckpointerOptions): Checkpointer {
 
   const newer = (record: EvidenceRecord): boolean => record.seq > (anchored?.seq ?? 0) && record.evidenceSeq >= (anchored?.evidenceSeq ?? 0);
 
+  /** 20-04: tell the journal the store holds `cp`. */
+  const learned = async (cp: Checkpoint): Promise<void> => {
+    try {
+      await options.onAnchored?.(cp);
+    } catch {
+      // Ignored: the anchor recorded stays the older one (see recordAnchor).
+    }
+  };
+
   /** One append of the candidate; on a conflict, read the store again and compare. */
   const appendOnce = async (): Promise<void> => {
     const pending = candidate!;
@@ -779,6 +911,7 @@ export function createCheckpointer(options: CheckpointerOptions): Checkpointer {
       counts.checkpoints += 1;
       lastAppendedSeq = anchored.seq;
       if (candidate === pending) candidate = null;
+      await learned(anchored);
       return;
     }
     counts.checkpointFailures += 1;
@@ -798,6 +931,7 @@ export function createCheckpointer(options: CheckpointerOptions): Checkpointer {
     anchored = latest;
     // The next attempt names the new latest; a candidate it already covers is dropped.
     if (candidate !== null) candidate = newer(candidate.record) ? { record: candidate.record } : null;
+    await learned(latest);
   };
 
   const run = (): void => {

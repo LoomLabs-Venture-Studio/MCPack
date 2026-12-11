@@ -17,7 +17,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { holdStatement, jsonDigest, statementDigestOf } from '../src/approvals/statement.js';
 import { canonicalise } from '../src/canonical.js';
 import { SealCounter, SealLimitError, sealCounterKey } from '../src/crypto/seal.js';
-import { appendVerdict, readStartupAnchor } from '../src/evidence/checkpoint.js';
+import { appendVerdict, checkpointDigest, readStartupAnchor } from '../src/evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../src/evidence/sink.js';
 import { holdKeyOf, requestKeyOf, stateSealCounterStore } from '../src/holds/hold-store.js';
 import { CARRIED_KEY, JournalChain, prepareRecord } from '../src/journal/chain.js';
@@ -1138,6 +1138,292 @@ describe('a restart while the checkpoint store is behind two compactions: the al
     await expect(restart(gone.h, gone.cps)).rejects.toThrow(
       keptFileRefusal(gone.latest.seq, gone.second, `its ${KEPT_FILE} file is missing and no alarm_gap record names seq ${gone.latest.seq + 1}–${gone.second - 1}`),
     );
+  });
+});
+
+// ─── 20-04: the restart residuals (carry 21; D-20-19) ────────────────────────
+
+describe('20-04: a checkpoint at the replaced head, and the last known anchor (carry 21)', () => {
+  type Stretch = { readonly fromSeq: number; readonly throughSeq: number };
+  type Store = ReturnType<typeof checkpointStore>;
+  /** The deployment's last known anchor: an internal state key (20-04). */
+  const ANCHOR = 'mcpack/anchor';
+
+  /** A copy started as a served copy starts: the startup comparison with the store, then its checkpoints. */
+  async function restart(h: JournalHome, cps: CheckpointStore): Promise<FileStateStore> {
+    const anchor = await readStartupAnchor({ store: cps, deployment: DEPLOYMENT, declared: true });
+    const store = storeOf(h, { startupCheck: anchor });
+    await store.open();
+    await anchor.extend({ commit: (put) => store.commit({ put }), journalPath: join(h.dir, JOURNAL_FILE), fileOps: createFileOps(), gateNow: () => T0 });
+    return store;
+  }
+
+  /** The journal's last evidence record. */
+  async function lastEvidence(store: FileStateStore): Promise<{ readonly seq: number; readonly hash: string; readonly evidenceSeq: number }> {
+    const last = (await store.readAfter(0, { limit: 1_000_000 })).filter((r) => r.kind === 'evidence').at(-1);
+    if (last?.kind !== 'evidence') throw new Error('no evidence');
+    return last.record;
+  }
+
+  /** The store acknowledges a checkpoint at the evidence record `record`, extending its chain (as the drain's checkpointer does). */
+  function anchorAt(cps: Store, record: { readonly seq: number; readonly hash: string; readonly evidenceSeq: number }): Checkpoint {
+    const top = cps.held.at(-1) ?? null;
+    const cp = {
+      v: 0, deployment: DEPLOYMENT, seq: record.seq, head: record.hash, evidenceSeq: record.evidenceSeq, evidenceHead: record.hash,
+      policyHash: POLICY, setting: SETTING, ts: T0, prev: top === null ? null : checkpointDigest(top),
+    } as unknown as Checkpoint;
+    cps.held.push(cp);
+    return cp;
+  }
+
+  /** Every alarm_gap record the open store reads (its kept file's too, while there is one): the stretch it names. */
+  async function gapsOf(store: FileStateStore): Promise<Stretch[]> {
+    const records = await store.readAfter(0, { limit: 1_000_000 });
+    return records.flatMap((r) => (r.kind === 'evidence' && r.record.phase === 'alarm_gap' ? [(r.record as unknown as { unverifiable: Stretch }).unverifiable] : []));
+  }
+
+  const compactionOf = async (store: FileStateStore) => readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!;
+
+  it('settleKept (R-2): a checkpoint at exactly the replaced head anchors the kept file, which settles with no alarm_gap; one evidence record short, it waits', async () => {
+    const h = await home();
+    const cps = checkpointStore();
+    const store = await restart(h, cps);
+    await fill(store);
+    await sinkAcked(store);
+    // The journal's last two records before the compaction are evidence: the replaced head, and one before it.
+    await unsentEvidence(store);
+    const short = await lastEvidence(store);
+    await unsentEvidence(store);
+    const head = await lastEvidence(store);
+    anchorAt(cps, short);
+    dayLater(h);
+    const duty = dutyOf(store, h, cps);
+    await duty.tick();
+    expect((await compactionOf(store)).kept).toMatchObject({ replacedHeadSeq: head.seq, anchoredSeq: short.seq, checkpoints: true });
+    await sinkAcked(store);
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(true);
+    // The store anchors the replaced head, long before the raw-data deadline: anchored, as startup links the snapshot to it.
+    anchorAt(cps, head);
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    expect((await compactionOf(store)).kept).toBeNull();
+    // What the duty learned is the deployment's last known anchor, for a compaction made while the store is away.
+    expect((await store.get(ANCHOR))?.value).toEqual({ v: 0, seq: head.seq });
+    expect(await gapsOf(store)).toEqual([]);
+    await store.close();
+  });
+
+  /**
+   * The store stops exactly at the first compaction's replaced head, then stays away or stays there past the kept
+   * file's raw-data deadline; a second compaction runs, and its kept file (the first snapshot onward) waits.
+   */
+  async function stoppedAtHead(variant: 'away' | 'reachable') {
+    const h = await home();
+    const cps = checkpointStore();
+    const store = await restart(h, cps);
+    await fill(store);
+    await sinkAcked(store);
+    await unsentEvidence(store);
+    const head = await lastEvidence(store);
+    const latest = anchorAt(cps, head);
+    dayLater(h);
+    const duty = dutyOf(store, h, cps);
+    await duty.tick();
+    const first = await compactionOf(store);
+    expect(first.kept).toMatchObject({ replacedHeadSeq: head.seq, anchoredSeq: head.seq });
+    await sinkAcked(store);
+    if (variant === 'away') cps.down = true;
+    h.clock.t += RAW_DATA_DEADLINE_MS + 1;
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    const settleGaps = await gapsOf(store);
+    expect(await store.commit({ put: { k: 7 } })).toEqual({ ok: true });
+    await sinkAcked(store);
+    await duty.tick();
+    expect(store.journalMetrics().compactions).toBe(2);
+    expect(existsSync(keptPath(h))).toBe(true);
+    const second = await compactionOf(store);
+    await store.close();
+    cps.down = false;
+    return { h, cps, latest, first, second, settleGaps };
+  }
+
+  it('a store stopped exactly at the replaced head, away or reachable: after two compactions the restart is accepted (the kept file\'s snapshot links to that checkpoint); the store then catches up, the kept file settles, and later restarts verify as usual', async () => {
+    for (const variant of ['away', 'reachable'] as const) {
+      const s = await stoppedAtHead(variant);
+      expect(s.cps.held.at(-1)).toBe(s.latest);
+      expect(s.latest.seq).toBe(s.first.restatementSeq - 1);
+      const again = await restart(s.h, s.cps);
+      expect((await again.get('k'))?.value).toBe(7);
+      // No alarm_gap for an empty stretch: nothing between that checkpoint and the first snapshot is unverifiable.
+      expect(s.settleGaps).toEqual([]);
+      // The second compaction kept the anchor, whether or not the store answered then.
+      expect(s.second.kept).toMatchObject({ anchoredSeq: s.latest.seq });
+      // Startup's checkpoints reached the store, through the second snapshot; the kept file then settles.
+      expect(s.cps.held.at(-1)!.seq).toBe(s.second.restatementSeq);
+      await sinkAcked(again);
+      await dutyOf(again, s.h, s.cps).tick();
+      expect(existsSync(keptPath(s.h))).toBe(false);
+      await again.close();
+      const later = await restart(s.h, s.cps);
+      expect((await later.get('k'))?.value).toBe(7);
+      await later.close();
+    }
+  });
+
+  it('checkBeforeJournal at that boundary: the kept file\'s snapshot must link to the checkpoint in both chains and restate its setting; a seq before it still needs the alarm_gap, a seq after it the same record, and an altered kept file is refused', async () => {
+    const s = await stoppedAtHead('away');
+    const records: JournalRecord[] = [];
+    await inspectJournal(join(s.h.dir, JOURNAL_FILE), createFileOps(), { onBatch: (b) => void records.push(...b.records) });
+    const r = records[0]!;
+    if (r.kind !== 'evidence') throw new Error('no restatement');
+    const compactionRecord = records.find((x) => x.kind === 'state' && x.key === COMPACTION_KEY);
+    const compaction = readCompactionRecord(compactionRecord?.kind === 'state' ? compactionRecord.value : undefined)!;
+    const snapshot = { restatement: r.record as never, records: records.filter((x) => (x.kind === 'evidence' ? x.record.seq : x.seq) <= compaction.throughSeq), compaction, alarmGaps: [] };
+    const args = { dir: s.h.dir, fileOps: createFileOps(), latest: s.latest, snapshot };
+    const keptFrom = s.first.restatementSeq;
+    const refusal = (why: string) => keptFileRefusal(s.latest.seq, r.record.seq, `its ${KEPT_FILE} file starts right after it (at seq ${keptFrom}, a snapshot) and ${why}`);
+    expect(await checkBeforeJournal(args)).toBe('kept_file_linked');
+    const other = `sha384:${'9'.repeat(96)}`;
+    await expect(checkBeforeJournal({ ...args, latest: { ...s.latest, head: other } as Checkpoint })).rejects.toThrow(refusal("that snapshot doesn't link to it"));
+    await expect(checkBeforeJournal({ ...args, latest: { ...s.latest, evidenceHead: other } as Checkpoint })).rejects.toThrow(refusal("that snapshot's evidence chain doesn't link to it"));
+    await expect(checkBeforeJournal({ ...args, latest: { ...s.latest, setting: { ...SETTING, contentKeyId: 'k9' } } })).rejects.toThrow(refusal('that snapshot restates another hash setting'));
+    // One before: the stretch to the snapshot isn't empty, and no alarm_gap names it.
+    await expect(checkBeforeJournal({ ...args, latest: { ...s.latest, seq: s.latest.seq - 1 } })).rejects.toThrow(
+      keptFileRefusal(s.latest.seq - 1, r.record.seq, `its ${KEPT_FILE} file starts after it too (at seq ${keptFrom}, a snapshot) and no alarm_gap record in it names seq ${s.latest.seq}–${s.latest.seq}`),
+    );
+    // One after: inside the kept file, whose record there has another hash.
+    await expect(checkBeforeJournal({ ...args, latest: { ...s.latest, seq: keptFrom } })).rejects.toThrow(`its ${KEPT_FILE} file has another record at seq ${keptFrom}`);
+    // A kept file that doesn't reproduce the snapshot.
+    const edited = snapshot.records.map((x) => (x.kind === 'state' && x.key === 'k' ? { ...x, value: 99 } : x));
+    await expect(checkBeforeJournal({ ...args, snapshot: { ...snapshot, records: edited } })).rejects.toThrow(/doesn't reproduce the snapshot's records/);
+    // A kept file altered after its first record.
+    const bytes = readFileSync(keptPath(s.h));
+    const at = bytes.indexOf(Buffer.from('pln_a'));
+    expect(at).toBeGreaterThan(0);
+    bytes[at + 4] = 'b'.charCodeAt(0);
+    writeFileSync(keptPath(s.h), bytes);
+    await expect(checkBeforeJournal(args)).rejects.toThrow(/its journal\.kept file doesn't verify up to the snapshot's link/);
+  });
+
+  /**
+   * The store anchors a record after `fill`, then is away from right after the first compaction, across two raw-data
+   * deadlines: each kept file goes with an alarm_gap, and the second compaction is made while the store is away. With
+   * `third`, a third compaction runs too (still away), so the second alarm_gap is in the kept file.
+   */
+  async function awayAcrossTwoDeadlines(third: boolean) {
+    const h = await home();
+    const cps = checkpointStore();
+    const store = await restart(h, cps);
+    await fill(store);
+    await sinkAcked(store);
+    const latest = anchorAt(cps, await lastEvidence(store));
+    expect(await store.commit({ put: { k: 3 } })).toEqual({ ok: true });
+    dayLater(h);
+    const duty = dutyOf(store, h, cps);
+    await duty.tick();
+    await sinkAcked(store);
+    cps.down = true;
+    h.clock.t += RAW_DATA_DEADLINE_MS + 1;
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    expect(await store.commit({ put: { k: 7 } })).toEqual({ ok: true });
+    await sinkAcked(store);
+    await duty.tick();
+    expect(store.journalMetrics().compactions).toBe(2);
+    const second = await compactionOf(store);
+    await sinkAcked(store);
+    h.clock.t += RAW_DATA_DEADLINE_MS + 1;
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    if (third) {
+      expect(await store.commit({ put: { k: 8 } })).toEqual({ ok: true });
+      await sinkAcked(store);
+      await duty.tick();
+      expect(store.journalMetrics().compactions).toBe(3);
+      expect(existsSync(keptPath(h))).toBe(true);
+    }
+    const gaps = await gapsOf(store);
+    await store.close();
+    cps.down = false;
+    return { h, cps, latest, second, gaps };
+  }
+
+  it('the store away across two raw-data deadlines, the second compaction made while it is away: the alarm_gap names exactly the unverifiable stretch, and the restart is accepted, the second kept file gone or a third compaction\'s kept file holding that alarm_gap', async () => {
+    for (const third of [false, true]) {
+      const s = await awayAcrossTwoDeadlines(third);
+      const again = await restart(s.h, s.cps);
+      expect((await again.get('k'))?.value).toBe(third ? 8 : 7);
+      // The compaction made while the store was away carried the last known anchor.
+      expect(s.second.kept).toMatchObject({ anchoredSeq: s.latest.seq });
+      // The second alarm_gap names the store's latest + 1 through the second snapshot's replaced head.
+      expect(s.gaps.at(-1)).toEqual({ fromSeq: s.latest.seq + 1, throughSeq: s.second.restatementSeq - 1 });
+      if (third) {
+        // Startup's checkpoints reached the store; the third kept file then settles.
+        await sinkAcked(again);
+        await dutyOf(again, s.h, s.cps).tick();
+        expect(existsSync(keptPath(s.h))).toBe(false);
+      }
+      await again.close();
+      await (await restart(s.h, s.cps)).close();
+    }
+  });
+
+  it('a first compaction made while the store is away carries the anchor the journal records (the drain\'s checkpointer records each append): the alarm_gap at its deadline names exactly the stretch after it, and the restart is accepted', async () => {
+    const h = await home();
+    const cps = checkpointStore();
+    const store = await restart(h, cps);
+    await fill(store);
+    await sinkAcked(store);
+    // The drain's checkpointer anchors the acknowledged evidence and records it; then the store goes away.
+    const known = anchorAt(cps, await lastEvidence(store)).seq;
+    const current = await store.get(ANCHOR);
+    expect(await store.commit({ expect: { [ANCHOR]: current?.version ?? 0 }, put: { [ANCHOR]: { v: 0, seq: known } } })).toEqual({ ok: true });
+    cps.down = true;
+    dayLater(h);
+    const duty = dutyOf(store, h, cps);
+    await duty.tick();
+    const compaction = await compactionOf(store);
+    await sinkAcked(store);
+    h.clock.t += RAW_DATA_DEADLINE_MS + 1;
+    await duty.tick();
+    expect(existsSync(keptPath(h))).toBe(false);
+    const gaps = await gapsOf(store);
+    await store.close();
+    cps.down = false;
+    const again = await restart(h, cps);
+    expect((await again.get('k'))?.value).toBe(2);
+    await again.close();
+    expect(compaction.kept).toMatchObject({ anchoredSeq: known });
+    expect(gaps).toEqual([{ fromSeq: known + 1, throughSeq: compaction.restatementSeq - 1 }]);
+  });
+
+  it('the last known anchor while the store is away: none recorded, none carried (the alarm_gap starts at seq 1, as before); a record is carried', async () => {
+    const h = await home();
+    const cps = checkpointStore();
+    const store = storeOf(h);
+    await store.open();
+    await fill(store);
+    await sinkAcked(store);
+    cps.down = true;
+    dayLater(h);
+    const duty = dutyOf(store, h, cps);
+    await duty.tick();
+    expect((await compactionOf(store)).kept).toMatchObject({ anchoredSeq: null });
+    await sinkAcked(store);
+    h.clock.t += RAW_DATA_DEADLINE_MS + 1;
+    await duty.tick();
+    const first = await compactionOf(store);
+    expect(await gapsOf(store)).toEqual([{ fromSeq: 1, throughSeq: first.restatementSeq - 1 }]);
+    expect(await store.get(ANCHOR)).toBeUndefined();
+    // A recorded anchor (the store held seq 3 before it went away) is carried into the next compaction.
+    expect(await store.commit({ put: { [ANCHOR]: { v: 0, seq: 3 }, k: 9 } })).toEqual({ ok: true });
+    await sinkAcked(store);
+    await duty.tick();
+    expect(store.journalMetrics().compactions).toBe(2);
+    expect((await compactionOf(store)).kept).toMatchObject({ anchoredSeq: 3 });
+    await store.close();
   });
 });
 

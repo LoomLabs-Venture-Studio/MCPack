@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import {
+  ANCHOR_KEY,
   appendVerdict,
   behindCheckpointStore,
   CHECKPOINT_READ_TIMEOUT_MS,
@@ -43,11 +44,14 @@ import {
   MAX_STARTUP_CONFLICTS,
   parseCheckpointsFile,
   readEnableCheckpointsAtSeq,
+  readAnchorRecord,
   readLatestCheckpoint,
   readStartupAnchor,
+  recordAnchor,
   rewrittenAtCheckpoint,
   settingDiffersAtCheckpoint,
   StartupAnchor,
+  writeCheckpointConfirmation,
 } from '../src/evidence/checkpoint.js';
 import type { CheckpointTimer } from '../src/evidence/checkpoint.js';
 import * as fsp from 'node:fs/promises';
@@ -62,12 +66,13 @@ import { inspectJournal } from '../src/journal/recover.js';
 import { MCPACK_EXIT, runMcpackCli } from '../src/journal/tool.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, ENABLE_CHECKPOINTS_NEEDS_STORE, extendAsDrainHolder, fencedCheckpoints, startAssembled } from '../src/serve.js';
+import { assemble, confirmationNotWrittenLine, ENABLE_CHECKPOINTS_NEEDS_STORE, extendAsDrainHolder, fencedCheckpoints, startAssembled, writeUnwrittenConfirmation } from '../src/serve.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import type { EvidenceRecord, HashSetting } from '../src/state/store.js';
 import type { EvidenceConfig, MCPackConfig } from '../src/types.js';
 import { callRecord, firstCheckpoint, JournalBuilder, POLICY_HASH, restatement, SETTING, switchCheckpoint, writerRecord } from './support/journal-builder.js';
+import { lockTable } from './support/journal-gate.js';
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -792,6 +797,374 @@ describe('CK-3: an empty declared store with a non-empty journal is refused unti
   });
 });
 
+// ─── 20-04: the deployment's last known anchor (carry 21) ────────────────────
+
+describe('20-04: the last known anchor (mcpack/anchor)', () => {
+  const L0: Checkpoint = { v: 0, deployment: DEPLOYMENT, seq: 1, head: `sha384:${'01'.repeat(48)}`, evidenceSeq: 1, evidenceHead: `sha384:${'01'.repeat(48)}`, policyHash: POLICY_HASH, setting: SETTING, ts: 0, prev: null };
+  const rec = (seq: number): EvidenceRecord => ({ seq, evidenceSeq: seq, hash: `sha384:${seq.toString(16).padStart(2, '0').repeat(48)}`, policyHash: POLICY_HASH, ts: seq }) as unknown as EvidenceRecord;
+
+  /**
+   * A journal's get and commit over one key, as the file store answers them: the first `winners.length` commits each
+   * lose a race to another copy, which records the seq `winners` names.
+   */
+  function journal(winners: readonly number[] = []) {
+    let held: { version: number; value: unknown } | undefined;
+    const log: string[] = [];
+    const losing = [...winners];
+    return {
+      log,
+      value: () => held?.value,
+      get: async (key: string, opts?: { readonly fresh?: boolean }) => {
+        log.push(`get ${key}${opts?.fresh === true ? ' fresh' : ''}`);
+        return held;
+      },
+      commit: async (batch: { readonly expect?: Readonly<Record<string, number>>; readonly put: Readonly<Record<string, unknown>> }, opts?: { readonly durable?: boolean }) => {
+        log.push(`commit ${JSON.stringify(batch.put[ANCHOR_KEY])}${opts?.durable === false ? ' queued' : ''}`);
+        const winner = losing.shift();
+        if (winner !== undefined) {
+          held = { version: (held?.version ?? 0) + 1, value: { v: 0, seq: winner } };
+          return { ok: false as const, conflict: `version:${ANCHOR_KEY}` };
+        }
+        if ((batch.expect?.[ANCHOR_KEY] ?? -1) !== (held?.version ?? 0)) return { ok: false as const, conflict: `version:${ANCHOR_KEY}` };
+        held = { version: (held?.version ?? 0) + 1, value: batch.put[ANCHOR_KEY] };
+        return { ok: true as const };
+      },
+    };
+  }
+
+  it('readAnchorRecord: the seq of { v: 0, seq }, null for anything else', () => {
+    expect(readAnchorRecord({ v: 0, seq: 0 })).toBe(0);
+    expect(readAnchorRecord({ v: 0, seq: 12 })).toBe(12);
+    for (const bad of [undefined, null, 'x', [], {}, { v: 1, seq: 3 }, { v: 0, seq: -1 }, { v: 0, seq: 1.5 }, { v: 0, seq: '3' }]) expect(readAnchorRecord(bad)).toBeNull();
+  });
+
+  it('recordAnchor: a compare-and-set that rides the next flush, never back, tried afresh after a conflict at most three times, never throwing', async () => {
+    const j = journal();
+    await recordAnchor(j, 7);
+    expect(j.value()).toEqual({ v: 0, seq: 7 });
+    await recordAnchor(j, 7);
+    await recordAnchor(j, 5);
+    expect(j.value()).toEqual({ v: 0, seq: 7 });
+    expect(j.log).toEqual([`get ${ANCHOR_KEY}`, 'commit {"v":0,"seq":7} queued', `get ${ANCHOR_KEY}`, `get ${ANCHOR_KEY}`]);
+    // Another copy recorded an older one meanwhile: read again (fresh), and recorded.
+    const raced = journal([4]);
+    await recordAnchor(raced, 9);
+    expect(raced.value()).toEqual({ v: 0, seq: 9 });
+    expect(raced.log).toEqual([`get ${ANCHOR_KEY}`, 'commit {"v":0,"seq":9} queued', `get ${ANCHOR_KEY} fresh`, 'commit {"v":0,"seq":9} queued']);
+    // …or a later one: left as it is.
+    const passed = journal([50]);
+    await recordAnchor(passed, 40);
+    expect(passed.value()).toEqual({ v: 0, seq: 50 });
+    expect(passed.log.filter((l) => l.startsWith('commit'))).toHaveLength(1);
+    // Three lost races: given up, the record as the last winner left it.
+    const busy = journal([1, 2, 3]);
+    await recordAnchor(busy, 9);
+    expect(busy.log.filter((l) => l.startsWith('commit'))).toHaveLength(3);
+    expect(busy.value()).toEqual({ v: 0, seq: 3 });
+    // A journal that throws (closed, failed): nothing recorded, nothing thrown.
+    await expect(recordAnchor({ get: async () => Promise.reject(new Error('closed')), commit: async () => ({ ok: true }) }, 3)).resolves.toBeUndefined();
+  });
+
+  it("the drain's checkpointer tells the journal each checkpoint the store holds, appended or adopted after a conflict; a throw there is ignored", async () => {
+    const store = memoryCheckpointStore([L0]);
+    const told: number[] = [];
+    let fail = true;
+    const c = createCheckpointer({
+      store, deployment: DEPLOYMENT, setting: SETTING, intervalMs: 0, timeoutMs: 10_000, latest: L0, gateNow: () => 9, verify: async () => null,
+      onAnchored: (cp) => {
+        told.push(cp.seq);
+        if (fail) throw new Error('journal closed');
+      },
+    });
+    c.acked(rec(2));
+    await vi.waitFor(() => expect(store.held.map((x) => x.seq)).toEqual([1, 2]));
+    expect(told).toEqual([2]);
+    fail = false;
+    // Another writer moved the store on to 5: adopted, and told.
+    const other = { ...L0, seq: 5, evidenceSeq: 5, head: rec(5).hash, evidenceHead: rec(5).hash, prev: checkpointDigest(store.held[1]!) };
+    store.beforeAppend = (cp) => {
+      if (cp.seq === 4) store.held.push(other);
+    };
+    c.acked(rec(4));
+    await vi.waitFor(() => expect(told).toEqual([2, 5]));
+    await c.close();
+    expect(c.metrics()).toMatchObject({ checkpoints: 1, checkpointFailures: 1 });
+  });
+
+  it('served: startup\'s anchor and every checkpoint the drain appends become the last known anchor, the shutdown\'s too; a confirmation for a new, empty store clears what the old one held', async () => {
+    const d = await deployment();
+    const store = memoryCheckpointStore();
+    const started = await d.start({ evidence: { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } });
+    const anchorOf = async (a: Assembled) => readAnchorRecord((await a.journal!.store()!.get(ANCHOR_KEY))?.value);
+    expect(await anchorOf(started)).toBe(1);
+    await ping(started);
+    const first = await drained(started);
+    await vi.waitFor(async () => expect(await anchorOf(started)).toBe(first.seq), { timeout: 30_000, interval: 10 });
+    await ping(started);
+    const last = await drained(started);
+    await stop(started);
+    expect(store.held.at(-1)!.seq).toBe(last.seq);
+    const again = await d.start({ evidence: { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } });
+    expect(await anchorOf(again)).toBe(last.seq);
+    await stop(again);
+    // The store replaced by an empty one, confirmed once: the anchor names the new store's latest, not the old one's.
+    const head = (await readJournal(d.journalPath)).report.headSeq;
+    const fresh = memoryCheckpointStore();
+    const confirmed = await d.start({ evidence: confirming({ sink: anchoredSink(fresh), checkpointIntervalMs: 600_000 }, head) });
+    expect(fresh.held.at(-1)!.seq).toBeLessThan(last.seq);
+    expect(await anchorOf(confirmed)).toBe(fresh.held.at(-1)!.seq);
+    await stop(confirmed);
+  });
+});
+
+// ─── 20-04: the confirmation a copy writes without startup's extend (carry 11) ───
+
+describe("20-04: the one-time confirmation in a copy that skipped startup's extend (carry 11)", () => {
+  it('two copies: the second verifies the confirmation but skips the extend (the first holds the drain duty), writes the record once it takes that duty over, and never again', async () => {
+    const d = await deployment();
+    const table = lockTable();
+    // In-process copies on one lock table; their duties are ticked by the test.
+    const io = (): JournalIo => ({ locks: table.provider(), exit: () => undefined, duties: { timers: false } });
+    const store = memoryCheckpointStore();
+    const evidence = { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } as EvidenceConfig;
+    const a = await d.start({ evidence, journal: io() });
+    expect(a.handle.metrics().duties?.drain.held).toBe(true);
+    await drained(a);
+    // Whatever A queued reaches the disk, so the journal's last seq is the one B's confirmation must name.
+    expect(await a.journal!.store()!.commit({ put: { 'test/flushed': 1 } })).toEqual({ ok: true });
+    // The store is replaced by an empty one while A serves; the operator confirms it for B.
+    store.held.splice(0);
+    const head = (await readJournal(d.journalPath)).report.headSeq;
+    const b = await d.start({ evidence: confirming(evidence, head), journal: io() });
+    expect(b.handle.metrics().duties?.drain.held).toBe(false);
+    const confirmations = async (): Promise<unknown[]> =>
+      (await readJournal(d.journalPath)).batches.flatMap((batch) => batch.records.flatMap((r) => (r.kind === 'state' && r.key === CHECKPOINTS_ENABLED_KEY ? [r.value] : [])));
+    // B skipped the extend: nothing anchored, nothing written yet.
+    expect(store.held).toEqual([]);
+    expect(await confirmations()).toEqual([]);
+    // A stops; B takes the drain duty over and writes the confirmation it verified.
+    await stop(a);
+    await b.journal!.duties()!.tick();
+    expect(b.handle.metrics().duties?.drain.held).toBe(true);
+    const evidenceHead = (await journalEvidence(b)).filter((r) => r.seq <= head).pop()!;
+    await vi.waitFor(async () => expect(await confirmations()).toEqual([{ v: 0, seq: head, evidenceSeq: evidenceHead.evidenceSeq, ts: expect.any(Number) }]), { timeout: 30_000, interval: 10 });
+    // Once: more ticks while it holds the duty, its drain anchoring the journal, and a restart with the confirmation
+    // left in the configuration (the store is no longer empty) write nothing more.
+    await b.journal!.duties()!.tick();
+    await ping(b);
+    await drained(b);
+    await vi.waitFor(() => expect(store.held.length).toBeGreaterThan(0), { timeout: 30_000, interval: 10 });
+    await stop(b);
+    const c = await d.start({ evidence: confirming(evidence, head), journal: io() });
+    expect(c.handle.metrics().duties?.drain.held).toBe(true);
+    await stop(c);
+    expect(await confirmations()).toHaveLength(1);
+  }, 60_000);
+
+  it("a confirmation commit refused on a stale fence: the duty renews the fence and keeps the duty, and the drain's next send cycle writes the record, without a takeover; the line is logged once for the claim", async () => {
+    const d = await deployment();
+    const table = lockTable();
+    const io = (): JournalIo => ({ locks: table.provider(), exit: () => undefined, duties: { timers: false } });
+    const store = memoryCheckpointStore();
+    const evidence = { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } as EvidenceConfig;
+    const a = await d.start({ evidence, journal: io() });
+    await drained(a);
+    expect(await a.journal!.store()!.commit({ put: { 'test/flushed': 1 } })).toEqual({ ok: true });
+    store.held.splice(0);
+    const head = (await readJournal(d.journalPath)).report.headSeq;
+    const lines: string[] = [];
+    const b = await d.start({ evidence: confirming(evidence, head), journal: io(), io: { log: (line) => lines.push(line) } });
+    expect(b.handle.metrics().duties?.drain.held).toBe(false);
+    const confirmations = async (): Promise<unknown[]> =>
+      (await readJournal(d.journalPath)).batches.flatMap((batch) => batch.records.flatMap((r) => (r.kind === 'state' && r.key === CHECKPOINTS_ENABLED_KEY ? [r.value] : [])));
+    // B's first confirmation commit finds its fence stale: just before it, its own claim is restated under a new
+    // version, as another copy's compaction does (NEW-1).
+    const bStore = b.journal!.store()!;
+    const commit = bStore.commit.bind(bStore);
+    let restated = 0;
+    vi.spyOn(bStore, 'commit').mockImplementation(async (batch, opts) => {
+      if (restated === 0 && batch.put !== undefined && Object.hasOwn(batch.put, CHECKPOINTS_ENABLED_KEY)) {
+        restated += 1;
+        const claim = await bStore.get(dutyKey('drain'));
+        expect(await commit({ put: { [dutyKey('drain')]: claim!.value } })).toEqual({ ok: true });
+      }
+      return commit(batch, opts);
+    });
+    await stop(a);
+    await b.journal!.duties()!.tick();
+    const claimed = b.handle.metrics().duties!.drain;
+    expect(claimed.held).toBe(true);
+    expect(restated).toBe(1);
+    // The refused attempt is logged; nothing is written yet.
+    await vi.waitFor(() => expect(lines).toContain(confirmationNotWrittenLine(head)), { timeout: 30_000, interval: 10 });
+    // Evidence to send: the drain's next cycle writes the record with the renewed fence, while B keeps the duty.
+    const evidenceHead = (await journalEvidence(b)).filter((r) => r.seq <= head).pop()!;
+    await vi.waitFor(
+      async () => {
+        await ping(b);
+        await drained(b);
+        expect(await confirmations()).toEqual([{ v: 0, seq: head, evidenceSeq: evidenceHead.evidenceSeq, ts: expect.any(Number) }]);
+      },
+      { timeout: 30_000, interval: 50 },
+    );
+    const after = b.handle.metrics().duties!.drain;
+    expect(after).toEqual({ ...claimed, held: true });
+    expect(lines.filter((line) => line === confirmationNotWrittenLine(head))).toHaveLength(1);
+    // Once written, later cycles write nothing more.
+    await ping(b);
+    await drained(b);
+    await stop(b);
+    expect(await confirmations()).toHaveLength(1);
+  }, 60_000);
+
+  /** A journal's get and commit over the confirmation's key; the first `winners.length` commits lose a race to a copy that writes the record naming that seq. */
+  function journal(start?: unknown, winners: readonly number[] = []) {
+    let held: { version: number; value: unknown } | undefined = start === undefined ? undefined : { version: 4, value: start };
+    const commits: { expect?: Readonly<Record<string, number>>; put: Readonly<Record<string, unknown>> }[] = [];
+    const losing = [...winners];
+    return {
+      commits,
+      value: () => held?.value,
+      get: async (_key: string, opts?: { readonly fresh?: boolean }) => {
+        expect(opts).toEqual({ fresh: true });
+        return held;
+      },
+      commit: async (batch: { readonly expect?: Readonly<Record<string, number>>; readonly put: Readonly<Record<string, unknown>> }) => {
+        commits.push(batch);
+        const winner = losing.shift();
+        if (winner !== undefined) {
+          held = { version: (held?.version ?? 0) + 1, value: { v: 0, seq: winner, evidenceSeq: 1, ts: 1 } };
+          return { ok: false as const, conflict: `version:${CHECKPOINTS_ENABLED_KEY}` };
+        }
+        held = { version: (held?.version ?? 0) + 1, value: batch.put[CHECKPOINTS_ENABLED_KEY] };
+        return { ok: true as const };
+      },
+    };
+  }
+
+  it('writeCheckpointConfirmation: nothing when the record already names the seq; else a fenced compare-and-set that also clears the last known anchor, read again after a conflict, at most three times', async () => {
+    const enable = { seq: 9, evidenceSeq: 4 };
+    const fence = { 'mcpack/duty/drain': 3 };
+    const already = journal({ v: 0, seq: 9, evidenceSeq: 4, ts: 1 });
+    expect(await writeCheckpointConfirmation(already, enable, 7, fence)).toBe(true);
+    expect(already.commits).toEqual([]);
+    const absent = journal();
+    expect(await writeCheckpointConfirmation(absent, enable, 7, fence)).toBe(true);
+    expect(absent.commits).toEqual([{ expect: { ...fence, [CHECKPOINTS_ENABLED_KEY]: 0 }, put: { [CHECKPOINTS_ENABLED_KEY]: { v: 0, seq: 9, evidenceSeq: 4, ts: 7 }, [ANCHOR_KEY]: null } }]);
+    // An older confirmation (another seq) is replaced, at its version.
+    const older = journal({ v: 0, seq: 2, evidenceSeq: 1, ts: 1 });
+    expect(await writeCheckpointConfirmation(older, enable, 7, fence)).toBe(true);
+    expect(older.commits[0]!.expect).toEqual({ ...fence, [CHECKPOINTS_ENABLED_KEY]: 4 });
+    expect(older.value()).toEqual({ v: 0, seq: 9, evidenceSeq: 4, ts: 7 });
+    // Another copy wrote this very confirmation meanwhile: read again, and nothing more written.
+    const raced = journal(undefined, [9]);
+    expect(await writeCheckpointConfirmation(raced, enable, 7, fence)).toBe(true);
+    expect(raced.commits).toHaveLength(1);
+    // Three lost races on the record: not written.
+    const busy = journal(undefined, [1, 2, 3]);
+    expect(await writeCheckpointConfirmation(busy, enable, 7, fence)).toBe(false);
+    expect(busy.commits).toHaveLength(3);
+  });
+
+  it('the drain duty\'s start: writes a confirmation left unwritten, then forgets it; without one or without the duty, nothing; a failure is logged and kept for the next time', async () => {
+    const lines: string[] = [];
+    const log = (line: string) => lines.push(line);
+    const duty = (fence: Record<string, number> | null) => ({ fence: () => fence }) as never;
+    const slot: { confirmation?: { seq: number; evidenceSeq: number } | null; drainDuty?: never } = { confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: duty({ e: 1 }) };
+    const j = journal();
+    await writeUnwrittenConfirmation(slot, j, () => 7, log);
+    expect(j.value()).toEqual({ v: 0, seq: 9, evidenceSeq: 4, ts: 7 });
+    expect(slot.confirmation).toBeNull();
+    await writeUnwrittenConfirmation(slot, j, () => 8, log);
+    expect(j.commits).toHaveLength(1);
+    // Not the holder (no fence): nothing.
+    const notHolder = { confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: duty(null) };
+    await writeUnwrittenConfirmation(notHolder, journal(), () => 7, log);
+    expect(notHolder.confirmation).not.toBeNull();
+    // Conflicts each time: logged, kept. (Each case is its own claim: the line is logged once per claim.)
+    const busy = () => ({ confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: duty({ e: 1 }) });
+    const conflicted = busy();
+    await writeUnwrittenConfirmation(conflicted, journal(undefined, [1, 2, 3]), () => 7, log);
+    expect(conflicted.confirmation).not.toBeNull();
+    // A journal that fails: logged, kept.
+    const failing = { get: async () => Promise.reject(new Error('the journal failed')), commit: async () => ({ ok: true as const }) };
+    const failed = busy();
+    await writeUnwrittenConfirmation(failed, failing, () => 7, log);
+    expect(failed.confirmation).not.toBeNull();
+    await writeUnwrittenConfirmation(busy(), { ...failing, get: async () => Promise.reject('down') }, () => 7, log);
+    expect(lines).toEqual([confirmationNotWrittenLine(9), confirmationNotWrittenLine(9, new Error('the journal failed')), confirmationNotWrittenLine(9, 'down')]);
+    expect(lines[0]).toBe(
+      "MCPack: the record of config.evidence.enableCheckpointsAtSeq = 9 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); " +
+        "this copy tries again before its drain's next send, and whenever it takes the drain duty. Checkpoints are anchored meanwhile.",
+    );
+    expect(lines[1]).toContain("couldn't be written yet (the journal failed);");
+    expect(lines[2]).toContain("couldn't be written yet (down);");
+  });
+
+  it('retries: the line once per claim however many attempts fail, again after a new claim; attempts made at once share one; the record written by another copy clears it', async () => {
+    const lines: string[] = [];
+    const log = (line: string) => lines.push(line);
+    const slot: { confirmation?: { seq: number; evidenceSeq: number } | null; confirmationLogged?: boolean; drainDuty?: never } = {
+      confirmation: { seq: 9, evidenceSeq: 4 },
+      drainDuty: ({ fence: () => ({ e: 1 }) }) as never,
+    };
+    for (let i = 0; i < 3; i += 1) await writeUnwrittenConfirmation(slot, journal(undefined, [1, 2, 3]), () => 7, log);
+    expect(lines).toEqual([confirmationNotWrittenLine(9)]);
+    // A new claim (the drain duty's start) logs a failure again.
+    slot.confirmationLogged = false;
+    await writeUnwrittenConfirmation(slot, journal(undefined, [1, 2, 3]), () => 7, log);
+    expect(lines).toEqual([confirmationNotWrittenLine(9), confirmationNotWrittenLine(9)]);
+    // Two attempts at once (the duty's start and a send cycle): one read, one commit.
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const slow = journal();
+    const reads = { count: 0 };
+    const held = { ...slow, get: async (key: string, opts?: { readonly fresh?: boolean }) => (reads.count += 1, await gate, slow.get(key, opts)) };
+    const both = Promise.all([writeUnwrittenConfirmation(slot, held, () => 7, log), writeUnwrittenConfirmation(slot, held, () => 7, log)]);
+    release();
+    await both;
+    expect(reads.count).toBe(1);
+    expect(slow.commits).toHaveLength(1);
+    expect(slot.confirmation).toBeNull();
+    // Another copy wrote it: read, nothing written, cleared.
+    const other = { confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: ({ fence: () => ({ e: 1 }) }) as never };
+    const written = journal({ v: 0, seq: 9, evidenceSeq: 4, ts: 1 });
+    await writeUnwrittenConfirmation(other, written, () => 7, log);
+    expect(written.commits).toEqual([]);
+    expect(other.confirmation).toBeNull();
+  });
+
+  it('a commit refused on the drain duty\'s fence (carry 27): reported to the duty at once and not tried again with that fence; the copy logs it and keeps the confirmation', async () => {
+    const fence = { 'mcpack/duty/drain': 3 };
+    const stale = () => {
+      const commits: unknown[] = [];
+      return {
+        commits,
+        get: async () => undefined,
+        commit: async (batch: unknown) => {
+          commits.push(batch);
+          return { ok: false as const, conflict: 'version:mcpack/duty/drain' };
+        },
+      };
+    };
+    const reported: Readonly<Record<string, number>>[] = [];
+    const j = stale();
+    expect(await writeCheckpointConfirmation(j, { seq: 9, evidenceSeq: 4 }, 7, fence, (f) => reported.push(f))).toBe(false);
+    expect(reported).toEqual([fence]);
+    expect(j.commits).toHaveLength(1);
+    // Without a listener, the same answer.
+    expect(await writeCheckpointConfirmation(stale(), { seq: 9, evidenceSeq: 4 }, 7, fence)).toBe(false);
+    // Through the drain duty's start: the duty is told; the line is logged; the confirmation waits for the next takeover.
+    const told: Readonly<Record<string, number>>[] = [];
+    const lines: string[] = [];
+    const slot = { confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: { fence: () => fence, fenceRefused: (f: Readonly<Record<string, number>>) => told.push(f) } as never };
+    await writeUnwrittenConfirmation(slot, stale(), () => 7, (line) => lines.push(line));
+    expect(told).toEqual([fence]);
+    expect(lines).toEqual([confirmationNotWrittenLine(9)]);
+    expect(slot.confirmation).not.toBeNull();
+  });
+});
+
 describe('CK-4: the reference store refuses a non-extending append and acknowledges an equal one again', () => {
   const head = (fill: string) => `sha384:${fill.repeat(48)}` as const;
   const first: Checkpoint = { v: 0, deployment: DEPLOYMENT, seq: 10, head: head('aa'), evidenceSeq: 4, evidenceHead: head('ab'), policyHash: POLICY_HASH, setting: SETTING, ts: 1, prev: null };
@@ -1074,7 +1447,8 @@ describe('startup anchor: the extend step', () => {
     for (const r of confirmed.b.batches.flatMap((x) => x.records)) confirm.observe(r);
     confirm.verify({ status: 'clean', headSeq: 4, evidenceSeq: 3 });
     await confirm.extend({ ...confirmed.context, commit: async (put) => (puts.push(put), { ok: true }) });
-    expect(puts).toEqual([{ [CHECKPOINTS_ENABLED_KEY]: { v: 0, seq: 4, evidenceSeq: 3, ts: 5 } }]);
+    // 20-04: and it clears the last known anchor, which named the store this empty one replaced.
+    expect(puts).toEqual([{ [CHECKPOINTS_ENABLED_KEY]: { v: 0, seq: 4, evidenceSeq: 3, ts: 5 }, [ANCHOR_KEY]: null }]);
     const refused = new StartupAnchor({ store: memoryCheckpointStore(), deployment: DEPLOYMENT, declared: true, enableAtSeq: 4 }, null);
     refused.verify({ status: 'clean', headSeq: 4, evidenceSeq: 3 });
     await expect(refused.extend({ ...confirmed.context, commit: async () => ({ ok: false }) })).rejects.toThrow('the journal refused the checkpoints-enabled record');

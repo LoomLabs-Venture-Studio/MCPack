@@ -45,7 +45,9 @@
  *    evidence the sink has is deleted even while the checkpoint store is
  *    unreachable, after an `alarm_gap` record naming the stretch the tamper
  *    alarm can no longer verify (from the store's last known checkpoint to the
- *    replaced head).
+ *    replaced head). A compaction made while the store is away takes the
+ *    deployment's last known anchor (`mcpack/anchor`, 20-04) as its kept
+ *    file's, so that stretch starts where the store really stopped.
  *
  * **What the snapshot holds** (§4.6 step 1): every state key, so nothing the
  * gate reads is lost (plans, holds and tombstones, the dedupe index, sealed
@@ -93,7 +95,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import type { Digest, HashAlg } from '../crypto/digest.js';
 import { RESERVE_FREE_BYTES } from '../evidence/buffer.js';
-import { readLatestCheckpoint } from '../evidence/checkpoint.js';
+import { ANCHOR_KEY, readAnchorRecord, readLatestCheckpoint } from '../evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../evidence/sink.js';
 import { buildGateEvidence, evidenceKey } from '../state/records.js';
 import type { CommitBatch, CommitResult, HashSetting, Versioned } from '../state/store.js';
@@ -186,7 +188,11 @@ export interface KeptFileState {
   readonly replacedHeadSeq: number;
   /** The raw-data deadline (gate time). */
   readonly deadline: number;
-  /** The checkpoint store's latest seq as last read (null: none known): an `alarm_gap` names the stretch after it. */
+  /**
+   * The checkpoint store's latest seq as last read, or, read while the store
+   * was away, the deployment's last known anchor (20-04; null: none known):
+   * an `alarm_gap` names the stretch after it.
+   */
   readonly anchoredSeq: number | null;
   /** Whether the sink keeps checkpoints. */
   readonly checkpoints: boolean;
@@ -768,6 +774,18 @@ export interface SnapshotOnDisk {
 }
 
 /**
+ * Whether the snapshot whose restatement is `r` links to `latest`, the
+ * checkpoint at the head it replaced: both chains (the evidence link when
+ * `latest` names the evidence record right before it) and the setting.
+ */
+function linkOf(latest: Checkpoint, r: SnapshotOnDisk['restatement']): 'linked' | 'head' | 'evidence' | 'setting' {
+  if (r.prev !== latest.head) return 'head';
+  if (latest.evidenceSeq === r.evidenceSeq - 1 && r.evidencePrev !== latest.evidenceHead) return 'evidence';
+  if (canonicalJson(latest.setting) !== canonicalJson(r.nextHash)) return 'setting';
+  return 'linked';
+}
+
+/**
  * Startup's comparison when the checkpoint store's latest checkpoint `latest`
  * predates the journal (ADR-001 §4.5 step 2, §4.6 step 4; T-C4 (d)):
  * - right before the snapshot: the restatement must link to it;
@@ -781,6 +799,10 @@ export interface SnapshotOnDisk {
  *   to that earlier snapshot's replaced head, and still verify to the
  *   restatement's link and rebuild the snapshot (the fix of 2026-12-10: a
  *   restart was refused there);
+ * - when `latest` is exactly that earlier snapshot's replaced head (an empty
+ *   stretch; 20-04, R-2), the kept file's first record, that snapshot's
+ *   restatement, must link to it as the first case requires of the journal's,
+ *   and the kept file still verify and rebuild the snapshot;
  * - else, with no kept file, an `alarm_gap` record in the journal must name
  *   exactly the stretch from `latest.seq + 1` to the replaced head.
  * Throws the refusal otherwise. Resolves with how it verified.
@@ -789,7 +811,7 @@ export interface SnapshotOnDisk {
  */
 export async function checkBeforeJournal(
   input: { readonly dir: string; readonly fileOps: FileOps; readonly latest: Checkpoint; readonly snapshot: SnapshotOnDisk },
-): Promise<'linked' | 'kept_file' | 'kept_file_after_alarm_gap' | 'alarm_gap'> {
+): Promise<'linked' | 'kept_file' | 'kept_file_after_alarm_gap' | 'kept_file_linked' | 'alarm_gap'> {
   const { latest, snapshot } = input;
   const r = snapshot.restatement;
   const replaced = r.seq - 1;
@@ -797,9 +819,10 @@ export async function checkBeforeJournal(
     throw new Error(keptFileRefusal(latest.seq, r.seq, why));
   };
   if (latest.seq === replaced) {
-    if (r.prev !== latest.head) refuse("the snapshot doesn't link to that checkpoint");
-    if (latest.evidenceSeq === r.evidenceSeq - 1 && r.evidencePrev !== latest.evidenceHead) refuse("the snapshot's evidence chain doesn't link to that checkpoint");
-    if (canonicalJson(latest.setting) !== canonicalJson(r.nextHash)) refuse('the snapshot restates another hash setting');
+    const link = linkOf(latest, r);
+    if (link === 'head') refuse("the snapshot doesn't link to that checkpoint");
+    if (link === 'evidence') refuse("the snapshot's evidence chain doesn't link to that checkpoint");
+    if (link === 'setting') refuse('the snapshot restates another hash setting');
     return 'linked';
   }
   if (latest.seq > replaced) refuse('the checkpoint is inside the snapshot');
@@ -831,6 +854,7 @@ export async function checkBeforeJournal(
   // with nothing else), and every alarm_gap record in it. inspectJournal hands onBatch only records the chain verified.
   let first = true;
   let snapshotAt: number | null = null;
+  let keptRestatement: SnapshotOnDisk['restatement'] | null = null;
   const gaps: unknown[] = [];
   const report = await inspectJournal(path, input.fileOps, {
     chainOptions: JOURNAL_CHAIN_OPTIONS,
@@ -840,6 +864,7 @@ export async function checkBeforeJournal(
         const seq = record.kind === 'evidence' ? record.record.seq : record.seq;
         if (first && record.kind === 'evidence' && record.record.phase === 'checkpoint' && (record.record as unknown as { reason?: unknown }).reason === 'restatement') {
           snapshotAt = seq;
+          keptRestatement = record.record as unknown as SnapshotOnDisk['restatement'];
         }
         first = false;
         if (record.kind === 'state') {
@@ -868,6 +893,7 @@ export async function checkBeforeJournal(
   if (report.evidenceSeq !== r.evidenceSeq - 1 || report.evidenceHead !== r.evidencePrev) return refuse(`its ${KEPT_FILE} file's evidence chain doesn't reach the snapshot's link`);
   const keptFrom: number | null = snapshotAt; // set in onBatch, which the compiler doesn't follow
   const beforeKept = keptFrom !== null && latest.seq < keptFrom - 1;
+  const atKept = keptFrom !== null && latest.seq === keptFrom - 1;
   if (beforeKept) {
     // §8 decision 9: the stretch from latest to the kept file's own snapshot can't be verified, and the settle that
     // deleted that snapshot's kept file at its deadline said so in the chain. Exactly one alarm_gap, naming exactly
@@ -879,6 +905,15 @@ export async function checkBeforeJournal(
     if (gaps.length > 1) return refuse(`${after} it holds more than one alarm_gap record`);
     const gap = gaps[0] as { fromSeq?: unknown; throughSeq?: unknown } | null | undefined;
     if (gap?.fromSeq !== latest.seq + 1 || gap.throughSeq !== keptFrom - 1) return refuse(`${after} its alarm_gap record names another stretch than ${stretch}`);
+  } else if (atKept) {
+    // 20-04 (R-2): latest is the earlier snapshot's replaced head, so nothing between them is unverifiable. The kept
+    // file's first record, that snapshot's restatement, must link to it as the journal's must in the first case;
+    // an alarm_gap is neither needed nor read (the first case doesn't read one either).
+    const link = linkOf(latest, keptRestatement as unknown as SnapshotOnDisk['restatement']);
+    const right = `its ${KEPT_FILE} file starts right after it (at seq ${keptFrom}, a snapshot) and`;
+    if (link === 'head') return refuse(`${right} that snapshot doesn't link to it`);
+    if (link === 'evidence') return refuse(`${right} that snapshot's evidence chain doesn't link to it`);
+    if (link === 'setting') return refuse(`${right} that snapshot restates another hash setting`);
   } else {
     if (atLatest.hash !== latest.head) return refuse(`its ${KEPT_FILE} file has another record at seq ${latest.seq}`);
     if (atLatest.evidenceHash !== undefined && atLatest.evidenceHash !== latest.evidenceHead) return refuse(`its ${KEPT_FILE} file has another evidence record at ${latest.evidenceSeq}`);
@@ -905,7 +940,7 @@ export async function checkBeforeJournal(
   if (onDisk.length !== expected.length || onDisk.some((body, i) => body !== expected[i])) {
     return refuse(`its ${KEPT_FILE} file doesn't reproduce the snapshot's records`);
   }
-  return beforeKept ? 'kept_file_after_alarm_gap' : 'kept_file';
+  return beforeKept ? 'kept_file_after_alarm_gap' : atKept ? 'kept_file_linked' : 'kept_file';
 }
 
 // ─── The duty ───────────────────────────────────────────────────────────────────
@@ -1072,21 +1107,46 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     await store.deleteKeptFile(restatementSeq).catch((error: unknown) => log(keptFileNotDeletedLine(error)));
   };
 
+  /**
+   * The deployment's last known anchor (20-04), and its record's version for a compare-and-set (0: none): read
+   * afresh, as another copy's drain may have recorded one since this tick caught up.
+   */
+  const recordedAnchor = async (): Promise<{ readonly seq: number | null; readonly version: number }> => {
+    const found = await store.get(ANCHOR_KEY, { fresh: true });
+    return { seq: readAnchorRecord(found?.value), version: found?.version ?? 0 };
+  };
+
   const settleKept = async (record: CompactionRecord, version: number, fence: Readonly<Record<string, number>>): Promise<void> => {
     const kept = record.kept!;
     const acked = sinkEvidenceSeq((await store.get('mcpack/sink'))?.value) >= kept.evidenceSeq;
     const latest = await latestSeq();
-    const anchored = !kept.checkpoints || (typeof latest === 'number' && latest >= kept.restatementSeq);
+    // Read after the store's answer, so the window to the commits below stays short.
+    const recorded = await recordedAnchor();
+    // The latest checkpoint known: the store's answer; while it gives none, the highest of this kept file's and the
+    // deployment's last known anchor (20-04). Never above what the store held (a compare-and-append store only grows).
+    const known = typeof latest === 'number' ? latest : highest(isCount(kept.anchoredSeq) ? kept.anchoredSeq : null, recorded.seq);
+    // What this copy learned becomes the last known anchor, in whatever this settle commits.
+    const learned: { readonly expect: Readonly<Record<string, number>>; readonly put: Readonly<Record<string, unknown>> } =
+      known !== null && known > (recorded.seq ?? -1) ? { expect: { [ANCHOR_KEY]: recorded.version }, put: { [ANCHOR_KEY]: { v: 0, seq: known } } } : { expect: {}, put: {} };
+    // 20-04 (R-2): a checkpoint at the replaced head anchors the kept file, as startup's comparison links the
+    // snapshot to one there (`linked`, `kept_file_linked`): the stretch between them is empty.
+    const anchored = !kept.checkpoints || (known !== null && known >= kept.replacedHeadSeq);
     const now = options.gateNow();
     if (acked && anchored) {
-      const written = await store.commit({ expect: { ...fence, [COMPACTION_KEY]: version }, put: { [COMPACTION_KEY]: { ...record, kept: null } } });
+      const written = await store.commit({
+        expect: { ...fence, [COMPACTION_KEY]: version, ...learned.expect },
+        put: { [COMPACTION_KEY]: { ...record, kept: null }, ...learned.put },
+      });
       // I-1: this compaction's file only; if this copy stalls here and another compacts meanwhile, the new file stays.
       if (written.ok) await deleteKept(record.restatementSeq);
       return;
     }
     // Remember a newer anchor: an alarm_gap names the stretch after the latest checkpoint known.
-    if (typeof latest === 'number' && latest !== kept.anchoredSeq && latest < kept.restatementSeq) {
-      await store.commit({ expect: { ...fence, [COMPACTION_KEY]: version }, put: { [COMPACTION_KEY]: { ...record, kept: { ...kept, anchoredSeq: latest } } } });
+    if (known !== null && known !== kept.anchoredSeq && known < kept.restatementSeq) {
+      await store.commit({
+        expect: { ...fence, [COMPACTION_KEY]: version, ...learned.expect },
+        put: { [COMPACTION_KEY]: { ...record, kept: { ...kept, anchoredSeq: known } }, ...learned.put },
+      });
       return;
     }
     if (now < kept.deadline) return;
@@ -1101,11 +1161,12 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
       phase: 'alarm_gap',
       decisionId: `gap_${randomBytes(16).toString('base64url')}`,
       policyHash: options.policyHash,
-      unverifiable: { fromSeq: (kept.anchoredSeq ?? 0) + 1, throughSeq: kept.replacedHeadSeq },
+      unverifiable: { fromSeq: (known ?? 0) + 1, throughSeq: kept.replacedHeadSeq },
     } as never);
+    // The anchor goes on to the next compaction, which may run while the store is still away (20-04).
     const written = await store.commit({
-      expect: { ...fence, [COMPACTION_KEY]: version },
-      put: { [COMPACTION_KEY]: { ...record, kept: null }, [evidenceKey(gap)]: gap },
+      expect: { ...fence, [COMPACTION_KEY]: version, ...learned.expect },
+      put: { [COMPACTION_KEY]: { ...record, kept: null }, [evidenceKey(gap)]: gap, ...learned.put },
     });
     if (written.ok) await deleteKept(record.restatementSeq);
   };
@@ -1141,7 +1202,9 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     await store.compact({
       eventsFloor: retention,
       checkpoints: options.checkpoints !== undefined,
-      anchoredSeq: typeof latest === 'number' ? latest : null,
+      // The store's answer; while it gives none, the deployment's last known anchor (20-04), not nothing: an alarm_gap
+      // from seq 1 at this kept file's deadline would refuse the next start.
+      anchoredSeq: typeof latest === 'number' ? latest : latest === undefined ? (await recordedAnchor()).seq : null,
       fence,
     });
   };
@@ -1175,6 +1238,9 @@ export function createCompactionDuty(options: CompactionDutyOptions): Compaction
     },
   };
 }
+
+/** The higher of two seqs, null for none. */
+const highest = (a: number | null, b: number | null): number | null => (a === null ? b : b === null ? a : Math.max(a, b));
 
 /**
  * The hold events every configured subscriber acknowledged (D-19-23): the
