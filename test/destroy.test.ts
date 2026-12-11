@@ -9,30 +9,35 @@
  * a small `timeoutMs`.
  */
 import { randomBytes } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ANSWERS, runRoute } from '../src/approver/routes.js';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
-import type { EvidenceSink } from '../src/evidence/sink.js';
+import { SINK_POSITION_KEY } from '../src/evidence/drain.js';
+import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
 import { JOURNAL_FILE } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import type { JournalRecord } from '../src/journal/format.js';
 import { inspectJournal } from '../src/journal/recover.js';
-import type { DeploymentKeysConfig } from '../src/keys/provider.js';
+import type { DeploymentKeysConfig, KeyProvider } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, servingSurface, startAssembled } from '../src/serve.js';
+import { createMCPackProxy } from '../src/proxy.js';
+import { assemble, clockRecordsLostLine, servingSurface, startAssembled } from '../src/serve.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import { EVIDENCE_PREFIX } from '../src/state/records.js';
 import type { CallerEvidenceRecord, Digest, EvidenceRecord, StateStore } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
-import type { EvidenceConfig, JournalConfig, MCPackApproverListener, MCPackConfig } from '../src/types.js';
+import type { EvidenceConfig, JournalConfig, MCPackApproverListener, MCPackConfig, MCPackProxyConfig } from '../src/types.js';
+import { faultFs } from './support/fault-fs.js';
+import { lockTable } from './support/journal-gate.js';
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<unknown> | unknown)[] = [];
@@ -153,6 +158,7 @@ interface Deployment {
   readonly tools: Tools;
   readonly logs: string[];
   readonly root: string;
+  readonly keys: DeploymentKeysConfig | KeyProvider;
   readonly journalDir: string | undefined;
   readonly approver: Principal;
   readonly store: StateStore | undefined;
@@ -167,14 +173,20 @@ interface DeploymentOptions {
   readonly journalConfig?: Partial<JournalConfig>;
   /** Log lines to console.error instead of the test's log. */
   readonly console?: boolean;
+  /** Another copy, or a restart, on this deployment's directory and keys. */
+  readonly root?: string;
+  readonly keys?: DeploymentKeysConfig | KeyProvider;
+  /** Assemble only: the test starts it (a startup that fails). */
+  readonly assembleOnly?: boolean;
 }
 
 async function deployment(options: DeploymentOptions = {}): Promise<Deployment> {
-  const root = await tempDir();
+  const root = options.root ?? (await tempDir());
+  const keys = options.keys ?? deploymentKeys();
   const t = tools();
   const logs: string[] = [];
   const tokenFile = join(root, 'token');
-  writeFileSync(tokenFile, `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
+  if (options.root === undefined) writeFileSync(tokenFile, `${randomBytes(32).toString('base64url')}\n`, { mode: 0o600 });
   const developer = { issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), role: 'approver' };
   const serverInfo = { name: 'destroy-test', version: '1.0.0' };
   const log = options.console === true ? {} : { log: (line: string) => void logs.push(line) };
@@ -188,7 +200,7 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
     config = {
       roles: { agent: { tools: '*' }, approver: { tools: '*' } },
       defaultRole: 'agent',
-      keys: deploymentKeys(),
+      keys,
       rulebook: RULEBOOK,
       developerApprover: { principal: developer, tokenFile },
     };
@@ -204,7 +216,7 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
     config = {
       roles: { agent: { tools: '*' }, approver: { tools: '*' } },
       defaultRole: 'agent',
-      keys: deploymentKeys(),
+      keys,
       manifest: { file, hash: loadManifest(file).hash },
       journal: { dir: journalDir!, fsyncProbe: 'off', ...options.journalConfig },
       developerApprover: { principal: developer, tokenFile },
@@ -218,10 +230,10 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
     ...(journalDir === undefined ? {} : { journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' as const, ...options.journalIo } }),
     evidenceIo: { drainDelayMs: 1, drainPollMs: 20, drainIntervalMs: 0, drainBackoffMs: { min: 5, max: 20 }, ...log, ...options.evidenceIo },
   });
-  const started = await startAssembled(assembled);
   // Bounded, whatever a test left waiting.
-  cleanups.push(() => started.handle.destroy({ timeoutMs: 0 }));
-  return { started, tools: t, logs, root, journalDir, approver: started.developer?.principal ?? DEVELOPER, store };
+  cleanups.push(() => assembled.handle.destroy({ timeoutMs: 0 }));
+  const started = options.assembleOnly === true ? assembled : await startAssembled(assembled);
+  return { started, tools: t, logs, root, keys, journalDir, approver: started.developer?.principal ?? DEVELOPER, store };
 }
 
 const signal = (): AbortSignal => new AbortController().signal;
@@ -235,6 +247,23 @@ async function evidenceOnDisk(dir: string): Promise<EvidenceRecord[]> {
   expect(report.damage).toBeNull();
   return out.filter((r): r is Extract<JournalRecord, { kind: 'evidence' }> => r.kind === 'evidence').map((r) => r.record as unknown as EvidenceRecord);
 }
+
+/** The drain's position as the journal file holds it: the last `mcpack/sink` record, or null. */
+async function positionOnDisk(dir: string): Promise<{ readonly evidenceSeq: number; readonly seq: number } | null> {
+  let position: { readonly evidenceSeq: number; readonly seq: number } | null = null;
+  const report = await inspectJournal(join(dir, JOURNAL_FILE), createFileOps(), {
+    onBatch: (b) => {
+      for (const r of b.records) if (r.kind === 'state' && r.key === SINK_POSITION_KEY && r.value !== null) position = r.value as typeof position;
+    },
+  });
+  expect(report.damage).toBeNull();
+  return position;
+}
+
+/** 1 … n. */
+const through = (n: number): number[] => Array.from({ length: n }, (_, i) => i + 1);
+
+const sorted = (values: readonly number[]): number[] => [...values].sort((a, b) => a - b);
 
 async function evidenceIn(store: StateStore): Promise<EvidenceRecord[]> {
   const out: EvidenceRecord[] = [];
@@ -451,4 +480,319 @@ describe('§5.1 step 1: a closing copy takes no new work, with or without a jour
     await d.started.handle.destroy();
     await expect(surface.createApproverListener({ socketPath: join(d.root, 'b.sock') })).rejects.toThrow(/^MCPack: /);
   });
+});
+
+// ─── Steps 2 to 8 (Task 2) ──────────────────────────────────────────────────────
+
+/** A checkpoint store that takes every append (compare-and-append isn't the subject), its latest stalled on demand. */
+function takingCheckpoints(): CheckpointStore & { appends: number[]; stall: boolean; latestCalls: number } {
+  let top: Checkpoint | null = null;
+  const store = {
+    location: 'remote' as const,
+    appends: [] as number[],
+    stall: false,
+    latestCalls: 0,
+    latest: async (): Promise<Checkpoint | null> => {
+      if (!store.stall) return top;
+      store.latestCalls += 1;
+      // Never answers, and ignores its signal.
+      return new Promise<Checkpoint | null>(() => undefined);
+    },
+    append: async (cp: Checkpoint) => {
+      store.appends.push(cp.seq);
+      top = cp;
+      return { ok: true as const };
+    },
+  };
+  return store;
+}
+
+/** Waits until the sink acknowledged every evidence record in the open journal; resolves with the last one's evidenceSeq. */
+async function drainedTo(d: Deployment): Promise<number> {
+  let last = 0;
+  await vi.waitFor(async () => {
+    const records = await d.started.journal!.store()!.readAfter(0, { limit: 1_000_000 });
+    const evidence = records.filter((r): r is Extract<JournalRecord, { kind: 'evidence' }> => r.kind === 'evidence');
+    last = (evidence.at(-1)?.record as unknown as EvidenceRecord | undefined)?.evidenceSeq ?? 0;
+    expect(d.started.handle.metrics().evidence!.ackedThroughEvidenceSeq).toBe(last);
+  }, { timeout: 30_000, interval: 10 });
+  return last;
+}
+
+/** The running drain tries the sink once, then waits a minute: what reaches the sink after that is the final drain's. */
+const SLOW_RETRY: EvidenceIo = { drainBackoffMs: { min: 60_000, max: 60_000 } };
+
+describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
+  it('a sink that answers: once the promise resolves the sink holds every evidence record through the target, and the stored position is the target', async () => {
+    const sink = testSink();
+    sink.up = false;
+    const d = await deployment({ evidence: { sink }, evidenceIo: SLOW_RETRY });
+    for (let n = 0; n < 5; n += 1) expect(textOf(await call(d, 'ping', { n }))).toBe('done');
+    await vi.waitFor(() => expect(sink.writes).toBeGreaterThan(0), { timeout: 30_000 });
+    expect(sink.seen).toEqual([]);
+    sink.up = true;
+    await d.started.handle.destroy();
+    const onDisk = await evidenceOnDisk(d.journalDir!);
+    const target = Math.max(...onDisk.map((r) => r.evidenceSeq));
+    // Each call's completed record rode a durable: false batch: step 3's flush wrote it before the target was fixed.
+    expect(onDisk.filter((r) => r.phase === 'completed')).toHaveLength(5);
+    expect(sorted(sink.seen)).toEqual(through(target));
+    expect((await positionOnDisk(d.journalDir!))?.evidenceSeq).toBe(target);
+    expect(d.started.handle.metrics().evidence).toMatchObject({ ackedThroughEvidenceSeq: target });
+    expect(sink.closed).toBe(1);
+  }, 60_000);
+
+  it('a sink that never answers: the promise resolves within D + the journal\'s bound + 2 s, and the journal opens again', async () => {
+    const sink = testSink();
+    sink.hold = latch();
+    const d = await deployment({ evidence: { sink, sinkTimeoutMs: 600_000 } });
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    await vi.waitFor(() => expect(sink.hold!.entered).toBeGreaterThan(0), { timeout: 30_000 });
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs: 1_000 });
+    const took = performance.now() - t0;
+    // The final drain waited for the write until its deadline, ⌊7D/8⌋, and aborted it.
+    expect(took).toBeGreaterThanOrEqual(875 - 10);
+    expect(took).toBeLessThan(1_000 + 2_000 + 2_000);
+    const again = await deployment({ root: d.root, keys: d.keys, evidence: { sink: testSink() } });
+    expect(textOf(await call(again, 'ping'))).toBe('done');
+  }, 60_000);
+
+  it('a run on approval in flight is awaited: it finishes, and its completed record reaches the sink', async () => {
+    const sink = testSink();
+    const d = await deployment({ evidence: { sink } });
+    d.tools.refundGate = latch();
+    const { holdId, statementDigest } = await heldRefund(d);
+    expect(await d.started.handle.approvals.decide(d.approver, holdId, { decision: 'approve', statementDigest })).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(d.tools.refundGate!.entered).toBe(1), { timeout: 30_000 });
+    const done = d.started.handle.destroy({ timeoutMs: 20_000 });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    d.tools.refundGate.open();
+    await done;
+    const completed = (await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'completed' && r.tool === 'refund');
+    expect(completed).toHaveLength(1);
+    expect(sink.seen).toContain(completed[0]!.evidenceSeq);
+    expect(d.tools.calls.count).toBe(1);
+  }, 60_000);
+
+  it('a run on approval still going at the runs deadline is left running: the next copy sees it executing', async () => {
+    const d = await deployment();
+    // Never opened: the run outlives the copy, as after a crash.
+    d.tools.refundGate = latch();
+    const { holdId, statementDigest } = await heldRefund(d);
+    expect(await d.started.handle.approvals.decide(d.approver, holdId, { decision: 'approve', statementDigest })).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(d.tools.refundGate!.entered).toBe(1), { timeout: 30_000 });
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs: 400 });
+    const took = performance.now() - t0;
+    expect(took).toBeGreaterThanOrEqual(200 - 10);
+    expect(took).toBeLessThan(400 + 2_000 + 2_000);
+    expect((await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'completed' && r.tool === 'refund')).toEqual([]);
+    const again = await deployment({ root: d.root, keys: d.keys });
+    expect((await again.started.handle.approvals.get(again.approver, holdId))?.status).toBe('executing');
+  }, 60_000);
+
+  it('D = 0: no wait for calls in flight, no final drain, no checkpoint attempt; the sink\'s close is called, not waited for', async () => {
+    const cps = takingCheckpoints();
+    const sink = Object.assign(testSink(), { checkpoints: cps });
+    const d = await deployment({ evidence: { sink, checkpointIntervalMs: 600_000 }, evidenceIo: SLOW_RETRY });
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    // Startup's checkpoint, then the first acknowledgement's at once; the next waits for the interval.
+    await vi.waitFor(() => expect(cps.appends).toHaveLength(2), { timeout: 30_000 });
+    expect(textOf(await call(d, 'ping', { n: 1 }))).toBe('done');
+    await drainedTo(d);
+    const anchored = [...cps.appends];
+    // The sink goes down; a call leaves evidence a final drain would send.
+    sink.up = false;
+    const writes = sink.writes;
+    expect(textOf(await call(d, 'ping', { n: 2 }))).toBe('done');
+    await vi.waitFor(() => expect(sink.writes).toBe(writes + 1), { timeout: 30_000 });
+    sink.up = true;
+    sink.closeGate = latch();
+    // A call in flight isn't waited for (it never finishes).
+    d.tools.slowGate = latch();
+    void call(d, 'slow').catch(() => undefined);
+    await vi.waitFor(() => expect(d.tools.slowGate!.entered).toBe(1), { timeout: 30_000 });
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    expect(performance.now() - t0).toBeLessThan(1_500);
+    expect(sink.writes).toBe(writes + 1);
+    expect(cps.appends).toEqual(anchored);
+    expect(sink.closeGate.entered).toBe(1);
+    // What wasn't sent stays in the journal for the next holder.
+    const onDisk = await evidenceOnDisk(d.journalDir!);
+    expect((await positionOnDisk(d.journalDir!))!.evidenceSeq).toBeLessThan(Math.max(...onDisk.map((r) => r.evidenceSeq)));
+  }, 60_000);
+
+  it('two copies: the other copy takes the drain duty only after the final drain\'s last commit, and sends from that position', async () => {
+    const table = lockTable();
+    const sink = testSink();
+    sink.up = false;
+    const io = (): JournalIo => ({ allowTmpfsForTests: true, probe: async () => 'blocked', locks: table.provider(), duties: { timers: false } });
+    const a = await deployment({ evidence: { sink }, journalIo: io(), evidenceIo: SLOW_RETRY });
+    const b = await deployment({ root: a.root, keys: a.keys, evidence: { sink }, journalIo: io(), evidenceIo: SLOW_RETRY });
+    expect(a.started.handle.metrics().duties!.drain.held).toBe(true);
+    expect(b.started.handle.metrics().duties!.drain.held).toBe(false);
+    for (let n = 0; n < 3; n += 1) {
+      expect(textOf(await call(a, 'ping', { n }))).toBe('done');
+      expect(textOf(await call(b, 'ping', { n }))).toBe('done');
+    }
+    // A's final drain sends; its write waits on the latch while B tries the duties.
+    sink.up = true;
+    const hold = latch();
+    sink.hold = hold;
+    const done = a.started.handle.destroy({ timeoutMs: 30_000 });
+    await vi.waitFor(() => expect(hold.entered).toBe(1), { timeout: 30_000 });
+    await b.started.journal!.duties()!.tick();
+    expect(b.started.handle.metrics().duties!.drain.held).toBe(false);
+    sink.hold = undefined;
+    hold.open();
+    await done;
+    // Everything through the target, both copies' records, is at the sink and recorded as acknowledged.
+    const target = (await positionOnDisk(a.journalDir!))!.evidenceSeq;
+    expect(target).toBe(Math.max(...(await evidenceOnDisk(a.journalDir!)).map((r) => r.evidenceSeq)));
+    expect(sorted(sink.seen)).toEqual(through(target));
+    // B takes the duty at its next try, and sends from A's position.
+    await b.started.journal!.duties()!.tick();
+    expect(b.started.handle.metrics().duties!.drain.held).toBe(true);
+    await vi.waitFor(() => expect(b.started.journal!.evidence.drain()!.status().position.evidenceSeq).toBe(target), { timeout: 30_000 });
+  }, 60_000);
+
+  it('proxy: an upstream that ignores the end of its stdin and SIGTERM is killed within D + 4 s', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const root = await tempDir();
+    const log = join(root, 'upstream.log');
+    const fixture = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
+    const surface = await createMCPackProxy({
+      allowAll: true,
+      upstreams: [{ id: 'payments', transport: 'stdio', command: process.execPath, args: [fixture, `--log=${log}`, '--mode=stubborn'] }],
+    } as MCPackProxyConfig);
+    cleanups.push(() => surface.handle.destroy({ timeoutMs: 0 }));
+    const events = (): { event: string; pid?: number }[] => readFileSync(log, 'utf8').split('\n').filter((l) => l !== '').map((l) => JSON.parse(l) as { event: string; pid?: number });
+    const pid = events().find((e) => e.event === 'start')!.pid!;
+    const t0 = performance.now();
+    await surface.handle.destroy({ timeoutMs: 500 });
+    const took = performance.now() - t0;
+    // Both grace periods ran (2 s after its stdin ended, 2 s after SIGTERM), then SIGKILL.
+    expect(took).toBeGreaterThanOrEqual(3_900);
+    expect(took).toBeLessThan(500 + 4_000 + 2_000);
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect(events().map((e) => e.event)).toEqual(expect.arrayContaining(['stdin-end', 'sigterm']));
+  }, 60_000);
+
+  it('a duty stop that never settles: the promise still resolves within D + the journal\'s bound', async () => {
+    const d = await deployment({ journalIo: { compaction: { start: () => undefined, stop: () => new Promise<void>(() => undefined) } } });
+    expect(d.started.handle.metrics().duties!.compaction.held).toBe(true);
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs: 1_000 });
+    const took = performance.now() - t0;
+    // Step 8 waited for it until start + D, then went on.
+    expect(took).toBeGreaterThanOrEqual(1_000 - 10);
+    expect(took).toBeLessThan(1_000 + 2_000 + 2_000);
+  }, 60_000);
+
+  it('a compaction in progress is awaited to its end, past D: its tick first waits up to 10 s for the checkpoint store', async () => {
+    const cps = takingCheckpoints();
+    const sink = Object.assign(testSink(), { checkpoints: cps });
+    const clock = { wall: Date.now() };
+    const d = await deployment({ evidence: { sink }, journalIo: { wall: () => clock.wall, compactionTimers: false } });
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    // A day later the daily compaction is due; its tick first asks the checkpoint store, which never answers.
+    clock.wall += 25 * 3_600_000;
+    cps.stall = true;
+    let compacted: number | undefined;
+    void d.started.journal!.compaction()!.tick().then(() => (compacted = performance.now()));
+    await vi.waitFor(() => expect(cps.latestCalls).toBe(1), { timeout: 30_000 });
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs: 500 });
+    const resolved = performance.now();
+    expect(compacted).toBeDefined();
+    expect(resolved).toBeGreaterThanOrEqual(compacted!);
+    expect(resolved - t0).toBeGreaterThan(500 + 5_000);
+    expect(resolved - t0).toBeLessThan(500 + 10_000 + 5_000);
+    expect(d.started.handle.metrics().journal!.compactions).toBe(1);
+  }, 60_000);
+});
+
+describe('§5.1 "Other callers": the three startup failures call destroy({ timeoutMs: 0 })', () => {
+  it('a key load that fails, a journal that doesn\'t open, evidence that doesn\'t start: each rejects with its own message, refuses calls, and leaves no lock held', async () => {
+    const table = lockTable();
+    const free = (): boolean => {
+      const other = table.provider();
+      const taken = other.tryExclusive('presence');
+      other.close();
+      return taken;
+    };
+    // The key load.
+    const throwing: KeyProvider = {
+      name: 'vault',
+      load: async () => {
+        throw new Error('vault unreachable');
+      },
+    };
+    const keys = await deployment({ keys: throwing, assembleOnly: true, journalIo: { locks: table.provider() } });
+    await expect(startAssembled(keys.started)).rejects.toThrow(/failed to load/);
+    expect(textOf(await call(keys, 'ping'))).toMatch(REFUSED);
+    expect(free()).toBe(true);
+    // The journal: its file isn't a journal.
+    const journal = await deployment({ assembleOnly: true, journalIo: { locks: table.provider() } });
+    mkdirSync(journal.journalDir!, { recursive: true });
+    writeFileSync(join(journal.journalDir!, JOURNAL_FILE), 'not a journal\n');
+    const journalRefusal = await startAssembled(journal.started).then(
+      () => null,
+      (error: unknown) => (error as Error).message,
+    );
+    expect(journalRefusal).toMatch(/^MCPack: /);
+    expect(journalRefusal).not.toMatch(/failed to load/);
+    expect(textOf(await call(journal, 'ping'))).toMatch(REFUSED);
+    expect(free()).toBe(true);
+    // Evidence: the free-space reading fails.
+    const evidence = await deployment({
+      assembleOnly: true,
+      journalIo: { locks: table.provider() },
+      evidenceIo: {
+        freeBytes: async () => {
+          throw new Error('statfs failed');
+        },
+      },
+    });
+    await expect(startAssembled(evidence.started)).rejects.toThrow('statfs failed');
+    expect(textOf(await call(evidence, 'ping'))).toMatch(REFUSED);
+    expect(free()).toBe(true);
+  }, 60_000);
+});
+
+describe('§5.1, §9: metrics() after destroy(), with the last values', () => {
+  it('the listener duty keeps its epoch and takeovers once its listener closes, and after destroy()', async () => {
+    const d = await deployment();
+    const listener = await servingSurface(d.started).createApproverListener();
+    await vi.waitFor(() => expect(listener.active).toBe(true), { timeout: 30_000 });
+    const held = d.started.handle.metrics().duties!.listener;
+    expect(held.held).toBe(true);
+    expect(held.epoch).toBeGreaterThan(0);
+    await listener.close();
+    expect(d.started.handle.metrics().duties!.listener).toEqual({ ...held, held: false });
+    await d.started.handle.destroy();
+    expect(d.started.handle.metrics().duties!.listener).toEqual({ ...held, held: false });
+  }, 60_000);
+
+  it('clock.recordsLost counts the clock records the shutdown couldn\'t write, and the line is logged once', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const fault = faultFs();
+    const clock = { wall: Date.now() };
+    const d = await deployment({ journalIo: { raw: fault.raw, wall: () => clock.wall } });
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    // An fsync error puts the journal in the failed state; then the system clock steps a minute back.
+    fault.fail('fsync', 'EIO');
+    expect(textOf(await call(d, 'ping', { n: 1 }))).toMatch(REFUSED);
+    clock.wall -= 60_000;
+    expect(d.started.handle.metrics().clock).toMatchObject({ alarms: 1, active: true, recordsLost: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const t0 = performance.now();
+    await d.started.handle.destroy();
+    // A failed journal ends the final drain at once: nothing it acknowledges can be recorded.
+    expect(performance.now() - t0).toBeLessThan(3_000);
+    expect(d.started.handle.metrics().clock.recordsLost).toBe(1);
+    expect(d.logs.filter((line) => line.includes('clock alarm record'))).toEqual([clockRecordsLostLine(1, 'failed', 2_000)]);
+  }, 60_000);
 });
