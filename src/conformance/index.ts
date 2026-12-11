@@ -15,3 +15,5 @@ export type { ConformanceProperty, CheckResult, ConformanceReport } from './repo
 export { callContext, planContext } from './contexts.js';
 export type { RiskEngineCheckOptions } from './contexts.js';
 export { checkRiskEngine } from './engine.js';
+export { sampleEvidenceRecords } from './records.js';
+export type { SampleRecordOptions } from './records.js';
