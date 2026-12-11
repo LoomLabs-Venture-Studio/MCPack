@@ -20,6 +20,8 @@
  * - I-8 (T2d case 2): heartbeat files no copy can write: no ping-pong.
  * - I-6: a backward wall-clock step on the standby doesn't delay a takeover;
  *   a forward one during a stall well under the liveness timeout causes none.
+ * - NEW-1: duties split across two copies, one compacts: the other's sweep,
+ *   drain and events duties keep committing under their (renewed) fences.
  *
  * Children run `dist/`: `npm run build` first. Each test is under 60 s.
  */
@@ -100,6 +102,20 @@ const ops = {
     return { duties: out, logs };
   },
   stepWall: ({ deltaMs }) => (wallOffset += deltaMs),
+  // A commit under a held duty's fence, as the duty's work makes one: whether it went through.
+  fenced: async ({ name }) => {
+    const fence = handles[name].fence();
+    if (fence === null) return 'not held';
+    return (await store.commit({ expect: { ...fence }, put: { ['test/' + name + '/' + Math.random()]: 1 } })).ok;
+  },
+  fill: async ({ n }) => {
+    for (let i = 0; i < n; i += 1) await store.commit({ put: { ['fill/' + Math.random()]: { i } } });
+    return true;
+  },
+  compact: async () => {
+    await store.catchUp();
+    return store.compact({ eventsFloor: Number.MAX_SAFE_INTEGER, checkpoints: false, anchoredSeq: null, fence: handles.compaction.fence() });
+  },
   block: ({ ms }) => {
     const until = performance.now() + ms;
     while (performance.now() < until) {}
@@ -313,6 +329,36 @@ describe('handing duties over between real copies (19-FIX-duties)', () => {
     for (const s of last) {
       for (const name of ALL) expect(s.logs.filter((line) => line.startsWith(`MCPack: the ${name} duty's heartbeat file can't be written (EACCES).`))).toHaveLength(1);
     }
+  }, 60_000);
+
+  it('NEW-1: duties split across two copies; one compacts; the other\'s sweep, drain and events keep committing under their fences, renewed within a beat or a retry', async () => {
+    const d = deployment();
+    const names = ['sweep', 'drain', 'events'] as const;
+    const a = await d.start({ names: ['compaction'] });
+    await until(a, (s) => holdsAll(s, ['compaction']), 5_000);
+    const b = await d.start({ names });
+    await until(b, (s) => holdsAll(s, names), 5_000);
+    const epochs = (await state(b)).duties;
+    for (const name of names) expect(await b.request('fenced', { name })).toBe(true);
+    // A compacts: B reads the restated journal, where each of its duty records has a new version.
+    await b.request('fill', { n: 10 });
+    await a.request('fill', { n: 10 });
+    expect(await a.request('compact')).toMatchObject({ done: true });
+    expect(await a.request('fenced', { name: 'compaction' })).toBe(true);
+    const t0 = performance.now();
+    for (const name of names) {
+      while ((await b.request('fenced', { name })) !== true) {
+        if (performance.now() - t0 > RETRY + 2 * HB + 1_000) throw new Error(`${name}: B's fenced commits still refused`);
+        await sleep(25);
+      }
+    }
+    expect(performance.now() - t0).toBeLessThan(RETRY + 2 * HB + 1_000);
+    for (let i = 0; i < 5; i += 1) for (const name of names) expect(await b.request('fenced', { name })).toBe(true);
+    const after = await state(b);
+    for (const name of names) expect(after.duties[name]).toMatchObject({ held: true, takeovers: 0, epoch: epochs[name]!.epoch });
+    const warnings = after.logs.filter((line) => line.includes('fence was refused while this copy held it'));
+    expect(warnings.length).toBeLessThanOrEqual(names.length);
+    expect((await state(a)).logs.filter((line) => line.includes('fence was refused'))).toEqual([]);
   }, 60_000);
 
   it('I-6: a 15 s backward step (scaled) of the standby\'s wall clock while the holder is stopped doesn\'t delay the takeover', async () => {
