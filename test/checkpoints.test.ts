@@ -961,6 +961,62 @@ describe("20-04: the one-time confirmation in a copy that skipped startup's exte
     expect(await confirmations()).toHaveLength(1);
   }, 60_000);
 
+  it("a confirmation commit refused on a stale fence: the duty renews the fence and keeps the duty, and the drain's next send cycle writes the record, without a takeover; the line is logged once for the claim", async () => {
+    const d = await deployment();
+    const table = lockTable();
+    const io = (): JournalIo => ({ locks: table.provider(), exit: () => undefined, duties: { timers: false } });
+    const store = memoryCheckpointStore();
+    const evidence = { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } as EvidenceConfig;
+    const a = await d.start({ evidence, journal: io() });
+    await drained(a);
+    expect(await a.journal!.store()!.commit({ put: { 'test/flushed': 1 } })).toEqual({ ok: true });
+    store.held.splice(0);
+    const head = (await readJournal(d.journalPath)).report.headSeq;
+    const lines: string[] = [];
+    const b = await d.start({ evidence: confirming(evidence, head), journal: io(), io: { log: (line) => lines.push(line) } });
+    expect(b.handle.metrics().duties?.drain.held).toBe(false);
+    const confirmations = async (): Promise<unknown[]> =>
+      (await readJournal(d.journalPath)).batches.flatMap((batch) => batch.records.flatMap((r) => (r.kind === 'state' && r.key === CHECKPOINTS_ENABLED_KEY ? [r.value] : [])));
+    // B's first confirmation commit finds its fence stale: just before it, its own claim is restated under a new
+    // version, as another copy's compaction does (NEW-1).
+    const bStore = b.journal!.store()!;
+    const commit = bStore.commit.bind(bStore);
+    let restated = 0;
+    vi.spyOn(bStore, 'commit').mockImplementation(async (batch, opts) => {
+      if (restated === 0 && batch.put !== undefined && Object.hasOwn(batch.put, CHECKPOINTS_ENABLED_KEY)) {
+        restated += 1;
+        const claim = await bStore.get(dutyKey('drain'));
+        expect(await commit({ put: { [dutyKey('drain')]: claim!.value } })).toEqual({ ok: true });
+      }
+      return commit(batch, opts);
+    });
+    await stop(a);
+    await b.journal!.duties()!.tick();
+    const claimed = b.handle.metrics().duties!.drain;
+    expect(claimed.held).toBe(true);
+    expect(restated).toBe(1);
+    // The refused attempt is logged; nothing is written yet.
+    await vi.waitFor(() => expect(lines).toContain(confirmationNotWrittenLine(head)), { timeout: 30_000, interval: 10 });
+    // Evidence to send: the drain's next cycle writes the record with the renewed fence, while B keeps the duty.
+    const evidenceHead = (await journalEvidence(b)).filter((r) => r.seq <= head).pop()!;
+    await vi.waitFor(
+      async () => {
+        await ping(b);
+        await drained(b);
+        expect(await confirmations()).toEqual([{ v: 0, seq: head, evidenceSeq: evidenceHead.evidenceSeq, ts: expect.any(Number) }]);
+      },
+      { timeout: 30_000, interval: 50 },
+    );
+    const after = b.handle.metrics().duties!.drain;
+    expect(after).toEqual({ ...claimed, held: true });
+    expect(lines.filter((line) => line === confirmationNotWrittenLine(head))).toHaveLength(1);
+    // Once written, later cycles write nothing more.
+    await ping(b);
+    await drained(b);
+    await stop(b);
+    expect(await confirmations()).toHaveLength(1);
+  }, 60_000);
+
   /** A journal's get and commit over the confirmation's key; the first `winners.length` commits lose a race to a copy that writes the record naming that seq. */
   function journal(start?: unknown, winners: readonly number[] = []) {
     let held: { version: number; value: unknown } | undefined = start === undefined ? undefined : { version: 4, value: start };
@@ -1025,14 +1081,17 @@ describe("20-04: the one-time confirmation in a copy that skipped startup's exte
     const notHolder = { confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: duty(null) };
     await writeUnwrittenConfirmation(notHolder, journal(), () => 7, log);
     expect(notHolder.confirmation).not.toBeNull();
-    // Conflicts each time: logged, kept.
-    const busy = { confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: duty({ e: 1 }) };
-    await writeUnwrittenConfirmation(busy, journal(undefined, [1, 2, 3]), () => 7, log);
-    expect(busy.confirmation).not.toBeNull();
+    // Conflicts each time: logged, kept. (Each case is its own claim: the line is logged once per claim.)
+    const busy = () => ({ confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: duty({ e: 1 }) });
+    const conflicted = busy();
+    await writeUnwrittenConfirmation(conflicted, journal(undefined, [1, 2, 3]), () => 7, log);
+    expect(conflicted.confirmation).not.toBeNull();
     // A journal that fails: logged, kept.
     const failing = { get: async () => Promise.reject(new Error('the journal failed')), commit: async () => ({ ok: true as const }) };
-    await writeUnwrittenConfirmation(busy, failing, () => 7, log);
-    await writeUnwrittenConfirmation(busy, { ...failing, get: async () => Promise.reject('down') }, () => 7, log);
+    const failed = busy();
+    await writeUnwrittenConfirmation(failed, failing, () => 7, log);
+    expect(failed.confirmation).not.toBeNull();
+    await writeUnwrittenConfirmation(busy(), { ...failing, get: async () => Promise.reject('down') }, () => 7, log);
     expect(lines).toEqual([confirmationNotWrittenLine(9), confirmationNotWrittenLine(9, new Error('the journal failed')), confirmationNotWrittenLine(9, 'down')]);
     expect(lines[0]).toBe(
       "MCPack: the record of config.evidence.enableCheckpointsAtSeq = 9 (mcpack/checkpoints-enabled) couldn't be written yet (another write kept conflicting); " +
@@ -1040,6 +1099,39 @@ describe("20-04: the one-time confirmation in a copy that skipped startup's exte
     );
     expect(lines[1]).toContain("couldn't be written yet (the journal failed);");
     expect(lines[2]).toContain("couldn't be written yet (down);");
+  });
+
+  it('retries: the line once per claim however many attempts fail, again after a new claim; attempts made at once share one; the record written by another copy clears it', async () => {
+    const lines: string[] = [];
+    const log = (line: string) => lines.push(line);
+    const slot: { confirmation?: { seq: number; evidenceSeq: number } | null; confirmationLogged?: boolean; drainDuty?: never } = {
+      confirmation: { seq: 9, evidenceSeq: 4 },
+      drainDuty: ({ fence: () => ({ e: 1 }) }) as never,
+    };
+    for (let i = 0; i < 3; i += 1) await writeUnwrittenConfirmation(slot, journal(undefined, [1, 2, 3]), () => 7, log);
+    expect(lines).toEqual([confirmationNotWrittenLine(9)]);
+    // A new claim (the drain duty's start) logs a failure again.
+    slot.confirmationLogged = false;
+    await writeUnwrittenConfirmation(slot, journal(undefined, [1, 2, 3]), () => 7, log);
+    expect(lines).toEqual([confirmationNotWrittenLine(9), confirmationNotWrittenLine(9)]);
+    // Two attempts at once (the duty's start and a send cycle): one read, one commit.
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const slow = journal();
+    const reads = { count: 0 };
+    const held = { ...slow, get: async (key: string, opts?: { readonly fresh?: boolean }) => (reads.count += 1, await gate, slow.get(key, opts)) };
+    const both = Promise.all([writeUnwrittenConfirmation(slot, held, () => 7, log), writeUnwrittenConfirmation(slot, held, () => 7, log)]);
+    release();
+    await both;
+    expect(reads.count).toBe(1);
+    expect(slow.commits).toHaveLength(1);
+    expect(slot.confirmation).toBeNull();
+    // Another copy wrote it: read, nothing written, cleared.
+    const other = { confirmation: { seq: 9, evidenceSeq: 4 }, drainDuty: ({ fence: () => ({ e: 1 }) }) as never };
+    const written = journal({ v: 0, seq: 9, evidenceSeq: 4, ts: 1 });
+    await writeUnwrittenConfirmation(other, written, () => 7, log);
+    expect(written.commits).toEqual([]);
+    expect(other.confirmation).toBeNull();
   });
 
   it('a commit refused on the drain duty\'s fence (carry 27): reported to the duty at once and not tried again with that fence; the copy logs it and keeps the confirmation', async () => {
