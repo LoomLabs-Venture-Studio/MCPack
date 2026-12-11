@@ -148,3 +148,7 @@ Every "about 20 s" takeover statement this plan wrote now gives the new figure; 
 
 Gate, at the branch head: `cmp README.md docs/docs.md`, `npm run check:invisible`, and the privacy greps over tracked files and over commit messages since `0ebab35` (0 and 0); no local paths in added lines. No tests run here.
 
+## Docs fix: the fence warning's wording (2026-12-11)
+
+`feat/19-sealed-journal` at `6e8c19d` (`4289f83`, `--no-ff`) brought A's rewording (`29a4478`): `MCPack: warning: the <duty> duty's fence went stale while this copy held it (epoch <n>): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.` The line is inferred from fences handed out, and the sweep's timer and the compaction check hand fences out routinely just to check the duty is still held. So `docs/journal.md` (single duties, the messages table) and the CHANGELOG's known limit now say the copy logs when it had handed out fences since its last look, and that the line can appear without any refusal; the phase-gate record's NEW-1 row quotes the new text. No old copy of the text was left in the record or this summary. Gate: `cmp README.md docs/docs.md`, `check:invisible`, and the privacy greps over tracked files and commit messages since `4289f83` (0 and 0).
+
