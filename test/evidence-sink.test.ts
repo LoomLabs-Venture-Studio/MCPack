@@ -5,7 +5,7 @@
  * files and local checkpoint store, and the drain's edges.
  */
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -1379,5 +1379,35 @@ describe('config.evidence (§6.1)', () => {
     expect(typeof publicApi.fileEvidenceSink).toBe('function');
     expect(typeof publicApi.verifyEvidenceChain).toBe('function');
     expect('memoryCheckpointStore' in publicApi).toBe(false);
+  });
+});
+
+// ─── readFileSinkRecords (20-12b; 20-CONTRACTS-DRAFT §5.4) ───────────────────
+
+describe('readFileSinkRecords (20-CONTRACTS-DRAFT §5.4)', () => {
+  const { readFileSinkRecords } = publicApi;
+  const seqs = (records: readonly unknown[]): unknown[] => records.map((r) => (r as { evidenceSeq?: unknown }).evidenceSeq);
+
+  it('FR-1: drops a torn last line of the newest file: a write the sink never acknowledged', async () => {
+    const dir = join(await tempDir(), 'sink');
+    const sink = fileEvidenceSink({ dir, maxFileBytes: 300 });
+    expect(await sink.write([fakeRecord(1, 200), fakeRecord(2, 200), fakeRecord(3, 10)], signal())).toEqual({ ackedThroughSeq: 3 });
+    await sink.close();
+    expect(readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort()).toEqual([evidenceFileName(1), evidenceFileName(2)]);
+    // Record 4 cut short by a crash: part of its line, with no line end.
+    appendFileSync(join(dir, evidenceFileName(2)), '{"evidenceSeq":4,"seq":8,"pad":"xx');
+    expect(seqs(await readFileSinkRecords(dir))).toEqual([1, 2, 3]);
+  });
+
+  it('FR-2: rejects a torn line anywhere else, naming the file and the line number, never the line', async () => {
+    const dir = await tempDir();
+    const file = join(dir, evidenceFileName(1));
+    writeFileSync(file, `${JSON.stringify(fakeRecord(1))}\n{"evidenceSeq":2,"note":"SENTINEL-torn-line\n${JSON.stringify(fakeRecord(3))}\n`);
+    const error = await readFileSinkRecords(dir).then(
+      () => undefined,
+      (e: unknown) => e as Error,
+    );
+    expect(error?.message).toBe(`MCPack: line 2 of the evidence file ${JSON.stringify(file)} isn't a JSON object.`);
+    expect(String(error?.stack)).not.toContain('SENTINEL');
   });
 });

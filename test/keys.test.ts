@@ -16,6 +16,13 @@ import {
 } from '../src/keys/index.js';
 import { retiredRing } from '../src/keys/provider.js';
 import * as publicApi from '../src/index.js';
+import { createBuildBackend, type BuildToolDefinition } from '../src/backend.js';
+import { verifyEvidenceChain } from '../src/evidence/verify.js';
+import type { JournalRecord } from '../src/journal/format.js';
+import { runMcpackCli } from '../src/journal/tool.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { assemble, startAssembled } from '../src/serve.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -393,4 +400,74 @@ describe('review round 1 (R1-B)', () => {
     cfg.request.retired = [{ id: 'req-1', key: cfg.request.active.key }];
     expect((await loadDeploymentKeys(configKeyProvider(cfg))).request.retired).toHaveLength(1);
   });
+});
+
+// ─── KI: mcpack keys init (20-12b; 20-CONTRACTS-DRAFT §5.3) ─────────────────────
+
+describe('KI: mcpack keys init (20-CONTRACTS-DRAFT §5.3)', () => {
+  /** `mcpack keys init` in process: its exit code and both streams. */
+  async function keysInit(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+    let stdout = '';
+    let stderr = '';
+    const code = await runMcpackCli(['keys', 'init', ...args], {
+      stdout: { write: (text: string) => (stdout += text) },
+      stderr: { write: (text: string) => (stderr += text) },
+    });
+    return { code, stdout, stderr };
+  }
+
+  const PING: BuildToolDefinition[] = [
+    { name: 'ping', description: 'Ping', inputSchema: { type: 'object', properties: {} }, handler: () => 'pong' },
+  ] as BuildToolDefinition[];
+  const PING_RULEBOOK = { version: 1, tools: { ping: { needsPlan: false } }, planApproverRole: 'approver', planCaps: {} } as Rulebook;
+
+  it('KI-1: the key file keys init writes loads through fileKeyProvider and starts a durable deployment', async () => {
+    const home = mkdtempSync(join(dir, 'ki1-'));
+    const path = join(home, 'keys.json');
+    const written = await keysInit(path);
+    expect([written.code, written.stderr]).toEqual([0, '']);
+
+    // fileKeyProvider accepts the file as written: five purposes, the signed key IDs, 32-byte keys.
+    const keys = await loadDeploymentKeys(fileKeyProvider({ path }));
+    expect(KEY_PURPOSES.map((purpose) => keys[purpose].active.id)).toEqual(['r1', 's1', 'c1', 'w1', 'p1']);
+    expect(KEY_PURPOSES.every((purpose) => keys[purpose].active.key.length === 32 && keys[purpose].retired.length === 0)).toBe(true);
+
+    // A deployment with a rulebook, a manifest and a journal starts on it, and its evidence is keyed by c1 and p1.
+    const manifest = join(home, 'manifest.json');
+    writeFileSync(
+      manifest,
+      JSON.stringify({
+        mcpackManifest: 1, deployment: { id: 'keys-init', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook: PING_RULEBOOK,
+        tools: PING.map((tool) => manifestToolEntry(tool, 'local')),
+      }),
+    );
+    const started = await startAssembled(
+      assemble(
+        {
+          roles: { agent: { tools: '*' }, approver: { tools: '*' } },
+          defaultRole: 'agent',
+          keys: fileKeyProvider({ path }),
+          manifest: { file: manifest, hash: loadManifest(manifest).hash },
+          journal: { dir: join(home, 'journal'), fsyncProbe: 'off' },
+        },
+        {
+          ...createBuildBackend(PING),
+          serverInfo: { name: 'keys-init', version: '1.0.0' },
+          journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' },
+        },
+      ),
+    );
+    try {
+      const result = await started.gate.callTool(started.stdioPrincipal, 'ping', {}, new AbortController().signal);
+      expect(result.isError).not.toBe(true);
+      const records = (await started.journal!.store()!.readAfter(0, { limit: 1_000 }))
+        .filter((r): r is Extract<JournalRecord, { kind: 'evidence' }> => r.kind === 'evidence')
+        .map((r) => r.record);
+      expect(records.length).toBeGreaterThan(0);
+      expect(verifyEvidenceChain(records, { setting: { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' } }).ok).toBe(true);
+    } finally {
+      started.handle.destroy();
+      await started.journal?.close();
+    }
+  }, 30_000);
 });
