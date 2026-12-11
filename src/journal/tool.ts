@@ -56,6 +56,11 @@
  *   repeat, and the only one where `--` ends the options: everything after it
  *   is the command and its arguments. Every other command's parsing is as it
  *   was.
+ * - `keys init <file> [--json]` (20-12b; 20-CONTRACTS-DRAFT §5.3;
+ *   `src/keys/init.ts`): a new deployment key file with the five purposes,
+ *   key IDs `r1`, `s1`, `c1`, `w1` and `p1`, mode 0600. It prints the key IDs,
+ *   never a key; never overwrites (exit 1, as on Windows); a missing
+ *   directory is exit 4.
  *
  * **Every copy stopped.** `restore`, `accept-truncation` and `clock-reset` check the journal
  * directory as the gate does (this user's, mode 0700), take the presence lock
@@ -86,6 +91,8 @@ import type { Checkpoint } from '../evidence/sink.js';
 import { manifestCheck, manifestHash, type ManifestOutcome } from '../manifest/cli.js';
 import { isManifestUpstream } from '../manifest/manifest.js';
 import { isEnvName, pinsFromFile, pinsFromUpstream, PINS_DEFAULT_TIMEOUT_MS, PINS_MAX_TIMEOUT_MS, type PinsOutcome } from '../manifest/pins.js';
+import { initKeyFile } from '../keys/init.js';
+import { KEY_PURPOSES } from '../keys/provider.js';
 import { buildGateEvidence } from '../state/records.js';
 import { JournalChain, prepareRecord, type EvidenceBody, type UnchainedRecord } from './chain.js';
 import { createFileDurably, linkDurably, prepareJournalDir, renameDurably } from './dir.js';
@@ -115,8 +122,9 @@ export const MCPACK_EXIT = Object.freeze({ ok: 0, refused: 1, usage: 2, invalid:
  */
 export const MCPACK_USAGE = `Usage: mcpack <command> [options]
 
-Offline tools for an MCPack deployment's journal and manifest (see
-docs/journal.md and docs/manifest.md). <dir> is the deployment's journal.dir.
+Offline tools for an MCPack deployment's journal, manifest and key file
+(see docs/journal.md and docs/manifest.md). <dir> is the deployment's
+journal.dir.
 
 Commands:
   journal verify <dir> [--json] [--checkpoints <file>]
@@ -155,9 +163,14 @@ Commands:
       Print the tools array for a JSON array of tools as tools/list lists
       them ({ name, description?, inputSchema? }): build mode's tools under
       local, a wrapped server's under wrap.
+  keys init <file> [--json]
+      Write a new key file for fileKeyProvider: the five purposes, key IDs
+      r1, s1, c1, w1 and p1, 32 random bytes each, mode 600. Prints the key
+      IDs, never a key. Never overwrites a file; <file>'s directory must
+      exist. POSIX only.
 
 Options:
-  --json        verify, manifest check, manifest pins: print JSON
+  --json        verify, manifest check, manifest pins, keys init: print JSON
   --checkpoints <file>
                 verify: the checkpoints.jsonl to compare the journal with
   --yes         restore, accept-truncation, clock-reset: don't ask for
@@ -175,10 +188,11 @@ Options:
   --version     Print the version
 
 Exit status: 0 done or clean; 1 refused (a copy is running, the digest
-doesn't match, nothing to reset, or no confirmation); 2 usage error; 3 damage, mismatch
-(a checkpoint the journal diverges from) or invalid input (a tool that
-can't be pinned); 4 I/O or permission error (also: the command couldn't
-start or didn't answer).
+doesn't match, nothing to reset, no confirmation, the key file exists, or
+keys init on Windows); 2 usage error; 3 damage, mismatch (a checkpoint the
+journal diverges from) or invalid input (a tool that can't be pinned); 4 I/O
+or permission error (also: the command couldn't start or didn't answer, or
+the key file's directory is missing).
 `;
 
 /**
@@ -196,6 +210,8 @@ export interface McpackCliIo {
   readonly fileOps?: FileOps;
   /** @internal Unix ms, for file names and the gap record's time. Default `Date.now`. */
   readonly now?: () => number;
+  /** @internal The platform, for keys init's POSIX check. Default `process.platform`. */
+  readonly platform?: NodeJS.Platform;
 }
 
 // ── Output ───────────────────────────────────────────────────────────────────
@@ -341,11 +357,13 @@ const COMMANDS: ReadonlyMap<string, CommandSpec> = new Map<string, CommandSpec>(
       run: (_operand, v, ctx, command) => manifestPins(v, command, ctx),
     },
   ],
+  ['keys init', { operand: 'key file', options: ['json'], required: new Map(), run: (file, v, ctx) => keysInit(file, v.json === true, ctx) }],
 ]);
 
 const GROUPS: ReadonlyMap<string, string> = new Map([
   ['journal', 'verify, restore, accept-truncation or clock-reset'],
   ['manifest', 'hash, check or pins'],
+  ['keys', 'init'],
 ]);
 
 /**
@@ -406,13 +424,13 @@ async function run(argv: readonly string[], ctx: Ctx): Promise<number> {
     given.add(name);
   }
   const [group, command, ...operands] = parsed.positionals;
-  if (group === undefined) return usage('a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash, check or pins');
+  if (group === undefined) return usage('a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash, check or pins; keys init');
   const commands = GROUPS.get(group);
-  if (commands === undefined) return usage(`unknown command "${group}"; the commands are journal and manifest`);
+  if (commands === undefined) return usage(`unknown command "${group}"; the commands are journal, manifest and keys`);
   if (command === undefined) return usage(`${group} needs a command: ${commands}`);
   const name = `${group} ${command}`;
   const spec = COMMANDS.get(name);
-  if (spec === undefined) return usage(`unknown command "${name}"; ${group}'s commands are ${commands}`);
+  if (spec === undefined) return usage(`unknown command "${name}"; ${group === 'keys' ? "keys' command is" : `${group}'s commands are`} ${commands}`);
   let operand = '';
   let upstreamCommand: readonly string[] | undefined;
   if (spec.operand === null) {
@@ -511,6 +529,22 @@ function manifestOutput(outcome: ManifestOutcome, json: boolean, ctx: Ctx): numb
   if (outcome.status !== 'ok') return ctx.fail(outcome.message, outcome.status === 'invalid' ? MCPACK_EXIT.invalid : MCPACK_EXIT.io);
   if (json) ctx.io.stdout.write(`${asciiJson(outcome.json)}\n`);
   else for (const line of outcome.text) ctx.out(line);
+  return MCPACK_EXIT.ok;
+}
+
+/**
+ * `keys init` (§5.3): the file and its key IDs, never a key. Plain, `wrote
+ * <file> (mode 600): request r1, …`; `--json`, `{ "file", "keyIds" }`.
+ * Refused (the file exists, or Windows) is 1 and `io` is 4.
+ */
+async function keysInit(file: string, json: boolean, ctx: Ctx): Promise<number> {
+  const outcome = await initKeyFile(file, ctx.io.platform === undefined ? {} : { platform: ctx.io.platform });
+  if (outcome.status !== 'ok') return ctx.fail(outcome.message, outcome.status === 'refused' ? MCPACK_EXIT.refused : MCPACK_EXIT.io);
+  if (json) {
+    ctx.io.stdout.write(`${asciiJson({ file: outcome.file, keyIds: outcome.keyIds })}\n`);
+  } else {
+    ctx.out(`wrote ${outcome.file} (mode 600): ${KEY_PURPOSES.map((purpose) => `${purpose} ${outcome.keyIds[purpose]}`).join(', ')}`);
+  }
   return MCPACK_EXIT.ok;
 }
 

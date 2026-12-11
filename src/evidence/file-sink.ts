@@ -60,8 +60,13 @@ export const DEFAULT_MAX_FILE_BYTES = 67_108_864;
 /** The checkpoint store's file in the sink's directory (§1). @since v2.0 (Phase 19) */
 export const CHECKPOINTS_FILE = 'checkpoints.jsonl';
 
-/** Evidence file names (§1): `evidence-` and the first record's `evidenceSeq` in 16 digits. */
-const EVIDENCE_FILE = /^evidence-(\d{16})\.jsonl$/;
+/**
+ * Evidence file names (§1): `evidence-` and the first record's `evidenceSeq` in 16 digits. Exported for
+ * `readFileSinkRecords` (20-12b; `src/evidence/file-sink-reader.ts`).
+ *
+ * @internal
+ */
+export const EVIDENCE_FILE = /^evidence-(\d{16})\.jsonl$/;
 
 /** How much of the newest file's end is read at open: more than any one line (a record is at most 17,408 bytes). */
 const TAIL_BYTES = 65_536;

@@ -52,6 +52,8 @@ export type { MCPackMetrics } from './metrics.js';
 // Phase 19 — evidence: sinks, the record union, verifying a sink's records (19-09; 19-FORMAT-DRAFT §3, §6.3, §10)
 export { fileEvidenceSink } from './evidence/file-sink.js';
 export type { FileEvidenceSinkOptions } from './evidence/file-sink.js';
+// Phase 20 — a file sink's records, in order, for verifyEvidenceChain (20-12b; 20-CONTRACTS-DRAFT §5.4)
+export { readFileSinkRecords } from './evidence/file-sink-reader.js';
 export type { EvidenceSink, CheckpointStore, Checkpoint } from './evidence/sink.js';
 export { verifyEvidenceChain } from './evidence/verify.js';
 export type { EvidenceChainOptions, EvidenceChainResult, EvidenceChainProblem } from './evidence/verify.js';
