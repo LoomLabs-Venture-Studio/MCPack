@@ -15,7 +15,10 @@ Commits on `fix/19-duties-a` (from b9091b0), not pushed:
 - `283017f` fix(19-FIX-duties): I-4 with I-9: a heartbeat time this process wrote is its own, so a copy's drain claim after its startup extend doesn't watch
 - `332d472` test(19-FIX-duties): duty handovers across real copies at 1:5 timings (C1, C2, I-3, I-4, I-6, I-8)
 - `06e39fd` merge: `feat/19-sealed-journal` again (engineer B)
-- this summary
+- `30125ea` this summary
+- `e02ba60` merge: `feat/19-sealed-journal` (C's CL-1 test fix)
+- `540e894` fix(19-FIX-duties): DU-6: a retry that comes while a beat runs on the duty waits for it, so a killed holder's duty isn't held back a whole retry interval
+- the commit adding section 7 (this follow-up)
 
 Only `src/journal/duties.ts`, `test/duties.test.ts` and the new `test/multi-copy/duties-review.multi.ts` changed. `src/journal/tool.ts` didn't need to change: there is no new record field.
 
@@ -192,3 +195,53 @@ A clean stop, an unregistered duty and a resignation log none of these.
   - the ~5 s overlap after SIGCONT (N-2/M-3, Phase 20);
   - Gemini's note that a claim's `durable_timeout` can leave a phantom epoch record;
   - the standby's per-beat read uses the async `fs.promises.stat`, which can lag behind slow fsyncs. A lag only delays a takeover; it never hastens one.
+
+## 7. Follow-up: DU-6's skipped retry (traced by engineer C)
+
+**The regression.** From 0a5710d on, about 2 in 10 DU-6 runs moved the listener in about 10 s against the 7.5 s line, after a probe copy was killed.
+- **The cause** (C's §7): `tick()` ran each duty's retry through `exclusive()`, which skips a busy duty.
+- **Why the beat was there:** I-3 starts the heartbeat timer before the retry timer, so every fifth beat fires just ahead of a retry.
+- **Why it was still running:** with I-6, a standby's beat holds the duty across an async `stat` of the heartbeat. The standby's first retry after the kill was skipped, and the duty moved a retry interval late.
+- **The same could hit a holder:** a beat running its work's check (the listener's) could swallow a retry, delaying the epoch check that notices a lost duty.
+
+**The fix: C's first option.** A retry that finds a beat running waits for it, then runs.
+- Each duty records what runs on it (`retry`, `beat` or `stop`) and a promise that resolves when it ends.
+- A retry that finds a retry or a stop running still leaves it to that one, and a beat that finds anything running still skips its turn.
+- Stop, resign and unregister wait on the same promise instead of polling every 5 ms.
+
+**Why not the second option** (a standby's heartbeat read that doesn't hold the duty):
+- It would let reads interleave with a retry's look and a claim. That is safe for stillness, since a stale read can only restart the count, but it weakens "one operation per duty at a time".
+- It wouldn't cover the holder's case: a slow `work.beat()` would still swallow the epoch check.
+
+**What still holds:**
+- one operation per duty at a time, so claims never overlap;
+- the waiting retry starts in the same step the beat's end wakes it, so no wake-up is lost;
+- I-4, I-6, I-8 and N-1 are untouched (every in-process test of them passes).
+
+**Tests** (both failed before the fix, as required):
+- a retry that lands while a standby's beat is reading the heartbeat claims a killed holder's freed lock once the beat ends (before: `[held false, epoch 1]`);
+- a retry that lands while a holder's work checks itself at a beat still reads the newer epoch and gives the duty up (before: still held, no stop).
+
+`duties.ts` stays at 100% statements and branches from `test/duties.test.ts`.
+
+**Verification on `540e894`:**
+- **Focused in process:** 365 passed (the same 10 files as section 3).
+- **DU-6 under load:** `approver-duty.multi.ts -t DU-6`, 20 recorded runs with 4 CPU hogs running. I added two temporary `console.log`s to the test to record each handover time, then reverted them with `git checkout`.
+  - All 20 passed.
+  - Killed-probe handover: 5,026 to 5,042 ms; no run near 10 s.
+  - Clean-stop handover: 2,913 to 3,935 ms.
+  - Ten earlier unrecorded runs under the same load also passed.
+
+  | Run | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | killed (ms) | 5027 | 5032 | 5042 | 5031 | 5038 | 5032 | 5032 | 5034 | 5033 | 5030 |
+  | clean (ms) | 2918 | 3928 | 2922 | 3928 | 3927 | 2917 | 3927 | 2921 | 3928 | 2917 |
+
+  | Run | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | killed (ms) | 5034 | 5042 | 5026 | 5034 | 5036 | 5029 | 5038 | 5032 | 5036 | 5033 |
+  | clean (ms) | 2916 | 3925 | 2922 | 3935 | 3931 | 2919 | 2913 | 2919 | 2918 | 3927 |
+
+- `duties-review.multi.ts` 5 times: 9 of 9 each run. `duties.multi.ts` (T-M6) 5 times: 1 of 1 each run.
+- Full `npm run test:multi` twice: each run 17 files, 61 passed and 1 skipped (115 s and 118 s).
+
