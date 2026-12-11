@@ -40,6 +40,7 @@ import type { EvidenceSink } from '../src/evidence/sink.js';
 import { CURSOR_PREFIX, createHoldEventDelivery, outboxRetention } from '../src/events/delivery.js';
 import type { HoldEventSubscriber } from '../src/events/delivery.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
+import { COMPACTION_KEY, createCompactionDuty, readCompactionRecord } from '../src/journal/compaction.js';
 import {
   createDuties,
   DUTY_KEY_PREFIX,
@@ -300,7 +301,7 @@ describe('duties: locks, heartbeats, epochs (ADR-001 §4.7 item 8)', () => {
     expect(hc.epoch).toBe(3);
     expect(hc.takeovers).toBe(1);
     expect(hc.lockHeld).toBe(false);
-    expect(c.metrics().drain).toEqual({ held: true, epoch: 3, takeovers: 1 });
+    expect(c.metrics().drain).toEqual({ held: true, epoch: 3, takeovers: 1, fenceRefusals: 0 });
     expect(DUTY_NAMES.filter((name) => c.metrics()[name].held)).toEqual(['drain']);
     // B comes back: its retry reads epoch 3, it stops and releases; C takes the lock at its next heartbeat.
     await b.tick();
@@ -747,7 +748,7 @@ describe('duties: locks, heartbeats, epochs (ADR-001 §4.7 item 8)', () => {
     const b = w.copy(2);
     await b.stop();
     await b.start();
-    expect(b.metrics().drain).toEqual({ held: false, epoch: 0, takeovers: 0 });
+    expect(b.metrics().drain).toEqual({ held: false, epoch: 0, takeovers: 0, fenceRefusals: 0 });
   });
 
   it('a claim that ends after the copy stopped hands the duty straight back', async () => {
@@ -1715,6 +1716,81 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
     // The beat's read only: the re-read found the duty removed; the stop's own read (N-1) came after.
     expect(reads.filter((k) => k === dutyKey('sweep'))).toHaveLength(2);
     expect([hs.held, work.events, hs.fenceRefusals, b.logs]).toEqual([false, ['start 1', 'stop stopped'], 0, []]);
+  });
+
+  // ── Carry 28 (20-10; 20-02 deviation 5): the compaction duty reports its refused fence too ──
+
+  /** A copy's compaction work over its store: no timer (the test ticks it); due whenever the copy wrote after the last snapshot. */
+  const compactionWork = (copy: { readonly store: FileStateStore; readonly logs: string[] }) =>
+    createCompactionDuty({
+      store: copy.store,
+      deployment: 'du-test',
+      subscribers: () => [],
+      gateNow: () => copy.store.clock.now(),
+      policyHash: POLICY,
+      timers: false,
+      sizeTrigger: { atBytes: 0, snapshotFactor: 0 },
+      log: (line) => void copy.logs.push(line),
+    });
+
+  /** The sink has every evidence record `store` has read: the position the drain records. */
+  const ackSink = async (store: FileStateStore): Promise<void> => {
+    await store.catchUp();
+    const last = (await store.readAfter(0, { limit: 100_000 })).flatMap((r) => (r.kind === 'evidence' ? [r.record] : [])).at(-1)!;
+    const current = await store.get<unknown>(SINK_POSITION_KEY);
+    const position = { v: 0, evidenceSeq: last.evidenceSeq, seq: last.seq };
+    expect((await store.commit({ expect: { [SINK_POSITION_KEY]: current?.version ?? 0 }, put: { [SINK_POSITION_KEY]: position } })).ok).toBe(true);
+  };
+
+  it('carry 28 (20-10): the compaction duty reports its compaction refused on a fence another copy\'s compaction restated: the fence is renewed at once and counted, the warning logged once; its next look compacts', async () => {
+    const { a, b } = await twoCopies();
+    const work = compactionWork(b);
+    const hc = b.duties.register('compaction', work);
+    await b.duties.start();
+    expect([hc.held, hc.epoch]).toEqual([true, 1]);
+    // Another copy compacts (A's store, as a compaction holder's would; the sink has every record, so no kept file):
+    // B's duty record is restated under a new version.
+    await ackSink(a.store);
+    await compact(a.store, {});
+    // B writes after the snapshot: its duty's next look finds a compaction due and asks for it under its fence.
+    expect((await b.store.commit({ put: { 'after/1': 1 } })).ok).toBe(true);
+    const key = dutyKey('compaction');
+    const fence = hc.fence()!;
+    // The duties' timers are off: no beat and no retry runs unless the test calls one.
+    await work.tick();
+    await ticks();
+    const restated = (await b.store.get<unknown>(key))!.version;
+    expect(restated).not.toBe(fence[key]);
+    expect(hc.fence()).toEqual({ [key]: restated });
+    expect([hc.held, hc.epoch, hc.takeovers, hc.fenceRefusals]).toEqual([true, 1, 0, 1]);
+    expect(b.store.journalMetrics().compactions).toBe(0);
+    expect(b.logs).toEqual([dutyFenceLine('compaction', 1)]);
+    // Its next look compacts under the renewed fence; nothing more is counted or logged.
+    await work.tick();
+    expect(b.store.journalMetrics().compactions).toBe(1);
+    expect([hc.held, hc.fenceRefusals, b.logs.length]).toEqual([true, 1, 1]);
+  });
+
+  it('carry 28 (20-10): the compaction duty reports its settle commit refused because another copy claimed the duty: the re-read gives the duty up at once, before any retry, and counts it', async () => {
+    const { a, b } = await twoCopies();
+    const work = compactionWork(b);
+    const hc = b.duties.register('compaction', work);
+    await b.duties.start();
+    // Another copy compacts with evidence unsent (a kept file waits for the sink); then the sink has it all.
+    await compact(a.store, {});
+    await ackSink(b.store);
+    // Another copy claims the duty (epoch 2) before B's next look: B's settle commit is refused on its fence.
+    const key = dutyKey('compaction');
+    await a.store.catchUp();
+    const found = (await a.store.get<unknown>(key))!;
+    const claim = { v: 0 as const, epoch: 2, writer: a.store.writerNumber!, at: 1 };
+    expect((await a.store.commit({ expect: { [key]: found.version }, put: { [key]: claim } })).ok).toBe(true);
+    await work.tick();
+    await ticks();
+    expect([hc.held, work.held, hc.takeovers, hc.fenceRefusals]).toEqual([false, false, 0, 1]);
+    expect(b.logs).toEqual([dutyLostLine('compaction', 1, { record: claim })]);
+    // B settled nothing: the kept file still waits for its settle.
+    expect(readCompactionRecord((await b.store.get<unknown>(COMPACTION_KEY))!.value)!.kept).not.toBeNull();
   });
 
   // ── Carry 24 (Gemini R-4): epochCurrent compares epoch and writer ──
@@ -2726,6 +2802,75 @@ describe('served copies with duties', () => {
     expect(logs.filter((line) => line.includes('fence went stale')).sort()).toEqual(
       [dutyFenceLine('drain', duties.drain.epoch), dutyFenceLine('events', duties.events.epoch), dutyFenceLine('sweep', duties.sweep.epoch)].sort(),
     );
+  }, 30_000);
+
+  it('§9 (20-10): metrics().duties counts each duty\'s refused fences: after another copy\'s compaction, the drain, the sweep, hold-event delivery and compaction each report theirs and go on; the listener makes no fenced commit, so its count stays 0', async () => {
+    // A sink whose writes wait while `blocked` (an aborted write rejects): evidence B makes stays unsent across A's compaction.
+    const sinkGate = { blocked: false, waiting: [] as (() => void)[] };
+    const sink: EvidenceSink = {
+      name: 'gated',
+      write: async (batch, signal) => {
+        if (sinkGate.blocked) {
+          await new Promise<void>((resolve, reject) => {
+            sinkGate.waiting.push(resolve);
+            signal.addEventListener('abort', () => reject(new Error('aborted')));
+          });
+        }
+        return { ackedThroughSeq: batch.at(-1)!.evidenceSeq };
+      },
+      close: async () => undefined,
+    };
+    const s = await servedCopies({ holdEvents: true, sink });
+    const a = await s.start();
+    const b = await s.start(1, { compactionTimers: false }, { drainBackoffMs: { min: 5, max: 20 } });
+    // A holds every duty; it hands them all to B, which also listens for approvers.
+    for (const name of ['drain', 'sweep', 'events', 'compaction'] as const) await a.journal!.duties()!.unregister(name);
+    await b.journal!.duties()!.tick();
+    const listener = await servingSurface(b).createApproverListener();
+    await vi.waitFor(() => expect(listener.active).toBe(true));
+    const duties = () => b.handle.metrics().duties!;
+    expect(DUTY_NAMES.filter((name) => duties()[name].held)).toEqual([...DUTY_NAMES]);
+    // B's next evidence waits for the sink. A's store compacts (A holds no duty: it stands in for a compaction holder),
+    // so a kept file waits for the sink, and B reads each of its duty records restated under a new version.
+    sinkGate.blocked = true;
+    const signal = new AbortController().signal;
+    expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    const aStore = a.journal!.store()!;
+    await aStore.catchUp();
+    expect(await aStore.compact({ eventsFloor: Number.MAX_SAFE_INTEGER, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+    // Work for each duty: a held call (an event to deliver), a spent usage window to delete; then the sink takes writes.
+    const hold = JSON.parse(textOf(await b.gate.callTool(b.stdioPrincipal, 'gated', { big: true }, signal))) as { hold_id: string };
+    const bStore = b.journal!.store()!;
+    expect((await bStore.commit({ expect: { 'usage/spent': 0 }, put: { 'usage/spent': { v: 1, buckets: [], windowSeconds: 60 } } })).ok).toBe(true);
+    sinkGate.blocked = false;
+    for (const go of sinkGate.waiting.splice(0)) go();
+    await vi.waitFor(
+      async () => {
+        const evidenceMetrics = b.handle.metrics().evidence!;
+        expect(evidenceMetrics.ackedThroughEvidenceSeq).toBe(evidenceMetrics.headEvidenceSeq);
+        expect(b.gate.holdMetrics().windows).toBe(1);
+        expect(s.delivered.map((e) => e.holdId)).toContain(hold.hold_id);
+        expect(((await bStore.get<{ seq: number }>(`${CURSOR_PREFIX}approvers`, { fresh: true }))?.value.seq ?? 0) > 0).toBe(true);
+      },
+      { timeout: 15_000, interval: 20 },
+    );
+    // Compaction's look settles the kept file under its old fence: refused and reported, the fence renewed; the next
+    // look settles it.
+    const compaction = b.journal!.compaction()!;
+    await compaction.tick();
+    await vi.waitFor(() => expect(duties().compaction.fenceRefusals).toBe(1));
+    expect(readCompactionRecord((await bStore.get<unknown>(COMPACTION_KEY))!.value)!.kept).not.toBeNull();
+    await compaction.tick();
+    expect(readCompactionRecord((await bStore.get<unknown>(COMPACTION_KEY))!.value)!.kept).toBeNull();
+    // The drain's retries, the sweep's timer and delivery run on their own: one may report the stale fence again before
+    // the re-read renews it, and each such refused write counts. At least one each.
+    const m = duties();
+    for (const name of ['events', 'drain', 'sweep'] as const) expect(m[name].fenceRefusals).toBeGreaterThanOrEqual(1);
+    expect(m.compaction.fenceRefusals).toBe(1);
+    expect(m.listener).toMatchObject({ held: true, fenceRefusals: 0 });
+    expect(DUTY_NAMES.filter((name) => m[name].held)).toEqual([...DUTY_NAMES]);
+    expect(DUTY_NAMES.map((name) => m[name].takeovers)).toEqual([0, 0, 0, 0, 0]);
+    await listener.close();
   }, 30_000);
 
   it('a copy that starts while another holds the drain duty leaves the checkpoint store to it; the fenced store refuses an append without the duty', async () => {

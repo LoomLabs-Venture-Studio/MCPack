@@ -387,7 +387,8 @@ export interface DutyHandle {
   readonly takeovers: number;
   /**
    * Reported refusals the duty's re-read put down to the fence (carry 27): the record restated under another version,
-   * or another copy's claim. Internal (20-10 reads it); not in `metrics()`.
+   * or another copy's claim. Since this copy started; `metrics().duties.<name>.fenceRefusals` reads it (draft §9, 20-10).
+   * Every duty but the listener reports its refused commits; the listener makes no fenced commit, so its count stays 0.
    */
   readonly fenceRefusals: number;
   /**
@@ -458,6 +459,18 @@ export interface DutiesOptions {
 }
 
 /**
+ * One duty in `metrics().duties` (§8; `fenceRefusals` since draft §9, 20-10).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface DutyMetrics {
+  readonly held: boolean;
+  readonly epoch: number;
+  readonly takeovers: number;
+  readonly fenceRefusals: number;
+}
+
+/**
  * The duties of one copy.
  *
  * @since v2.0 (Phase 19)
@@ -479,8 +492,8 @@ export interface Duties {
   resign(): Promise<void>;
   /** A clean stop: every duty's work stopped and released. Idempotent. */
   stop(): Promise<void>;
-  /** §8 `duties`. */
-  metrics(): Readonly<Record<DutyName, { readonly held: boolean; readonly epoch: number; readonly takeovers: number }>>;
+  /** §8 `duties`, with each handle's {@link DutyHandle.fenceRefusals} (draft §9). */
+  metrics(): Readonly<Record<DutyName, DutyMetrics>>;
 }
 
 /** The heartbeat's time as a copy last read it (I-6). */
@@ -1082,10 +1095,10 @@ export function createDuties(options: DutiesOptions): Duties {
       await Promise.all([...slots.values()].map((slot) => after(slot, (s) => giveUp(s, 'stopped'))));
     },
     metrics() {
-      const out = {} as Record<DutyName, { readonly held: boolean; readonly epoch: number; readonly takeovers: number }>;
+      const out = {} as Record<DutyName, DutyMetrics>;
       for (const name of DUTY_NAMES) {
         const slot = slots.get(name);
-        out[name] = Object.freeze({ held: slot?.held === true, epoch: slot?.epoch ?? 0, takeovers: slot?.takeovers ?? 0 });
+        out[name] = Object.freeze({ held: slot?.held === true, epoch: slot?.epoch ?? 0, takeovers: slot?.takeovers ?? 0, fenceRefusals: slot?.fenceRefusals ?? 0 });
       }
       return Object.freeze(out);
     },

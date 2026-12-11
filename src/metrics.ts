@@ -23,9 +23,9 @@
  * One frozen snapshot of this copy (19-FORMAT-DRAFT §8). Sections are `null`
  * when the feature isn't configured. Field names, units and meanings are
  * stable from 2.0.0; minor releases may add fields, and `v` changes only on a
- * breaking change.
+ * breaking change. It still reads after `destroy()`, with the last values.
  *
- * @since v2.0 (Phase 19)
+ * @since v2.0 (Phase 19); `clock.recordsLost` and each duty's `fenceRefusals` since Phase 20 (contracts draft §9, 20-10)
  */
 export interface MCPackMetrics {
   readonly v: 1;
@@ -64,6 +64,8 @@ export interface MCPackMetrics {
     readonly largestStepMs: number;
     readonly refusals: number;
     readonly sweepsPaused: number;
+    /** Clock evidence records lost: `raised` or `cleared` records the store refused twice (when written and once more with the next batch), and at a clean shutdown those not confirmed written by the close deadline or not tried because the store had failed. Count since this copy started. */
+    readonly recordsLost: number;
   };
   readonly journal: null | {
     readonly state: 'ok' | 'failed';
@@ -119,7 +121,16 @@ export interface MCPackMetrics {
     readonly recordTooLargeAtDecision: number;
   };
   readonly duties: null | Readonly<
-    Record<'listener' | 'events' | 'drain' | 'sweep' | 'compaction', { readonly held: boolean; readonly epoch: number; readonly takeovers: number }>
+    Record<
+      'listener' | 'events' | 'drain' | 'sweep' | 'compaction',
+      {
+        readonly held: boolean;
+        readonly epoch: number;
+        readonly takeovers: number;
+        /** This copy's writes for the duty refused because the duty's record had changed since the copy read its fence: another copy's compaction restated it, or another copy took the duty. Counted when the duty's re-read confirms it (carry 27); refusals for other reasons aren't counted. Count since this copy started. */
+        readonly fenceRefusals: number;
+      }
+    >
   >;
   readonly approverListener: null | { readonly active: boolean };
   readonly holdEvents: null | {

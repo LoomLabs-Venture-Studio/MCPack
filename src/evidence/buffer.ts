@@ -30,8 +30,9 @@
  * **Enforce mode** ({@link EvidenceBuffer.verdict}): a call that would run or
  * be held gets the generic refusal instead (rules `evidence.buffer_full`,
  * `journal.disk_low`, `journal.failed`), and nothing is reserved or
- * dispatched; `metrics().decisions.refusedD9` counts it and
- * `metrics().evidence.atLimit` is true while it lasts. The operator log line
+ * dispatched; the gate counts it in `metrics().decisions.refusedD9`, as it
+ * counts its own D9 refusals (carry 12), and `metrics().evidence.atLimit` is
+ * true while it lasts. The operator log line
  * (§11.2) repeats at most once a minute per cause; a durable wait that timed
  * out (`journal.durable_timeout`, 19-07) logs as "disk too slow". The agent
  * sees only the generic refusal.
@@ -81,7 +82,8 @@ export type D9Cause = 'buffer' | 'disk' | 'failed' | 'slow';
 /**
  * The rule a D9 refusal records, by cause (`slow` is 19-07's
  * `journal.durable_timeout`, decided at stage 9). The answer is always the
- * generic refusal.
+ * generic refusal. The gate reads these with `D9_RULES` to count D9
+ * refusals (carry 12).
  *
  * @since v2.0 (Phase 19)
  */
@@ -205,7 +207,6 @@ export class EvidenceBuffer {
   readonly #alertedAt = new Map<D9Cause, number>();
 
   // Counts (§8).
-  #refusedD9 = 0;
   #unrecorded = 0;
   #pendingGap = 0;
   #gapRecords = 0;
@@ -326,9 +327,8 @@ export class EvidenceBuffer {
   /**
    * The pipeline's question (`PipelineHooks.journal`; stages.ts): asked once
    * by a call that would run or be held. Undefined: go on. Otherwise the
-   * refusal's rule (enforce; counted in `refusedD9` unless it is
-   * `journal.failed`, which the gate counts), or the watch branch's go-ahead
-   * (counted as unrecorded).
+   * refusal's rule (enforce; the gate counts the refusal in `refusedD9`), or
+   * the watch branch's go-ahead (counted as unrecorded).
    */
   verdict(): { readonly rule: string; readonly watch: boolean } | undefined {
     const cause = this.cause();
@@ -340,15 +340,8 @@ export class EvidenceBuffer {
     if (this.watch) {
       this.#unrecorded += 1;
       this.#pendingGap += 1;
-    } else if (cause !== 'failed') {
-      this.#refusedD9 += 1;
     }
     return { rule: D9_CAUSE_RULES[cause], watch: this.watch };
-  }
-
-  /** D9 refusals the gate doesn't count itself (`evidence.buffer_full`, `journal.disk_low`). */
-  get refusedD9(): number {
-    return this.#refusedD9;
   }
 
   /**
