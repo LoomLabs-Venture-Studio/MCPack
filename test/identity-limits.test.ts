@@ -18,7 +18,8 @@ import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { Principal, VerifiedToken } from '../src/contracts.js';
 import { snapshotIdentityConfig } from '../src/identity/config.js';
 import { admitPrincipal, isAdmittedPrincipal, scopesWithinLimits } from '../src/identity/limits.js';
-import { createIdentityRuntime } from '../src/identity/resolver.js';
+import { createIdentityRuntime, isUsablePrincipal } from '../src/identity/resolver.js';
+import { createStaticPrincipal } from '../src/identity/static.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP } from './support/identity-kit.js';
 
 afterEach(() => {
@@ -552,5 +553,20 @@ describe('ID-L-15: a custom identity.resolver\'s principal goes through the chec
     const resolved = await customRuntime(() => source).resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE });
     expect(resolved?.kind).toBe('verified');
     expect(reads).toBe(1);
+  });
+});
+
+// ─── ID-L-17: isUsablePrincipal means made or admitted by MCPack (20-07b) ──────
+
+describe('ID-L-17: after entry, a usable principal is one MCPack made or admitted', () => {
+  it('a well-formed frozen principal MCPack never checked is not usable; its admitted copy and a principal MCPack made are', () => {
+    const raw = Object.freeze(input());
+    expect(isUsablePrincipal(raw)).toBe(false);
+    const admitted = admitPrincipal(raw)!;
+    expect(isUsablePrincipal(admitted)).toBe(true);
+    expect(isUsablePrincipal(createStaticPrincipal({ issuer: 'static', subject: 'dev', tenant: 'local', userKey: 'dev', role: 'agent' }))).toBe(true);
+    // A copy of an admitted principal is a new object MCPack never checked.
+    expect(isUsablePrincipal(Object.freeze({ ...admitted }))).toBe(false);
+    for (const value of [undefined, null, 'alice', 42, Object.freeze({})]) expect(isUsablePrincipal(value)).toBe(false);
   });
 });
