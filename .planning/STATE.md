@@ -3,14 +3,14 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: verifying
-stopped_at: Phase 18 complete and merged to main (PR #3, board-approved 2026-12-09); Phase 19 planning draft on plan/19-planning awaiting CTO review and board questions
-last_updated: "2026-12-09T08:00:00.000Z"
-last_activity: 2026-12-09 -- Phase 18 approved by the board; PR #3 merged to main
+stopped_at: Phase 19 complete pending the board's merge approval (19-18 Task 2: board decisions recorded 2026-12-10/11; final CI run next)
+last_updated: "2026-12-11T12:00:00.000Z"
+last_activity: 2026-12-11 -- Phase 19's board decisions recorded (19-PHASE-GATE.md); merge approval requested next
 progress:
   total_phases: 7
   completed_phases: 3
-  total_plans: 45
-  completed_plans: 44
+  total_plans: 63
+  completed_plans: 62
   percent: 29
 ---
 
@@ -21,17 +21,17 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-05)
 
 **Core value:** Every tool call an agent makes through MCPack is decided against who is calling, what the agent declared it would do, and a sealed rulebook, and every decision can be proven afterwards.
-**Current focus:** Phase 18 close-out (board merge of PR #3), then Phase 19 — Sealed policy, shared journal and evidence
+**Current focus:** Phase 19 close-out (the board's merge approval of the Phase 19 PR), then Phase 20 — Adapter conformance and end-to-end example
 
 ## Current Position
 
-Phase: 18 of 16–22 (Gate pipeline and declared plans) — **complete, merged to `main` (PR #3, board-approved 2026-12-09)**
-Plan: 21 of 22 complete; 18-21 Task 1 done 2026-12-09 (branch `feature/18-21-close-out`, from `feat/18-gate-pipeline` at 65e0cbd). Task 2 is the CTO's: private-content check, push, draft PR #3 against `main`, CI, the board-visible items (`18-PHASE-GATE.md`), board merge approval.
-Record: `phases/18-gate-pipeline-and-declared-plans/18-PHASE-GATE.md` (success criteria 1–6, all 35 requirement IDs, the ADR-004 change log for Phase 20, the real-client results, the judged latency run, the board-visible items, a CI-run section for the CTO).
-**Next: Phase 19** (sealed policy, shared journal and evidence), not yet planned. Phase 19 sets `package.json`'s `"mcpack": { "enforceReady": true }` with the durable journal, and updates `test/release-guard.test.ts`.
-Note: enforce mode with a rulebook or a risk engine refuses to start outside tests until Phase 19's durable journal (D-18-07, D-18-36, D-18-52); no release from `main` between Phase 18 and Phase 19 can enforce, and the release guard (`scripts/release-guard.mjs`, run first in `prepublishOnly`) refuses to publish while `enforceReady` is false.
+Phase: 19 of 16–22 (Sealed policy, shared journal and evidence) — **complete, pending the board's merge approval**
+Plan: 17 of 18 merged into `feat/19-sealed-journal`, with the fixes (FIX-evidence-shape, FIX-surrogates, FIX-identity-surrogates, FIX-invisible-check, FIX-noplan-latency, FIX-mc5-fairness, FIX-iv14, FIX-duties A to D). 19-18: Task 1 (phase-gate record, docs, upgrade notes, requirements) and Task 2's board checkpoint done; the merge approval is requested next, after the final CI run.
+Record: `phases/19-sealed-policy-shared-journal-evidence/19-PHASE-GATE.md` (SC1–SC5, the 19 requirements, every T-* test, the judged durable run, the real-client run, the duty review, the ADR change log 20–139, the board's decisions, the Phase 20 and Phase 21 carry lists).
+**The board's decisions (2026-12-10/11, all 14 review items):** the release guard has two switches (`enforceReady: true`; `sameUserCheckReady: false` until Phase 21's separate-OS-user check, so nothing is published before it); the record accepted; the 19-01 remote branch deleted; "evidence first" accepted (carry unconfirmed evidence forward at compaction: Phase 20); compaction at 100 MiB and twice the snapshot; the benchmark client accepted; the SDK issue later (root cause in Node's `AbortSignal.any` cleanup); all security fixes accepted (F-1 with the duty review; descriptive ingress refusals to Phase 20); all known limits and public additions accepted; metrics kept internal until the Phase 20 ADR-004 revision (with a fence-refusal count); the deployment docs accepted; the 10 M soak dispatched once right after the merge to `main`, then weekly; the duty review's fixes accepted as built.
+**Next: Phase 20** (adapter conformance and the end-to-end example; ADR-004 revised to v1), with the carry list in `19-PHASE-GATE.md` ("Phase 20 carry list", items 1–30). Phase 21 sets `sameUserCheckReady` once its check exists ("Phase 21 carry list").
 
-Phase 18 (complete, merged to `main` 2026-12-09, PR #3):
+Phase 18 (complete, merged to `main` 2026-12-09, PR #3; its open items for Phase 19 were all closed there, `19-PHASE-GATE.md`):
 Plans 18-01..18-20 and 18-22 merged into `feat/18-gate-pipeline` (2026-12-07 to 2026-12-09), with review round 1 (R1-A, R1-B, R1-C), performance plan P1, the whole-millisecond clock fix and D-18-51's clock alarm. 18-20 real clients (2026-12-09): RC-1 (Claude Code), RC-2 (Claude Desktop, `--private-socket`), RC-3 (Claude Code, MRTR, one Accept) PASS; RC-4 WAIVED (D-18-50). Decisions D-18-01..51 in `18-CONTEXT.md`.
 
 Phase 17 (complete):
@@ -40,7 +40,7 @@ Status: Phase 17 complete and merged to `main` (PR #1, squash `dfae37b`, 2026-12
 QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
 Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
 
-Progress: [███░░░░] 3 of 7 phases (Phase 18 merged 2026-12-09)
+Progress: [███░░░░] 3 of 7 phases merged (Phase 18 merged 2026-12-09); Phase 19 complete, pending the board's merge approval
 
 ## Performance Metrics
 
@@ -63,7 +63,7 @@ Progress: [███░░░░] 3 of 7 phases (Phase 18 merged 2026-12-09)
 
 Grouped by when they are due. The source of each is in brackets; details in that plan's summary.
 
-**Phase 19 (sealed policy, shared journal and evidence):**
+**Phase 19 (sealed policy, shared journal and evidence):** all closed in Phase 19; each is mapped in `19-PHASE-GATE.md` (requirements, tests, "Phase 18 deferrals, closed"). Kept below for the record.
 - Set `package.json` `"mcpack": { "enforceReady": true }` with the durable journal, and update `test/release-guard.test.ts` (18-21).
 - `denied` evidence record for raw-scan-refused `tools/call` messages: needs a refusal callback in both transports and a placeholder principal (18-07, CTO).
 - Durable-store sweeps and compaction: the memory store's sweep scans and sorts every key each 60 s; plan records (`plan/`) are never deleted; outbox entries are never pruned and each delivery poll scans the whole outbox (no read-after-version in `StateStore`); `deadLetters()` and the approver `list` scan every `hold/` key per page (18-08, 18-09, 18-11, 18-12, 18-13, 18-14).
@@ -75,7 +75,7 @@ Grouped by when they are due. The source of each is in brackets; details in that
 - The raw-data retention cap on `deadLetter.retentionDays` (18-12).
 - ~~Store-guard scope (found in 18-21): a `riskEngine` without a rulebook started in enforce mode and held calls in process memory.~~ Fixed in 18-21 review round 1 (CTO decision D-18-52): the guard refuses enforce mode on the memory store when a rulebook or a risk engine is present (test SS-7 (D-18-52)).
 
-**Phase 20 (adapter conformance; ADR-004 revised to v1):**
+**Phase 20 (adapter conformance; ADR-004 revised to v1):** also the Phase 19 carry list, `19-PHASE-GATE.md` "Phase 20 carry list" (items 1–30: incremental compaction, the journal's encoding CPU, a priority lane for approver decisions, the hash method through the gate, `destroy()` returning a promise, a plan-revoke command, the webhook replay window, one canonicaliser, the ADR-004 revision with change-log items 20–139 and the metrics decisions, the duty review's residuals, descriptive ingress refusals, carrying unconfirmed evidence forward at compaction, the 10 M soak run after the merge, and more).
 - The ADR-004 change log for Phase 20 (`18-CONTEXT.md` items 1–19 and each Phase 18 summary's change-log section; listed in `18-PHASE-GATE.md`), including moving `HashAlg`, `Digest`, `KeyedDigest`, `SealedBlob` (`src/crypto/`) and the store types (`src/state/store.ts`) into `contracts.ts` (18-02, 18-03, 18-05).
 - ADR-001's gate-time rule (RT-20) rewritten for D-18-51: system clock, high-water mark, 5 s backward-step alarm; no monotonic carry; backward steps only, since forward steps can't be detected without a reference.
 - MRTR's 2025-stdio guard reads the SDK's deprecated `Server.getNegotiatedProtocolVersion()` (public in 2.4; MR-4 fails if it goes): record the negotiated version in MCPack's own transports (18-17).
@@ -284,11 +284,13 @@ Carried forward from the 17-15 fix and its QA (CTO, 2026-12-07):
 
 ## Session Continuity
 
-Last session: 2026-12-09
-Stopped at: 18-21 Task 1 complete on `feature/18-21-close-out` (local gate green on Node 22.23.3, judged latency run, release guard, upgrade notes and docs, `18-PHASE-GATE.md`); nothing pushed
+Last session: 2026-12-11
+Stopped at: 19-18 Task 2: the board's decisions recorded on `plan/19-18-closeout` (merged into `feat/19-sealed-journal` by the CTO); nothing pushed by the engineer
 Resume file: None
 
-**Next action when resuming (Phase 18):** the CTO runs the private-content check, pushes, and updates draft PR #3; CI on all jobs (including `latency` and `ph2-timing`) is recorded in `18-PHASE-GATE.md` "CI run"; the board reviews the board-visible items and approves the merge to `main`. Then plan Phase 19.
+**Next action when resuming (Phase 19):** the final CI run on the Phase 19 PR (every job, including `journal-multi`, `journal-macos` and `latency`), recorded in `19-PHASE-GATE.md`; the board approves the merge to `main`; then dispatch `soak.yml` once on `main` (board, item 13) and plan Phase 20.
+
+**Earlier (Phase 18):** the CTO runs the private-content check, pushes, and updates draft PR #3; CI on all jobs (including `latency` and `ph2-timing`) is recorded in `18-PHASE-GATE.md` "CI run"; the board reviews the board-visible items and approves the merge to `main`. Then plan Phase 19.
 
 Earlier (Phase 17):
 
