@@ -156,6 +156,9 @@ export type {
 export type { IdentityConfig, TrustedIssuerConfig, StaticPrincipalConfig } from './identity/config.js';
 export type { RoleMappingRule } from './identity/role-mapping.js';
 
+// Phase 20 — MCPack's own rule IDs, which engines and rulebooks may not use (20-05a; contracts draft §2.1 rule 8)
+export { RESERVED_RULE_PREFIXES, RESERVED_RULE_IDS } from './contracts.js';
+
 // Phase 17 — ADR-004 identity contracts (D-17-12)
 export type {
   Principal,

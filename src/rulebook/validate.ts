@@ -13,9 +13,10 @@
  */
 import { createHash } from 'node:crypto';
 import { canonicalise, fieldPath, findLoneSurrogate } from '../canonical.js';
-import { PERSISTED_LIMITS } from '../contracts.js';
+import { PERSISTED_LIMITS, RESERVED_RULE_IDS } from '../contracts.js';
 import type { GateMode } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
+import { isReservedRuleId } from '../engine/risk-engine.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 import type { RoleConfig, ToolDefinition } from '../types.js';
 import { compileRegex, groupCount, MAX_ROLLING_CAPS_PER_TOOL, orderSteps, pointerTokens, toPointer } from './target.js';
@@ -146,13 +147,25 @@ function readEnum<T extends string>(value: unknown, path: string, allowed: reado
   return value as T;
 }
 
-/** An ID: non-empty, at most 64 bytes, not an Object.prototype name. */
+/**
+ * An ID: non-empty, at most 64 bytes, not an Object.prototype name, and not
+ * one of MCPack's own rule IDs (ADR-004 v1, risk engine rule 8; 20-05a):
+ * a condition ID fires as a rule ID, and a rolling cap ID is held to the
+ * same rule so every rulebook ID follows one.
+ */
 function readId(value: unknown, path: string): string {
   const id = readString(value, path);
   if (isPrototypeMemberName(id)) fail(path, `is ${q(id)}, an Object.prototype member name; rename it.`);
   const bytes = Buffer.byteLength(id, 'utf8');
   if (bytes > PERSISTED_LIMITS.ruleIdBytes) {
     fail(path, `is ${bytes} bytes long; IDs are at most ${PERSISTED_LIMITS.ruleIdBytes} bytes (UTF-8).`);
+  }
+  if (isReservedRuleId(id)) {
+    const rename = 'rename it, for example under a prefix of your own.';
+    if ((RESERVED_RULE_IDS as readonly string[]).includes(id)) fail(path, `is ${q(id)}, which is a rule ID MCPack reserves; ${rename}`);
+    const dot = id.indexOf('.');
+    if (dot === -1) fail(path, `is ${q(id)}, which is MCPack's reserved prefix ${q(id)}; ${rename}`);
+    fail(path, `is ${q(id)}, which is under MCPack's reserved prefix ${q(id.slice(0, dot + 1))}; ${rename}`);
   }
   return id;
 }

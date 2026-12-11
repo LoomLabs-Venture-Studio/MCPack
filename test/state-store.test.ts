@@ -355,7 +355,8 @@ describe('enforce-mode store guard', () => {
       name: string;
       exports: Record<string, unknown>;
     };
-    expect(Object.keys(pkg.exports)).toEqual(['.']);
+    // The conformance suite is the one other entry (20-05b, draft §3.1).
+    expect(Object.keys(pkg.exports)).toEqual(['.', './conformance']);
     expect(readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8')).not.toMatch(/test-only/);
 
     // Resolve through Node's own package self-reference, from the package root.
