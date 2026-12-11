@@ -1,14 +1,17 @@
 import type { Readable, Writable } from 'node:stream';
 import { parseJSONRPCMessage, serializeMessage } from '@modelcontextprotocol/server';
 import type { JSONRPCMessage, Transport } from '@modelcontextprotocol/server';
+import { echoRequestId } from './id-echo.js';
 import {
   BATCH_REFUSED_BODY,
   DEFAULT_MAX_MESSAGE_BYTES,
-  INVALID_REQUEST_BODY,
   PARSE_ERROR_BODY,
   TOO_LARGE_BODY,
+  answerDecisionId,
   decodeUtf8Strict,
   noopScan,
+  notJsonRpcBody,
+  scanRefusedBody,
 } from './ingress.js';
 import type { IngressScan } from './ingress.js';
 import { scanRawJson } from './raw-scan.js';
@@ -41,12 +44,14 @@ export interface MCPackStdioTransportOptions {
   scan?: IngressScan;
   /**
    * Internal (19-05; carry C6): called once per message the scan refused, with
-   * the raw scan's reason or `'hook'`, never with the bytes. When it returns a
-   * promise, the message's error line is written once it settles, so its
-   * `denied` evidence record is committed before the refusal is sent; error
-   * lines keep their order. Default: none.
+   * the raw scan's reason or `'hook'`, never with the bytes. It returns the
+   * decision ID the refusal was recorded under, which the error line carries
+   * (20-06). When it returns a promise, the line is written once it settles, so
+   * its `denied` evidence record is committed before the refusal is sent; error
+   * lines keep their order. A callback that is absent, throws, rejects or gives
+   * anything but a decision ID gets a fresh one. Default: none.
    */
-  onScanRefused?: (reason: RawScanReason | 'hook') => void | Promise<void>;
+  onScanRefused?: (reason: RawScanReason | 'hook') => string | Promise<string>;
 }
 
 // ─── MCPackStdioTransport ──────────────────────────────────────────────────────
@@ -68,16 +73,19 @@ export interface MCPackStdioTransportOptions {
  *   it is discarded up to the next newline and the connection carries on;
  * - strips a trailing `\r` and skips empty lines silently;
  * - calls the scan hook with the message's exact bytes (without the line terminator);
- *   only a result whose `ok` is exactly `true` passes, and anything else gets
- *   {@link INVALID_REQUEST_BODY}, after `onScanRefused`'s record when it returns a
- *   promise (19-05);
+ *   only a result whose `ok` is exactly `true` passes. A message the raw scan or the
+ *   hook refuses gets its `-32600` refusal ({@link scanRefusedBody}) with a decision
+ *   ID, after `onScanRefused`'s record when it returns a promise (19-05);
  * - decodes strict UTF-8 and parses JSON ({@link PARSE_ERROR_BODY} on failure), refuses
  *   a JSON array ({@link BATCH_REFUSED_BODY}), and validates the JSON-RPC shape with the
- *   SDK's `parseJSONRPCMessage` ({@link INVALID_REQUEST_BODY} on failure).
+ *   SDK's `parseJSONRPCMessage` ({@link notJsonRpcBody} on failure).
  *
- * Every error line is a constant with `id: null` and never echoes input. When `output`
- * is backed up after an error line, reading stops until `output` drains. Nothing but
- * JSON-RPC is written to `output`; failures are reported through `onerror` only.
+ * Every error line is built from a fixed text (draft §6.1). A scan, hook or
+ * not-JSON-RPC refusal echoes the request's `id` when the top-level `id` pass finds
+ * one (`echoRequestId`, draft §6.2; it runs only on those refusals); every other line
+ * has `id: null`. No line holds any other byte of the input. When `output` is backed
+ * up after an error line, reading stops until `output` drains. Nothing but JSON-RPC
+ * is written to `output`; failures are reported through `onerror` only.
  *
  * @since v2.0 (Phase 17)
  */
@@ -227,7 +235,7 @@ export class MCPackStdioTransport implements Transport {
 
   private handleMessage(raw: Buffer): void {
     const refused = this.scanRefusal(raw);
-    if (refused !== undefined) return this.refuseScanned(refused);
+    if (refused !== undefined) return this.refuseScanned(refused, echoRequestId(raw));
     const text = decodeUtf8Strict(raw);
     if (text === undefined) return this.writeFixed(PARSE_ERROR_BODY);
     let value: unknown;
@@ -241,7 +249,7 @@ export class MCPackStdioTransport implements Transport {
     try {
       message = parseJSONRPCMessage(value);
     } catch {
-      return this.writeFixed(INVALID_REQUEST_BODY);
+      return this.writeFixed(notJsonRpcBody(echoRequestId(raw)));
     }
     try {
       this.onmessage?.(message);
@@ -263,20 +271,25 @@ export class MCPackStdioTransport implements Transport {
     }
   }
 
-  /** The fixed refusal of a scanned message, after its record when one is written (19-05). */
-  private refuseScanned(reason: RawScanReason | 'hook'): void {
-    let recorded: void | Promise<void> = undefined;
+  /**
+   * The refusal of a scanned message, with its echoed `id` (read before anything
+   * waits, so the bytes aren't held) and the decision ID of its record, written
+   * after the record when one is written (19-05).
+   */
+  private refuseScanned(reason: RawScanReason | 'hook', id: string | null): void {
+    let recorded: string | Promise<string> | undefined;
     try {
       recorded = this.onScanRefused?.(reason);
     } catch (error) {
       this.reportError(error);
     }
-    if (!(recorded instanceof Promise)) return this.writeFixed(INVALID_REQUEST_BODY);
+    if (!(recorded instanceof Promise)) return this.writeFixed(scanRefusedBody(reason, id, answerDecisionId(recorded)));
+    const pending = recorded;
     this.refusals = this.refusals
-      .then(() => recorded)
+      .then(() => pending)
       .catch((error: unknown) => this.reportError(error))
-      .then(() => {
-        if (!this.closed) this.writeFixed(INVALID_REQUEST_BODY);
+      .then((decisionId) => {
+        if (!this.closed) this.writeFixed(scanRefusedBody(reason, id, answerDecisionId(decisionId)));
       });
   }
 

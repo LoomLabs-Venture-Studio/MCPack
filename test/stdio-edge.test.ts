@@ -441,7 +441,7 @@ describe('IG-11 (stdio): every §6.1 row answers its code and exact text, with t
 
 describe('IG-12 (stdio): the decision ID comes from onScanRefused, or is fresh when it fails', () => {
   const REFUSED = ascii('{"jsonrpc":"2.0","id":1,"method":"x","params":{"a":1,"a":2}}');
-  const GIVEN = 'dec_GivenByTheRecord00000';
+  const GIVEN = 'dec_GivenByTheRecord000000';
 
   it('IG-12 (stdio): the ID onScanRefused returns, at once or once its promise settles, is the one the answer carries', async () => {
     const { lines } = await answersTo({ onScanRefused: () => GIVEN }, [REFUSED]);

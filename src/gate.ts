@@ -422,12 +422,13 @@ export interface Gate {
    * Internal (19-05; carry C6): record a message the ingress scan refused
    * before it was parsed (`reason`: the raw scan's, or `'hook'` for the
    * deployment's scan hook) as a tool-less `denied` record of `principal`,
-   * the static or verified caller. Resolves once it is committed or failed;
-   * never rejects. Nothing for a caller that is no usable principal; without
-   * evidence (D-19-04), no record, and a tool-less refusal is no analytics
-   * event.
+   * the static or verified caller. Resolves, once it is committed or failed,
+   * to the decision ID the refusal's answer carries: always a fresh one, and
+   * the record's (20-06). Never rejects. Nothing is recorded for a caller that
+   * is no usable principal; without evidence (D-19-04), no record, and a
+   * tool-less refusal is no analytics event.
    */
-  scanRefused(principal: Principal | null | undefined, reason: string): Promise<void>;
+  scanRefused(principal: Principal | null | undefined, reason: string): Promise<string>;
   /** Stop the gate's timers (the hold sweep). Idempotent. */
   destroy(): void;
 }
@@ -1312,10 +1313,12 @@ export function createGate(opts: GateOptions): Gate {
     runsIdle: () => runner.idle(),
     sweepIdle: () => sweeping ?? Promise.resolve(),
     scanRefused: async (principal, reason) => {
-      if (!isUsablePrincipal(principal)) return;
+      const decisionId = newDecisionId();
+      if (!isUsablePrincipal(principal)) return decisionId;
       await recordDenied({
-        principal, role: roleFor(principal), decisionId: newDecisionId(), tool: null, known: false, rulesFired: [`raw_scan.${reason}`],
+        principal, role: roleFor(principal), decisionId, tool: null, known: false, rulesFired: [`raw_scan.${reason}`],
       });
+      return decisionId;
     },
     destroy: () => clearInterval(sweepTimer),
   };

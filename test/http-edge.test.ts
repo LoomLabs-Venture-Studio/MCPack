@@ -1980,7 +1980,7 @@ describe('IG-11 (HTTP): every §6.1 row answers its status, code and exact text,
 
 describe('IG-12 (HTTP): the decision ID comes from onScanRefused, or is fresh when it fails', () => {
   const REFUSED = '{"jsonrpc":"2.0","id":1,"method":"x","params":{"a":1,"a":2}}';
-  const GIVEN = 'dec_GivenByTheRecord00000';
+  const GIVEN = 'dec_GivenByTheRecord000000';
 
   it('IG-12 (HTTP): the ID onScanRefused resolves to is the one the answer carries, on both faces', async () => {
     const h = await startEdge({ onScanRefused: async () => GIVEN });

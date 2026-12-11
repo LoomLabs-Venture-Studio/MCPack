@@ -225,8 +225,8 @@ describe('IG-10: the ingress texts are the signed ones, and each answer is built
     expect(Object.isFrozen(INGRESS_TEXTS)).toBe(true);
   });
 
-  it('IG-10: no text names a number, a limit or any input (no digit in any text)', () => {
-    for (const text of Object.values(INGRESS_TEXTS)) expect(text).not.toMatch(/[0-9]/);
+  it('IG-10: no text names a number or a limit: its only digits are in UTF-8, UTF-16 and JSON-RPC 2.0', () => {
+    for (const text of Object.values(INGRESS_TEXTS)) expect(text.replace(/UTF-8|UTF-16|JSON-RPC 2\.0/g, '')).not.toMatch(/[0-9]/);
   });
 
   it('IG-10: the fixed answers are the signed bodies with id null and no decision ID', () => {
