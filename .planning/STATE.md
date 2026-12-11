@@ -3,9 +3,9 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: planning
-stopped_at: Phase 19 merged to main 2026-12-11 (PR #4, b444e33); Phase 20 not yet planned
-last_updated: "2026-12-11T15:30:00.000Z"
-last_activity: 2026-12-11 -- Phase 19 merged to main (PR #4); CI green on main; 10 M soak passed
+stopped_at: Phase 20 planning draft (research, context with board questions Q1-Q10, outline) on plan/20-planning; waiting for the board's answers
+last_updated: "2026-12-11T18:00:00.000Z"
+last_activity: 2026-12-11 -- Phase 20 planning draft written (20-RESEARCH, 20-CONTEXT, 20-PLAN-OUTLINE)
 progress:
   total_phases: 7
   completed_phases: 4
@@ -21,7 +21,7 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-05)
 
 **Core value:** Every tool call an agent makes through MCPack is decided against who is calling, what the agent declared it would do, and a sealed rulebook, and every decision can be proven afterwards.
-**Current focus:** Phase 20 — Adapter conformance and end-to-end example (not yet planned)
+**Current focus:** Phase 20 — Adapter conformance and end-to-end example (planning: draft on `plan/20-planning`, board questions Q1–Q10 open)
 
 ## Current Position
 
@@ -93,13 +93,13 @@ Grouped by when they are due. The source of each is in brackets; details in that
 **Board, later:**
 - Self-approval per role: ADR-003 §5.2 rule 4 lets the rulebook allow it; 18-11 has only an internal, default-off gate option (`selfApprovalRoles`), and the signed-off rulebook has no field. Exposing it loosens security (18-11).
 - Whether a tool's `deadLetter.overrideRole` must also differ from every approver role and every other tool's dead-letter role; 18-12 enforces only "not the tool's own dead-letter role" (18-12).
-- A public `handle.metrics()` for the operator counters (`holdMetrics`, `planMetrics`, `holdEventMetrics`, `clockMetrics`, all internal on the gate today) (18-15, D-18-51).
+- ~~A public `handle.metrics()` for the operator counters~~ Done in Phase 19 (`handle.metrics()` is public, Q9 (a)); the remaining counters are Phase 20's Q6 (18-15, D-18-51).
 - After an MRTR approval the model never sees the hold, and in RC-3 told the user prod "wasn't held": option, a short line in the result of a call that ran after approval (18-20).
 - Lowercase variable names (`http_proxy`, `no_proxy`) can't be listed in a proxy upstream's `env` under `[A-Z_][A-Z0-9_]*`; documented; take to the board if users need them (18-18).
 
 **Nits (fix when next touched):**
 - `dispatchReserved`: a dispatch that throws synchronously leaves the abort listener on the caller's signal (a once-listener, collected with the signal) (18-09).
-- Front-of-line runs (`enter(person, { front: true })`) are LIFO among themselves; the sweep's `copy_died` and a live copy's timeout write can both settle one execution as uncertain (two `hold.uncertain` events) (18-11).
+- Front-of-line runs (`enter(person, { front: true })`) are LIFO among themselves (18-11). ~~The sweep's `copy_died` and a live copy's timeout write can both settle one execution as uncertain (two `hold.uncertain` events)~~ fixed by the Phase 19 duty review (I-2, M-1).
 - 18-14's internal `webhookSubscriber` default name still includes the URL path; serve passes an origin-only default (18-15).
 - `readPrivateTokenFile`'s error texts say "the developer approver's token file" when the CLI reads a verified approver token; add a label argument (18-16).
 - ~~`TargetRule.each`'s TSDoc in `src/rulebook/types.ts` said "more than 256 elements"~~ Fixed in 18-21 review round 1: it says 130 (`MAX_TARGET_ELEMENTS`, R1-C-10).
@@ -288,7 +288,7 @@ Last session: 2026-12-11
 Stopped at: Phase 19 merged to `main` (PR #4) at the board's "merge"; the phase branch and its worktrees are removed; reviews and scratch are archived outside the repo
 Resume file: None
 
-**Next action when resuming (Phase 20):** plan Phase 20 (`/gsd-plan-phase 20`) from ROADMAP Phase 20 and `19-PHASE-GATE.md`'s "Phase 20 carry list" (items 1–30).
+**Next action when resuming (Phase 20):** the board answers Q1–Q10 in `phases/20-adapter-conformance-and-e2e-example/20-CONTEXT.md`; then the CTO writes `20-CONTRACTS-DRAFT.md` (plan 20-01) and the PLAN.md files from `20-PLAN-OUTLINE.md`. Plans 20-02 to 20-04 need no answer and may start first. Planned by hand in the usual layout (no GSD commands; board, 2026-12-11); runs like Phase 19 (D-20-01).
 
 **Earlier (Phase 19, done 2026-12-11):** the final CI run on the PR (all 12 jobs green on 36e27c3), the board's merge (PR #4, b444e33), CI on `main` (all 12 jobs green on 824d5eb), and `soak.yml` dispatched once on `main` (T-S1 PASS; board, item 13).
 
