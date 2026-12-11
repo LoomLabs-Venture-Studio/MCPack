@@ -1,7 +1,7 @@
 # Phase 20: Plan outline (draft)
 
 **Date:** 2026-12-11
-**Status:** Revised 2026-12-11 after the board's answers to Q1–Q10 (`20-CONTEXT.md`, "Board answers"; D-20-23). Wave 1's code plans run (20-02 and 20-04 merged into the phase branch); 20-05 onward wait for 20-01's sign-off. Where a later PLAN.md differs from this outline, the plan wins.
+**Status:** Revised 2026-12-11 after the board's answers to Q1–Q10 (`20-CONTEXT.md`, "Board answers"; D-20-23). The board signed `20-CONTRACTS-DRAFT.md` on 2026-12-11, as written (f011bf3). **Where this outline differs from the signed draft, the draft wins**; where a PLAN.md differs from this outline, the plan wins. Known differences: 20-07's "high-water mark" is the draft's removal floor (§7.1); Q4g's 64 scopes became 128 (§7); 20-05's checks are D1–D5 and F1–F5 (§3.4); 20-09's add O3, B1–B2, C6 and V1–V2 (§3.4). The PLAN files split 20-05 into 20-05a (the engine contract in core) and 20-05b (the suite and the engine checks), and 20-07 into 20-07a (the limits, MCPack's own principals, resolvers) and 20-07b (the other entry points and the webhook floor).
 **Reads with:** `20-RESEARCH.md` (the why) and `20-CONTEXT.md` (decisions D-20-nn, questions Qn).
 **Sizes:** S ≈ 1 engineer-day, M ≈ 2–3, L ≈ 4–6. ⏸ marks a plan that stops for a person (the CTO or the board).
 **Branches:** phase branch `feat/20-conformance-e2e` from `main`; one branch and worktree per plan (`plan/20-NN-<slug>`), merged into the phase branch without asking (D-20-01). The phase PR's merge into `main` stops for the board.
@@ -13,7 +13,7 @@
 | Wave | Plans | Parallel engineers | Gate to the next wave |
 |---|---|---|---|
 | **1** | 20-01 ⏸ contracts draft and sign-off (CTO, after the board's answers); 20-02 duty and drain fixes (M); 20-03 one canonicaliser (M); 20-04 checkpoint residuals (M) | 3, plus the CTO | 20-01 signed by the board |
-| **2** | 20-05 conformance harness and engine checks (M–L); 20-06 ingress refusals and the negotiated version (M); 20-07 identity limits and the webhook replay window (S–M); 20-08 evidence order and the `uncertain` record (S–M, only if Q5 approves) | 4 | 20-05 merged (20-09 builds on its harness) |
+| **2** | 20-05a engine contract in core (S–M), then 20-05b conformance package and engine checks (M); 20-06 ingress refusals and the negotiated version (M); 20-07a identity limits (M), then 20-07b the other entry points and the webhook floor (S–M); 20-08 evidence order and late results (S–M; Q5 approved) | 4 | 20-05b merged (20-09 builds on its harness) |
 | **3** | 20-09 sink and checkpoint-store checks (M); 20-10 metrics (S–M); 20-11 lifecycle: `destroy()` promise, `whenActive`, `createApproverClient({ journal })` (M); 20-12 operator helpers: `manifest pins`, `keys init`, `readFileSinkRecords` (S–M) | 4 | 20-11 and 20-12 merged |
 | **4** | 20-13 the end-to-end example, walkthrough and CI job (M); 20-14 the contract move and renames, tree-wide (M) | 2 | Every code plan merged |
 | **5** | 20-15 ADR-004 v1 and the ADR-001/002/003 revisions, final (L; drafting starts in wave 2 on its own branch, docs only); 20-16 ⏸ close-out | 1–2 | Board checkpoint and merge approval |
@@ -66,7 +66,7 @@
 
 ## 3. Merge order for shared files
 
-`src/serve.ts` is touched by 20-02, 20-04, 20-06, 20-08, 20-10, 20-11 and 20-14, in different places. Merge order into the phase branch: 20-02 → 20-04 → 20-06 → 20-08 → 20-10 → 20-11 → 20-14; a later plan rebases on the phase branch before it merges. `src/evidence/drain.ts`: 20-02 → 20-09 → 20-11. `src/gate.ts`: 20-02 → 20-06 → 20-07 → 20-10 → 20-14.
+`src/serve.ts` is touched by 20-02, 20-04, 20-06, 20-10, 20-11 and 20-14 (20-08 plans no change there), in different places. Merge order into the phase branch: 20-02 → 20-04 → 20-06 → 20-08 → 20-10 → 20-11 → 20-14; a later plan rebases on the phase branch before it merges. `src/evidence/drain.ts`: 20-02 → 20-09 → 20-11. `src/gate.ts`: 20-02 → 20-05a → 20-06 → 20-07b → 20-10 → 20-14. `src/contracts.ts`: 20-05a → 20-07a → 20-14. `src/index.ts`: 20-05a → 20-12 → 20-14.
 
 ## 4. Coverage
 
