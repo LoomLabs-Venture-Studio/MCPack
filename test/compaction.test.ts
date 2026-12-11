@@ -682,6 +682,45 @@ describe('I-1: the kept file is deleted only by the compaction it belongs to', (
     await again.close();
   });
 
+  it('a settle whose deletion fails, normally or at the raw-data deadline, logs the same line; the record stays cleared, and the next start deletes the file', async () => {
+    for (const atDeadline of [false, true]) {
+      const h = await home();
+      const cps = checkpointStore();
+      const fault = faultFs();
+      let failNext = false;
+      fault.before('unlink', (path) => {
+        if (path !== keptPath(h) || !failNext) return;
+        failNext = false;
+        throw sysError('EIO', 'unlink');
+      });
+      const store = storeOf(h, { fileOps: createFileOps(fault.raw) });
+      await store.open();
+      await fill(store);
+      await sinkAcked(store);
+      dayLater(h);
+      const duty = dutyOf(store, h, cps);
+      await duty.tick();
+      expect(existsSync(keptPath(h))).toBe(true);
+      await sinkAcked(store);
+      if (atDeadline) {
+        cps.down = true;
+        h.clock.t += RAW_DATA_DEADLINE_MS + 1;
+      } else {
+        await anchorRestatement(store, cps);
+      }
+      failNext = true;
+      await duty.tick();
+      expect(h.logs.filter((line) => line.includes(KEPT_FILE))).toEqual([keptFileNotDeletedLine(sysError('EIO', 'unlink'))]);
+      expect(readCompactionRecord((await store.get(COMPACTION_KEY))!.value)!.kept).toBeNull();
+      expect(existsSync(keptPath(h))).toBe(true);
+      await store.close();
+      const again = storeOf(h);
+      await again.open();
+      expect(existsSync(keptPath(h))).toBe(false);
+      await again.close();
+    }
+  });
+
   it('the line when a kept file nothing waits for can\'t be deleted [DOCUMENTED]: the file, the cause, and when it goes', () => {
     expect(keptFileNotDeletedLine(new Error('EIO: i/o error, unlink'))).toBe(
       "MCPack: warning: compaction couldn't delete its kept file (journal.kept), which nothing waits for (EIO: i/o error, unlink). " +
