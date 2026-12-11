@@ -22,6 +22,10 @@
  * - BIN-7 (19-13): `journal verify --checkpoints <file>` exits 0 when the
  *   journal matches every checkpoint in a `checkpoints.jsonl`, and 3 with the
  *   first divergence when it doesn't; a file that isn't one exits 3.
+ * - BIN-8 (20-12a; 20-CONTRACTS-DRAFT §5.2): `manifest pins` lists a stdio
+ *   command's tools over every page, as proxy mode starts it, and prints the
+ *   pins startup computes for them; pasted into a manifest, they start the
+ *   proxy. Every upstream it starts is gone when it returns (checked by PID).
  *
  * Every run goes through `cli()`, which checks that no raw control, BiDi or
  * invisible character reaches stdout or stderr. Journals live under the OS
@@ -34,6 +38,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend, type BuildToolDefinition } from '../src/backend.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
@@ -57,7 +62,8 @@ import {
   type McpackCliIo,
 } from '../src/journal/tool.js';
 import { MANIFEST_CHECK_JSON_KEYS } from '../src/manifest/cli.js';
-import { manifestToolEntry, MANIFEST_MAX_BYTES } from '../src/manifest/manifest.js';
+import { createMCPackProxy } from '../src/index.js';
+import { loadManifest, manifestToolEntry, MANIFEST_MAX_BYTES } from '../src/manifest/manifest.js';
 import type { KeyProvider } from '../src/keys/provider.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble } from '../src/serve.js';
@@ -1283,5 +1289,78 @@ describe('BIN-7: journal verify --checkpoints compares the journal with a checkp
     expect(await cli(['journal', 'restore', 'd', '--from', 'b', '--checkpoints', 'f'])).toMatchObject({ code: MCPACK_EXIT.usage, stderr: 'mcpack: --checkpoints does not apply to journal restore (see mcpack --help)\n' });
     expect(await cli(['journal', 'verify', 'd', '--checkpoints', ''])).toMatchObject({ code: MCPACK_EXIT.usage, stderr: 'mcpack: --checkpoints must not be empty (see mcpack --help)\n' });
     expect(MCPACK_USAGE).toContain('journal verify <dir> [--json] [--checkpoints <file>]');
+  });
+});
+
+// ── BIN-8: manifest pins (20-12a; 20-CONTRACTS-DRAFT §5.2) ───────────────────
+
+const SDK_UPSTREAM = fileURLToPath(new URL('./support/proxy-sdk-upstream.mjs', import.meta.url));
+const UPSTREAM_LOGS = join(ROOT, 'upstream-logs');
+mkdirSync(UPSTREAM_LOGS);
+let upstreamLogs = 0;
+
+/** Whether a process with this PID exists. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: unknown) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** The PIDs a test upstream logged at its start (`--log=<file>`). */
+function startedPids(log: string): number[] {
+  if (!existsSync(log)) return [];
+  return readFileSync(log, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as { event: string; pid?: number })
+    .filter((event) => event.event === 'start')
+    .map((event) => event.pid!);
+}
+
+/**
+ * A test upstream's command line, logging its PID to its own file. Teardown
+ * kills by PID whatever is still alive, so a failed test leaves no orphan.
+ */
+function upstreamArgv(fixture: string, ...args: string[]): { readonly argv: string[]; readonly log: string } {
+  const log = join(UPSTREAM_LOGS, `upstream-${++upstreamLogs}.log`);
+  cleanups.push(() => {
+    for (const pid of startedPids(log)) if (alive(pid)) process.kill(pid, 'SIGKILL');
+  });
+  return { argv: [process.execPath, fixture, `--log=${log}`, ...args], log };
+}
+
+/** Every upstream the run started is gone when the command returns: it stops the command before it exits. */
+function expectStopped(log: string, starts = 1): void {
+  const pids = startedPids(log);
+  expect(pids).toHaveLength(starts);
+  for (const pid of pids) expect(alive(pid)).toBe(false);
+}
+
+/** A manifest pinning `tools` (no rulebook), and its config.manifest. */
+function pinnedManifest(tools: unknown): { readonly file: string; readonly hash: ReturnType<typeof loadManifest>['hash'] } {
+  const file = manifestFile(doc({ tools }));
+  return { file, hash: loadManifest(file).hash };
+}
+
+describe('BIN-8: manifest pins', () => {
+  it('BIN-8: the round trip: an SDK upstream\'s pins, pasted into a manifest, start the proxy', CHILD, async () => {
+    const pinned = upstreamArgv(SDK_UPSTREAM);
+    const run = await cli(['manifest', 'pins', '--upstream', 'greeter', '--', ...pinned.argv]);
+    expect(run).toMatchObject({ code: MCPACK_EXIT.ok, stderr: '' });
+    expectStopped(pinned.log);
+    const tools = JSON.parse(run.stdout) as unknown[];
+    expect(tools).toEqual([manifestToolEntry({ name: 'greet', description: 'Greet someone by name', inputSchema: { type: 'object', properties: { who: { type: 'string' } }, required: ['who'] } }, 'greeter')]);
+
+    const served = upstreamArgv(SDK_UPSTREAM);
+    const proxy = await createMCPackProxy({
+      allowAll: true,
+      upstreams: [{ id: 'greeter', transport: 'stdio', command: served.argv[0]!, args: served.argv.slice(1) }],
+      manifest: pinnedManifest(tools),
+    });
+    await proxy.handle.destroy();
+    await vi.waitFor(() => expect(startedPids(served.log).every((pid) => !alive(pid))).toBe(true), { timeout: 20_000, interval: 25 });
   });
 });
