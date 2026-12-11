@@ -7,8 +7,9 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import type { Principal } from '../src/contracts.js';
 import { createHttpEdge, createHttpServer } from '../src/transport/http-edge.js';
 import { MCPackStdioTransport } from '../src/transport/stdio.js';
-import { INVALID_REQUEST_BODY, PARSE_ERROR_BODY, TOO_LARGE_BODY } from '../src/transport/ingress.js';
+import { PARSE_ERROR_BODY, TOO_LARGE_BODY } from '../src/transport/ingress.js';
 import { DEFAULT_MAX_DEPTH, scanRawJson } from '../src/transport/raw-scan.js';
+import { anyScanRefusal } from './support/ingress-answers.js';
 
 // ─── Test Helpers ──────────────────────────────────────────────────────────────
 
@@ -390,13 +391,13 @@ const REFUSED_ARGS: ReadonlyArray<readonly [string, string]> = [
 ];
 
 describe('ADR3-T7 (stdio): raw-input fuzz cases', () => {
-  it.each(REFUSED_ARGS)('ADR3-T7 (stdio): %s gets the fixed -32600 and never reaches the server', async (_label, args) => {
+  it.each(REFUSED_ARGS)('ADR3-T7 (stdio): %s gets the scan refusal (-32600) and never reaches the server', async (_label, args) => {
     const { input, reader, received } = await stdioHarness();
     input.write(callWithArgs(2, args) + '\n');
     input.write(callWithArgs(3, '{"ok":1}') + '\n');
     await reader.waitFor(withId(3));
-    expect(reader.lines).toContain(INVALID_REQUEST_BODY);
-    expect(reader.lines.some(withId(2))).toBe(false);
+    // The only line for id 2 is its refusal, which echoes the id (draft §6.2).
+    expect(reader.lines.filter(withId(2))).toEqual([expect.stringMatching(anyScanRefusal('2'))]);
     expect(received).toEqual([{ ok: 1 }]);
   });
 
@@ -408,7 +409,7 @@ describe('ADR3-T7 (stdio): raw-input fuzz cases', () => {
     input.write(callWithArgs(5, '{"x":1}') + '\n');
     const served = JSON.parse(await reader.waitFor(withId(5))) as { result?: unknown };
     expect(served.result).toBeDefined();
-    expect(reader.lines.filter((l) => l === INVALID_REQUEST_BODY)).toHaveLength(3);
+    expect(reader.lines.filter((l) => anyScanRefusal(JSON.stringify(JSON.parse(l).id)).test(l))).toHaveLength(3);
     expect(received).toEqual([{ x: 1 }]);
   });
 
@@ -419,7 +420,7 @@ describe('ADR3-T7 (stdio): raw-input fuzz cases', () => {
     input.write(callWithArgs(4, '{"x":1}') + '\n');
     await reader.waitFor(withId(4));
     expect(reader.lines).toContain(TOO_LARGE_BODY);
-    expect(reader.lines).toContain(INVALID_REQUEST_BODY);
+    expect(reader.lines).toContainEqual(expect.stringMatching(anyScanRefusal('3')));
     expect(received).toEqual([{ x: 1 }]);
   });
 
@@ -433,10 +434,10 @@ describe('ADR3-T7 (stdio): raw-input fuzz cases', () => {
 });
 
 describe('ADR3-T7 (HTTP): raw-input fuzz cases', () => {
-  it.each(REFUSED_ARGS)('ADR3-T7 (HTTP): %s gets 400 with the fixed -32600 body and never reaches the server', async (_label, args) => {
+  it.each(REFUSED_ARGS)('ADR3-T7 (HTTP): %s gets 400 with the scan refusal (-32600) and never reaches the server', async (_label, args) => {
     const { post, received } = await httpHarness();
     const reply = await post(callWithArgs(2, args));
-    expect(reply).toEqual({ status: 400, body: INVALID_REQUEST_BODY });
+    expect(reply).toEqual({ status: 400, body: expect.stringMatching(anyScanRefusal('2')) });
     expect(received).toEqual([]);
   });
 

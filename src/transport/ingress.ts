@@ -1,5 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import { DEFAULT_MAX_REQUEST_BODY_SIZE } from '@modelcontextprotocol/server';
+import { newDecisionId } from '../pipeline/refusals.js';
+import type { RawScanReason } from './raw-scan.js';
 
 // ─── Scan hook ─────────────────────────────────────────────────────────────────
 
@@ -10,8 +12,8 @@ import { DEFAULT_MAX_REQUEST_BODY_SIZE } from '@modelcontextprotocol/server';
  * bytes MCPack read (on stdio, without the line terminator). Only a result whose `ok`
  * is exactly `true` lets the message through. Anything else fails closed: `{ ok: false }`,
  * a truthy non-boolean such as `{ ok: 1 }`, a non-object, or a hook that throws. The
- * edge then answers the fixed {@link INVALID_REQUEST_BODY} error, and the message never
- * reaches the SDK.
+ * edge then answers the hook's `-32600` refusal ({@link scanRefusedBody}), and the
+ * message never reaches the SDK.
  *
  * Since Phase 18 both edges always run the built-in raw scan (`scanRawJson` in
  * `raw-scan.ts`: duplicate keys after unescaping, `__proto__`/`constructor`/`prototype`
@@ -40,48 +42,126 @@ export const noopScan: IngressScan = () => ({ ok: true });
  */
 export const DEFAULT_MAX_MESSAGE_BYTES: number = DEFAULT_MAX_REQUEST_BODY_SIZE;
 
-// ─── Fixed JSON-RPC error bodies ───────────────────────────────────────────────
+// ─── Refusal answers (draft §6.1, D-20-17) ─────────────────────────────────────
 //
-// Constant strings with `id: null`. They never contain any part of the input, so an
-// error can't reflect attacker-controlled bytes back to the client or into logs.
+// Every refusal is built from a fixed text. Apart from an echoed `id`, which is the
+// exact bytes the `id` pass matched (`id-echo.ts`, draft §6.2), no answer holds any
+// byte of the input, and no text names a limit, a depth or the hook's reason. The
+// prose is documented, not stable: clients must not parse it. Codes and statuses are
+// stable.
 
 /**
- * `-32700 Parse error`: the bytes are not valid UTF-8 or not valid JSON.
+ * The refusal texts, one per row of draft §6.1. Frozen.
  *
- * @since v2.0 (Phase 17)
+ * @since v2.0 (Phase 20)
  */
-export const PARSE_ERROR_BODY = '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}';
+export const INGRESS_TEXTS = Object.freeze({
+  duplicate_key: 'Invalid Request: an object in the message repeats a member name.',
+  forbidden_key: 'Invalid Request: the message uses a member name that is not allowed (__proto__, constructor or prototype).',
+  too_deep: 'Invalid Request: the message is nested too deeply.',
+  lone_surrogate: 'Invalid Request: a string in the message has an unpaired UTF-16 surrogate escape.',
+  hook: "Invalid Request: the server's message check refused this message.",
+  not_json_rpc: 'Invalid Request: the message is not a JSON-RPC 2.0 message.',
+  empty_body: 'Invalid Request: the request body is empty.',
+  unreadable_body: 'Invalid Request: the request body could not be read.',
+  parse_error: 'Parse error: the message is not valid JSON in UTF-8.',
+  too_large: "Message too large: the message is over this server's size limit.",
+  batch: 'Batch requests are not supported: send one JSON-RPC message at a time.',
+  forbidden: "Forbidden: this request's Host or Origin is not allowed.",
+});
+
+/** JSON-RPC's code for a message that isn't a valid request. */
+const INVALID_REQUEST_CODE = -32600;
 
 /**
- * `-32600 Invalid Request`: valid JSON that is not a JSON-RPC message, or a message
- * the scan hook refused.
- *
- * @since v2.0 (Phase 17)
+ * One refusal body, members in the signed order:
+ * `{"jsonrpc":"2.0","id":<id or null>,"error":{"code":<code>,"message":"<text> (decision dec_…)"}}`.
+ * No `error.data`. `id` is the echoed `id`'s exact bytes as text (from `echoRequestId`,
+ * so a number or a quoted printable-ASCII string with no `"` or `\`), or null.
  */
-export const INVALID_REQUEST_BODY = '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}';
+function refusalBody(code: number, text: string, id: string | null, decisionId?: string): string {
+  const message = decisionId === undefined ? text : `${text} (decision ${decisionId})`;
+  return `{"jsonrpc":"2.0","id":${id ?? 'null'},"error":{"code":${code},"message":${JSON.stringify(message)}}}`;
+}
 
 /**
- * `-32600 Message too large`: a message over the byte limit.
+ * `-32700`: the bytes are not valid UTF-8 or not valid JSON. Never an `id`.
  *
- * @since v2.0 (Phase 17)
+ * @since v2.0 (Phase 17; text since Phase 20)
  */
-export const TOO_LARGE_BODY = '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Message too large"}}';
+export const PARSE_ERROR_BODY: string = refusalBody(-32700, INGRESS_TEXTS.parse_error, null);
 
 /**
- * `-32600 Batch requests are not supported`: a JSON array. The 2026-07-28 protocol
- * carries one message per HTTP POST, and MCPack refuses batches on both transports.
+ * `-32600`: an empty HTTP body. Never an `id`.
  *
- * @since v2.0 (Phase 17)
+ * @since v2.0 (Phase 20)
  */
-export const BATCH_REFUSED_BODY =
-  '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Batch requests are not supported"}}';
+export const EMPTY_REQUEST_BODY: string = refusalBody(INVALID_REQUEST_CODE, INGRESS_TEXTS.empty_body, null);
 
 /**
- * `-32600 Forbidden`: a refused `Host` or `Origin` (HTTP edge, plan 17-08).
+ * `-32600`: an HTTP body the fetch face could not read (the stream failed or was
+ * locked, or a chunk was not bytes). Never an `id`.
  *
- * @since v2.0 (Phase 17)
+ * @since v2.0 (Phase 20)
  */
-export const FORBIDDEN_BODY = '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Forbidden"}}';
+export const UNREADABLE_REQUEST_BODY: string = refusalBody(INVALID_REQUEST_CODE, INGRESS_TEXTS.unreadable_body, null);
+
+/**
+ * `-32600`: a message over the byte limit (HTTP 413). Never an `id`.
+ *
+ * @since v2.0 (Phase 17; text since Phase 20)
+ */
+export const TOO_LARGE_BODY: string = refusalBody(INVALID_REQUEST_CODE, INGRESS_TEXTS.too_large, null);
+
+/**
+ * `-32600`: a JSON array. The 2026-07-28 protocol carries one message per HTTP POST,
+ * and MCPack refuses batches on both transports. Never an `id`.
+ *
+ * @since v2.0 (Phase 17; text since Phase 20)
+ */
+export const BATCH_REFUSED_BODY: string = refusalBody(INVALID_REQUEST_CODE, INGRESS_TEXTS.batch, null);
+
+/**
+ * `-32600`: a refused `Host` or `Origin` (HTTP 403, plan 17-08). Never an `id`.
+ *
+ * @since v2.0 (Phase 17; text since Phase 20)
+ */
+export const FORBIDDEN_BODY: string = refusalBody(INVALID_REQUEST_CODE, INGRESS_TEXTS.forbidden, null);
+
+/**
+ * `-32600`: valid JSON that is not a JSON-RPC 2.0 message, with the message's echoed
+ * `id` (or null). No decision ID: nothing is recorded for it.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function notJsonRpcBody(id: string | null): string {
+  return refusalBody(INVALID_REQUEST_CODE, INGRESS_TEXTS.not_json_rpc, id);
+}
+
+/**
+ * `-32600`: a message the raw scan (`reason`) or the deployment's scan hook (`'hook'`)
+ * refused, with the message's echoed `id` (or null) and the decision ID its `denied`
+ * record carries.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function scanRefusedBody(reason: RawScanReason | 'hook', id: string | null, decisionId: string): string {
+  return refusalBody(INVALID_REQUEST_CODE, INGRESS_TEXTS[reason], id, decisionId);
+}
+
+/** A decision ID as `newDecisionId()` makes it: `dec_` and 16 bytes in base64url. */
+const DECISION_ID = /^dec_[A-Za-z0-9_-]{22}$/;
+
+/**
+ * The decision ID a scan refusal's answer carries: `value` when it is a well-formed
+ * decision ID (the one `onScanRefused` recorded under), otherwise a fresh one, so
+ * nothing but a decision ID ever reaches the answer.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function answerDecisionId(value: unknown): string {
+  return typeof value === 'string' && DECISION_ID.test(value) ? value : newDecisionId();
+}
 
 // ─── HTTP body reader ──────────────────────────────────────────────────────────
 

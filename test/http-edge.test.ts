@@ -24,12 +24,25 @@ import {
   BATCH_REFUSED_BODY,
   DEFAULT_MAX_MESSAGE_BYTES,
   FORBIDDEN_BODY,
-  INVALID_REQUEST_BODY,
   PARSE_ERROR_BODY,
   TOO_LARGE_BODY,
 } from '../src/transport/ingress.js';
 import type { IngressScan } from '../src/transport/ingress.js';
 import { deepContains, expectNoCanary, newCanary } from './support/canary.js';
+import {
+  BATCH_ANSWER,
+  DECISION_ID,
+  EMPTY_ANSWER,
+  FORBIDDEN_ANSWER,
+  HOOK_MARK,
+  PARSE_ERROR_ANSWER,
+  TOO_LARGE_ANSWER as SIGNED_TOO_LARGE,
+  UNREADABLE_ANSWER,
+  decisionIdOf,
+  notJsonRpcAnswer,
+  refusedCases,
+  scanRefusal,
+} from './support/ingress-answers.js';
 
 // SDK 1.0.0 (CI's SDK floor job) has no Streamable HTTP client; later 1.x versions do.
 const sdk1Http = await import('@modelcontextprotocol/sdk/client/streamableHttp.js').catch(() => undefined);
@@ -1104,19 +1117,19 @@ describe('IG-6: content type and body checks, all before the SDK', () => {
     expectAuthenticatedNotBuilt(h);
   });
 
-  it('IG-6: an empty body gets 400 with INVALID_REQUEST_BODY (never forwarded without parsedBody)', async () => {
+  it('IG-6: an empty body gets 400 with the empty-body refusal (never forwarded without parsedBody)', async () => {
     const h = await startEdge();
     const reply = await send(h.port, { body: '' });
     expect(reply.status).toBe(400);
-    expect(reply.body).toBe(INVALID_REQUEST_BODY);
+    expect(reply.body).toBe(EMPTY_ANSWER);
     expectAuthenticatedNotBuilt(h);
   });
 
-  it.each(['null', '42', '"tools/call"', 'true'])('IG-6: the JSON value %s is not a message: 400 INVALID_REQUEST_BODY', async (body) => {
+  it.each(['null', '42', '"tools/call"', 'true'])('IG-6: the JSON value %s is not a message: 400, not JSON-RPC', async (body) => {
     const h = await startEdge();
     const reply = await send(h.port, { body });
     expect(reply.status).toBe(400);
-    expect(reply.body).toBe(INVALID_REQUEST_BODY);
+    expect(reply.body).toBe(notJsonRpcAnswer(null));
     expectAuthenticatedNotBuilt(h);
   });
 
@@ -1844,15 +1857,15 @@ describe('IG-8 (HTTP): the scan hook sees the raw bytes before any parsing', () 
     expect((await send(h.port, { body: '{bad json' })).body).toBe(PARSE_ERROR_BODY);
     expect(calls.map((raw) => raw.toString('latin1'))).toEqual([invalid.toString('latin1'), '{bad json']);
     // An empty body is refused before the hook runs.
-    expect((await send(h.port, { body: '' })).body).toBe(INVALID_REQUEST_BODY);
+    expect((await send(h.port, { body: '' })).body).toBe(EMPTY_ANSWER);
     expect(calls).toHaveLength(2);
   });
 
-  it('IG-8 (HTTP): { ok: false } gets 400 INVALID_REQUEST_BODY before the factory', async () => {
+  it('IG-8 (HTTP): { ok: false } gets 400 with the hook refusal before the factory', async () => {
     const h = await startEdge({ scan: () => ({ ok: false }) });
     const reply = await send(h.port, { body: CALL_BODY });
     expect(reply.status).toBe(400);
-    expect(reply.body).toBe(INVALID_REQUEST_BODY);
+    expect(reply.body).toMatch(scanRefusal('hook', '1'));
     expectAuthenticatedNotBuilt(h);
   });
 
@@ -1868,7 +1881,7 @@ describe('IG-8 (HTTP): the scan hook sees the raw bytes before any parsing', () 
     const h = await startEdge({ scan: (() => result) as unknown as IngressScan });
     const reply = await send(h.port, { body: CALL_BODY });
     expect(reply.status).toBe(400);
-    expect(reply.body).toBe(INVALID_REQUEST_BODY);
+    expect(reply.body).toMatch(scanRefusal('hook', '1'));
     expectAuthenticatedNotBuilt(h);
   });
 
@@ -1879,9 +1892,224 @@ describe('IG-8 (HTTP): the scan hook sees the raw bytes before any parsing', () 
         throw new Error('scan crashed on Bearer good');
       },
     });
-    for (let i = 0; i < 2; i++) expect((await send(h.port, { body: CALL_BODY })).body).toBe(INVALID_REQUEST_BODY);
+    for (let i = 0; i < 2; i++) expect((await send(h.port, { body: CALL_BODY })).body).toMatch(scanRefusal('hook', '1'));
     expect(warn).toHaveBeenCalledExactlyOnceWith('MCPack: the ingress scan hook threw; the request was refused.');
     expectAuthenticatedNotBuilt(h);
+  });
+});
+
+// ─── IG-11 to IG-17 (HTTP): the signed answers (draft §6.1 and §6.2, 20-06) ────
+
+/** A scan hook that refuses only the bodies carrying {@link HOOK_MARK}. */
+const markHook: IngressScan = (raw) => (Buffer.from(raw).includes(HOOK_MARK) ? { ok: false } : { ok: true });
+
+/** One body through the fetch face: status and exact text. */
+async function fetchAnswer(h: Harness, body: BodyInit | null, headers?: Record<string, string | undefined>): Promise<{ status: number; body: string }> {
+  const reply = await h.edge.fetch(fetchRequest({ body, headers }));
+  return { status: reply.status, body: await reply.text() };
+}
+
+/** The body rows of §6.1, with a 4 KiB limit: both faces answer each the same way. */
+const BODY_ROWS: Array<[string, string | Buffer, number, string | RegExp]> = [
+  ['duplicate_key', '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"a":1,"a":2}}', 400, scanRefusal('duplicate_key', '1')],
+  ['forbidden_key', '{"jsonrpc":"2.0","id":"two","method":"x","params":{"constructor":1}}', 400, scanRefusal('forbidden_key', '"two"')],
+  ['too_deep', `{"jsonrpc":"2.0","id":3,"method":"x","params":${'['.repeat(70)}${']'.repeat(70)}}`, 400, scanRefusal('too_deep', '3')],
+  ['lone_surrogate', '{"jsonrpc":"2.0","id":4,"method":"x","params":{"s":"\\udc00"}}', 400, scanRefusal('lone_surrogate', '4')],
+  ['hook', `{"jsonrpc":"2.0","id":5,"method":"${HOOK_MARK}"}`, 400, scanRefusal('hook', '5')],
+  ['not JSON-RPC (an object)', '{"jsonrpc":"1.0","id":6,"method":"ping"}', 400, notJsonRpcAnswer('6')],
+  ['not JSON-RPC (a response with no id)', '{"jsonrpc":"2.0","result":{}}', 400, notJsonRpcAnswer(null)],
+  ['not JSON-RPC (a scalar)', '"text"', 400, notJsonRpcAnswer(null)],
+  ['empty body', '', 400, EMPTY_ANSWER],
+  ['parse error (never an id)', '{"jsonrpc":"2.0","id":8,"method":"x"', 400, PARSE_ERROR_ANSWER],
+  ['parse error: invalid UTF-8 (never an id)', Buffer.concat([Buffer.from('{"jsonrpc":"2.0","id":8,"method":"'), Buffer.from([0xff]), Buffer.from('"}')]), 400, PARSE_ERROR_ANSWER],
+  ['batch (never an id)', '[{"jsonrpc":"2.0","id":9,"method":"ping"}]', 400, BATCH_ANSWER],
+  ['too large (never an id)', `{"jsonrpc":"2.0","id":10,"method":"x","params":"${'z'.repeat(5_000)}"}`, 413, SIGNED_TOO_LARGE],
+];
+
+function expectAnswer(label: string, got: { status: number; body: string }, status: number, expected: string | RegExp): void {
+  expect(got.status, label).toBe(status);
+  if (typeof expected === 'string') expect(got.body, label).toBe(expected);
+  else expect(got.body, label).toMatch(expected);
+}
+
+describe('IG-11 (HTTP): every §6.1 row answers its status, code and exact text, with the id and decision ID the row says', () => {
+  it.each(BODY_ROWS)('IG-11 (HTTP): %s, on both faces', async (label, body, status, expected) => {
+    const h = await startEdge({ scan: markHook, maxBodyBytes: 4096 });
+    const node = await send(h.port, { body });
+    expectAnswer(`node: ${label}`, node, status, expected);
+    expect(node.headers['content-type']).toBe('application/json');
+    expectAnswer(`fetch: ${label}`, await fetchAnswer(h, body), status, expected);
+    expect(h.factoryCalls).toHaveLength(0);
+  });
+
+  it('IG-11 (HTTP): too large from Content-Length alone, a foreign Host and a foreign Origin, on both faces', async () => {
+    const h = await startEdge();
+    const rows: Array<[string, Record<string, string>, number, string]> = [
+      ['Content-Length over the limit', { 'content-length': '5000000' }, 413, SIGNED_TOO_LARGE],
+      ['a foreign Host', { host: 'evil.example' }, 403, FORBIDDEN_ANSWER],
+      ['a foreign Origin', { origin: 'https://evil.example' }, 403, FORBIDDEN_ANSWER],
+    ];
+    for (const [label, headers, status, expected] of rows) {
+      const node = await send(h.port, { headers, ...(headers['content-length'] === undefined ? { body: CALL_BODY } : {}) });
+      expectAnswer(`node: ${label}`, node, status, expected);
+      const fetched = await h.edge.fetch(fetchRequest({ headers, ...(label === 'a foreign Host' ? { url: 'http://evil.example/mcp' } : {}) }));
+      expectAnswer(`fetch: ${label}`, { status: fetched.status, body: await fetched.text() }, status, expected);
+    }
+  });
+
+  it('IG-11 (HTTP): a body the fetch face cannot read gets the unreadable-body text, never an id', async () => {
+    const h = await startEdge();
+    const failing = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(new Error('client went away'));
+      },
+    });
+    expectAnswer('unreadable', await fetchAnswer(h, failing), 400, UNREADABLE_ANSWER);
+  });
+
+  it('IG-11 (HTTP): each scan or hook refusal carries a fresh decision ID', async () => {
+    const h = await startEdge({ scan: markHook });
+    const ids = new Set<string>();
+    for (const [, body] of BODY_ROWS.slice(0, 5)) {
+      for (let i = 0; i < 2; i++) ids.add(decisionIdOf((await fetchAnswer(h, body)).body)!);
+    }
+    expect(ids.size).toBe(10);
+    for (const id of ids) expect(id).toMatch(DECISION_ID);
+  });
+});
+
+describe('IG-12 (HTTP): the decision ID comes from onScanRefused, or is fresh when it fails', () => {
+  const REFUSED = '{"jsonrpc":"2.0","id":1,"method":"x","params":{"a":1,"a":2}}';
+  const GIVEN = 'dec_GivenByTheRecord000000';
+
+  it('IG-12 (HTTP): the ID onScanRefused resolves to is the one the answer carries, on both faces', async () => {
+    const h = await startEdge({ onScanRefused: async () => GIVEN });
+    const node = await send(h.port, { body: REFUSED });
+    expect(node.body).toMatch(scanRefusal('duplicate_key', '1'));
+    expect(decisionIdOf(node.body)).toBe(GIVEN);
+    expect(decisionIdOf((await fetchAnswer(h, REFUSED)).body)).toBe(GIVEN);
+  });
+
+  const FAILING: Array<[string, HttpEdgeOptions['onScanRefused'], boolean]> = [
+    ['is absent', undefined, false],
+    [
+      'throws',
+      () => {
+        throw new Error('record failed');
+      },
+      true,
+    ],
+    ['rejects', () => Promise.reject(new Error('record failed')), true],
+    ['resolves to no decision ID', async () => 'not a decision id', false],
+  ];
+
+  it.each(FAILING)('IG-12 (HTTP): a callback that %s still gets a well-formed, fresh decision ID', async (_label, onScanRefused, warns) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const h = await startEdge({ onScanRefused });
+    const answers = [(await send(h.port, { body: REFUSED })).body, (await fetchAnswer(h, REFUSED)).body];
+    for (const body of answers) expect(body).toMatch(scanRefusal('duplicate_key', '1'));
+    const ids = answers.map((b) => decisionIdOf(b)!);
+    for (const id of ids) expect(id).toMatch(DECISION_ID);
+    expect(ids[0]).not.toBe(ids[1]);
+    expect(warn.mock.calls).toEqual(warns ? [['MCPack: a scan refusal could not be recorded; the request was refused.']] : []);
+  });
+});
+
+describe('IG-13 (HTTP): signed vectors 1, 5, 29 and 30 end to end', () => {
+  it('IG-13 (HTTP): vector 1 echoes 7, vector 5 echoes "abc", vector 29 (the hook) echoes 4, vector 30 (not JSON-RPC) echoes nothing', async () => {
+    const h = await startEdge({ scan: (raw) => (Buffer.from(raw).equals(Buffer.from('{"id":4,"method":"x"}')) ? { ok: false } : { ok: true }) });
+    const vectors: Array<[string, Buffer, string | RegExp]> = [
+      ['1', Buffer.from('{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"a":1,"a":2}}', 'latin1'), scanRefusal('duplicate_key', '7')],
+      ['5', Buffer.from(' \n {"method":"x" , "id" : "abc","p":[{"a":1,"a":2}]} \n ', 'latin1'), scanRefusal('duplicate_key', '"abc"')],
+      ['29', Buffer.from('{"id":4,"method":"x"}', 'latin1'), scanRefusal('hook', '4')],
+      ['30', Buffer.from('{"id":4}', 'latin1'), notJsonRpcAnswer(null)],
+    ];
+    for (const [n, body, expected] of vectors) {
+      expectAnswer(`vector ${n}, node`, await send(h.port, { body }), 400, expected);
+      expectAnswer(`vector ${n}, fetch`, await fetchAnswer(h, body), 400, expected);
+    }
+    expect(h.factoryCalls).toHaveLength(0);
+  });
+});
+
+describe('IG-14 (HTTP): hostile ids are never echoed', () => {
+  const withIdBytes = (id: Buffer): Buffer => Buffer.concat([Buffer.from('{"method":"x","id":'), id, Buffer.from(',"p":{"a":1,"a":2}}')]);
+  it.each([
+    ['a control byte', withIdBytes(Buffer.concat([Buffer.from('"a'), Buffer.from([0x0a]), Buffer.from('b"')]))],
+    ['DEL', withIdBytes(Buffer.concat([Buffer.from('"a'), Buffer.from([0x7f]), Buffer.from('"')]))],
+    ['a right-to-left override (U+202E as UTF-8)', withIdBytes(Buffer.concat([Buffer.from('"a'), Buffer.from([0xe2, 0x80, 0xae]), Buffer.from('b"')]))],
+    ['a zero-width space (U+200B as UTF-8)', withIdBytes(Buffer.concat([Buffer.from('"a'), Buffer.from([0xe2, 0x80, 0x8b]), Buffer.from('b"')]))],
+    ['129 bytes', withIdBytes(Buffer.from(`"${'a'.repeat(129)}"`))],
+    ['a nested object', withIdBytes(Buffer.from('{"id":1}'))],
+  ])('IG-14 (HTTP): an id with %s gives "id":null', async (_label, body) => {
+    const h = await startEdge();
+    expectAnswer('node', await send(h.port, { body }), 400, scanRefusal('duplicate_key', null));
+    expectAnswer('fetch', await fetchAnswer(h, body), 400, scanRefusal('duplicate_key', null));
+  });
+});
+
+describe('IG-15 (HTTP): no answer holds any input byte outside an echoed id (T-20-06-01)', () => {
+  it('IG-15 (HTTP): 300 seeded refused bodies carrying a sentinel, through the fetch face', async () => {
+    const SENTINEL = 'Sntl9q';
+    const h = await startEdge({ scan: markHook });
+    const cases = refusedCases(0x20_06_16, 300, SENTINEL);
+    for (const c of cases) {
+      const answer = await fetchAnswer(h, c.bytes);
+      expect(answer.status, c.bytes.toString('latin1')).toBe(400);
+      const parsed = JSON.parse(answer.body) as { id: unknown };
+      expect(parsed.id === null ? null : JSON.stringify(parsed.id), c.bytes.toString('latin1')).toBe(c.echo);
+      expect(answer.body.replace(`"id":${c.echo ?? 'null'}`, '"id":null'), c.bytes.toString('latin1')).not.toContain(SENTINEL);
+    }
+    expect(h.factoryCalls).toHaveLength(0);
+  }, 60_000);
+});
+
+describe('IG-16 (HTTP): a JSON object that is not JSON-RPC gets MCPack\'s answer, not the SDK\'s', () => {
+  it.each([
+    ['no method', '{"jsonrpc":"2.0","id":11}', null],
+    ['a wrong version', '{"jsonrpc":"1.0","id":12,"method":"tools/call"}', '12'],
+    ['an unknown member', '{"jsonrpc":"2.0","id":13,"method":"ping","extra":1}', '13'],
+    ['a non-integer id', '{"jsonrpc":"2.0","id":1.5,"method":"ping"}', null],
+    ['no jsonrpc member', '{"id":"q","method":"ping"}', '"q"'],
+  ])('IG-16 (HTTP): %s is refused at the edge, before the factory', async (_label, body, id) => {
+    const h = await startEdge();
+    expectAnswer('node', await send(h.port, { body }), 400, notJsonRpcAnswer(id));
+    expectAnswer('fetch', await fetchAnswer(h, body), 400, notJsonRpcAnswer(id));
+    expectAuthenticatedNotBuilt(h);
+  });
+});
+
+describe('IG-17 (HTTP): the 401, 404, 405, 415 and 500 answers are byte-identical to 576920b', () => {
+  it('IG-17 (HTTP): each answer, status, body and its headers', async () => {
+    const h = await startEdge();
+    const unauthorized = await send(h.port, { headers: { authorization: 'Bearer wrong' }, body: CALL_BODY });
+    expect(unauthorized.status).toBe(401);
+    expect(unauthorized.body).toBe('{"error":"invalid_token","error_description":"The access token is invalid."}');
+    expect(unauthorized.headers['www-authenticate']).toBe(CHALLENGE_HEADER);
+    const notFound = await send(h.port, { path: '/other', body: CALL_BODY });
+    expect([notFound.status, notFound.body]).toEqual([404, '{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Not found"}}']);
+    const notAllowed = await send(h.port, { method: 'GET' });
+    expect([notAllowed.status, notAllowed.body, notAllowed.headers.allow]).toEqual([
+      405,
+      '{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Method not allowed"}}',
+      'POST',
+    ]);
+    const media = await send(h.port, { headers: { 'content-type': 'text/plain' }, body: CALL_BODY });
+    expect([media.status, media.body]).toEqual([
+      415,
+      '{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Unsupported Media Type: Content-Type must be application/json"}}',
+    ]);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const broken = await startEdge({
+      importNode: async () => ({
+        toNodeHandler: () => async () => {
+          throw new Error('adapter broke');
+        },
+      }),
+    });
+    const internal = await send(broken.port, { body: CALL_BODY });
+    expect([internal.status, internal.body]).toEqual([500, '{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}']);
+    expect(warn).toHaveBeenCalledOnce();
   });
 });
 
@@ -1972,8 +2200,8 @@ const PARITY: ParityCase[] = [
   { label: 'IG-6: malformed JSON', body: '{bad json', status: 400, answer: PARSE_ERROR_BODY },
   { label: 'IG-6: text/plain', headers: { 'content-type': 'text/plain' }, status: 415, answer: UNSUPPORTED_MEDIA_TYPE_BODY },
   { label: 'IG-6: a JSON array', body: `[${CALL_BODY}]`, status: 400, answer: BATCH_REFUSED_BODY },
-  { label: 'IG-6: an empty body', body: '', status: 400, answer: INVALID_REQUEST_BODY },
-  { label: 'IG-6: a JSON primitive', body: '42', status: 400, answer: INVALID_REQUEST_BODY },
+  { label: 'IG-6: an empty body', body: '', status: 400, answer: EMPTY_ANSWER },
+  { label: 'IG-6: a JSON primitive', body: '42', status: 400, answer: notJsonRpcAnswer(null) },
   { label: 'IV-14: a refused token', headers: { authorization: 'Bearer wrong' }, status: 401, answer: CHALLENGE_BODY },
   { label: 'IV-14: no token', headers: { authorization: undefined }, status: 401, answer: CHALLENGE_BODY },
 ];
@@ -2079,13 +2307,13 @@ describe('fetch face: the same answers as the Node face', () => {
     expect(forwarded.headers.get('content-type')).toBe('application/json');
   });
 
-  it('fetch face: a POST with no body at all gets 400 INVALID_REQUEST_BODY (never forwarded without parsedBody)', async () => {
+  it('fetch face: a POST with no body at all gets 400 with the empty-body refusal (never forwarded without parsedBody)', async () => {
     const h = await startEdge();
     const request = fetchRequest({ body: null });
     expect(request.body).toBeNull();
     const reply = await h.edge.fetch(request);
     expect(reply.status).toBe(400);
-    expect(await reply.text()).toBe(INVALID_REQUEST_BODY);
+    expect(await reply.text()).toBe(EMPTY_ANSWER);
     expectAuthenticatedNotBuilt(h);
   });
 
@@ -2168,7 +2396,7 @@ describe('fetch face: the same answers as the Node face', () => {
     });
     const fetched = await h.edge.fetch(fetchRequest({ body: body as ReadableStream<Uint8Array> }));
     expect(fetched.status).toBe(400);
-    expect(await fetched.text()).toBe(INVALID_REQUEST_BODY);
+    expect(await fetched.text()).toBe(UNREADABLE_ANSWER);
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(cancelled).toBe(true);
     expectAuthenticatedNotBuilt(h);
@@ -2186,7 +2414,7 @@ describe('fetch face: the same answers as the Node face', () => {
     locked.body?.getReader();
     const reply = await h.edge.fetch(locked);
     expect(reply.status).toBe(400);
-    expect(await reply.text()).toBe(INVALID_REQUEST_BODY);
+    expect(await reply.text()).toBe(UNREADABLE_ANSWER);
     expectAuthenticatedNotBuilt(h);
   });
 

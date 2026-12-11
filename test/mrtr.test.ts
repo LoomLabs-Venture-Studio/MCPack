@@ -22,7 +22,11 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { randomBytes } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import type { ClientCapabilities, ElicitResult } from '@modelcontextprotocol/client';
 import { CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY } from '@modelcontextprotocol/server';
@@ -44,7 +48,9 @@ import {
   holdPromptResult,
   mintHoldPromptState,
   MRTR_PROTOCOL_VERSION,
+  servedRevision,
 } from '../src/holds/mrtr.js';
+import type { ServedProtocol } from '../src/holds/mrtr.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
 import { GENERIC_REFUSAL_TEXT, genericRefusal } from '../src/pipeline/refusals.js';
 import type { Rulebook } from '../src/rulebook/types.js';
@@ -53,6 +59,7 @@ import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import type { CallerEvidenceRecord } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
+import { MCPackStdioTransport } from '../src/transport/stdio.js';
 import type { MCPackConfig, MCPackServer } from '../src/types.js';
 import { testRing } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
@@ -350,6 +357,38 @@ describe('src/holds/mrtr.ts', () => {
     ['a later revision on both sides', '2027-01-01', envelope({ elicitation: { form: {} } }, '2027-01-01'), false],
   ])('canPromptHold: %s → %s', (_name, negotiated, env, expected) => {
     expect(canPromptHold(negotiated, env)).toBe(expected);
+  });
+
+  const SERVED: Array<[string, ServedProtocol | undefined, unknown, string | undefined]> = [
+    ['a modern instance: the request\'s own claim', { era: 'modern' }, envelope({}), MRTR_PROTOCOL_VERSION],
+    ['a modern instance whose request claims another revision', { era: 'modern' }, envelope({}, '2025-11-25'), '2025-11-25'],
+    ['a modern instance whose request claims nothing', { era: 'modern' }, undefined, undefined],
+    ['a modern instance whose claim is not a string', { era: 'modern' }, envelope({}, 20260728), undefined],
+    ['a legacy instance: what initialize negotiated, never the envelope', { era: 'legacy', negotiated: () => '2025-11-25' }, envelope({}), '2025-11-25'],
+    ['a legacy instance before initialize', { era: 'legacy', negotiated: () => undefined }, envelope({}), undefined],
+    ['a legacy instance over HTTP (no handshake)', { era: 'legacy' }, envelope({}), undefined],
+    ['no served protocol (an instance MCPack\'s transports did not build)', undefined, envelope({}), undefined],
+  ];
+
+  it.each(SERVED)('S3: servedRevision of %s', (_name, served, env, expected) => {
+    expect(servedRevision(served, env)).toBe(expected);
+  });
+
+  it('S3: MCPack\'s stdio transport records the revision initialize negotiated (Transport.setProtocolVersion)', () => {
+    const transport = new MCPackStdioTransport(new PassThrough(), new PassThrough());
+    expect(transport.negotiatedProtocolVersion).toBeUndefined();
+    transport.setProtocolVersion('2025-06-18');
+    expect(transport.negotiatedProtocolVersion).toBe('2025-06-18');
+    transport.setProtocolVersion(42 as unknown as string);
+    expect(transport.negotiatedProtocolVersion).toBe('2025-06-18');
+  });
+
+  it('S3: src/ never calls the deprecated Server.getNegotiatedProtocolVersion (20-06)', () => {
+    const src = fileURLToPath(new URL('../src', import.meta.url));
+    const files = (readdirSync(src, { recursive: true }) as string[]).filter((f) => f.endsWith('.ts'));
+    expect(files.length).toBeGreaterThan(50);
+    const callers = files.filter((f) => /\.getNegotiatedProtocolVersion\s*\(/.test(readFileSync(join(src, f), 'utf8')));
+    expect(callers).toEqual([]);
   });
 
   it('heldHoldOf reads a HeldResult, its hold ID and expiry, and nothing else', () => {
