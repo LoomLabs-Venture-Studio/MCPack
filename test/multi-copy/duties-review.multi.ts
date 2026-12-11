@@ -22,6 +22,11 @@
  *   a forward one during a stall well under the liveness timeout causes none.
  * - NEW-1: duties split across two copies, one compacts: the other's sweep,
  *   drain and events duties keep committing under their (renewed) fences.
+ * - Carry 27 (20-02): with the beats and retries a minute apart, a refused
+ *   commit the duty is told of renews its fence at once; one warning each.
+ * - Carry 29 (20-02, R-1): a clean shutdown with the sweep stalled on a
+ *   promise no handle keeps alive: the sweep duty's stop settles at its bound
+ *   and the copy exits normally.
  *
  * Children run `dist/`: `npm run build` first. Each test is under 60 s.
  */
@@ -49,7 +54,9 @@ const { prepareJournalDir } = await load('journal/dir.js');
 const { openJournalLocks } = await load('journal/locks.js');
 const { createFileOps } = await load('journal/fileops.js');
 const { createFileStateStore } = await load('journal/file-store.js');
-const { createDuties, nodeHeartbeatIo } = await load('journal/duties.js');
+const { createDuties, nodeHeartbeatIo, refusedOnFence } = await load('journal/duties.js');
+// Carry 29: the sweep duty's real work around a sweep that never settles and holds no handle.
+const stalledSweep = cfg.stalledSweepMs === undefined ? undefined : (await load('serve.js')).createSweepDuty(() => new Promise(() => {}), cfg.stalledSweepMs);
 const dir = await prepareJournalDir(cfg.journalDir, { fileOps: createFileOps() });
 const locks = await openJournalLocks(dir);
 // Copies opening at once may find the presence lock busy for a moment (as startup does, wait for it).
@@ -85,10 +92,12 @@ const duties = createDuties({
 });
 const handles = {};
 for (const name of cfg.names) {
-  handles[name] = duties.register(name, {
-    start: () => new Promise((resolve) => setTimeout(resolve, cfg.slowStartMs?.[name] ?? 0)),
-    stop: () => undefined,
-  });
+  handles[name] = duties.register(
+    name,
+    name === 'sweep' && stalledSweep !== undefined
+      ? stalledSweep.work
+      : { start: () => new Promise((resolve) => setTimeout(resolve, cfg.slowStartMs?.[name] ?? 0)), stop: () => undefined },
+  );
 }
 if (cfg.startAt !== undefined) await new Promise((resolve) => setTimeout(resolve, Math.max(0, cfg.startAt - Date.now())));
 const starting = duties.start();
@@ -107,6 +116,18 @@ const ops = {
     const fence = handles[name].fence();
     if (fence === null) return 'not held';
     return (await store.commit({ expect: { ...fence }, put: { ['test/' + name + '/' + Math.random()]: 1 } })).ok;
+  },
+  // The same, as the duty's work does it since carry 27: a refusal on the fence is reported; then, one event-loop
+  // turn later, one more commit with the handle's fence. Both results.
+  fencedReported: async ({ name }) => {
+    const fence = handles[name].fence();
+    if (fence === null) return 'not held';
+    const first = await store.commit({ expect: { ...fence }, put: { ['test/' + name + '/' + Math.random()]: 1 } });
+    if (refusedOnFence(fence, first)) handles[name].fenceRefused(fence);
+    await new Promise((resolve) => setImmediate(resolve));
+    const again = handles[name].fence();
+    if (again === null) return [first.ok, 'not held'];
+    return [first.ok, (await store.commit({ expect: { ...again }, put: { ['test/' + name + '/' + Math.random()]: 1 } })).ok];
   },
   fill: async ({ n }) => {
     for (let i = 0; i < n; i += 1) await store.commit({ put: { ['fill/' + Math.random()]: { i } } });
@@ -127,8 +148,21 @@ const ops = {
     locks.close();
     return true;
   },
+  // A clean shutdown that leaves the exit to Node (carry 29): stdin no longer keeps the process alive, so once the
+  // duties, the store and the locks are closed it exits on its own. The duties' stop took this long (ms).
+  shutdown: async () => {
+    commands.close();
+    process.stdin.destroy();
+    const t0 = performance.now();
+    await duties.stop();
+    const took = performance.now() - t0;
+    await store.close();
+    locks.close();
+    return took;
+  },
 };
-createInterface({ input: process.stdin }).on('line', async (line) => {
+const commands = createInterface({ input: process.stdin });
+commands.on('line', async (line) => {
   const { id, op, ...args } = JSON.parse(line);
   try {
     send({ id, ok: true, value: (await ops[op](args)) ?? null });
@@ -155,6 +189,12 @@ interface CopyConfig {
   readonly slowStartMs?: Partial<Record<Name, number>>;
   readonly failTouch?: boolean;
   readonly startAt?: number;
+  /** Other timings than the 1:5 ones (carry 27: beats and retries a minute apart). */
+  readonly heartbeatMs?: number;
+  readonly retryMs?: number;
+  readonly livenessMs?: number;
+  /** Carry 29: the sweep duty is `createSweepDuty`'s, around a sweep that never settles, with this bound. */
+  readonly stalledSweepMs?: number;
 }
 
 const roots: string[] = [];
@@ -359,6 +399,41 @@ describe('handing duties over between real copies (19-FIX-duties)', () => {
     const warnings = after.logs.filter((line) => line.includes('fence went stale while this copy held it'));
     expect(warnings.length).toBeLessThanOrEqual(names.length);
     expect((await state(a)).logs.filter((line) => line.includes('fence went stale'))).toEqual([]);
+  }, 60_000);
+
+  it('carry 27: duties split across two copies, beats and retries a minute apart; one compacts; each refused commit the other reports renews that duty\'s fence at once, so its next commit goes through; one warning per duty', async () => {
+    const d = deployment();
+    const far = { heartbeatMs: 60_000, retryMs: 60_000, livenessMs: 180_000 };
+    const names = ['sweep', 'drain', 'events'] as const;
+    const a = await d.start({ names: ['compaction'], ...far });
+    await until(a, (s) => holdsAll(s, ['compaction']), 5_000);
+    const b = await d.start({ names, ...far });
+    await until(b, (s) => holdsAll(s, names), 5_000);
+    const epochs = (await state(b)).duties;
+    for (const name of names) expect(await b.request('fenced', { name })).toBe(true);
+    // A compacts: B reads the restated journal at its next commit, refused on each duty's fence.
+    await b.request('fill', { n: 10 });
+    await a.request('fill', { n: 10 });
+    expect(await a.request('compact')).toMatchObject({ done: true });
+    for (const name of names) expect({ name, results: await b.request('fencedReported', { name }) }).toEqual({ name, results: [false, true] });
+    for (const name of names) expect(await b.request('fenced', { name })).toBe(true);
+    const after = await state(b);
+    for (const name of names) expect(after.duties[name]).toMatchObject({ held: true, takeovers: 0, epoch: epochs[name]!.epoch });
+    const warnings = after.logs.filter((line) => line.includes('fence went stale while this copy held it'));
+    expect(names.map((name) => warnings.filter((line) => line.includes(`the ${name} duty's fence`)).length)).toEqual([1, 1, 1]);
+    expect(warnings).toHaveLength(names.length);
+    expect((await state(a)).logs).toEqual([]);
+  }, 60_000);
+
+  it('carry 29 (R-1): a clean shutdown while the sweep waits on a promise no handle keeps alive: the sweep duty\'s stop settles at its bound, and the copy then exits normally', async () => {
+    const d = deployment();
+    const bound = 1_500;
+    const a = await d.start({ names: ['sweep'], stalledSweepMs: bound });
+    await until(a, (s) => holdsAll(s, ['sweep']), 5_000);
+    // Before the fix the bound's timer was unref'd: nothing kept the process alive, and it exited before answering.
+    const took = await a.request<number>('shutdown');
+    expect(took).toBeGreaterThanOrEqual(bound - 1);
+    expect(await a.exited).toEqual({ code: 0, signal: null });
   }, 60_000);
 
   it('I-6: a 15 s backward step (scaled) of the standby\'s wall clock while the holder is stopped doesn\'t delay the takeover', async () => {
