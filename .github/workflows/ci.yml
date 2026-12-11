@@ -292,6 +292,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Build (the conformance suite's plain-node tests run dist/)
+        run: npm run build
+
       - name: Tests
         run: npm test
 
@@ -327,6 +330,9 @@ jobs:
 
       - name: Typecheck
         run: npm run typecheck
+
+      - name: Build (the conformance suite's plain-node tests run dist/)
+        run: npm run build
 
       - name: Tests
         run: npm test
