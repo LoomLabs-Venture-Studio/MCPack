@@ -28,7 +28,7 @@ import { keyCheckValue } from '../src/keys/provider.js';
 import type { LoadedKey } from '../src/keys/provider.js';
 import { principalDigest, requesterOf } from '../src/plans/plan-store.js';
 import type { PlanHoldRecord } from '../src/plans/plan-store.js';
-import { ALICE, BOB, journalEvidence, journalHome, json, key, ring, startGate } from './support/journal-gate.js';
+import { ALICE, BOB, journalEvidence, journalHome, json, key, OPS, ring, startGate } from './support/journal-gate.js';
 import type { GateKeys, JournalGate, JournalHome } from './support/journal-gate.js';
 
 const homes: JournalHome[] = [];
@@ -196,5 +196,87 @@ describe('a journal written before the rename (draft §8.1)', () => {
 
   it('a journal made here with every sealed principal in the old shape: the same', async () => {
     await restartRunAndSwitch(await generatedOldJournal());
+  });
+});
+
+// ─── A sealed principal that fails draft §7's check when read back ───────────
+
+/** 129 scopes: one over `PERSISTED_LIMITS.principalScopes`, as a token could carry before 20-07. */
+const OVER_SCOPES = Array.from({ length: 129 }, (_, i) => `scope.${i}`);
+
+/** The rules fired of every evidence record of `phase`, in journal order. */
+async function rulesOf(h: JournalHome, keys: GateKeys, phase: string): Promise<{ readonly outcome: unknown; readonly rules: unknown }[]> {
+  const { records, chain, verifyExit } = await journalEvidence(h, keys);
+  expect(chain.ok).toBe(true);
+  expect(verifyExit).toBe(0);
+  return records.filter((r) => r.record['phase'] === phase).map((r) => ({ outcome: r.record['outcome'], rules: r.record['rulesFired'] }));
+}
+
+describe('a sealed principal over draft §7\'s limits fails closed (§8.1)', () => {
+  it('approving its call hold ends it hold.request_unreadable and nothing runs; HoldView shows the call hold without its request, and the plan hold without its requester', async () => {
+    const h = await home();
+    const keys = freshKeys();
+    const g = await startGate(h, { keys });
+    const held = await g.held('issue_refund', { invoice_id: 'inv-1', amount: 15_000, plan_handle: await g.planHandle() });
+    const plan = await planHold(g);
+    // Sealed before 20-07, by a token mapping that didn't limit scopes (and before the rename).
+    for (const holdId of [held, plan]) await resealPrincipal(g, holdId, (p) => preRename({ ...p, scopes: OVER_SCOPES }));
+
+    const callView = (await g.gate.approvals.get(BOB, held))!;
+    expect(callView).toMatchObject({ holdId: held, kind: 'call', status: 'pending' });
+    for (const field of ['statement', 'request', 'requestDisplay', 'requestSalt', 'requester', 'requesterExact', 'requesterSalt']) expect(callView).not.toHaveProperty(field);
+    const planView = (await g.gate.approvals.get(BOB, plan))!;
+    expect(planView).toMatchObject({ holdId: plan, kind: 'plan', status: 'pending' });
+    for (const field of ['statement', 'requester', 'requesterExact', 'requesterSalt']) expect(planView).not.toHaveProperty(field);
+
+    expect(await g.decide(BOB, held)).toEqual({ ok: true, status: 'refused', refusal: 'request_unreadable' });
+    await g.settled();
+    expect(g.calls).toEqual([]);
+    expect(await g.record(held)).toMatchObject({ status: 'refused', refusal: 'request_unreadable' });
+    await g.close();
+    expect(await rulesOf(h, keys, 'approval')).toContainEqual({ outcome: 'deny', rules: expect.arrayContaining(['hold.request_unreadable']) });
+  });
+
+  it('a dead letter\'s re-dispatch records the same refusal and runs nothing; the dead letter stays, and DeadLetterView shows it without its request', async () => {
+    const h = await home();
+    const keys = freshKeys();
+    const g = await startGate(h, { keys });
+    const letter = await g.deadLetter();
+    const runs = g.calls.length;
+    await resealPrincipal(g, letter, (p) => preRename({ ...p, scopes: OVER_SCOPES }));
+
+    expect(await g.act(OPS, letter, { action: 'redispatch' })).toEqual({ ok: true, status: 'uncertain', refusal: 'request_unreadable' });
+    expect(g.calls).toHaveLength(runs);
+    const record = (await g.record(letter))!;
+    expect(record.status).toBe('uncertain');
+    expect(record.executions).toHaveLength(1);
+    const view = (await g.gate.approvals.deadLetter(OPS, letter))!;
+    expect(view).toMatchObject({ holdId: letter, status: 'uncertain' });
+    for (const field of ['statement', 'caller', 'request', 'requestSalt', 'requesterSalt', 'idempotencyKey']) expect(view).not.toHaveProperty(field);
+    // Still listed for an operator to settle.
+    expect((await g.gate.approvals.deadLetters(OPS)).items.map((item) => item.holdId)).toContain(letter);
+    await g.close();
+    expect(await rulesOf(h, keys, 'dead_letter')).toContainEqual({ outcome: 'deny', rules: expect.arrayContaining(['hold.request_unreadable']) });
+  });
+
+  it.each([
+    ['a quota key over 2,048 bytes', (p: Fields) => preRename({ ...p, budgetKey: 'k'.repeat(2049), quotaKey: undefined })],
+    ['a lone surrogate in the subject', (p: Fields) => preRename({ ...p, subject: 'person-a\ud800' })],
+    ['a claim value that isn\'t a string, a finite number or a boolean', (p: Fields) => preRename({ ...p, claims: { level: null } })],
+    ['neither budgetKey nor quotaKey', (p: Fields) => {
+      const { quotaKey: _q, budgetKey: _b, ...rest } = p;
+      return rest;
+    }],
+  ])('%s: the request is unreadable, and nothing runs', async (_name, change) => {
+    const h = await home();
+    const keys = freshKeys();
+    const g = await startGate(h, { keys });
+    const held = await g.held('issue_refund', { invoice_id: 'inv-1', amount: 15_000, plan_handle: await g.planHandle() });
+    await resealPrincipal(g, held, change);
+    expect(await g.gate.approvals.get(BOB, held)).not.toHaveProperty('request');
+    expect(await g.decide(BOB, held)).toEqual({ ok: true, status: 'refused', refusal: 'request_unreadable' });
+    await g.settled();
+    expect(g.calls).toEqual([]);
+    await g.close();
   });
 });
