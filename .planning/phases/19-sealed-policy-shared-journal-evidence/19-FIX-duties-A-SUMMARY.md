@@ -287,7 +287,7 @@ All of these are outside my files, so I didn't change them. The beat renewal get
 
 **The warning** (no `metrics()` field, as asked). **[DOCUMENTED]**, logged at most once per claim:
 
-`MCPack: warning: the <duty> duty's fence was refused while this copy held it (epoch <epoch>): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty.`
+`MCPack: warning: the <duty> duty's fence went stale while this copy held it (epoch <epoch>): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.`
 
 - **When:** a renewal finds that a fence was handed out since the holder's last look (its last beat or retry). Only the callers know their commit results, so duties judge from fence hand-outs.
 - **One imprecision:** a commit made in the same beat just before the restatement went through, yet is counted the same, so the line can come without a refusal in that narrow case.
