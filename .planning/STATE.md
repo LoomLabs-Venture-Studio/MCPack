@@ -3,7 +3,7 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: planning
-stopped_at: Phase 20: wave 1 (20-02, 20-03, 20-04) merged into feat/20-conformance-e2e (PR #9, draft); contracts draft (20-01) signed off by the board 2026-12-11; next the PLAN files for 20-05 to 20-16
+stopped_at: Phase 20: wave 1 merged; contracts draft signed 2026-12-11; PLAN files 20-05a to 20-15c written (plan check running); wave 2 running, 20-08 merged (4eabe56)
 last_updated: "2026-12-11T20:00:00.000Z"
 last_activity: 2026-12-11 -- Board answered Phase 20's Q1-Q10 after an independent review; 20-02 and 20-04 merged into the phase branch
 progress:
@@ -254,6 +254,8 @@ Carried forward from wave 7 QA and the 17-15 profiling (CTO, 2026-12-07):
 - W7-H1 (fixed): the FU-02 passphrase form's CSP `form-action 'self'` made Chromium block the redirect after the POST and burn the one-time passphrase. The CSP now lists `'self'` plus the validated redirect_uri's origin; an origin that could inject a directive gets the bad redirect_uri error. Checked in Chromium; Firefox not checked.
 - W7-M2 (fixed): test intervals measured with `Date.now()` broke on a host whose wall clock steps back (about 2.9 s every ~32 s under WSL2). Every test interval now uses `performance.now()`.
 - W7-M1 (fixed: `src/backend.ts` passes the gate's signal and adds no timeout of MCPack's own; confirmed 2026-12-11): wrap mode caps calls at 60 s (the inner client's default request timeout) and does not forward cancellation; v1.1 had neither limit. Direction: pass the gate's signal through and let the caller's timeout govern; document it for 17-21.
+- LOW, open (found in 20-08, 2026-12-11): a run on approval's transport failure is recorded as `tool_error`, not `lost_reply`: `toBackend` turns any backend rejection into a tool error, so after `uncertain` it takes §4.3 (a)'s path (an `uncertain` record, the error text stored as the result) instead of being dropped. Same outcome (`uncertain`); only `errorClass` and one extra record differ. Pre-existing. Decide at 20-16 (fix, or carry to Phase 21).
+- For 20-15b (`docs/contracts.md`, found in wave 2): §4.3 (b)'s result guard is "the hold's latest execution" (no `tombstoneUntil` applies only to (a)'s `uncertain` case); §7's held-call sentence holds for any principal, not only a large one (20-07a measures the practical limits); `docs/approvals.md` says `hold.uncertain` is at most once per execution; open item 3's `validate.ts:665` is a rolling-cap ID; Appendix B gains the reserved-prefix rulebook check.
 - W7-L1 (open; Phase 22, per Phase 20's Q8): bad config shapes (`mcpack(server, null)`, malformed fallback tools, `createMCPackServer(null)`) give raw TypeErrors instead of `MCPack: ...` messages. Fails closed.
 - QA observation: a wrapped result with no `content` key is accepted (the SDK defaults it to `[]`) and passes extra keys through; build mode turns the same value into JSON text. For 17-21's docs.
 - 17-18 notes: the guards parse `src/` with the TypeScript compiler; IE-2 allows exactly one name, `WRAP_CLIENT_INFO` in `src/backend.ts` (sent by MCPack's inner wrap client, never read). The `_meta` canary tests use SDK 2.x clients only (the 17-17 client helper cannot send `_meta`). The IG-9 test wraps `createHttpEdge`'s `factory` and `importNode` options, so renaming them needs a one-line test change.
