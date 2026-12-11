@@ -1,0 +1,425 @@
+/**
+ * Identity limits (Q4g; contracts draft §7; 20-07a): ID-L-1 to ID-L-14, the
+ * one check every principal from outside passes, and MCPack's own principals
+ * too. Each limit is tested at its edge: at the limit passes, one over is
+ * refused, and a multibyte UTF-8 character sits at the edge (bytes, never
+ * characters, are counted).
+ *
+ * A principal over a limit is refused (undefined), never cut down, and the
+ * caller's `onOverLimit` runs once; a malformed one is refused as an unusable
+ * principal is, silently. Every admitted principal is a checked, deep-frozen
+ * copy of the input's own fields, and passes again without a copy.
+ *
+ * Every surrogate here is written as a `\u` escape, never as a raw character.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PERSISTED_LIMITS } from '../src/contracts.js';
+import type { Principal } from '../src/contracts.js';
+import { admitPrincipal, isAdmittedPrincipal, scopesWithinLimits, warnOverLimitOnce } from '../src/identity/limits.js';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+const E_ACUTE = 'é'; // 2 UTF-8 bytes
+const EMOJI = '😀'; // 4 UTF-8 bytes, one valid pair
+const LONES: readonly string[] = ['\ud800', '\udfff', '\udc00\ud800', 'x\ud83d'];
+
+/** A string of exactly `bytes` UTF-8 bytes, ending in `tail` (multibyte at the edge). */
+function bytesOf(bytes: number, tail = ''): string {
+  const tailBytes = Buffer.byteLength(tail, 'utf8');
+  const out = 'a'.repeat(bytes - tailBytes) + tail;
+  expect(Buffer.byteLength(out, 'utf8')).toBe(bytes);
+  return out;
+}
+
+/** A plain principal of every field, as a custom resolver might build one; overrides replace fields. */
+function input(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    kind: 'verified',
+    issuer: 'https://issuer.test.invalid',
+    subject: 'alice',
+    clientId: 'app',
+    tenant: 'corp/acme',
+    delegation: [{ subject: 'agent', issuer: 'https://agent.test.invalid' }],
+    scopes: ['mcp', 'read'],
+    budgetKey: '["bk"]',
+    userKey: '["uk"]',
+    tokenExpiresAt: 1_800_000_000,
+    claims: { dept: 'finance', level: 3, admin: false },
+    ...overrides,
+  };
+}
+
+/** The outcome of admitting `value` (frozen at the top level): the copy, 'over' (onOverLimit ran) or 'unusable'. */
+function outcome(value: Record<string, unknown>): Principal | 'over' | 'unusable' {
+  const onOverLimit = vi.fn();
+  const admitted = admitPrincipal(Object.freeze(value), onOverLimit);
+  if (admitted !== undefined) {
+    expect(onOverLimit).not.toHaveBeenCalled();
+    return admitted;
+  }
+  expect(onOverLimit.mock.calls.length).toBeLessThanOrEqual(1);
+  return onOverLimit.mock.calls.length === 1 ? 'over' : 'unusable';
+}
+
+/** At the limit, admitted; one byte or item over, refused as over the limit. */
+function expectEdge(at: Record<string, unknown>, over: Record<string, unknown>): void {
+  expect(outcome(input(at))).toMatchObject({ kind: 'verified' });
+  expect(outcome(input(over))).toBe('over');
+}
+
+/** `count` scopes whose JSON text is exactly `jsonBytes` UTF-8 bytes; the first `count - 1` are `filler`, the last is padded. */
+function scopesOfJson(jsonBytes: number, filler: string, count: number, tail = ''): string[] {
+  const head = Array.from({ length: count - 1 }, () => filler);
+  const without = Buffer.byteLength(JSON.stringify([...head, '']), 'utf8');
+  const last = bytesOf(jsonBytes - without, tail);
+  const scopes = [...head, last];
+  expect(Buffer.byteLength(JSON.stringify(scopes), 'utf8')).toBe(jsonBytes);
+  return scopes;
+}
+
+// ─── ID-L-1 to ID-L-3: the three scope limits ──────────────────────────────────
+
+describe('ID-L-1 to ID-L-3: the scope limits', () => {
+  it('the eight signed limits are in PERSISTED_LIMITS', () => {
+    expect(PERSISTED_LIMITS).toMatchObject({
+      principalScopes: 128,
+      scopeBytes: 256,
+      principalScopesBytes: 4096,
+      issuerBytes: 2048,
+      tenantBytes: 289,
+      principalKeyBytes: 2048,
+      principalClaims: 64,
+      claimNameBytes: 256,
+    });
+  });
+
+  it('ID-L-1: 128 scopes pass and 129 are refused', () => {
+    const scopes = (n: number): string[] => Array.from({ length: n }, (_, i) => `s${i}`);
+    expectEdge({ scopes: scopes(128) }, { scopes: scopes(129) });
+    expect(scopesWithinLimits(scopes(128))).toBe(true);
+    expect(scopesWithinLimits(scopes(129))).toBe(false);
+  });
+
+  it('ID-L-2: a 256-byte scope passes and a 257-byte one is refused, multibyte at the edge', () => {
+    expectEdge({ scopes: [bytesOf(256)] }, { scopes: [bytesOf(257)] });
+    expectEdge({ scopes: ['mcp', bytesOf(256, E_ACUTE)] }, { scopes: ['mcp', bytesOf(257, E_ACUTE)] });
+    expectEdge({ scopes: [bytesOf(256, EMOJI)] }, { scopes: [bytesOf(257, EMOJI)] });
+    expect(scopesWithinLimits([bytesOf(256, EMOJI)])).toBe(true);
+    expect(scopesWithinLimits([bytesOf(257, EMOJI)])).toBe(false);
+  });
+
+  it('ID-L-3: scopes whose JSON is 4,096 bytes pass and 4,097 are refused, multibyte at the edge', () => {
+    expectEdge({ scopes: scopesOfJson(4096, 'x'.repeat(200), 20) }, { scopes: scopesOfJson(4097, 'x'.repeat(200), 20) });
+    expectEdge(
+      { scopes: scopesOfJson(4096, 'x'.repeat(200), 20, E_ACUTE) },
+      { scopes: scopesOfJson(4097, 'x'.repeat(200), 20, E_ACUTE) },
+    );
+    expect(scopesWithinLimits(scopesOfJson(4096, 'x'.repeat(200), 20))).toBe(true);
+    expect(scopesWithinLimits(scopesOfJson(4097, 'x'.repeat(200), 20))).toBe(false);
+  });
+
+  it('ID-L-3: escapes that grow the JSON count: quotes and control characters', () => {
+    // 120 quotes are 120 bytes as a scope and 240 as JSON (each is written \").
+    const quotes = '"'.repeat(120);
+    expectEdge({ scopes: scopesOfJson(4096, quotes, 17) }, { scopes: scopesOfJson(4097, quotes, 17) });
+    // \u0001 is one byte as a scope and six as JSON (\u0001): 16 of them in each of 64 scopes is 1,024 raw bytes in all.
+    const controls = '\u0001'.repeat(16);
+    const grown = Array.from({ length: 64 }, () => controls);
+    expect(grown.join('').length).toBeLessThan(PERSISTED_LIMITS.principalScopesBytes);
+    expect(Buffer.byteLength(JSON.stringify(grown), 'utf8')).toBeGreaterThan(PERSISTED_LIMITS.principalScopesBytes);
+    expect(outcome(input({ scopes: grown }))).toBe('over');
+  });
+});
+
+// ─── ID-L-4 to ID-L-8: the other byte limits ───────────────────────────────────
+
+describe('ID-L-4 to ID-L-8: the other byte limits', () => {
+  it('ID-L-4: an issuer of 2,048 bytes passes and 2,049 is refused, multibyte at the edge', () => {
+    expectEdge({ issuer: bytesOf(2048) }, { issuer: bytesOf(2049) });
+    expectEdge({ issuer: bytesOf(2048, E_ACUTE) }, { issuer: bytesOf(2049, E_ACUTE) });
+  });
+
+  it('ID-L-5: a tenant of 289 bytes passes and 290 is refused, multibyte at the edge', () => {
+    expectEdge({ tenant: bytesOf(289) }, { tenant: bytesOf(290) });
+    expectEdge({ tenant: bytesOf(289, EMOJI) }, { tenant: bytesOf(290, EMOJI) });
+  });
+
+  it('ID-L-6: budgetKey and userKey of 2,048 bytes pass and 2,049 are refused, multibyte at the edge', () => {
+    expectEdge({ budgetKey: bytesOf(2048) }, { budgetKey: bytesOf(2049) });
+    expectEdge({ userKey: bytesOf(2048, E_ACUTE) }, { userKey: bytesOf(2049, E_ACUTE) });
+  });
+
+  it('ID-L-7: subject, clientId, a hop subject and a hop issuer of 256 bytes pass, 257 are refused', () => {
+    expectEdge({ subject: bytesOf(256, EMOJI) }, { subject: bytesOf(257, EMOJI) });
+    expectEdge({ clientId: bytesOf(256) }, { clientId: bytesOf(257) });
+    expectEdge({ delegation: [{ subject: bytesOf(256, E_ACUTE) }] }, { delegation: [{ subject: bytesOf(257, E_ACUTE) }] });
+    expectEdge({ delegation: [{ subject: 'a', issuer: bytesOf(256) }] }, { delegation: [{ subject: 'a', issuer: bytesOf(257) }] });
+  });
+
+  it('ID-L-8: 8 delegation hops pass and 9 are refused', () => {
+    const hops = (n: number) => Array.from({ length: n }, (_, i) => ({ subject: `agent-${i}` }));
+    expectEdge({ delegation: hops(8) }, { delegation: hops(9) });
+  });
+});
+
+// ─── ID-L-9: claims ────────────────────────────────────────────────────────────
+
+describe('ID-L-9: claims', () => {
+  const claims = (n: number): Record<string, number> => Object.fromEntries(Array.from({ length: n }, (_, i) => [`c${i}`, i]));
+
+  it('64 claims pass and 65 are refused', () => {
+    expectEdge({ claims: claims(64) }, { claims: claims(65) });
+  });
+
+  it('a 256-byte claim name passes and 257 is refused, multibyte at the edge', () => {
+    expectEdge({ claims: { [bytesOf(256)]: 'x' } }, { claims: { [bytesOf(257)]: 'x' } });
+    expectEdge({ claims: { [bytesOf(256, EMOJI)]: 'x' } }, { claims: { [bytesOf(257, EMOJI)]: 'x' } });
+  });
+
+  it('a 256-byte claim value passes and 257 is refused', () => {
+    expectEdge({ claims: { dept: bytesOf(256, E_ACUTE) } }, { claims: { dept: bytesOf(257, E_ACUTE) } });
+  });
+
+  it.each([
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['-Infinity', Number.NEGATIVE_INFINITY],
+    ['null', null],
+    ['an object', { nested: true }],
+    ['an array', ['a']],
+    ['undefined', undefined],
+  ])('a claim value that is %s is refused as unusable', (_label, value) => {
+    expect(outcome(input({ claims: { dept: value } }))).toBe('unusable');
+  });
+
+  it('claims that are not an object are refused; absent claims stay absent', () => {
+    expect(outcome(input({ claims: ['dept'] }))).toBe('unusable');
+    expect(outcome(input({ claims: 'dept' }))).toBe('unusable');
+    const admitted = outcome(input({ claims: undefined })) as Principal;
+    expect(Object.hasOwn(admitted, 'claims')).toBe(false);
+  });
+});
+
+// ─── ID-L-10: the other fields' shapes ─────────────────────────────────────────
+
+describe('ID-L-10: malformed principals are refused as unusable, silently', () => {
+  it.each([
+    ['a non-finite tokenExpiresAt', { tokenExpiresAt: Number.POSITIVE_INFINITY }],
+    ['a NaN tokenExpiresAt', { tokenExpiresAt: Number.NaN }],
+    ['a string tokenExpiresAt', { tokenExpiresAt: '1800000000' }],
+    ['another kind', { kind: 'admin' }],
+    ['an empty issuer', { issuer: '' }],
+    ['an empty subject', { subject: '' }],
+    ['a missing subject', { subject: undefined }],
+    ['an empty budgetKey', { budgetKey: '' }],
+    ['a missing userKey', { userKey: undefined }],
+    ['a number clientId', { clientId: 7 }],
+    ['a number tenant', { tenant: 7 }],
+    ['scopes that are not an array', { scopes: 'mcp' }],
+    ['a scope that is not a string', { scopes: ['mcp', 1] }],
+    ['delegation that is not an array', { delegation: 'none' }],
+    ['a hop that is a bare string', { delegation: ['agent'] }],
+    ['a hop that is an array', { delegation: [['agent']] }],
+    ['a hop without a subject', { delegation: [{ issuer: 'i' }] }],
+    ['a hop with an empty issuer', { delegation: [{ subject: 'a', issuer: '' }] }],
+  ])('%s', (_label, overrides) => {
+    expect(outcome(input(overrides))).toBe('unusable');
+  });
+
+  it('ID-L-10: a sparse scopes array is refused, and a hole is never read through the prototype', () => {
+    const sparse: string[] = ['mcp'];
+    sparse[2] = 'read';
+    expect(outcome(input({ scopes: sparse }))).toBe('unusable');
+    const proto = Array.prototype as unknown as Record<string, unknown>;
+    proto['1'] = 'polluted';
+    try {
+      expect(outcome(input({ scopes: sparse }))).toBe('unusable');
+    } finally {
+      delete proto['1'];
+    }
+  });
+
+  it('ID-L-10: a sparse delegation array is refused', () => {
+    const sparse: unknown[] = [];
+    sparse[1] = { subject: 'a' };
+    expect(outcome(input({ delegation: sparse }))).toBe('unusable');
+  });
+
+  it('ID-L-10: an array of a billion slots is refused by its length, before any slot is read', () => {
+    const huge = new Array<string>(1_000_000_000);
+    expect(outcome(input({ scopes: huge }))).toBe('over');
+    expect(outcome(input({ delegation: huge }))).toBe('over');
+  });
+
+  it('anything but a frozen object is refused, silently', () => {
+    const onOverLimit = vi.fn();
+    for (const value of [undefined, null, 'principal', 7, [], Object.freeze([]), input()]) {
+      expect(admitPrincipal(value, onOverLimit)).toBeUndefined();
+    }
+    expect(onOverLimit).not.toHaveBeenCalled();
+  });
+
+  it('inherited fields are never read', () => {
+    const proto = Object.create(input()) as object;
+    expect(admitPrincipal(Object.freeze(Object.create(proto)))).toBeUndefined();
+  });
+});
+
+// ─── ID-L-11: lone surrogates ──────────────────────────────────────────────────
+
+describe('ID-L-11: a lone surrogate in any string is refused; a valid pair passes', () => {
+  const FIELDS: ReadonlyArray<readonly [string, (v: string) => Record<string, unknown>]> = [
+    ['issuer', (v) => ({ issuer: `https://i/${v}` })],
+    ['subject', (v) => ({ subject: `alice${v}` })],
+    ['clientId', (v) => ({ clientId: `app${v}` })],
+    ['tenant', (v) => ({ tenant: `corp/${v}` })],
+    ['budgetKey', (v) => ({ budgetKey: `bk${v}` })],
+    ['userKey', (v) => ({ userKey: `uk${v}` })],
+    ['a hop subject', (v) => ({ delegation: [{ subject: `agent${v}` }] })],
+    ['a hop issuer', (v) => ({ delegation: [{ subject: 'agent', issuer: `i${v}` }] })],
+    ['a scope', (v) => ({ scopes: ['mcp', `read${v}`] })],
+    ['a claim name', (v) => ({ claims: { [`dept${v}`]: 'finance' } })],
+    ['a claim value', (v) => ({ claims: { dept: `finance${v}` } })],
+  ];
+
+  it.each(FIELDS)('%s', (_field, put) => {
+    for (const lone of LONES) expect(outcome(input(put(lone)))).toBe('unusable');
+    expect(outcome(input(put(EMOJI)))).toMatchObject({ kind: 'verified' });
+  });
+});
+
+// ─── ID-L-12: the copy ─────────────────────────────────────────────────────────
+
+describe('ID-L-12: the admitted principal is a deep-frozen copy of the own data fields', () => {
+  it('copies every field, drops unknown ones, and freezes every level', () => {
+    const source = input({ extra: 'dropped', raw_token: 'secret' });
+    const admitted = admitPrincipal(Object.freeze(source))!;
+    expect(admitted).not.toBe(source);
+    expect(admitted).toEqual({
+      kind: 'verified',
+      issuer: 'https://issuer.test.invalid',
+      subject: 'alice',
+      clientId: 'app',
+      tenant: 'corp/acme',
+      delegation: [{ subject: 'agent', issuer: 'https://agent.test.invalid' }],
+      scopes: ['mcp', 'read'],
+      budgetKey: '["bk"]',
+      userKey: '["uk"]',
+      tokenExpiresAt: 1_800_000_000,
+      claims: { dept: 'finance', level: 3, admin: false },
+    });
+    expect(Object.keys(admitted)).not.toContain('extra');
+    expect(Object.keys(admitted)).not.toContain('raw_token');
+    expect(Object.isFrozen(admitted)).toBe(true);
+    expect(Object.isFrozen(admitted.scopes)).toBe(true);
+    expect(Object.isFrozen(admitted.delegation)).toBe(true);
+    for (const hop of admitted.delegation) expect(Object.isFrozen(hop)).toBe(true);
+    expect(Object.isFrozen(admitted.claims)).toBe(true);
+    expect(Object.getPrototypeOf(admitted.claims)).toBeNull();
+    expect(admitted.scopes).not.toBe(source.scopes);
+    expect(admitted.delegation).not.toBe(source.delegation);
+  });
+
+  it('a hop keeps only subject and issuer; one without an issuer keeps it absent', () => {
+    const admitted = admitPrincipal(Object.freeze(input({ delegation: [{ subject: 'a', act: { sub: 'x' } }, { subject: 'b', issuer: 'i' }] })))!;
+    expect(admitted.delegation).toEqual([{ subject: 'a' }, { subject: 'b', issuer: 'i' }]);
+    expect(Object.hasOwn(admitted.delegation[0]!, 'issuer')).toBe(false);
+  });
+
+  it('a minimal principal keeps its optional fields absent', () => {
+    const admitted = admitPrincipal(
+      Object.freeze({ kind: 'static', issuer: 'i', subject: 's', delegation: [], scopes: [], budgetKey: 'b', userKey: 'u' }),
+    )!;
+    expect(Object.keys(admitted).sort()).toEqual(['budgetKey', 'delegation', 'issuer', 'kind', 'scopes', 'subject', 'userKey']);
+  });
+
+  it('a shallow-frozen input whose scopes array changes after admission leaves the admitted copy unchanged', () => {
+    const scopes = ['mcp', 'read'];
+    const claims: Record<string, unknown> = { dept: 'finance' };
+    const hop = { subject: 'agent' };
+    const source = Object.freeze(input({ scopes, claims, delegation: [hop] }));
+    const admitted = admitPrincipal(source)!;
+    scopes.push('admin');
+    scopes[0] = 'root';
+    claims.dept = 'payroll';
+    hop.subject = 'someone-else';
+    expect(admitted.scopes).toEqual(['mcp', 'read']);
+    expect(admitted.claims).toEqual({ dept: 'finance' });
+    expect(admitted.delegation).toEqual([{ subject: 'agent' }]);
+    // Admitting the changed input again makes a new copy of what it holds now.
+    expect(admitPrincipal(source)!.scopes).toEqual(['root', 'read', 'admin']);
+  });
+
+  it('a getter is read once: a scopes getter that answers differently the second time is not asked again', () => {
+    let reads = 0;
+    const source = input();
+    delete source.scopes;
+    Object.defineProperty(source, 'scopes', {
+      enumerable: true,
+      get: () => {
+        reads += 1;
+        return reads === 1 ? ['mcp'] : Array.from({ length: 1_000 }, () => 'x');
+      },
+    });
+    const admitted = admitPrincipal(Object.freeze(source))!;
+    expect(reads).toBe(1);
+    expect(admitted.scopes).toEqual(['mcp']);
+  });
+
+  it('a getter on a scope element or a claim is read once', () => {
+    let scopeReads = 0;
+    let claimReads = 0;
+    const scopes: string[] = [];
+    Object.defineProperty(scopes, 0, { enumerable: true, get: () => ((scopeReads += 1), scopeReads === 1 ? 'mcp' : 'x'.repeat(10_000)) });
+    const claims = {};
+    Object.defineProperty(claims, 'dept', { enumerable: true, get: () => ((claimReads += 1), claimReads === 1 ? 'finance' : 'x'.repeat(10_000)) });
+    const admitted = admitPrincipal(Object.freeze(input({ scopes, claims })))!;
+    expect([scopeReads, claimReads]).toEqual([1, 1]);
+    expect(admitted.scopes).toEqual(['mcp']);
+    expect(admitted.claims).toEqual({ dept: 'finance' });
+  });
+});
+
+// ─── ID-L-13: the cache ────────────────────────────────────────────────────────
+
+describe('ID-L-13: a principal MCPack made or admitted passes again without a copy', () => {
+  it('the admitted copy is returned as it is, and is marked as admitted', () => {
+    const source = Object.freeze(input());
+    const admitted = admitPrincipal(source)!;
+    expect(admitPrincipal(admitted)).toBe(admitted);
+    expect(isAdmittedPrincipal(admitted)).toBe(true);
+    // Only the copy is cached: the input is copied and checked each time it enters.
+    expect(isAdmittedPrincipal(source)).toBe(false);
+    expect(admitPrincipal(source)).not.toBe(admitted);
+  });
+
+  it('isAdmittedPrincipal is false for anything MCPack did not make or admit', () => {
+    for (const value of [undefined, null, 'p', [], input(), Object.freeze(input())]) expect(isAdmittedPrincipal(value)).toBe(false);
+  });
+
+  it('a refused input is never cached', () => {
+    const over = Object.freeze(input({ scopes: Array.from({ length: 129 }, (_, i) => `s${i}`) }));
+    expect(admitPrincipal(over)).toBeUndefined();
+    expect(isAdmittedPrincipal(over)).toBe(false);
+  });
+});
+
+// ─── ID-L-14: the operator line for principals from outside ────────────────────
+
+describe('ID-L-14: the operator line, once per process for each source', () => {
+  it('prints each source\'s signed line once, whatever the number of refusals', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    for (let i = 0; i < 3; i += 1) {
+      warnOverLimitOnce('the identity resolver');
+      warnOverLimitOnce('a caller of handle.approvals');
+      warnOverLimitOnce('a caller of createGate');
+    }
+    expect(warn.mock.calls.map((call) => call[0])).toEqual([
+      "MCPack: the identity resolver gave a principal over MCPack's identity limits; it was refused.",
+      "MCPack: a caller of handle.approvals gave a principal over MCPack's identity limits; it was refused.",
+      "MCPack: a caller of createGate gave a principal over MCPack's identity limits; it was refused.",
+    ]);
+  });
+});
