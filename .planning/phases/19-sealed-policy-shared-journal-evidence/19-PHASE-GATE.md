@@ -341,21 +341,44 @@ The Phase 20 revision takes these items. Numbering continues from `18-CONTEXT.md
 | 7 | What the gate writes to disk; `node:sqlite`'s ExperimentalWarning | Signed (accepted at 19-02). Built. The layout also holds `journal.restore.tmp`, `journal.compact.tmp`, `journal.kept`, `duties/<name>.hb`, `approver/`, `evidence/`; a worker thread per copy holds the write lock's connection (I-worker) |
 | 8 | CI additions | Signed. Built: `journal-multi` (Docker, loop mount with `sudo`, the C shim, the quick soak), `journal-macos`, the durable latency step, `lock-handoff.yml` (manual), `soak.yml` (weekly; not yet run, see the review list) |
 | 9 | `mcpack.enforceReady` becomes `true` | **Decided by the board, 2026-12-10: two switches** ("Release guard decision"). `enforceReady: true` on D-19-36's evidence; `sameUserCheckReady: false` (pre-approved 2026-12-09), which Phase 21 sets with the board's OK. Built and tested |
-| 10 | Deployment requirements in the docs | **Done in this plan, for the board to accept:** a local filesystem (network filesystems, tmpfs and ramfs refused), copies' clocks within 5 s, storage guidance, copies on one machine only (D-19-44), Windows through WSL: `docs/journal.md`, the README, the CHANGELOG |
+| 10 | Deployment requirements in the docs | **Accepted by the board (2026-12-11).** Done in this plan: a local filesystem (network filesystems, tmpfs and ramfs refused), copies' clocks within 5 s, storage guidance, copies on one machine only (D-19-44), Windows through WSL: `docs/journal.md`, the README, the CHANGELOG |
 | 11 | A fifth key, `principal` | Signed. Built (EVD-3); breaks Phase 18 key files (CHANGELOG) |
 | 12 | Evidence and journal formats; CRC-32 | Signed. Built; CRC-32 through `zlib.crc32` confirmed on Node 22.13.0. Errata: the torn-tail limit (board review) |
 | 13 | `policyHash` in hex | Signed. Built (19-06); CHANGELOG |
+
+## Board decisions (2026-12-10 and 2026-12-11)
+
+The board decided every item of the review list below.
+
+| Item | Decision |
+|---|---|
+| 1. The release guard (item 9) | Two switches: `enforceReady: true`, `sameUserCheckReady: false` until Phase 21 (2026-12-10; "Release guard decision") |
+| 2. This phase-gate record | Accepted |
+| 3. The remote branch `feature/19-01-lock-handoff` | Deleted (2026-12-10) |
+| 4. Compaction's kept file: "evidence first" | Accepted. Asked how it aligns with an external evidence ledger, the answer was that evidence first keeps the ledger gap-free: no evidence is dropped before the sink has it. Phase 20 carries "carry unconfirmed evidence forward at compaction so the raw-data file can go on time", alongside the evidence-ledger sink work |
+| 5. Compaction's size trigger | 100 MiB, and twice the last snapshot, as built |
+| 6. The benchmark client | Accepted, with the record |
+| 7. Filing the SDK issue | Later. The research found the root cause in Node's own `AbortSignal.any` cleanup (fixed in Node 24.16 and later and 26.1 and later, not in 22.x), which the SDK's per-request signals trigger |
+| 8. The security fixes | All accepted: (1), (3), (4) and (5) as built; (2), F-1, through item 14; (6) with descriptive ingress refusals (echoing the request ID and a decision ID) moved to Phase 20 |
+| 9. The known limitations | All accepted, both groups (the CHANGELOG's Phase 19 known limits and this list) |
+| 10. The public additions made during the run | All accepted |
+| 11. The two metrics proposals | Kept internal; decided with the Phase 20 ADR-004 revision, together with a fence-refusal count (Phase 20 carry, item 28) |
+| 12. The deployment requirements (board-visible item 10) | Accepted, as documented |
+| 13. The 10-million-call soak (T-S1) | Dispatch `soak.yml` once right after the merge to `main`, record it in Phase 20, then weekly |
+| 14. The duty review and its fixes, with F-1 | Accepted as built |
+
+**Also recorded:** engineer D's last fix (`19-FIX-duties-D-SUMMARY.md` §7, merged at `14c9389`) is a test fix: CI failed `I-5 (default sink)` once because the test counted evidence before a call's `completed` record had landed (it is written after the call answers, and rides the next flush or the 20 ms idle timer). The I-5 and T3d tests now wait for the evidence they count. A test race found by CI, not a product problem.
 
 ## Board review list
 
 Every item the board must accept or decide, the recommendation first.
 
 1. **Item 9, the release guard.** Recommend `enforceReady: true` plus `"sameUserCheckReady": false`, which Phase 21 sets, so no build is published before the separate-OS-user check exists. D-19-36's evidence all passes (above); the second field was pre-approved on 2026-12-09. **Decided 2026-12-10, as recommended** ("Release guard decision").
-2. **Accept this phase-gate record**: the success criteria, the 19 requirements, the T-* tests, the closed Phase 18 deferrals and the ADR change log for Phase 20, as above. Recommend accepting; one gap is named in item 13.
-3. **Delete the remote branch `feature/19-01-lock-handoff`** (destructive, so the board's call). Recommend deleting it, then the local branch with `git branch -d`: it was pushed only to start T-M9's CI sessions, it is fully merged into the phase branch, and its reports are kept in `19-01-reports/`.
-4. **Compaction's kept file and the raw-data deadline.** Recommend confirming "evidence first": a kept file holding evidence the sink hasn't acknowledged outlives the raw-data deadline, with one warning, while D9 still refuses calls at the buffer limit. Board decision 9 covered only an unreachable checkpoint store; the alternative (the snapshot restates unacknowledged evidence so the kept file can always go at the deadline) is more work and could be Phase 20's. **Still open (2026-12-10):** the board asked how "evidence first" aligns with an evidence ledger, and hasn't decided.
+2. **Accept this phase-gate record**: the success criteria, the 19 requirements, the T-* tests, the closed Phase 18 deferrals and the ADR change log for Phase 20, as above. Recommend accepting; one gap is named in item 13. **Decided: accepted.**
+3. **Delete the remote branch `feature/19-01-lock-handoff`** (destructive, so the board's call). Recommend deleting it, then the local branch with `git branch -d`: it was pushed only to start T-M9's CI sessions, it is fully merged into the phase branch, and its reports are kept in `19-01-reports/`. **Decided: deleted (2026-12-10).**
+4. **Compaction's kept file and the raw-data deadline.** Recommend confirming "evidence first": a kept file holding evidence the sink hasn't acknowledged outlives the raw-data deadline, with one warning, while D9 still refuses calls at the buffer limit. Board decision 9 covered only an unreachable checkpoint store; the alternative (the snapshot restates unacknowledged evidence so the kept file can always go at the deadline) is more work and could be Phase 20's. **Decided (2026-12-11): accepted.** Asked how it aligns with an external evidence ledger, the answer was that evidence first keeps the ledger gap-free; carrying unconfirmed evidence forward at compaction, so the raw-data file can go on time, is a Phase 20 item (carry list, item 30).
 5. **Compaction's size trigger.** Recommend confirming that the board's "100mb" means 100 MiB (104,857,600 bytes), as built: compaction by size at 100 MiB and twice the last snapshot, no floor, no cap (`COMPACTION-TRIGGER.md`). **Confirmed by the board, 2026-12-10: 100 MiB.**
-6. **The benchmark client (decided 2026-12-10; for the record).** Recommend accepting the record: the judged durable run used an in-process client that sends without a per-request abort signal, removing an SDK 2.4.0 / Node 22 `AbortSignal.any` cleanup artifact; an independent AI review (Gemini) investigated it on its own, confirmed the cause and judged the change "adopt with changes", and the changes were applied. `--client-transport sdk` stays available for comparison; recommend keeping it.
+6. **The benchmark client (decided 2026-12-10; for the record).** Recommend accepting the record: the judged durable run used an in-process client that sends without a per-request abort signal, removing an SDK 2.4.0 / Node 22 `AbortSignal.any` cleanup artifact; an independent AI review (Gemini) investigated it on its own, confirmed the cause and judged the change "adopt with changes", and the changes were applied. `--client-transport sdk` stays available for comparison; recommend keeping it. **Decided: accepted, with the record.**
 7. **Filing the SDK issue.** Recommend filing the draft in `HARNESS-CLIENT-NOSIGNAL.md` with the MCP TypeScript SDK, after checking it against the latest 2.x release: any long-running 2026-era client pays the stall, and the draft has a self-contained reproduction and names no user. It is an outward-facing step, so the board decides; it is not filed. **The board's answer (2026-12-10): later.** A research note since confirmed the root cause is Node's own `AbortSignal.any` cleanup (fixed in Node 24.16 and later and 26.1 and later, not in 22.x), which the SDK's per-request signals trigger; the draft's reproduction stands, and any filing should name Node's fix.
 8. **The security fixes made during the run.** Recommend accepting them:
    - (1) IV-14's R1 and R2 in `packages/mcpack-oidc` (a key's age on two clocks, so a backward wall-clock step can't keep a retired key; a key set's age from its fetch's start; token `exp`, `nbf` and `iat` on a clock that never goes back);
@@ -365,8 +388,8 @@ Every item the board must accept or decide, the recommendation first.
    - (5) rule AR after a content-key switch (a caller could act as operator on their own carried dead letter; now refused, fail closed);
    - (6) lone surrogates refused at ingress and in identity strings.
 
-   **The board's answers (2026-12-10):** (1), (3), (4) and (5) accepted. (6) accepted; descriptive ingress refusals, echoing the request ID and a decision ID, move to Phase 20 (carry list). (2), F-1, goes to the board again with "Duty review (19-FIX-duties)": the board had the duty mechanism reviewed independently, and approved fixing everything found in Phase 19.
-9. **Known limitations, documented in the CHANGELOG and the docs.** Recommend accepting them for 2.0:
+   **Decided: all accepted.** The board's answers (2026-12-10 and 2026-12-11): (1), (3), (4) and (5) accepted. (6) accepted; descriptive ingress refusals, echoing the request ID and a decision ID, move to Phase 20 (carry list). (2), F-1, went to the board again with "Duty review (19-FIX-duties)" and was accepted with item 14.
+9. **Known limitations, documented in the CHANGELOG and the docs.** Recommend accepting them for 2.0: **Decided: all accepted, both groups.**
    - copies of one deployment on one machine only (D-19-44);
    - a second busy copy adds up to about one flush to a call's tail (measured; D-19-45);
    - one compaction's lock hold grows with the live state (the 2 s durable wait near 186 MiB of small records on a fast CPU); incremental compaction in Phase 20;
@@ -378,7 +401,7 @@ Every item the board must accept or decide, the recommendation first.
    - the default local `checkpoints.jsonl` is no tamper alarm and isn't rotated;
    - the hash method can't be configured; a check-back after a principal-key switch reads as unknown (fails closed);
    - approver decisions under a call flood wait behind the flood's flushes (D-19-46's limits hold; a priority lane is a Phase 20/22 item).
-10. **Public additions made during the run.** Recommend accepting them as documented:
+10. **Public additions made during the run.** Recommend accepting them as documented: **Decided: all accepted.**
     - the config key `evidence.enableCheckpointsAtSeq` (19-13);
     - the reworded "behind the checkpoint store" refusal (19-13), whose old second option pointed at a command that can't act there;
     - analytics counting a call whose tool reported an error (WR-02 reversed, 19-11);
@@ -388,10 +411,10 @@ Every item the board must accept or decide, the recommendation first.
     - writer 0 for offline tools (19-10);
     - the low-disk compaction warning (its text is in the CHANGELOG);
     - dropping expired operation records at compaction (a CTO-proposed addition to D-19-27's drop list).
-11. **Two metrics proposals.** Recommend keeping both internal for 2.0 and deciding with the ADR-004 revision in Phase 20: `metrics().clock.recordsLost` (19-14) and compaction's write-lock holds (19-FIX-mc5-fairness D). Each would be a new optional public field.
-12. **Item 10, the deployment requirements.** Recommend accepting the docs as written (`docs/journal.md`, README, CHANGELOG).
-13. **The 10-million-call soak (T-S1).** Recommend dispatching `soak.yml` once after the merge and recording it in Phase 20: it can't run before, because GitHub registers a workflow only from the default branch. T-S1's quick soak and the 2 GiB reopen pass; the full soak isn't in D-19-36's list.
-14. **The duty review and its fixes, with security fix (2), F-1: for the board's decision.** **Recommend accepting F-1 and the duty review's fixes as built** ("Duty review (19-FIX-duties)").
+11. **Two metrics proposals.** Recommend keeping both internal for 2.0 and deciding with the ADR-004 revision in Phase 20: `metrics().clock.recordsLost` (19-14) and compaction's write-lock holds (19-FIX-mc5-fairness D). Each would be a new optional public field. **Decided: kept internal; decided with the Phase 20 ADR-004 revision, together with a fence-refusal count.**
+12. **Item 10, the deployment requirements.** Recommend accepting the docs as written (`docs/journal.md`, README, CHANGELOG). **Decided: accepted.**
+13. **The 10-million-call soak (T-S1).** Recommend dispatching `soak.yml` once after the merge and recording it in Phase 20: it can't run before, because GitHub registers a workflow only from the default branch. T-S1's quick soak and the 2 GiB reopen pass; the full soak isn't in D-19-36's list. **Decided: dispatch `soak.yml` once right after the merge to `main`, record it in Phase 20, then weekly.**
+14. **The duty review and its fixes, with security fix (2), F-1.** **Decided: accepted as built.** **Recommend accepting F-1 and the duty review's fixes as built** ("Duty review (19-FIX-duties)").
     - **Both independent reviewers say safe to merge.** The Claude reviewer's re-test closed every I-* and N-* issue and found the departures sound; its NEW-1 re-check closed NEW-1 and showed that epoch plus writer can't let a copy that lost a duty keep committing. Gemini's re-test of the final code (`0dfa40c`) closed I-1 to I-10, N-1, N-3, NEW-1, DU-6 and the C4 lines, found its five departures sound, and confirmed the numbers: a killed holder's duty moves in about 4.7 s, a paused one is taken over in 14.6 to 15.6 s whatever the wall clock does, a third copy steals 0 of 5 duties, 0 spurious takeovers, 0 of 12 socket races lost, one `uncertain` record and one event.
     - **Codex** confirmed I-1, I-2, I-5, I-6 and I-7 before OpenAI's safety filter stopped it.
     - **Deferred, not blocking:** N-2 (a holder noticing its own pause; about 0.1 s in effect since DU-6, 5 s at worst) and Gemini's four minor follow-ups, all on the Phase 20 carry list.
@@ -445,7 +468,7 @@ Every item the board must accept or decide, the recommendation first.
 13. **Evidence format questions:** an optional tool-error flag on `completed` evidence (19-11); whether a run on approval's `authorized` record should come after its `approval` record in the chain (19-17 O-3).
 14. **Identity and time:** a byte cap on scopes; `isUsablePrincipal` checking lone surrogates for principals handed to `createGate` directly; the session-handle TTL and duty liveness on the wall clock; the SDK's auth-info expiry check (19-FIX-iv14, 19-FIX-identity-surrogates).
 15. **Roles-only deployments run no hold sweep** (Phase 18 behaviour; bounded by operation IDs and plans, not calls).
-16. **The 10 M soak:** dispatch `soak.yml` once on `main` and record it (board review list, item 13).
+16. **The 10 M soak:** dispatch `soak.yml` once right after the merge to `main` and record the run (the board's decision on item 13); it runs weekly after that.
 17. **The RC19 test server's start-up line** ("another copy holds the listener duty" while its own claim is still running): one line in `test/harness/rc19-server.ts`.
 18. **`tsx` as a dev dependency** (19-16 deviation 11: the spawned latency runs use `npx`); a board call if wanted.
 19. **N-2, a holder noticing its own pause** (Claude's M-3): the beat timer sees that it fired late (a steady-clock gap above the liveness timeout) and checks the duty's epoch at once. Since the DU-6 fix the overdue retry already does this in effect (about 0.1 s measured); the direct check would make it a rule rather than a timer effect.
@@ -459,6 +482,7 @@ Every item the board must accept or decide, the recommendation first.
 27. **An exact immediate re-read when a fenced commit is refused** (A's follow-up, NEW-1): a duty handle method that the fenced callers (the sweep's commit helper through `gate.ts` and `serve.ts`, the drain, delivery, the checkpoint fence) call on a refusal on the fence key, so the fence is renewed at once rather than at the next beat; it would also make the warning exact rather than inferred.
 28. **A `metrics()` field for fence refusals** (the re-test's NEW-2: a sweep stopped by a fence refusal is counted only in `holds.sweeps`), deferred with the two metrics proposals (board review list, item 11).
 29. **Gemini's R-1: `unref()` on the sweep stop's wait timer** (`createSweepDuty`, `src/serve.ts`). If a stalled sweep holds no other handle while everything else has closed at shutdown, Node can exit with the wait unsettled instead of resolving at its bound; the timer is cleared right after the race anyway, so the `unref()` can go.
+30. **Carry unconfirmed evidence forward at compaction** (the board, with item 4's "evidence first"): the snapshot restates evidence the sink hasn't acknowledged, so the kept file (the raw data) can go at its deadline on time, alongside the evidence-ledger sink work.
 
 ## Phase 21 carry list
 
