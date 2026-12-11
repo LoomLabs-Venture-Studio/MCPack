@@ -225,9 +225,14 @@ async function journalEvidence(started: Assembled): Promise<EvidenceRecord[]> {
   return records.filter((r): r is Extract<JournalRecord, { kind: 'evidence' }> => r.kind === 'evidence').map((r) => r.record as unknown as EvidenceRecord);
 }
 
-/** Waits until the sink acknowledged every evidence record; resolves with the last one. */
-async function drained(started: Assembled): Promise<EvidenceRecord> {
+/**
+ * Waits until the sink acknowledged every evidence record; resolves with the last one. A call's completed record
+ * rides the next flush: with `flush` (the default) it is on disk first, so it is the last one (20-11a: a shutdown's
+ * final drain sends it); without, the last is what the first acknowledgement covers (the first checkpoint's).
+ */
+async function drained(started: Assembled, flush = true): Promise<EvidenceRecord> {
   let last!: EvidenceRecord;
+  if (flush) await started.journal!.store()!.flush();
   await vi.waitFor(async () => {
     const all = await journalEvidence(started);
     last = all[all.length - 1]!;
@@ -545,7 +550,7 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     const store = memoryCheckpointStore();
     const started = await d.start({ evidence: { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } });
     await ping(started);
-    const first = await drained(started);
+    const first = await drained(started, false);
     await vi.waitFor(() => expect(store.held.map((c) => c.seq)).toEqual([1, first.seq]), { timeout: 30_000, interval: 10 });
     for (let i = 0; i < 5; i += 1) await ping(started);
     const last = await drained(started);
@@ -555,12 +560,12 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     expect(store.held[2]).toMatchObject({ evidenceSeq: last.evidenceSeq, head: last.hash, evidenceHead: last.hash, policyHash: last.policyHash, setting: SETTING, prev: checkpointDigest(store.held[1]!) });
   });
 
-  it('served: the store moving on while the gate serves is compared with the journal file, adopted, and the shutdown checkpoint extends it', async () => {
+  it('served (20-11a, draft §5.1 step 6): the store moving on before the shutdown checkpoint is judged: that one append meets a conflict, and nothing is read again or tried again', async () => {
     const d = await deployment();
     const store = memoryCheckpointStore();
     const started = await d.start({ evidence: { sink: anchoredSink(store), checkpointIntervalMs: 600_000 } });
     await ping(started);
-    const first = await drained(started);
+    const first = await drained(started, false);
     await vi.waitFor(() => expect(store.held.map((c) => c.seq)).toEqual([1, first.seq]), { timeout: 30_000, interval: 10 });
     await ping(started);
     await ping(started);
@@ -574,10 +579,11 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
       moved = { ...top, seq: between.seq, head: between.hash, evidenceSeq: between.evidenceSeq, evidenceHead: between.hash, policyHash: between.policyHash, ts: 1, prev: checkpointDigest(top) };
       store.held.push(moved);
     };
+    const before = store.log.length;
     await stop(started);
-    expect(store.held.map((c) => c.seq)).toEqual([1, first.seq, between.seq, last.seq]);
-    expect(store.held[3]!.prev).toBe(checkpointDigest(moved!));
-    expect(store.log.filter((l) => l === 'latest')).toHaveLength(2);
+    expect(store.log.slice(before)).toEqual([`append ${last.seq}`]);
+    expect(store.held.map((c) => c.seq)).toEqual([1, first.seq, between.seq]);
+    expect(started.handle.metrics().evidence).toMatchObject({ checkpointFailures: 1 });
   });
 
   /** A clock and timers the test moves by hand. */
@@ -726,6 +732,85 @@ describe('CK-2: the drain appends at most every interval, and at a clean shutdow
     await time.advance(1_000);
     expect(lines).toEqual([checkpointDivergedWhileServing(checkpointStoreWentBack(1, 0))]);
     expect(c.metrics().checkpointFailures).toBe(2);
+  });
+
+  it('20-11a (draft §5.1 step 6): close makes at most one attempt; a conflict is neither read again nor tried again', async () => {
+    const time = manualTime();
+    const store = memoryCheckpointStore([L0]);
+    // Another writer moves the store on first: this copy's append is a conflict.
+    store.beforeAppend = (cp) => {
+      if (cp.seq === 2) store.held.push({ ...L0, seq: 3, evidenceSeq: 3, head: rec(3).hash, evidenceHead: rec(3).hash, prev: checkpointDigest(L0) });
+    };
+    const c = createCheckpointer({ store, deployment: DEPLOYMENT, setting: SETTING, intervalMs: 600_000, timeoutMs: 10_000, latest: L0, gateNow: () => 9, verify: async () => null, now: time.now, timer: time.timer });
+    c.acked(rec(2));
+    const closing = c.close({ deadline: time.now() + 5_000 });
+    expect(c.close()).toBe(closing);
+    await closing;
+    expect(store.log).toEqual(['append 2']);
+    expect(c.metrics()).toEqual({ checkpoints: 0, checkpointFailures: 1, lastCheckpointSeq: null });
+    expect(time.pending()).toBe(0);
+  });
+
+  it('20-11a: close waits for an append in flight until the deadline, aborts it then, and tries nothing after', async () => {
+    const time = manualTime();
+    const signals: AbortSignal[] = [];
+    const store: CheckpointStore = {
+      location: 'remote',
+      latest: async () => L0,
+      // Never answers, and ignores its signal.
+      append: (_cp, s) => {
+        signals.push(s);
+        return new Promise(() => undefined);
+      },
+    };
+    const c = createCheckpointer({ store, deployment: DEPLOYMENT, setting: SETTING, intervalMs: 600_000, timeoutMs: 10_000, latest: L0, gateNow: () => 9, verify: async () => null, now: time.now, timer: time.timer });
+    c.acked(rec(2));
+    await time.advance(0);
+    expect(signals).toHaveLength(1);
+    c.acked(rec(3));
+    let closed = false;
+    const closing = c.close({ deadline: time.now() + 500 }).then(() => (closed = true));
+    await time.advance(499);
+    expect(closed).toBe(false);
+    await time.advance(1);
+    await closing;
+    await time.advance(0);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(c.metrics()).toEqual({ checkpoints: 0, checkpointFailures: 1, lastCheckpointSeq: null });
+  });
+
+  it('20-11a: the attempt\'s timeout is the time left before the deadline, and none is made without time left', async () => {
+    const time = manualTime();
+    const signals: AbortSignal[] = [];
+    const store: CheckpointStore = {
+      location: 'remote',
+      latest: async () => L0,
+      append: (_cp, s) => {
+        signals.push(s);
+        return new Promise(() => undefined);
+      },
+    };
+    const make = () => createCheckpointer({ store, deployment: DEPLOYMENT, setting: SETTING, intervalMs: 600_000, timeoutMs: 10_000, latest: L0, gateNow: () => 9, verify: async () => null, now: time.now, timer: time.timer });
+    const c = make();
+    c.acked(rec(2));
+    let closed = false;
+    const closing = c.close({ deadline: time.now() + 300 }).then(() => (closed = true));
+    await time.advance(0);
+    expect(signals).toHaveLength(1);
+    await time.advance(299);
+    expect(closed).toBe(false);
+    await time.advance(1);
+    await closing;
+    expect(signals[0]!.aborted).toBe(true);
+    expect(c.metrics().checkpointFailures).toBe(1);
+    // D = 0: no time left, no attempt.
+    const none = make();
+    none.acked(rec(2));
+    await none.close({ deadline: time.now() });
+    expect(signals).toHaveLength(1);
+    expect(none.metrics()).toEqual({ checkpoints: 0, checkpointFailures: 0, lastCheckpointSeq: null });
+    expect(time.pending()).toBe(0);
   });
 
   it('the default operator log is console.error, and the default timer is unref\'d setTimeout', async () => {
@@ -899,7 +984,7 @@ describe('20-04: the last known anchor (mcpack/anchor)', () => {
     const anchorOf = async (a: Assembled) => readAnchorRecord((await a.journal!.store()!.get(ANCHOR_KEY))?.value);
     expect(await anchorOf(started)).toBe(1);
     await ping(started);
-    const first = await drained(started);
+    const first = await drained(started, false);
     await vi.waitFor(async () => expect(await anchorOf(started)).toBe(first.seq), { timeout: 30_000, interval: 10 });
     await ping(started);
     const last = await drained(started);

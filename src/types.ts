@@ -571,7 +571,35 @@ export interface ToolCallResult {
  * createMCPackServer() return.
  */
 export interface MCPackHandle {
-  destroy(): void;
+  /**
+   * Stop this copy, in a fixed order within one bound (20-CONTRACTS-DRAFT
+   * §5.1; B-20-2). Await it before the process exits.
+   *
+   * - **At once:** every new tool call, `search_tools` and `declare_intent`
+   *   included, gets the generic refusal (rule `gate.closing`, recorded when
+   *   evidence is on); `approvals.decide` and `approvals.act` answer
+   *   `journal_unavailable`; the approver listener closes; hold-event
+   *   delivery and the timers stop; with a journal, the listener, events,
+   *   sweep and compaction duties start stopping.
+   * - **Then, in order:** runs on approval and dispatched calls are awaited
+   *   until ⌊D/2⌋; with a journal, queued records are flushed and the final
+   *   drain sends the evidence up to the journal's head until ⌊7D/8⌋ (when
+   *   this copy holds the drain duty and a sink is configured); at most one
+   *   checkpoint append, then the drain duty is released and the sink closed,
+   *   until D; the duty stops are awaited until D (a compaction already
+   *   running to its end); then the journal and the backend close together,
+   *   each within its own bound.
+   *
+   * D is `options.timeoutMs`: a whole number of milliseconds from 0 to
+   * 600,000, 5,000 by default; 0 means no final drain and no waiting for runs.
+   * An invalid value logs `MCPack: destroy() was given an invalid timeoutMs;
+   * it used 5000 ms.` and uses 5,000. Every call returns the first call's
+   * promise (later options are ignored). It never rejects: a step that fails
+   * is logged and the next one runs. `metrics()` stays readable afterwards.
+   *
+   * @since v1.0; returns a promise and takes `options` since v2.0 (Phase 20)
+   */
+  destroy(options?: { readonly timeoutMs?: number }): Promise<void>;
   stats(): { sessions: number; tools: number };
   /**
    * Operator-only analytics snapshot (Phase 9 — REQ-v11-analytics-api).

@@ -239,7 +239,49 @@ So expect a second busy copy to add up to about one flush (`fsync` p99 plus the 
 
 ### Stopping a copy
 
-`handle.destroy()` starts the journal's close: the copy gives up its duties, flushes what is queued, appends a last checkpoint and releases its locks. In 2.0 it doesn't return a promise, so a process that calls `process.exit()` right after it can cut the close short. That is safe (the operating system frees the locks, and the next start repairs a torn last batch), but prefer letting the process end by itself once it has stopped serving.
+`handle.destroy()` stops the copy in order, within one bound, and returns a promise. **Await it before the process exits:**
+
+```ts
+process.once('SIGTERM', async () => {
+  await handle.destroy();
+  process.exit(0);
+});
+```
+
+- **One option, `timeoutMs`** (D below): the bound of the whole shutdown, apart from the journal's and the backend's own close bounds and a compaction already in progress. A whole number from 0 to 600,000; **the default is 5,000 ms**. Anything else (a fraction, a negative number, other keys, options that aren't an object) uses 5,000 ms and logs `MCPack: destroy() was given an invalid timeoutMs; it used 5000 ms.`
+- **Every call returns the first call's promise**; later options are ignored. It never rejects: a step that fails is logged, and the next step runs.
+- **`metrics()` stays readable** afterwards, with the last values (`clock.recordsLost` includes the clock records the shutdown couldn't write).
+
+The deadlines run from the call, on the steady clock, so time a step doesn't use passes to the next:
+
+| Step | What happens | Ends by |
+|---|---|---|
+| 1. Stop taking work | At once: every new call gets the generic refusal `Refused. (decision dec_…)` (`search_tools`, `call_tool` and `declare_intent` included), recorded as a `denied` record with rule `gate.closing`; `decide` and `act` answer `journal_unavailable` (the approver API answers 503); the approver listener closes; hold-event delivery and the timers stop; the listener, events, sweep and compaction duties start stopping, so another copy can take them over. The drain duty is kept | — |
+| 2. Runs in flight | Runs on approval and calls in flight are waited for. Nothing in flight takes no time | start + ⌊D/2⌋ |
+| 3. Flush | Everything queued is written, so the final drain sees it. Only when step 5 runs | start + ⌊7D/8⌋ |
+| 4. The target | The journal head's last evidence record, now | — |
+| 5. The final drain | Only when D > 0, a sink is configured and this copy holds the drain duty. It sends up to the target, with no pacing and a backoff from 100 ms (doubling, never past its deadline), and records the sink's position after each acknowledgement | start + ⌊7D/8⌋ |
+| 6. Stop the drain | At most one checkpoint attempt, not retried after a conflict, only with time left. Then the drain duty is released: another copy takes it from this copy's position | start + D |
+| 7. Close the sink | Its `close()`, waited for | start + D |
+| 8. The duty stops, then the journal and the backend | Step 1's duty stops are waited for, and a compaction already running to its end (it can't be interrupted). Then the journal (it flushes what is left, writes the clock records and releases its locks) and the backend (proxy mode stops the upstream) close together, each within its own bound | Below |
+
+What is left at a deadline isn't lost:
+
+- **A run on approval still going at start + ⌊D/2⌋** is left `running`, as after a crash: once its deadline passes, the sweep of whichever copy holds the sweep duty marks it `uncertain`, and it becomes a dead letter for an operator. A call still going keeps its `authorized` record with no `completed` one.
+- **Evidence the final drain doesn't send** stays in the journal; the next copy to hold the drain duty sends it. So do records written after the target, such as refusals of calls that arrive meanwhile.
+
+**The worst case** is D plus the larger of the journal's and the backend's bounds, plus a compaction in progress:
+
+| Mode | Worst case | With the defaults |
+|---|---|---|
+| Build and wrap | D + `durableWaitTimeoutMs`, plus a compaction in progress | 7,000 ms |
+| Proxy | D + max(`durableWaitTimeoutMs`, 4,000 ms), plus a compaction in progress | 9,000 ms |
+
+Without a compaction in progress, both fit a 10-second stop grace (Docker's default). A compaction in progress adds its checkpoint read (up to 10 s) and the compaction itself, which can take seconds on a journal of 100 MiB or more. A stop grace that runs out means `SIGKILL`, which the journal survives: compaction is crash-safe.
+
+**`destroy({ timeoutMs: 0 })`** waits for nothing: no wait for runs, no final drain, no checkpoint attempt, and the sink's close isn't waited for; only a compaction already running is. It is what a failed startup and a superseded copy (above) use.
+
+A process that exits right after calling `destroy()` without awaiting it cuts the later steps short. That is safe (the operating system frees the locks, and the next start repairs a torn last batch), but runs on approval cut short become dead letters, and the sink and the checkpoint store fall behind until a copy runs again.
 
 ## The gate's clock
 

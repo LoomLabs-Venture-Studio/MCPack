@@ -478,7 +478,10 @@ export interface DutyMetrics {
 export interface Duties {
   /** Add a duty's work (once per name until unregistered); it is tried at once when the duties run. */
   register(name: DutyName, work: DutyWork, options?: { readonly socket?: string }): DutyHandle;
-  /** Stop a duty's work and release it, so another copy takes it at its next try. */
+  /**
+   * Stop a duty's work and release it, so another copy takes it at its next try. Its metrics keep their last values,
+   * and a registration again goes on from them (20-11a).
+   */
   unregister(name: DutyName): Promise<void>;
   /** Whether this copy holds the duty now. */
   held(name: DutyName): boolean;
@@ -492,7 +495,7 @@ export interface Duties {
   resign(): Promise<void>;
   /** A clean stop: every duty's work stopped and released. Idempotent. */
   stop(): Promise<void>;
-  /** §8 `duties`, with each handle's {@link DutyHandle.fenceRefusals} (draft §9). */
+  /** §8 `duties`, with each handle's {@link DutyHandle.fenceRefusals} (draft §9); an unregistered duty's last values. */
   metrics(): Readonly<Record<DutyName, DutyMetrics>>;
 }
 
@@ -558,6 +561,11 @@ export function createDuties(options: DutiesOptions): Duties {
   const retryMs = options.retryMs ?? DUTY_RETRY_MS;
   const log = options.log ?? ((line: string) => console.error(line));
   const slots = new Map<DutyName, Slot>();
+  /**
+   * Duties unregistered (the approver listener closed; 20-11a: a shutdown gives up four at once), so `metrics()`
+   * keeps their last values, and a duty registered again goes on counting: since this copy started (draft §9).
+   */
+  const retired = new Map<DutyName, Slot>();
   let started = false;
   let resigned = false;
   let closed = false;
@@ -1002,6 +1010,8 @@ export function createDuties(options: DutiesOptions): Duties {
   return {
     register(name, work, registerOptions = {}) {
       if (slots.has(name)) throw new Error(`MCPack: internal: the ${name} duty is already registered.`);
+      const before = retired.get(name);
+      retired.delete(name);
       const slot: Slot = {
         name,
         work,
@@ -1010,9 +1020,10 @@ export function createDuties(options: DutiesOptions): Duties {
         handle: undefined as unknown as DutyHandle,
         held: false,
         lockHeld: false,
-        epoch: 0,
+        // The last epoch read, the takeovers and refused fences since this copy started: a re-registration goes on.
+        epoch: before?.epoch ?? 0,
         version: 0,
-        takeovers: 0,
+        takeovers: before?.takeovers ?? 0,
         busy: undefined,
         idle: Promise.resolve(),
         removed: false,
@@ -1023,7 +1034,7 @@ export function createDuties(options: DutiesOptions): Duties {
         wrote: 0,
         fences: new Set(),
         fenceWarned: false,
-        fenceRefusals: 0,
+        fenceRefusals: before?.fenceRefusals ?? 0,
       };
       (slot as { handle: DutyHandle }).handle = Object.freeze({
         name,
@@ -1058,6 +1069,7 @@ export function createDuties(options: DutiesOptions): Duties {
       if (slot === undefined) return;
       slot.removed = true;
       slots.delete(name);
+      retired.set(name, slot);
       await after(slot, (s) => giveUp(s, 'stopped'));
     },
     held: (name) => slots.get(name)?.held === true,
@@ -1097,7 +1109,7 @@ export function createDuties(options: DutiesOptions): Duties {
     metrics() {
       const out = {} as Record<DutyName, DutyMetrics>;
       for (const name of DUTY_NAMES) {
-        const slot = slots.get(name);
+        const slot = slots.get(name) ?? retired.get(name);
         out[name] = Object.freeze({ held: slot?.held === true, epoch: slot?.epoch ?? 0, takeovers: slot?.takeovers ?? 0, fenceRefusals: slot?.fenceRefusals ?? 0 });
       }
       return Object.freeze(out);

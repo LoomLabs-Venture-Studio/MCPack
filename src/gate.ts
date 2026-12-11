@@ -447,7 +447,78 @@ export interface Gate {
   scanRefused(principal: Principal | null | undefined, reason: string): Promise<string>;
   /** Stop the gate's timers (the hold sweep). Idempotent. */
   destroy(): void;
+  /**
+   * Internal (20-11a; draft §5.1 step 1): the closing flag. From now on
+   * `callTool` refuses every call before it looks at the caller or the name
+   * (the generic refusal, rule {@link CLOSING_RULE}, recorded while evidence
+   * is on and the principal is usable), and `approvals.decide` and
+   * `approvals.act` answer `journal_unavailable`. Idempotent; never undone.
+   */
+  startClosing(): void;
+  /** Internal (20-11a; §5.1 step 8): from now on a closing refusal, or a refused scan, is no longer recorded. */
+  stopRecording(): void;
+  /** Internal (20-11a): whether {@link Gate.startClosing} was called. */
+  isClosing(): boolean;
+  /**
+   * Internal (20-11a; §5.1 step 2): resolves once nothing the gate took
+   * before it started closing is in flight: no call in `callTool`, no
+   * decision or dead-letter action, and no run on approval.
+   */
+  workIdle(): Promise<void>;
 }
+
+/**
+ * The rule of a call refused because its copy is shutting down (20-11a;
+ * draft §5.1 step 1) **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const CLOSING_RULE = 'gate.closing';
+
+/**
+ * Internal (20-11a): a count of work in flight, and a wait for it to reach
+ * zero (shutdown's step 2 waits on the gate's and on the dispatched calls').
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface WorkCount {
+  readonly count: number;
+  enter(): void;
+  leave(): void;
+  /** Resolves once the count is 0 (at once when it is). */
+  idle(): Promise<void>;
+}
+
+/**
+ * Internal (20-11a): a {@link WorkCount}.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function createWorkCount(): WorkCount {
+  let count = 0;
+  let waiting: (() => void)[] = [];
+  return {
+    get count() {
+      return count;
+    },
+    enter() {
+      count += 1;
+    },
+    leave() {
+      count -= 1;
+      if (count > 0 || waiting.length === 0) return;
+      const woken = waiting;
+      waiting = [];
+      for (const wake of woken) wake();
+    },
+    idle() {
+      return count === 0 ? Promise.resolve() : new Promise<void>((resolve) => waiting.push(resolve));
+    },
+  };
+}
+
+/** A decision or dead-letter action on a closing copy (20-11a; §5.1 step 1): the draining answer, the approver API's 503. */
+const CLOSING_APPROVAL = Object.freeze({ ok: false as const, reason: 'journal_unavailable' as const });
 
 /**
  * What {@link Gate.settleClockRecords} did: the clock records not confirmed
@@ -647,6 +718,10 @@ export function createGate(opts: GateOptions): Gate {
   // Metrics (19-07): the decisions, and what the records committed show (§8).
   const decisionCounts = { allowed: 0, denied: 0, held: 0, refusedD9: 0, refusedClock: 0 };
   const recordCounts = { truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 };
+  // Shutdown (20-11a; draft §5.1): 'refusing' from step 1 (every new call refused, the refusal recorded), 'quiet'
+  // from step 8 (nothing more recorded). The work taken before it is counted, so step 2 can wait for it.
+  let closing: 'open' | 'refusing' | 'quiet' = 'open';
+  const work = createWorkCount();
   /** Calls in hold admission (stage 8), and the rule of the refusal admission recorded for each. */
   const admitting = new Map<string, string | undefined>();
   // Board Q1 (b), D-19-04: only a deployment with no rulebook and no risk engine (and no journal, which
@@ -1087,12 +1162,29 @@ export function createGate(opts: GateOptions): Gate {
   });
 
   // An approver's decision refused because the run's records wouldn't fit: `record_too_large` at decision time (§8).
+  // A closing gate (20-11a; §5.1 step 1) decides and acts on nothing, before anything is read; what it took before
+  // is counted, since a decision or a re-dispatch may still start a run.
   const countedApprovals: ApprovalQueue = Object.freeze({
     ...approvals,
     decide: async (...args: Parameters<ApprovalQueue['decide']>) => {
-      const response = await approvals.decide(...args);
-      if (!response.ok && response.reason === 'record_too_large') recordCounts.recordTooLargeAtDecision += 1;
-      return response;
+      if (closing !== 'open') return CLOSING_APPROVAL;
+      work.enter();
+      try {
+        const response = await approvals.decide(...args);
+        if (!response.ok && response.reason === 'record_too_large') recordCounts.recordTooLargeAtDecision += 1;
+        return response;
+      } finally {
+        work.leave();
+      }
+    },
+    act: async (...args: Parameters<ApprovalQueue['act']>) => {
+      if (closing !== 'open') return CLOSING_APPROVAL;
+      work.enter();
+      try {
+        return await approvals.act(...args);
+      } finally {
+        work.leave();
+      }
     },
   });
 
@@ -1162,7 +1254,8 @@ export function createGate(opts: GateOptions): Gate {
     return planStore.declare({ decisionId: newDecisionId(), principal, role: roleFor(principal), args });
   };
 
-  const callTool = async (
+  /** `callTool` on a gate that isn't closing (the call is counted as the gate's work). */
+  const callOpen = async (
     given: Principal | null | undefined,
     name: string,
     args: unknown,
@@ -1213,6 +1306,30 @@ export function createGate(opts: GateOptions): Gate {
       return callPath(principal, inner.name, innerArgs, signal, operationId, callOpts?.prompt);
     }
     return callPath(principal, name, args, signal, operationId, callOpts?.prompt);
+  };
+
+  /**
+   * A call on a closing gate (20-11a; draft §5.1 step 1): the generic refusal, decided before the caller or the
+   * name is looked at. Recorded until step 8, with evidence on, as a tool-less `denied` record of rule
+   * {@link CLOSING_RULE}, when the principal passes the identity check.
+   */
+  const refuseClosing = async (given: Principal | null | undefined): Promise<CallToolResult> => {
+    const decisionId = newDecisionId();
+    decisionCounts.denied += 1;
+    if (records && closing === 'refusing') {
+      const principal = principalAtEntry(given, 'a caller of createGate');
+      if (isUsablePrincipal(principal)) {
+        await recordDenied({ principal, role: roleFor(principal), decisionId, tool: null, known: false, rulesFired: [CLOSING_RULE] });
+      }
+    }
+    return genericRefusal(decisionId);
+  };
+
+  // The closing flag first (§5.1 step 1), before the identity check: a closing copy does no other work for a call.
+  const callTool: Gate['callTool'] = (given, name, args, signal, callOpts) => {
+    if (closing !== 'open') return refuseClosing(given);
+    work.enter();
+    return callOpen(given, name, args, signal, callOpts).finally(work.leave);
   };
 
   const newServer: Gate['newServer'] = (principal, serverOpts) => {
@@ -1341,6 +1458,8 @@ export function createGate(opts: GateOptions): Gate {
     sweepIdle: () => sweeping ?? Promise.resolve(),
     scanRefused: async (given, reason) => {
       const decisionId = newDecisionId();
+      // From shutdown's step 8 (20-11a) nothing is recorded: the journal is closing.
+      if (closing === 'quiet') return decisionId;
       const principal = principalAtEntry(given, 'a caller of createGate');
       if (!isUsablePrincipal(principal)) return decisionId;
       await recordDenied({
@@ -1349,5 +1468,19 @@ export function createGate(opts: GateOptions): Gate {
       return decisionId;
     },
     destroy: () => clearInterval(sweepTimer),
+    startClosing: () => {
+      if (closing === 'open') closing = 'refusing';
+    },
+    stopRecording: () => {
+      closing = 'quiet';
+    },
+    isClosing: () => closing !== 'open',
+    workIdle: async () => {
+      // A decision that finishes may start a run; a run starts no decision.
+      do {
+        await work.idle();
+        await runner.idle();
+      } while (work.count > 0);
+    },
   };
 }
