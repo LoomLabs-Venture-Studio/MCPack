@@ -6,7 +6,9 @@
  * listener, hold-event delivery, the evidence drain (with its checkpoints),
  * the expiry sweep and compaction. Each is a **duty** with
  * - a duty lock (the lock module's `duty-<name>` lock, §1), tried every
- *   {@link DUTY_RETRY_MS} (never waited on: try-locks only, D-19-02);
+ *   {@link DUTY_RETRY_MS} (never waited on: try-locks only, D-19-02). One
+ *   operation runs on a duty at a time; a retry that comes while a beat runs
+ *   waits for that beat, so no retry is lost to one (DU-6);
  * - a heartbeat file, `duties/<name>.hb`, whose modification time the holder
  *   sets every {@link DUTY_HEARTBEAT_MS} (`utimes`, never `fsync`ed). Each
  *   write sets a time later than the copy's last one (the wall clock, or 1 ms
@@ -433,8 +435,13 @@ interface Slot {
   epoch: number;
   version: number;
   takeovers: number;
-  /** One operation at a time per duty; a round finding one running skips it. */
-  busy: boolean;
+  /**
+   * What runs on the duty: one operation at a time. A beat finding one running skips its turn; a retry waits for a
+   * beat, and skips its turn behind a retry or a stop.
+   */
+  busy: 'retry' | 'beat' | 'stop' | undefined;
+  /** Resolves when the running operation ends. */
+  idle: Promise<void>;
   removed: boolean;
   /** What a try last saw while the lock was busy (F-1): the epoch record's version, the heartbeat's time, and since when (steady clock). */
   seen: { readonly version: number; readonly beatAt: number | null; readonly since: number } | undefined;
@@ -795,25 +802,39 @@ export function createDuties(options: DutiesOptions): Duties {
     await retry(slot);
   };
 
-  /** Run `op` on the slot unless an operation is running there. */
-  const exclusive = async (slot: Slot, op: (slot: Slot) => Promise<void>): Promise<void> => {
-    if (slot.busy) return;
-    slot.busy = true;
+  /** Run `op` on the slot as `kind` unless an operation is running there. */
+  const exclusive = async (slot: Slot, kind: 'retry' | 'beat' | 'stop', op: (slot: Slot) => Promise<void>): Promise<void> => {
+    if (slot.busy !== undefined) return;
+    slot.busy = kind;
+    let done!: () => void;
+    slot.idle = new Promise<void>((resolve) => (done = resolve));
     try {
       await op(slot);
     } finally {
-      slot.busy = false;
+      slot.busy = undefined;
+      done();
     }
   };
 
-  /** Wait for a running operation, then run `op`. */
+  /** Wait for whatever runs on the slot, then stop it with `op`. */
   const after = async (slot: Slot, op: (slot: Slot) => Promise<void>): Promise<void> => {
-    while (slot.busy) await new Promise((resolve) => setTimeout(resolve, 5));
-    await exclusive(slot, op);
+    while (slot.busy !== undefined) await slot.idle;
+    await exclusive(slot, 'stop', op);
+  };
+
+  /**
+   * One retry. A beat running on the slot (a standby's heartbeat read, a holder's work check) is waited for, then
+   * the retry runs: a retry is never lost to a beat. The heartbeat timer starts before the retry timer (I-3), so
+   * every fifth beat comes just ahead of a retry; skipping that retry held a killed holder's duty back a whole retry
+   * interval (DU-6). A retry or a stop running already does the retry's work, or makes it moot.
+   */
+  const retryAfterBeat = async (slot: Slot): Promise<void> => {
+    while (slot.busy === 'beat') await slot.idle;
+    await exclusive(slot, 'retry', retry);
   };
 
   const tick = async (): Promise<void> => {
-    await Promise.all([...slots.values()].map((slot) => exclusive(slot, retry)));
+    await Promise.all([...slots.values()].map(retryAfterBeat));
   };
 
   const beat = async (): Promise<void> => {
@@ -821,7 +842,7 @@ export function createDuties(options: DutiesOptions): Duties {
     if (!resigned && !closed) {
       for (const slot of slots.values()) if (slot.held || slot.claiming) touch(slot);
     }
-    await Promise.all([...slots.values()].map((slot) => exclusive(slot, beatOne)));
+    await Promise.all([...slots.values()].map((slot) => exclusive(slot, 'beat', beatOne)));
   };
 
   const stopTimers = (): void => {
@@ -845,7 +866,8 @@ export function createDuties(options: DutiesOptions): Duties {
         epoch: 0,
         version: 0,
         takeovers: 0,
-        busy: false,
+        busy: undefined,
+        idle: Promise.resolve(),
         removed: false,
         seen: undefined,
         reading: undefined,
@@ -870,7 +892,7 @@ export function createDuties(options: DutiesOptions): Duties {
         fence: () => (slot.held ? Object.freeze({ [dutyKey(name)]: slot.version }) : null),
       });
       slots.set(name, slot);
-      if (started && !resigned && !closed) void exclusive(slot, retry);
+      if (started && !resigned && !closed) void exclusive(slot, 'retry', retry);
       return slot.handle;
     },
     async unregister(name) {
