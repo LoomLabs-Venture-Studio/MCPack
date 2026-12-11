@@ -1140,6 +1140,150 @@ describe('verifyHoldWebhook', () => {
   });
 });
 
+// ─── The removal floor (draft §7.1; carry 7; 20-07b) ────────────────────────────
+
+describe('verifyHoldWebhook: the removal floor (draft §7.1)', () => {
+  const keys = testRing();
+  const TS = Math.floor(T0 / 1000);
+  const TOLERANCE_MS = DEFAULT_TOLERANCE_SECONDS * 1000;
+  const SIGNATURE = HOLD_WEBHOOK_HEADERS.signature;
+  /** A delivery of one event (`evt_<n>`), stamped `at` (seconds) by the sender's gate clock and signed with `key`. */
+  const delivery = (at: number, n: number, key: Uint8Array = keys.active.key) => {
+    const event = {
+      ...buildHoldEvent({ eventId: `evt_${n}`, type: 'hold.created', holdId: `hold_${n}`, kind: 'call', status: 'pending', approverRole: 'finance', at: at * 1000 }),
+      seq: n,
+    };
+    const body = Buffer.from(JSON.stringify({ events: [event], missed: 0 }), 'utf8');
+    return {
+      headers: {
+        [HOLD_WEBHOOK_HEADERS.timestamp]: String(at),
+        [HOLD_WEBHOOK_HEADERS.keyId]: keys.active.id,
+        [SIGNATURE]: holdWebhookSignature(key, at, body),
+      },
+      body,
+    };
+  };
+  type Delivery = ReturnType<typeof delivery>;
+  /** A receiver: one `seen` map, and a clock (ms) the test sets; never the real one. */
+  const receiver = () => {
+    const rx = {
+      seen: new Map<string, number>(),
+      clock: T0,
+      check: (d: Delivery) => verifyHoldWebhook({ ...d, keyRing: keys, seen: rx.seen, now: () => rx.clock }),
+    };
+    return rx;
+  };
+  /** A receiver that accepted `first` (stamped TS) and then, a second after its time, removed it with a later delivery. */
+  const removedFirst = () => {
+    const rx = receiver();
+    const first = delivery(TS, 1);
+    expect(rx.check(first)).toMatchObject({ ok: true, events: [expect.objectContaining({ eventId: 'evt_1' })] });
+    rx.clock = T0 + TOLERANCE_MS + 1_000;
+    expect(rx.check(delivery(TS + 301, 2))).toMatchObject({ ok: true });
+    expect(rx.seen.has(first.headers[SIGNATURE])).toBe(false);
+    return { rx, first };
+  };
+
+  it('a delivery whose memory was removed, replayed after the receiver clock steps back 2.6 s: stale, and its events are not taken again', () => {
+    const { rx, first } = removedFirst();
+    rx.clock -= 2_600;
+    expect(rx.check(first)).toEqual({ ok: false, reason: 'stale' });
+    expect(rx.seen.has('evt_1')).toBe(false);
+    expect(rx.seen.has(first.headers[SIGNATURE])).toBe(false);
+  });
+
+  it('the same after a 15 s step back, for every delivery removed before the step', () => {
+    const rx = receiver();
+    const first = delivery(TS, 1);
+    const second = delivery(TS + 5, 2);
+    expect(rx.check(first)).toMatchObject({ ok: true });
+    rx.clock = T0 + 5_000;
+    expect(rx.check(second)).toMatchObject({ ok: true });
+    rx.clock = T0 + TOLERANCE_MS + 10_000;
+    const third = delivery(TS + 310, 3);
+    expect(rx.check(third)).toMatchObject({ ok: true });
+    rx.clock -= 15_000;
+    expect(rx.check(first)).toEqual({ ok: false, reason: 'stale' });
+    expect(rx.check(second)).toEqual({ ok: false, reason: 'stale' });
+    // A delivery still remembered is a replay, as before.
+    expect(rx.check(third)).toEqual({ ok: false, reason: 'replayed' });
+  });
+
+  it('with a steady clock, a delivery a minute for 40 minutes is all accepted, the oldest still in time included; a step back of 90 s then refuses only the removed ones', () => {
+    const rx = receiver();
+    const sent: Delivery[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      rx.clock = T0 + i * 60_000 + 999;
+      sent.push(delivery(TS + i * 60, 100 + i));
+      expect(rx.check(sent[i]!)).toMatchObject({ ok: true, duplicates: 0 });
+    }
+    // A minute later, one stamped exactly the tolerance ago: its time is now, above everything removed.
+    rx.clock = T0 + 40 * 60_000;
+    expect(rx.check(delivery(TS + 40 * 60 - DEFAULT_TOLERANCE_SECONDS, 200))).toMatchObject({ ok: true, duplicates: 0 });
+    // Back 90 s: delivery 34 (removed) is in time again and refused; delivery 35 (remembered) is a replay.
+    rx.clock -= 90_000;
+    expect(rx.seen.has(sent[34]!.headers[SIGNATURE])).toBe(false);
+    expect(rx.check(sent[34]!)).toEqual({ ok: false, reason: 'stale' });
+    expect(rx.check(sent[35]!)).toEqual({ ok: false, reason: 'replayed' });
+  });
+
+  it('after a forward jump of the receiver clock, newer good deliveries are accepted, before and after it corrects; the replay of a removed one is stale', () => {
+    const rx = receiver();
+    const first = delivery(TS, 1);
+    expect(rx.check(first)).toMatchObject({ ok: true });
+    // The receiver's clock runs 290 s ahead of the sender's: the next delivery removes first's memory.
+    rx.clock = T0 + 60_000 + 290_000;
+    expect(rx.check(delivery(TS + 60, 2))).toMatchObject({ ok: true });
+    expect(rx.seen.has(first.headers[SIGNATURE])).toBe(false);
+    rx.clock += 1_000;
+    expect(rx.check(delivery(TS + 61, 3))).toMatchObject({ ok: true });
+    // Corrected back to the sender's time: the sender's gate clock never goes back, so its new deliveries are above every removed one.
+    rx.clock = T0 + 62_000;
+    expect(rx.check(delivery(TS + 62, 4))).toMatchObject({ ok: true });
+    expect(rx.check(first)).toEqual({ ok: false, reason: 'stale' });
+  });
+
+  it('a delivery refused before the removal step (bad signature, stale, malformed) doesn\'t move the floor, however far ahead its timestamp', () => {
+    const rx = receiver();
+    const first = delivery(TS, 1);
+    expect(rx.check(first)).toMatchObject({ ok: true });
+    rx.clock = T0 + TOLERANCE_MS + 1_000;
+    const forger = testRing().active.key;
+    expect(rx.check(delivery(TS + 301, 2, forger))).toEqual({ ok: false, reason: 'bad_signature' });
+    expect(rx.check(delivery(TS + 100_000, 3, forger))).toEqual({ ok: false, reason: 'bad_signature' });
+    expect(rx.check(delivery(TS + 100_000, 4))).toEqual({ ok: false, reason: 'stale' });
+    const malformed = Buffer.from(JSON.stringify({ events: 'none', missed: 0 }), 'utf8');
+    const headers = {
+      [HOLD_WEBHOOK_HEADERS.timestamp]: String(TS + 301),
+      [HOLD_WEBHOOK_HEADERS.keyId]: keys.active.id,
+      [SIGNATURE]: holdWebhookSignature(keys.active.key, TS + 301, malformed),
+    };
+    expect(rx.check({ headers, body: malformed })).toEqual({ ok: false, reason: 'malformed' });
+    // None reached the removal step: first is still remembered.
+    expect(rx.seen.has(first.headers[SIGNATURE])).toBe(true);
+    // A good delivery removes it; the floor is first's time, not a forged one: a good delivery just above it is accepted.
+    expect(rx.check(delivery(TS + 301, 5))).toMatchObject({ ok: true });
+    expect(rx.check(delivery(TS + 2, 6))).toMatchObject({ ok: true });
+    rx.clock -= 2_600;
+    expect(rx.check(first)).toEqual({ ok: false, reason: 'stale' });
+  });
+
+  it('a new map starts with no floor; each map keeps its own, and clearing a map keeps its floor', () => {
+    const { rx: a, first } = removedFirst();
+    a.clock -= 2_600;
+    expect(a.check(first)).toEqual({ ok: false, reason: 'stale' });
+    // A new map has no history, as before: first is accepted there once, then remembered.
+    const b = receiver();
+    b.clock = a.clock;
+    expect(b.check(first)).toMatchObject({ ok: true, events: [expect.objectContaining({ eventId: 'evt_1' })] });
+    expect(b.check(first)).toEqual({ ok: false, reason: 'replayed' });
+    // a's floor is its own.
+    expect(a.check(first)).toEqual({ ok: false, reason: 'stale' });
+    a.seen.clear();
+    expect(a.check(first)).toEqual({ ok: false, reason: 'stale' });
+  });
+});
+
 async function scanAll(store: StateStore, prefix: string) {
   const out: [string, { readonly version: number; readonly value: unknown }][] = [];
   for await (const [key, entry] of store.scan(prefix)) out.push([key, entry]);
