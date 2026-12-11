@@ -134,3 +134,17 @@ After Task 2, the board had the duty mechanism reviewed independently (Gemini 4 
 
 Every "about 20 s" takeover statement this plan wrote now gives the new figure; the record keeps the old one only beside the new. The README needed no change. Gate for this pass, at the branch head: `cmp README.md docs/docs.md`, `npm run check:invisible`, and the privacy greps over tracked files and over commit messages since `0a5710d` (0 and 0); no local paths in added lines. No tests were run here: the CTO runs the full gate on `0a5710d`.
 
+## Docs follow-up: NEW-1, DU-6 and CL-1 (2026-12-11)
+
+`feat/19-sealed-journal` at `0ebab35` brought C's CL-1 test fix, A's DU-6 fix (a retry waits for a running beat; a killed holder's duty moves in 5.03 to 5.04 s again) and NEW-1 (a holder's fence follows its restated record after another copy's compaction; a warning once per claim), found by the Claude reviewer's re-test.
+
+| Commit | Change |
+|---|---|
+| `aed3e14` | merge: `feat/19-sealed-journal` at `0ebab35` (`--no-ff`) |
+| `762aa7c` | `docs/journal.md`: NEW-1's behaviour, the fence-refused warning (single duties and the messages table, noted as inferred), A's sentence on the narrow startup overlap (I-9's own write, the re-test's NEW-3) |
+| `1fa2655` | CHANGELOG: the warning among the operator lines, NEW-1's behaviour; known limits: the warning is inferred, the narrow startup overlap, the resumed copy's overlap (about 0.1 s measured since DU-6) |
+| `c829807` | `19-PHASE-GATE.md`: NEW-1, the DU-6 regression and CL-1 in the findings table; the Claude re-test's verdicts; a placeholder for Gemini's re-test; Phase 20 carry items 27 and 28 |
+| (this) | this section |
+
+Gate, at the branch head: `cmp README.md docs/docs.md`, `npm run check:invisible`, and the privacy greps over tracked files and over commit messages since `0ebab35` (0 and 0); no local paths in added lines. No tests run here.
+
