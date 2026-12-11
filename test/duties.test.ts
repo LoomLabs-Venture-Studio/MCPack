@@ -1407,7 +1407,7 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
   }
 
   const FENCE_LINE =
-    "MCPack: warning: the sweep duty's fence was refused while this copy held it (epoch 1): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty.";
+    "MCPack: warning: the sweep duty's fence went stale while this copy held it (epoch 1): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.";
 
   it('NEW-1: duties split across two copies; one compacts; the other\'s fenced commits are refused until its next retry renews the fence (same epoch, the restated version), then go through; one warning', async () => {
     const { a, b, hs, fenced } = await split();
@@ -1458,7 +1458,7 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
     restate();
     await b.tick();
     expect(hs.fence()).toEqual({ [key]: w.store.map.get(key)!.version });
-    expect(b.logs.filter((line) => line.includes('fence was refused'))).toHaveLength(1);
+    expect(b.logs.filter((line) => line.includes('fence went stale'))).toHaveLength(1);
     // B loses the duty and claims it again (epoch 3): the next stale fence is logged again.
     const found = w.store.map.get(key)!;
     w.store.map.set(key, { version: found.version + 1, value: { v: 0, epoch: 2, writer: 7, at: 1 } });
@@ -1469,9 +1469,9 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
     hs.fence();
     restate();
     await b.beat();
-    expect(b.logs.filter((line) => line.includes('fence was refused'))).toEqual([
-      "MCPack: warning: the sweep duty's fence was refused while this copy held it (epoch 1): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty.",
-      "MCPack: warning: the sweep duty's fence was refused while this copy held it (epoch 3): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty.",
+    expect(b.logs.filter((line) => line.includes('fence went stale'))).toEqual([
+      "MCPack: warning: the sweep duty's fence went stale while this copy held it (epoch 1): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.",
+      "MCPack: warning: the sweep duty's fence went stale while this copy held it (epoch 3): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.",
     ]);
   });
 

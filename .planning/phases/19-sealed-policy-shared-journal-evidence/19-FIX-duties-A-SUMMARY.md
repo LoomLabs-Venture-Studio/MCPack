@@ -22,7 +22,10 @@ Commits on `fix/19-duties-a` (from b9091b0), not pushed:
 - `d247646` merge: `feat/19-sealed-journal` (cc53068)
 - `0298d63` fix(19-FIX-duties): NEW-1: a held duty's fence follows its record when another copy's compaction restates it; a fence refused while held is logged once per claim
 - `c151345` test(19-FIX-duties): NEW-1 across real copies: duties split, one copy compacts, the other's sweep, drain and events keep committing under renewed fences
-- the commit adding section 8 (NEW-1)
+- `df2ece8` the commit adding section 8 (NEW-1)
+- `d07b5be` merge: `feat/19-sealed-journal` (2ec8ac8)
+- `320d906` test(19-FIX-duties): latency-copies: a copy exits only once its "done" line is handed to the OS (CI's "copy 0 exited with 0 before done")
+- the commit adding section 9
 
 Only `src/journal/duties.ts`, `test/duties.test.ts` and the new `test/multi-copy/duties-review.multi.ts` changed. `src/journal/tool.ts` didn't need to change: there is no new record field.
 
@@ -284,7 +287,7 @@ All of these are outside my files, so I didn't change them. The beat renewal get
 
 **The warning** (no `metrics()` field, as asked). **[DOCUMENTED]**, logged at most once per claim:
 
-`MCPack: warning: the <duty> duty's fence was refused while this copy held it (epoch <epoch>): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty.`
+`MCPack: warning: the <duty> duty's fence went stale while this copy held it (epoch <epoch>): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.`
 
 - **When:** a renewal finds that a fence was handed out since the holder's last look (its last beat or retry). Only the callers know their commit results, so duties judge from fence hand-outs.
 - **One imprecision:** a commit made in the same beat just before the restatement went through, yet is counted the same, so the line can come without a refusal in that narrow case.
@@ -313,4 +316,50 @@ Suggested sentence for `docs/journal.md`'s limits:
 - **`duties-review.multi.ts`, 5 times:** 10 of 10 each run.
 - **`approver-duty.multi.ts`, 5 times:** 4 of 4 each run.
 - **Full `npm run test:multi`, once:** 17 files, 62 passed and 1 skipped (115 s).
+
+## 9. Follow-up: CI's "copy 0 exited with 0 before done" (latency job on cc53068)
+
+**What CI saw.** The durable latency job aborted in the two-copy N=1 cell, repetition 11: `latency-copies: two-copy N=1 rep 11 copy 0 exited with 0 before "done"`. The ten repetitions before it passed, as did every gated cell.
+
+**The cause: a harness race, not a product bug, and it predates today's fixes.**
+- **What "done" waits for** (`test/harness/latency-copies.ts`). On `stop`, a copy builds its result and writes it as one `done` line. It then runs `harness.close()` and calls `process.exit(0)`. The orchestrator's `CopyProcess.next('done')` reports "exited … before done" if the copy's `exit` event comes before it has parsed that line.
+- **Why the line can be lost.** At CI's full size the `done` line is about 420 KB (423 KB measured here). On a pipe, Node hands the kernel what fits and queues the rest in the process (`write()` returned `false`, `writableLength` 423,023). `harness.close()` takes about 16–28 ms, and `process.exit()` then drops whatever is still queued.
+- **When it happens.** It needs the orchestrator to be busy longer than that. Both copies send `done` at the same moment, and the orchestrator parses one copy's 420 KB line while the other closes. When it is, the line is cut short, readline never completes it, and the exit reads as "before done".
+- **The event loop never emptied.** `--trace-exit` shows every copy exit is `stop`'s own `process.exit(0)` (latency-copies.ts), after `done` was written. The copy is kept alive by its stdin reader and by `stop`'s ref'd 25 s timer.
+- **The sibling children already handle this.** `latency-v2-run.ts` and `latency-gated.ts` exit from their result's write callback. The copies child, added with the copies cell in `10a78ea` (2026-12-09), was the only one that didn't.
+
+**Evidence.** I used a scratch driver, not committed and now deleted, that runs `latency-copies.ts`' copy child exactly as `runCopies` does: two copies, N=1. It recorded whether each copy's `done` ever arrived, and ran the copies with `--trace-exit`.
+- **Isolated:** a child writes a 423 KB line and exits 15–20 ms later while the parent is busy. The parent received 146,176 of 423,015 bytes and no newline.
+- **With the real copies:** 5,000 calls per copy, a 210 KB `done` line, and the orchestrator blocking its event loop for 300 ms after `stop`. (A 104 KB line fits this kernel's pipe and isn't cut.)
+
+  | Tree | Copy exits that lost "done" |
+  |---|---|
+  | b9091b0 (before today's fixes) | 6 of 6 (146,176 bytes arrived, no newline) |
+  | cc53068 | 6 of 6 |
+  | 2ec8ac8 (head, with NEW-1) | 6 of 6 |
+  | this branch, with the harness fix | **0 of 6** (every 210 KB line whole, 7–9 ms before the exit) |
+
+- **With an idle orchestrator, nothing failed:** 0 of 60 copy exits with 8 KB lines and the parent busy, and 0 in a full CI-sized run (423 KB, 126 s here). Failing needs a busy orchestrator, which is CI's two-vCPU runner parsing the other copy's line.
+- **Why first today.** The copy's window (from `done` written to exit, idle orchestrator, 10 exits each) is about the same at all three trees:
+
+  | Tree | Median window | Range |
+  |---|---|---|
+  | b9091b0 | 22.7 ms | 16.6–28.0 ms |
+  | cc53068 | 21.5 ms | 16.7–27.9 ms |
+  | 2ec8ac8 | 19.3 ms | 18.1–27.1 ms |
+
+  Today's fixes didn't materially change it, and the 2ec8ac8 median is within the run-to-run spread. A first hit after the cell had run in CI since 2026-12-09 fits a race whose odds depend on runner load. I didn't check the CI history itself.
+
+**The fix (harness only, `test/harness/latency-copies.ts`, +15/−2 lines).**
+- A new `emitFlushed()` writes an event line and resolves on its write callback, that is, once the line is handed to the OS.
+- `stop` writes `done` with it and exits once both that write and `harness.close()` have finished, under the existing 25 s `STOP_SETTLE_MS` bound. Before, it awaited `harness.close()` alone.
+
+Nothing measured changes: the result is computed exactly as before, and only the moment the copy process exits waits for its own output. The other events (`ready`, `warmed`, `measured`, `error`) are small and fit the pipe whole, so they stay as they were. The cell's `(process … ms)` wall time can now include that wait, about a pipe's worth of reading; it is reported, never judged.
+
+**Runs** (load under about 2 for the timing-sensitive runs):
+- the reproductions above;
+- `test/latency-durable.test.ts`: 21 of 21, including the quick durable run with two copies on one journal;
+- `npm run typecheck:test`: clean.
+
+No product code changed in this follow-up.
 

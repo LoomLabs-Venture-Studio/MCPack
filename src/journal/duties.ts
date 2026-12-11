@@ -102,8 +102,8 @@
  * claim under a new version takes that version for its fence, at its retry
  * and at every beat (from what the copy has already read, so a commit that
  * was refused for it renews the fence within a beat). If a fence was handed
- * out since the holder last looked, commits made with it were refused:
- * logged once while the copy holds the duty ({@link dutyFenceLine}).
+ * out since the holder last looked, commits made with it may have been
+ * refused: logged once while the copy holds the duty ({@link dutyFenceLine}).
  * A clean stop sets the heartbeat back to 0, so a standby doesn't wait for the
  * liveness timeout behind a lock a paused copy holds; it does so only if the
  * journal's epoch is still this copy's (N-1): a copy that lost the duty
@@ -246,17 +246,19 @@ export function dutyHeartbeatLine(name: DutyName, file: string, detail: string):
  * the duty (NEW-1) **[DOCUMENTED]**: its epoch record was restated under a new
  * version (another copy's compaction), and a fence was handed out since the
  * holder last looked (its last beat), so commits made with it after the
- * restatement were refused on the fence. The fence is renewed. Logged once
- * while this copy holds the duty (at most once per claim). A commit made in
- * the same beat just before the restatement went through, yet is counted the
- * same: the line can come without a refusal in that narrow case.
+ * restatement may have been refused on the fence. The fence is renewed.
+ * Logged once while this copy holds the duty (at most once per claim). It is
+ * inferred from fences handed out, not from refusals: a work may ask for the
+ * fence only to check that it still holds the duty (the sweep timer, the
+ * compaction tick), and a commit made in the same beat just before the
+ * restatement went through. So the line can come without a refusal.
  *
  * @since v2.0 (Phase 19)
  */
 export function dutyFenceLine(name: DutyName, epoch: number): string {
   return (
-    `MCPack: warning: the ${name} duty's fence was refused while this copy held it (epoch ${epoch}): its epoch record was restated under a new version, ` +
-    "as another copy's compaction does, so commits made with the old fence were refused. The fence is renewed; this is logged once while this copy holds the duty."
+    `MCPack: warning: the ${name} duty's fence went stale while this copy held it (epoch ${epoch}): its epoch record was restated under a new version, ` +
+    "as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty."
   );
 }
 
@@ -654,8 +656,9 @@ export function createDuties(options: DutiesOptions): Duties {
   /**
    * The journal has this copy's claim under `version` (NEW-1): the fence
    * follows it. Another copy's compaction restates the record under a new
-   * version; a fence handed out since the last look was refused if a commit
-   * used it after that, which is logged once while this copy holds the duty.
+   * version. A commit made after that with a fence handed out since the last
+   * look was refused; whether one was isn't known here, so a renewal after
+   * any hand-out is logged, once while this copy holds the duty.
    */
   const renew = (slot: Slot, version: number): void => {
     const handedOut = slot.fenced;
