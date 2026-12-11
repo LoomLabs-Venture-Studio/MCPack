@@ -142,7 +142,7 @@ Both refuse a list a deployment couldn't start with, naming the tool by its posi
 | 3 | Something can't be pinned: a refused tool (above), a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list |
 | 4 | The command couldn't start or didn't answer within `--timeout-ms`, or the `--tools` file couldn't be read |
 
-Unlike startup, `manifest pins` never takes a failed first page of `tools/list` for an empty list.
+Unlike startup, `manifest pins` never takes a failed first page of `tools/list` for an empty list. When the upstream answers with a JSON-RPC error, the refusal prints the upstream's own message, escaped like every line `mcpack` prints and cut to 256 bytes (ending with "…" when cut).
 
 ### Pins from a refusal
 
