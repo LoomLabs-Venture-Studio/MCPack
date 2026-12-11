@@ -463,19 +463,29 @@ export function createRunner(opts: RunnerOptions): Runner {
     }
     const late = settlement.kind === 'late';
     const opStatus: OperationRecord['status'] = outcome;
-    // The operation lives as long as its hold (its `keepUntil` stays null, 18-12).
+    // The operation lives as long as its hold (its `keepUntil` stays null, 18-12). What it becomes doesn't depend
+    // on `late` (contracts draft §4.3): an on-time result meets an operator's settlement as a late one does.
     await quotas.settleOperation({
       opKey: execution.opKey,
       now,
       change: (op) => {
-        if (!late || op.status === 'reserved' || op.status === 'running' || op.status === 'uncertain') return { ...op, status: opStatus };
+        // The run's own settlement. A tool error after uncertain (§4.3 (a)) leaves it uncertain, its usage kept; the
+        // hold store adds one record and no event (at most one hold.uncertain event per execution).
+        if (op.status === 'reserved' || op.status === 'running' || op.status === 'uncertain') return { ...op, status: opStatus };
         // A `sideEffects: 'none'` run that failed: a late answer changes nothing (GN-4).
         if (op.status === 'failed') return undefined;
-        // An operator settled it first (18-12). A late success after "not done" is charged again
+        // An operator settled it first (§4.3 (b); 18-12). A success after "not done" is charged again
         // (RD-13); anything else leaves the operation as settled and goes to evidence only.
         return op.status === 'released' && outcome === 'completed' ? { ...op, status: 'completed' } : op;
       },
-      usage: (before) => (late && before.status === 'released' ? (outcome === 'completed' ? 'charge' : 'keep') : usage),
+      // After an operator's settlement (the operation `released` or `completed`): a contradicted success charges
+      // again, and every other result keeps what the operator decided, a failed result after "done" included.
+      usage: (before) =>
+        before.status === 'released' || before.status === 'completed'
+          ? before.status === 'released' && outcome === 'completed'
+            ? 'charge'
+            : 'keep'
+          : usage,
       extra: () =>
         holds.executionParts({
           holdId: run.holdId,
@@ -485,6 +495,7 @@ export function createRunner(opts: RunnerOptions): Runner {
           ...(result === undefined ? {} : { result }),
           decisionId: run.decisionId,
           late,
+          ...(settlement.kind === 'timeout' || settlement.kind === 'error' ? { noAnswer: true } : {}),
           now,
         }),
     });

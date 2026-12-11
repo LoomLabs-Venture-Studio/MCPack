@@ -33,6 +33,17 @@ Facts are at most 1 KiB per record: a longer value is replaced by a `TruncatedFa
 
 The record union is exported as the type `EvidenceRecord` (with `CallerEvidenceRecord` and `GateEvidenceRecord`).
 
+### Order of records
+
+Read records in `evidenceSeq` order: it is the order in which the gate decided things. Don't sort by `ts`: after an operator's clock reset it can go down from one record to the next. The orders below are relative: other decisions' records can come between the records of one call.
+
+- **A direct call:** `authorized`, then `completed` (or `uncertain` when its outcome is unknown). Or a single `denied`. Or `held`, then one `denied` record with the rule `hold.check_back` for each check-back that came before the hold was decided.
+- **A held call run on approval:** the `approval` record that starts the run, then the run's `authorized` record, written in the same batch, then `completed` or `uncertain`. When a hold accepts several approver roles, the `approval` just before `authorized` is the decision that started the run; a refused attempt is an earlier record of its own.
+- **A dead letter run again:** the operator's `dead_letter` record (rule `dead_letter.redispatched`), then the new run's `authorized`, then `completed` or `uncertain`.
+- **A tool error after the run was marked uncertain.** A run whose handler timed out, or whose copy was found dead, is a dead letter. If the tool then answers with an error, late or on time, the gate adds one `uncertain` record with the rule `hold.after_uncertain` (and `hold.earlier_execution` when the operator has run it again since). The execution's `errorClass` becomes `tool_error`, and the error is kept for the operator if it is the hold's latest execution and its dead letter hasn't expired. Nothing else changes: no second `hold.uncertain` event, and the dead letter's retention doesn't start again. Each execution raises at most one `hold.uncertain` event.
+- **A result after an operator settled the run.** Late or on time, it adds one `completed` record with the rule `hold.after_settled_done` or `hold.after_settled_not_done`, and nothing else: the hold, the execution and what was charged stay as the operator settled them. The one exception is a success after "not done", which contradicts the settlement: the execution becomes `completed` (and the hold too, its result kept for the agent's check-back, when it is the latest execution), the call is charged again, a `hold.completed` event is raised, and the record carries `settlement.contradicted` instead.
+- **Fields you don't know:** ignore them. Later 2.0 phases add optional fields, first `toolError: true` on `completed` records.
+
 ## How evidence travels
 
 1. **The journal.** A decision's record is part of the same batch as the state it changes, so the record and the decision reach the disk together. Each evidence record carries two chains: `prev` links it to the journal record before it, and `evidenceSeq` and `evidencePrev` link it to the evidence record before it, so a sink can check what it holds on its own.
