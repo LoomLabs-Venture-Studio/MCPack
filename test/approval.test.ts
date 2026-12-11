@@ -1588,3 +1588,56 @@ describe('D-18-51: the gate clock alarm', () => {
     }
   });
 });
+
+// ─── Principals from outside (draft §7; 20-07b) ─────────────────────────────────
+
+describe('handle.approvals: an approver from outside goes through the identity check (draft §7)', () => {
+  const APPROVALS_LINE = "MCPack: a caller of handle.approvals gave a principal over MCPack's identity limits; it was refused.";
+  const limitLines = (warn: { mock: { calls: unknown[][] } }): unknown[] =>
+    warn.mock.calls.map((call) => call[0]).filter((line) => typeof line === 'string' && line.includes('identity limits'));
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('an approver over the scope limit is answered by list, get and decide as an unusable one: nothing seen, nothing decided, nothing recorded; the handle.approvals line is printed once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = fixture();
+    const holdId = await f.held(await f.planHandle());
+    const over = Object.freeze({ ...BOB, scopes: Object.freeze(Array.from({ length: 129 }, (_, i) => `scope-${i}`)) }) as Principal;
+    // BOB, within the limits, sees the hold.
+    expect(await f.gate.approvals.get(BOB, holdId)).toBeDefined();
+    expect((await f.gate.approvals.list(BOB)).holds).toHaveLength(1);
+    const recorded = (await f.evidence()).length;
+    expect(await f.gate.approvals.list(over)).toEqual({ holds: [] });
+    expect(await f.gate.approvals.list(over, { status: 'pending' })).toEqual({ holds: [] });
+    expect(await f.gate.approvals.get(over, holdId)).toBeUndefined();
+    expect(await f.decide(over, holdId, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+    expect(await f.decide(over, holdId, 'deny')).toEqual({ ok: false, reason: 'not_found' });
+    expect((await f.evidence()).length).toBe(recorded);
+    expect((await f.record(holdId)).status).toBe('pending');
+    expect(limitLines(warn)).toEqual([APPROVALS_LINE]);
+    // The hold is still BOB's to decide.
+    expect(await f.decide(BOB, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+    await f.idle();
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it('an approver with a lone surrogate, or of another kind, is refused silently; an approver whose scopes change after a decision can\'t change what was recorded', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = fixture();
+    const holdId = await f.held(await f.planHandle());
+    for (const bad of [{ tenant: `${TENANT}\uD800` }, { kind: 'admin' }]) {
+      const approver = Object.freeze({ ...BOB, ...bad }) as Principal;
+      expect(await f.gate.approvals.get(approver, holdId)).toBeUndefined();
+      expect(await f.decide(approver, holdId, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+    }
+    expect(limitLines(warn)).toEqual([]);
+    const mutable = ['approvals'];
+    const shallow = Object.freeze({ ...BOB, scopes: mutable }) as Principal;
+    expect(await f.decide(shallow, holdId, 'approve')).toEqual({ ok: true, status: 'executing' });
+    mutable.push(...Array.from({ length: 200 }, (_, i) => `later-${i}`));
+    await f.idle();
+    expect(f.calls).toHaveLength(1);
+    expect((await f.record(holdId)).status).toBe('completed');
+  });
+});

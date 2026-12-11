@@ -42,6 +42,7 @@ const SLICE = [
 const PHASE_20_PENDING: Readonly<Record<string, string>> = {
   RESERVED_RULE_PREFIXES: '§2.1 rule 8',
   RESERVED_RULE_IDS: '§2.1 rule 8',
+  PERSISTED_LIMITS: '§7',
 };
 
 interface Declaration {
@@ -170,5 +171,59 @@ describe('contract constants', () => {
     expect(PERSISTED_LIMITS.delegationHops).toBe(8);
     expect(PERSISTED_LIMITS.subjectBytes).toBe(256);
     expect(PERSISTED_LIMITS.roleBytes).toBe(64);
+  });
+});
+
+// ─── Phase 20 pending declarations ─────────────────────────────────────────────
+
+/** The value of a numeric initializer in the ADR block: a literal, or a product of literals (`16 * 1024`). */
+function numberOf(node: ts.Expression): number {
+  if (ts.isNumericLiteral(node)) return Number(node.text);
+  if (ts.isParenthesizedExpression(node)) return numberOf(node.expression);
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AsteriskToken) {
+    return numberOf(node.left) * numberOf(node.right);
+  }
+  throw new Error(`ADR-004: an initializer that is not a number: ${node.getText()}`);
+}
+
+/** ADR-004 v0's PERSISTED_LIMITS, parsed from its block: each key with its value, in order. */
+function v0PersistedLimits(): Record<string, number> {
+  const statement = adrDeclarations.get('PERSISTED_LIMITS')!.statement as ts.VariableStatement;
+  let init = statement.declarationList.declarations[0]!.initializer!;
+  if (ts.isAsExpression(init)) init = init.expression;
+  if (!ts.isObjectLiteralExpression(init)) throw new Error('ADR-004: PERSISTED_LIMITS is not an object literal');
+  const limits: Record<string, number> = {};
+  for (const property of init.properties) {
+    if (!ts.isPropertyAssignment(property) || !ts.isIdentifier(property.name)) {
+      throw new Error('ADR-004: PERSISTED_LIMITS holds something other than `key: number`');
+    }
+    limits[property.name.text] = numberOf(property.initializer);
+  }
+  return limits;
+}
+
+/** The eight identity limits of the signed draft, §7 (20-07a). */
+const SIGNED_IDENTITY_LIMITS = {
+  principalScopes: 128,
+  scopeBytes: 256,
+  principalScopesBytes: 4096,
+  issuerBytes: 2048,
+  tenantBytes: 289,
+  principalKeyBytes: 2048,
+  principalClaims: 64,
+  claimNameBytes: 256,
+} as const;
+
+describe('Phase 20 pending declarations (PHASE_20_PENDING)', () => {
+  it('each names its draft section', () => {
+    for (const [name, section] of Object.entries(PHASE_20_PENDING)) expect(section, name).toMatch(/^§\d+(\.\d+)*( .+)?$/);
+  });
+
+  it('PERSISTED_LIMITS (§7): every v0 key keeps its v0 value, and the only other keys are the eight signed identity limits', () => {
+    const v0 = v0PersistedLimits();
+    expect(Object.keys(v0)).toHaveLength(19);
+    expect(v0.recordBytes).toBe(16 * 1024);
+    for (const key of Object.keys(SIGNED_IDENTITY_LIMITS)) expect(Object.hasOwn(v0, key), `${key} is new in §7`).toBe(false);
+    expect({ ...PERSISTED_LIMITS }).toEqual({ ...v0, ...SIGNED_IDENTITY_LIMITS });
   });
 });

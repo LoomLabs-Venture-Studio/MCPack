@@ -14,6 +14,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import type { Principal } from '../../src/contracts.js';
+import { admitPrincipal } from '../../src/identity/limits.js';
 import type { Gate } from '../../src/gate.js';
 import type { ToolDefinition } from '../../src/types.js';
 
@@ -79,6 +80,11 @@ export async function connectGate(
  * A frozen static principal for tests. `budgetKey` and `userKey` default to
  * values derived from issuer, tenant, subject and client ID, so two
  * principals with different subjects never share handles.
+ *
+ * Admitted, as the identity runtime's principals are (draft §7, 20-07b): the
+ * gate and the approvals use it as it is. One whose overrides fail the
+ * identity check is returned frozen but not admitted, so they treat it as an
+ * unusable principal.
  */
 export function testPrincipal(overrides: Partial<Principal> = {}): Principal {
   const issuer = overrides.issuer ?? 'test-issuer';
@@ -93,9 +99,10 @@ export function testPrincipal(overrides: Partial<Principal> = {}): Principal {
     userKey: JSON.stringify([issuer, subject]),
     ...overrides,
   };
-  return Object.freeze({
+  const frozen = Object.freeze({
     ...base,
     delegation: Object.freeze(base.delegation.map((hop) => Object.freeze({ ...hop }))),
     scopes: Object.freeze([...base.scopes]),
   });
+  return admitPrincipal(frozen) ?? frozen;
 }

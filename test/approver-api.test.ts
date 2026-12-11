@@ -1443,3 +1443,66 @@ describe('the served deployment: the queue on the handle, the hooks, the approve
 async function holdKey(d: Awaited<ReturnType<typeof deployment>>, holdId: string): Promise<string> {
   return holdKeyOf(d.assembled.keys!.content, holdId);
 }
+
+// ─── Principals over the identity limits (draft §7; 20-07b) ───────────────────
+
+describe('the approver endpoint: a principal over the identity limits gets 401 invalid_token (draft §7)', () => {
+  const scopes = (n: number): readonly string[] => Object.freeze(Array.from({ length: n }, (_, i) => `scope-${i}`));
+  /** BOB as a principal a resolver hands over: well formed, frozen, never checked by MCPack. */
+  const resolvedBob = (n: number): Principal =>
+    Object.freeze({
+      kind: 'verified',
+      issuer: issuer.issuer,
+      subject: BOB,
+      tenant: 'a/t1',
+      delegation: Object.freeze([]),
+      scopes: scopes(n),
+      budgetKey: JSON.stringify([issuer.issuer, 'a/t1', BOB, '']),
+      userKey: JSON.stringify([issuer.issuer, BOB]),
+    }) as Principal;
+  const expectUnauthorized = (reply: { status: number; headers: IncomingHttpHeaders; body: unknown }): void => {
+    expect(reply.status).toBe(ANSWERS.unauthorized.status);
+    expect(reply.headers['www-authenticate']).toBe('Bearer error="invalid_token", error_description="The access token is invalid."');
+    expect(reply.body).toEqual({ error: 'invalid_token' });
+  };
+
+  it('a custom resolver that gives an approver over the scope limit: 401 invalid_token; at the limit, served', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      let answer = resolvedBob(129);
+      const d = await deployment({
+        identity: {
+          issuers: [{ issuer: issuer.issuer, namespace: 'a', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
+          resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
+          verifier,
+          resolver: (input) => (input.endpoint === 'approver' ? answer : null),
+        },
+      });
+      expectUnauthorized(await d.api('GET', '/v0/holds', { token: token(BOB) }));
+      answer = resolvedBob(128);
+      expect((await d.api('GET', '/v0/holds', { token: token(BOB) })).status).toBe(200);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a listener whose authenticate hook gives a principal over a limit answers 401; within the limits, the hook\'s principal is checked and served', async () => {
+    const d = await deployment({ listener: false });
+    const holdId = await d.held();
+    // BOB as the token mapping makes him, copied by a hook that isn't MCPack's: frozen, never checked.
+    const bob = await d.assembled.runtime.authenticate('approver', `Bearer ${token(BOB)}`);
+    let answer = Object.freeze({ ...bob, scopes: scopes(129) }) as Principal;
+    const listener = await startApproverListener({
+      queue: d.surface.handle.approvals,
+      authenticate: () => Promise.resolve(answer),
+      options: { socketPath: join(await tempDir(), 'a.sock') },
+    });
+    cleanups.push(() => listener.close());
+    expectUnauthorized(await api(listener.address, 'GET', '/v0/holds', { token: 'any' }));
+    expectUnauthorized(await api(listener.address, 'GET', `/v0/holds/${holdId}`, { token: 'any' }));
+    answer = Object.freeze({ ...bob, scopes: scopes(128) }) as Principal;
+    const listed = await api(listener.address, 'GET', '/v0/holds', { token: 'any' });
+    expect(listed.status).toBe(200);
+    expect((listed.body as { holds: HoldView[] }).holds.map((hold) => hold.holdId)).toEqual([holdId]);
+  });
+});

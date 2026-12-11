@@ -26,6 +26,7 @@ import type { Gate } from '../../src/gate.js';
 import { createHoldStore, holdKeyOf } from '../../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../../src/holds/hold-store.js';
 import { prepareJournalDir } from '../../src/journal/dir.js';
+import type { EvidenceProfile } from '../../src/evidence/profile.js';
 import { verifyEvidenceChain } from '../../src/evidence/verify.js';
 import type { EvidenceChainResult } from '../../src/evidence/verify.js';
 import { createFileStateStore, JOURNAL_FILE, SwitchNeededError } from '../../src/journal/file-store.js';
@@ -169,6 +170,10 @@ export interface StartGateOptions {
   readonly beforeClosingBatch?: (index: number) => void | Promise<void>;
   readonly batchItems?: number;
   readonly rulebook?: Rulebook;
+  /** What evidence records disclose; default the gate's (`'facts'`). `'raw'` adds the arguments to caller records. */
+  readonly evidenceProfile?: EvidenceProfile;
+  /** Roles added to the gate's own (agent, finance, lead, ops, ops-lead), for a rulebook that names them. */
+  readonly roles?: Readonly<Record<string, { readonly tools: readonly string[] }>>;
   /** What a tool answers (also once {@link JournalGate.release} lets a hanging call go). Default `done <tool>`. */
   readonly answer?: (tool: string) => unknown;
 }
@@ -226,7 +231,7 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
   }));
   const built = createBuildBackend(tools);
   const names = Object.keys(SCHEMAS);
-  const roles = snapshotRoleConfig(ROLES, names, { mode: 'enforce', allowAll: false });
+  const roles = snapshotRoleConfig({ ...ROLES, ...options.roles }, names, { mode: 'enforce', allowAll: false });
   const rb = normaliseRulebook(options.rulebook ?? RULEBOOK, { tools: built.toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
   const hash = policyHash(rb);
   const clock = createGateClock({ wall: () => home.clock.t });
@@ -277,6 +282,7 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
     principalKey: () => keys.principal,
     requestKey: () => keys.request,
     holdSweepMs: 0,
+    ...(options.evidenceProfile === undefined ? {} : { evidenceProfile: options.evidenceProfile }),
   });
   const signal = new AbortController().signal;
   const record = async (holdId: string, under: LoadedKeyRing = keys.content): Promise<CallHoldRecord | undefined> =>

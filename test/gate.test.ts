@@ -16,6 +16,8 @@ import { createBuildBackend, normalizeResult, toolFailure } from '../src/backend
 import type { BuildToolDefinition, GateHandlerContext, ToolBackend } from '../src/backend.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { Principal } from '../src/contracts.js';
+import { admitPrincipal } from '../src/identity/limits.js';
+import { createStaticPrincipal } from '../src/identity/static.js';
 import type { RoleConfig, ToolDefinition } from '../src/types.js';
 import { createPipeline } from '../src/pipeline/stages.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
@@ -821,5 +823,82 @@ describe('review round 1 (R1-C)', () => {
     expect((declared.content[0] as { text: string }).text).not.toMatch(/CLOCK_UNAVAILABLE/);
     expect(gate.clockMetrics().refusals).toBe(0);
     gate.destroy();
+  });
+});
+
+// ─── Principals from outside (draft §7; 20-07b) ─────────────────────────────────
+
+describe('gate: a principal handed to createGate goes through the identity check (draft §7)', () => {
+  const CREATE_GATE_LINE = "MCPack: a caller of createGate gave a principal over MCPack's identity limits; it was refused.";
+  /** The identity-limit lines console.warn printed. */
+  const limitLines = (warn: { mock: { calls: unknown[][] } }): unknown[] =>
+    warn.mock.calls.map((call) => call[0]).filter((line) => typeof line === 'string' && line.includes('identity limits'));
+  const scopes = (n: number): readonly string[] => Object.freeze(Array.from({ length: n }, (_, i) => `scope-${i}`));
+  /** Every caller is admin ('*'), whatever its subject: only the identity check can refuse it. */
+  const ADMIN = (): string => 'admin';
+
+  it('a principal over the scope limit is refused on every path as an unusable one is, and nothing runs or is recorded; the createGate line is printed once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { gate, engine, backendCall } = makeGate({ roleOf: ADMIN });
+    const over = Object.freeze({ ...BOB, scopes: scopes(129) }) as Principal;
+    expect(await gate.callTool(over, 'list_payments', {}, signal())).toEqual(unknownTool('list_payments'));
+    expect(await gate.callTool(over, 'call_tool', { name: 'list_payments', arguments: {} }, signal())).toEqual(unknownTool('list_payments'));
+    expect(await gate.callTool(over, 'search_tools', { query: 'payments' }, signal())).toEqual(unknownTool('search_tools'));
+    expect(await gate.callTool(over, 'declare_intent', { goal: 'list payments', tools: ['list_payments'] }, signal())).toEqual(
+      unknownTool('declare_intent'),
+    );
+    await gate.scanRefused(over, 'invisible');
+    const client = await rawConnect(gate.newServer(over));
+    expect(await client.callTool({ name: 'list_payments', arguments: {} })).toEqual(unknownTool('list_payments'));
+    expect(backendCall).not.toHaveBeenCalled();
+    expect(engine.getAnalytics().denials).toEqual([]);
+    expect(limitLines(warn)).toEqual([CREATE_GATE_LINE]);
+    // At the limit, the same principal is served.
+    expect(await gate.callTool(Object.freeze({ ...BOB, scopes: scopes(128) }) as Principal, 'list_payments', {}, signal())).toEqual(
+      text('ran list_payments'),
+    );
+  });
+
+  it('carry 14: a lone surrogate in the subject or a scope is refused as an unusable principal, silently', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { gate, backendCall } = makeGate({ roleOf: ADMIN });
+    for (const lone of [{ subject: 'bob\uD800' }, { scopes: Object.freeze(['payments', '\uDC00']) }]) {
+      const caller = Object.freeze({ ...BOB, ...lone }) as Principal;
+      expect(await gate.callTool(caller, 'list_payments', {}, signal())).toEqual(unknownTool('list_payments'));
+      expect(await gate.callTool(caller, 'call_tool', { name: 'list_payments', arguments: {} }, signal())).toEqual(unknownTool('list_payments'));
+    }
+    expect(backendCall).not.toHaveBeenCalled();
+    expect(limitLines(warn)).toEqual([]);
+  });
+
+  it('a shallow-frozen principal: what a call used doesn\'t change when its scopes array changes later, and the next call is checked again', async () => {
+    const { gate, recorded } = makeGate({ roleOf: ADMIN });
+    const mutable = ['payments:read'];
+    const shallow = Object.freeze({ ...BOB, scopes: mutable }) as Principal;
+    expect(await gate.callTool(shallow, 'list_payments', {}, signal())).toEqual(text('ran list_payments'));
+    const first = recorded[0]!.ctx.principal;
+    expect(first).not.toBe(shallow);
+    expect(Object.isFrozen(first.scopes)).toBe(true);
+    mutable.push('payments:write');
+    expect(first.scopes).toEqual(['payments:read']);
+    // The next call copies and checks what the principal holds then.
+    expect(await gate.callTool(shallow, 'call_tool', { name: 'list_payments', arguments: {} }, signal())).toEqual(text('ran list_payments'));
+    expect(recorded[1]!.ctx.principal.scopes).toEqual(['payments:read', 'payments:write']);
+    mutable.push('\uD800');
+    expect(await gate.callTool(shallow, 'list_payments', {}, signal())).toEqual(unknownTool('list_payments'));
+    expect(recorded).toHaveLength(2);
+  });
+
+  it('a principal MCPack made or admitted passes without a copy: the same object reaches the handler context, directly, through call_tool and over newServer', async () => {
+    const { gate, recorded } = makeGate({ roleOf: ADMIN });
+    const admitted = admitPrincipal(Object.freeze({ ...BOB, subject: 'carol' }))!;
+    const made = createStaticPrincipal({ issuer: 'test-issuer', subject: 'dave', tenant: 'corp/t1', userKey: 'dave-key', role: 'admin' });
+    for (const principal of [admitted, made]) {
+      await gate.callTool(principal, 'list_payments', {}, signal());
+      await gate.callTool(principal, 'call_tool', { name: 'list_payments', arguments: {} }, signal());
+      const client = await rawConnect(gate.newServer(principal));
+      await client.callTool({ name: 'list_payments', arguments: {} });
+      for (const { ctx } of recorded.splice(0)) expect(ctx.principal).toBe(principal);
+    }
   });
 });

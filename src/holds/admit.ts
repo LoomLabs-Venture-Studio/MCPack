@@ -70,7 +70,7 @@ import type { EvidenceProfile } from '../evidence/profile.js';
 import { genericRefusal } from '../pipeline/refusals.js';
 import type { StagedCall } from '../pipeline/stages.js';
 import { targetOfCall, pointerTokens } from '../rulebook/target.js';
-import { buildCallerEvidence, buildHoldEvent, commitDenied, toolRefOf, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, commitDenied, evidenceKey, toolRefOf, withRecords } from '../state/records.js';
 import type { EvidenceRecord, Facts, HoldEvent, StateStore } from '../state/store.js';
 import { CARRIED_KEY } from '../journal/chain.js';
 import { retiredRing } from '../keys/provider.js';
@@ -136,6 +136,18 @@ export interface HoldAdmissionOptions {
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
 const bytesOf = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
+/**
+ * A record's size as the journal writer measures it against `recordBytes`:
+ * the UTF-8 of `JSON.stringify([key, value])`, its key included (`recordBytes`
+ * in src/journal/file-store.ts). Admission checks the sealed request at its
+ * real size, and the hold and authorized records at their worst case, this
+ * way, so a call over the limit is refused here and the writer never refuses
+ * a batch about it (20-07a, 20-07b). The authorized estimate leaves the
+ * upstream stamp of proxy and wrap mode (at most 78 bytes) to its slack,
+ * measured at 3,234 bytes; the hold estimate's slack covers role names that
+ * JSON escapes (test/admission.test.ts).
+ */
+const recordBytesOf = (key: string, value: unknown): number => bytesOf([key, value]);
 
 /** The mandatory facts of a held call (ADR-004 decision 10), or undefined when the target can't be read. */
 export function holdFacts(rule: NormalisedToolRule | undefined, call: StagedCall): Record<string, string | number | boolean> | undefined {
@@ -400,7 +412,9 @@ export function createHoldAdmission(
     if (facts === undefined || bytesOf(facts) > PERSISTED_LIMITS.factsBytes) {
       return deny(call, 'hold.facts_unshowable', null);
     }
-    if (bytesOf(worstAuthorized(call, facts, policyHash)) > PERSISTED_LIMITS.recordBytes) {
+    // As the writer measures it, its key included (20-07b; draft §7: never refused at the writer).
+    const authorized = worstAuthorized(call, facts, policyHash);
+    if (recordBytesOf(evidenceKey(authorized), authorized) > PERSISTED_LIMITS.recordBytes) {
       return deny(call, 'record_too_large', null);
     }
 
@@ -518,8 +532,8 @@ export function createHoldAdmission(
         resultSeals: seals.remaining,
       };
       if (
-        bytesOf(worstHold(record)) > PERSISTED_LIMITS.recordBytes ||
-        bytesOf(sealedRequest) > PERSISTED_LIMITS.recordBytes
+        recordBytesOf(holdKey, worstHold(record)) > PERSISTED_LIMITS.recordBytes ||
+        recordBytesOf(requestKeyOf(holdKey), sealedRequest) > PERSISTED_LIMITS.recordBytes
       ) {
         return deny(call, 'record_too_large', facts);
       }

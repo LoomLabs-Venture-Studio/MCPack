@@ -115,4 +115,14 @@ export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
  * a deeper delegation chain or a longer subject refuses the token; a longer role name is a configuration error.
  * A call whose worst-case 'authorized' record wouldn't fit recordBytes is denied at hold time (ADR-004 decision 12).
  */
-export const PERSISTED_LIMITS = { toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, resultRefBytes: 256, factsBytes: 1024, attempts: 8, planTargets: 10, targetBytes: 128, overrideReasonChars: 500, rulesFired: 16, ruleIdBytes: 64, scores: 16, delegationHops: 8, subjectBytes: 256, roleBytes: 64 } as const;
+export const PERSISTED_LIMITS = {
+  toolNameBytes: 128, goalChars: 500, recordBytes: 16 * 1024, batchBytes: 4 * 1024 * 1024, heldRequestBytes: 8 * 1024, heldResultBytes: 8 * 1024, attestationBytes: 4 * 1024, resultRefBytes: 256, factsBytes: 1024, attempts: 8, planTargets: 10, targetBytes: 128, overrideReasonChars: 500, rulesFired: 16, ruleIdBytes: 64, scores: 16, delegationHops: 8, subjectBytes: 256, roleBytes: 64,
+  principalScopes: 128,          // scopes per principal
+  scopeBytes: 256,               // UTF-8 bytes per scope
+  principalScopesBytes: 4096,    // UTF-8 bytes of JSON.stringify(scopes): the stored size, brackets, quotes, commas and escapes included
+  issuerBytes: 2048,             // UTF-8 bytes of issuer (a configured URL)
+  tenantBytes: 289,              // UTF-8 bytes of tenant: a 32-byte namespace, "/" and a 256-byte label (TENANT_BYTES, src/identity/static.ts)
+  principalKeyBytes: 2048,       // UTF-8 bytes of budgetKey, and of userKey
+  principalClaims: 64,           // keys in claims
+  claimNameBytes: 256,           // UTF-8 bytes per claims key
+} as const;

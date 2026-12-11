@@ -11,7 +11,7 @@
  * hand. Runs that must become uncertain hang on a promise the test may
  * release; handler timeouts are 50 ms of real time.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash, randomBytes } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { OAuthError, OAuthErrorCode, Server, bearerAuthChallengeResponse } from '@modelcontextprotocol/server';
@@ -1737,5 +1737,47 @@ describe('EO: the new records on a real journal (§4.3)', () => {
     ]);
     expect(chain).toMatchObject({ ok: true });
     expect(verifyExit).toBe(MCPACK_EXIT.ok);
+  });
+});
+
+// ─── Principals from outside (draft §7; 20-07b) ─────────────────────────────────
+
+describe('dead letters: an operator from outside goes through the identity check (draft §7)', () => {
+  const APPROVALS_LINE = "MCPack: a caller of handle.approvals gave a principal over MCPack's identity limits; it was refused.";
+  const limitLines = (warn: { mock: { calls: unknown[][] } }): unknown[] =>
+    warn.mock.calls.map((call) => call[0]).filter((line) => typeof line === 'string' && line.includes('identity limits'));
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('an operator over the scope limit is answered by deadLetters, deadLetter and act as an unusable one: nothing seen, nothing settled, nothing recorded; the handle.approvals line is printed once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = fixture();
+    const { holdId } = await f.deadLetter();
+    const over = Object.freeze({ ...OPERATOR, scopes: Object.freeze(Array.from({ length: 129 }, (_, i) => `scope-${i}`)) }) as Principal;
+    // The operator, within the limits, sees the dead letter.
+    expect((await f.gate.approvals.deadLetters(OPERATOR)).items).toHaveLength(1);
+    expect(await f.view(OPERATOR, holdId)).toBeDefined();
+    const recorded = (await f.evidence('dead_letter')).length;
+    expect(await f.gate.approvals.deadLetters(over)).toEqual({ items: [] });
+    expect(await f.view(over, holdId)).toBeUndefined();
+    expect(await f.act(over, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'not_found' });
+    expect((await f.evidence('dead_letter')).length).toBe(recorded);
+    expect((await f.record(holdId)).status).toBe('uncertain');
+    expect(limitLines(warn)).toEqual([APPROVALS_LINE]);
+    // Still the operator's to settle.
+    expect(await f.act(OPERATOR, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+  });
+
+  it('an operator with a lone surrogate is refused silently', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = fixture();
+    const { holdId } = await f.deadLetter();
+    const lone = Object.freeze({ ...OPERATOR, userKey: 'person-d\uDC00' }) as Principal;
+    expect(await f.gate.approvals.deadLetters(lone)).toEqual({ items: [] });
+    expect(await f.view(lone, holdId)).toBeUndefined();
+    expect(await f.act(lone, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'not_found' });
+    expect((await f.record(holdId)).status).toBe('uncertain');
+    expect(limitLines(warn)).toEqual([]);
   });
 });
