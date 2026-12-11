@@ -40,7 +40,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import { createBuildBackend, type BuildToolDefinition } from '../src/backend.js';
+import { createBuildBackend, MAX_TOOL_LIST_PAGES, type BuildToolDefinition } from '../src/backend.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
 import { createFileOps, type FileOps } from '../src/journal/fileops.js';
 import { canonicalJson, encodeBatch, encodeRecord, HEADER_BYTES, type BatchHeader, type EvidenceEnvelope, type JournalRecord } from '../src/journal/format.js';
@@ -62,8 +62,10 @@ import {
   type McpackCliIo,
 } from '../src/journal/tool.js';
 import { MANIFEST_CHECK_JSON_KEYS } from '../src/manifest/cli.js';
-import { createMCPackProxy } from '../src/index.js';
-import { loadManifest, manifestToolEntry, MANIFEST_MAX_BYTES } from '../src/manifest/manifest.js';
+import { createMCPackProxy, createMCPackServer } from '../src/index.js';
+import { loadManifest, manifestToolEntry, manifestToolPins, MANIFEST_MAX_BYTES } from '../src/manifest/manifest.js';
+import { isEnvName, pinsFromUpstream } from '../src/manifest/pins.js';
+import { readUpstreams } from '../src/proxy.js';
 import type { KeyProvider } from '../src/keys/provider.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble } from '../src/serve.js';
@@ -812,10 +814,10 @@ describe('BIN-3: every copy stopped, and a "yes"', () => {
 
 describe('BIN-4: usage errors, --help and --version', () => {
   it.each([
-    [[], 'a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash or check'],
+    [[], 'a command is needed: journal verify, restore, accept-truncation or clock-reset; manifest hash, check or pins'],
     [['frob'], 'unknown command "frob"; the commands are journal and manifest'],
     [['journal'], 'journal needs a command: verify, restore, accept-truncation or clock-reset'],
-    [['manifest'], 'manifest needs a command: hash or check'],
+    [['manifest'], 'manifest needs a command: hash, check or pins'],
     [['journal', 'clock'], 'unknown command "journal clock"; journal\'s commands are verify, restore, accept-truncation or clock-reset'],
     [['journal', 'verify'], 'journal verify takes one journal directory'],
     [['journal', 'verify', 'a', 'b'], 'journal verify takes one journal directory'],
@@ -1295,6 +1297,7 @@ describe('BIN-7: journal verify --checkpoints compares the journal with a checkp
 // ── BIN-8: manifest pins (20-12a; 20-CONTRACTS-DRAFT §5.2) ───────────────────
 
 const SDK_UPSTREAM = fileURLToPath(new URL('./support/proxy-sdk-upstream.mjs', import.meta.url));
+const UPSTREAM_FIXTURE = fileURLToPath(new URL('./support/proxy-upstream.mjs', import.meta.url));
 const UPSTREAM_LOGS = join(ROOT, 'upstream-logs');
 mkdirSync(UPSTREAM_LOGS);
 let upstreamLogs = 0;
@@ -1362,5 +1365,265 @@ describe('BIN-8: manifest pins', () => {
     });
     await proxy.handle.destroy();
     await vi.waitFor(() => expect(startedPids(served.log).every((pid) => !alive(pid))).toBe(true), { timeout: 20_000, interval: 25 });
+  });
+
+  // The scriptable upstream (test/support/proxy-upstream.mjs) and its tools as it declares them.
+  const object = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object' as const, properties, required });
+  const FIXTURE_TOOLS = [
+    { name: 'echo', description: 'Echo the request it received', inputSchema: object({ text: { type: 'string' } }) },
+    { name: 'env_report', description: 'Report its own environment', inputSchema: object({}) },
+    { name: 'die', description: 'Exit without answering', inputSchema: object({}) },
+    {
+      name: 'issue_refund',
+      description: 'Refund an invoice',
+      inputSchema: object({ invoice_id: { type: 'string' }, amount: { type: 'integer', minimum: 0 } }, ['invoice_id', 'amount']),
+    },
+    { name: 'note', description: 'Write a note', inputSchema: object({ text: { type: 'string' } }) },
+  ];
+  const fixturePins = (upstream: string) => FIXTURE_TOOLS.map((tool) => manifestToolEntry(tool, upstream)).sort((a, b) => (a.name < b.name ? -1 : 1));
+
+  /** `manifest pins` over the scriptable upstream in `mode`, with `options` before `--`; checks the upstream is gone after. */
+  async function pinsOf(mode: string | undefined, options: string[] = [], { starts = 1 } = {}): Promise<Run> {
+    const upstream = upstreamArgv(UPSTREAM_FIXTURE, ...(mode === undefined ? [] : [`--mode=${mode}`]));
+    const run = await cli(['manifest', 'pins', ...options, '--', ...upstream.argv]);
+    expectStopped(upstream.log, starts);
+    return run;
+  }
+
+  /** The proxy starts on a manifest pinning `tools`, for the upstream in `mode`; then it is destroyed and its upstream gone. */
+  async function proxyStarts(id: string, mode: string | undefined, tools: unknown): Promise<void> {
+    const served = upstreamArgv(UPSTREAM_FIXTURE, ...(mode === undefined ? [] : [`--mode=${mode}`]));
+    const proxy = await createMCPackProxy({
+      allowAll: true,
+      upstreams: [{ id, transport: 'stdio', command: served.argv[0]!, args: served.argv.slice(1) }],
+      manifest: pinnedManifest(tools),
+    });
+    await proxy.handle.destroy();
+    await vi.waitFor(() => expect(startedPids(served.log).every((pid) => !alive(pid))).toBe(true), { timeout: 20_000, interval: 25 });
+  }
+
+  it('BIN-8: plain output is a JSON array sorted by name, one entry per line; --json is { upstream, tools }', CHILD, async () => {
+    const expected = fixturePins('tracker');
+    const plain = await pinsOf(undefined, ['--upstream', 'tracker']);
+    expect(plain).toEqual({
+      code: MCPACK_EXIT.ok,
+      stdout: `[\n${expected.map((entry, i) => `  ${JSON.stringify(entry)}${i < expected.length - 1 ? ',' : ''}`).join('\n')}\n]\n`,
+      stderr: '',
+    });
+    expect(expected.map((entry) => entry.name)).toEqual(['die', 'echo', 'env_report', 'issue_refund', 'note']);
+    const json = await pinsOf(undefined, ['--upstream', 'tracker', '--json']);
+    expect(json.code).toBe(MCPACK_EXIT.ok);
+    expect(json.stdout).toBe(`${asciiJson({ upstream: 'tracker', tools: expected })}\n`);
+    expect(Object.keys(JSON.parse(json.stdout) as object)).toEqual(['upstream', 'tools']);
+  });
+
+  it('BIN-8: a paged upstream gives every tool, by proxy mode\'s rules (a name repeated on a later page and a repeated cursor); its pins start the proxy', CHILD, async () => {
+    const run = await pinsOf('paged', ['--upstream', 'tracker']);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    // Page 3 repeats echo with another description: skipped, as startup skips it.
+    expect(JSON.parse(run.stdout)).toEqual(fixturePins('tracker'));
+    await proxyStarts('tracker', 'paged', JSON.parse(run.stdout));
+  });
+
+  it('BIN-8: an upstream that never stops paging is read for proxy mode\'s 1,000 pages, as startup reads it', CHILD, async () => {
+    const run = await pinsOf('endless', ['--upstream', 'tracker', '--json']);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    const { tools } = JSON.parse(run.stdout) as { tools: { name: string }[] };
+    expect(tools).toHaveLength(MAX_TOOL_LIST_PAGES);
+    expect(new Set(tools.map((tool) => tool.name))).toEqual(new Set(Array.from({ length: MAX_TOOL_LIST_PAGES }, (_, i) => `tool_${i + 1}`)));
+    await proxyStarts('tracker', 'endless', tools);
+  });
+
+  it('BIN-8: the command gets PATH and each --env variable (repeatable, set once), and nothing else of this environment', CHILD, async () => {
+    cleanups.push(() => vi.unstubAllEnvs());
+    vi.stubEnv('MCPACK_PINS_PASSED', 'a value the upstream may read');
+    vi.stubEnv('MCPACK_PINS_NOT_PASSED', 'not for the upstream');
+    const run = await pinsOf('env-tools', ['--upstream', 'tracker', '--env', 'MCPACK_PINS_PASSED', '--env', 'MCPACK_PINS_UNSET', '--env', 'MCPACK_PINS_PASSED']);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    expect((JSON.parse(run.stdout) as { name: string }[]).map((tool) => tool.name)).toEqual(['env_MCPACK_PINS_PASSED', 'env_PATH']);
+  });
+
+  it.each([
+    ['list-error', 'the upstream answered tools/list (page 1) with JSON-RPC error -32603: tools/list refused'],
+    ['list-error-page-2', 'the upstream answered tools/list (page 2) with JSON-RPC error -32603: tools/list refused'],
+    ['malformed-list', 'the upstream\'s answer to tools/list (page 1) isn\'t a valid tools/list result'],
+    [
+      'lone-surrogate',
+      'the upstream\'s tools can\'t be pinned: tools[5].inputSchema has a key with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses, so the manifest can\'t pin it.',
+    ],
+    ['duplicate-name', 'the upstream\'s tools can\'t be pinned: tools[5].name is also the name of tools[0]; each tool is listed once.'],
+  ])('BIN-8: an upstream in mode %s can\'t be pinned: exit 3, and it is stopped', CHILD, async (mode, message) => {
+    expect(await pinsOf(mode, ['--upstream', 'tracker'])).toEqual({ code: MCPACK_EXIT.invalid, stdout: '', stderr: `mcpack: ${message}\n` });
+  });
+
+  it.each([
+    ['exit-early', [], 'the upstream did not complete the MCP initialize handshake: it exited, closed its output or refused'],
+    ['error-on-initialize', [], 'the upstream did not complete the MCP initialize handshake: it exited, closed its output or refused'],
+    ['silent', ['--timeout-ms', '500'], 'the upstream didn\'t answer the MCP initialize handshake within 500 ms'],
+    // The handshake must be answered within the limit first, so a slow runner's start-up gets 3 s.
+    ['silent-list', ['--timeout-ms', '3000'], 'the upstream didn\'t answer tools/list (page 1) within 3,000 ms'],
+    ['exit-on-list', [], 'the upstream stopped before it answered tools/list (page 1): it exited or closed its output'],
+  ])('BIN-8: an upstream in mode %s didn\'t answer: exit 4, and it is stopped', CHILD, async (mode, options, message) => {
+    expect(await pinsOf(mode, ['--upstream', 'tracker', ...options])).toEqual({ code: MCPACK_EXIT.io, stdout: '', stderr: `mcpack: ${message}\n` });
+  });
+
+  it('BIN-8: a command that can\'t be started exits 4, naming the error code only', CHILD, async () => {
+    const missing = join(ROOT, 'no-such-upstream');
+    expect(await cli(['manifest', 'pins', '--upstream', 'tracker', '--', missing, '--token=secret'])).toEqual({
+      code: MCPACK_EXIT.io,
+      stdout: '',
+      stderr: 'mcpack: the upstream\'s command could not be started (ENOENT)\n',
+    });
+    expect(existsSync(missing)).toBe(false);
+  });
+
+  it('BIN-8: an upstream that ignores its stdin\'s end and SIGTERM is killed before the command returns (exit 0)', CHILD, async () => {
+    const run = await pinsOf('stubborn', ['--upstream', 'tracker']);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    expect(JSON.parse(run.stdout)).toEqual(fixturePins('tracker'));
+  });
+
+  it('BIN-8: --timeout-ms takes 1 to 600,000', CHILD, async () => {
+    expect((await pinsOf(undefined, ['--upstream', 'tracker', '--timeout-ms', '600000'])).code).toBe(MCPACK_EXIT.ok);
+    // 1 ms is a valid value: the run may time out (exit 4), but it isn't a usage error, and the command is stopped.
+    const upstream = upstreamArgv(UPSTREAM_FIXTURE);
+    const run = await cli(['manifest', 'pins', '--upstream', 'tracker', '--timeout-ms', '1', '--', ...upstream.argv]);
+    expect([MCPACK_EXIT.ok, MCPACK_EXIT.io]).toContain(run.code);
+    expect(startedPids(upstream.log).every((pid) => !alive(pid))).toBe(true);
+  });
+
+  it('BIN-8: without the client package, the command form exits 4 and starts nothing', async () => {
+    const log = join(UPSTREAM_LOGS, 'never-started.log');
+    const outcome = await pinsFromUpstream({
+      upstream: 'tracker',
+      command: process.execPath,
+      args: [UPSTREAM_FIXTURE, `--log=${log}`],
+      env: [],
+      timeoutMs: 1_000,
+      importClient: () => Promise.reject(new Error('Cannot find package')),
+    });
+    expect(outcome).toEqual({
+      status: 'io',
+      message: 'manifest pins with a command needs the optional peer dependency @modelcontextprotocol/client. Install it with: npm install @modelcontextprotocol/client',
+    });
+    expect(existsSync(log)).toBe(false);
+  });
+
+  const usageCases: [string[], string][] = [
+    [['manifest', 'pins', '--', 'node'], '--upstream is required: the upstream the tools are pinned under (local, wrap or the proxy upstream\'s ID)'],
+    [['manifest', 'pins', '--upstream', 'a', '--upstream', 'b', '--', 'node'], '--upstream is given more than once'],
+    [['manifest', 'pins', '--upstream', 'a'], 'manifest pins needs the upstream\'s command after --, or --tools <file>'],
+    [['manifest', 'pins', '--upstream', 'a', 'node', 'server.js'], 'manifest pins takes no operand: the upstream\'s command and its arguments go after --'],
+    [['manifest', 'pins', 'x', '--upstream', 'a', '--', 'node'], 'manifest pins takes no operand: the upstream\'s command and its arguments go after --'],
+    [['manifest', '--', 'pins', '--upstream', 'a'], 'manifest pins takes no operand: the upstream\'s command and its arguments go after --'],
+    [['manifest', 'pins', '--upstream', 'a', '--'], 'the upstream\'s command must follow --'],
+    [['manifest', 'pins', '--upstream', 'a', '--', ''], 'the upstream\'s command must not be empty'],
+    [['manifest', 'pins', '--upstream', 'a', '--tools', 'f.json', '--', 'node'], '--tools and a command after -- are the two forms of manifest pins; give one of them'],
+    [['manifest', 'pins', '--upstream', 'a', '--tools', 'f.json', '--env', 'HOME'], '--env applies to a command after --, not to --tools'],
+    [['manifest', 'pins', '--upstream', 'a', '--tools', 'f.json', '--timeout-ms', '5'], '--timeout-ms applies to a command after --, not to --tools'],
+    [['manifest', 'pins', '--upstream', 'Local', '--tools', 'f.json'], '--upstream must be local (build mode), wrap (wrap mode) or a proxy upstream\'s ID: a lowercase letter, then up to 63 lowercase letters, digits, - or _'],
+    ...['Tracker', '1x', 'a b', `a${'b'.repeat(64)}`].map((id): [string[], string] => [
+      ['manifest', 'pins', '--upstream', id, '--', 'node'],
+      '--upstream must be the upstream\'s ID, as in config.upstreams[0].id: a lowercase letter, then up to 63 lowercase letters, digits, - or _',
+    ]),
+    ...['TOKEN=secret-value', 'lower', '1ABC', 'A-B'].map((env): [string[], string] => [
+      ['manifest', 'pins', '--upstream', 'a', '--env', 'PATH', '--env', env, '--', 'node'],
+      '--env takes the name of a variable to copy from this environment ([A-Z_][A-Z0-9_]*), never its value',
+    ]),
+    [['manifest', 'pins', '--upstream', 'a', '--env', '', '--', 'node'], '--env must not be empty'],
+    ...['0', '600001', '1.5', '01', '-5', 'x', '1e3'].map((ms): [string[], string] => [
+      ['manifest', 'pins', '--upstream', 'a', `--timeout-ms=${ms}`, '--', 'node'],
+      '--timeout-ms must be a whole number of milliseconds from 1 to 600000',
+    ]),
+    [['journal', 'verify', 'd', '--env', 'HOME', '--env', 'USER'], '--env does not apply to journal verify'],
+    [['manifest', 'hash', 'f', '--upstream', 'a'], '--upstream does not apply to manifest hash'],
+    [['manifest', 'check', 'f', '--tools', 't'], '--tools does not apply to manifest check'],
+  ];
+  it.each(usageCases)('BIN-8: %j is a usage error (exit 2), and nothing is started or read', async (argv, message) => {
+    const run = await cli(argv);
+    expect(run).toEqual({ code: MCPACK_EXIT.usage, stdout: '', stderr: `mcpack: ${message} (see mcpack --help)\n` });
+    expect(run.stderr).not.toContain('secret');
+  });
+
+  it('BIN-8: other commands\' parsing is unchanged: -- before an operand, and their options', async () => {
+    const file = manifestFile(doc());
+    const hash = await cli(['manifest', 'hash', file]);
+    expect(hash.code).toBe(MCPACK_EXIT.ok);
+    expect(await cli(['manifest', 'hash', '--', file])).toEqual(hash);
+    expect(await cli(['manifest', 'check', '--json', '--', file])).toEqual(await cli(['manifest', 'check', file, '--json']));
+  });
+
+  it('BIN-8: --help shows both forms', async () => {
+    expect(MCPACK_USAGE).toContain('  manifest pins --upstream <id> [--env NAME]... [--timeout-ms N] [--json] -- <command> [args...]\n');
+    expect(MCPACK_USAGE).toContain('  manifest pins --tools <file> --upstream <local|wrap|id> [--json]\n');
+    expect(MCPACK_USAGE).toContain('(default 30000; 1 to 600000)');
+  });
+
+  it('BIN-8: --env names follow proxy mode\'s rule for config.upstreams[0].env', () => {
+    for (const name of ['PATH', 'A', '_X', 'TOKEN_2', 'A_B_C', 'lower', '1ABC', 'A-B', 'A B', 'X=1', '']) {
+      let proxyAccepts = true;
+      try {
+        readUpstreams([{ id: 'a', transport: 'stdio', command: 'node', env: [name] }]);
+      } catch {
+        proxyAccepts = false;
+      }
+      expect(isEnvName(name)).toBe(proxyAccepts);
+    }
+  });
+});
+
+describe('BIN-8: manifest pins --tools', () => {
+  const DEFINITIONS = TOOLS.map(({ handler: _h, ...definition }) => definition);
+
+  /** A tools file: a value as JSON, or bytes or text as given. */
+  function toolsFile(content: unknown): string {
+    const file = join(MANIFESTS, `tools-${++manifests}.json`);
+    writeFileSync(file, typeof content === 'string' || content instanceof Uint8Array ? content : JSON.stringify(content, null, 2));
+    return file;
+  }
+
+  it('BIN-8: build mode\'s tools under local are manifestToolPins\'s; pasted into a manifest, the server starts', async () => {
+    const run = await cli(['manifest', 'pins', '--tools', toolsFile([...DEFINITIONS].reverse()), '--upstream', 'local']);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    const tools = JSON.parse(run.stdout) as unknown[];
+    expect(tools).toEqual(manifestToolPins(DEFINITIONS, 'local'));
+    const server = await createMCPackServer({ name: 'payments', version: '1.0.0', allowAll: true, tools: TOOLS, manifest: pinnedManifest(tools) });
+    await server.handle.destroy();
+  });
+
+  it('BIN-8: wrap, --json, other members ignored, an empty list, and names outside ASCII as \\u escapes', async () => {
+    const tools = [{ name: 'r\u00e9sum\u00e9', title: 'ignored', annotations: { readOnlyHint: true } }, { name: 'z\u202etool', description: 'bidi' }];
+    const run = await cli(['manifest', 'pins', '--json', '--tools', toolsFile(tools), '--upstream', 'wrap']);
+    expect(run.code).toBe(MCPACK_EXIT.ok);
+    expect(run.stdout).toMatch(/^[\x20-\x7e\n]*$/);
+    expect(JSON.parse(run.stdout)).toEqual({ upstream: 'wrap', tools: manifestToolPins(tools, 'wrap') });
+    const plain = await cli(['manifest', 'pins', '--tools', toolsFile(tools), '--upstream', 'wrap']);
+    expect(plain.stdout).toContain('"name":"r\\u00e9sum\\u00e9"');
+    expect(JSON.parse(plain.stdout)).toEqual(manifestToolPins(tools, 'wrap'));
+    expect(await cli(['manifest', 'pins', '--tools', toolsFile([]), '--upstream', 'local'])).toEqual({ code: MCPACK_EXIT.ok, stdout: '[]\n', stderr: '' });
+  });
+
+  it('BIN-8: a file that can\'t be read exits 4; one that isn\'t UTF-8, JSON or an array, or a tool that can\'t be pinned, exits 3', async () => {
+    const missing = join(MANIFESTS, 'no-tools.json');
+    expect(await cli(['manifest', 'pins', '--tools', missing, '--upstream', 'local'])).toEqual({
+      code: MCPACK_EXIT.io, stdout: '', stderr: `mcpack: the tools file ${JSON.stringify(missing)} can't be read (ENOENT)\n`,
+    });
+    expect(await cli(['manifest', 'pins', '--tools', MANIFESTS, '--upstream', 'local'])).toEqual({
+      code: MCPACK_EXIT.io, stdout: '', stderr: `mcpack: the tools file ${JSON.stringify(MANIFESTS)} can't be read (EISDIR)\n`,
+    });
+    const refused = async (content: unknown, message: string): Promise<void> => {
+      const file = toolsFile(content);
+      expect(await cli(['manifest', 'pins', '--tools', file, '--upstream', 'local'])).toEqual({
+        code: MCPACK_EXIT.invalid, stdout: '', stderr: `mcpack: the tools file ${JSON.stringify(file)} ${message}\n`,
+      });
+    };
+    await refused(Uint8Array.from([0x5b, 0xff, 0x5d]), 'isn\'t valid UTF-8');
+    await refused('[{"name": "a"},', 'isn\'t valid JSON (Unexpected end of JSON input)');
+    await refused({ tools: DEFINITIONS }, 'must hold a JSON array of tools as tools/list lists them, but it holds an object');
+    await refused('"a"', 'must hold a JSON array of tools as tools/list lists them, but it holds a string');
+    await refused('null', 'must hold a JSON array of tools as tools/list lists them, but it holds null');
+    await refused([...DEFINITIONS, { name: 'call_tool' }], 'can\'t be pinned: tools[2].name is reserved by MCPack\'s standard tool surface (search_tools, declare_intent, call_tool); rename the tool.');
+    await refused([{ name: 'a', description: 5 }], 'can\'t be pinned: tools[0].description must be a string when given, but it is a number.');
+    await refused('[{"name": "a", "inputSchema": {"type": "object", "title": "\\ud800"}}]', 'can\'t be pinned: tools[0].inputSchema has a string with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses, so the manifest can\'t pin it.');
   });
 });
