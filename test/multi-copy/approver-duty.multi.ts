@@ -9,6 +9,10 @@
  * - DU-7: the default socket follows §6.4, in the journal directory and,
  *   when that path is too long, per deployment under the OS temp directory;
  *   `mcpack-approve --journal` finds both.
+ * - 20-11b (draft §5.5, §5.6): `createApproverClient({ journal })` in the
+ *   test's own process finds a long journal path's per-deployment socket from
+ *   the journal; a standby copy's `whenActive()` resolves once the holder
+ *   exits and it binds.
  * - T-M2: a hold created through copy A and approved through copy B's API
  *   runs once; check-backs through either copy see it and its result; one
  *   operation sent to both at once makes one hold.
@@ -150,6 +154,50 @@ describe('the approver listener as a single duty', () => {
       expect(() => readFileSync(expected)).toThrow();
     },
     60_000,
+  );
+
+  it(
+    "§5.5, §5.6: an approver tool in its own process finds a long journal path's socket from the journal alone, and a standby copy's whenActive() resolves once the holder exits and it binds",
+    async () => {
+      // A journal directory whose socket path is over 103 bytes: the per-deployment socket, named only in the journal.
+      const deep = join(root(), 'w'.repeat(40), 'z'.repeat(40));
+      mkdirSync(deep, { recursive: true });
+      const id = `wa-${process.pid}`;
+      const d = copyDeployment(deep, { developerApprover: true, deploymentId: id });
+      expect(journalSocketPath(d.journalDir)).toBeUndefined();
+      const client = createApproverClient({ journal: d.journalDir, token: readFileSync(d.tokenFile!, 'utf8').trim() });
+      // Before any copy ran: nothing is listening yet, and nothing is sent.
+      await expect(client.listHolds()).rejects.toMatchObject({
+        code: 'network',
+        message: 'MCPack: no approver listener is listening at this socket yet; no token was sent.',
+      });
+
+      const a = await start(d);
+      await a.request('listen');
+      // The first copy takes the duty: its whenActive() resolves once it listens.
+      expect(await a.request<ListenerState>('whenActive')).toMatchObject({ active: true });
+      const b = await start(d);
+      await b.request('listen');
+      expect(await active(b)).toBe(false);
+      let standbyListening = false;
+      const standby = b.request<ListenerState>('whenActive').then((state) => {
+        standbyListening = true;
+        return state;
+      });
+      // The client finds the holder's socket from the listener duty's record.
+      expect((await client.listHolds()).holds).toEqual([]);
+      expect(standbyListening).toBe(false);
+      expect(await active(b)).toBe(false);
+
+      await a.close();
+      const state = await standby;
+      expect(state?.active).toBe(true);
+      expect(state?.address.socketPath).toBe(join(tmpdir(), `mcpack-${process.getuid!()}`, `${id}.sock`));
+      // Every copy of the deployment uses the same path, so the client's kept path still reaches the API.
+      expect((await client.listHolds()).holds).toEqual([]);
+      await b.close();
+    },
+    90_000,
   );
 
   it(

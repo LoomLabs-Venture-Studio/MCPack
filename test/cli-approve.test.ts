@@ -621,7 +621,8 @@ describe('CLI-1: mcpack-approve checks the socket before any token is sent', { t
       [link, linux(), 'the approver socket is not a socket (a symlink or another kind of file); no token was sent.'],
       [join(dirLink, 'api.sock'), linux(), 'the approver socket directory is not a directory (it may be a symlink); no token was sent.'],
       [good.socketPath, linux({ uid: process.getuid!() + 1 }), 'the approver socket or its directory is owned by another user; no token was sent.'],
-      [join(open, 'missing.sock'), linux(), 'the approver socket could not be checked (ENOENT); no token was sent.'],
+      // B-20-13: a socket that isn't there yet is the client's network error, with its fixed message; still exit 1.
+      [join(open, 'missing.sock'), linux(), 'no approver listener is listening at this socket yet; no token was sent.'],
     ];
     for (const [socketPath, env, message] of cases) {
       for (const command of [['list'], ['show', 'hold_1'], ['approve', 'hold_1'], ['deny', 'hold_1']]) {
@@ -634,6 +635,13 @@ describe('CLI-1: mcpack-approve checks the socket before any token is sent', { t
     }
     expect(good.seen).toEqual([`Bearer ${file.token}`]);
     expect(openApi.seen).toEqual([]);
+    // --journal before the deployment's listener has bound its socket: the same message, exit 1.
+    const journal = join(await tempDir(), 'journal');
+    expect(await cli(['list', '--journal', journal, '--token-file', file.path])).toEqual({
+      code: APPROVE_EXIT.refused,
+      stdout: '',
+      stderr: 'mcpack-approve: no approver listener is listening at this socket yet; no token was sent.\n',
+    });
   });
 
   it('CLI-1: a deployment\'s real listener whose directory is opened to 0755 after it started gets no token, and the hold stays pending', async () => {

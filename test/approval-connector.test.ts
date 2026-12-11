@@ -40,6 +40,10 @@ import type { Principal } from '../src/contracts.js';
 import type { HoldView } from '../src/approver/hold-view.js';
 import { ApproverClientError, createApproverClient } from '../src/approver/client.js';
 import type { ApproverClient } from '../src/approver/client.js';
+import { journalSocketPath } from '../src/approver/listener.js';
+import { journalSocketFor } from '../src/approver/socket-lookup.js';
+import { dutyKey } from '../src/journal/duties.js';
+import { firstCheckpoint, JournalBuilder, stateRecord, T0 as JOURNAL_T0, writerRecord } from './support/journal-builder.js';
 import { runApprovalConnector } from '../src/approver/connector.js';
 import type { ApprovalConnector, ApprovalConnectorContext } from '../src/approver/connector.js';
 import { HOLD_WEBHOOK_HEADERS, holdWebhookSignature } from '../src/events/webhook.js';
@@ -55,6 +59,13 @@ import type { MCPackApproverListener, MCPackConfig } from '../src/types.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer, TestIssuer } from './support/identity-kit.js';
 import type { IssuerServer } from './support/identity-kit.js';
 import { textOf } from './support/counting-upstream.js';
+
+// The journal socket lookup, spied on and calling through: the `{ journal }` client tests count lookups (draft §5.5).
+vi.mock('../src/approver/socket-lookup.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/approver/socket-lookup.js')>();
+  return { ...real, journalSocketFor: vi.fn(real.journalSocketFor) };
+});
+const lookup = vi.mocked(journalSocketFor);
 
 // ─── The deployment ────────────────────────────────────────────────────────────
 
@@ -1002,7 +1013,8 @@ describe('createApproverClient: the approver API v0 over the socket or loopback 
       [link, uid, 'MCPack: the approver socket is not a socket (a symlink or another kind of file); no token was sent.'],
       [join(dirLink, 'api.sock'), uid, 'MCPack: the approver socket directory is not a directory (it may be a symlink); no token was sent.'],
       [file, uid, 'MCPack: the approver socket is not a socket (a symlink or another kind of file); no token was sent.'],
-      [join(open, 'missing.sock'), uid, 'MCPack: the approver socket could not be checked (ENOENT); no token was sent.'],
+      // A path that can't be checked for another reason than not being there (a file in the way): still unsafe.
+      [join(file, 'api.sock'), uid, 'MCPack: the approver socket could not be checked (ENOTDIR); no token was sent.'],
       [good, uid + 1, 'MCPack: the approver socket or its directory is owned by another user; no token was sent.'],
     ];
     for (const [path, as, message] of cases) {
@@ -1013,14 +1025,33 @@ describe('createApproverClient: the approver API v0 over the socket or loopback 
     expect(requests).toBe(1);
   });
 
+  it('B-20-13: a socket that doesn\'t exist (yet) is network, with one fixed message and nothing sent, in every socket mode', async () => {
+    const dir = await tempDir();
+    const missing = [join(dir, 'missing.sock'), join(dir, 'no-such-dir', 'missing.sock')];
+    for (const path of missing) {
+      const client = createApproverClient({ socketPath: path, token: 'secret-token' });
+      const error = await client.listHolds().then(() => undefined, (e: unknown) => e as ApproverClientError);
+      expect(error, path).toBeInstanceOf(ApproverClientError);
+      expect(error, path).toMatchObject({ code: 'network', status: undefined, message: 'MCPack: no approver listener is listening at this socket yet; no token was sent.' });
+      expect(error!.message).not.toMatch(/secret|missing|mcpack-ac-/);
+    }
+  });
+
   it('refuses bad options at creation, never repeating a URL or a token', () => {
     const secret = 'secret-token';
     const bad: [unknown, string][] = [
-      [null, 'MCPack: createApproverClient needs an options object { socketPath | url, token }.'],
-      [{ socketPath: '/x.sock', token: secret, extra: 1 }, 'MCPack: createApproverClient options have the unknown key "extra"; they accept "socketPath", "url", "token", "timeoutMs".'],
-      [{ token: secret }, 'MCPack: createApproverClient needs exactly one of socketPath and url.'],
-      [{ socketPath: '/x.sock', url: 'https://example.com', token: secret }, 'MCPack: createApproverClient needs exactly one of socketPath and url.'],
+      [null, 'MCPack: createApproverClient needs an options object { socketPath | url | journal, token }.'],
+      [
+        { socketPath: '/x.sock', token: secret, extra: 1 },
+        'MCPack: createApproverClient options have the unknown key "extra"; they accept "socketPath", "url", "journal", "token", "timeoutMs".',
+      ],
+      [{ token: secret }, 'MCPack: createApproverClient needs exactly one of socketPath, url and journal.'],
+      [{ socketPath: '/x.sock', url: 'https://example.com', token: secret }, 'MCPack: createApproverClient needs exactly one of socketPath, url and journal.'],
+      [{ socketPath: '/x.sock', journal: '/var/lib/mcpack/secret-dir', token: secret }, 'MCPack: createApproverClient needs exactly one of socketPath, url and journal.'],
+      [{ url: 'https://example.com', journal: '/var/lib/mcpack/secret-dir', token: secret }, 'MCPack: createApproverClient needs exactly one of socketPath, url and journal.'],
       [{ socketPath: 'relative.sock', token: secret }, 'MCPack: the approver client socketPath must be an absolute path.'],
+      [{ journal: 'relative/secret-dir', token: secret }, 'MCPack: the approver client journal must be an absolute path.'],
+      [{ journal: 5, token: secret }, 'MCPack: the approver client journal must be an absolute path.'],
       [{ url: 'not a url secret-url', token: secret }, 'MCPack: the approver client url is not a valid URL.'],
       [{ url: 'http://example.com/secret-url', token: secret }, 'MCPack: the approver client url must use https: (http: only to a loopback host), but it uses http://.'],
       [{ url: 'ftp://example.com/secret-url', token: secret }, 'MCPack: the approver client url must use https: (http: only to a loopback host), but it uses ftp://.'],
@@ -1039,10 +1070,17 @@ describe('createApproverClient: the approver API v0 over the socket or loopback 
       expect(error?.message).toBe(message);
       expect(error?.message).not.toMatch(/secret|example\.com/);
     }
-    // POSIX only for the socket, as the listener.
+    // POSIX only for the socket, as the listener, found from a journal or not.
     expect(() => createApproverClient({ socketPath: '/x.sock', token: secret }, { platform: 'win32', uid: undefined })).toThrow(
       'MCPack: the approver API is POSIX-only in this release (named pipes are planned).',
     );
+    expect(() => createApproverClient({ journal: '/var/lib/mcpack/p', token: secret }, { platform: 'win32', uid: undefined })).toThrow(
+      'MCPack: the approver API is POSIX-only in this release (named pipes are planned).',
+    );
+    // Construction stays synchronous and does no I/O: a journal that doesn't exist is only looked at by a request.
+    lookup.mockClear();
+    expect(typeof createApproverClient({ journal: '/nonexistent/mcpack/journal', token: secret }).listHolds).toBe('function');
+    expect(lookup).not.toHaveBeenCalled();
     // https and a base path are fine.
     expect(Object.keys(createApproverClient({ url: 'https://approvals.example.com/mcpack/', token: secret })).sort()).toEqual([
       'act',
@@ -1052,6 +1090,130 @@ describe('createApproverClient: the approver API v0 over the socket or loopback 
       'listDeadLetters',
       'listHolds',
     ]);
+  });
+});
+
+// ─── The approver client from a journal (draft §5.5) ────────────────────────────
+
+/** A stand-in approver API on a Unix socket at `path` (its directory 0700): every request answers `{ holds: [] }`. */
+async function fakeApiAt(path: string): Promise<{ readonly requests: () => number }> {
+  let requests = 0;
+  const server = createServer((req, res) => {
+    requests += 1;
+    req.resume();
+    res.writeHead(200).end(JSON.stringify({ holds: [] }));
+  });
+  await fsp.mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  await new Promise<void>((resolve) => server.listen(path, resolve));
+  cleanups.push(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  return { requests: () => requests };
+}
+
+/** A journal file in `dir`, as the file store writes it: the first checkpoint, then the listener duty's record naming `socket` when given. */
+async function writeJournal(dir: string, socket?: string): Promise<void> {
+  await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+  const journal = new JournalBuilder();
+  journal.add([firstCheckpoint(), writerRecord(1)]);
+  if (socket !== undefined) journal.add([stateRecord(dutyKey('listener'), { v: 0, epoch: 1, writer: 1, at: JOURNAL_T0, socket })]);
+  journal.writeTo(join(dir, 'journal'));
+}
+
+/** A journal directory whose `approver/approver.sock` is over the 103-byte socket path limit (§6.4). */
+async function longJournalDir(): Promise<string> {
+  const dir = join(await tempDir(), 'l'.repeat(50), 'm'.repeat(40));
+  expect(journalSocketPath(dir)).toBeUndefined();
+  return dir;
+}
+
+const NO_LISTENER = 'MCPack: no approver listener is listening at this socket yet; no token was sent.';
+
+describe.skipIf(process.platform === 'win32')('createApproverClient({ journal }): the socket found as mcpack-approve --journal finds it (draft §5.5)', () => {
+  it('a short journal path: <journal>/approver/approver.sock, with no journal read (a record naming another socket is ignored); found once, then kept', async () => {
+    const journal = join(await tempDir(), 'j');
+    await writeJournal(journal, join(await tempDir(), 'other.sock'));
+    const api = await fakeApiAt(join(journal, 'approver', 'approver.sock'));
+    lookup.mockClear();
+    const client = createApproverClient({ journal, token: 'tok' });
+    for (let i = 0; i < 3; i += 1) expect(await client.listHolds()).toEqual({ holds: [] });
+    expect(api.requests()).toBe(3);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledWith(journal);
+    await expect(lookup.mock.results[0]!.value).resolves.toBe(join(journal, 'approver', 'approver.sock'));
+  });
+
+  it('a long journal path (over 103 bytes): the socket the listener duty\'s record names, read from the journal once, then kept', async () => {
+    const journal = await longJournalDir();
+    const socket = join(await tempDir(), 'deployment.sock');
+    await writeJournal(journal, socket);
+    const api = await fakeApiAt(socket);
+    lookup.mockClear();
+    const client = createApproverClient({ journal, token: 'tok' });
+    expect(await client.listHolds()).toEqual({ holds: [] });
+    expect(lookup).toHaveBeenCalledTimes(1);
+    await expect(lookup.mock.results[0]!.value).resolves.toBe(socket);
+    // Once found, the journal isn't read again, even after the journal is gone.
+    await fsp.rm(join(journal, 'journal'));
+    expect(await client.listHolds()).toEqual({ holds: [] });
+    expect(await client.getHold('hold_1')).toEqual({ holds: [] });
+    expect(api.requests()).toBe(3);
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it('before any listener ran: network with the fixed message and nothing sent; a later request finds the socket once the listener is up', async () => {
+    const secretToken = 'secret-token-value';
+    const failure = async (client: ApproverClient) => client.listHolds().then(() => undefined, (e: unknown) => e as ApproverClientError);
+
+    // A long path: no journal yet, then a journal whose listener hasn't run, then one whose listener recorded its socket.
+    const journal = await longJournalDir();
+    const socket = join(await tempDir(), 'deployment.sock');
+    const api = await fakeApiAt(socket);
+    lookup.mockClear();
+    const client = createApproverClient({ journal, token: secretToken });
+    for (const step of [async () => undefined, () => writeJournal(journal)]) {
+      await step();
+      const error = await failure(client);
+      expect(error).toBeInstanceOf(ApproverClientError);
+      expect(error).toMatchObject({ code: 'network', status: undefined, message: NO_LISTENER });
+      expect(error!.message).not.toMatch(/secret|deployment|mcpack-ac-/);
+    }
+    expect(api.requests()).toBe(0);
+    await writeJournal(journal, socket);
+    expect(await client.listHolds()).toEqual({ holds: [] });
+    expect(await client.listHolds()).toEqual({ holds: [] });
+    expect(api.requests()).toBe(2);
+    // Looked up before each request until found (three), then kept.
+    expect(lookup).toHaveBeenCalledTimes(3);
+
+    // A short path: the path is the journal's own, found at once; the socket isn't there until the listener binds it.
+    const short = join(await tempDir(), 'j');
+    lookup.mockClear();
+    const shortClient = createApproverClient({ journal: short, token: secretToken });
+    expect(await failure(shortClient)).toMatchObject({ code: 'network', message: NO_LISTENER });
+    const shortApi = await fakeApiAt(join(short, 'approver', 'approver.sock'));
+    expect(await shortClient.listHolds()).toEqual({ holds: [] });
+    expect(shortApi.requests()).toBe(1);
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it('the lookup counts against the request\'s timeoutMs: a lookup still running when it passes is a timeout, and nothing is sent after it', async () => {
+    const journal = await longJournalDir();
+    const socket = join(await tempDir(), 'deployment.sock');
+    await writeJournal(journal, socket);
+    const api = await fakeApiAt(socket);
+    lookup.mockClear();
+    // The journal read is slow: it ends only when the test lets it, after the request's 50 ms.
+    let finish!: (socket: string | undefined) => void;
+    lookup.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+    const client = createApproverClient({ journal, token: 'tok', timeoutMs: 50 });
+    const error = await client.listHolds().then(() => undefined, (e: unknown) => e as ApproverClientError);
+    expect(error).toMatchObject({ code: 'timeout', message: 'MCPack: the approver API did not answer within 50 ms.' });
+    finish(socket);
+    for (let i = 0; i < 5; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(api.requests()).toBe(0);
+    expect(lookup).toHaveBeenCalledTimes(1);
   });
 });
 

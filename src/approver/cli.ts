@@ -42,7 +42,7 @@
  *
  * @since v2.0 (Phase 18)
  */
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { HOLD_PAGE_MAX, HOLD_STATUSES } from '../approvals/queue.js';
 import type { ApprovalDecisionResponse } from '../approvals/queue.js';
@@ -51,11 +51,12 @@ import { escapeForDisplay } from '../display.js';
 import type { HoldStatus } from '../state/store.js';
 import { checkSocket, createApproverClient, isBearer, isHoldId, MAX_TOKEN_CHARS } from './client.js';
 import type { ApproverClient } from './client.js';
-import { DUTY_KEY_PREFIX, readDutyRecord } from '../journal/duties.js';
-import { createFileOps } from '../journal/fileops.js';
-import { inspectJournal } from '../journal/recover.js';
-import { currentEnvironment, defaultApproverSocketPath, journalSocketPath, POSIX_ONLY_MESSAGE, readPrivateTokenFile } from './listener.js';
+import { currentEnvironment, defaultApproverSocketPath, POSIX_ONLY_MESSAGE, readPrivateTokenFile } from './listener.js';
 import type { ListenerEnvironment } from './listener.js';
+import { journalSocketFor } from './socket-lookup.js';
+
+// Its own module since 20-11b (the client uses it too); exported here as before.
+export { journalSocketFor };
 
 /**
  * The exit codes: `ok` (0) the command did what was asked; `refused` (1) the
@@ -429,36 +430,4 @@ async function decide(
   }
   out(`${decision === 'approve' ? 'Approved' : 'Denied'} hold ${holdId}; its status is now ${text(answer.status)}.`);
   return APPROVE_EXIT.ok;
-}
-
-/**
- * The approver socket of the deployment whose journal directory is
- * `journalDir` (19-FORMAT-DRAFT §6.4; plan 19-12): `<dir>/approver/approver.sock`
- * when that path is at most 103 bytes. Otherwise the listener's socket is
- * `<os tmpdir>/mcpack-<uid>/<deployment.id>.sock`; the journal doesn't name
- * the deployment, so the path the listener duty last recorded in its epoch
- * record (`mcpack/duty/listener`) is read from the journal's complete
- * batches, without writing. Undefined when no listener recorded one.
- *
- * @since v2.0 (Phase 19)
- */
-export async function journalSocketFor(journalDir: string): Promise<string | undefined> {
-  const inJournal = journalSocketPath(journalDir);
-  if (inJournal !== undefined) return inJournal;
-  let socket: string | undefined;
-  const key = `${DUTY_KEY_PREFIX}listener`;
-  try {
-    await inspectJournal(join(journalDir, 'journal'), createFileOps(), {
-      onBatch: (batch) => {
-        for (const record of batch.records) {
-          if (record.kind !== 'state' || record.key !== key) continue;
-          const found = readDutyRecord(record.value)?.socket;
-          if (typeof found === 'string') socket = found;
-        }
-      },
-    });
-  } catch {
-    // An unreadable journal names no socket.
-  }
-  return socket;
 }
