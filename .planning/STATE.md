@@ -3,7 +3,7 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: planning
-stopped_at: Phase 20: board answered Q1-Q10 (2026-12-11); 20-02 and 20-04 merged into feat/20-conformance-e2e (PR #9, draft); 20-03 in review; next the contracts draft (20-01)
+stopped_at: Phase 20: wave 1 (20-02, 20-03, 20-04) merged into feat/20-conformance-e2e (PR #9, draft); contracts draft (20-01) reviewed twice, waiting for the board's sign-off
 last_updated: "2026-12-11T20:00:00.000Z"
 last_activity: 2026-12-11 -- Board answered Phase 20's Q1-Q10 after an independent review; 20-02 and 20-04 merged into the phase branch
 progress:
@@ -288,7 +288,7 @@ Last session: 2026-12-11
 Stopped at: Phase 19 merged to `main` (PR #4) at the board's "merge"; the phase branch and its worktrees are removed; reviews and scratch are archived outside the repo
 Resume file: None
 
-**Next action when resuming (Phase 20):** the board answered Q1–Q10 on 2026-12-11 (`20-CONTEXT.md`, "Board answers"; D-20-23). The CTO writes `20-CONTRACTS-DRAFT.md` (plan 20-01: independent review, then the board's sign-off) and the PLAN.md files for 20-05 to 20-16 from `20-PLAN-OUTLINE.md`. Wave 1: 20-02 and 20-04 merged into `feat/20-conformance-e2e` (draft PR #9); 20-03 in review. Planned by hand in the usual layout (no GSD commands; board, 2026-12-11); runs like Phase 19 (D-20-01).
+**Next action when resuming (Phase 20):** the board answered Q1–Q10 on 2026-12-11 (`20-CONTEXT.md`, "Board answers"; D-20-23). The CTO writes `20-CONTRACTS-DRAFT.md` (plan 20-01: independent review, then the board's sign-off) and the PLAN.md files for 20-05 to 20-16 from `20-PLAN-OUTLINE.md`. Wave 1: 20-02, 20-04 and 20-03 merged into `feat/20-conformance-e2e` (draft PR #9). The contracts draft had two independent review rounds (D-20-21) and waits for the board's sign-off; after it, the PLAN files for 20-05 to 20-16. Planned by hand in the usual layout (no GSD commands; board, 2026-12-11); runs like Phase 19 (D-20-01).
 
 **Earlier (Phase 19, done 2026-12-11):** the final CI run on the PR (all 12 jobs green on 36e27c3), the board's merge (PR #4, b444e33), CI on `main` (all 12 jobs green on 824d5eb), and `soak.yml` dispatched once on `main` (T-S1 PASS; board, item 13).
 

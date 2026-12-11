@@ -59,7 +59,8 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 - [x] Research (branch `plan/20-planning`): conformance suite, end-to-end example, ADR-004 revision, carry-list triage (`20-RESEARCH.md`).
 - [x] Draft context (D-20-01 to D-20-22, board questions Q1–Q10) and plan outline (16 plans, 5 waves): `20-CONTEXT.md`, `20-PLAN-OUTLINE.md`.
 - [x] Board decides Q1–Q10 (2026-12-11, after an independent review; switched to the reviewer's position on Q4g, Q7 and Q8). `20-CONTEXT.md` "Board answers", D-20-23.
-- [x] Phase branch `feat/20-conformance-e2e` opened; PLAN files for 20-02 (duty and drain fixes), 20-03 (one canonicaliser), 20-04 (checkpoint residuals) written; those three started (they need no board answer). 20-02 and 20-04 merged into the phase branch; draft phase PR #9 opened for CI.
+- [x] Phase branch `feat/20-conformance-e2e` opened; PLAN files for 20-02 (duty and drain fixes), 20-03 (one canonicaliser), 20-04 (checkpoint residuals) written; those three started (they need no board answer). 20-02, 20-04 and 20-03 merged into the phase branch (20-03 at 576920b: one canonicaliser, no hash changed); draft phase PR #9 opened for CI.
+- [ ] Contracts draft (20-01): two independent review rounds done (round 1: 56 findings; round 2: 22 findings, all adopted); revised draft at e23fa19 waits for the board's sign-off.
 - [ ] PLAN files for 20-01 and 20-05 to 20-16 after the board's answers; plan check.
 
 ### Sprint 3: Phase 19 (Sealed policy, shared journal and evidence) — DONE (merged 2026-12-11, PR #4)
