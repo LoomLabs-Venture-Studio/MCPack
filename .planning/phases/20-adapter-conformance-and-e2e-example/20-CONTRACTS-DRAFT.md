@@ -884,7 +884,7 @@ ws        = %x20 / %x09 / %x0A / %x0D
 | 5 | ` ⏎ {"method":"x" , "id" : "abc","p":[{"a":1,"a":2}]} ⏎ ` (whitespace around) | `"abc"` |
 | 6 | `{"a":"\\","id":1,"method":"x","p":{"__proto__":1}}` (an escaped backslash in a value) | `1` |
 | 7 | `{"id":1,"id":2,"method":"x"}` (two `id` members) | `null` |
-| 8 | `{"id":1,"id":2,"method":"x"}` (an escaped key) | `null` |
+| 8 | `{"id":1,"\u0069d":2,"method":"x"}` (an escaped key that decodes to `id`) | `null` |
 | 9 | `{"jsonrpc":"2.0","id":5,"result":{"a":1,"a":2}}` (a response) | `null` |
 | 10 | `{"id":5,"method":"x","error":{"code":1,"code":2}}` (has `error`) | `null` |
 | 11 | `{"id":5,"params":{"a":1,"a":2}}` (no `method`) | `null` |
