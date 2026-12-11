@@ -1659,6 +1659,64 @@ describe("a duty's fence across another copy's compaction (NEW-1)", () => {
     expect([hd.held, hd.fence(), hd.fenceRefusals]).toEqual([true, { [key]: found.version + 200 }, 2]);
   });
 
+  it('carry 27: a re-read that can\'t read the record changes nothing; the next retry acts on the journal as before', async () => {
+    const w = dutyWorld();
+    const key = dutyKey('sweep');
+    let failGet = false;
+    const store: DutyStore = {
+      ...w.store,
+      get: async <T,>(k: string) => {
+        if (failGet) throw new Error('journal failed');
+        return w.store.get<T>(k);
+      },
+    };
+    const b = w.copy(2, { store });
+    const hs = b.register('sweep', recorder());
+    await b.start();
+    const fence = hs.fence()!;
+    const found = w.store.map.get(key)!;
+    w.store.map.set(key, { version: found.version + 100, value: found.value });
+    failGet = true;
+    hs.fenceRefused(fence);
+    await ticks();
+    expect([hs.held, hs.fence(), hs.fenceRefusals, b.logs]).toEqual([true, fence, 0, []]);
+    failGet = false;
+    await b.tick();
+    expect([hs.held, hs.fence(), b.logs]).toEqual([true, { [key]: found.version + 100 }, []]);
+  });
+
+  it('carry 27: a re-read waiting behind a beat while the duty is unregistered does nothing', async () => {
+    const w = dutyWorld();
+    let gate: Promise<void> | undefined;
+    const reads: string[] = [];
+    const store: DutyStore = {
+      ...w.store,
+      get: async <T,>(k: string) => {
+        reads.push(k);
+        if (gate !== undefined) await gate;
+        return w.store.get<T>(k);
+      },
+    };
+    const b = w.copy(2, { store });
+    const work = recorder();
+    const hs = b.register('sweep', work);
+    await b.start();
+    const fence = hs.fence()!;
+    let open!: () => void;
+    gate = new Promise<void>((resolve) => (open = resolve));
+    reads.length = 0;
+    const beating = b.beat();
+    await ticks();
+    hs.fenceRefused(fence);
+    const unregistering = b.unregister('sweep');
+    open();
+    await Promise.all([beating, unregistering]);
+    await ticks();
+    // The beat's read only: the re-read found the duty removed; the stop's own read (N-1) came after.
+    expect(reads.filter((k) => k === dutyKey('sweep'))).toHaveLength(2);
+    expect([hs.held, work.events, hs.fenceRefusals, b.logs]).toEqual([false, ['start 1', 'stop stopped'], 0, []]);
+  });
+
   // ── Carry 24 (Gemini R-4): epochCurrent compares epoch and writer ──
 
   it('carry 24 (R-4): epochCurrent compares epoch and writer: a holder whose epoch the journal shows under another writer leaves the heartbeat alone at its clean stop', async () => {
