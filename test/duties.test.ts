@@ -2804,6 +2804,75 @@ describe('served copies with duties', () => {
     );
   }, 30_000);
 
+  it('§9 (20-10): metrics().duties counts each duty\'s refused fences: after another copy\'s compaction, the drain, the sweep, hold-event delivery and compaction each report theirs and go on; the listener makes no fenced commit, so its count stays 0', async () => {
+    // A sink whose writes wait while `blocked` (an aborted write rejects): evidence B makes stays unsent across A's compaction.
+    const sinkGate = { blocked: false, waiting: [] as (() => void)[] };
+    const sink: EvidenceSink = {
+      name: 'gated',
+      write: async (batch, signal) => {
+        if (sinkGate.blocked) {
+          await new Promise<void>((resolve, reject) => {
+            sinkGate.waiting.push(resolve);
+            signal.addEventListener('abort', () => reject(new Error('aborted')));
+          });
+        }
+        return { ackedThroughSeq: batch.at(-1)!.evidenceSeq };
+      },
+      close: async () => undefined,
+    };
+    const s = await servedCopies({ holdEvents: true, sink });
+    const a = await s.start();
+    const b = await s.start(1, { compactionTimers: false }, { drainBackoffMs: { min: 5, max: 20 } });
+    // A holds every duty; it hands them all to B, which also listens for approvers.
+    for (const name of ['drain', 'sweep', 'events', 'compaction'] as const) await a.journal!.duties()!.unregister(name);
+    await b.journal!.duties()!.tick();
+    const listener = await servingSurface(b).createApproverListener();
+    await vi.waitFor(() => expect(listener.active).toBe(true));
+    const duties = () => b.handle.metrics().duties!;
+    expect(DUTY_NAMES.filter((name) => duties()[name].held)).toEqual([...DUTY_NAMES]);
+    // B's next evidence waits for the sink. A's store compacts (A holds no duty: it stands in for a compaction holder),
+    // so a kept file waits for the sink, and B reads each of its duty records restated under a new version.
+    sinkGate.blocked = true;
+    const signal = new AbortController().signal;
+    expect(textOf(await b.gate.callTool(b.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
+    const aStore = a.journal!.store()!;
+    await aStore.catchUp();
+    expect(await aStore.compact({ eventsFloor: Number.MAX_SAFE_INTEGER, checkpoints: false, anchoredSeq: null, fence: {} })).toMatchObject({ done: true });
+    // Work for each duty: a held call (an event to deliver), a spent usage window to delete; then the sink takes writes.
+    const hold = JSON.parse(textOf(await b.gate.callTool(b.stdioPrincipal, 'gated', { big: true }, signal))) as { hold_id: string };
+    const bStore = b.journal!.store()!;
+    expect((await bStore.commit({ expect: { 'usage/spent': 0 }, put: { 'usage/spent': { v: 1, buckets: [], windowSeconds: 60 } } })).ok).toBe(true);
+    sinkGate.blocked = false;
+    for (const go of sinkGate.waiting.splice(0)) go();
+    await vi.waitFor(
+      async () => {
+        const evidenceMetrics = b.handle.metrics().evidence!;
+        expect(evidenceMetrics.ackedThroughEvidenceSeq).toBe(evidenceMetrics.headEvidenceSeq);
+        expect(b.gate.holdMetrics().windows).toBe(1);
+        expect(s.delivered.map((e) => e.holdId)).toContain(hold.hold_id);
+        expect(((await bStore.get<{ seq: number }>(`${CURSOR_PREFIX}approvers`, { fresh: true }))?.value.seq ?? 0) > 0).toBe(true);
+      },
+      { timeout: 15_000, interval: 20 },
+    );
+    // Compaction's look settles the kept file under its old fence: refused and reported, the fence renewed; the next
+    // look settles it.
+    const compaction = b.journal!.compaction()!;
+    await compaction.tick();
+    await vi.waitFor(() => expect(duties().compaction.fenceRefusals).toBe(1));
+    expect(readCompactionRecord((await bStore.get<unknown>(COMPACTION_KEY))!.value)!.kept).not.toBeNull();
+    await compaction.tick();
+    expect(readCompactionRecord((await bStore.get<unknown>(COMPACTION_KEY))!.value)!.kept).toBeNull();
+    // The drain's retries, the sweep's timer and delivery run on their own: one may report the stale fence again before
+    // the re-read renews it, and each such refused write counts. At least one each.
+    const m = duties();
+    for (const name of ['events', 'drain', 'sweep'] as const) expect(m[name].fenceRefusals).toBeGreaterThanOrEqual(1);
+    expect(m.compaction.fenceRefusals).toBe(1);
+    expect(m.listener).toMatchObject({ held: true, fenceRefusals: 0 });
+    expect(DUTY_NAMES.filter((name) => m[name].held)).toEqual([...DUTY_NAMES]);
+    expect(DUTY_NAMES.map((name) => m[name].takeovers)).toEqual([0, 0, 0, 0, 0]);
+    await listener.close();
+  }, 30_000);
+
   it('a copy that starts while another holds the drain duty leaves the checkpoint store to it; the fenced store refuses an append without the duty', async () => {
     const s = await servedCopies();
     const a = await s.start();

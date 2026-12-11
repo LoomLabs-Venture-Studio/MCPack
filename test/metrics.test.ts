@@ -1,30 +1,37 @@
 /**
  * `handle.metrics()` (board Q9 (a); 19-FORMAT-DRAFT §8; 19-07): FS-12, and
- * the registry and sample window behind it.
+ * the registry and sample window behind it. 20-10: the two fields of the
+ * signed contracts draft §9 (`clock.recordsLost`, each duty's
+ * `fenceRefusals`), `metrics()` after `destroy()` (§5.1), and D9's count as
+ * the gate's own (carry 12).
  */
 import { randomBytes } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { createMCPackServer } from '../src/build.js';
 import type { HoldEventSubscriber } from '../src/events/delivery.js';
+import type { EvidenceSink } from '../src/evidence/sink.js';
+import { DUTY_NAMES } from '../src/journal/duties.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import { createMetricsRegistry, METRIC_SAMPLES, round3, SampleWindow } from '../src/metrics.js';
 import type { MCPackMetrics } from '../src/metrics.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, startAssembled } from '../src/serve.js';
-import type { Assembled } from '../src/serve.js';
-import type { MCPackServer } from '../src/types.js';
+import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
+import type { MCPackConfig, MCPackServer } from '../src/types.js';
+import { faultFs } from './support/fault-fs.js';
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<unknown> | unknown)[] = [];
 
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  vi.restoreAllMocks();
 });
 
 afterAll(async () => {
@@ -38,7 +45,7 @@ const SECTIONS: Record<string, readonly string[]> = {
   decisions: ['allowed', 'denied', 'held', 'refusedD9', 'refusedClock'],
   plans: ['approved', 'held', 'unusedBursts', 'refusals'],
   holds: ['sweeps', 'sweepErrors', 'expired', 'uncertain', 'deadLetters', 'results', 'tombstones', 'operations', 'windows'],
-  clock: ['alarms', 'active', 'stepMs', 'largestStepMs', 'refusals', 'sweepsPaused'],
+  clock: ['alarms', 'active', 'stepMs', 'largestStepMs', 'refusals', 'sweepsPaused', 'recordsLost'],
   journal: [
     'state', 'headSeq', 'bytes', 'fsyncProbe', 'flushes', 'flushP99Ms', 'lockWaitP99Ms', 'durableWaitP99Ms', 'durableTimeouts',
     'conflicts', 'compactions', 'lastCompactionAt', 'keptFile',
@@ -49,6 +56,48 @@ const SECTIONS: Record<string, readonly string[]> = {
 const CONFLICTS = ['version', 'notAfter', 'crossCopy', 'recordTooLarge', 'batchTooLarge'];
 const PROBE = ['samples', 'p50Ms', 'p99Ms', 'maxMs', 'budgetMs', 'ceilingMs', 'overCeiling'];
 const SUBSCRIBER = ['name', 'queued', 'missed', 'ackedThroughSeq', 'delivering', 'delivered', 'failures'];
+const DUTY = ['held', 'epoch', 'takeovers', 'fenceRefusals'];
+
+/** Every key path of a snapshot, sorted: `a.b`, `[]` for an array's elements; an empty object or `null` ends a path. */
+function keyPaths(value: unknown, path = ''): string[] {
+  if (Array.isArray(value)) return [...new Set(value.flatMap((item) => keyPaths(item, `${path}[]`)))].sort();
+  if (typeof value !== 'object' || value === null || Object.keys(value).length === 0) return [path];
+  return Object.entries(value)
+    .flatMap(([k, v]) => keyPaths(v, path === '' ? k : `${path}.${k}`))
+    .sort();
+}
+
+/** `metrics()`'s key paths as Phase 19 shipped them (19-FORMAT-DRAFT §8), with no approver listener created. */
+const PHASE_19_KEYS = [
+  'v', 'at', 'approverListener',
+  ...SECTIONS['copy']!.map((k) => `copy.${k}`),
+  ...SECTIONS['decisions']!.map((k) => `decisions.${k}`),
+  ...SECTIONS['plans']!.map((k) => `plans.${k}`),
+  ...SECTIONS['holds']!.map((k) => `holds.${k}`),
+  ...SECTIONS['clock']!.filter((k) => k !== 'recordsLost').map((k) => `clock.${k}`),
+  ...SECTIONS['journal']!.filter((k) => k !== 'conflicts' && k !== 'fsyncProbe').map((k) => `journal.${k}`),
+  ...CONFLICTS.map((k) => `journal.conflicts.${k}`),
+  ...PROBE.map((k) => `journal.fsyncProbe.${k}`),
+  ...[
+    'profile', 'headEvidenceSeq', 'ackedThroughEvidenceSeq', 'bufferBytes', 'bufferLimitBytes', 'atLimit', 'sinkWrites', 'sinkFailures',
+    'lastAckAt', 'checkpoints', 'checkpointFailures', 'lastCheckpointSeq', 'gapRecords', 'unrecorded',
+  ].map((k) => `evidence.${k}`),
+  ...SECTIONS['records']!.map((k) => `records.${k}`),
+  ...DUTY_NAMES.flatMap((name) => ['held', 'epoch', 'takeovers'].map((k) => `duties.${name}.${k}`)),
+  ...SECTIONS['holdEvents']!.filter((k) => k !== 'subscribers').map((k) => `holdEvents.${k}`),
+  ...SUBSCRIBER.map((k) => `holdEvents.subscribers[].${k}`),
+];
+
+/** The two fields the signed contracts draft adds (§9; 20-10). Nothing else changes, and `v` stays 1. */
+const SECTION_9_KEYS = ['clock.recordsLost', ...DUTY_NAMES.map((name) => `duties.${name}.fenceRefusals`)];
+
+/** The gate's time at the start of a test that moves the system clock. */
+const T0 = 1_900_000_000_000;
+
+/** Let promises and I/O callbacks run. */
+const settle = async (): Promise<void> => {
+  for (let i = 0; i < 10; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+};
 
 function isDeepFrozen(value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return true;
@@ -76,8 +125,10 @@ const TOOLS: BuildToolDefinition[] = [
 
 const RULEBOOK: Rulebook = { version: 1, tools: { record_payment: { needsPlan: false } }, planCaps: {}, planApproverRole: 'agent' };
 
-/** A journal deployment with an in-process hold-event subscriber. */
-async function journalDeployment(): Promise<Assembled> {
+/** A journal deployment with an in-process hold-event subscriber; `over` adds to its config and I/O seams. */
+async function journalDeployment(
+  over: { readonly config?: Partial<MCPackConfig>; readonly journalIo?: JournalIo; readonly evidenceIo?: EvidenceIo } = {},
+): Promise<Assembled> {
   const root = await mkdtemp(join(tmpdir(), 'mcpack-metrics-'));
   dirs.push(root);
   const k = (id: string) => ({ active: { id, key: randomBytes(32) } });
@@ -102,8 +153,14 @@ async function journalDeployment(): Promise<Assembled> {
       manifest: { file, hash: loadManifest(file).hash },
       journal: { dir: join(root, 'journal'), fsyncProbe: 'startup', fsyncBudgetCeilingMs: 10_000 },
       holdEvents: { subscribers: [audit] },
+      ...over.config,
     },
-    { ...createBuildBackend(TOOLS), serverInfo: { name: 'metrics', version: '1' }, journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked' } },
+    {
+      ...createBuildBackend(TOOLS),
+      serverInfo: { name: 'metrics', version: '1' },
+      journalIo: { allowTmpfsForTests: true, probe: async () => 'blocked', ...over.journalIo },
+      ...(over.evidenceIo === undefined ? {} : { evidenceIo: over.evidenceIo }),
+    },
   );
   const started = await startAssembled(assembled);
   cleanups.push(async () => {
@@ -159,6 +216,8 @@ describe('FS-12: handle.metrics()', () => {
     expect(Object.keys(m.holdEvents!)).toEqual(SECTIONS['holdEvents']);
     expect(m.holdEvents!.subscribers.map((s) => s.name)).toEqual(['audit']);
     expect(Object.keys(m.holdEvents!.subscribers[0]!)).toEqual(SUBSCRIBER);
+    expect(Object.keys(m.duties!)).toEqual([...DUTY_NAMES]);
+    for (const name of DUTY_NAMES) expect(Object.keys(m.duties![name])).toEqual(DUTY);
     expect(isDeepFrozen(m)).toBe(true);
     checkUnits(m);
     // No identity, pseudonym, argument or hold ID: only counts, timings and configuration labels.
@@ -166,6 +225,81 @@ describe('FS-12: handle.metrics()', () => {
     for (const leak of [secret, principal.userKey, principal.subject, principal.budgetKey, 'hmac-', 'dec_', 'hold_']) {
       expect(text).not.toContain(leak);
     }
+  });
+});
+
+describe('§9 (20-10): clock.recordsLost and each duty\'s fenceRefusals; metrics() after destroy(); D9 counted by the gate', () => {
+  const pay = (started: Assembled, amount = 1) => started.gate.callTool(started.stdioPrincipal!, 'record_payment', { amount }, signal());
+
+  it('§9: v stays 1, and the key paths are Phase 19\'s with the two additions only', async () => {
+    const started = await journalDeployment();
+    expect((await pay(started)).isError).not.toBe(true);
+    const m = started.handle.metrics();
+    expect(m.v).toBe(1);
+    expect(keyPaths(m)).toEqual([...PHASE_19_KEYS, ...SECTION_9_KEYS].sort());
+    expect(m.clock.recordsLost).toBe(0);
+    for (const name of DUTY_NAMES) expect(m.duties![name].fenceRefusals).toBe(0);
+  });
+
+  it('§9: clock.recordsLost counts the clock records the store refused twice (when written, and once more with the next batch), as the gate counts them', async () => {
+    // The alarm's operator lines go to stderr's warning stream; the journal's D9 line to the evidence log.
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const fault = faultFs();
+    const clock = { wall: T0 };
+    const started = await journalDeployment({ journalIo: { raw: fault.raw, wall: () => clock.wall }, evidenceIo: { log: () => undefined } });
+    expect((await pay(started, 1)).isError).not.toBe(true);
+    // An fsync error puts the journal in the failed state: every later write fails.
+    fault.fail('fsync', 'EIO');
+    expect((await pay(started, 2)).isError).toBe(true);
+    // The system clock steps a minute back: the alarm's `raised` record can't be written; the next batch (a refusal's
+    // record) tries it once more, and that fails too.
+    clock.wall = T0 - 60_000;
+    expect(started.handle.metrics().clock).toMatchObject({ alarms: 1, active: true, recordsLost: 0 });
+    await settle();
+    expect((await pay(started, 3)).isError).toBe(true);
+    await vi.waitFor(() => expect(started.handle.metrics().clock.recordsLost).toBe(1));
+    // It catches up: the `cleared` record is lost the same way.
+    clock.wall = T0;
+    expect(started.handle.metrics().clock).toMatchObject({ alarms: 1, active: false, recordsLost: 1 });
+    await settle();
+    expect((await pay(started, 4)).isError).toBe(true);
+    await vi.waitFor(() => expect(started.handle.metrics().clock.recordsLost).toBe(2));
+    expect(started.gate.clockMetrics().recordsLost).toBe(2);
+  });
+
+  it('§5.1, §9: metrics() still reads after destroy() and the journal\'s close, with the last values', async () => {
+    const started = await journalDeployment();
+    expect((await pay(started)).isError).not.toBe(true);
+    const before = started.handle.metrics();
+    expect(before.duties!.drain.held).toBe(true);
+    started.handle.destroy();
+    await started.journal!.close();
+    let after: MCPackMetrics | undefined;
+    expect(() => (after = started.handle.metrics())).not.toThrow();
+    expect(Object.keys(after!)).toEqual(TOP);
+    expect(keyPaths(after)).toEqual(keyPaths(before));
+    expect(after!.decisions).toEqual(before.decisions);
+    expect(after!.clock).toMatchObject({ alarms: 0, recordsLost: 0 });
+    // The duties were given up at the close; their counts stay.
+    for (const name of DUTY_NAMES) expect(after!.duties![name]).toEqual({ ...before.duties![name], held: false });
+    expect(isDeepFrozen(after)).toBe(true);
+    checkUnits(after);
+  });
+
+  it('carry 12: the evidence buffer\'s D9 refusals (evidence.buffer_full, journal.disk_low) are the gate\'s own count, which metrics() reports as it is', async () => {
+    // The disk nearly full: journal.disk_low.
+    const low = await journalDeployment({ evidenceIo: { freeBytes: async () => 0, log: () => undefined } });
+    expect((await pay(low)).isError).toBe(true);
+    expect(low.gate.decisionMetrics()).toMatchObject({ allowed: 0, denied: 1, refusedD9: 1 });
+    expect(low.handle.metrics().decisions).toEqual(low.gate.decisionMetrics());
+    // The buffer at its limit, the sink down: evidence.buffer_full once the first call's records fill it.
+    const down: EvidenceSink = { name: 'down', write: async () => Promise.reject(new Error('down')), close: async () => undefined };
+    const full = await journalDeployment({ config: { evidence: { sink: down } }, evidenceIo: { bufferLimitBytes: 1, reserveBytes: 0, log: () => undefined } });
+    const outcomes: boolean[] = [];
+    for (let amount = 1; amount <= 3; amount += 1) outcomes.push((await pay(full, amount)).isError === true);
+    expect(outcomes).toEqual([false, true, true]);
+    expect(full.gate.decisionMetrics()).toMatchObject({ allowed: 1, denied: 2, refusedD9: 2 });
+    expect(full.handle.metrics().decisions).toEqual(full.gate.decisionMetrics());
   });
 });
 
@@ -178,7 +312,7 @@ describe('the registry and the sample window', () => {
       decisions: () => zero,
       plans: () => ({ approved: 0, held: 0, unusedBursts: 0, refusals: { 'plan.above_cap_limit': 2 } }),
       holds: () => ({ sweeps: 0, sweepErrors: 0, expired: 0, uncertain: 0, deadLetters: 0, results: 0, tombstones: 0, operations: 0, windows: 0 }),
-      clock: () => ({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0 }),
+      clock: () => ({ alarms: 0, active: false, stepMs: 0, largestStepMs: 0, refusals: 0, sweepsPaused: 0, recordsLost: 0 }),
       records: () => ({ sizeP99Bytes: 0, nearCap: 0, truncatedFacts: 0, recordTooLargeAtHold: 0, recordTooLargeAtDecision: 0 }),
     });
     const first = registry.snapshot();
