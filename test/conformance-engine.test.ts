@@ -185,7 +185,7 @@ describe('the options (draft §3.3)', () => {
       ['x', 'MCPack: checkRiskEngine\'s options must be an object.'],
       [[], 'MCPack: checkRiskEngine\'s options must be an object.'],
       [{ mustNotAlow: [] }, 'MCPack: checkRiskEngine has no option "mustNotAlow".'],
-      [{ ['‮']: 1 }, 'MCPack: checkRiskEngine has no option "\\u{202e}".'],
+      [{ ['\u202e']: 1 }, 'MCPack: checkRiskEngine has no option "\\u{202e}".'],
       [{ contexts: [] }, 'MCPack: options.contexts is empty; leave it out, or give at least one.'],
       [{ plans: [] }, 'MCPack: options.plans is empty; leave it out, or give at least one.'],
       [{ mustNotAllow: [] }, 'MCPack: options.mustNotAllow is empty; leave it out, or give at least one.'],
@@ -284,9 +284,9 @@ describe('the report (draft §3.2, open item 2)', () => {
   });
 
   it('formatReport: one line per check, failures first, subject and messages escaped', async () => {
-    const report = await runChecks('risk_engine', 'evil‮engine@1', [
+    const report = await runChecks('risk_engine', 'evil\u202eengine@1', [
       check('D1', 'required', () => ({ status: 'pass' })),
-      check('F1', 'required', () => ({ status: 'fail', message: 'context 3: bad​thing' })),
+      check('F1', 'required', () => ({ status: 'fail', message: 'context 3: bad\u200bthing' })),
       check('S3', 'required', () => ({ status: 'not_checked', reason: 'no fault hook' })),
       check('F2', 'required', () => ({ status: 'pass', measurements: { p50Ms: 0.5, p99Ms: 2 } })),
     ]);
@@ -568,11 +568,123 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
   });
 
   it('formatReport escapes a BiDi control in an engine\'s name', async () => {
-    const report = await checkRiskEngine(createSampleEngine({ name: 'evil‮engine' }), { contexts: [callContext()], plans: [planContext()] });
+    const report = await checkRiskEngine(createSampleEngine({ name: 'evil\u202eengine' }), { contexts: [callContext()], plans: [planContext()] });
     const text = formatReport(report);
     expect(text.split('\n')[0]).toBe('evil\\u{202e}engine@1.0.0: ok (risk_engine; conformance suite 1, adr004-v1)');
-    expect(text).not.toContain('‮');
+    expect(text).not.toContain('\u202e');
     expect(text.split('\n')).toHaveLength(1 + ORDER.length);
+  });
+});
+
+describe('checkRiskEngine: a call that stalls in any check, and the harness\'s edges', () => {
+  /** Run the suite with setTimeout faked, so core's 5,000 ms timeout and F4's 100 ms pass at once. */
+  async function withFakeTimers(engine: RiskEngine, options: Parameters<typeof checkRiskEngine>[1]): Promise<ConformanceReport> {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let done = false;
+      const pending = checkRiskEngine(engine, options).finally(() => {
+        done = true;
+      });
+      while (!done) await vi.advanceTimersByTimeAsync(1_000);
+      return await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  // One context, repeats 2: D1 makes calls 1-3, D2 call 4, D3 5, D5 6, D4 7 and 8, F1 9 (direct) and 10 (core), F2 11, F3 12, F4 13.
+  const stallAt = (k: number): RiskEngine => {
+    let n = 0;
+    return variant({
+      evaluateCall: (ctx) => {
+        n += 1;
+        return n === k ? (new Promise(() => undefined) as never) : asDecision(SAMPLE_ID, ctx, sampleCall(ctx));
+      },
+    });
+  };
+  const cases: Array<[number, string]> = [[3, 'D1'], [4, 'D2'], [5, 'D3'], [6, 'D5'], [7, 'D4'], [9, 'F1'], [10, 'F1']];
+
+  it.each(cases)('a call that stalls at call %i: %s stops and skips, later checks skip, F2 fails', async (k, id) => {
+    const report = await withFakeTimers(stallAt(k), { contexts: [callContext()], repeats: 2, mustNotAllow: [callContext({ args: { limit: 5000 } })] });
+    expect(result(report, id)).toMatchObject({ status: 'skip', message: "not run to the end: context 0's call didn't settle within 5,000 ms (see F2)" });
+    expect(result(report, 'F2')).toMatchObject({ status: 'fail', message: "context 0's call didn't settle within 5,000 ms" });
+    expect(result(report, 'F3')).toMatchObject({ status: 'skip', message: "not run: context 0's call didn't settle within 5,000 ms (see F2)" });
+    expect(report.ok).toBe(false);
+  });
+
+  it('a call that stalls in F2 itself fails F2; F3 then skips', async () => {
+    const report = await withFakeTimers(stallAt(11), { contexts: [callContext()], repeats: 2, mustNotAllow: [callContext({ args: { limit: 5000 } })] });
+    expect(failing(report)).toEqual(['F2']);
+    expect(result(report, 'F2').message).toBe("context 0's call didn't settle within 5,000 ms");
+    expect(result(report, 'F3').status).toBe('skip');
+  });
+
+  it('D1\'s copy check sees a changed type, an array made an object, and a getter that throws', async () => {
+    const engine = variant({
+      evaluateCall: (ctx) => {
+        if (!Object.isFrozen(ctx.args)) {
+          const args = ctx.args as Record<string, unknown>;
+          if (typeof args.q === 'string') args.q = { now: 'an object' };
+          if (Array.isArray(args.list)) args.list = { 0: 'a' };
+          if (args.boom !== undefined) Object.defineProperty(args, 'boom', { enumerable: true, get: () => { throw new Error('x'); } });
+        }
+        return asDecision(SAMPLE_ID, ctx, sampleCall(ctx));
+      },
+    });
+    const report = await checkRiskEngine(engine, {
+      contexts: [callContext({ args: { q: 'x' } }), callContext({ args: { list: ['a'] } }), callContext({ args: { boom: 1 } }), callContext()],
+    });
+    expect(failing(report)).toEqual(['D1']);
+    expect(result(report, 'D1').message).toBe('3 of 4 contexts: the engine changed the unfrozen copy; first: context 0');
+  });
+
+  it('new Date() and new Date(value) both work under D4\'s stub; a hold without an approver role is well-formed', async () => {
+    const engine = variant({
+      evaluateCall: (ctx) => {
+        // A fixed date read through the stub is the same in every pass; new Date() is read and discarded.
+        void new Date().getTime();
+        const year = new Date(ctx.now).getUTCFullYear();
+        return asDecision(SAMPLE_ID, ctx, { outcome: 'hold', scores: { 'sample.year': year }, rulesFired: [], hold: { reason: 'review' } });
+      },
+    });
+    const report = await checkRiskEngine(engine, { contexts: [callContext()] });
+    expect(report.ok).toBe(true);
+    expect(failing(report)).toEqual([]);
+  });
+
+  it('an output whose outcome can\'t be read under an aborted signal, or isn\'t an object, is not allow (F4 passes)', async () => {
+    for (const aborted of [{ get outcome(): never { throw new Error('x'); } }, 'not an object']) {
+      const engine = variant({ evaluateCall: (ctx, signal) => (signal.aborted ? (aborted as never) : asDecision(SAMPLE_ID, ctx, sampleCall(ctx))) }, 'cf', true);
+      const report = await checkRiskEngine(engine, { contexts: [callContext()] });
+      expect(result(report, 'F4').status).toBe('pass');
+    }
+  });
+
+  it('an engine whose name or evaluatePlan can\'t be read: a fixed subject, the plan checks don\'t apply', async () => {
+    const base = createSampleEngine();
+    const noPlans = await checkRiskEngine(
+      Object.defineProperty({ name: 'x', version: '1', evaluateCall: base.evaluateCall }, 'evaluatePlan', { get: () => { throw new Error('x'); } }) as RiskEngine,
+      { contexts: [callContext()] },
+    );
+    expect(result(noPlans, 'PD1')).toMatchObject({ status: 'skip', message: 'not run: the engine has no evaluatePlan' });
+    // Core itself can't name such an engine, so each check that runs it stops with the fixed text.
+    const unnamed = await checkRiskEngine(
+      Object.defineProperty({ version: '1', evaluateCall: base.evaluateCall }, 'name', { get: () => { throw new Error('secret'); } }) as RiskEngine,
+      { contexts: [callContext()] },
+    );
+    expect(unnamed.subject).toBe('an engine whose name could not be read');
+    expect(result(unnamed, 'D1')).toMatchObject({ status: 'fail', message: 'the check stopped on an error it did not expect' });
+    expect(JSON.stringify(unnamed)).not.toContain('secret');
+  });
+
+  it('a function with the engine\'s members is an engine', async () => {
+    const base = createSampleEngine();
+    const fn = Object.defineProperties(() => undefined, {
+      name: { value: 'fn-engine' }, version: { value: '1' }, evaluateCall: { value: base.evaluateCall },
+    }) as unknown as RiskEngine;
+    const report = await checkRiskEngine(fn, { contexts: [callContext()] });
+    expect(report).toMatchObject({ subject: 'fn-engine@1', ok: true });
+    await expect(checkRiskEngine('engine' as unknown as RiskEngine)).rejects.toThrow('MCPack: checkRiskEngine needs a RiskEngine object.');
   });
 });
 
