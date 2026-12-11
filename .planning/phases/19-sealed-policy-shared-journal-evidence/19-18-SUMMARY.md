@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 18
-status: Task 1 complete; Task 2's release-guard work complete (the board decided item 9 on 2026-12-10: two switches); the push, PR, CI, the board's merge approval and STATE.md remain
+status: Task 1 complete; Task 2's board checkpoint complete (every review item decided 2026-12-10/11; the release guard has two switches); the board's merge approval is requested next, after the final CI run
 requirements: []
 ---
 
@@ -155,4 +155,13 @@ Gate, at the branch head: `cmp README.md docs/docs.md`, `npm run check:invisible
 ## Last record update before the board: both re-tests (2026-12-11)
 
 After merging `feat/19-sealed-journal` at `0dfa40c` (`e4a2e0e`, `--no-ff`; no content change), the phase-gate record's duty review section has both re-test verdicts: the Claude reviewer's NEW-1 re-check (NEW-1 closed; epoch plus writer can't let a copy that lost a duty keep committing; safe to merge) and Gemini's stage-3 re-test of the final code (`0dfa40c`: every issue closed, N-2 deferred, the departures sound, safe to merge, with its key numbers). Board review item 14 is ready for the decision: accept F-1 and the duty fixes as built, with both reviewers' "safe to merge". Gemini's four non-blocking follow-ups (R-1 to R-4) are on the Phase 20 carry list. Gate: `cmp README.md docs/docs.md`, `check:invisible`, and the privacy greps over tracked files and commit messages since `e4a2e0e` (0 and 0). No tests run here.
+
+## Task 2: the board's checkpoint is done (2026-12-10 and 2026-12-11)
+
+After merging `feat/19-sealed-journal` at `14c9389` (D's evidence-sink test fix: the I-5 and T3d tests wait for the evidence they count, since a call's `completed` record is written after it answers; a test race found by CI, not a product problem), the board's decisions are recorded:
+- `19-PHASE-GATE.md`: a "Board decisions (2026-12-10 and 2026-12-11)" section, and every review-list item marked decided. Item 4, "evidence first", accepted, with "carry unconfirmed evidence forward at compaction" as Phase 20 carry item 30, alongside the evidence-ledger sink work; item 13's soak dispatch folded into carry item 16.
+- `STATE.md`: Phase 19 complete pending the board's merge approval; the decisions; Phase 20 next, with its carry list.
+- `ROADMAP.md`: 19-18 ticked, complete except the merge approval; the progress row 18 of 18.
+
+**Remaining: the board's merge approval**, requested next, after the final CI run, which the CTO records in the phase-gate record. Gate for this update: `cmp README.md docs/docs.md`, `check:invisible`, and the privacy greps over tracked files and commit messages since `e4f280b` (0 and 0).
 

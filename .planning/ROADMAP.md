@@ -56,7 +56,7 @@ Never started. The board decided on 2026-11-30 that v2.0 is a secure MCP gate an
 - [x] **Phase 16: SDK 2.x and identity spike** - The 11 open questions answered with evidence; four ADRs, the threat model and the spike report accepted by the board (completed 2026-12-05)
 - [x] **Phase 17: SDK 2.x port and identity foundation** - MCPack on SDK 2.x for both protocol eras; callers verified through one identity hook; `call_tool` in the standard surface; principal-bound handles (merged to `main` 2026-12-07, PR #1)
 - [x] **Phase 18: Gate pipeline and declared plans** - Every call decided by one pipeline; `declare_intent` plans with budgets and targets; holds that run on approval at most once; approver API, hold events and dead letters (complete pending board merge, 2026-12-09) (merged to `main` 2026-12-09, PR #3)
-- [ ] **Phase 19: Sealed policy, shared journal and evidence** - Sealed rulebook; the durable journal shared by every server copy; evidence records, sinks and checkpoints; the durable latency budget met (complete pending the board's checkpoint and merge, 2026-12-10)
+- [ ] **Phase 19: Sealed policy, shared journal and evidence** - Sealed rulebook; the durable journal shared by every server copy; evidence records, sinks and checkpoints; the durable latency budget met (complete pending the board's merge approval; board checkpoint done 2026-12-10/11)
 - [ ] **Phase 20: Adapter conformance and end-to-end example** - Anyone can prove their own engine and sink behave; a credential-free end-to-end example in CI; ADR-004 revised once
 - [ ] **Phase 21: Response hook and watch-only mode** - Responses can only raise risk; watch-only mode; enforce mode requires a separate OS user; ADR-004 frozen
 - [ ] **Phase 22: Hardening, docs and the 2.0.0 release** - Threat-model audit and fuzzing, docs and migration guide, board checkpoint, publish 2.0.0
@@ -246,7 +246,7 @@ Plans:
 - [x] 19-17-PLAN.md — (wave 7) ⏸ Board-operated real-client re-run: Claude Desktop's two copies sharing one journal (5 PASS, 1 waived)
 
 **Wave 8**
-- [ ] 19-18-PLAN.md — (wave 8) ⏸ Close Phase 19: phase-gate record, docs and upgrade notes, release guard, board checkpoint, CI
+- [x] 19-18-PLAN.md — (wave 8) ⏸ Close Phase 19: phase-gate record, docs and upgrade notes, release guard, board checkpoint (decisions 2026-12-10/11), CI — complete except the board's merge approval
 
 Fixes merged into the phase branch, outside the numbered plans: FIX-evidence-shape, FIX-surrogates, FIX-identity-surrogates, FIX-invisible-check, FIX-noplan-latency, FIX-mc5-fairness, FIX-iv14 (each with a `19-FIX-*-SUMMARY.md`).
 
@@ -339,7 +339,7 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 16. SDK 2.x and identity spike | v2.0 | spike | Complete | 2026-12-05 |
 | 17. SDK 2.x port and identity foundation | v2.0 | 23/23 | Complete; merged to `main` (PR #1) | 2026-12-07 |
 | 18. Gate pipeline and declared plans | v2.0 | 22/22 | Complete; merged to `main` (PR #3) | 2026-12-09 |
-| 19. Sealed policy, shared journal and evidence | v2.0 | 17/18 | Complete; awaiting the board's checkpoint and merge | - |
+| 19. Sealed policy, shared journal and evidence | v2.0 | 18/18 | Complete; awaiting the board's merge approval | - |
 | 20. Adapter conformance and end-to-end example | v2.0 | 0/TBD | Not started | - |
 | 21. Response hook and watch-only mode | v2.0 | 0/TBD | Not started | - |
 | 22. Hardening, docs and the 2.0.0 release | v2.0 | 0/TBD | Not started | - |
