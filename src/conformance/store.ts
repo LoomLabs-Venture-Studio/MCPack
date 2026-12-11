@@ -17,7 +17,7 @@
  *   that fails the check; where it needs a rejection (a store that is down,
  *   an aborted signal, wrong credentials, a refused checkpoint), it counts as
  *   one, since core fails closed on it. So a store that never answers costs
- *   a deadline or so per check.
+ *   about one deadline per check: about 2.5 minutes in all.
  * - The C and X checks recognise a checkpoint by its deployment, `seq` and
  *   `head`; R1 alone judges that `latest` is canonically what was appended,
  *   so each kind of fault fails its own check.
@@ -795,7 +795,8 @@ function spec(id: string, property: ConformanceProperty, run: () => Promise<Chec
  * Checks a checkpoint store against ADR-004 v1 (contracts draft §2.3, §3.4):
  * C1–C6, R1–R4, X1–X4 and V1–V2, each on fresh storage the suite names.
  * Never throws for the store's faults; throws `MCPack: …` for options it
- * can't use.
+ * can't use. Every call is judged as core judges it, with core's 10 s
+ * deadline, so a store that never answers takes about 2.5 minutes to report.
  *
  * @since v2.0 (Phase 20)
  */
