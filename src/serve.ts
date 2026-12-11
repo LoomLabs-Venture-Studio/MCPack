@@ -13,9 +13,9 @@ import { serveStdio as sdkServeStdio } from '@modelcontextprotocol/server/stdio'
 import type { ToolBackend } from './backend.js';
 import type { Principal } from './contracts.js';
 import { MCPackEngine } from './core.js';
-import { assertNoReservedArguments, assertNoReservedToolNames, createGate } from './gate.js';
+import { assertNoReservedArguments, assertNoReservedToolNames, createGate, createWorkCount } from './gate.js';
 import type { StrictSchema } from './canonical.js';
-import type { Gate } from './gate.js';
+import type { Gate, WorkCount } from './gate.js';
 import { resolveGateMode, snapshotIdentityConfig } from './identity/config.js';
 import type { IdentitySnapshot, StaticPrincipalConfig } from './identity/config.js';
 import { createIdentityRuntime } from './identity/resolver.js';
@@ -724,19 +724,16 @@ export function assemble(
       ? baseStore
       : withUpstreamEvidence(baseStore, (tool) => (upstreamTools.has(tool) ? upstreamId : undefined));
   const eventSlot: HoldEventSlot = { store, destroyed: false };
-  // 19-08: with a journal, the tool calls in flight are counted, so a copy that drains finishes them first.
-  const backend: ToolBackend =
-    journalConfig === undefined
-      ? input.backend
-      : Object.freeze({
-          call: (name: string, args: Record<string, unknown>, ctx: Parameters<ToolBackend['call']>[2]) => {
-            journalSlot.inFlight = (journalSlot.inFlight ?? 0) + 1;
-            return input.backend.call(name, args, ctx).finally(() => {
-              journalSlot.inFlight = (journalSlot.inFlight ?? 1) - 1;
-            });
-          },
-          ...(input.backend.close === undefined ? {} : { close: () => input.backend.close!() }),
-        });
+  // The tool calls in flight are counted (19-08; 20-11a: with or without a journal), so a copy that drains, or
+  // shuts down, finishes them first.
+  const shutdown: ShutdownState = { listeners: new Set(), dispatched: createWorkCount() };
+  const backend: ToolBackend = Object.freeze({
+    call: (name: string, args: Record<string, unknown>, ctx: Parameters<ToolBackend['call']>[2]) => {
+      shutdown.dispatched.enter();
+      return input.backend.call(name, args, ctx).finally(shutdown.dispatched.leave);
+    },
+    ...(input.backend.close === undefined ? {} : { close: () => input.backend.close!() }),
+  });
   const gate = createGate({
     store,
     contentKey: () => contentKeySlot.ring,
@@ -782,9 +779,12 @@ export function assemble(
   });
   CONTENT_KEY_SLOTS.set(gate, contentKeySlot);
   HOLD_EVENT_SLOTS.set(gate, eventSlot);
+  SHUTDOWNS.set(gate, shutdown);
   // D9 (19-09; §11.2): approvers get journal_unavailable while the journal can't take a decision, and
-  // while this copy drains (19-08: it decides no approval once a higher generation started).
-  const approvals = buffer === undefined ? gate.approvals : guardDraining(guardApprovals(gate.approvals, buffer), journalSlot);
+  // while this copy drains (19-08: it decides no approval once a higher generation started). A closing copy
+  // (20-11a; §5.1 step 1) answers the same, before anything else is looked at: the gate's queue checks first, and
+  // over the journal's guards, so does the outermost one.
+  const approvals = buffer === undefined ? gate.approvals : guardClosing(guardDraining(guardApprovals(gate.approvals, buffer), journalSlot), gate);
 
   const journal: JournalSetup | undefined =
     journalConfig === undefined || journalClock === undefined || evidenceConfig === undefined || buffer === undefined
@@ -841,19 +841,14 @@ export function assemble(
     },
   );
 
+  const log = (line: string): void => (evidenceIo.log ?? ((text: string) => console.error(text)))(line);
   const handle: MCPackHandle = Object.freeze({
-    destroy: () => {
-      // Stop hold-event delivery for good (timers cleared, deliveries in flight aborted), and never start it later.
-      eventSlot.destroyed = true;
-      void eventSlot.delivery?.stop();
-      gate.destroy();
-      engine.destroy();
-      // The journal: queued records flushed, then the file and the locks closed.
-      void journal?.close();
-      void Promise.resolve()
-        .then(() => input.backend.close?.())
-        .catch(() => undefined);
-    },
+    // 20-11a (draft §5.1): one shutdown, its promise returned to every call; it never throws or rejects.
+    destroy: (options?: { readonly timeoutMs?: number }) =>
+      (shutdown.promise ??= runShutdown(
+        { gate, engine, eventSlot, shutdown, journal, journalSlot: journal === undefined ? undefined : journalSlot, backend: input.backend, log },
+        readDestroyTimeout(options, log),
+      )),
     stats: () => engine.stats(),
     getAnalytics: (options?: Parameters<MCPackHandle['getAnalytics']>[0]) => engine.getAnalytics(options),
     approvals,
@@ -886,6 +881,24 @@ export function assemble(
     journal,
     metrics,
   });
+}
+
+/**
+ * The approval queue of a closing copy with a journal (20-11a; draft §5.1
+ * step 1): `decide` and `act` answer `journal_unavailable` before the
+ * journal's guards look at anything (the approver API's 503), as a draining
+ * copy does. Without a journal the gate's own queue checks first. Reads are
+ * unchanged.
+ */
+function guardClosing(queue: ApprovalQueue, gate: Gate): ApprovalQueue {
+  return Object.freeze({
+    list: (approver, filter) => queue.list(approver, filter),
+    get: (approver, holdId) => queue.get(approver, holdId),
+    decide: (approver, holdId, request) => (gate.isClosing() ? Promise.resolve(DRAINING_APPROVAL) : queue.decide(approver, holdId, request)),
+    deadLetters: (operator, filter) => queue.deadLetters(operator, filter),
+    deadLetter: (operator, holdId) => queue.deadLetter(operator, holdId),
+    act: (operator, holdId, action) => (gate.isClosing() ? Promise.resolve(DRAINING_APPROVAL) : queue.act(operator, holdId, action)),
+  } satisfies ApprovalQueue);
 }
 
 /**
@@ -1186,6 +1199,167 @@ interface HoldEventSlot {
 /** Each assembled gate's hold-event slot, filled by {@link startAssembled}. */
 const HOLD_EVENT_SLOTS = new WeakMap<Gate, HoldEventSlot>();
 
+// ─── Shutdown (20-11a; 20-CONTRACTS-DRAFT §5.1) ─────────────────────────────────
+
+/**
+ * `handle.destroy()`'s bound when none is given (draft §5.1; open item 1).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const DEFAULT_DESTROY_TIMEOUT_MS = 5_000;
+
+/** The largest `timeoutMs` (draft §5.1). @since v2.0 (Phase 20) */
+export const MAX_DESTROY_TIMEOUT_MS = 600_000;
+
+/**
+ * The operator line when `destroy()` was given an invalid `timeoutMs`
+ * (draft §5.1) **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const DESTROY_INVALID_TIMEOUT_LINE = `MCPack: destroy() was given an invalid timeoutMs; it used ${DEFAULT_DESTROY_TIMEOUT_MS} ms.`;
+
+/**
+ * Why `createApproverListener()` is refused once `destroy()` was called (20-11a).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const LISTENER_AFTER_DESTROY = 'MCPack: handle.destroy() was called; this copy starts no approver listener.';
+
+/** The operator line when a step of the shutdown failed (draft §5.1: it is logged, and the next step runs). */
+export function shutdownStepFailedLine(step: string, error: unknown): string {
+  return `MCPack: at shutdown, ${step} failed (${error instanceof Error ? error.message : describeValue(error)}); the shutdown went on.`;
+}
+
+/** One assembly's shutdown state. */
+interface ShutdownState {
+  /** The first `destroy()` call's promise. */
+  promise?: Promise<void>;
+  /** Every approver listener `createApproverListener()` returned (closing one twice is harmless). */
+  readonly listeners: Set<MCPackApproverListener>;
+  /** Tool calls dispatched to the backend that haven't answered (19-08's count; 20-11a: with or without a journal). */
+  readonly dispatched: WorkCount;
+}
+
+/** Each assembled gate's shutdown state. */
+const SHUTDOWNS = new WeakMap<Gate, ShutdownState>();
+
+/** What the shutdown works on: one assembly's parts. */
+interface ShutdownContext {
+  readonly gate: Gate;
+  readonly engine: MCPackEngine;
+  readonly eventSlot: HoldEventSlot;
+  readonly shutdown: ShutdownState;
+  readonly journal: JournalSetup | undefined;
+  readonly journalSlot: JournalSlot | undefined;
+  readonly backend: ToolBackend;
+  readonly log: (line: string) => void;
+}
+
+/**
+ * `destroy()`'s option (draft §5.1): `undefined`, or an object with no key
+ * but `timeoutMs`, a whole number from 0 to 600,000 (absent: the default).
+ * Anything else, a getter or proxy that throws included, logs
+ * {@link DESTROY_INVALID_TIMEOUT_LINE} and uses the default. Never throws.
+ */
+function readDestroyTimeout(options: unknown, log: (line: string) => void): number {
+  if (options === undefined) return DEFAULT_DESTROY_TIMEOUT_MS;
+  let value: unknown;
+  let valid = false;
+  try {
+    if (typeof options === 'object' && options !== null && !Array.isArray(options) && Reflect.ownKeys(options).every((key) => key === 'timeoutMs')) {
+      value = (options as { readonly timeoutMs?: unknown }).timeoutMs;
+      valid = value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_DESTROY_TIMEOUT_MS);
+    }
+  } catch {
+    valid = false;
+  }
+  if (valid) return value === undefined ? DEFAULT_DESTROY_TIMEOUT_MS : (value as number);
+  log(DESTROY_INVALID_TIMEOUT_LINE);
+  return DEFAULT_DESTROY_TIMEOUT_MS;
+}
+
+/**
+ * Waits for `work` until `deadline` (steady clock): true when it settled
+ * first. Never rejects. The timer is not unref'd: a shutdown in progress
+ * keeps the process alive until its bound.
+ */
+function within(deadline: number, work: Promise<unknown> | undefined): Promise<boolean> {
+  if (work === undefined) return Promise.resolve(true);
+  const settled = work.then(
+    () => true,
+    () => true,
+  );
+  const left = deadline - performance.now();
+  if (left <= 0) return Promise.race([settled, Promise.resolve(false)]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), left)));
+  return Promise.race([settled, expired]).finally(() => clearTimeout(timer));
+}
+
+/** Run one step; a failure is logged and the shutdown goes on (draft §5.1 "Never rejects, never throws"). */
+async function step(c: ShutdownContext, what: string, run: () => unknown): Promise<void> {
+  try {
+    await run();
+  } catch (error: unknown) {
+    c.log(shutdownStepFailedLine(what, error));
+  }
+}
+
+/**
+ * Step 1, stop taking work (draft §5.1), at once: the closing flag; hold-event
+ * delivery stopped for good; the gate's and the engine's timers; every
+ * approver listener closed; the events, sweep and compaction duties given up
+ * (the listener's goes with its listener). Nothing is awaited here: the stops
+ * are returned, for step 8.
+ */
+function stopTakingWork(c: ShutdownContext): Promise<void>[] {
+  c.gate.startClosing();
+  c.eventSlot.destroyed = true;
+  const stops: Promise<void>[] = [];
+  const begin = (what: string, stop: () => Promise<unknown> | undefined): void => {
+    try {
+      const stopping = stop();
+      if (stopping !== undefined) stops.push(stopping.then(() => undefined, (error: unknown) => c.log(shutdownStepFailedLine(what, error))));
+    } catch (error: unknown) {
+      c.log(shutdownStepFailedLine(what, error));
+    }
+  };
+  begin('stopping hold-event delivery', () => c.eventSlot.delivery?.stop());
+  begin("stopping the gate's timers", () => void c.gate.destroy());
+  begin("stopping the engine's timers", () => void c.engine.destroy());
+  for (const listener of c.shutdown.listeners) begin('closing the approver listener', () => listener.close());
+  const duties = c.journalSlot?.duties;
+  if (duties !== undefined) for (const name of ['events', 'sweep', 'compaction'] as const) begin(`giving up the ${name} duty`, () => duties.unregister(name));
+  return stops;
+}
+
+/** Step 2's wait: the gate's work (calls, decisions, runs on approval), then every call dispatched to the backend. */
+async function workIdle(c: ShutdownContext): Promise<void> {
+  do {
+    await c.gate.workIdle();
+    await c.shutdown.dispatched.idle();
+  } while (c.shutdown.dispatched.count > 0);
+}
+
+/**
+ * `handle.destroy()` (draft §5.1): the steps in order, the deadlines measured
+ * from the call on the steady clock. Never rejects.
+ */
+async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void> {
+  const start = performance.now();
+  const runsBy = start + Math.floor(timeoutMs / 2);
+  const endBy = start + timeoutMs;
+  // Step 1: at once.
+  const stops = stopTakingWork(c);
+  // Step 2: runs on approval and dispatched calls, until the runs deadline.
+  if (timeoutMs > 0) await step(c, 'waiting for the work in flight', () => within(runsBy, workIdle(c)));
+  await within(endBy, Promise.all(stops));
+  c.gate.stopRecording();
+  await step(c, 'closing the journal', () => c.journal?.close());
+  await step(c, 'closing the backend', () => c.backend.close?.());
+}
+
 // ─── The journal (19-07) ────────────────────────────────────────────────────────
 
 /** §11.1 "Journal missing" (board Q1 (b)). @since v2.0 (Phase 19) */
@@ -1299,8 +1473,6 @@ export interface JournalSlot {
   confirmationLogged?: boolean;
   /** 20-04: the attempt at {@link JournalSlot.confirmation} in flight: the duty's start and a send cycle share it. */
   confirmationWrite?: Promise<void>;
-  /** Tool calls the gate dispatched that haven't answered yet (19-08: what a draining copy finishes). */
-  inFlight?: number;
   /** Set once a higher configuration generation was read (19-08): the copy drains, then exits. */
   draining?: { readonly generation: number; readonly done: Promise<void> };
   /** Single duties (19-12): this copy's duties, the drain duty as the drain and its checkpoints see it, and the listener's. */
@@ -1440,10 +1612,12 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
   void slot.duties?.resign();
   const io = journal.io;
   const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line));
-  log(drainingLine(generation, assembled.manifest?.manifest.deployment.generation ?? 0, slot.inFlight ?? 0));
+  // The tool calls the gate dispatched that haven't answered (19-08; counted with or without a journal since 20-11a).
+  const dispatched = SHUTDOWNS.get(assembled.gate)!.dispatched;
+  log(drainingLine(generation, assembled.manifest?.manifest.deployment.generation ?? 0, dispatched.count));
   const done = (async (): Promise<void> => {
     try {
-      while ((slot.inFlight ?? 0) > 0) await new Promise((resolve) => setTimeout(resolve, io.drainPollMs ?? 50));
+      while (dispatched.count > 0) await new Promise((resolve) => setTimeout(resolve, io.drainPollMs ?? 50));
       await assembled.gate.runsIdle();
       assembled.handle.destroy();
       await journal.close();
@@ -2477,11 +2651,19 @@ export function servingSurface(assembled: Assembled): ServingSurface {
       developer: developer === undefined ? undefined : { principal: developer.principal, tokenFile: developer.tokenFile },
       options: opts,
     };
+    // 20-11a (draft §5.1 step 1): a closing copy starts no listener; one that started meanwhile is closed.
+    if (gate.isClosing()) throw new Error(LISTENER_AFTER_DESTROY);
     const slot = JOURNAL_SLOTS.get(gate);
     const listener =
       assembled.journal === undefined || slot?.duties === undefined
         ? await startApproverListener(input)
         : await startApproverDuty(assembled, assembled.journal, slot, input);
+    if (gate.isClosing()) {
+      await listener.close().catch(() => undefined);
+      throw new Error(LISTENER_AFTER_DESTROY);
+    }
+    // destroy() closes every listener it finds here (§5.1 step 1).
+    SHUTDOWNS.get(gate)?.listeners.add(listener);
     // §8 approverListener (19-12): whether this copy listens now.
     assembled.metrics.register('approverListener', () => ({ active: listener.active }));
     return listener;

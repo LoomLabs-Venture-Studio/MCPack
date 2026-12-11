@@ -313,7 +313,7 @@ describe('hold events in a served deployment: config.holdEvents, started after t
     }
   });
 
-  it('destroy() stops delivery: a hold made after it reaches no one, and the duty reads nothing more', async () => {
+  it('destroy() stops delivery: nothing reaches anyone after it (20-11a: a call after it is refused, so no hold is made), and the duty reads nothing more', async () => {
     const r = await receiver();
     const inProcess = new Recorder('in-process', ['finance']);
     const d = await deployment({
@@ -329,7 +329,7 @@ describe('hold events in a served deployment: config.holdEvents, started after t
     expect(before.subscribers.map((s) => s.delivered)).toEqual([1, 1]);
 
     d.surface.handle.destroy();
-    await d.held('inv-2');
+    expect(textOf(await d.assembled.gate.callTool(d.assembled.stdioPrincipal!, 'issue_refund', { invoice_id: 'inv-2', amount: 20_000 }, new AbortController().signal))).toMatch(/^Refused\./);
     await delivery.poll();
     await flush();
     expect(r.got).toHaveLength(1);
@@ -346,7 +346,8 @@ describe('hold events in a served deployment: config.holdEvents, started after t
     const early = await deployment({ holdEvents: { subscribers: [inProcess] }, destroyBeforeStart: true });
     expect(early.assembled.holdEventDelivery).toBeUndefined();
     expect(early.assembled.gate.holdEventMetrics()).toBeUndefined();
-    await early.held();
+    // 20-11a: a destroyed copy takes no call, so no hold is made either.
+    expect(textOf(await early.assembled.gate.callTool(early.assembled.stdioPrincipal!, 'issue_refund', { invoice_id: 'inv-1', amount: 20_000 }, new AbortController().signal))).toMatch(/^Refused\./);
     await flush();
     expect(inProcess.events).toEqual([]);
   });

@@ -345,8 +345,9 @@ describe('§5.1 step 1: a closing copy takes no new work, with or without a jour
     const ids = results.map((r) => REFUSED.exec(textOf(r))?.[1]);
     expect(ids.every((id) => id !== undefined)).toBe(true);
     const denied = (await evidenceIn(d.store!)).slice(before) as CallerEvidenceRecord[];
-    expect(denied.map((r) => [r.phase, r.tool, r.rulesFired, r.decisionId])).toEqual(
-      ids.map((id) => ['denied', null, ['gate.closing'], id]),
+    // The calls ran together: their records are in commit order.
+    expect(denied.map((r) => [r.phase, r.tool, r.rulesFired, r.decisionId]).sort()).toEqual(
+      ids.map((id) => ['denied', null, ['gate.closing'], id]).sort(),
     );
     expect(d.tools.calls.count).toBe(0);
     expect(d.started.handle.metrics().decisions.denied).toBe(NEW_CALLS.length);
@@ -356,19 +357,21 @@ describe('§5.1 step 1: a closing copy takes no new work, with or without a jour
     const sink = testSink();
     const d = await deployment({ evidence: { sink } });
     expect(textOf(await call(d, 'ping'))).toBe('done');
-    // The sink's close waits, so the shutdown is still before step 8 while the calls are made.
-    sink.closeGate = latch();
+    // A call in flight holds the shutdown at step 2, well before step 8, while the calls are made.
+    d.tools.slowGate = latch();
+    const slow = call(d, 'slow');
+    await vi.waitFor(() => expect(d.tools.slowGate!.entered).toBe(1), { timeout: 30_000 });
     const done = d.started.handle.destroy();
     const results: CallToolResult[] = [];
     for (const [name, args] of NEW_CALLS) results.push(await call(d, name, args));
     const ids = results.map((r) => REFUSED.exec(textOf(r))?.[1]);
     expect(ids.every((id) => id !== undefined)).toBe(true);
-    await vi.waitFor(() => expect(sink.closeGate!.entered).toBe(1), { timeout: 30_000 });
-    sink.closeGate.open();
+    d.tools.slowGate.open();
+    expect(textOf(await slow)).toBe('done');
     await done;
     const denied = (await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'denied') as CallerEvidenceRecord[];
     expect(denied.map((r) => [r.tool, r.rulesFired, r.decisionId])).toEqual(ids.map((id) => [null, ['gate.closing'], id]));
-    expect(d.tools.calls.count).toBe(1);
+    expect(d.tools.calls.count).toBe(2);
   }, 60_000);
 
   it('a call made after the promise resolved is refused and not recorded (step 8 on: nothing is recorded)', async () => {
