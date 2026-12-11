@@ -76,8 +76,8 @@ describe('the package (draft §3.1)', () => {
         else bare.add(spec);
       }
     }
-    // The walk reached core's own judging code, not only the suite's files.
-    expect([...seen].some((f) => f.endsWith(join('engine', 'risk-engine.js')))).toBe(true);
+    // The walk reached core's own code, not only the suite's files.
+    expect([...seen].some((f) => f.endsWith(join('dist', 'canonical.js')))).toBe(true);
     expect([...bare].filter((spec) => !spec.startsWith('node:'))).toEqual([]);
   });
 
@@ -287,6 +287,6 @@ describe('the report (draft §3.2, open item 2)', () => {
 
 /** The default corpus's digests (seed 1): a change to the generator changes them. */
 const PINNED = {
-  contexts: 'to be pinned',
-  plans: 'to be pinned',
+  contexts: '26c767def872db7ff58842389389f05b81774a670a25ef2be97a8894f966a01e',
+  plans: '4f73ff081635a909d3dfc999dfe17cb4553eba439c7aaea6ed6f6bb95d1d3080',
 };
