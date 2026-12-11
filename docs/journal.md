@@ -180,12 +180,21 @@ Five jobs run in one copy at a time, whichever copy holds that **duty**:
 | `sweep` | Expires plans and holds, and deletes what is past its retention |
 | `compaction` | [Compacts](#compaction) the journal |
 
-- A duty's holder touches its heartbeat file, `duties/<name>.hb`, every second. The other copies try for the duty every 5 seconds.
-- **A holder that exits or is killed** frees its lock, and another copy takes the duty at its next try: within 5 seconds.
-- **A holder that is paused** (stopped, under a debugger, hung) is taken over once its heartbeat is over 15 seconds old and has stayed unchanged across two tries: within about 20 seconds. Its writes as holder are refused from then on, and when it resumes it gives the duty up within 5 seconds. While a paused copy still holds the `drain` duty's lock, no copy writes the local evidence files ([evidence](evidence.md#several-copies)).
-- Two copies starting at the same moment never both take a duty.
+- A duty's holder touches its heartbeat file, `duties/<name>.hb`, every second. The other copies read it every second too, and try for the duty every 5 seconds.
+- **A holder that exits or is killed** frees its lock, and another copy takes the duty at its next try: within 5 seconds. If the duty had been taken over from a paused copy, the copy that gets the freed lock first checks whether the takeover holder still beats (up to two seconds) and leaves the duty to it.
+- **A holder that is paused** (stopped, under a debugger, hung) is taken over once its heartbeat has stood still for 15 seconds, timed by the other copy's own steady clock (a wall-clock step neither hastens nor delays it): about 15 to 16 seconds after its last beat. A copy that has just started waits a full 15 seconds of its own before it takes anything over. Its writes as holder are refused from then on, and when it resumes it gives the duty up within 5 seconds. While a paused copy still holds the `drain` duty's lock, no copy writes the local evidence files ([evidence](evidence.md#several-copies)).
+- Two copies starting at the same moment never both take a duty, and a copy beats from the moment it takes a duty's lock, however slow its first round of work.
+- **Every change of holder is logged** on the copies involved:
+
+  ```
+  MCPack: took over the drain duty at epoch 4 from writer 2, whose heartbeat hadn't moved for 15.2 s.
+  MCPack: lost the drain duty: its epoch 3 was replaced by epoch 4 (writer 3); this copy stops its work and stands by.
+  ```
+
+  A copy that can't read the journal gives its duties up: `MCPack: gave up the drain duty at epoch 3: the journal couldn't be read (…); this copy stops its work and takes no duty until it can read the journal again.` A clean stop or a resignation logs nothing.
+- **When the sweep duty moves** to another copy, or the copy shuts down, the copy stops its sweep before its next write and waits for the write in flight, at most `durableWaitTimeoutMs`, before releasing the duty. Every sweep write carries the duty's epoch, so a copy that has lost the duty can't write a second `uncertain` record for an execution. `metrics().holds.sweeps` counts a sweep that stopped because this copy lost the duty (with what it did before stopping); `metrics().holds.sweepErrors` doesn't.
 - `metrics().duties` shows, per duty, whether this copy holds it, the duty's epoch (raised at every change of holder) and how many times this copy took it over from a paused holder.
-- **A limit:** a holder that can't write its heartbeat file at all, but keeps running, isn't taken over until it stops.
+- **A heartbeat file a copy can't write** (another OS user's file, a read-only disk) is logged once per duty: `MCPack: the drain duty's heartbeat file can't be written (EACCES). Until it can, this copy takes the duty over from no other copy, and while it holds the duty another copy may take it over. Check the owner and permissions of <journal.dir>/duties/drain.hb.` That copy takes no duty over until it can write the file again; while it holds a duty, a copy that can write the file may take that duty over.
 
 ### A newer configuration
 
@@ -256,11 +265,17 @@ A clock that jumps ahead can't be told from real time while it lasts; recover fr
 | A damaged journal | `MCPack: the journal is damaged and the gate won't start.`, followed by where, what a truncation would discard, and the commands for both ways to recover. |
 | A newer generation started (at run time) | `MCPack: generation 8 started; this copy (generation 7) stops taking new calls, finishes 1 run in flight, and exits.` (then exit code 75) |
 | A copy stopped writing (at run time) | `MCPack: this copy (writer 3, pid 4121) stopped writing the journal and refuses gated calls until it restarts: …` |
+| A duty taken over (at run time) | `MCPack: took over the drain duty at epoch 4 from writer 2, whose heartbeat hadn't moved for 15.2 s.` (`from a copy with no epoch record`, or `from writer unknown`, when the record doesn't name one) |
+| A duty lost (at run time) | `MCPack: lost the drain duty: its epoch 3 was replaced by epoch 4 (writer 3); this copy stops its work and stands by.`, or `… its epoch 3 is no longer in the journal; …` |
+| A duty given up (at run time) | `MCPack: gave up the drain duty at epoch 3: the journal couldn't be read (…); this copy stops its work and takes no duty until it can read the journal again.` |
+| A heartbeat file that can't be written | `MCPack: the drain duty's heartbeat file can't be written (EACCES). Until it can, this copy takes the duty over from no other copy, and while it holds the duty another copy may take it over. Check the owner and permissions of <journal.dir>/duties/drain.hb.` (once per duty) |
 | A switch with copies running | `MCPack: a hash or key switch needs every other copy of this deployment stopped. Stop them (for a desktop client, quit it) and start again.` |
 | A weaker hash method | `MCPack: this copy's hash method is sha256, weaker than the journal's sha384: hash method switches are one-way (sha256, then sha384, then sha512). Start with sha384 or a stronger method.` |
 | A retired key made active again | `MCPack: this copy's active content key "c1" was retired by an earlier switch, and a retired key ID is never active again. The journal's active content key is "c2": start with it, or with a new key ID.` |
 | A switch without checkpoints | `MCPack: warning: the journal switched from … to …, but the evidence sink keeps no checkpoints, so the switch isn't anchored outside the journal.` |
 | A checkpoint older than the snapshot, unverified | `MCPack: the checkpoint store's latest checkpoint is seq 1200, before the journal's first record (seq 1342, a compaction snapshot), and its journal.kept file is missing and no alarm_gap record names seq 1201–1341, so the journal can't be compared with it. …` |
+| A checkpoint older than a kept file that starts after it | The same refusal, naming the kept file: `… and its journal.kept file starts after it too (at seq 1342, a snapshot) and no alarm_gap record in it names seq 1201–1341, so the journal can't be compared with it. …` (or `… and it holds more than one alarm_gap record`, or `… and its alarm_gap record names another stretch than seq 1201–1341`) |
+| A kept file that couldn't be deleted | `MCPack: warning: compaction couldn't delete its kept file (journal.kept), which nothing waits for (…). The replaced journal, deleted data included, stays on disk until the next compaction or the next start deletes it.` |
 | A kept file past its deadline | `MCPack: warning: compaction's kept file (journal.kept) is past its raw-data deadline, but the evidence sink has acknowledged evidence only through … of the … it holds; …` |
 | Compaction skipped for lack of space | `MCPack: warning: compaction is due but skipped: the journal's filesystem has 90 MiB free, and compaction needs the journal's size (100.4 MiB) plus 128 MiB. The journal keeps growing until there is room; with under 64 MiB free, gated calls are refused. Free some space or move the journal to a larger disk. This warning repeats at most once an hour while it lasts.` |
 
@@ -285,7 +300,13 @@ Compaction writes a **snapshot**: every key of the live state (plans, holds and 
 
 Without a checkpoint store, and with nothing left to send, it is deleted at once. **If the checkpoint store stays unreachable,** the kept file is deleted anyway a day after the oldest deleted sealed data in it (the raw-data deadline), and the gate writes an `alarm_gap` evidence record naming the stretch of history the checkpoint store can no longer verify. A kept file whose evidence the sink hasn't acknowledged is not deleted at the deadline: evidence is never dropped unsent (see [when the disk is slow or fails](#when-the-disk-is-slow-or-fails)), and a warning is logged. No second compaction starts while a kept file waits.
 
-**At startup,** when the checkpoint store's latest checkpoint is older than the snapshot, the gate compares it with `journal.kept` (which must verify up to the snapshot and reproduce the snapshot's records exactly) or with an `alarm_gap` record naming exactly the stretch after it. Otherwise startup is refused. A backup of the journal directory taken with its `journal.kept` file restores cleanly.
+The kept file is deleted only while the journal's write lock is held, and only by the compaction that made it: the copy deleting it first catches up and checks that the compaction record still names that compaction and that nothing waits for the file. A copy that paused after settling a kept file (stopped, frozen) therefore never deletes a newer kept file another copy made meanwhile. When nothing waits for the kept file at all, compaction deletes it before releasing the write lock; this adds one directory sync, a few milliseconds, to compaction's hold. If that deletion fails, compaction still completes and logs a warning, and the next compaction or start deletes the file:
+
+```
+MCPack: warning: compaction couldn't delete its kept file (journal.kept), which nothing waits for (EIO: i/o error, unlink). The replaced journal, deleted data included, stays on disk until the next compaction or the next start deletes it.
+```
+
+**At startup,** when the checkpoint store's latest checkpoint is older than the snapshot, the gate compares it with `journal.kept` (which must verify up to the snapshot and reproduce the snapshot's records exactly) or with an `alarm_gap` record naming exactly the stretch after it. Otherwise startup is refused. A backup of the journal directory taken with its `journal.kept` file restores cleanly. If the checkpoint store stayed unreachable past a kept file's raw-data deadline, that kept file was deleted after an `alarm_gap` record named the stretch that can no longer be verified, and a later compaction may have run while the store was still away. A restart before the store catches up then verifies the newer kept file and accepts the one `alarm_gap` record in it, which must name exactly the stretch from the store's latest checkpoint to the earlier snapshot. Anything else (no such record, two of them, another stretch) is refused as before.
 
 A crash during compaction leaves either the old journal (and `journal.compact.tmp`, removed at the next start) or the new one; a crash between the hard link and the rename leaves two names on the old file, and startup removes the extra one.
 

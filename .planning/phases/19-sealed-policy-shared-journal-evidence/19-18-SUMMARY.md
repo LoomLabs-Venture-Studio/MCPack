@@ -23,10 +23,10 @@ Branch `plan/19-18-closeout`, cut from `feat/19-sealed-journal` at `aa8714a`, No
 | Commit | Change |
 |---|---|
 | `a9df37f` | chore: the release guard sets `process.exitCode` instead of calling `process.exit` |
-| `98e7538` | docs: `journal.md`: several copies on one machine (D-19-44), how they share the journal, the single duties and their timings (a paused holder within about 20 s), the generation drain (exit 75), the stopped-writing line, the two-copy cost as measured, stopping a copy, Windows through WSL |
-| `afcbd9b` | docs: `evidence.md`: which deployments keep evidence, what a record holds, the three profiles, the record conventions, the 20 s takeover, the sink trailing after the last copy stops, `checkpoints.jsonl`'s growth |
+| `98e7538` | docs: `journal.md`: several copies on one machine (D-19-44), how they share the journal, the single duties and their timings (a paused holder within about 20 s; about 15 to 16 s since the duty review, below), the generation drain (exit 75), the stopped-writing line, the two-copy cost as measured, stopping a copy, Windows through WSL |
+| `afcbd9b` | docs: `evidence.md`: which deployments keep evidence, what a record holds, the three profiles, the record conventions, the 20 s takeover (15 to 16 s since the duty review), the sink trailing after the last copy stops, `checkpoints.jsonl`'s growth |
 | `91a3cc4` | docs: `manifest.md` cleanup now that the `mcpack` bin ships; the escaped-duplicate example restored; `mkdocs.yml` nav gains the manifest, journal and evidence pages |
-| `36a8418` | docs: `approvals.md`: examples with a manifest and a journal, `--journal` in the CLI examples, the 20 s takeover |
+| `36a8418` | docs: `approvals.md`: examples with a manifest and a journal, `--journal` in the CLI examples, the 20 s takeover (15 to 16 s since the duty review) |
 | `8d88471` | docs: `analytics.md` (roles-only analytics without a journal) and `proxy.md` (a rulebook needs a manifest and a journal) |
 | `a87d2e5` | docs: `journal.md`: the WSL path advice |
 | `21b8226` | docs: the README's 2.0 summary and example (rulebook sealed in a manifest, a journal), `docs/docs.md` copied |
@@ -117,3 +117,20 @@ MCPack release guard: publishing is refused. mcpack.sameUserCheckReady is false:
 **Not changed, for the CTO:** `CLAUDE.md` still says the guard blocks publishing "until Phase 19 sets `mcpack.enforceReady: true`", and `STATE.md` still lists setting `enforceReady` as to do; `STATE.md` is updated with the merge.
 
 **Remaining for Task 2:** the CTO's private-content check, the push and a draft PR; watching every CI job (`journal-multi`, `journal-macos` and `latency` among them), separating expected red from unexpected red, and recording the run in the phase-gate record; the board's merge approval; `STATE.md`, ROADMAP's 19-18 tick and Phase 19's line.
+
+## Docs pass for the duty review (19-FIX-duties), 2026-12-10
+
+After Task 2, the board had the duty mechanism reviewed independently (Gemini 4 Neon, a fresh Claude reviewer, and Codex, which OpenAI's safety filter stopped three times after it confirmed I-1, I-2, I-5, I-6 and I-7). The board approved fixing everything in Phase 19; engineers A to D did, merged into `feat/19-sealed-journal` at `0a5710d`. This pass merges that (`--no-ff`) and brings the docs and the record up to it. Nothing in `src/` or `test/` changed here.
+
+| Commit | Change |
+|---|---|
+| `7268bd2` | merge: `feat/19-sealed-journal` at `0a5710d` |
+| `b7ad56e` | `docs/journal.md`: single duties (a paused holder taken over about 15 to 16 s after its last beat, on the steady clock; a just-started copy waits 15 s; the freed-lock watch; the takeover, lost, gave-up and heartbeat lines; the sweep's stop and `holds.sweeps`), the kept file's deletion and its warning, the restart behind two compactions, the messages table |
+| `7047cfe` | `docs/evidence.md`: configured file sinks, stale drain holders and remote checkpoints, the startup extend, the 15 to 16 s takeover |
+| `f108031` | `docs/approvals.md`: the 15 to 16 s takeover, two copies binding at once, TCP `port: 0` |
+| `cf5fa23` | CHANGELOG: the duty review's behaviour changes and operator lines in the upgrade notes; known limits |
+| `b2ae6f0` | `19-PHASE-GATE.md`: "Duty review (19-FIX-duties)"; the board's answers (item 8's six security fixes, items 4, 5 and 7); item 14; ADR items 136 to 139; Phase 20 carry items 19 to 26 |
+| (this) | this section |
+
+Every "about 20 s" takeover statement this plan wrote now gives the new figure; the record keeps the old one only beside the new. The README needed no change. Gate for this pass, at the branch head: `cmp README.md docs/docs.md`, `npm run check:invisible`, and the privacy greps over tracked files and over commit messages since `0a5710d` (0 and 0); no local paths in added lines. No tests were run here: the CTO runs the full gate on `0a5710d`.
+
