@@ -45,7 +45,7 @@ Builds draft §7 (f011bf3):
 - the operator lines for tokens and the resolver;
 - B-20-4, in part.
 
-The field is still `budgetKey` here. 20-14 renames it `quotaKey` (§8.1), and `principalKeyBytes` applies to it under either name. The check on sealed principals read back from storage (§8.1, `openStoredRequest` and `openPlanRequest`) is 20-14's.
+The field is still `budgetKey` here. 20-14a renames it `quotaKey` (§8.1), and `principalKeyBytes` applies to it under either name. The check on sealed principals read back from storage (§8.1, `openStoredRequest` and `openPlanRequest`) is 20-14a's.
 </objective>
 
 <context>
@@ -62,7 +62,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
 
 **Latency (call path).** The token mapping and the resolver run on every HTTP request. Keep the check to one pass over the copy, and keep MCPack-made principals on the `WeakSet` fast path. Engineers don't run the latency harness locally. The gate is CI's `latency` job on PR #9 after the merge, both steps. `ph2-timing` must stay PASS.
 
-**Merge order.** `src/contracts.ts` and `test/contracts.test.ts`: after 20-05a, before 20-14. No other shared file in the §3 order is touched.
+**Merge order.** `src/contracts.ts` and `test/contracts.test.ts`: after 20-05a, before 20-14a. No other shared file in the §3 order is touched.
 </context>
 
 <tasks>
@@ -77,7 +77,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
     - `src/identity/principal.ts:199-204` (tenant) and `:268` (finite claim numbers); `src/identity/static.ts:153` (`TENANT_BYTES`)
   </read_first>
   <action>
-    1. Add the eight keys to `PERSISTED_LIMITS` with the signed values: `principalScopes` 128, `scopeBytes` 256, `principalScopesBytes` 4096, `issuerBytes` 2048, `tenantBytes` 289, `principalKeyBytes` 2048, `principalClaims` 64, `claimNameBytes` 256. Use one comment per key, as in the draft. Leave the existing comment's engine sentence to 20-14.
+    1. Add the eight keys to `PERSISTED_LIMITS` with the signed values: `principalScopes` 128, `scopeBytes` 256, `principalScopesBytes` 4096, `issuerBytes` 2048, `tenantBytes` 289, `principalKeyBytes` 2048, `principalClaims` 64, `claimNameBytes` 256. Use one comment per key, as in the draft. Leave the existing comment's engine sentence to 20-14b.
 
        **The drift test.** `test/contracts.test.ts` compares `PERSISTED_LIMITS` word for word with ADR-004 v0. Add it to 20-05a's `PHASE_20_PENDING` map (§7). For it, assert that every v0 key keeps its v0 value (parsed from the v0 block) and that the only other keys are the eight above, with their values. 20-15b removes the map once v1's block exists.
     2. Create `src/identity/limits.ts` with one internal check, for example `admitPrincipal(value): Principal | undefined`:

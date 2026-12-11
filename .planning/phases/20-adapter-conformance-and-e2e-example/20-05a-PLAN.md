@@ -41,7 +41,7 @@ Builds draft §2.1 (signed 2026-12-11, f011bf3):
 
 The suite's F1 check (§3.4) must judge raw engine output by exactly the rule core applies, so this plan exposes one internal function for it (Task 1, step 2).
 
-Not here: the `PERSISTED_LIMITS` comment fix (§2.1 rule 6, last bullet) stays with 20-14, as the draft says.
+Not here: the `PERSISTED_LIMITS` comment fix (§2.1 rule 6, last bullet) stays with 20-14b, as the draft says.
 </objective>
 
 <context>
@@ -58,7 +58,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
 
 **Latency.** Engineers don't run the latency harness locally (the machine is shared). The engine guard is on the call path only for a configured engine, which the latency harness doesn't use, so CI's `latency` job on PR #9 after the merge only has to stay green as it is.
 
-**Merge order.** `src/gate.ts`: rebase on 20-02 (merged); this plan merges before 20-06 and 20-07b. `src/contracts.ts`: this plan, then 20-07a, then 20-14. `src/index.ts`: this plan, then 20-12, then 20-14.
+**Merge order.** `src/gate.ts`: rebase on 20-02 (merged); this plan merges before 20-06 and 20-07b. `src/contracts.ts` and `test/contracts.test.ts`: this plan, then 20-07a, then 20-14a, 20-14b and 20-15b. `src/index.ts`: this plan, then 20-12a and 20-12b, then 20-14b.
 </context>
 
 <tasks>

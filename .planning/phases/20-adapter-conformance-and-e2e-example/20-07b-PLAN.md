@@ -55,7 +55,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
 
 **Latency (call path).** `callTool` now admits its principal at entry. A principal MCPack made takes the `WeakSet` path, which is one lookup. Engineers don't run the latency harness locally. The gate is CI's `latency` job on PR #9 after the merge, both steps. `ph2-timing` must stay PASS.
 
-**Merge order.** Rebase on 20-07a. `src/gate.ts`: after 20-05a and 20-06, before 20-10 and 20-14.
+**Merge order.** Rebase on 20-07a. `src/gate.ts`: after 20-05a and 20-06, before 20-10 and 20-14a.
 </context>
 
 <tasks>

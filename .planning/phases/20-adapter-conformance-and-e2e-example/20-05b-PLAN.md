@@ -61,7 +61,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
 
 **Latency.** Nothing here is on the call path. CI's `latency` job on PR #9 needs no new step.
 
-**Merge order.** Rebase on 20-05a. No shared file in the §3 merge order is touched. `package.json`: this plan, then 20-13 (`tsx`), then 20-16.
+**Merge order.** Rebase on 20-05a. No shared file in the §3 merge order is touched. `package.json`: this plan, then 20-13a (`tsx`), then 20-13b, then 20-16.
 </context>
 
 <tasks>

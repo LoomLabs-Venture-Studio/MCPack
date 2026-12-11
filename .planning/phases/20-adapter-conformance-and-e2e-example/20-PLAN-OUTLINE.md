@@ -1,7 +1,7 @@
 # Phase 20: Plan outline (draft)
 
 **Date:** 2026-12-11
-**Status:** Revised 2026-12-11 after the board's answers to Q1–Q10 (`20-CONTEXT.md`, "Board answers"; D-20-23). The board signed `20-CONTRACTS-DRAFT.md` on 2026-12-11, as written (f011bf3). **Where this outline differs from the signed draft, the draft wins**; where a PLAN.md differs from this outline, the plan wins. Known differences: 20-07's "high-water mark" is the draft's removal floor (§7.1); Q4g's 64 scopes became 128 (§7); 20-05's checks are D1–D5 and F1–F5 (§3.4); 20-09's add O3, B1–B2, C6 and V1–V2 (§3.4). The PLAN files split 20-05 into 20-05a (the engine contract in core) and 20-05b (the suite and the engine checks), and 20-07 into 20-07a (the limits, MCPack's own principals, resolvers) and 20-07b (the other entry points and the webhook floor).
+**Status:** Revised 2026-12-11 after the board's answers to Q1–Q10 (`20-CONTEXT.md`, "Board answers"; D-20-23). The board signed `20-CONTRACTS-DRAFT.md` on 2026-12-11, as written (f011bf3). **Where this outline differs from the signed draft, the draft wins**; where a PLAN.md differs from this outline, the plan wins. Known differences: 20-07's "high-water mark" is the draft's removal floor (§7.1); Q4g's 64 scopes became 128 (§7); 20-05's checks are D1–D5 and F1–F5 (§3.4); 20-09's add O3, B1–B2, C6 and V1–V2 (§3.4). The PLAN files split 20-05 into 20-05a (the engine contract in core) and 20-05b (the suite and the engine checks); 20-07 into 20-07a (the limits, MCPack's own principals, resolvers) and 20-07b (the other entry points and the webhook floor); 20-09 into 20-09a (sinks) and 20-09b (stores); 20-11 into 20-11a (`destroy()`) and 20-11b (the approver client's `journal` option, `whenActive`); 20-12 into 20-12a (pins) and 20-12b (`keys init`, `readFileSinkRecords`, §3.5's sink script); 20-13 into 20-13a (the example) and 20-13b (CI, the walkthrough, Stripe, carry 17 and 18); 20-14 into 20-14a (`quotaKey`) and 20-14b (the contract move); 20-15 into 20-15a (ADR-001/002/003, Appendix C; docs only, wave 2), 20-15c (the evidence vocabulary) and 20-15b (ADR-004 v1, Appendices A and B). The reference engine is the built-in rule engine, exempt from rule 8 only by a brand (20-05a), so SC1 holds as written.
 **Reads with:** `20-RESEARCH.md` (the why) and `20-CONTEXT.md` (decisions D-20-nn, questions Qn).
 **Sizes:** S ≈ 1 engineer-day, M ≈ 2–3, L ≈ 4–6. ⏸ marks a plan that stops for a person (the CTO or the board).
 **Branches:** phase branch `feat/20-conformance-e2e` from `main`; one branch and worktree per plan (`plan/20-NN-<slug>`), merged into the phase branch without asking (D-20-01). The phase PR's merge into `main` stops for the board.
@@ -13,10 +13,10 @@
 | Wave | Plans | Parallel engineers | Gate to the next wave |
 |---|---|---|---|
 | **1** | 20-01 ⏸ contracts draft and sign-off (CTO, after the board's answers); 20-02 duty and drain fixes (M); 20-03 one canonicaliser (M); 20-04 checkpoint residuals (M) | 3, plus the CTO | 20-01 signed by the board |
-| **2** | 20-05a engine contract in core (S–M), then 20-05b conformance package and engine checks (M); 20-06 ingress refusals and the negotiated version (M); 20-07a identity limits (M), then 20-07b the other entry points and the webhook floor (S–M); 20-08 evidence order and late results (S–M; Q5 approved) | 4 | 20-05b merged (20-09 builds on its harness) |
-| **3** | 20-09 sink and checkpoint-store checks (M); 20-10 metrics (S–M); 20-11 lifecycle: `destroy()` promise, `whenActive`, `createApproverClient({ journal })` (M); 20-12 operator helpers: `manifest pins`, `keys init`, `readFileSinkRecords` (S–M) | 4 | 20-11 and 20-12 merged |
-| **4** | 20-13 the end-to-end example, walkthrough and CI job (M); 20-14 the contract move and renames, tree-wide (M) | 2 | Every code plan merged |
-| **5** | 20-15 ADR-004 v1 and the ADR-001/002/003 revisions, final (L; drafting starts in wave 2 on its own branch, docs only); 20-16 ⏸ close-out | 1–2 | Board checkpoint and merge approval |
+| **2** | 20-05a engine contract in core (S–M), then 20-05b conformance package and engine checks (M); 20-06 ingress refusals and the negotiated version (M); 20-07a identity limits (M), then 20-07b the other entry points and the webhook floor (S–M); 20-08 evidence order and late results (S–M; Q5 approved); 20-15a ADR-001/002/003 revisions and Appendix C (M; docs only) | 4, plus 20-15a | 20-05b merged (20-09a builds on its harness) |
+| **3** | 20-09a sink checks (M), then 20-09b store checks and the reference store's refusals (M); 20-10 metrics (S–M), then 20-11a `destroy()` (M–L); 20-11b approver client `journal` option and `whenActive` (S–M); 20-12a `manifest pins` (S–M), then 20-12b `keys init`, `readFileSinkRecords` and §3.5's sink script (S–M; after 20-09a) | 4 | Every wave-3 plan merged |
+| **4** | 20-13a the end-to-end example (M), then 20-13b CI job, walkthrough, Stripe runbook, carry 17 and 18 (S); 20-14a `quotaKey` (M), then 20-14b the contract move (M) | 2 | Every code plan merged |
+| **5** | 20-15c the evidence vocabulary (S–M); 20-15b ADR-004 v1 and Appendices A–B (L); 20-16 ⏸ close-out | 1–2 | Board checkpoint and merge approval |
 
 ## 2. Plans
 
@@ -44,6 +44,8 @@
 
 ### Wave 3
 
+*The PLAN files supersede the entries below: 20-09a/09b, 20-10, 20-11a/11b, 20-12a/12b.*
+
 **20-09 Sink and checkpoint-store checks** (M). I1–I5, O1–O2, S1–S3, draining (with core's drain and buffer over an in-memory journal stand-in), C1–C5, R1–R4, X1–X4. The file sink and its store pass (single-appender, Q2); the memory store passes inside the repo. The reference store refuses a malformed checkpoint and one naming another deployment (`appendVerdict` and the file store's `append` check `checkpointProblem` and the deployment; D-20-23 (2)). *Files:* `src/conformance/`, `src/evidence/drain.ts` (injectable timings), `src/evidence/checkpoint.ts` (rule shared with the suite); `test/conformance.test.ts`. *Acceptance:* the reports are `ok` for the references; broken sinks (acknowledge too high, reorder, drop on abort, acknowledge without holding) and broken stores (accept a fork, answer null when unreadable, return a torn append) fail the matching checks; the draining check reports throughput and the 256 MiB drain time.
 
 **20-10 Metrics** (S–M; after 20-02). Q6's fields (`clock.recordsLost`; fence refusals per duty) and moving the D9 rule names and count into `D9_RULES` and the gate's counter (carry 12). *Files:* `src/metrics.ts`, `src/serve.ts`, `src/gate.ts`, the duty callers; tests. *Acceptance:* each field counts in a test that forces the event; `metrics()` stays additive.
@@ -54,11 +56,15 @@
 
 ### Wave 4
 
+*The PLAN files supersede the entries below: 20-13a/13b, 20-14a/14b.*
+
 **20-13 The end-to-end example** (M; after 20-08, 20-11, 20-12). D-20-08: `examples/e2e/` (`counting-upstream.mjs`, `manifest.json`, `gate.ts`, `run.ts`), the `example:e2e` script, the import guard test, the ledger-checker self-test, `docs/walkthrough.md` (nav, README link, `cmp` kept), the Stripe runbook (D-20-10), the CI job (Q10), `tsx` pinned (Q10) with every CI `npx tsx` step changed to `npx --no-install tsx`, and carry 17 (the rc19 start-up line). *Acceptance:* SC2 exactly as written; one delivery for the held call; the evidence chain verifies with the sink caught up to the journal; runs on Linux and macOS in CI; refuses on native Windows; no internal import.
 
 **20-14 The contract move and renames** (M; last code plan). S1: the [PUBLIC, STABLE] types into `src/contracts.ts` with re-exports; duplicates removed (`HashAlg`/`Digest`/`KeyedDigest`, `Outcome`, `ExecutionRecord`); `RESERVED_ARGS` comment fixed; the stale `AnalyticsEvent` comment (carry 12); `budgetKey` → `quotaKey` (Q4b) with a read fallback for sealed requests in existing journals. *Acceptance:* `npm run typecheck`, `typecheck:test`, the full suite and `test:multi` green; an old journal with sealed requests still restarts and runs its held calls.
 
 ### Wave 5
+
+*The PLAN files supersede the 20-15 entry below: 20-15a (wave 2, docs only), 20-15c and 20-15b.*
 
 **20-15 ADR-004 v1 and the ADR revisions** (L). D-20-11 to D-20-15: the full v1 text in `docs/contracts.md` (nav; it must outlive the planning folder), the history and Appendices A–C in this folder, `test/contracts.test.ts` pointed at v1 and at the docs block, the CHANGELOG upgrade notes, and the revision sections in ADR-001 (with RT-20 rewritten, and carry 30's design: unacknowledged evidence restated at compaction, built after 2.0 with carry 1, Q7), ADR-002 and ADR-003; carry 26's operator lines. *Acceptance:* the drift test passes; every change-log item 1–139 and every Phase 18 summary contract change has a disposition in Appendix A; every breaking change on `main` is in Appendix B; independent review (D-20-21).
 
@@ -66,16 +72,33 @@
 
 ## 3. Merge order for shared files
 
-`src/serve.ts` is touched by 20-02, 20-04, 20-06, 20-10, 20-11 and 20-14 (20-08 plans no change there), in different places. Merge order into the phase branch: 20-02 → 20-04 → 20-06 → 20-08 → 20-10 → 20-11 → 20-14; a later plan rebases on the phase branch before it merges. `src/evidence/drain.ts`: 20-02 → 20-09 → 20-11. `src/gate.ts`: 20-02 → 20-05a → 20-06 → 20-07b → 20-10 → 20-14. `src/contracts.ts`: 20-05a → 20-07a → 20-14. `src/index.ts`: 20-05a → 20-12 → 20-14.
+A later plan rebases on the phase branch before it merges.
+
+| File | Order |
+|---|---|
+| `src/serve.ts` | 20-02 → 20-04 → 20-06 → 20-08 (none planned) → 20-10 → 20-11a → 20-11b (only if touched) → 20-14a |
+| `src/gate.ts` | 20-02 → 20-05a → 20-06 → 20-07b → 20-10 → 20-11a → 20-14a |
+| `src/evidence/drain.ts` | 20-02 → 20-09a (only if touched) → 20-11a |
+| `src/evidence/checkpoint.ts` | 20-02 → 20-04 → 20-09b → 20-11a |
+| `src/evidence/file-sink.ts` | 20-09a → 20-09b → 20-12b |
+| `src/contracts.ts`, `test/contracts.test.ts` | 20-05a → 20-07a → 20-14a → 20-14b → 20-15b |
+| `src/index.ts` | 20-05a → 20-12a → 20-12b → 20-14b |
+| `src/journal/tool.ts` | 20-12a → 20-12b |
+| `src/approver/listener.ts` | 20-11b only |
+| `package.json`, `package-lock.json` | 20-05b → 20-13a → 20-13b |
+| `mkdocs.yml` | 20-13b → 20-15c → 20-15b |
+| `README.md`, `docs/docs.md` | 20-13b → 20-15b |
+| `CHANGELOG.md` | Many plans add entries to "Upgrade notes (2.0.0 in progress)"; on a conflict keep both entries |
 
 ## 4. Coverage
 
 | Target | Plans |
 |---|---|
-| SC1 / REQ-v2-conformance-suite | 20-01, 20-05, 20-09 |
-| SC2 / REQ-v2-e2e-example | 20-08, 20-11, 20-12, 20-13 |
-| SC3 / REQ-v2-adr004-v1 | 20-01, 20-14, 20-15 |
-| Carry 5, 7, 8, 11, 12, 14, 17, 18, 21, 22, 24 (R-4), 25, 26, 27, 28, 29; S1–S3 | 20-11; 20-07; 20-03; 20-04; 20-10, 20-14; 20-07; 20-13; 20-13; 20-04; 20-02; 20-02; 20-06; 20-15; 20-02; 20-10; 20-02; 20-14, 20-15, 20-06 |
+| SC1 / REQ-v2-conformance-suite | 20-01, 20-05a, 20-05b, 20-09a, 20-09b (`test/conformance.test.ts`: the three references `ok`), 20-12b (§3.5's sink script) |
+| SC2 / REQ-v2-e2e-example | 20-08, 20-11a, 20-11b, 20-12a, 20-12b, 20-13a (locally), 20-13b (in CI) |
+| SC3 / REQ-v2-adr004-v1 | 20-01, 20-14a, 20-14b, 20-15a, 20-15c, 20-15b |
+| Draft §2.1 / §2.2–§2.4 / §3 / §4 / §5.1 / §5.2 / §5.3–§5.4 / §5.5–§5.6 / §6 / §7, §7.1 / §8.1 / §8.2–§8.5 / §8.6 / §9 / §10 | 20-05a / 20-09a, 20-09b / 20-05b, 20-09a, 20-09b, 20-12b / 20-08 / 20-11a / 20-12a / 20-12b / 20-11b / 20-06 / 20-07a, 20-07b / 20-14a / 20-14b (code comments), 20-15a and 20-15b (text) / 20-15c / 20-10 / each plan's CHANGELOG entry, 20-15b (Appendix B) |
+| Carry 5, 7, 8, 9, 11, 12, 14, 17, 18, 21, 22, 24 (R-4), 25, 26, 27, 28, 29; S1, S2, S3 | 20-11a; 20-07b; 20-03; 20-15b (the revision) and 20-10 (the metrics proposals); 20-04 and 20-09b (§2.4, a closed `Checkpoint`); 20-10 (D9) and 20-14b (comments); 20-07a, 20-07b; 20-13b; 20-13b; 20-04; 20-02; 20-02; 20-06; 20-15b; 20-02; 20-10; 20-02; 20-14b, 20-15a, 20-06 |
 | Carry 13, 23 (Q5) | 20-08 (record order, 23, the duplicate event); the tool-error flag's shape in 20-01, built in Phase 21 |
-| Carry 30 (Q7) | Designed in 20-15 (ADR-001 revision); built after 2.0 with carry 1 |
+| Carry 30 (Q7) | Designed in 20-15a (ADR-001 revision); built after 2.0 with carry 1 |
 | Carry 1, 2, 3, 4, 6, 10, 15, 19, 20, S4, W7-L1 | Moved per Q8 (2 and 3: Phase 22 only if Phase 21 erodes the latency margin, else after 2.0); recorded in 20-16's carry lists |
