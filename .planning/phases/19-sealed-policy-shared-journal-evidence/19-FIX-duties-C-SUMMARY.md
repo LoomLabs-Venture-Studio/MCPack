@@ -116,3 +116,48 @@ No new operator log line, no metrics field, no public API change.
 
   D edits the drain section nearby: a textual conflict there would be adjacent lines only.
 - **Rebuild needed.** The multi-process test needs `npm run build` first, like the others in `test/multi-copy/`.
+
+## 7. Follow-up: CL-1 after the merge (0a5710d)
+
+The coordinator's full `test:multi` on `feat/19-sealed-journal` (0a5710d) failed CL-1 once: the copy on time was already in the clock alarm right after the copy 10 s ahead started, before that copy's call. I merged 0a5710d into this branch (`8498f9a`).
+
+**Cause: I-2's fresh `hold/` scan.** The copy on time holds every duty, the sweep among them. Its sweep now catches up on each run: every 200 ms in the copy runner, every 60 s by default. Catching up, it reads the ahead copy's startup batch, its `writer` record, which is stamped 10 s ahead, and the gate clock raises the alarm.
+
+I measured how long after the ahead copy was ready the copy on time entered the alarm, with no call from the ahead copy:
+
+| Build | When the alarm came, after the ahead copy was ready |
+|---|---|
+| b9091b0 | about 4.8 s (at its next duty retry) |
+| from e34f7f6 (C) on, through 0a5710d | 64–85 ms |
+| 0a5710d with only the sweep's `{ fresh: true }` removed | about 4.8 s again |
+
+CL-1's "not yet in the alarm" check ran one request after the ahead copy was ready, so it raced that read.
+
+**Judgement: correct behaviour, not a regression.** Reading batches stamped 10 s ahead must raise the alarm; that is CL-1's own claim. Before, the copy simply hadn't read them yet. In production a sweep every 60 s changes nothing beside the duties' 5 s retry.
+
+**Fix (`e7c28ff`, test only).** CL-1 no longer assumes when a copy reads:
+- Both copies start on time.
+- The copy on time catches up explicitly: it has read the other copy's startup batches, which are on time, and it is not in the alarm.
+- The other copy's clock steps 10 s ahead (a forward step raises nothing), and it writes a batch.
+- The copy on time catches up again: it is in the alarm, more than 5 s behind. The alarm clears when its own clock catches up.
+- The evidence is still `raised`, then `cleared`, and the ahead copy never alarms.
+
+A second case keeps the original setup: a copy started 10 s ahead puts the copy on time in the alarm once its startup batches are read. Every state is asserted after an explicit catch-up.
+
+**Runs.**
+- `clock.multi.ts` 10 times under load (6 CPU hogs): 6 of 6 tests each time.
+- Full `test:multi`, run 1: DU-6 failed (see below); everything else passed, CL-1 included.
+- Full `test:multi`, run 2: 17 files, 61 passed and 1 skipped.
+
+**DU-6: found while verifying. Not this branch's cause.** DU-6 bounds the listener's handover after a probe copy is killed at 7.5 s (the duties' retry interval plus 2.5 s). From 0a5710d on, the handover takes about 5.0 s in most runs and about 10.0 s in about 2 runs of 10. The traced counts:
+
+| Build | 10 s handovers |
+|---|---|
+| b9091b0 | 0 of 10 |
+| bb08611 | 0 of 10 |
+| 04bf960 | 0 of 10 |
+| 0a5710d / HEAD | 2 of 10, and 3 of 8 in an instrumented run |
+
+The 10 s runs all have the same cause. The standby's first retry after the kill is skipped: `tick()` runs `exclusive(slot, retry)`, and the slot is busy with a beat (A's I-3 starts the beat timer before the first round; with A's I-6, a standby's beat awaits a `stat` of the heartbeat). Every fifth beat falls next to the retry. In the instrumented runs, every 10 s handover logged a skipped retry, and every 5 s handover a retry that ran. `src/journal/duties.ts` is engineer A's file, so I left it unchanged. Possible fixes:
+- a retry that finds the slot busy with a beat waits for that beat, then runs;
+- or a standby's heartbeat read doesn't hold the slot.
