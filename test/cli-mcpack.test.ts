@@ -1383,8 +1383,8 @@ describe('BIN-8: manifest pins', () => {
   const fixturePins = (upstream: string) => FIXTURE_TOOLS.map((tool) => manifestToolEntry(tool, upstream)).sort((a, b) => (a.name < b.name ? -1 : 1));
 
   /** `manifest pins` over the scriptable upstream in `mode`, with `options` before `--`; checks the upstream is gone after. */
-  async function pinsOf(mode: string | undefined, options: string[] = [], { starts = 1 } = {}): Promise<Run> {
-    const upstream = upstreamArgv(UPSTREAM_FIXTURE, ...(mode === undefined ? [] : [`--mode=${mode}`]));
+  async function pinsOf(mode: string | undefined, options: string[] = [], { starts = 1, fixtureArgs = [] as string[] } = {}): Promise<Run> {
+    const upstream = upstreamArgv(UPSTREAM_FIXTURE, ...(mode === undefined ? [] : [`--mode=${mode}`]), ...fixtureArgs);
     const run = await cli(['manifest', 'pins', ...options, '--', ...upstream.argv]);
     expectStopped(upstream.log, starts);
     return run;
@@ -1454,6 +1454,24 @@ describe('BIN-8: manifest pins', () => {
     ['duplicate-name', 'the upstream\'s tools can\'t be pinned: tools[5].name is also the name of tools[0]; each tool is listed once.'],
   ])('BIN-8: an upstream in mode %s can\'t be pinned: exit 3, and it is stopped', CHILD, async (mode, message) => {
     expect(await pinsOf(mode, ['--upstream', 'tracker'])).toEqual({ code: MCPACK_EXIT.invalid, stdout: '', stderr: `mcpack: ${message}\n` });
+  });
+
+  // The upstream's own message is printed escaped, as every line is, and cut to 256 UTF-8 bytes after escaping, ending with "…".
+  it.each([
+    ['256 bytes after escaping is printed whole', 'z'.repeat(256), 'z'.repeat(256)],
+    ['257 bytes is cut to 253 and "…" (256 bytes)', 'z'.repeat(257), `${'z'.repeat(253)}…`],
+    ['a very long one is escaped first, and never cut inside a character', `\u001b[2J!${'\u00e9'.repeat(100_000)}tail`, `\\u{1b}[2J!${'\u00e9'.repeat(121)}…`],
+    ['an escape at the limit is left out whole', `${'x'.repeat(250)}\u0007${'y'.repeat(100)}`, `${'x'.repeat(250)}…`],
+  ])('BIN-8: an upstream\'s JSON-RPC error message: %s (exit 3)', CHILD, async (_case, message, shown) => {
+    const file = join(UPSTREAM_LOGS, `message-${++upstreamLogs}.txt`);
+    writeFileSync(file, message);
+    const run = await pinsOf('list-error', ['--upstream', 'tracker'], { fixtureArgs: [`--message-file=${file}`] });
+    expect(run).toEqual({
+      code: MCPACK_EXIT.invalid,
+      stdout: '',
+      stderr: `mcpack: the upstream answered tools/list (page 1) with JSON-RPC error -32603: ${shown}\n`,
+    });
+    expect(Buffer.byteLength(shown)).toBeLessThanOrEqual(256);
   });
 
   it.each([

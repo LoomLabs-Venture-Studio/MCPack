@@ -33,7 +33,8 @@
  *   - `lone-surrogate`: one more tool, whose schema has a key with a lone
  *     surrogate;
  *   - `malformed-list`: a tool whose name is a number;
- *   - `list-error`: answers `tools/list` with a JSON-RPC error;
+ *   - `list-error`: answers `tools/list` with a JSON-RPC error, whose
+ *     message is the text of `--message-file=<file>` when given;
  *   - `list-error-page-2`: answers the first page, then a JSON-RPC error;
  *   - `exit-on-list`: exits (6) when `tools/list` arrives;
  *   - `silent-list`: never answers `tools/list`;
@@ -45,7 +46,7 @@
  * `env_report` (its own environment: the sorted names, and the values),
  * `die` (exits, 5, without answering), `issue_refund` and `note`.
  */
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const options = {};
@@ -94,7 +95,9 @@ function listPage(id, params) {
   const cursor = params?.cursor;
   if (mode === 'exit-on-list') process.exit(6);
   if (mode === 'silent-list') return;
-  if (mode === 'list-error' || (mode === 'list-error-page-2' && cursor !== undefined)) return fail(id, -32603, 'tools/list refused');
+  if (mode === 'list-error' || (mode === 'list-error-page-2' && cursor !== undefined)) {
+    return fail(id, -32603, options['message-file'] === undefined ? 'tools/list refused' : readFileSync(options['message-file'], 'utf8'));
+  }
   if (mode === 'list-error-page-2') return reply(id, { tools: TOOLS.slice(0, 2), nextCursor: 'p2' });
   if (mode === 'paged') {
     if (cursor === undefined) return reply(id, { tools: TOOLS.slice(0, 2), nextCursor: 'p2' });
