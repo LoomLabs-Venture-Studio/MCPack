@@ -2170,8 +2170,9 @@ export function confirmationNotWrittenLine(seq: number, error?: unknown): string
  * write there (another copy held the drain duty, so it skipped the extend;
  * carry 11), written now that it holds that duty, fenced by it, before its
  * drain sends anything. Exactly once across copies
- * ({@link writeCheckpointConfirmation}). A failure is logged, and the copy
- * tries again the next time it takes the duty.
+ * ({@link writeCheckpointConfirmation}). A commit refused on the fence is
+ * reported to the duty (carry 27). A failure is logged, and the copy tries
+ * again the next time it takes the duty.
  *
  * @since v2.0 (Phase 20)
  */
@@ -2185,7 +2186,8 @@ export async function writeUnwrittenConfirmation(
   const fence = slot.drainDuty?.fence();
   if (enable == null || fence == null) return;
   try {
-    if (await writeCheckpointConfirmation(store, enable, gateNow(), fence)) slot.confirmation = null;
+    const refused = (stale: Readonly<Record<string, number>>): void => slot.drainDuty?.fenceRefused?.(stale);
+    if (await writeCheckpointConfirmation(store, enable, gateNow(), fence, refused)) slot.confirmation = null;
     else log(confirmationNotWrittenLine(enable.seq));
   } catch (error: unknown) {
     log(confirmationNotWrittenLine(enable.seq, error));

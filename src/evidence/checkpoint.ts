@@ -57,6 +57,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { Digest } from '../crypto/digest.js';
+import { refusedOnFence } from '../journal/duties.js';
 import type { FileOps } from '../journal/fileops.js';
 import { canonicalJson, isHashSetting, parseDigest, type JournalRecord } from '../journal/format.js';
 import { inspectJournal } from '../journal/recover.js';
@@ -159,9 +160,12 @@ function confirmationPut(enable: { readonly seq: number; readonly evidenceSeq: n
  * drain duty), once this copy holds that duty: exactly once across copies.
  * The record is read afresh, and nothing is written when it already names
  * `enable.seq`; otherwise a compare-and-set, with `fence` (the drain duty's),
- * read again after a conflict, at most three times. Resolves true once the
- * record names `enable.seq`, false when it couldn't be written (this copy
- * tries again the next time it takes the duty).
+ * read again after a conflict on the record, at most three times. A commit
+ * refused on the fence's key is reported to `fenceRefused` (carry 27: the
+ * duty re-reads its epoch record at once) and not tried again with that
+ * fence. Resolves true once the record names `enable.seq`, false when it
+ * couldn't be written (this copy tries again the next time it takes the
+ * duty).
  *
  * @since v2.0 (Phase 20)
  */
@@ -170,6 +174,7 @@ export async function writeCheckpointConfirmation(
   enable: { readonly seq: number; readonly evidenceSeq: number },
   ts: number,
   fence: Readonly<Record<string, number>>,
+  fenceRefused?: (fence: Readonly<Record<string, number>>) => void,
 ): Promise<boolean> {
   for (let attempt = 0; attempt < ANCHOR_RECORD_TRIES; attempt += 1) {
     const found = await journal.get(CHECKPOINTS_ENABLED_KEY, { fresh: true });
@@ -177,6 +182,10 @@ export async function writeCheckpointConfirmation(
     if (typeof value === 'object' && value !== null && (value as { seq?: unknown }).seq === enable.seq) return true;
     const written = await journal.commit({ expect: { ...fence, [CHECKPOINTS_ENABLED_KEY]: found?.version ?? 0 }, put: confirmationPut(enable, ts) });
     if (written.ok) return true;
+    if (refusedOnFence(fence, written)) {
+      fenceRefused?.(fence);
+      return false;
+    }
   }
   return false;
 }
