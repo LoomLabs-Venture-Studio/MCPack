@@ -136,6 +136,14 @@ export interface HoldAdmissionOptions {
 
 const utf8 = (text: string): Uint8Array => Buffer.from(text, 'utf8');
 const bytesOf = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
+/**
+ * A record's size as the journal writer measures it against `recordBytes`:
+ * the UTF-8 of `JSON.stringify([key, value])`, its key included (`recordBytes`
+ * in src/journal/file-store.ts). A record admission writes at its real size
+ * is checked this way, so a call over the limit is refused here and the
+ * writer never refuses its batch (20-07a).
+ */
+const recordBytesOf = (key: string, value: unknown): number => bytesOf([key, value]);
 
 /** The mandatory facts of a held call (ADR-004 decision 10), or undefined when the target can't be read. */
 export function holdFacts(rule: NormalisedToolRule | undefined, call: StagedCall): Record<string, string | number | boolean> | undefined {
@@ -519,7 +527,7 @@ export function createHoldAdmission(
       };
       if (
         bytesOf(worstHold(record)) > PERSISTED_LIMITS.recordBytes ||
-        bytesOf(sealedRequest) > PERSISTED_LIMITS.recordBytes
+        recordBytesOf(requestKeyOf(holdKey), sealedRequest) > PERSISTED_LIMITS.recordBytes
       ) {
         return deny(call, 'record_too_large', facts);
       }
