@@ -356,9 +356,9 @@ describe('handing duties over between real copies (19-FIX-duties)', () => {
     for (let i = 0; i < 5; i += 1) for (const name of names) expect(await b.request('fenced', { name })).toBe(true);
     const after = await state(b);
     for (const name of names) expect(after.duties[name]).toMatchObject({ held: true, takeovers: 0, epoch: epochs[name]!.epoch });
-    const warnings = after.logs.filter((line) => line.includes('fence was refused while this copy held it'));
+    const warnings = after.logs.filter((line) => line.includes('fence went stale while this copy held it'));
     expect(warnings.length).toBeLessThanOrEqual(names.length);
-    expect((await state(a)).logs.filter((line) => line.includes('fence was refused'))).toEqual([]);
+    expect((await state(a)).logs.filter((line) => line.includes('fence went stale'))).toEqual([]);
   }, 60_000);
 
   it('I-6: a 15 s backward step (scaled) of the standby\'s wall clock while the holder is stopped doesn\'t delay the takeover', async () => {
