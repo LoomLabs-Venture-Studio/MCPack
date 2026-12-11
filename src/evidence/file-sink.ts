@@ -23,6 +23,11 @@
  *   §4.8): whoever can rewrite the journal can rewrite it too. One copy
  *   appends at a time within a process; the check-then-append isn't atomic
  *   across processes (the drain becomes a single duty in 19-12).
+ * - **Several copies** (plan 19-12): only the drain duty's holder sends, and
+ *   to a reference file sink (the default or one configured as
+ *   `config.evidence.sink`) only while it also holds the duty's lock; before
+ *   it starts sending, the sink is reopened ({@link fileSinkReopen}), so it
+ *   reads again what another copy appended meanwhile.
  * - **Retention** is the operator's: old evidence files may be moved or
  *   deleted, never the newest (the sink appends to it).
  *
@@ -109,6 +114,24 @@ async function syncDir(io: FileSinkIo, dir: string): Promise<void> {
   } finally {
     await handle.close();
   }
+}
+
+/** Each reference file sink's reopen (below), by the sink object: nothing on the frozen public object, no public API. */
+const REOPEN = new WeakMap<object, () => Promise<void>>();
+
+/**
+ * Internal: when `sink` is a reference file sink (made by
+ * {@link fileEvidenceSink} or {@link createFileEvidenceSink}), its reopen;
+ * else undefined. Several copies (plan 19-12; review I-5): its files take
+ * one appender at a time, and the highest `evidenceSeq` it holds is kept in
+ * memory, so a copy that starts sending reopens it first: the handle closes,
+ * and the next write reads the newest file again, with the same `dir`,
+ * `maxFileBytes` and `io`. Only `src/serve.ts` calls it.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export function fileSinkReopen(sink: unknown): (() => Promise<void>) | undefined {
+  return typeof sink === 'object' && sink !== null ? REOPEN.get(sink) : undefined;
 }
 
 /**
@@ -332,10 +355,13 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     latest: (signal: AbortSignal) => serial(() => latest(signal)),
   });
 
-  return Object.freeze({
+  const sink: EvidenceSink = Object.freeze({
     name: 'file',
     write: (batch: readonly EvidenceRecord[], signal: AbortSignal) => serial(() => writeBatch(batch, signal)),
     checkpoints,
     close: () => serial(closeCurrent),
   });
+  // The reopen is a close in turn with the writes: the next write prepares again (the newest file, its torn tail, `held`).
+  REOPEN.set(sink, () => serial(closeCurrent));
+  return sink;
 }
