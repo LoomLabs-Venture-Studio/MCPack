@@ -12,9 +12,11 @@
  *   tool-less `denied` record (19-05), which the journal can encode.
  * - A valid pair (an emoji) passes end to end, escaped or as UTF-8.
  * - `canonicalise` refuses a lone surrogate, so a rulebook or manifest with one
- *   is refused at startup.
+ *   is refused at startup, by the field that holds it (D-20-16).
  * - Cross-check: on accepted inputs, `canonicalise` and the journal's
  *   `canonicalJson` agree byte for byte, and both refuse the same lone surrogates.
+ *   Since Phase 20 they are one function (D-20-16; `canonicalJson` is
+ *   `canonicalise` with undefined members left out), and the cross-check stays.
  *
  * Every surrogate here is written as a `\u` escape, never as a raw character.
  */
@@ -51,7 +53,7 @@ const dir = mkdtempSync(join(tmpdir(), 'mcpack-surrogates-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const INVALID_REQUEST = '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}';
-const LONE_REFUSED = 'MCPack: canonicalise refuses a string with a lone (unpaired) UTF-16 surrogate.';
+const LONE_REFUSED = 'MCPack: canonical JSON (RFC 8785) refuses a string with a lone (unpaired) UTF-16 surrogate.';
 
 /** The UTF-8 bytes of JSON text written in this file (escapes stay escapes). */
 const bytes = (text: string): Uint8Array => Buffer.from(text, 'utf8');
@@ -436,7 +438,9 @@ describe('lone surrogates: startup refuses a rulebook or a manifest with one', (
     ok.handle.destroy();
     for (const lone of ['\ud800', '\udfff', '\udc00\ud800']) {
       const rulebook: Rulebook = { ...RULEBOOK, tools: { echo: { needsPlan: false, effect: `echo ${lone}` } } };
-      expect(() => assemble({ roles, keys: startupKeys, rulebook }, startupInput())).toThrow(LONE_REFUSED);
+      expect(() => assemble({ roles, keys: startupKeys, rulebook }, startupInput())).toThrow(
+        'MCPack: config.rulebook.tools.echo.effect has a string with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.',
+      );
     }
   });
 
@@ -460,7 +464,10 @@ describe('lone surrogates: startup refuses a rulebook or a manifest with one', (
     const roles = { agent: { tools: '*' as const } };
     for (const [n, lone] of ['\ud800', '\udc00', '\udc00\ud800'].entries()) {
       const file = write(`lone-${n}.json`, JSON.stringify(doc(`echo ${lone}`), null, 2));
-      expect(() => loadManifest(file)).toThrow(`MCPack: the manifest file ${JSON.stringify(file)} has a string with a lone (unpaired) UTF-16 surrogate`);
+      expect(() => loadManifest(file)).toThrow(
+        'MCPack: manifest.rulebook.tools.echo.effect has a string with a lone (unpaired) UTF-16 surrogate escape, ' +
+          `which canonical JSON (RFC 8785) refuses (in the manifest file ${JSON.stringify(file)}).`,
+      );
       const hash = `sha384:${'0'.repeat(96)}` as const;
       expect(() => assemble({ roles, keys: startupKeys, manifest: { file, hash } }, startupInput())).toThrow('lone (unpaired) UTF-16 surrogate');
     }
@@ -548,7 +555,7 @@ function inject(value: unknown, lone: string, next: () => number): unknown {
   return out;
 }
 
-describe('lone surrogates: cross-check of the two canonicalisers (one canonicaliser is a Phase 20 carry item)', () => {
+describe('lone surrogates: cross-check of canonicalise and the journal form (one canonicaliser since Phase 20, D-20-16)', () => {
   it('on 5,000 accepted inputs and their JSON round trips, canonicalise and canonicalJson agree byte for byte', () => {
     const next = rng(19_0407);
     let strings = 0;
@@ -584,7 +591,7 @@ describe('lone surrogates: cross-check of the two canonicalisers (one canonicali
       const lone = LONE_STRINGS[Math.floor(next() * LONE_STRINGS.length)]!;
       const value = inject(jsonValue(next, 0), lone, next);
       expect(() => canonicalise(value)).toThrow(LONE_REFUSED);
-      expect(() => canonicalJson(value)).toThrow('MCPack: canonical JSON (RFC 8785) refuses a string with a lone surrogate.');
+      expect(() => canonicalJson(value)).toThrow(LONE_REFUSED);
     }
   });
 });

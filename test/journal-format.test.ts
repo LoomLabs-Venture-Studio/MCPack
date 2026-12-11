@@ -768,15 +768,28 @@ describe('JR-5: RFC 8785 (JCS) examples canonicalise exactly', () => {
   });
 
   it('JR-5: §3.2.2.2: a lone surrogate stops the serialiser, in a value and in a name; pairs are fine', () => {
-    expect(() => canonicalJson('\udead')).toThrow('MCPack: canonical JSON (RFC 8785) refuses a string with a lone surrogate.');
-    expect(() => canonicalJson({ ['a\ud800']: 1 })).toThrow(/lone surrogate/);
-    expect(() => canonicalJson(['\udc00x'])).toThrow(/lone surrogate/);
+    const LONE_REFUSED = 'MCPack: canonical JSON (RFC 8785) refuses a string with a lone (unpaired) UTF-16 surrogate.';
+    expect(() => canonicalJson('\udead')).toThrow(LONE_REFUSED);
+    expect(() => canonicalJson({ ['a\ud800']: 1 })).toThrow(LONE_REFUSED);
+    expect(() => canonicalJson(['\udc00x'])).toThrow(LONE_REFUSED);
+    // In the name of a member that is left out too: the name is read first (D-20-16).
+    expect(() => canonicalJson({ ['a\ud800']: undefined })).toThrow(LONE_REFUSED);
     expect(canonicalJson('\ud83d\ude00')).toBe('"😀"');
   });
 
   it('JR-5: anything that is not JSON data is refused; an undefined property is left out', () => {
-    for (const value of [undefined, () => 1, Symbol('s'), 1n, new Date(0), new Map(), [1, , 2], [undefined]]) {
-      expect(() => canonicalJson(value)).toThrow(/^MCPack: canonical JSON \(RFC 8785\) refuses/);
+    const refused: readonly (readonly [unknown, string])[] = [
+      [undefined, 'a value of type undefined'],
+      [() => 1, 'a value of type function'],
+      [Symbol('s'), 'a value of type symbol'],
+      [1n, 'a value of type bigint'],
+      [new Date(0), 'an object that is not plain JSON data'],
+      [new Map(), 'an object that is not plain JSON data'],
+      [[1, , 2], 'an array with a hole'],
+      [[undefined], 'a value of type undefined'],
+    ];
+    for (const [value, what] of refused) {
+      expect(() => canonicalJson(value)).toThrow(`MCPack: canonical JSON (RFC 8785) refuses ${what}.`);
     }
     expect(canonicalJson({ a: undefined, b: 1 })).toBe('{"b":1}');
     expect(canonicalJson(Object.assign(Object.create(null) as object, { z: true, y: false }))).toBe('{"y":false,"z":true}');

@@ -1,6 +1,7 @@
 /**
  * The differential test of MCPack's two canonical-JSON functions (plan 20-03,
- * D-20-16, carry 8), written before they merge into one:
+ * D-20-16, carry 8), written before they merged into one (Task 1) and kept to
+ * check the merge (Task 2):
  *
  * - `canonicalise` (`src/canonical.ts`): call arguments, the rulebook's policy
  *   hash, the manifest hash and its tool pins, the configuration fingerprint,
@@ -21,7 +22,7 @@
  * Finding at 1d5a611: no input that both accept gets different bytes, so no
  * stored hash, policy hash, manifest hash or keyed digest depends on which of
  * the two computed it. They disagree in exactly the ways {@link DISAGREEMENTS}
- * lists, which is the record of what the merge changes:
+ * lists, which is the record of what the merge changed:
  *
  * 1. an array hole: `canonicalise` skips it and writes text that isn't JSON
  *    (`[1,,2]`); `canonicalJson` refuses it;
@@ -36,16 +37,33 @@
  * Counts at 1d5a611 (seed 20_0301, 120,000 inputs): both accept 109,850 with
  * 0 byte differences; both refuse 5,837; only `canonicalise` accepts 3,398
  * (a hole in 1,451, a non-plain object in 2,068; 905 of its texts aren't
- * JSON); only `canonicalJson` accepts 915 (all an undefined member, 22 of them
- * under a name with a lone surrogate). Each test prints its own counts.
+ * JSON); only `canonicalJson` accepts 915 (all an undefined member; 23 of them
+ * have one under a name with a lone surrogate, and in 22 that name is what
+ * `canonicalise` refused). Each test prints its own counts.
  *
- * The two functions are also copied here as they are at 1d5a611, and the
- * copies are checked against the live functions on every input, so the merge
- * can be compared with what it replaces.
+ * The merge (Task 2): one function, `canonicalise`, refusing holes and
+ * non-plain objects; `undefined` members are refused by default and left out
+ * with `{ undefinedMembers: 'omit' }`, which the journal passes (its
+ * `canonicalJson` is that, under its old name until 20-14). The two functions
+ * are copied here as they were at 1d5a611 (checked against the live ones
+ * before the merge), and the merged function is checked against the copies on
+ * every input:
+ *
+ * - by default it writes exactly what `canonicalise` wrote, for every input
+ *   `canonicalise` accepted, except one with a hole or a non-plain object,
+ *   which it refuses;
+ * - with undefined members left out it writes exactly what `canonicalJson`
+ *   wrote, for every input `canonicalJson` accepted, except one whose omitted
+ *   member has a name with a lone surrogate, which it refuses (it reads the
+ *   name first, as `canonicalise` did);
+ * - so every input both accepted keeps its bytes, in both modes, and the
+ *   pinned digest of the seeded corpus is unchanged; whatever either refused
+ *   for a hole or a non-plain object, it refuses in both modes; it never
+ *   accepts what both refused.
  */
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { canonicalise } from '../src/canonical.js';
+import { canonicalise, type CanonicalOptions } from '../src/canonical.js';
 import { canonicalJson } from '../src/journal/format.js';
 import { POLICY_HASH, SETTING, T0 } from './support/journal-builder.js';
 
@@ -125,12 +143,9 @@ function canonicalJsonAt1d5a611(value: unknown): string {
   return journalValueAt1d5a611(value);
 }
 
-// ─── Running and classifying ───────────────────────────────────────────────────
+// ─── Running and checking ──────────────────────────────────────────────────────
 
 type Outcome = { readonly ok: true; readonly text: string } | { readonly ok: false; readonly message: string };
-
-const sameOutcome = (x: Outcome, y: Outcome): boolean =>
-  x.ok ? y.ok && x.text === y.text : !y.ok && x.message === y.message;
 
 function run(serialise: (value: unknown) => string, value: unknown): Outcome {
   try {
@@ -140,14 +155,32 @@ function run(serialise: (value: unknown) => string, value: unknown): Outcome {
   }
 }
 
+const OMIT: CanonicalOptions = { undefinedMembers: 'omit' };
+
+const isJson = (text: string): boolean => {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** The merged function as the journal calls it. */
+const omitting = (value: unknown): string => canonicalise(value, OMIT);
+
+/** Every refusal of the merged function: one fixed text per reason, carrying none of the input. */
+const REFUSAL =
+  /^MCPack: canonical JSON \(RFC 8785\) refuses (a string with a lone \(unpaired\) UTF-16 surrogate|a non-finite number|an array with a hole|an object that is not plain JSON data|an object member whose value is undefined|a value of type (undefined|function|symbol|bigint))\.$/;
+
 /**
- * Why the two may disagree on a value: what a walk over all of it finds.
+ * Why the two disagreed on a value: what a walk over all of it finds.
  * `lone_key_undefined`: an undefined member whose name has a lone surrogate
- * (canonicalJson leaves the member out before it reads the name).
+ * (canonicalJson left the member out before it read the name).
  */
 type Cause = 'hole' | 'not_plain' | 'undefined_member' | 'lone_key_undefined';
 
-/** Every cause of disagreement anywhere in `value` (into non-plain objects too, as `canonicalise` walks them). */
+/** Every cause of disagreement anywhere in `value` (into non-plain objects too, as `canonicalise` walked them). */
 function causesOf(value: unknown, found: Set<Cause> = new Set(), seen: Set<object> = new Set()): Set<Cause> {
   if (typeof value !== 'object' || value === null || seen.has(value)) return found;
   seen.add(value);
@@ -172,110 +205,92 @@ function causesOf(value: unknown, found: Set<Cause> = new Set(), seen: Set<objec
   return found;
 }
 
-/** How the two functions treat inputs, counted by class. */
+/** How inputs were treated at 1d5a611, and what the merged function changes, counted. */
 interface Tally {
   cases: number;
-  bothAccept: number;
-  /** Both accept and the bytes differ: must stay 0. */
+  /** Both accepted at 1d5a611: the merged function writes the same bytes in both modes. */
+  bothAccepted: number;
+  /** Of those, bytes that differ in either mode: must stay 0. */
   differentBytes: number;
-  bothRefuse: number;
-  /** canonicalise accepts, canonicalJson refuses. */
-  onlyCanonicalise: number;
-  onlyCanonicaliseHole: number;
-  onlyCanonicaliseNotPlain: number;
-  /** Of those, canonicalise's text isn't JSON (a hole). */
-  onlyCanonicaliseNotJson: number;
-  /** canonicalJson accepts, canonicalise refuses. */
-  onlyCanonicalJson: number;
-  onlyCanonicalJsonUndefinedMember: number;
-  /** Of those, canonicalise refused the member's name (a lone surrogate) before its value. */
-  onlyCanonicalJsonLoneKey: number;
+  bothRefused: number;
+  onlyCanonicaliseAccepted: number;
+  onlyCanonicalJsonAccepted: number;
+  /** canonicalise accepted at 1d5a611; the merged function refuses (in both modes): a hole, a non-plain object. */
+  nowRefusedHole: number;
+  nowRefusedNotPlain: number;
+  /** canonicalJson accepted at 1d5a611; the merged function refuses with undefined members omitted: a lone surrogate in an omitted member's name. */
+  nowRefusedLoneName: number;
 }
 
 const newTally = (): Tally => ({
   cases: 0,
-  bothAccept: 0,
+  bothAccepted: 0,
   differentBytes: 0,
-  bothRefuse: 0,
-  onlyCanonicalise: 0,
-  onlyCanonicaliseHole: 0,
-  onlyCanonicaliseNotPlain: 0,
-  onlyCanonicaliseNotJson: 0,
-  onlyCanonicalJson: 0,
-  onlyCanonicalJsonUndefinedMember: 0,
-  onlyCanonicalJsonLoneKey: 0,
+  bothRefused: 0,
+  onlyCanonicaliseAccepted: 0,
+  onlyCanonicalJsonAccepted: 0,
+  nowRefusedHole: 0,
+  nowRefusedNotPlain: 0,
+  nowRefusedLoneName: 0,
 });
-
-const isJson = (text: string): boolean => {
-  try {
-    JSON.parse(text);
-    return true;
-  } catch {
-    return false;
-  }
-};
 
 /** One line for the test output. */
 const summary = (name: string, t: Tally): string =>
-  `${name}: ${t.cases} inputs; both accept ${t.bothAccept} (different bytes: ${t.differentBytes}); both refuse ${t.bothRefuse}; ` +
-  `only canonicalise accepts ${t.onlyCanonicalise} (hole ${t.onlyCanonicaliseHole}, not plain ${t.onlyCanonicaliseNotPlain}, ` +
-  `text not JSON ${t.onlyCanonicaliseNotJson}); only canonicalJson accepts ${t.onlyCanonicalJson} ` +
-  `(undefined member ${t.onlyCanonicalJsonUndefinedMember}, of which under a name with a lone surrogate ${t.onlyCanonicalJsonLoneKey})`;
+  `${name}: ${t.cases} inputs. At 1d5a611: both accepted ${t.bothAccepted}, both refused ${t.bothRefused}, ` +
+  `only canonicalise accepted ${t.onlyCanonicaliseAccepted}, only canonicalJson accepted ${t.onlyCanonicalJsonAccepted}. ` +
+  `Merged: different bytes on inputs both accepted ${t.differentBytes}; newly refused: hole ${t.nowRefusedHole}, ` +
+  `non-plain object ${t.nowRefusedNotPlain}, omitted member named with a lone surrogate ${t.nowRefusedLoneName}`;
 
 /**
- * Run both live functions on `value`, check the copies at 1d5a611 against
- * them, and count the class. Byte differences are counted, not thrown, so
- * the tally says how many there are.
+ * Check the merged function on `value` against the two functions at 1d5a611,
+ * and count. `expect` runs only on a mismatch: this runs on 140,000 inputs.
  */
-function classify(value: unknown, tally: Tally): void {
-  const a = run(canonicalise, value);
-  const b = run(canonicalJson, value);
-  // The copies are exact: same class, same bytes, same message (expect only on a mismatch: this runs 240,000 times).
-  const copyA = run(canonicaliseAt1d5a611, value);
-  const copyB = run(canonicalJsonAt1d5a611, value);
-  if (!sameOutcome(copyA, a)) expect(copyA).toEqual(a);
-  if (!sameOutcome(copyB, b)) expect(copyB).toEqual(b);
+function check(value: unknown, tally: Tally): void {
+  const oldA = run(canonicaliseAt1d5a611, value);
+  const oldB = run(canonicalJsonAt1d5a611, value);
+  const merged = run(canonicalise, value);
+  const omitted = run(omitting, value);
+  const journal = run(canonicalJson, value);
   tally.cases += 1;
-  if (a.ok && b.ok) {
-    tally.bothAccept += 1;
-    if (Buffer.compare(Buffer.from(a.text, 'utf8'), Buffer.from(b.text, 'utf8')) !== 0) {
-      tally.differentBytes += 1;
-      return;
-    }
-    // Real JSON, and a fixed point: what a reader parses back canonicalises to the same text.
-    const parsed: unknown = JSON.parse(a.text);
-    const again = canonicalise(parsed);
-    if (again !== a.text || canonicalJson(parsed) !== a.text) expect([again, canonicalJson(parsed)]).toEqual([a.text, a.text]);
-    return;
-  }
-  if (!a.ok && !b.ok) {
-    tally.bothRefuse += 1;
-    return;
+  // The journal's canonicalJson is the merged function with undefined members omitted.
+  if (journal.ok !== omitted.ok || (journal.ok && omitted.ok && journal.text !== omitted.text)) expect(journal).toEqual(omitted);
+  for (const outcome of [merged, omitted]) {
+    if (!outcome.ok && !REFUSAL.test(outcome.message)) expect(outcome.message).toMatch(REFUSAL);
   }
   const causes = causesOf(value);
-  if (a.ok && !b.ok) {
-    // Only canonicalise accepts: there must be a hole or a non-plain object, and canonicalJson refused that.
-    tally.onlyCanonicalise += 1;
-    expect(causes.has('hole') || causes.has('not_plain')).toBe(true);
-    expect(b.message).toMatch(/^MCPack: canonical JSON \(RFC 8785\) refuses (a value of type undefined|an object that is not plain JSON data)\.$/);
-    if (causes.has('hole')) tally.onlyCanonicaliseHole += 1;
-    if (causes.has('not_plain')) tally.onlyCanonicaliseNotPlain += 1;
-    if (!isJson(a.text)) {
-      tally.onlyCanonicaliseNotJson += 1;
-      expect(causes.has('hole')).toBe(true);
-    }
-    return;
+  const hole = causes.has('hole');
+  const notPlain = causes.has('not_plain');
+  // By default: what canonicalise wrote, less holes and non-plain objects. Omitting: what canonicalJson wrote,
+  // less an omitted member named with a lone surrogate.
+  const wantMerged = oldA.ok && !hole && !notPlain ? oldA.text : null;
+  const wantOmitted = oldB.ok && !causes.has('lone_key_undefined') ? oldB.text : null;
+  const gotMerged = merged.ok ? merged.text : null;
+  const gotOmitted = omitted.ok ? omitted.text : null;
+  if (gotMerged !== wantMerged || gotOmitted !== wantOmitted) {
+    expect({ merged: gotMerged, omitted: gotOmitted }).toEqual({ merged: wantMerged, omitted: wantOmitted });
   }
-  // Only canonicalJson accepts: there must be an undefined member, which canonicalise refused, or the
-  // lone surrogate in its name, which canonicalise reads first.
-  tally.onlyCanonicalJson += 1;
-  expect(causes.has('undefined_member')).toBe(true);
-  tally.onlyCanonicalJsonUndefinedMember += 1;
-  const message = (a as { readonly message: string }).message;
-  if (message === 'MCPack: canonicalise accepts only JSON values.') return;
-  expect(message).toBe('MCPack: canonicalise refuses a string with a lone (unpaired) UTF-16 surrogate.');
-  expect(causes.has('lone_key_undefined')).toBe(true);
-  tally.onlyCanonicalJsonLoneKey += 1;
+  // Whatever either refused for a hole or a non-plain object, the merged function refuses in both modes.
+  if ((hole || notPlain) && (merged.ok || omitted.ok)) expect({ merged, omitted }).toEqual({ merged: { ok: false }, omitted: { ok: false } });
+  if (oldA.ok && oldB.ok) {
+    tally.bothAccepted += 1;
+    if (gotMerged !== oldA.text || gotOmitted !== oldB.text || oldA.text !== oldB.text) tally.differentBytes += 1;
+    // Real JSON, and a fixed point: what a reader parses back canonicalises to the same text.
+    const parsed: unknown = JSON.parse(oldA.text);
+    if (canonicalise(parsed) !== oldA.text) expect(canonicalise(parsed)).toBe(oldA.text);
+  } else if (!oldA.ok && !oldB.ok) {
+    tally.bothRefused += 1;
+    // Never looser: what both refused, the merged function refuses in both modes.
+    if (merged.ok || omitted.ok) expect({ merged, omitted }).toEqual({ merged: { ok: false }, omitted: { ok: false } });
+  } else if (oldA.ok) {
+    tally.onlyCanonicaliseAccepted += 1;
+  } else {
+    tally.onlyCanonicalJsonAccepted += 1;
+  }
+  if (oldA.ok && !merged.ok) {
+    if (hole) tally.nowRefusedHole += 1;
+    if (notPlain) tally.nowRefusedNotPlain += 1;
+  }
+  if (oldB.ok && !omitted.ok) tally.nowRefusedLoneName += 1;
 }
 
 // ─── The seeded generator ──────────────────────────────────────────────────────
@@ -446,14 +461,19 @@ function nested(depth: number, leaf: unknown): unknown {
 // ─── Hand-written cases ────────────────────────────────────────────────────────
 
 /**
- * Every way the two disagree at 1d5a611, with what each one writes (`null`:
- * refused). The record of what the merge changes.
+ * Every way the two disagreed at 1d5a611, with what each one wrote and what
+ * the merged function writes (`null`: refused). The record of what the merge
+ * changed: the stricter refusal wins.
  */
 interface Disagreement {
   readonly label: string;
   readonly make: () => unknown;
+  /** What each wrote at 1d5a611. */
   readonly canonicalise: string | null;
   readonly canonicalJson: string | null;
+  /** What the merged function writes: by default, and with undefined members omitted (the journal). */
+  readonly merged: string | null;
+  readonly omitted: string | null;
 }
 
 /** An array with a hole in the middle. */
@@ -471,48 +491,57 @@ function trailingHole(): unknown[] {
 }
 
 const DISAGREEMENTS: readonly Disagreement[] = [
-  // 1. Holes: canonicalise skips them and writes text that isn't JSON.
-  { label: 'an array hole', make: holed, canonicalise: '[1,,3]', canonicalJson: null },
-  { label: 'a hole at the end of an array', make: trailingHole, canonicalise: '[1,]', canonicalJson: null },
-  { label: 'a hole deep inside', make: () => ({ a: [{ b: holed() }] }), canonicalise: '{"a":[{"b":[1,,3]}]}', canonicalJson: null },
-  { label: 'an empty array of length 2', make: () => new Array(2), canonicalise: '[,]', canonicalJson: null },
-  // 2. Objects that aren't plain data: canonicalise writes their own enumerable properties, never toJSON.
-  { label: 'a Date', make: () => new Date(0), canonicalise: '{}', canonicalJson: null },
-  { label: 'a Map', make: () => new Map([['a', 1]]), canonicalise: '{}', canonicalJson: null },
-  { label: 'a Set', make: () => new Set([1]), canonicalise: '{}', canonicalJson: null },
-  { label: 'a RegExp', make: () => /x/g, canonicalise: '{}', canonicalJson: null },
-  { label: 'an Error', make: () => new Error('e'), canonicalise: '{}', canonicalJson: null },
-  { label: 'a boxed string', make: () => Object('ab') as unknown, canonicalise: '{"0":"a","1":"b"}', canonicalJson: null },
-  { label: 'a boxed number', make: () => Object(7) as unknown, canonicalise: '{}', canonicalJson: null },
-  { label: 'a Uint8Array', make: () => new Uint8Array([1, 2]), canonicalise: '{"0":1,"1":2}', canonicalJson: null },
-  { label: 'a Buffer', make: () => Buffer.from('hi'), canonicalise: '{"0":104,"1":105}', canonicalJson: null },
-  { label: 'a class instance', make: () => new Point(1, 'b'), canonicalise: '{"x":1,"y":"b"}', canonicalJson: null },
-  { label: 'a class instance with toJSON (not called)', make: () => new Money(250), canonicalise: '{"cents":250}', canonicalJson: null },
+  // 1. Holes: canonicalise skipped them and wrote text that isn't JSON. Refused now.
+  { label: 'an array hole', make: holed, canonicalise: '[1,,3]', canonicalJson: null, merged: null, omitted: null },
+  { label: 'a hole at the end of an array', make: trailingHole, canonicalise: '[1,]', canonicalJson: null, merged: null, omitted: null },
+  { label: 'a hole deep inside', make: () => ({ a: [{ b: holed() }] }), canonicalise: '{"a":[{"b":[1,,3]}]}', canonicalJson: null, merged: null, omitted: null },
+  { label: 'an empty array of length 2', make: () => new Array(2), canonicalise: '[,]', canonicalJson: null, merged: null, omitted: null },
+  // 2. Objects that aren't plain data: canonicalise wrote their own enumerable properties, never toJSON.
+  // Refused now.
+  { label: 'a Date', make: () => new Date(0), canonicalise: '{}', canonicalJson: null, merged: null, omitted: null },
+  { label: 'a Map', make: () => new Map([['a', 1]]), canonicalise: '{}', canonicalJson: null, merged: null, omitted: null },
+  { label: 'a Set', make: () => new Set([1]), canonicalise: '{}', canonicalJson: null, merged: null, omitted: null },
+  { label: 'a RegExp', make: () => /x/g, canonicalise: '{}', canonicalJson: null, merged: null, omitted: null },
+  { label: 'an Error', make: () => new Error('e'), canonicalise: '{}', canonicalJson: null, merged: null, omitted: null },
+  { label: 'a boxed string', make: () => Object('ab') as unknown, canonicalise: '{"0":"a","1":"b"}', canonicalJson: null, merged: null, omitted: null },
+  { label: 'a boxed number', make: () => Object(7) as unknown, canonicalise: '{}', canonicalJson: null, merged: null, omitted: null },
+  { label: 'a Uint8Array', make: () => new Uint8Array([1, 2]), canonicalise: '{"0":1,"1":2}', canonicalJson: null, merged: null, omitted: null },
+  { label: 'a Buffer', make: () => Buffer.from('hi'), canonicalise: '{"0":104,"1":105}', canonicalJson: null, merged: null, omitted: null },
+  { label: 'a class instance', make: () => new Point(1, 'b'), canonicalise: '{"x":1,"y":"b"}', canonicalJson: null, merged: null, omitted: null },
+  { label: 'a class instance with toJSON (not called)', make: () => new Money(250), canonicalise: '{"cents":250}', canonicalJson: null, merged: null, omitted: null },
   {
     label: 'an object whose prototype is another plain object',
     make: () => Object.assign(Object.create({ inherited: 1 }) as object, { own: 2 }),
     canonicalise: '{"own":2}',
     canonicalJson: null,
+    merged: null,
+    omitted: null,
   },
   {
     label: 'an object whose prototype has a null prototype',
     make: () => Object.assign(Object.create(Object.create(null) as object) as object, { own: 2 }),
     canonicalise: '{"own":2}',
     canonicalJson: null,
+    merged: null,
+    omitted: null,
   },
-  { label: 'a class instance deep inside', make: () => ({ at: [new Date(0)] }), canonicalise: '{"at":[{}]}', canonicalJson: null },
-  // 3. undefined members: canonicalise refuses them; canonicalJson leaves them out.
-  { label: 'an undefined member', make: () => ({ a: undefined, b: 1 }), canonicalise: null, canonicalJson: '{"b":1}' },
-  { label: 'only undefined members', make: () => ({ a: undefined }), canonicalise: null, canonicalJson: '{}' },
-  { label: 'an undefined member deep inside', make: () => ({ a: [{ b: undefined, c: [] }] }), canonicalise: null, canonicalJson: '{"a":[{"c":[]}]}' },
+  { label: 'a class instance deep inside', make: () => ({ at: [new Date(0)] }), canonicalise: '{"at":[{}]}', canonicalJson: null, merged: null, omitted: null },
+  // 3. undefined members: canonicalise refused them; canonicalJson left them out. The merged function
+  // refuses them by default and leaves them out for the journal.
+  { label: 'an undefined member', make: () => ({ a: undefined, b: 1 }), canonicalise: null, canonicalJson: '{"b":1}', merged: null, omitted: '{"b":1}' },
+  { label: 'only undefined members', make: () => ({ a: undefined }), canonicalise: null, canonicalJson: '{}', merged: null, omitted: '{}' },
+  { label: 'an undefined member deep inside', make: () => ({ a: [{ b: undefined, c: [] }] }), canonicalise: null, canonicalJson: '{"a":[{"c":[]}]}', merged: null, omitted: '{"a":[{"c":[]}]}' },
   {
     label: 'an undefined member of a null-prototype object',
     make: () => Object.assign(Object.create(null) as object, { x: undefined, y: null }),
     canonicalise: null,
     canonicalJson: '{"y":null}',
+    merged: null,
+    omitted: '{"y":null}',
   },
-  // canonicalJson leaves an undefined member out before it reads the name, so a lone surrogate there passes.
-  { label: 'an undefined member under a name with a lone surrogate', make: () => ({ ['k\ud800']: undefined }), canonicalise: null, canonicalJson: '{}' },
+  // canonicalJson left an undefined member out before it read the name, so a lone surrogate there passed;
+  // the merged function reads the name first, as canonicalise did.
+  { label: 'an undefined member under a name with a lone surrogate', make: () => ({ ['k\ud800']: undefined }), canonicalise: null, canonicalJson: '{}', merged: null, omitted: null },
 ];
 
 /** Inputs on the edges that both treat alike: `[label, value, text]` (`null`: both refuse). */
@@ -565,72 +594,94 @@ const RFC_8785_SORT_SAMPLE = String.raw`{"\u20ac":"Euro Sign","\r":"Carriage Ret
 
 // ─── The tests ─────────────────────────────────────────────────────────────────
 
-describe('canonicalise and canonicalJson at 1d5a611: a differential test (D-20-16)', () => {
-  it('every listed disagreement is exactly as recorded', () => {
+describe('one canonicaliser: the merged function against the two at 1d5a611 (D-20-16)', () => {
+  it('every disagreement at 1d5a611 is as recorded, and the merged function does what the record says', () => {
     for (const d of DISAGREEMENTS) {
-      const a = run(canonicalise, d.make());
-      const b = run(canonicalJson, d.make());
-      expect({ label: d.label, canonicalise: a.ok ? a.text : null, canonicalJson: b.ok ? b.text : null }).toEqual({
+      const got = {
         label: d.label,
-        canonicalise: d.canonicalise,
-        canonicalJson: d.canonicalJson,
-      });
-      expect(run(canonicaliseAt1d5a611, d.make())).toEqual(a);
-      expect(run(canonicalJsonAt1d5a611, d.make())).toEqual(b);
+        canonicalise: run(canonicaliseAt1d5a611, d.make()),
+        canonicalJson: run(canonicalJsonAt1d5a611, d.make()),
+        merged: run(canonicalise, d.make()),
+        omitted: run(omitting, d.make()),
+        journal: run(canonicalJson, d.make()),
+      };
+      const text = (o: Outcome): string | null => (o.ok ? o.text : null);
+      expect({
+        label: d.label,
+        canonicalise: text(got.canonicalise),
+        canonicalJson: text(got.canonicalJson),
+        merged: text(got.merged),
+        omitted: text(got.omitted),
+        journal: text(got.journal),
+      }).toEqual({ label: d.label, canonicalise: d.canonicalise, canonicalJson: d.canonicalJson, merged: d.merged, omitted: d.omitted, journal: d.omitted });
+      for (const o of [got.merged, got.omitted]) if (!o.ok) expect(o.message).toMatch(REFUSAL);
     }
-    // canonicalise's text for a hole isn't JSON at all.
-    expect(isJson(canonicalise(holed()))).toBe(false);
+    // canonicalise's text for a hole at 1d5a611 wasn't JSON at all.
+    expect(isJson(canonicaliseAt1d5a611(holed()))).toBe(false);
+    // The merged function never reads toJSON: a class instance with one is refused, not converted.
+    expect(() => canonicalise(new Money(250))).toThrow('MCPack: canonical JSON (RFC 8785) refuses an object that is not plain JSON data.');
   });
 
-  it('the edges they agree on: both refuse, or both write the same bytes', () => {
+  it('the edges both treated alike keep their outcome and bytes, in both modes', () => {
     for (const [label, make, text] of AGREEMENTS) {
-      const a = run(canonicalise, make());
-      const b = run(canonicalJson, make());
-      expect({ label, canonicalise: a.ok ? a.text : null, canonicalJson: b.ok ? b.text : null }).toEqual({ label, canonicalise: text, canonicalJson: text });
+      const a = run(canonicaliseAt1d5a611, make());
+      const b = run(canonicalJsonAt1d5a611, make());
+      const merged = run(canonicalise, make());
+      const omitted = run(omitting, make());
+      const t = (o: Outcome): string | null => (o.ok ? o.text : null);
+      expect({ label, a: t(a), b: t(b), merged: t(merged), omitted: t(omitted) }).toEqual({ label, a: text, b: text, merged: text, omitted: text });
     }
   });
 
-  it('120,000 seeded inputs: no input both accept gets different bytes; every disagreement is a hole, a non-plain object or an undefined member', { timeout: 300_000 }, () => {
+  it('120,000 seeded inputs: every input both accepted keeps its bytes; only holes, non-plain objects and lone-surrogate names of omitted members are newly refused', { timeout: 300_000 }, () => {
     const tally = newTally();
     const next = rng(20_0301);
     for (let i = 0; i < 120_000; i += 1) {
       const g: Gen = { next, dirt: DIRT[i % DIRT.length]! };
-      classify(genValue(g, 0), tally);
+      check(genValue(g, 0), tally);
     }
     console.info(summary('seeded', tally));
     expect(tally.cases).toBe(120_000);
     expect(tally.differentBytes).toBe(0);
-    // The corpus really reached every class.
-    expect(tally.bothAccept).toBeGreaterThan(100_000);
-    expect(tally.bothRefuse).toBeGreaterThan(5_000);
-    expect(tally.onlyCanonicaliseHole).toBeGreaterThan(1_000);
-    expect(tally.onlyCanonicaliseNotPlain).toBeGreaterThan(1_000);
-    expect(tally.onlyCanonicaliseNotJson).toBeGreaterThan(500);
-    expect(tally.onlyCanonicalJsonUndefinedMember).toBeGreaterThan(500);
-    expect(tally.onlyCanonicalJsonLoneKey).toBeGreaterThan(0);
-    expect(tally.bothAccept + tally.bothRefuse + tally.onlyCanonicalise + tally.onlyCanonicalJson).toBe(tally.cases);
+    // The same corpus as before the merge (Task 1's counts at 1d5a611).
+    expect({
+      bothAccepted: tally.bothAccepted,
+      bothRefused: tally.bothRefused,
+      onlyCanonicaliseAccepted: tally.onlyCanonicaliseAccepted,
+      onlyCanonicalJsonAccepted: tally.onlyCanonicalJsonAccepted,
+    }).toEqual({ bothAccepted: 109_850, bothRefused: 5_837, onlyCanonicaliseAccepted: 3_398, onlyCanonicalJsonAccepted: 915 });
+    // Everything only canonicalise accepted had a hole or a non-plain object: all refused now.
+    expect(tally.nowRefusedHole).toBe(1_451);
+    expect(tally.nowRefusedNotPlain).toBe(2_068);
+    // Of what only canonicalJson accepted, only the inputs with an undefined member named with a lone surrogate are
+    // refused now: 23. (Task 1 counted 22: those where canonicalise refused for that name, not for another undefined
+    // member it reached first.)
+    expect(tally.nowRefusedLoneName).toBe(23);
   });
 
   it('nesting near and past the 64-level limit: the same, at every depth', () => {
     const tally = newTally();
     for (const depth of [1, 2, 31, 32, 63, 64, 65, 66, 100, 128, 512, 1_000]) {
       for (const leaf of ['x', EMOJI, 0, null, [], {}, '\ud800', Number.NaN, undefined, holed(), new Date(0), { a: undefined }]) {
-        classify(nested(depth, leaf), tally);
+        check(nested(depth, leaf), tally);
       }
     }
     console.info(summary('nested', tally));
     expect(tally.differentBytes).toBe(0);
-    expect(tally.bothAccept).toBe(12 * 6);
-    expect(tally.onlyCanonicalise).toBe(12 * 2);
-    expect(tally.onlyCanonicalJson).toBe(12);
+    expect(tally.bothAccepted).toBe(12 * 6);
+    expect(tally.bothRefused).toBe(12 * 3);
+    expect(tally.nowRefusedHole + tally.nowRefusedNotPlain).toBe(12 * 2);
+    expect(tally.onlyCanonicalJsonAccepted).toBe(12);
+    expect(tally.nowRefusedLoneName).toBe(0);
   });
 
-  it("the fixtures of test/canonical.test.ts (RS-6) and test/journal-format.test.ts (JR-3, JR-5)", () => {
+  it('the fixtures of test/canonical.test.ts (RS-6) and test/journal-format.test.ts (JR-3, JR-5)', () => {
     const tally = newTally();
     // RS-6: sorted keys and no whitespace; a null-prototype object; non-JSON values.
-    classify({ b: 1, a: [true, null, 'x'], c: { z: 1, y: 2 } }, tally);
-    classify(Object.assign(Object.create(null) as object, { b: 2, a: 1 }), tally);
-    for (const bad of [undefined, Number.NaN, Number.POSITIVE_INFINITY, () => 1, Symbol('s')]) classify(bad, tally);
+    check({ b: 1, a: [true, null, 'x'], c: { z: 1, y: 2 } }, tally);
+    expect(canonicalise({ b: 1, a: [true, null, 'x'], c: { z: 1, y: 2 } })).toBe('{"a":[true,null,"x"],"b":1,"c":{"y":2,"z":1}}');
+    check(Object.assign(Object.create(null) as object, { b: 2, a: 1 }), tally);
+    for (const bad of [undefined, Number.NaN, Number.POSITIVE_INFINITY, () => 1, Symbol('s')]) check(bad, tally);
     // RS-6's property corpus (seed 18_01, 500 values).
     const next = rng(18_01);
     const randomValue = (depth: number): unknown => {
@@ -649,14 +700,16 @@ describe('canonicalise and canonicalJson at 1d5a611: a differential test (D-20-1
         }
       }
     };
-    for (let i = 0; i < 500; i += 1) classify(randomValue(0), tally);
+    for (let i = 0; i < 500; i += 1) check(randomValue(0), tally);
     // JR-5: RFC 8785 §3.2.2's sample, §3.2.3's sort, Appendix B's numbers, §3.2.2.2's surrogates, non-JSON data.
-    classify(JSON.parse(RFC_8785_SAMPLE), tally);
-    expect(canonicalJson(JSON.parse(RFC_8785_SAMPLE))).toBe(
-      String.raw`{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}`,
-    );
-    classify(JSON.parse(RFC_8785_SORT_SAMPLE), tally);
-    classify({ ab: 1, a: 2, '': 3, aa: 4 }, tally);
+    check(JSON.parse(RFC_8785_SAMPLE), tally);
+    for (const serialise of [canonicalise, canonicalJson]) {
+      expect(serialise(JSON.parse(RFC_8785_SAMPLE))).toBe(
+        String.raw`{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}`,
+      );
+    }
+    check(JSON.parse(RFC_8785_SORT_SAMPLE), tally);
+    check({ ab: 1, a: 2, '': 3, aa: 4 }, tally);
     for (const ieee of [
       '0000000000000000', '8000000000000000', '0000000000000001', '8000000000000001', '7fefffffffffffff', 'ffefffffffffffff',
       '4340000000000000', 'c340000000000000', '4430000000000000', '7fffffffffffffff', '7ff0000000000000', '44b52d02c7e14af5',
@@ -664,14 +717,14 @@ describe('canonicalise and canonicalJson at 1d5a611: a differential test (D-20-1
       '3eb0c6f7a0b5ed8d', '41b3de4355555553', '41b3de4355555554', '41b3de4355555555', '41b3de4355555556', '41b3de4355555557',
       'becbf647612f3696', '43143ff3c1cb0959',
     ]) {
-      classify(Buffer.from(ieee, 'hex').readDoubleBE(0), tally);
+      check(Buffer.from(ieee, 'hex').readDoubleBE(0), tally);
     }
-    for (const value of ['\udead', { ['a\ud800']: 1 }, ['\udc00x'], EMOJI]) classify(value, tally);
-    for (const value of [undefined, () => 1, Symbol('s'), 1n, new Date(0), new Map(), holed(), [undefined]]) classify(value, tally);
+    for (const value of ['\udead', { ['a\ud800']: 1 }, ['\udc00x'], EMOJI]) check(value, tally);
+    for (const value of [undefined, () => 1, Symbol('s'), 1n, new Date(0), new Map(), holed(), [undefined]]) check(value, tally);
     for (const value of [{ a: undefined, b: 1 }, Object.assign(Object.create(null) as object, { z: true, y: false }), JSON.parse('{"__proto__":{"a":1}}'), -0]) {
-      classify(value, tally);
+      check(value, tally);
     }
-    // JR-3's pinned record bodies (state, evidence, event): both write exactly the pinned text.
+    // JR-3's pinned record bodies (state, evidence, event): exactly the pinned text, in both modes.
     const bodies: readonly (readonly [unknown, string])[] = [
       [
         { v: 0, ts: T0, phase: 'checkpoint', decisionId: 'cp_first', policyHash: POLICY_HASH, reason: 'first', nextHash: SETTING },
@@ -697,29 +750,28 @@ describe('canonicalise and canonicalJson at 1d5a611: a differential test (D-20-1
       ],
     ];
     for (const [body, text] of bodies) {
-      classify(body, tally);
+      check(body, tally);
       expect(canonicalise(body)).toBe(text);
       expect(canonicalJson(body)).toBe(text);
     }
     console.info(summary('fixtures', tally));
     expect(tally.differentBytes).toBe(0);
-    // Date, Map and the hole of JR-5's non-JSON list; the undefined member of its last list.
-    expect(tally.onlyCanonicalise).toBe(3);
-    expect(tally.onlyCanonicalJson).toBe(1);
+    // Date, Map and the hole of JR-5's non-JSON list are refused now; its undefined member is left out by the journal only.
+    expect(tally.nowRefusedHole + tally.nowRefusedNotPlain).toBe(3);
+    expect(tally.onlyCanonicalJsonAccepted).toBe(1);
   });
 
-  it('a pinned digest of the seeded corpus: every input both accept, with its canonical bytes', { timeout: 300_000 }, () => {
-    // sha256 over each accepted text and a newline, in order: any byte change to an input both accept moves it.
+  it('the pinned digest of the seeded corpus is unchanged: every input both accepted, with the merged function\'s bytes', { timeout: 300_000 }, () => {
+    // sha256 over each text and a newline, in order: any byte change to an input both accepted moves it.
     const hash = createHash('sha256');
     let accepted = 0;
     const next = rng(20_0302);
     for (let i = 0; i < 20_000; i += 1) {
       const value = genValue({ next, dirt: DIRT[i % DIRT.length]! }, 0);
-      const a = run(canonicalise, value);
-      const b = run(canonicalJson, value);
-      if (!a.ok || !b.ok) continue;
-      expect(a.text).toBe(b.text);
-      hash.update(a.text, 'utf8').update('\n');
+      if (!run(canonicaliseAt1d5a611, value).ok || !run(canonicalJsonAt1d5a611, value).ok) continue;
+      const text = canonicalise(value);
+      expect(canonicalJson(value)).toBe(text);
+      hash.update(text, 'utf8').update('\n');
       accepted += 1;
     }
     expect({ accepted, digest: hash.digest('hex') }).toEqual({ accepted: CORPUS_ACCEPTED, digest: CORPUS_DIGEST });

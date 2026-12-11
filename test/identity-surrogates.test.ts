@@ -453,12 +453,15 @@ describe('startup: a configured identity string or role name with a lone surroga
     }
   });
 
-  it("a role-mapping rule's role, whether or not config.roles defines it", () => {
+  it("a role-mapping rule's role; when config.roles defines it, the role name there first (D-20-16)", () => {
     for (const lone of LONES) {
       const name = `finance${lone}`;
       const where = 'config.roleMapping[1].role';
       const rules = [{ when: { subject: 'x' }, role: 'agent' }, { when: {}, role: name }];
-      expect(startupError({ roles: { ...roles, [name]: { tools: ['echo'] } }, roleMapping: rules })).toBe(refusal(where, ' Rename the role.'));
+      // config.roles is read before the role mapping, and refuses the name by its place.
+      expect(startupError({ roles: { ...roles, [name]: { tools: ['echo'] } }, roleMapping: rules })).toBe(
+        refusal('a role name in config.roles', ' Rename the role.'),
+      );
       expect(startupError({ roles, roleMapping: rules })).toBe(refusal(where, ' Rename the role.'));
     }
   });

@@ -1,6 +1,25 @@
-import { describe, it, expect } from 'vitest';
-import { RESERVED_ARGUMENTS, canonicalise, parseStrict, stripMcpackMeta, stripReserved } from '../src/canonical.js';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, describe, it, expect } from 'vitest';
+import { createBuildBackend } from '../src/backend.js';
+import type { BuildToolDefinition } from '../src/backend.js';
+import {
+  RESERVED_ARGUMENTS,
+  canonicalise,
+  fieldPath,
+  findLoneSurrogate,
+  parseStrict,
+  stripMcpackMeta,
+  stripReserved,
+} from '../src/canonical.js';
 import type { StrictSchema } from '../src/canonical.js';
+import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
+import type { Rulebook } from '../src/rulebook/types.js';
+import { assemble } from '../src/serve.js';
+import { createTestMemoryStateStore } from '../src/state/test-only.js';
+import type { MCPackConfig } from '../src/types.js';
 
 const REFUND: StrictSchema = {
   type: 'object',
@@ -144,10 +163,275 @@ describe('canonicalise', () => {
     }
   });
 
-  it('RS-6: non-JSON values are refused', () => {
-    for (const bad of [undefined, Number.NaN, Number.POSITIVE_INFINITY, () => 1, Symbol('s')]) {
-      expect(() => canonicalise(bad)).toThrow('MCPack: canonicalise accepts only JSON values.');
+  it('RS-6: non-JSON values are refused, each with one fixed text that carries none of the input', () => {
+    const cases: readonly (readonly [unknown, string])[] = [
+      [undefined, 'a value of type undefined'],
+      [Number.NaN, 'a non-finite number'],
+      [Number.POSITIVE_INFINITY, 'a non-finite number'],
+      [() => 1, 'a value of type function'],
+      [Symbol('secret'), 'a value of type symbol'],
+      [1n, 'a value of type bigint'],
+      [{ secret: holed() }, 'an array with a hole'],
+      [{ secret: new Date(0) }, 'an object that is not plain JSON data'],
+      [{ secret: new Point() }, 'an object that is not plain JSON data'],
+      [{ secret: undefined }, 'an object member whose value is undefined'],
+      [`secret${LONE}`, 'a string with a lone (unpaired) UTF-16 surrogate'],
+      [{ [`secret${LONE}`]: 1 }, 'a string with a lone (unpaired) UTF-16 surrogate'],
+    ];
+    for (const [bad, what] of cases) {
+      const error = refusalOf(() => canonicalise(bad));
+      expect(error).toBeInstanceOf(TypeError);
+      expect(error.message).toBe(`MCPack: canonical JSON (RFC 8785) refuses ${what}.`);
     }
+  });
+});
+
+/** An array with a hole in the middle. */
+function holed(): unknown[] {
+  const out = [1, 2, 3];
+  delete out[1];
+  return out;
+}
+
+class Point {
+  readonly x = 1;
+}
+
+/** A lone (unpaired) high surrogate and a lone low one, built without a raw character in this file. */
+const LONE = String.fromCharCode(0xd800);
+const LOW = String.fromCharCode(0xdc00);
+/** A valid pair (U+1F600). */
+const EMOJI = String.fromCodePoint(0x1f600);
+
+/** What `fn` throws, which must be an Error. */
+function refusalOf(fn: () => unknown): Error {
+  try {
+    fn();
+  } catch (error: unknown) {
+    return error as Error;
+  }
+  throw new Error('expected a refusal');
+}
+
+const refuses = (what: string): string => `MCPack: canonical JSON (RFC 8785) refuses ${what}.`;
+
+describe('canonicalise: the one canonicaliser (D-20-16)', () => {
+  it('an undefined member is refused by default and left out with { undefinedMembers: "omit" }, the journal form', () => {
+    const value = { b: undefined, a: [{ c: undefined, d: 1 }] };
+    expect(() => canonicalise(value)).toThrow(refuses('an object member whose value is undefined'));
+    expect(() => canonicalise(value, { undefinedMembers: 'refuse' })).toThrow(refuses('an object member whose value is undefined'));
+    expect(canonicalise(value, { undefinedMembers: 'omit' })).toBe('{"a":[{"d":1}]}');
+    // Without one, the form is the same either way.
+    const plain = { b: 2, a: [true, null, 'x', { z: -0, y: 1e21 }] };
+    expect(canonicalise(plain, { undefinedMembers: 'omit' })).toBe(canonicalise(plain));
+    expect(canonicalise(plain)).toBe('{"a":[true,null,"x",{"y":1e+21,"z":0}],"b":2}');
+  });
+
+  it('omitting changes nothing else: holes, non-plain objects, an undefined element, and a lone surrogate in an omitted name', () => {
+    const cases: readonly (readonly [unknown, string])[] = [
+      [holed(), 'an array with a hole'],
+      [{ at: [new Map()] }, 'an object that is not plain JSON data'],
+      [[undefined], 'a value of type undefined'],
+      // The name is read first, so a lone surrogate in it is refused even when the member is left out.
+      [{ [`k${LONE}`]: undefined }, 'a string with a lone (unpaired) UTF-16 surrogate'],
+    ];
+    for (const [bad, what] of cases) {
+      expect(() => canonicalise(bad, { undefinedMembers: 'omit' })).toThrow(refuses(what));
+      expect(() => canonicalise(bad)).toThrow(TypeError);
+    }
+  });
+
+  it('findLoneSurrogate: the first lone surrogate in canonical order, as a path; pairs pass and non-plain objects are not searched', () => {
+    expect(findLoneSurrogate({ a: ['x', EMOJI, `${LONE}${LOW}`], b: { c: 1 }, [EMOJI]: null })).toBeUndefined();
+    expect(findLoneSurrogate(`x${LONE}`)).toEqual({ path: [], inName: false });
+    // Members by name (a before z), array elements in order.
+    expect(findLoneSurrogate({ z: LONE, a: [0, { b: `x${LOW}` }] })).toEqual({ path: ['a', 1, 'b'], inName: false });
+    // In a name: the path ends at the object holding the member, and the name comes before its value.
+    expect(findLoneSurrogate({ tools: { [`echo${LONE}`]: LOW } })).toEqual({ path: ['tools'], inName: true });
+    // Not plain data: not searched (canonicalise refuses it whole).
+    expect(findLoneSurrogate({ at: Object.assign(Object.create({}) as object, { x: LONE }), when: new Date(0) })).toBeUndefined();
+    // A cycle is walked once.
+    const cyclic: Record<string, unknown> = { a: 1 };
+    cyclic.self = cyclic;
+    expect(findLoneSurrogate(cyclic)).toBeUndefined();
+    cyclic.z = [LONE];
+    const found = findLoneSurrogate(cyclic);
+    expect(found).toEqual({ path: ['z', 0], inName: false });
+    expect(Object.isFrozen(found!.path)).toBe(true);
+  });
+
+  it('fieldPath: a dot before a plain name, brackets around an index or any other name', () => {
+    expect(fieldPath('config.rulebook', [])).toBe('config.rulebook');
+    expect(fieldPath('manifest', ['rulebook', 'tools', 'issue_refund', 'target', 'pattern'])).toBe(
+      'manifest.rulebook.tools.issue_refund.target.pattern',
+    );
+    expect(fieldPath('manifest', ['tools', 0, 'name'])).toBe('manifest.tools[0].name');
+    expect(fieldPath('x', ['a-b', '', '0', '$ok', '_1', 'é'])).toBe('x["a-b"][""]["0"].$ok._1["é"]');
+  });
+});
+
+// ─── Startup: a lone surrogate in configuration is refused by its field ───────
+
+const TOOLS: BuildToolDefinition[] = [
+  {
+    name: 'echo',
+    inputSchema: { type: 'object', properties: { text: { type: 'string', description: 'What to echo' } } },
+    handler: (args) => String((args as { text?: unknown }).text),
+  },
+];
+
+const RULEBOOK: Rulebook = {
+  version: 1,
+  planApproverRole: 'agent',
+  planCaps: {},
+  tools: { echo: { needsPlan: false, effect: 'echo' } },
+};
+
+const startupKeys = {
+  name: 'test',
+  load: async (purpose: string) => ({ active: { id: `${purpose}-1`, key: createHash('sha256').update(purpose).digest() }, retired: [] }),
+};
+
+const startupInput = (tools: readonly BuildToolDefinition[]) => ({
+  ...createBuildBackend(tools),
+  serverInfo: { name: 'canonical', version: '1.0.0' },
+  store: createTestMemoryStateStore(),
+});
+
+const ISSUER = { issuer: 'https://issuer.example', namespace: 'ns', tenant: 'single', person: { claim: 'oid' } };
+
+/** The startup refusal of `config`; it never carries a lone surrogate, so never the value. */
+function startupRefusal(config: MCPackConfig, tools: readonly BuildToolDefinition[] = TOOLS): string {
+  const { message } = refusalOf(() => assemble(config, startupInput(tools)));
+  expect(message).not.toMatch(/\p{Cs}/u);
+  return message;
+}
+
+/** The refusal of a string at `path` (rulebook, manifest, roles, identity). */
+const refusedAt = (path: string): string =>
+  `MCPack: ${path} has a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.`;
+
+describe('startup: a lone surrogate in configuration is refused by the field holding it, never its value (D-20-16)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mcpack-canonical-'));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+  const roles = { agent: { tools: '*' as const } };
+
+  it('config.rulebook: a string or a key; a pair starts', () => {
+    const effect = (text: string): Rulebook => ({ ...RULEBOOK, tools: { echo: { needsPlan: false, effect: text } } });
+    expect(startupRefusal({ roles, keys: startupKeys, rulebook: effect(`echo ${LONE}`) })).toBe(
+      'MCPack: config.rulebook.tools.echo.effect has a string with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.',
+    );
+    const keyed = { ...RULEBOOK, tools: { [`echo${LOW}`]: { needsPlan: false, effect: 'echo' } } } as Rulebook;
+    expect(startupRefusal({ roles, keys: startupKeys, rulebook: keyed })).toBe(
+      'MCPack: config.rulebook.tools has a key with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.',
+    );
+    assemble({ roles, keys: startupKeys, rulebook: effect(`echo ${EMOJI}`) }, startupInput(TOOLS)).handle.destroy();
+  });
+
+  it('the manifest file: a string or a key, at load and at startup; text that doesn\'t parse to it keeps the file-level refusal', () => {
+    const write = (name: string, text: string): string => {
+      const file = join(dir, name);
+      writeFileSync(file, text);
+      return file;
+    };
+    const doc = (rulebook: unknown) => ({
+      mcpackManifest: 1,
+      deployment: { id: 'canonical', generation: 1 },
+      evidence: { profile: 'facts' },
+      hooks: {},
+      rulebook,
+      tools: TOOLS.map((tool) => manifestToolEntry(tool, 'local')),
+    });
+    const inFile = (file: string): string => ` (in the manifest file ${JSON.stringify(file)}).`;
+    const escape = 'escape, which canonical JSON (RFC 8785) refuses';
+    // JSON.stringify writes a lone surrogate as its escape, so each file is plain ASCII, as on disk.
+    const inString = write('string.json', JSON.stringify(doc({ ...RULEBOOK, tools: { echo: { needsPlan: false, effect: `echo ${LONE}` } } })));
+    const stringRefusal = `MCPack: manifest.rulebook.tools.echo.effect has a string with a lone (unpaired) UTF-16 surrogate ${escape}${inFile(inString)}`;
+    expect(refusalOf(() => loadManifest(inString)).message).toBe(stringRefusal);
+    const hash = `sha384:${'0'.repeat(96)}` as const;
+    expect(startupRefusal({ roles, keys: startupKeys, manifest: { file: inString, hash } })).toBe(stringRefusal);
+    const inKey = write('key.json', JSON.stringify(doc({ ...RULEBOOK, tools: { [`echo${LOW}`]: { needsPlan: false, effect: 'echo' } } })));
+    expect(refusalOf(() => loadManifest(inKey)).message).toBe(
+      `MCPack: manifest.rulebook.tools has a key with a lone (unpaired) UTF-16 surrogate ${escape}${inFile(inKey)}`,
+    );
+    const inTools = { ...doc(RULEBOOK), tools: [{ ...manifestToolEntry(TOOLS[0]!, 'local'), name: `echo${LONE}` }] };
+    const inToolName = write('tool-name.json', JSON.stringify(inTools));
+    expect(refusalOf(() => loadManifest(inToolName)).message).toBe(
+      `MCPack: manifest.tools[0].name has a string with a lone (unpaired) UTF-16 surrogate ${escape}${inFile(inToolName)}`,
+    );
+    // Text that isn't JSON, or a duplicate key whose last value has no lone surrogate: no field to name.
+    const fileLevel = (file: string): string =>
+      `MCPack: the manifest file ${JSON.stringify(file)} has a string with a lone (unpaired) UTF-16 surrogate escape, which canonical JSON (RFC 8785) refuses.`;
+    const notJson = write('not-json.json', `{"mcpackManifest":${JSON.stringify(LONE)},}`);
+    expect(refusalOf(() => loadManifest(notJson)).message).toBe(fileLevel(notJson));
+    const hidden = write('hidden.json', `{"mcpackManifest":${JSON.stringify(LONE)},"mcpackManifest":1}`);
+    expect(refusalOf(() => loadManifest(hidden)).message).toBe(fileLevel(hidden));
+  });
+
+  it('a served tool\'s inputSchema, when the manifest pins it: a string or a key, at startup', () => {
+    const file = join(dir, 'pins.json');
+    writeFileSync(
+      file,
+      JSON.stringify({
+        mcpackManifest: 1,
+        deployment: { id: 'canonical', generation: 1 },
+        evidence: { profile: 'facts' },
+        hooks: {},
+        rulebook: null,
+        tools: TOOLS.map((tool) => manifestToolEntry(tool, 'local')),
+      }),
+    );
+    const { hash } = loadManifest(file);
+    const withSchema = (properties: Record<string, unknown>): BuildToolDefinition[] => [
+      { ...TOOLS[0]!, inputSchema: { type: 'object', properties } },
+    ];
+    const pinned = { roles, keys: startupKeys, manifest: { file, hash } };
+    const suffix = ', which canonical JSON (RFC 8785) refuses, so the manifest can\'t pin it.';
+    expect(startupRefusal(pinned, withSchema({ text: { type: 'string', description: `What ${LONE}` } }))).toBe(
+      `MCPack: tool "echo" has a string with a lone (unpaired) UTF-16 surrogate at inputSchema.properties.text.description${suffix}`,
+    );
+    expect(startupRefusal(pinned, withSchema({ [`text${LOW}`]: { type: 'string' } }))).toBe(
+      `MCPack: tool "echo" has a key with a lone (unpaired) UTF-16 surrogate at inputSchema.properties${suffix}`,
+    );
+    // The same tools as pinned: it starts.
+    assemble(pinned, startupInput(TOOLS)).handle.destroy();
+  });
+
+  it('identity: a trusted issuer\'s claims, person claim, tenant claim and resolver version', () => {
+    const withIssuer = (over: Record<string, unknown>): MCPackConfig =>
+      ({ roles: { agent: { tools: ['echo'] } }, identity: { issuers: [{ ...ISSUER, ...over }] } }) as MCPackConfig;
+    const of = ' of issuer "https://issuer.example"';
+    expect(startupRefusal(withIssuer({ claims: ['email', `grp${LONE}`] }))).toBe(refusedAt(`identity.issuers[0].claims[1]${of}`));
+    expect(startupRefusal(withIssuer({ person: { claim: `oid${LOW}` } }))).toBe(refusedAt(`identity.issuers[0].person.claim${of}`));
+    expect(startupRefusal(withIssuer({ tenant: { claim: `tid${LONE}` } }))).toBe(refusedAt(`identity.issuers[0].tenant.claim${of}`));
+    expect(startupRefusal(withIssuer({ person: { resolver: () => 'p', version: `v${LONE}` } }))).toBe(
+      refusedAt(`identity.issuers[0].person.version${of}`),
+    );
+  });
+
+  it('role mapping: a condition string, a scope and a claim value', () => {
+    const rule = (when: Record<string, unknown>): MCPackConfig =>
+      ({
+        roles: { agent: { tools: ['echo'] } },
+        identity: { issuers: [{ ...ISSUER, claims: ['grp'] }] },
+        roleMapping: [{ when: {}, role: 'agent' }, { when, role: 'agent' }],
+      }) as MCPackConfig;
+    for (const field of ['issuer', 'tenant', 'subject']) {
+      expect(startupRefusal(rule({ [field]: `x${LONE}` }))).toBe(refusedAt(`config.roleMapping[1].when.${field}`));
+    }
+    expect(startupRefusal(rule({ scopesAny: ['read', `write${LOW}`] }))).toBe(refusedAt('config.roleMapping[1].when.scopesAny[1]'));
+    expect(startupRefusal(rule({ claims: { grp: `admins${LONE}` } }))).toBe(refusedAt('config.roleMapping[1].when.claims.grp'));
+  });
+
+  it('roles: a role name, a tools entry, an inherits entry and a v1 list entry', () => {
+    expect(startupRefusal({ roles: { [`agent${LONE}`]: { tools: ['echo'] } } })).toBe(
+      'MCPack: a role name in config.roles has a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses. Rename the role.',
+    );
+    expect(startupRefusal({ roles: { agent: { tools: ['echo', `x${LOW}`] } } })).toBe(refusedAt('config.roles.agent.tools[1]'));
+    expect(startupRefusal({ roles: { base: { tools: ['echo'] }, agent: { inherits: [`base${LONE}`], tools: [] } } })).toBe(
+      refusedAt('config.roles.agent.inherits[0]'),
+    );
+    expect(startupRefusal({ roles: { agent: [`echo${LONE}`] } })).toBe(refusedAt('config.roles.agent[0]'));
   });
 });
 

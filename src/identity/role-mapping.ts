@@ -12,7 +12,7 @@
  *
  * @since v2.0 (Phase 17)
  */
-import { hasLoneSurrogate } from '../canonical.js';
+import { fieldPath, hasLoneSurrogate } from '../canonical.js';
 import type { RoleMapping } from '../contracts.js';
 import { describeValue, isPrototypeMemberName } from '../roles.js';
 import type { RoleConfig } from '../types.js';
@@ -139,9 +139,21 @@ function refuseUnknownKeys(source: object, allowed: readonly string[], where: st
   }
 }
 
+/**
+ * The refusal of a condition with a lone (unpaired) UTF-16 surrogate, which
+ * canonical JSON refuses in the configuration fingerprint (and which no
+ * verified principal holds): it names the field, never the value (D-20-16).
+ */
+function loneSurrogateError(where: string): Error {
+  return new Error(`MCPack: ${where} has a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses.`);
+}
+
 function optionalString(value: unknown, where: string): string | undefined {
   if (value === undefined) return undefined;
-  if (typeof value === 'string' && value !== '') return value;
+  if (typeof value === 'string' && value !== '') {
+    if (hasLoneSurrogate(value)) throw loneSurrogateError(where);
+    return value;
+  }
   throw new Error(`MCPack: ${where} must be a non-empty string, but it is ${describeValue(value)}.`);
 }
 
@@ -150,7 +162,11 @@ function optionalScopes(value: unknown, where: string): readonly string[] | unde
   if (value === undefined) return undefined;
   if (Array.isArray(value) && value.length > 0) {
     const list: unknown[] = Array.from({ length: value.length }, (_, i) => own(value, `${i}`));
-    if (list.every((scope) => typeof scope === 'string' && scope !== '')) return Object.freeze(list as string[]);
+    if (list.every((scope) => typeof scope === 'string' && scope !== '')) {
+      const lone = list.findIndex((scope) => hasLoneSurrogate(scope as string));
+      if (lone !== -1) throw loneSurrogateError(`${where}[${lone}]`);
+      return Object.freeze(list as string[]);
+    }
   }
   throw new Error(
     `MCPack: ${where} must be a non-empty array of scope names (leave it out to match any scopes), ` +
@@ -195,6 +211,7 @@ function snapshotClaimConditions(
           'a claim condition is a string, a finite number or a boolean.',
       );
     }
+    if (typeof expected === 'string' && hasLoneSurrogate(expected)) throw loneSurrogateError(fieldPath(where, [name]));
     conditions.push(Object.freeze([name, expected as string | number | boolean] as const));
   }
   return Object.freeze(conditions);
