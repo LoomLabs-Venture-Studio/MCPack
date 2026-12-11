@@ -1,8 +1,8 @@
 # ADR-002: SDK target, deployment modes and latency budget
 
 **Status:** Accepted (board, 2026-12-05). The full decision history is in this file: §4 lists every decision, all decided by the board, the latency budget last.
-**History:** Revised 2026-12-01 after the QA review (F-2, F-4, F-7, F-11, F-15, L-7, L-8, L-9). Revised 2026-12-05 with the board's Claude Desktop and Cursor runs and the board's decisions that day: D4's outcome (bar not met, option (a)), `call_tool` in the standard surface, and several server copies (§2, §3). D4's pass basis was not changed. The decisions, all decided, are listed in §4.
-**Date:** 2026-12-01, revised 2026-12-05
+**History:** Revised 2026-12-01 after the QA review (F-2, F-4, F-7, F-11, F-15, L-7, L-8, L-9). Revised 2026-12-05 with the board's Claude Desktop and Cursor runs and the board's decisions that day: D4's outcome (bar not met, option (a)), `call_tool` in the standard surface, and several server copies (§2, §3). D4's pass basis was not changed. The decisions, all decided, are listed in §4. Decision 6 was added on 2026-12-08. Revised in Phase 20 (2026-12-11): the Phase 20 revision at the end records what Phases 17 to 19 built and decided.
+**Date:** 2026-12-01, revised 2026-12-05, 2026-12-08 and 2026-12-11
 **Phase:** 16, SDK 2.x and identity spike (questions 3, 5, 6, 7 and 10)
 **Confirms or changes:** D4 (approved 2026-11-30, provisional; outcome decided 2026-12-05: bar not met, option (a)) and D5 (decided 2026-12-05, §4 decision 5). Records the latency budget (decided 2026-12-05: per machine, §4 decision 4).
 **Threat model:** `16-THREAT-MODEL.md`, R-11 and TM-21 (`call_tool`), R-29 and TM-47 (flush semantics and storage latency), TM-50 and TM-51 (client behavior), TM-57 (several copies and latency)
@@ -236,3 +236,38 @@ The board went through every open decision of this ADR on 2026-12-05. "Board" me
 - Phase 17: port to SDK 2.x for both eras, make `call_tool` part of the standard surface (tests CT-1 to CT-4), require Node 22.13 or later for every use, and re-implement wrap mode as a proxy. Update `engines` and the peer range (a breaking change, which belongs in the 2.0.0 major).
 - Phase 18 and 19: the latency budget below becomes a CI check (Phase 18 done-when 12, Phase 19 done-when 7), expressed in fsync units so it carries over to CI storage.
 - The board ran Claude Desktop and Cursor on 2026-12-05 (`spike/clients/BOARD-RUNBOOK.md`); §1 holds the results and the board's decision.
+
+## Revision (Phase 20)
+
+What Phases 17 to 19 built and decided that changes this ADR. Phases 18 and 19 edited no ADR, except for decision 6 (D-18-14, D-19-37); they logged each change as a numbered item: items 1–19 in `18-CONTEXT.md`, items 20–139 in `19-PHASE-GATE.md` ("ADR change log for Phase 20"). Each bullet names its items and where the full text is. This section records; it decides nothing. Code references are to the phase branch at `576920b`. Appendix C (`../20-adapter-conformance-and-e2e-example/ADR-004-v1-APPENDIX-C.md`) lists every amendment by item.
+
+**§1, D4: the SDK 2.x port as built** (Phase 17; outside the numbered log).
+- Option (a) is built. The peers are `@modelcontextprotocol/server ^2.4.0` (required), and `@modelcontextprotocol/node ^2.1.2` and `@modelcontextprotocol/client ^2.4.0` (optional) (`package.json:46-58`). `engines.node` is `>=22.13.0` (`package.json:23-25`; D-17-07).
+- Both protocol eras are served from day one (D-17-04). MCPack's own `node:http` edge reads and parses the body and hands it to the SDK (D-17-34). stdio uses MCPack's own transport (D-17-35).
+- `call_tool` is gated exactly like a direct call (D-17-09).
+- **Item 1** (D-18-01): `tools/list` returns `search_tools`, `declare_intent` and `call_tool`. `declare_intent` is also reachable as `call_tool`'s inner name, with the same validation and results as a direct call (`src/gate.ts:1175`). This is an exception to the rule above that a reserved tool name as the inner name gets `Unknown tool` (CT-3). A client is sent `notifications/tools/list_changed` because the standard surface changed (`:1194`). A stale tool list from a Phase 17 deployment was waived (RC-4, D-18-50).
+- **FU-05** (D-17-32): the default surface stays `call_tool` only for 2.0. Listing each caller's role-visible tools beside it is revisited in 2.1 (`17-PHASE-GATE.md`).
+- **FU-01** (§4 decision 2; D-17-29): the run over public HTTPS passed 2 of 3 runs. Run 3 failed S1 only: the client used a cached tool list and sent no `tools/list` (`17-PHASE-GATE.md`).
+
+**§2, D5: the modes as built.**
+- The engine is built once per process (D-17-05). A fresh SDK `Server` serves each stdio connection or HTTP request.
+- Build mode came first (D-17-06). Wrap mode is an in-process proxy through an SDK client and an in-memory transport, on public SDK interfaces only. A tool registered after wrapping is refused by the gate, even for `'*'` (D-17-36).
+- **Items 6 and 17, merged** (D-20-14; D-18-09, D-18-30): proxy mode fronts exactly one stdio upstream, configured as `upstreams: [{ id, … }]`. A second entry is refused ("several upstreams arrive in v2.x"), and so is an HTTP upstream (`src/proxy.ts:25`). The upstream's whole environment is `PATH` plus only the variable names listed in `upstreams[0].env` (`src/proxy.ts:177-188`).
+- **Several copies:** they work in every mode, on one machine only in 2.0 (D-19-44; ADR-001's Phase 20 revision, item 132).
+
+**§3, the latency method and limits.**
+- **Line 1 re-measured** (D-17-28): Phase 17 measured on protocol 2026-07-28 through the per-request factory, as §3 required. Run 6, by the board's method: N=1 0.699 ms (95% CI 0.638–0.741), N=32 0.416 ms; both PASS against 1 ms and 2 ms (`17-PHASE-GATE.md`, "Latency verdict").
+- **The judged limits and CI ceilings** are §4 decision 6 (D-18-47, D-18-48), already written in. The harness holds them (`test/harness/latency-gated.ts:102-116`). Judged runs use Node 22.23.3 on an idle machine, at each phase close and each release (D-18-47; D-19-42).
+- **Item 28** (D-19-08, board Q4 (a), 2026-12-09): the durable path is judged against each Phase 18 limit plus 2 × the session's fsync_p99 (`latency-gated.ts:449`). CI's durable step uses each ceiling plus 2 × the runner's fsync_p99 (`.github/workflows/ci.yml:171`). The judged durable run passed on 2026-12-10, with fsync_p99 = 7.2443 ms. Its no-plan N=32 cell is also within this ADR's original line, 1 ms + 2 × fsync_p99 (`19-PHASE-GATE.md`, "Judged latency").
+- **Item 126** (19-16): step 3 as built. CI's fsync_p99 comes from two 1,000-sample references; cells are full length (D-19-08); quick runs are never judged.
+- **Item 127** (D-19-45; 19-16): "Several copies": the two-copy cell is reported, not judged. T-M9's result and the board's choice of option (i) with I-worker are in ADR-001's Phase 20 revision (items 116 and 118).
+- **Item 133** (board decision 2026-12-10, after an independent review): the benchmark's in-process client sends without a per-request abort signal. The SDK's per-request `AbortSignal.any` triggers a Node 22 cleanup cost that stalls the measured process (fixed in Node 24.16 and later and 26.1 and later, not 22.x). Judged figures before `66638ac` used the SDK's transport as it is (19-18; `HARNESS-CLIENT-NOSIGNAL.md`).
+- **Item 135** (19-18): on a fast disk, the journal's own encoding CPU dominates: about 7 ms at p99 at N=32 with a zero-cost `fsync`. It is carry 2, a Phase 20 or 22 target.
+- **Steps 1 and 2 as built** (D-19-10): one ordered queue per copy and one flush in flight. `durable: false` records ride the next flush or a 20 ms idle timer (`src/journal/writer.ts:64`).
+- **Item 36, startup measurement** (D-19-12; 19-03): the probe appends and `fsync`s a 4 KiB random block on `fsync-probe.tmp` in the journal directory, at most 64 times or for 500 ms. It logs p50, p99, max and the count, and the budget 1 ms + 2 × p99. Above `journal.fsyncBudgetCeilingMs` (25 ms by default) it warns once; it never refuses to start (`src/journal/fsync-probe.ts:1-34`).
+- **Item 78** (19-08): copies starting at once share `fsync-probe.tmp`.
+- **Item 50, the D9 link** (D-19-11; 19-07): the durable-wait timeout this section asked for is built. It covers the lock wait, the write and `fsync`, is 2 s by default, and is configurable (`src/journal/file-store.ts:160`). Past it the call gets the D9 generic refusal (rule `journal.durable_timeout`). A batch that lands later is settled `uncertain`.
+
+**§4, decisions.** Decision 4's formula is applied to the durable path as item 28 says (D-19-08). Decision 6 stands as written.
+
+**Items taken:** 1, 6, 17, 28, 36, 50, 78, 126, 127, 133 and 135. Item 50 also amends ADR-001 (§4.7 item 7).
