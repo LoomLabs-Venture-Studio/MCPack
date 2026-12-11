@@ -3,7 +3,7 @@ phase: 20-adapter-conformance-and-e2e-example
 plan: 11a
 type: execute
 wave: 3
-depends_on: [20-10]
+depends_on: [20-09b, 20-10]
 files_modified:
   - src/types.ts
   - src/serve.ts
@@ -151,7 +151,9 @@ Rebase on the phase branch after 20-09b and 20-10 merge.
       - `destroy({ timeoutMs: 0 })` makes no final drain, no checkpoint attempt and doesn't wait for runs;
       - the checkpointer makes at most one append at close (a store answering `conflict` sees exactly one);
       - a proxy upstream that ignores stdin and `SIGTERM` is killed, and `destroy()` resolves within D + 4,000 ms + slack;
-      - each startup-failure path still rejects with its own message and leaves no lock held.
+      - each startup-failure path still rejects with its own message and leaves no lock held;
+      - a duty stop that never settles, with no compaction running: `destroy()` still resolves within D + the journal's bound + slack;
+      - a compaction running at the call, its checkpoint read stalled: `destroy()` waits for it, as §5.1 says ("awaited to its end, even past start + D"), and resolves once it ends, within D + 10,000 ms (the read timeout) + slack; nothing else waits past D (plan check m9, read against §5.1).
     - The generation-drain tests in `test/multi-copy/generations.multi.ts` pass unchanged.
   </acceptance_criteria>
   <done>The shutdown runs in the signed order within its bound.</done>

@@ -9,12 +9,13 @@ files_modified:
   - mkdocs.yml
   - README.md
   - docs/docs.md
+  - docs/approvals.md
   - CHANGELOG.md
   - test/contracts.test.ts
   - .planning/phases/16-sdk2-identity-spike/ADR-004-interface-contracts-v0.md
   - .planning/phases/20-adapter-conformance-and-e2e-example/ADR-004-v1-HISTORY.md
 autonomous: true
-board_checkpoint: "Stop if v1 would say anything the signed draft doesn't (beyond describing code the draft says is unchanged), if a [PUBLIC, STABLE] item can't be checked against src/contracts.ts, or if the independent review (D-20-21) finds a contract error that needs a change to signed text."
+board_checkpoint: "Stop if v1 would say anything the signed draft doesn't (beyond describing code the draft says is unchanged, and the wording corrections listed in Task 2 step 7, which the board sees at close-out), if a [PUBLIC, STABLE] item can't be checked against src/contracts.ts, or if the independent review (D-20-21) finds a contract error that needs a change to signed text. Wording correction for the board at close-out: §4.3 (b)'s result guard is \"the hold's latest execution\"; \"no tombstoneUntil\" applies to (a) only (plan check m10; 20-08-SUMMARY)."
 requirements:
   - REQ-v2-adr004-v1
 must_haves:
@@ -83,7 +84,7 @@ Every Phase 20 SUMMARY (what was built, and any change a plan recorded for Appen
 
 <task type="auto">
   <name>Task 2: ADR-004 v1</name>
-  <files>docs/contracts.md, mkdocs.yml, README.md, docs/docs.md, CHANGELOG.md, .planning/phases/16-sdk2-identity-spike/ADR-004-interface-contracts-v0.md</files>
+  <files>docs/contracts.md, mkdocs.yml, README.md, docs/docs.md, docs/approvals.md, CHANGELOG.md, .planning/phases/16-sdk2-identity-spike/ADR-004-interface-contracts-v0.md</files>
   <read_first>
     - Research §4.2 (the proposed sections, §0 to §16)
     - The signed draft, section by section
@@ -104,8 +105,15 @@ Every Phase 20 SUMMARY (what was built, and any change a plan recorded for Appen
     2. The contract code blocks are exactly `src/contracts.ts`'s declarations (Task 1's test). Other types are referred to, not copied.
     3. The self-approval wording is §8.4's. v0's "may still choose SHA-256" is gone (B-20-10). v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are named [INTERNAL] (B-20-9).
     4. Nav "Adapter contracts"; a README link (absolute GitHub URL); copy README to `docs/docs.md`.
-    5. ADR-004 v0 gets a banner at its top: superseded by v1, with the path; nothing else changes.
+    5. **ADR-004 v0.** First make §8.4's two edits: remove "the rulebook allowed" at v0 line 83 and in the `selfApproval` comment at line 547, with §8.4's wording (plan check m6). Then add a banner at its top: superseded by v1, with the path. Nothing else in v0 changes.
     6. CHANGELOG "Upgrade notes (2.0.0 in progress)": a pointer to v1 and to Appendix B.
+    7. **Corrections and deviations v1 records** (plan check m8, m10, n4; `.planning/STATE.md`, the bullet "For 20-15b"):
+       - §4.3 (b)'s result guard is worded "the hold's latest execution"; "no `tombstoneUntil`" applies only to (a)'s `uncertain` case, as 20-08 built it (`20-08-SUMMARY.md`). A wording correction to signed text, named in `board_checkpoint` for the board at close-out;
+       - §7's held-call sentence holds for any principal, not only a large one; v1 gives the two practical limits 20-07a measured;
+       - `hold.uncertain` is raised at most once per execution (§4.3's rule); check `docs/approvals.md` says so;
+       - §2.1 rule 6: the log-once set is bounded at 64 entries, after which nothing more is logged (20-05a; a deviation the CTO accepted);
+       - §5.2: `--timeout-ms` takes a whole number 1–600,000 (20-12a; a deviation the CTO accepted);
+       - open item 3's `validate.ts:665` is a rolling-cap ID, and Appendix B gains the reserved-prefix rulebook check (Task 3).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npx vitest run test/contracts.test.ts && cmp README.md docs/docs.md && npm run check:invisible</automated>
@@ -128,14 +136,14 @@ Every Phase 20 SUMMARY (what was built, and any change a plan recorded for Appen
   </read_first>
   <action>
     1. **The history:** v0 → v1, the review rounds of the draft (§13), the board's decisions (Q1–Q10, open items 1–5), and a pointer to `docs/contracts.md`.
-    2. **Appendix A:** every change-log item 1–139 and every Phase 18 summary contract change (18-S1 to 18-S9), each with a disposition: built and documented in v1 (with the v1 section), merged with another (D-20-14's groups), superseded (9, 11, 81's timing, 18-S1), placed in ADR-001/002/003 (Appendix C), or not ADR material (18-S8).
+    2. **Appendix A:** one table row per change-log item, its number alone in the first column (`139(a)` and `139(b)` on separate rows), and a row for every Phase 18 summary contract change (18-S1 to 18-S9), each with a disposition: built and documented in v1 (with the v1 section), merged with another (D-20-14's groups), superseded (9, 11, 81's timing, 18-S1), placed in ADR-001/002/003 (Appendix C), or not ADR material (18-S8).
     3. **Appendix B:** §10's B-20-1 to B-20-13 as signed, then any breaking change a Phase 20 SUMMARY recorded beyond them. One is already known: rulebook condition IDs and rolling-cap IDs under a reserved prefix are a startup error (20-05a; open item 3), which §10 doesn't list. Also correct open item 3's note that `validate.ts:665` is a condition ID: it is a rolling-cap ID, checked anyway as signed.
   </action>
   <verify>
-    <automated>node scripts/check-invisible-chars.mjs</automated>
+    <automated>node scripts/check-invisible-chars.mjs && node -e 'const [f,h]=process.argv.slice(1);const t=require("fs").readFileSync(f,"utf8");const i=h?t.indexOf(h):0;if(i<0)throw new Error("no section "+h);let s=t.slice(i+(h?h.length:0));const j=h?s.search(/^## /m):-1;if(j>=0)s=s.slice(0,j);const n=new Map();for(const m of s.matchAll(/^\| *(\d{1,3})(\([ab]\))? *\|/gm)){const k=m[1]+(m[2]??"");n.set(k,(n.get(k)??0)+1)}const bad=[];for(let x=1;x<=139;x++)for(const k of x===139?["139(a)","139(b)"]:[String(x)])if(n.get(k)!==1)bad.push(k+"="+(n.get(k)??0));if(bad.length){console.error("items missing or repeated:",bad.join(" "));process.exit(1)}console.log("items 1-139: one row each")' .planning/phases/20-adapter-conformance-and-e2e-example/ADR-004-v1-HISTORY.md '## Appendix A'</automated>
   </verify>
   <acceptance_criteria>
-    - A script counts items 1–139 in Appendix A: none missing, none twice (merged groups count once each item).
+    - The verify command passes: each item 1–139 has exactly one row in Appendix A (plan check m9). Merged groups have a row per item, pointing to the group.
     - Appendix B holds B-20-1 to B-20-13 word for word and the additions, each naming its plan.
   </acceptance_criteria>
   <done>Every change is accounted for, and Phase 22's migration guide has its list.</done>

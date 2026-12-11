@@ -101,7 +101,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
 
        `MCPack: risk engine "<name>@<version>" returned more than 16 rules or 16 scores; the extra ones were dropped (critical rules are kept). This is logged once per engine version.`
 
-       Keep the "seen" set bounded, for example at 64 entries, after which nothing more is logged. An engine whose version string changes on every call must not grow memory.
+       Keep the "seen" set bounded, for example at 64 entries, after which nothing more is logged. An engine whose version string changes on every call must not grow memory. This bound isn't in the signed rule ("once per engine name@version per process"): record it in the summary as a deviation. The CTO accepted it (plan check m8); 20-15b records it in v1 §2.1.
     5. **The built-in rule engine is exempt from rule 8, and only from rule 8.** It fires `rules.no_entry`, `measure.missing` and `hold.threshold` by design, and rule 8 says it is "core's own and isn't checked". The gate already runs it directly (P1-6, `stages.ts:760`, `run.ts:356`). But ROADMAP SC1 needs it to pass the suite as "the reference engine", and the suite judges through `runEngine` (F1). So:
        - `createRuleEngine` adds each engine it makes to a module-private `WeakSet` (a brand). Nothing outside `src/engine/` can add to it, and a configured engine can never carry it.
        - The output check skips the reserved-ID test for a branded engine only. Every other rule 4 check still applies to it.

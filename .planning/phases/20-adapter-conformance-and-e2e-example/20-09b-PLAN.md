@@ -16,7 +16,7 @@ files_modified:
   - test/support/broken-stores.ts
   - test/checkpoints.test.ts
 autonomous: true
-board_checkpoint: "Stop if a signed text, check, level or the meaning of ok (draft §2.3, §2.4, §3.2–§3.4) would change; if the reference store needs a change to checkpoints.jsonl's format or to the Checkpoint shape; or if the board reads §2.3 rule 5's fixed texts as also forbidding §2.4's startup message that names an unknown version (Task 1, step 3)."
+board_checkpoint: "Stop if a signed text, check, level or the meaning of ok (draft §2.3, §2.4, §3.2–§3.4) would change; or if the reference store needs a change to checkpoints.jsonl's format or to the Checkpoint shape."
 requirements:
   - REQ-v2-conformance-suite
 must_haves:
@@ -68,7 +68,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b; rebase first.
        - only then `appendVerdict`.
 
        A refusal rejects with an `Error` with a fixed message, for example `MCPack: the checkpoint store refused a checkpoint that isn't valid.` and `MCPack: the checkpoint store holds another deployment's chain.`. It is never `ok` or `conflict`, and creates no file and changes no history. An empty store learns its deployment from its first accepted append (rule 1).
-    3. **§2.4 at startup.** `readLatestCheckpoint` still refuses anything that fails `checkpointProblem`. When the latest's `v` is a whole number other than 0, the refusal names that version (a number the store returned, not caller text), for example `… the checkpoint store's latest checkpoint has version 1, which this gate can't read …`, so an operator meeting a newer format knows why. Any other failure uses the fixed texts. If you read §2.3 rule 5 as forbidding this, stop (board checkpoint).
+    3. **§2.4 at startup.** `readLatestCheckpoint` still refuses anything that fails `checkpointProblem`. When the latest's `v` is a whole number other than 0, the refusal names that version (a number the store returned, not caller text), for example `… the checkpoint store's latest checkpoint has version 1, which this gate can't read …`, so an operator meeting a newer format knows why. Any other failure uses the fixed texts. This reading of §2.3 rule 5 and §2.4 is decided (plan check n5).
     4. **CHANGELOG:** B-20-7.
   </action>
   <verify>
@@ -90,7 +90,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b; rebase first.
   <files>src/conformance/store.ts, src/conformance/index.ts, test/conformance-store.test.ts, test/support/memory-checkpoint-store.ts, test/support/broken-stores.ts</files>
   <read_first>
     - Draft §3.3 (`StorePlace`, `CheckpointStoreCheckOptions`, the rules for openers), §3.4's store table and "Why X4 is local only"
-    - CK-4's table (`test/checkpoints.test.ts:1168-1201`) for C1; `test/evidence-sink.test.ts:600-604` and `test/checkpoints.test.ts:829-839` for X1
+    - CK-4's table (`test/checkpoints.test.ts:1168-1201`) for C1; `test/evidence-sink.test.ts:600-604` for X1
     - `test/checkpoints.test.ts:106-125` (`memoryCheckpointStore`)
   </read_first>
   <action>
@@ -126,7 +126,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b; rebase first.
     - ROADMAP Phase 20 SC1
   </read_first>
   <action>
-    1. `test/conformance.test.ts` runs, from the built package's `./conformance` entry where practical (else from `src/`), the reference engine (the built-in rule engine, as 20-05b sets it up), the reference file sink (20-09a's hooks) and the reference store (Task 2's hooks), and requires `ok: true` and an empty `notChecked` for each. It prints `formatReport` of each to the test log.
+    1. `test/conformance.test.ts` runs in process, importing the suite from `src/` (never `dist/`; only the plain-node scripts use the built package), the reference engine (the built-in rule engine, as 20-05b sets it up), the reference file sink (20-09a's hooks) and the reference store (Task 2's hooks), and requires `ok: true` and an empty `notChecked` for each. It prints `formatReport` of each to the test log. §3.5's plain-node runs stay in `test/conformance-engine.test.ts` (20-05b) and `test/conformance-sink.test.ts` (20-12b), a recorded split (plan check n1).
     2. It also runs the tests' remote store, for C6 and R4 coverage.
   </action>
   <verify>

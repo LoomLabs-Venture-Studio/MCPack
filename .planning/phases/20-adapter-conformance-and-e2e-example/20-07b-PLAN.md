@@ -65,14 +65,14 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
   <files>src/identity/resolver.ts, src/gate.ts, src/approvals/queue.ts, src/approvals/dead-letter.ts, src/approver/listener.ts, CHANGELOG.md, test/identity-limits.test.ts, test/gate.test.ts, test/approval.test.ts, test/dead-letter.test.ts, test/approver-api.test.ts</files>
   <read_first>
     - Draft §7: "Principals from outside", "The cache", the refusal table, "Operator lines"
-    - `src/gate.ts`: `callTool` (:1093), `declareIntent` (:1136), `listTools` (:1152), `call_tool` (:1167), `scanRefused` (:1315, as 20-06 changed it)
+    - `src/gate.ts`: the entry points that take a principal: `callTool` (:1140; its check at :1152), `declareIntent` (:1136), `call_tool` (:1167), `scanRefused` (:1315, as 20-06 changed it). `listTools()` takes no principal (`:352`, `:611`).
     - `src/approvals/queue.ts:339`, `:591`, `:711`, `:724`; `src/approvals/dead-letter.ts:521`, `:530`, `:625`, `:725`; `src/approvals/rule-ar.ts:218`
     - `src/approver/listener.ts:468-478` (the developer approver and the resolver's result)
     - `src/identity/resolver.ts:215-231` (`isUsablePrincipal`)
   </read_first>
   <action>
     1. **Admit at entry.** Where a principal enters from outside, call 20-07a's `admitPrincipal` once and use only its result:
-       - `createGate`'s public methods (`callTool`, `declareIntent`, `listTools`, `scanRefused`);
+       - `createGate`'s public methods that take a principal (`callTool`, `declareIntent`, `scanRefused`);
        - `handle.approvals`' methods (`list`, `get`, `decide`, `deadLetters`, `deadLetter`, `act`);
        - the approver listener's `authenticate` result.
 

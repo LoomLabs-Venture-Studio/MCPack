@@ -47,6 +47,8 @@ Line references are to `feat/20-conformance-e2e` at 576920b; rebase first.
 
 **Test first.** Write each broken sink before the check that must catch it, and commit it failing.
 
+**`dist/` in tests.** The check that `dist/conformance/` imports nothing outside `node:` and the package needs a build. CI's `sdk2-compat` and `sdk1-client-compat` jobs build before their tests since 20-05b (plan check M3).
+
 **Latency.** Nothing here is on the call path.
 
 **Merge order.** Rebase on 20-05b. `src/evidence/file-sink.ts`: this plan, then 20-09b, then 20-12b. No file in the §3 order is touched (`drain.ts` is read, not changed; if a change proves needed, it merges before 20-11's).
@@ -90,7 +92,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b; rebase first.
     - Draft §2.2 (the drain, the behaviour a sink must meet), §3.2 (`ok`), §3.3 (`EvidenceSinkCheckOptions`, `SinkPlace`, the rules for openers and hooks, S2's abort), §3.4's sink table, §3.5 (why no outside fault hook works for the file sink)
     - `src/evidence/drain.ts:396-460` (batch shape, retries, how an answer is clamped, :432-436)
     - `src/evidence/file-sink.ts`: `FileSinkIo` (:80-85), `createFileEvidenceSink` (:144), `writeBatch` (:223)
-    - Tests to lift: `test/evidence-sink.test.ts:396-408` (I1–I4), `:500` (S1), `:318-339` (O1); `test/d9.test.ts:231-237` (the recovery tail)
+    - Tests to lift: `test/evidence-sink.test.ts:396-408` (I1–I4), `:501` (S1), `:318-339` (O1); `test/d9.test.ts:231-237` (the recovery tail)
   </read_first>
   <action>
     1. **`checkEvidenceSink(open, options)`**, `kind: 'evidence_sink'`, `subject` the sink's `name` (or `label`).
@@ -107,8 +109,8 @@ Line references are to `feat/20-conformance-e2e` at 576920b; rebase first.
        - The `fault` hook is made through the `FileSinkIo` seam of `createFileEvidenceSink(options, io)`: an `io` whose `open` and writes fail while down.
        - It must report `ok: true` with an empty `notChecked`.
        - If the file sink fails a required check (S1 or S2, for example), fix the sink in `file-sink.ts`, test first, without changing its file format.
-    3. **Broken sinks** (`test/support/broken-sinks.ts`). Each fails exactly the matching checks:
-       - acknowledges too high: I3 and I5;
+    3. **Broken sinks** (`test/support/broken-sinks.ts`). Each fails exactly the checks listed, and `ok` is false:
+       - acknowledges too high: I1–I5 (a too-high acknowledgement fails I1, I2 and I4 as well as I3 and I5);
        - acknowledges before holding: I5, through `readBack`;
        - reorders: O1;
        - drops an unknown field: O3;

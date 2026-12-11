@@ -8,6 +8,7 @@ files_modified:
   - src/contracts.ts
   - src/identity/principal.ts
   - src/identity/static.ts
+  - src/identity/limits.ts
   - src/identity/resolver.ts
   - src/crypto/request-state.ts
   - src/holds/hold-store.ts
@@ -42,7 +43,7 @@ Q4b: `budgetKey` becomes `quotaKey` (B-20-1), with a read fallback for requests 
 
 The outline's 20-14 is split here (the rename) and 20-14b (the contract move, the duplicates and the comments): both are tree-wide, and together they would be one unreviewable diff.
 
-**Size.** 14 source files, beyond the usual count, because a field rename can't be split without breaking the build. The logic changes are in four of them (`run.ts`, `hold-view.ts`, `switch.ts`, and the §7 check on read); the rest are the same one-word change. Reviewers should read those four and check the rest with `git diff --word-diff`.
+**Size.** 15 source files, beyond the usual count, because a field rename can't be split without breaking the build. The logic changes are in four of them (`run.ts`, `hold-view.ts`, `switch.ts`, and the §7 check on read); the rest are the same one-word change. Reviewers should read those four and check the rest with `git diff --word-diff`.
 </objective>
 
 <context>
@@ -93,14 +94,14 @@ Don't run the latency harness locally.
 
 <task type="auto">
   <name>Task 2: The rename</name>
-  <files>src/contracts.ts, src/identity/principal.ts, src/identity/static.ts, src/identity/resolver.ts, src/crypto/request-state.ts, src/holds/hold-store.ts, src/holds/admit.ts, src/gate.ts, src/serve.ts, src/journal/switch.ts, src/pipeline/reserve.ts, src/plans/plan-store.ts, src/approvals/run.ts, src/approver/hold-view.ts, CHANGELOG.md, test/contracts.test.ts, the test files that name budgetKey</files>
+  <files>src/contracts.ts, src/identity/principal.ts, src/identity/static.ts, src/identity/limits.ts, src/identity/resolver.ts, src/crypto/request-state.ts, src/holds/hold-store.ts, src/holds/admit.ts, src/gate.ts, src/serve.ts, src/journal/switch.ts, src/pipeline/reserve.ts, src/plans/plan-store.ts, src/approvals/run.ts, src/approver/hold-view.ts, CHANGELOG.md, test/contracts.test.ts, the test files that name budgetKey</files>
   <read_first>
     - Draft §8.1 (the type, "Same value", the readers)
     - `src/contracts.ts:18-42` (`Principal`), `src/identity/principal.ts:108`, `src/identity/static.ts:42`
     - `test/contracts.test.ts` and 20-05a's `PHASE_20_PENDING` map
   </read_first>
   <action>
-    1. Rename the field everywhere in `src/` (30 references) and the CHANGELOG line (`CHANGELOG.md:64`), with the draft's comment on `Principal.quotaKey`. Keep "budget" only for latency budgets (`fsyncBudgetCeilingMs`, `fsyncProbe.budgetMs`).
+    1. Rename the field everywhere in `src/`, including `src/identity/limits.ts` (20-07a) and the uses 20-07a and 20-07b added; afterwards `grep -rn budgetKey src` finds only the read fallback. Rename the CHANGELOG line (`CHANGELOG.md:64`), with the draft's comment on `Principal.quotaKey`. Keep "budget" only for latency budgets (`fsyncBudgetCeilingMs`, `fsyncProbe.budgetMs`).
     2. **The readers.** In `openStoredRequest`, `openPlanRequest` and `callerOf`: a stored principal with a string `budgetKey` and no `quotaKey` is read with `quotaKey` set to it. Writers write `quotaKey` only.
     3. **The check on read.** `openStoredRequest` and `openPlanRequest` then put the stored principal through §7's check (20-07a's function: copy, check, deep-freeze). Failing it is `unreadable`, which the existing paths already turn into `hold.request_unreadable`, a dead letter left for an operator, or a view without the request. `callerOf` reads the key only and applies no check.
     4. **Resolvers.** A custom resolver returning `budgetKey` is refused by 20-07a's check (unknown fields are dropped, and a missing `quotaKey` fails it). No fallback.

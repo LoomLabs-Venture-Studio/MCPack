@@ -53,7 +53,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b; rebase first.
 
 Don't run the latency harness locally.
 
-**Merge order.** `package.json`: after 20-13a. `mkdocs.yml`: before 20-15a and 20-15b (each adds a nav entry). `README.md` and `docs/docs.md`: before 20-15b. Rebase on 20-13a.
+**Merge order.** `package.json`: after 20-13a. `mkdocs.yml`: before 20-15c and 20-15b (each adds a nav entry). `README.md` and `docs/docs.md`: before 20-15b. Rebase on 20-13a.
 
 **After the push.** Check every CI job's result (`gh pr checks` on PR #9), not only local gates; separate expected red from unexpected red.
 </context>

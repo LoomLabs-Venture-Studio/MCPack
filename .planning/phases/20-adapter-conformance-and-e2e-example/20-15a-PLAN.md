@@ -84,14 +84,14 @@ The outline's 20-15 is split three ways: this plan (docs only, starts now, as th
     - Task 1's sorted list
   </read_first>
   <action>
-    1. A table: change-log item, the ADR and section it amends, one line on the change, and where the full text is (a summary or decision ID). Every item Task 1 placed in ADR-001/002/003 is in it.
-    2. A closing line naming the items that went to ADR-004 v1 instead (for 20-15b's Appendix A).
+    1. A table with one row per change-log item, its number alone in the first column (`139(a)` and `139(b)` on separate rows, as research §4.3 splits item 139): the ADR and section it amends, one line on the change, and where the full text is (a summary or decision ID).
+    2. An item that goes to ADR-004 v1 instead gets a row saying "ADR-004 v1 (Appendix A)", so 20-15b's Appendix A can account for it.
   </action>
   <verify>
-    <automated>node scripts/check-invisible-chars.mjs</automated>
+    <automated>node scripts/check-invisible-chars.mjs && node -e 'const [f,h]=process.argv.slice(1);const t=require("fs").readFileSync(f,"utf8");const i=h?t.indexOf(h):0;if(i<0)throw new Error("no section "+h);let s=t.slice(i+(h?h.length:0));const j=h?s.search(/^## /m):-1;if(j>=0)s=s.slice(0,j);const n=new Map();for(const m of s.matchAll(/^\| *(\d{1,3})(\([ab]\))? *\|/gm)){const k=m[1]+(m[2]??"");n.set(k,(n.get(k)??0)+1)}const bad=[];for(let x=1;x<=139;x++)for(const k of x===139?["139(a)","139(b)"]:[String(x)])if(n.get(k)!==1)bad.push(k+"="+(n.get(k)??0));if(bad.length){console.error("items missing or repeated:",bad.join(" "));process.exit(1)}console.log("items 1-139: one row each")' .planning/phases/20-adapter-conformance-and-e2e-example/ADR-004-v1-APPENDIX-C.md</automated>
   </verify>
   <acceptance_criteria>
-    - Every change-log item 1–139 is in Appendix C or named in its closing line (a script counts them).
+    - The verify command passes: each item 1–139 has exactly one row (plan check m9).
   </acceptance_criteria>
   <done>20-15b's Appendix A can account for every item.</done>
 </task>

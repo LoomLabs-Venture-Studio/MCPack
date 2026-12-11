@@ -14,6 +14,7 @@ files_modified:
   - test/conformance-engine.test.ts
   - test/support/sample-engine.ts
   - test/fixtures/conformance/check-engine.mjs
+  - .github/workflows/ci.yml
 autonomous: true
 board_checkpoint: "Stop if the suite needs a runtime dependency or a test runner, or if any signed export, option, check ID, level or the meaning of ok (draft §3.2–§3.4, open item 2) would change."
 requirements:
@@ -61,7 +62,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
 
 **Latency.** Nothing here is on the call path. CI's `latency` job on PR #9 needs no new step.
 
-**Merge order.** Rebase on 20-05a. No shared file in the §3 merge order is touched. `package.json`: this plan, then 20-13a (`tsx`), then 20-13b, then 20-16.
+**Merge order.** Rebase on 20-05a. No shared file in the §3 merge order is touched. `package.json`: this plan, then 20-13a (`tsx`), then 20-13b, then 20-16. `.github/workflows/ci.yml`: this plan, then 20-13b.
 </context>
 
 <tasks>
@@ -160,7 +161,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
 
 <task type="auto">
   <name>Task 3: Without Vitest (§3.5, for an engine)</name>
-  <files>test/fixtures/conformance/check-engine.mjs, test/conformance-engine.test.ts</files>
+  <files>test/fixtures/conformance/check-engine.mjs, test/conformance-engine.test.ts, .github/workflows/ci.yml</files>
   <read_first>
     - Draft §3.5
     - Node's package self-reference: a file inside the package resolves `@llvs/mcpack/conformance` through `package.json` `exports`
@@ -169,6 +170,8 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
     1. Write `test/fixtures/conformance/check-engine.mjs`, a plain ESM script in the style of §3.5. It imports `checkRiskEngine` and `formatReport` from `@llvs/mcpack/conformance`, defines a small engine inline, prints `formatReport(report)`, and sets `process.exitCode = report.ok ? 0 : 1`.
     2. A Vitest test spawns `process.execPath` on it with the repository as `cwd`, and asserts exit 0 and the printed lines. It needs `dist/`. CI's core job builds before coverage. Locally the verify command builds first. When `dist/conformance/index.js` is missing or older than `src/conformance/`, the test fails with `run npm run build first`, never silently.
     3. A second run of the same script with an engine broken by an env switch (`CHECK_ENGINE_BROKEN=1`, read only by the fixture) exits 1.
+    4. **CI (plan check M3).** `sdk2-compat` (`.github/workflows/ci.yml:258-296`) and `sdk1-client-compat` (`:303-332`) run `npm test` after `npm ci` with no build, so this test, and later ones that need `dist/`, would turn them red. Add a `npm run build` step before "Tests" in both jobs.
+    5. §3.5 places the plain-node run in `test/conformance.test.ts`, which 20-09b creates. It runs here from the engine's own test file, and 20-12b's sink script from `test/conformance-sink.test.ts`: a recorded split (plan check n1).
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npm run build && npx vitest run test/conformance-engine.test.ts && npm run test:coverage && npm run check:invisible</automated>
@@ -176,6 +179,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
   <acceptance_criteria>
     - The script exits 0 for the good engine and 1 for the broken one, with no Vitest in the child process.
     - `npm run test:coverage` ≥ 99% statements, `src/conformance/` included.
+    - On PR #9 after the merge, `sdk2-compat` and `sdk1-client-compat` are green on both legs.
   </acceptance_criteria>
   <done>The suite runs from a plain `node` script.</done>
 </task>

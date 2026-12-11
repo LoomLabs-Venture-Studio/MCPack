@@ -98,6 +98,7 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
       - a 256-byte scope passes and 257 fails;
       - scopes whose JSON is 4,096 bytes pass and 4,097 fail, including escapes that grow the JSON;
       - issuer 2,048 and 2,049; tenant 289 and 290; `budgetKey` and `userKey` 2,048 and 2,049;
+      - `subject` and `clientId` 256 and 257 bytes; `delegation` 8 and 9 hops, and each hop's strings at their limits; a claim value at 256 and 257 bytes; empty strings where a field must be non-empty; a `kind` other than the signed values;
       - 64 claims and 65; a 256-byte claim name and 257;
       - a `NaN` and an `Infinity` claim fail; a non-finite `tokenExpiresAt` fails;
       - a sparse `scopes` array fails; a `scopes` getter is read once;
@@ -162,13 +163,14 @@ Line references are to `feat/20-conformance-e2e` at 576920b.
        - the journal writer never refuses a batch;
        - no record is written in part;
        - if held, approving it runs the call once.
-    3. Repeat with the same principal and small arguments: it must be held. If it isn't, stop: the limits don't fit `recordBytes`, which is a board question.
+    3. Repeat with the same principal and small arguments. Assert it is held or denied `record_too_large` at admission (expect the denial: `StoredRequest` seals the whole principal, `hold-store.ts:344-364`, and 64 claims at their limits are about 32 KiB, over `recordBytes`), never a writer refusal and nothing written in part. No stop: this is the decided outcome (plan check M2).
+    4. **Measure the two practical limits.** Bisect on the claim count, with every other field at its limit, to find the largest principal that can be held with small arguments, and the largest with 8 KiB arguments. Pin both in tests (the largest held, one claim more denied `record_too_large`), in the CHANGELOG's known limits, and in the summary.
   </action>
   <verify>
     <automated>. "${NVM_DIR:-$HOME/.nvm}/nvm.sh" && nvm use 22.23.3 >/dev/null && npm run typecheck:test && npm run build && npx vitest run test/admission.test.ts test/holds.test.ts && npm run test:coverage && npm run check:invisible</automated>
   </verify>
   <acceptance_criteria>
-    - Both cases pass; the outcome of the 8 KiB case is recorded in the summary.
+    - Every case passes; the outcome of the 8 KiB case and the two measured limits are recorded in the summary and the CHANGELOG, and pinned in tests.
     - `npm run test:coverage` ≥ 99% statements.
   </acceptance_criteria>
   <done>The limits fail closed at admission, never at the writer.</done>

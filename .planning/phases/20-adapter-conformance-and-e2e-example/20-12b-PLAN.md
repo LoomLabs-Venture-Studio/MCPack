@@ -3,7 +3,7 @@ phase: 20-adapter-conformance-and-e2e-example
 plan: 12b
 type: execute
 wave: 3
-depends_on: [20-09a, 20-12a]
+depends_on: [20-09a, 20-09b, 20-12a]
 files_modified:
   - src/keys/init.ts
   - src/journal/tool.ts
