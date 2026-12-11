@@ -198,6 +198,18 @@ function emit(event: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(event)}\n`);
 }
 
+/**
+ * {@link emit}, resolving once the line is handed to the OS. On a pipe a line
+ * larger than the pipe's buffer (`done` at full size is about 420 KB) waits
+ * partly in this process's write queue, and `process.exit()` drops what is
+ * still queued: the orchestrator then sees the copy exit before "done". The
+ * single-run children exit from their result's write callback for the same
+ * reason.
+ */
+function emitFlushed(event: Record<string, unknown>): Promise<void> {
+  return new Promise((resolve) => process.stdout.write(`${JSON.stringify(event)}\n`, () => resolve()));
+}
+
 function fatal(error: unknown): never {
   emit({ ev: 'error', message: error instanceof Error ? error.message : String(error) });
   process.exit(1);
@@ -348,8 +360,9 @@ async function runCopyChild(): Promise<void> {
         drift,
         journal: harness.journalMetrics(),
       };
-      emit({ ev: 'done', result });
-      await within(harness.close(), STOP_SETTLE_MS);
+      // Exit once "done" is handed to the OS (not only queued) and the journal is closed.
+      const sent = emitFlushed({ ev: 'done', result });
+      await within(Promise.all([sent, harness.close()]), STOP_SETTLE_MS);
       process.exit(0);
     },
   };

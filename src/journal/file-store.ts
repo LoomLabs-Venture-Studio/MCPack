@@ -126,6 +126,7 @@ import {
   JOURNAL_CHAIN_OPTIONS,
   KEPT_FILE,
   keptFileDeadline,
+  keptFileNotDeletedLine,
   readCompactionRecord,
   readRetiredRecord,
   readWritersRecord,
@@ -402,8 +403,14 @@ export interface FileStateStore extends StateStore {
   compactionStatus(): CompactionStatus;
   /** Compact now, under the write lock (`compaction.ts`). */
   compact(options: CompactOptions): Promise<CompactOutcome>;
-  /** Delete the kept file and `fsync` the directory; false when there was none. */
-  deleteKeptFile(): Promise<boolean>;
+  /**
+   * Delete the kept file of the compaction whose restatement is at
+   * `expectedRestatementSeq`, and `fsync` the directory: under the write lock,
+   * after catching up, and only while `mcpack/compaction` still names that
+   * compaction with `kept: null` (I-1, `compaction.ts`). False when there was
+   * none, or when the file is left for a newer compaction.
+   */
+  deleteKeptFile(expectedRestatementSeq: number): Promise<boolean>;
   /** Free bytes on the journal's filesystem. */
   freeBytes(): Promise<number>;
   // ─── The startup switch (19-15) ──────────────────────────────────────────────
@@ -1850,6 +1857,12 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     cursor!.offset = offset;
     cursor!.chain = sealed.chain;
 
+    // §4.6 step 4: nothing to wait for, so the kept file goes at once, before the lock is released (I-1). Released
+    // first, another copy could compact meanwhile, and this deletion would remove the new kept file it made. The
+    // journal is already replaced, so a failure is reported and doesn't fail the compaction (`finish` must still bring
+    // the view to the new file); the next compaction or start deletes the file.
+    if (!needsKept) await removeDurably(keptPath).catch((error: unknown) => log(keptFileNotDeletedLine(error)));
+
     // Option B: the view is brought to the new file after the lock is released, synchronously and before anything
     // else of this copy runs (JournalWriter.exclusive's afterRelease), and the rest after that.
     const finish = (): void => {
@@ -1892,8 +1905,6 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     };
     const after = async (): Promise<void> => {
       await fileOps.close(oldFd).catch(() => undefined);
-      // §4.6 step 4: nothing to wait for, so the kept file goes at once.
-      if (!needsKept) await removeDurably(keptPath);
     };
     return { outcome: { done: true, restatementSeq: head.seq + 1, keptFile: needsKept, bytes: offset }, finish, after };
   };
@@ -2123,9 +2134,19 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
       return { bytes: writer?.offset ?? 0, startedAt: fileStartedAt, snapshotBytes: snapshotBytes(), sealedDeletedAt, recordsSinceSnapshot };
     },
     compact,
-    async deleteKeptFile() {
-      closeKeptReader();
-      return removeDurably(keptPath);
+    async deleteKeptFile(expectedRestatementSeq: number) {
+      ensureOpen();
+      // I-1: under the write lock, whose catch-up runs first, so no compaction runs meanwhile and the record read is
+      // the journal's latest. A compaction since (another copy's, while this one stalled after settling) has a higher
+      // restatement seq, and its kept file may hold evidence not yet sent: it stays. Nothing this copy remembers is
+      // compared (an inode, say): a settle in another copy or after a restart must delete the file too.
+      const removed = await writer!.exclusive(async () => {
+        const current = readCompactionRecord(view.get(COMPACTION_KEY)?.value);
+        if (current?.restatementSeq !== expectedRestatementSeq || current.kept !== null) return false;
+        closeKeptReader();
+        return removeDurably(keptPath);
+      });
+      return removed === true;
     },
     async freeBytes() {
       const fs = await fileOps.statfs(options.dir);

@@ -15,7 +15,10 @@
  *   after the step is below any written before it, and the step is logged.
  * - CL-1: a copy whose clock is 10 s ahead puts another in the clock alarm
  *   once it reads its batches; the alarm clears when that copy's clock
- *   catches up.
+ *   catches up. Every state is asserted after an explicit catch-up, on what
+ *   the copy has read: copies also catch up in the background (the duties'
+ *   retries, the sweep's fresh read), so when they read is never assumed.
+ *   A copy started 10 s ahead does the same with its startup batches.
  * - CL-4: two copies starting at once after `mcpack journal clock-reset`
  *   process the request exactly once.
  *
@@ -251,11 +254,15 @@ describe('CL-1: copies whose clocks are more than 5 s apart', () => {
     'CL-1: a copy 10 s ahead puts another in the clock alarm once it reads its batches; the alarm clears when its clock catches up',
     async () => {
       const d = copyDeployment(root());
-      // The copy on time starts first (one started after would restore the ahead copy's time at recovery, in the alarm).
       const [behind] = await copies(d, 1);
-      const [ahead] = await copies(d, 1, { wallOffsetMs: 10_000 });
+      const [ahead] = await copies(d, 1);
+      // Having read every batch the other copy wrote, on time so far: no alarm.
+      await behind!.request('catchUp');
       expect((await behind!.request<ClockState>('clock')).active).toBe(false);
+      // The other copy's clock steps 10 s ahead (a forward step raises nothing there), and it writes a batch.
+      await ahead!.request('setClock', { offsetMs: 10_000 });
       expect((await ahead!.request<CallAnswer>('call', { tool: 'note', args: {} })).text).toBe('noted');
+      // Having read it: in the alarm.
       await behind!.request('catchUp');
       const raised = await behind!.request<ClockState>('clock');
       expect(raised).toMatchObject({ alarms: 1, active: true });
@@ -270,6 +277,27 @@ describe('CL-1: copies whose clocks are more than 5 s apart', () => {
       await behind!.close();
       const clocks = evidence(await batches(d)).filter((r) => r['phase'] === 'clock').map((r) => (r['clock'] as { event: string }).event);
       expect(clocks).toEqual(['raised', 'cleared']);
+    },
+    60_000,
+  );
+
+  it(
+    'CL-1: a copy started 10 s ahead: its startup batches put the copy on time in the clock alarm once it reads them',
+    async () => {
+      const d = copyDeployment(root());
+      // The copy on time starts first (one started after would restore the ahead copy's time at recovery, in the alarm).
+      const [behind] = await copies(d, 1);
+      await behind!.request('catchUp');
+      expect((await behind!.request<ClockState>('clock')).active).toBe(false);
+      const [ahead] = await copies(d, 1, { wallOffsetMs: 10_000 });
+      // The ahead copy wrote its writer record at startup, stamped by its clock: once read, the alarm.
+      await behind!.request('catchUp');
+      const raised = await behind!.request<ClockState>('clock');
+      expect(raised).toMatchObject({ alarms: 1, active: true });
+      expect(raised.stepMs).toBeGreaterThan(5_000);
+      expect((await ahead!.request<ClockState>('clock')).alarms).toBe(0);
+      await ahead!.close();
+      await behind!.close();
     },
     60_000,
   );

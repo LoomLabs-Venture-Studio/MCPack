@@ -23,10 +23,10 @@ Branch `plan/19-18-closeout`, cut from `feat/19-sealed-journal` at `aa8714a`, No
 | Commit | Change |
 |---|---|
 | `a9df37f` | chore: the release guard sets `process.exitCode` instead of calling `process.exit` |
-| `98e7538` | docs: `journal.md`: several copies on one machine (D-19-44), how they share the journal, the single duties and their timings (a paused holder within about 20 s), the generation drain (exit 75), the stopped-writing line, the two-copy cost as measured, stopping a copy, Windows through WSL |
-| `afcbd9b` | docs: `evidence.md`: which deployments keep evidence, what a record holds, the three profiles, the record conventions, the 20 s takeover, the sink trailing after the last copy stops, `checkpoints.jsonl`'s growth |
+| `98e7538` | docs: `journal.md`: several copies on one machine (D-19-44), how they share the journal, the single duties and their timings (a paused holder within about 20 s; about 15 to 16 s since the duty review, below), the generation drain (exit 75), the stopped-writing line, the two-copy cost as measured, stopping a copy, Windows through WSL |
+| `afcbd9b` | docs: `evidence.md`: which deployments keep evidence, what a record holds, the three profiles, the record conventions, the 20 s takeover (15 to 16 s since the duty review), the sink trailing after the last copy stops, `checkpoints.jsonl`'s growth |
 | `91a3cc4` | docs: `manifest.md` cleanup now that the `mcpack` bin ships; the escaped-duplicate example restored; `mkdocs.yml` nav gains the manifest, journal and evidence pages |
-| `36a8418` | docs: `approvals.md`: examples with a manifest and a journal, `--journal` in the CLI examples, the 20 s takeover |
+| `36a8418` | docs: `approvals.md`: examples with a manifest and a journal, `--journal` in the CLI examples, the 20 s takeover (15 to 16 s since the duty review) |
 | `8d88471` | docs: `analytics.md` (roles-only analytics without a journal) and `proxy.md` (a rulebook needs a manifest and a journal) |
 | `a87d2e5` | docs: `journal.md`: the WSL path advice |
 | `21b8226` | docs: the README's 2.0 summary and example (rulebook sealed in a manifest, a journal), `docs/docs.md` copied |
@@ -117,3 +117,42 @@ MCPack release guard: publishing is refused. mcpack.sameUserCheckReady is false:
 **Not changed, for the CTO:** `CLAUDE.md` still says the guard blocks publishing "until Phase 19 sets `mcpack.enforceReady: true`", and `STATE.md` still lists setting `enforceReady` as to do; `STATE.md` is updated with the merge.
 
 **Remaining for Task 2:** the CTO's private-content check, the push and a draft PR; watching every CI job (`journal-multi`, `journal-macos` and `latency` among them), separating expected red from unexpected red, and recording the run in the phase-gate record; the board's merge approval; `STATE.md`, ROADMAP's 19-18 tick and Phase 19's line.
+
+## Docs pass for the duty review (19-FIX-duties), 2026-12-10
+
+After Task 2, the board had the duty mechanism reviewed independently (Gemini 4 Neon, a fresh Claude reviewer, and Codex, which OpenAI's safety filter stopped three times after it confirmed I-1, I-2, I-5, I-6 and I-7). The board approved fixing everything in Phase 19; engineers A to D did, merged into `feat/19-sealed-journal` at `0a5710d`. This pass merges that (`--no-ff`) and brings the docs and the record up to it. Nothing in `src/` or `test/` changed here.
+
+| Commit | Change |
+|---|---|
+| `7268bd2` | merge: `feat/19-sealed-journal` at `0a5710d` |
+| `b7ad56e` | `docs/journal.md`: single duties (a paused holder taken over about 15 to 16 s after its last beat, on the steady clock; a just-started copy waits 15 s; the freed-lock watch; the takeover, lost, gave-up and heartbeat lines; the sweep's stop and `holds.sweeps`), the kept file's deletion and its warning, the restart behind two compactions, the messages table |
+| `7047cfe` | `docs/evidence.md`: configured file sinks, stale drain holders and remote checkpoints, the startup extend, the 15 to 16 s takeover |
+| `f108031` | `docs/approvals.md`: the 15 to 16 s takeover, two copies binding at once, TCP `port: 0` |
+| `cf5fa23` | CHANGELOG: the duty review's behaviour changes and operator lines in the upgrade notes; known limits |
+| `b2ae6f0` | `19-PHASE-GATE.md`: "Duty review (19-FIX-duties)"; the board's answers (item 8's six security fixes, items 4, 5 and 7); item 14; ADR items 136 to 139; Phase 20 carry items 19 to 26 |
+| (this) | this section |
+
+Every "about 20 s" takeover statement this plan wrote now gives the new figure; the record keeps the old one only beside the new. The README needed no change. Gate for this pass, at the branch head: `cmp README.md docs/docs.md`, `npm run check:invisible`, and the privacy greps over tracked files and over commit messages since `0a5710d` (0 and 0); no local paths in added lines. No tests were run here: the CTO runs the full gate on `0a5710d`.
+
+## Docs follow-up: NEW-1, DU-6 and CL-1 (2026-12-11)
+
+`feat/19-sealed-journal` at `0ebab35` brought C's CL-1 test fix, A's DU-6 fix (a retry waits for a running beat; a killed holder's duty moves in 5.03 to 5.04 s again) and NEW-1 (a holder's fence follows its restated record after another copy's compaction; a warning once per claim), found by the Claude reviewer's re-test.
+
+| Commit | Change |
+|---|---|
+| `aed3e14` | merge: `feat/19-sealed-journal` at `0ebab35` (`--no-ff`) |
+| `762aa7c` | `docs/journal.md`: NEW-1's behaviour, the fence-refused warning (single duties and the messages table, noted as inferred), A's sentence on the narrow startup overlap (I-9's own write, the re-test's NEW-3) |
+| `1fa2655` | CHANGELOG: the warning among the operator lines, NEW-1's behaviour; known limits: the warning is inferred, the narrow startup overlap, the resumed copy's overlap (about 0.1 s measured since DU-6) |
+| `c829807` | `19-PHASE-GATE.md`: NEW-1, the DU-6 regression and CL-1 in the findings table; the Claude re-test's verdicts; a placeholder for Gemini's re-test; Phase 20 carry items 27 and 28 |
+| (this) | this section |
+
+Gate, at the branch head: `cmp README.md docs/docs.md`, `npm run check:invisible`, and the privacy greps over tracked files and over commit messages since `0ebab35` (0 and 0); no local paths in added lines. No tests run here.
+
+## Docs fix: the fence warning's wording (2026-12-11)
+
+`feat/19-sealed-journal` at `6e8c19d` (`4289f83`, `--no-ff`) brought A's rewording (`29a4478`): `MCPack: warning: the <duty> duty's fence went stale while this copy held it (epoch <n>): its epoch record was restated under a new version, as another copy's compaction does, so commits made with the old fence may have been refused. The fence is renewed; this is logged once while this copy holds the duty.` The line is inferred from fences handed out, and the sweep's timer and the compaction check hand fences out routinely just to check the duty is still held. So `docs/journal.md` (single duties, the messages table) and the CHANGELOG's known limit now say the copy logs when it had handed out fences since its last look, and that the line can appear without any refusal; the phase-gate record's NEW-1 row quotes the new text. No old copy of the text was left in the record or this summary. Gate: `cmp README.md docs/docs.md`, `check:invisible`, and the privacy greps over tracked files and commit messages since `4289f83` (0 and 0).
+
+## Last record update before the board: both re-tests (2026-12-11)
+
+After merging `feat/19-sealed-journal` at `0dfa40c` (`e4a2e0e`, `--no-ff`; no content change), the phase-gate record's duty review section has both re-test verdicts: the Claude reviewer's NEW-1 re-check (NEW-1 closed; epoch plus writer can't let a copy that lost a duty keep committing; safe to merge) and Gemini's stage-3 re-test of the final code (`0dfa40c`: every issue closed, N-2 deferred, the departures sound, safe to merge, with its key numbers). Board review item 14 is ready for the decision: accept F-1 and the duty fixes as built, with both reviewers' "safe to merge". Gemini's four non-blocking follow-ups (R-1 to R-4) are on the Phase 20 carry list. Gate: `cmp README.md docs/docs.md`, `check:invisible`, and the privacy greps over tracked files and commit messages since `e4a2e0e` (0 and 0). No tests run here.
+
