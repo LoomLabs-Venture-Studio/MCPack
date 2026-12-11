@@ -1,6 +1,6 @@
 # Phase 20: Contracts draft (D-20-03, plan 20-01)
 
-**Status:** DRAFT for the board's sign-off in plan 20-01. Written 2026-12-11, after the board's answers to Q1–Q10 (`20-CONTEXT.md`, "Board answers"; D-20-23). Revised the same day after two rounds of independent review (D-20-21) and the CTO's decisions on them; §13 answers every finding of both rounds.
+**Status:** SIGNED OFF by the board on 2026-12-11 (plan 20-01), as written, with no changes. Open items 1–5 (§11) take the recommendations; the four changes noted for the board's attention are accepted. Written 2026-12-11, after the board's answers to Q1–Q10 (`20-CONTEXT.md`, "Board answers"; D-20-23). Revised the same day after two rounds of independent review (D-20-21) and the CTO's decisions on them; §13 answers every finding of both rounds.
 **What this is:** every contract change Phase 20 makes before ADR-004 v1 is written:
 - the v1 shapes of the three adapter interfaces;
 - the conformance suite's API and checks;
