@@ -228,10 +228,11 @@ function customRuntime(principal: Principal) {
 describe('a custom identity.resolver: a principal with a lone surrogate in any string is refused', () => {
   it('the baseline principal is handed on', async () => {
     const ok = Object.freeze({ ...CUSTOM });
-    expect(await customRuntime(ok).resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toBe(ok);
+    // Handed on as a checked copy (draft §7), equal to what the resolver gave.
+    expect(await customRuntime(ok).resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toEqual(ok);
   });
 
-  it.each(PRINCIPAL_FIELDS)('%s', async (_field, put) => {
+  it.each(PRINCIPAL_FIELDS)('%s', async (field, put) => {
     for (const lone of LONES) {
       const runtime = customRuntime(Object.freeze(put(lone)));
       expect(await runtime.resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toBeNull();
@@ -244,9 +245,14 @@ describe('a custom identity.resolver: a principal with a lone surrogate in any s
       expect(refusal).toBeInstanceOf(OAuthError);
       expect(refusal).toMatchObject({ code: 'invalid_token', message: 'The access token is invalid.' });
     }
-    // With a valid pair in the same place, the principal is handed on unchanged.
     const ok = Object.freeze(put(EMOJI));
-    expect(await customRuntime(ok).authenticate('mcp', 'Bearer opaque')).toBe(ok);
+    if (field === 'a hop given as a bare string') {
+      // Draft §7: a hop is an object { subject, issuer? }; a bare string is refused whatever it holds.
+      expect(await customRuntime(ok).resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toBeNull();
+      return;
+    }
+    // With a valid pair in the same place, the principal is handed on unchanged (as a checked copy, draft §7).
+    expect(await customRuntime(ok).authenticate('mcp', 'Bearer opaque')).toEqual(ok);
   });
 });
 

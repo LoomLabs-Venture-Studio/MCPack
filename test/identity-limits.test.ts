@@ -13,9 +13,13 @@
  * Every surrogate here is written as a `\u` escape, never as a raw character.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { OAuthError } from '@modelcontextprotocol/server';
 import { PERSISTED_LIMITS } from '../src/contracts.js';
-import type { Principal } from '../src/contracts.js';
-import { admitPrincipal, isAdmittedPrincipal, scopesWithinLimits, warnOverLimitOnce } from '../src/identity/limits.js';
+import type { Principal, VerifiedToken } from '../src/contracts.js';
+import { snapshotIdentityConfig } from '../src/identity/config.js';
+import { admitPrincipal, isAdmittedPrincipal, scopesWithinLimits } from '../src/identity/limits.js';
+import { createIdentityRuntime } from '../src/identity/resolver.js';
+import { AUDIENCE_APPROVER, AUDIENCE_MCP } from './support/identity-kit.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -409,7 +413,10 @@ describe('ID-L-13: a principal MCPack made or admitted passes again without a co
 // ─── ID-L-14: the operator line for principals from outside ────────────────────
 
 describe('ID-L-14: the operator line, once per process for each source', () => {
-  it('prints each source\'s signed line once, whatever the number of refusals', () => {
+  it('prints each source\'s signed line once, whatever the number of refusals', async () => {
+    // A fresh module, as a new process would load it: no line printed yet.
+    vi.resetModules();
+    const { warnOverLimitOnce } = await import('../src/identity/limits.js');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     for (let i = 0; i < 3; i += 1) {
       warnOverLimitOnce('the identity resolver');
@@ -421,5 +428,103 @@ describe('ID-L-14: the operator line, once per process for each source', () => {
       "MCPack: a caller of handle.approvals gave a principal over MCPack's identity limits; it was refused.",
       "MCPack: a caller of createGate gave a principal over MCPack's identity limits; it was refused.",
     ]);
+  });
+});
+
+// ─── ID-L-15: a custom identity.resolver (20-07a, Task 2) ──────────────────────
+
+describe('ID-L-15: a custom identity.resolver\'s principal goes through the check; only the copy is used', () => {
+  const OPAQUE: VerifiedToken = { token: 'opaque', clientId: '', scopes: [] };
+  const RESOLVER_LINE = "MCPack: the identity resolver gave a principal over MCPack's identity limits; it was refused.";
+
+  /** An identity runtime whose custom resolver answers `answer()`, behind a verifier that accepts any token. */
+  function customRuntime(answer: () => unknown) {
+    const verifier = {
+      verifyAccessToken: async (token: string) => ({ token, clientId: '', scopes: [], expiresAt: Math.floor(Date.now() / 1000) + 300, resource: new URL(AUDIENCE_MCP) }),
+    };
+    const identity = snapshotIdentityConfig(
+      { resolver: () => answer() as Principal, verifier, resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER } },
+      { mode: 'enforce' },
+    );
+    return createIdentityRuntime(identity, { mode: 'enforce' });
+  }
+
+  async function refusedByAuthenticate(pending: Promise<unknown>): Promise<void> {
+    const error = await pending.then(() => undefined, (reason: unknown) => reason);
+    expect(error).toBeInstanceOf(OAuthError);
+    expect(error).toMatchObject({ code: 'invalid_token', message: 'The access token is invalid.' });
+  }
+
+  it('a principal over a limit is refused at resolve and at authenticate, with the resolver\'s line printed once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const over = [
+      Object.freeze(input({ scopes: Array.from({ length: 129 }, (_, i) => `s${i}`) })),
+      Object.freeze(input({ issuer: 'i'.repeat(2049) })),
+      Object.freeze(input({ claims: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`c${i}`, i])) })),
+    ];
+    for (const principal of over) {
+      const runtime = customRuntime(() => principal);
+      expect(await runtime.resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toBeNull();
+      expect(await runtime.resolve({ transport: 'http', endpoint: 'approver', token: OPAQUE })).toBeNull();
+      await refusedByAuthenticate(runtime.authenticate('mcp', 'Bearer opaque'));
+      await refusedByAuthenticate(runtime.authenticate('approver', 'Bearer opaque'));
+    }
+    expect(warn.mock.calls.map((call) => call[0])).toEqual([RESOLVER_LINE]);
+  });
+
+  it('a malformed principal is refused silently, as an unusable one is', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    for (const principal of [input(), Object.freeze(input({ kind: 'admin' })), Object.freeze(input({ scopes: ['mcp', 7] }))]) {
+      expect(await customRuntime(() => principal).resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toBeNull();
+    }
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('an extra field is dropped: the principal handed on is the checked copy', async () => {
+    const source = Object.freeze(input({ extra: 'dropped' }));
+    const resolved = await customRuntime(() => source).authenticate('mcp', 'Bearer opaque');
+    expect(resolved).not.toBe(source);
+    expect(Object.hasOwn(resolved, 'extra')).toBe(false);
+    const { extra: _extra, ...rest } = source as Record<string, unknown>;
+    expect(resolved).toEqual(rest);
+    expect(isAdmittedPrincipal(resolved)).toBe(true);
+  });
+
+  it('a mutable scopes array in a shallow-frozen principal can\'t change the principal used', async () => {
+    const scopes = ['mcp'];
+    const source = Object.freeze(input({ scopes }));
+    const runtime = customRuntime(() => source);
+    const resolved = await runtime.resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE });
+    scopes.push('admin');
+    expect(resolved!.scopes).toEqual(['mcp']);
+    expect(Object.isFrozen(resolved!.scopes)).toBe(true);
+    // The next request copies what the resolver hands over then.
+    expect((await runtime.resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE }))!.scopes).toEqual(['mcp', 'admin']);
+  });
+
+  it('a principal MCPack already admitted is handed on as it is', async () => {
+    const admitted = admitPrincipal(Object.freeze(input()))!;
+    expect(await customRuntime(() => admitted).resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toBe(admitted);
+  });
+
+  it('the static-transport checks use the copy: a static principal from the resolver serves stdio, never the approver endpoint', async () => {
+    const source = Object.freeze(input({ kind: 'static', extra: 'dropped' }));
+    const runtime = customRuntime(() => source);
+    const resolved = await runtime.resolve({ transport: 'stdio', endpoint: 'mcp' });
+    expect(resolved).toMatchObject({ kind: 'static', subject: 'alice' });
+    expect(Object.hasOwn(resolved!, 'extra')).toBe(false);
+    expect(await runtime.resolve({ transport: 'stdio', endpoint: 'approver' })).toBeNull();
+    expect(await runtime.resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toBeNull();
+  });
+
+  it('a kind getter that answers "verified" once and "static" later is read once: the copy is what the transport check sees', async () => {
+    let reads = 0;
+    const source = input();
+    delete source.kind;
+    Object.defineProperty(source, 'kind', { enumerable: true, get: () => ((reads += 1), reads === 1 ? 'verified' : 'static') });
+    Object.freeze(source);
+    const resolved = await customRuntime(() => source).resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE });
+    expect(resolved?.kind).toBe('verified');
+    expect(reads).toBe(1);
   });
 });

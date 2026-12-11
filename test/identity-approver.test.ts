@@ -374,7 +374,8 @@ describe('authenticate and resolve with a custom IdentityResolver', () => {
       seen.push(input);
       return custom;
     });
-    expect(await runtime.authenticate('mcp', bearer(a.mint()))).toBe(custom);
+    // A checked copy (draft §7), equal to the resolver's principal.
+    expect(await runtime.authenticate('mcp', bearer(a.mint()))).toEqual(custom);
     expect(seen).toHaveLength(1);
     expect(seen[0]).toMatchObject({ transport: 'http', endpoint: 'mcp' });
     expect((seen[0] as { token: { clientId: string } }).token.clientId).toBe('app-a');
@@ -448,7 +449,7 @@ describe('authenticate and resolve with a custom IdentityResolver', () => {
       userKey: 'u',
     });
     const runtime = createIdentityRuntime(snapshotIdentityConfig({ resolver: () => fixed }, ENFORCE), ENFORCE);
-    expect(await runtime.resolve({ transport: 'stdio', endpoint: 'mcp' })).toBe(fixed);
+    expect(await runtime.resolve({ transport: 'stdio', endpoint: 'mcp' })).toEqual(fixed);
     expect(await runtime.resolve({ transport: 'stdio', endpoint: 'approver' })).toBeNull();
   });
 });

@@ -5,6 +5,8 @@
  * form, byte limits and role are validated (SR-5).
  */
 import { describe, it, expect } from 'vitest';
+import { createBuildBackend } from '../src/backend.js';
+import { PERSISTED_LIMITS } from '../src/contracts.js';
 import {
   assertStaticAllowed,
   createStaticPrincipal,
@@ -13,8 +15,11 @@ import {
 } from '../src/identity/static.js';
 import { resolveGateMode } from '../src/identity/config.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
+import { admitPrincipal, isAdmittedPrincipal } from '../src/identity/limits.js';
 import { PROTOTYPE_MEMBER_NAMES, snapshotRoleConfig } from '../src/roles.js';
-import type { RoleConfig } from '../src/types.js';
+import { assemble } from '../src/serve.js';
+import { createTestMemoryStateStore } from '../src/state/test-only.js';
+import type { MCPackConfig, RoleConfig } from '../src/types.js';
 
 const ROLES = snapshotRoleConfig(
   { reader: { tools: ['list'] }, admin: { tools: '*' } },
@@ -97,6 +102,75 @@ describe('SR-1: the static principal comes wholly from configuration', () => {
 
   it('SR-1: createStaticPrincipal refuses a malformed configuration', () => {
     refusal(() => createStaticPrincipal(untyped({ ...STATIC, subject: '' })), 'subject');
+  });
+});
+
+// ─── SR-7: the identity limits (draft §7, 20-07a) ───
+
+/**
+ * A static configuration whose derived budgetKey, `JSON.stringify([issuer, tenant, subject, clientId])`, is exactly
+ * `bytes` long: 256 control characters in the subject (JSON writes each as six bytes), the rest in the clientId.
+ * Every field is within its own limit.
+ */
+function staticWithBudgetKey(bytes: number): StaticPrincipalConfig {
+  const subject = '\u0001'.repeat(256);
+  const base = Buffer.byteLength(JSON.stringify(['static', 'local', subject, '']), 'utf8');
+  const need = bytes - base;
+  const clientId = '\u0001'.repeat(Math.floor(need / 6)) + 'a'.repeat(need % 6);
+  const config = { ...STATIC, subject, clientId };
+  expect(Buffer.byteLength(JSON.stringify([config.issuer, config.tenant, subject, clientId]), 'utf8')).toBe(bytes);
+  expect(Buffer.byteLength(clientId, 'utf8')).toBeLessThanOrEqual(256);
+  return config;
+}
+
+/** The message `assemble` throws for `config`, or undefined when it starts. */
+function startupError(config: MCPackConfig): string | undefined {
+  const tools = [{ name: 'list', inputSchema: { type: 'object' as const, properties: {} }, handler: () => 'ok' }];
+  const input = { ...createBuildBackend(tools), serverInfo: { name: 'sr-7', version: '1.0.0' }, store: createTestMemoryStateStore() };
+  try {
+    assemble(config, input).handle.destroy();
+  } catch (error: unknown) {
+    return (error as Error).message;
+  }
+  return undefined;
+}
+
+const BUDGET_KEY_REFUSAL =
+  "MCPack: the static principal's budgetKey (the JSON of its issuer, tenant, subject and clientId) is 2049 bytes long; " +
+  'it may be at most 2048 bytes (UTF-8, PERSISTED_LIMITS.principalKeyBytes). JSON writes a control character as six ' +
+  'bytes: shorten these fields, or take the control characters out.';
+
+describe('SR-7: the static principal is held to the identity limits (draft §7)', () => {
+  it('SR-7: a derived budgetKey of 2,048 bytes passes, and of 2,049 is refused, naming the field', () => {
+    expect(PERSISTED_LIMITS.principalKeyBytes).toBe(2048);
+    validateStaticConfig(staticWithBudgetKey(2048), ROLES);
+    expect(createStaticPrincipal(staticWithBudgetKey(2048)).budgetKey).toHaveLength(2048);
+    expect(refusal(() => validateStaticConfig(staticWithBudgetKey(2049), ROLES))).toBe(BUDGET_KEY_REFUSAL);
+    expect(refusal(() => createStaticPrincipal(staticWithBudgetKey(2049)))).toBe(BUDGET_KEY_REFUSAL);
+  });
+
+  it('SR-7: identity.static with a 2,049-byte budgetKey stops startup', () => {
+    const roles = { reader: { tools: ['list'] } };
+    expect(startupError({ roles, identity: { static: staticWithBudgetKey(2049) } })).toBe(BUDGET_KEY_REFUSAL);
+    expect(startupError({ roles, identity: { static: staticWithBudgetKey(2048) } })).toBeUndefined();
+  });
+
+  it('SR-7: config.developerApprover.principal with a 2,049-byte budgetKey stops startup', () => {
+    const roles = { reader: { tools: ['list'] } };
+    const developerApprover = { principal: staticWithBudgetKey(2049), tokenFile: 'developer-token' };
+    expect(startupError({ roles, identity: { static: STATIC }, developerApprover })).toBe(
+      `MCPack: config.developerApprover.principal: ${BUDGET_KEY_REFUSAL.replace(/^MCPack: /, '')}`,
+    );
+    const atLimit = { principal: staticWithBudgetKey(2048), tokenFile: 'developer-token' };
+    expect(startupError({ roles, identity: { static: STATIC }, developerApprover: atLimit })).toBeUndefined();
+  });
+
+  it('SR-7: the static principal is admitted when it is made: it passes the check again as it is', () => {
+    const principal = createStaticPrincipal(STATIC);
+    expect(isAdmittedPrincipal(principal)).toBe(true);
+    expect(admitPrincipal(principal)).toBe(principal);
+    const largest = createStaticPrincipal(staticWithBudgetKey(2048));
+    expect(admitPrincipal(largest)).toBe(largest);
   });
 });
 
