@@ -46,6 +46,22 @@ scope: (NN-NN) for GSD plans, (phase-NN) for phase-wide commits, or a module/are
 
 ## Current Sprint (CTO Updates This Section)
 
+### Next: Phase 20 (Adapter conformance and end-to-end example) — NOT YET PLANNED
+**Priority:** P0
+**Goal (ROADMAP.md):** Anyone can plug in their own engine and sink and prove they behave; the whole flow is shown end to end without credentials; ADR-004 v1 is published, revised once from Phases 17–19.
+**Start from:** `/gsd-plan-phase 20`, with ROADMAP Phase 20 and `19-PHASE-GATE.md`'s "Phase 20 carry list" (items 1–30, including the board's decisions of 2026-12-10/11).
+
+### Sprint 3: Phase 19 (Sealed policy, shared journal and evidence) — DONE (merged 2026-12-11, PR #4)
+**Priority:** P0
+**Goal (ROADMAP.md):** A sealed rulebook; one durable journal shared by every copy of a deployment on one machine; evidence records, sinks and checkpoints; the durable latency budget met.
+**Plan:** `.planning/phases/19-sealed-policy-shared-journal-evidence/` (19-CONTEXT.md decisions D-19-01 to D-19-46; plans 19-01 to 19-18 plus the FIX plans). Record: `19-PHASE-GATE.md`.
+**Status (2026-12-11):**
+- [x] All 18 plans and the fixes merged; squash-merged to `main` as b444e33 (PR #4); CLAUDE.md refreshed (PR #6).
+- [x] Judged durable latency passed on the board machine (2026-12-10); the benchmark client sends no per-request abort signal (board decision, after Gemini's independent review).
+- [x] Duty review: Gemini found 10 issues, the reviewers 5 more; all fixed, and both reviewers re-tested the final code: "safe to merge".
+- [x] Board checkpoint: all 14 review items decided; the release guard has two switches (`enforceReady` true, `sameUserCheckReady` false until Phase 21).
+- [x] CI green on `main` (all 12 jobs); the 10 M-call soak passed on `main`.
+
 ### Sprint 2: Phase 18 (Gate pipeline and declared plans) — DONE (merged 2026-12-09, PR #3)
 **Priority:** P0
 **Goal (ROADMAP.md):** Every `tools/call` goes through one deterministic decision pipeline; tools that need a plan run only inside an approved one; calls above the caps are held for a person and, once approved, run by the gate itself, at most once.

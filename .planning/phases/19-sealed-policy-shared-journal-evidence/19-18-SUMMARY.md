@@ -1,7 +1,7 @@
 ---
 phase: 19-sealed-policy-shared-journal-evidence
 plan: 18
-status: Task 1 complete; Task 2's board checkpoint complete (every review item decided 2026-12-10/11; the release guard has two switches); the board's merge approval is requested next, after the final CI run
+status: complete; Phase 19 merged to main 2026-12-11 (PR #4, b444e33) at the board's "merge"; CI green on main; the 10 M soak passed
 requirements: []
 ---
 
@@ -165,3 +165,6 @@ After merging `feat/19-sealed-journal` at `14c9389` (D's evidence-sink test fix:
 
 **Remaining: the board's merge approval**, requested next, after the final CI run, which the CTO records in the phase-gate record. Gate for this update: `cmp README.md docs/docs.md`, `check:invisible`, and the privacy greps over tracked files and commit messages since `e4f280b` (0 and 0).
 
+## Task 2 done: the merge (2026-12-11)
+
+The PR's final commit (36e27c3) passed all 12 CI jobs, and the board said "merge". Phase 19 was squash-merged to `main` as b444e33 (PR #4). CLAUDE.md was refreshed in PR #6 (824d5eb), and `main` passed all 12 CI jobs. `soak.yml` was dispatched once on `main` and passed (T-S1; numbers in `19-PHASE-GATE.md`). STATE.md, ROADMAP.md and PLAYBOOK.md now show Phase 19 merged and Phase 20 next.
