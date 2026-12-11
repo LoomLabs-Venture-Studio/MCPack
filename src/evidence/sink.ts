@@ -25,6 +25,7 @@
  */
 import { describeValue } from '../roles.js';
 import type { Digest, EvidenceRecord, HashSetting } from '../state/store.js';
+import { fileSinkReopen } from './file-sink.js';
 
 // ─── ADR-004's contracts **[PUBLIC, STABLE]** ──────────────────────────────────
 
@@ -202,9 +203,16 @@ export function readEvidenceConfig(value: unknown, hasJournal: boolean): Resolve
   });
 }
 
-/** `config.evidence.sink`: an `EvidenceSink`, each field read once; undefined for the default. */
+/**
+ * `config.evidence.sink`: an `EvidenceSink`, each field read once into a
+ * frozen adapter; undefined for the default. MCPack's own file sink
+ * (`fileEvidenceSink`, recognised by identity: it has a reopen) is returned as
+ * it is: it is frozen already, and the drain finds its reopen on it (carry
+ * 22, 20-02; plan 19-12, review I-5).
+ */
 function readSink(value: unknown): EvidenceSink | undefined {
   if (value === undefined) return undefined;
+  if (fileSinkReopen(value) !== undefined) return value as EvidenceSink;
   const shape = 'an EvidenceSink { name, write, close, checkpoints? }';
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new Error(`MCPack: config.evidence.sink must be ${shape}, but it is ${describeValue(value)}.`);

@@ -296,11 +296,6 @@ export interface JournalSetup {
     readonly drain: () => EvidenceDrain | undefined;
     /** `config.evidence.enableCheckpointsAtSeq` (19-13): the one-time confirmation for an empty checkpoint store. */
     readonly enableCheckpointsAtSeq: number | undefined;
-    /**
-     * When `config.evidence.sink` is a reference file sink (`fileEvidenceSink`), its reopen (19-12; review I-5): the
-     * adapter `readEvidenceConfig` makes of it doesn't carry it.
-     */
-    readonly configuredFileSinkReopen: (() => Promise<void>) | undefined;
   };
   /** Single duties (19-12): this copy's, once started; tests drive their retries and heartbeats through it. */
   readonly duties: () => Duties | undefined;
@@ -592,10 +587,6 @@ export function assemble(
   // journal (CK-3), is the checkpoint module's to read; readEvidenceConfig reads §6.1's keys.
   const evidenceSplit = splitCheckpointConfirmation(config.evidence);
   const evidenceConfig = readEvidenceConfig(evidenceSplit.rest, journalConfig !== undefined);
-  // 19-12 (review I-5): a configured reference file sink is reopened before sending, as the default one is. The
-  // adapter above doesn't carry its reopen, so it is looked up on the configured object, at assembly like the adapter.
-  const configuredFileSinkReopen =
-    evidenceConfig?.sink === undefined ? undefined : fileSinkReopen((evidenceSplit.rest as { readonly sink: unknown }).sink);
   const enableCheckpointsAtSeq = evidenceConfig === undefined ? undefined : readEnableCheckpointsAtSeq(evidenceSplit.enableAtSeq);
   if (enableCheckpointsAtSeq !== undefined && evidenceConfig?.sink !== undefined && evidenceConfig.sink.checkpoints === undefined) {
     throw new Error(ENABLE_CHECKPOINTS_NEEDS_STORE);
@@ -795,7 +786,7 @@ export function assemble(
           io: input.journalIo ?? {},
           clock: journalClock,
           store: () => journalSlot.store,
-          evidence: Object.freeze({ config: evidenceConfig, buffer, drain: () => journalSlot.drain, enableCheckpointsAtSeq, configuredFileSinkReopen }),
+          evidence: Object.freeze({ config: evidenceConfig, buffer, drain: () => journalSlot.drain, enableCheckpointsAtSeq }),
           duties: () => journalSlot.duties,
           compaction: () => journalSlot.compaction,
           switched: () => journalSlot.switchReport,
@@ -1763,7 +1754,8 @@ async function startEvidence(assembled: Assembled, journal: JournalSetup, slot: 
         }
       : () => io.freeBytes!(journal.config.dir);
   // 19-12 (review I-5): any reference file sink, the default or a configured one, is reopened before this copy sends.
-  const reopen = fileSinkReopen(sink) ?? journal.evidence.configuredFileSinkReopen;
+  // A configured one is the sink itself (readEvidenceConfig returns it as it is; carry 22), so its reopen is on it.
+  const reopen = fileSinkReopen(sink);
   const drain = createEvidenceDrain({
     store,
     sink,

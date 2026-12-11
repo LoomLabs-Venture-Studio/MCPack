@@ -386,8 +386,9 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       return false;
     }
     if (!wasSending) {
-      wasSending = true;
+      // Set only once it succeeded (carry 22, R-4): a reopen that fails is tried again before the next send.
       await options.beforeSending?.();
+      wasSending = true;
     }
     if (window.length === 0 && beyond) await refill();
     if (window.length === 0 || performance.now() < retryAfter) return false;
