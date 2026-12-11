@@ -1,0 +1,200 @@
+/**
+ * `Principal.budgetKey` is renamed `quotaKey` (plan 20-14a; contracts draft
+ * §8.1, B-20-1). A journal written before the rename keeps working: its held
+ * calls run, HoldView reads its call and plan holds, and a principal-key
+ * switch recomputes their pseudonyms. A sealed principal that fails draft
+ * §7's check when read back fails closed.
+ *
+ * Two journals from before the rename:
+ * - `test/fixtures/pre-quota-key/journal.json`, written by the code at
+ *   c6c6c96, the phase branch before 20-14a (`generate.ts` beside it);
+ * - one made here: the gate holds the calls, then each sealed request is
+ *   sealed again through the hold store's own `sealRequest` with its
+ *   principal as the code before the rename wrote it (`budgetKey`, no
+ *   `quotaKey`), so the test makes the old shape whatever the code writes.
+ *
+ * In process, over a real file store (`test/support/journal-gate.ts`), with
+ * the gate's time on an injected clock.
+ */
+import { readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import { open, sealAd } from '../src/crypto/seal.js';
+import { createHoldStore, holdKeyOf, requestKeyOf } from '../src/holds/hold-store.js';
+import { JOURNAL_FILE } from '../src/journal/file-store.js';
+import type { FileStateStore } from '../src/journal/file-store.js';
+import { keyCheckValue } from '../src/keys/provider.js';
+import type { LoadedKey } from '../src/keys/provider.js';
+import { principalDigest, requesterOf } from '../src/plans/plan-store.js';
+import type { PlanHoldRecord } from '../src/plans/plan-store.js';
+import { ALICE, BOB, journalEvidence, journalHome, json, key, ring, startGate } from './support/journal-gate.js';
+import type { GateKeys, JournalGate, JournalHome } from './support/journal-gate.js';
+
+const homes: JournalHome[] = [];
+afterAll(async () => {
+  for (const h of homes) await rm(h.root, { recursive: true, force: true });
+});
+
+async function home(): Promise<JournalHome> {
+  const h = await journalHome('mcpack-qk-');
+  homes.push(h);
+  return h;
+}
+
+const freshKeys = (): GateKeys => ({ content: ring(key('c1')), principal: ring(key('p1')), request: ring(key('r1')) });
+
+/** A principal's fields as a sealed request stores them. */
+type Fields = Record<string, unknown>;
+
+/** A principal as the code before the rename sealed it: its quota key under `budgetKey`, and no `quotaKey`. */
+function preRename(principal: Fields): Fields {
+  const { quotaKey, budgetKey, ...rest } = principal;
+  return { ...rest, budgetKey: quotaKey ?? budgetKey };
+}
+
+/** A hold's sealed request, opened under its associated data, with the request's version and the hold's content hash. */
+async function sealedRequest(store: FileStateStore, keys: GateKeys, holdId: string): Promise<{ readonly version: number; readonly contentHash: string; readonly request: Fields }> {
+  const holdKey = holdKeyOf(keys.content, holdId);
+  const { contentHash } = (await store.get<{ contentHash: string }>(holdKey, { fresh: true }))!.value;
+  const found = (await store.get<string>(requestKeyOf(holdKey), { fresh: true }))!;
+  const request = JSON.parse(Buffer.from(open(keys.request, found.value, sealAd('request', holdId, contentHash))).toString('utf8')) as Fields;
+  return { version: found.version, contentHash, request };
+}
+
+/** Seal a hold's request again with its principal changed, through the hold store's own `sealRequest`, as only the key holder could. */
+async function resealPrincipal(g: JournalGate, holdId: string, change: (principal: Fields) => Fields): Promise<void> {
+  const { version, contentHash, request } = await sealedRequest(g.store, g.keys, holdId);
+  const holds = createHoldStore({
+    store: g.store,
+    contentKey: () => g.keys.content,
+    principalKey: () => g.keys.principal,
+    requestKey: () => g.keys.request,
+    now: () => g.store.clock.now(),
+  });
+  const next = { ...request, principal: change(request['principal'] as Fields) };
+  const sealed = await holds.sealRequest(holdId, contentHash, Buffer.from(JSON.stringify(next), 'utf8'));
+  const at = requestKeyOf(holdKeyOf(g.keys.content, holdId));
+  expect(await g.store.commit({ expect: { [at]: version }, put: { [at]: sealed } })).toEqual({ ok: true });
+}
+
+/** ALICE declares a plan of 25 calls, over the plan cap of 20: it is held for `finance`, the tool's approver role (D-18-33). */
+async function planHold(g: JournalGate): Promise<string> {
+  const reply = json(await g.call(ALICE, 'declare_intent', { goal: 'refund a batch', tools: ['issue_refund'], limits: { issue_refund: { max_calls: 25 } } }));
+  expect(reply.status).toBe('held');
+  return reply.hold_id as string;
+}
+
+/** A journal from before the rename: two calls held above the threshold, `run` and `pending`, and a plan hold. */
+interface OldJournal {
+  readonly home: JournalHome;
+  readonly keys: GateKeys;
+  readonly run: string;
+  readonly pending: string;
+  readonly plan: string;
+}
+
+/** A journal as main wrote it before the rename, made here (above). */
+async function generatedOldJournal(): Promise<OldJournal> {
+  const h = await home();
+  const keys = freshKeys();
+  const g = await startGate(h, { keys });
+  const handle = await g.planHandle();
+  const run = await g.held('issue_refund', { invoice_id: 'inv-1', amount: 15_000, plan_handle: handle });
+  const pending = await g.held('issue_refund', { invoice_id: 'inv-2', amount: 16_000, plan_handle: handle });
+  const plan = await planHold(g);
+  for (const holdId of [run, pending, plan]) await resealPrincipal(g, holdId, preRename);
+  await g.close();
+  return { home: h, keys, run, pending, plan };
+}
+
+interface Fixture {
+  readonly clock: number;
+  readonly keys: Readonly<Record<'content' | 'principal' | 'request', { readonly id: string; readonly key: string }>>;
+  readonly holds: { readonly run: string; readonly pending: string; readonly plan: string };
+  readonly journal: readonly string[];
+}
+
+const FIXTURE = JSON.parse(readFileSync(new URL('./fixtures/pre-quota-key/journal.json', import.meta.url), 'utf8')) as Fixture;
+
+function loadedKey(stored: { readonly id: string; readonly key: string }): LoadedKey {
+  const bytes = new Uint8Array(Buffer.from(stored.key, 'base64url'));
+  return Object.freeze({ id: stored.id, key: bytes, checkValue: keyCheckValue(bytes) });
+}
+
+/** The journal the code at c6c6c96 wrote, in a new home, at its clock, with its keys. */
+async function committedOldJournal(): Promise<OldJournal> {
+  const h = await home();
+  writeFileSync(join(h.dir, JOURNAL_FILE), Buffer.from(FIXTURE.journal.join(''), 'base64'), { mode: 0o600 });
+  h.clock.t = FIXTURE.clock;
+  const keys: GateKeys = {
+    content: ring(loadedKey(FIXTURE.keys.content)),
+    principal: ring(loadedKey(FIXTURE.keys.principal)),
+    request: ring(loadedKey(FIXTURE.keys.request)),
+  };
+  return { home: h, keys, ...FIXTURE.holds };
+}
+
+/**
+ * Draft §8.1's test, on a journal from before the rename: it restarts,
+ * HoldView reads the call hold and the plan hold, the held call runs once
+ * and completes, then a principal-key switch recomputes both stored
+ * requests' pseudonyms, and both are still decided under the new key.
+ */
+async function restartRunAndSwitch(old: OldJournal): Promise<void> {
+  const { home: h, keys, run, pending, plan } = old;
+  let g = await startGate(h, { keys });
+  // What the journal holds: each sealed principal names budgetKey, and no quotaKey.
+  for (const holdId of [run, pending, plan]) {
+    const principal = (await sealedRequest(g.store, keys, holdId)).request['principal'] as Fields;
+    expect(typeof principal['budgetKey']).toBe('string');
+    expect(principal).not.toHaveProperty('quotaKey');
+  }
+
+  // HoldView opens both requests: the requester, the call's request, and the statement, verified against its digest.
+  const callView = (await g.gate.approvals.get(BOB, run))!;
+  expect(callView).toMatchObject({ kind: 'call', status: 'pending', requester: requesterOf(ALICE), request: { tool: 'issue_refund', args: { invoice_id: 'inv-1', amount: 15_000 } } });
+  expect(callView.statement).toBeDefined();
+  const planView = (await g.gate.approvals.get(BOB, plan))!;
+  expect(planView).toMatchObject({ kind: 'plan', status: 'pending', requester: requesterOf(ALICE) });
+  expect(planView.statement).toBeDefined();
+
+  // The held call runs once and completes, under the caller its sealed request names.
+  expect(await g.decide(BOB, run)).toEqual({ ok: true, status: 'executing' });
+  await g.settled();
+  expect(g.calls).toEqual([{ tool: 'issue_refund', args: { invoice_id: 'inv-1', amount: 15_000 } }]);
+  expect((await g.record(run))!.status).toBe('completed');
+  await g.close();
+  const { records, chain, verifyExit } = await journalEvidence(h, keys);
+  expect(chain.ok).toBe(true);
+  expect(verifyExit).toBe(0);
+  // The run's records carry the caller's pseudonym, computed from the quota key the sealed request names.
+  const authorized = records.filter((r) => r.record['phase'] === 'authorized').at(-1)!.record;
+  expect(authorized['principalKey']).toBe(principalDigest(keys.principal, ALICE));
+
+  // A principal-key switch recomputes both stored requests' pseudonyms; the completed call's request is gone.
+  const switched: GateKeys = { content: keys.content, principal: ring(key('p2'), [keys.principal.active]), request: keys.request };
+  g = await startGate(h, { keys: switched });
+  expect(g.switched).toMatchObject({ closed: 0, recomputed: 2, notRecomputed: 1, to: { principalKeyId: 'p2' } });
+  const pseudonym = principalDigest(switched.principal, ALICE);
+  expect(pseudonym).toMatch(/^hmac-sha384:p2:/);
+  expect((await g.record(pending))!.principalKey).toBe(pseudonym);
+  expect((await g.store.get<PlanHoldRecord>(holdKeyOf(keys.content, plan), { fresh: true }))!.value.principalKey).toBe(pseudonym);
+
+  // Both are still decided, and the call runs, under the new principal key.
+  expect(await g.decide(BOB, pending)).toEqual({ ok: true, status: 'executing' });
+  await g.settled();
+  expect(g.calls).toEqual([{ tool: 'issue_refund', args: { invoice_id: 'inv-2', amount: 16_000 } }]);
+  expect(await g.decide(BOB, plan)).toEqual({ ok: true, status: 'approved' });
+  await g.close();
+}
+
+describe('a journal written before the rename (draft §8.1)', () => {
+  it('the journal the code at c6c6c96 wrote: it restarts, HoldView reads the call and plan holds, the held call runs once, and a principal-key switch recomputes both', async () => {
+    await restartRunAndSwitch(await committedOldJournal());
+  });
+
+  it('a journal made here with every sealed principal in the old shape: the same', async () => {
+    await restartRunAndSwitch(await generatedOldJournal());
+  });
+});
