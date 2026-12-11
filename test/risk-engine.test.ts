@@ -547,12 +547,12 @@ describe('B-20-11: a configured engine\'s output (draft §2.1 rules 4, 6 and 8)'
       const scores17 = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`s${String(i).padStart(2, '0')}`, i]));
       const named = (name: string, version: string, d: Partial<Decision>): RiskEngine => ({ name, version, evaluateCall: () => ok(d) });
       const lines = (needle: string) => warn.mock.calls.map((args) => String(args[0])).filter((line) => line.includes(needle));
-      const first = named('ec7‮engine', '1', { rulesFired: many });
+      const first = named('ec7\u202eengine', '1', { rulesFired: many });
       for (let i = 0; i < 100; i += 1) expect((await runEngine(first, call('free', {}))).rulesFired).toHaveLength(16);
       expect(lines('ec7')).toEqual([
         'MCPack: risk engine "ec7\\u{202e}engine@1" returned more than 16 rules or 16 scores; the extra ones were dropped (critical rules are kept). This is logged once per engine version.',
       ]);
-      const second = named('ec7‮engine', '2​', { scores: scores17 });
+      const second = named('ec7\u202eengine', '2\u200b', { scores: scores17 });
       for (let i = 0; i < 100; i += 1) expect(Object.keys((await runEngine(second, call('free', {}))).scores)).toHaveLength(16);
       expect(lines('ec7')).toHaveLength(2);
       expect(lines('ec7')[1]).toContain('"ec7\\u{202e}engine@2\\u{200b}"');
