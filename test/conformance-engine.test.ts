@@ -346,9 +346,10 @@ const SAMPLE_MUST_NOT_ALLOW_PLANS = [
 ];
 
 describe('checkRiskEngine: the reference engines (ROADMAP SC1)', () => {
-  it('the package entry exports exactly §3.2\'s names so far (20-09b adds checkCheckpointStore)', () => {
+  it('the package entry exports exactly §3.2\'s names', () => {
     expect(Object.keys(conformance).sort()).toEqual([
-      'CONTRACTS', 'SUITE_VERSION', 'callContext', 'checkEvidenceSink', 'checkRiskEngine', 'formatReport', 'planContext', 'sampleEvidenceRecords',
+      'CONTRACTS', 'SUITE_VERSION', 'callContext', 'checkCheckpointStore', 'checkEvidenceSink', 'checkRiskEngine', 'formatReport', 'planContext',
+      'sampleEvidenceRecords',
     ]);
   });
 
