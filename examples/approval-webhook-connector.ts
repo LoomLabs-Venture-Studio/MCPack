@@ -21,11 +21,12 @@
  * and even a genuine one only names a hold, which this connector can see and
  * decide only with its own token.
  *
- * In your project, import from '@llvs/mcpack' instead of '../src/index.js'.
+ * It imports only the package's public entry, as your project would
+ * (`test/examples-guard.test.ts` keeps every example to the public API).
  */
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createApproverClient, runApprovalConnector } from '../src/index.js';
+import { createApproverClient, runApprovalConnector } from '@llvs/mcpack';
 import type {
   ApprovalConnector,
   ApprovalConnectorReceiver,
@@ -33,7 +34,7 @@ import type {
   HoldEvent,
   HoldView,
   KeyRing,
-} from '../src/index.js';
+} from '@llvs/mcpack';
 
 // ─── What a screen shows ────────────────────────────────────────────────────────
 
