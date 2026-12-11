@@ -12,7 +12,12 @@ An operator no longer copies the manifest's `tools` entries out of a startup ref
 - `122d1cd` test(20-12a): the manifest pins round trip, before the command (fails);
 - `d4fe41a` feat(20-12a): manifestToolPins, the pins startup computes, for build and wrap mode (Task 1);
 - `a4f6003` feat(20-12a): mcpack manifest pins, from a stdio command or a tools file (Task 2);
-- this summary.
+- `262d023` docs(20-12a): plan summary;
+- the CTO's two changes before the merge:
+  - `1d189e0` test(20-12a): an upstream's long JSON-RPC error message is cut to 256 bytes after escaping (fails);
+  - `3e18582` fix(20-12a): an upstream's JSON-RPC error message is printed escaped and cut to 256 bytes;
+  - `125059e` test(20-12a): a 30 s timeout for compaction's delta test;
+- this summary's update.
 
 ## Task 1: `manifestToolPins` (`src/manifest/manifest.ts`, exported from `src/index.ts`)
 
@@ -36,7 +41,7 @@ Tests (`test/manifest.test.ts`, "manifestToolPins (§5.2)", 40): build mode's to
 
 | Exit | When | Message (after `mcpack: `) |
 |---|---|---|
-| 3 | JSON-RPC error on a page | `the upstream answered tools/list (page p) with JSON-RPC error <code>: <its message>` |
+| 3 | JSON-RPC error on a page | `the upstream answered tools/list (page p) with JSON-RPC error <code>: <its message>`: the upstream's own message, escaped as every printed line is, then cut past 256 UTF-8 bytes and ended with "…" (`PINS_UPSTREAM_MESSAGE_MAX_BYTES`; never inside a character or an escape) |
 | 3 | Malformed list | `the upstream's answer to tools/list (page p) isn't a valid tools/list result` (the SDK's validator text, which quotes the answer, is not printed) |
 | 3 | A tool `manifestToolPins` refuses | `the upstream's tools can't be pinned: tools[i]…` (`i` counts across pages) |
 | 4 | Not started | `the upstream's command could not be started (ENOENT)` (the error code only, never the command line) |
@@ -53,10 +58,10 @@ Tests (`test/manifest.test.ts`, "manifestToolPins (§5.2)", 40): build mode's to
 
 **Test upstream modes** (`test/support/proxy-upstream.mjs`): `paged` (three pages; page 3 repeats `echo` with another description and names cursor `p2` again), `endless`, `env-tools`, `duplicate-name`, `lone-surrogate`, `malformed-list`, `list-error`, `list-error-page-2`, `exit-on-list`, `silent`, `silent-list`. The existing modes are unchanged.
 
-**Tests** (`test/cli-mcpack.test.ts`, BIN-8, 56). Each upstream run checks that every pid the fixture logged is gone when the command returns. Cleanups SIGKILL any survivor by PID. Acceptance, item by item:
+**Tests** (`test/cli-mcpack.test.ts`, BIN-8, 60). Each upstream run checks that every pid the fixture logged is gone when the command returns. Cleanups SIGKILL any survivor by PID. Acceptance, item by item:
 - proxy-sdk-upstream: exit 0, and the printed array in a manifest starts `createMCPackProxy`;
 - `paged`: all five tools (the page-3 repeat skipped, as startup skips it), and the proxy starts on them; `endless`: exactly 1,000 tools, and the proxy starts on them;
-- exit 3: `list-error`, `list-error-page-2`, `malformed-list`, `lone-surrogate`, `duplicate-name`;
+- exit 3: `list-error`, `list-error-page-2`, `malformed-list`, `lone-surrogate`, `duplicate-name`; and the upstream's message bounded: 256 bytes whole, 257 cut to 253 and "…", a 200 KB message with an ESC escaped first and cut between characters, an escape at the limit left out whole (the fixture reads the message from `--message-file`: a 200 KB argument passes Linux's 128 KiB per-argument limit);
 - exit 4: a missing command; `silent` with `--timeout-ms 500`; `silent-list` (3,000 ms, so the handshake fits on a slow runner); `exit-early`, `error-on-initialize`, `exit-on-list`; the missing peer (nothing started);
 - `stubborn` (ignores stdin end and `SIGTERM`): killed before the command returns, about 4 s;
 - exit 2: 30 usage cases (repeated `--upstream`, missing `--`, both forms, …); other commands unchanged;
@@ -83,15 +88,17 @@ Node 22.23.3, WSL 2, 2026-12-11, one chain after the last rebase, on `226d115` (
 
 Latency was not run locally (engineer rules); nothing on the call path changed.
 
-One earlier chain, on `37eac5f`, failed one test outside this plan: `test/compaction.test.ts`, "batches written while the draft is built (the delta) are in the snapshot exactly once…", timed out at the default 5 s. Alone it passes in about 4.1 s (three runs of the file, 66 of 66 each). Under the full suite on a loaded machine it went past 5 s. This plan touches neither the test nor `src/journal/compaction.ts`. It passed in the chain above.
+One earlier chain, on `37eac5f`, failed one test outside this plan: `test/compaction.test.ts`, "batches written while the draft is built (the delta) are in the snapshot exactly once…", timed out at the default 5 s. Alone it passes in about 4.1 s (three runs of the file, 66 of 66 each). Under the full suite on a loaded machine it went past 5 s. This plan doesn't touch `src/journal/compaction.ts`. It passed in the chain above. At the CTO's request (`125059e`), that test now has an explicit 30 s timeout; nothing else in the file changed.
+
+**After the CTO's two changes**, at `125059e` on the same base (`226d115`): `npm run typecheck`, `npm run typecheck:test` and `npm run build` exit 0; `npx vitest run test/cli-mcpack.test.ts test/compaction.test.ts` exit 0, 2 files, 246 tests; `npm run check:invisible` exit 0, 613 files clean; private terms 0 hits in each changed file. No full coverage run, as agreed.
 
 ## Deviations
 
 1. **Accepted by the CTO (plan check n4):** `--timeout-ms` takes a whole number from 1 to 600,000. The signed text gives only the default (30,000).
 2. **The timeout is per answer**: the handshake and each page get `--timeout-ms` each, not the run as a whole. This matches "didn't answer within"; a 1,000-page upstream can take longer than the limit in total.
-3. **A file outside the plan's list**: `test/support/proxy-upstream.mjs`, new modes only, for the acceptance items (paged, list errors, silent, and so on).
+3. **Files outside the plan's list**: `test/support/proxy-upstream.mjs`, new modes and the `--message-file` option only, for the acceptance items (paged, list errors, silent, and so on); `test/compaction.test.ts`, one test's timeout (approved by the CTO).
 4. **`manifestToolEntry`'s parameter type widened** to `inputSchema?: unknown` (type only; the body is unchanged).
-5. **New exports, not from `src/index.ts`**: `isManifestUpstream` (manifest.ts); `pinsFromUpstream`, `pinsFromFile`, `isEnvName`, `PINS_DEFAULT_TIMEOUT_MS`, `PINS_MAX_TIMEOUT_MS`, `PinsOutcome`, `UpstreamPinsOptions` (pins.ts); `asciiJson`'s `indent` parameter.
+5. **New exports, not from `src/index.ts`**: `isManifestUpstream` (manifest.ts); `pinsFromUpstream`, `pinsFromFile`, `isEnvName`, `PINS_DEFAULT_TIMEOUT_MS`, `PINS_MAX_TIMEOUT_MS`, `PINS_UPSTREAM_MESSAGE_MAX_BYTES`, `PinsOutcome`, `UpstreamPinsOptions` (pins.ts); `asciiJson`'s `indent` parameter.
 6. **Shape refusals beyond the signed list** in `manifestToolPins`: `tools` not an array, an element not an object, an element that throws when read. The signature already types these out; JavaScript callers get a named refusal instead of a `TypeError`.
 7. **Classes the draft leaves open**: a handshake answered with a JSON-RPC error, an upstream that exits during `tools/list`, and a missing client package are exit 4 (the command "didn't answer"); a `--tools` file that isn't UTF-8 is exit 3 (it isn't JSON).
 8. **The upstream's stderr is passed through**, as in proxy mode (documented in `docs/manifest.md`).
@@ -102,9 +109,10 @@ One earlier chain, on `37eac5f`, failed one test outside this plan: `test/compac
 
 - **New (D-20-23 (6), §5.2):** `mcpack manifest pins`, both forms, as signed; `--timeout-ms` 1 to 600,000 and per answer; exit 4 also for a refused handshake, an upstream that stops during listing and a missing client package; a failed page is never `[]`.
 - **New:** `manifestToolPins` in the public API (`[PUBLIC, STABLE]`, since v2.0), with the shape refusals in deviation 6.
+- **New (CTO decision):** in exit 3 for a JSON-RPC error, the upstream's own message is printed, escaped and cut to 256 UTF-8 bytes after escaping, ending with "…" when cut.
 
 ## For the CTO
 
 - **Rebase:** four times, as the phase branch moved (`0ef46d0` 20-05a/b, `f064827` 20-11b, `37eac5f` 20-10, `226d115` 20-07a/b). `src/index.ts` merged cleanly each time: 20-05a's exports are in another block. `CHANGELOG.md` conflicted with 20-11b's and 20-10's entries in the same Phase 20 block; all were kept, theirs first, then this plan's. If the branch moves again before the merge, `CHANGELOG.md` is the likely conflict, resolved the same way.
 - **20-12b** touches `src/journal/tool.ts` after this. This plan changed `OPTIONS`, `Values`, `CommandSpec` (`operand: string | null`, a fourth `run` argument), the duplicate-option check (`REPEATABLE`), `run()`'s operand handling, `GROUPS`, `MCPACK_USAGE` and the module comment.
-- **An upstream's JSON-RPC error message is printed** (escaped by `forTerminal`) in the exit-3 text, because it is the operator's own upstream and the only clue to why listing failed. The SDK's validator output for a malformed list is not printed. Say if the message should be withheld too.
+- **Decided (CTO):** an upstream's JSON-RPC error message is printed, because it is the operator's own upstream and the only clue to why listing failed. It is escaped and cut to 256 bytes after escaping, ending with "…" when cut (`3e18582`). The SDK's validator output for a malformed list is still not printed.
