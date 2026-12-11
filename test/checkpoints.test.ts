@@ -35,6 +35,7 @@ import {
   checkpointStoreKeepsChanging,
   checkpointStoreUnreachable,
   checkpointStoreWentBack,
+  checkpointVersionUnknown,
   compareJournalFile,
   createCheckpointer,
   divergenceDescription,
@@ -1226,7 +1227,7 @@ describe('CK-4: the reference store refuses a non-extending append and acknowled
     expect(readFileSync(file, 'utf8')).toBe(`${canonicalJson(first)}\n\n\n${canonicalJson(second)}\n`);
     writeFileSync(file, 'not json\n');
     await expect(store.latest(signal())).rejects.toThrow("the last line of checkpoints.jsonl isn't JSON");
-    writeFileSync(file, '{"v":1}\n');
+    writeFileSync(file, '{"v":0}\n');
     await expect(store.latest(signal())).rejects.toThrow("the last line of checkpoints.jsonl isn't a checkpoint: its fields are");
     writeFileSync(file, `${'x'.repeat(70_000)}\n`);
     await expect(store.latest(signal())).rejects.toThrow('checkpoints.jsonl has a line over 65536 bytes');
@@ -1235,6 +1236,140 @@ describe('CK-4: the reference store refuses a non-extending append and acknowled
     const aborted = new AbortController();
     aborted.abort(new Error('stopped'));
     await expect(store.append(first, aborted.signal)).rejects.toThrow('stopped');
+  });
+});
+
+describe("B-20-7 (§2.3 rule 5): the reference store refuses a malformed checkpoint and another deployment's", () => {
+  const S = 'SENTINEL-cp-8b17';
+  const head = (fill: string) => `sha384:${fill.repeat(48)}` as const;
+  const mine: Checkpoint = { v: 0, deployment: DEPLOYMENT, seq: 10, head: head('a1'), evidenceSeq: 4, evidenceHead: head('a2'), policyHash: POLICY_HASH, setting: SETTING, ts: 1, prev: null };
+  const next: Checkpoint = { ...mine, seq: 20, head: head('a3'), evidenceSeq: 9, ts: 2, prev: checkpointDigest(mine) };
+  const OTHER = "MCPack: the checkpoint store holds another deployment's chain, so it refused this checkpoint.";
+  const refused = (problem: string) => `MCPack: the checkpoint store refused a checkpoint that isn't valid: ${problem}.`;
+
+  /** How `promise` rejected: never `ok`, never `conflict`. */
+  async function rejection(promise: Promise<unknown>): Promise<Error> {
+    const settled = await promise.then(
+      (answer) => ({ answer }),
+      (error: unknown) => ({ error }),
+    );
+    expect(settled).not.toHaveProperty('answer');
+    const { error } = settled as { error: unknown };
+    expect(error).toBeInstanceOf(Error);
+    return error as Error;
+  }
+
+  /** The file store over `dir`, recording every call it makes to the filesystem. */
+  function counted(dir: string) {
+    const calls: string[] = [];
+    const io: FileSinkIo = {
+      mkdir: (path, options) => (calls.push('mkdir'), fsp.mkdir(path, options)),
+      readdir: (path) => (calls.push('readdir'), fsp.readdir(path)),
+      open: (path, flags, mode) => (calls.push(`open ${flags}`), fsp.open(path, flags, mode)),
+    };
+    return { store: createFileEvidenceSink({ dir }, io).checkpoints!, calls };
+  }
+
+  it("learns its deployment from its first append, then refuses another deployment's well-formed checkpoint and writes nothing", async () => {
+    const dir = join(await tempDir(), 'sink');
+    const store = fileEvidenceSink({ dir }).checkpoints!;
+    expect(await store.append(mine, signal())).toEqual({ ok: true });
+    // Their first checkpoint (by the chain rule alone, a conflict), and one extending ours (by the chain rule alone, accepted).
+    for (const theirs of [{ ...mine, deployment: 'other-deployment' }, { ...next, deployment: 'other-deployment' }]) {
+      expect((await rejection(store.append(theirs, signal()))).message).toBe(OTHER);
+    }
+    expect(await store.latest(signal())).toEqual(mine);
+    expect(readFileSync(join(dir, CHECKPOINTS_FILE), 'utf8')).toBe(`${canonicalJson(mine)}\n`);
+    // Its own chain goes on.
+    expect(await store.append(next, signal())).toEqual({ ok: true });
+    expect(await store.latest(signal())).toEqual(next);
+  });
+
+  it("an empty store accepts any deployment's first checkpoint, and from then on serves that one (rule 1)", async () => {
+    const dir = join(await tempDir(), 'sink');
+    const store = fileEvidenceSink({ dir }).checkpoints!;
+    const theirs = { ...mine, deployment: 'other-deployment' };
+    expect(await store.append(theirs, signal())).toEqual({ ok: true });
+    expect((await rejection(store.append(mine, signal()))).message).toBe(OTHER);
+    expect(await store.latest(signal())).toEqual(theirs);
+  });
+
+  it('refuses a malformed checkpoint before any read, lock or file creation, quoting none of it, and the history stays', async () => {
+    const { ts: _ts, ...withoutTs } = next;
+    // Each carries the sentinel; the shape check comes before the deployment check, so a sentinel deployment is refused as malformed.
+    const cases: [unknown, string][] = [
+      [S, 'it is not an object'],
+      [[S], 'it is not an object'],
+      [{ ...next, [S]: S }, 'its fields are not exactly the ten Checkpoint fields'],
+      [{ ...withoutTs, deployment: S }, 'its fields are not exactly the ten Checkpoint fields'],
+      [{ ...next, v: 1, deployment: S }, 'v is not 0'],
+      [{ ...next, head: `sha384:${S}` }, 'head is not a digest'],
+      [{ ...next, evidenceSeq: next.seq + 1, deployment: S }, 'evidenceSeq is not a whole number from 1 to seq'],
+    ];
+    const emptyDir = join(await tempDir(), 'empty');
+    const empty = counted(emptyDir);
+    for (const [cp, problem] of cases) {
+      const error = await rejection(empty.store.append(cp as Checkpoint, signal()));
+      expect(error.message).toBe(refused(problem));
+      expect(error.message).not.toContain(S);
+    }
+    expect(empty.calls).toEqual([]);
+    expect(existsSync(emptyDir)).toBe(false);
+
+    const heldDir = join(await tempDir(), 'held');
+    const held = counted(heldDir);
+    expect(await held.store.append(mine, signal())).toEqual({ ok: true });
+    const before = held.calls.length;
+    for (const [cp, problem] of cases) expect((await rejection(held.store.append(cp as Checkpoint, signal()))).message).toBe(refused(problem));
+    expect(held.calls).toHaveLength(before);
+    expect(readFileSync(join(heldDir, CHECKPOINTS_FILE), 'utf8')).toBe(`${canonicalJson(mine)}\n`);
+    expect(await held.store.latest(signal())).toEqual(mine);
+  });
+
+  it("§2.4 through the file store: latest returns a later version's last line as it is; append still refuses it; other lines fail as before", async () => {
+    const dir = join(await tempDir(), 'later');
+    const file = join(dir, CHECKPOINTS_FILE);
+    const store = fileEvidenceSink({ dir }).checkpoints!;
+    mkdirSync(dir, { recursive: true });
+    // A later format's line, whatever its shape: the gate names its version (readLatestCheckpoint), not the store.
+    const later = { v: 2, deployment: DEPLOYMENT, addedInVersion2: S };
+    writeFileSync(file, `${canonicalJson(mine)}\n${canonicalJson(later)}\n`);
+    expect(await store.latest(signal())).toEqual(later);
+    writeFileSync(file, '{"v":1}\n');
+    expect(await store.latest(signal())).toEqual({ v: 1 });
+    // Appending is unchanged: a last line this store can't read refuses the append, and nothing is written.
+    await expect(store.append(mine, signal())).rejects.toThrow("MCPack: the last line of checkpoints.jsonl isn't a checkpoint: its fields are not exactly the ten Checkpoint fields.");
+    expect(readFileSync(file, 'utf8')).toBe('{"v":1}\n');
+    // Not a later version: v isn't a whole number from 1, or the line isn't a JSON object.
+    for (const line of ['{"v":"1"}', '{"v":1.5}', '{"v":-1}', '{"v":null}', '[1]']) {
+      writeFileSync(file, `${line}\n`);
+      await expect(store.latest(signal())).rejects.toThrow("MCPack: the last line of checkpoints.jsonl isn't a checkpoint: ");
+    }
+  });
+
+  it("§2.4 with the default file sink: a version 1 line from a newer MCPack makes startup refuse, naming version 1, and nothing is appended", async () => {
+    const d = await deployment();
+    const first = await d.start();
+    await ping(first);
+    await drained(first);
+    await stop(first);
+    const file = join(d.journalDir, 'evidence', CHECKPOINTS_FILE);
+    const written = parseCheckpointsFile(readFileSync(file, 'utf8'));
+    if ('problem' in written) throw new Error(written.problem);
+    const top = written.checkpoints[written.checkpoints.length - 1]!;
+    // What a newer MCPack's store might write: version 1, with a field version 0 doesn't know.
+    const later = canonicalJson({ ...top, v: 1, seq: top.seq + 100, prev: checkpointDigest(top), addedInVersion1: 'x' });
+    writeFileSync(file, `${readFileSync(file, 'utf8')}${later}\n`);
+    const before = readFileSync(file, 'utf8');
+    await expect(d.start()).rejects.toThrow(checkpointVersionUnknown(1));
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+
+  it('§2.4: a startup whose store holds a version 1 checkpoint refuses, naming version 1, and appends nothing', async () => {
+    const d = await deployment();
+    const store = memoryCheckpointStore([{ ...mine, v: 1 } as unknown as Checkpoint]);
+    await expect(d.start({ evidence: { sink: anchoredSink(store) } })).rejects.toThrow(checkpointVersionUnknown(1));
+    expect(store.log.filter((entry) => entry.startsWith('append'))).toEqual([]);
   });
 });
 
@@ -1248,11 +1383,11 @@ describe('checkpoints: validation, the store read, the matcher and the file form
     expect(checkpointProblem(base)).toBeNull();
     expect(checkpointProblem({ ...base, prev: H('33') })).toBeNull();
     const cases: [unknown, string][] = [
-      [null, 'it is null, not an object'],
-      [[], 'not an object'],
-      [{ ...base, extra: 1 }, 'its fields are'],
-      [{}, 'its fields are none'],
-      [{ ...base, v: 1 }, 'v is number 1, not 0'],
+      [null, 'it is not an object'],
+      [[], 'it is not an object'],
+      [{ ...base, extra: 1 }, 'its fields are not exactly the ten Checkpoint fields'],
+      [{}, 'its fields are not exactly the ten Checkpoint fields'],
+      [{ ...base, v: 1 }, 'v is not 0'],
       [{ ...base, deployment: 'a b' }, 'deployment is not a deployment ID'],
       [{ ...base, seq: 0 }, 'seq is not a whole number from 1'],
       [{ ...base, evidenceSeq: 4 }, 'evidenceSeq is not a whole number from 1 to seq'],
@@ -1264,6 +1399,19 @@ describe('checkpoints: validation, the store read, the matcher and the file form
       [{ ...base, prev: 'x' }, 'prev is neither null nor a digest'],
     ];
     for (const [value, text] of cases) expect(checkpointProblem(value)).toContain(text);
+  });
+
+  it('B-20-7: checkpointProblem quotes nothing it was given: the three texts that did are fixed', () => {
+    const S = 'SENTINEL-cp-5d2a';
+    const quoting: [unknown, string][] = [
+      [S, 'it is not an object'],
+      [[S], 'it is not an object'],
+      [{ ...base, [S]: S }, 'its fields are not exactly the ten Checkpoint fields'],
+      [{ [S]: 1 }, 'its fields are not exactly the ten Checkpoint fields'],
+      [{ ...base, v: S }, 'v is not 0'],
+      [{ ...base, v: 7341 }, 'v is not 0'],
+    ];
+    for (const [value, text] of quoting) expect(checkpointProblem(value)).toBe(text);
   });
 
   it('appendVerdict and checkpointDigest follow the setting\'s method', () => {
@@ -1282,6 +1430,18 @@ describe('checkpoints: validation, the store read, the matcher and the file form
     expect(await read(store(async () => null))).toBeNull();
     expect(await read(store(async () => base))).toEqual(base);
     await expect(read(store(async () => ({ v: 0 })))).rejects.toThrow(checkpointStoreInvalid(checkpointProblem({ v: 0 })!));
+    // §2.4: a whole-number version other than 0 is named (a later format, which this gate can't read); anything else gets the fixed texts.
+    await expect(read(store(async () => ({ ...base, v: 1 })))).rejects.toThrow(
+      "MCPack: the checkpoint store's latest checkpoint has version 1, which this gate can't read (it reads version 0); the gate won't start without comparing the journal with it.",
+    );
+    expect(checkpointVersionUnknown(1)).toBe(
+      "MCPack: the checkpoint store's latest checkpoint has version 1, which this gate can't read (it reads version 0); the gate won't start without comparing the journal with it.",
+    );
+    await expect(read(store(async () => ({ v: 2, deployment: DEPLOYMENT, shape: 'new' })))).rejects.toThrow(checkpointVersionUnknown(2));
+    for (const v of [-1, 1.5, '1', 2 ** 53, null]) {
+      await expect(read(store(async () => ({ ...base, v })))).rejects.toThrow(checkpointStoreInvalid('v is not 0'));
+    }
+    await expect(read(store(async () => [1]))).rejects.toThrow(checkpointStoreInvalid('it is not an object'));
     await expect(read(store(async () => ({ ...base, deployment: 'other' })))).rejects.toThrow(checkpointOtherDeployment('other', DEPLOYMENT));
     await expect(read(store(async () => Promise.reject('down')))).rejects.toThrow(checkpointStoreFailed('down'));
     expect(checkpointStoreFailed('down')).toContain('(the string "down")');

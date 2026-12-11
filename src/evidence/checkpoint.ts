@@ -229,16 +229,17 @@ const isSeq = (value: unknown): value is number => typeof value === 'number' && 
  * (the policy hash in SHA-384, §7), a `HashSetting`, a whole `ts`, and `prev`
  * a digest or null.
  *
+ * Every answer is a fixed text: none quotes a key or value of `value`
+ * (B-20-7), so a store may pass it on in its refusal.
+ *
  * @since v2.0 (Phase 19)
  */
 export function checkpointProblem(value: unknown): string | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return `it is ${describeValue(value)}, not an object`;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'it is not an object';
   const cp = value as Record<string, unknown>;
   const keys = Object.keys(cp).sort();
-  if (keys.join(',') !== CHECKPOINT_KEYS.join(',')) {
-    return `its fields are ${keys.map((k) => JSON.stringify(k)).join(', ') || 'none'}, not exactly ${CHECKPOINT_KEYS.map((k) => JSON.stringify(k)).join(', ')}`;
-  }
-  if (cp['v'] !== 0) return `v is ${describeValue(cp['v'])}, not 0`;
+  if (keys.join(',') !== CHECKPOINT_KEYS.join(',')) return 'its fields are not exactly the ten Checkpoint fields';
+  if (cp['v'] !== 0) return 'v is not 0';
   if (typeof cp['deployment'] !== 'string' || !DEPLOYMENT_ID.test(cp['deployment'])) return 'deployment is not a deployment ID';
   if (!isSeq(cp['seq'])) return 'seq is not a whole number from 1';
   if (!isSeq(cp['evidenceSeq']) || cp['evidenceSeq'] > cp['seq']) return 'evidenceSeq is not a whole number from 1 to seq';
@@ -274,6 +275,16 @@ export function checkpointStoreFailed(error: unknown): string {
 /** The store answered something that isn't a checkpoint. @since v2.0 (Phase 19) */
 export function checkpointStoreInvalid(problem: string): string {
   return `MCPack: the checkpoint store's latest checkpoint isn't a valid checkpoint (${problem}); ${WONT_START}`;
+}
+
+/**
+ * The store's latest is a later format (draft §2.4): its `v`, a whole number
+ * other than 0, is named; it is a number the store returned, never text.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function checkpointVersionUnknown(version: number): string {
+  return `MCPack: the checkpoint store's latest checkpoint has version ${version}, which this gate can't read (it reads version 0); ${WONT_START}`;
 }
 
 /** The store's latest names another deployment. @since v2.0 (Phase 19) */
@@ -447,6 +458,19 @@ export interface ReadLatestOptions {
 }
 
 /**
+ * The `v` of an object whose `v` is a whole number from 1: a checkpoint of a
+ * later format (§2.4), whatever its other fields. Startup refuses it by name;
+ * the file store's `latest` passes such a line on as it is, so it can.
+ *
+ * @internal
+ */
+export function laterCheckpointVersion(value: unknown): number | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const v = (value as { readonly v?: unknown }).v;
+  return Number.isSafeInteger(v) && (v as number) >= 1 ? (v as number) : undefined;
+}
+
+/**
  * The store's latest checkpoint for `deployment`, or null; throws the
  * refusal when the read fails, times out, or answers something that isn't a
  * checkpoint of this deployment.
@@ -464,6 +488,9 @@ export async function readLatestCheckpoint(store: CheckpointStore, options: Read
     throw new Error(checkpointStoreFailed(error));
   }
   if (latest === null) return null;
+  // §2.4: a later format is refused by name; anything else that isn't a checkpoint, by checkpointProblem's fixed texts.
+  const version = laterCheckpointVersion(latest);
+  if (version !== undefined) throw new Error(checkpointVersionUnknown(version));
   const problem = checkpointProblem(latest);
   if (problem !== null) throw new Error(checkpointStoreInvalid(problem));
   const cp = latest as Checkpoint;

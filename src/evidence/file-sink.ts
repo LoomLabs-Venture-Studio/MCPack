@@ -39,7 +39,7 @@ import { isAbsolute, join } from 'node:path';
 import { canonicalJson } from '../journal/format.js';
 import { describeValue } from '../roles.js';
 import type { EvidenceRecord } from '../state/store.js';
-import { appendVerdict, checkpointProblem } from './checkpoint.js';
+import { appendVerdict, checkpointProblem, laterCheckpointVersion } from './checkpoint.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from './sink.js';
 
 /**
@@ -272,8 +272,16 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   const checkpointsPath = join(dir, CHECKPOINTS_FILE);
 
-  /** The last complete line and where the file's complete lines end; null when the file is missing or holds none. */
-  const tail = async (): Promise<{ readonly latest: Checkpoint | null; readonly end: number; readonly size: number } | null> => {
+  // Rule 5's refusals (draft §2.3; B-20-7) are fixed texts: never a key or value of the checkpoint refused
+  // (checkpointProblem's answers are fixed too). Neither is `ok` or `conflict`, which keeps one meaning: a stale view.
+  const OTHER_DEPLOYMENT = "MCPack: the checkpoint store holds another deployment's chain, so it refused this checkpoint.";
+
+  /**
+   * The last complete line and where the file's complete lines end; null when the file is missing or holds none.
+   * With `passLater`, a last line of a later checkpoint version (§2.4) is returned as it is, whatever its shape, for
+   * startup to refuse by name: only `latest` passes it; `append` refuses it, since it can't judge a successor.
+   */
+  const tail = async (passLater = false): Promise<{ readonly latest: Checkpoint | null; readonly end: number; readonly size: number } | null> => {
     let handle: FileHandle;
     try {
       handle = await io.open(checkpointsPath, 'r');
@@ -304,7 +312,9 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         throw new Error(`MCPack: the last line of ${CHECKPOINTS_FILE} isn't JSON.`);
       }
       const problem = checkpointProblem(value);
-      if (problem !== null) throw new Error(`MCPack: the last line of ${CHECKPOINTS_FILE} isn't a checkpoint: ${problem}.`);
+      if (problem !== null && !(passLater && laterCheckpointVersion(value) !== undefined)) {
+        throw new Error(`MCPack: the last line of ${CHECKPOINTS_FILE} isn't a checkpoint: ${problem}.`);
+      }
       return { latest: value as Checkpoint, end, size };
     } finally {
       await handle.close();
@@ -313,12 +323,15 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   const latest = async (signal: AbortSignal): Promise<Checkpoint | null> => {
     signal.throwIfAborted();
-    return (await tail())?.latest ?? null;
+    return (await tail(true))?.latest ?? null;
   };
 
   const append = async (cp: Checkpoint, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }> => {
     signal.throwIfAborted();
     const found = await tail();
+    // Rule 1: the store serves the deployment of the chain it holds (learned from its first append); it reads that
+    // from the same latest the chain rule judges against, before anything is written.
+    if (found !== null && found.latest !== null && cp.deployment !== found.latest.deployment) throw new Error(OTHER_DEPLOYMENT);
     const verdict = appendVerdict(found?.latest ?? null, cp);
     if (verdict === 'equal') return { ok: true };
     if (verdict === 'conflict') return { ok: false, reason: 'conflict' };
@@ -353,7 +366,12 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   const checkpoints: CheckpointStore = Object.freeze({
     location: 'local' as const,
-    append: (cp: Checkpoint, signal: AbortSignal) => serial(() => append(cp, signal)),
+    // Rule 5: a malformed checkpoint is refused first, before any read, any wait in the queue or any file is made.
+    append: async (cp: Checkpoint, signal: AbortSignal) => {
+      const problem = checkpointProblem(cp);
+      if (problem !== null) throw new Error(`MCPack: the checkpoint store refused a checkpoint that isn't valid: ${problem}.`);
+      return serial(() => append(cp, signal));
+    },
     latest: (signal: AbortSignal) => serial(() => latest(signal)),
   });
 

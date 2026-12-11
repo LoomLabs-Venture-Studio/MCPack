@@ -15,3 +15,9 @@ export type { ConformanceProperty, CheckResult, ConformanceReport } from './repo
 export { callContext, planContext } from './contexts.js';
 export type { RiskEngineCheckOptions } from './contexts.js';
 export { checkRiskEngine } from './engine.js';
+export { sampleEvidenceRecords } from './records.js';
+export type { SampleRecordOptions } from './records.js';
+export { checkEvidenceSink } from './sink.js';
+export type { EvidenceSinkCheckOptions, SinkOpener, SinkPlace } from './sink.js';
+export { checkCheckpointStore } from './store.js';
+export type { CheckpointStoreCheckOptions, StoreOpener, StorePlace } from './store.js';

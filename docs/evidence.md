@@ -205,6 +205,7 @@ The file sink's local store, and the file `mcpack journal verify --checkpoints` 
 - UTF-8, one checkpoint per line as its RFC 8785 canonical JSON, each line ended by `\n`, in the order they were appended. Blank lines are skipped.
 - The first line's `prev` is `null`; each later line's is the digest of the line before. `seq` rises and `evidenceSeq` never falls, all for one deployment.
 - A last line without its `\n` is an append that never completed, so was never acknowledged: it is ignored, and the next append cuts it.
+- A last line of a later checkpoint version (a whole-number `v` from 1, as a newer MCPack might write) is handed to startup as it is, and startup refuses, naming the version. The store appends nothing after such a line.
 
 ```
 $ mcpack journal verify /var/lib/mcpack/payments --checkpoints /var/lib/mcpack/payments/evidence/checkpoints.jsonl
@@ -299,6 +300,7 @@ D9's other branch belongs to watch-only mode, which is public only in a later ph
 | The store didn't answer | `MCPack: the checkpoint store didn't answer within 10 s; the gate won't start without comparing the journal with it.` |
 | The store's read failed | `MCPack: the checkpoint store's read failed (…); the gate won't start without comparing the journal with it.` |
 | Not a checkpoint | `MCPack: the checkpoint store's latest checkpoint isn't a valid checkpoint (…); the gate won't start without comparing the journal with it.` |
+| A later checkpoint version | `MCPack: the checkpoint store's latest checkpoint has version 1, which this gate can't read (it reads version 0); the gate won't start without comparing the journal with it.` |
 | Another deployment's | `MCPack: the checkpoint store's latest checkpoint is for the deployment "…", but this deployment is "…": the store is configured for another deployment. …` |
 | Behind the store | `MCPack: the journal ends at seq 1200, but the checkpoint store's latest checkpoint is seq 1342: an acknowledged tail was lost or an older journal was restored. Restore a backup taken after seq 1342. If the loss is accepted instead, start the store's history again: give the deployment an empty checkpoint store (for the default file sink, move evidence/checkpoints.jsonl in the journal directory aside) and, for a store you configured, confirm once with config.evidence.enableCheckpointsAtSeq. See docs/evidence.md.` |
 | Evidence behind | `MCPack: the journal's evidence chain ends at evidenceSeq 5990, but the checkpoint store's latest checkpoint (seq 18224) covers evidenceSeq 6031: acknowledged evidence was removed from the journal. …` |

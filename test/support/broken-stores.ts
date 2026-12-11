@@ -1,0 +1,153 @@
+/**
+ * Checkpoint stores that break one rule each, for the store checks' own
+ * tests (contracts draft §3.4), and the reference file store's harness.
+ *
+ * Each broken store is {@link memoryCheckpointStores} with one variant; the
+ * test table says which checks each must fail, and only those.
+ *
+ * {@link fileStores} is the reference local store's harness (draft §3.5):
+ * `fileEvidenceSink({ dir }).checkpoints`, whose `fault` hook goes through
+ * the sink's internal I/O seam (`createFileEvidenceSink(options, io)`), the
+ * only way to take its storage down, or tear its next append, from outside.
+ */
+import { promises as fsp } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
+import { join, sep } from 'node:path';
+import type { StoreOpener, StorePlace } from '../../src/conformance/index.js';
+import { appendVerdict, checkpointDigest } from '../../src/evidence/checkpoint.js';
+import { CHECKPOINTS_FILE, createFileEvidenceSink } from '../../src/evidence/file-sink.js';
+import type { FileSinkIo } from '../../src/evidence/file-sink.js';
+import { memoryCheckpointStores } from './memory-checkpoint-store.js';
+import type { StoreHarness, StoreVariant } from './memory-checkpoint-store.js';
+
+/** Accepts a fork: `prev` may name any checkpoint it holds, not only the latest. */
+export const forkAcceptingStores = (): StoreHarness =>
+  memoryCheckpointStores({
+    verdict: (top, cp, held) =>
+      top !== null && cp.prev !== null && held.some((h) => checkpointDigest(h) === cp.prev) && cp.seq > top.seq && cp.evidenceSeq >= top.evidenceSeq
+        ? 'append'
+        : appendVerdict(top, cp),
+  });
+
+/** Refuses a checkpoint whose `ts` isn't above the latest's, as though `ts` were part of the rule. */
+export const tsStrictStores = (): StoreHarness =>
+  memoryCheckpointStores({ verdict: (top, cp) => (top !== null && appendVerdict(top, cp) === 'append' && cp.ts <= top.ts ? 'conflict' : appendVerdict(top, cp)) });
+
+/** A local store that reads the latest and writes without holding anything in between: concurrent appends both succeed. */
+export const unlockedStores = (): StoreHarness => memoryCheckpointStores({ location: 'local', serialise: 'none' });
+
+/** A remote store whose instances each serialise their own appends, but not with each other's. */
+export const perInstanceLockStores = (): StoreHarness => memoryCheckpointStores({ serialise: 'instance' });
+
+/** `latest` adds a field of its own (metadata). */
+export const decoratingStores = (): StoreHarness => memoryCheckpointStores({ answerLatest: (cp) => ({ ...cp, storedAt: 1 }) });
+
+/** A local store whose `latest` answers what the instance itself appended: a fresh instance sees nothing. */
+export const cachingStores = (): StoreHarness => memoryCheckpointStores({ location: 'local', latestFromCache: true });
+
+/** A remote store that keeps one chain per storage, whatever the deployment: deployments see each other's. */
+export const leakingStores = (): StoreHarness => memoryCheckpointStores({ chainKey: (place) => place.storage });
+
+/** With wrong credentials, `latest` answers null (an empty chain) instead of rejecting. */
+export const credentialsNullStores = (): StoreHarness => memoryCheckpointStores({ latestWrongCredentials: 'null' });
+
+/** `latest` answers null when it can't read. */
+export const downNullStores = (): StoreHarness => memoryCheckpointStores({ latestWhileDown: 'null' });
+
+/** A write-back store: while down, `append` answers ok and writes when the storage is back. */
+export const writeBackStores = (): StoreHarness => memoryCheckpointStores({ appendWhileDown: 'write-back' });
+
+/** Acts on an already-aborted signal. */
+export const abortIgnoringStores = (): StoreHarness => memoryCheckpointStores({ checksSignal: false });
+
+/** A local store that keeps a torn append as its latest (its index written before its data). */
+export const tornKeepingStores = (): StoreHarness => memoryCheckpointStores({ location: 'local', keepsTorn: true });
+
+/** Malformed checkpoints: accepted by the chain rule alone, answered `conflict`, or refused with a message that quotes them. */
+export const malformedAcceptingStores = (): StoreHarness => memoryCheckpointStores({ malformed: 'accept' });
+export const malformedConflictStores = (): StoreHarness => memoryCheckpointStores({ malformed: 'conflict' });
+export const quotingStores = (): StoreHarness => memoryCheckpointStores({ malformed: 'quote' });
+
+/** A remote store that doesn't check a checkpoint's deployment against the one it is configured with. */
+export const deploymentBlindStores = (): StoreHarness => memoryCheckpointStores({ checksDeployment: false });
+
+/**
+ * The file store as it was before B-20-7: local, judging by the chain rule alone, with no shape or deployment
+ * check (its tests show it fails V1, V2 and R3).
+ */
+export const chainRuleOnlyStores = (): StoreHarness => memoryCheckpointStores({ location: 'local', malformed: 'accept', checksDeployment: false });
+
+/** A store changed by `variant` (for the tests' own cases). */
+export const variantStores = (variant: StoreVariant): StoreHarness => memoryCheckpointStores(variant);
+
+// ─── The reference local store ───────────────────────────────────────────────
+
+export interface FileStoreHarness {
+  readonly open: StoreOpener;
+  readonly fault: (place: StorePlace) => { down(): void; up(): void; tearNextAppend(): void };
+  /** Filesystem calls refused while down, and appends torn. */
+  readonly refused: { count: number; torn: number };
+}
+
+const eio = (): Error => Object.assign(new Error('EIO: i/o error (the conformance fault hook)'), { code: 'EIO' });
+
+/**
+ * `fileEvidenceSink({ dir: <root>/<storage> }).checkpoints` (it takes no deployment: it learns it from its first
+ * append). While a storage is down, every filesystem call under its directory fails with EIO. `tearNextAppend()`
+ * makes the next write to `checkpoints.jsonl` write half its line and fail, as a crash mid-write leaves it.
+ */
+export function fileStores(root: string): FileStoreHarness {
+  const down = new Set<string>();
+  const tear = new Set<string>();
+  const refused = { count: 0, torn: 0 };
+  const dirOf = (place: StorePlace): string => join(root, place.storage);
+  const under = (set: Set<string>, path: string): string | undefined => [...set].find((dir) => path === dir || path.startsWith(dir + sep));
+  const refuse = (): Promise<never> => {
+    refused.count += 1;
+    return Promise.reject(eio());
+  };
+  const FAILING = new Set<string | symbol>(['write', 'sync', 'truncate', 'read', 'stat']);
+  const io: FileSinkIo = {
+    mkdir: (path, options) => (under(down, path) !== undefined ? refuse() : fsp.mkdir(path, options)),
+    readdir: (path) => (under(down, path) !== undefined ? refuse() : fsp.readdir(path)),
+    open: async (path, flags, mode) => {
+      if (under(down, path) !== undefined) return refuse();
+      const handle = await fsp.open(path, flags, mode);
+      return new Proxy(handle, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop) as unknown;
+          if (typeof value !== 'function') return value;
+          const method = (value as (...a: unknown[]) => Promise<unknown>).bind(target);
+          if (!FAILING.has(prop)) return method;
+          return async (...args: unknown[]) => {
+            if (under(down, path) !== undefined) return refuse();
+            const torn = under(tear, path);
+            if (prop === 'write' && torn !== undefined && path.endsWith(CHECKPOINTS_FILE) && typeof args[0] === 'string') {
+              tear.delete(torn);
+              refused.torn += 1;
+              await method(args[0].slice(0, args[0].length >> 1));
+              throw eio();
+            }
+            return method(...args);
+          };
+        },
+      }) as FileHandle;
+    },
+  };
+  return {
+    open: (place) => createFileEvidenceSink({ dir: dirOf(place) }, io).checkpoints!,
+    fault: (place) => ({
+      down: () => {
+        down.add(dirOf(place));
+      },
+      up: () => {
+        down.delete(dirOf(place));
+      },
+      tearNextAppend: () => {
+        tear.add(dirOf(place));
+      },
+    }),
+    refused,
+  };
+}
+

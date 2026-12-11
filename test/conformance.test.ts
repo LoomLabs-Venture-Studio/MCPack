@@ -1,0 +1,132 @@
+/**
+ * ROADMAP Phase 20 SC1 (contracts draft §3.5): MCPack's own references pass
+ * the conformance suite. Each runs with its hooks and must report `ok: true`
+ * with an empty `notChecked`:
+ *
+ * - the reference engine: the built-in rule engine over RE-5's rulebook and
+ *   corpus (test/support/conformance-references.ts, as 20-05b sets it up);
+ * - the reference evidence sink: the file sink, with a fault hook through its
+ *   I/O seam (`fileSinks`, 20-09a);
+ * - the reference checkpoint store: the file sink's local store, with fault
+ *   and tearNextAppend through the same seam (`fileStores`, 20-09b);
+ * - the tests' remote store, in memory (`memoryCheckpointStores`), so C6 and
+ *   R4 run too.
+ *
+ * These run in process, importing the suite from `src/`. Each report's
+ * `formatReport` goes to the test log as an annotation.
+ *
+ * §3.5's plain `node` scripts run here too, against the built package (they
+ * need `npm run build`): 20-05b's check-engine.mjs, and 20-12b's
+ * check-sink.mjs once it lands (see the TODO below).
+ */
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { checkCheckpointStore, checkEvidenceSink, checkRiskEngine, formatReport } from '../src/conformance/index.js';
+import type { ConformanceReport } from '../src/conformance/index.js';
+import { fileSinks } from './support/broken-sinks.js';
+import { fileStores } from './support/broken-stores.js';
+import { ROLES, ROOT, RULE_ENGINE_REF, RULE_MUST_NOT_ALLOW, builtConformance, re5Corpus } from './support/conformance-references.js';
+import { memoryCheckpointStores } from './support/memory-checkpoint-store.js';
+
+/** The engine checks, in the order the suite runs them. */
+const ENGINE_CHECKS = ['D1', 'D2', 'D3', 'D5', 'D4', 'F1', 'F2', 'F3', 'F4', 'F5', 'PD1', 'PD2', 'PD3', 'PF1', 'PF2', 'PF3'];
+/** The store checks, in the order the suite runs them. */
+const STORE_CHECKS = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'R1', 'R2', 'R3', 'R4', 'X1', 'X2', 'X3', 'X4', 'V1', 'V2'];
+/** The sink's throughput check (B1) writes for a while: generous, as on a slow runner. */
+const SUITE_MS = 60_000;
+
+const failing = (report: ConformanceReport): string[] => report.results.filter((r) => r.status === 'fail').map((r) => r.id);
+
+/** `ok: true`, nothing failed, nothing unchecked; the report goes to the test log. */
+async function passes(report: ConformanceReport, annotate: (message: string) => Promise<unknown>): Promise<void> {
+  await annotate(formatReport(report));
+  expect(failing(report)).toEqual([]);
+  expect(report.notChecked).toEqual([]);
+  expect(report.ok).toBe(true);
+}
+
+let root: string;
+beforeAll(async () => {
+  root = await mkdtemp(join(tmpdir(), 'mcpack-conformance-'));
+});
+afterAll(async () => {
+  await rm(root, { recursive: true, force: true });
+});
+
+describe('SC1: the references pass the suite, with their hooks (draft §3.5)', () => {
+  it('the reference engine: the built-in rule engine over RE-5\'s rulebook and corpus', async ({ annotate }) => {
+    const report = await checkRiskEngine(RULE_ENGINE_REF, { contexts: re5Corpus(), mustNotAllow: RULE_MUST_NOT_ALLOW, roles: Object.keys(ROLES) });
+    await passes(report, annotate);
+    expect(report).toMatchObject({ kind: 'risk_engine', subject: 'mcpack-rules@1' });
+    expect(report.results.map((r) => r.id)).toEqual(ENGINE_CHECKS);
+  });
+
+  it('the reference evidence sink: the file sink, with a fault hook through its I/O seam', async ({ annotate }) => {
+    const h = fileSinks(join(root, 'sink'));
+    const report = await checkEvidenceSink(h.open, { readBack: h.readBack, fault: h.fault });
+    await passes(report, annotate);
+    expect(report).toMatchObject({ kind: 'evidence_sink', subject: 'file' });
+    // The fault hook took the storage down: S3 ran against a failing disk.
+    expect(h.refused.count).toBeGreaterThan(0);
+  }, SUITE_MS);
+
+  it('the reference checkpoint store: the file sink\'s local store, with fault and tearNextAppend', async ({ annotate }) => {
+    const h = fileStores(join(root, 'store'));
+    const report = await checkCheckpointStore(h.open, { fault: h.fault });
+    await passes(report, annotate);
+    expect(report).toMatchObject({ kind: 'checkpoint_store', subject: 'local checkpoint store' });
+    expect(report.results.map((r) => r.id)).toEqual(STORE_CHECKS);
+    // C6 and R4 don't apply to a local store; X4 ran, on a torn append.
+    expect(report.results.filter((r) => r.status === 'skip').map((r) => r.id)).toEqual(['C6', 'R4']);
+    expect(h.refused.torn).toBe(1);
+  }, SUITE_MS);
+
+  it('the tests\' remote store, with every hook: C6 and R4 run', async ({ annotate }) => {
+    const h = memoryCheckpointStores();
+    const report = await checkCheckpointStore(h.open, { fault: h.fault, wrongCredentials: h.wrongCredentials });
+    await passes(report, annotate);
+    expect(report).toMatchObject({ kind: 'checkpoint_store', subject: 'remote checkpoint store' });
+    // X4 alone doesn't apply to a remote store.
+    expect(report.results.filter((r) => r.status === 'skip').map((r) => r.id)).toEqual(['X4']);
+  });
+});
+
+// ─── Without Vitest (draft §3.5): plain node scripts against the built package ──
+
+describe('without Vitest (draft §3.5): plain node scripts', () => {
+  /** Run a script in a child with no test runner: none of Vitest's environment, no NODE_OPTIONS. */
+  const runScript = (name: string, env: Record<string, string>) => {
+    builtConformance();
+    const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'NODE_OPTIONS' && !key.startsWith('VITEST')));
+    const script = join(ROOT, 'test', 'fixtures', 'conformance', name);
+    return spawnSync(process.execPath, [script], { cwd: ROOT, encoding: 'utf8', timeout: 60_000, env: { ...clean, ...env } });
+  };
+
+  it('check-engine.mjs (20-05b) checks a good engine from the built package and exits 0', () => {
+    const child = runScript('check-engine.mjs', { CHECK_ENGINE_BROKEN: '0' });
+    expect([child.status, child.stderr]).toEqual([0, '']);
+    const lines = child.stdout.trimEnd().split('\n');
+    expect(lines[0]).toBe('inline-engine@1.0.0: ok (risk_engine; conformance suite 1, adr004-v1)');
+    expect(lines).toHaveLength(1 + ENGINE_CHECKS.length);
+    expect(lines.filter((l) => l.startsWith('FAIL'))).toEqual([]);
+    for (const id of ['D1', 'D2', 'D3', 'F1', 'F2']) expect(lines).toContainEqual(expect.stringMatching(new RegExp(`^PASS {8}${id} `)));
+    expect(lines).toContainEqual(expect.stringMatching(/^SKIP {8}F3 fail_closed, required, [\d.]+ ms: not run: mustNotAllow was not given/));
+  }, 60_000);
+
+  it('check-engine.mjs exits 1 for a broken engine (CHECK_ENGINE_BROKEN=1), naming F1', () => {
+    const child = runScript('check-engine.mjs', { CHECK_ENGINE_BROKEN: '1' });
+    expect([child.status, child.stderr]).toEqual([1, '']);
+    const lines = child.stdout.trimEnd().split('\n');
+    expect(lines[0]).toBe('inline-engine@1.0.0: not ok (risk_engine; conformance suite 1, adr004-v1)');
+    expect(lines[1]).toMatch(/^FAIL {8}F1 fail_closed, required, [\d.]+ ms: 200 of 200 contexts gave output that isn't well-formed \(§2\.1 rule 4\); first: context 0: a rule ID is one of MCPack's reserved rule IDs, or under a reserved prefix$/);
+  }, 60_000);
+
+  // TODO(20-12b): 20-12b adds test/fixtures/conformance/check-sink.mjs, §3.5's
+  // script. Run it here then with runScript: it must exit 1, with S3 alone in
+  // notChecked (no fault hook can reach the file sink from outside, §3.5) and
+  // every other check passing.
+  it.todo('check-sink.mjs (20-12b) exits 1 with S3 alone not checked, every other check passing');
+});
