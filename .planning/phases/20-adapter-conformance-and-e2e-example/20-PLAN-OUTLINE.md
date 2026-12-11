@@ -1,7 +1,7 @@
 # Phase 20: Plan outline (draft)
 
 **Date:** 2026-12-11
-**Status:** Revised 2026-12-11 after the board's answers to Q1–Q10 (`20-CONTEXT.md`, "Board answers"; D-20-23). The board signed `20-CONTRACTS-DRAFT.md` on 2026-12-11, as written (f011bf3). **Where this outline differs from the signed draft, the draft wins**; where a PLAN.md differs from this outline, the plan wins. Known differences: 20-07's "high-water mark" is the draft's removal floor (§7.1); Q4g's 64 scopes became 128 (§7); 20-05's checks are D1–D5 and F1–F5 (§3.4); 20-09's add O3, B1–B2, C6 and V1–V2 (§3.4). The PLAN files split 20-05 into 20-05a (the engine contract in core) and 20-05b (the suite and the engine checks); 20-07 into 20-07a (the limits, MCPack's own principals, resolvers) and 20-07b (the other entry points and the webhook floor); 20-09 into 20-09a (sinks) and 20-09b (stores); 20-11 into 20-11a (`destroy()`) and 20-11b (the approver client's `journal` option, `whenActive`); 20-12 into 20-12a (pins) and 20-12b (`keys init`, `readFileSinkRecords`, §3.5's sink script); 20-13 into 20-13a (the example) and 20-13b (CI, the walkthrough, Stripe, carry 17 and 18); 20-14 into 20-14a (`quotaKey`) and 20-14b (the contract move); 20-15 into 20-15a (ADR-001/002/003, Appendix C; docs only, wave 2), 20-15c (the evidence vocabulary) and 20-15b (ADR-004 v1, Appendices A and B). The reference engine is the built-in rule engine, exempt from rule 8 only by a brand (20-05a), so SC1 holds as written.
+**Status:** Revised 2026-12-11 after the board's answers to Q1–Q10 (`20-CONTEXT.md`, "Board answers"; D-20-23). The board signed `20-CONTRACTS-DRAFT.md` on 2026-12-11, as written (f011bf3). **Where this outline differs from the signed draft, the draft wins**; where a PLAN.md differs from this outline, the plan wins. Known differences: 20-07's "high-water mark" is the draft's removal floor (§7.1); Q4g's 64 scopes became 128 (§7); 20-05's checks are D1–D5 and F1–F5 (§3.4); 20-09's add O3, B1–B2, C6 and V1–V2 (§3.4). The PLAN files split 20-05 into 20-05a (the engine contract in core) and 20-05b (the suite and the engine checks); 20-07 into 20-07a (the limits, MCPack's own principals, resolvers) and 20-07b (the other entry points and the webhook floor); 20-09 into 20-09a (sinks) and 20-09b (stores); 20-11 into 20-11a (`destroy()`) and 20-11b (the approver client's `journal` option, `whenActive`); 20-12 into 20-12a (pins) and 20-12b (`keys init`, `readFileSinkRecords`, §3.5's sink script); 20-13 into 20-13a (the example) and 20-13b (CI, the walkthrough, Stripe, carry 17 and 18); 20-14 into 20-14a (`quotaKey`) and 20-14b (the contract move); 20-15 into 20-15a (ADR-001/002/003, Appendix C; docs only, wave 2), 20-15c (the evidence vocabulary) and 20-15b (ADR-004 v1, Appendices A and B). The reference engine is the built-in rule engine, exempt from rule 8 only by a brand (20-05a), so SC1 holds as written. QA's plan check and its resolutions are in `20-PLAN-CHECK.md` (applied 2026-12-11).
 **Reads with:** `20-RESEARCH.md` (the why) and `20-CONTEXT.md` (decisions D-20-nn, questions Qn).
 **Sizes:** S ≈ 1 engineer-day, M ≈ 2–3, L ≈ 4–6. ⏸ marks a plan that stops for a person (the CTO or the board).
 **Branches:** phase branch `feat/20-conformance-e2e` from `main`; one branch and worktree per plan (`plan/20-NN-<slug>`), merged into the phase branch without asking (D-20-01). The phase PR's merge into `main` stops for the board.
@@ -14,7 +14,7 @@
 |---|---|---|---|
 | **1** | 20-01 ⏸ contracts draft and sign-off (CTO, after the board's answers); 20-02 duty and drain fixes (M); 20-03 one canonicaliser (M); 20-04 checkpoint residuals (M) | 3, plus the CTO | 20-01 signed by the board |
 | **2** | 20-05a engine contract in core (S–M), then 20-05b conformance package and engine checks (M); 20-06 ingress refusals and the negotiated version (M); 20-07a identity limits (M), then 20-07b the other entry points and the webhook floor (S–M); 20-08 evidence order and late results (S–M; Q5 approved); 20-15a ADR-001/002/003 revisions and Appendix C (M; docs only) | 4, plus 20-15a | 20-05b merged (20-09a builds on its harness) |
-| **3** | 20-09a sink checks (M), then 20-09b store checks and the reference store's refusals (M); 20-10 metrics (S–M), then 20-11a `destroy()` (M–L); 20-11b approver client `journal` option and `whenActive` (S–M); 20-12a `manifest pins` (S–M), then 20-12b `keys init`, `readFileSinkRecords` and §3.5's sink script (S–M; after 20-09a) | 4 | Every wave-3 plan merged |
+| **3** | 20-09a sink checks (M), then 20-09b store checks and the reference store's refusals (M); 20-10 metrics (S–M), then 20-11a `destroy()` (M–L; also after 20-09b); 20-11b approver client `journal` option and `whenActive` (S–M); 20-12a `manifest pins` (S–M), then 20-12b `keys init`, `readFileSinkRecords` and §3.5's sink script (S–M; after 20-09b) | 4 | Every wave-3 plan merged |
 | **4** | 20-13a the end-to-end example (M), then 20-13b CI job, walkthrough, Stripe runbook, carry 17 and 18 (S); 20-14a `quotaKey` (M), then 20-14b the contract move (M) | 2 | Every code plan merged |
 | **5** | 20-15c the evidence vocabulary (S–M); 20-15b ADR-004 v1 and Appendices A–B (L); 20-16 ⏸ close-out | 1–2 | Board checkpoint and merge approval |
 
@@ -84,10 +84,16 @@ A later plan rebases on the phase branch before it merges.
 | `src/contracts.ts`, `test/contracts.test.ts` | 20-05a → 20-07a → 20-14a → 20-14b → 20-15b |
 | `src/index.ts` | 20-05a → 20-12a → 20-12b → 20-14b |
 | `src/journal/tool.ts` | 20-12a → 20-12b |
-| `src/approver/listener.ts` | 20-11b only |
+| `src/approver/listener.ts` | 20-07b → 20-11b |
 | `package.json`, `package-lock.json` | 20-05b → 20-13a → 20-13b |
+| `.github/workflows/ci.yml` | 20-05b (a build before the compat jobs' tests; plan check M3) → 20-13b |
 | `mkdocs.yml` | 20-13b → 20-15c → 20-15b |
 | `README.md`, `docs/docs.md` | 20-13b → 20-15b |
+| `docs/journal.md` | 20-10 → 20-11a → 20-12b |
+| `docs/approvals.md` | 20-11a → 20-11b → 20-15b |
+| `docs/evidence.md` | 20-11a → 20-12b → 20-15c |
+| `test/evidence-sink.test.ts` | 20-09a → 20-09b → 20-11a → 20-12b |
+| `test/dead-letter.test.ts`, `test/evidence-records.test.ts` | 20-08 (merged, 4eabe56) → 20-06 and 20-07b rebase on it |
 | `CHANGELOG.md` | Many plans add entries to "Upgrade notes (2.0.0 in progress)"; on a conflict keep both entries |
 
 ## 4. Coverage
