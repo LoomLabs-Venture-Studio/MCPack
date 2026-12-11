@@ -125,3 +125,23 @@ Added with the fixes. These use the new internals, so they couldn't run on b9091
   - The I-9 heartbeat stays fresh for up to the liveness timeout after the extend releases the lock. Under an I-4 "watch for movement" claim, a copy that takes the lock in that window may wait up to two beats before claiming. That is accepted by keeping the heartbeat un-reset.
   - The T3d multi test relies on the resumed copy sending before its next retry (it uses a 30 s retry and 5 s send pacing). If A adds stall detection (M-3), the resumed copy may give the duty up before sending. The test still passes, since it asserts no duplicates and a complete, verified chain, but it then covers less of I-5.
 - **`fenceCurrent` on the drain's late-landing path** adds one fresh read (normally one `stat`) only on that rare path, and one before each remote checkpoint append (at most once per checkpoint interval). Neither is on a call's path.
+
+## 7. Follow-up (2026-12-11): the I-5 test's CI failure at 08986fa
+
+**What happened.** CI failed `I-5 (default sink)` with `expected [1..7] to deeply equal [1..6]`.
+
+**Cause: a test race, not a product problem.**
+- Each `ping` writes two evidence records: `authorized`, made durable before the tool runs, and `completed`, committed after the answer with `durable: false` (`src/pipeline/reserve.ts`: "without waiting for fsync").
+- A `durable: false` batch rides the next durable flush, or the writer's idle timer flushes it after `IDLE_FLUSH_MS` (20 ms, `src/journal/writer.ts`). So the third ping's `completed` record (7) becomes readable about 20 ms after the call returned.
+- The test took `head` from `measured()`, then read the journal again for the "other copy's" write. When record 7 landed between the two, the other sink wrote 1 to 7 while the test expected `[1..6]`.
+
+**Evidence.**
+- An instrumented run showed the journal at `1..6` (the last one `authorized`) right after `measured()`, then `7: completed/ping` later.
+- With a 30 ms wait inserted after `measured()`, the old test failed every time (3 of 3, both sinks) with CI's exact message, at the same assertion. Under CPU load alone, it never failed (30 of 30).
+
+**The fix (test only).** A helper `measuredThrough(started, count)` waits until the journal holds `count` evidence records and the drain has read them: the startup checkpoint plus two per ping. The test waits for 3, then for 7, and keeps its exact lists.
+- With 30 ms and 100 ms waits inserted at the same points, it passes.
+- With the configured sink's reopen removed from `serve.ts`, it still fails with `[1..7, 4, 5, 6, 7]`, so it still proves the property.
+- The multi T3d test's last check made the same kind of assumption. It now asserts the property: records contiguous from 1, at least as many as B had read, and the chain verifies.
+
+**Results.** `test/evidence-sink.test.ts` passed 30 of 30 idle and 30 of 30 under load (7 busy cores, load average about 8). Focused suites: 333 passed. Multi file: 3 of 3. Typecheck and build pass.
