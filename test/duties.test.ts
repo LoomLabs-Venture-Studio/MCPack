@@ -263,7 +263,7 @@ function dutyWorld(): DutyWorld {
 // ─── The duty framework ──────────────────────────────────────────────────────
 
 describe('duties: locks, heartbeats, epochs (ADR-001 §4.7 item 8)', () => {
-  // 20-RV-10 (Gemini #5 (c)): a second concurrent stop() or resign() shares the first call's promise.
+  // 20-RV-10 (review finding #5 (c)): a second concurrent stop() or resign() shares the first call's promise.
   it.each(['stop', 'resign'] as const)('%s() called twice at once: the second resolves only when the work has stopped', async (method) => {
     const w = dutyWorld();
     const a = w.copy(1);

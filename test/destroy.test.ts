@@ -856,7 +856,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect(events).toEqual(['write settled, lock held', 'sink closed', 'destroy resolved, lock free']);
   }, 60_000);
 
-  // 20-RV-10 (review round 2, Gemini #2): with the bound spent before the drain is quiet, the sink's close either
+  // 20-RV-10 (review round 2, review finding #2): with the bound spent before the drain is quiet, the sink's close either
   // finishes within destroy()'s bound, a failure logged as that step's, or is never called once destroy() resolved.
 
   it('a spent bound: the sink\'s close still finishes before destroy() resolves, and its failure is logged as the step\'s', async () => {
@@ -920,7 +920,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect(d.logs.some((line) => line.startsWith('MCPack: at shutdown, closing the evidence sink failed ('))).toBe(true);
   }, 60_000);
 
-  // 20-RV-10 (review round 2, Gemini #5): step 8 waits for the drain duty's release, within the journal's bound,
+  // 20-RV-10 (review round 2, review finding #5): step 8 waits for the drain duty's release, within the journal's bound,
   // before the store closes, so the release can still zero the heartbeat (a surviving copy takes the duty at once).
 
   it('a spent bound: the drain duty\'s release, held back by a write that ignores its abort, still zeroes the heartbeat', async () => {
@@ -948,7 +948,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect(statSync(hb).mtimeMs).toBe(0);
   }, 60_000);
 
-  // 20-RV-10 (Gemini #5 (b)): the stops of the sweep and events duties, unregistered in step 1, are waited for within
+  // 20-RV-10 (review finding #5 (b)): the stops of the sweep and events duties, unregistered in step 1, are waited for within
   // the journal's bound before its locks are released, with a spent bound too.
 
   it('a spent bound: the sweep duty\'s stop is waited for, within the journal\'s bound, before destroy() resolves', async () => {

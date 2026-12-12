@@ -4,17 +4,17 @@ plan: RV-10
 status: complete
 board_checkpoint: not triggered (no record shape, rule ID, limit, exit code, order or bound changed; destroy()'s worst case stays D plus the journal's bound, except the double fault noted under Decisions)
 ---
-# 20-RV-10 Summary: the shutdown and duty path, from the third review round (R2-2, Gemini #2 and #5)
+# 20-RV-10 Summary: the shutdown and duty path, from the third review round (R2-2, review finding #2 and #5)
 
 | ID | Finding | Fix |
 |---|---|---|
 | R2-2 | A drain duty lost or resigned waited for ever on a sink write that never settles (`dutyStopped`, `quiet`), so its slot stayed busy and it never claimed the duty again | `dutyStopped` and `quiet` take an optional `deadline` and answer whether the drain was quiet by then. The drain duty's `work.stop`, for `lost` and `resigned` only, waits until `sinkTimeoutMs` + `durableWaitTimeoutMs`, then releases the duty and logs `DRAIN_WRITE_UNSETTLED_LINE` once (docs/evidence.md, Messages). The shutdown's own stop (`stopped`) still waits without a deadline; step 8 bounds it |
-| Gemini #2 | `destroy()` could resolve while step 7's `sink.close()` was starting or running, and a failure of it was swallowed | Step 7's close is one tracked promise. If step 7's wait (until start + D) ends first, step 8 waits for it within the journal's bound and logs its failure as that step's. Past the bound a close not yet called is cancelled (never called), and the log says so; one still running is logged as not finished. The signed order holds: the close still follows `quiet` |
-| Gemini #5 (a) | `closeStore` closed the store before `released` settled, so the late `giveUp` could not read the epoch and left the heartbeat unzeroed (a survivor waited 15 s) | `closeStore` waits for `released` first, within the journal's bound, then closes the store |
-| Gemini #5 (b) | Step 1's sweep and events stops weren't waited for past a spent bound | Passed to `closeStore` and waited for with `released`, same bound (the compaction stop too, as it is in the same list) |
-| Gemini #5 (c) | A second concurrent `duties.stop()` or `resign()` returned at once | Both keep the first call's promise; a `resign()` after a stop began shares the stop's |
+| review finding #2 | `destroy()` could resolve while step 7's `sink.close()` was starting or running, and a failure of it was swallowed | Step 7's close is one tracked promise. If step 7's wait (until start + D) ends first, step 8 waits for it within the journal's bound and logs its failure as that step's. Past the bound a close not yet called is cancelled (never called), and the log says so; one still running is logged as not finished. The signed order holds: the close still follows `quiet` |
+| review finding #5 (a) | `closeStore` closed the store before `released` settled, so the late `giveUp` could not read the epoch and left the heartbeat unzeroed (a survivor waited 15 s) | `closeStore` waits for `released` first, within the journal's bound, then closes the store |
+| review finding #5 (b) | Step 1's sweep and events stops weren't waited for past a spent bound | Passed to `closeStore` and waited for with `released`, same bound (the compaction stop too, as it is in the same list) |
+| review finding #5 (c) | A second concurrent `duties.stop()` or `resign()` returned at once | Both keep the first call's promise; a `resign()` after a stop began shares the stop's |
 
-**Commits** (`fix/20-review3-shutdown`): `ab16b16` test R2-2 (fails); `1e4a653` fix R2-2; test Gemini #2 (fails); `abed952` fix #2; `14f504b` test #5 a to c (fail); `845dee5` fix #5 (c); `292f4cd` fix #5 (a) and (b), the CHANGELOG line and the docs; this summary.
+**Commits** (`fix/20-review3-shutdown`, rebased on `feat/20-conformance-e2e` at 864a1d5): `git log --oneline feat/20-conformance-e2e..HEAD`: for each of R2-2, #2 and #5, a failing test and then its fix (#5: (c) first, then (a) and (b) with the CHANGELOG line and the docs), then this summary.
 
 Each test was seen to fail before its fix: R2-2 ("still waiting" after 5 s); #2 (close unfinished and a hung-write close called after destroy); #5 (heartbeat mtime not 0; destroy resolved before the sweep stop; destroy resolved in 2 ms with a hung stop; `stop()` and `resign()` second call resolved at once).
 
