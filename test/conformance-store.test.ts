@@ -599,6 +599,33 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
     expect(messageOf(await run(getter, h), 'C1')).toBe('latest on fresh storage answered a value that is not a checkpoint, not null');
   });
 
+  it('V1: a rejection that quotes any field value of the checkpoint fails; a fixed text with short numbers and a method name passes (n4)', async () => {
+    const h = memoryCheckpointStores();
+    /** Its refusals of a malformed checkpoint say `text(the checkpoint)`, read from the array's element for the array case. */
+    const refusing = (text: (cp: Record<string, unknown>) => string): StoreOpener =>
+      wrapping(h, (inner) => ({
+        append: (cp: Checkpoint, signal: AbortSignal) =>
+          inner.append(cp, signal).catch(() => {
+            const c = (Array.isArray(cp) ? cp[0] : cp) as Record<string, unknown>;
+            throw new Error(`MCPack test store: refused a checkpoint (${text(c)}).`);
+          }),
+      }));
+    const quotes: [string, (cp: Record<string, unknown>) => string][] = [
+      ['the end of a digest', (cp) => String(cp['evidenceHead']).slice(-12)],
+      ['the seq', (cp) => String(cp['seq'])],
+      ['the deployment', (cp) => String(cp['deployment'])],
+      ["the setting's key ID", (cp) => String((cp['setting'] as { contentKeyId: unknown }).contentKeyId)],
+      ['the ts', (cp) => String(cp['ts'])],
+    ];
+    for (const [what, text] of quotes) {
+      const report = await run(refusing(text), h);
+      expect([what, failing(report)]).toEqual([what, ['V1']]);
+      expect(messageOf(report, 'V1')).toBe('the rejection of case 1 of 13 (an array, not an object) quotes the checkpoint');
+    }
+    const fixed = await run(refusing(() => 'v is not 0; a sha384 digest is 96 hex digits; a deployment ID is at most 64 characters'), h);
+    expect(failing(fixed)).toEqual([]);
+  });
+
   it("V1: a rejection that is a string, or whose message can't be read; X4: a hook that can't be read stops the check", async () => {
     const h = memoryCheckpointStores();
     const stringly = wrapping(h, (inner) => ({
