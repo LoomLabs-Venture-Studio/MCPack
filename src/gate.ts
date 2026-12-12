@@ -462,7 +462,9 @@ export interface Gate {
   /**
    * Internal (20-11a; §5.1 step 2): resolves once nothing the gate took
    * before it started closing is in flight: no call in `callTool`, no
-   * decision or dead-letter action, and no run on approval.
+   * decision or dead-letter action, no run on approval, and no tool answer
+   * of a reserved call or a run still to come or still being recorded, a
+   * late one (after the handler timeout) included (20-RV-2).
    */
   workIdle(): Promise<void>;
 }
@@ -1067,6 +1069,12 @@ export function createGate(opts: GateOptions): Gate {
 
   // One person's turns (D-18-46), shared by the pipeline and the run on approval (18-11).
   const queue = createReservationQueue();
+  // §15.1 step 2 (20-RV-2): a reserved call's or run's answer is work in flight from its dispatch until its records are
+  // committed, so a result that comes after the handler timeout is written before the final drain fixes its target.
+  const trackAnswer = (answered: Promise<void>): void => {
+    work.enter();
+    void answered.then(work.leave);
+  };
   const pipeline = createPipeline({
     // The gate clock: every stage reads the call's time from it, once per call (R1-A-14, R1-C-7).
     now,
@@ -1084,6 +1092,7 @@ export function createGate(opts: GateOptions): Gate {
     // Reservations (18-09), holds and the check-back (18-10) are on by default; a test may replace any hook.
     // Stage 8 always has one: an admitHold given as undefined keeps the gate's own.
     hooks: withAdmissionWatch({ ...quotas.hooks, ...holdHooks, ...opts.hooks }, opts.hooks?.admitHold ?? admitHold),
+    track: trackAnswer,
     dispatch: (call: StagedCall, signal: AbortSignal): Promise<CallToolResult> => {
       // An operation MCPack named carries its idempotency key on every attempt
       // (D-18-44; ADR-003 §5.4), so a tool whose upstream supports one can
@@ -1127,6 +1136,7 @@ export function createGate(opts: GateOptions): Gate {
     roleOf: (principal) => roleFor(principal),
     queue,
     now,
+    track: trackAnswer,
     dispatch: (call: StagedCall, run: RunContext, signal: AbortSignal): Promise<CallToolResult> =>
       toBackend(
         call,
