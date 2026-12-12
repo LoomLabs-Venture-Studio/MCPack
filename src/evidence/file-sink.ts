@@ -11,10 +11,13 @@
  * - **Durable before acknowledged.** A batch's lines are written and the file
  *   fsynced (and the directory, when a file was created) before `write`
  *   resolves; a file is fsynced before the next one is started.
- * - **Idempotent by `evidenceSeq`.** It skips records at or below the
- *   highest it holds, so a replay after a crash duplicates nothing. After a
- *   crash, a torn last line (an unacknowledged write) is cut when the sink
- *   next opens. A batch that doesn't continue what it holds (only after
+ * - **Idempotent by `evidenceSeq`,** against what its files hold now
+ *   (§9.4 rule 3). It skips records at or below the highest the files hold,
+ *   so a replay after a crash duplicates nothing, and neither does a write
+ *   after another instance over the same directory wrote: before each write
+ *   it checks the newest file's name and size, and reads its tail again when
+ *   either changed. After a crash, a torn last line (an unacknowledged write)
+ *   is cut when the sink next reads it. A batch that doesn't continue what it holds (only after
  *   files were removed by hand) starts a new file, so the break shows in the
  *   file names and in `verifyEvidenceChain`.
  * - **Checkpoints** (`checkpoints`): `checkpoints.jsonl` in the same
@@ -25,9 +28,10 @@
  *   across processes (the drain becomes a single duty in 19-12).
  * - **Several copies** (plan 19-12): only the drain duty's holder sends, and
  *   to a reference file sink (the default or one configured as
- *   `config.evidence.sink`) only while it also holds the duty's lock; before
- *   it starts sending, the sink is reopened ({@link fileSinkReopen}), so it
- *   reads again what another copy appended meanwhile.
+ *   `config.evidence.sink`) only while it also holds the duty's lock, so the
+ *   files take one appender at a time. Before it starts sending, the sink is
+ *   reopened ({@link fileSinkReopen}); each write also reads again what
+ *   another copy appended meanwhile (above).
  * - **Retention** is the operator's: old evidence files may be moved or
  *   deleted, never the newest (the sink appends to it).
  *
@@ -128,10 +132,11 @@ const REOPEN = new WeakMap<object, () => Promise<void>>();
  * Internal: when `sink` is a reference file sink (made by
  * {@link fileEvidenceSink} or {@link createFileEvidenceSink}), its reopen;
  * else undefined. Several copies (plan 19-12; review I-5): its files take
- * one appender at a time, and the highest `evidenceSeq` it holds is kept in
- * memory, so a copy that starts sending reopens it first: the handle closes,
- * and the next write reads the newest file again, with the same `dir`,
- * `maxFileBytes` and `io`. `src/evidence/sink.ts` calls it to recognise a
+ * one appender at a time, and a copy that starts sending reopens it first:
+ * the handle closes, and the next write reads the newest file again, with
+ * the same `dir`, `maxFileBytes` and `io`. Since M1 each write also checks
+ * whether the files changed (`refresh`), so the reopen is no longer what
+ * keeps copies from writing a record twice; it stays as a fresh start. `src/evidence/sink.ts` calls it to recognise a
  * configured one, which it returns as it is (carry 22, 20-02), and
  * `src/serve.ts` to reopen the sink before sending.
  *
@@ -159,10 +164,10 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     throw new Error(`MCPack: fileEvidenceSink's maxFileBytes must be a positive whole number of bytes, but it is ${describeValue(maxFileBytes)}.`);
   }
 
-  /** The highest `evidenceSeq` held; 0 for none. */
+  /** The highest `evidenceSeq` held, as this instance last read or wrote it; 0 for none. */
   let held = 0;
-  /** The newest file, open for appending. */
-  let current: { handle: FileHandle; bytes: number } | undefined;
+  /** The newest file, open for appending: its name, and its size as this instance last read or wrote it. */
+  let current: { handle: FileHandle; name: string; bytes: number } | undefined;
   let opening: Promise<void> | undefined;
   /** One write at a time (the drain never overlaps them; a direct caller might). */
   let queue: Promise<unknown> = Promise.resolve();
@@ -214,7 +219,28 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       await handle.close();
     }
     // Appends only (O_APPEND): a write never lands anywhere but the end.
-    current = { handle: await io.open(path, 'a', 0o600), bytes: keep };
+    current = { handle: await io.open(path, 'a', 0o600), name: newest, bytes: keep };
+  };
+
+  /**
+   * §9.4 rule 3 (M1): idempotence holds against what the files hold now. Another instance over the same directory
+   * (another copy of the deployment; the drain moves between copies) may have written since this one last read or
+   * wrote: appended to the newest file, or started a newer one. Both show here, without reading any file: the newest
+   * name, from the directory, and its size, from the open handle, against what this instance last knew. Only when
+   * either changed is the tail read again (`prepare`, on the next `ready`). Whole lines are only ever appended
+   * (O_APPEND) or a torn tail cut, so any change moves the size or the newest name.
+   */
+  const refresh = async (): Promise<void> => {
+    if (opening === undefined) return;
+    try {
+      const names = (await io.readdir(dir)).filter((name) => EVIDENCE_FILE.test(name)).sort();
+      const newest = names[names.length - 1];
+      if (current === undefined ? newest === undefined : newest === current.name && (await current.handle.stat()).size === current.bytes) return;
+    } catch (error: unknown) {
+      await closeCurrent();
+      throw error;
+    }
+    await closeCurrent();
   };
 
   const ready = (): Promise<void> => {
@@ -227,6 +253,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   const writeBatch = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
     signal.throwIfAborted();
+    await refresh();
     await ready();
     let last = held;
     let text = '';
@@ -247,7 +274,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
             current = undefined;
           }
           text = '';
-          current = { handle: await io.open(join(dir, evidenceFileName(seq)), 'a', 0o600), bytes: 0 };
+          current = { handle: await io.open(join(dir, evidenceFileName(seq)), 'a', 0o600), name: evidenceFileName(seq), bytes: 0 };
           created = true;
         }
         text += line;

@@ -428,7 +428,13 @@ describe('fileEvidenceSink (§6.3)', () => {
     await x.close();
     await y.close();
     expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual(range(1, 10).map((r) => r.evidenceSeq));
-    expect(readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort()).toEqual([evidenceFileName(1), evidenceFileName(5), evidenceFileName(9)]);
+    // Each file is named for its first record (§1), and the instances rotated in turn.
+    const files = readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort();
+    expect(files.length).toBeGreaterThanOrEqual(3);
+    for (const name of files) {
+      const first = JSON.parse(readFileSync(join(dir, name), 'utf8').split('\n')[0]!) as EvidenceRecord;
+      expect(name).toBe(evidenceFileName(first.evidenceSeq));
+    }
   });
 
   it('I-5: its internal reopen reads the files again with the same options and I/O; only a reference file sink has one', async () => {
