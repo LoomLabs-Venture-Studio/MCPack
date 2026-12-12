@@ -273,7 +273,9 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         if (seq <= last) continue;
         const line = `${JSON.stringify(record)}\n`;
         const bytes = Buffer.byteLength(line, 'utf8');
-        const continues = last === 0 || seq === last + 1;
+        // Only the next record continues the open file: an emptied first file (its one line torn) holds 0, and a
+        // batch starting past 1 goes to a file of its own, named for its first record (§1).
+        const continues = seq === last + 1;
         if (current === undefined || !continues || (current.bytes > 0 && current.bytes + bytes > maxFileBytes)) {
           // Finish the file (written and fsynced) before the next one starts.
           if (current !== undefined) {
