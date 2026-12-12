@@ -56,6 +56,6 @@ The conformance, overlap and short-write suites were run three more times in a r
 - **`src/conformance/store.ts`** (on the stay-out list) changed by three comment lines: R2-9 asks for `checkCheckpointStore`'s doc comment, which lives there. No code changed.
 - The torn-tail test file (the second reviewer #7) landed in the the second reviewer #3 test commit (`git add test`), so the #7 fix commit has no test of its own beside it. The fix commit for `takeTurn`'s abort branch is folded into the #7 commit.
 
-## For the CTO
+## Decision taken (the CTO's)
 
-- **The checkpoint store has the same residual.** `checkpoints.jsonl` appends go through the duty's fence (an epoch), not the OS lock, and the check-then-append in `append` isn't atomic across processes (the module comment says so). The same hung-write case at shutdown applies. Two instances in one process are not covered by the new turn, since the task named evidence writes. I left both alone and did not stop; say if you want the turn extended to checkpoint appends (a small change).
+The turn now covers the file checkpoint store's appends too: its own turn per directory (the real path plus the checkpoint file's name), so an append never waits behind an evidence write. Two instances appending the same checkpoint at once leave one line, and the other is acknowledged again, as C1 expects for a duplicate. The known limit (CHANGELOG, §15.1 step 8) now names checkpoint appends across processes as well.
