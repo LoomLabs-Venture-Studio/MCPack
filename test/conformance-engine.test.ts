@@ -23,7 +23,7 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
@@ -812,6 +812,26 @@ function scanSuite(text: string): SuiteScan {
   visit(sf);
   return { imports, reserved, caps };
 }
+
+describe('#14: the texts a check reports cite docs/contracts.md, never the draft\'s numbers', () => {
+  it('every § in a string or template literal of src/conformance/ follows "docs/contracts.md "', () => {
+    const dir = join(ROOT, 'src', 'conformance');
+    const found: string[] = [];
+    for (const name of readdirSync(dir).filter((f) => f.endsWith('.ts'))) {
+      const sf = ts.createSourceFile(name, readFileSync(join(dir, name), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+      const visit = (node: ts.Node): void => {
+        if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
+          for (const match of node.text.matchAll(/§/g)) {
+            if (!node.text.slice(0, match.index).endsWith('docs/contracts.md ')) found.push(`${name}:${sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1}`);
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+    }
+    expect(found).toEqual([]);
+  });
+});
 
 describe('D-20-05: the engine checks judge with core\'s code', () => {
   it('src/conformance/engine.ts imports runEngine and readEngineOutput from core, and has no rule ID or cap of its own', () => {
