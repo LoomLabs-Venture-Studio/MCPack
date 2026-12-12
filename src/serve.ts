@@ -2428,6 +2428,16 @@ export function createSweepDuty(sweepIdle: () => Promise<void>, waitMs: number):
 }
 
 /**
+ * The operator line when a drain duty lost or resigned outside the shutdown was released with a sink write still
+ * running (20-RV-10) **[DOCUMENTED]**. Another copy's drain is safe meanwhile: a sink is idempotent against what its
+ * storage holds now (docs/contracts.md §9.4 rule 3).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const DRAIN_WRITE_UNSETTLED_LINE =
+  "MCPack: an evidence sink write didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.";
+
+/**
  * The operator line when a copy holding the drain duty couldn't write the
  * one-time confirmation it verified at startup (20-04) **[DOCUMENTED]**.
  *
@@ -2521,11 +2531,17 @@ async function startDuties(assembled: Assembled, journal: JournalSetup, slot: Jo
     },
     stop: async (reason) => {
       // A clean stop is the drain's own (its shutdown checkpoint, as holder); otherwise it stands by.
+      // 20-RV-10: a duty lost or resigned outside the shutdown waits for a sink write that never settles for the sink
+      // timeout plus the journal's bound only, then goes (rule 3, §9.4); the shutdown's wait is the journal's close's.
+      const by = performance.now() + journal.evidence.config.sinkTimeoutMs + journal.config.durableWaitTimeoutMs;
+      let unsettled = false;
       if (reason === 'stopped') await drain?.stop();
-      else await drain?.dutyStopped();
+      else unsettled = (await drain?.dutyStopped({ deadline: by })) === false;
       // The lock is released after this: no sink write may still run then, even one past its abort or the shutdown's
       // deadline (20-RV-4), and no checkpoint append may still be writing.
-      await drain?.quiet();
+      if (reason === 'stopped') await drain?.quiet();
+      else unsettled = (await drain?.quiet({ deadline: by })) === false || unsettled;
+      if (unsettled) (log ?? ((line: string) => console.error(line)))(DRAIN_WRITE_UNSETTLED_LINE);
       await Promise.allSettled([...(slot.checkpointAppends ?? [])]);
     },
   });

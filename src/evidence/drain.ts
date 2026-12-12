@@ -259,17 +259,20 @@ export interface EvidenceDrain {
    * 20-RV-4: resolves once nothing of the drain runs: no sink write it
    * started (one that ignored its abort included) and, after
    * {@link EvidenceDrain.stop}, neither its work nor the stop. It has no
-   * deadline: the drain duty's lock is released, and the sink closed, only
-   * after it, so §15.1's order holds when the shutdown's bound is spent.
+   * deadline by default: the drain duty's lock is released, and the sink closed,
+   * only after it, so §15.1's order holds when the shutdown's bound is spent.
+   * 20-RV-10: a duty lost or resigned outside the shutdown gives a `deadline`
+   * (steady clock), and the answer says whether the drain was quiet by then.
    */
-  quiet(): Promise<void>;
+  quiet(options?: { readonly deadline?: number }): Promise<boolean>;
   /** This copy took the drain duty (plan 19-12): read the stored position again and send from there. */
   dutyStarted(): Promise<void>;
   /**
    * It lost or gave up the duty: a write in flight aborted, the window dropped; resolves once nothing sends, a sink
-   * write that ignores its abort included (20-RV-4).
+   * write that ignores its abort included (20-RV-4). 20-RV-10: until `deadline` (steady clock; none: for ever); the
+   * answer is false when a write was still running then.
    */
-  dutyStopped(): Promise<void>;
+  dutyStopped(options?: { readonly deadline?: number }): Promise<boolean>;
   status(): DrainStatus & { readonly position: Position };
 }
 
@@ -761,13 +764,18 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       })();
       return stopping;
     },
-    async quiet(): Promise<void> {
-      for (;;) {
-        const pending: unknown[] = [writesSettled()];
-        if (stopping !== undefined) pending.push(stopping, finishing, running);
-        await Promise.allSettled(pending);
-        if (writes.size === 0 && (stopping === undefined || running === undefined)) return;
-      }
+    quiet({ deadline = Number.POSITIVE_INFINITY }: { readonly deadline?: number } = {}): Promise<boolean> {
+      return settlesBy(
+        (async () => {
+          for (;;) {
+            const pending: unknown[] = [writesSettled()];
+            if (stopping !== undefined) pending.push(stopping, finishing, running);
+            await Promise.allSettled(pending);
+            if (writes.size === 0 && (stopping === undefined || running === undefined)) return;
+          }
+        })(),
+        deadline,
+      );
     },
     async dutyStarted(): Promise<void> {
       if (stopped || final) return;
@@ -786,20 +794,21 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       wait = backoff.min;
       void pump();
     },
-    async dutyStopped(): Promise<void> {
+    async dutyStopped({ deadline = Number.POSITIVE_INFINITY }: { readonly deadline?: number } = {}): Promise<boolean> {
       clearTimeout(retry);
       clearTimeout(paced);
       retry = undefined;
       paced = undefined;
       inFlight?.abort(new Error('MCPack: the evidence drain duty moved to another copy.'));
-      await running;
       // 20-RV-4: the duty's lock is released after this, so a write that ignored its abort is waited for too.
-      await writesSettled();
+      // 20-RV-10: until the deadline outside the shutdown (rule 3, §9.4, makes another copy's drain safe meanwhile).
+      const settled = await settlesBy(Promise.all([running, writesSettled()]), deadline);
       window = [];
       windowSizes.length = 0;
       windowBytes = 0;
       beyond = true;
       wasSending = false;
+      return settled;
     },
     status() {
       return { ...counts, position };
