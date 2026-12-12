@@ -429,7 +429,11 @@ function guarded(suite: Suite, id: string, body: (run: CheckRun) => Promise<Chec
 
 // ── Compare-and-append (C1–C6) ───────────────────────────────────────────────
 
-/** CK-4's cases (test/checkpoints.test.ts), named; `first` and `second` are a chain's first two. */
+/**
+ * CK-4's cases (test/checkpoints.test.ts), named, and the first checkpoint
+ * sent again after the second: only the latest is acknowledged again, not
+ * every checkpoint the store holds. `first` and `second` are a chain's first two.
+ */
 function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly (readonly [string, Checkpoint])[] {
   const other = b.digest();
   return [
@@ -443,6 +447,7 @@ function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly 
     ['the first checkpoint with another ts', changed(first, { ts: first.ts + 4 })],
     ['the second checkpoint', second],
     ['the second checkpoint again', second],
+    ['the first checkpoint again, after the second', first],
   ];
 }
 
@@ -475,7 +480,7 @@ async function compareAndAppend(suite: Suite): Promise<CheckOutcome> {
   return PASS;
 }
 
-/** C2: after every conflict, latest is what it was before the append. */
+/** C2: the case table in order; after every conflict, latest is what it was before the append. */
 async function unchangedByConflict(run: CheckRun): Promise<undefined> {
   const store = await run.open();
   const b = new Builder(seeded(run.suite.seed), A);
@@ -483,19 +488,21 @@ async function unchangedByConflict(run: CheckRun): Promise<undefined> {
   const second = b.make(first);
   const cases = caseTable(b, first, second);
   const known = [['the first checkpoint', first], ['the second checkpoint', second]] as const;
-  // Case 1 on the empty store; cases 4 to 8 on a store holding the first checkpoint.
-  for (const k of [1, 2, 4, 5, 6, 7, 8]) {
-    const [name, cp] = cases[k - 1]!;
-    if (k === 2) {
-      await run.mustAppend(store, cp, 'the first checkpoint');
+  let top: Checkpoint | null = null;
+  for (const [i, [name, cp]] of cases.entries()) {
+    const verdict = appendVerdict(top, cp);
+    if (verdict === 'append') {
+      // The chain grows only through the cases that extend it; C1 judges every other answer.
+      await run.mustAppend(store, cp, name);
+      top = cp;
       continue;
     }
     const before = await run.latest(store);
     const { answer } = await run.append(store, cp);
-    if (answer !== 'conflict') continue; // C1 judges the answer.
+    if (answer !== 'conflict') continue;
     const after = await run.latest(store);
     if (!sameLatest(before, after)) {
-      throw new Stop(`after case ${k} of ${cases.length} (${name}) answered conflict, latest answered ${run.read(after, known)}, not ${run.read(before, known)}`);
+      throw new Stop(`after case ${i + 1} of ${cases.length} (${name}) answered conflict, latest answered ${run.read(after, known)}, not ${run.read(before, known)}`);
     }
   }
   return undefined;
