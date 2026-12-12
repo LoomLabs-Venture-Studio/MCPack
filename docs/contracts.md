@@ -1081,7 +1081,7 @@ export interface EvidenceSink {
 2. **Never above what it holds** (I5).
    - Core counts an answer at or below what it already holds as a failure, and sends the records again after backoff.
    - Core counts an answer above the batch's last record as that record.
-3. **Idempotent by `evidenceSeq`** (I1–I4), against what the storage holds now. A record at or below the highest the storage holds when the batch is written is skipped, so a replay leaves each record once: across a new instance over the same storage, and across instances open at the same time. Each copy of a deployment opens its own instance, and the drain moves between them.
+3. **Idempotent by `evidenceSeq`** (I1–I4), against what the storage holds now. A record at or below the highest the storage holds when the batch is written is skipped, so a replay leaves each record once: across a new instance over the same storage, and across instances open at the same time, even when their writes start at the same moment (I4 starts two at once). Each copy of a deployment opens its own instance, and the drain moves between them. Reading what the storage holds and appending must therefore be one step, not two.
 4. **Stores records exactly as given**, in `evidenceSeq` order.
    - A sink must not reject, drop or rewrite a field it doesn't know. Phase 21 adds optional fields (§9.3) (O3).
    - `verifyEvidenceChain` must pass over what the sink returns (O1).
@@ -1712,7 +1712,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | I1 | idempotent_ack | The same batch sent twice: both raw answers are its last `evidenceSeq` |
 | I2 | idempotent_ack | A batch overlapping what is held: the raw answer is its last record |
 | I3 | idempotent_ack | A stale batch, all below what is held: the raw answer is the highest held, never lower. A sink that always answers a huge number fails here and in I5 |
-| I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3. So do two instances opened before either writes, with overlapping writes and replays interleaved between them and neither closed in between. After the first two instances, and at the end, `readBack` holds each `evidenceSeq` once, unchanged, in order, and passes `verifyEvidenceChain` |
+| I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3. So do two instances opened before either writes, with overlapping writes and replays interleaved between them and neither closed in between, and with writes of both started at the same moment (`Promise.all`). After the first two instances, and at the end, `readBack` holds each `evidenceSeq` once, unchanged, in order, and passes `verifyEvidenceChain` |
 | I5 | idempotent_ack | Every raw answer is a whole number, and none is above the highest record `readBack` shows with every record before it (an answer of n says 1..n are held) |
 | O1 | record_ordering | `readBack` is contiguous from 1, ascending, and passes `verifyEvidenceChain` |
 | O2 | record_ordering | With a clock reset in the records (`ts` going down), order still follows `evidenceSeq`, and O1 holds |
@@ -1904,7 +1904,7 @@ It differs from the running drain:
 - **Then the journal and the backend close, together.** Both run even after start + D.
 
 The two closes:
-- **The journal** first waits, within the same bound, for the drain duty's release and for step 1's duty stops (a copy that stopped sending has then zeroed its heartbeat, so another copy takes the duty at once), then flushes whatever is still queued, writes the clock records and releases its locks. Its bound is `durableWaitTimeoutMs`: default 2,000 ms, range 100–60,000. A sink write that never settles, even past its abort, holds the locks back for this bound only, and the sink's `close()` (step 7) is never called under it: another copy may then take the drain and write while it still runs, which is safe because a conforming sink is idempotent against what its storage holds now, across instances open at the same time (rule 3, §9.4).
+- **The journal** first waits, within the same bound, for the drain duty's release and for step 1's duty stops (a copy that stopped sending has then zeroed its heartbeat, so another copy takes the duty at once), then flushes whatever is still queued, writes the clock records and releases its locks. Its bound is `durableWaitTimeoutMs`: default 2,000 ms, range 100–60,000. A sink write that never settles, even past its abort, holds the locks back for this bound only, and the sink's `close()` (step 7) is never called under it: another copy may then take the drain and write while it still runs. That is safe for a sink that conforms to rule 3 (§9.4): one that is idempotent against what its storage holds now, across instances open at the same time, including writes that overlap. MCPack's file sink is protected across processes by the drain's lock, not by itself (within one process its instances take turns), so it is not safe in this one case: a local write that hangs past this bound while another copy appends to the same files. A cross-process lock for the file sink is planned.
 - **The backend:**
   - proxy mode stops the upstream: up to 2,000 ms after ending its stdin, then up to 2,000 ms after `SIGTERM`, then `SIGKILL`;
   - wrap mode closes the in-memory client;

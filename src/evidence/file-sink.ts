@@ -16,7 +16,10 @@
  *   so a replay after a crash duplicates nothing, and neither does a write
  *   after another instance over the same directory wrote: before each write
  *   it checks the newest file's name and size, and reads its tail again when
- *   either changed. After a crash, a torn last line (an unacknowledged write)
+ *   either changed. Within a process that check and the append that follows
+ *   it are one turn taken by every instance over the same directory (its real
+ *   path; {@link takeTurn}), so two instances writing at the same moment hold
+ *   each record once. Across processes the turn is the drain's lock (below). After a crash, a torn last line (an unacknowledged write)
  *   is cut when the sink next reads it. A batch that doesn't continue what it
  *   holds (only after files were removed by hand) starts a new file, so the
  *   break shows in the file names and in `verifyEvidenceChain`.
@@ -29,7 +32,10 @@
  * - **Several copies** (plan 19-12): only the drain duty's holder sends, and
  *   to a reference file sink (the default or one configured as
  *   `config.evidence.sink`) only while it also holds the duty's lock, so the
- *   files take one appender at a time. Before it starts sending, the sink is
+ *   files take one appender at a time. The one exception is a local write
+ *   that hangs past the journal's close bound at shutdown while another copy
+ *   appends (docs/contracts.md §15.1 step 8); a cross-process lock is
+ *   Phase 22's. Before it starts sending, the sink is
  *   reopened ({@link fileSinkReopen}); each write also reads again what
  *   another copy appended meanwhile (above).
  * - **Retention** is the operator's: old evidence files may be moved or
@@ -74,6 +80,48 @@ export const EVIDENCE_FILE = /^evidence-(\d{16})\.jsonl$/;
 
 /** How much of the newest file's end is read at open: more than any one line (a record is at most 17,408 bytes). */
 const TAIL_BYTES = 65_536;
+
+/**
+ * Each directory's turn, by its real path: the tail of a chain of the instances waiting for it. A turn is one
+ * refresh, check and append (`writeBatch`); an entry is dropped once its last waiter has had its turn.
+ */
+const TURNS = new Map<string, Promise<void>>();
+
+/**
+ * Wait for the turn on `key`; resolves with the function that gives it up (call it once). A wait that `signal`
+ * aborts rejects with its reason and gives its place up at once, so the instances behind it wait only for the one
+ * ahead.
+ */
+async function takeTurn(key: string, signal: AbortSignal): Promise<() => void> {
+  const ahead = TURNS.get(key);
+  let release!: () => void;
+  const mine = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = (ahead ?? Promise.resolve()).then(() => mine);
+  TURNS.set(key, tail);
+  void tail.then(() => {
+    if (TURNS.get(key) === tail) TURNS.delete(key);
+  });
+  if (ahead === undefined) return release;
+  let onAbort: (() => void) | undefined;
+  try {
+    await Promise.race([
+      ahead,
+      new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } catch (error: unknown) {
+    release();
+    throw error;
+  } finally {
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+  }
+  return release;
+}
 
 /** The file name for a file starting at `evidenceSeq`. @since v2.0 (Phase 19) */
 export function evidenceFileName(evidenceSeq: number): string {
@@ -261,8 +309,29 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     return opening;
   };
 
-  const writeBatch = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
+  /** This directory's key for the turn: its real path, so a link and the directory itself share one. Found once. */
+  let turnKey: string | undefined;
+  const keyOfDir = async (): Promise<string> => {
+    if (turnKey === undefined) {
+      await io.mkdir(dir, { recursive: true, mode: 0o700 });
+      turnKey = await fsp.realpath(dir).catch(() => dir);
+    }
+    return turnKey;
+  };
+
+  /** One write, taking the directory's turn: every instance over it in this process queues here (module comment). */
+  const writeInTurn = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
     signal.throwIfAborted();
+    const release = await takeTurn(await keyOfDir(), signal);
+    try {
+      signal.throwIfAborted();
+      return await writeBatch(batch, signal);
+    } finally {
+      release();
+    }
+  };
+
+  const writeBatch = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
     await refresh();
     await ready();
     let last = held;
@@ -421,7 +490,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
 
   const sink: EvidenceSink = Object.freeze({
     name: 'file',
-    write: (batch: readonly EvidenceRecord[], signal: AbortSignal) => serial(() => writeBatch(batch, signal)),
+    write: (batch: readonly EvidenceRecord[], signal: AbortSignal) => serial(() => writeInTurn(batch, signal)),
     checkpoints,
     close: () => serial(closeCurrent),
   });

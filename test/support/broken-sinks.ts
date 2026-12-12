@@ -327,20 +327,31 @@ export function abortIgnoringSinks(): SinkHarness {
   return harness({ checksSignal: false });
 }
 
-/** Writes record by record, a macrotask apart; on an abort mid-write it leaves half a record behind as held: S2. */
+/** Each storage's turn, for a sink that keeps its writes apart (below). */
+const turns = new WeakMap<MemoryStorage, Promise<unknown>>();
+
+/**
+ * Writes record by record, a macrotask apart; on an abort mid-write it leaves half a record behind as held: S2. Its
+ * writes take turns per storage, as a real sink's storage keeps them apart, so it is atomic across instances (I4 holds).
+ */
 export function tearingSinks(): SinkHarness {
   return harness({
-    store: async (storage, fresh, signal) => {
-      for (const record of fresh) {
-        if (signal.aborted) {
-          const half = Object.fromEntries(Object.entries(record).slice(0, 4));
-          storage.records.push(half);
-          storage.held = record.evidenceSeq;
-          throw fail('aborted mid-write');
+    store: (storage, fresh, signal) => {
+      const run = async (): Promise<void> => {
+        for (const record of fresh.filter((r) => r.evidenceSeq > storage.held)) {
+          if (signal.aborted) {
+            const half = Object.fromEntries(Object.entries(record).slice(0, 4));
+            storage.records.push(half);
+            storage.held = record.evidenceSeq;
+            throw fail('aborted mid-write');
+          }
+          append(storage, [record]);
+          await nextMacrotask();
         }
-        append(storage, [record]);
-        await nextMacrotask();
-      }
+      };
+      const next = (turns.get(storage) ?? Promise.resolve()).then(run, run);
+      turns.set(storage, next.catch(() => undefined));
+      return next;
     },
   });
 }

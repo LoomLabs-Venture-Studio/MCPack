@@ -708,8 +708,8 @@ describe('checkEvidenceSink: a stalled sink costs one bound, not one per check',
   }, SUITE_MS);
 
   it('a stall later on: the checks before it stand', async () => {
-    // I1-I3 write six times and I4 ten: the seventeenth write is I5's first.
-    const h = hangingSinks(16);
+    // I1-I3 write six times and I4 twelve: the nineteenth write is I5's first.
+    const h = hangingSinks(18);
     const report = await checkEvidenceSink(h.open, hooks(h, { sinkTimeoutMs: 100 }));
     expect(report.results.slice(0, 4).every((r) => r.status === 'pass')).toBe(true);
     expect(result(report, 'I5').status).toBe('skip');
