@@ -20,7 +20,9 @@ Another engineer started this plan; their session ended on an account switch. Th
 - after the CTO's review (his two changes):
   - `341c743` test(20-15b): the contracts test holds v1's [PUBLIC, STABLE] declarations outside `src/contracts.ts` (failed first: no marks yet);
   - `0f9d600` docs(20-15b): v1 copies those declarations, marked for the test;
-  - the D-18-37 paragraph in ADR-003's Phase 20 revision, with this summary's update.
+  - the D-18-37 paragraph in ADR-003's Phase 20 revision, with this summary's update;
+- after the CTO's third decision: `docs(20-15b): public doc comments cite v1, not planning text`;
+- rebased on `8f9f6ac` (20-FIX-2 and 20-FIX-3 merged; no conflicts), then: v1 describes both fixes, Appendix B gains them, and this summary's last update.
 
 ## Task 1: the test points at v1 (checked)
 
@@ -37,6 +39,21 @@ A [PUBLIC, STABLE] item that no test held was the drift T-20-15b-01 is meant to 
 - **Test first.** Run before the marks existed (`341c743`), it failed: "declarations no elsewhere block holds: expected [ 'SUITE_VERSION', 'CONTRACTS', …(22) ] to deeply equal []". With the marks (`0f9d600`) the file passes, 142 tests. Five mutations of the page each failed it and were undone: a word changed in a whole declaration (`CheckResult: differs from conformance/report.ts`) and in a member (`MCPackMetrics.clock.recordsLost: differs from src/`), an extra member (`the block shows v, which the mark doesn't name`), a renamed function (`formatReports: no exported declaration …`, and `formatReport` missing), and an unknown path (`MCPackMetrics.clock.nope: no such member in src/`).
 - **The page.** The blocks replace §14.2's export table, the "report" paragraph and §14.3's option tables, and the one-line signatures in §7.1, §7.2, §15.1, §15.2 and §15.4; §13.1 gains the metrics block before its bullets. The signed prose around them stays. §0's intro and §0.3 say which blocks are held to which file.
 - **No item differs from its declaration.** Every declaration's signature and shape is the signed draft's (§3.2, §3.3, §5.1, §5.2, §5.4–§5.6, §9). Their doc comments, now on the page, add text the draft doesn't have; the list is under "Every place v1 differs", item 6.
+
+## Public doc comments cite v1 (the CTO's decision 3)
+
+- **What changed.** In the doc comments of every declaration v1 copies (all of `src/contracts.ts`, and those elsewhere in the second check), each reference to planning text is replaced by the v1 section that says the same (`docs/contracts.md §N`), or dropped where none does: the contracts draft, 19-FORMAT-DRAFT, ADR-001 to ADR-003 and v0's decisions, D-NN-NN decisions, QA and red-team findings, board questions, plan, carry and B-20 numbers. `src/contracts.ts`'s header, which `dist/contracts.d.ts` carries, too. Kept: `@since v2.0 (Phase N)` tags and "`'clock'` was a Phase 18 addition" (version history, not citations), and `checkEvidenceSink`'s "(see the module comment)" (source, not planning text).
+- **Signed wording.** Two comments carry wording the draft signed, and only their citations change: §8.4's `selfApproval` comment ("(ADR-003 §5.2)" is now "(docs/contracts.md §6.2)") and §9's `fenceRefusals` comment ("(carry 27)" dropped). The contracts test's two pinned wordings follow. For the board's close-out list.
+- **Comments only.** `dist/` was built before and after; each `.js` and `.d.ts` file, printed by the TypeScript printer with comments removed, is identical: 238 files, 19 differ in comments only, none in code. (A first check that compared raw scanner tokens reported six false differences: the scanner can't tell a regular expression from a division without context.)
+- **Kept in step.** The page's marked blocks were re-copied from `src/` with the same tool the second check uses, and a new test fails if a marked block cites planning text again (checked by planting "contracts draft §3.1" in one: two tests failed). Internal comments elsewhere in `src/` keep their references.
+
+## 20-FIX-2 and 20-FIX-3 in v1 (after the rebase on `8f9f6ac`)
+
+Read from `20-FIX-2-SUMMARY.md` and `20-FIX-3-SUMMARY.md`. Neither contradicts signed text: both bring the code in line with draft §4.3 (a) and (b) ("a handler timeout or a lost reply after `uncertain` stays dropped"; "only a non-result … is dropped"), and with §4.4's order (a direct call's `quota.failed_error` is a `completed` record that denies). So v1 adds to §6.3 and §9.2 and changes no signed sentence:
+- **v1 §6.3, "What is no answer":** MCPack's own abort (wrap and proxy cancel the request at the handler timeout; a build handler that rethrows exactly `ctx.signal.reason`, while an error of its own is still its answer); a lost connection in wrap and proxy mode (a run on approval before its timeout becomes a dead letter with `lost_reply`, nothing stored; a `sideEffects: 'none'` run fails); what the upstream sent itself stays its answer.
+- **v1 §6.3, the known limit:** no late answer in wrap or proxy mode; such an execution stays `uncertain` (`handler_timeout`) for an operator.
+- **v1 §9.2, "A direct call with no answer":** `quota.uncertain_timeout` or `quota.uncertain_error` (usage reserved, a retry gets the uncertain answer), or for a `sideEffects: 'none'` tool `quota.failed_timeout` or `quota.failed_error` (released); a cancellation before dispatch the same.
+- **Appendix B:** B-20-19 (20-FIX-2) and B-20-20 (20-FIX-3).
 
 ## Task 2: ADR-004 v1 (checked, then corrected)
 
@@ -119,6 +136,7 @@ A [PUBLIC, STABLE] item that no test held was the drift T-20-15b-01 is meant to 
 - v1 §9.9: four rule IDs renamed before 2.0.0; the test checks every released frozen list, not only the last release's (20-15c).
 - v1 §9.8: refusals are recorded only while the journal takes writes (20-15c's finding).
 - v1 §10, §13.2: what a switch does with a running run, and its operator line (20-FIX-1, merged; the line's wording is the CTO's).
+- v1 §6.3 ("What is no answer", the known limit) and §9.2 ("A direct call with no answer"): 20-FIX-2 and 20-FIX-3 as merged (above).
 
 **3. Consequences of signed rules, stated** (no new rule):
 - v1 §3.3 rule 4: `hold` absent or an object, "`null` isn't" (B-20-11's "isn't an object"; 20-05a); "With `allowAll`, there is no such role" (a role in `config.roles`, when there are none).
@@ -144,7 +162,7 @@ A [PUBLIC, STABLE] item that no test held was the drift T-20-15b-01 is meant to 
 - `StorePlace`: a local store may ignore `deployment`; `ApproverClientOptions.timeoutMs` defaults to 30,000;
 - `manifestToolPins` sorts in UTF-16 code-unit order, freezes its result, and refuses a `tools` that isn't an array or an element that isn't an object (20-12a deviation 6);
 - `whenActive`: an active listener resolves before an already-aborted signal is looked at (20-11b's reading of §5.6, which orders only the closed case);
-- several comments cite planning text by the draft's numbers: "contracts draft §3.4", "20-CONTRACTS-DRAFT §5.1; B-20-2", "D-20-07", "D-20-23 (6)", "(carry 27)" (also in the signed §9), "(module comment; §5.4)". On the page, the draft's section numbers aren't v1's. Changing them means editing the comments in `src/`, outside this plan; not done.
+- the comments' planning references were replaced by v1 sections afterwards (the CTO's decision 3, above).
 
 ## The board checkpoint
 
@@ -161,15 +179,18 @@ A [PUBLIC, STABLE] item that no test held was the drift T-20-15b-01 is meant to 
 3. **After the CTO's review:** `.planning/phases/16-sdk2-identity-spike/ADR-003-plan-binding.md` (one paragraph in its Phase 20 revision, as directed) and `ADR-004-v1-APPENDIX-C.md` (20-15a's file: one row in C.2 for that paragraph, so the appendix lists every revision entry; not directed, kept minimal).
 4. **The test reads modifiers by their text** (`getText(file) === 'export'`, as the existing check does): TypeScript's name for the export keyword's syntax kind matches the private-terms list (20-13a met the same). Fixed before the branch left this machine, by folding the fix into the test commit.
 5. **v1 §12's analytics pointer**, so items 105–109 have a home in v1 (Appendix C sent them to v1).
+6. **The comment cleanup** (approved by the CTO as outside the plan's files): comments only, in `src/contracts.ts`, `src/conformance/` (contexts, engine, records, report, sink, store), `src/evidence/file-sink-reader.ts`, `src/manifest/manifest.ts`, `src/metrics.ts` and `src/types.ts`.
 
 ## For the CTO
 
-- **20-FIX-2** is still open, so v1 §6.3 and §9.2 are as signed. If it merges, §6.3, §9.2 and perhaps B.2 change with it.
+- **20-FIX-2 and 20-FIX-3** are merged and described (above).
 - **D-18-37 (the CTO's change 2)** is now in ADR-003's Phase 20 revision, §5a, in that section's style; Appendix A's 18-S9 row points there. D-18-37 isn't in `18-CONTEXT.md` (its decision table has no D-18-37 row, and items 1–19 don't name it), so the paragraph cites where it is: `18-07-SUMMARY.md`, `18-CARRY.md` and `18-PHASE-GATE.md`'s change-log notes.
 - **The history's link to Appendix C and v1** uses relative paths inside `.planning/`; `docs/contracts.md` links the history by absolute GitHub URL (it is on the docs site's path).
-- **Rebase:** not needed: the phase branch is still `e55bfd9`.
+- **Rebase:** on `8f9f6ac`, with no conflicts.
 
 ## Gates
+
+**After the comment cleanup and the rebase on `8f9f6ac`** (Node 22.23.3): `npm run typecheck`, `npm run typecheck:test` and `npm run build` exit 0; `dist/` with comments removed identical before and after the cleanup; `npx vitest run test/contracts.test.ts` 143 passed; `cmp README.md docs/docs.md` no difference; `npm run check:invisible` clean; Task 3's counting command "items 1-139: one row each"; the secret-shape scan prints nothing; the private-terms grep gives 0 for every file in the diff and for `git log -p 8f9f6ac..HEAD`.
 
 **After the CTO's two changes** (Node 22.23.3, at the ADR-003 commit): `npm run typecheck`, `npm run typecheck:test` and `npm run build` exit 0; `npx vitest run test/contracts.test.ts` 142 passed; `cmp README.md docs/docs.md` no difference; `npm run check:invisible` 659 files clean; Task 3's counting command "items 1-139: one row each"; the secret-shape scan prints nothing; the private-terms grep gives 0 for every file in the diff and for `git log -p e55bfd9..HEAD`. Coverage wasn't rerun (no source change; the CTO's gate list for this round).
 
