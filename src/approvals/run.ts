@@ -89,7 +89,7 @@ import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
 import { matchesContentHash, readStoredPrincipal, requestKeyOf } from '../holds/hold-store.js';
-import type { BatchParts, CallHoldRecord, ExecutionRecord, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredRequest } from '../holds/hold-store.js';
+import type { BatchParts, CallHoldRecord, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredExecution, StoredRequest } from '../holds/hold-store.js';
 import { sealAd } from '../crypto/seal.js';
 import { operationKeyOf } from '../pipeline/reserve.js';
 import type { OperationRecord, Quotas, UsageChange } from '../pipeline/reserve.js';
@@ -274,7 +274,7 @@ export function createRunner(opts: RunnerOptions): Runner {
   const checkAndStart = async (
     input: RunAttempt,
     stored: StoredRequest,
-  ): Promise<RunVerdict | { readonly kind: 'go'; readonly staged: StagedCall; readonly run: RunContext; readonly execution: ExecutionRecord }> => {
+  ): Promise<RunVerdict | { readonly kind: 'go'; readonly staged: StagedCall; readonly run: RunContext; readonly execution: StoredExecution }> => {
     const { holdId, hold } = input;
     const { record } = hold;
     const final = (refusal: HoldRefusal, rule: string, generic = false): RunVerdict =>
@@ -375,7 +375,7 @@ export function createRunner(opts: RunnerOptions): Runner {
     // The start batch: the hold moves to executing with a new execution, under one compare-and-set
     // with the reservation and the decision's own parts.
     const timeoutMs = rule?.handlerTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
-    const execution: ExecutionRecord = {
+    const execution: StoredExecution = {
       id: executionId,
       attempt: record.executions.length + 1,
       startedAt: now,
@@ -436,14 +436,14 @@ export function createRunner(opts: RunnerOptions): Runner {
   /** Settle one execution and its operation in one durable batch, by the tool's `sideEffects`. */
   const settle = async (
     run: RunContext,
-    execution: ExecutionRecord,
+    execution: StoredExecution,
     sideEffects: NormalisedToolRule['sideEffects'],
     settlement: Settlement,
   ): Promise<CallToolResult | undefined> => {
     const now = opts.now();
     const none = sideEffects === 'none';
     let outcome: 'completed' | 'failed' | 'uncertain';
-    let errorClass: ExecutionRecord['errorClass'];
+    let errorClass: StoredExecution['errorClass'];
     let result: CallToolResult | undefined;
     let usage: UsageChange = 'keep';
     if (settlement.kind === 'result' || settlement.kind === 'late') {
@@ -511,7 +511,7 @@ export function createRunner(opts: RunnerOptions): Runner {
    * comes. One execution's settlements run one at a time, in order, so a
    * late result never reads the records before the timeout's own write.
    */
-  const dispatch = (staged: StagedCall, run: RunContext, execution: ExecutionRecord): void => {
+  const dispatch = (staged: StagedCall, run: RunContext, execution: StoredExecution): void => {
     const rule = ruleOf(staged.tool);
     const sideEffects = rule?.sideEffects ?? 'once';
     let order: Promise<unknown> = Promise.resolve();

@@ -13,142 +13,19 @@
  * well-formed means is {@link readEngineOutput}, which the conformance suite
  * applies too (ADR-004 v1, risk engine rules 4, 6 and 8; 20-05a).
  *
+ * The contract types are declared in `src/contracts.ts` (20-14b; contracts
+ * draft §1.2) and re-exported here.
+ *
  * @since v2.0 (Phase 18)
  */
 import { hasLoneSurrogate } from '../canonical.js';
-import type { Principal } from '../contracts.js';
+import type { CallContext, Decision, Outcome, PlanContext, RiskEngine, RuleHit, Severity } from '../contracts.js';
 import { PERSISTED_LIMITS, RESERVED_RULE_IDS, RESERVED_RULE_PREFIXES } from '../contracts.js';
-import type { GateMode } from '../contracts.js';
-import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { escapeForDisplay } from '../display.js';
 import { isPrototypeMemberName } from '../roles.js';
 import { isBuiltInRuleEngine } from './rule-engine.js';
 
-/** @since v2.0 (Phase 18) */
-export type Outcome = 'allow' | 'deny' | 'hold';
-/** @since v2.0 (Phase 18) */
-export type Severity = 'low' | 'medium' | 'high' | 'critical';
-
-/**
- * A rule that fired. `detail` is written to evidence only, never to the wire.
- *
- * @since v2.0 (Phase 18)
- */
-export interface RuleHit {
-  readonly id: string;
-  readonly severity?: Severity;
-  readonly detail?: string;
-}
-
-/**
- * Integer limits; `measure` is in the tool's measure unit.
- *
- * @since v2.0 (Phase 18)
- */
-export interface Limits {
-  readonly calls?: number;
-  readonly measure?: number;
-}
-
-/** @since v2.0 (Phase 18) */
-export interface Decision {
-  readonly outcome: Outcome;
-  readonly decisionId: string;
-  readonly policyHash: Digest;
-  readonly engine: { readonly name: string; readonly version: string };
-  readonly scores: Readonly<Record<string, number>>;
-  readonly rulesFired: readonly RuleHit[];
-  /** Present when outcome is 'hold'. */
-  readonly hold?: { readonly reason: string; readonly approverRole?: string };
-}
-
-/**
- * Read-only view of the plan a call runs under; limits and usage per tool (G1).
- *
- * @since v2.0 (Phase 18)
- */
-export interface PlanView {
-  readonly id: string;
-  readonly tools: readonly string[];
-  readonly limits: Readonly<Record<string, Required<Limits>>>;
-  readonly used: Readonly<Record<string, Required<Limits>>>;
-  /** Canonical targets per tool; a composite target is its canonical JSON array. */
-  readonly targets: Readonly<Record<string, readonly string[]>>;
-  readonly expiresAt: number;
-}
-
-/**
- * Everything an engine may look at for one tools/call. Arguments are already
- * strictly validated and canonical.
- *
- * @since v2.0 (Phase 18)
- */
-export interface CallContext {
-  readonly decisionId: string;
-  readonly principal: Principal;
-  readonly role: string | undefined;
-  readonly tool: { readonly name: string; readonly sensitive: boolean; readonly needsPlan: boolean };
-  readonly args: Readonly<Record<string, unknown>>;
-  readonly canonicalArgs: string;
-  readonly plan?: PlanView;
-  readonly remaining?: { readonly plan?: Limits; readonly principal?: Limits };
-  /** One entry per canonical target (per element for an `each` target): its keyed hash and this person's usage of it in the hold window. */
-  readonly target?: readonly { readonly hash: KeyedDigest; readonly usedInWindow: number }[];
-  /** For a tool without a target: this person's usage of the tool in the hold window (G8). */
-  readonly usedInWindow?: number;
-  readonly policyHash: Digest;
-  readonly mode: GateMode;
-  readonly now: number;
-}
-
-/**
- * A `declare_intent` request: limits per tool (G1); a composite target is a
- * `string[]`, one per part (D-18-35).
- *
- * @since v2.0 (Phase 18)
- */
-export interface PlanRequest {
-  readonly goal: string;
-  readonly tools: readonly string[];
-  readonly limits?: Readonly<Record<string, { readonly max_calls?: number; readonly max_measure?: number }>>;
-  readonly expires_in_seconds?: number;
-  readonly targets?: Readonly<Record<string, readonly (string | readonly string[])[]>>;
-}
-
-/** @since v2.0 (Phase 18) */
-export interface PlanContext {
-  readonly decisionId: string;
-  readonly principal: Principal;
-  readonly role: string | undefined;
-  readonly request: PlanRequest;
-  /** Automatic-approval caps from the rulebook, per requested tool. */
-  readonly caps: Readonly<Record<string, Required<Limits>>>;
-  readonly policyHash: Digest;
-  readonly mode: GateMode;
-  readonly now: number;
-}
-
-/**
- * Scoring adapter. Core runs the role check, static hard rules, plan checks
- * and argument-dependent hard rules first (ADR-003 §1), calls the engine only
- * for a call that passed them, then maps the result to an outcome. Must be
- * deterministic for identical inputs.
- *
- * @since v2.0 (Phase 18)
- */
-export interface RiskEngine {
-  readonly name: string;
-  readonly version: string;
-  evaluateCall(ctx: CallContext, signal: AbortSignal): Decision | Promise<Decision>;
-  evaluatePlan?(ctx: PlanContext, signal: AbortSignal): Decision | Promise<Decision>;
-  /** Phase 21 (v0 placeholder, expected to change): response detectors may only raise a score. */
-  evaluateResponse?(
-    ctx: CallContext & { readonly result: unknown },
-    signal: AbortSignal,
-  ):
-    | { readonly scores: Readonly<Record<string, number>>; readonly rulesFired: readonly RuleHit[] }
-    | Promise<{ readonly scores: Readonly<Record<string, number>>; readonly rulesFired: readonly RuleHit[] }>;
-}
+export type { Outcome, Severity, RuleHit, Limits, Decision, PlanView, CallContext, PlanRequest, PlanContext, RiskEngine } from '../contracts.js';
 
 /**
  * How {@link runEngine} fails closed.

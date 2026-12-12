@@ -72,10 +72,10 @@ import type {
   BatchParts,
   CallHoldRecord,
   ExecutionErrorClass,
-  ExecutionRecord as StoredExecution,
   HoldRefusal,
   HoldStore,
   ReadHold,
+  StoredExecution,
   StoredRequest,
 } from '../holds/hold-store.js';
 import { isUsablePrincipal, principalAtEntry } from '../identity/resolver.js';

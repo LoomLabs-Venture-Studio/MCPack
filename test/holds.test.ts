@@ -38,7 +38,7 @@ import {
   truncateResult,
   TRUNCATED_RESULT_TEXT,
 } from '../src/holds/hold-store.js';
-import type { CallHoldRecord, ExecutionRecord, HoldStore, HoldStoreOptions, StoredRequest } from '../src/holds/hold-store.js';
+import type { CallHoldRecord, HoldStore, HoldStoreOptions, StoredExecution, StoredRequest } from '../src/holds/hold-store.js';
 import { dutyKey } from '../src/journal/duties.js';
 import type { DutyHandle } from '../src/journal/duties.js';
 import { nodeRawFs } from '../src/journal/fileops.js';
@@ -1117,7 +1117,7 @@ describe('the sweep and an execution past its deadline (19-FIX-duties I-2)', () 
     const hold = (await f.holdStore.read(holdId))!;
     const now = f.now();
     const opKey = `op/${branch}`;
-    const execution: ExecutionRecord = { id: `exe_${branch}`, attempt: 1, startedAt: now, reservedAt: now, deadline: now + 1000, outcome: 'running', opKey };
+    const execution: StoredExecution = { id: `exe_${branch}`, attempt: 1, startedAt: now, reservedAt: now, deadline: now + 1000, outcome: 'running', opKey };
     const op: OperationRecord = {
       v: 1,
       status: 'running',

@@ -1,5 +1,12 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, expectTypeOf } from 'vitest';
 import type { EmbeddingProvider, MCPackConfig } from '../src/index.js';
+import type * as root from '../src/index.js';
+import type * as contracts from '../src/contracts.js';
+import type * as digest from '../src/crypto/digest.js';
+import type * as engine from '../src/engine/risk-engine.js';
+import type * as sink from '../src/evidence/sink.js';
+import type { StoredExecution } from '../src/holds/hold-store.js';
+import type * as store from '../src/state/store.js';
 
 describe('EmbeddingProvider type contract', () => {
   it('accepts a function with the locked signature', () => {
@@ -59,5 +66,246 @@ describe('MCPackConfig.embeddings shape', () => {
     };
     expect(cfg.embeddings?.weights?.semanticWeight).toBe(0.7);
     expect(cfg.embeddings?.weights?.keywordWeight).toBe(0.3);
+  });
+});
+
+// ─── The contract move (20-14b) ────────────────────────────────────────────────
+//
+// 20-14b moved the adapter types of the contracts draft (§2) and the hash and
+// evidence types they use into src/contracts.ts. These checks are compile-time
+// (npm run typecheck:test): each public name is one type wherever it is
+// imported from, and a few shapes are the ones declared before the move
+// (790ea67), copied here without their comments.
+
+/** Assignable both ways (readonly aside, which assignability ignores; toEqualTypeOf checks it). */
+type Mutual<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
+type Outcome0 = 'allow' | 'deny' | 'hold';
+type Severity0 = 'low' | 'medium' | 'high' | 'critical';
+type HashAlg0 = 'sha256' | 'sha384' | 'sha512';
+type Digest0 = `${HashAlg0}:${string}`;
+type KeyedDigest0 = `hmac-${HashAlg0}:${string}:${string}`;
+interface HashSetting0 {
+  readonly alg: HashAlg0;
+  readonly contentKeyId: string;
+  readonly principalKeyId: string;
+}
+interface RuleHit0 {
+  readonly id: string;
+  readonly severity?: Severity0;
+  readonly detail?: string;
+}
+interface Limits0 {
+  readonly calls?: number;
+  readonly measure?: number;
+}
+interface Decision0 {
+  readonly outcome: Outcome0;
+  readonly decisionId: string;
+  readonly policyHash: Digest0;
+  readonly engine: { readonly name: string; readonly version: string };
+  readonly scores: Readonly<Record<string, number>>;
+  readonly rulesFired: readonly RuleHit0[];
+  readonly hold?: { readonly reason: string; readonly approverRole?: string };
+}
+interface PlanView0 {
+  readonly id: string;
+  readonly tools: readonly string[];
+  readonly limits: Readonly<Record<string, Required<Limits0>>>;
+  readonly used: Readonly<Record<string, Required<Limits0>>>;
+  readonly targets: Readonly<Record<string, readonly string[]>>;
+  readonly expiresAt: number;
+}
+interface CallContext0 {
+  readonly decisionId: string;
+  readonly principal: root.Principal;
+  readonly role: string | undefined;
+  readonly tool: { readonly name: string; readonly sensitive: boolean; readonly needsPlan: boolean };
+  readonly args: Readonly<Record<string, unknown>>;
+  readonly canonicalArgs: string;
+  readonly plan?: PlanView0;
+  readonly remaining?: { readonly plan?: Limits0; readonly principal?: Limits0 };
+  readonly target?: readonly { readonly hash: KeyedDigest0; readonly usedInWindow: number }[];
+  readonly usedInWindow?: number;
+  readonly policyHash: Digest0;
+  readonly mode: root.GateMode;
+  readonly now: number;
+}
+interface PlanRequest0 {
+  readonly goal: string;
+  readonly tools: readonly string[];
+  readonly limits?: Readonly<Record<string, { readonly max_calls?: number; readonly max_measure?: number }>>;
+  readonly expires_in_seconds?: number;
+  readonly targets?: Readonly<Record<string, readonly (string | readonly string[])[]>>;
+}
+interface PlanContext0 {
+  readonly decisionId: string;
+  readonly principal: root.Principal;
+  readonly role: string | undefined;
+  readonly request: PlanRequest0;
+  readonly caps: Readonly<Record<string, Required<Limits0>>>;
+  readonly policyHash: Digest0;
+  readonly mode: root.GateMode;
+  readonly now: number;
+}
+interface RiskEngine0 {
+  readonly name: string;
+  readonly version: string;
+  evaluateCall(ctx: CallContext0, signal: AbortSignal): Decision0 | Promise<Decision0>;
+  evaluatePlan?(ctx: PlanContext0, signal: AbortSignal): Decision0 | Promise<Decision0>;
+  evaluateResponse?(
+    ctx: CallContext0 & { readonly result: unknown },
+    signal: AbortSignal,
+  ):
+    | { readonly scores: Readonly<Record<string, number>>; readonly rulesFired: readonly RuleHit0[] }
+    | Promise<{ readonly scores: Readonly<Record<string, number>>; readonly rulesFired: readonly RuleHit0[] }>;
+}
+interface Checkpoint0 {
+  readonly v: 0;
+  readonly deployment: string;
+  readonly seq: number;
+  readonly head: Digest0;
+  readonly evidenceSeq: number;
+  readonly evidenceHead: Digest0;
+  readonly policyHash: Digest0;
+  readonly setting: HashSetting0;
+  readonly ts: number;
+  readonly prev: Digest0 | null;
+}
+interface CheckpointStore0 {
+  readonly location: 'local' | 'remote';
+  append(cp: Checkpoint0, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }>;
+  latest(signal: AbortSignal): Promise<Checkpoint0 | null>;
+}
+interface EvidenceSink0 {
+  readonly name: string;
+  write(batch: readonly root.EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }>;
+  readonly checkpoints?: CheckpointStore0;
+  close(): Promise<void>;
+}
+interface TruncatedFact0 {
+  readonly truncated: true;
+  readonly hash: KeyedDigest0;
+  readonly bytes: number;
+}
+type Facts0 = Readonly<Record<string, string | number | boolean | TruncatedFact0>>;
+type EvidencePhase0 =
+  | 'authorized' | 'completed' | 'denied' | 'held' | 'uncertain' | 'expired' | 'plan' | 'approval' | 'dead_letter'
+  | 'checkpoint' | 'gap' | 'alarm_gap' | 'clock';
+interface ClockEvidence0 {
+  readonly event: 'raised' | 'cleared' | 'reset';
+  readonly wall: number;
+  readonly highWater: number;
+  readonly stepMs: number;
+  readonly expiredAtReset?: number;
+}
+interface ApprovalEvidence0 {
+  readonly decision: 'approve' | 'deny' | 'settle_done' | 'settle_not_done' | 'redispatch';
+  readonly executionId?: string;
+  readonly newExecutionId?: string;
+  readonly resultRef?: string;
+  readonly proofRef?: string;
+  readonly proofVerified?: boolean;
+  readonly override?: boolean;
+  readonly reason?: string;
+  readonly approverKey: KeyedDigest0;
+  readonly approverRole: string;
+  readonly approverKind: 'verified' | 'static';
+  readonly selfApproval: boolean;
+  readonly statementDigest: Digest0;
+  readonly actionDigest: Digest0;
+  readonly attestation?: string;
+}
+interface ExecutionRecord0 {
+  readonly id: string;
+  readonly attempt: number;
+  readonly startedAt: number;
+  readonly reservedAt: number;
+  readonly deadline: number;
+  readonly outcome: 'running' | 'completed' | 'failed' | 'uncertain' | 'settled_done' | 'settled_not_done';
+  readonly errorClass?: root.ExecutionErrorClass;
+  readonly finishedAt?: number;
+  readonly contradicted?: true;
+}
+
+describe('the contract move keeps every public type (20-14b)', () => {
+  it('each moved name is one type: from the package root, src/contracts.ts and its old module', () => {
+    expectTypeOf<root.Outcome>().toEqualTypeOf<contracts.Outcome>();
+    expectTypeOf<engine.Outcome>().toEqualTypeOf<contracts.Outcome>();
+    expectTypeOf<store.Outcome>().toEqualTypeOf<contracts.Outcome>();
+    expectTypeOf<root.HashAlg>().toEqualTypeOf<contracts.HashAlg>();
+    expectTypeOf<digest.HashAlg>().toEqualTypeOf<contracts.HashAlg>();
+    expectTypeOf<store.HashAlg>().toEqualTypeOf<contracts.HashAlg>();
+    expectTypeOf<root.Digest>().toEqualTypeOf<contracts.Digest>();
+    expectTypeOf<digest.Digest>().toEqualTypeOf<contracts.Digest>();
+    expectTypeOf<store.Digest>().toEqualTypeOf<contracts.Digest>();
+    expectTypeOf<root.KeyedDigest>().toEqualTypeOf<contracts.KeyedDigest>();
+    expectTypeOf<digest.KeyedDigest>().toEqualTypeOf<contracts.KeyedDigest>();
+    expectTypeOf<store.KeyedDigest>().toEqualTypeOf<contracts.KeyedDigest>();
+    expectTypeOf<root.HashSetting>().toEqualTypeOf<contracts.HashSetting>();
+    expectTypeOf<store.HashSetting>().toEqualTypeOf<contracts.HashSetting>();
+    expectTypeOf<root.RiskEngine>().toEqualTypeOf<contracts.RiskEngine>();
+    expectTypeOf<engine.RiskEngine>().toEqualTypeOf<contracts.RiskEngine>();
+    expectTypeOf<engine.CallContext>().toEqualTypeOf<contracts.CallContext>();
+    expectTypeOf<engine.PlanContext>().toEqualTypeOf<contracts.PlanContext>();
+    expectTypeOf<engine.Decision>().toEqualTypeOf<contracts.Decision>();
+    expectTypeOf<root.EvidenceSink>().toEqualTypeOf<contracts.EvidenceSink>();
+    expectTypeOf<sink.EvidenceSink>().toEqualTypeOf<contracts.EvidenceSink>();
+    expectTypeOf<sink.CheckpointStore>().toEqualTypeOf<contracts.CheckpointStore>();
+    expectTypeOf<sink.Checkpoint>().toEqualTypeOf<contracts.Checkpoint>();
+    expectTypeOf<root.EvidenceRecord>().toEqualTypeOf<contracts.EvidenceRecord>();
+    expectTypeOf<store.EvidenceRecord>().toEqualTypeOf<contracts.EvidenceRecord>();
+    expectTypeOf<store.CallerEvidenceRecord>().toEqualTypeOf<contracts.CallerEvidenceRecord>();
+    expectTypeOf<store.GateEvidenceRecord>().toEqualTypeOf<contracts.GateEvidenceRecord>();
+    expectTypeOf<store.ApprovalEvidence>().toEqualTypeOf<contracts.ApprovalEvidence>();
+  });
+
+  it('the engine types keep their shapes (§2.1)', () => {
+    expectTypeOf<root.Outcome>().toEqualTypeOf<Outcome0>();
+    expectTypeOf<root.Severity>().toEqualTypeOf<Severity0>();
+    expectTypeOf<root.RuleHit>().toEqualTypeOf<RuleHit0>();
+    expectTypeOf<root.Limits>().toEqualTypeOf<Limits0>();
+    expectTypeOf<root.Decision>().toEqualTypeOf<Decision0>();
+    expectTypeOf<root.PlanView>().toEqualTypeOf<PlanView0>();
+    expectTypeOf<root.CallContext>().toEqualTypeOf<CallContext0>();
+    expectTypeOf<root.PlanRequest>().toEqualTypeOf<PlanRequest0>();
+    expectTypeOf<root.PlanContext>().toEqualTypeOf<PlanContext0>();
+    expectTypeOf<root.RiskEngine>().toEqualTypeOf<RiskEngine0>();
+    expectTypeOf<Mutual<root.RiskEngine, RiskEngine0>>().toEqualTypeOf<true>();
+    expectTypeOf<Mutual<root.CallContext, CallContext0>>().toEqualTypeOf<true>();
+  });
+
+  it('the sink, the checkpoint store and the checkpoint keep their shapes (§2.2 to §2.4)', () => {
+    expectTypeOf<root.Checkpoint>().toEqualTypeOf<Checkpoint0>();
+    expectTypeOf<root.CheckpointStore>().toEqualTypeOf<CheckpointStore0>();
+    expectTypeOf<root.EvidenceSink>().toEqualTypeOf<EvidenceSink0>();
+    expectTypeOf<Mutual<root.Checkpoint, Checkpoint0>>().toEqualTypeOf<true>();
+    expectTypeOf<Mutual<root.EvidenceSink, EvidenceSink0>>().toEqualTypeOf<true>();
+  });
+
+  it('the hash and evidence types keep their shapes (§4, §8.3)', () => {
+    expectTypeOf<root.HashAlg>().toEqualTypeOf<HashAlg0>();
+    expectTypeOf<root.Digest>().toEqualTypeOf<Digest0>();
+    expectTypeOf<root.KeyedDigest>().toEqualTypeOf<KeyedDigest0>();
+    expectTypeOf<root.HashSetting>().toEqualTypeOf<HashSetting0>();
+    expectTypeOf<root.TruncatedFact>().toEqualTypeOf<TruncatedFact0>();
+    expectTypeOf<root.Facts>().toEqualTypeOf<Facts0>();
+    expectTypeOf<root.EvidencePhase>().toEqualTypeOf<EvidencePhase0>();
+    expectTypeOf<root.ClockEvidence>().toEqualTypeOf<ClockEvidence0>();
+    expectTypeOf<root.ApprovalEvidence>().toEqualTypeOf<ApprovalEvidence0>();
+    expectTypeOf<root.EvidenceRecord>().toEqualTypeOf<root.CallerEvidenceRecord | root.GateEvidenceRecord>();
+    expectTypeOf<root.CallerEvidenceRecord['outcome']>().toEqualTypeOf<Outcome0>();
+    expectTypeOf<root.CallerEvidenceRecord['facts']>().toEqualTypeOf<Facts0 | null>();
+    expectTypeOf<root.CallerEvidenceRecord['principalKey']>().toEqualTypeOf<KeyedDigest0>();
+    expectTypeOf<root.EvidenceRecord['hash']>().toEqualTypeOf<Digest0>();
+    expectTypeOf<root.EvidenceRecord['phase']>().toEqualTypeOf<EvidencePhase0>();
+    expectTypeOf<Extract<root.GateEvidenceRecord, { readonly phase: 'checkpoint' }>['nextHash']>().toEqualTypeOf<HashSetting0>();
+    expectTypeOf<Extract<root.GateEvidenceRecord, { readonly phase: 'clock' }>['clock']>().toEqualTypeOf<ClockEvidence0>();
+  });
+
+  it('the public ExecutionRecord keeps its name and shape; the stored execution is StoredExecution', () => {
+    expectTypeOf<root.ExecutionRecord>().toEqualTypeOf<ExecutionRecord0>();
+    expectTypeOf<StoredExecution>().not.toEqualTypeOf<root.ExecutionRecord>();
+    expectTypeOf<StoredExecution['opKey']>().toEqualTypeOf<string>();
   });
 });

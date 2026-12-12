@@ -54,7 +54,7 @@ export { fileEvidenceSink } from './evidence/file-sink.js';
 export type { FileEvidenceSinkOptions } from './evidence/file-sink.js';
 // Phase 20 — a file sink's records, in order, for verifyEvidenceChain (20-12b; 20-CONTRACTS-DRAFT §5.4)
 export { readFileSinkRecords } from './evidence/file-sink-reader.js';
-export type { EvidenceSink, CheckpointStore, Checkpoint } from './evidence/sink.js';
+export type { EvidenceSink, CheckpointStore, Checkpoint } from './contracts.js';
 export { verifyEvidenceChain } from './evidence/verify.js';
 export type { EvidenceChainOptions, EvidenceChainResult, EvidenceChainProblem } from './evidence/verify.js';
 export type { EvidenceProfile } from './evidence/profile.js';
@@ -71,7 +71,7 @@ export type {
   HashAlg,
   Digest,
   KeyedDigest,
-} from './state/store.js';
+} from './contracts.js';
 
 // Phase 18 — deployment keys (18-03, D-18-03)
 export { configKeyProvider, fileKeyProvider } from './keys/index.js';
@@ -112,7 +112,7 @@ export type {
   PlanContext,
   PlanRequest,
   PlanView,
-} from './engine/risk-engine.js';
+} from './contracts.js';
 
 // Phase 18 — approvals and the run on approval (18-11; ADR-004 ApprovalQueue, HoldStatement, SignedAction, CallerStatusCheck)
 export type { ApprovalQueue, ApprovalDecisionResponse } from './approvals/queue.js';
