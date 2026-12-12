@@ -3,12 +3,12 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: planning
-stopped_at: Phase 20: wave 1 merged; contracts draft signed 2026-12-11; PLAN files 20-05a to 20-15c written (plan check running); wave 2 running, 20-08 merged (4eabe56)
-last_updated: "2026-12-11T20:00:00.000Z"
-last_activity: 2026-12-11 -- Board answered Phase 20's Q1-Q10 after an independent review; 20-02 and 20-04 merged into the phase branch
+stopped_at: Phase 20 merged to main 2026-12-12 (PR #9, 18b0466); Phase 21 not yet planned
+last_updated: "2026-12-12T18:00:00.000Z"
+last_activity: 2026-12-12 -- Phase 20 merged to main (PR #9); PR #8 closed as carried by #9
 progress:
   total_phases: 7
-  completed_phases: 4
+  completed_phases: 5
   total_plans: 63
   completed_plans: 62
   percent: 29
@@ -21,11 +21,15 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-05)
 
 **Core value:** Every tool call an agent makes through MCPack is decided against who is calling, what the agent declared it would do, and a sealed rulebook, and every decision can be proven afterwards.
-**Current focus:** Phase 20 — Adapter conformance and end-to-end example (board answered Q1–Q10 on 2026-12-11; wave 1 on `feat/20-conformance-e2e`, draft PR #9; the contracts draft next)
+**Current focus:** Phase 21 — Response hook and watch-only mode (not yet planned)
 
 ## Current Position
 
-Phase: 19 of 16–22 (Sealed policy, shared journal and evidence) — **complete, merged to `main` 2026-12-11** (PR #4, squash b444e33; CLAUDE.md refreshed in PR #6, 824d5eb). CI green on `main` (all 12 jobs); the 10 M-call soak passed on `main` (T-S1).
+Phase: 20 of 16–22 (Adapter conformance and end-to-end example) — **complete, merged to `main` 2026-12-12** (PR #9, squash 18b0466; PR #8 closed as carried by #9). All 16 plans, the 3 fixes and the review fixes merged. The conformance suite `@llvs/mcpack/conformance`, the credential-free end-to-end example (`npm run example:e2e`, the `e2e-example` CI job on Linux and macOS) and ADR-004 v1 (`docs/contracts.md`) are on `main`. CI on the PR: all 14 jobs green (run 48942553614). Judged latency: every gated cell and three of four durable cells passed; the durable cell with a plan at N=32 failed its upper bound (disk-flush stalls), and the board accepted the run (2026-12-12): durable-path performance goes to a future phase.
+Record: `phases/20-adapter-conformance-and-e2e-example/20-PHASE-GATE.md` (SC1–SC3, the requirements, the D-20 decisions, the board's decisions, the independent review, the judged run, the Phase 21 and Phase 22 carry lists).
+**Next: Phase 21** (response hook and watch-only mode; ADR-004 frozen), not yet planned. Its carry list is `20-PHASE-GATE.md` "Phase 21 carry list": `sameUserCheckReady` (set once the separate-OS-user check exists, with the board's OK) and the `argHash` decision.
+
+Phase 19 (complete, merged to `main` 2026-12-11, PR #4, squash b444e33; CLAUDE.md refreshed in PR #6, 824d5eb; CI green on `main`, all 12 jobs; the 10 M-call soak passed on `main`, T-S1):
 Plan: 17 of 18 merged into `feat/19-sealed-journal`, with the fixes (FIX-evidence-shape, FIX-surrogates, FIX-identity-surrogates, FIX-invisible-check, FIX-noplan-latency, FIX-mc5-fairness, FIX-iv14, FIX-duties A to D). 19-18: Task 1 (phase-gate record, docs, upgrade notes, requirements) and Task 2's board checkpoint done; the merge approval is requested next, after the final CI run.
 Record: `phases/19-sealed-policy-shared-journal-evidence/19-PHASE-GATE.md` (SC1–SC5, the 19 requirements, every T-* test, the judged durable run, the real-client run, the duty review, the ADR change log 20–139, the board's decisions, the Phase 20 and Phase 21 carry lists).
 **The board's decisions (2026-12-10/11, all 14 review items):** the release guard has two switches (`enforceReady: true`; `sameUserCheckReady: false` until Phase 21's separate-OS-user check, so nothing is published before it); the record accepted; the 19-01 remote branch deleted; "evidence first" accepted (carry unconfirmed evidence forward at compaction: Phase 20); compaction at 100 MiB and twice the snapshot; the benchmark client accepted; the SDK issue later (root cause in Node's `AbortSignal.any` cleanup); all security fixes accepted (F-1 with the duty review; descriptive ingress refusals to Phase 20); all known limits and public additions accepted; metrics kept internal until the Phase 20 ADR-004 revision (with a fence-refusal count); the deployment docs accepted; the 10 M soak dispatched once right after the merge to `main`, then weekly; the duty review's fixes accepted as built.
@@ -40,7 +44,7 @@ Status: Phase 17 complete and merged to `main` (PR #1, squash `dfae37b`, 2026-12
 QA: wave 3 QA passed 17-05, 17-06 and 17-23. Wave 4 QA passed 17-07 and 17-09 and confirmed the W3-M1 and W3-L1 fixes closed; its three LOW findings (W4-L1, W4-L2, W4-L3) are fixed and merged. Wave 5 QA passed 17-10, 17-11 and 17-12 and confirmed the W4 fixes closed; its two LOW findings (W5-L1, W5-L2) are fixed in 17-13. Wave 6 QA passed 17-13 and confirmed W5-L1 and W5-L2 closed; its LOW finding W6-L1 is fixed in 17-14. Wave 7 QA (17-14, 17-16, 17-15 harness) requested changes: W7-H1 and W7-M2 are fixed and merged; W7-M1 and W7-L1 are open (see below)
 Last activity: 2026-12-06 — Wave 7 merged. 17-14: wrap mode is an in-process proxy on SDK 2.x through the shared assembly (tool list frozen at startup, only a copy of the arguments passed on), the legacy v1 session path is deleted, an invalid tool result becomes a fixed tool error in both modes (QA O1), unknown top-level config keys are refused (W6-L1), and `serveStdio` refuses a null stream. 17-16: roadmap success criterion 2 holds over real HTTP; a local test authorization server, the FU-02 renewal precursor and the board's FU-02 server; HTTP edge follow-ups (CORS on the metadata document, `Expect: 100-continue` answered only after authentication, a lingering 413). 17-15 Task 1: the 2026-07-28 latency harness and the shared corpus, with `perf-bench.ts` ported off `handleToolsList`. 1,916 root tests pass on Node 22, 99.9% statement coverage; `packages/mcpack-oidc` 356 tests pass
 
-Progress: [████░░░] 4 of 7 phases merged (Phase 19 merged 2026-12-11); Phase 20 next
+Progress: [█████░░] 5 of 7 phases merged (Phase 20 merged 2026-12-12); Phase 21 next
 
 ## Performance Metrics
 
@@ -319,11 +323,13 @@ Carried forward from the 17-15 fix and its QA (CTO, 2026-12-07):
 
 ## Session Continuity
 
-Last session: 2026-12-11
-Stopped at: Phase 19 merged to `main` (PR #4) at the board's "merge"; the phase branch and its worktrees are removed; reviews and scratch are archived outside the repo
+Last session: 2026-12-12
+Stopped at: Phase 20 merged to `main` (PR #9) at the board's approval; PR #8 closed as carried by #9
 Resume file: None
 
-**Next action when resuming (Phase 20):** the board answered Q1–Q10 on 2026-12-11 (`20-CONTEXT.md`, "Board answers"; D-20-23). The CTO writes `20-CONTRACTS-DRAFT.md` (plan 20-01: independent review, then the board's sign-off) and the PLAN.md files for 20-05 to 20-16 from `20-PLAN-OUTLINE.md`. Wave 1: 20-02, 20-04 and 20-03 merged into `feat/20-conformance-e2e` (draft PR #9). The board signed the contracts draft on 2026-12-11, as written, after two independent review rounds (D-20-21). Next: the PLAN files for 20-05 to 20-16 and a plan check, then wave 2 (20-05 to 20-08). Planned by hand in the usual layout (no GSD commands; board, 2026-12-11); runs like Phase 19 (D-20-01).
+**Next action when resuming (Phase 21):** plan Phase 21 from ROADMAP Phase 21 and `20-PHASE-GATE.md`'s "Phase 21 carry list" (`sameUserCheckReady`; the `argHash` decision), planned by hand in the usual `.planning/phases/21-…/` layout (no GSD commands; board, 2026-12-11); run like Phases 19 and 20 (D-20-01).
+
+**Earlier (Phase 20, done 2026-12-12):** the board's approval of the phase-gate record and items 1 to 7 (ADR-004 v1 among them), the Stripe sentence removed from REQ-v2-e2e-example, PR #8 closed as carried by PR #9, and the squash merge of PR #9 (18b0466).
 
 **Earlier (Phase 19, done 2026-12-11):** the final CI run on the PR (all 12 jobs green on 36e27c3), the board's merge (PR #4, b444e33), CI on `main` (all 12 jobs green on 824d5eb), and `soak.yml` dispatched once on `main` (T-S1 PASS; board, item 13).
 

@@ -1,6 +1,6 @@
 # Phase 20: Phase Gate Record
 
-**Date:** 2026-12-12. **Branch:** `feat/20-conformance-e2e` (draft PR #9), head `7c4f97c` (pushed; 20-RV-13 merged). **Node:** 22.23.3. **Plan:** 20-16 Task 3. Written from the plans' and fixes' summaries, `20-CONTEXT.md`, the signed `20-CONTRACTS-DRAFT.md`, `.planning/STATE.md` and the review archive. The local gate, the judged and CI latency figures, the CI run and the MCP-tasks re-check below are for head `7c4f97c`. The board's approval and the merge remain.
+**Date:** 2026-12-12. **Branch:** `feat/20-conformance-e2e` (draft PR #9), head `7c4f97c` (pushed; 20-RV-13 merged). **Node:** 22.23.3. **Plan:** 20-16 Task 3. Written from the plans' and fixes' summaries, `20-CONTEXT.md`, the signed `20-CONTRACTS-DRAFT.md`, `.planning/STATE.md` and the review archive. The local gate, the judged and CI latency figures, the CI run and the MCP-tasks re-check below are for head `7c4f97c`. The board approved and the merge followed on 2026-12-12 (see "Merge" at the end).
 
 **What Phase 20 delivers.** Anyone can plug in their own risk engine, evidence sink or checkpoint store and prove it behaves, with the suite `@llvs/mcpack/conformance`. The whole flow (a declared plan, a held call, an approval, one run, the check-back, the verified evidence) runs without credentials in `npm run example:e2e` and in CI. ADR-004 v1 is on the page `docs/contracts.md`, written from the contracts draft the board signed on 2026-12-11. Along the way the phase built the Q3 helpers, the identity limits, the ingress refusal texts, the evidence order, one canonicaliser, the duty and checkpoint fixes, `quotaKey`, and fixes from three rounds of independent review.
 
@@ -376,3 +376,7 @@ The board is asked to:
 ## Board decision
 
 **Approved by the board on 2026-12-12:** this record and board-visible items 1 to 7, ADR-004 v1 among them (with its wording additions, the §4.3 (b) correction, `argHash` added to §0.4's provisional list, and Appendix B's B-20-14 to B-20-21); the Stripe sentence removed from REQ-v2-e2e-example; PR #8 closed as carried by PR #9; and the squash merge of PR #9 into `main`.
+
+## Merge (2026-12-12)
+
+At the board's approval, Phase 20 was squash-merged to `main` as **18b0466** (PR #9). The PR's head (`7c4f97c`) had passed all 14 CI jobs (run 48942553614). PR #8 was closed as carried by PR #9. STATE.md, ROADMAP.md, PLAYBOOK.md and CLAUDE.md now show Phase 20 merged and Phase 21 next.
