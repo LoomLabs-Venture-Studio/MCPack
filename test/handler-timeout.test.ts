@@ -91,7 +91,14 @@ const RULEBOOK: Rulebook = {
 };
 
 type Mode = 'build' | 'wrap' | 'proxy';
-type Behaviour = 'never' | 'late';
+/**
+ * What the tool does once the call reaches it:
+ * - `never`: never answers;
+ * - `late`: answers after the timeout (build: when the test releases it; wrap and proxy: once its request is cancelled);
+ * - build only, once its signal aborts: `rethrow` throws exactly the gate's abort reason, as `ctx.signal.throwIfAborted()`
+ *   or a `fetch` given the signal does; `own-error` throws an error of its own; `stop` answers on its own.
+ */
+type Behaviour = 'never' | 'late' | 'rethrow' | 'own-error' | 'stop';
 
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 /** Let every settlement already started finish: the memory store and the in-memory transport answer within a few turns. */
@@ -161,7 +168,18 @@ function buildUpstream(tool: string, behaviour: Behaviour): Upstream {
       signals.push(ctx.signal);
       if (name !== tool) return `done ${name}`;
       if (behaviour === 'never') return new Promise<never>(() => undefined);
-      return new Promise<string>((resolve) => waiting.push(() => resolve(`late ${name}`)));
+      if (behaviour === 'late') return new Promise<string>((resolve) => waiting.push(() => resolve(`late ${name}`)));
+      return new Promise<string>((resolve, reject) =>
+        ctx.signal.addEventListener(
+          'abort',
+          () => {
+            if (behaviour === 'rethrow') reject(ctx.signal.reason);
+            else if (behaviour === 'own-error') reject(new Error('card declined'));
+            else resolve(`stopped ${name}`);
+          },
+          { once: true },
+        ),
+      );
     },
   }));
   const built = createBuildBackend(tools);
@@ -245,6 +263,7 @@ async function proxyUpstream(tool: string, behaviour: Behaviour): Promise<Upstre
 
 async function upstreamFor(mode: Mode, tool: string, behaviour: Behaviour): Promise<Upstream> {
   if (mode === 'build') return buildUpstream(tool, behaviour);
+  if (behaviour !== 'never' && behaviour !== 'late') throw new Error(`a ${mode} upstream can't ${behaviour}`);
   if (mode === 'wrap') return wrapUpstream(tool, behaviour);
   return proxyUpstream(tool, behaviour);
 }
@@ -378,6 +397,30 @@ describe('20-FIX-2: a direct call past its handler timeout', () => {
     expect(upstream.calls('echo')).toBe(1);
   }, TEST_TIMEOUT);
 
+  it("build, the handler throws the gate's own abort reason after the timeout: no answer; the operation stays uncertain, and a retry runs nothing", async () => {
+    const { f, upstream } = await timedOutDirectCall('build', 'rethrow');
+    expect(upstream.cancelled()).toBe(1);
+    expect((await f.operation('op-1'))?.status).toBe('uncertain');
+    expect(phasesOf(await f.evidence('echo'))).toEqual([
+      ['authorized', ['quota.reserved']],
+      ['uncertain', ['quota.uncertain_timeout']],
+    ]);
+    expect(plain(textOf(await f.call(ALICE, 'echo', { text: 'hi' }, 'op-1')))).toBe(QUOTA_TEXTS.uncertain);
+    expect(upstream.calls('echo')).toBe(1);
+  }, TEST_TIMEOUT);
+
+  it('build, the handler throws an error of its own after the timeout: that is its answer (quota.completed_late), and a retry returns it', async () => {
+    const { f, upstream } = await timedOutDirectCall('build', 'own-error');
+    expect((await f.operation('op-1'))?.status).toBe('completed');
+    expect(phasesOf(await f.evidence('echo'))).toEqual([
+      ['authorized', ['quota.reserved']],
+      ['uncertain', ['quota.uncertain_timeout']],
+      ['completed', ['quota.completed_late']],
+    ]);
+    expect(textOf(await f.call(ALICE, 'echo', { text: 'hi' }, 'op-1'))).toBe('Tool "echo" failed: card declined');
+    expect(upstream.calls('echo')).toBe(1);
+  }, TEST_TIMEOUT);
+
   for (const mode of ['wrap', 'proxy'] as const) {
     for (const behaviour of ['never', 'late'] as const) {
       const what = behaviour === 'never' ? 'the tool never answers' : 'the tool answers after its cancellation';
@@ -440,6 +483,38 @@ describe('20-FIX-2: a run on approval past its handler timeout', () => {
       ['completed', ['hold.completed']],
     ]);
     expect(textOf(await f.call(ALICE, 'issue_refund', { hold_id: holdId }))).toBe('late issue_refund');
+    expect(upstream.calls('issue_refund')).toBe(1);
+  }, TEST_TIMEOUT);
+
+  it("build, the handler throws the gate's own abort reason after the timeout: no answer; the execution stays uncertain (handler_timeout), nothing stored, no hold.after_uncertain record", async () => {
+    const { f, upstream, holdId } = await timedOutRun('build', 'rethrow');
+    expect(upstream.cancelled()).toBe(1);
+    const record = await f.hold(holdId);
+    expect(record.status).toBe('uncertain');
+    expect(record.executions).toEqual([expect.objectContaining({ outcome: 'uncertain', errorClass: 'handler_timeout' })]);
+    expect(await f.storedResult(holdId)).toBeUndefined();
+    expect(phasesOf((await f.evidence('issue_refund')).filter((e) => e.phase === 'uncertain' || e.phase === 'completed'))).toEqual([
+      ['uncertain', ['hold.uncertain', 'hold.handler_timeout']],
+    ]);
+    expect((await f.events()).filter((e) => e.type === 'hold.uncertain')).toHaveLength(1);
+    expect(upstream.calls('issue_refund')).toBe(1);
+  }, TEST_TIMEOUT);
+
+  it('build, the handler throws an error of its own after the timeout: a tool error (§4.3 (a)): tool_error, the error stored, one hold.after_uncertain record, still one hold.uncertain event', async () => {
+    const { f, upstream, holdId } = await timedOutRun('build', 'own-error');
+    const record = await f.hold(holdId);
+    expect(record.status).toBe('uncertain');
+    expect(record.executions).toEqual([expect.objectContaining({ outcome: 'uncertain', errorClass: 'tool_error' })]);
+    expect(await f.storedResult(holdId)).toBeDefined();
+    const uncertain = phasesOf((await f.evidence('issue_refund')).filter((e) => e.phase === 'uncertain' || e.phase === 'completed'));
+    expect(uncertain).toHaveLength(2);
+    expect(uncertain).toEqual(
+      expect.arrayContaining([
+        ['uncertain', ['hold.uncertain', 'hold.handler_timeout']],
+        ['uncertain', ['hold.uncertain', 'hold.tool_error', 'hold.after_uncertain']],
+      ]),
+    );
+    expect((await f.events()).filter((e) => e.type === 'hold.uncertain')).toHaveLength(1);
     expect(upstream.calls('issue_refund')).toBe(1);
   }, TEST_TIMEOUT);
 
