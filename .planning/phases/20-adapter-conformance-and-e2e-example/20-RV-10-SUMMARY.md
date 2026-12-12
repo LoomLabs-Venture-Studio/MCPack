@@ -2,7 +2,7 @@
 phase: 20-adapter-conformance-and-e2e-example
 plan: RV-10
 status: complete
-board_checkpoint: not triggered (no record shape, rule ID, limit, exit code, order or bound changed; destroy()'s worst case stays D plus the journal's bound, except the double fault noted under Decisions)
+board_checkpoint: not triggered (no record shape, rule ID, limit, exit code, order or bound changed)
 ---
 # 20-RV-10 Summary: the shutdown and duty path, from the third review round (R2-2, review finding #2 and #5)
 
@@ -27,5 +27,5 @@ Each test was seen to fail before its fix: R2-2 ("still waiting" after 5 s); #2 
 ## Decisions for the CTO
 
 1. **Step 7 is no longer "awaited until start + D at most".** To meet "finish within the bound or never be called after destroy() resolved", step 8 waits for a close that step 7 left. A hung close now costs the journal's bound, where it cost nothing. The worst case, D plus the journal's bound, is unchanged.
-2. **A double fault can reach D + twice the journal's bound.** `closeStore` waits for the release within the bound, then the store's own close takes its own full bound (its writer drain). That needs a sink write that never settles and another process holding the journal's write lock for ever. Closing the store first (20-RV-4's order) avoids it but is what left the heartbeat unzeroed; sharing one bound needs a timeout argument on the store's close (`src/journal/file-store.ts`, outside this task's files).
-3. **A drain duty's hung checkpoint append** (`slot.checkpointAppends`) is still awaited without a bound in the duty's stop. R2-2 named sink writes only; the checkpoint store's appends have `timeoutMs` of their own.
+2. **The double fault is closed (the CTO's decision).** Step 8 is one deadline: `closeStore` waits for the release and the stops until `closeBy`, then calls the store's `close({ timeoutMs })` with only the time left (`StateStore.close` and `FileStateStore.close` take the optional `timeoutMs`, default the store's own bound). A spent time makes the writer's drain stop waiting for the write lock, fail what is queued and return, as its own bound does. The test holds the journal's write lock elsewhere with a hung sink write: destroy() resolves in D plus the bound (it took twice that before).
+3. **A hung checkpoint append is bounded on the lost or resigned path (the CTO's decision).** Its wait ends at the same deadline as the writes: the checkpointer's own timeout is `sinkTimeoutMs` (the 10 s is the startup read's), so the bound is `sinkTimeoutMs` plus the journal's bound. A sibling line, `DRAIN_CHECKPOINT_UNSETTLED_LINE`, says it (the write line's wording would be wrong). The shutdown path stays bounded by step 8.

@@ -1398,8 +1398,11 @@ async function flushForDrain(slot: JournalSlot): Promise<void> {
  * 20-RV-10: that wait comes before the store closes, and covers step 1's
  * duty stops (`stops`: the sweep's and events' too) as well: the release
  * reads the epoch record to zero the heartbeat, which a closed store refuses,
- * and a stop must not run under released locks. The store's own close, within
- * its own bound, follows.
+ * and a stop must not run under released locks. The store's close follows with
+ * only the time left until `closeBy` (one deadline: §15.1's worst case, D plus
+ * the journal's bound, holds under a double fault); when that is spent it stops
+ * waiting for its write lock, fails what is queued and returns, as its own
+ * bound does.
  */
 async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0, stops: readonly Promise<void>[] = []): Promise<void> {
   const closeBy = performance.now() + boundMs;
@@ -1407,7 +1410,8 @@ async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundM
   // 20-RV-10: the drain duty's release and step 1's duty stops are waited for first, so the release can still read the
   // epoch and zero the heartbeat (a surviving copy takes the duty at once), and no stop runs under the released locks.
   await within(closeBy, Promise.all([released, ...stops]));
-  await slot.store?.close().catch(() => undefined);
+  // One deadline for step 8: the store closes in the time left, then stops waiting, as its own bound does.
+  await slot.store?.close({ timeoutMs: Math.max(0, Math.floor(closeBy - performance.now())) }).catch(() => undefined);
   await clockRecords;
   slot.locks?.close();
 }
@@ -2474,6 +2478,14 @@ export const DRAIN_WRITE_UNSETTLED_LINE =
   "MCPack: an evidence sink write didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.";
 
 /**
+ * The same when a checkpoint append was still running (20-RV-10) **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export const DRAIN_CHECKPOINT_UNSETTLED_LINE =
+  "MCPack: a checkpoint append didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.";
+
+/**
  * The operator line when a copy holding the drain duty couldn't write the
  * one-time confirmation it verified at startup (20-04) **[DOCUMENTED]**.
  *
@@ -2577,8 +2589,12 @@ async function startDuties(assembled: Assembled, journal: JournalSetup, slot: Jo
       // deadline (20-RV-4), and no checkpoint append may still be writing.
       if (reason === 'stopped') await drain?.quiet();
       else unsettled = (await drain?.quiet({ deadline: by })) === false || unsettled;
-      if (unsettled) (log ?? ((line: string) => console.error(line)))(DRAIN_WRITE_UNSETTLED_LINE);
-      await Promise.allSettled([...(slot.checkpointAppends ?? [])]);
+      const say = log ?? ((line: string) => console.error(line));
+      if (unsettled) say(DRAIN_WRITE_UNSETTLED_LINE);
+      // 20-RV-10: a checkpoint append that never settles is waited for until the same deadline on the lost path.
+      const appends = Promise.allSettled([...(slot.checkpointAppends ?? [])]);
+      if (reason === 'stopped') await appends;
+      else if ((slot.checkpointAppends?.size ?? 0) > 0 && !(await within(by, appends))) say(DRAIN_CHECKPOINT_UNSETTLED_LINE);
     },
   });
   // The gate's sweep: fenced; its stop waits for a sweep in flight, at most the durable-wait timeout (19-FIX-duties).

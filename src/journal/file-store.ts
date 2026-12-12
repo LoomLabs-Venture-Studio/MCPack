@@ -2066,13 +2066,13 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
     return out;
   };
 
-  const close = async (): Promise<void> => {
+  const close = async (closeOptions: { readonly timeoutMs?: number } = {}): Promise<void> => {
     if (state === 'closed') return;
     const wasOpen = state === 'open';
     state = 'closed';
     if (!wasOpen) return;
     // Bounded (19-07 carry): a write lock another process never releases doesn't hold close forever.
-    await writer!.drain({ timeoutMs: options.closeTimeoutMs ?? timeoutMs });
+    await writer!.drain({ timeoutMs: closeOptions.timeoutMs ?? options.closeTimeoutMs ?? timeoutMs });
     await catching;
     if (ownsWriteLock) await ownLock?.close();
     await fileOps.close(cursor!.fd).catch(() => undefined);
