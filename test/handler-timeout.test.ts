@@ -36,7 +36,8 @@ import type { Principal } from '../src/contracts.js';
 import { MCPackEngine } from '../src/core.js';
 import { createGate, OPERATION_META_KEY } from '../src/gate.js';
 import type { Gate } from '../src/gate.js';
-import { holdKeyOf, resultKeyOf } from '../src/holds/hold-store.js';
+import { RUN_DEADLINE_MARGIN_MS, RUN_FAILED_TEXT } from '../src/approvals/run.js';
+import { createHoldStore, holdKeyOf, resultKeyOf } from '../src/holds/hold-store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { operationKeyOf, QUOTA_TEXTS } from '../src/pipeline/reserve.js';
 import type { OperationRecord } from '../src/pipeline/reserve.js';
@@ -96,9 +97,10 @@ type Mode = 'build' | 'wrap' | 'proxy';
  * - `never`: never answers;
  * - `late`: answers after the timeout (build: when the test releases it; wrap and proxy: once its request is cancelled);
  * - build only, once its signal aborts: `rethrow` throws exactly the gate's abort reason, as `ctx.signal.throwIfAborted()`
- *   or a `fetch` given the signal does; `own-error` throws an error of its own; `stop` answers on its own.
+ *   or a `fetch` given the signal does; `own-error` throws an error of its own; `stop` answers on its own;
+ * - build only: `throw` throws an error of its own at once.
  */
-type Behaviour = 'never' | 'late' | 'rethrow' | 'own-error' | 'stop';
+type Behaviour = 'never' | 'late' | 'rethrow' | 'own-error' | 'stop' | 'throw';
 
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 /** Let every settlement already started finish: the memory store and the in-memory transport answer within a few turns. */
@@ -152,6 +154,8 @@ interface Upstream {
   release(): void;
   /** Wait until whatever the tool sends after the timeout has reached MCPack. */
   drained(): Promise<void>;
+  /** Lose the connection mid-call (20-FIX-3): wrap closes the wrapped server; proxy kills the upstream. Build mode has none. */
+  exit(): Promise<void>;
 }
 
 /** Build mode: handlers that ignore the gate's signal; `late` answers when the test releases it. */
@@ -169,6 +173,7 @@ function buildUpstream(tool: string, behaviour: Behaviour): Upstream {
       if (name !== tool) return `done ${name}`;
       if (behaviour === 'never') return new Promise<never>(() => undefined);
       if (behaviour === 'late') return new Promise<string>((resolve) => waiting.push(() => resolve(`late ${name}`)));
+      if (behaviour === 'throw') throw new Error('card declined');
       return new Promise<string>((resolve, reject) =>
         ctx.signal.addEventListener(
           'abort',
@@ -192,6 +197,7 @@ function buildUpstream(tool: string, behaviour: Behaviour): Upstream {
       waiting = [];
     },
     drained: quiet,
+    exit: () => Promise.reject(new Error('build mode has no connection to lose')),
   };
 }
 
@@ -224,6 +230,7 @@ async function wrapUpstream(tool: string, behaviour: Behaviour): Promise<Upstrea
     cancelled: () => cancelled,
     release: () => undefined,
     drained: quiet,
+    exit: () => server.close(),
   };
 }
 
@@ -258,6 +265,11 @@ async function proxyUpstream(tool: string, behaviour: Behaviour): Promise<Upstre
       expect(textOf(await proxied.backend.call('note', {}, ctx))).toBe('noted');
       await quiet();
     },
+    async exit() {
+      const pid = events(log).find((event) => event.event === 'start')?.pid;
+      expect(pid).toBeTypeOf('number');
+      process.kill(pid!, 'SIGKILL');
+    },
   };
 }
 
@@ -268,15 +280,19 @@ async function upstreamFor(mode: Mode, tool: string, behaviour: Behaviour): Prom
   return proxyUpstream(tool, behaviour);
 }
 
-/** A real gate over the in-memory store with `upstream` as its backend. */
-function fixture(upstream: Upstream) {
+type ToolRule = Rulebook['tools'][string];
+
+/** A real gate over the in-memory store with `upstream` as its backend; `rules` change the two tools' rules. */
+function fixture(upstream: Upstream, rules: Readonly<Record<string, Partial<ToolRule>>> = {}) {
   const roles = snapshotRoleConfig({ agent: { tools: NAMES }, finance: { tools: [] } }, NAMES, { mode: 'enforce', allowAll: false });
   // The proxy fixture's other tools (never called) need an entry too.
   const others = upstream.toolDefinitions.filter((tool) => !NAMES.includes(tool.name)).map((tool) => [tool.name, { needsPlan: false }] as const);
-  const rulebook: Rulebook = { ...RULEBOOK, tools: { ...RULEBOOK.tools, ...Object.fromEntries(others) } };
+  const changed = Object.entries(rules).map(([name, rule]) => [name, { ...RULEBOOK.tools[name], ...rule } as ToolRule] as const);
+  const rulebook: Rulebook = { ...RULEBOOK, tools: { ...RULEBOOK.tools, ...Object.fromEntries(others), ...Object.fromEntries(changed) } };
   const rb = normaliseRulebook(rulebook, { tools: upstream.toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined });
   const engine = new MCPackEngine(upstream.toolDefinitions, { roles });
-  const memory: MemoryStateStore = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.UTC(2026, 11, 11, 9) }) });
+  let t = Date.UTC(2026, 11, 11, 9);
+  const memory: MemoryStateStore = createMemoryStateStore({ clock: createGateClock({ wall: () => t }) });
   const content = testRing();
   const principal = testRing();
   const request = testRing();
@@ -304,6 +320,12 @@ function fixture(upstream: Upstream) {
   const f = {
     gate,
     memory,
+    /** Move the gate clock forward (the handler timeout is real time). */
+    advance(ms: number) {
+      t += ms;
+    },
+    /** One pass of the hold sweep, as the sweep duty runs it. */
+    sweep: () => createHoldStore({ store: memory, contentKey: () => content, requestKey: () => request, now: () => t }).sweep(),
     /** A call; `caller` is the caller's signal (default: one never aborted). */
     call: (principal: Principal, tool: string, args: Record<string, unknown>, operationId?: string, caller: AbortSignal = signal): Promise<CallToolResult> =>
       gate.callTool(principal, tool, args, caller, operationId === undefined ? {} : { meta: { [OPERATION_META_KEY]: operationId } }),
@@ -610,10 +632,160 @@ describe("20-FIX-2: a direct call whose caller cancels it (the tool doesn't answ
   }
 });
 
+// ─── The connection lost mid-call (20-FIX-3) ─────────────────────────────────
+
+/** A handler timeout long enough that only the lost connection, or the sweep, decides. */
+const LONG_TIMEOUT_MS = 20_000;
+const longRules = (sideEffects: 'once' | 'none') => ({
+  echo: { handlerTimeoutMs: LONG_TIMEOUT_MS, sideEffects },
+  issue_refund: { handlerTimeoutMs: LONG_TIMEOUT_MS, sideEffects },
+});
+
+/** A direct call of `echo` under a named operation; the connection is lost once the tool has it. */
+async function lostDirectCall(mode: 'wrap' | 'proxy', sideEffects: 'once' | 'none') {
+  const upstream = await upstreamFor(mode, 'echo', 'never');
+  const f = fixture(upstream, longRules(sideEffects));
+  const answer = f.call(ALICE, 'echo', { text: 'hi' }, 'op-1');
+  await vi.waitFor(() => expect(upstream.calls('echo')).toBe(1), { timeout: 20_000, interval: 5 });
+  await upstream.exit();
+  const text = plain(textOf(await answer));
+  await quiet();
+  return { f, upstream, text };
+}
+
+/** A held `issue_refund`, approved; the connection is lost once the tool has the run, after the sweep marked it copy_died when asked. */
+async function lostRun(mode: 'wrap' | 'proxy', sideEffects: 'once' | 'none', afterCopyDied = false) {
+  const upstream = await upstreamFor(mode, 'issue_refund', 'never');
+  const f = fixture(upstream, longRules(sideEffects));
+  const holdId = await f.held();
+  await f.approve(holdId);
+  await vi.waitFor(() => expect(upstream.calls('issue_refund')).toBe(1), { timeout: 20_000, interval: 5 });
+  if (afterCopyDied) {
+    f.advance(LONG_TIMEOUT_MS + RUN_DEADLINE_MARGIN_MS);
+    expect((await f.sweep()).uncertain).toBe(1);
+    expect((await f.hold(holdId)).executions).toEqual([expect.objectContaining({ outcome: 'uncertain', errorClass: 'copy_died' })]);
+  }
+  await upstream.exit();
+  await f.runsSettled();
+  return { f, upstream, holdId };
+}
+
+describe('20-FIX-3: the connection to the tool is lost mid-call (the wrapped server closes, the proxy upstream exits)', () => {
+  for (const mode of ['wrap', 'proxy'] as const) {
+    it(
+      `${mode}, a direct call: no answer; uncertain (quota.uncertain_error), not completed, and a retry never returns MCPack's text`,
+      async () => {
+        const { f, upstream, text } = await lostDirectCall(mode, 'once');
+        expect(text).toBe(QUOTA_TEXTS.uncertain);
+        expect((await f.operation('op-1'))?.status).toBe('uncertain');
+        expect(phasesOf(await f.evidence('echo'))).toEqual([
+          ['authorized', ['quota.reserved']],
+          ['uncertain', ['quota.uncertain_error']],
+        ]);
+        const retry = textOf(await f.call(ALICE, 'echo', { text: 'hi' }, 'op-1'));
+        expect(plain(retry)).toBe(QUOTA_TEXTS.uncertain);
+        expect(retry).not.toContain('failed');
+        expect(upstream.calls('echo')).toBe(1);
+      },
+      TEST_TIMEOUT,
+    );
+
+    it(
+      `${mode}, a direct call of a sideEffects 'none' tool: no answer; failed and released (quota.failed_error), not the tool's error`,
+      async () => {
+        const { f, text } = await lostDirectCall(mode, 'none');
+        expect(text).toBe(QUOTA_TEXTS.failed);
+        expect((await f.operation('op-1'))?.status).toBe('failed');
+        const records = await f.evidence('echo');
+        expect(phasesOf(records)).toEqual([
+          ['authorized', ['quota.reserved']],
+          ['completed', ['quota.failed_error']],
+        ]);
+        expect(records.find((e) => e.phase === 'completed')?.outcome).toBe('deny');
+      },
+      TEST_TIMEOUT,
+    );
+
+    it(
+      `${mode}, a run on approval, before its timeout: a lost reply (lost_reply), nothing stored, one hold.uncertain event`,
+      async () => {
+        const { f, upstream, holdId } = await lostRun(mode, 'once');
+        const record = await f.hold(holdId);
+        expect(record.status).toBe('uncertain');
+        expect(record.executions).toEqual([expect.objectContaining({ outcome: 'uncertain', errorClass: 'lost_reply' })]);
+        // The operator never sees MCPack's text as the tool's error.
+        expect(await f.storedResult(holdId)).toBeUndefined();
+        expect(phasesOf((await f.evidence('issue_refund')).filter((e) => e.phase === 'uncertain' || e.phase === 'completed'))).toEqual([
+          ['uncertain', ['hold.uncertain', 'hold.lost_reply']],
+        ]);
+        expect((await f.events()).filter((e) => e.type === 'hold.uncertain')).toHaveLength(1);
+        expect(upstream.calls('issue_refund')).toBe(1);
+      },
+      TEST_TIMEOUT,
+    );
+
+    it(
+      `${mode}, a run on approval after the sweep marked it uncertain (copy_died): a lost reply after uncertain is dropped (§4.3); copy_died stays, nothing stored, no hold.after_uncertain record`,
+      async () => {
+        const { f, upstream, holdId } = await lostRun(mode, 'once', true);
+        const record = await f.hold(holdId);
+        expect(record.status).toBe('uncertain');
+        expect(record.executions).toEqual([expect.objectContaining({ outcome: 'uncertain', errorClass: 'copy_died' })]);
+        expect(await f.storedResult(holdId)).toBeUndefined();
+        const uncertain = (await f.evidence('issue_refund')).filter((e) => e.phase === 'uncertain' || e.phase === 'completed');
+        expect(uncertain.filter((e) => e.rulesFired.includes('hold.after_uncertain'))).toEqual([]);
+        expect(phasesOf(uncertain)).toEqual([['uncertain', ['hold.uncertain', 'hold.copy_died']]]);
+        expect((await f.events()).filter((e) => e.type === 'hold.uncertain')).toHaveLength(1);
+        expect(upstream.calls('issue_refund')).toBe(1);
+      },
+      TEST_TIMEOUT,
+    );
+
+    it(
+      `${mode}, a run on approval of a sideEffects 'none' tool: failed and released; the check-back gets MCPack's fixed text, never MCPack's error as the tool's`,
+      async () => {
+        const { f, holdId } = await lostRun(mode, 'none');
+        const record = await f.hold(holdId);
+        expect(record.status).toBe('failed');
+        expect(record.executions).toEqual([expect.objectContaining({ outcome: 'failed' })]);
+        expect(plain(textOf(await f.call(ALICE, 'issue_refund', { hold_id: holdId })))).toBe(RUN_FAILED_TEXT);
+        expect((await f.evidence('issue_refund')).filter((e) => e.phase === 'uncertain')).toEqual([]);
+      },
+      TEST_TIMEOUT,
+    );
+  }
+
+  it("build (unaffected), a direct call whose handler throws its own error: that is its answer (quota.completed), and a retry returns it", async () => {
+    const upstream = await upstreamFor('build', 'echo', 'throw');
+    const f = fixture(upstream, longRules('once'));
+    expect(textOf(await f.call(ALICE, 'echo', { text: 'hi' }, 'op-1'))).toBe('Tool "echo" failed: card declined');
+    expect((await f.operation('op-1'))?.status).toBe('completed');
+    expect(phasesOf(await f.evidence('echo'))).toEqual([
+      ['authorized', ['quota.reserved']],
+      ['completed', ['quota.completed']],
+    ]);
+    expect(textOf(await f.call(ALICE, 'echo', { text: 'hi' }, 'op-1'))).toBe('Tool "echo" failed: card declined');
+    expect(upstream.calls('echo')).toBe(1);
+  }, TEST_TIMEOUT);
+
+  it('build (unaffected), a run whose handler throws its own error: a tool error (tool_error), the error stored for the operator', async () => {
+    const upstream = await upstreamFor('build', 'issue_refund', 'throw');
+    const f = fixture(upstream, longRules('once'));
+    const holdId = await f.held();
+    await f.approve(holdId);
+    await f.runsSettled();
+    const record = await f.hold(holdId);
+    expect(record.status).toBe('uncertain');
+    expect(record.executions).toEqual([expect.objectContaining({ outcome: 'uncertain', errorClass: 'tool_error' })]);
+    expect(await f.storedResult(holdId)).toBeDefined();
+    expect(phasesOf((await f.evidence('issue_refund')).filter((e) => e.phase === 'uncertain'))).toEqual([['uncertain', ['hold.uncertain', 'hold.tool_error']]]);
+  }, TEST_TIMEOUT);
+});
+
 // ─── The mark ─────────────────────────────────────────────────────────────────
 
-describe('20-FIX-2: the client backend marks only its own abort as no answer', () => {
-  it('wrap: a request the gate aborted is marked; a tool error result, a rejection without an abort and a result are not', async () => {
+describe('20-FIX-2 and 20-FIX-3: the client backend marks only its own failures as no answer', () => {
+  it("wrap: a request the gate aborted, a connection lost mid-call and a call once it is gone are marked; the tool's error result, its server's JSON-RPC error and a result are not", async () => {
     const server = new Server({ name: 'wrapped', version: '1.0.0' }, { capabilities: { tools: {} } });
     server.setRequestHandler('tools/list', () => ({ tools: [{ name: 'echo', inputSchema: SCHEMAS.echo }] as never }));
     server.setRequestHandler('tools/call', (request) => {
@@ -637,7 +809,7 @@ describe('20-FIX-2: the client backend marks only its own abort as no answer', (
     expect(isNoAnswer(aborted)).toBe(true);
     expect(isNoAnswer(await backend.call('echo', { text: 'ok' }, ctx(controller.signal)))).toBe(true);
 
-    // The tool's own answers, an error included, and a rejection without an abort, are never marked.
+    // The tool's own answers, an error included, and its server's JSON-RPC error (no abort), are never marked.
     const live = ctx(new AbortController().signal);
     const failed = await backend.call('echo', { text: 'fail' }, live);
     expect(failed).toEqual({ content: [{ type: 'text', text: 'refused' }], isError: true });
@@ -646,5 +818,16 @@ describe('20-FIX-2: the client backend marks only its own abort as no answer', (
     const ok = await backend.call('echo', { text: 'ok' }, live);
     expect(textOf(ok)).toBe('ok');
     for (const result of [failed, threw, ok]) expect(isNoAnswer(result)).toBe(false);
+
+    // 20-FIX-3: the connection lost mid-call, and a call once it is gone, are the client's own failures.
+    const inFlight = backend.call('echo', { text: 'hang' }, live);
+    await quiet();
+    await server.close();
+    const lost = await inFlight;
+    expect(lost.isError).toBe(true);
+    expect(isNoAnswer(lost)).toBe(true);
+    const gone = await backend.call('echo', { text: 'ok' }, live);
+    expect(gone.isError).toBe(true);
+    expect(isNoAnswer(gone)).toBe(true);
   }, TEST_TIMEOUT);
 });
