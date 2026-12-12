@@ -486,10 +486,12 @@ function guarded(suite: Suite, id: string, body: (run: CheckRun) => Promise<Chec
 // ── Compare-and-append (C1–C6) ───────────────────────────────────────────────
 
 /**
- * CK-4's cases (test/checkpoints.test.ts), named, with two more: a successor
- * whose `seq` is lower (not only equal), and the first checkpoint sent again
- * after the second (only the latest is acknowledged again, not every
- * checkpoint the store holds). `first` and `second` are a chain's first two.
+ * CK-4's cases (test/checkpoints.test.ts), named, with three more: a
+ * successor whose `seq` is lower (not only equal); the first checkpoint sent
+ * again after the second (only the latest is acknowledged again, not every
+ * checkpoint the store holds); and, last, a successor of the second whose
+ * `evidenceSeq` is equal to the second's (rule 2 takes it: no evidence record
+ * since, only state records). `first` and `second` are a chain's first two.
  */
 function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly (readonly [string, Checkpoint])[] {
   const other = b.digest();
@@ -506,6 +508,7 @@ function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly 
     ['the second checkpoint', second],
     ['the second checkpoint again', second],
     ['the first checkpoint again, after the second', first],
+    ['a successor whose evidenceSeq is equal', changed(b.make(second), { evidenceSeq: second.evidenceSeq })],
   ];
 }
 
@@ -538,7 +541,8 @@ async function compareAndAppend(suite: Suite): Promise<CheckOutcome> {
       if (answer !== expected) throw new Stop(`${prefix}case ${i + 1} of ${cases.length} (${name}) answered ${run.said(answer)}, not ${expected}`);
       if (verdict === 'append') top = cp;
     }
-    await run.expectLatest(store, second, known, (read) => `${prefix}latest answered ${read}, not the second checkpoint`);
+    const last = [...known, ['the last checkpoint appended', top!]] as const;
+    await run.expectLatest(store, top!, last, (read) => `${prefix}latest answered ${read}, not the last checkpoint appended`);
   }
   return PASS;
 }
@@ -556,8 +560,17 @@ async function unchangedByConflict(run: CheckRun): Promise<undefined> {
   const second = b.make(first);
   const cases = caseTable(b, first, second);
   const known = [['the first checkpoint', first], ['the second checkpoint', second]] as const;
+  // Through the last case that must conflict: the cases after it can't change what C2 judges (C1 judges them).
+  let through = 0;
+  let view: Checkpoint | null = null;
+  for (const [i, [, cp]] of cases.entries()) {
+    const verdict = appendVerdict(view, cp);
+    if (verdict === 'conflict') through = i;
+    if (verdict === 'append') view = cp;
+  }
   let top: Checkpoint | null = null;
   for (const [i, [name, cp]] of cases.entries()) {
+    if (i > through) break;
     const verdict = appendVerdict(top, cp);
     if (verdict === 'append') {
       await run.mustAppend(store, cp, name);

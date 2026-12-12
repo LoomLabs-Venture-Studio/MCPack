@@ -1727,7 +1727,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 
 | ID | Property | Asserts |
 |---|---|---|
-| C1 | compare_and_append | The case table of §9.5 rule 2, run once with a `sha384` setting, once with a `sha512` one, and once on a chain that switches from `sha384` to `sha512` (the latest's digest uses the latest's own method) |
+| C1 | compare_and_append | The case table of §9.5 rule 2 (among its cases a successor whose `evidenceSeq` equals the latest's, which is appended), run once with a `sha384` setting, once with a `sha512` one, and once on a chain that switches from `sha384` to `sha512` (the latest's digest uses the latest's own method) |
 | C2 | compare_and_append | `latest` is unchanged after every conflict |
 | C3 | compare_and_append | A fork (one that extends an older checkpoint) conflicts |
 | C4 | compare_and_append | A lower `ts` that extends the latest is accepted, and `latest` returns it canonically as appended |
