@@ -58,7 +58,7 @@ describe('stripeKeyProblem (examples/e2e/stripe.ts)', () => {
   ])('refuses %s, and the reason never shows it', (_name, key) => {
     const problem = stripeKeyProblem(key);
     expect(problem).toMatch(/^STRIPE_SECRET_KEY isn't a test-mode key/);
-    expect(problem).not.toContain(key.trim());
+    // Every made-up key but the bare prefix (which the reason names as the rule) carries this marker.
     expect(problem).not.toContain(MARKER);
   });
 

@@ -32,7 +32,10 @@
  * set TMPDIR if yours isn't.
  *
  * Options: `--keep` keeps the run directory (keys, journal, evidence, ledger)
- * after a passing run; a failing run always keeps it.
+ * after a passing run; a failing run always keeps it. `--upstream stripe` is
+ * the Stripe check (`stripe.ts`): it takes only a test-mode key in
+ * STRIPE_SECRET_KEY and exits 2, starting nothing, as its scenario isn't in
+ * this release. `--upstream counting`, the default, is the run below.
  *
  * Self-test: `MCPACK_E2E_FAULT=deliver-twice` makes the upstream record the
  * approved call twice, and `MCPACK_E2E_FAULT=drop-evidence` removes one
@@ -46,12 +49,14 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { createApproverClient, readFileSinkRecords, verifyEvidenceChain } from '@llvs/mcpack';
 import type { CallerEvidenceRecord, EvidenceRecord } from '@llvs/mcpack';
 import { checkDelivery, readLedger } from './ledger.js';
 import type { ExpectedDelivery } from './ledger.js';
+import { STRIPE_SCENARIO_UNAVAILABLE, stripeKeyProblem } from './stripe.js';
 
 // ─── Settings ──────────────────────────────────────────────────────────────────
 
@@ -202,12 +207,24 @@ if (process.platform === 'win32') {
   out('The end-to-end example is POSIX only (the journal, the Unix socket and the key file): run it inside WSL.');
   process.exit(1);
 }
-const args = process.argv.slice(2);
-if (args.some((arg) => arg !== '--keep')) {
-  out('usage: npm run example:e2e [-- --keep]');
+const USAGE = 'usage: npm run example:e2e [-- [--keep] [--upstream counting|stripe]]';
+let options: { readonly keep?: boolean; readonly upstream?: string };
+try {
+  options = parseArgs({ options: { keep: { type: 'boolean' }, upstream: { type: 'string' } } }).values;
+} catch {
+  out(USAGE);
   process.exit(2);
 }
-const keep = args.includes('--keep');
+if (options.upstream !== undefined && options.upstream !== 'counting' && options.upstream !== 'stripe') {
+  out(USAGE);
+  process.exit(2);
+}
+if (options.upstream === 'stripe') {
+  // The Stripe check (stripe.ts): a test-mode key only, checked before anything starts and never printed.
+  out(stripeKeyProblem(process.env.STRIPE_SECRET_KEY) ?? STRIPE_SCENARIO_UNAVAILABLE);
+  process.exit(2);
+}
+const keep = options.keep === true;
 const fault = faultOf(process.env.MCPACK_E2E_FAULT);
 
 const started = performance.now();
