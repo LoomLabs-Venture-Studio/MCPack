@@ -397,7 +397,8 @@ describe('§7: a token whose principal is over the scope limits gets 401 invalid
 
   const lineFor = (issuer: string): string =>
     `MCPack: a token from issuer "${issuer}" was refused: its principal is over MCPack's identity limits ` +
-    '(PERSISTED_LIMITS; most often more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON). ' +
+    '(PERSISTED_LIMITS; most often its scopes: more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON; ' +
+    "or a long issuer URL, with which the token's tenant, subject and client ID take quotaKey over 2,048 bytes). " +
     "Check what this issuer puts in access tokens for this server's audiences (the MCP endpoint and the approver endpoint).";
 
   it('129 scopes, a 257-byte scope or 4,097 bytes of scopes are refused at the MCP and the approver endpoint; at the limits both serve; one line per issuer', async () => {
