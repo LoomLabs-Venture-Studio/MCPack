@@ -68,13 +68,16 @@ function scriptKindOf(path: string): ts.ScriptKind {
   return ts.ScriptKind.TS;
 }
 
+/** True for the `import` keyword's token (the callee of `import(…)`, the keyword of `import.meta`). */
+const isImportToken = (kind: ts.SyntaxKind): boolean => ts.tokenToString(kind) === 'import';
+
 /** True for `import.meta.resolve`. */
 function isImportMetaResolve(node: ts.Expression): boolean {
   return (
     ts.isPropertyAccessExpression(node) &&
     node.name.text === 'resolve' &&
     ts.isMetaProperty(node.expression) &&
-    node.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
+    isImportToken(node.expression.keywordToken) &&
     node.expression.name.text === 'meta'
   );
 }
@@ -100,7 +103,7 @@ function moduleReferences(path: string, text: string): Reference[] {
       const argument = node.argument;
       const specifier = ts.isLiteralTypeNode(argument) && ts.isStringLiteral(argument.literal) ? argument.literal.text : undefined;
       found.push({ line: lineOf(node), specifier, form: "import('…') type" });
-    } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+    } else if (ts.isCallExpression(node) && isImportToken(node.expression.kind)) {
       found.push({ line: lineOf(node), specifier: literalArgument(node), form: 'import()' });
     } else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'require') {
       found.push({ line: lineOf(node), specifier: literalArgument(node), form: 'require()' });
