@@ -378,8 +378,8 @@ describe('rulebook: loading and normalising', () => {
 
   it('RB-8 admission: limits and per-role overrides are parsed', () => {
     const rb = clone();
-    rb.admission = { ...admission(), perRole: { 'ops-agent': { openPlans: 64 } } };
-    expect(load(rb).rb.admission).toEqual({ ...admission(), perRole: { 'ops-agent': { openPlans: 64 } } });
+    rb.admission = { ...admission(), perRole: { 'ops-agent': { openPlans: 40 } } };
+    expect(load(rb).rb.admission).toEqual({ ...admission(), perRole: { 'ops-agent': { openPlans: 40 } } });
   });
 
   it('20-RV-12 #4a: openPlans and pendingHolds, rulebook-wide or per role, are at most 50 (a person\'s admission record must fit recordBytes); the others are not capped; 50 is accepted', () => {

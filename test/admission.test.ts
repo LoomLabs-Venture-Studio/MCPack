@@ -128,7 +128,7 @@ describe('admission limits', () => {
     expect(gate.planMetrics().refusals).toMatchObject({ 'plan.open_limit': 2, 'plan.rate_limit': 44 });
 
     // The rate limit: a fresh person with a high open limit gets the burst, then is refused.
-    const rate = fixture(withAdmission({ openPlans: 100, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
+    const rate = fixture(withAdmission({ openPlans: 50, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
     const t0 = Date.now();
     const out: string[] = [];
     for (let i = 0; i < 10; i++) out.push(statusOf(await rate.declare(me, WITHIN)));
@@ -413,7 +413,7 @@ describe('review round 1 (R1-B)', () => {
   it('R1-B-15, Q2 (a): refused declares take creation-rate tokens; every refusal writes its record, past the rate too', async () => {
     // A burst of 6: refusals use up the rate (R1-B-15, kept), but each of the N refusals is recorded (board Q2 (a); 19-05).
     const N = 100;
-    const { declare, store, gate } = fixture(withAdmission({ openPlans: 100, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
+    const { declare, store, gate } = fixture(withAdmission({ openPlans: 50, pendingHolds: 8, perMinute: 60, burst: 6, deploymentWide: 100 }));
     vi.useFakeTimers({ toFake: ['Date'] });
     const t0 = Date.now();
     const me = testPrincipal({ subject: 'refused-flood' });
@@ -828,8 +828,9 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
   }, 120_000);
 
   it('with 32-character key IDs, across the boundaries (a) and (b), byte by byte: each call is held or refused at admission, every hold runs when approved with a 4 KiB attestation, and the writer refuses nothing; the authorized records keep room for the upstream stamp', async () => {
-    // 114 plans and up to 58 pending holds over two people: above the default admission caps of 32.
-    const admission = { ...DEFAULT_ADMISSION, openPlans: 1_000, pendingHolds: 1_000 };
+    // 114 plans and up to 58 pending holds: above the default admission caps of 32, and the largest the rulebook allows
+    // is 50 (20-RV-12), so a person's plans and holds are spread over several people, as the same sizes.
+    const admission = { ...DEFAULT_ADMISSION, openPlans: 50, pendingHolds: 50 };
     // The 'raw' profile: the run's authorized record carries the arguments, as the estimate assumes.
     const g = await startGate(await journalHome(), { keys: longKeys(), evidenceProfile: 'raw', rulebook: { ...JOURNAL_RULEBOOK, admission } as Rulebook });
     try {
@@ -845,8 +846,9 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
         writerRefusedNothing(g);
       };
       // (a): an ordinary principal, held requests from 7,270 to 7,334 bytes (7,302 held, 7,303 refused).
-      const ordinary = principal();
-      for (let bytes = 7_270; bytes <= 7_334; bytes += 1) await sweep(ordinary, noteFor(bytes));
+      // A new person every 25 calls, of a user key of the same length, so the request is the same size.
+      const person = (n: number): Principal => principal({ userKey: `${ALICE.userKey.slice(0, -2)}${String(n).padStart(2, '0')}` });
+      for (let bytes = 7_270; bytes <= 7_334; bytes += 1) await sweep(person(Math.floor((bytes - 7_270) / 25)), noteFor(bytes));
       expect(holdIds).toHaveLength(7_302 - 7_270 + 1);
       // (b): tiny arguments, principals from 11,380 to 11,428 bytes of JSON, the bytes in keys over scopes and hops.
       // The longer key IDs lengthen the sealed request's key and its digests: 11,404 is held, 11,405 refused (11,449
@@ -923,7 +925,7 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
   const roomyRulebook = (): Rulebook =>
     ({
       ...JOURNAL_RULEBOOK,
-      admission: { ...DEFAULT_ADMISSION, openPlans: 1_000, pendingHolds: 1_000 },
+      admission: { ...DEFAULT_ADMISSION, openPlans: 50, pendingHolds: 50 },
       planCaps: { '*': { ...JOURNAL_RULEBOOK.planCaps['*']!, aboveCapPerDay: 1_000 } },
     }) as Rulebook;
 
@@ -1205,42 +1207,6 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     expect(await count(f.memory, 'plan/')).toBe(365 - 345 + 1);
   });
 
-  // ─── 20-RV-12 #4a: the person's admission record ───────────────────────────────
-
-  it('20-RV-12 #4a: the writer\'s record_too_large for a plan\'s batch is the refusal record_too_large, not plan.store_refused', async () => {
-    const f = bigPlans(undefined, (put) => Object.keys(put).some((k) => k.startsWith('plan/')));
-    const reply = await f.declare({ goal: 'g' });
-    expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
-    expect(await evidenceRules(f.memory)).toEqual(['record_too_large']);
-    expect(f.gate.planMetrics().refusals).toEqual({ record_too_large: 1 });
-  });
-
-  it('20-RV-12 #4a: a person\'s admission record that would pass recordBytes is measured at admission: refused record_too_large, nothing written, the store refuses nothing', async () => {
-    const f = bigPlans();
-    expect(statusOf(await f.declare({ goal: 'g' }))).toBe('approved');
-    const person = f.last();
-    let userKey = '';
-    let user: { version: number; value: Record<string, unknown> } | undefined;
-    for await (const [key, entry] of f.memory.scan('')) {
-      if (key.startsWith('admission/') && key.includes('user')) (userKey = key), (user = entry as never);
-    }
-    expect(userKey).not.toBe('');
-    // Above-cap instants up to 100 bytes under the limit: the record is taken as it is, and one more open plan (over
-    // 200 bytes) passes it. The lists the limits don't bound (above-cap, unused) are what the measure at admission is for.
-    const at = Date.now();
-    const withAboveCap = (n: number): Record<string, unknown> => ({ ...user!.value, aboveCap: Array.from({ length: n }, (_, i) => at - i) });
-    let n = 0;
-    while (recordBytesOf(userKey, withAboveCap(n + 1)) <= PERSISTED_LIMITS.recordBytes - 100) n += 1;
-    const bloated = withAboveCap(n);
-    expect(await f.memory.commit({ expect: { [userKey]: user!.version }, put: { [userKey]: bloated } })).toEqual({ ok: true });
-    const plans = await count(f.memory, 'plan/');
-    const reply = await f.gate.callTool(person, 'declare_intent', { tools: NAMES_128, goal: 'g' }, new AbortController().signal);
-    expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
-    expect(await count(f.memory, 'plan/')).toBe(plans);
-    expect(f.refusedByStore).toEqual([]);
-    expect(f.gate.planMetrics().refusals).toEqual({ record_too_large: 1 });
-  });
-
   // ─── 20-RV-12 #4b: the burst record is measured only where it is written ────────
 
   it('20-RV-12 #4b: the raw profile\'s boundary is the plan\'s own record: the largest approved plan\'s record is exactly recordBytes (no unused burst applies, so none is measured); the store refuses nothing', async () => {
@@ -1286,5 +1252,41 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     expect(recordBytesOf(evidenceKey(burst[0]!), burst[0]!)).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
     expect(Object.hasOwn(burst[0]!, 'args')).toBe(false);
     expect(f.refusedByStore).toEqual([]);
+  });
+
+  // ─── 20-RV-12 #4a: the person's admission record ───────────────────────────────
+
+  it('20-RV-12 #4a: the writer\'s record_too_large for a plan\'s batch is the refusal record_too_large, not plan.store_refused', async () => {
+    const f = bigPlans(undefined, (put) => Object.keys(put).some((k) => k.startsWith('plan/')));
+    const reply = await f.declare({ goal: 'g' });
+    expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
+    expect(await evidenceRules(f.memory)).toEqual(['record_too_large']);
+    expect(f.gate.planMetrics().refusals).toEqual({ record_too_large: 1 });
+  });
+
+  it('20-RV-12 #4a: a person\'s admission record that would pass recordBytes is measured at admission: refused record_too_large, nothing written, the store refuses nothing', async () => {
+    const f = bigPlans();
+    expect(statusOf(await f.declare({ goal: 'g' }))).toBe('approved');
+    const person = f.last();
+    let userKey = '';
+    let user: { version: number; value: Record<string, unknown> } | undefined;
+    for await (const [key, entry] of f.memory.scan('')) {
+      if (key.startsWith('admission/') && key.includes('user')) (userKey = key), (user = entry as never);
+    }
+    expect(userKey).not.toBe('');
+    // Above-cap instants up to 100 bytes under the limit: the record is taken as it is, and one more open plan (over
+    // 200 bytes) passes it. The lists the limits don't bound (above-cap, unused) are what the measure at admission is for.
+    const at = Date.now();
+    const withAboveCap = (n: number): Record<string, unknown> => ({ ...user!.value, aboveCap: Array.from({ length: n }, (_, i) => at - i) });
+    let n = 0;
+    while (recordBytesOf(userKey, withAboveCap(n + 1)) <= PERSISTED_LIMITS.recordBytes - 100) n += 1;
+    const bloated = withAboveCap(n);
+    expect(await f.memory.commit({ expect: { [userKey]: user!.version }, put: { [userKey]: bloated } })).toEqual({ ok: true });
+    const plans = await count(f.memory, 'plan/');
+    const reply = await f.gate.callTool(person, 'declare_intent', { tools: NAMES_128, goal: 'g' }, new AbortController().signal);
+    expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
+    expect(await count(f.memory, 'plan/')).toBe(plans);
+    expect(f.refusedByStore).toEqual([]);
+    expect(f.gate.planMetrics().refusals).toEqual({ record_too_large: 1 });
   });
 });

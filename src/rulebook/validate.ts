@@ -58,6 +58,15 @@ const OPS: readonly ConditionOp[] = ['gt', 'lt', 'eq', 'in', 'notIn', 'matches',
 const OF = ['value', 'length', 'bytes'] as const;
 const SIDE_EFFECTS = ['none', 'retryable', 'once'] as const;
 const ON_VARIANT = ['refuse', 'forward'] as const;
+/**
+ * The most open plans or pending holds one person may be allowed (20-RV-12). A person's admission record lists one
+ * entry for each (a plan's keyed digest, about 250 bytes; a hold's instant, 14) and must stay within
+ * `PERSISTED_LIMITS.recordBytes`: at 50 of each, with the unused-plan instants a burst can leave, it is about 13.3 KB of
+ * the 16 KiB, so the lists the limits don't bound (above-cap, unused) have about 3 KB of room. Plan admission measures the record
+ * too, and refuses `record_too_large` past it, never the writer.
+ */
+export const MAX_ADMISSION_ENTRIES = 50;
+
 const ADMISSION_KEYS = ['openPlans', 'pendingHolds', 'perMinute', 'burst', 'deploymentWide'] as const;
 
 /** A JSON Schema node, as far as validation reads one. */
@@ -714,11 +723,23 @@ function readRollingCaps(
   });
 }
 
+/** The settings that bound the entries of a person's admission record. */
+const ENTRY_LIMITED: ReadonlySet<string> = new Set(['openPlans', 'pendingHolds']);
+
+/** An admission setting: a safe integer, and for the entry-limited ones at most {@link MAX_ADMISSION_ENTRIES}. */
+function readEntries(value: unknown, path: string, name: string): number {
+  const n = readInt(value, path);
+  if (ENTRY_LIMITED.has(name) && n > MAX_ADMISSION_ENTRIES) {
+    fail(path, `must be an integer from 0 to ${MAX_ADMISSION_ENTRIES}, but it is ${describeValue(n)}. A person's admission record lists each open plan and pending hold and must fit the ${PERSISTED_LIMITS.recordBytes}-byte record limit.`);
+  }
+  return n;
+}
+
 function readAdmission(raw: unknown, path: string, ctx: Ctx): NormalisedRulebook['admission'] {
   if (raw === undefined) return rec({ ...DEFAULT_ADMISSION, perRole: Object.freeze(Object.create(null)) });
   const a = readObject(raw, path, [...ADMISSION_KEYS, 'perRole']);
   const limits: Record<string, number> = Object.create(null);
-  for (const name of ADMISSION_KEYS) limits[name] = readInt(a[name], `${path}.${name}`);
+  for (const name of ADMISSION_KEYS) limits[name] = readEntries(a[name], `${path}.${name}`, name);
   const perRole: Record<string, Partial<AdmissionLimits>> = Object.create(null);
   if (a.perRole !== undefined) {
     for (const [role, value] of readRecord(a.perRole, `${path}.perRole`, 'a role name')) {
@@ -726,7 +747,9 @@ function readAdmission(raw: unknown, path: string, ctx: Ctx): NormalisedRulebook
       readRole(role, rpath, ctx);
       const p = readObject(value, rpath, ADMISSION_KEYS);
       const out: Record<string, number> = {};
-      for (const name of ADMISSION_KEYS) if (p[name] !== undefined) out[name] = readInt(p[name], `${rpath}.${name}`);
+      for (const name of ADMISSION_KEYS) {
+        if (p[name] !== undefined) out[name] = readEntries(p[name], `${rpath}.${name}`, name);
+      }
       perRole[role] = rec(out);
     }
   }

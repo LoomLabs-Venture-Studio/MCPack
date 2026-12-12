@@ -938,6 +938,13 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
         forgetPruned(userRec?.value, now);
         return planDenied(decisionId);
       }
+      // The person's record, measured as the writer measures it (20-RV-12): the lists the limits don't bound (above-cap
+      // instants, unused plans) can grow it past `recordBytes`, and the writer would refuse the batch.
+      if (recordBytesOf(userKey, result.user) > PERSISTED_LIMITS.recordBytes) {
+        if (unusedBurst) unusedBursts -= 1;
+        if (!held) planRecordTooLarge += 1;
+        return deny(ring, base, 'record_too_large');
+      }
       const put: Record<string, unknown> = { [userKey]: result.user, [DEPLOYMENT_KEY]: result.deployment, [planKey]: plan };
       const batchExpect: Record<string, number> = { ...expect, [planKey]: 0 };
       const events: HoldEvent[] = [];
@@ -969,6 +976,11 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       if (!committed.ok) {
         if (unusedBurst) unusedBursts -= 1;
         if (committed.conflict.startsWith('version:')) continue;
+        // The writer's own refusal of a record (a measure here that fell short) is the rule's, as a hold's is.
+        if (committed.conflict === 'record_too_large') {
+          if (!held) planRecordTooLarge += 1;
+          return deny(ring, base, 'record_too_large');
+        }
         return deny(ring, base, 'plan.store_refused');
       }
       forgetPruned(userRec?.value, now);
