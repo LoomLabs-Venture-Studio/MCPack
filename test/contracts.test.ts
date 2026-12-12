@@ -394,3 +394,235 @@ describe('the stale comments (20-14b)', () => {
     }
   });
 });
+
+// ─── [PUBLIC, STABLE] declarations outside src/contracts.ts (20-15b; T-20-15b-01) ──────────
+
+// v1 also copies declarations that live elsewhere in `src/`: the conformance suite's API, `manifestToolPins` and
+// `ManifestToolEntry`, `readFileSinkRecords`, `ApproverClientOptions`, and single members of `MCPackHandle`,
+// `MCPackApproverListener` and `MCPackMetrics`. Two marks hold them to the code:
+// - `<!-- contract: elsewhere -->` before a ```ts block: each declaration in it is a whole exported declaration of
+//   one file of `src/` other than contracts.ts, word for word with its JSDoc. A function is compared by its
+//   signature: its body and an `async` modifier aren't part of the contract, as in a `.d.ts` file.
+// - `<!-- contract: <Interface> members: <path> [<path>…] -->` before a ```ts block that shows the interface with
+//   only those members (a path such as `clock.recordsLost` names a member of a member's object type): each named
+//   member is word for word the exported interface's, with its JSDoc and any comment on its last line.
+// Each declaration's text is normalised as above (`normalise`).
+
+/** One exported top-level declaration of `src/`, outside contracts.ts. */
+interface SrcDeclaration {
+  readonly path: string;
+  readonly text: string;
+  readonly statement: ts.Statement;
+  readonly file: ts.SourceFile;
+}
+
+/** A declaration's text from its own JSDoc, as `declarations` reads it. */
+function withJsDoc(text: string, node: ts.Node, file: ts.SourceFile): number {
+  const start = node.getStart(file);
+  const before = text.slice(0, start).trimEnd();
+  return before.endsWith('*/') ? before.lastIndexOf('/**') : start;
+}
+
+/** A statement's contract text: from its JSDoc to its end, or, for a function, to its signature's end. */
+function contractText(text: string, statement: ts.Statement, file: ts.SourceFile): string {
+  const start = withJsDoc(text, statement, file);
+  if (ts.isFunctionDeclaration(statement) && statement.body !== undefined) {
+    return `${text.slice(start, statement.body.getStart(file)).trimEnd()};`.replace(/\bexport async function\b/, 'export function');
+  }
+  return text.slice(start, statement.getEnd());
+}
+
+/** The name a top-level statement declares, or undefined for other statements. */
+function statementName(statement: ts.Statement, file: ts.SourceFile): string | undefined {
+  if (ts.isVariableStatement(statement)) return statement.declarationList.declarations[0]!.name.getText(file);
+  if (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) return statement.name.text;
+  if (ts.isFunctionDeclaration(statement)) return statement.name?.text;
+  return undefined;
+}
+
+/** Every exported top-level declaration in `src/` outside contracts.ts, by name (re-exports aren't declarations). */
+function exportedElsewhere(): Map<string, SrcDeclaration[]> {
+  const found = new Map<string, SrcDeclaration[]>();
+  const paths = readdirSync(SRC, { recursive: true, encoding: 'utf8' })
+    .filter((path) => path.endsWith('.ts') && path !== 'contracts.ts')
+    .sort();
+  for (const path of paths) {
+    const text = readFileSync(`${SRC}${path}`, 'utf8');
+    const file = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+    for (const statement of file.statements) {
+      const exported = ts.canHaveModifiers(statement)
+        && (ts.getModifiers(statement) ?? []).some((modifier) => modifier.getText(file) === 'export');
+      const name = exported ? statementName(statement, file) : undefined;
+      if (name === undefined) continue;
+      found.set(name, [...(found.get(name) ?? []), { path, text, statement, file }]);
+    }
+  }
+  return found;
+}
+
+/** The `<!-- contract: elsewhere -->` blocks of docs/contracts.md. */
+const ELSEWHERE_BLOCK = /<!-- contract: elsewhere -->\r?\n```ts\r?\n([\s\S]*?)\r?\n```/g;
+/** The `<!-- contract: <Interface> members: <paths> -->` blocks of docs/contracts.md. */
+const MEMBERS_BLOCK = /<!-- contract: ([A-Za-z_$][\w$]*) members: ([\w$. ]+?) -->\r?\n```ts\r?\n([\s\S]*?)\r?\n```/g;
+
+/** The members of an interface, or of the object type a member's type holds (`{…}`, `Readonly<{…}>`, `null | {…}`). */
+function membersOf(node: ts.Node | undefined): readonly ts.TypeElement[] | undefined {
+  if (node === undefined) return undefined;
+  if (ts.isInterfaceDeclaration(node) || ts.isTypeLiteralNode(node)) return node.members;
+  if (ts.isPropertySignature(node)) return membersOf(node.type);
+  if (ts.isParenthesizedTypeNode(node)) return membersOf(node.type);
+  if (ts.isUnionTypeNode(node)) return node.types.map(membersOf).find((members) => members !== undefined);
+  if (ts.isTypeReferenceNode(node)) return node.typeArguments?.map(membersOf).find((members) => members !== undefined);
+  return undefined;
+}
+
+/** A member's text: from its JSDoc to its end, with a `//` comment on its last line. */
+function memberText(text: string, member: ts.TypeElement, file: ts.SourceFile): string {
+  const start = withJsDoc(text, member, file);
+  let end = member.getEnd();
+  const trailing = /^[ \t]*\/\/[^\n]*/.exec(text.slice(end));
+  if (trailing !== null) end += trailing[0].length;
+  return text.slice(start, end);
+}
+
+function memberNamed(members: readonly ts.TypeElement[], name: string, file: ts.SourceFile): ts.TypeElement | undefined {
+  return members.find((member) => member.name !== undefined && member.name.getText(file) === name);
+}
+
+/**
+ * Compare the members a mark names, level by level: the block may hold only the named members (and the members
+ * on the way to them), and each named member must be the source's, word for word. Returns the problems found.
+ */
+function compareMembers(
+  where: string,
+  block: { readonly text: string; readonly file: ts.SourceFile; readonly members: readonly ts.TypeElement[] },
+  source: { readonly text: string; readonly file: ts.SourceFile; readonly members: readonly ts.TypeElement[] },
+  paths: readonly (readonly string[])[],
+): string[] {
+  const problems: string[] = [];
+  const heads = new Map<string, (readonly string[])[]>();
+  for (const [head, ...rest] of paths) heads.set(head!, [...(heads.get(head!) ?? []), rest]);
+  for (const member of block.members) {
+    const name = member.name?.getText(block.file);
+    if (name === undefined || !heads.has(name)) problems.push(`${where}: the block shows ${name ?? 'a member'}, which the mark doesn't name`);
+  }
+  for (const [head, rests] of heads) {
+    const ours = memberNamed(source.members, head, source.file);
+    const shown = memberNamed(block.members, head, block.file);
+    if (ours === undefined) {
+      problems.push(`${where}.${head}: no such member in src/`);
+      continue;
+    }
+    if (shown === undefined) {
+      problems.push(`${where}.${head}: the block doesn't show it`);
+      continue;
+    }
+    if (rests.some((rest) => rest.length === 0)) {
+      if (normalise(memberText(block.text, shown, block.file)) !== normalise(memberText(source.text, ours, source.file))) {
+        problems.push(`${where}.${head}: differs from src/`);
+      }
+      continue;
+    }
+    const inner = membersOf(ours);
+    const innerShown = membersOf(shown);
+    if (inner === undefined || innerShown === undefined) {
+      problems.push(`${where}.${head}: not an object type, so it has no members to name`);
+      continue;
+    }
+    problems.push(...compareMembers(`${where}.${head}`, { ...block, members: innerShown }, { ...source, members: inner }, rests));
+  }
+  return problems;
+}
+
+/** The conformance entry's exports (`src/conformance/index.ts`): each is [PUBLIC, STABLE] (draft §3.2). */
+function conformanceExports(): string[] {
+  const text = readFileSync(`${SRC}conformance/index.ts`, 'utf8');
+  const file = ts.createSourceFile('index.ts', text, ts.ScriptTarget.Latest, true);
+  const names: string[] = [];
+  for (const statement of file.statements) {
+    if (ts.isExportDeclaration(statement) && statement.exportClause !== undefined && ts.isNamedExports(statement.exportClause)) {
+      names.push(...statement.exportClause.elements.map((element) => element.name.text));
+    }
+  }
+  return names;
+}
+
+/** Whole declarations outside src/contracts.ts that v1 marks [PUBLIC, STABLE] (draft §3.2, §5.2, §5.4, §5.5). */
+const ELSEWHERE_REQUIRED = [...conformanceExports(), 'ApproverClientOptions', 'manifestToolPins', 'ManifestToolEntry', 'readFileSinkRecords'];
+/** Single members v1 marks [PUBLIC, STABLE] (draft §5.1, §5.6, §9). */
+const MEMBERS_REQUIRED = ['MCPackHandle.destroy', 'MCPackApproverListener.whenActive', 'MCPackMetrics.clock.recordsLost', 'MCPackMetrics.duties'];
+
+describe('docs/contracts.md holds the [PUBLIC, STABLE] declarations outside src/contracts.ts word for word (20-15b)', () => {
+  const elsewhere = exportedElsewhere();
+  const elsewhereBlocks = [...DOC.matchAll(ELSEWHERE_BLOCK)].map((match) => match[1]!);
+  const membersBlocks = [...DOC.matchAll(MEMBERS_BLOCK)].map((match) => ({
+    symbol: match[1]!,
+    paths: match[2]!.trim().split(/\s+/).map((path) => path.split('.')),
+    block: match[3]!,
+  }));
+  /** Each declaration the elsewhere blocks hold, by name, with its text and every block that holds it. */
+  const shownWhole = new Map<string, string[]>();
+  const unnamed: string[] = [];
+  for (const [index, block] of elsewhereBlocks.entries()) {
+    const file = ts.createSourceFile('block.ts', block, ts.ScriptTarget.Latest, true);
+    if (file.statements.length === 0) unnamed.push(`elsewhere block ${index + 1} declares nothing`);
+    for (const statement of file.statements) {
+      const name = statementName(statement, file);
+      if (name === undefined) {
+        unnamed.push(`elsewhere block ${index + 1}: a statement that declares no name`);
+        continue;
+      }
+      shownWhole.set(name, [...(shownWhole.get(name) ?? []), contractText(block, statement, file)]);
+    }
+  }
+  const shownMembers = membersBlocks.flatMap(({ symbol, paths }) => paths.map((path) => [symbol, ...path].join('.')));
+
+  it('marks a block for every [PUBLIC, STABLE] declaration and member outside src/contracts.ts', () => {
+    expect(ELSEWHERE_REQUIRED.filter((name) => !shownWhole.has(name)), 'declarations no elsewhere block holds').toEqual([]);
+    expect(MEMBERS_REQUIRED.filter((path) => !shownMembers.includes(path)), 'members no members block names').toEqual([]);
+  });
+
+  it('every elsewhere block names declarations, each once', () => {
+    expect(unnamed).toEqual([]);
+    expect([...shownWhole].filter(([, texts]) => texts.length > 1).map(([name]) => name)).toEqual([]);
+  });
+
+  it('each declaration an elsewhere block holds is one exported declaration of src/, word for word, JSDoc included', () => {
+    const problems: string[] = [];
+    for (const [name, [shown]] of shownWhole) {
+      const found = elsewhere.get(name) ?? [];
+      if (found.length !== 1) {
+        problems.push(`${name}: ${found.length === 0 ? 'no exported declaration in src/ outside contracts.ts' : `declared in ${found.map((d) => d.path).join(', ')}`}`);
+        continue;
+      }
+      const ours = found[0]!;
+      if (normalise(shown!) !== normalise(contractText(ours.text, ours.statement, ours.file))) problems.push(`${name}: differs from ${ours.path}`);
+    }
+    expect(problems).toEqual([]);
+  });
+
+  it('each member a members block names is the exported interface\'s, word for word, JSDoc included', () => {
+    const problems: string[] = [];
+    for (const { symbol, paths, block } of membersBlocks) {
+      const file = ts.createSourceFile('block.ts', block, ts.ScriptTarget.Latest, true);
+      const shown = file.statements.filter(ts.isInterfaceDeclaration);
+      if (file.statements.length !== 1 || shown.length !== 1 || shown[0]!.name.text !== symbol) {
+        problems.push(`${symbol}: the block must hold exactly the interface ${symbol}`);
+        continue;
+      }
+      const found = (elsewhere.get(symbol) ?? []).filter((d) => ts.isInterfaceDeclaration(d.statement));
+      if (found.length !== 1) {
+        problems.push(`${symbol}: ${found.length === 0 ? 'no exported interface in src/ outside contracts.ts' : 'declared more than once'}`);
+        continue;
+      }
+      const ours = found[0]!;
+      problems.push(...compareMembers(
+        symbol,
+        { text: block, file, members: shown[0]!.members },
+        { text: ours.text, file: ours.file, members: (ours.statement as ts.InterfaceDeclaration).members },
+        paths,
+      ));
+    }
+    expect(problems).toEqual([]);
+  });
+});
