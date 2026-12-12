@@ -18,6 +18,10 @@
  *   an aborted signal, wrong credentials, a refused checkpoint), it counts as
  *   one, since core fails closed on it. So a store that never answers costs
  *   about one deadline per check: about 2.5 minutes in all.
+ * - Before a check reads the history (`latest`) after an append it gave up
+ *   on, it waits up to one more deadline for that append to settle, so a
+ *   store that commits it just after its deadline shows it (X2, X3, X4, R3,
+ *   V1, V2). A store that answers late costs that much more per check.
  * - The C and X checks recognise a checkpoint by its deployment, `seq` and
  *   `head`; R1 alone judges that `latest` is canonically what was appended,
  *   so each kind of fault fails its own check.
@@ -39,6 +43,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { canonicalise } from '../canonical.js';
+import { HASH_ALGS } from '../crypto/digest.js';
 import type { Digest } from '../crypto/digest.js';
 import { appendVerdict, CHECKPOINT_READ_TIMEOUT_MS, checkpointDigest, checkpointProblem } from '../evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../evidence/sink.js';
@@ -107,6 +112,10 @@ const ATOMIC_REMOTE = "doesn't apply to a remote store: its append is one reques
 const LOCAL_NO_CREDENTIALS = "doesn't apply to a local store, which has no credentials";
 const DECLARED_NO_CREDENTIALS = "doesn't apply: options.wrongCredentials is null (the store has no credentials)";
 const MUST_REJECT_MALFORMED = 'a malformed checkpoint must be rejected, never ok or conflict';
+/** V1: a number from here on is looked for in a refusal; a smaller one may be a fixed text's own. */
+const QUOTED_NUMBER_MIN = 100_000;
+/** V1: how many hex digits in a row of a value a refusal must not hold. */
+const QUOTED_HEX_RUN = 12;
 const PASS: CheckOutcome = { status: 'pass' };
 
 /** 10000 → "10,000", without the locale. */
@@ -118,7 +127,8 @@ const grouped = (n: number): string => String(n).replace(/\B(?=(\d{3})+(?!\d))/g
  * Seeded checkpoints for one deployment and setting. Each successor's `seq`
  * is at least 100 higher and its `evidenceSeq` 2 to 9 higher, so a
  * successor's `evidenceSeq` stays below its predecessor's `seq` (C1's
- * "seq isn't greater" case is well-formed); `ts` only rises.
+ * "seq isn't greater" and "seq is lower" cases are well-formed); `ts` only
+ * rises.
  */
 class Builder {
   constructor(
@@ -169,7 +179,11 @@ interface Suite {
 /** Ends a check with its failure: the message is one of this file's fixed texts. */
 class Stop extends Error {}
 
-type Settled<T> = { readonly state: 'value'; readonly value: T } | { readonly state: 'threw'; readonly error: unknown } | { readonly state: 'late' };
+/** A call's outcome; a late one carries the call, which may still settle. */
+type Settled<T> =
+  | { readonly state: 'value'; readonly value: T }
+  | { readonly state: 'threw'; readonly error: unknown }
+  | { readonly state: 'late'; readonly call: Promise<unknown> };
 
 /**
  * Call `call` (on the next microtask, as core does) with `signal`, or with a
@@ -178,18 +192,18 @@ type Settled<T> = { readonly state: 'value'; readonly value: T } | { readonly st
 async function settle<T>(deadlineMs: number, call: (signal: AbortSignal) => T | PromiseLike<T>, signal?: AbortSignal): Promise<Settled<T>> {
   const own = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<Settled<T>>((resolve) => {
-    timer = setTimeout(() => {
-      own.abort(new Error('MCPack: the conformance suite gave up on this call at its deadline, as core does.'));
-      resolve({ state: 'late' });
-    }, deadlineMs);
-  });
   const answered = Promise.resolve()
     .then(() => call(signal ?? own.signal))
     .then(
       (value): Settled<T> => ({ state: 'value', value }),
       (error: unknown): Settled<T> => ({ state: 'threw', error }),
     );
+  const late = new Promise<Settled<T>>((resolve) => {
+    timer = setTimeout(() => {
+      own.abort(new Error('MCPack: the conformance suite gave up on this call at its deadline, as core does.'));
+      resolve({ state: 'late', call: answered });
+    }, deadlineMs);
+  });
   try {
     return await Promise.race([answered, late]);
   } finally {
@@ -295,6 +309,8 @@ function textOf(error: unknown): string {
 class CheckRun {
   readonly storage: string;
   readonly late: string;
+  /** Appends the check gave up on at the deadline, which may still settle. */
+  readonly #abandoned: Promise<unknown>[] = [];
 
   constructor(
     readonly suite: Suite,
@@ -325,7 +341,20 @@ class CheckRun {
     return store;
   }
 
+  /**
+   * Waits, up to one more deadline, for the appends this check gave up on to
+   * settle, so a store that commits one just after its deadline shows it in
+   * the history read next. One that settles later is out of reach.
+   */
+  async #quiet(): Promise<void> {
+    if (this.#abandoned.length === 0) return;
+    const calls = this.#abandoned.splice(0);
+    await settle(this.suite.deadlineMs, () => Promise.allSettled(calls));
+  }
+
+  /** The store's latest, read after any append the check gave up on settled (see #quiet). */
   async latest(store: CheckpointStore, signal?: AbortSignal): Promise<Latest> {
+    await this.#quiet();
     const read = await settle(this.suite.deadlineMs, (s) => store.latest(s), signal);
     if (read.state !== 'value') return { kind: read.state === 'late' ? 'late' : 'rejected' };
     return read.value === null ? { kind: 'null' } : { kind: 'value', value: read.value };
@@ -333,7 +362,10 @@ class CheckRun {
 
   async append(store: CheckpointStore, cp: Checkpoint, signal?: AbortSignal): Promise<Appended> {
     const written = await settle(this.suite.deadlineMs, (s) => store.append(cp, s), signal);
-    if (written.state === 'late') return { answer: 'late' };
+    if (written.state === 'late') {
+      this.#abandoned.push(written.call);
+      return { answer: 'late' };
+    }
     if (written.state === 'threw') return { answer: 'rejected', error: written.error };
     return { answer: appendAnswer(written.value) };
   }
@@ -429,7 +461,12 @@ function guarded(suite: Suite, id: string, body: (run: CheckRun) => Promise<Chec
 
 // ── Compare-and-append (C1–C6) ───────────────────────────────────────────────
 
-/** CK-4's cases (test/checkpoints.test.ts), named; `first` and `second` are a chain's first two. */
+/**
+ * CK-4's cases (test/checkpoints.test.ts), named, with two more: a successor
+ * whose `seq` is lower (not only equal), and the first checkpoint sent again
+ * after the second (only the latest is acknowledged again, not every
+ * checkpoint the store holds). `first` and `second` are a chain's first two.
+ */
 function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly (readonly [string, Checkpoint])[] {
   const other = b.digest();
   return [
@@ -437,12 +474,14 @@ function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly 
     ['the first checkpoint', first],
     ['the first checkpoint again', first],
     ["a successor whose seq isn't greater", changed(second, { seq: first.seq })],
+    ['a successor whose seq is lower', changed(second, { seq: first.seq - 1 })],
     ['a successor whose evidenceSeq is lower', changed(second, { evidenceSeq: first.evidenceSeq - 1 })],
     ['a successor whose prev is null', changed(second, { prev: null })],
     ['a successor whose prev names another checkpoint', changed(second, { prev: other })],
     ['the first checkpoint with another ts', changed(first, { ts: first.ts + 4 })],
     ['the second checkpoint', second],
     ['the second checkpoint again', second],
+    ['the first checkpoint again, after the second', first],
   ];
 }
 
@@ -475,7 +514,12 @@ async function compareAndAppend(suite: Suite): Promise<CheckOutcome> {
   return PASS;
 }
 
-/** C2: after every conflict, latest is what it was before the append. */
+/**
+ * C2: the case table in order; after every conflict, latest is what it was
+ * before the append. C1 judges the answers: once a case that must conflict
+ * answers ok, the store's chain may no longer be the one C2 builds, so C2
+ * judges no further.
+ */
 async function unchangedByConflict(run: CheckRun): Promise<undefined> {
   const store = await run.open();
   const b = new Builder(seeded(run.suite.seed), A);
@@ -483,19 +527,25 @@ async function unchangedByConflict(run: CheckRun): Promise<undefined> {
   const second = b.make(first);
   const cases = caseTable(b, first, second);
   const known = [['the first checkpoint', first], ['the second checkpoint', second]] as const;
-  // Case 1 on the empty store; cases 4 to 8 on a store holding the first checkpoint.
-  for (const k of [1, 2, 4, 5, 6, 7, 8]) {
-    const [name, cp] = cases[k - 1]!;
-    if (k === 2) {
-      await run.mustAppend(store, cp, 'the first checkpoint');
+  let top: Checkpoint | null = null;
+  for (const [i, [name, cp]] of cases.entries()) {
+    const verdict = appendVerdict(top, cp);
+    if (verdict === 'append') {
+      await run.mustAppend(store, cp, name);
+      top = cp;
+      continue;
+    }
+    if (verdict === 'equal') {
+      await run.append(store, cp);
       continue;
     }
     const before = await run.latest(store);
     const { answer } = await run.append(store, cp);
-    if (answer !== 'conflict') continue; // C1 judges the answer.
+    if (answer === 'ok') return undefined;
+    if (answer !== 'conflict') continue;
     const after = await run.latest(store);
     if (!sameLatest(before, after)) {
-      throw new Stop(`after case ${k} of ${cases.length} (${name}) answered conflict, latest answered ${run.read(after, known)}, not ${run.read(before, known)}`);
+      throw new Stop(`after case ${i + 1} of ${cases.length} (${name}) answered conflict, latest answered ${run.read(after, known)}, not ${run.read(before, known)}`);
     }
   }
   return undefined;
@@ -727,29 +777,75 @@ async function tornNeverReturned(run: CheckRun): Promise<CheckOutcome | undefine
 
 // ── Validation (V1–V2) ───────────────────────────────────────────────────────
 
-/** V1: a checkpoint failing checkpointProblem is rejected, never ok or conflict, quoting none of it; the history unchanged. */
-async function malformedRejected(run: CheckRun): Promise<undefined> {
-  const store = await run.open();
-  const b = new Builder(seeded(run.suite.seed), A);
-  const first = b.make(null);
-  const next = b.make(first);
-  await run.mustAppend(store, first, 'the first checkpoint');
-  const sentinel = `sentinel-${randomBytes(6).toString('hex')}`;
+/**
+ * V1's malformed checkpoints: one for each refusal of `checkpointProblem`, in
+ * its order (the ten fields twice: one missing, one extra). Each is `next`
+ * with one thing broken, so a store that skips the check and judges by the
+ * chain rule alone answers ok; only the array and the malformed `prev`, which
+ * can't name the latest, would conflict. Where the field is text, it carries
+ * `sentinel`.
+ */
+function malformedCases(r: Seeded, next: Checkpoint, sentinel: string): readonly (readonly [string, unknown])[] {
   const { ts: _ts, ...withoutTs } = next;
-  const cases: readonly (readonly [string, unknown])[] = [
+  return [
+    ['an array, not an object', Object.freeze([next])],
     ['a missing field', Object.freeze(withoutTs)],
     ['an extra field', changed(next, { [`x-${sentinel}` as keyof Checkpoint]: sentinel })],
     ['v: 1', changed(next, { v: 1 })],
-    ['a bad digest', changed(next, { head: `sha384:${sentinel}` })],
+    ['a deployment that is not a deployment ID', changed(next, { deployment: `${next.deployment}/${sentinel}` })],
+    ['a seq that is not a whole number', changed(next, { seq: next.seq + 0.5 })],
     ['evidenceSeq above seq', changed(next, { evidenceSeq: next.seq + 1 })],
+    ['a head that is not a digest', changed(next, { head: `sha384:${sentinel}` })],
+    ['an evidenceHead whose hex is too short', changed(next, { evidenceHead: next.evidenceHead.slice(0, -2) })],
+    ['a policyHash that is not a sha384 digest', changed(next, { policyHash: `sha512:${Buffer.from(r.bytes(HEX_LENGTH.sha512 / 2)).toString('hex')}` })],
+    ['a setting with an unknown hash method', changed(next, { setting: Object.freeze({ ...next.setting, alg: 'sha1' }) })],
+    ['a negative ts', changed(next, { ts: -next.ts })],
+    ['a prev that is neither null nor a digest', changed(next, { prev: next.prev!.slice(0, -1) })],
   ];
-  // What a refusal must not quote: the sentinel, and the start of each digest it carried.
-  const quoted = [sentinel, ...[next.head, next.evidenceHead, next.prev!].map((d) => d.slice(d.indexOf(':') + 1, d.indexOf(':') + 17))];
+}
+
+/**
+ * What a refusal of `value` must not quote (V1): every field value in it, at
+ * any depth, as text, and every run of {@link QUOTED_HEX_RUN} hex digits in
+ * one. Left out, since a fixed text may hold them by chance: a hash method's
+ * name, and numbers below {@link QUOTED_NUMBER_MIN} (`v`; V1 makes every
+ * other number of its checkpoints larger).
+ */
+function quotable(value: unknown, out: Set<string> = new Set()): Set<string> {
+  if (typeof value === 'string') {
+    if ((HASH_ALGS as readonly string[]).includes(value)) return out;
+    out.add(value);
+    for (const [hex] of value.matchAll(/[0-9a-f]{12,}/g)) {
+      for (let i = 0; i + QUOTED_HEX_RUN <= hex.length; i += 1) out.add(hex.slice(i, i + QUOTED_HEX_RUN));
+    }
+  } else if (typeof value === 'number') {
+    const whole = Math.trunc(Math.abs(value));
+    if (whole >= QUOTED_NUMBER_MIN) out.add(String(Math.abs(value))).add(String(whole));
+  } else if (typeof value === 'object' && value !== null) {
+    for (const inner of Object.values(value)) quotable(inner, out);
+  }
+  return out;
+}
+
+/** V1: a checkpoint failing checkpointProblem is rejected, never ok or conflict, quoting none of it; the history unchanged. */
+async function malformedRejected(run: CheckRun): Promise<undefined> {
+  const store = await run.open();
+  const r = seeded(run.suite.seed);
+  // Values a fixed text can't hold by chance: key IDs of their own, and every number but v from 100,000.
+  const keyId = (prefix: string): string => `${prefix}-${Buffer.from(r.bytes(6)).toString('hex')}`;
+  const b = new Builder(r, A, Object.freeze({ alg: 'sha384', contentKeyId: keyId('c'), principalKeyId: keyId('p') }));
+  const first = b.make(null, { seq: 10 * QUOTED_NUMBER_MIN + r.int(90 * QUOTED_NUMBER_MIN), evidenceSeq: QUOTED_NUMBER_MIN + r.int(9 * QUOTED_NUMBER_MIN) });
+  const next = b.make(first);
+  await run.mustAppend(store, first, 'the first checkpoint');
+  const sentinel = `sentinel-${randomBytes(6).toString('hex')}`;
+  const cases = malformedCases(r, next, sentinel);
   for (const [i, [name, cp]] of cases.entries()) {
     const { answer, error } = await run.append(store, cp as Checkpoint);
     if (answer !== 'rejected' && answer !== 'late') throw new Stop(`case ${i + 1} of ${cases.length} (${name}) answered ${run.said(answer)}: ${MUST_REJECT_MALFORMED}`);
     const text = textOf(error);
-    if (quoted.some((q) => text.includes(q))) throw new Stop(`the rejection of case ${i + 1} of ${cases.length} (${name}) quotes the checkpoint`);
+    for (const q of quotable(cp)) {
+      if (text.includes(q)) throw new Stop(`the rejection of case ${i + 1} of ${cases.length} (${name}) quotes the checkpoint`);
+    }
   }
   await run.expectLatest(store, first, [['the first checkpoint', first]], (read) => `after the refusals, latest answered ${read}, not the checkpoint held before: the history changed`);
   return undefined;

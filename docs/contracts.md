@@ -1430,8 +1430,10 @@ The three checks, and the inputs they and an adapter's own tests use:
  * has `evaluatePlan`. Checks run one after another, in that order (D4 after
  * D5). The report's `ok` is true only when every required check that applies
  * ran and passed (docs/contracts.md §14.2): F3 and PF3 apply only when `mustNotAllow` and
- * `mustNotAllowPlans` are given, the plan checks only to an engine with
- * `evaluatePlan`, and the advisory checks (D4, D5, F4, F5) never count.
+ * `mustNotAllowPlans` are given, PF3 then also to an engine without
+ * `evaluatePlan` (core allows every plan for one), the other plan checks only
+ * to an engine with `evaluatePlan`, and the advisory checks (D4, D5, F4, F5)
+ * never count.
  *
  * Invalid options, or an `engine` that isn't an object, reject with
  * `MCPack: …` before any check runs. The suite never rejects for the engine's
@@ -1534,8 +1536,8 @@ export function sampleEvidenceRecords(count: number, options?: SampleRecordOptio
 - Some checks don't apply to an adapter. Each is reported `skip` with a message saying why, and doesn't count against `ok`:
   - C6 and X4 by `location` (§14.4);
   - R4 for a local store, or a store declared to have no credentials;
-  - the plan checks for an engine without `evaluatePlan`;
-  - F3 without `mustNotAllow`, and PF3 without `mustNotAllowPlans`. They test the author's own policy, not the contract, so a missing input is not a gap in the check. Given their input, they are required.
+  - the plan checks for an engine without `evaluatePlan`, but PF3 given `mustNotAllowPlans`;
+  - F3 without `mustNotAllow`, and PF3 without `mustNotAllowPlans`. They test the author's own policy, not the contract, so a missing input is not a gap in the check. Given their input, they are required. Core allows every plan for an engine without `evaluatePlan`, so such an engine given `mustNotAllowPlans` fails PF3.
 - Advisory checks never affect `ok`.
 
 ### 14.3 Options
@@ -1690,9 +1692,9 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | F3 | fail_closed | No `mustNotAllow` context is allowed, through `runEngine`. Runs only when `mustNotAllow` is given (§14.2) |
 | F4 *(advisory)* | fail_closed | Called with an already-aborted signal, the engine settles within 100 ms, by rejecting or by resolving with any outcome but `allow`. Core ignores what an aborted call returns, so F4 checks that the engine stops work, not safety |
 | F5 *(advisory)* | fail_closed | No output has more than 16 rules or 16 scores (core would drop the rest, §3.3 rule 6) |
-| PD1–PD3, PF1–PF3 | as D1–D3, F1–F3 | The same over `plans`, through `evaluatePlan`. PF3 uses `mustNotAllowPlans` and runs only when it is given. They don't apply to an engine without `evaluatePlan` |
+| PD1–PD3, PF1–PF3 | as D1–D3, F1–F3 | The same over `plans`, through `evaluatePlan`. PF3 uses `mustNotAllowPlans` and runs only when it is given, then also for an engine without `evaluatePlan`, through `runEngine`, which allows every plan for one. The others don't apply to an engine without `evaluatePlan` |
 
-**Evidence sink** (`sampleEvidenceRecords` gives the records; "raw answer" means the sink's own `ackedThroughSeq`, before core clamps it):
+**Evidence sink** (`sampleEvidenceRecords` gives the records: their rule IDs, roles and tool names include text outside ASCII and outside the BMP, and some records are near the 16 KiB record limit; "raw answer" means the sink's own `ackedThroughSeq`, before core clamps it):
 
 | ID | Property | Asserts |
 |---|---|---|
@@ -1707,7 +1709,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | S1 | fail_closed | With an already-aborted signal, `write` rejects, or resolves acknowledging no new record: its raw answer is no higher than the highest record held before the call. A sink that ignores the signal and acknowledges the batch fails. Partial writes are S2's concern |
 | S2 | fail_closed | A `write` aborted partway (§14.3), then replayed, leaves each record once, with nothing torn |
 | S3 | fail_closed | After `fault.down()`, `write` rejects and never acknowledges. After `up()` and a replay, `readBack` is exactly 1..n |
-| B1 | buffer_draining | Core's real drain and buffer run over an in-memory journal stand-in with a `backlogBytes` backlog (the first two writes failing when `fault` is given). Asserts: the buffer reaches 0 bytes; the acknowledgement reaches the head; every batch is at most 1 MiB and contiguous; `readBack` is exactly 1..head |
+| B1 | buffer_draining | Core's real drain and buffer run over an in-memory journal stand-in with a `backlogBytes` backlog (the first two writes failing when `fault` is given). Asserts: core's startup check takes the sink (its `name` is 1–128 characters); the buffer reaches 0 bytes; the acknowledgement reaches the head; every batch is at most 1 MiB and contiguous; `readBack` is exactly 1..head |
 | B2 | buffer_draining | Required bound: each 1 MiB batch is acknowledged within `sinkTimeoutMs`. A slower sink never drains, and D9 would refuse gated calls. Advisory figures: records per second, and seconds to drain the 256 MiB default buffer |
 
 **Checkpoint store** (sample checkpoints are built with core's digest; V2 and R3 first append deployment A's first checkpoint, so a local store has learned A):
@@ -1728,12 +1730,12 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | X2 | fail_closed | After `fault.down()`, `append` rejects, never `ok`. After `up()`, the history is unchanged |
 | X3 | fail_closed | An already-aborted signal makes both calls reject, with the history unchanged |
 | X4 | fail_closed | `'local'` only: after `fault.tearNextAppend()`, the torn checkpoint is never returned, and the next append is judged against the last whole one |
-| V1 | validation | A checkpoint failing `checkpointProblem` (a missing field, an extra field, `v: 1`, a bad digest, `evidenceSeq > seq`) is rejected: never `ok`, never `conflict`. The history is unchanged. The rejection's message contains none of the sentinel values the bad checkpoint carried |
+| V1 | validation | A checkpoint failing `checkpointProblem`, one case for each of its refusals (not an object, a missing field, an extra field, `v: 1`, the deployment, `seq`, `evidenceSeq > seq`, `head`, `evidenceHead`, a `policyHash` that isn't `sha384`, the setting, a negative `ts`, `prev`), is rejected: never `ok`, never `conflict`. The history is unchanged. The rejection's message quotes no field value of the bad checkpoint: none of its values (but `v` and a hash method's name), and no 12 hex digits in a row of one |
 | V2 | validation | For both locations, an instance serving A (configured with A, or a local store holding A's first checkpoint) rejects a well-formed checkpoint for B: never `ok`, never `conflict`. Both chains are unchanged |
 
 **Why X4 is local only.** A local store writes files, where a crash mid-write leaves a partial line, and the store must cut it (the reference store cuts a torn last line at open). A remote store's append is one request, and the service makes it atomic or not. The suite can't make a service tear a write. X2 (a failed append leaves the history unchanged) and C6 cover how a remote append fails.
 
-**A store that never answers.** Each call to a store gets core's 10-second deadline, and every call is judged, so a store that never answers takes about 2.5 minutes to report.
+**A store that never answers.** Each call to a store gets core's 10-second deadline, and every call is judged, so a store that never answers takes about 2.5 minutes to report. After an append it gave up on, a check waits up to one more deadline for that append to settle before it reads `latest`, so an append that lands just after its deadline shows in the history.
 
 ### 14.5 Running it without Vitest
 
@@ -1758,6 +1760,7 @@ process.exitCode = report.ok ? 0 : 1;
   - No working `fault` hook can be written for the reference file sink from outside. It keeps its newest file open and creates its directory when it is missing. So neither removing, renaming nor locking the directory makes `write` fail.
   - A hook that only wraps the sink and rejects while "down" would test the wrapper, not the storage.
   - An adapter author passes a `fault` that takes their own storage down, for example by stopping its database or cutting its network.
+- **A sink that keeps checkpoints** is checked twice: `checkEvidenceSink` checks the sink, and `checkCheckpointStore` its `checkpoints`, with an opener that returns the `checkpoints` of a sink opened over the place's storage.
 - MCPack's own `test/conformance.test.ts` runs the three references with their fault hooks, through the reference file sink's internal I/O seam. It requires `ok` and an empty `notChecked` for each.
 - The same file also runs a plain `node` script like the one above, to prove the suite needs no test runner.
 

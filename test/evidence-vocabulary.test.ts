@@ -840,7 +840,7 @@ describe('the evidence vocabulary (draft §8.6; plan 20-15c)', () => {
     }
     expect([...v.factNames.keys()].sort()).toContain('target');
     // The conformance suite's sample records are its own, not core's (SYNTHETIC).
-    expect(v.synthetic).toEqual(['amount', 'currency', 'sample.deny', 'sample.hold']);
+    expect(v.synthetic).toEqual(['amount', 'currency', 'r\u00e8gle.\u00e9lev\u00e9e', 'sample.deny', 'sample.hold', 'sample.\u{1F512}']);
   });
 
   it('every template is fixed by the code: its values are rule IDs', { timeout: SLOW }, () => {

@@ -36,7 +36,7 @@ import { runChecks } from '../src/conformance/report.js';
 import type { CheckSpec } from '../src/conformance/report.js';
 import { generateCallFields, generatePlanFields, seeded } from '../src/conformance/seeded.js';
 import { RESERVED_RULE_IDS } from '../src/contracts.js';
-import { ENGINE_OUTPUT_PROBLEMS, isReservedRuleId } from '../src/engine/risk-engine.js';
+import { ENGINE_OUTPUT_PROBLEMS, isReservedRuleId, runEngine } from '../src/engine/risk-engine.js';
 import type { RiskEngine, RuleHit } from '../src/engine/risk-engine.js';
 import { ROLES, ROOT, RULE_ENGINE_REF, RULE_MUST_NOT_ALLOW, builtConformance, re5Corpus } from './support/conformance-references.js';
 import { asDecision, createSampleEngine, sampleCall, samplePlan } from './support/sample-engine.js';
@@ -543,6 +543,22 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
     expect(result(report, 'F1').message).toBe('1 of 1 contexts gave well-formed output but became an engine error in runEngine; first: context 0');
   });
 
+  it('CF-E-16: mustNotAllowPlans given to an engine without evaluatePlan: PF3 runs through runEngine, which allows every plan, and fails', async () => {
+    const full = createSampleEngine();
+    const engine: RiskEngine = { name: 'no-plans', version: '1', evaluateCall: (ctx, signal) => full.evaluateCall(ctx, signal) };
+    for (const p of SAMPLE_MUST_NOT_ALLOW_PLANS) expect((await runEngine(engine, p)).outcome).toBe('allow');
+    const report = await checkRiskEngine(engine, { mustNotAllowPlans: SAMPLE_MUST_NOT_ALLOW_PLANS });
+    expect(failing(report)).toEqual(['PF3']);
+    expect(result(report, 'PF3').message).toBe('2 of 2 mustNotAllowPlans plan contexts were allowed; first: entry 0');
+    expect(report.ok).toBe(false);
+    expect(report.notChecked).toEqual([]);
+    // The other plan checks still don't apply; without the input, neither does PF3.
+    for (const id of ['PD1', 'PD2', 'PD3', 'PF1', 'PF2']) expect(result(report, id)).toMatchObject({ status: 'skip', message: 'not run: the engine has no evaluatePlan' });
+    const without = await checkRiskEngine(engine);
+    expect(result(without, 'PF3')).toMatchObject({ status: 'skip', message: 'not run: the engine has no evaluatePlan' });
+    expect(without.ok).toBe(true);
+  });
+
   it('invalid options and a non-engine are refused with MCPack: …, before any check runs', async () => {
     let calls = 0;
     const engine = variant({ evaluateCall: (ctx) => { calls += 1; return asDecision(SAMPLE_ID, ctx, sampleCall(ctx)); } });
@@ -635,6 +651,30 @@ describe('checkRiskEngine: a call that stalls in any check, and the harness\'s e
     const report = await checkRiskEngine(engine, { contexts: [callContext()] });
     expect(report.ok).toBe(true);
     expect(failing(report)).toEqual([]);
+  });
+
+  it('D4\'s stand-in Date, like the real one, can be called without new: it returns the moved time as text (n6)', async () => {
+    const RealDate = globalThis.Date;
+    const kinds = new Set<string>();
+    const reader = variant({
+      evaluateCall: (ctx) => {
+        kinds.add(typeof Date());
+        return asDecision(SAMPLE_ID, ctx, sampleCall(ctx));
+      },
+    });
+    const report = await checkRiskEngine(reader, { contexts: [callContext()] });
+    expect(result(report, 'D4').status).toBe('pass');
+    expect([...kinds]).toEqual(['string']);
+    expect(globalThis.Date).toBe(RealDate);
+    // Date() reads the moved clock: an engine that acts on it gives other answers under D4.
+    const origin = Date.now() - performance.now();
+    const acting = variant({
+      evaluateCall: (ctx) => {
+        const shifted = Math.abs(Date.parse(Date()) - (origin + performance.now())) > 1_800_000;
+        return asDecision(SAMPLE_ID, ctx, shifted ? { ...sampleCall(ctx), outcome: 'deny', hold: undefined } : sampleCall(ctx));
+      },
+    });
+    expect(failing(await checkRiskEngine(acting, { contexts: [callContext()] }))).toEqual(['D4']);
   });
 
   it('an output whose outcome can\'t be read under an aborted signal, or isn\'t an object, is not allow (F4 passes)', async () => {

@@ -21,15 +21,20 @@ import { chainSample, PROBE_FIELD, SETTING } from '../src/conformance/records.js
 import { journalStandIn, startStandInDrain } from '../src/conformance/stand-in.js';
 import type { EvidenceSink } from '../src/evidence/sink.js';
 import { verifyEvidenceChain } from '../src/evidence/verify.js';
+import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { JournalRecord } from '../src/journal/format.js';
+import { evidenceKey, UNCHAINED } from '../src/state/records.js';
 import type { EvidenceRecord, HashSetting } from '../src/state/store.js';
 import {
   abortIgnoringSinks,
   ackBeforeHoldSinks,
+  asciiSinks,
+  bmpOnlySinks,
   byTsSinks,
   cappedSinks,
   downAckingSinks,
   droppingSinks,
+  fieldCuttingSinks,
   fileSinks,
   hangingSinks,
   memorySinks,
@@ -132,6 +137,39 @@ describe('sampleEvidenceRecords (draft §3.2, §3.3; D-20-06)', () => {
       return rest;
     });
     expect(verifyEvidenceChain(dropped, { setting })).toMatchObject({ ok: false, index: 5, problem: 'hash' });
+  });
+
+  it('caller records carry non-ASCII and non-BMP rule IDs, roles and tool names, and one near the 16 KiB record limit, whatever the seed', () => {
+    /** A record's size as the record limit measures it when the gate commits it: its key, and its JSON with the chain placeholders. */
+    const committedBytes = (r: EvidenceRecord): number =>
+      Buffer.byteLength(JSON.stringify(evidenceKey(r)), 'utf8') +
+      Buffer.byteLength(JSON.stringify({ ...r, seq: 0, prev: UNCHAINED, evidenceSeq: 0, evidencePrev: UNCHAINED, hash: UNCHAINED }), 'utf8') +
+      3;
+    const BMP = /[\u0080-\ud7ff\ue000-\uffff]/;
+    const ASTRAL = /[\u{10000}-\u{10ffff}]/u;
+    for (const [seed, setting] of [[1, SETTING], [2, SETTING], [7, SHA512], [42, SETTING]] as const) {
+      const { records } = sampleEvidenceRecords(24, { seed, setting });
+      expect(verifyEvidenceChain(records, { setting }).ok).toBe(true);
+      const callers = records.slice(1) as unknown as { role: string | null; tool: string; rulesFired: string[] }[];
+      const texts = {
+        role: callers.map((r) => r.role ?? ''),
+        tool: callers.map((r) => r.tool),
+        rule: callers.flatMap((r) => r.rulesFired),
+      };
+      for (const [field, values] of Object.entries(texts)) {
+        expect([seed, field, values.some((v) => BMP.test(v))]).toEqual([seed, field, true]);
+        expect([seed, field, values.some((v) => ASTRAL.test(v))]).toEqual([seed, field, true]);
+      }
+      // Within core's limits: role 64 bytes, a tool named in clear 128, a rule ID 64; every record within the 16 KiB record limit.
+      for (const r of callers) {
+        expect(Buffer.byteLength(r.role ?? '', 'utf8')).toBeLessThanOrEqual(PERSISTED_LIMITS.roleBytes);
+        expect(Buffer.byteLength(r.tool, 'utf8')).toBeLessThanOrEqual(PERSISTED_LIMITS.toolNameBytes);
+        for (const id of r.rulesFired) expect(Buffer.byteLength(id, 'utf8')).toBeLessThanOrEqual(PERSISTED_LIMITS.ruleIdBytes);
+      }
+      const sizes = records.map(committedBytes);
+      expect(Math.max(...sizes)).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
+      expect(Math.max(...sizes)).toBeGreaterThan(PERSISTED_LIMITS.recordBytes - 1_024);
+    }
   });
 
   it('every record and the result are deep-frozen', () => {
@@ -371,6 +409,10 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     ['reorders each batch', reorderingSinks, ['O1', 'O2']],
     ['drops a field it does not know', droppingSinks, ['O3']],
     ['keeps its records in ts order', byTsSinks, ['O2']],
+    // A sink that loses text: the records it reads back are changed (O3, S2) and fail verifyEvidenceChain (O1, O2).
+    ['stores text through an ASCII-only encoding', asciiSinks, ['O1', 'O2', 'O3', 'S2']],
+    ['stores no character outside the BMP (utf8mb3)', bmpOnlySinks, ['O1', 'O2', 'O3', 'S2']],
+    ['keeps at most 4,096 characters of a text field', fieldCuttingSinks, ['O1', 'O2', 'O3', 'S2']],
     ['ignores an already-aborted signal and acknowledges', abortIgnoringSinks, ['S1']],
     ['leaves a torn record after an abort', tearingSinks, ['S2']],
     ['acknowledges while its storage is down', downAckingSinks, ['S3']],
@@ -456,12 +498,29 @@ describe('checkEvidenceSink: hooks and sinks that misbehave', () => {
     expect(result(notSink, 'I1').message).toBe('the opener returned something that is not an EvidenceSink');
   }, SUITE_MS);
 
-  it('a sink whose name is not a string, and a label that overrides it', async () => {
+  it('a sink whose name is not a string: a fixed subject, and B1 fails, as core refuses it at startup', async () => {
     const h = memorySinks();
     const open: SinkOpener = async (place) => Object.assign(Object.create(null), { ...(await h.open(place)), name: 42 });
     const report = await checkEvidenceSink(open, hooks(h));
     expect(report.subject).toBe('a sink whose name is not a string');
-    expect(report.ok).toBe(true);
+    expect(failing(report)).toEqual(['B1']);
+    expect(report.ok).toBe(false);
+  }, SUITE_MS);
+
+  it('a name core refuses at startup (empty, over 128 characters) fails B1 alone; 1 and 128 characters pass (n5)', async () => {
+    const h = memorySinks();
+    const named = (name: string): SinkOpener => async (place) => ({ ...(await h.open(place)), name });
+    for (const name of ['', 'x'.repeat(129), '\u{1F512}'.repeat(65)]) {
+      const report = await checkEvidenceSink(named(name), hooks(h));
+      expect([name.length, failing(report)]).toEqual([name.length, ['B1']]);
+      expect(result(report, 'B1').message).toBe("the sink's name isn't a string of 1 to 128 characters: core refuses such a sink as config.evidence.sink at startup");
+      expect(report.ok).toBe(false);
+    }
+    // Characters as core counts them: UTF-16 code units.
+    for (const name of ['x', '\u00e9'.repeat(128), '\u{1F512}'.repeat(64)]) {
+      const report = await checkEvidenceSink(named(name), { ...hooks(h), label: 'named' });
+      expect([name.length, report.ok]).toEqual([name.length, true]);
+    }
   }, SUITE_MS);
 
   it('readBack that rejects or returns no array fails the checks that read back', async () => {

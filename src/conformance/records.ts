@@ -15,9 +15,11 @@
  *
  * @since v2.0 (Phase 20)
  */
+import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest, HashAlg, KeyedDigest } from '../crypto/digest.js';
 import { JournalChain, prepareRecord, type EvidenceBody, type UnchainedRecord } from '../journal/chain.js';
 import { HEX_LENGTH, isHashSetting, type JournalRecord } from '../journal/format.js';
+import { evidenceKey, UNCHAINED } from '../state/records.js';
 import type { EvidenceRecord, HashSetting } from '../state/store.js';
 import { booleanOption, deepFreeze, integerOption, readOptionsRecord, seedOption } from './contexts.js';
 import { BASE_NOW, seeded } from './seeded.js';
@@ -134,31 +136,87 @@ const PHASES = [
   { phase: 'denied', outcome: 'deny' },
   { phase: 'held', outcome: 'hold' },
 ] as const;
-const SAMPLE_TOOLS = ['refund_payment', 'send_email', 'delete_rows', 'ping'] as const;
-const SAMPLE_ROLES = ['support-agent', 'agent', 'lead', null] as const;
+
+// Text a sink must store as given (§9.4 rule 4): rule IDs are any UTF-8 (§3.3 rule 4), and so are role and tool names.
+// Each list has ASCII, non-ASCII in the BMP (2 and 3 bytes a character) and outside it (4 bytes), and one at its limit
+// in UTF-8 bytes: a role or rule ID of 64, a tool named in clear of 128.
+const BMP_RULE = 'r\u00e8gle.\u00e9lev\u00e9e';
+const ASTRAL_RULE = 'sample.\u{1F512}';
+const LONG_RULE = '\u{1F512}'.repeat(16);
+const SAMPLE_RULES = [BMP_RULE, ASTRAL_RULE, LONG_RULE] as const;
+const BMP_TOOL = `${'\u4e2d'.repeat(42)}xy`;
+const ASTRAL_TOOL = '\u{1F4E8}_send';
+const SAMPLE_TOOLS = ['refund_payment', 'send_email', 'delete_rows', 'ping', 'envoyer_\u00e9crit', BMP_TOOL, ASTRAL_TOOL] as const;
+const BMP_ROLE = '\u00e9'.repeat(32);
+const ASTRAL_ROLE = '\u{1D49C}gent';
+const SAMPLE_ROLES = ['support-agent', 'agent', 'lead', null, 'op\u00e9rateur', BMP_ROLE, ASTRAL_ROLE] as const;
+/** How often a caller record beyond the second is near the record limit. */
+const NEAR_LIMIT_SHARE = 0.02;
+/** How far below `PERSISTED_LIMITS.recordBytes` a record near the limit is. */
+const NEAR_LIMIT_SLACK = 64;
+/** What fills a record near the limit: 1, 2, 3 and 4 bytes a character, none escaped in JSON (19 bytes). */
+const FILL = 'r\u00e8gle \u4e2d\u6587 \u{1F512} ';
 
 const randomHex = (r: Seeded, alg: HashAlg): string => Buffer.from(r.bytes(HEX_LENGTH[alg] / 2)).toString('hex');
 const randomId = (r: Seeded, prefix: string): string => `${prefix}${Buffer.from(r.bytes(16)).toString('base64url')}`;
 
-/** One seeded caller record whose tags fit `setting`. */
-function sampleCaller(r: Seeded, setting: HashSetting, ts: number, probe: boolean): UnchainedRecord {
-  const { phase, outcome } = r.pick(PHASES);
-  return unchainedEvidence({
+/**
+ * A caller record's size as the record limit measures it when the gate
+ * commits it (`file-store.ts`): its key and its JSON, with the chain
+ * placeholders the journal replaces.
+ */
+function committedBytes(record: Record<string, unknown>): number {
+  const key = evidenceKey(record as unknown as EvidenceRecord);
+  const json = JSON.stringify({ v: 0, ...record, seq: 0, prev: UNCHAINED, evidenceSeq: 0, evidencePrev: UNCHAINED, hash: UNCHAINED });
+  return Buffer.byteLength(JSON.stringify(key), 'utf8') + Buffer.byteLength(json, 'utf8') + 3;
+}
+
+/** `record` with raw-profile arguments that bring it to {@link NEAR_LIMIT_SLACK} bytes below the record limit. */
+function nearLimit(record: Record<string, unknown>): Record<string, unknown> {
+  const bare = { ...record, args: { note: '' } };
+  const need = PERSISTED_LIMITS.recordBytes - NEAR_LIMIT_SLACK - committedBytes(bare);
+  const fillBytes = Buffer.byteLength(FILL, 'utf8');
+  const note = FILL.repeat(Math.floor(need / fillBytes)) + 'x'.repeat(need % fillBytes);
+  return { ...record, args: { note } };
+}
+
+/**
+ * One seeded caller record whose tags fit `setting`. The record at `index`
+ * 1 is held, near the record limit, with rule IDs, a role and a tool outside
+ * the BMP; the one at 2 is denied, with a rule ID, role and tool in it but
+ * not in ASCII, each but the rule at its limit. So every sample from three
+ * records has them, whatever the seed; later records pick from the same
+ * lists, and a few are near the limit too.
+ */
+function sampleCaller(r: Seeded, setting: HashSetting, ts: number, probe: boolean, index: number): UnchainedRecord {
+  const picked = r.pick(PHASES);
+  const { phase, outcome } = index === 1 ? PHASES[3] : index === 2 ? PHASES[2] : picked;
+  const rulesFired =
+    outcome === 'allow'
+      ? []
+      : index === 1
+        ? [ASTRAL_RULE, LONG_RULE]
+        : index === 2
+          ? [BMP_RULE]
+          : [r.chance(0.5) ? (outcome === 'deny' ? 'sample.deny' : 'sample.hold') : r.pick(SAMPLE_RULES)];
+  const record: Record<string, unknown> = {
     ts,
     phase,
     decisionId: randomId(r, 'dec_'),
     policyHash: POLICY_HASH,
     principalKey: `hmac-${setting.alg}:${setting.principalKeyId}:${randomHex(r, setting.alg)}`,
-    role: r.pick(SAMPLE_ROLES),
-    tool: r.pick(SAMPLE_TOOLS),
+    role: index === 1 ? ASTRAL_ROLE : index === 2 ? BMP_ROLE : r.pick(SAMPLE_ROLES),
+    tool: index === 1 ? ASTRAL_TOOL : index === 2 ? BMP_TOOL : r.pick(SAMPLE_TOOLS),
     argHash: r.chance(0.9) ? `hmac-${setting.alg}:${setting.contentKeyId}:${randomHex(r, setting.alg)}` : null,
     outcome,
-    rulesFired: outcome === 'allow' ? [] : [outcome === 'deny' ? 'sample.deny' : 'sample.hold'],
+    rulesFired,
     planId: r.chance(0.3) ? randomId(r, 'pln_') : null,
     holdId: outcome === 'hold' ? randomId(r, 'hold_') : null,
     facts: r.chance(0.7) ? { amount: r.int(100_000), currency: r.pick(['eur', 'usd', 'gbp']) } : null,
     ...(probe ? { [PROBE_FIELD]: 1 } : {}),
-  });
+  };
+  const large = r.chance(NEAR_LIMIT_SHARE) || index === 1;
+  return unchainedEvidence(large ? nearLimit(record) : record);
 }
 
 /**
@@ -188,7 +246,7 @@ export function chainSample(spec: SampleSpec): ChainedSample {
     } else {
       ts = index === step ? ts - spec.clockStepBackMs : ts + 1 + r.int(1000);
       if (r.chance(0.5)) unchained.push(stateRecord(`usage/${randomId(r, 'u_')}`, { used: r.int(10_000) }));
-      unchained.push(sampleCaller(r, setting, ts, spec.probeField));
+      unchained.push(sampleCaller(r, setting, ts, spec.probeField, index));
     }
     // Header times only rise: a step back in `ts` is not a step back of the journal's clock.
     const sealed = chain.seal(
