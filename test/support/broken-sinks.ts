@@ -225,6 +225,11 @@ export function overlapChangingSinks(): SinkHarness {
   });
 }
 
+/** Under an already-aborted signal, resolves acknowledging only the first record, which it held already: S1 passes (nothing new). */
+export function staleAnswerOnAbortSinks(): SinkHarness {
+  return harness({ onAborted: () => ({ ackedThroughSeq: 1 }) });
+}
+
 /** Under an already-aborted signal, resolves `{}`, with no ackedThroughSeq. */
 export function emptyAnswerOnAbortSinks(): SinkHarness {
   return harness({ onAborted: () => ({}) });

@@ -766,6 +766,14 @@ describe('checkRiskEngine: a call that stalls in any check, and the harness\'s e
     expect(JSON.stringify(unnamed)).not.toContain('secret');
   });
 
+  it('output that can\'t be read compares as such in D1-D3 (the same each time), and fails F1 (#7)', async () => {
+    const engine = variant({ evaluateCall: () => ({ get outcome(): never { throw new Error('secret'); } }) as never });
+    const report = await checkRiskEngine(engine, { contexts: [callContext()] });
+    expect(result(report, 'D1').status).toBe('pass');
+    expect(failing(report)).toEqual(['F1']);
+    expect(JSON.stringify(report)).not.toContain('secret');
+  });
+
   it('a function with the engine\'s members is an engine', async () => {
     const base = createSampleEngine();
     const fn = Object.defineProperties(() => undefined, {

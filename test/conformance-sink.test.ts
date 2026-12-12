@@ -47,6 +47,7 @@ import {
   replayReorderingSinks,
   SENTINEL,
   sentinelAnswerSinks,
+  staleAnswerOnAbortSinks,
   slowOnceSinks,
   tearingSinks,
   tooHighSinks,
@@ -360,6 +361,12 @@ describe('checkEvidenceSink: sinks that keep the contract', () => {
     expect(failing(report)).toEqual([]);
     expect(report.results.filter((r) => r.id !== 'S3').every((r) => r.status === 'pass')).toBe(true);
     expect([...h.storages.values()].every((s) => s.refusedWhileDown === 0)).toBe(true);
+  }, SUITE_MS);
+
+  it('a sink that ignores an already-aborted signal but answers no more than it held: S1 passes, ok (#6)', async () => {
+    const h = staleAnswerOnAbortSinks();
+    const report = await checkEvidenceSink(h.open, hooks(h));
+    expect(report).toMatchObject({ ok: true, notChecked: [] });
   }, SUITE_MS);
 
   it('a sink that waits on a down storage until the signal aborts (as core aborts past sinkTimeoutMs): ok', async () => {

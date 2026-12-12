@@ -679,6 +679,20 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
         ),
     }));
     expect(failing(await run(unreadable, h))).toEqual(['X3', 'V1', 'V2']);
+    // An Error whose message can't be read is a refusal that quotes nothing.
+    const unreadableError = wrapping(h, (inner) => ({
+      append: (cp: Checkpoint, signal: AbortSignal) =>
+        inner.append(cp, signal).catch(() =>
+          Promise.reject(
+            Object.defineProperty(new Error('refused'), 'message', {
+              get(): string {
+                throw new Error(SENTINEL);
+              },
+            }),
+          ),
+        ),
+    }));
+    expect(failing(await run(unreadableError, h))).toEqual([]);
     const local = memoryCheckpointStores({ location: 'local' });
     const report = await checkCheckpointStore(local.open, {
       fault: (place) => {
