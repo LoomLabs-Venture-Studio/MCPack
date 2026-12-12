@@ -548,15 +548,15 @@ describe('fileEvidenceSink (§6.3)', () => {
     await expect(fileEvidenceSink({ dir: noSeq }).write([fakeRecord(1)], signal())).rejects.toThrow('has no evidenceSeq');
   });
 
-  it('#8 (a): a tail that starts with a line end, an empty last line and a last line that is not JSON are refused with MCPack: texts', async () => {
+  it('#8 (a): a torn tail the length of the window is cut off a valid line; an empty last line and a last line that is not JSON are refused with MCPack: texts', async () => {
     // The 64 KiB tail starts at the line end after the first record, then 65,535 torn bytes: the last whole line is
-    // entirely before the tail.
+    // entirely before the tail. Cutting the torn bytes leaves a valid file (20-RV-8, the second reviewer #7: it used to be refused
+    // as "a line over 65536 bytes", judged in the window read before the cut), and the sink reads the line again.
     const before = join(await tempDir(), 'sink');
     mkdirSync(before, { mode: 0o700 });
     writeFileSync(join(before, evidenceFileName(1)), `${JSON.stringify(fakeRecord(1))}\n${'x'.repeat(65_535)}`);
-    await expect(fileEvidenceSink({ dir: before }).write([fakeRecord(2)], signal())).rejects.toThrow(
-      `MCPack: the evidence file ${evidenceFileName(1)} has a line over 65536 bytes.`,
-    );
+    expect(await fileEvidenceSink({ dir: before }).write([fakeRecord(2)], signal())).toEqual({ ackedThroughSeq: 2 });
+    expect(sinkRecords(before).map((r) => r.evidenceSeq)).toEqual([1, 2]);
     const empty = join(await tempDir(), 'sink');
     mkdirSync(empty, { mode: 0o700 });
     writeFileSync(join(empty, evidenceFileName(1)), '\n{"evidenceSeq":1,"tor');

@@ -89,9 +89,9 @@ const TAIL_BYTES = 65_536;
 const TURNS = new Map<string, Promise<void>>();
 
 /**
- * Wait for the turn on `key`; resolves with the function that gives it up (call it once). A wait that `signal`
- * aborts rejects with its reason and gives its place up at once, so the instances behind it wait only for the one
- * ahead.
+ * Wait for the turn on `key`; resolves with the function that gives it up (call it once). `signal` must not be
+ * aborted when this is called. A wait that `signal` aborts rejects with its reason and gives its place up at once, so
+ * the instances behind it wait only for the one ahead.
  */
 async function takeTurn(key: string, signal: AbortSignal): Promise<() => void> {
   const ahead = TURNS.get(key);
@@ -111,8 +111,7 @@ async function takeTurn(key: string, signal: AbortSignal): Promise<() => void> {
       ahead,
       new Promise<never>((_, reject) => {
         onAbort = () => reject(signal.reason);
-        if (signal.aborted) onAbort();
-        else signal.addEventListener('abort', onAbort, { once: true });
+        signal.addEventListener('abort', onAbort, { once: true });
       }),
     ]);
   } catch (error: unknown) {
@@ -261,16 +260,25 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     let keep: number;
     try {
       const { size } = await handle.stat();
-      const from = Math.max(0, size - TAIL_BYTES);
-      const tail = Buffer.alloc(size - from);
-      await handle.read(tail, 0, tail.length, from);
-      const lastNewline = tail.lastIndexOf(0x0a);
+      /** The last TAIL_BYTES bytes before `end`, and where they start. */
+      const windowEnding = async (end: number): Promise<{ readonly from: number; readonly bytes: Buffer }> => {
+        const from = Math.max(0, end - TAIL_BYTES);
+        const bytes = Buffer.alloc(end - from);
+        await handle.read(bytes, 0, bytes.length, from);
+        return { from, bytes };
+      };
+      let { from, bytes: tail } = await windowEnding(size);
+      let lastNewline = tail.lastIndexOf(0x0a);
       if (lastNewline < 0 && from > 0) throw new Error(`MCPack: the evidence file ${newest} has no line end in its last ${TAIL_BYTES} bytes.`);
       // Bytes after the last line end are a write the sink never acknowledged.
       keep = from + lastNewline + 1;
       if (keep < size) {
         await handle.truncate(keep);
         await handle.sync();
+        // The window was cut with the torn bytes: the last line is judged in the one that now ends the file (a tail
+        // of exactly the window's length leaves a window that holds only the line end before the last line).
+        ({ from, bytes: tail } = await windowEnding(keep));
+        lastNewline = tail.length - 1;
       }
       if (keep === 0) {
         held = Number(EVIDENCE_FILE.exec(newest)![1]) - 1;
@@ -341,7 +349,9 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
   /** One write, taking the directory's turn: every instance over it in this process queues here (module comment). */
   const writeInTurn = async (batch: readonly EvidenceRecord[], signal: AbortSignal): Promise<{ readonly ackedThroughSeq: number }> => {
     signal.throwIfAborted();
-    const release = await takeTurn(await keyOfDir(), signal);
+    const key = await keyOfDir();
+    signal.throwIfAborted();
+    const release = await takeTurn(key, signal);
     try {
       signal.throwIfAborted();
       return await writeBatch(batch, signal);
