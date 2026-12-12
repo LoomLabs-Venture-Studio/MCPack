@@ -269,6 +269,9 @@ function checkpointsIn(file: string): Checkpoint[] {
   return complete.map((line) => JSON.parse(line) as Checkpoint);
 }
 
+/** A `sha384:` digest, as statement digests and policy hashes are written. */
+const SHA384 = /^sha384:[0-9a-f]{96}$/;
+
 /** A digest shortened for a PASS line: its method and 12 hex digits. */
 const short = (digest: string): string => `${digest.slice(0, digest.indexOf(':') + 13)}…`;
 
@@ -464,6 +467,8 @@ try {
     view !== undefined &&
       view.status === 'pending' &&
       view.selfApproval === false &&
+      typeof view.statementDigest === 'string' &&
+      SHA384.test(view.statementDigest) &&
       sameJson(view.request, heldRequest) &&
       sameJson(parsed(view.requestDisplay), heldRequest) &&
       view.statement?.facts.measure === LARGE_REFUND.amount &&
@@ -636,7 +641,9 @@ try {
       approval!.approval.selfApproval === false &&
       runs.length === 1 &&
       run!.evidenceSeq === approval!.evidenceSeq + 1 &&
-      // The approval, and the run it started, name the statement the approver was shown.
+      // The approval, and the run it started, name the statement the approver was shown: a digest, never two absent ones.
+      typeof view.statementDigest === 'string' &&
+      SHA384.test(view.statementDigest) &&
       approval!.approval.statementDigest === view.statementDigest &&
       run!.approval?.statementDigest === view.statementDigest &&
       completions.length === 1 &&
@@ -706,7 +713,7 @@ try {
       firstRecord.reason === 'first' &&
       gaps.length === 0 &&
       policy !== undefined &&
-      /^sha384:[0-9a-f]{96}$/.test(policy) &&
+      SHA384.test(policy) &&
       otherPolicies.length === 0,
     'auditor',
     `the other records: the plan (allow); denied (plan.required); for lookup_invoice and the planned refund, authorized then completed (allow), of one decision; every record about the upstream's tools names upstream "counting"; ` +
