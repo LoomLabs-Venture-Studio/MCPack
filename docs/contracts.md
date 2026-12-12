@@ -221,7 +221,7 @@ The limits are in `PERSISTED_LIMITS` (§2.4), so a resolver's author can read th
 **Operator lines [DOCUMENTED]**, each at most once per process per source. The issuer comes from the configured trusted issuers, not from caller text, and it is display-escaped:
 
 ```
-MCPack: a token from issuer "<issuer>" was refused: its principal is over MCPack's identity limits (PERSISTED_LIMITS; most often more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON). Check what this issuer puts in access tokens for this server's audiences (the MCP endpoint and the approver endpoint).
+MCPack: a token from issuer "<issuer>" was refused: its principal is over MCPack's identity limits (PERSISTED_LIMITS; most often its scopes: more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON; or a long issuer URL, with which the token's tenant, subject and client ID take quotaKey over 2,048 bytes). Check what this issuer puts in access tokens for this server's audiences (the MCP endpoint and the approver endpoint).
 MCPack: <the identity resolver | a caller of handle.approvals | a caller of createGate> gave a principal over MCPack's identity limits; it was refused.
 ```
 
@@ -1998,8 +1998,9 @@ export interface ManifestToolEntry {
  *   `call_tool`);
  * - a name listed twice;
  * - a description that isn't a string, when given;
- * - a schema that isn't JSON, or has a lone surrogate (canonical JSON, RFC
- *   8785, refuses one).
+ * - a schema that isn't an object, when given (startup refuses one);
+ * - a schema that isn't JSON (NaN or an infinity included), or has a lone
+ *   surrogate (canonical JSON, RFC 8785, refuses one).
  *
  * @param tools - The tools, as `tools/list` lists them
  * @param upstream - `'local'` (build mode), `'wrap'` (wrap mode) or the proxy upstream's ID
@@ -2020,7 +2021,7 @@ export function manifestToolPins(
   - a name is an `Object.prototype` member name, or one of `RESERVED_TOOLS` (`search_tools`, `declare_intent`, `call_tool`);
   - a name appears twice;
   - a description isn't a string;
-  - a schema isn't JSON or can't be canonicalised (a lone surrogate);
+  - a schema, when given, isn't an object (startup refuses one), isn't JSON (NaN or an infinity included) or can't be canonicalised (a lone surrogate);
   - `upstream` isn't `local`, `wrap` or a valid upstream ID.
 - **Output.** It is the same computation startup uses to pin a tool, with the schema before MCPack adds `plan_handle`. Every entry it returns is one a deployment can start with: the manifest accepts it, and startup doesn't refuse its name.
 

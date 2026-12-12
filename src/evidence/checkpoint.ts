@@ -239,7 +239,10 @@ export function checkpointProblem(value: unknown): string | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return 'it is not an object';
   const cp = value as Record<string, unknown>;
   const keys = Object.keys(cp).sort();
-  if (keys.join(',') !== CHECKPOINT_KEYS.join(',')) return 'its fields are not exactly the ten Checkpoint fields';
+  // Name by name: joined, one name holding a comma could stand in for two (20-RV-5).
+  if (keys.length !== CHECKPOINT_KEYS.length || keys.some((key, i) => key !== CHECKPOINT_KEYS[i])) {
+    return 'its fields are not exactly the ten Checkpoint fields';
+  }
   if (cp['v'] !== 0) return 'v is not 0';
   if (typeof cp['deployment'] !== 'string' || !DEPLOYMENT_ID.test(cp['deployment'])) return 'deployment is not a deployment ID';
   if (!isSeq(cp['seq'])) return 'seq is not a whole number from 1';

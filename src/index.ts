@@ -63,6 +63,9 @@ export type {
   CallerEvidenceRecord,
   GateEvidenceRecord,
   EvidencePhase,
+  // Phase 20 — the two halves of EvidencePhase, as docs/contracts.md's contract map lists them (20-RV-5)
+  CallerEvidencePhase,
+  GateEvidencePhase,
   Facts,
   TruncatedFact,
   ApprovalEvidence,

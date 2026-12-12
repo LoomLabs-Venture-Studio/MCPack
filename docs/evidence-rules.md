@@ -301,7 +301,7 @@ Stage 9 reserves what a call uses (its plan's counts, the rolling windows and ca
 
 | Rule ID | Records | Meaning |
 |---|---|---|
-| `record_too_large` | `denied`, `plan` (deny), `approval`, `dead_letter` | A record the decision must write would be over 16 KiB: the call's `authorized` record (with its arguments under the `raw` profile, for example), or a hold's record or stored request, a plan hold's included. The call, the plan or the action is refused, and nothing changes. |
+| `record_too_large` | `denied`, `plan` (deny), `approval`, `dead_letter` | A record the decision must write would be over 16 KiB: the call's `authorized` record (with its arguments under the `raw` profile, for example), the plan's own record (at the largest its usage can make it) or its `plan` record under the `raw` profile, or a hold's record or stored request, a plan hold's included. The call, the plan or the action is refused, and nothing changes. |
 
 ## Rule IDs built from a template
 
@@ -329,7 +329,7 @@ Some IDs are built from a fixed head and a value the code fixes. Each value give
 
 ## Reserved prefixes and IDs
 
-An ID under one of these prefixes (the part before the first dot), or equal to one of these IDs, is MCPack's. A rulebook or a risk engine can't use one. The lists are exported as `RESERVED_RULE_PREFIXES` and `RESERVED_RULE_IDS`, and `isReservedRuleId(id)` tells whether an ID is reserved. Every rule ID on this page is under a reserved prefix, or is a reserved ID. Some prefixes have no ID yet: `call`, `mcpack`, `response`, `run`, `schema` and `watch` are kept for later releases.
+An ID under one of these prefixes (the part before the first dot), or equal to one of these IDs, is MCPack's. A rulebook or a risk engine can't use one. The lists are exported as `RESERVED_RULE_PREFIXES` and `RESERVED_RULE_IDS`: check your own IDs against them. `checkRiskEngine` (from `@llvs/mcpack/conformance`) fails an engine whose output uses a reserved ID. Every rule ID on this page is under a reserved prefix, or is a reserved ID. Some prefixes have no ID yet: `call`, `mcpack`, `response`, `run`, `schema` and `watch` are kept for later releases.
 
 | List | Entries |
 |---|---|

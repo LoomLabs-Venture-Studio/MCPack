@@ -23,7 +23,7 @@ import { createPipeline } from '../src/pipeline/stages.js';
 import type { StagedCall } from '../src/pipeline/stages.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { GateClock } from '../src/state/memory-store.js';
-import { connectGate, testPrincipal } from './support/gate-harness.js';
+import { connectGate, testPrincipal, unreadablePrincipals } from './support/gate-harness.js';
 import type { GateClient } from './support/gate-harness.js';
 import { deepContains, newCanary } from './support/canary.js';
 
@@ -918,6 +918,31 @@ describe('gate: a principal handed to createGate goes through the identity check
     expect(await gate.callTool(over, 'call_tool', { name: 'list_payments', arguments: {} }, signal())).toEqual(unknownTool('list_payments'));
     expect(backendCall).not.toHaveBeenCalled();
   });
+
+  it.each(unreadablePrincipals(BOB))(
+    '20-RV-5 (#4): %s is refused at every entry, never thrown: directly, through call_tool, search_tools and declare_intent, over newServer, and on a closing gate',
+    async (_label, make) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { gate, engine, backendCall } = makeGate({ roleOf: ADMIN });
+      const calls: Array<[string, unknown, string]> = [
+        ['list_payments', {}, 'list_payments'],
+        ['call_tool', { name: 'list_payments', arguments: {} }, 'list_payments'],
+        ['search_tools', { query: 'payments' }, 'search_tools'],
+        ['declare_intent', { goal: 'g', tools: ['list_payments'] }, 'declare_intent'],
+      ];
+      for (const [name, args, denied] of calls) {
+        expect(await gate.callTool(make() as Principal, name, args, signal())).toEqual(unknownTool(denied));
+      }
+      const client = await rawConnect(gate.newServer(make() as Principal));
+      expect(await client.callTool({ name: 'list_payments', arguments: {} })).toEqual(unknownTool('list_payments'));
+      gate.startClosing();
+      const closing = await gate.callTool(make() as Principal, 'list_payments', {}, signal());
+      expect(closing.isError).toBe(true);
+      expect(backendCall).not.toHaveBeenCalled();
+      expect(engine.getAnalytics().denials).toEqual([]);
+      expect(warn).not.toHaveBeenCalled();
+    },
+  );
 
   it('a principal MCPack made or admitted passes without a copy: the same object reaches the handler context, directly, through call_tool and over newServer', async () => {
     const { gate, recorded } = makeGate({ roleOf: ADMIN });

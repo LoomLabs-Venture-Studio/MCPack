@@ -457,6 +457,71 @@ describe('IG-12 (stdio): the decision ID comes from onScanRefused, or is fresh w
     expect(decisionIdOf(reader.lines[0]!)).toBe(GIVEN);
   });
 
+  it('20-RV-5 (#12): a record that rejects while an earlier refusal still waits raises no unhandled rejection; both answers come in order', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let resolveFirst!: (id: string) => void;
+      const answers: Array<() => Promise<string>> = [
+        () => new Promise<string>((resolve) => (resolveFirst = resolve)),
+        () => Promise.reject(new Error('record failed')),
+      ];
+      const { input, reader, errors } = await harness({ onScanRefused: () => answers.shift()!() });
+      input.write(Buffer.concat([REFUSED, Buffer.from('\n'), ascii('{"jsonrpc":"2.0","id":2,"method":"x","params":{"b":1,"b":2}}'), Buffer.from('\n')]));
+      // The second record rejects at once, while the first still waits: nothing may be left unhandled meanwhile.
+      await settle();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+      expect(reader.lines).toEqual([]);
+      resolveFirst(GIVEN);
+      await vi.waitFor(() => expect(reader.lines).toHaveLength(2));
+      expect(reader.lines[0]).toMatch(scanRefusal('duplicate_key', '1'));
+      expect(decisionIdOf(reader.lines[0]!)).toBe(GIVEN);
+      expect(reader.lines[1]).toMatch(scanRefusal('duplicate_key', '2'));
+      expect(decisionIdOf(reader.lines[1]!)).toMatch(DECISION_ID);
+      expect(decisionIdOf(reader.lines[1]!)).not.toBe(GIVEN);
+      // The rejection is reported once, in its turn.
+      expect(errors.map((error) => error.message)).toEqual(['record failed']);
+      await settle();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('20-RV-5 (#12): an answer whose write throws is reported, and the refusals after it still answer; nothing is left unhandled', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const { input, output, reader, errors } = await harness({ onScanRefused: () => Promise.resolve(GIVEN) });
+      const write = output.write.bind(output);
+      let failNext = true;
+      output.write = ((chunk: unknown, ...rest: unknown[]) => {
+        if (failNext) {
+          failNext = false;
+          throw new Error('write failed');
+        }
+        return (write as (...args: unknown[]) => boolean)(chunk, ...rest);
+      }) as typeof output.write;
+      input.write(Buffer.concat([REFUSED, Buffer.from('\n')]));
+      await vi.waitFor(() => expect(errors.map((error) => error.message)).toEqual(['write failed']));
+      input.write(Buffer.concat([REFUSED, Buffer.from('\n')]));
+      await vi.waitFor(() => expect(reader.lines).toHaveLength(1));
+      expect(reader.lines[0]).toMatch(scanRefusal('duplicate_key', '1'));
+      expect(decisionIdOf(reader.lines[0]!)).toBe(GIVEN);
+      await settle();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   const FAILING: Array<[string, MCPackStdioTransportOptions['onScanRefused'], number]> = [
     ['is absent', undefined, 0],
     [

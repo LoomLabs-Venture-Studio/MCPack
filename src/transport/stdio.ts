@@ -306,13 +306,20 @@ export class MCPackStdioTransport implements Transport {
       this.reportError(error);
     }
     if (!(recorded instanceof Promise)) return this.writeFixed(scanRefusedBody(reason, id, answerDecisionId(recorded)));
-    const pending = recorded;
+    // Settled into a value at once, so a rejection is handled even while earlier refusals still wait (20-RV-5: never an
+    // unhandledRejection); it is reported in its turn, and the answer then gets a fresh decision ID.
+    const pending = recorded.then(
+      (decisionId) => ({ decisionId }),
+      (error: unknown) => ({ error }),
+    );
     this.refusals = this.refusals
       .then(() => pending)
-      .catch((error: unknown) => this.reportError(error))
-      .then((decisionId) => {
-        if (!this.closed) this.writeFixed(scanRefusedBody(reason, id, answerDecisionId(decisionId)));
-      });
+      .then((settled) => {
+        if ('error' in settled) this.reportError(settled.error);
+        if (!this.closed) this.writeFixed(scanRefusedBody(reason, id, answerDecisionId('decisionId' in settled ? settled.decisionId : undefined)));
+      })
+      // The queue itself never rejects: a write that throws is reported, and later refusals still answer.
+      .catch((error: unknown) => this.reportError(error));
   }
 
   private discard(): void {

@@ -37,7 +37,8 @@ import type { DelegationHop, Principal } from '../contracts.js';
  * quotaKey or userKey, `scopes` or `delegation` that isn't an array of own
  * elements without holes, a malformed hop, claim or `tokenExpiresAt`, a value
  * of the wrong type, a lone (unpaired) UTF-16 surrogate in any string, or a
- * field whose read throws (a getter or a Proxy trap).
+ * value whose read throws (a getter or a Proxy trap, or a revoked Proxy at
+ * any level). Nothing is ever thrown.
  * Refused as over a limit (and `onOverLimit` is called once): a byte or count
  * limit of §7 exceeded (`issuerBytes`, `subjectBytes`, `tenantBytes`, 256
  * bytes of client ID, `principalKeyBytes`, `principalScopes`, `scopeBytes`,
@@ -47,13 +48,16 @@ import type { DelegationHop, Principal } from '../contracts.js';
  * @since v2.0 (Phase 20)
  */
 export function admitPrincipal(value: unknown, onOverLimit?: () => void): Principal | undefined {
-  if (!isObject(value)) return undefined;
+  // `typeof` and the WeakSet lookup read nothing of the value; everything else is read under the `try`.
+  if (typeof value !== 'object' || value === null) return undefined;
   if (ADMITTED.has(value)) return value as Principal;
   let result: Principal | Refusal;
   try {
+    // Even `Array.isArray` throws on a revoked Proxy (20-RV-5).
+    if (Array.isArray(value)) return undefined;
     result = copyAndCheck(value);
   } catch {
-    // A getter or a Proxy trap that throws: a principal that can't be read is no principal.
+    // A getter or a Proxy trap that throws, or a revoked Proxy: a principal that can't be read is no principal.
     return undefined;
   }
   if (result === OVER_LIMIT) {
@@ -72,7 +76,8 @@ export function admitPrincipal(value: unknown, onOverLimit?: () => void): Princi
  * @since v2.0 (Phase 20)
  */
 export function isAdmittedPrincipal(value: unknown): value is Principal {
-  return isObject(value) && ADMITTED.has(value);
+  // Only MCPack's own copies are in the set, never an array: nothing of `value` is read (a revoked Proxy can't be).
+  return typeof value === 'object' && value !== null && ADMITTED.has(value);
 }
 
 /**

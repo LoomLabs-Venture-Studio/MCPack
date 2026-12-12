@@ -620,6 +620,7 @@ export interface RecordMetrics {
   readonly truncatedFacts: number;
   /** Calls and plans refused `record_too_large` at hold admission (a plan hold's since 20-RV-2). */
   readonly recordTooLargeAtHold: number;
+  /** Calls refused `record_too_large` at stage 9 or at an approver's decision, and plans for the plan's own record (20-RV-5). */
   readonly recordTooLargeAtDecision: number;
 }
 
@@ -1464,9 +1465,17 @@ export function createGate(opts: GateOptions): Gate {
       return { plans, holds };
     },
     decisionMetrics: () => Object.freeze({ ...decisionCounts }),
-    // A plan hold refused at admission for its records' size counts as a hold-time refusal too (20-RV-2).
-    recordMetrics: () =>
-      Object.freeze({ ...recordCounts, recordTooLargeAtHold: recordCounts.recordTooLargeAtHold + (planStore.metrics().refusals.record_too_large ?? 0) }),
+    // A plan refused at admission for its records' size: its hold's records count at hold time (20-RV-2), the plan's
+    // own record at decision time, as a call's records at stage 9 do (20-RV-5).
+    recordMetrics: () => {
+      const plans = planStore.metrics();
+      const atDecision = plans.recordTooLargeAtDecision;
+      return Object.freeze({
+        ...recordCounts,
+        recordTooLargeAtHold: recordCounts.recordTooLargeAtHold + (plans.refusals.record_too_large ?? 0) - atDecision,
+        recordTooLargeAtDecision: recordCounts.recordTooLargeAtDecision + atDecision,
+      });
+    },
     approvals: countedApprovals,
     runsIdle: () => runner.idle(),
     sweepIdle: () => sweeping ?? Promise.resolve(),

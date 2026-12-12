@@ -273,7 +273,10 @@ export async function pinsFromUpstream(options: UpstreamPinsOptions): Promise<Pi
  *
  * - `io`: the file can't be read.
  * - `invalid`: it isn't UTF-8, isn't JSON, isn't an array, or
- *   {@link manifestToolPins} refused a tool.
+ *   {@link manifestToolPins} refused a tool. Each refusal names the file,
+ *   never its content.
+ *
+ * A UTF-8 byte order mark is ignored, as the manifest file's is.
  *
  * @since v2.0 (Phase 20)
  */
@@ -294,8 +297,9 @@ export function pinsFromFile(file: string, upstream: string): PinsOutcome {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
-  } catch (error: unknown) {
-    return { status: 'invalid', message: `${where} isn't valid JSON (${(error as Error).message})` };
+  } catch {
+    // A fixed text: the parser's own message can quote the file's content (20-RV-5).
+    return { status: 'invalid', message: `${where} isn't valid JSON` };
   }
   if (!Array.isArray(parsed)) {
     return { status: 'invalid', message: `${where} must hold a JSON array of tools as tools/list lists them, but it holds ${kindOf(parsed)}` };

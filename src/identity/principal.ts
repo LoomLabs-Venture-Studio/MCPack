@@ -267,13 +267,18 @@ async function personValue(
  */
 const OVER_LIMIT_ISSUERS = new Set<string>();
 
-/** The signed operator line (draft §7), at most once per process per issuer; the issuer display-escaped. */
+/**
+ * The operator line (draft §7; its wording names a long issuer too since 20-RV-5), at most once per process per
+ * issuer; the issuer display-escaped. Its two causes: the scope limits, checked first, and a long issuer, the only
+ * other limit the mapping's own principal can pass (`quotaKey`, from an issuer of 1,235 bytes; docs/contracts.md §2.3).
+ */
 function warnOverLimit(issuer: string): void {
   if (OVER_LIMIT_ISSUERS.has(issuer)) return;
   OVER_LIMIT_ISSUERS.add(issuer);
   console.warn(
     `MCPack: a token from issuer "${escapeForDisplay(issuer)}" was refused: its principal is over MCPack's identity limits ` +
-      '(PERSISTED_LIMITS; most often more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON). ' +
+      '(PERSISTED_LIMITS; most often its scopes: more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON; ' +
+      "or a long issuer URL, with which the token's tenant, subject and client ID take quotaKey over 2,048 bytes). " +
       "Check what this issuer puts in access tokens for this server's audiences (the MCP endpoint and the approver endpoint).",
   );
 }

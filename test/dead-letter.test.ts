@@ -63,7 +63,7 @@ import type { CommitBatch, CallerEvidenceRecord, HoldEvent, StateStore } from '.
 import type { MCPackHandlerContext, ToolDefinition } from '../src/types.js';
 import { createOidcVerifier } from '../packages/mcpack-oidc/src/index.js';
 import { testRing, textOf } from './support/counting-upstream.js';
-import { testPrincipal } from './support/gate-harness.js';
+import { testPrincipal, unreadablePrincipals } from './support/gate-harness.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer } from './support/identity-kit.js';
 import { dedupingUpstream, testProofVerifier } from './support/proof-verifier.js';
 import { journalEvidence, journalHome, key as jkey, OPS as J_OPS, ring as jring, startGate } from './support/journal-gate.js';
@@ -1780,6 +1780,20 @@ describe('dead letters: an operator from outside goes through the identity check
     expect((await f.record(holdId)).status).toBe('uncertain');
     expect(limitLines(warn)).toEqual([]);
   });
+
+  it.each(unreadablePrincipals(OPERATOR))(
+    '20-RV-5 (#4): %s is answered by deadLetters, deadLetter and act as an unusable operator, never thrown; nothing is settled',
+    async (_label, make) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const f = fixture();
+      const { holdId } = await f.deadLetter();
+      expect(await f.gate.approvals.deadLetters(make() as Principal)).toEqual({ items: [] });
+      expect(await f.view(make() as Principal, holdId)).toBeUndefined();
+      expect(await f.act(make() as Principal, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'not_found' });
+      expect((await f.gate.approvals.deadLetters(OPERATOR)).items).toHaveLength(1);
+      expect(warn).not.toHaveBeenCalled();
+    },
+  );
 
   it('20-RV-2 (m8): a plain, unfrozen operator within every limit is answered as its checked copy by deadLetters, deadLetter and act; over a limit, it is still refused', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);

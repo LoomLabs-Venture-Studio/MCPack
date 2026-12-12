@@ -48,6 +48,9 @@
  *   With `--hang` or `--late`, each `notifications/cancelled` is logged as
  *   `{ event: 'cancelled', requestId }`, and each late answer, once written,
  *   as `{ event: 'late-answer', requestId }`.
+ * - `--invalid=<tool>`: calls of that tool answer with a result that isn't a
+ *   valid tool result (a text item without `text`), whose other member and
+ *   its value are `CANARY_RV5_PROXY` (20-RV-5).
  *
  * Tools: `echo` (answers with the arguments and `_meta` it received),
  * `env_report` (its own environment: the sorted names, and the values),
@@ -133,6 +136,7 @@ function call(id, params) {
   log({ event: 'call', name, arguments: args, argumentsJson: JSON.stringify(args), meta });
   if (options.hang === name) return;
   if (options.late === name) return void waitingLate.set(id, name);
+  if (options.invalid === name) return reply(id, { content: [{ type: 'text', CANARY_RV5_PROXY: 'CANARY_RV5_PROXY' }] });
   if (name === 'echo') return reply(id, text({ arguments: args, meta }));
   if (name === 'env_report') return reply(id, text({ keys: Object.keys(process.env).sort(), env: process.env }));
   if (name === 'die') process.exit(5);

@@ -106,3 +106,35 @@ export function testPrincipal(overrides: Partial<Principal> = {}): Principal {
   });
   return admitPrincipal(frozen) ?? frozen;
 }
+
+/**
+ * Principals whose fields can't be read (20-RV-5, #4): each value throws
+ * when MCPack reads it, from the first look at it (a revoked Proxy, which
+ * even `Array.isArray` can't inspect) to one nested field. Every entry point
+ * must refuse each as an unusable principal, silently, and never throw.
+ * Factories, so each test gets fresh values; `base` gives the readable
+ * fields (an unfrozen copy of it, so only the unreadable part fails).
+ */
+export function unreadablePrincipals(base: Principal): Array<[string, () => unknown]> {
+  const revoked = (target: object): object => {
+    const { proxy, revoke } = Proxy.revocable(target, {});
+    revoke();
+    return proxy;
+  };
+  const trap = (): never => {
+    throw new Error('UNREADABLE-PRINCIPAL-TRAP');
+  };
+  const plain = (): Record<string, unknown> => ({ ...base, scopes: [...base.scopes], delegation: base.delegation.map((hop) => ({ ...hop })) });
+  return [
+    ['a revoked Proxy', () => revoked({})],
+    ['a revoked Proxy of a principal', () => revoked(plain())],
+    [
+      'a Proxy whose every trap throws',
+      () => new Proxy(plain(), { get: trap, has: trap, getOwnPropertyDescriptor: trap, ownKeys: trap, getPrototypeOf: trap }),
+    ],
+    ['a principal whose scopes getter throws', () => Object.defineProperty(plain(), 'scopes', { enumerable: true, get: trap })],
+    ['a principal whose scopes are a revoked Proxy', () => ({ ...plain(), scopes: revoked([]) })],
+    ['a principal whose delegation hop is a revoked Proxy', () => ({ ...plain(), delegation: [revoked({ subject: 'agent' })] })],
+    ['a principal whose claims are a revoked Proxy', () => ({ ...plain(), claims: revoked({}) })],
+  ];
+}

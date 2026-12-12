@@ -1583,7 +1583,8 @@ describe('IM-10: a token whose principal would be over an identity limit is refu
   /** The signed operator line for `issuer` (display-escaped). */
   const lineFor = (issuer: string): string =>
     `MCPack: a token from issuer "${issuer.replace(/\\/g, '\\\\')}" was refused: its principal is over MCPack's identity limits ` +
-    '(PERSISTED_LIMITS; most often more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON). ' +
+    '(PERSISTED_LIMITS; most often its scopes: more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON; ' +
+    "or a long issuer URL, with which the token's tenant, subject and client ID take quotaKey over 2,048 bytes). " +
     "Check what this issuer puts in access tokens for this server's audiences (the MCP endpoint and the approver endpoint).";
 
   /** Every operator line this test printed. */

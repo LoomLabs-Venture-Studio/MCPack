@@ -777,8 +777,8 @@ describe('manifestToolPins (§5.2): the pins startup computes, in code', () => {
       inputSchema: { ...bare.inputSchema, description: undefined },
     };
     expect(manifestToolPins([dressed], 'payments')).toEqual(manifestToolPins([bare], 'payments'));
-    // No description pins the digest of ""; no schema, or null, the digest of null.
-    expect(manifestToolPins([{ name: 'n' }, { name: 'm', inputSchema: null, description: undefined }], 'local')).toEqual([
+    // No description pins the digest of ""; no schema, the digest of null.
+    expect(manifestToolPins([{ name: 'n' }, { name: 'm', inputSchema: undefined, description: undefined }], 'local')).toEqual([
       { name: 'm', upstream: 'local', inputSchema: sha384('null'), description: sha384('') },
       { name: 'n', upstream: 'local', inputSchema: sha384('null'), description: sha384('') },
     ]);
@@ -831,7 +831,30 @@ describe('manifestToolPins (§5.2): the pins startup computes, in code', () => {
     ['a null description', [ok, { name: 'x', description: null }], 'MCPack: tools[1].description must be a string when given, but it is null.'],
     ['a schema with a bigint', [{ ...ok, inputSchema: { type: 'object', title: SENTINEL, maximum: 10n } }], 'MCPack: tools[0].inputSchema isn\'t JSON, so the manifest can\'t pin it.'],
     ['a schema with a cycle', [{ ...ok, inputSchema: cyclic }], 'MCPack: tools[0].inputSchema isn\'t JSON, so the manifest can\'t pin it.'],
-    ['a schema that is a function', [{ ...ok, inputSchema: () => SENTINEL }], 'MCPack: tools[0].inputSchema isn\'t JSON, so the manifest can\'t pin it.'],
+    ['a schema that is a function', [{ ...ok, inputSchema: () => SENTINEL }], 'MCPack: tools[0].inputSchema must be an object when given, but it is a function.'],
+    // 20-RV-5 (#10): what startup's tool snapshot refuses, a schema that isn't an object, and what JSON can't hold.
+    ...([
+      ['a number', 42, 'a number'],
+      ['an array', [{ title: SENTINEL }], 'an array'],
+      ['a string', SENTINEL, 'a string'],
+      ['null', null, 'null'],
+      ['true (a JSON Schema, but not an object)', true, 'a boolean'],
+    ] as const).map(([label, schema, kind]): [string, unknown, string] => [
+      `a schema that is ${label}`,
+      [ok, { name: 'x', inputSchema: schema }],
+      `MCPack: tools[1].inputSchema must be an object when given, but it is ${kind}.`,
+    ]),
+    ...([
+      ['NaN', { type: 'object', title: SENTINEL, maximum: Number.NaN }],
+      ['Infinity, nested', { type: 'object', properties: { [SENTINEL]: { type: 'number', maximum: Number.POSITIVE_INFINITY } } }],
+      ['-Infinity in an array', { type: 'object', title: SENTINEL, enum: [1, Number.NEGATIVE_INFINITY] }],
+      ['NaN from a toJSON', { type: 'object', title: SENTINEL, default: { toJSON: () => Number.NaN } }],
+      ['a boxed NaN', { type: 'object', title: SENTINEL, default: Object(Number.NaN) as unknown }],
+    ] as const).map(([label, schema]): [string, unknown, string] => [
+      `a schema with ${label}`,
+      [{ ...ok, inputSchema: schema }],
+      'MCPack: tools[0].inputSchema isn\'t JSON: it holds a number that isn\'t finite (NaN or an infinity), so the manifest can\'t pin it.',
+    ]),
     [
       'a schema string with a lone surrogate',
       [{ ...ok, inputSchema: { type: 'object', description: `${SENTINEL}\udc00` } }],
@@ -843,6 +866,17 @@ describe('manifestToolPins (§5.2): the pins startup computes, in code', () => {
       'MCPack: tools[0].inputSchema has a key with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses, so the manifest can\'t pin it.',
     ],
   ];
+
+  it('20-RV-5 (#10): a schema startup refuses is refused here too: build mode with the same tool doesn\'t start; a finite schema still pins', async () => {
+    for (const inputSchema of [42, [], 'schema', null, true]) {
+      expect(() => manifestToolPins([{ name: 'x', inputSchema }], 'local')).toThrow(/^MCPack: tools\[0\]\.inputSchema must be an object when given/);
+      await expect(build({ tools: [{ name: 'x', inputSchema: inputSchema as never, handler: () => 'x' }] })).rejects.toThrow(
+        /^MCPack: config\.tools\[0\]\.inputSchema must be an object when given/,
+      );
+    }
+    const finite = { type: 'object', properties: { n: { type: 'number', minimum: -1.5e300, maximum: Number.MAX_VALUE } } };
+    expect(manifestToolPins([{ name: 'x', inputSchema: finite }], 'local')).toEqual([manifestToolEntry({ name: 'x', inputSchema: finite }, 'local')]);
+  });
 
   it.each(REFUSALS)('refuses %s, naming the tool by its index, never its value', (_label, tools, message) => {
     const text = refusal(() => manifestToolPins(tools as never, 'local'));
