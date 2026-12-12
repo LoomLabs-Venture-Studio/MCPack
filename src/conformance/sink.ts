@@ -34,11 +34,11 @@
  * @since v2.0 (Phase 20)
  */
 import { randomBytes } from 'node:crypto';
+import { canonicalise } from '../canonical.js';
 import { DRAIN_BATCH_BYTES } from '../evidence/drain.js';
 import { DEFAULT_BUFFER_LIMIT_BYTES, DEFAULT_SINK_TIMEOUT_MS } from '../evidence/sink.js';
 import type { EvidenceSink } from '../evidence/sink.js';
 import { verifyEvidenceChain } from '../evidence/verify.js';
-import { canonicalJson } from '../journal/format.js';
 import type { EvidenceRecord } from '../state/store.js';
 import { integerOption, labelOption, readOptionsRecord, seedOption } from './contexts.js';
 import { chainSample, SETTING } from './records.js';
@@ -364,7 +364,7 @@ function seqOf(item: unknown): number | undefined {
 /** Core's canonical JSON, or undefined for a value it can't write (never equal to a record's). */
 function canonical(value: unknown): string | undefined {
   try {
-    return canonicalJson(value);
+    return canonicalise(value, { undefinedMembers: 'omit' });
   } catch {
     return undefined;
   }

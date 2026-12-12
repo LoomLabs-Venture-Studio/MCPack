@@ -41,9 +41,10 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend, MAX_TOOL_LIST_PAGES, type BuildToolDefinition } from '../src/backend.js';
+import { canonicalise } from '../src/canonical.js';
 import { prepareJournalDir } from '../src/journal/dir.js';
 import { createFileOps, type FileOps } from '../src/journal/fileops.js';
-import { canonicalJson, encodeBatch, encodeRecord, HEADER_BYTES, type BatchHeader, type EvidenceEnvelope, type JournalRecord } from '../src/journal/format.js';
+import { encodeBatch, encodeRecord, HEADER_BYTES, type BatchHeader, type EvidenceEnvelope, type JournalRecord } from '../src/journal/format.js';
 import { discardListAfter, JournalDamagedError, recover } from '../src/journal/recover.js';
 import { checkpointDigest } from '../src/evidence/checkpoint.js';
 import type { Checkpoint } from '../src/evidence/sink.js';
@@ -1171,7 +1172,7 @@ describe('BIN-7: journal verify --checkpoints compares the journal with a checkp
     });
     return out;
   }
-  const jsonl = (cps: readonly Checkpoint[]): string => cps.map((cp) => `${canonicalJson(cp)}\n`).join('');
+  const jsonl = (cps: readonly Checkpoint[]): string => cps.map((cp) => `${canonicalise(cp, { undefinedMembers: 'omit' })}\n`).join('');
 
   /** A journal directory and a checkpoints file in its evidence directory. */
   function withCheckpoints(b: JournalBuilder, text: string | Uint8Array): { readonly dir: string; readonly file: string } {

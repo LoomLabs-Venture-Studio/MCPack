@@ -56,10 +56,11 @@
  * @since v2.0 (Phase 19)
  */
 import { createHash } from 'node:crypto';
+import { canonicalise } from '../canonical.js';
 import type { Digest } from '../crypto/digest.js';
 import { refusedOnFence } from '../journal/duties.js';
 import type { FileOps } from '../journal/fileops.js';
-import { canonicalJson, isHashSetting, parseDigest, type JournalRecord } from '../journal/format.js';
+import { isHashSetting, parseDigest, type JournalRecord } from '../journal/format.js';
 import { inspectJournal } from '../journal/recover.js';
 import { describeValue } from '../roles.js';
 import type { CommitBatch, CommitOptions, CommitResult, EvidenceRecord, HashSetting, Versioned } from '../state/store.js';
@@ -201,7 +202,7 @@ export async function writeCheckpointConfirmation(
  */
 export function checkpointDigest(cp: Checkpoint): Digest {
   const alg = cp.setting.alg;
-  return `${alg}:${createHash(alg).update(canonicalJson(cp), 'utf8').digest('hex')}`;
+  return `${alg}:${createHash(alg).update(canonicalise(cp, { undefinedMembers: 'omit' }), 'utf8').digest('hex')}`;
 }
 
 /**
@@ -216,7 +217,7 @@ export function checkpointDigest(cp: Checkpoint): Digest {
  */
 export function appendVerdict(top: Checkpoint | null, cp: Checkpoint): 'append' | 'equal' | 'conflict' {
   if (top === null) return cp.prev === null ? 'append' : 'conflict';
-  if (canonicalJson(top) === canonicalJson(cp)) return 'equal';
+  if (canonicalise(top, { undefinedMembers: 'omit' }) === canonicalise(cp, { undefinedMembers: 'omit' })) return 'equal';
   return cp.prev === checkpointDigest(top) && cp.seq > top.seq && cp.evidenceSeq >= top.evidenceSeq ? 'append' : 'conflict';
 }
 
@@ -615,7 +616,7 @@ export class CheckpointMatcher {
       return at('evidence_head', seen.evidenceHead, rewrittenAtCheckpoint('evidence', checkpoint.evidenceSeq, seen.evidenceHead, checkpoint));
     }
     const setting = seen.setting ?? null;
-    if (setting === null || canonicalJson(setting) !== canonicalJson(checkpoint.setting)) return at('setting', setting, settingDiffersAtCheckpoint(setting, checkpoint));
+    if (setting === null || canonicalise(setting, { undefinedMembers: 'omit' }) !== canonicalise(checkpoint.setting, { undefinedMembers: 'omit' })) return at('setting', setting, settingDiffersAtCheckpoint(setting, checkpoint));
     return null;
   }
 }
@@ -1105,7 +1106,7 @@ export class CheckpointsFileReader {
     const problem = checkpointProblem(value);
     if (problem !== null) return at(problem);
     const cp = value as Checkpoint;
-    if (canonicalJson(cp) !== text) return at('not in canonical JSON (RFC 8785)');
+    if (canonicalise(cp, { undefinedMembers: 'omit' }) !== text) return at('not in canonical JSON (RFC 8785)');
     const before = this.#previous;
     if (appendVerdict(before, cp) !== 'append') {
       return at(before === null ? 'the first checkpoint names a predecessor' : "it doesn't extend the line before (prev, seq or evidenceSeq)");

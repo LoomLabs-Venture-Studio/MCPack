@@ -35,7 +35,6 @@ import type { PersonSource, StaticPrincipalConfig } from '../src/identity/config
 import { mapVerifiedToken } from '../src/identity/principal.js';
 import { createIdentityRuntime } from '../src/identity/resolver.js';
 import { createRoleMapping } from '../src/identity/role-mapping.js';
-import { canonicalJson } from '../src/journal/format.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
 import type { CallerEvidenceRecord } from '../src/state/store.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
@@ -133,7 +132,7 @@ describe('mapVerifiedToken: a lone surrogate in any identity string refuses the 
     for (const [field, put] of TOKEN_FIELDS.filter(([field]) => field !== 'the issuer')) {
       const principal = await mapVerifiedToken(toVerifiedToken(issuer, put(EMOJI, DEFAULT_ISSUER)), 'mcp', IDENTITY);
       expect(principal, field).not.toBeNull();
-      expect(canonicalJson(principal), field).toContain(EMOJI);
+      expect(canonicalise(principal, { undefinedMembers: 'omit' }), field).toContain(EMOJI);
     }
     const all = await mapVerifiedToken(
       toVerifiedToken(issuer, { sub: `user${EMOJI}`, tid: `t${EMOJI}`, act: { sub: `a${EMOJI}`, iss: `i${EMOJI}` }, scope: `mcp r${EMOJI}`, client_id: `app${EMOJI}`, oid: `p${EMOJI}`, dept: `f${EMOJI}` }),
@@ -329,7 +328,7 @@ async function callEcho(url: string, token: string): Promise<CallToolResult> {
 /** Every record encodes as canonical JSON and holds no lone surrogate. */
 function expectWritable(records: CallerEvidenceRecord[]): void {
   for (const record of records) {
-    expect(() => canonicalJson(record)).not.toThrow();
+    expect(() => canonicalise(record, { undefinedMembers: 'omit' })).not.toThrow();
     expect(holdsLone(record)).toBe(false);
   }
 }
@@ -491,7 +490,7 @@ describe('startup: a configured identity string or role name with a lone surroga
     for await (const [, entry] of store.scan('evidence/')) records.push(entry.value as CallerEvidenceRecord);
     expect(records.filter((e) => e.phase === 'authorized').map((e) => e.role)).toEqual([role]);
     expectWritable(records);
-    expect(canonicalJson(records[0])).toContain(EMOJI);
+    expect(canonicalise(records[0], { undefinedMembers: 'omit' })).toContain(EMOJI);
     // A rule may map to a role named with a valid pair, too.
     assemble({ roles: { [role]: { tools: ['echo'] } }, roleMapping: [{ when: {}, role }] }, startupInput()).handle.destroy();
   });

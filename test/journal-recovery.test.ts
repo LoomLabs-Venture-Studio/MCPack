@@ -15,12 +15,13 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { canonicalise } from '../src/canonical.js';
 import type { Digest } from '../src/crypto/digest.js';
 import { verifyJournal } from '../src/evidence/verify.js';
 import { prepareRecord, type EvidenceBody, type UnchainedRecord } from '../src/journal/chain.js';
 import { batchChecksum as crc } from '../src/journal/checksum.js';
 import { createFileOps, JournalFailedError, nodeRawFs, type FileOps } from '../src/journal/fileops.js';
-import { canonicalJson, encodeBatch, encodeRecord, HEADER_BYTES, MAX_PAYLOAD_BYTES, type JournalRecord, type StateRecord } from '../src/journal/format.js';
+import { encodeBatch, encodeRecord, HEADER_BYTES, MAX_PAYLOAD_BYTES, type JournalRecord, type StateRecord } from '../src/journal/format.js';
 import {
   cutJournalTail,
   damagedJournalMessage,
@@ -418,7 +419,7 @@ describe('T-K1: duplicate keys in a journal record', () => {
       const batch = b.batches[k] as BuiltBatch;
       const record = batch.records[0] as StateRecord;
       for (const dup of [`"key":"${record.key}","key":"x",`, `"key":"${record.key}","k\\u0065y":"x",`]) {
-        const text = canonicalJson(record).replace(`"key":"${record.key}",`, dup);
+        const text = canonicalise(record, { undefinedMembers: 'omit' }).replace(`"key":"${record.key}",`, dup);
         const frames = [Buffer.from(text, 'utf8'), ...framesOf(batch.records.slice(1))];
         const err = await rejection<JournalDamagedError>(recover(journalWith(spliceBatch(full, batch, reframe(batch, frames))).path, ops));
         expect(err.damage).toMatchObject({ kind: 'duplicate_key', offset: batch.offset });
@@ -537,7 +538,7 @@ describe('JR-7: the refusal message', () => {
     const after = b.batches.slice(4);
     const digest = err.discardDigest;
     expect(digest).toMatch(/^sha384:[0-9a-f]{96}$/);
-    expect(digest).toBe(sha384(canonicalJson(err.discard)));
+    expect(digest).toBe(sha384(canonicalise(err.discard, { undefinedMembers: 'omit' })));
     expect(digest).toBe(discardListDigest(err.discard));
     const q = `'${dir}'`; // the directory has a space, so the commands quote it
     expect(err.message).toBe(

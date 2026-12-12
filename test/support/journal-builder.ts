@@ -9,6 +9,7 @@
  * record rewritten with a valid CRC (a forged line), duplicate keys.
  */
 import { writeFileSync } from 'node:fs';
+import { canonicalise } from '../../src/canonical.js';
 import type { HashAlg } from '../../src/crypto/digest.js';
 import {
   JournalChain,
@@ -21,7 +22,6 @@ import {
 import { batchChecksum } from '../../src/journal/checksum.js';
 import {
   BATCH_MAGIC,
-  canonicalJson,
   encodeBatch,
   encodeRecord,
   HEADER_BYTES,
@@ -267,7 +267,7 @@ export function reframe(batch: BuiltBatch, frames: readonly Uint8Array[], option
 
 /** The canonical frames of a batch's records. */
 export function framesOf(records: readonly JournalRecord[]): Uint8Array[] {
-  return records.map((r) => Buffer.from(canonicalJson(r), 'utf8'));
+  return records.map((r) => Buffer.from(canonicalise(r, { undefinedMembers: 'omit' }), 'utf8'));
 }
 
 /**

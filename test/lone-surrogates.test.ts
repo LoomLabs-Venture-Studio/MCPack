@@ -2,10 +2,11 @@
  * Lone (unpaired) UTF-16 surrogates (19-FIX-surrogates; 19-04 decision 5).
  *
  * RFC 8785 §3.2.2.2 says a lone surrogate MUST stop the serialiser, and the
- * journal's `canonicalJson` refuses one. So a request can't be allowed to carry
- * one in: under the `raw` profile, or inside a fact, it would make an evidence
- * record the journal can't write, and every call's record is written before the
- * call runs (board Q2 (a)).
+ * journal's form, `canonicalise` with `{ undefinedMembers: 'omit' }`, refuses
+ * one. So a request can't be allowed to carry one in: under the `raw`
+ * profile, or inside a fact, it would make an evidence record the journal
+ * can't write, and every call's record is written before the call runs
+ * (board Q2 (a)).
  *
  * - The raw scan refuses a message with an unpaired `\u` escape, high or low, in
  *   any string, keys included; both edges answer the fixed `-32600` and write a
@@ -13,10 +14,10 @@
  * - A valid pair (an emoji) passes end to end, escaped or as UTF-8.
  * - `canonicalise` refuses a lone surrogate, so a rulebook or manifest with one
  *   is refused at startup, by the field that holds it (D-20-16).
- * - Cross-check: on accepted inputs, `canonicalise` and the journal's
- *   `canonicalJson` agree byte for byte, and both refuse the same lone surrogates.
- *   Since Phase 20 they are one function (D-20-16; `canonicalJson` is
- *   `canonicalise` with undefined members left out), and the cross-check stays.
+ * - Cross-check: on accepted inputs, `canonicalise` and the journal's form
+ *   (`{ undefinedMembers: 'omit' }`) agree byte for byte, and both refuse the
+ *   same lone surrogates. Since Phase 20 they are one function (D-20-16), and
+ *   the cross-check stays.
  *
  * Every surrogate here is written as a `\u` escape, never as a raw character.
  */
@@ -33,7 +34,6 @@ import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
 import { canonicalise } from '../src/canonical.js';
 import type { StaticPrincipalConfig } from '../src/identity/config.js';
-import { canonicalJson } from '../src/journal/format.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { assemble, servingSurface, startAssembled } from '../src/serve.js';
@@ -111,7 +111,7 @@ describe('lone surrogates: the raw scan', () => {
   it.each(PAIRED_CASES)('lets through %s', (_label, text) => {
     expect(scanRawJson(bytes(text))).toEqual({ ok: true });
     // And what it lets through, the journal can encode.
-    expect(() => canonicalJson(JSON.parse(text))).not.toThrow();
+    expect(() => canonicalise(JSON.parse(text), { undefinedMembers: 'omit' })).not.toThrow();
   });
 
   it('a bad escape or a cut string after a surrogate is the parser\'s to refuse; a high one before anything but \\u is lone', () => {
@@ -277,7 +277,7 @@ function expectScanDenied(records: CallerEvidenceRecord[], count: number, role: 
   for (const record of denied) {
     expect(record).toMatchObject({ tool: null, role, rulesFired: ['raw_scan.lone_surrogate'], argHash: null, facts: null, outcome: 'deny' });
     expect(record).not.toHaveProperty('args');
-    expect(() => canonicalJson(record)).not.toThrow();
+    expect(() => canonicalise(record, { undefinedMembers: 'omit' })).not.toThrow();
   }
   // Nothing was authorized: the call never reached the pipeline.
   expect(records.filter((e) => e.phase === 'authorized')).toEqual([]);
@@ -339,7 +339,7 @@ async function expectAuthorizedWithEmoji(d: Served, count: number): Promise<void
   expect(authorized).toHaveLength(count);
   for (const record of authorized) {
     expect(record).toMatchObject({ tool: 'echo', args: { text: `x${EMOJI}y` } });
-    expect(canonicalJson(record)).toContain(EMOJI);
+    expect(canonicalise(record, { undefinedMembers: 'omit' })).toContain(EMOJI);
   }
 }
 
@@ -413,7 +413,7 @@ describe('lone surrogates: canonicalise refuses them', () => {
   it('valid pairs and the code points around the surrogate range are encoded as before', () => {
     const value = { [EMOJI]: [EMOJI, '\ud7ff', '\ue000', '\uffff', '\udbff\udfff', '\ud800\udc00'] };
     expect(canonicalise(value)).toBe(JSON.stringify({ [EMOJI]: [EMOJI, '\ud7ff', '\ue000', '\uffff', '\udbff\udfff', '\ud800\udc00'] }));
-    expect(canonicalise(value)).toBe(canonicalJson(value));
+    expect(canonicalise(value)).toBe(canonicalise(value, { undefinedMembers: 'omit' }));
   });
 });
 
@@ -476,7 +476,7 @@ describe('lone surrogates: startup refuses a rulebook or a manifest with one', (
   });
 });
 
-// ─── Cross-check: canonicalise and the journal's canonicalJson ────────────────
+// ─── Cross-check: canonicalise and the journal's form ('omit') ────────────────
 
 /** Small seeded PRNG (mulberry32), as `test/canonical.test.ts` uses for its RS-6 property test. */
 function rng(seed: number): () => number {
@@ -558,19 +558,19 @@ function inject(value: unknown, lone: string, next: () => number): unknown {
 }
 
 describe('lone surrogates: cross-check of canonicalise and the journal form (one canonicaliser since Phase 20, D-20-16)', () => {
-  it('on 5,000 accepted inputs and their JSON round trips, canonicalise and canonicalJson agree byte for byte', () => {
+  it('on 5,000 accepted inputs and their JSON round trips, canonicalise and the journal form agree byte for byte', () => {
     const next = rng(19_0407);
     let strings = 0;
     for (let i = 0; i < 5_000; i++) {
       const value = jsonValue(next, 0);
       const ours = canonicalise(value);
-      const journal = canonicalJson(value);
+      const journal = canonicalise(value, { undefinedMembers: 'omit' });
       expect(Buffer.from(ours, 'utf8').equals(Buffer.from(journal, 'utf8'))).toBe(true);
       expect(ours).toBe(journal);
       // What a request decodes to: the same text, parsed back.
       const parsed: unknown = JSON.parse(ours);
       expect(canonicalise(parsed)).toBe(ours);
-      expect(canonicalJson(parsed)).toBe(ours);
+      expect(canonicalise(parsed, { undefinedMembers: 'omit' })).toBe(ours);
       if (ours.includes('\\u')) strings += 1;
     }
     // The corpus really exercised the escapes JSON must write.
@@ -583,8 +583,8 @@ describe('lone surrogates: cross-check of canonicalise and the journal form (one
       string: '\u20ac$\u000f\nA\'B"\\\\"/',
       literals: [null, true, false],
     };
-    expect(canonicalise(sample)).toBe(canonicalJson(sample));
-    expect(canonicalise(NUMBERS)).toBe(canonicalJson(NUMBERS));
+    expect(canonicalise(sample)).toBe(canonicalise(sample, { undefinedMembers: 'omit' }));
+    expect(canonicalise(NUMBERS)).toBe(canonicalise(NUMBERS, { undefinedMembers: 'omit' }));
   });
 
   it('on 2,000 inputs with a lone surrogate placed inside, both refuse', () => {
@@ -593,7 +593,7 @@ describe('lone surrogates: cross-check of canonicalise and the journal form (one
       const lone = LONE_STRINGS[Math.floor(next() * LONE_STRINGS.length)]!;
       const value = inject(jsonValue(next, 0), lone, next);
       expect(() => canonicalise(value)).toThrow(LONE_REFUSED);
-      expect(() => canonicalJson(value)).toThrow(LONE_REFUSED);
+      expect(() => canonicalise(value, { undefinedMembers: 'omit' })).toThrow(LONE_REFUSED);
     }
   });
 });

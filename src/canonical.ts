@@ -363,7 +363,7 @@ function canonicalValue(value: unknown, omit: boolean): string {
  *
  * Its UTF-8 encoding is what is hashed and framed.
  *
- * @since v2.0 (Phase 18); one function with the journal's `canonicalJson` since Phase 20
+ * @since v2.0 (Phase 18); also the journal's, with `{ undefinedMembers: 'omit' }`, since Phase 20
  */
 export function canonicalise(value: unknown, options?: CanonicalOptions): string {
   return canonicalValue(value, options?.undefinedMembers === 'omit');

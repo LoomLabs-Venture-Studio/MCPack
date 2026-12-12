@@ -21,7 +21,7 @@
  */
 import { appendVerdict, checkpointProblem } from '../../src/evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../../src/evidence/sink.js';
-import { canonicalJson } from '../../src/journal/format.js';
+import { canonicalise } from '../../src/canonical.js';
 import type { StoreOpener, StorePlace } from '../../src/conformance/index.js';
 
 export type AppendAnswer = { readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' };
@@ -178,7 +178,7 @@ export function memoryCheckpointStores(variant: StoreVariant = {}): StoreHarness
         await tick();
         if (storage.down) {
           if (variant.appendWhileDown === 'write-back') {
-            storage.pending.push({ key, line: canonicalJson(cp) });
+            storage.pending.push({ key, line: canonicalise(cp, { undefinedMembers: 'omit' }) });
             return { ok: true };
           }
           return whileDown(signal);
@@ -193,7 +193,7 @@ export function memoryCheckpointStores(variant: StoreVariant = {}): StoreHarness
           return { ok: true };
         }
         storage.torn.delete(key);
-        const line = canonicalJson(cp);
+        const line = canonicalise(cp, { undefinedMembers: 'omit' });
         if (storage.tearNext) {
           storage.tearNext = false;
           if (variant.keepsTorn === true) chain.push(line);

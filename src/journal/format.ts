@@ -11,8 +11,10 @@
  *   0–39). Both checksums are CRC-32 through {@link batchChecksum} (§2.5, the
  *   board's choice).
  * - **Payload**: `count` frames, each a 4-byte length then that many bytes of
- *   UTF-8 JSON in canonical form (RFC 8785, {@link canonicalJson}). Frame *i*
- *   has sequence number `firstSeq + i`.
+ *   UTF-8 JSON in canonical form (RFC 8785, 19-FORMAT-DRAFT §2.4):
+ *   {@link canonicalise} with `{ undefinedMembers: 'omit' }`, since records
+ *   carry optional fields as `undefined`, which are left out. Frame *i* has
+ *   sequence number `firstSeq + i`.
  * - **Limits**: at most 4 MiB of payload (`PERSISTED_LIMITS.batchBytes`),
  *   65,535 records, 17,408 bytes per frame (the 16 KiB record limit plus room
  *   for the chain fields), and every seq at most 2^53 − 1.
@@ -26,7 +28,7 @@
  *
  * @since v2.0 (Phase 19)
  */
-import { canonicalise, type CanonicalOptions } from '../canonical.js';
+import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import { HASH_ALGS, type Digest, type HashAlg } from '../crypto/digest.js';
 import { CALLER_PHASES, GATE_PHASES, type EvidencePhase, type HashSetting } from '../state/store.js';
@@ -222,24 +224,6 @@ export class JournalLimitError extends Error {
 }
 
 // ── Canonical JSON: RFC 8785 (JCS) ───────────────────────────────────────────
-
-/** The journal's options: its records carry optional fields as `undefined`, which are left out. */
-const JOURNAL_FORM: CanonicalOptions = Object.freeze({ undefinedMembers: 'omit' });
-
-/**
- * The RFC 8785 (JCS) form of a journal value (19-FORMAT-DRAFT §2.4): MCPack's
- * one canonicaliser, {@link canonicalise} (D-20-16), with an object member
- * whose value is `undefined` left out, as `JSON.stringify` does. Everything
- * else that isn't JSON data is refused with a `TypeError`.
- *
- * Its UTF-8 encoding is what is framed and hashed.
- *
- * Kept under this name for the journal's call sites; 20-14 moves them to
- * `canonicalise(value, { undefinedMembers: 'omit' })` and removes it.
- *
- * @since v2.0 (Phase 19); `canonicalise` itself since Phase 20
- */
-export const canonicalJson = (value: unknown): string => canonicalise(value, JOURNAL_FORM);
 
 /**
  * Whether valid JSON text has an object with the same key twice, compared
@@ -631,7 +615,7 @@ export function decodeRecord(frame: Uint8Array): DecodedRecord {
   if (hasDuplicateKey(text)) return { ok: false, problem: 'duplicate_key', detail: 'the record has duplicate JSON keys' };
   let canonical: string;
   try {
-    canonical = canonicalJson(parsed);
+    canonical = canonicalise(parsed, { undefinedMembers: 'omit' });
   } catch {
     canonical = '';
   }
@@ -646,7 +630,7 @@ export function decodeRecord(frame: Uint8Array): DecodedRecord {
  * @since v2.0 (Phase 19)
  */
 export function encodeRecord(record: JournalRecord): Uint8Array {
-  const bytes = Buffer.from(canonicalJson(record), 'utf8');
+  const bytes = Buffer.from(canonicalise(record, { undefinedMembers: 'omit' }), 'utf8');
   if (bytes.length > MAX_FRAME_BYTES) {
     throw new JournalLimitError('frame', `a journal record is ${bytes.length} bytes; the limit is ${MAX_FRAME_BYTES}.`);
   }
