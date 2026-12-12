@@ -2,9 +2,16 @@
 phase: 20-adapter-conformance-and-e2e-example
 plan: FIX-2
 status: complete
-board_checkpoint: not triggered (no record shape, field, rule ID, signed text or limit changed: after the fix, nothing is written after the timeout's own record; the backend interface is unchanged)
+board_checkpoint: not triggered (no record shape, field, rule ID, errorClass, signed text or limit changed: after a timeout nothing more is written, and a caller's cancellation uses the existing quota.uncertain_error and quota.failed_error; the backend interface is unchanged)
 ---
-# 20-FIX-2 Summary: a call past its handler timeout stays uncertain in wrap and proxy mode
+# 20-FIX-2 Summary: MCPack's own abort is never recorded as the tool's answer
+
+The fix rests on one rule, the CTO's: **MCPack's own abort must never be recorded as the tool's answer.** It holds in three places:
+- wrap and proxy mode after a handler timeout (the 20-15c audit's suspicion, confirmed);
+- build mode, when a handler throws the gate's own abort reason;
+- a caller's cancellation.
+
+An upstream's late answer in wrap and proxy mode is a documented known limit.
 
 **The suspicion (20-15c audit), confirmed.** In wrap and proxy mode, a call that passed its handler timeout was settled at once as if the tool had answered, though it never did:
 1. At the timeout, `dispatchReserved` (`src/pipeline/stages.ts`) aborts the dispatch's signal.
@@ -36,13 +43,36 @@ An operator never saw such a call as uncertain, although the upstream may still 
 - a rejection without an abort;
 - build mode as a whole.
 
-The caller-cancellation path, which arrives on time and not after a timeout, is unchanged too (finding 2).
+This first fix left the caller-cancellation path, which arrives on time, unchanged. The CTO's decisions below extend the rule.
+
+## The CTO's decisions, built
+
+1. **Build mode: a handler that rethrows `ctx.signal.reason` is no answer.**
+   - **Before.** A handler that passes the gate's abort on after the timeout (`ctx.signal.throwIfAborted()`, a `fetch` given the signal) throws the reason itself. The build backend turned that throw into `Tool "<name>" failed: …`, recorded as the tool's late answer: `quota.completed_late`, or on a run `tool_error` and `hold.after_uncertain`.
+   - **Now.** The build backend marks that failure only when `error === ctx.signal.reason` and the signal is aborted. That is an identity check, not a message match. After the timeout `dispatchReserved` drops it, as it drops wrap and proxy mode's own abort.
+   - **Its own error is still its answer.** A handler that throws an error of its own after the timeout still answers: `quota.completed_late`, or on a run `tool_error`, the error stored and `hold.after_uncertain` (§4.3 (a)). Tested before and after the fix.
+2. **A caller's cancellation is uncertain, not `completed`.**
+   - **Before.** A reserved direct call whose caller cancelled, with no answer of the tool's own, was recorded `completed` (`quota.completed`). That covers wrap and proxy mode, and a build handler throwing the abort's reason. The caller got `Tool "echo" failed: …`, and a retry of an operation MCPack named returned that text as the tool's result.
+   - **Now.** The reserved settler (`src/pipeline/reserve.ts`) takes a marked result the way it takes a dispatch that failed without an answer, with values the code already has. A tool with side effects is `uncertain` (`quota.uncertain_error`: "failed without an answer, so it may have run"), its usage still reserved, and a retry gets the uncertain answer and runs nothing. A `sideEffects: 'none'` tool is `failed` (`quota.failed_error`) and released.
+   - **No new value.** There is no new `errorClass`, rule ID or record field. `lost_reply` is the run path's `errorClass` for the same "no answer" settlement. A run on approval can't receive an on-time mark, because its signal is aborted only by its own handler timeout, so `run.ts` is unchanged.
+   - **Build mode as reference.** Build mode checked: a handler that ignores the cancellation and never answers is still running, so its handler timeout decides (`quota.uncertain_timeout`). One that answers on its own settles with its answer (`quota.completed`). One that throws the abort's reason gave no answer of its own, and now records exactly what wrap and proxy record (`quota.uncertain_error`).
+   - **Left unchanged.** A tool without a rulebook entry: nothing is reserved, so nothing can be uncertain, and its `completed` record and answer stay as they were.
+   - **Fail-closed edge.** If the caller cancelled before dispatch, wrap and proxy never send the request. MCPack can't tell that from a request in flight, so such a call is also recorded uncertain, its usage still reserved for an operator to release.
+3. **No late answer in wrap or proxy mode: a documented known limit.** One sentence in `docs/proxy.md` ("Not in this release") and one in the CHANGELOG's Phase 20 known limits: a wrap or proxy call past its handler timeout stays uncertain for an operator to settle, because the SDK cancels the request and drops any late answer.
 
 **Commits** (`fix/20-timeout-uncertain`, from `feat/20-conformance-e2e`, rebased on e55bfd9):
 - `0aeea96` test(20-FIX-2): the harness and build mode's four reference cases; the proxy fixture's `--hang` and `--late`;
 - `ab0a1c9` fix(20-FIX-2): the fix, the eight wrap and proxy cases that failed before it, the mark's own test, `docs/proxy.md` and `docs/evidence.md`;
 - `ca4c4e2` docs(20-FIX-2): the CHANGELOG line under the Phase 20 notes;
-- this summary.
+- `3939fa2` docs(20-FIX-2): the first summary;
+- after the CTO's decisions:
+  - `7565cbb` test(20-FIX-2): build mode's rethrow of the abort reason, and an error of its own (fails);
+  - `e2c3e8a` fix(20-FIX-2): build mode marks a throw of the gate's own abort reason;
+  - `b53f684` test(20-FIX-2): a caller's cancellation, with build mode's reference cases (fails);
+  - `9414122` fix(20-FIX-2): the reserved settler takes MCPack's own abort as a failure without an answer;
+  - `ae33091` docs(20-FIX-2): the CHANGELOG bullet covers all three; the catalogue's meanings of `hold.lost_reply`, `quota.completed_late`, `quota.failed_error` and `quota.uncertain_error`; `docs/evidence.md` and `docs/proxy.md`;
+  - `fed6813` docs(20-FIX-2): the known limit;
+  - this summary's update.
 
 ## Tests
 
@@ -58,35 +88,39 @@ What the tests check:
 
 Before the fix: build mode's four cases passed and the eight wrap and proxy cases failed. After it, all 13 pass.
 
+Added after the CTO's decisions (22 tests in all now):
+- **After the timeout, build mode (direct call and run).** A handler that throws `ctx.signal.reason` once its signal aborts: no answer, so the case reads as wrap and proxy's do. Both cases failed before the fix. A handler that throws an error of its own: its answer. Both cases passed before and after.
+- **A caller's cancellation (direct call, then a retry of the operation).** The caller cancels once the tool has the call.
+  - Build mode's reference cases passed before and after: a handler that never answers (`quota.uncertain_timeout` at the handler timeout), and one that answers on its own (`quota.completed`, and the retry returns its answer).
+  - Three cases failed before the fix: build with a handler that rethrows the reason, and wrap and proxy with a tool that never answers. Each was `completed`, the caller got `Tool "echo" failed: …`, and the retry returned it.
+  - Now each records `authorized` and `uncertain` (`quota.uncertain_error`), the caller gets the uncertain answer, the retry gets it too and never MCPack's text, and the tool ran once.
+
 The memory store assigns no `evidenceSeq` (only the journal does), so the tests compare records in §3.5's order of phases, not by sequence.
 
-## Findings for the CTO
+## Findings (decided above)
 
-1. **Build mode has a narrower form of the same problem.** A handler that propagates the gate's abort after the timeout, for example through `ctx.signal.throwIfAborted()` or `fetch(url, { signal: ctx.signal })`, throws `ctx.signal.reason`. The build backend turns that throw into `Tool "<name>" failed: …`, and it settles as the tool's late answer (`quota.completed_late`; on a run, `tool_error` and `hold.after_uncertain`). The brief made build mode the reference, so I left it unchanged and wrote no test that locks it in.
-   - If you decide it is no answer too: the build backend can mark a failure when the thrown value is `ctx.signal.reason`, which is a few lines. It wouldn't catch handlers that wrap the reason in an error of their own.
-   - **Decision needed.**
-2. **Caller cancellation, on time.** When the caller cancels in wrap or proxy mode, the client's abort failure settles as the tool's on-time result. A tool with effects is recorded `completed` (`quota.completed`), and a retry of an operation MCPack named returns MCPack's text as the tool's answer. A `sideEffects: 'none'` tool is recorded `failed` and its usage released.
-   - This is outside the timeout path, so I didn't change it. The result is already marked, so settling it as `error` (`uncertain`) would be one line in `dispatchReserved`.
-   - **Decision needed.**
-3. **In wrap and proxy mode, an upstream's real answer after the timeout never reaches MCPack.** MCP cancellation sees to that: the SDK server sends nothing, and the SDK client drops anything that comes. So the brief's "a real late answer from the upstream still settles it" can only happen in build mode.
-   - The one exception: an answer the client had already received, still being validated when the timer fires, resolves as the real result and settles as late, unmarked.
-   - Receiving later answers would mean not cancelling at the timeout, which changes the abort's meaning for every wrap and proxy call. Not done; this is fail-closed.
+The first report raised three findings: build mode's rethrow, a caller's cancellation, and no late answer in wrap and proxy mode. The CTO decided all three (above).
+- **What the identity check leaves out.** A build handler that wraps the abort reason in an error of its own still counts as answering.
+- **Where a late answer can still land.** In wrap and proxy mode, an answer the client had already received, still being validated when the timer fires, resolves as the real result and settles as late, unmarked. Every other answer after the timeout is dropped by the SDK.
 
 ## Deviations
 
 - **`test/support/proxy-upstream.mjs`.** It gains two opt-in options, `--hang=<tool>` and `--late=<tool>`. With either, it also logs `cancelled` and `late-answer` events. Existing users pass neither, and `test/proxy.test.ts` passes unchanged.
-- **`docs/proxy.md` and `docs/evidence.md`.** One line each on what a handler timeout does in proxy and wrap mode. README is untouched, so `docs/docs.md` needs no copy.
-- **Commit split.** Every commit stays green. The test commit holds build mode's reference cases. The eight wrap and proxy cases went in with the fix; their failure before it is recorded above.
+- **`docs/proxy.md`, `docs/evidence.md` and `docs/evidence-rules.md`.** What a handler timeout and a caller's cancellation do. The catalogue only changes meanings; no ID was added. README is untouched, so `docs/docs.md` needs no copy.
+- **`src/pipeline/reserve.ts`** (decision 2), beyond the first fix's two files.
+- **Commit split.** The first fix kept every commit green: its test commit held build mode's reference cases, and the eight wrap and proxy cases went in with the fix. After the CTO's decisions I followed this phase's convention instead: fail-first `test(…): … (fails)` commits, then the fix.
 - **Rebase.** On 7e513e7, then e55bfd9. The only conflict was `CHANGELOG.md`: both sides added a bullet at the end of the Phase 20 notes, and both are kept. No new rule ID, so `docs/evidence-rules.md` is unchanged.
 
 ## Gates
 
-On the rebased branch (Node 22.23.3):
+After the CTO's decisions, on e55bfd9 (the phase head, unchanged; Node 22.23.3):
 - `npm run typecheck`, `npm run typecheck:test`, `npm run build`: clean.
-- `npm run test:coverage`: 111 files, 5,014 tests, all passed. Statements 99.43% (floor 99%), branches 97.94%, functions 98.75%, lines 99.74%. The branches still uncovered in `src/backend.ts` and `src/pipeline/stages.ts` predate this change.
-- `npm run check:invisible`: 657 files clean.
-- `npm run test:multi` (after the build): 19 files, 67 passed, 1 skipped. The skip is gated on the environment (Docker or the `fsync` EIO shim), which CI's `journal-multi` job provides.
+- `npm run test:coverage`: 111 files, 5,023 tests, all passed. This covers `test/handler-timeout.test.ts` (22) and every suite that touches `dispatchReserved` or a backend. Statements 99.43% (floor 99%), branches 97.94%, functions 98.75%, lines 99.74%. Every new condition is taken both ways: `reserve.ts:842`, `backend.ts:344` (build), `backend.ts:580` (client) and `stages.ts:882`. The branches still uncovered in these files predate this change.
+- `npm run check:invisible`: 658 files clean.
+- `npm run test:multi` (after the build): 19 files, 67 passed, 1 skipped (environment-gated, as before). The first run failed once: I-4 (T2b) in `duties-review.multi.ts`. It watches duty holders between real copies over a 15 s window, a path this change doesn't touch, and the shared machine's load average was about 2.8. That file alone then passed 12 of 12, and the full rerun passed. Not on the CTO's list; run because the settler's evidence record changed.
 - `npx tsx test/harness/ph2-timing.ts`: PASS (1,000 calls per class per repeat, 3 repeats).
-- `npm run example:e2e`: all 26 checks passed in 1.2 s; the auditor verified 16 records, and `mcpack journal verify` found no damage and no divergence.
+- `npm run example:e2e`: all 26 checks passed in 1.4 s.
+
+The first fix's gates, on the same base: 5,014 tests at 99.43%; `test:multi` 67 passed and 1 skipped (environment-gated: Docker or the `fsync` EIO shim, which CI's `journal-multi` job provides); ph2-timing PASS; `example:e2e` 26 of 26.
 - The secret-shape scan over `git log -p feat/20-conformance-e2e..HEAD` printed nothing. The private-terms check finds 0 hits in every file of the diff.
 - Latency harness: not run (the rules); CI's `latency` job is the gate.
