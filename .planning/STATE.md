@@ -3,9 +3,9 @@ gsd_state_version: 1.0
 milestone: v2.0
 milestone_name: Secure MCP Gate
 status: planning
-stopped_at: Phase 20 planning draft (research, context with board questions Q1-Q10, outline) on plan/20-planning; waiting for the board's answers
-last_updated: "2026-12-11T18:00:00.000Z"
-last_activity: 2026-12-11 -- Phase 20 planning draft written (20-RESEARCH, 20-CONTEXT, 20-PLAN-OUTLINE)
+stopped_at: Phase 20: wave 1 merged; contracts draft signed 2026-12-11; PLAN files 20-05a to 20-15c written (plan check running); wave 2 running, 20-08 merged (4eabe56)
+last_updated: "2026-12-11T20:00:00.000Z"
+last_activity: 2026-12-11 -- Board answered Phase 20's Q1-Q10 after an independent review; 20-02 and 20-04 merged into the phase branch
 progress:
   total_phases: 7
   completed_phases: 4
@@ -21,7 +21,7 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-05)
 
 **Core value:** Every tool call an agent makes through MCPack is decided against who is calling, what the agent declared it would do, and a sealed rulebook, and every decision can be proven afterwards.
-**Current focus:** Phase 20 — Adapter conformance and end-to-end example (planning: draft on `plan/20-planning`, board questions Q1–Q10 open)
+**Current focus:** Phase 20 — Adapter conformance and end-to-end example (board answered Q1–Q10 on 2026-12-11; wave 1 on `feat/20-conformance-e2e`, draft PR #9; the contracts draft next)
 
 ## Current Position
 
@@ -99,7 +99,7 @@ Grouped by when they are due. The source of each is in brackets; details in that
 
 **Nits (fix when next touched):**
 - `dispatchReserved`: a dispatch that throws synchronously leaves the abort listener on the caller's signal (a once-listener, collected with the signal) (18-09).
-- Front-of-line runs (`enter(person, { front: true })`) are LIFO among themselves (18-11). ~~The sweep's `copy_died` and a live copy's timeout write can both settle one execution as uncertain (two `hold.uncertain` events)~~ fixed by the Phase 19 duty review (I-2, M-1).
+- Front-of-line runs (`enter(person, { front: true })`) are LIFO among themselves (18-11). ~~The sweep's `copy_died` and a live copy's timeout write can both settle one execution as uncertain (two `hold.uncertain` events)~~ fixed by the Phase 19 duty review (I-2, M-1) for that case. **Still open:** a late tool error after `handler_timeout` (outcome `uncertain`, `late: true`) passes I-2's early return and raises a second `hold.uncertain` event (found by the independent review of 2026-12-11; plan 20-08).
 - 18-14's internal `webhookSubscriber` default name still includes the URL path; serve passes an origin-only default (18-15).
 - `readPrivateTokenFile`'s error texts say "the developer approver's token file" when the CLI reads a verified approver token; add a label argument (18-16).
 - ~~`TargetRule.each`'s TSDoc in `src/rulebook/types.ts` said "more than 256 elements"~~ Fixed in 18-21 review round 1: it says 130 (`MAX_TARGET_ELEMENTS`, R1-C-10).
@@ -253,8 +253,32 @@ Carried forward from wave 7 QA and the 17-15 profiling (CTO, 2026-12-07):
 - The CORS change on the protected-resource metadata document (17-16: `Access-Control-Allow-Origin: *` and a fixed preflight, only on that document) was approved by the board on 2026-12-07.
 - W7-H1 (fixed): the FU-02 passphrase form's CSP `form-action 'self'` made Chromium block the redirect after the POST and burn the one-time passphrase. The CSP now lists `'self'` plus the validated redirect_uri's origin; an origin that could inject a directive gets the bad redirect_uri error. Checked in Chromium; Firefox not checked.
 - W7-M2 (fixed): test intervals measured with `Date.now()` broke on a host whose wall clock steps back (about 2.9 s every ~32 s under WSL2). Every test interval now uses `performance.now()`.
-- W7-M1 (open, after the 17-15 fix merges, since both touch `src/backend.ts`): wrap mode caps calls at 60 s (the inner client's default request timeout) and does not forward cancellation; v1.1 had neither limit. Direction: pass the gate's signal through and let the caller's timeout govern; document it for 17-21.
-- W7-L1 (open, with W7-M1): bad config shapes (`mcpack(server, null)`, malformed fallback tools, `createMCPackServer(null)`) give raw TypeErrors instead of `MCPack: ...` messages. Fails closed.
+- W7-M1 (fixed: `src/backend.ts` passes the gate's signal and adds no timeout of MCPack's own; confirmed 2026-12-11): wrap mode caps calls at 60 s (the inner client's default request timeout) and does not forward cancellation; v1.1 had neither limit. Direction: pass the gate's signal through and let the caller's timeout govern; document it for 17-21.
+- LOW, open (found in 20-08, 2026-12-11): a run on approval's transport failure is recorded as `tool_error`, not `lost_reply`: `toBackend` turns any backend rejection into a tool error, so after `uncertain` it takes §4.3 (a)'s path (an `uncertain` record, the error text stored as the result) instead of being dropped. Same outcome (`uncertain`); only `errorClass` and one extra record differ. Pre-existing. Decide at 20-16 (fix, or carry to Phase 21).
+- LOW, open (found in 20-15a, 2026-12-11): the journal's torn-tail repair allows exactly 4 MiB (`src/journal/recover.ts:62`, `:592`), while the board's accepted errata reads "4 MiB" as one maximum batch, 44 bytes more. So a torn final batch of the largest size is refused (fails closed: startup stops for an operator) where it could be repaired. Decide at 20-16: a one-line fix to one maximum batch, or record the stricter figure.
+- Revisit trigger (20-06): on a 2026-07-28 instance, the MRTR prompt decision reads the request's own envelope revision, which equals what the SDK binds while 2026-07-28 is the only modern revision. Revisit when an `@modelcontextprotocol/*` 2.x release adds another modern revision.
+- For 20-15b (`docs/contracts.md`, found in wave 2): §4.3 (b)'s result guard is "the hold's latest execution" (no `tombstoneUntil` applies only to (a)'s `uncertain` case); §7's held-call sentence holds for any principal, not only a large one (20-07a measures the practical limits); `docs/approvals.md` says `hold.uncertain` is at most once per execution; open item 3's `validate.ts:665` is a rolling-cap ID; Appendix B gains the reserved-prefix rulebook check.
+- For 20-15b (found in wave 3): the store checks' doc text says a store that never answers takes about 2.5 minutes to report (each call gets core's 10 s); §2.4's "a `v` it doesn't know" is built as a whole number from 1 (`checkpoint.ts`), and the file store hands such a line to startup unchecked; `docs/approvals.md`'s receiver rules say to keep one `seen` map and never delete signature entries (20-07b's removal floor); `verifyHoldWebhook`'s floor survives clearing the map. 20-11a added two operator texts, [DOCUMENTED] (CTO decision; not signed text): `MCPack: at shutdown, <step> failed (<message>); the shutdown went on.` and `MCPack: handle.destroy() was called; this copy starts no approver listener.` (`createApproverListener()` after `destroy()` refuses). List both in `docs/contracts.md` and the stopping-a-copy docs. 20-11a also ends a sink write's wait as soon as it is aborted (a sink ignoring its signal holds no stop) and waits for approval decisions in flight at step 2.
+- For 20-16 (found in wave 3): the hold estimate in `src/holds/admit.ts` writes roles as 64 plain characters (179 bytes of slack covers escaped roles, measured); `principalKeyBytes` shadows `issuerBytes` for tokens (an issuer within a few tens of bytes of 2,048 passes, but every token from it fails the key limit; known limit); CI latency on 0ef46d0 read about 0.3 ms higher at N=1 than Phase 19's CI figures (the next runs read 1.31 and 1.61 ms: runner noise; the judged run decides).
+- BOARD DECISION PENDING (20-13b; asked 2026-12-11): D-20-10's Stripe scenario can't be built as decided. Stripe's MCP server no longer has a refund tool whose arguments name the amount; refunds go through the general `stripe_api_write` with free-form `parameters`, Stripe holds refunds for its own approval by default for agent keys, and from 2027-01-11 accepts only agent API keys and OAuth. Built: the test-mode key check (15 cases) and the runbook section; a valid test key exits 2 with "not in this release". CTO recommendation: move the redesigned scenario to Phase 22 (hold `stripe_api_write` on `/stripe_api_operation_id` = `PostRefunds`, `denyIf` `/livemode`, checked against a live `tools/list` with the board's test key); the counting upstream stays the CI proof (REQ-v2-e2e-example names the Stripe flow an optional manual check). If unanswered, present at 20-16's checkpoint.
+- For 20-16 (20-13b): the example's `canonicalise` (`examples/e2e/ledger.ts`) still turns a `Date` or `Map` into `{}`; core refuses them. Fix with any review fixes, or record.
+- For 20-15b (20-15c): the code writes 179 core rule IDs and 11 fact names (§8.6 lists 9: add `hold.request_too_large`, `operatorKey`); the vocabulary test checks every frozen list; seven reserved prefixes have no ID yet (`call`, `mcpack`, `response`, `run`, `schema`, `tool` until the rename, `watch`). CTO approved four renames before the 2.0.0 freeze: `plan.unknown_or_other_principal` → `plan.handle_not_string`, `role.unknown_tool` → `tool.unknown`, `caller.check_failed` → `caller.check_unavailable`, `dead_letter.expired` → `dead_letter.retention_ended`.
+- 20-15c audit findings: (1) duplicate `hold.request_unreadable` in `rulesFired`: fixed in 20-15c; (2) `hold.switch` never written, the key switch marks a running hold `uncertain` with no evidence record: 20-FIX-1; (3) a wrap/proxy call past its timeout may be recorded `quota.completed_late` at once (MCPack's abort result taken as the tool's answer): 20-FIX-2, reproduce first; (4) IDs with no writing path in 2.0 (`raw_scan.hook`, `quota.operator_release`, the reconcile family, `quota.*_error`, `rules.no_entry`): for 20-16, keep listed or mark reserved.
+- For 20-16 board item 7 (20-15b): v1 carries code wording beyond the signed draft, accepted by the CTO as describing Phase 20 code, for the board at close-out: `whenActive` resolves for an active listener before an already-aborted signal is looked at; `formatReport` prints a heading line; `checkEvidenceSink` stops a run stalled past 3 × `sinkTimeoutMs`; `sampleEvidenceRecords` takes a count from 1 to 1,000,000; the full list is in `20-15b-SUMMARY.md`. The contracts test now also holds [PUBLIC, STABLE] declarations outside `src/contracts.ts` (marked blocks).
+- 20-16 follow-up decisions (CTO, 2026-12-11; recorded in 20-PHASE-GATE.md at close):
+  - run on approval's transport failure recorded as `tool_error`: fixed in Phase 20 as 20-FIX-3 (`lost_reply`, existing values only);
+  - torn-tail repair allows exactly 4 MiB, not one maximum batch (44 bytes more): fails closed; Phase 22 carry (hardening), CHANGELOG known limit;
+  - `admit.ts` hold estimate writes roles as 64 plain characters: accepted as is (179 bytes of slack measured and pinned by a test);
+  - `principalKeyBytes` shadows `issuerBytes` for tokens: CHANGELOG known limit; Phase 22 carry (a startup check on configured issuers);
+  - a sealed principal failing the check on read logs no operator line (`hold.request_unreadable` is the record): accepted for 2.0;
+  - listener metrics after close: fixed in 20-11a;
+  - rule IDs with no writing path in 2.0: kept in the catalogue (20-15c);
+  - the example's `canonicalise` and `Date`/`Map`: fix with the review fixes, else record;
+  - a build handler wrapping the abort reason in its own error counts as answering (20-FIX-2): accepted, documented;
+  - `duties-review.multi.ts` I-4 (T2b) failed once under load locally (passed 12/12 alone; CI green): watch in 20-16's local gate.
+- Phase 22 carry (20-FIX-1, CTO decision): a deployment-key switch closes a pending call hold (`closed`) and a pending plan hold (`expired`) with no closing record and no event; `closed` has no evidence phase, so a record needs a format change. Nothing ran; the `held` record stays. CHANGELOG known limit.
+- 20-15c corrected `docs/evidence.md`'s D9 sentence: after `JournalFailedError` the `journal.failed` record is lost (the journal rejects every commit), not written.
+- W7-L1 (open; Phase 22, per Phase 20's Q8): bad config shapes (`mcpack(server, null)`, malformed fallback tools, `createMCPackServer(null)`) give raw TypeErrors instead of `MCPack: ...` messages. Fails closed.
 - QA observation: a wrapped result with no `content` key is accepted (the SDK defaults it to `[]`) and passes extra keys through; build mode turns the same value into JSON text. For 17-21's docs.
 - 17-18 notes: the guards parse `src/` with the TypeScript compiler; IE-2 allows exactly one name, `WRAP_CLIENT_INFO` in `src/backend.ts` (sent by MCPack's inner wrap client, never read). The `_meta` canary tests use SDK 2.x clients only (the 17-17 client helper cannot send `_meta`). The IG-9 test wraps `createHttpEdge`'s `factory` and `importNode` options, so renaming them needs a one-line test change.
 - 17-17 notes: `server/discover` works only as a 2026-07-28 request (with `_meta`, and over HTTP with the `MCP-Protocol-Version` and `Mcp-Method` headers), which is SDK behaviour; 2026-07-28 tool results carry a `_meta` with the server's name and version (the wrapped server's in wrap mode). For 17-18 and 17-21.
@@ -288,7 +312,7 @@ Last session: 2026-12-11
 Stopped at: Phase 19 merged to `main` (PR #4) at the board's "merge"; the phase branch and its worktrees are removed; reviews and scratch are archived outside the repo
 Resume file: None
 
-**Next action when resuming (Phase 20):** the board answers Q1–Q10 in `phases/20-adapter-conformance-and-e2e-example/20-CONTEXT.md`; then the CTO writes `20-CONTRACTS-DRAFT.md` (plan 20-01) and the PLAN.md files from `20-PLAN-OUTLINE.md`. Plans 20-02 to 20-04 need no answer and may start first. Planned by hand in the usual layout (no GSD commands; board, 2026-12-11); runs like Phase 19 (D-20-01).
+**Next action when resuming (Phase 20):** the board answered Q1–Q10 on 2026-12-11 (`20-CONTEXT.md`, "Board answers"; D-20-23). The CTO writes `20-CONTRACTS-DRAFT.md` (plan 20-01: independent review, then the board's sign-off) and the PLAN.md files for 20-05 to 20-16 from `20-PLAN-OUTLINE.md`. Wave 1: 20-02, 20-04 and 20-03 merged into `feat/20-conformance-e2e` (draft PR #9). The board signed the contracts draft on 2026-12-11, as written, after two independent review rounds (D-20-21). Next: the PLAN files for 20-05 to 20-16 and a plan check, then wave 2 (20-05 to 20-08). Planned by hand in the usual layout (no GSD commands; board, 2026-12-11); runs like Phase 19 (D-20-01).
 
 **Earlier (Phase 19, done 2026-12-11):** the final CI run on the PR (all 12 jobs green on 36e27c3), the board's merge (PR #4, b444e33), CI on `main` (all 12 jobs green on 824d5eb), and `soak.yml` dispatched once on `main` (T-S1 PASS; board, item 13).
 
