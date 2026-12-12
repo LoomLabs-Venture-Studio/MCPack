@@ -396,7 +396,9 @@ describe('a run still going at a switch (20-FIX-1)', () => {
     expect(await first.decide(BOB, running)).toEqual({ ok: true, status: 'executing' });
     await first.crash();
     const at = h.clock.t;
-    const g = await startGate(h, { keys: contentSwitched(), rulebook: LONG_RUN });
+    // Two closings: the run (weighing 2: the hold and its record) and the plan; two items a batch is one each.
+    const g = await startGate(h, { keys: contentSwitched(), rulebook: LONG_RUN, batchItems: 2 });
+    expect(g.switched).toMatchObject({ closed: 2, closingBatches: 2, unrecorded: 0 });
     const hold = (await g.record(running, ring(C1)))!;
     expect(hold).toMatchObject({ status: 'uncertain', deadLetterUntil: at + 3 * DAY });
     expect(hold.executions).toHaveLength(1);
@@ -792,7 +794,7 @@ describe('switch: edges', () => {
     const sw = storeOf(h, C2S);
     await sw.open({ switching: true });
     const report = await runStartupSwitch(sw, { now: () => T0 });
-    expect(report).toMatchObject({ closed: 2, carried: 4 });
+    expect(report).toMatchObject({ closed: 2, carried: 4, unrecorded: 1 });
     expect((await sw.get('hold/b'))?.value).toMatchObject({ status: 'expired' });
     expect((await sw.get('hold/c'))?.value).toMatchObject({ status: 'approved' });
     expect((await sw.get('hold/d'))?.value).toMatchObject({ status: 'uncertain', deadLetterUntil: expect.any(Number) });
@@ -810,6 +812,40 @@ describe('switch: edges', () => {
     expect(items['hold/e']).toEqual(S384);
     await again.writeWriterRecord();
     await again.close();
+  });
+
+  it('20-FIX-1: a running call whose record can\'t be made (a hold ID that doesn\'t open, the old content key not loaded) is still closed with its tool\'s retention, its running execution marked switch, and counted', async () => {
+    const run = { id: 'exe_1', outcome: 'running' };
+    const holds = {
+      'hold/a': { kind: 'call', status: 'executing', tool: 'issue_refund', contentHash: oldTag('1'), executions: [{ id: 'exe_0', outcome: 'uncertain', errorClass: 'handler_timeout' }, run] },
+      'hold/b': { kind: 'call', status: 'executing', tool: 'note', contentHash: oldTag('2'), sealedId: { ct: 'x' }, executions: [{ id: 'exe_2', outcome: 'completed' }] },
+    };
+    for (const content of [ring(C2, [C1]), ring(C2)]) {
+      const h = await home();
+      const s = storeOf(h, S384);
+      await s.open();
+      expect(await s.commit({ put: holds })).toEqual({ ok: true });
+      await s.close();
+      const sw = storeOf(h, { ...S384, contentKeyId: 'c2' });
+      await sw.open({ switching: true });
+      const report = await runStartupSwitch(sw, {
+        now: () => T0,
+        keys: { content, principal: ring(P1), request: ring(R1) },
+        deadLetterMs: (tool) => (tool === 'issue_refund' ? DAY : 2 * DAY),
+      });
+      expect(report).toMatchObject({ closed: 2, unrecorded: 2 });
+      expect((await sw.get('hold/a'))?.value).toEqual({
+        ...holds['hold/a'],
+        status: 'uncertain',
+        deadLetterUntil: T0 + DAY,
+        executions: [holds['hold/a'].executions[0], { ...run, outcome: 'uncertain', errorClass: 'switch' }],
+      });
+      // An execution that isn't running is left as it is.
+      expect((await sw.get('hold/b'))?.value).toEqual({ ...holds['hold/b'], status: 'uncertain', deadLetterUntil: T0 + 2 * DAY });
+      expect((await records(h)).filter((r) => r.kind === 'evidence' && r.record.phase === 'uncertain')).toEqual([]);
+      await sw.writeWriterRecord();
+      await sw.close();
+    }
   });
 
   it('a principal-key switch recomputes what it can: a hold without a pseudonym, or already under the new key, is left; one whose request is gone or doesn\'t open is counted', async () => {

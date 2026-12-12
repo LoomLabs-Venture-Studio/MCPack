@@ -57,6 +57,7 @@ import type { CallerStatusCheck } from './approvals/caller-status.js';
 import type { ApprovalQueue } from './approvals/queue.js';
 import type { ProofVerifier } from './approvals/dead-letter.js';
 import { deadLetterRolesOf } from './approvals/dead-letter.js';
+import { deadLetterRetentionMs } from './holds/hold-store.js';
 import { currentEnvironment, journalApproverSocketPath, POSIX_ONLY_MESSAGE, startApproverListener, startApproverListenerDuty } from './approver/listener.js';
 // Single duties across copies (19-12).
 import { createDuties, DUTY_HEARTBEAT_MS, heartbeatFile, nodeHeartbeatIo } from './journal/duties.js';
@@ -86,7 +87,7 @@ import type { SwitchReport } from './journal/switch.js';
 import { createMetricsRegistry } from './metrics.js';
 import type { MetricsRegistry } from './metrics.js';
 import { buildClockEvidence, withRecords, withUpstreamEvidence } from './state/records.js';
-import { DEFAULT_EVIDENCE_PROFILE } from './evidence/profile.js';
+import { DEFAULT_EVIDENCE_PROFILE, withEvidenceProfile } from './evidence/profile.js';
 import type { EvidenceProfile } from './evidence/profile.js';
 // Evidence sinks and D9 (19-09).
 import { join } from 'node:path';
@@ -1759,9 +1760,14 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
   slot.store = store;
   if (switching) {
     // ADR-004 decision 9 steps 1–2: closing records in bounded batches, then the carried list and the announcement.
+    const rulebook = assembled.rulebook;
     slot.switchReport = await runStartupSwitch(store, {
       now: () => journal.clock.now(),
       keys: { content: keys.content, principal: keys.principal, request: keys.request },
+      // 20-FIX-1: a run still going is closed with its record, through the gate's store (the upstream stamp, D9) and
+      // the evidence profile, as the sweep's copy_died records are, and kept for its tool's dead-letter retention.
+      records: withEvidenceProfile(HOLD_EVENT_SLOTS.get(assembled.gate)!.store, assembled.evidenceProfile),
+      deadLetterMs: (tool) => deadLetterRetentionMs(rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined),
       ...(io.beforeClosingBatch === undefined ? {} : { beforeClosingBatch: io.beforeClosingBatch }),
       ...(io.switchBatchItems === undefined ? {} : { batchItems: io.switchBatchItems }),
     });
