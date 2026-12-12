@@ -259,16 +259,18 @@ function dropEvidenceRecord(evidenceDir: string, index: number): void {
 }
 
 /**
- * The last checkpoint in a `checkpoints.jsonl` (docs/evidence.md): one per line, in the order appended;
- * blank lines skipped; a last line without its newline is an append that never completed, so it is ignored.
+ * The checkpoints in a `checkpoints.jsonl` (docs/evidence.md), in the order appended: one per line; blank
+ * lines skipped; a last line without its newline is an append that never completed, so it is left out.
  */
-function lastCheckpoint(file: string): Checkpoint | undefined {
-  if (!existsSync(file)) return undefined;
+function checkpointsIn(file: string): Checkpoint[] {
+  if (!existsSync(file)) return [];
   const text = readFileSync(file, 'utf8');
   const complete = text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter((line) => line.trim() !== '');
-  const last = complete[complete.length - 1];
-  return last === undefined ? undefined : (JSON.parse(last) as Checkpoint);
+  return complete.map((line) => JSON.parse(line) as Checkpoint);
 }
+
+/** A digest shortened for a PASS line: its method and 12 hex digits. */
+const short = (digest: string): string => `${digest.slice(0, digest.indexOf(':') + 13)}…`;
 
 /** Remove the last checkpoint from a `checkpoints.jsonl` (the drop-last-checkpoint self-test). */
 function dropLastCheckpoint(file: string): void {
@@ -613,6 +615,8 @@ try {
   // uncertain, no expiry). Only the run's completion and the refused deny may come in either order:
   // the run goes on while the approver decides again, unless the repeated approval saw it completed.
   const tagOf = (record: CallerEvidenceRecord): string => `${record.phase} ${record.outcome} (${record.rulesFired.join(', ')})`;
+  /** A record's decision: its decisionId up to the first dot. A run's later records add a suffix (`.completed`, `.uncertain`). */
+  const stemOf = (record: CallerEvidenceRecord): string => record.decisionId.split('.')[0]!;
   const holdSequence = caller.filter((record) => record.holdId === holdId).map(tagOf);
   const [HELD, APPROVED, RAN, DONE, REFUSED] = [
     'held hold (hold.threshold)',
@@ -637,6 +641,7 @@ try {
       run!.approval?.statementDigest === view.statementDigest &&
       completions.length === 1 &&
       completion!.evidenceSeq > run!.evidenceSeq &&
+      stemOf(completion!) === run!.decisionId &&
       held1!.evidenceSeq < approval!.evidenceSeq &&
       earlyCheckBacks.length === 1 &&
       checkBackRecords.length === checkBacks &&
@@ -644,7 +649,7 @@ try {
       // The hold's own records name one request: the one held.
       [approval!, completion!, refused!].every((record) => record.argHash !== null && record.argHash === held1!.argHash),
     'auditor',
-    `the hold's records, in order and nothing else: held (hold.threshold), approval (approval.approved), authorized (hold.run), then completed (hold.completed) and the refused deny (approval.already_decided); ` +
+    `the hold's records, in order and nothing else: held (hold.threshold), approval (approval.approved), authorized (hold.run), then its completed (hold.completed, of the run's decision) and the refused deny (approval.already_decided); ` +
       `the approval (static, selfApproval false) just before the authorized, both naming the statement digest the approver was shown; one argHash on the held, approval and completed records; ` +
       `denied (hold.check_back) for the early check-back, ${checkBacks} in all`,
     JSON.stringify(
@@ -665,18 +670,31 @@ try {
 
   const planRecords = caller.filter((record) => record.phase === 'plan' && record.outcome === 'allow');
   const planRequired = caller.filter((record) => record.phase === 'denied' && record.rulesFired.includes('plan.required'));
-  const ranDirectly = (tool: string, planned: boolean): boolean =>
-    ['authorized', 'completed'].every(
-      (phase) =>
-        caller.filter(
-          (record) => record.tool === tool && record.phase === phase && record.outcome === 'allow' && record.holdId === null && (record.planId !== null) === planned,
-        ).length === 1,
+  /** A direct call's records: one authorized and one completed (both allow), in that order, of one decision. */
+  const ranDirectly = (tool: string, planned: boolean): boolean => {
+    const of = (phase: string): CallerEvidenceRecord[] =>
+      caller.filter(
+        (record) => record.tool === tool && record.phase === phase && record.outcome === 'allow' && record.holdId === null && (record.planId !== null) === planned,
+      );
+    const [authorized, ...moreAuthorized] = of('authorized');
+    const [completed, ...moreCompleted] = of('completed');
+    return (
+      authorized !== undefined &&
+      completed !== undefined &&
+      moreAuthorized.length === 0 &&
+      moreCompleted.length === 0 &&
+      authorized.evidenceSeq < completed.evidenceSeq &&
+      stemOf(completed) === authorized.decisionId
     );
+  };
   const upstreamRecords = caller.filter((record) => record.tool === 'issue_refund' || record.tool === 'lookup_invoice');
   // Every record is accounted for: the hold's 5, one per check-back, and the 6 named here.
   const expectedCallerRecords = 5 + checkBacks + 6;
   const [firstRecord] = evidence;
   const gaps = evidence.filter((record) => record.phase === 'gap' || record.phase === 'alarm_gap');
+  // One rulebook was in force throughout: every record carries the policyHash of the deployment's first record.
+  const policy = firstRecord?.policyHash;
+  const otherPolicies = evidence.filter((record) => record.policyHash !== policy);
   check(
     planRecords.length === 1 &&
       planRequired.length === 1 &&
@@ -686,17 +704,31 @@ try {
       caller.length === expectedCallerRecords &&
       firstRecord?.phase === 'checkpoint' &&
       firstRecord.reason === 'first' &&
-      gaps.length === 0,
+      gaps.length === 0 &&
+      policy !== undefined &&
+      /^sha384:[0-9a-f]{96}$/.test(policy) &&
+      otherPolicies.length === 0,
     'auditor',
-    `the other records: the plan (allow); denied (plan.required); authorized and completed (allow) for lookup_invoice and the planned refund; every record about the upstream's tools names upstream "counting"; ` +
-      `${caller.length} caller records, each accounted for; the first record is the deployment's first checkpoint; no gap or alarm_gap record`,
+    `the other records: the plan (allow); denied (plan.required); for lookup_invoice and the planned refund, authorized then completed (allow), of one decision; every record about the upstream's tools names upstream "counting"; ` +
+      `${caller.length} caller records, each accounted for; the first record is the deployment's first checkpoint; no gap or alarm_gap record; ` +
+      `every record carries the deployment's policyHash (${policy === undefined ? '?' : short(policy)})`,
     JSON.stringify(
       evidence.map((record) =>
         'principalKey' in record
-          ? { evidenceSeq: record.evidenceSeq, phase: record.phase, outcome: record.outcome, tool: record.tool, rules: record.rulesFired, holdId: record.holdId, upstream: record.upstream }
-          : { evidenceSeq: record.evidenceSeq, phase: record.phase },
+          ? {
+              evidenceSeq: record.evidenceSeq,
+              phase: record.phase,
+              outcome: record.outcome,
+              decisionId: record.decisionId,
+              tool: record.tool,
+              rules: record.rulesFired,
+              holdId: record.holdId,
+              upstream: record.upstream,
+              ...(record.policyHash === policy ? {} : { policyHash: record.policyHash }),
+            }
+          : { evidenceSeq: record.evidenceSeq, phase: record.phase, ...(record.policyHash === policy ? {} : { policyHash: record.policyHash }) },
       ),
-    ) + `; ${caller.length} caller records, ${expectedCallerRecords} expected`,
+    ) + `; ${caller.length} caller records, ${expectedCallerRecords} expected; the deployment's policyHash ${String(policy)}`,
   );
 
   // Evidence before acting: the gate writes a call's authorized record, durably, before the call may run.
@@ -787,16 +819,23 @@ try {
 
   // No divergence says only that each checkpoint matches the journal. The shutdown's last checkpoint must
   // also anchor everything the sink holds, so a rewrite of the sink's tail can't go unnoticed.
-  const latest = lastCheckpoint(checkpointsFile);
+  const checkpoints = checkpointsIn(checkpointsFile);
+  const latest = checkpoints[checkpoints.length - 1];
   const tail = chain.ok ? chain.last : null;
-  const short = (digest: string): string => `${digest.slice(0, 'sha384:'.length + 12)}…`;
+  const checkpointPolicies = checkpoints.filter((checkpoint) => checkpoint.policyHash !== policy);
   check(
-    latest !== undefined && tail !== null && latest.evidenceSeq === tail.evidenceSeq && latest.evidenceHead === tail.hash,
+    latest !== undefined && tail !== null && latest.evidenceSeq === tail.evidenceSeq && latest.evidenceHead === tail.hash && checkpointPolicies.length === 0,
     'auditor',
-    `checkpoints.jsonl: the last checkpoint anchors the sink's last record (evidenceSeq ${String(tail?.evidenceSeq)}, evidenceHead ${tail === null ? '?' : short(tail.hash)})`,
+    `checkpoints.jsonl: the last checkpoint anchors the sink's last record (evidenceSeq ${String(tail?.evidenceSeq)}, evidenceHead ${tail === null ? '?' : short(tail.hash)}); ` +
+      `every checkpoint names the deployment's policyHash`,
     latest === undefined
       ? `${checkpointsFile} holds no checkpoint`
-      : `the last checkpoint names evidenceSeq ${latest.evidenceSeq} (${latest.evidenceHead}), but the sink's last record is evidenceSeq ${String(tail?.evidenceSeq)} (${String(tail?.hash)})`,
+      : [
+          ...(tail !== null && latest.evidenceSeq === tail.evidenceSeq && latest.evidenceHead === tail.hash
+            ? []
+            : [`the last checkpoint names evidenceSeq ${latest.evidenceSeq} (${latest.evidenceHead}), but the sink's last record is evidenceSeq ${String(tail?.evidenceSeq)} (${String(tail?.hash)})`]),
+          ...checkpointPolicies.map((checkpoint) => `the checkpoint at seq ${checkpoint.seq} names policyHash ${checkpoint.policyHash}, not the deployment's ${String(policy)}`),
+        ].join('\n'),
   );
 
   out(`PASS  all ${checks} checks in ${((performance.now() - started) / 1000).toFixed(1)} s`);
