@@ -1042,3 +1042,164 @@ describe('a plan hold\'s record is measured at admission at its largest (20-RV-2
     expect(await count(memory, 'plan/')).toBe(0);
   });
 });
+
+// ─── A plan's own record (20-RV-5, item 7) ──────────────────────────────────────
+
+describe('a plan\'s own record is measured at admission at its largest (20-RV-5)', () => {
+  /** Ten tools of 128-byte names, each a plan tool with a target; caps of 5 calls, so a plan naming them is approved. */
+  const NAMES_128 = Array.from({ length: 10 }, (_, i) => `${i}${'t'.repeat(127)}`);
+  /** `n` targets of 128 bytes for each tool. */
+  const targetsOf = (n: number): Record<string, string[]> =>
+    Object.fromEntries(NAMES_128.map((name) => [name, Array.from({ length: n }, (_, j) => `${j}${'x'.repeat(127)}`)]));
+
+  /** A gate over a memory store that keeps every conflict it answers (the writer measures records the same way). */
+  function bigPlans(evidenceProfile?: 'minimal' | 'facts' | 'raw') {
+    const schemas: Record<string, StrictSchema> = Object.fromEntries(
+      NAMES_128.map((name) => [name, { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } as StrictSchema]),
+    );
+    const { backend, toolDefinitions } = createBuildBackend(
+      NAMES_128.map((name) => ({ name, inputSchema: schemas[name] as BuildToolDefinition['inputSchema'], handler: () => 'ran' })),
+    );
+    const roles = snapshotRoleConfig({ agent: { tools: NAMES_128 }, lead: { tools: '*' as const } }, NAMES_128, { mode: 'enforce', allowAll: false });
+    const rb = normaliseRulebook(
+      {
+        version: 1,
+        tools: Object.fromEntries(NAMES_128.map((name) => [name, { needsPlan: true, target: { arg: '/id', canonicalise: ['trim'], pattern: '^[0-9x]+$' } }])),
+        planApproverRole: 'lead',
+        planCaps: { '*': { tools: Object.fromEntries(NAMES_128.map((name) => [name, { calls: 5 }])), maxExpiresInSeconds: 3600 } },
+      } as unknown as Rulebook,
+      { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined },
+    );
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    engines.push(engine);
+    const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now() }) });
+    const refusedByStore: string[] = [];
+    const store: MemoryStateStore = {
+      ...memory,
+      commit: async (batch, o) => {
+        const committed = await memory.commit(batch, o);
+        if (!committed.ok) refusedByStore.push(committed.conflict);
+        return committed;
+      },
+    };
+    const gate = createGate({
+      engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(NAMES_128), serverInfo: { name: 'admission-test', version: '0' },
+      schemas: new Map(Object.entries(schemas)), rulebook: rb, policyHash: policyHash(rb), store, evidenceProfile,
+    });
+    let people = 0;
+    let last: Principal = testPrincipal();
+    return {
+      gate,
+      memory,
+      refusedByStore,
+      /** Declare a plan of every tool, by a new person each time (no per-person limit is reached). */
+      declare: (args: Record<string, unknown>): Promise<CallToolResult> => {
+        last = testPrincipal({ subject: `person-${(people += 1)}` });
+        return gate.callTool(last, 'declare_intent', { tools: NAMES_128, ...args }, new AbortController().signal);
+      },
+      /** The person who declared last. */
+      last: (): Principal => last,
+      /** A call of `tool` by `who`. */
+      call: (who: Principal, tool: string, args: Record<string, unknown>): Promise<CallToolResult> => gate.callTool(who, tool, args, new AbortController().signal),
+    };
+  }
+
+  /** Every plan evidence record (phase `plan`), in no particular order. */
+  async function planRecords(memory: MemoryStateStore): Promise<CallerEvidenceRecord[]> {
+    const out: CallerEvidenceRecord[] = [];
+    for await (const [, entry] of memory.scan('evidence/')) if ((entry.value as CallerEvidenceRecord).phase === 'plan') out.push(entry.value as CallerEvidenceRecord);
+    return out;
+  }
+
+  /** `n` targets of 128 bytes as sent, which the rulebook's `trim` shortens to 8: the plan keeps the short ones, a raw record the long. */
+  const paddedTargets = (counts: (i: number) => number): Record<string, string[]> =>
+    Object.fromEntries(NAMES_128.map((name, i) => [name, Array.from({ length: counts(i) }, (_, j) => `${' '.repeat(120)}${j}xxxxxxx`)]));
+
+  it('the review\'s scenario: ten tools of 128-byte names, each with ten 128-byte targets, and a 500-character goal, within every request limit: refused record_too_large at admission, nothing written, the store refuses nothing', async () => {
+    const f = bigPlans();
+    const reply = await f.declare({ goal: 'g'.repeat(PERSISTED_LIMITS.goalChars), targets: targetsOf(PERSISTED_LIMITS.planTargets) });
+    expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
+    expect(await evidenceRules(f.memory)).toEqual(['record_too_large']);
+    expect(f.refusedByStore).toEqual([]);
+    expect(await count(f.memory, 'plan/')).toBe(0);
+    expect(f.gate.planMetrics().refusals).toEqual({ record_too_large: 1 });
+    // The plan's own record: a decision-time refusal, not a hold's.
+    expect(f.gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 0, recordTooLargeAtDecision: 1 });
+  });
+
+  it('the boundary, byte by byte: with six 128-byte targets a tool, a goal of up to 145 characters is approved and one of 146 or more refused record_too_large at admission, with nothing written; the store refuses nothing; the largest plan, at its largest, is exactly a record the store takes', async () => {
+    const f = bigPlans();
+    let refused = 0;
+    let handle = '';
+    let owner = testPrincipal();
+    for (let goal = 125; goal <= 165; goal += 1) {
+      const plans = await count(f.memory, 'plan/');
+      const reply = await f.declare({ goal: 'g'.repeat(goal), targets: targetsOf(6) });
+      if (goal <= 145) {
+        expect(statusOf(reply)).toBe('approved');
+        expect(await count(f.memory, 'plan/')).toBe(plans + 1);
+        handle = (JSON.parse(textOf(reply)) as { plan_handle: string }).plan_handle;
+        owner = f.last();
+      } else {
+        refused += 1;
+        expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
+        expect(await count(f.memory, 'plan/')).toBe(plans);
+      }
+      expect(f.refusedByStore).toEqual([]);
+    }
+    expect(refused).toBe(165 - 145);
+    expect(f.gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 0, recordTooLargeAtDecision: refused });
+    // The 145-character plan is used: a call of every tool charges it, and the store takes each change.
+    for (const [i, name] of NAMES_128.entries()) {
+      expect(textOf(await f.call(owner, name, { id: `${i % 6}${'x'.repeat(127)}`, plan_handle: handle }))).toBe('ran');
+    }
+    expect(f.refusedByStore).toEqual([]);
+    // At its largest (every tool's usage at 16 digits), it is exactly recordBytes, and the store takes it.
+    let largest: { key: string; version: number; value: Record<string, unknown> } | undefined;
+    for await (const [key, entry] of f.memory.scan('plan/')) {
+      if (largest === undefined || JSON.stringify(entry.value).length > JSON.stringify(largest.value).length) {
+        largest = { key, version: entry.version, value: entry.value as Record<string, unknown> };
+      }
+    }
+    const widest = {
+      ...largest!.value,
+      used: Object.fromEntries(NAMES_128.map((name) => [name, { calls: Number.MAX_SAFE_INTEGER, measure: Number.MAX_SAFE_INTEGER }])),
+    };
+    expect(Buffer.byteLength(JSON.stringify([largest!.key, widest]), 'utf8')).toBe(PERSISTED_LIMITS.recordBytes);
+    expect(await f.memory.commit({ expect: { [largest!.key]: largest!.version }, put: { [largest!.key]: widest } })).toEqual({ ok: true });
+  });
+
+  it('the raw profile: a request whose record would be over recordBytes as sent (targets the rulebook\'s trim shortens, so the plan record fits) is refused record_too_large at admission; its denial record is written without the arguments; the store refuses nothing', async () => {
+    const f = bigPlans('raw');
+    const reply = await f.declare({ goal: 'g'.repeat(PERSISTED_LIMITS.goalChars), targets: paddedTargets(() => PERSISTED_LIMITS.planTargets) });
+    expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
+    expect(f.refusedByStore).toEqual([]);
+    expect(await count(f.memory, 'plan/')).toBe(0);
+    const [denied, ...others] = await planRecords(f.memory);
+    expect(others).toEqual([]);
+    expect(denied).toMatchObject({ outcome: 'deny', rulesFired: ['record_too_large'] });
+    expect(Object.hasOwn(denied!, 'args')).toBe(false);
+    expect(f.gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 0, recordTooLargeAtDecision: 1 });
+  });
+
+  it('the raw profile\'s boundary, byte by byte: four tools with ten padded targets and six with nine, a goal of up to 345 characters is approved with its arguments in its record, and 346 or more refused record_too_large, with its denial record; the store refuses nothing', async () => {
+    const f = bigPlans('raw');
+    const targets = paddedTargets((i) => (i < 4 ? 10 : 9));
+    for (let goal = 325; goal <= 365; goal += 1) {
+      const reply = await f.declare({ goal: 'g'.repeat(goal), targets });
+      const decisionId = /"?(dec_[A-Za-z0-9_-]+)/.exec(textOf(reply))?.[1];
+      const records = await planRecords(f.memory);
+      const record = records.find((r) => (goal <= 345 ? r.outcome === 'allow' && (r.args as { goal?: string } | undefined)?.goal?.length === goal : r.decisionId === decisionId));
+      if (goal <= 345) {
+        expect(statusOf(reply)).toBe('approved');
+        expect(Object.hasOwn(record!, 'args')).toBe(true);
+      } else {
+        expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
+        // With its arguments while they fit (it is a few bytes shorter than the plan's own record), else without.
+        expect(record).toMatchObject({ outcome: 'deny', rulesFired: ['record_too_large'] });
+      }
+      expect(f.refusedByStore).toEqual([]);
+    }
+    expect(await count(f.memory, 'plan/')).toBe(345 - 325 + 1);
+  });
+});
