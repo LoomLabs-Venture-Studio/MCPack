@@ -29,7 +29,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { createBuildBackend, createWrapBackend } from '../src/backend.js';
+import { createBuildBackend, createWrapBackend, isNoAnswer } from '../src/backend.js';
 import type { BuildToolDefinition, GateHandlerContext, ToolBackend } from '../src/backend.js';
 import type { StrictSchema } from '../src/canonical.js';
 import type { Principal } from '../src/contracts.js';
@@ -377,6 +377,29 @@ describe('20-FIX-2: a direct call past its handler timeout', () => {
     expect(textOf(await f.call(ALICE, 'echo', { text: 'hi' }, 'op-1'))).toBe('late echo');
     expect(upstream.calls('echo')).toBe(1);
   }, TEST_TIMEOUT);
+
+  for (const mode of ['wrap', 'proxy'] as const) {
+    for (const behaviour of ['never', 'late'] as const) {
+      const what = behaviour === 'never' ? 'the tool never answers' : 'the tool answers after its cancellation';
+      it(
+        `${mode}, ${what}: MCPack's own abort is no answer; the operation stays uncertain, with no completed record, and a retry runs nothing`,
+        async () => {
+          const { f, upstream } = await timedOutDirectCall(mode, behaviour);
+          // The timeout cancelled the request upstream.
+          expect(upstream.cancelled()).toBe(1);
+          expect((await f.operation('op-1'))?.status).toBe('uncertain');
+          expect(phasesOf(await f.evidence('echo'))).toEqual([
+            ['authorized', ['quota.reserved']],
+            ['uncertain', ['quota.uncertain_timeout']],
+          ]);
+          // The operation waits for the operator: the retry gets the uncertain answer, never MCPack's abort text as the tool's.
+          expect(plain(textOf(await f.call(ALICE, 'echo', { text: 'hi' }, 'op-1')))).toBe(QUOTA_TEXTS.uncertain);
+          expect(upstream.calls('echo')).toBe(1);
+        },
+        TEST_TIMEOUT,
+      );
+    }
+  }
 });
 
 // ─── A run on approval ────────────────────────────────────────────────────────
@@ -418,5 +441,69 @@ describe('20-FIX-2: a run on approval past its handler timeout', () => {
     ]);
     expect(textOf(await f.call(ALICE, 'issue_refund', { hold_id: holdId }))).toBe('late issue_refund');
     expect(upstream.calls('issue_refund')).toBe(1);
+  }, TEST_TIMEOUT);
+
+  for (const mode of ['wrap', 'proxy'] as const) {
+    for (const behaviour of ['never', 'late'] as const) {
+      const what = behaviour === 'never' ? 'the tool never answers' : 'the tool answers after its cancellation';
+      it(
+        `${mode}, ${what}: MCPack's own abort is no answer; the execution stays uncertain (handler_timeout), nothing stored, no hold.after_uncertain record, one hold.uncertain event`,
+        async () => {
+          const { f, upstream, holdId } = await timedOutRun(mode, behaviour);
+          expect(upstream.cancelled()).toBe(1);
+          const record = await f.hold(holdId);
+          expect(record.status).toBe('uncertain');
+          expect(record.executions).toEqual([expect.objectContaining({ outcome: 'uncertain', errorClass: 'handler_timeout' })]);
+          // The operator never sees MCPack's abort text as the tool's error.
+          expect(await f.storedResult(holdId)).toBeUndefined();
+          const records = await f.evidence('issue_refund');
+          expect(phasesOf(records.filter((e) => e.phase === 'uncertain' || e.phase === 'completed'))).toEqual([
+            ['uncertain', ['hold.uncertain', 'hold.handler_timeout']],
+          ]);
+          expect((await f.events()).filter((e) => e.type === 'hold.uncertain')).toHaveLength(1);
+          expect(upstream.calls('issue_refund')).toBe(1);
+        },
+        TEST_TIMEOUT,
+      );
+    }
+  }
+});
+
+// ─── The mark ─────────────────────────────────────────────────────────────────
+
+describe('20-FIX-2: the client backend marks only its own abort as no answer', () => {
+  it('wrap: a request the gate aborted is marked; a tool error result, a rejection without an abort and a result are not', async () => {
+    const server = new Server({ name: 'wrapped', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', () => ({ tools: [{ name: 'echo', inputSchema: SCHEMAS.echo }] as never }));
+    server.setRequestHandler('tools/call', (request) => {
+      const text = request.params.arguments?.text;
+      if (text === 'hang') return new Promise<never>(() => undefined);
+      if (text === 'fail') return { content: [{ type: 'text', text: 'refused' }], isError: true };
+      // A raw handler's throw is a JSON-RPC error: the client rejects, with no abort.
+      if (text === 'throw') throw new Error('broken');
+      return { content: [{ type: 'text', text: 'ok' }] };
+    });
+    const { backend } = await createWrapBackend(server);
+    cleanups.push(() => backend.close?.());
+    const ctx = (signal: AbortSignal): GateHandlerContext => Object.freeze({ toolName: 'echo', principal: ALICE, role: 'agent', signal });
+
+    // Aborted while the server works on it, or before it was sent: MCPack's own failure.
+    const controller = new AbortController();
+    const pending = backend.call('echo', { text: 'hang' }, ctx(controller.signal));
+    controller.abort();
+    const aborted = await pending;
+    expect(aborted.isError).toBe(true);
+    expect(isNoAnswer(aborted)).toBe(true);
+    expect(isNoAnswer(await backend.call('echo', { text: 'ok' }, ctx(controller.signal)))).toBe(true);
+
+    // The tool's own answers, an error included, and a rejection without an abort, are never marked.
+    const live = ctx(new AbortController().signal);
+    const failed = await backend.call('echo', { text: 'fail' }, live);
+    expect(failed).toEqual({ content: [{ type: 'text', text: 'refused' }], isError: true });
+    const threw = await backend.call('echo', { text: 'throw' }, live);
+    expect(threw.isError).toBe(true);
+    const ok = await backend.call('echo', { text: 'ok' }, live);
+    expect(textOf(ok)).toBe('ok');
+    for (const result of [failed, threw, ok]) expect(isNoAnswer(result)).toBe(false);
   }, TEST_TIMEOUT);
 });

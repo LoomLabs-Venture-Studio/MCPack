@@ -243,6 +243,25 @@ export function toolFailure(name: string, error: unknown): CallToolResult {
   return { content: [{ type: 'text', text: `Tool "${name}" failed: ${message}` }], isError: true };
 }
 
+/** The failures a client backend made after the gate had aborted the call: no answer from the tool. */
+const NO_ANSWER = new WeakSet<CallToolResult>();
+
+/**
+ * True for a failure that wrap or proxy mode's backend made from the gate's
+ * own abort (20-FIX-2): the SDK client cancelled the request
+ * (`notifications/cancelled`) and rejected at once, and it ignores whatever
+ * the upstream sends after that. The result is MCPack's text, never the
+ * tool's answer, so after a handler timeout it settles nothing: the call
+ * stays uncertain (ADR-003 §5.4; contracts draft §4.3, "a handler timeout
+ * or a lost reply after `uncertain` stays dropped"). The mark is kept off
+ * the result itself, so nothing of it reaches the wire.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function isNoAnswer(result: CallToolResult): boolean {
+  return NO_ANSWER.has(result);
+}
+
 /**
  * The fixed reason for a result that is not a valid tool result (QA O1). It
  * names no value from the result.
@@ -486,7 +505,9 @@ export async function loadClientClass(importClient: (() => Promise<unknown>) | u
  *    A valid result is returned unchanged (`isError` and `structuredContent`
  *    included). An invalid one, whether the server's SDK refused it or the
  *    client returned it, becomes the fixed invalid-result failure (QA O1);
- *    any other rejection becomes `Tool "<name>" failed: <message>`.
+ *    any other rejection becomes `Tool "<name>" failed: <message>`. A
+ *    rejection after the gate's signal aborted is the client's own
+ *    cancellation, so its failure is marked as no answer ({@link isNoAnswer}).
  *
  * Any failure during setup closes `inner` (and so its transport). The
  * backend's `close` closes `inner`.
@@ -541,7 +562,12 @@ export async function connectClientBackend(
             { signal: ctx.signal, timeout: WRAP_CALL_TIMEOUT_MS },
           );
         } catch (error: unknown) {
-          return isInvalidResultRejection(error) ? invalidResult(name) : toolFailure(name, error);
+          if (isInvalidResultRejection(error)) return invalidResult(name);
+          const failure = toolFailure(name, error);
+          // The gate aborted the call (its handler timeout, or the caller's cancellation): the client cancelled the
+          // request and ignores any later answer, so this failure is MCPack's own (20-FIX-2).
+          if (ctx.signal.aborted) NO_ANSWER.add(failure);
+          return failure;
         }
         return checkedResult(name, result);
       },
