@@ -27,6 +27,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/client';
 import { Server } from '@modelcontextprotocol/server';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { createBuildBackend, createWrapBackend, isNoAnswer } from '../src/backend.js';
@@ -833,5 +834,23 @@ describe('20-FIX-2 and 20-FIX-3: the client backend marks only its own failures 
     const gone = await backend.call('echo', { text: 'ok' }, live);
     expect(gone.isError).toBe(true);
     expect(isNoAnswer(gone)).toBe(true);
+  }, TEST_TIMEOUT);
+
+  it("20-FIX-3: a rejection that can't be read is no answer: it is never taken for the upstream's own", async () => {
+    const { proxy: unreadable, revoke } = Proxy.revocable({}, {});
+    revoke();
+    class RejectingClient extends Client {
+      override callTool(): ReturnType<Client['callTool']> {
+        return Promise.reject(unreadable);
+      }
+    }
+    const server = new Server({ name: 'wrapped', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', () => ({ tools: [{ name: 'echo', inputSchema: SCHEMAS.echo }] as never }));
+    const { backend } = await createWrapBackend(server, { importClient: async () => ({ Client: RejectingClient }) });
+    cleanups.push(() => backend.close?.());
+    const ctx: GateHandlerContext = Object.freeze({ toolName: 'echo', principal: ALICE, role: 'agent', signal: new AbortController().signal });
+    const failed = await backend.call('echo', {}, ctx);
+    expect(failed).toEqual({ content: [{ type: 'text', text: 'Tool "echo" failed: Unknown error' }], isError: true });
+    expect(isNoAnswer(failed)).toBe(true);
   }, TEST_TIMEOUT);
 });
