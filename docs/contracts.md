@@ -17,9 +17,9 @@ This page is ADR-004 v1: the contracts between MCPack 2.0 and the code you plug 
 | **[PUBLIC, STABLE]** | Part of the 2.0.0 API or a format other software reads. After 2.0.0 it changes only in a major release. A minor release may add optional fields, new union members only where this page says readers must ignore unknown ones, and new exports |
 | **[DOCUMENTED]** | Operators see and rely on it (message wording, file names, rule IDs and fact names), but software shouldn't parse its wording. A minor release may change it, with a CHANGELOG note, under the rules given per item |
 | **[INTERNAL]** | May change without notice |
-| **[PROVISIONAL]** | Phase 21 may change it before 2.0.0 (§0.4); then it takes one of the marks above |
+| **[PROVISIONAL]** | Phase 21 may change it before it freezes ADR-004 (§0.4) |
 
-Every export of `@llvs/mcpack` and `@llvs/mcpack/conformance` is part of the 2.0.0 API. ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**: they are state records, and none is exported. The public views are `HoldView`, `PlanView` (the engine's) and `DeadLetterView`.
+ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**: they are state records, and none is exported. The public views are `HoldView`, `PlanView` (the engine's) and `DeadLetterView`.
 
 ### 0.2 Version rules
 
@@ -422,11 +422,11 @@ export const RESERVED_RULE_IDS = Object.freeze(['record_too_large'] as const);
 ```
 
 - `call_tool` is its own prefix: core writes `call_tool.shape`, and neither `call` nor `tool` matches it.
-- `watch` and `response` are reserved for Phase 21's watch mode and response hook.
+- `watch` and `response` are reserved for Phase 21's watch mode and response hook. Core writes neither yet.
 - **How the lists change.** From 2.0.0 entries are only added, never removed. Core puts a new rule ID under an existing prefix where it can. A new prefix is named in the CHANGELOG, because an engine rule ID under it becomes malformed.
 - **Put your engine's rule IDs under a prefix of your own,** such as its name.
-- **The built-in rule engine** is core's own and isn't checked: an engine made by `createRuleEngine` carries a brand that a copy of it doesn't, and only the branded engine may fire reserved IDs. Every other output rule still applies to it.
-- **Rulebook IDs.** A rulebook condition ID (`denyIf`, `hold.when`) or rolling-cap ID under a reserved prefix, equal to one, or equal to a reserved ID is a startup error, naming the field and the prefix. A rulebook that loads keeps its policy hash.
+- **The built-in rule engine** is core's own and isn't checked.
+- **Rulebook IDs.** A rulebook condition ID (`denyIf`, `hold.when`) or rolling-cap ID under a reserved prefix, equal to one, or equal to a reserved ID is a startup error. The check changes rulebook validation, not the policy hash of any valid rulebook.
 
 ## 4. The wire surface
 
@@ -676,7 +676,7 @@ A run's tool may answer after its execution was marked `uncertain` (its own hand
 - **Evidence only:** a `completed` record with rules `hold.<outcome>`, the error rule when there is one, and `hold.after_settled_done` or `hold.after_settled_not_done`. The execution, the hold and the quota operation stay as the operator settled them.
 - **Except a success after `settled_not_done`.** It contradicts the settlement, and it settles the execution in full:
   - the execution becomes `completed`;
-  - for the hold's latest execution, the hold becomes `completed` and a `hold.completed` event is raised, and the result is stored when the execution is the hold's latest;
+  - for the hold's latest execution, the hold becomes `completed`, a `hold.completed` event is raised, and the result is stored;
   - the `completed` record carries `settlement.contradicted`;
   - the operation is charged again.
 - **The quota step.** For these results its usage change is `charge` for a contradicted success and `keep` for every other result. A failed result from a `sideEffects: 'none'` tool after `settled_done` keeps the charge the settlement kept.
@@ -997,6 +997,8 @@ export interface EvidenceSink {
 }
 ```
 
+`name` is 1–128 characters; it may appear in log lines.
+
 **What the drain sends:**
 - **Batch shape.** Batches of at most 1 MiB of records, in `evidenceSeq` order, contiguous after the last acknowledged record, one `write` at a time. A batch may start below what the sink holds (a replay).
 - **Timing.**
@@ -1096,7 +1098,7 @@ export interface CheckpointStore {
      - Stores opened for two deployments on one storage never see each other's checkpoints (R3, V2).
      - Only a remote store counts as the off-machine tamper alarm (ADR-001 §4.8). The alarm detects a rolled-back journal at startup; enforce mode never waits on the store to decide a call.
 
-**The reference store** is `fileEvidenceSink({ dir }).checkpoints`, `location: 'local'`. It refuses a malformed checkpoint with `MCPack: the checkpoint store refused a checkpoint that isn't valid: <fixed text>.` and another deployment's with `MCPack: the checkpoint store holds another deployment's chain, so it refused this checkpoint.`
+**The reference store** is `fileEvidenceSink({ dir }).checkpoints`, `location: 'local'`. It meets rule 5.
 
 ### 9.6 `Checkpoint` **[PUBLIC, STABLE]**, closed
 
@@ -1133,12 +1135,7 @@ export interface Checkpoint {
 **Forward compatibility:**
 - `Checkpoint` is closed. It has exactly these fields, and 2.x adds none.
 - A checkpoint's digest (`prev` of the next one) covers its canonical JSON. A new field would make old and new gates disagree on every digest.
-- A change to the shape is `v: 1`. A gate that reads a `v` it doesn't know from `latest()` refuses startup, naming the version: it fails closed. A `v` it doesn't know is a whole number from 1; any other value of `v` fails the checkpoint check. The reference file store hands such a checkpoint to startup as it is, so startup can name it:
-
-  ```
-  MCPack: the checkpoint store's latest checkpoint has version 1, which this gate can't read (it reads version 0); the gate won't start without comparing the journal with it.
-  ```
-
+- A change to the shape is `v: 1`. A gate that reads a `v` it doesn't know from `latest()` refuses startup, naming the version: it fails closed. A `v` it doesn't know is a whole number from 1; any other value of `v` fails the checkpoint check. The reference file store hands such a checkpoint to startup as it is, so startup can name the version.
 - Startup refuses anything else that fails the checkpoint check.
 - A store must return exactly what it acknowledged. It must not add fields or metadata.
 
@@ -1148,7 +1145,7 @@ export interface Checkpoint {
 
 ### 9.8 D9, as a sink sees it
 
-When the buffer (the evidence in the journal the sink hasn't acknowledged) nears its limit, the disk runs low or the journal fails, MCPack refuses the calls that would run or be held, and records the refusals. Nothing the journal accepted is ever dropped: the buffer is the journal itself, and the sink gets every record once it is back. For a sink this means:
+When the buffer (the evidence in the journal the sink hasn't acknowledged) nears its limit, the disk runs low or the journal fails, MCPack refuses the calls that would run or be held, and records the refusals while the journal still takes writes (a failed journal takes none). Nothing the journal accepted is ever dropped: the buffer is the journal itself, and the sink gets every record once it is back. For a sink this means:
 
 - **A sink that is down, or slower than `sinkTimeoutMs` per 1 MiB batch, makes the gate refuse work** once the buffer reaches its limit (256 MiB by default). B2 (§14.4) checks the bound.
 - **A sink that comes back** receives the backlog from its last acknowledged record, in order, as replays and new batches (§9.4).
@@ -1162,7 +1159,7 @@ The operator's view (the reserves, the causes, the log line, `refusedD9`) is in 
 - **The catalogue** is [docs/evidence-rules.md](evidence-rules.md) ("Evidence vocabulary"): every rule ID core writes, with its phase or phases and its meaning; the templates that build some of them, such as `raw_scan.<reason>` and `hold.<outcome>`; the reserved prefixes and IDs (§3.4); and every built-in fact name. Four rule IDs were renamed before 2.0.0 freezes them; the catalogue lists the new names.
 - **Deployment text is outside it.** A rulebook's own rule IDs and a configured engine's rule IDs are deployment text. They appear as written, and they are not in the frozen list.
 - **The test that pins it.** `test/evidence-vocabulary.test.ts` collects every rule ID and template from `src/`, and fails:
-  - when the catalogue lacks one, or lists one the code no longer writes;
+  - when the catalogue lacks one;
   - when an ID or fact name in a released version's frozen list is missing from the code or the catalogue. The list is `test/fixtures/evidence-vocabulary-2.0.0.json`, written once at the 2.0.0 release and never edited; each later release adds its own frozen list.
 - **Before 2.0.0.** While the fixture doesn't exist, the test checks the code against the catalogue only. It also asserts that `package.json`'s version is below 2.0.0, so the release can't ship without the fixture.
 
