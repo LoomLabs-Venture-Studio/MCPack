@@ -78,10 +78,11 @@ const FAULTS = {
   'evidence-after-delivery': "the upstream notes the journal's size from before the run's authorized record, as if the gate had delivered the call before writing it",
   'torn-journal-tail': "the start of a batch is appended to the journal before the audit, as if a write had been cut off after the shutdown's last batch",
   'torn-checkpoint-line': 'an incomplete line is appended to checkpoints.jsonl before the audit, as if an append had been cut off',
+  'stderr-error-line': "the upstream writes an MCPack shutdown error line to the gate's stderr while the gate stops",
 } as const;
 type Fault = keyof typeof FAULTS;
 /** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
-const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown', 'evidence-after-delivery']);
+const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown', 'evidence-after-delivery', 'stderr-error-line']);
 
 const PLAN = {
   goal: 'Refund two invoices for one customer',
@@ -268,6 +269,12 @@ function checkpointsIn(file: string): Checkpoint[] {
   const complete = text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter((line) => line.trim() !== '');
   return complete.map((line) => JSON.parse(line) as Checkpoint);
 }
+
+/**
+ * The one `MCPack:` line a clean run may print on the gate's stderr: the startup warning that the journal
+ * directory's fsync p99 puts the latency budget above its ceiling, which depends on the machine's disk.
+ */
+const MACHINE_WARNING = /^MCPack: warning: fsync p99 in the journal directory is /;
 
 /** A `sha384:` digest, as statement digests and policy hashes are written. */
 const SHA384 = /^sha384:[0-9a-f]{96}$/;
@@ -554,6 +561,20 @@ try {
     'gate',
     `${stopped?.slice('e2e-gate: '.length) ?? 'stopped'}: the final drain ran, then the journal and the upstream closed`,
     `the gate exited without finishing handle.destroy():\n${gateLines.join('\n')}`,
+  );
+
+  // The gate's exit code is its last line (gate.ts writes it as it exits), and MCPack logged no error or
+  // unexpected warning: operator lines start `MCPack:`.
+  const lastLine = gateLines[gateLines.length - 1];
+  const operatorLines = gateLines.filter((line) => line.startsWith('MCPack:') && !MACHINE_WARNING.test(line));
+  check(
+    lastLine === 'e2e-gate: exit 0' && operatorLines.length === 0,
+    'gate',
+    "exited with code 0; no MCPack: line on its stderr (but the machine's fsync warning, when its disk is slow)",
+    [
+      ...(lastLine === 'e2e-gate: exit 0' ? [] : [`the gate's last line is ${JSON.stringify(lastLine ?? null)}, not "e2e-gate: exit 0"`]),
+      ...operatorLines,
+    ].join('\n'),
   );
 
   // Nothing may reach the upstream while the gate stops (a retried run, the sweep, a re-dispatch).

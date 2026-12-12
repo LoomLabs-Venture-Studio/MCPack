@@ -26,7 +26,9 @@
  *   delivered it a second time during the shutdown;
  * - `evidence-after-delivery`: for the call MCPack runs on approval, it
  *   notes the journal's size from its previous delivery, as if the gate had
- *   delivered the call before writing its `authorized` record.
+ *   delivered the call before writing its `authorized` record;
+ * - `stderr-error-line`: when its stdin ends (the gate stopping), it writes
+ *   an MCPack shutdown error line to its stderr, which is the gate's.
  */
 import { appendFileSync, statSync } from 'node:fs';
 import { Server } from '@modelcontextprotocol/server';
@@ -43,6 +45,7 @@ const fault = process.env.MCPACK_E2E_FAULT;
 const deliverTwice = fault === 'deliver-twice';
 const deliverAtShutdown = fault === 'deliver-at-shutdown';
 const evidenceAfterDelivery = fault === 'evidence-after-delivery';
+const stderrErrorLine = fault === 'stderr-error-line';
 
 const INVOICE_ID = {
   type: 'string',
@@ -131,6 +134,11 @@ server.setRequestHandler('tools/call', (request) => {
 if (deliverAtShutdown) {
   process.stdin.once('end', () => {
     if (lastRun !== undefined) record(lastRun);
+  });
+}
+if (stderrErrorLine) {
+  process.stdin.once('end', () => {
+    process.stderr.write('MCPack: at shutdown, the final drain failed (a self-test of the example); the shutdown went on.\n');
   });
 }
 

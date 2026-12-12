@@ -498,3 +498,10 @@ jobs:
           MCPACK_E2E_FAULT=torn-checkpoint-line npm run example:e2e || code=$?
           echo "MCPACK_E2E_FAULT=torn-checkpoint-line: exit $code"
           test "$code" -eq 1
+
+      - name: 'Self-test: MCPACK_E2E_FAULT=stderr-error-line fails the run (exit 1)'
+        run: |
+          code=0
+          MCPACK_E2E_FAULT=stderr-error-line npm run example:e2e || code=$?
+          echo "MCPACK_E2E_FAULT=stderr-error-line: exit $code"
+          test "$code" -eq 1
