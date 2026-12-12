@@ -37,7 +37,7 @@ import type { CheckSpec } from '../src/conformance/report.js';
 import { generateCallFields, generatePlanFields, seeded } from '../src/conformance/seeded.js';
 import { RESERVED_RULE_IDS } from '../src/contracts.js';
 import { ENGINE_OUTPUT_PROBLEMS, isReservedRuleId, runEngine } from '../src/engine/risk-engine.js';
-import type { RiskEngine, RuleHit } from '../src/engine/risk-engine.js';
+import type { Decision, RiskEngine, RuleHit } from '../src/engine/risk-engine.js';
 import { ROLES, ROOT, RULE_ENGINE_REF, RULE_MUST_NOT_ALLOW, builtConformance, re5Corpus } from './support/conformance-references.js';
 import { asDecision, createSampleEngine, sampleCall, samplePlan } from './support/sample-engine.js';
 
@@ -557,6 +557,29 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
     const without = await checkRiskEngine(engine);
     expect(result(without, 'PF3')).toMatchObject({ status: 'skip', message: 'not run: the engine has no evaluatePlan' });
     expect(without.ok).toBe(true);
+  });
+
+  it('CF-E-17: the default contexts are ones core could give (§3.3 rule 11): a plan exactly when the tool needs one, a quotaKey of the principal\'s own fields', async () => {
+    for (const ctx of generateCallFields(200, 1)) {
+      expect([ctx.tool.name, ctx.tool.needsPlan, ctx.plan !== undefined]).toEqual([ctx.tool.name, ctx.tool.needsPlan, ctx.tool.needsPlan]);
+      const p = ctx.principal;
+      if (p.kind === 'verified') expect(p.quotaKey).toBe(JSON.stringify([p.issuer, p.tenant, p.subject, p.clientId]));
+    }
+    // The review's engine, which relies on both: ok with the defaults.
+    const strict: RiskEngine = {
+      name: 'strict-contract-engine',
+      version: '1.0.0',
+      evaluateCall(ctx) {
+        if (ctx.tool.needsPlan && ctx.plan === undefined) throw new Error('a tool that needs a plan, called without one');
+        const p = ctx.principal;
+        if (p.kind === 'verified' && p.quotaKey !== JSON.stringify([p.issuer, p.tenant, p.subject, p.clientId])) throw new Error('a quotaKey of other fields');
+        return { outcome: 'allow', rulesFired: [] } as unknown as Decision;
+      },
+      evaluatePlan: () => ({ outcome: 'allow', rulesFired: [] }) as unknown as Decision,
+    };
+    const report = await checkRiskEngine(strict);
+    expect(failing(report)).toEqual([]);
+    expect(report.ok).toBe(true);
   });
 
   it('invalid options and a non-engine are refused with MCPack: …, before any check runs', async () => {
