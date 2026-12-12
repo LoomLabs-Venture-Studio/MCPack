@@ -686,6 +686,10 @@ describe('20-FIX-3: the connection to the tool is lost mid-call (the wrapped ser
         expect(plain(retry)).toBe(QUOTA_TEXTS.uncertain);
         expect(retry).not.toContain('failed');
         expect(upstream.calls('echo')).toBe(1);
+        // A later call, once the connection is gone, never reaches the tool, and gets no answer either.
+        expect(plain(textOf(await f.call(ALICE, 'echo', { text: 'again' }, 'op-2')))).toBe(QUOTA_TEXTS.uncertain);
+        expect((await f.operation('op-2'))?.status).toBe('uncertain');
+        expect(upstream.calls('echo')).toBe(1);
       },
       TEST_TIMEOUT,
     );

@@ -67,7 +67,7 @@ The upstream gets **`PATH` plus exactly the variables you name in `env`**, copie
 
 ## No restart
 
-If the upstream exits after startup, MCPack doesn't restart it, and every call then fails as `Tool "<name>" failed: …` until you restart the deployment. For a stdio deployment, that means reconnecting or restarting the client, so it starts MCPack and the upstream again.
+If the upstream exits after startup, MCPack doesn't restart it, and every call then fails until you restart the deployment. A call of a tool without a rulebook entry fails as `Tool "<name>" failed: …`. A call of a tool with one gets no answer: it is recorded as uncertain (`quota.uncertain_error`), its usage reserved for an operator to release, or as failed and released (`quota.failed_error`) for a tool without side effects. A run on approval that was going when the upstream exited becomes a dead letter with error class `lost_reply`. For a stdio deployment, that means reconnecting or restarting the client, so it starts MCPack and the upstream again.
 
 ## With a rulebook
 
