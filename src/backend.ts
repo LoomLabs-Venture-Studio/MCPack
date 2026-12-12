@@ -297,14 +297,23 @@ function checkedResult(name: string, result: unknown): CallToolResult {
 }
 
 /**
- * True for the SDK's rejection of an invalid tools/call result: a protocol
- * error with code `-32602` whose message starts `Invalid tools/call result`.
- * Other `-32602` errors (an unknown tool, invalid arguments) are the wrapped
- * server's own and keep their message. Read without trusting the value.
+ * True for the SDK's rejection of an invalid tools/call result, in either of
+ * its two forms:
+ * - the server SDK's: a protocol error with code `-32602` whose message
+ *   starts `Invalid tools/call result` (the wrapped server's own SDK refused
+ *   to send it). Other `-32602` errors (an unknown tool, invalid arguments)
+ *   are the wrapped server's own and keep their message;
+ * - the client SDK's: an `SdkError` with code `INVALID_RESULT`, for a result
+ *   that reached MCPack's client invalid (a proxy upstream's, 20-RV-5). Its
+ *   message is the validator's output, which can quote the result.
+ *
+ * Either is the upstream's answer, given the fixed reason. Read without
+ * trusting the value.
  */
 function isInvalidResultRejection(error: unknown): boolean {
   try {
     if (typeof error !== 'object' || error === null) return false;
+    if (SdkError.isInstance(error)) return error.code === SdkErrorCode.InvalidResult;
     const { code, message } = error as { code?: unknown; message?: unknown };
     return code === INVALID_PARAMS && typeof message === 'string' && message.startsWith('Invalid tools/call result');
   } catch {
