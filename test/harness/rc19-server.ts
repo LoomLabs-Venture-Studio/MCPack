@@ -1173,7 +1173,7 @@ function printConfig(root: string): number {
   const nvm = existsSync(join(homedir(), '.nvm', 'nvm.sh'));
   const select = nvm ? '. ~/.nvm/nvm.sh >/dev/null && nvm use 22.23.3 >/dev/null && ' : '';
   const dir = root === DEFAULT_ROOT ? '' : ` --dir ${root}`;
-  const line = `cd ${REPO} && ${select}exec npx tsx test/harness/rc19-server.ts${dir}`;
+  const line = `cd ${REPO} && ${select}exec npx --no-install tsx test/harness/rc19-server.ts${dir}`;
   const distro = process.env.WSL_DISTRO_NAME;
   const wslArgs = [...(distro === undefined || distro === '' ? [] : ['-d', distro]), '-e', 'bash', '-c'];
   const entry = { mcpServers: { 'mcpack-rc19': { command: 'wsl.exe', args: [...wslArgs, line] } } };

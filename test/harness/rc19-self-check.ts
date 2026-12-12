@@ -179,8 +179,8 @@ function runCommand(command: string, args: readonly string[], timeoutMs = 120_00
   });
 }
 
-/** `npx tsx test/harness/rc19-server.ts --dir <root> <args>`: the board's terminal commands. */
-const serverCommand = (d: Deployment, ...args: string[]): Promise<CliRun> => runCommand('npx', ['tsx', SERVER, '--dir', d.root, ...args]);
+/** `npx --no-install tsx test/harness/rc19-server.ts --dir <root> <args>`: the board's terminal commands. */
+const serverCommand = (d: Deployment, ...args: string[]): Promise<CliRun> => runCommand('npx', ['--no-install', 'tsx', SERVER, '--dir', d.root, ...args]);
 const show = (run: CliRun): string => `exit ${run.code}\n${run.stdout}${run.stderr}`.trim();
 
 /** `--check` until it passes (the drain sends within about 5 s); the last run. */
@@ -349,7 +349,7 @@ const sessions: Session[] = [];
  */
 async function open(name: string, d: Deployment, era: 'legacy' | 'modern'): Promise<Session> {
   const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined));
-  const transport = new StdioClientTransport({ command: 'npx', args: ['tsx', SERVER, '--dir', d.root], cwd: REPO, env, stderr: 'pipe' });
+  const transport = new StdioClientTransport({ command: 'npx', args: ['--no-install', 'tsx', SERVER, '--dir', d.root], cwd: REPO, env, stderr: 'pipe' });
   const stderr: string[] = [];
   const ready = new Promise<void>((done, fail) => {
     let partial = '';

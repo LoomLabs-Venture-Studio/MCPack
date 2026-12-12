@@ -71,9 +71,9 @@ jobs:
           LABEL: ${{ matrix.label }}
         run: |
           if [ "$QUICK" = "true" ]; then
-            npx tsx test/harness/lock-handoff/run.ts --quick --self-check --dir "$RUNNER_TEMP" --out "lock-handoff-$LABEL-quick.json"
+            npx --no-install tsx test/harness/lock-handoff/run.ts --quick --self-check --dir "$RUNNER_TEMP" --out "lock-handoff-$LABEL-quick.json"
           else
-            npx tsx test/harness/lock-handoff/run.ts --platform "$LABEL" --dir "$RUNNER_TEMP" --out "lock-handoff-$LABEL.json"
+            npx --no-install tsx test/harness/lock-handoff/run.ts --platform "$LABEL" --dir "$RUNNER_TEMP" --out "lock-handoff-$LABEL.json"
           fi
 
       - name: Upload the report

@@ -181,11 +181,11 @@ describe('LC-4: limits profiles (ADR-002 decision 6, board 2026-12-08)', () => {
 
 describe('LC-3: self-test', () => {
   it('LC-3: a stub adding 3 ms per gated call makes the harness exit non-zero under the board limits', () => {
-    // Through npx tsx, as the harness is run everywhere (tsx is not a dependency).
+    // Through the pinned tsx (`npx --no-install tsx`), as CI runs the harness.
     // The board profile explicitly (Gp′ 1.5 ms at N=1): the CI ceilings would let a 3 ms stub pass.
     const run = spawnSync(
       'npx',
-      ['--yes', 'tsx', 'test/harness/latency-v2.ts', '--gated', '--quick', '--reps', '6', '--stub-delay-ms', '3', '--limits', 'board'],
+      ['--no-install', 'tsx', 'test/harness/latency-v2.ts', '--gated', '--quick', '--reps', '6', '--stub-delay-ms', '3', '--limits', 'board'],
       { cwd: ROOT, encoding: 'utf8', timeout: 600_000 },
     );
     expect(run.status, run.stderr.slice(-2000)).toBe(1);

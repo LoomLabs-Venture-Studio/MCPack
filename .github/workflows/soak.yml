@@ -35,7 +35,7 @@ jobs:
         run: npm ci
 
       - name: A journal over 2 GiB reopens
-        run: npx tsx test/harness/journal-soak.ts --reopen-2gib
+        run: npx --no-install tsx test/harness/journal-soak.ts --reopen-2gib
 
       - name: Journal soak, full (10,000,000 calls)
-        run: npx tsx test/harness/journal-soak.ts --full
+        run: npx --no-install tsx test/harness/journal-soak.ts --full

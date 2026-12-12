@@ -114,13 +114,13 @@ jobs:
         run: npm ci
 
       - name: PH-2 timing (fails on a leak)
-        run: npx tsx test/harness/ph2-timing.ts
+        run: npx --no-install tsx test/harness/ph2-timing.ts
 
       # The self-test: an injected 200 µs on the foreign path must be found.
       - name: PH-2 timing self-test (must report a leak)
         run: |
           set +e
-          npx tsx test/harness/ph2-timing.ts --quick --inject-delay-us 200
+          npx --no-install tsx test/harness/ph2-timing.ts --quick --inject-delay-us 200
           code=$?
           if [ "$code" -ne 1 ]; then echo "expected LEAK (exit 1), got exit $code"; exit 1; fi
 
@@ -165,10 +165,10 @@ jobs:
         run: npm ci
 
       - name: Latency, gated and ungated (fails past the CI ceilings, 150 ms with a plan, 50 ms without)
-        run: npx tsx test/harness/latency-v2.ts --gated --reps 15 --limits ci
+        run: npx --no-install tsx test/harness/latency-v2.ts --gated --reps 15 --limits ci
 
       - name: Latency, durable through the file store, with the two-copy cell (fails past the CI ceilings + 2 × the runner's fsync_p99)
-        run: npx tsx test/harness/latency-v2.ts --durable --reps 15 --limits ci
+        run: npx --no-install tsx test/harness/latency-v2.ts --durable --reps 15 --limits ci
 
   # Phase 19's multi-process journal suites (19-07 on): test/multi-copy/*.multi.ts
   # through `npm run test:multi` (vitest.multi.config.ts, 60 s per test). Real
@@ -226,7 +226,7 @@ jobs:
       # T-S1, FL-2 (19-15): 100,000 calls with compaction; the journal and the memory stay under the bound
       # the harness prints before the run.
       - name: Journal soak, quick (100,000 calls)
-        run: npx tsx test/harness/journal-soak.ts --quick
+        run: npx --no-install tsx test/harness/journal-soak.ts --quick
 
   # Several copies on macOS (19-08; board Q7 (a)): the lock exclusion and the
   # shared quotas on APFS. The Linux-only cases (Docker, the fsync shim, the
