@@ -52,7 +52,7 @@ describe('the evidence order of runs on approval across copies (20-08)', () => {
     async () => {
       const root = mkdtempSync(join(tmpdir(), 'mcpack-mc-eo-'));
       roots.push(root);
-      const d = copyDeployment(root, { admission: { openPlans: 32, pendingHolds: 64, perMinute: 6_000, burst: 1_000, deploymentWide: 10_000 } });
+      const d = copyDeployment(root, { admission: { openPlans: 32, pendingHolds: 50, perMinute: 6_000, burst: 1_000, deploymentWide: 10_000 } });
       const [a, b] = (await d.startMany(2)) as [CopyProcess, CopyProcess];
       procs.push(a, b);
       const ofA = await holds(a, HOLDS_PER_COPY);

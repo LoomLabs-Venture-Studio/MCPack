@@ -62,7 +62,7 @@ Digests are shortened with `…` here; real ones are `sha384:` followed by 96 lo
 | `deployment.generation` | A positive integer that only goes up. Required. **Raise it with every change to the manifest or the configuration**: copies of one deployment with the same generation must have the same configuration. |
 | `evidence.profile` | `"minimal"`, `"facts"` or `"raw"`; `"facts"` when left out. What evidence records keep: `minimal` no facts, `facts` the rulebook's declared facts, `raw` facts and arguments. |
 | `hooks` | A version (1 to 64 printable ASCII characters) for each hook you supply as code. See [Code hooks](#code-hooks). |
-| `rulebook` | Exactly the rulebook you would have put in `config.rulebook`, or `null` without one (a risk engine alone, or roles only). Required. Validated at startup against the tools and roles, as before; a refusal names `manifest.rulebook…`. |
+| `rulebook` | Exactly the rulebook you would have put in `config.rulebook`, or `null` without one (a risk engine alone, or roles only). Required. Validated at startup against the tools and roles, as before; a refusal names `manifest.rulebook…`. In `admission`, `openPlans` and `pendingHolds` (also under `perRole`) take 0 to 50 and default to 32; a larger value refuses startup. |
 | `tools` | Every tool the deployment serves, exactly: no more, no fewer. Required. See [Tool pins](#tool-pins). |
 
 Parsing is strict. The file is at most 4 MiB. Unknown keys are refused, and so is a key that appears twice in one object at any depth (also when spelled with escapes, such as `"\u0069d"` for `"id"`) and the names `__proto__`, `constructor` and `prototype` anywhere. Each refusal names the JSON path and the file:
