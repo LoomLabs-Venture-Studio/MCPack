@@ -213,6 +213,14 @@ describe('docs/contracts.md holds src/contracts.ts word for word (ADR-004 v1, co
   });
 });
 
+describe('ToolRef names every producer of tool: null', () => {
+  it('#14: the raw scan (§4.3) and a closing copy (gate.closing, src/gate.ts refuseClosing)', () => {
+    const text = sourceDeclarations.get('ToolRef')!.text;
+    expect(text).toContain('the raw scan');
+    expect(text).toContain('`gate.closing`');
+  });
+});
+
 describe('docs/contracts.md §14.2: what `ok` means', () => {
   it('#14: names every hook whose absence puts a required check in notChecked, with its checks', () => {
     const sentence = /A required check whose hook wasn't given[^\n]*/.exec(DOC)?.[0] ?? '';
