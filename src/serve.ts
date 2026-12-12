@@ -1466,7 +1466,8 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
     await step(c, 'stopping the evidence drain', () => within(endBy, drain?.stop({ deadline: endBy })));
     const releasing = slot.duties?.stop();
     await step(c, 'releasing the drain duty', () => within(endBy, releasing));
-    const quiet = Promise.allSettled([releasing, drain?.quiet()]);
+    // 20-RV-13: a checkpoint append still running (a lost or resigned duty's wait gave up on it) is waited for too.
+    const quiet = Promise.allSettled([releasing, drain?.quiet(), ...(slot.checkpointAppends ?? [])]);
     released = quiet;
     // Step 7: the sink's close, once nothing writes to it, waited for until start + D. 20-RV-10: a close not finished
     // by then, called or waiting for a write, is waited for in step 8 within the journal's bound, its failure logged
