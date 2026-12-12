@@ -17,7 +17,7 @@ const section = (start: string): string => {
 
 describe('20-RV-8: what the contracts page says', () => {
   it('§15.1 step 8: the sink may be written to by another copy only safely if it conforms to rule 3; the file sink rests on the drain lock, except for a local write that hangs past the bound', () => {
-    const step = section('- **The journal** flushes whatever is still queued');
+    const step = section('- **The journal** first waits');
     expect(step).toMatch(/safe for a sink that conforms to rule 3/);
     expect(step).toMatch(/file sink is protected across processes by the drain's lock/);
     expect(step).toMatch(/not safe in this one case: a local write, or a checkpoint append to its `checkpoints.jsonl`, that hangs past this bound/);
