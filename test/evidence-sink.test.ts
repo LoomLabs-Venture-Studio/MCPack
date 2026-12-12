@@ -1241,6 +1241,45 @@ describe('20-11a: the final drain (draft §5.1 steps 4 and 5) and the stop (step
   });
 });
 
+// ─── 20-RV-4: the stop and a sink write in flight ──────────────────────────────
+
+describe('20-RV-4: the stop waits for a sink write in flight, and sets no timer it can\'t keep', () => {
+  it('stop() without a deadline resolves only once a write in flight settled, one that ignores its abort included; the checkpointer closes after it; no TimeoutOverflowWarning', async () => {
+    const warnings: string[] = [];
+    const onWarning = (warning: Error): void => void warnings.push(warning.name);
+    process.on('warning', onWarning);
+    cleanups.push(() => void process.off('warning', onWarning));
+    const store = standInStore(1);
+    const events: string[] = [];
+    let entered!: () => void;
+    const writing = new Promise<void>((resolve) => (entered = resolve));
+    // The write ignores its abort and settles 80 ms later.
+    const sink = fakeSink(async (batch, s) => {
+      entered();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      events.push(`write settled (aborted: ${s.aborted})`);
+      return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+    });
+    const checkpoints = {
+      acked: () => undefined,
+      close: async () => void events.push('checkpointer closed'),
+      metrics: () => ({ checkpoints: 0, checkpointFailures: 0, lastCheckpointSeq: null }),
+    };
+    const { buffer, drain } = drainOf(store, sink, { checkpoints, sinkTimeoutMs: 600_000 });
+    await startBuffer(buffer, store);
+    await drain.start();
+    await writing;
+    await drain.stop();
+    events.push('stopped');
+    // Node reports an overflowing timer on a later tick.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect({ events, overflow: warnings.includes('TimeoutOverflowWarning') }).toEqual({
+      events: ['write settled (aborted: true)', 'checkpointer closed', 'stopped'],
+      overflow: false,
+    });
+  });
+});
+
 // ─── Several copies: every reference file sink (19-12; I-5) ────────────────────
 
 describe('I-5: a configured fileEvidenceSink has the default sink\'s protection across copies (19-12)', () => {
