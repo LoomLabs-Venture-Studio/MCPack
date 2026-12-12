@@ -1732,7 +1732,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 
 **Why X4 is local only.** A local store writes files, where a crash mid-write leaves a partial line, and the store must cut it (the reference store cuts a torn last line at open). A remote store's append is one request, and the service makes it atomic or not. The suite can't make a service tear a write. X2 (a failed append leaves the history unchanged) and C6 cover how a remote append fails.
 
-**A store that never answers.** Each call to a store gets core's 10-second deadline, and every call is judged, so a store that never answers takes about 2.5 minutes to report.
+**A store that never answers.** Each call to a store gets core's 10-second deadline, and every call is judged, so a store that never answers takes about 2.5 minutes to report. After an append it gave up on, a check waits up to one more deadline for that append to settle before it reads `latest`, so an append that lands just after its deadline shows in the history.
 
 ### 14.5 Running it without Vitest
 

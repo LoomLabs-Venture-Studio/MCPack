@@ -18,6 +18,10 @@
  *   an aborted signal, wrong credentials, a refused checkpoint), it counts as
  *   one, since core fails closed on it. So a store that never answers costs
  *   about one deadline per check: about 2.5 minutes in all.
+ * - Before a check reads the history (`latest`) after an append it gave up
+ *   on, it waits up to one more deadline for that append to settle, so a
+ *   store that commits it just after its deadline shows it (X2, X3, X4, R3,
+ *   V1, V2). A store that answers late costs that much more per check.
  * - The C and X checks recognise a checkpoint by its deployment, `seq` and
  *   `head`; R1 alone judges that `latest` is canonically what was appended,
  *   so each kind of fault fails its own check.
@@ -175,7 +179,11 @@ interface Suite {
 /** Ends a check with its failure: the message is one of this file's fixed texts. */
 class Stop extends Error {}
 
-type Settled<T> = { readonly state: 'value'; readonly value: T } | { readonly state: 'threw'; readonly error: unknown } | { readonly state: 'late' };
+/** A call's outcome; a late one carries the call, which may still settle. */
+type Settled<T> =
+  | { readonly state: 'value'; readonly value: T }
+  | { readonly state: 'threw'; readonly error: unknown }
+  | { readonly state: 'late'; readonly call: Promise<unknown> };
 
 /**
  * Call `call` (on the next microtask, as core does) with `signal`, or with a
@@ -184,18 +192,18 @@ type Settled<T> = { readonly state: 'value'; readonly value: T } | { readonly st
 async function settle<T>(deadlineMs: number, call: (signal: AbortSignal) => T | PromiseLike<T>, signal?: AbortSignal): Promise<Settled<T>> {
   const own = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<Settled<T>>((resolve) => {
-    timer = setTimeout(() => {
-      own.abort(new Error('MCPack: the conformance suite gave up on this call at its deadline, as core does.'));
-      resolve({ state: 'late' });
-    }, deadlineMs);
-  });
   const answered = Promise.resolve()
     .then(() => call(signal ?? own.signal))
     .then(
       (value): Settled<T> => ({ state: 'value', value }),
       (error: unknown): Settled<T> => ({ state: 'threw', error }),
     );
+  const late = new Promise<Settled<T>>((resolve) => {
+    timer = setTimeout(() => {
+      own.abort(new Error('MCPack: the conformance suite gave up on this call at its deadline, as core does.'));
+      resolve({ state: 'late', call: answered });
+    }, deadlineMs);
+  });
   try {
     return await Promise.race([answered, late]);
   } finally {
@@ -301,6 +309,8 @@ function textOf(error: unknown): string {
 class CheckRun {
   readonly storage: string;
   readonly late: string;
+  /** Appends the check gave up on at the deadline, which may still settle. */
+  readonly #abandoned: Promise<unknown>[] = [];
 
   constructor(
     readonly suite: Suite,
@@ -331,7 +341,20 @@ class CheckRun {
     return store;
   }
 
+  /**
+   * Waits, up to one more deadline, for the appends this check gave up on to
+   * settle, so a store that commits one just after its deadline shows it in
+   * the history read next. One that settles later is out of reach.
+   */
+  async #quiet(): Promise<void> {
+    if (this.#abandoned.length === 0) return;
+    const calls = this.#abandoned.splice(0);
+    await settle(this.suite.deadlineMs, () => Promise.allSettled(calls));
+  }
+
+  /** The store's latest, read after any append the check gave up on settled (see #quiet). */
   async latest(store: CheckpointStore, signal?: AbortSignal): Promise<Latest> {
+    await this.#quiet();
     const read = await settle(this.suite.deadlineMs, (s) => store.latest(s), signal);
     if (read.state !== 'value') return { kind: read.state === 'late' ? 'late' : 'rejected' };
     return read.value === null ? { kind: 'null' } : { kind: 'value', value: read.value };
@@ -339,7 +362,10 @@ class CheckRun {
 
   async append(store: CheckpointStore, cp: Checkpoint, signal?: AbortSignal): Promise<Appended> {
     const written = await settle(this.suite.deadlineMs, (s) => store.append(cp, s), signal);
-    if (written.state === 'late') return { answer: 'late' };
+    if (written.state === 'late') {
+      this.#abandoned.push(written.call);
+      return { answer: 'late' };
+    }
     if (written.state === 'threw') return { answer: 'rejected', error: written.error };
     return { answer: appendAnswer(written.value) };
   }
