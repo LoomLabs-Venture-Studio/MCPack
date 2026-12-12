@@ -728,7 +728,8 @@ function standInStore(count: number, pad = 0) {
 function drainOf(store: ReturnType<typeof standInStore>, sink: EvidenceSink, over: Partial<Parameters<typeof createEvidenceDrain>[0]> = {}) {
   const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
   const drain = createEvidenceDrain({ store, sink, buffer, sinkTimeoutMs: 1_000, gateNow: () => 1, delayMs: 1, pollMs: 10, sendIntervalMs: 0, backoffMs: { min: 2, max: 8 }, ...over });
-  cleanups.push(() => drain.stop());
+  // Bounded (20-RV-4: a stop without a deadline waits for a write in flight), whatever a test left writing.
+  cleanups.push(() => drain.stop({ deadline: performance.now() + 1_000 }));
   return { buffer, drain };
 }
 
@@ -1145,7 +1146,7 @@ describe('20-11a: the final drain (draft §5.1 steps 4 and 5) and the stop (step
     expect(store.state.get(SINK_POSITION_KEY)).toBeUndefined();
   });
 
-  it('a running drain\'s write still out at the deadline is aborted, and the stop never waits on a sink that ignores the abort', async () => {
+  it('a running drain\'s write still out at the deadline is aborted; a stop with a deadline stops waiting for a sink that ignores the abort then', async () => {
     const store = standInStore(2);
     const signals: AbortSignal[] = [];
     const sink = fakeSink((_batch, s) => {
@@ -1161,10 +1162,12 @@ describe('20-11a: the final drain (draft §5.1 steps 4 and 5) and the stop (step
     expect(signals[0]!.aborted).toBe(true);
     // No time was left for a write of its own.
     expect(signals).toHaveLength(1);
-    await drain.stop();
-    expect(performance.now() - t0).toBeLessThan(200 + 1_000);
+    // 20-RV-4: the stop waits for the write the sink still runs, until its deadline (shutdown's start + D).
+    await drain.stop({ deadline: t0 + 400 });
+    expect(performance.now() - t0).toBeGreaterThanOrEqual(400 - 10);
+    expect(performance.now() - t0).toBeLessThan(400 + 1_000);
 
-    // Without a final drain: the stop aborts the write and doesn't wait for the sink's 600 s timeout.
+    // Without a final drain: the stop aborts the write and waits for it until its deadline, not the sink's 600 s timeout.
     const other = standInStore(1);
     const hanging = fakeSink((_batch, s) => {
       signals.push(s);
@@ -1175,8 +1178,8 @@ describe('20-11a: the final drain (draft §5.1 steps 4 and 5) and the stop (step
     await second.drain.start();
     await vi.waitFor(() => expect(hanging.seen).toHaveLength(1), { timeout: 30_000, interval: 5 });
     const t1 = performance.now();
-    await second.drain.stop();
-    expect(performance.now() - t1).toBeLessThan(1_000);
+    await second.drain.stop({ deadline: t1 + 200 });
+    expect(performance.now() - t1).toBeLessThan(200 + 1_000);
     expect(signals.at(-1)!.aborted).toBe(true);
   });
 
@@ -1238,6 +1241,84 @@ describe('20-11a: the final drain (draft §5.1 steps 4 and 5) and the stop (step
     expect(calls).toEqual(['acked 1', 'acked 3', 'close by deadline']);
     // A finish after the stop sends nothing.
     expect(await drain.finish({ deadline: performance.now() + 1_000 })).toEqual({ target: 3, acked: 3 });
+  });
+});
+
+// ─── 20-RV-4: the stop and a sink write in flight ──────────────────────────────
+
+describe('20-RV-4: the stop waits for a sink write in flight, and sets no timer it can\'t keep', () => {
+  it('stop() without a deadline resolves only once a write in flight settled, one that ignores its abort included; the checkpointer closes after it; no TimeoutOverflowWarning', async () => {
+    const warnings: string[] = [];
+    const onWarning = (warning: Error): void => void warnings.push(warning.name);
+    process.on('warning', onWarning);
+    cleanups.push(() => void process.off('warning', onWarning));
+    const store = standInStore(1);
+    const events: string[] = [];
+    let entered!: () => void;
+    const writing = new Promise<void>((resolve) => (entered = resolve));
+    // The write ignores its abort and settles 80 ms later.
+    const sink = fakeSink(async (batch, s) => {
+      entered();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      events.push(`write settled (aborted: ${s.aborted})`);
+      return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+    });
+    const checkpoints = {
+      acked: () => undefined,
+      close: async () => void events.push('checkpointer closed'),
+      metrics: () => ({ checkpoints: 0, checkpointFailures: 0, lastCheckpointSeq: null }),
+    };
+    const { buffer, drain } = drainOf(store, sink, { checkpoints, sinkTimeoutMs: 600_000 });
+    await startBuffer(buffer, store);
+    await drain.start();
+    await writing;
+    await drain.stop();
+    events.push('stopped');
+    // Node reports an overflowing timer on a later tick.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect({ events, overflow: warnings.includes('TimeoutOverflowWarning') }).toEqual({
+      events: ['write settled (aborted: true)', 'checkpointer closed', 'stopped'],
+      overflow: false,
+    });
+  });
+
+  it('finding 2 (b): a stop that comes while the final drain records an acknowledgement waits for it: the position is committed, then anchored at the stop', async () => {
+    const store = standInStore(3);
+    const { calls, checkpoints } = checkpointCalls();
+    let up = false;
+    const sink = fakeSink(async (batch) => {
+      if (!up) throw new Error('down');
+      return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+    });
+    let acking: (() => void) | undefined;
+    let ackReached!: () => void;
+    const reached = new Promise<void>((resolve) => (ackReached = resolve));
+    const { buffer, drain } = drainOf(store, sink, {
+      checkpoints,
+      backoffMs: { min: 60_000, max: 60_000 },
+      // The final drain's acknowledgement waits here, between the sink's answer and the position's commit.
+      beforeAck: () =>
+        up
+          ? new Promise<void>((resolve) => {
+              acking = resolve;
+              ackReached();
+            })
+          : Promise.resolve(),
+    });
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(sink.seen).toHaveLength(1), { timeout: 30_000, interval: 5 });
+    up = true;
+    const finishing = drain.finish({ deadline: performance.now() + 10_000 });
+    await reached;
+    // The shutdown's step 6 comes now (its step 5 stopped waiting): the stop must not cut the commit short.
+    const stopping = drain.stop({ deadline: performance.now() + 10_000 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    acking!();
+    expect(await finishing).toEqual({ target: 3, acked: 3 });
+    await stopping;
+    expect(readPosition(store.state.get(SINK_POSITION_KEY))).toEqual({ evidenceSeq: 3, seq: 6 });
+    expect(calls).toEqual(['acked 3', 'close by deadline']);
   });
 });
 

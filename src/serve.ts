@@ -817,7 +817,16 @@ export function assemble(
   // 20-11a (draft §5.1): one shutdown, its promise returned to every call; it never throws or rejects.
   function destroy(options?: { readonly timeoutMs?: number }): Promise<void> {
     shutdown.promise ??= runShutdown(
-      { gate, engine, eventSlot, shutdown, journalSlot: journal === undefined ? undefined : journalSlot, backend: input.backend, log },
+      {
+        gate,
+        engine,
+        eventSlot,
+        shutdown,
+        journalSlot: journal === undefined ? undefined : journalSlot,
+        journalBoundMs: journal?.config.durableWaitTimeoutMs,
+        backend: input.backend,
+        log,
+      },
       readDestroyTimeout(options, log),
     );
     return shutdown.promise;
@@ -1262,6 +1271,8 @@ interface ShutdownContext {
   readonly eventSlot: HoldEventSlot;
   readonly shutdown: ShutdownState;
   readonly journalSlot: JournalSlot | undefined;
+  /** The journal's own close bound (`durableWaitTimeoutMs`), with a journal. */
+  readonly journalBoundMs?: number | undefined;
   readonly backend: ToolBackend;
   readonly log: (line: string) => void;
 }
@@ -1374,12 +1385,22 @@ async function flushForDrain(slot: JournalSlot): Promise<void> {
  * but hasn't written go to the store while it is still open (unless step 3
  * handed them over), so its close drain writes them; the store closes within
  * its own bound (`durableWaitTimeoutMs`), the wait for the clock records'
- * outcome ends with it; then the locks are released.
+ * outcome ends with it, and every batch the store took is written first;
+ * then the locks are released.
+ *
+ * 20-RV-4: before the locks are released, `released` is waited for (the
+ * drain duty's release, which waits for the drain's last sink write and
+ * checkpoint append, past the shutdown's deadline too): the duty's lock is
+ * what keeps a second copy from writing to the same sink meanwhile. Within
+ * the journal's own bound, `boundMs` from the start of the close, as §15.1
+ * signs; past it the locks are released all the same.
  */
-async function closeStore(slot: JournalSlot): Promise<void> {
+async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0): Promise<void> {
+  const closeBy = performance.now() + boundMs;
   const clockRecords = slot.settleClock?.();
   await slot.store?.close().catch(() => undefined);
   await clockRecords;
+  await within(closeBy, released);
   slot.locks?.close();
 }
 
@@ -1397,18 +1418,28 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   const stops = stopTakingWork(c);
   // Step 2: runs on approval and dispatched calls, until the runs deadline.
   if (timeoutMs > 0) await step(c, 'waiting for the work in flight', () => within(runsBy, workIdle(c)));
-  // Steps 3 to 5: the flush, the target and the final drain, when this copy holds the drain duty and has a sink.
+  // Steps 3 to 5: the flush, the target and the final drain, when this copy holds the drain duty and has a sink. The
+  // final drain owns its deadline (20-RV-4): it sends until then, and commits the position of a write the sink
+  // acknowledged before it, even a moment after; the shutdown waits for it until start + D at most.
   const drain = slot?.drain;
   if (timeoutMs > 0 && drain !== undefined && slot?.sink !== undefined && slot.drainDuty?.held === true) {
-    await step(c, 'the final drain', () => within(drainBy, drain.finish({ deadline: drainBy, flush: () => flushForDrain(slot) })));
+    await step(c, 'the final drain', () => within(endBy, drain.finish({ deadline: drainBy, flush: () => flushForDrain(slot) })));
   }
+  // 20-RV-4: steps 6 to 8 keep their order when the bound is spent. A step past start + D is no longer waited for,
+  // but the next doesn't run under it: the drain duty's release waits for the drain's last sink write and checkpoint
+  // append however long they take; the sink closes only after it, and the journal's locks wait for it within the
+  // journal's own bound (the store's close writes every batch it took first).
+  let released: Promise<unknown> | undefined;
   if (slot !== undefined) {
     // Step 6: the drain stops (at most one checkpoint attempt, by start + D), then the drain duty is released.
     await step(c, 'stopping the evidence drain', () => within(endBy, drain?.stop({ deadline: endBy })));
-    await step(c, 'releasing the drain duty', () => within(endBy, slot.duties?.stop()));
-    // Step 7: the sink's close, waited for until start + D.
+    const releasing = slot.duties?.stop();
+    await step(c, 'releasing the drain duty', () => within(endBy, releasing));
+    const quiet = Promise.allSettled([releasing, drain?.quiet()]);
+    released = quiet;
+    // Step 7: the sink's close, once nothing writes to it, waited for until start + D.
     const sink = slot.sink;
-    if (sink !== undefined) await step(c, 'closing the evidence sink', () => within(endBy, Promise.resolve().then(() => sink.close())));
+    if (sink !== undefined) await step(c, 'closing the evidence sink', () => within(endBy, quiet.then(() => sink.close())));
   }
   // Step 8: nothing is recorded from here on; step 1's duty stops until start + D, but a compaction in progress to
   // its end; then the journal and the backend close together, each within its own bound.
@@ -1416,7 +1447,7 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   await within(endBy, Promise.all(stops));
   await step(c, 'waiting for the compaction in progress', () => slot?.compaction?.inProgress());
   await Promise.all([
-    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot)),
+    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot, released, c.journalBoundMs)),
     step(c, 'closing the backend', () => c.backend.close?.()),
   ]);
 }
@@ -1668,7 +1699,7 @@ async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Pro
 function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSlot, generation: number): void {
   if (slot.draining !== undefined) return;
   // 19-12: a superseded copy gives up its duties at once (the listener among them); it takes none again.
-  void slot.duties?.resign();
+  const resigning = slot.duties?.resign();
   const io = journal.io;
   const log = EVIDENCE_IO.get(assembled.gate)?.log ?? ((line: string) => console.error(line));
   // The tool calls the gate dispatched that haven't answered (19-08; counted with or without a journal since 20-11a).
@@ -1679,7 +1710,9 @@ function startDrain(assembled: Assembled, journal: JournalSetup, slot: JournalSl
       while (dispatched.count > 0) await new Promise((resolve) => setTimeout(resolve, io.drainPollMs ?? 50));
       await assembled.gate.runsIdle();
       // 20-11a (draft §5.1 "Other callers"): it has given up every duty, the drain's included, so there is no final
-      // drain to send and no duty stop to wait for.
+      // drain to send and no duty stop to wait for. 20-RV-4: the resignation is awaited first, within the journal's
+      // bound (a duty stop still running then, such as a sink write that ignores its abort, isn't waited for longer).
+      await within(performance.now() + journal.config.durableWaitTimeoutMs, resigning).catch(() => undefined);
       await assembled.handle.destroy({ timeoutMs: 0 });
     } finally {
       (io.exit ?? ((code: number) => process.exit(code)))(SUPERSEDED_EXIT_CODE);
@@ -2490,7 +2523,9 @@ async function startDuties(assembled: Assembled, journal: JournalSetup, slot: Jo
       // A clean stop is the drain's own (its shutdown checkpoint, as holder); otherwise it stands by.
       if (reason === 'stopped') await drain?.stop();
       else await drain?.dutyStopped();
-      // The lock is released after this: no checkpoint append may still be writing then.
+      // The lock is released after this: no sink write may still run then, even one past its abort or the shutdown's
+      // deadline (20-RV-4), and no checkpoint append may still be writing.
+      await drain?.quiet();
       await Promise.allSettled([...(slot.checkpointAppends ?? [])]);
     },
   });

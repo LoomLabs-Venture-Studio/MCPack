@@ -282,6 +282,8 @@ Without a compaction in progress, both fit a 10-second stop grace (Docker's defa
 
 **`destroy({ timeoutMs: 0 })`** waits for nothing: no wait for runs, no final drain, no checkpoint attempt, and the sink's close isn't waited for; only a compaction already running is. It is what a failed startup and a superseded copy (above) use.
 
+**Past a deadline, the order still holds.** A step still running is no longer waited for, but the next step doesn't run under it. The sink is closed only once no write to it is in flight, even a write that ignores its abort. The journal's close writes everything the store took, then waits, within its own bound, for the drain's last write and checkpoint append before it releases its locks. So no other copy takes the drain and writes to the same sink meanwhile. A sink write still running past the journal's bound is the one case left: the locks are released all the same.
+
 A process that exits right after calling `destroy()` without awaiting it cuts the later steps short. That is safe (the operating system frees the locks, and the next start repairs a torn last batch), but runs on approval cut short become dead letters, and the sink and the checkpoint store fall behind until a copy runs again.
 
 ## The gate's clock

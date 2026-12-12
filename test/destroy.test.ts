@@ -22,6 +22,7 @@ import type { BuildToolDefinition } from '../src/backend.js';
 import type { Principal } from '../src/contracts.js';
 import { SINK_POSITION_KEY } from '../src/evidence/drain.js';
 import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/sink.js';
+import { dutyLockName } from '../src/journal/duties.js';
 import { JOURNAL_FILE } from '../src/journal/file-store.js';
 import { createFileOps } from '../src/journal/fileops.js';
 import type { JournalRecord } from '../src/journal/format.js';
@@ -30,7 +31,7 @@ import type { DeploymentKeysConfig, KeyProvider } from '../src/keys/provider.js'
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
 import { createMCPackProxy } from '../src/proxy.js';
-import { assemble, clockRecordsLostLine, servingSurface, shutdownStepFailedLine, startAssembled } from '../src/serve.js';
+import { assemble, clockRecordsLostLine, servingSurface, shutdownStepFailedLine, startAssembled, SUPERSEDED_EXIT_CODE } from '../src/serve.js';
 import type { Assembled, EvidenceIo, JournalIo } from '../src/serve.js';
 import { EVIDENCE_PREFIX } from '../src/state/records.js';
 import type { CallerEvidenceRecord, Digest, EvidenceRecord, StateStore } from '../src/state/store.js';
@@ -180,6 +181,8 @@ interface DeploymentOptions {
   readonly assembleOnly?: boolean;
   /** `slow`'s and `refund`'s handler timeout (default: none for `slow`, 60 s for `refund`). */
   readonly handlerTimeoutMs?: number;
+  /** The manifest's configuration generation (default 1): a copy with a higher one supersedes the others. */
+  readonly generation?: number;
 }
 
 /** The rulebook, with `slow` and `refund` timed out after `handlerTimeoutMs` when it is given. */
@@ -216,11 +219,11 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
       developerApprover: { principal: developer, tokenFile },
     };
   } else {
-    const file = join(root, 'manifest.json');
+    const file = join(root, options.generation === undefined ? 'manifest.json' : `manifest-g${options.generation}.json`);
     writeFileSync(
       file,
       JSON.stringify({
-        mcpackManifest: 1, deployment: { id: 'destroy-test', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
+        mcpackManifest: 1, deployment: { id: 'destroy-test', generation: options.generation ?? 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
         tools: t.definitions.map((tool) => manifestToolEntry(tool, 'local')),
       }),
     );
@@ -809,6 +812,90 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect(resolved - t0).toBeLessThan(500 + 10_000 + 5_000);
     expect(d.started.handle.metrics().journal!.compactions).toBe(1);
   }, 60_000);
+
+  // 20-RV-4 (finding 2 (a)): a step may be cut short, but no later step runs under a write or a lock an earlier one
+  // still holds, even once the bound is spent; and the bound isn't extended.
+
+  it('a spent bound keeps the order: with D = 0 and a write in flight that ignores its abort, the sink closes and the drain duty\'s lock is released only once it settled', async () => {
+    const table = lockTable();
+    const other = table.provider();
+    const lockFree = (): boolean => {
+      const taken = other.tryExclusive(dutyLockName('drain'));
+      if (taken) other.release(dutyLockName('drain'));
+      return taken;
+    };
+    const events: string[] = [];
+    let slow = false;
+    let entered!: () => void;
+    const inWrite = new Promise<void>((resolve) => (entered = resolve));
+    const sink: EvidenceSink = {
+      name: 'order-sink',
+      write: async (batch) => {
+        if (slow) {
+          entered();
+          // It ignores its abort, and settles 300 ms later.
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          events.push(`write settled, lock ${lockFree() ? 'free' : 'held'}`);
+        }
+        return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+      },
+      close: async () => void events.push('sink closed'),
+    };
+    const d = await deployment({ evidence: { sink }, journalIo: { locks: table.provider() } });
+    expect(d.started.handle.metrics().duties!.drain.held).toBe(true);
+    slow = true;
+    expect(textOf(await call(d, 'ping'))).toBe('done');
+    await inWrite;
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs: 0 });
+    events.push(`destroy resolved, lock ${lockFree() ? 'free' : 'held'}`);
+    // D + the journal's bound (2 s): the journal's close waited for the write within its own bound.
+    expect(performance.now() - t0).toBeLessThan(0 + 2_000 + 1_000);
+    expect(events).toEqual(['write settled, lock held', 'sink closed', 'destroy resolved, lock free']);
+  }, 60_000);
+
+  // 20-RV-4 (finding 2 (b)): §15.1 step 5, "its position is committed ... after each acknowledgement and before it
+  // sends again or stops", for an acknowledgement just before the drain deadline.
+
+  it('the final drain owns its deadline: a write the sink acknowledges just before it has its position committed, and anchored by step 6, before the drain stops', async () => {
+    const cps = takingCheckpoints();
+    const sink = Object.assign(testSink(), { checkpoints: cps });
+    sink.up = false;
+    const D = 10_000;
+    const drainBy = Math.floor((7 * D) / 8);
+    let t0 = Number.POSITIVE_INFINITY;
+    const d = await deployment({
+      evidence: { sink, checkpointIntervalMs: 600_000 },
+      evidenceIo: {
+        ...SLOW_RETRY,
+        // The final drain's acknowledgement is recorded only once the drain deadline has passed.
+        beforeAck: async () => {
+          const left = t0 + drainBy + 200 - performance.now();
+          if (left > 0 && left <= drainBy + 200) await new Promise((resolve) => setTimeout(resolve, left));
+        },
+      },
+    });
+    for (let n = 0; n < 3; n += 1) expect(textOf(await call(d, 'ping', { n }))).toBe('done');
+    await vi.waitFor(() => expect(sink.writes).toBeGreaterThan(0), { timeout: 30_000 });
+    expect(sink.seen).toEqual([]);
+    // The final drain's write is acknowledged 750 ms before the drain deadline.
+    sink.up = true;
+    const hold = latch();
+    sink.hold = hold;
+    t0 = performance.now();
+    const timer = setTimeout(() => hold.open(), drainBy - 750);
+    cleanups.push(() => clearTimeout(timer));
+    await d.started.handle.destroy({ timeoutMs: D });
+    const took = performance.now() - t0;
+    expect(took).toBeGreaterThanOrEqual(drainBy + 200 - 10);
+    expect(took).toBeLessThan(D + 2_000 + 2_000);
+    const onDisk = await evidenceOnDisk(d.journalDir!);
+    const target = onDisk.reduce((a, b) => (b.evidenceSeq > a.evidenceSeq ? b : a));
+    expect(sorted(sink.seen)).toEqual(through(target.evidenceSeq));
+    expect((await positionOnDisk(d.journalDir!))?.evidenceSeq).toBe(target.evidenceSeq);
+    // Step 6's one checkpoint attempt anchored it.
+    expect(cps.appends.at(-1)).toBe(target.seq);
+  }, 60_000);
 });
 
 describe('§5.1 "Other callers": the three startup failures call destroy({ timeoutMs: 0 })', () => {
@@ -856,6 +943,59 @@ describe('§5.1 "Other callers": the three startup failures call destroy({ timeo
     await expect(startAssembled(evidence.started)).rejects.toThrow('statfs failed');
     expect(textOf(await call(evidence, 'ping'))).toMatch(REFUSED);
     expect(free()).toBe(true);
+  }, 60_000);
+
+  // 20-RV-4 (finding 2 (c)): "A superseded copy has already given up every duty ... so it has no final drain to send
+  // and no duty stop to wait for" (§15.1): its resignation is awaited, within the journal's bound.
+
+  it('the generation drain gives up its duties before destroy({ timeoutMs: 0 }) and its exit: a duty still stopping holds them back', async () => {
+    const table = lockTable();
+    const exits: number[] = [];
+    const stopping = latch();
+    const a = await deployment({
+      journalIo: {
+        locks: table.provider(),
+        exit: (code) => void exits.push(code),
+        compaction: {
+          start: () => undefined,
+          stop: async () => {
+            stopping.enter();
+            await stopping.wait;
+          },
+        },
+      },
+    });
+    expect(a.started.handle.metrics().duties!.compaction.held).toBe(true);
+    // Generation 2 starts beside it; A reads its writer record and drains, with nothing in flight.
+    await deployment({ root: a.root, keys: a.keys, generation: 2, journalIo: { locks: table.provider() } });
+    // A's own reads may have got there first; otherwise catch it up now (read and started in one synchronous step).
+    const store = a.started.journal!.store()!;
+    if (store.supersededBy === null) await store.catchUp();
+    await vi.waitFor(() => expect(stopping.entered).toBe(1), { timeout: 30_000 });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(exits).toEqual([]);
+    stopping.open();
+    await vi.waitFor(() => expect(exits).toEqual([SUPERSEDED_EXIT_CODE]), { timeout: 30_000 });
+  }, 60_000);
+
+  it('the generation drain: a duty stop that never settles holds the exit back for the journal\'s bound, and no longer', async () => {
+    const table = lockTable();
+    let exitedAt: number | undefined;
+    const a = await deployment({
+      journalConfig: { durableWaitTimeoutMs: 500 },
+      journalIo: {
+        locks: table.provider(),
+        exit: () => void (exitedAt ??= performance.now()),
+        compaction: { start: () => undefined, stop: () => new Promise<void>(() => undefined) },
+      },
+    });
+    const t0 = performance.now();
+    await deployment({ root: a.root, keys: a.keys, generation: 2, journalIo: { locks: table.provider() } });
+    const store = a.started.journal!.store()!;
+    if (store.supersededBy === null) await store.catchUp();
+    await vi.waitFor(() => expect(exitedAt).toBeDefined(), { timeout: 30_000 });
+    expect(exitedAt! - t0).toBeGreaterThanOrEqual(500 - 10);
+    expect(exitedAt! - t0).toBeLessThan(500 + 5_000);
   }, 60_000);
 });
 

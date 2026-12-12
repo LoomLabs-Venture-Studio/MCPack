@@ -945,6 +945,21 @@ describe('createApproverClient: the approver API v0 over the socket or loopback 
     expect(await failure(() => nowhere.listHolds())).toMatchObject({ code: 'network', message: 'MCPack: the approver API could not be reached (ECONNREFUSED).' });
   });
 
+  it('20-RV-4: a timeoutMs past what a timer can keep (2^31 − 1 ms) doesn\'t time a request out at once', async () => {
+    const server: Server = createServer((req, res) => {
+      req.resume();
+      setTimeout(() => res.writeHead(200).end(JSON.stringify({ holds: [], items: [] })), 50);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(async () => {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    });
+    const { port } = server.address() as AddressInfo;
+    const client = createApproverClient({ url: `http://127.0.0.1:${port}`, token: 'approver-token', timeoutMs: 2 ** 31 });
+    expect(await client.listHolds()).toEqual({ holds: [], items: [] });
+  });
+
   it('a token function is asked before each request; one that fails or gives no bearer token sends nothing', async () => {
     let requests = 0;
     const server: Server = createServer((req, res) => {

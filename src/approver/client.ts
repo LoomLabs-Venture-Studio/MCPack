@@ -161,6 +161,8 @@ export class ApproverClientError extends Error {
 export const DEFAULT_APPROVER_CLIENT_TIMEOUT_MS = 30_000;
 /** The largest answer read: a page of 100 views, each with an 8 KiB request and its display form. */
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+/** The longest delay a timer keeps (2^31 − 1 ms, about 24.8 days); past it, Node fires after 1 ms (20-RV-4). */
+const MAX_TIMER_MS = 2_147_483_647;
 /** RFC 6750 `b64token`. */
 const BEARER = /^[A-Za-z0-9\-._~+/]+=*$/;
 /**
@@ -411,10 +413,11 @@ export function createApproverClient(
         clearTimeout(timer);
         fn();
       };
+      // A timeoutMs past what a timer keeps waits that long at most (20-RV-4: never 1 ms).
       const timer = setTimeout(() => {
         settle(() => reject(new ApproverClientError('timeout', `MCPack: the approver API did not answer within ${timeoutMs} ms.`)));
         controller.abort();
-      }, timeoutMs);
+      }, Math.min(timeoutMs, MAX_TIMER_MS));
       timer.unref?.();
       const onAnswer = (res: IncomingMessage): void => {
         const chunks: Buffer[] = [];
