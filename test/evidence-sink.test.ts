@@ -528,6 +528,33 @@ describe('fileEvidenceSink (§6.3)', () => {
     await expect(fileEvidenceSink({ dir: noSeq }).write([fakeRecord(1)], signal())).rejects.toThrow('has no evidenceSeq');
   });
 
+  it('#8 (a): a tail that starts with a line end, an empty last line and a last line that is not JSON are refused with MCPack: texts', async () => {
+    // The 64 KiB tail starts at the line end after the first record, then 65,535 torn bytes: the last whole line is
+    // entirely before the tail.
+    const before = join(await tempDir(), 'sink');
+    mkdirSync(before, { mode: 0o700 });
+    writeFileSync(join(before, evidenceFileName(1)), `${JSON.stringify(fakeRecord(1))}\n${'x'.repeat(65_535)}`);
+    await expect(fileEvidenceSink({ dir: before }).write([fakeRecord(2)], signal())).rejects.toThrow(
+      `MCPack: the evidence file ${evidenceFileName(1)} has a line over 65536 bytes.`,
+    );
+    const empty = join(await tempDir(), 'sink');
+    mkdirSync(empty, { mode: 0o700 });
+    writeFileSync(join(empty, evidenceFileName(1)), '\n{"evidenceSeq":1,"tor');
+    await expect(fileEvidenceSink({ dir: empty }).write([fakeRecord(1)], signal())).rejects.toThrow(
+      `MCPack: the last line of the evidence file ${evidenceFileName(1)} isn't JSON.`,
+    );
+    const garbled = join(await tempDir(), 'sink');
+    mkdirSync(garbled, { mode: 0o700 });
+    writeFileSync(join(garbled, evidenceFileName(1)), `${JSON.stringify(fakeRecord(1))}\n{"evidenceSeq":2,\n`);
+    await expect(fileEvidenceSink({ dir: garbled }).write([fakeRecord(3)], signal())).rejects.toThrow(
+      `MCPack: the last line of the evidence file ${evidenceFileName(1)} isn't JSON.`,
+    );
+    const zero = join(await tempDir(), 'sink');
+    mkdirSync(zero, { mode: 0o700 });
+    writeFileSync(join(zero, evidenceFileName(1)), '{"evidenceSeq":0}\n');
+    await expect(fileEvidenceSink({ dir: zero }).write([fakeRecord(1)], signal())).rejects.toThrow('has no evidenceSeq');
+  });
+
   it('a failed write is retried from a fresh open; an aborted signal refuses at once', async () => {
     const dir = join(await tempDir(), 'sink');
     let fail = true;
