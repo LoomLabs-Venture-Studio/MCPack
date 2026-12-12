@@ -55,6 +55,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { isNoAnswer } from '../backend.js';
 import { canonicalise, parseStrict, RESERVED_ARGUMENTS, stripReserved } from '../canonical.js';
 import type { StrictReason, StrictResult, StrictSchema } from '../canonical.js';
 import type { Principal } from '../contracts.js';
@@ -825,9 +826,12 @@ export const MAX_RESERVE_ATTEMPTS = 64;
 /**
  * Dispatch under a committed reservation: abort and settle as `timeout` once
  * the handler timeout passes; a result that comes later still settles, as
- * `late`. A thrown error settles as `error`. One promise and at most one
- * timer (P1-9): whichever of the dispatch and the timer comes first decides.
- * The pipeline's dispatch and an approved hold's run (18-11) both use it.
+ * `late`, unless it is the failure the backend made from that abort
+ * ({@link isNoAnswer}): the tool never answered, so the call stays uncertain
+ * (20-FIX-2). A thrown error settles as `error`, and one after the
+ * timeout settles nothing. One promise and at most one timer (P1-9):
+ * whichever of the dispatch and the timer comes first decides. The
+ * pipeline's dispatch and an approved hold's run (18-11) both use it.
  *
  * @since v2.0 (Phase 18)
  */
@@ -873,8 +877,9 @@ export function dispatchReserved(
     running.then(
       (result) => {
         if (!decided) decide({ kind: 'result', result });
-        // A result after the timeout still settles; settle never rejects.
-        else void reserved.settle({ kind: 'late', result });
+        // A result after the timeout still settles; settle never rejects. The failure the backend made from this
+        // timeout's own abort is no answer from the tool: dropped, as a rejection is (20-FIX-2).
+        else if (!isNoAnswer(result)) void reserved.settle({ kind: 'late', result });
       },
       (error: unknown) => {
         if (!decided) decide({ kind: 'error', error });

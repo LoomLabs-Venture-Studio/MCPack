@@ -41,6 +41,13 @@
  *   - `silent`: answers nothing, not even `initialize` (it ends with its stdin).
  * - `--fail-first=<tool>`: the first call of that tool answers with a tool
  *   error (`isError: true`); later calls succeed.
+ * - `--hang=<tool>`: calls of that tool never answer (20-FIX-2).
+ * - `--late=<tool>`: a call of that tool answers only once a
+ *   `notifications/cancelled` names it, as an upstream that ignores
+ *   cancellation does; the answer is `late <tool>` (20-FIX-2).
+ *   With `--hang` or `--late`, each `notifications/cancelled` is logged as
+ *   `{ event: 'cancelled', requestId }`, and each late answer, once written,
+ *   as `{ event: 'late-answer', requestId }`.
  *
  * Tools: `echo` (answers with the arguments and `_meta` it received),
  * `env_report` (its own environment: the sorted names, and the values),
@@ -116,12 +123,16 @@ const reply = (id, result) => send({ jsonrpc: '2.0', id, result });
 const fail = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
 const text = (value) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }] });
 const failed = new Set();
+/** `--late` calls waiting for their cancellation: request ID → tool name. */
+const waitingLate = new Map();
 
 function call(id, params) {
   const name = params.name;
   const args = params.arguments ?? {};
   const meta = params._meta ?? null;
   log({ event: 'call', name, arguments: args, argumentsJson: JSON.stringify(args), meta });
+  if (options.hang === name) return;
+  if (options.late === name) return void waitingLate.set(id, name);
   if (name === 'echo') return reply(id, text({ arguments: args, meta }));
   if (name === 'env_report') return reply(id, text({ keys: Object.keys(process.env).sort(), env: process.env }));
   if (name === 'die') process.exit(5);
@@ -140,6 +151,15 @@ const lines = createInterface({ input: process.stdin });
 lines.on('line', (line) => {
   if (line.trim() === '') return;
   const { id, method, params } = JSON.parse(line);
+  if (method === 'notifications/cancelled' && (options.hang !== undefined || options.late !== undefined)) {
+    const requestId = params?.requestId;
+    log({ event: 'cancelled', requestId });
+    const name = waitingLate.get(requestId);
+    if (name === undefined) return;
+    waitingLate.delete(requestId);
+    reply(requestId, text(`late ${name}`));
+    return log({ event: 'late-answer', requestId });
+  }
   // Notifications (no id) and responses (no method) need no answer.
   if (id === undefined || method === undefined) return;
   if (mode === 'silent') return;

@@ -19,7 +19,9 @@
  *   "measure plus the window's sum" sees every element's own total.
  * - **After the result:** `completed`, without waiting for `fsync`. No answer
  *   within the tool's `handlerTimeoutMs`, or a thrown error: `uncertain`, still
- *   reserved (TM-16); for `sideEffects: 'none'`, `failed` and released. A
+ *   reserved (TM-16); for `sideEffects: 'none'`, `failed` and released. So is
+ *   MCPack's own abort failure when the caller cancels (20-FIX-2,
+ *   `isNoAnswer`): a failure without an answer, never the tool's result. A
  *   tool error result of a `sideEffects: 'none'` tool is `failed` and
  *   released too. A result that arrives after the timeout settles the
  *   operation as `completed`; the settlements of one operation run in order,
@@ -61,6 +63,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { isNoAnswer } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
@@ -834,7 +837,9 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         );
         return undefined;
       }
-      if (settlement.kind === 'result') {
+      // MCPack's own abort failure (20-FIX-2: the caller cancelled) is no answer from the tool: it settles below as a
+      // dispatch that failed without an answer, never as the tool's result.
+      if (settlement.kind === 'result' && !isNoAnswer(settlement.result)) {
         const failed = sideEffects === 'none' && settlement.result.isError === true;
         const result = await kept(settlement.result);
         await update(
@@ -849,7 +854,7 @@ export function createQuotas(opts: QuotaOptions): Quotas {
         );
         return settlement.result;
       }
-      // No answer in time, or a thrown error.
+      // No answer in time, a thrown error, or MCPack's own abort failure.
       const rule = settlement.kind === 'timeout' ? 'timeout' : 'error';
       if (sideEffects === 'none') {
         await update(
