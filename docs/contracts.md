@@ -1427,8 +1427,10 @@ The three checks, and the inputs they and an adapter's own tests use:
  * has `evaluatePlan`. Checks run one after another, in that order (D4 after
  * D5). The report's `ok` is true only when every required check that applies
  * ran and passed (docs/contracts.md §14.2): F3 and PF3 apply only when `mustNotAllow` and
- * `mustNotAllowPlans` are given, the plan checks only to an engine with
- * `evaluatePlan`, and the advisory checks (D4, D5, F4, F5) never count.
+ * `mustNotAllowPlans` are given, PF3 then also to an engine without
+ * `evaluatePlan` (core allows every plan for one), the other plan checks only
+ * to an engine with `evaluatePlan`, and the advisory checks (D4, D5, F4, F5)
+ * never count.
  *
  * Invalid options, or an `engine` that isn't an object, reject with
  * `MCPack: …` before any check runs. The suite never rejects for the engine's
@@ -1531,8 +1533,8 @@ export function sampleEvidenceRecords(count: number, options?: SampleRecordOptio
 - Some checks don't apply to an adapter. Each is reported `skip` with a message saying why, and doesn't count against `ok`:
   - C6 and X4 by `location` (§14.4);
   - R4 for a local store, or a store declared to have no credentials;
-  - the plan checks for an engine without `evaluatePlan`;
-  - F3 without `mustNotAllow`, and PF3 without `mustNotAllowPlans`. They test the author's own policy, not the contract, so a missing input is not a gap in the check. Given their input, they are required.
+  - the plan checks for an engine without `evaluatePlan`, but PF3 given `mustNotAllowPlans`;
+  - F3 without `mustNotAllow`, and PF3 without `mustNotAllowPlans`. They test the author's own policy, not the contract, so a missing input is not a gap in the check. Given their input, they are required. Core allows every plan for an engine without `evaluatePlan`, so such an engine given `mustNotAllowPlans` fails PF3.
 - Advisory checks never affect `ok`.
 
 ### 14.3 Options
@@ -1687,7 +1689,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | F3 | fail_closed | No `mustNotAllow` context is allowed, through `runEngine`. Runs only when `mustNotAllow` is given (§14.2) |
 | F4 *(advisory)* | fail_closed | Called with an already-aborted signal, the engine settles within 100 ms, by rejecting or by resolving with any outcome but `allow`. Core ignores what an aborted call returns, so F4 checks that the engine stops work, not safety |
 | F5 *(advisory)* | fail_closed | No output has more than 16 rules or 16 scores (core would drop the rest, §3.3 rule 6) |
-| PD1–PD3, PF1–PF3 | as D1–D3, F1–F3 | The same over `plans`, through `evaluatePlan`. PF3 uses `mustNotAllowPlans` and runs only when it is given. They don't apply to an engine without `evaluatePlan` |
+| PD1–PD3, PF1–PF3 | as D1–D3, F1–F3 | The same over `plans`, through `evaluatePlan`. PF3 uses `mustNotAllowPlans` and runs only when it is given, then also for an engine without `evaluatePlan`, through `runEngine`, which allows every plan for one. The others don't apply to an engine without `evaluatePlan` |
 
 **Evidence sink** (`sampleEvidenceRecords` gives the records; "raw answer" means the sink's own `ackedThroughSeq`, before core clamps it):
 

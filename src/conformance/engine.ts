@@ -400,8 +400,10 @@ const spec = (id: string, property: ConformanceProperty, level: Level, check: Ru
  * has `evaluatePlan`. Checks run one after another, in that order (D4 after
  * D5). The report's `ok` is true only when every required check that applies
  * ran and passed (docs/contracts.md §14.2): F3 and PF3 apply only when `mustNotAllow` and
- * `mustNotAllowPlans` are given, the plan checks only to an engine with
- * `evaluatePlan`, and the advisory checks (D4, D5, F4, F5) never count.
+ * `mustNotAllowPlans` are given, PF3 then also to an engine without
+ * `evaluatePlan` (core allows every plan for one), the other plan checks only
+ * to an engine with `evaluatePlan`, and the advisory checks (D4, D5, F4, F5)
+ * never count.
  *
  * Invalid options, or an `engine` that isn't an object, reject with
  * `MCPack: …` before any check runs. The suite never rejects for the engine's
@@ -448,7 +450,12 @@ export async function checkRiskEngine(engine: RiskEngine, options?: RiskEngineCh
     spec('PD3', 'determinism', 'required', onPlans(() => shuffled(engine, plans, rng, run))),
     spec('PF1', 'fail_closed', 'required', onPlans(() => wellFormed(engine, plans, inputs.roles, run))),
     spec('PF2', 'fail_closed', 'required', onPlans(() => settles(engine, plans, run))),
-    spec('PF3', 'fail_closed', 'required', onPlans(() => neverAllows(engine, plans, inputs.mustNotAllowPlans, 'mustNotAllowPlans', 'PF3', run))),
+    // Given its input, PF3 is required (docs/contracts.md §14.2), also of an engine without evaluatePlan: core allows every plan for one.
+    spec('PF3', 'fail_closed', 'required', () =>
+      planned || inputs.mustNotAllowPlans !== undefined
+        ? neverAllows(engine, plans, inputs.mustNotAllowPlans, 'mustNotAllowPlans', 'PF3', run)
+        : { status: 'skip', message: NO_PLANS },
+    ),
   ];
   return runChecks('risk_engine', inputs.label ?? subjectOf(engine), checks);
 }
