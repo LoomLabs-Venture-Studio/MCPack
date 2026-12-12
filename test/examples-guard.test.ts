@@ -29,6 +29,9 @@
  *   or a call of `.resolve`;
  * - running code built from text: `eval`, `Function` and a `.constructor`
  *   (an async function's builds one).
+ * Files without an extension are read too, as JavaScript: under
+ * `"type": "module"` Node runs one as an ES module.
+ *
  * A name that only labels a property, a type or a class's constructor reads
  * nothing and passes.
  *
@@ -45,7 +48,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
@@ -54,6 +57,13 @@ const EXAMPLES = join(ROOT, 'examples');
 
 /** Every TypeScript and JavaScript source extension. */
 const SOURCE_EXTENSION = /\.[cm]?[jt]sx?$/;
+
+/**
+ * True for a file name the guard reads: a source extension, or none at all. Under `"type": "module"` Node runs
+ * an extensionless file as an ES module, so one that imports `../src` is a route like any other. It is parsed
+ * as JavaScript.
+ */
+const isScanned = (name: string): boolean => SOURCE_EXTENSION.test(name) || extname(name) === '';
 
 /** The package's own entries an example may import. */
 const PACKAGE_ENTRIES: ReadonlySet<string> = new Set(['@llvs/mcpack', '@llvs/mcpack/conformance']);
@@ -86,7 +96,7 @@ function exampleFiles(): string[] {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) walk(path);
-      else if (entry.isFile() && SOURCE_EXTENSION.test(entry.name)) files.push(relative(ROOT, path).split(sep).join('/'));
+      else if (entry.isFile() && isScanned(entry.name)) files.push(relative(ROOT, path).split(sep).join('/'));
     }
   };
   walk(EXAMPLES);
@@ -96,7 +106,7 @@ function exampleFiles(): string[] {
 function scriptKindOf(path: string): ts.ScriptKind {
   if (path.endsWith('.tsx')) return ts.ScriptKind.TSX;
   if (path.endsWith('.jsx')) return ts.ScriptKind.JSX;
-  if (/\.[cm]?js$/.test(path)) return ts.ScriptKind.JS;
+  if (/\.[cm]?js$/.test(path) || extname(path) === '') return ts.ScriptKind.JS;
   return ts.ScriptKind.TS;
 }
 
@@ -347,6 +357,14 @@ describe('the guard itself (self-check on inline sources)', () => {
       'const file = import.meta.filename;',
     ].join('\n');
     expect(check(text)).toEqual([]);
+  });
+
+  it('files without an extension are scanned, as JavaScript; other extensions are not', () => {
+    for (const name of ['probe', 'run', '.hidden', 'a.ts', 'a.mjs', 'a.cjs', 'a.tsx']) expect(isScanned(name), name).toBe(true);
+    for (const name of ['README.md', 'manifest.json', 'a.txt', 'a.d.ts.map']) expect(isScanned(name), name).toBe(false);
+    expect(check("import '../../src/index.js';\n", 'examples/e2e/probe')).toHaveLength(1);
+    expect(check("const s = await import('../../src/index.js');\n", 'examples/e2e/probe')).toHaveLength(1);
+    expect(check("import { Server } from '@modelcontextprotocol/server';\n", 'examples/e2e/probe')).toEqual([]);
   });
 
   it('.mjs files are parsed as JavaScript', () => {
