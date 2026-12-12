@@ -36,7 +36,7 @@
 import * as fsp from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { canonicalJson } from '../journal/format.js';
+import { canonicalise } from '../canonical.js';
 import { describeValue } from '../roles.js';
 import type { EvidenceRecord } from '../state/store.js';
 import { appendVerdict, checkpointProblem, laterCheckpointVersion } from './checkpoint.js';
@@ -353,7 +353,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     }
     const handle = await io.open(checkpointsPath, 'a', 0o600);
     try {
-      await handle.write(`${canonicalJson(cp)}\n`);
+      await handle.write(`${canonicalise(cp, { undefinedMembers: 'omit' })}\n`);
       await handle.sync();
     } finally {
       await handle.close();

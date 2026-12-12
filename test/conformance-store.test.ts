@@ -12,12 +12,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { canonicalise } from '../src/canonical.js';
 import * as conformance from '../src/conformance/index.js';
 import { checkCheckpointStore, formatReport } from '../src/conformance/index.js';
 import type { CheckpointStoreCheckOptions, ConformanceReport, StoreOpener, StorePlace } from '../src/conformance/index.js';
 import { checkCheckpointStoreWithin } from '../src/conformance/store.js';
 import type { Checkpoint, CheckpointStore } from '../src/evidence/sink.js';
-import { canonicalJson } from '../src/journal/format.js';
 import {
   abortIgnoringStores,
   cachingStores,
@@ -234,11 +234,11 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
 
   it('C1 runs the case table with a sha512 setting too, and names the case', async () => {
     // A store that hashes every predecessor with sha384, a fixed method, not the latest's own setting.alg.
-    const fixed = (cp: Checkpoint) => `sha384:${createHash('sha384').update(canonicalJson(cp), 'utf8').digest('hex')}`;
+    const fixed = (cp: Checkpoint) => `sha384:${createHash('sha384').update(canonicalise(cp, { undefinedMembers: 'omit' }), 'utf8').digest('hex')}`;
     const h = variantStores({
       verdict: (top, cp) => {
         if (top === null) return cp.prev === null ? 'append' : 'conflict';
-        if (canonicalJson(top) === canonicalJson(cp)) return 'equal';
+        if (canonicalise(top, { undefinedMembers: 'omit' }) === canonicalise(cp, { undefinedMembers: 'omit' })) return 'equal';
         return cp.prev === fixed(top) && cp.seq > top.seq && cp.evidenceSeq >= top.evidenceSeq ? 'append' : 'conflict';
       },
     });
@@ -387,7 +387,7 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
           } catch (error) {
             const key = location === 'local' ? place.storage : `${place.storage}\u0000${cp.deployment}`;
             const chains = h.storages.get(place.storage)!.chains;
-            chains.set(key, [...(chains.get(key) ?? []), canonicalJson(cp)]);
+            chains.set(key, [...(chains.get(key) ?? []), canonicalise(cp, { undefinedMembers: 'omit' })]);
             throw error;
           }
         },

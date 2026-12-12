@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createBuildBackend } from '../src/backend.js';
 import type { BuildToolDefinition } from '../src/backend.js';
+import { canonicalise } from '../src/canonical.js';
 import {
   ANCHOR_KEY,
   appendVerdict,
@@ -62,7 +63,7 @@ import type { Checkpoint, CheckpointStore, EvidenceSink } from '../src/evidence/
 import type { EvidenceBody, UnchainedRecord } from '../src/journal/chain.js';
 import { dutyKey, heartbeatFile } from '../src/journal/duties.js';
 import { createFileOps } from '../src/journal/fileops.js';
-import { canonicalJson, type JournalRecord } from '../src/journal/format.js';
+import type { JournalRecord } from '../src/journal/format.js';
 import { inspectJournal } from '../src/journal/recover.js';
 import { MCPACK_EXIT, runMcpackCli } from '../src/journal/tool.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
@@ -1281,7 +1282,7 @@ describe('CK-4: the reference store refuses a non-extending append and acknowled
     const dir = join(await tempDir(), 'sink');
     await table(fileEvidenceSink({ dir }).checkpoints!);
     const text = readFileSync(join(dir, CHECKPOINTS_FILE), 'utf8');
-    expect(text).toBe(`${canonicalJson(first)}\n${canonicalJson(second)}\n`);
+    expect(text).toBe(`${canonicalise(first, { undefinedMembers: 'omit' })}\n${canonicalise(second, { undefinedMembers: 'omit' })}\n`);
     expect(parseCheckpointsFile(text)).toEqual({ checkpoints: [first, second], tornLine: false });
   });
 
@@ -1309,7 +1310,7 @@ describe('CK-4: the reference store refuses a non-extending append and acknowled
     writeFileSync(file, `${readFileSync(file, 'utf8')}\n\n{"v":0,"seq":`);
     expect(await store.latest(signal())).toEqual(first);
     expect(await store.append(second, signal())).toEqual({ ok: true });
-    expect(readFileSync(file, 'utf8')).toBe(`${canonicalJson(first)}\n\n\n${canonicalJson(second)}\n`);
+    expect(readFileSync(file, 'utf8')).toBe(`${canonicalise(first, { undefinedMembers: 'omit' })}\n\n\n${canonicalise(second, { undefinedMembers: 'omit' })}\n`);
     writeFileSync(file, 'not json\n');
     await expect(store.latest(signal())).rejects.toThrow("the last line of checkpoints.jsonl isn't JSON");
     writeFileSync(file, '{"v":0}\n');
@@ -1364,7 +1365,7 @@ describe("B-20-7 (§2.3 rule 5): the reference store refuses a malformed checkpo
       expect((await rejection(store.append(theirs, signal()))).message).toBe(OTHER);
     }
     expect(await store.latest(signal())).toEqual(mine);
-    expect(readFileSync(join(dir, CHECKPOINTS_FILE), 'utf8')).toBe(`${canonicalJson(mine)}\n`);
+    expect(readFileSync(join(dir, CHECKPOINTS_FILE), 'utf8')).toBe(`${canonicalise(mine, { undefinedMembers: 'omit' })}\n`);
     // Its own chain goes on.
     expect(await store.append(next, signal())).toEqual({ ok: true });
     expect(await store.latest(signal())).toEqual(next);
@@ -1407,7 +1408,7 @@ describe("B-20-7 (§2.3 rule 5): the reference store refuses a malformed checkpo
     const before = held.calls.length;
     for (const [cp, problem] of cases) expect((await rejection(held.store.append(cp as Checkpoint, signal()))).message).toBe(refused(problem));
     expect(held.calls).toHaveLength(before);
-    expect(readFileSync(join(heldDir, CHECKPOINTS_FILE), 'utf8')).toBe(`${canonicalJson(mine)}\n`);
+    expect(readFileSync(join(heldDir, CHECKPOINTS_FILE), 'utf8')).toBe(`${canonicalise(mine, { undefinedMembers: 'omit' })}\n`);
     expect(await held.store.latest(signal())).toEqual(mine);
   });
 
@@ -1418,7 +1419,7 @@ describe("B-20-7 (§2.3 rule 5): the reference store refuses a malformed checkpo
     mkdirSync(dir, { recursive: true });
     // A later format's line, whatever its shape: the gate names its version (readLatestCheckpoint), not the store.
     const later = { v: 2, deployment: DEPLOYMENT, addedInVersion2: S };
-    writeFileSync(file, `${canonicalJson(mine)}\n${canonicalJson(later)}\n`);
+    writeFileSync(file, `${canonicalise(mine, { undefinedMembers: 'omit' })}\n${canonicalise(later, { undefinedMembers: 'omit' })}\n`);
     expect(await store.latest(signal())).toEqual(later);
     writeFileSync(file, '{"v":1}\n');
     expect(await store.latest(signal())).toEqual({ v: 1 });
@@ -1443,7 +1444,7 @@ describe("B-20-7 (§2.3 rule 5): the reference store refuses a malformed checkpo
     if ('problem' in written) throw new Error(written.problem);
     const top = written.checkpoints[written.checkpoints.length - 1]!;
     // What a newer MCPack's store might write: version 1, with a field version 0 doesn't know.
-    const later = canonicalJson({ ...top, v: 1, seq: top.seq + 100, prev: checkpointDigest(top), addedInVersion1: 'x' });
+    const later = canonicalise({ ...top, v: 1, seq: top.seq + 100, prev: checkpointDigest(top), addedInVersion1: 'x' }, { undefinedMembers: 'omit' });
     writeFileSync(file, `${readFileSync(file, 'utf8')}${later}\n`);
     const before = readFileSync(file, 'utf8');
     await expect(d.start()).rejects.toThrow(checkpointVersionUnknown(1));
@@ -1593,7 +1594,7 @@ describe('checkpoints: validation, the store read, the matcher and the file form
   it('parseCheckpointsFile: the format, a torn last line, and each broken line by number', () => {
     const one = { ...base, seq: 3 };
     const two = { ...base, seq: 5, evidenceSeq: 3, prev: checkpointDigest(one) };
-    const line = (cp: unknown) => canonicalJson(cp);
+    const line = (cp: unknown) => canonicalise(cp, { undefinedMembers: 'omit' });
     expect(parseCheckpointsFile('')).toEqual({ checkpoints: [], tornLine: false });
     expect(parseCheckpointsFile(`${line(one)}\n\n${line(two)}\n{"v":`)).toEqual({ checkpoints: [one, two], tornLine: true });
     expect(parseCheckpointsFile(`${line(one)}\nnope\n`)).toEqual({ line: 2, problem: 'not JSON' });

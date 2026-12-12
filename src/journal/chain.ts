@@ -15,9 +15,10 @@
  *                           evidenceSeq | null, evidencePrev | null, bodyDigest]))
  * ```
  *
- * `canonical` is RFC 8785 ({@link canonicalJson}). `bodyDigest` can be
- * computed before the write lock ({@link prepareRecord}); under it only the
- * short second hash remains ({@link JournalChain.seal}).
+ * `canonical` is RFC 8785 ({@link canonicalise} with
+ * `{ undefinedMembers: 'omit' }`). `bodyDigest` can be computed before the
+ * write lock ({@link prepareRecord}); under it only the short second hash
+ * remains ({@link JournalChain.seal}).
  *
  * **The chains.** Every record's `prev` is the previous record's `hash`
  * (R-18). Every evidence record's `evidencePrev` is the previous evidence
@@ -47,10 +48,10 @@
  * @since v2.0 (Phase 19)
  */
 import { createHash } from 'node:crypto';
+import { canonicalise } from '../canonical.js';
 import { HASH_ALGS, type Digest, type HashAlg } from '../crypto/digest.js';
 import type { HashSetting } from '../state/store.js';
 import {
-  canonicalJson,
   checkRecordShape,
   decodeRecord,
   HEX_LENGTH,
@@ -143,7 +144,7 @@ export function recordBody(record: JournalRecord): Record<string, unknown> {
  * @since v2.0 (Phase 19)
  */
 export function bodyDigestOf(record: JournalRecord, alg: HashAlg): Digest {
-  return digestOf(alg, canonicalJson(recordBody(record)));
+  return digestOf(alg, canonicalise(recordBody(record), { undefinedMembers: 'omit' }));
 }
 
 /**
@@ -160,7 +161,7 @@ export function hashInput(
   evidencePrev: Digest | null,
   bodyDigest: Digest,
 ): string {
-  return canonicalJson([HASH_INPUT_LABEL, HASH_INPUT_VERSION, kind, seq, prev, evidenceSeq, evidencePrev, bodyDigest]);
+  return canonicalise([HASH_INPUT_LABEL, HASH_INPUT_VERSION, kind, seq, prev, evidenceSeq, evidencePrev, bodyDigest], { undefinedMembers: 'omit' });
 }
 
 /**
@@ -494,7 +495,7 @@ export function prepareRecord(record: UnchainedRecord, alg: HashAlg): PreparedRe
     const source = record as Record<string, unknown>;
     for (const key of Object.keys(source)) if (!CHAIN_FIELDS.has(key)) body[key] = source[key];
   }
-  const bodyDigest = record.kind === 'event' ? null : digestOf(alg, canonicalJson(body));
+  const bodyDigest = record.kind === 'event' ? null : digestOf(alg, canonicalise(body, { undefinedMembers: 'omit' }));
   return { kind: record.kind, body, alg, bodyDigest };
 }
 
@@ -735,13 +736,13 @@ export class JournalChain {
     if (p.kind === 'evidence') {
       const evidenceSeq = s.nextEvidenceSeq ?? start?.evidenceSeq ?? 1;
       const evidencePrev = s.evidenceHead ?? start?.evidencePrev ?? zeroDigest(alg);
-      const bodyDigest = p.alg === alg && p.bodyDigest !== null ? p.bodyDigest : digestOf(alg, canonicalJson(body));
+      const bodyDigest = p.alg === alg && p.bodyDigest !== null ? p.bodyDigest : digestOf(alg, canonicalise(body, { undefinedMembers: 'omit' }));
       const hash = digestOf(alg, hashInput('evidence', seq, prev, evidenceSeq, evidencePrev, bodyDigest));
       return { v: 0, kind: 'evidence', record: { ...body, seq, prev, evidenceSeq, evidencePrev, hash } as unknown as ChainedEvidence };
     }
     const full: Record<string, unknown> = { ...body };
     if (p.kind === 'event') full['event'] = { ...(body['event'] as object), seq };
-    const digest = p.alg === alg && p.bodyDigest !== null ? p.bodyDigest : digestOf(alg, canonicalJson(full));
+    const digest = p.alg === alg && p.bodyDigest !== null ? p.bodyDigest : digestOf(alg, canonicalise(full, { undefinedMembers: 'omit' }));
     const hash = digestOf(alg, hashInput(p.kind, seq, prev, null, null, digest));
     return { ...full, seq, prev, hash } as unknown as JournalRecord;
   }

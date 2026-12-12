@@ -586,9 +586,9 @@ describe('fileEvidenceSink (§6.3)', () => {
     expect(await store.append(first, signal())).toEqual({ ok: true });
     expect(await store.append(first, signal())).toEqual({ ok: true });
     expect(await store.latest(signal())).toEqual(first);
-    const { canonicalJson } = await import('../src/journal/format.js');
+    const { canonicalise } = await import('../src/canonical.js');
     const { createHash } = await import('node:crypto');
-    const prev = `sha384:${createHash('sha384').update(canonicalJson(first)).digest('hex')}` as const;
+    const prev = `sha384:${createHash('sha384').update(canonicalise(first, { undefinedMembers: 'omit' })).digest('hex')}` as const;
     const second: Checkpoint = { ...first, seq: 20, evidenceSeq: 9, prev };
     expect(await store.append({ ...second, seq: 10 }, signal())).toEqual({ ok: false, reason: 'conflict' });
     expect(await store.append({ ...second, evidenceSeq: 3 }, signal())).toEqual({ ok: false, reason: 'conflict' });

@@ -95,6 +95,7 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { canonicalise } from '../canonical.js';
 import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
 import type { Checkpoint } from '../evidence/sink.js';
@@ -142,7 +143,7 @@ import type { CompactionStatus, CompactOptions, CompactOutcome, RetiredRecord, S
 import { createFileDurably, linkDurably, renameDurably } from './dir.js';
 import { JournalFailedError } from './fileops.js';
 import type { FileOps, JournalFailure } from './fileops.js';
-import { canonicalJson, checkRecordShape, decodeHeader, decodePayload, HEADER_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, MAX_WRITER } from './format.js';
+import { checkRecordShape, decodeHeader, decodePayload, HEADER_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, MAX_WRITER } from './format.js';
 import type { JournalRecord, WriterRecord } from './format.js';
 import type { LockProvider } from './locks.js';
 import { createRecordSizes } from './sizes.js';
@@ -1956,7 +1957,7 @@ export function createFileStateStore(options: FileStoreOptions): FileStateStore 
         durable: true,
         decides: false,
         notAfter: undefined,
-        bytes: prepared.reduce((sum, p) => sum + frameBound(Buffer.byteLength(canonicalJson(p.body), 'utf8') + 64), 0),
+        bytes: prepared.reduce((sum, p) => sum + frameBound(Buffer.byteLength(canonicalise(p.body, { undefinedMembers: 'omit' }), 'utf8') + 64), 0),
         done: (written, at) => {
           written.forEach((record, i) => {
             applyRecorded(record, at.batchOffset, at.firstIndex + i, at.time);

@@ -43,8 +43,8 @@
  *
  * The merge (Task 2): one function, `canonicalise`, refusing holes and
  * non-plain objects; `undefined` members are refused by default and left out
- * with `{ undefinedMembers: 'omit' }`, which the journal passes (its
- * `canonicalJson` is that, under its old name until 20-14). The two functions
+ * with `{ undefinedMembers: 'omit' }`, which the journal's call sites pass
+ * (through an alias named `canonicalJson` until 20-14c). The two functions
  * are copied here as they were at 1d5a611 (checked against the live ones
  * before the merge), and the merged function is checked against the copies on
  * every input:
@@ -64,7 +64,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { canonicalise, type CanonicalOptions } from '../src/canonical.js';
-import { canonicalJson } from '../src/journal/format.js';
 import { POLICY_HASH, SETTING, T0 } from './support/journal-builder.js';
 
 // ─── The two functions at 1d5a611, copied verbatim ─────────────────────────────
@@ -250,10 +249,7 @@ function check(value: unknown, tally: Tally): void {
   const oldB = run(canonicalJsonAt1d5a611, value);
   const merged = run(canonicalise, value);
   const omitted = run(omitting, value);
-  const journal = run(canonicalJson, value);
   tally.cases += 1;
-  // The journal's canonicalJson is the merged function with undefined members omitted.
-  if (journal.ok !== omitted.ok || (journal.ok && omitted.ok && journal.text !== omitted.text)) expect(journal).toEqual(omitted);
   for (const outcome of [merged, omitted]) {
     if (!outcome.ok && !REFUSAL.test(outcome.message)) expect(outcome.message).toMatch(REFUSAL);
   }
@@ -603,7 +599,6 @@ describe('one canonicaliser: the merged function against the two at 1d5a611 (D-2
         canonicalJson: run(canonicalJsonAt1d5a611, d.make()),
         merged: run(canonicalise, d.make()),
         omitted: run(omitting, d.make()),
-        journal: run(canonicalJson, d.make()),
       };
       const text = (o: Outcome): string | null => (o.ok ? o.text : null);
       expect({
@@ -612,8 +607,7 @@ describe('one canonicaliser: the merged function against the two at 1d5a611 (D-2
         canonicalJson: text(got.canonicalJson),
         merged: text(got.merged),
         omitted: text(got.omitted),
-        journal: text(got.journal),
-      }).toEqual({ label: d.label, canonicalise: d.canonicalise, canonicalJson: d.canonicalJson, merged: d.merged, omitted: d.omitted, journal: d.omitted });
+      }).toEqual({ label: d.label, canonicalise: d.canonicalise, canonicalJson: d.canonicalJson, merged: d.merged, omitted: d.omitted });
       for (const o of [got.merged, got.omitted]) if (!o.ok) expect(o.message).toMatch(REFUSAL);
     }
     // canonicalise's text for a hole at 1d5a611 wasn't JSON at all.
@@ -703,7 +697,7 @@ describe('one canonicaliser: the merged function against the two at 1d5a611 (D-2
     for (let i = 0; i < 500; i += 1) check(randomValue(0), tally);
     // JR-5: RFC 8785 §3.2.2's sample, §3.2.3's sort, Appendix B's numbers, §3.2.2.2's surrogates, non-JSON data.
     check(JSON.parse(RFC_8785_SAMPLE), tally);
-    for (const serialise of [canonicalise, canonicalJson]) {
+    for (const serialise of [canonicalise, omitting]) {
       expect(serialise(JSON.parse(RFC_8785_SAMPLE))).toBe(
         String.raw`{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\\\\"/"}`,
       );
@@ -752,7 +746,7 @@ describe('one canonicaliser: the merged function against the two at 1d5a611 (D-2
     for (const [body, text] of bodies) {
       check(body, tally);
       expect(canonicalise(body)).toBe(text);
-      expect(canonicalJson(body)).toBe(text);
+      expect(canonicalise(body, { undefinedMembers: 'omit' })).toBe(text);
     }
     console.info(summary('fixtures', tally));
     expect(tally.differentBytes).toBe(0);
@@ -770,7 +764,7 @@ describe('one canonicaliser: the merged function against the two at 1d5a611 (D-2
       const value = genValue({ next, dirt: DIRT[i % DIRT.length]! }, 0);
       if (!run(canonicaliseAt1d5a611, value).ok || !run(canonicalJsonAt1d5a611, value).ok) continue;
       const text = canonicalise(value);
-      expect(canonicalJson(value)).toBe(text);
+      expect(canonicalise(value, { undefinedMembers: 'omit' })).toBe(text);
       hash.update(text, 'utf8').update('\n');
       accepted += 1;
     }

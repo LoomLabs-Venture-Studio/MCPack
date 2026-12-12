@@ -93,6 +93,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import { canonicalise } from '../canonical.js';
 import type { Digest, HashAlg } from '../crypto/digest.js';
 import { RESERVE_FREE_BYTES } from '../evidence/buffer.js';
 import { ANCHOR_KEY, readAnchorRecord, readLatestCheckpoint } from '../evidence/checkpoint.js';
@@ -104,7 +105,7 @@ import type { ChainOptions, ChainStart, FoundTag, PreparedRecord, StateTags, Unc
 import { refusedOnFence } from './duties.js';
 import type { DutyHandle, DutyStopReason, DutyWork } from './duties.js';
 import type { FileOps } from './fileops.js';
-import { canonicalJson, encodeBatch, encodeRecord, JournalLimitError, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, parseKeyedDigest } from './format.js';
+import { encodeBatch, encodeRecord, JournalLimitError, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, MAX_RECORDS, parseKeyedDigest } from './format.js';
 import type { JournalRecord, WriterRecord } from './format.js';
 import { inspectJournal } from './recover.js';
 import { frameBound } from './writer.js';
@@ -587,8 +588,8 @@ export type SnapshotDraft = ReadonlyMap<string, PreparedState>;
  * @since v2.0 (Phase 19)
  */
 export function prepareState(key: string, value: unknown, alg: HashAlg): PreparedState {
-  const keyJson = canonicalJson(key);
-  const valueJson = canonicalJson(value);
+  const keyJson = canonicalise(key, { undefinedMembers: 'omit' });
+  const valueJson = canonicalise(value, { undefinedMembers: 'omit' });
   const body = `{"key":${keyJson},"kind":"state","v":0,"value":${valueJson}}`;
   return { value, alg, bodyDigest: digestOf(alg, body), bodyBytes: Buffer.byteLength(body, 'utf8'), keyJson, valueJson };
 }
@@ -684,7 +685,7 @@ export function sealSnapshot(
       parts.push(drafted);
     } else {
       prepared = prepareRecord(record, setting.alg);
-      bodyBytes = Buffer.byteLength(canonicalJson(prepared.body), 'utf8');
+      bodyBytes = Buffer.byteLength(canonicalise(prepared.body, { undefinedMembers: 'omit' }), 'utf8');
       parts.push(null);
     }
     const bytes = frameBound(bodyBytes + 64);
@@ -782,7 +783,7 @@ export interface SnapshotOnDisk {
 function linkOf(latest: Checkpoint, r: SnapshotOnDisk['restatement']): 'linked' | 'head' | 'evidence' | 'setting' {
   if (r.prev !== latest.head) return 'head';
   if (latest.evidenceSeq === r.evidenceSeq - 1 && r.evidencePrev !== latest.evidenceHead) return 'evidence';
-  if (canonicalJson(latest.setting) !== canonicalJson(r.nextHash)) return 'setting';
+  if (canonicalise(latest.setting, { undefinedMembers: 'omit' }) !== canonicalise(r.nextHash, { undefinedMembers: 'omit' })) return 'setting';
   return 'linked';
 }
 
@@ -918,7 +919,7 @@ export async function checkBeforeJournal(
   } else {
     if (atLatest.hash !== latest.head) return refuse(`its ${KEPT_FILE} file has another record at seq ${latest.seq}`);
     if (atLatest.evidenceHash !== undefined && atLatest.evidenceHash !== latest.evidenceHead) return refuse(`its ${KEPT_FILE} file has another evidence record at ${latest.evidenceSeq}`);
-    if (atLatest.setting === undefined || canonicalJson(atLatest.setting) !== canonicalJson(latest.setting)) return refuse(`its ${KEPT_FILE} file's hash setting at seq ${latest.seq} differs`);
+    if (atLatest.setting === undefined || canonicalise(atLatest.setting, { undefinedMembers: 'omit' }) !== canonicalise(latest.setting, { undefinedMembers: 'omit' })) return refuse(`its ${KEPT_FILE} file's hash setting at seq ${latest.seq} differs`);
   }
 
   // The snapshot, rebuilt from the kept file with its recorded parameters.
@@ -934,10 +935,10 @@ export async function checkBeforeJournal(
       kept: snapshot.compaction.kept,
     },
   );
-  const onDisk = snapshot.records.map((record) => canonicalJson(recordBody(record)));
+  const onDisk = snapshot.records.map((record) => canonicalise(recordBody(record), { undefinedMembers: 'omit' }));
   const expected = sealSnapshot(rebuilt.records, { seq: report.headSeq, hash: report.head as Digest, evidenceSeq: report.evidenceSeq, evidenceHash: report.evidenceHead as Digest }, r.nextHash, 0, 0)
     .batches.flatMap((b) => b.records)
-    .map((record) => canonicalJson(recordBody(record)));
+    .map((record) => canonicalise(recordBody(record), { undefinedMembers: 'omit' }));
   if (onDisk.length !== expected.length || onDisk.some((body, i) => body !== expected[i])) {
     return refuse(`its ${KEPT_FILE} file doesn't reproduce the snapshot's records`);
   }

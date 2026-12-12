@@ -38,10 +38,11 @@
  * @since v2.0 (Phase 20)
  */
 import { randomBytes } from 'node:crypto';
+import { canonicalise } from '../canonical.js';
 import type { Digest } from '../crypto/digest.js';
 import { appendVerdict, CHECKPOINT_READ_TIMEOUT_MS, checkpointDigest, checkpointProblem } from '../evidence/checkpoint.js';
 import type { Checkpoint, CheckpointStore } from '../evidence/sink.js';
-import { canonicalJson, HEX_LENGTH } from '../journal/format.js';
+import { HEX_LENGTH } from '../journal/format.js';
 import type { HashSetting } from '../state/store.js';
 import { labelOption, readOptionsRecord, seedOption } from './contexts.js';
 import { POLICY_HASH, SETTING, T0 } from './records.js';
@@ -261,7 +262,7 @@ function problemOf(value: unknown): string | null {
 /** Canonical JSON, or undefined when there is none. */
 function canonical(value: unknown): string | undefined {
   try {
-    return canonicalJson(value);
+    return canonicalise(value, { undefinedMembers: 'omit' });
   } catch {
     return undefined;
   }
