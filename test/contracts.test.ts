@@ -213,6 +213,17 @@ describe('docs/contracts.md holds src/contracts.ts word for word (ADR-004 v1, co
   });
 });
 
+describe('docs/contracts.md §14.2: what `ok` means', () => {
+  it('#14: names every hook whose absence puts a required check in notChecked, with its checks', () => {
+    const sentence = /A required check whose hook wasn't given[^\n]*/.exec(DOC)?.[0] ?? '';
+    // The checks test/conformance-store.test.ts and test/conformance-sink.test.ts find in notChecked without each hook.
+    for (const [hook, ids] of [['`fault`', ['S3', 'X1', 'X2']], ['`fault.tearNextAppend`', ['X4']], ['`wrongCredentials`', ['R4']]] as const) {
+      expect([hook, sentence.includes(hook)]).toEqual([hook, true]);
+      for (const id of ids) expect([hook, id, sentence.includes(id)]).toEqual([hook, id, true]);
+    }
+  });
+});
+
 describe('contract constants', () => {
   it('RESERVED_TOOLS is the standard surface', () => {
     expect(RESERVED_TOOLS).toEqual(['search_tools', 'declare_intent', 'call_tool']);
