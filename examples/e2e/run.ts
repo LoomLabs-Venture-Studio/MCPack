@@ -572,9 +572,24 @@ try {
   const [run] = runs;
   const [completion] = completions;
   const [refused] = refusedDeny;
+  // The hold's records, in order, are exactly these and nothing else (no second run, no duplicate
+  // uncertain, no expiry). Only the run's completion and the refused deny may come in either order:
+  // the run goes on while the approver decides again, unless the repeated approval saw it completed.
+  const tagOf = (record: CallerEvidenceRecord): string => `${record.phase} ${record.outcome} (${record.rulesFired.join(', ')})`;
+  const holdSequence = caller.filter((record) => record.holdId === holdId).map(tagOf);
+  const [HELD, APPROVED, RAN, DONE, REFUSED] = [
+    'held hold (hold.threshold)',
+    'approval allow (approval.approved)',
+    'authorized allow (hold.run)',
+    'completed allow (hold.completed)',
+    'approval deny (approval.already_decided)',
+  ];
+  const holdSequences = [[HELD, APPROVED, RAN, DONE, REFUSED], ...(repeat.ok && repeat.status === 'completed' ? [] : [[HELD, APPROVED, RAN, REFUSED, DONE]])];
+  const sequenceOk = holdSequences.some((expected) => JSON.stringify(expected) === JSON.stringify(holdSequence));
   const earlyCheckBacks = checkBackRecords.filter((record) => held1 !== undefined && approval !== undefined && record.evidenceSeq > held1.evidenceSeq && record.evidenceSeq < approval.evidenceSeq);
   check(
-    heldRecords.length === 1 &&
+    sequenceOk &&
+      heldRecords.length === 1 &&
       approvals.length === 1 &&
       approval!.approval?.approverKind === 'static' &&
       approval!.approval.selfApproval === false &&
@@ -592,7 +607,9 @@ try {
       // The hold's own records name one request: the one held.
       [approval!, completion!, refused!].every((record) => record.argHash !== null && record.argHash === held1!.argHash),
     'auditor',
-    `the hold's records: held (hold.threshold); denied (hold.check_back) for the early check-back, ${checkBacks} in all; approval (static, selfApproval false) just before the one authorized, both naming the statement digest the approver was shown; one completed; the refused deny (approval.already_decided); one argHash on the held, approval and completed records`,
+    `the hold's records, in order and nothing else: held (hold.threshold), approval (approval.approved), authorized (hold.run), then completed (hold.completed) and the refused deny (approval.already_decided); ` +
+      `the approval (static, selfApproval false) just before the authorized, both naming the statement digest the approver was shown; one argHash on the held, approval and completed records; ` +
+      `denied (hold.check_back) for the early check-back, ${checkBacks} in all`,
     JSON.stringify(
       caller
         .filter((record) => record.holdId === holdId || record.rulesFired.includes('hold.check_back'))
@@ -606,25 +623,43 @@ try {
           approval: record.approval?.decision,
           statementDigest: record.approval?.statementDigest,
         })),
-    ) + `; the view's statement digest: ${view.statementDigest}`,
+    ) + `; the view's statement digest: ${view.statementDigest}; the hold's sequence: ${JSON.stringify(holdSequence)}`,
   );
 
   const planRecords = caller.filter((record) => record.phase === 'plan' && record.outcome === 'allow');
   const planRequired = caller.filter((record) => record.phase === 'denied' && record.rulesFired.includes('plan.required'));
   const ranDirectly = (tool: string, planned: boolean): boolean =>
     ['authorized', 'completed'].every(
-      (phase) => caller.filter((record) => record.tool === tool && record.phase === phase && record.holdId === null && (record.planId !== null) === planned).length === 1,
+      (phase) =>
+        caller.filter(
+          (record) => record.tool === tool && record.phase === phase && record.outcome === 'allow' && record.holdId === null && (record.planId !== null) === planned,
+        ).length === 1,
     );
   const upstreamRecords = caller.filter((record) => record.tool === 'issue_refund' || record.tool === 'lookup_invoice');
+  // Every record is accounted for: the hold's 5, one per check-back, and the 6 named here.
+  const expectedCallerRecords = 5 + checkBacks + 6;
+  const [firstRecord] = evidence;
+  const gaps = evidence.filter((record) => record.phase === 'gap' || record.phase === 'alarm_gap');
   check(
     planRecords.length === 1 &&
       planRequired.length === 1 &&
       ranDirectly('lookup_invoice', false) &&
       ranDirectly('issue_refund', true) &&
-      upstreamRecords.every((record) => record.upstream === 'counting'),
+      upstreamRecords.every((record) => record.upstream === 'counting') &&
+      caller.length === expectedCallerRecords &&
+      firstRecord?.phase === 'checkpoint' &&
+      firstRecord.reason === 'first' &&
+      gaps.length === 0,
     'auditor',
-    `the other records: the plan (allow); denied (plan.required); authorized and completed for lookup_invoice and the planned refund; every record about the upstream's tools names upstream "counting"`,
-    JSON.stringify(caller.map((record) => ({ evidenceSeq: record.evidenceSeq, phase: record.phase, tool: record.tool, rules: record.rulesFired, upstream: record.upstream }))),
+    `the other records: the plan (allow); denied (plan.required); authorized and completed (allow) for lookup_invoice and the planned refund; every record about the upstream's tools names upstream "counting"; ` +
+      `${caller.length} caller records, each accounted for; the first record is the deployment's first checkpoint; no gap or alarm_gap record`,
+    JSON.stringify(
+      evidence.map((record) =>
+        'principalKey' in record
+          ? { evidenceSeq: record.evidenceSeq, phase: record.phase, outcome: record.outcome, tool: record.tool, rules: record.rulesFired, holdId: record.holdId, upstream: record.upstream }
+          : { evidenceSeq: record.evidenceSeq, phase: record.phase },
+      ),
+    ) + `; ${caller.length} caller records, ${expectedCallerRecords} expected`,
   );
 
   const verified = await mcpack(['journal', 'verify', journalDir, '--json', '--checkpoints', join(evidenceDir, 'checkpoints.jsonl')]);
