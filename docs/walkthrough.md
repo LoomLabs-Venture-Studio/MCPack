@@ -1,0 +1,181 @@
+# Walkthrough: the end-to-end example (v2.0)
+
+The end-to-end example runs MCPack 2.0's whole decision path on one machine, with no credentials and no network. An agent is refused without a plan, declares one, and is held on a refund over the rulebook's threshold. A person approves the hold through the approver API, and MCPack runs the refund itself, exactly once. The agent's check-back gets the stored result, and an auditor verifies the evidence chain and the journal.
+
+It uses only the package's public API (`@llvs/mcpack`), the MCP SDK and `node:*`, as code outside MCPack would; a test in `npm test` refuses any other import under `examples/`. CI runs it on Linux and macOS (the `e2e-example` job).
+
+> **Status.** v2.0 is in progress and not on npm yet (`npm install @llvs/mcpack` installs 1.1.x). The example runs from a clone of the repository, against the package as built there.
+
+## Running it
+
+In a clone, with Node.js 22.13 or later on Linux or macOS (on Windows, inside WSL):
+
+```sh
+npm ci
+npm run build
+npm run example:e2e
+```
+
+- **Build first.** The example imports the package by its own name, `@llvs/mcpack`, which resolves to the built `dist/`.
+- **One line per step.** Each step prints `PASS` or `FAIL`. The run exits 0 only when all 26 checks pass, and 1 at the first that fails. It takes a second or two.
+- **A run directory** under the system's temporary directory holds the keys, the journal, the evidence and the upstream's ledger. It must be on a local disk (the journal refuses tmpfs): set `TMPDIR` if yours isn't. A passing run removes it; `npm run example:e2e -- --keep` keeps it, and a failing run always keeps it and prints its path.
+- **POSIX only.** The journal, the approver's Unix socket and `fileKeyProvider` need Linux or macOS. On native Windows the example refuses and points to WSL.
+
+## Three processes
+
+```
+run.ts                        the agent, the approver and the auditor
+└─ gate.ts                    MCPack in proxy mode, started over stdio as a client starts a server
+   └─ counting-upstream.mjs   the MCP server behind the gate, started by MCPack
+```
+
+- **`run.ts`** plays three roles. The agent is an SDK 2.x `Client` that starts `gate.ts` through the SDK's `StdioClientTransport`, as an MCP client starts a stdio server. The approver uses `createApproverClient({ journal })`, which reaches the gate over its Unix socket as another process would. The auditor reads the evidence sink's files and runs `mcpack journal verify`.
+- **`gate.ts`** is the deployment: `createMCPackProxy` in front of one stdio upstream, with the checked-in manifest and its hash, the deployment keys, the journal (with the default file sink), and two roles: `agent` calls the two tools, `finance` approves and calls nothing. Stdio's caller is a static principal with role `agent`; the developer approver is another static principal, with role `finance`.
+- **`counting-upstream.mjs`** is a real MCP server with two tools, `lookup_invoice` and `issue_refund`. Before it answers a `tools/call`, it appends the call to a ledger with the exact `arguments` and `_meta` it received. The ledger counts deliveries, not effects: nothing in it deduplicates, so a second run of the held refund would show as a second line.
+
+The agent uses the SDK's `legacy` handshake, because `auto` would first start a short-lived second copy of the gate to probe for the 2026 protocol; MCPack would handle two copies anyway, through the journal every copy of a deployment shares ([Several copies of a deployment](journal.md#several-copies-of-a-deployment)).
+
+## What each step shows
+
+From a run (hold IDs and times change from run to run).
+
+### Setup
+
+```
+PASS  setup     mcpack keys init: key IDs request r1, requestState s1, content c1, webhook w1, principal p1 (mode 600; keys never printed)
+PASS  setup     the developer approver's token file (mode 600; never printed)
+```
+
+- `mcpack keys init` writes the five deployment keys in the shape `fileKeyProvider` reads, with mode 600, and prints only their IDs.
+- The developer approver's token is 32 random bytes in a file with mode 600. The developer approver is for local development: any process of the same OS user can read that file.
+
+### The agent, before anyone approves
+
+```
+PASS  agent     connected to the gate over stdio (MCPack started the counting upstream)
+PASS  agent     tools/list: search_tools, declare_intent, call_tool (no schema dump)
+PASS  agent     search_tools "refund an invoice": issue_refund, lookup_invoice, with schemas
+PASS  agent     lookup_invoice inv_1002 (needs no plan): ran, {"invoice_id":"inv_1002","customer":"cus_grace","amount":31000,"paid":true}
+PASS  agent     issue_refund inv_1001 2500 cents without a plan: PLAN_REQUIRED, nothing delivered
+PASS  agent     declare_intent (issue_refund, at most 2 calls and 27500 cents): approved by rule
+PASS  agent     issue_refund inv_1001 2500 cents under the plan: ran, "Refunded 2500 cents on inv_1001 (delivery 2 at this upstream)."
+PASS  agent     issue_refund inv_1002 25000 cents (over 10000): held as hold_MOfY2hi7Faj4KmxYcn9Nw9AEOqcU5z88, nothing delivered
+PASS  agent     check back before approval: still held, nothing delivered
+```
+
+- `tools/list` gives MCPack's three tools, not the upstream's schemas. `search_tools` returns the role's tools that match the query, with their schemas.
+- `lookup_invoice` needs no plan (`"needsPlan": false` in the rulebook), so it runs at once.
+- `issue_refund` needs a plan. Without one it is refused with `PLAN_REQUIRED`, and the ledger shows that nothing reached the upstream.
+- `declare_intent` names the tool and the plan's limits: 2 calls and 27,500 cents. They fit the rulebook's automatic caps for any role (`planCaps["*"]`: 5 calls and 50,000 cents), so the plan is approved by rule and the agent gets a `plan_handle` to pass with its calls.
+- A 2,500-cent refund under the plan runs. A 25,000-cent one is over the rulebook's `approvalThreshold` of 10,000 cents, so it is held for role `finance`: the agent gets a `hold_id`, and nothing reaches the upstream. A check-back with the `hold_id` before anyone decides says it is still held.
+
+### The approver
+
+```
+PASS  gate      ready: the approver listener is active (listener.whenActive())
+PASS  approver  createApproverClient({ journal }), listHolds pending: hold_MOfY2hi7Faj4KmxYcn9Nw9AEOqcU5z88 (call hold, issue_refund)
+PASS  approver  getHold: effect refund, measure 25000, unit cents, cumulative 25000, target inv_1002, mixedScript false, nonAscii false; request {"tool":"issue_refund","args":{"amount":25000,"invoice_id":"inv_1002"}}; not a self-approval
+PASS  approver  decide approve (bound to the statement digest): executing
+PASS  approver  decide approve again: the hold's status (executing), nothing started
+PASS  approver  decide deny after the approval: already_decided
+```
+
+- The gate prints `ready` once `listener.whenActive()` resolves, so nothing polls for the socket.
+- `createApproverClient({ journal })` finds the deployment's socket from its journal directory, as `mcpack-approve --journal` does.
+- `getHold` shows what the approver decides on: the facts the gate read from the arguments (the effect, the measure in its unit, the target) and the exact request. The decision names the hold's statement digest, so it approves that request and no other. The approver is a different principal from the agent, so this isn't a self-approval.
+- The first decision wins. The same decision repeated by the same approver answers the hold's current status (`executing` or `completed`, by timing) and starts nothing. The other decision is refused with `already_decided`.
+
+### Exactly once
+
+```
+PASS  agent     check back after approval: the stored result after 6 ms, "Refunded 25000 cents on inv_1002 (delivery 3 at this upstream)."
+PASS  agent     check back again, directly and through call_tool: the same stored result, nothing run again
+PASS  ledger    issue_refund inv_1002: delivered exactly once, canonical arguments, _meta only mcpack/execution-id and mcpack/idempotency-key
+PASS  ledger    issue_refund inv_1001 and lookup_invoice inv_1002: delivered once each, without _meta; 3 deliveries in all
+```
+
+- MCPack ran the approved refund itself. The agent's check-back returns the stored result, the same every time, directly or through `call_tool`, and never runs the call again.
+- The ledger has one delivery of the held refund. Its arguments are the canonical form of what the agent sent: the gate forwards its own validated copy, without `plan_handle`. Its `_meta` holds only MCPack's two keys, `mcpack/execution-id` and `mcpack/idempotency-key`. The direct calls arrived without `_meta`.
+
+### Stopping, then the audit
+
+```
+PASS  gate      stopped (stdin ended): handle.destroy() finished in 24 ms: the final drain ran, then the journal and the upstream closed
+PASS  auditor   readFileSinkRecords and verifyEvidenceChain (sha384, c1/p1): 16 records, evidenceSeq 1-16, every hash recomputed
+PASS  auditor   the hold's records: held (hold.threshold); denied (hold.check_back) for the early check-back, 4 in all; approval (static, selfApproval false) just before the one authorized; one completed; the refused deny (approval.already_decided)
+PASS  auditor   the other records: the plan (allow); denied (plan.required); authorized and completed for lookup_invoice and the planned refund; every record about the upstream's tools names upstream "counting"
+PASS  auditor   mcpack journal verify --json --checkpoints: no damage, no divergence (2 checkpoints); the sink's last evidenceSeq 16 is the journal's
+PASS  all 26 checks in 1.2 s
+```
+
+- When the agent closes, the gate's stdin ends, and it awaits `handle.destroy()`: the last evidence goes to the sink, then the journal and the upstream close. The gate treats SIGTERM the same way, so a client that stops waiting and signals it still gets the whole shutdown.
+- The auditor reads the sink's files with `readFileSinkRecords` and recomputes every hash with `verifyEvidenceChain`, given the hash method and the content and principal key IDs that `keys init` printed.
+- It finds the hold's records in order: `held` (rule `hold.threshold`), the `approval` (by a static approver, not a self-approval), one `authorized` and one `completed`, and the refused deny. The run's `authorized` record is the next evidence record after its `approval`, with the same statement digest.
+- A check-back's `denied` record (rule `hold.check_back`) doesn't name the hold, since the `hold_id` is the caller's to give. The auditor ties those records to the hold by count (one per check-back sent, 4 in all) and by order (the early one between `held` and `approval`).
+- `mcpack journal verify --checkpoints` reads the journal offline: no damage, no divergence from the checkpoints in the sink, and the sink holds the journal's last evidence record.
+
+## Breaking it on purpose
+
+Each of these makes the run exit 1, at the check that guards the property:
+
+| Break | How | Where it fails |
+|---|---|---|
+| The held refund delivered twice | `MCPACK_E2E_FAULT=deliver-twice npm run example:e2e`: the upstream records the call MCPack runs on approval twice, as if the gate had sent it twice | `FAIL  ledger    issue_refund inv_1002: delivered exactly once, …`, with `issue_refund for inv_1002 was delivered 2 times, not once` |
+| An evidence record lost | `MCPACK_E2E_FAULT=drop-evidence npm run example:e2e`: one record is removed from the sink's first file before the audit | `FAIL  auditor   readFileSinkRecords and verifyEvidenceChain …`, with `evidence record 3 (input 1) follows evidence record 1: a record is missing or out of order.` |
+| An unreviewed rulebook | Change one byte of `examples/e2e/manifest.json`, for example `"calls": 5` to `"calls": 6`, and run `npm run example:e2e` | The gate refuses to start: `MCPack: the manifest's hash is sha384:… but config.manifest.hash is sha384:…. If the change was reviewed, update config.manifest.hash.` `npm test` fails too, in `test/e2e-manifest.test.ts`. Undo the edit afterwards. |
+
+Any other value of `MCPACK_E2E_FAULT` exits 2.
+
+## The files
+
+In [`examples/e2e/`](https://github.com/LoomLabs-Venture-Studio/MCPack/tree/main/examples/e2e):
+
+| File | What it is |
+|---|---|
+| [`run.ts`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/run.ts) | The driver: the agent, the approver and the auditor, one line per check |
+| [`gate.ts`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/gate.ts) | The deployment: `createMCPackProxy` with the manifest's hash as a literal, the keys, the journal, the roles, the static principals and the approver listener; it stops with `await handle.destroy()` |
+| [`counting-upstream.mjs`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/counting-upstream.mjs) | The upstream: an SDK 2.x stdio server with `lookup_invoice` and `issue_refund`, and its ledger |
+| [`manifest.json`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/manifest.json) | The manifest: deployment `mcpack-e2e-example`, generation 1, evidence profile `facts`, the rulebook and the two tools' pins |
+| [`ledger.ts`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/ledger.ts) | The ledger's format; `canonicalise`, the example's own RFC 8785 canonical JSON, with no dependencies, so an auditor can copy the file; and `checkDelivery`: exactly one delivery, canonical arguments, the right `_meta` |
+| [`stripe.ts`](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/examples/e2e/stripe.ts) | The Stripe check's key rule ([below](#the-stripe-check)) |
+
+Their tests run in `npm test`: `test/examples-guard.test.ts` (the imports), `test/e2e-manifest.test.ts` (the pins and the hash literal), `test/e2e-ledger.test.ts` (the ledger checker catches a second delivery, and `canonicalise` refuses what RFC 8785 refuses) and `test/e2e-stripe.test.ts` (the key rule).
+
+## Adapting it
+
+To put the gate in front of your own stdio server, change the upstream and the roles in `gate.ts`, and write your rulebook into the manifest. These replace the hand work:
+
+- **Pins: `mcpack manifest pins`.** `mcpack manifest pins --upstream counting -- node examples/e2e/counting-upstream.mjs` starts the command as proxy mode starts an upstream and prints the manifest's `tools` array for it ([Generating the pins](manifest.md#generating-the-pins)). `mcpack manifest hash <file>` then prints the hash for `config.manifest.hash`. In build and wrap mode, `manifestToolPins` computes the pins in code.
+- **Keys: `mcpack keys init <file>`** writes a key file for `fileKeyProvider` ([`keys init`](journal.md#keys-init)).
+- **Readiness: `await listener.whenActive(signal)`** resolves once the copy listens on the approver socket ([Several copies](approvals.md#several-copies)).
+- **Approving from another process: `createApproverClient({ journal, token })`**, or from a terminal, `mcpack-approve list`, `show` and `approve` with `--journal <dir> --token-file <file>` ([The developer CLI](approvals.md#the-developer-cli-mcpack-approve)).
+- **Stopping: `await handle.destroy()`**, on stdin's end and on SIGTERM, so the final drain sends the last evidence before the process exits ([Stopping a copy](journal.md#stopping-a-copy)).
+- **Auditing: `readFileSinkRecords(dir)` and `verifyEvidenceChain`** ([The file sink](evidence.md#the-file-sink)), and `mcpack journal verify <journal.dir> --json --checkpoints <file>` ([`journal verify`](journal.md#journal-verify)).
+
+Inside this repository, run `mcpack` as the package's own command with Node after a build (`node dist/bin/mcpack.js …`), as `run.ts` does.
+
+The example keeps everything in one temporary directory so it can remove it. A deployment keeps `journal.dir` on a local disk that survives restarts, and its key file elsewhere. Its approvers present verified tokens over the approver API; the developer approver is for local development.
+
+## What it doesn't show
+
+- **HTTP.** The agent and the approver reach the gate over stdio and a Unix socket. Over HTTP, MCPack serves only callers whose bearer token its verifier accepts (`identity.verifier`), and the approver API wants a verified approver token for its own audience. Showing that without credentials needs a local token issuer, and the only one is in MCPack's own tests, not in the public API. An HTTP variant is left for a later release.
+- **Several copies.** The example runs one copy of the gate. Copies sharing one journal are covered by MCPack's multi-process tests.
+- **A payment system.** The upstream counts deliveries; it moves no money. See the Stripe check, next.
+
+## The Stripe check
+
+The plan for the Stripe check is the same driver against Stripe's test mode, `npm run example:e2e -- --upstream stripe`, run by hand and never in CI, which holds no Stripe key. It can check only the gate's at-most-once: `@stripe/mcp` doesn't pass MCPack's idempotency key on to Stripe, so the counting upstream stays the proof that runs in CI.
+
+**The key.** It takes only a test-mode key: `STRIPE_SECRET_KEY` must start with `sk_test_` or `rk_test_`, followed by letters and digits. A live key, a publishable key, an empty or missing one, or anything else is refused with exit 2 before anything starts (no run directory, no keys, no gate, no upstream), and the key is never printed. With a live key it prints:
+
+```
+STRIPE_SECRET_KEY isn't a test-mode key: the Stripe check takes only a key that starts with sk_test_ or rk_test_, followed by letters and digits, so it can never act on live data. The key is not shown.
+```
+
+**The scenario isn't in this release.** With a test-mode key, the driver starts nothing either, exits 2 and says why. The scenario was planned on a refund tool whose arguments name the amount and the payment: the rulebook would hold a refund over a threshold it reads from the amount, and the driver would count the refunds on a test PaymentIntent afterwards. Stripe's MCP server, which `@stripe/mcp` relays to, has since replaced those tools with general ones (checked on 2026-12-11):
+
+- A refund is a call to `stripe_api_write` with the API operation's ID and free-form parameters. A rulebook `measure` must point at an argument the tool's input schema declares, so it can't read the amount.
+- Stripe can hold a refund made through its MCP server for its own approval; for agent API keys it does by default.
+- Stripe's documentation says that from 2027-01-11 its MCP server accepts only agent API keys and OAuth, not other secret keys. Agent keys are still `sk_` or `rk_` keys, so a test-mode one passes the check above.
+
+A Stripe scenario on that surface needs its own design.

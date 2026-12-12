@@ -899,12 +899,38 @@ async function serve(root: string): Promise<number> {
     void stop('unexpected rejection', 1);
   });
 
+  /**
+   * Carry 17: whether this copy's first claim of the listener duty has settled. It has once this copy listened, or
+   * once another copy answered on the deployment's socket while this one didn't (so that copy holds the duty).
+   * Before that, a copy that doesn't listen may still be claiming: it stays 'starting' and says nothing about standing
+   * by. After it, not listening is standing by (a copy loses the duty only to another copy's claim).
+   */
+  let claimSettled = false;
+  let probing = false;
+  const listenerState = (): CopyStatus['listener'] => {
+    if (listener === undefined) return 'starting';
+    if (listener.active) {
+      claimSettled = true;
+      return 'active';
+    }
+    if (claimSettled) return 'standby';
+    if (!probing) {
+      probing = true;
+      void socketAnswers(paths.socket).then((answers) => {
+        // An answer while this copy still doesn't listen is another copy's (this copy's own socket would be active).
+        if (answers && listener?.active === false) claimSettled = true;
+        probing = false;
+      });
+    }
+    return 'starting';
+  };
+
   /** Every 250 ms: the listener and the other duties, logged when they change; the status file. */
   const tick = (): void => {
     if (stopping || assembled === undefined) return;
     const metrics = assembled.handle.metrics();
     const duties = metrics.duties === null ? [] : DUTY_NAMES.filter((name) => metrics.duties![name].held);
-    const state: CopyStatus['listener'] = listener === undefined ? 'starting' : listener.active ? 'active' : 'standby';
+    const state = listenerState();
     const epoch = metrics.duties?.listener.epoch ?? 0;
     const takeovers = Object.fromEntries(DUTY_NAMES.map((name) => [name, metrics.duties?.[name].takeovers ?? 0]).filter(([, n]) => n !== 0));
     let changed = JSON.stringify(takeovers) !== JSON.stringify(status.takeovers);
@@ -913,12 +939,11 @@ async function serve(root: string): Promise<number> {
     if (state !== status.listener) {
       changed = true;
       const who = `writer ${status.writer ?? '?'}, pid ${process.pid}`;
-      log.line(
-        'duty',
-        state === 'active'
-          ? `listener ACTIVE: this copy (${who}) holds the listener duty and answers on the approver socket (epoch ${epoch})`
-          : `listener standby: this copy (${who}) stands by; another copy holds the listener duty`,
-      );
+      if (state === 'active') {
+        log.line('duty', `listener ACTIVE: this copy (${who}) holds the listener duty and answers on the approver socket (epoch ${epoch})`);
+      } else if (state === 'standby') {
+        log.line('duty', `listener standby: this copy (${who}) stands by; another copy holds the listener duty`);
+      }
     }
     if (duties.join(',') !== status.duties.join(',')) {
       changed = true;
@@ -1173,7 +1198,7 @@ function printConfig(root: string): number {
   const nvm = existsSync(join(homedir(), '.nvm', 'nvm.sh'));
   const select = nvm ? '. ~/.nvm/nvm.sh >/dev/null && nvm use 22.23.3 >/dev/null && ' : '';
   const dir = root === DEFAULT_ROOT ? '' : ` --dir ${root}`;
-  const line = `cd ${REPO} && ${select}exec npx tsx test/harness/rc19-server.ts${dir}`;
+  const line = `cd ${REPO} && ${select}exec npx --no-install tsx test/harness/rc19-server.ts${dir}`;
   const distro = process.env.WSL_DISTRO_NAME;
   const wslArgs = [...(distro === undefined || distro === '' ? [] : ['-d', distro]), '-e', 'bash', '-c'];
   const entry = { mcpServers: { 'mcpack-rc19': { command: 'wsl.exe', args: [...wslArgs, line] } } };
