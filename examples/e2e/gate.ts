@@ -28,8 +28,10 @@
  * It writes `e2e-gate: ready …` to stderr once the approver listener is
  * active. When its stdin ends (the agent closed) or on SIGTERM, it awaits
  * `handle.destroy()`, which sends the last evidence to the sink, writes
- * `e2e-gate: stopped …` and exits.
+ * `e2e-gate: stopped …` and exits. Its last line is `e2e-gate: exit <code>`,
+ * the code it exits with.
  */
+import { writeSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createMCPackProxy, fileKeyProvider } from '@llvs/mcpack';
@@ -75,6 +77,16 @@ function say(text: string): Promise<void> {
 }
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+// The exit code, as the process ends, for run.ts to check. Written synchronously: an 'exit' listener can't wait
+// for an asynchronous write. A process killed by a signal writes none, and run.ts reports that too.
+process.on('exit', (code) => {
+  try {
+    writeSync(2, `e2e-gate: exit ${code}\n`);
+  } catch {
+    // stderr is gone: run.ts sees no exit line and fails.
+  }
+});
 
 const dir = process.argv[2];
 if (dir === undefined || !isAbsolute(dir)) {

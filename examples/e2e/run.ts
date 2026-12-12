@@ -43,7 +43,7 @@
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -76,10 +76,13 @@ const FAULTS = {
   'view-differs': 'the approver is shown 2500 cents (the request, its display and the facts) where 25000 cents will run',
   'drop-last-checkpoint': "the last checkpoint is removed from the sink's checkpoints.jsonl before the audit, as if the shutdown had not anchored the sink's last record",
   'evidence-after-delivery': "the upstream notes the journal's size from before the run's authorized record, as if the gate had delivered the call before writing it",
+  'torn-journal-tail': "the start of a batch is appended to the journal before the audit, as if a write had been cut off after the shutdown's last batch",
+  'torn-checkpoint-line': 'an incomplete line is appended to checkpoints.jsonl before the audit, as if an append had been cut off',
+  'stderr-error-line': "the upstream writes an MCPack shutdown error line to the gate's stderr while the gate stops",
 } as const;
 type Fault = keyof typeof FAULTS;
 /** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
-const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown', 'evidence-after-delivery']);
+const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown', 'evidence-after-delivery', 'stderr-error-line']);
 
 const PLAN = {
   goal: 'Refund two invoices for one customer',
@@ -257,16 +260,27 @@ function dropEvidenceRecord(evidenceDir: string, index: number): void {
 }
 
 /**
- * The last checkpoint in a `checkpoints.jsonl` (docs/evidence.md): one per line, in the order appended;
- * blank lines skipped; a last line without its newline is an append that never completed, so it is ignored.
+ * The checkpoints in a `checkpoints.jsonl` (docs/evidence.md), in the order appended: one per line; blank
+ * lines skipped; a last line without its newline is an append that never completed, so it is left out.
  */
-function lastCheckpoint(file: string): Checkpoint | undefined {
-  if (!existsSync(file)) return undefined;
+function checkpointsIn(file: string): Checkpoint[] {
+  if (!existsSync(file)) return [];
   const text = readFileSync(file, 'utf8');
   const complete = text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter((line) => line.trim() !== '');
-  const last = complete[complete.length - 1];
-  return last === undefined ? undefined : (JSON.parse(last) as Checkpoint);
+  return complete.map((line) => JSON.parse(line) as Checkpoint);
 }
+
+/**
+ * The one `MCPack:` line a clean run may print on the gate's stderr: the startup warning that the journal
+ * directory's fsync p99 puts the latency budget above its ceiling, which depends on the machine's disk.
+ */
+const MACHINE_WARNING = /^MCPack: warning: fsync p99 in the journal directory is /;
+
+/** A `sha384:` digest, as statement digests and policy hashes are written. */
+const SHA384 = /^sha384:[0-9a-f]{96}$/;
+
+/** A digest shortened for a PASS line: its method and 12 hex digits. */
+const short = (digest: string): string => `${digest.slice(0, digest.indexOf(':') + 13)}…`;
 
 /** Remove the last checkpoint from a `checkpoints.jsonl` (the drop-last-checkpoint self-test). */
 function dropLastCheckpoint(file: string): void {
@@ -460,6 +474,8 @@ try {
     view !== undefined &&
       view.status === 'pending' &&
       view.selfApproval === false &&
+      typeof view.statementDigest === 'string' &&
+      SHA384.test(view.statementDigest) &&
       sameJson(view.request, heldRequest) &&
       sameJson(parsed(view.requestDisplay), heldRequest) &&
       view.statement?.facts.measure === LARGE_REFUND.amount &&
@@ -547,6 +563,20 @@ try {
     `the gate exited without finishing handle.destroy():\n${gateLines.join('\n')}`,
   );
 
+  // The gate's exit code is its last line (gate.ts writes it as it exits), and MCPack logged no error or
+  // unexpected warning: operator lines start `MCPack:`.
+  const lastLine = gateLines[gateLines.length - 1];
+  const operatorLines = gateLines.filter((line) => line.startsWith('MCPack:') && !MACHINE_WARNING.test(line));
+  check(
+    lastLine === 'e2e-gate: exit 0' && operatorLines.length === 0,
+    'gate',
+    "exited with code 0; no MCPack: line on its stderr (but the machine's fsync warning, when its disk is slow)",
+    [
+      ...(lastLine === 'e2e-gate: exit 0' ? [] : [`the gate's last line is ${JSON.stringify(lastLine ?? null)}, not "e2e-gate: exit 0"`]),
+      ...operatorLines,
+    ].join('\n'),
+  );
+
   // Nothing may reach the upstream while the gate stops (a retried run, the sweep, a re-dispatch).
   // The gate's stderr has ended, and the upstream shares it, so the upstream has exited too.
   const ledgerAfterStop = ledgerText();
@@ -569,6 +599,9 @@ try {
   if (fault === 'drop-first-evidence') dropEvidenceRecord(evidenceDir, 0);
   const checkpointsFile = join(evidenceDir, 'checkpoints.jsonl');
   if (fault === 'drop-last-checkpoint') dropLastCheckpoint(checkpointsFile);
+  // A batch's first 20 bytes (its magic and part of its 44-byte header): a write cut off mid-header.
+  if (fault === 'torn-journal-tail') appendFileSync(join(journalDir, 'journal'), readFileSync(join(journalDir, 'journal')).subarray(0, 20));
+  if (fault === 'torn-checkpoint-line') appendFileSync(checkpointsFile, '{"deployment":"mcpack-e2e-example","evidenceHead":"sha384:');
   const records = await readFileSinkRecords(evidenceDir);
   const setting = { alg: 'sha384', contentKeyId: keyIds.content!, principalKeyId: keyIds.principal! } as const;
   const chain = verifyEvidenceChain(records, { setting });
@@ -608,6 +641,8 @@ try {
   // uncertain, no expiry). Only the run's completion and the refused deny may come in either order:
   // the run goes on while the approver decides again, unless the repeated approval saw it completed.
   const tagOf = (record: CallerEvidenceRecord): string => `${record.phase} ${record.outcome} (${record.rulesFired.join(', ')})`;
+  /** A record's decision: its decisionId up to the first dot. A run's later records add a suffix (`.completed`, `.uncertain`). */
+  const stemOf = (record: CallerEvidenceRecord): string => record.decisionId.split('.')[0]!;
   const holdSequence = caller.filter((record) => record.holdId === holdId).map(tagOf);
   const [HELD, APPROVED, RAN, DONE, REFUSED] = [
     'held hold (hold.threshold)',
@@ -627,11 +662,14 @@ try {
       approval!.approval.selfApproval === false &&
       runs.length === 1 &&
       run!.evidenceSeq === approval!.evidenceSeq + 1 &&
-      // The approval, and the run it started, name the statement the approver was shown.
+      // The approval, and the run it started, name the statement the approver was shown: a digest, never two absent ones.
+      typeof view.statementDigest === 'string' &&
+      SHA384.test(view.statementDigest) &&
       approval!.approval.statementDigest === view.statementDigest &&
       run!.approval?.statementDigest === view.statementDigest &&
       completions.length === 1 &&
       completion!.evidenceSeq > run!.evidenceSeq &&
+      stemOf(completion!) === run!.decisionId &&
       held1!.evidenceSeq < approval!.evidenceSeq &&
       earlyCheckBacks.length === 1 &&
       checkBackRecords.length === checkBacks &&
@@ -639,7 +677,7 @@ try {
       // The hold's own records name one request: the one held.
       [approval!, completion!, refused!].every((record) => record.argHash !== null && record.argHash === held1!.argHash),
     'auditor',
-    `the hold's records, in order and nothing else: held (hold.threshold), approval (approval.approved), authorized (hold.run), then completed (hold.completed) and the refused deny (approval.already_decided); ` +
+    `the hold's records, in order and nothing else: held (hold.threshold), approval (approval.approved), authorized (hold.run), then its completed (hold.completed, of the run's decision) and the refused deny (approval.already_decided); ` +
       `the approval (static, selfApproval false) just before the authorized, both naming the statement digest the approver was shown; one argHash on the held, approval and completed records; ` +
       `denied (hold.check_back) for the early check-back, ${checkBacks} in all`,
     JSON.stringify(
@@ -660,18 +698,32 @@ try {
 
   const planRecords = caller.filter((record) => record.phase === 'plan' && record.outcome === 'allow');
   const planRequired = caller.filter((record) => record.phase === 'denied' && record.rulesFired.includes('plan.required'));
-  const ranDirectly = (tool: string, planned: boolean): boolean =>
-    ['authorized', 'completed'].every(
-      (phase) =>
-        caller.filter(
-          (record) => record.tool === tool && record.phase === phase && record.outcome === 'allow' && record.holdId === null && (record.planId !== null) === planned,
-        ).length === 1,
+  /** A direct call's records: one authorized and one completed (both allow), in that order, of one decision. */
+  const ranDirectly = (tool: string, planned: boolean): boolean => {
+    const of = (phase: string): CallerEvidenceRecord[] =>
+      caller.filter(
+        (record) => record.tool === tool && record.phase === phase && record.outcome === 'allow' && record.holdId === null && (record.planId !== null) === planned,
+      );
+    const [authorized, ...moreAuthorized] = of('authorized');
+    const [completed, ...moreCompleted] = of('completed');
+    return (
+      authorized !== undefined &&
+      completed !== undefined &&
+      moreAuthorized.length === 0 &&
+      moreCompleted.length === 0 &&
+      authorized.evidenceSeq < completed.evidenceSeq &&
+      stemOf(completed) === authorized.decisionId
     );
+  };
   const upstreamRecords = caller.filter((record) => record.tool === 'issue_refund' || record.tool === 'lookup_invoice');
-  // Every record is accounted for: the hold's 5, one per check-back, and the 6 named here.
+  // Every record is accounted for: the deployment's first checkpoint, the only gate record (no gap, alarm_gap,
+  // clock or later checkpoint record), then the caller records: the hold's 5, one per check-back, and the 6 named here.
   const expectedCallerRecords = 5 + checkBacks + 6;
   const [firstRecord] = evidence;
-  const gaps = evidence.filter((record) => record.phase === 'gap' || record.phase === 'alarm_gap');
+  const gateRecords = evidence.filter((record) => !('principalKey' in record));
+  // One rulebook was in force throughout: every record carries the policyHash of the deployment's first record.
+  const policy = firstRecord?.policyHash;
+  const otherPolicies = evidence.filter((record) => record.policyHash !== policy);
   check(
     planRecords.length === 1 &&
       planRequired.length === 1 &&
@@ -681,17 +733,32 @@ try {
       caller.length === expectedCallerRecords &&
       firstRecord?.phase === 'checkpoint' &&
       firstRecord.reason === 'first' &&
-      gaps.length === 0,
+      gateRecords.length === 1 &&
+      evidence.length === 1 + expectedCallerRecords &&
+      policy !== undefined &&
+      SHA384.test(policy) &&
+      otherPolicies.length === 0,
     'auditor',
-    `the other records: the plan (allow); denied (plan.required); authorized and completed (allow) for lookup_invoice and the planned refund; every record about the upstream's tools names upstream "counting"; ` +
-      `${caller.length} caller records, each accounted for; the first record is the deployment's first checkpoint; no gap or alarm_gap record`,
+    `the other records: the plan (allow); denied (plan.required); for lookup_invoice and the planned refund, authorized then completed (allow), of one decision; every record about the upstream's tools names upstream "counting"; ` +
+      `${evidence.length} records, each accounted for: the deployment's first checkpoint, the only gate record (no gap, alarm_gap or clock record), then ${caller.length} caller records; ` +
+      `every record carries the deployment's policyHash (${policy === undefined ? '?' : short(policy)})`,
     JSON.stringify(
       evidence.map((record) =>
         'principalKey' in record
-          ? { evidenceSeq: record.evidenceSeq, phase: record.phase, outcome: record.outcome, tool: record.tool, rules: record.rulesFired, holdId: record.holdId, upstream: record.upstream }
-          : { evidenceSeq: record.evidenceSeq, phase: record.phase },
+          ? {
+              evidenceSeq: record.evidenceSeq,
+              phase: record.phase,
+              outcome: record.outcome,
+              decisionId: record.decisionId,
+              tool: record.tool,
+              rules: record.rulesFired,
+              holdId: record.holdId,
+              upstream: record.upstream,
+              ...(record.policyHash === policy ? {} : { policyHash: record.policyHash }),
+            }
+          : { evidenceSeq: record.evidenceSeq, phase: record.phase, ...(record.policyHash === policy ? {} : { policyHash: record.policyHash }) },
       ),
-    ) + `; ${caller.length} caller records, ${expectedCallerRecords} expected`,
+    ) + `; ${evidence.length} records (${gateRecords.length} gate, ${caller.length} caller), ${1 + expectedCallerRecords} expected (1 gate, ${expectedCallerRecords} caller); the deployment's policyHash ${String(policy)}`,
   );
 
   // Evidence before acting: the gate writes a call's authorized record, durably, before the call may run.
@@ -750,7 +817,12 @@ try {
   );
 
   const verified = await mcpack(['journal', 'verify', journalDir, '--json', '--checkpoints', checkpointsFile]);
-  let report: { damage?: unknown; evidenceSeq?: { last?: unknown }; checkpoints?: { count?: unknown; divergence?: unknown } } = {};
+  let report: {
+    damage?: unknown;
+    tail?: unknown;
+    evidenceSeq?: { last?: unknown };
+    checkpoints?: { count?: unknown; tornLine?: unknown; divergence?: unknown };
+  } = {};
   try {
     report = JSON.parse(verified.stdout) as typeof report;
   } catch {
@@ -758,24 +830,42 @@ try {
   }
   const sinkLast = chain.ok ? chain.last?.evidenceSeq : undefined;
   check(
-    verified.code === 0 && report.damage === null && report.checkpoints?.divergence === null && report.evidenceSeq?.last === sinkLast,
+    // A stopped gate leaves no write half done: an incomplete last batch (`tail`) or checkpoint line (`tornLine`),
+    // which verify reports without failing, would be a write the shutdown cut off.
+    verified.code === 0 &&
+      report.damage === null &&
+      report.tail === null &&
+      report.checkpoints?.tornLine === false &&
+      report.checkpoints.divergence === null &&
+      report.evidenceSeq?.last === sinkLast,
     'auditor',
-    `mcpack journal verify --json --checkpoints: no damage, no divergence (${String(report.checkpoints?.count)} checkpoints); the sink's last evidenceSeq ${String(sinkLast)} is the journal's`,
-    `exit ${verified.code}: ${verified.stdout.trim()} ${verified.stderr.trim()}`,
+    `mcpack journal verify --json --checkpoints: no damage, no torn batch or checkpoint line, no divergence (${String(report.checkpoints?.count)} checkpoints); the sink's last evidenceSeq ${String(sinkLast)} is the journal's`,
+    [
+      ...(report.tail === null || report.tail === undefined ? [] : [`the journal ends in an incomplete batch: ${JSON.stringify(report.tail)}`]),
+      ...(report.checkpoints?.tornLine === true ? ['checkpoints.jsonl ends in an incomplete line'] : []),
+      `exit ${verified.code}: ${verified.stdout.trim()} ${verified.stderr.trim()}`,
+    ].join('\n'),
   );
 
   // No divergence says only that each checkpoint matches the journal. The shutdown's last checkpoint must
   // also anchor everything the sink holds, so a rewrite of the sink's tail can't go unnoticed.
-  const latest = lastCheckpoint(checkpointsFile);
+  const checkpoints = checkpointsIn(checkpointsFile);
+  const latest = checkpoints[checkpoints.length - 1];
   const tail = chain.ok ? chain.last : null;
-  const short = (digest: string): string => `${digest.slice(0, 'sha384:'.length + 12)}…`;
+  const checkpointPolicies = checkpoints.filter((checkpoint) => checkpoint.policyHash !== policy);
   check(
-    latest !== undefined && tail !== null && latest.evidenceSeq === tail.evidenceSeq && latest.evidenceHead === tail.hash,
+    latest !== undefined && tail !== null && latest.evidenceSeq === tail.evidenceSeq && latest.evidenceHead === tail.hash && checkpointPolicies.length === 0,
     'auditor',
-    `checkpoints.jsonl: the last checkpoint anchors the sink's last record (evidenceSeq ${String(tail?.evidenceSeq)}, evidenceHead ${tail === null ? '?' : short(tail.hash)})`,
+    `checkpoints.jsonl: the last checkpoint anchors the sink's last record (evidenceSeq ${String(tail?.evidenceSeq)}, evidenceHead ${tail === null ? '?' : short(tail.hash)}); ` +
+      `every checkpoint names the deployment's policyHash`,
     latest === undefined
       ? `${checkpointsFile} holds no checkpoint`
-      : `the last checkpoint names evidenceSeq ${latest.evidenceSeq} (${latest.evidenceHead}), but the sink's last record is evidenceSeq ${String(tail?.evidenceSeq)} (${String(tail?.hash)})`,
+      : [
+          ...(tail !== null && latest.evidenceSeq === tail.evidenceSeq && latest.evidenceHead === tail.hash
+            ? []
+            : [`the last checkpoint names evidenceSeq ${latest.evidenceSeq} (${latest.evidenceHead}), but the sink's last record is evidenceSeq ${String(tail?.evidenceSeq)} (${String(tail?.hash)})`]),
+          ...checkpointPolicies.map((checkpoint) => `the checkpoint at seq ${checkpoint.seq} names policyHash ${checkpoint.policyHash}, not the deployment's ${String(policy)}`),
+        ].join('\n'),
   );
 
   out(`PASS  all ${checks} checks in ${((performance.now() - started) / 1000).toFixed(1)} s`);
