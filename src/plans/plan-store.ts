@@ -811,11 +811,16 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     const admitted = recording
       ? evidence({ ...base, outcome: held ? 'hold' : 'allow', rulesFired: fired, planId, ...(holdId === undefined ? {} : { holdId }) })
       : undefined;
-    const burstRecord = (): CallerEvidenceRecord => evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' });
-    if (
-      recordBytesOf(planKey, worstPlan(plan)) > PERSISTED_LIMITS.recordBytes ||
-      (admitted !== undefined && (!fitsRecord(admitted) || !fitsRecord(burstRecord())))
-    ) {
+    // An unused burst's record (20-RV-12) is an alert written beside the plan's own, in the same batch and under the same
+    // decision ID, only when a burst applies, which the state at commit decides, not the request. So it is never measured
+    // to admit the plan: it takes the request's arguments when they fit and is written without them when they don't, as a
+    // refusal's record is (`deny`). The `raw` profile's arguments stay on the records that decide the plan (`admitted`,
+    // measured above), and a plan within its own limits is never refused for an alert.
+    const burstRecord = (): CallerEvidenceRecord => {
+      const full = evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' });
+      return fitsRecord(full) ? full : withoutArgs(full);
+    };
+    if (recordBytesOf(planKey, worstPlan(plan)) > PERSISTED_LIMITS.recordBytes || (admitted !== undefined && !fitsRecord(admitted))) {
       planRecordTooLarge += 1;
       return deny(ring, base, 'record_too_large');
     }

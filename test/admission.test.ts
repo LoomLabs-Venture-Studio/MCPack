@@ -1182,15 +1182,15 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     expect(f.gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 0, recordTooLargeAtDecision: 1 });
   });
 
-  it('the raw profile\'s boundary, byte by byte: four tools with ten padded targets and six with nine, a goal of up to 345 characters is approved with its arguments in its record, and 346 or more refused record_too_large, with its denial record; the store refuses nothing', async () => {
+  it('the raw profile\'s boundary, byte by byte: four tools with ten padded targets and six with nine, a goal of up to 365 characters is approved with its arguments in its record, and 366 or more refused record_too_large, with its denial record; the store refuses nothing', async () => {
     const f = bigPlans('raw');
     const targets = paddedTargets((i) => (i < 4 ? 10 : 9));
-    for (let goal = 325; goal <= 365; goal += 1) {
+    for (let goal = 345; goal <= 385; goal += 1) {
       const reply = await f.declare({ goal: 'g'.repeat(goal), targets });
       const decisionId = /"?(dec_[A-Za-z0-9_-]+)/.exec(textOf(reply))?.[1];
       const records = await planRecords(f.memory);
-      const record = records.find((r) => (goal <= 345 ? r.outcome === 'allow' && (r.args as { goal?: string } | undefined)?.goal?.length === goal : r.decisionId === decisionId));
-      if (goal <= 345) {
+      const record = records.find((r) => (goal <= 365 ? r.outcome === 'allow' && (r.args as { goal?: string } | undefined)?.goal?.length === goal : r.decisionId === decisionId));
+      if (goal <= 365) {
         expect(statusOf(reply)).toBe('approved');
         expect(Object.hasOwn(record!, 'args')).toBe(true);
       } else {
@@ -1200,7 +1200,7 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
       }
       expect(f.refusedByStore).toEqual([]);
     }
-    expect(await count(f.memory, 'plan/')).toBe(345 - 325 + 1);
+    expect(await count(f.memory, 'plan/')).toBe(365 - 345 + 1);
   });
 
   // ─── 20-RV-12 #4b: the burst record is measured only where it is written ────────
