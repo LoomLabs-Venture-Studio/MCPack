@@ -695,10 +695,11 @@ try {
     );
   };
   const upstreamRecords = caller.filter((record) => record.tool === 'issue_refund' || record.tool === 'lookup_invoice');
-  // Every record is accounted for: the hold's 5, one per check-back, and the 6 named here.
+  // Every record is accounted for: the deployment's first checkpoint, the only gate record (no gap, alarm_gap,
+  // clock or later checkpoint record), then the caller records: the hold's 5, one per check-back, and the 6 named here.
   const expectedCallerRecords = 5 + checkBacks + 6;
   const [firstRecord] = evidence;
-  const gaps = evidence.filter((record) => record.phase === 'gap' || record.phase === 'alarm_gap');
+  const gateRecords = evidence.filter((record) => !('principalKey' in record));
   // One rulebook was in force throughout: every record carries the policyHash of the deployment's first record.
   const policy = firstRecord?.policyHash;
   const otherPolicies = evidence.filter((record) => record.policyHash !== policy);
@@ -711,13 +712,14 @@ try {
       caller.length === expectedCallerRecords &&
       firstRecord?.phase === 'checkpoint' &&
       firstRecord.reason === 'first' &&
-      gaps.length === 0 &&
+      gateRecords.length === 1 &&
+      evidence.length === 1 + expectedCallerRecords &&
       policy !== undefined &&
       SHA384.test(policy) &&
       otherPolicies.length === 0,
     'auditor',
     `the other records: the plan (allow); denied (plan.required); for lookup_invoice and the planned refund, authorized then completed (allow), of one decision; every record about the upstream's tools names upstream "counting"; ` +
-      `${caller.length} caller records, each accounted for; the first record is the deployment's first checkpoint; no gap or alarm_gap record; ` +
+      `${evidence.length} records, each accounted for: the deployment's first checkpoint, the only gate record (no gap, alarm_gap or clock record), then ${caller.length} caller records; ` +
       `every record carries the deployment's policyHash (${policy === undefined ? '?' : short(policy)})`,
     JSON.stringify(
       evidence.map((record) =>
@@ -735,7 +737,7 @@ try {
             }
           : { evidenceSeq: record.evidenceSeq, phase: record.phase, ...(record.policyHash === policy ? {} : { policyHash: record.policyHash }) },
       ),
-    ) + `; ${caller.length} caller records, ${expectedCallerRecords} expected; the deployment's policyHash ${String(policy)}`,
+    ) + `; ${evidence.length} records (${gateRecords.length} gate, ${caller.length} caller), ${1 + expectedCallerRecords} expected (1 gate, ${expectedCallerRecords} caller); the deployment's policyHash ${String(policy)}`,
   );
 
   // Evidence before acting: the gate writes a call's authorized record, durably, before the call may run.
