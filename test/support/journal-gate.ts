@@ -345,7 +345,16 @@ export async function startGate(home: JournalHome, options: StartGateOptions): P
       hanging.clear();
       for (const go of waiting.splice(0)) go();
     },
-    sweep: () => createHoldStore({ store, contentKey: () => keys.content, principalKey: () => keys.principal, requestKey: () => keys.request, now: () => clock.now() }).sweep(),
+    // As the gate's sweep (gate.ts): a dead letter is kept for its tool's retention.
+    sweep: () =>
+      createHoldStore({
+        store,
+        contentKey: () => keys.content,
+        principalKey: () => keys.principal,
+        requestKey: () => keys.request,
+        now: () => clock.now(),
+        deadLetterMs: (tool) => deadLetterRetentionMs(Object.hasOwn(rb.tools, tool) ? rb.tools[tool] : undefined),
+      }).sweep(),
     settled,
     advance(ms) {
       home.clock.t += ms;

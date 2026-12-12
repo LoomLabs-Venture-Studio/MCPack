@@ -390,7 +390,8 @@ describe('a run still going at a switch (20-FIX-1)', () => {
     expect(await first.decide(BOB, died)).toEqual({ ok: true, status: 'executing' });
     first.advance(700_000);
     await first.sweep();
-    expect((await first.record(died))!.executions.at(-1)).toMatchObject({ outcome: 'uncertain', errorClass: 'copy_died' });
+    const diedHold = (await first.record(died))!;
+    expect(diedHold.executions.at(-1)).toMatchObject({ outcome: 'uncertain', errorClass: 'copy_died' });
     // The subject: a run still going when its copy stops; the next start switches the content key.
     const running = await first.held('issue_refund', { invoice_id: 'inv-2', amount: 13_000, plan_handle: handle });
     expect(await first.decide(BOB, running)).toEqual({ ok: true, status: 'executing' });
@@ -432,6 +433,8 @@ describe('a run still going at a switch (20-FIX-1)', () => {
     const diedRecord = evidenceIn(diedBatch).find((r) => r['holdId'] === died)!;
     expect(diedRecord['rulesFired']).toEqual(['hold.uncertain', 'hold.copy_died']);
     expect(eventsIn(diedBatch)).toEqual([expect.objectContaining({ type: 'hold.uncertain', holdId: died })]);
+    // The sweep keeps its dead letter for the tool's retention too (3 days), as the switch does.
+    expect(diedHold.deadLetterUntil).toBe((diedRecord['ts'] as number) + 3 * DAY);
     expect(Object.keys(record).sort()).toEqual(Object.keys(diedRecord).sort());
     for (const field of ['v', 'phase', 'outcome', 'principalKey', 'role', 'tool', 'planId', 'policyHash']) expect(record[field]).toEqual(diedRecord[field]);
     // The journal and its evidence chain verify.
