@@ -1217,7 +1217,7 @@ export function createGate(opts: GateOptions): Gate {
     const decisionId = newDecisionId();
     if (RESERVED.has(name) || !toolNames.has(name)) {
       decisionCounts.denied += 1;
-      await recordDenied({ principal: caller, role, decisionId, tool: name, known: false, rulesFired: ['role.unknown_tool'] });
+      await recordDenied({ principal: caller, role, decisionId, tool: name, known: false, rulesFired: ['tool.unknown'] });
       return deny(name);
     }
     const retry = prompt !== undefined && prompt.requestState !== undefined;

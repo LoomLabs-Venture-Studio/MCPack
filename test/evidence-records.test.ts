@@ -377,7 +377,7 @@ describe('EVD-4: every refusal writes exactly one denied record before it is ans
     const cases: { readonly who: Principal; readonly tool: string; readonly args: Json; readonly rules: readonly string[]; readonly text: string; readonly known?: boolean }[] = [
       // Role: a tool outside the role, and a name outside the snapshot.
       { who: ALICE, tool: 'audit_log', args: {}, rules: ['role.not_visible'], text: 'Unknown tool: audit_log' },
-      { who: ALICE, tool: 'no_such_tool', args: {}, rules: ['role.unknown_tool'], text: 'Unknown tool: no_such_tool', known: false },
+      { who: ALICE, tool: 'no_such_tool', args: {}, rules: ['tool.unknown'], text: 'Unknown tool: no_such_tool', known: false },
       // 3: the check-back of an unknown hold.
       { who: ALICE, tool: 'issue_refund', args: { hold_id: 'hold_unknown' }, rules: ['hold.check_back'], text: GENERIC_REFUSAL_TEXT },
       // 4: a hard rule.

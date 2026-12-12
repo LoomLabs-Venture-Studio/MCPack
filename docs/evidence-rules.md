@@ -81,6 +81,7 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.engine_deny` | `plan` (deny) | The risk engine denied the plan, or failed: an engine error or timeout fails closed. The engine's own rule IDs are not kept. |
 | `plan.expired` | `denied`; `completed`, `dead_letter` (deny) | The plan has expired. Also on a run on approval whose plan expired before it ran, and on a retried uncertain call whose plan expired. |
 | `plan.expired_at_commit` | `denied` | The plan expired between the plan check and the reservation's commit. Nothing was reserved. |
+| `plan.handle_not_string` | `denied` | The tool needs a plan, and the call's `plan_handle` isn't a string. |
 | `plan.invalid_request` | `plan` (deny) | The `declare_intent` arguments aren't a valid plan request. |
 | `plan.no_approver` | `plan` (deny) | The risk engine held the plan, but no approver role is known: the engine named none, and there is no rulebook. |
 | `plan.no_cap` | `plan` (hold) | A tool in the plan needs a plan, but neither the caller's role nor `'*'` has a cap for it. |
@@ -109,7 +110,6 @@ A tool's rule can name a target: the argument that says what the call acts on, s
 | `plan.tool_not_in_plan` | `denied` | The called tool isn't in the plan. |
 | `plan.tool_not_visible` | `plan` (deny) | The plan names a tool the caller's role can't see, or one MCPack doesn't serve. |
 | `plan.unknown` | `denied`; `completed`, `dead_letter` (deny) | No plan has this handle. |
-| `plan.unknown_or_other_principal` | `denied` | The call's `plan_handle` isn't a string. |
 | `plan.unused_burst` | `plan` (allow) | An alert, in the same batch as the declare's own record: the person had let the burst count of approved plans expire unused (10 in an hour by default). The declare goes on, and the count starts again. |
 
 ### `hold.*`: held calls
@@ -187,7 +187,6 @@ A run whose outcome is unknown is a dead letter, which only an operator settles 
 | `dead_letter.attestation_invalid` | `dead_letter` | The action's attestation isn't base64url. |
 | `dead_letter.attestation_too_large` | `dead_letter` | The action's attestation is over 4 KiB. |
 | `dead_letter.clock_unavailable` | `dead_letter` | The clock alarm is on. The hold wasn't read. |
-| `dead_letter.expired` | `dead_letter` | The sweep ended the dead letter's retention: its request and kept error are deleted. The hold stays uncertain and can still be settled, but not run again. |
 | `dead_letter.identity_ambiguous` | `dead_letter` | The operator may be the caller, and it can't be ruled out (as `approval.identity_ambiguous`). |
 | `dead_letter.not_verified` | `dead_letter` | The operator isn't verified. |
 | `dead_letter.override` | `dead_letter` | With `dead_letter.settled_not_done`: settled without verified proof, by the tool's override role, with a written reason. |
@@ -195,6 +194,7 @@ A run whose outcome is unknown is a dead letter, which only an operator settles 
 | `dead_letter.proof_verified` | `dead_letter` | With `dead_letter.settled_not_done`: the tool's proof verifier confirmed the operator's proof. |
 | `dead_letter.redispatched` | `dead_letter` | An operator ran the dead letter again. The new run's `authorized` record (`hold.run`) is in the same batch. |
 | `dead_letter.request_deleted` | `dead_letter` | A run-again was refused: the held request's retention ended. |
+| `dead_letter.retention_ended` | `dead_letter` | The sweep ended the dead letter's retention: its request and kept error are deleted. The hold stays uncertain and can still be settled, but not run again. |
 | `dead_letter.role` | `dead_letter` | The operator's role isn't the tool's dead-letter role or override role. |
 | `dead_letter.self_approval` | `dead_letter` | The operator is the caller. This applies to every action, settling included. |
 | `dead_letter.settled_done` | `dead_letter` | An operator settled the execution as done. Its reservation is charged. |
@@ -234,7 +234,12 @@ These are the causes of a refusal because evidence couldn't be written (decision
 | Rule ID | Records | Meaning |
 |---|---|---|
 | `role.not_visible` | `denied`; `completed`, `dead_letter` (deny) | The caller's role doesn't see the tool, and the caller is told `Unknown tool`. On a run on approval: under the current role mapping, the caller's role no longer sees it; with `hold.tool_not_available`. |
-| `role.unknown_tool` | `denied` | The tool isn't in the list MCPack took at startup: it doesn't exist, or was registered later. The caller is told `Unknown tool`, and the record names the tool only as a keyed hash. |
+
+### `tool.*`: the tools MCPack serves
+
+| Rule ID | Records | Meaning |
+|---|---|---|
+| `tool.unknown` | `denied` | The tool isn't in the list MCPack took at startup: it doesn't exist, or was registered later. The caller is told `Unknown tool`, as for a tool the role can't see, and the record names the tool only as a keyed hash. |
 
 ### `rules.*`: the rulebook
 
@@ -287,7 +292,7 @@ Stage 9 reserves what a call uses (its plan's counts, the rolling windows and ca
 | Rule ID | Records | Meaning |
 |---|---|---|
 | `call_tool.shape` | `denied` | A `call_tool` call's arguments aren't a string `name` and, optionally, an object `arguments`. The record names the tool `call_tool`. |
-| `caller.check_failed` | `approval`, `dead_letter` | A run on approval wasn't started: the caller-status hook threw, answered neither true nor false, or didn't answer in time (5 s by default). The hold stays as it was. |
+| `caller.check_unavailable` | `approval`, `dead_letter` | A run on approval wasn't started: the caller-status hook threw, answered neither true nor false, or didn't answer in time (5 s by default). The hold stays as it was. |
 | `caller.inactive` | `completed`, `dead_letter` (deny) | A run on approval was refused: the caller-status hook says the caller is no longer active. With `hold.caller_inactive`. |
 | `clock.unavailable` | `denied`, `plan` (deny) | The gate's clock alarm is on: the system clock is more than 5 s behind the gate's time (see [the journal](journal.md#the-gates-clock)). A call of a tool that needs a plan, and a `declare_intent`, are refused with a text that says to try again later. |
 | `settlement.contradicted` | `completed` | A success arrived after an operator settled the call as not done, so it is charged again. On a run on approval, with `hold.completed`; on a direct call, with `quota.completed_late`. |
@@ -324,7 +329,7 @@ Some IDs are built from a fixed head and a value the code fixes. Each value give
 
 ## Reserved prefixes and IDs
 
-An ID under one of these prefixes (the part before the first dot), or equal to one of these IDs, is MCPack's. A rulebook or a risk engine can't use one. The lists are exported as `RESERVED_RULE_PREFIXES` and `RESERVED_RULE_IDS`, and `isReservedRuleId(id)` tells whether an ID is reserved. Every rule ID on this page is under a reserved prefix, or is a reserved ID. Some prefixes have no ID yet: `call`, `mcpack`, `response`, `run`, `schema`, `tool` and `watch` are kept for later releases.
+An ID under one of these prefixes (the part before the first dot), or equal to one of these IDs, is MCPack's. A rulebook or a risk engine can't use one. The lists are exported as `RESERVED_RULE_PREFIXES` and `RESERVED_RULE_IDS`, and `isReservedRuleId(id)` tells whether an ID is reserved. Every rule ID on this page is under a reserved prefix, or is a reserved ID. Some prefixes have no ID yet: `call`, `mcpack`, `response`, `run`, `schema` and `watch` are kept for later releases.
 
 | List | Entries |
 |---|---|

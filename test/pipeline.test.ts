@@ -70,7 +70,7 @@ const PLAN_VIEW = Object.freeze({ id: 'p', tools: ['delete_rows', 'drop_db'], li
 /** Handles: `pln_live` is usable; everything else is invalid. */
 const PLANS: PlanLookup = {
   check: ({ handle }) =>
-    handle === 'pln_live' ? { ok: true, plan: PLAN_VIEW } : { ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' },
+    handle === 'pln_live' ? { ok: true, plan: PLAN_VIEW } : { ok: false, hint: 'invalid', rule: 'plan.unknown' },
 };
 
 function counting(outcome: Decision['outcome']): RiskEngine & { calls: number } {
@@ -167,6 +167,9 @@ describe('the decision pipeline', () => {
       expect(outcome.stage, tool).toBe(stage);
       expect(outcome.outcome).toBe('deny');
     }
+    // A plan_handle that isn't a string, and (this lookup's answer) a handle with no plan.
+    expect((await call('delete_rows', { table: 'users', limit: 1, plan_handle: 42 }, 'owner')).rulesFired).toEqual(['plan.handle_not_string']);
+    expect((await call('delete_rows', { table: 'users', limit: 1, plan_handle: 'pln_other' }, 'owner')).rulesFired).toEqual(['plan.unknown']);
     expect(engine.calls).toBe(0);
     expect(dispatched).toEqual([]);
     // The rule engine's denyIf ran first at stage 7, so the configured engine never did; a passing call reaches it.

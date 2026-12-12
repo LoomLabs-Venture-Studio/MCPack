@@ -116,7 +116,7 @@ export interface PlanLookup {
  * @since v2.0 (Phase 18)
  */
 export const NO_PLANS: PlanLookup = Object.freeze({
-  check: (): PlanCheck => ({ ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' }),
+  check: (): PlanCheck => ({ ok: false, hint: 'invalid', rule: 'plan.unknown' }),
 });
 
 // ─── Hooks for stages 3, 8 and 9 ────────────────────────────────────────────────
@@ -711,7 +711,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
             const check: PlanCheck =
               planHandle !== undefined
                 ? await plans.check({ handle: planHandle, principal, role, tool, args, measure, policyHash: policy, now, memo })
-                : { ok: false, hint: 'invalid', rule: 'plan.unknown_or_other_principal' };
+                : { ok: false, hint: 'invalid', rule: 'plan.handle_not_string' };
             if (!check.ok) {
               // D-18-41: a cap-derived limit is never hinted at.
               const result = check.generic === true ? genericRefusal(decisionId) : planHint(check.hint, decisionId);

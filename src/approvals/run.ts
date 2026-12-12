@@ -558,7 +558,7 @@ export function createRunner(opts: RunnerOptions): Runner {
 
       // Check 3: the caller-status hook, outside the turn and any write.
       const status = await input.status.ask(stored.principal, { tool: record.tool, role: stored.role ?? undefined });
-      if (status === 'unavailable') return { kind: 'refuse', reason: 'caller_check_unavailable', rule: 'caller.check_failed' };
+      if (status === 'unavailable') return { kind: 'refuse', reason: 'caller_check_unavailable', rule: 'caller.check_unavailable' };
       if (status === 'inactive') return { kind: 'final', refusal: 'caller_inactive', rule: 'caller.inactive' };
 
       // Check 4's policy, and check 5's visibility under the current role mapping.
