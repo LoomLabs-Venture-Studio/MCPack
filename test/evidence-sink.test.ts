@@ -502,6 +502,26 @@ describe('fileEvidenceSink (§6.3)', () => {
     expect(sinkRecords(other).map((r) => r.evidenceSeq)).toEqual([5]);
   });
 
+  it('#8 (b): after the first file is cut to nothing, a batch that starts later goes to a file named for its first record', async () => {
+    const dir = join(await tempDir(), 'sink');
+    mkdirSync(dir, { mode: 0o700 });
+    writeFileSync(join(dir, evidenceFileName(1)), '{"torn":');
+    const sink = fileEvidenceSink({ dir });
+    expect(await sink.write([fakeRecord(5), fakeRecord(6)], signal())).toEqual({ ackedThroughSeq: 6 });
+    await sink.close();
+    expect(readFileSync(join(dir, evidenceFileName(1)), 'utf8')).toBe('');
+    expect(readFileSync(join(dir, evidenceFileName(5)), 'utf8').split('\n').filter((l) => l !== '').map((l) => (JSON.parse(l) as EvidenceRecord).evidenceSeq)).toEqual([5, 6]);
+    // A first record still goes to the emptied first file.
+    const again = join(await tempDir(), 'sink');
+    mkdirSync(again, { mode: 0o700 });
+    writeFileSync(join(again, evidenceFileName(1)), '{"torn":');
+    const first = fileEvidenceSink({ dir: again });
+    expect(await first.write([fakeRecord(1)], signal())).toEqual({ ackedThroughSeq: 1 });
+    await first.close();
+    expect(readdirSync(again)).toEqual([evidenceFileName(1)]);
+    expect(sinkRecords(again).map((r) => r.evidenceSeq)).toEqual([1]);
+  });
+
   it('a batch that does not continue what it holds starts a new file', async () => {
     const dir = join(await tempDir(), 'sink');
     const sink = fileEvidenceSink({ dir });
