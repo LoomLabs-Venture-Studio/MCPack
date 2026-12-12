@@ -13,9 +13,10 @@
  *
  * With `--journal=<file>`, the gate's journal file, each line also notes the
  * journal's size when the call arrived (`journalBytes`). The gate writes a
- * call's `authorized` evidence record, durably, before the call may run, so
- * the journal up to that size already holds it: the auditor checks that
- * with `mcpack journal verify` on a copy of those bytes.
+ * call's `authorized` evidence record before the call may run, so the
+ * journal file up to that size already holds it: the auditor checks that
+ * with `mcpack journal verify` on a copy of those bytes. That shows the record
+ * was written to the file, not that it was fsynced.
  *
  * Self-tests of the example's checks, chosen by `MCPACK_E2E_FAULT` in its
  * environment. Each makes the run fail:

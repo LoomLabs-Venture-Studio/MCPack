@@ -761,10 +761,14 @@ try {
     ) + `; ${evidence.length} records (${gateRecords.length} gate, ${caller.length} caller), ${1 + expectedCallerRecords} expected (1 gate, ${expectedCallerRecords} caller); the deployment's policyHash ${String(policy)}`,
   );
 
-  // Evidence before acting: the gate writes a call's authorized record, durably, before the call may run.
-  // The upstream noted the journal's size as each call arrived; `mcpack journal verify` on a copy of that
-  // many bytes says which evidence records they held (complete batches only: a batch still being written
-  // is reported as the tail, not read). Its seq must start at 1: a compaction would have replaced the file.
+  // Evidence before acting, as far as it can be seen from outside the gate: the call's authorized record was
+  // written to the journal file before the call reached the upstream. The upstream noted the file's size as
+  // each call arrived; `mcpack journal verify` on a copy of that many bytes says which evidence records they
+  // held (complete batches only: a batch still being written is reported as the tail, not read). This does not
+  // show the record was durable (fsynced): bytes in the operating system's page cache read the same, and a
+  // record that lands while the upstream is being called can be counted. A gate that dispatched before its
+  // fsync could therefore pass this check on some runs. Its seq must start at 1: a compaction would have
+  // replaced the file.
   const journalNow = readFileSync(join(journalDir, 'journal'));
   const authorizedRecords = caller.filter((record) => record.phase === 'authorized');
   const seenAtDelivery: string[] = [];
@@ -811,8 +815,8 @@ try {
   check(
     evidenceProblems.length === 0,
     'auditor',
-    `evidence before acting: as each of the ${ledger.length} calls reached the upstream, the journal already held its authorized record and not yet its completed one ` +
-      `(mcpack journal verify on the journal's bytes as the upstream found them; authorized <= held < completed: ${seenAtDelivery.join(', ')})`,
+    `evidence before acting: as each of the ${ledger.length} calls reached the upstream, the journal file already held its authorized record (written, not shown to be fsynced) and not yet its completed one ` +
+      `(mcpack journal verify on the file's bytes as the upstream found them; authorized <= held < completed: ${seenAtDelivery.join(', ')})`,
     evidenceProblems.join('\n'),
   );
 
