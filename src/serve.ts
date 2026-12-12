@@ -1394,13 +1394,21 @@ async function flushForDrain(slot: JournalSlot): Promise<void> {
  * what keeps a second copy from writing to the same sink meanwhile. Within
  * the journal's own bound, `boundMs` from the start of the close, as §15.1
  * signs; past it the locks are released all the same.
+ *
+ * 20-RV-10: that wait comes before the store closes, and covers step 1's
+ * duty stops (`stops`: the sweep's and events' too) as well: the release
+ * reads the epoch record to zero the heartbeat, which a closed store refuses,
+ * and a stop must not run under released locks. The store's own close, within
+ * its own bound, follows.
  */
-async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0): Promise<void> {
+async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundMs = 0, stops: readonly Promise<void>[] = []): Promise<void> {
   const closeBy = performance.now() + boundMs;
   const clockRecords = slot.settleClock?.();
+  // 20-RV-10: the drain duty's release and step 1's duty stops are waited for first, so the release can still read the
+  // epoch and zero the heartbeat (a surviving copy takes the duty at once), and no stop runs under the released locks.
+  await within(closeBy, Promise.all([released, ...stops]));
   await slot.store?.close().catch(() => undefined);
   await clockRecords;
-  await within(closeBy, released);
   slot.locks?.close();
 }
 
@@ -1474,7 +1482,7 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   await step(c, 'waiting for the compaction in progress', () => slot?.compaction?.inProgress());
   const closeBy = performance.now() + (c.journalBoundMs ?? 0);
   await Promise.all([
-    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot, released, c.journalBoundMs)),
+    slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot, released, c.journalBoundMs, stops)),
     late === undefined ? undefined : step(c, 'closing the evidence sink', () => finishSinkClose(late!, closeBy)),
     step(c, 'closing the backend', () => c.backend.close?.()),
   ]);

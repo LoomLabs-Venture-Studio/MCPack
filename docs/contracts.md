@@ -1904,7 +1904,7 @@ It differs from the running drain:
 - **Then the journal and the backend close, together.** Both run even after start + D.
 
 The two closes:
-- **The journal** flushes whatever is still queued, writes the clock records and releases its locks. Its bound is `durableWaitTimeoutMs`: default 2,000 ms, range 100–60,000. A sink write that never settles, even past its abort, holds the locks back for this bound only, and the sink's `close()` (step 7) is never called under it: another copy may then take the drain and write while it still runs, which is safe because a conforming sink is idempotent against what its storage holds now, across instances open at the same time (rule 3, §9.4).
+- **The journal** first waits, within the same bound, for the drain duty's release and for step 1's duty stops (a copy that stopped sending has then zeroed its heartbeat, so another copy takes the duty at once), then flushes whatever is still queued, writes the clock records and releases its locks. Its bound is `durableWaitTimeoutMs`: default 2,000 ms, range 100–60,000. A sink write that never settles, even past its abort, holds the locks back for this bound only, and the sink's `close()` (step 7) is never called under it: another copy may then take the drain and write while it still runs, which is safe because a conforming sink is idempotent against what its storage holds now, across instances open at the same time (rule 3, §9.4).
 - **The backend:**
   - proxy mode stops the upstream: up to 2,000 ms after ending its stdin, then up to 2,000 ms after `SIGTERM`, then `SIGKILL`;
   - wrap mode closes the in-memory client;
