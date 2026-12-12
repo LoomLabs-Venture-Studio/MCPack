@@ -52,6 +52,7 @@ extra_css:
 nav:
   - Home: index.md
   - Documentation: docs.md
+  - Walkthrough: walkthrough.md
   - Approvals: approvals.md
   - Proxy mode: proxy.md
   - The manifest: manifest.md
