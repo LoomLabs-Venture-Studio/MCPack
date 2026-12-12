@@ -57,7 +57,7 @@ Never started. The board decided on 2026-11-30 that v2.0 is a secure MCP gate an
 - [x] **Phase 17: SDK 2.x port and identity foundation** - MCPack on SDK 2.x for both protocol eras; callers verified through one identity hook; `call_tool` in the standard surface; principal-bound handles (merged to `main` 2026-12-07, PR #1)
 - [x] **Phase 18: Gate pipeline and declared plans** - Every call decided by one pipeline; `declare_intent` plans with budgets and targets; holds that run on approval at most once; approver API, hold events and dead letters (complete pending board merge, 2026-12-09) (merged to `main` 2026-12-09, PR #3)
 - [x] **Phase 19: Sealed policy, shared journal and evidence** - Sealed rulebook; the durable journal shared by every server copy; evidence records, sinks and checkpoints; the durable latency budget met (merged to `main` 2026-12-11, PR #4)
-- [ ] **Phase 20: Adapter conformance and end-to-end example** - Anyone can prove their own engine and sink behave; a credential-free end-to-end example in CI; ADR-004 revised once
+- [x] **Phase 20: Adapter conformance and end-to-end example** - Anyone can prove their own engine and sink behave; a credential-free end-to-end example in CI; ADR-004 revised once (merged to `main` 2026-12-12, PR #9)
 - [ ] **Phase 21: Response hook and watch-only mode** - Responses can only raise risk; watch-only mode; enforce mode requires a separate OS user; ADR-004 frozen
 - [ ] **Phase 22: Hardening, docs and the 2.0.0 release** - Threat-model audit and fuzzing, docs and migration guide, board checkpoint, publish 2.0.0
 
@@ -294,7 +294,7 @@ Fixes merged into the phase branch, outside the numbered plans: FIX-evidence-sha
 **Wave 5**
 - [x] 20-15c-PLAN.md — (wave 5) The evidence vocabulary (`docs/evidence-rules.md`)
 - [x] 20-15b-PLAN.md — (wave 5) ADR-004 v1 (`docs/contracts.md`), with Appendices A and B
-- [ ] 20-16-PLAN.md — (wave 5) ⏸ Close Phase 20: phase-gate record, judged latency (board accepted 2026-12-12), CI run 48942553614 (14 of 14 green), board checkpoint; waits for the board's merge approval
+- [x] 20-16-PLAN.md — (wave 5) ⏸ Close Phase 20: phase-gate record, judged latency (board accepted 2026-12-12), CI run 48942553614 (14 of 14 green), board checkpoint — complete; merged to `main` 2026-12-12 (PR #9)
 
 Fixes merged into the phase branch, outside the numbered plans:
 - [x] 20-FIX-1 — a key switch records the runs it closes (`hold.switch`)
@@ -396,7 +396,7 @@ D7 (stay on TypeScript) was also confirmed by the board on 2026-12-05 (recorded 
 | 17. SDK 2.x port and identity foundation | v2.0 | 23/23 | Complete; merged to `main` (PR #1) | 2026-12-07 |
 | 18. Gate pipeline and declared plans | v2.0 | 22/22 | Complete; merged to `main` (PR #3) | 2026-12-09 |
 | 19. Sealed policy, shared journal and evidence | v2.0 | 18/18 | Complete; merged to `main` (PR #4) | 2026-12-11 |
-| 20. Adapter conformance and end-to-end example | v2.0 | 0/TBD | Not started | - |
+| 20. Adapter conformance and end-to-end example | v2.0 | 16/16 | Complete; merged to `main` (PR #9) | 2026-12-12 |
 | 21. Response hook and watch-only mode | v2.0 | 0/TBD | Not started | - |
 | 22. Hardening, docs and the 2.0.0 release | v2.0 | 0/TBD | Not started | - |
 
