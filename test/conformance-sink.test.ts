@@ -428,7 +428,7 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     // 20-RV-8: O3 reads back in order, unsorted.
     ['reverses a batch whose records carry an unknown field', probeReorderingSinks, ['O3']],
     // O2 asserts "and O1 holds", so a sink that reorders fails both; so does every check that reads back what it wrote.
-    ['reorders each batch', reorderingSinks, ['I4', 'O1', 'O2', 'S2', 'S3', 'B1']],
+    ['reorders each batch', reorderingSinks, ['I4', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
     // #6: replays and overlaps, read back in order, unchanged, and through verifyEvidenceChain.
     ['moves a replayed record to the end', replayReorderingSinks, ['I4']],
     ['changes the records of a batch that overlaps what it holds', overlapChangingSinks, ['I4', 'S3']],
@@ -525,7 +525,8 @@ describe('checkEvidenceSink: B1 does not charge the fault hook\'s up() to the dr
       return {
         name: sink.name,
         write: (batch, signal) => {
-          if (signal.aborted) aborted.push(batch[0]!.evidenceSeq);
+          // S1 and S2 abort their writes on purpose: only B1's are the drain's.
+          if (signal.aborted && place.storage.startsWith('b1-')) aborted.push(batch[0]!.evidenceSeq);
           return sink.write(batch, signal);
         },
         close: () => sink.close(),

@@ -628,12 +628,11 @@ async function ordered(run: CheckRun, records: readonly EvidenceRecord[]): Promi
   return verdict(inOrder(back, records.length) ?? chained(back));
 }
 
-/** O3: records with an unknown field come back unchanged, and pass verifyEvidenceChain. */
+/** O3: records with an unknown field come back exactly as written (unchanged, once each, in order), and pass verifyEvidenceChain. */
 async function unchanged(run: CheckRun, records: readonly EvidenceRecord[]): Promise<CheckOutcome> {
   const back = await inBatches(run, records);
   if (typeof back === 'string') return failed(back);
-  const bySeq = [...back].sort((a, b) => seqOf(a)! - seqOf(b)!);
-  return verdict(heldOnce(back, records, true) ?? chained(bySeq));
+  return verdict(exactly(back, records));
 }
 
 /** S1: under an already-aborted signal, write rejects, or answers a whole number no higher than what was held before. */
@@ -750,8 +749,10 @@ async function drains(run: CheckRun): Promise<CheckOutcome> {
       const contiguous = batch.every((r, i) => r.evidenceSeq === batch[0]!.evidenceSeq + i);
       const bytes = batch.reduce((sum, r) => sum + Buffer.byteLength(JSON.stringify(r), 'utf8'), 0);
       if (!contiguous || bytes > DRAIN_BATCH_BYTES) shape.add(n);
+      // The first two writes fail with the storage down. Until up() has finished, a write is refused at once without
+      // reaching the sink, so up() is never part of a write the drain times (the drain retries after its backoff).
+      if (hooks !== undefined && n > 2 && upState === undefined) throw new Error('MCPack: the conformance suite is bringing the storage up (B1).');
       const failing = hooks !== undefined && n <= 2;
-      if (hooks !== undefined && !failing) await bringUp();
       const timed: Timed | undefined = failing ? undefined : { started: performance.now(), ms: undefined, abortedAt: undefined, timedOut: false };
       if (timed !== undefined) {
         timing.writes.push(timed);
