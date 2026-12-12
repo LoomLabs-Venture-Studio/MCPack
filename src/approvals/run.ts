@@ -66,6 +66,7 @@
  * | a result | `completed`, stored | `completed`, stored |
  * | a tool error result | `failed`, stored, usage released | `uncertain` (`tool_error`), stored for the operator, a dead letter |
  * | no answer in the handler timeout | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`handler_timeout`), still reserved, a dead letter |
+ * | no answer at all: the connection to the tool lost mid-call, or another failure MCPack made itself (20-FIX-3, `isNoAnswer`) | `failed`, usage released; no dead letter, no `hold.uncertain` | `uncertain` (`lost_reply`), still reserved, a dead letter |
  *
  * A result that comes after the timeout settles that execution through the
  * same compare-and-set (`running` or `uncertain`, same execution); it changes
@@ -81,6 +82,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
+import { isNoAnswer } from '../backend.js';
 import { canonicalise } from '../canonical.js';
 import type { Principal } from '../contracts.js';
 import type { Digest } from '../crypto/digest.js';
@@ -458,7 +460,10 @@ export function createRunner(opts: RunnerOptions): Runner {
     let errorClass: StoredExecution['errorClass'];
     let result: CallToolResult | undefined;
     let usage: UsageChange = 'keep';
-    if (settlement.kind === 'result' || settlement.kind === 'late') {
+    // A failure MCPack made itself (isNoAnswer: the connection lost mid-call) is no answer from the tool, never its
+    // error: a lost reply (20-FIX-3).
+    const answered = (settlement.kind === 'result' || settlement.kind === 'late') && !isNoAnswer(settlement.result);
+    if (answered) {
       result = settlement.result;
       if (result.isError !== true) outcome = 'completed';
       else if (none) {
@@ -511,7 +516,7 @@ export function createRunner(opts: RunnerOptions): Runner {
           ...(result === undefined ? {} : { result }),
           decisionId: run.decisionId,
           late,
-          ...(settlement.kind === 'timeout' || settlement.kind === 'error' ? { noAnswer: true } : {}),
+          ...(answered ? {} : { noAnswer: true }),
           now,
         }),
     });
