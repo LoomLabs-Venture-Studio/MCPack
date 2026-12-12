@@ -404,3 +404,32 @@ jobs:
 
       - name: Audit
         run: npm audit --audit-level=high
+
+  # SC2: the end-to-end example, without credentials (examples/e2e; D-20-08,
+  # Q10). A plan, a held refund, an approval through the approver API, one run
+  # on approval, then the evidence chain and the journal verified. Runs only
+  # the pinned tsx from the lockfile; uses no secrets.
+  e2e-example:
+    name: e2e-example (${{ matrix.os }}, Node 22.13.0)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.13.0
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build (the example imports the built package)
+        run: npm run build
+
+      - name: The end-to-end example
+        run: npm run example:e2e

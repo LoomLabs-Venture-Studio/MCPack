@@ -1,0 +1,30 @@
+{
+  "mcpackManifest": 1,
+  "deployment": { "id": "mcpack-e2e-example", "generation": 1 },
+  "evidence": { "profile": "facts" },
+  "rulebook": {
+    "version": 1,
+    "tools": {
+      "lookup_invoice": { "needsPlan": false, "sideEffects": "none" },
+      "issue_refund": {
+        "needsPlan": true,
+        "effect": "refund",
+        "measure": { "arg": "/amount", "unit": "cents" },
+        "target": { "arg": "/invoice_id", "canonicalise": ["trim"], "pattern": "^inv_[0-9]{4}$" },
+        "hold": { "approvalThreshold": 10000, "approverRole": "finance" },
+        "sideEffects": "once"
+      }
+    },
+    "planApproverRole": "finance",
+    "planCaps": {
+      "*": {
+        "tools": { "issue_refund": { "calls": 5, "measure": 50000 } },
+        "maxExpiresInSeconds": 3600
+      }
+    }
+  },
+  "tools": [
+    {"name":"issue_refund","upstream":"counting","inputSchema":"sha384:ec317e455fcf4ab364b1c4b1e885020dced0f9703c77e0284c85c26cacba213dfdf341f2263ff9377f05de9bcd0dc852","description":"sha384:cf34255519666af630e1567030a448ac15ae6dfc79a5169956eb2a04141df0d555ba1e7d8840d1270a85fe9b65c2c461"},
+    {"name":"lookup_invoice","upstream":"counting","inputSchema":"sha384:9161376189e45eb4c5c09450cad0dfbcbb2e1dcd718627d32d6dea56f12d7e173c28e1eb7e49fd30e86faf48cf439960","description":"sha384:5c46f8cbc6a203edcc4010a617f6e010091934062a42802b6e04cc792b10265baa29c84f1c7c49a2cfb1e99ae3c49eea"}
+  ]
+}
