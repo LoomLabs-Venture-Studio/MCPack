@@ -72,3 +72,7 @@ The CTO checks these at each phase close:
 - Whether a requester may cancel a pending hold, and what the approver sees.
 - Whether held results for tasks keep today's truncation rule (G10).
 - Whether proxy mode should also return tasks for slow upstream calls that aren't held, which is a different feature.
+
+## Checks at phase close
+
+- **Phase 20 close (2026-12-12, D-20-22).** No trigger fired. `@modelcontextprotocol/server` is still at 2.5.0 (2026-12-08), which adds the experimental `ServerExtension` mechanism and a skills extension, but no tasks runtime; no target client is known to advertise the tasks extension. The note stays deferred; the extension mechanism remains the likely route. Next check: Phase 21's close.
