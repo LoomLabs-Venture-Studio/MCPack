@@ -728,8 +728,11 @@ describe('D-20-05: the engine checks judge with core\'s code', () => {
   });
 });
 
-/** The default corpus's digests (seed 1): a change to the generator changes them. */
+/**
+ * The default corpus's digests (seed 1): a change to the generator changes them. 20-14a's rename of the principal's
+ * `budgetKey` to `quotaKey` changed both; with the name changed back they are 20-05b's `26c767de…a01e` and `4f73ff08…3080`.
+ */
 const PINNED = {
-  contexts: '26c767def872db7ff58842389389f05b81774a670a25ef2be97a8894f966a01e',
-  plans: '4f73ff081635a909d3dfc999dfe17cb4553eba439c7aaea6ed6f6bb95d1d3080',
+  contexts: '4c3e2f4f750b0bed9a1405708dce7d8b7e45d6cd8413d69173d731089efc7de1',
+  plans: 'c3b253f3935ad0a03c8f20b981d6a1324b81ddc5fcec8a1e2707ead3d09d19db',
 };

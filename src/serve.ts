@@ -2603,7 +2603,7 @@ export function servingSurface(assembled: Assembled): ServingSurface {
       { maxMessageBytes: stdio.maxMessageBytes, scan: noopScan, onScanRefused: (reason) => gate.scanRefused(principal, reason) },
       release,
     );
-    if (stdio.implicitSession) implicitHandle = engine.mintSessionHandle(principal.budgetKey, { pinned: true });
+    if (stdio.implicitSession) implicitHandle = engine.mintSessionHandle(principal.quotaKey, { pinned: true });
     // The MRTR guard reads the era the SDK serves and, on a 2025-era connection,
     // the revision its initialize negotiated, as this transport recorded it (20-06).
     const served = sdkServeStdio(

@@ -58,6 +58,7 @@ import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
 import { open, seal, sealAd, SEAL_BLOCK, SealCounter, sealCounterKey, SealLimitError } from '../crypto/seal.js';
 import type { SealBlock, SealCounterOptions, SealCounterStore, SealedBlob } from '../crypto/seal.js';
+import { admitPrincipal } from '../identity/limits.js';
 import { ephemeralKeyRing, retiredRing } from '../keys/provider.js';
 import { CARRIED_KEY } from '../journal/chain.js';
 import { carriedIds } from '../journal/compaction.js';
@@ -147,8 +148,8 @@ export function matchesContentHash(ring: LoadedKeyRing, tool: string, canonicalA
 }
 
 /** The dedupe index key: principal, plan and content hash (ADR-003 §5.1). */
-export function dedupeKeyOf(ring: LoadedKeyRing, budgetKey: string, planId: string | null, contentHash: string): string {
-  return `hold-dedupe/${keyedDigest(ring, DEDUPE_LABEL, utf8(JSON.stringify([budgetKey, planId, contentHash])))}`;
+export function dedupeKeyOf(ring: LoadedKeyRing, quotaKey: string, planId: string | null, contentHash: string): string {
+  return `hold-dedupe/${keyedDigest(ring, DEDUPE_LABEL, utf8(JSON.stringify([quotaKey, planId, contentHash])))}`;
 }
 
 /**
@@ -287,7 +288,7 @@ export interface CallHoldRecord {
   readonly v: 1;
   readonly kind: 'call';
   readonly status: HoldStatus;
-  /** The keyed digest of the caller's `budgetKey` ({@link principalDigest}); never the raw key (R1-C-4). */
+  /** The keyed digest of the caller's `quotaKey` ({@link principalDigest}); never the raw key (R1-C-4). */
   readonly principalKey: KeyedDigest;
   /** The keyed digest of the caller's `userKey` (`personDigest`); never the raw key (R1-C-4). */
   readonly userKey: KeyedDigest;
@@ -361,6 +362,45 @@ export interface StoredRequest {
   readonly requestDigest: Digest;
   readonly requesterSalt: string;
   readonly requesterDigest: Digest;
+}
+
+/**
+ * A sealed request's principal, its quota key under the current name
+ * (contracts draft §8.1, B-20-1). A request sealed before 20-14a names the
+ * key `budgetKey`: a stored principal with a string `budgetKey` and no
+ * `quotaKey` is read with `quotaKey` set to that value, and without
+ * `budgetKey`. The value is the same, so no digest, pseudonym, MAC or state
+ * key changes. Writers write `quotaKey` only. Anything else comes back as it
+ * is. Every reader of a sealed principal goes through it:
+ * {@link readStoredPrincipal} (`openStoredRequest`, and the plan hold's
+ * `openPlanRequest`) and the principal-key switch's `callerOf`. Nothing else
+ * reads the old name: a custom resolver's principal with `budgetKey` fails
+ * draft §7's check like any malformed principal.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function storedPrincipalFields(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || Object.hasOwn(value, 'quotaKey')) return value;
+  // The read fallback: sealed before the rename, the same key under its old name.
+  const { budgetKey, ...rest } = value as Record<string, unknown>;
+  return typeof budgetKey === 'string' ? { ...rest, quotaKey: budgetKey } : value;
+}
+
+/**
+ * A principal read back from a sealed request: a call hold's
+ * {@link StoredRequest} or a plan hold's `PlanHoldRequest` (contracts draft
+ * §8.1). Read as {@link storedPrincipalFields} says, then, since it comes
+ * from storage and not from the principals MCPack made or admitted, put
+ * through draft §7's check again (`admitPrincipal`: copy, check,
+ * deep-freeze). The checked copy, or undefined when it fails: a principal
+ * sealed before 20-07 can be over the identity limits, and its reader then
+ * treats the request as unreadable, which fails closed. No operator line:
+ * the hold's own refusal (`hold.request_unreadable`) records it.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function readStoredPrincipal(value: unknown): Principal | undefined {
+  return admitPrincipal(Object.freeze(storedPrincipalFields(value)));
 }
 
 /** A stored result: sealed, with whether it was cut to `heldResultBytes` and its full length. */

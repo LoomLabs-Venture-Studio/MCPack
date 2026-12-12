@@ -43,6 +43,7 @@ const PHASE_20_PENDING: Readonly<Record<string, string>> = {
   RESERVED_RULE_PREFIXES: '§2.1 rule 8',
   RESERVED_RULE_IDS: '§2.1 rule 8',
   PERSISTED_LIMITS: '§7',
+  Principal: '§8.1',
 };
 
 interface Declaration {
@@ -214,9 +215,21 @@ const SIGNED_IDENTITY_LIMITS = {
   claimNameBytes: 256,
 } as const;
 
+/** ADR-004 v0's `budgetKey` member, JSDoc included, as `normalise` writes it. */
+const V0_BUDGET_KEY = '/** Stable across token refresh: issuer, tenant, subject, clientId. Plans and plan budgets key on this. */ readonly budgetKey: string;';
+
+/** The member draft §8.1 puts in its place (B-20-1). */
+const SIGNED_QUOTA_KEY = '/** Stable across token refresh: issuer, tenant, subject, clientId. Plans and quotas key on this. */ readonly quotaKey: string;';
+
 describe('Phase 20 pending declarations (PHASE_20_PENDING)', () => {
   it('each names its draft section', () => {
     for (const [name, section] of Object.entries(PHASE_20_PENDING)) expect(section, name).toMatch(/^§\d+(\.\d+)*( .+)?$/);
+  });
+
+  it('Principal (§8.1): v0\'s declaration word for word, its budgetKey member replaced by the draft\'s quotaKey member', () => {
+    const v0 = normalise(adrDeclarations.get('Principal')!.text);
+    expect(v0).toContain(V0_BUDGET_KEY);
+    expect(normalise(sourceDeclarations.get('Principal')!.text)).toBe(v0.replace(V0_BUDGET_KEY, SIGNED_QUOTA_KEY));
   });
 
   it('PERSISTED_LIMITS (§7): every v0 key keeps its v0 value, and the only other keys are the eight signed identity limits', () => {

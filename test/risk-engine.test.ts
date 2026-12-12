@@ -24,7 +24,7 @@ import { createPipeline } from '../src/pipeline/stages.js';
 
 const POLICY = 'sha384:policy' as Digest;
 const PRINCIPAL: Principal = {
-  kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], budgetKey: 'b', userKey: 'u',
+  kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], quotaKey: 'b', userKey: 'u',
 };
 
 const s = { type: 'string', maxLength: 200 };

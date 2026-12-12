@@ -669,7 +669,7 @@ describe('AN-1: through the journal', () => {
     const d = await deployment();
     const started = await d.start();
 
-    await started.engine.searchTools({ query: 'payments' }, { role: 'agent', owner: started.stdioPrincipal!.budgetKey });
+    await started.engine.searchTools({ query: 'payments' }, { role: 'agent', owner: started.stdioPrincipal!.quotaKey });
     expect(textOf(await call(started, 'list_payments'))).toBe('payments');
     expect(await call(started, 'export_report')).toMatchObject({ isError: true }); // a completed allowed call all the same
     expect(await call(started, 'check_status')).toMatchObject({ isError: true }); // side-effect free: a failed call, no call
@@ -745,7 +745,7 @@ describe('AN-4: hashed names, and no query text in evidence', () => {
     const query = 'qq-marker-query-19-11';
     const unknown = 'zz-marker-unknown-19-11';
 
-    const found = await started.engine.searchTools({ query }, { role: 'agent', owner: started.stdioPrincipal!.budgetKey });
+    const found = await started.engine.searchTools({ query }, { role: 'agent', owner: started.stdioPrincipal!.quotaKey });
     expect(found).toBeDefined();
     expect(textOf(await call(started, unknown))).toBe(`Unknown tool: ${unknown}`);
     expect(textOf(await call(started, 'call_tool', { name: unknown, arguments: {} }))).toBe(`Unknown tool: ${unknown}`);

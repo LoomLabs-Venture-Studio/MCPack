@@ -94,7 +94,7 @@ const REPORT_PATH = join(__dirname, 'intent-benchmark-report.json');
 
 const RECALL_THRESHOLD_PP = 15;
 const TOP_K = 5;
-/** Owner (budget key) of the benchmark's searches; no roles are configured, and no session handle is passed. */
+/** Owner (quota key) of the benchmark's searches; no roles are configured, and no session handle is passed. */
 const BENCH_OWNER = 'intent-benchmark';
 
 // ─── API Key Check (mirrors stripe-harness.ts:55-59) ────────────────────────

@@ -30,7 +30,7 @@ import type { QuotaFixture } from './support/counting-upstream.js';
 import { testPrincipal } from './support/gate-harness.js';
 
 const PRINCIPAL: Principal = Object.freeze({
-  kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], budgetKey: 'b', userKey: 'u',
+  kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], quotaKey: 'b', userKey: 'u',
 }) as Principal;
 
 const s = { type: 'string', maxLength: 200 };

@@ -59,7 +59,7 @@ interface HandleRecord<T> {
  *
  * - A handle is the prefix plus 24 bytes from `node:crypto` in base64url:
  *   192 random bits, 32 characters.
- * - Every lookup names the caller's owner (the principal's budget key). An
+ * - Every lookup names the caller's owner (the principal's quota key). An
  *   unknown handle, an expired handle, a non-string and another owner's
  *   handle all answer `undefined`, and a lookup by another owner changes
  *   nothing: no TTL refresh, no recency change, no deletion (IH-2).

@@ -106,7 +106,7 @@ const ALICE: Principal = Object.freeze({
   tenant: 'ns',
   delegation: Object.freeze([]),
   scopes: Object.freeze(['mcp']),
-  budgetKey: JSON.stringify([ISSUER, 'ns', 'user:alice', 'client:alice']),
+  quotaKey: JSON.stringify([ISSUER, 'ns', 'user:alice', 'client:alice']),
   userKey: JSON.stringify([ISSUER, 'user:alice']),
   tokenExpiresAt: 4_000_000_000,
 });

@@ -102,7 +102,7 @@ function createServer(config: MCPackServerConfig): TestServer {
       const principal = assembled.stdioPrincipal;
       if (principal === undefined) throw new Error('test: this configuration has no stdio principal');
       const implicitHandle =
-        opts.implicitSession === true ? assembled.engine.mintSessionHandle(principal.budgetKey, { pinned: true }) : undefined;
+        opts.implicitSession === true ? assembled.engine.mintSessionHandle(principal.quotaKey, { pinned: true }) : undefined;
       const client = await connectGate(assembled.gate, principal, { implicitHandle });
       clients.push(client);
       return client;

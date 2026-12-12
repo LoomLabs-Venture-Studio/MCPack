@@ -99,7 +99,7 @@ const VECTOR_BYTES_MAX = 2_097_152; // 2 MiB
 // 0.5ms median. We allow up to 5ms delta to leave headroom for cold-cache
 // jitter without masking real regressions.
 const TOOLS_LIST_DELTA_MS_MAX = 5;
-/** Owner (budget key) of the bench's session handles; no roles are configured. */
+/** Owner (quota key) of the bench's session handles; no roles are configured. */
 const BENCH_OWNER = 'perf-bench';
 
 const QUERIES = [

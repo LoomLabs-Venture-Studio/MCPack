@@ -72,7 +72,7 @@ export const STATIC_PRINCIPAL: Principal = Object.freeze({
   tenant: 'local',
   delegation: Object.freeze([]),
   scopes: Object.freeze([]),
-  budgetKey: JSON.stringify(['static', 'local', 'stdio', '']),
+  quotaKey: JSON.stringify(['static', 'local', 'stdio', '']),
   userKey: JSON.stringify(['static', 'stdio']),
 });
 
@@ -113,7 +113,7 @@ function principal(r: Seeded): Principal {
     tenant: 'tenant-a',
     delegation: [],
     scopes: r.chance(0.5) ? ['tools'] : [],
-    budgetKey: JSON.stringify(['https://issuer.example', 'tenant-a', subject, 'agent-app']),
+    quotaKey: JSON.stringify(['https://issuer.example', 'tenant-a', subject, 'agent-app']),
     userKey: JSON.stringify(['https://issuer.example', subject]),
   };
 }

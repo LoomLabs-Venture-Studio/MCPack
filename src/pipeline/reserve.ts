@@ -350,7 +350,7 @@ const LATE_SETTLES: ReadonlySet<OperationRecord['status']> = new Set(['reserved'
  * @since v2.0 (Phase 18)
  */
 export function idempotencyKeyOf(ring: LoadedKeyRing, principal: Principal, operationId: string): string {
-  const hex = keyedDigest(ring, IDEMPOTENCY_LABEL, utf8(canonicalise([principal.budgetKey, operationId]))).split(':')[2]!;
+  const hex = keyedDigest(ring, IDEMPOTENCY_LABEL, utf8(canonicalise([principal.quotaKey, operationId]))).split(':')[2]!;
   return `mcpack-idk1-${Buffer.from(hex.slice(0, 32), 'hex').toString('base64url')}`;
 }
 
@@ -368,13 +368,13 @@ export function callArgHash(ring: LoadedKeyRing, call: StagedCall): KeyedDigest 
 
 /**
  * The store key of an operation record: a keyed digest of the principal's
- * budget key and the operation ID under the content key. A hold's execution
+ * quota key and the operation ID under the content key. A hold's execution
  * is the operation named by its execution ID (18-11).
  *
  * @since v2.0 (Phase 18)
  */
 export function operationKeyOf(ring: LoadedKeyRing, principal: Principal, operationId: string): string {
-  return `op/${keyedDigest(ring, OPERATION_LABEL, utf8(canonicalise([principal.budgetKey, operationId])))}`;
+  return `op/${keyedDigest(ring, OPERATION_LABEL, utf8(canonicalise([principal.quotaKey, operationId])))}`;
 }
 
 /**

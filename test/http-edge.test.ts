@@ -93,7 +93,7 @@ function makePrincipal(subject: string, extra: Partial<Principal> = {}): Princip
     tenant: 'ns',
     delegation: Object.freeze([]),
     scopes: Object.freeze(['mcp', 'tools']),
-    budgetKey: JSON.stringify([ISSUER, 'ns', subject, `client:${subject}`]),
+    quotaKey: JSON.stringify([ISSUER, 'ns', subject, `client:${subject}`]),
     userKey: JSON.stringify([ISSUER, subject]),
     tokenExpiresAt: 4_000_000_000,
     ...extra,

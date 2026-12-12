@@ -659,20 +659,20 @@ describe('IM-1: principal fields (D-17-14)', () => {
       scopes: ['mcp', 'read'],
       tenant: 'corp/tenant-1',
       delegation: [{ subject: 'agent-1', issuer: DEFAULT_ISSUER }, { subject: 'agent-2' }],
-      budgetKey: JSON.stringify([DEFAULT_ISSUER, 'corp/tenant-1', 'user-1', 'app-a']),
+      quotaKey: JSON.stringify([DEFAULT_ISSUER, 'corp/tenant-1', 'user-1', 'app-a']),
       userKey: JSON.stringify([DEFAULT_ISSUER, 'person-1']),
       tokenExpiresAt: 1_800_000_300,
       claims: { dept: 'finance' },
     });
     expect(Object.keys(principal!).sort()).toEqual(
-      ['budgetKey', 'claims', 'clientId', 'delegation', 'issuer', 'kind', 'scopes', 'subject', 'tenant', 'tokenExpiresAt', 'userKey'],
+      ['claims', 'clientId', 'delegation', 'issuer', 'kind', 'quotaKey', 'scopes', 'subject', 'tenant', 'tokenExpiresAt', 'userKey'],
     );
   });
 
-  it('IM-1: an empty client ID leaves clientId absent and keys the budget on ""', async () => {
+  it('IM-1: an empty client ID leaves clientId absent and keys the quota on ""', async () => {
     const principal = await map(toVerifiedToken(issuerA, {}, { clientId: '' }));
     expect(Object.hasOwn(principal!, 'clientId')).toBe(false);
-    expect(principal!.budgetKey).toBe(JSON.stringify([DEFAULT_ISSUER, 'corp/tenant-1', 'user-1', '']));
+    expect(principal!.quotaKey).toBe(JSON.stringify([DEFAULT_ISSUER, 'corp/tenant-1', 'user-1', '']));
   });
 
   it('IM-1: a token without expiresAt leaves tokenExpiresAt absent', async () => {
@@ -800,7 +800,7 @@ describe('IM-3: delegation chain (FU-18, T-S2)', () => {
 });
 
 describe('IM-4: refreshed tokens (TM-04)', () => {
-  it('IM-4: a refreshed token (new jti, iat, exp) keeps the budget key and the person key', async () => {
+  it('IM-4: a refreshed token (new jti, iat, exp) keeps the quota key and the person key', async () => {
     const first = toVerifiedToken(issuerA, {}, { nowSeconds: 1_800_000_000, ttlSeconds: 300 });
     issuerA.rotate();
     const refreshed = toVerifiedToken(issuerA, {}, { nowSeconds: 1_800_003_600, ttlSeconds: 3600 });
@@ -809,7 +809,7 @@ describe('IM-4: refreshed tokens (TM-04)', () => {
     }
     const before = await map(first);
     const after = await map(refreshed);
-    expect(after!.budgetKey).toBe(before!.budgetKey);
+    expect(after!.quotaKey).toBe(before!.quotaKey);
     expect(after!.userKey).toBe(before!.userKey);
     expect(after!.tokenExpiresAt).not.toBe(before!.tokenExpiresAt);
   });
@@ -822,7 +822,7 @@ describe('IM-5: person key (RT-03, AP-16 identity part)', () => {
     expect(principal!.userKey).toBe(JSON.stringify([DEFAULT_ISSUER, 'E-7']));
   });
 
-  it('IM-5: two clients of one person at a pairwise issuer get the same person key and different budget keys', async () => {
+  it('IM-5: two clients of one person at a pairwise issuer get the same person key and different quota keys', async () => {
     const pairwise = (clientId: string): KitVerifiedToken => {
       const { payload } = decodeJwt(issuerA.mintPairwise('person-42', clientId));
       return toVerifiedToken(issuerA, { sub: payload.sub, client_id: payload.client_id, oid: payload.oid });
@@ -832,7 +832,7 @@ describe('IM-5: person key (RT-03, AP-16 identity part)', () => {
     expect(first!.subject).not.toBe(second!.subject);
     expect(first!.userKey).toBe(JSON.stringify([DEFAULT_ISSUER, 'person-42']));
     expect(second!.userKey).toBe(first!.userKey);
-    expect(second!.budgetKey).not.toBe(first!.budgetKey);
+    expect(second!.quotaKey).not.toBe(first!.quotaKey);
   });
 
   it('IM-5: a missing person claim refuses the token at the mcp and the approver endpoint', async () => {
@@ -956,7 +956,7 @@ describe('IM-6: canonical tenant (FU-18, RT-24, AP-15 identity part)', () => {
     const fromB = await map(toVerifiedToken(issuerB), 'mcp', identity);
     expect(fromA!.tenant).toBe('shared/tenant-1');
     expect(fromB!.tenant).toBe(fromA!.tenant);
-    expect(fromB!.budgetKey).not.toBe(fromA!.budgetKey);
+    expect(fromB!.quotaKey).not.toBe(fromA!.quotaKey);
     expect(fromB!.userKey).not.toBe(fromA!.userKey);
   });
 
@@ -1646,16 +1646,16 @@ describe('IM-10: a token whose principal would be over an identity limit is refu
     expect(principal?.issuer).toBe(fine);
   });
 
-  it('IM-10: a budgetKey or userKey that JSON escaping grows past 2,048 bytes refuses the token, with the line', async () => {
+  it('IM-10: a quotaKey or userKey that JSON escaping grows past 2,048 bytes refuses the token, with the line', async () => {
     const warn = quietWarn();
-    // 256 control characters are 256 bytes in the subject and the client ID, and 1,536 each in the JSON budgetKey.
+    // 256 control characters are 256 bytes in the subject and the client ID, and 1,536 each in the JSON quotaKey.
     const controls = '\u0001'.repeat(256);
     const f = 'https://issuer-f.test.invalid';
     const fIssuer = new TestIssuer({ issuer: f });
     const fIdentity = mappingIdentity([issuerConfig({ issuer: f })]);
     expect(await map(toVerifiedToken(fIssuer, { sub: controls }, { clientId: controls }), 'mcp', fIdentity)).toBeNull();
     // Each alone stays within: 1,536 + the rest.
-    expect((await map(toVerifiedToken(fIssuer, { sub: controls }), 'mcp', fIdentity))?.budgetKey.length).toBeLessThanOrEqual(2048);
+    expect((await map(toVerifiedToken(fIssuer, { sub: controls }), 'mcp', fIdentity))?.quotaKey.length).toBeLessThanOrEqual(2048);
     // The person key: a 600-byte issuer and a person value of 256 control characters.
     const g = `https://issuer-g.test.invalid/${'q'.repeat(570)}`;
     const gIdentity = mappingIdentity([issuerConfig({ issuer: g })]);

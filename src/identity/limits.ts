@@ -30,7 +30,7 @@ import type { DelegationHop, Principal } from '../contracts.js';
  *
  * Refused, as an unusable principal is: anything but a frozen object, a `kind`
  * other than `verified` or `static`, a missing or empty issuer, subject,
- * budgetKey or userKey, `scopes` or `delegation` that isn't an array of own
+ * quotaKey or userKey, `scopes` or `delegation` that isn't an array of own
  * elements without holes, a malformed hop, claim or `tokenExpiresAt`, a value
  * of the wrong type, or a lone (unpaired) UTF-16 surrogate in any string.
  * Refused as over a limit (and `onOverLimit` is called once): a byte or count
@@ -241,8 +241,8 @@ function copyAndCheck(source: object): Principal | Refusal {
   if (isRefusal(delegation)) return delegation;
   const scopes = readScopes(own(source, 'scopes'));
   if (isRefusal(scopes)) return scopes;
-  const budgetKey = text(own(source, 'budgetKey'), PERSISTED_LIMITS.principalKeyBytes, true);
-  if (isRefusal(budgetKey)) return budgetKey;
+  const quotaKey = text(own(source, 'quotaKey'), PERSISTED_LIMITS.principalKeyBytes, true);
+  if (isRefusal(quotaKey)) return quotaKey;
   const userKey = text(own(source, 'userKey'), PERSISTED_LIMITS.principalKeyBytes, true);
   if (isRefusal(userKey)) return userKey;
   const tokenExpiresAt = own(source, 'tokenExpiresAt');
@@ -259,7 +259,7 @@ function copyAndCheck(source: object): Principal | Refusal {
     ...(tenant !== undefined ? { tenant } : {}),
     delegation,
     scopes,
-    budgetKey,
+    quotaKey,
     userKey,
     ...(tokenExpiresAt !== undefined ? { tokenExpiresAt } : {}),
     ...(claims !== undefined ? { claims } : {}),

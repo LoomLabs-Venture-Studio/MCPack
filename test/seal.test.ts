@@ -199,8 +199,8 @@ describe('digests', () => {
 });
 
 describe('requestState codec', () => {
-  const alice = { budgetKey: '["iss","t","alice","c"]' };
-  const bob = { budgetKey: '["iss","t","bob","c"]' };
+  const alice = { quotaKey: '["iss","t","alice","c"]' };
+  const bob = { quotaKey: '["iss","t","bob","c"]' };
   /** A gate-clock reading: every encode and decode takes one (R1-B-7). */
   const NOW = Date.UTC(2030, 0, 2);
   const at = { now: NOW };

@@ -42,7 +42,7 @@ export function builtConformance(): string {
 // ─── The reference engine: the built-in rule engine over RE-5's rulebook and corpus ──
 
 const POLICY = 'sha384:policy' as Digest;
-const PRINCIPAL: Principal = { kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], budgetKey: 'b', userKey: 'u' };
+const PRINCIPAL: Principal = { kind: 'static', issuer: 'static', subject: 's', tenant: 't', delegation: [], scopes: [], quotaKey: 'b', userKey: 'u' };
 const str = { type: 'string', maxLength: 200 };
 const TOOLS: ToolDefinition[] = [
   { name: 'free', inputSchema: { type: 'object', properties: { q: str } } },

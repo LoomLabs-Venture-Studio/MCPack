@@ -210,7 +210,7 @@ export function markDry(user: UserAdmission): UserAdmission {
 
 /**
  * What one plan adds: whether it is held, whether it asks above its caps
- * (only that uses the above-cap budget; an engine hold within the caps
+ * (only that counts toward the above-cap limit; an engine hold within the caps
  * doesn't), its expiry, and its store key.
  */
 export interface Admit {

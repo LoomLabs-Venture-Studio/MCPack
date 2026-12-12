@@ -392,9 +392,9 @@ describe('rule AR: who may decide', () => {
     expect((await g.evidence()).filter((e) => e.phase === 'approval').map((e) => e.approval!.selfApproval).sort()).toEqual([false, true]);
   });
 
-  it('AP-4: the same person through another OAuth client (another budgetKey, the same userKey) → self_approval', async () => {
+  it('AP-4: the same person through another OAuth client (another quotaKey, the same userKey) → self_approval', async () => {
     const otherClient = person('person-a', { clientId: 'second-app' });
-    expect(otherClient.budgetKey).not.toBe(ALICE.budgetKey);
+    expect(otherClient.quotaKey).not.toBe(ALICE.quotaKey);
     expect(otherClient.userKey).toBe(ALICE.userKey);
     const f = fixture({ roleOf: (p) => (p.clientId === 'second-app' ? 'finance' : p.subject === 'person-a' ? 'agent' : undefined) });
     const holdId = await f.held(await f.planHandle());

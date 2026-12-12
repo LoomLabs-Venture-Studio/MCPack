@@ -25,7 +25,7 @@ import { admitPrincipal } from './limits.js';
 
 /**
  * Build the frozen static principal (`kind: 'static'`) from a validated copy
- * of `cfg`: no delegation, no scopes, no claims, `budgetKey` from issuer,
+ * of `cfg`: no delegation, no scopes, no claims, `quotaKey` from issuer,
  * tenant, subject and client ID, and `userKey` as configured. It is admitted
  * as MCPack's own (src/identity/limits.ts), so it passes the identity check
  * again without a copy.
@@ -42,12 +42,12 @@ export function createStaticPrincipal(cfg: StaticPrincipalConfig): Principal {
     tenant: config.tenant,
     delegation: Object.freeze([]),
     scopes: Object.freeze([]),
-    budgetKey: budgetKeyOf(config),
+    quotaKey: quotaKeyOf(config),
     userKey: config.userKey,
     claims: Object.freeze(Object.create(null) as Record<string, string | number | boolean>),
   };
   const admitted = admitPrincipal(Object.freeze(principal));
-  /* v8 ignore next -- readStaticConfig holds every field within its draft §7 limit, the derived budgetKey included */
+  /* v8 ignore next -- readStaticConfig holds every field within its draft §7 limit, the derived quotaKey included */
   if (admitted === undefined) throw new Error("MCPack: the static principal is over MCPack's identity limits.");
   return admitted;
 }
@@ -122,7 +122,7 @@ export function assertStaticAllowed(input: {
  * Validate a static principal configuration (SR-5): every field a non-empty
  * string within its byte limit and with no lone UTF-16 surrogate, the tenant
  * in canonical form (`<namespace>` or `<namespace>/<label>`), the derived
- * budgetKey within `PERSISTED_LIMITS.principalKeyBytes` (draft §7), no unknown
+ * quotaKey within `PERSISTED_LIMITS.principalKeyBytes` (draft §7), no unknown
  * keys, and a role that is not an Object.prototype member name and, unless
  * `roles` is undefined (allowAll), is one of the configured roles.
  *
@@ -221,21 +221,21 @@ function checkTenant(value: unknown): string {
   return tenant;
 }
 
-/** The static principal's budgetKey: the JSON of issuer, tenant, subject and client ID ("" when absent). */
-function budgetKeyOf(config: Readonly<StaticPrincipalConfig>): string {
+/** The static principal's quotaKey: the JSON of issuer, tenant, subject and client ID ("" when absent). */
+function quotaKeyOf(config: Readonly<StaticPrincipalConfig>): string {
   return JSON.stringify([config.issuer, config.tenant, config.subject, config.clientId ?? '']);
 }
 
 /**
- * The derived budgetKey within `principalKeyBytes` (draft §7). Each field is
+ * The derived quotaKey within `principalKeyBytes` (draft §7). Each field is
  * within its own limit, but JSON writes a control character as six bytes, so
  * their JSON can still be longer.
  */
-function checkBudgetKey(config: Readonly<StaticPrincipalConfig>): void {
-  const bytes = Buffer.byteLength(budgetKeyOf(config), 'utf8');
+function checkQuotaKey(config: Readonly<StaticPrincipalConfig>): void {
+  const bytes = Buffer.byteLength(quotaKeyOf(config), 'utf8');
   if (bytes > PERSISTED_LIMITS.principalKeyBytes) {
     throw new Error(
-      `MCPack: the static principal's budgetKey (the JSON of its issuer, tenant, subject and clientId) is ${bytes} bytes long; ` +
+      `MCPack: the static principal's quotaKey (the JSON of its issuer, tenant, subject and clientId) is ${bytes} bytes long; ` +
         `it may be at most ${PERSISTED_LIMITS.principalKeyBytes} bytes (UTF-8, PERSISTED_LIMITS.principalKeyBytes). ` +
         'JSON writes a control character as six bytes: shorten these fields, or take the control characters out.',
     );
@@ -264,6 +264,6 @@ function readStaticConfig(cfg: unknown): Readonly<StaticPrincipalConfig> {
     role: checkRoleName(own(cfg, 'role'), "the static principal's role"),
     ...(clientId !== undefined ? { clientId: boundedString(clientId, 'clientId', VALUE_BYTES) } : {}),
   });
-  checkBudgetKey(config);
+  checkQuotaKey(config);
   return config;
 }

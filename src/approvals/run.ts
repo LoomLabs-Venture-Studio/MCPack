@@ -88,7 +88,7 @@ import { open } from '../crypto/seal.js';
 import { createRuleEngine } from '../engine/rule-engine.js';
 import { runEngine, runRuleEngine } from '../engine/risk-engine.js';
 import type { CallContext, Decision, PlanView, RiskEngine, RunEngineOptions } from '../engine/risk-engine.js';
-import { matchesContentHash, requestKeyOf } from '../holds/hold-store.js';
+import { matchesContentHash, readStoredPrincipal, requestKeyOf } from '../holds/hold-store.js';
 import type { BatchParts, CallHoldRecord, ExecutionRecord, HoldRefusal, HoldStore, ReadHold, RecordedDecision, StoredRequest } from '../holds/hold-store.js';
 import { sealAd } from '../crypto/seal.js';
 import { operationKeyOf } from '../pipeline/reserve.js';
@@ -222,10 +222,11 @@ function engineFailed(decision: Decision): boolean {
 
 /**
  * Check 2: a hold's stored request, opened under its associated data and
- * matched against the hold's tool and keyed content hash. `key_unavailable`
- * when it was sealed under a key ID this copy lacks; `unreadable` when it is
- * gone, doesn't open, or doesn't match. The dead-letter view opens it the same
- * way (18-12).
+ * matched against the hold's tool and keyed content hash, its principal
+ * checked again as it is read ({@link readStoredPrincipal}; draft §8.1).
+ * `key_unavailable` when it was sealed under a key ID this copy lacks;
+ * `unreadable` when it is gone, doesn't open, doesn't match, or its principal
+ * fails the check. The dead-letter view opens it the same way (18-12).
  *
  * @since v2.0 (Phase 18)
  */
@@ -249,7 +250,10 @@ export async function openStoredRequest(
   if (stored.tool !== record.tool || !matchesContentHash(holds.contentKey(), record.tool, canonicalise(stored.args), record.contentHash)) {
     return { kind: 'unreadable' };
   }
-  return { kind: 'ok', stored };
+  // Only the checked copy of the sealed principal is used (draft §8.1).
+  const principal = readStoredPrincipal(stored.principal);
+  if (principal === undefined) return { kind: 'unreadable' };
+  return { kind: 'ok', stored: { ...stored, principal } };
 }
 
 /**

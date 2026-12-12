@@ -92,7 +92,7 @@ export interface CheckBackInput {
 export function createCheckBack(holds: HoldStore): (input: CheckBackInput) => Promise<CallToolResult> {
   /**
    * The hold, if it is this caller's call hold for this tool, with matching
-   * arguments. `caller` is the keyed digest of the caller's budget key: the
+   * arguments. `caller` is the keyed digest of the caller's quota key: the
    * record keeps only that (R1-C-4).
    */
   const own = (input: CheckBackInput, caller: string, found: ReadHold | undefined, now: number): ReadHold | undefined => {
