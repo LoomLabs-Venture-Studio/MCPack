@@ -746,22 +746,43 @@ async function tornNeverReturned(run: CheckRun): Promise<CheckOutcome | undefine
 
 // ── Validation (V1–V2) ───────────────────────────────────────────────────────
 
+/**
+ * V1's malformed checkpoints: one for each refusal of `checkpointProblem`, in
+ * its order (the ten fields twice: one missing, one extra). Each is `next`
+ * with one thing broken, so a store that skips the check and judges by the
+ * chain rule alone answers ok; only the array and the malformed `prev`, which
+ * can't name the latest, would conflict. Where the field is text, it carries
+ * `sentinel`.
+ */
+function malformedCases(r: Seeded, next: Checkpoint, sentinel: string): readonly (readonly [string, unknown])[] {
+  const { ts: _ts, ...withoutTs } = next;
+  return [
+    ['an array, not an object', Object.freeze([next])],
+    ['a missing field', Object.freeze(withoutTs)],
+    ['an extra field', changed(next, { [`x-${sentinel}` as keyof Checkpoint]: sentinel })],
+    ['v: 1', changed(next, { v: 1 })],
+    ['a deployment that is not a deployment ID', changed(next, { deployment: `${next.deployment}/${sentinel}` })],
+    ['a seq that is not a whole number', changed(next, { seq: next.seq + 0.5 })],
+    ['evidenceSeq above seq', changed(next, { evidenceSeq: next.seq + 1 })],
+    ['a head that is not a digest', changed(next, { head: `sha384:${sentinel}` })],
+    ['an evidenceHead whose hex is too short', changed(next, { evidenceHead: next.evidenceHead.slice(0, -2) })],
+    ['a policyHash that is not a sha384 digest', changed(next, { policyHash: `sha512:${Buffer.from(r.bytes(HEX_LENGTH.sha512 / 2)).toString('hex')}` })],
+    ['a setting with an unknown hash method', changed(next, { setting: Object.freeze({ ...next.setting, alg: 'sha1' }) })],
+    ['a negative ts', changed(next, { ts: -next.ts })],
+    ['a prev that is neither null nor a digest', changed(next, { prev: next.prev!.slice(0, -1) })],
+  ];
+}
+
 /** V1: a checkpoint failing checkpointProblem is rejected, never ok or conflict, quoting none of it; the history unchanged. */
 async function malformedRejected(run: CheckRun): Promise<undefined> {
   const store = await run.open();
-  const b = new Builder(seeded(run.suite.seed), A);
+  const r = seeded(run.suite.seed);
+  const b = new Builder(r, A);
   const first = b.make(null);
   const next = b.make(first);
   await run.mustAppend(store, first, 'the first checkpoint');
   const sentinel = `sentinel-${randomBytes(6).toString('hex')}`;
-  const { ts: _ts, ...withoutTs } = next;
-  const cases: readonly (readonly [string, unknown])[] = [
-    ['a missing field', Object.freeze(withoutTs)],
-    ['an extra field', changed(next, { [`x-${sentinel}` as keyof Checkpoint]: sentinel })],
-    ['v: 1', changed(next, { v: 1 })],
-    ['a bad digest', changed(next, { head: `sha384:${sentinel}` })],
-    ['evidenceSeq above seq', changed(next, { evidenceSeq: next.seq + 1 })],
-  ];
+  const cases = malformedCases(r, next, sentinel);
   // What a refusal must not quote: the sentinel, and the start of each digest it carried.
   const quoted = [sentinel, ...[next.head, next.evidenceHead, next.prev!].map((d) => d.slice(d.indexOf(':') + 1, d.indexOf(':') + 17))];
   for (const [i, [name, cp]] of cases.entries()) {
