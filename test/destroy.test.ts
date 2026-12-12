@@ -178,6 +178,16 @@ interface DeploymentOptions {
   readonly keys?: DeploymentKeysConfig | KeyProvider;
   /** Assemble only: the test starts it (a startup that fails). */
   readonly assembleOnly?: boolean;
+  /** `slow`'s and `refund`'s handler timeout (default: none for `slow`, 60 s for `refund`). */
+  readonly handlerTimeoutMs?: number;
+}
+
+/** The rulebook, with `slow` and `refund` timed out after `handlerTimeoutMs` when it is given. */
+function rulebookFor(options: DeploymentOptions): Rulebook {
+  const ms = options.handlerTimeoutMs;
+  if (ms === undefined) return RULEBOOK;
+  const tools = RULEBOOK.tools;
+  return { ...RULEBOOK, tools: { ...tools, slow: { ...tools.slow!, handlerTimeoutMs: ms }, refund: { ...tools.refund!, handlerTimeoutMs: ms } } } as Rulebook;
 }
 
 async function deployment(options: DeploymentOptions = {}): Promise<Deployment> {
@@ -190,6 +200,7 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
   const developer = { issuer: 'static', subject: 'dev', tenant: 'local', userKey: JSON.stringify(['static', 'dev']), role: 'approver' };
   const serverInfo = { name: 'destroy-test', version: '1.0.0' };
   const log = options.console === true ? {} : { log: (line: string) => void logs.push(line) };
+  const rulebook = rulebookFor(options);
   let config: MCPackConfig;
   let store: StateStore | undefined;
   const journalDir = options.journal === true || options.journal === undefined ? join(root, 'journal') : undefined;
@@ -201,7 +212,7 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
       roles: { agent: { tools: '*' }, approver: { tools: '*' } },
       defaultRole: 'agent',
       keys,
-      rulebook: RULEBOOK,
+      rulebook,
       developerApprover: { principal: developer, tokenFile },
     };
   } else {
@@ -209,7 +220,7 @@ async function deployment(options: DeploymentOptions = {}): Promise<Deployment> 
     writeFileSync(
       file,
       JSON.stringify({
-        mcpackManifest: 1, deployment: { id: 'destroy-test', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook: RULEBOOK,
+        mcpackManifest: 1, deployment: { id: 'destroy-test', generation: 1 }, evidence: { profile: 'facts' }, hooks: {}, rulebook,
         tools: t.definitions.map((tool) => manifestToolEntry(tool, 'local')),
       }),
     );
@@ -590,6 +601,64 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect((await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'completed' && r.tool === 'refund')).toEqual([]);
     const again = await deployment({ root: d.root, keys: d.keys });
     expect((await again.started.handle.approvals.get(again.approver, holdId))?.status).toBe('executing');
+  }, 60_000);
+
+  // 20-RV-2 (m1): "Runs and calls that finish in step 2 write their completed or uncertain records before step 4 fixes
+  // the target, so the final drain sends them" (§15.1), a late result included: one that comes after the handler timeout.
+
+  it('a run past its handler timeout whose tool answers in step 2: its late completed record is written before the target, and the final drain sends it', async () => {
+    const sink = testSink();
+    const d = await deployment({ evidence: { sink }, handlerTimeoutMs: 200 });
+    d.tools.refundGate = latch();
+    const { holdId, statementDigest } = await heldRefund(d);
+    expect(await d.started.handle.approvals.decide(d.approver, holdId, { decision: 'approve', statementDigest })).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(d.tools.refundGate!.entered).toBe(1), { timeout: 30_000 });
+    // The handler timeout passes while the tool works on: the run is a dead letter.
+    await vi.waitFor(async () => expect((await d.started.handle.approvals.get(d.approver, holdId))?.status).toBe('uncertain'), { timeout: 30_000 });
+    const done = d.started.handle.destroy({ timeoutMs: 20_000 });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // The tool answers in step 2: a late success, which settles the dead letter.
+    d.tools.refundGate.open();
+    await done;
+    const onDisk = await evidenceOnDisk(d.journalDir!);
+    expect(onDisk.filter((r) => r.phase === 'completed' && r.tool === 'refund')).toHaveLength(1);
+    // Every record on disk, the late one the last, reached the sink: it was written before the target was fixed.
+    expect(sorted(sink.seen)).toEqual(through(Math.max(...onDisk.map((r) => r.evidenceSeq))));
+    expect(d.tools.calls.count).toBe(1);
+  }, 60_000);
+
+  it('a direct call past its handler timeout whose tool answers in step 2: its late completed record is written before the target, and the final drain sends it', async () => {
+    const sink = testSink();
+    const d = await deployment({ evidence: { sink }, handlerTimeoutMs: 200 });
+    d.tools.slowGate = latch();
+    // The caller has the uncertain answer at the handler timeout; the tool works on.
+    expect(textOf(await call(d, 'slow'))).toMatch(/^Outcome unknown: /);
+    expect(d.tools.slowGate.entered).toBe(1);
+    const done = d.started.handle.destroy({ timeoutMs: 20_000 });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    d.tools.slowGate.open();
+    await done;
+    const onDisk = await evidenceOnDisk(d.journalDir!);
+    expect(onDisk.filter((r) => r.phase === 'completed' && r.tool === 'slow').map((r) => (r as CallerEvidenceRecord).rulesFired)).toEqual([['quota.completed_late']]);
+    expect(sorted(sink.seen)).toEqual(through(Math.max(...onDisk.map((r) => r.evidenceSeq))));
+  }, 60_000);
+
+  it('a late answer that never comes doesn\'t extend step 2: a dead letter\'s tool and a timed-out call still working are left at the runs deadline', async () => {
+    const d = await deployment({ handlerTimeoutMs: 200 });
+    // Never opened: neither tool ever answers.
+    d.tools.refundGate = latch();
+    d.tools.slowGate = latch();
+    const { holdId, statementDigest } = await heldRefund(d);
+    expect(await d.started.handle.approvals.decide(d.approver, holdId, { decision: 'approve', statementDigest })).toMatchObject({ ok: true });
+    await vi.waitFor(async () => expect((await d.started.handle.approvals.get(d.approver, holdId))?.status).toBe('uncertain'), { timeout: 30_000 });
+    expect(textOf(await call(d, 'slow'))).toMatch(/^Outcome unknown: /);
+    const t0 = performance.now();
+    await d.started.handle.destroy({ timeoutMs: 400 });
+    const took = performance.now() - t0;
+    // Step 2 waited for both tools until the runs deadline, ⌊D/2⌋, and no longer.
+    expect(took).toBeGreaterThanOrEqual(200 - 10);
+    expect(took).toBeLessThan(400 + 2_000 + 2_000);
+    expect((await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'completed')).toEqual([]);
   }, 60_000);
 
   it('D = 0: no wait for calls in flight, no final drain, no checkpoint attempt; the sink\'s close is called, not waited for', async () => {
