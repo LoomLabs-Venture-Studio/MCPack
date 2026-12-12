@@ -91,7 +91,7 @@ import { callerStatusFor } from './caller-status.js';
 import type { CallerStatusCheck } from './caller-status.js';
 import { actorRules, approverKeyOf, attestationRefusal } from './rule-ar.js';
 import type { ApprovalRefusal } from './rule-ar.js';
-import { openStoredRequest } from './run.js';
+import { finalRules, openStoredRequest } from './run.js';
 import type { Runner } from './run.js';
 import { actionDigestOf, holdStatement, signedAction, statementDigestOf } from './statement.js';
 import type { HoldStatement, Requester } from './statement.js';
@@ -837,7 +837,7 @@ export function createDeadLetters(opts: DeadLetterOptions): DeadLetters {
           return { ok: true, status: 'executing', newExecutionId: verdict.executionId };
         default: {
           // A check failed: recorded, nothing runs, the hold stays uncertain.
-          const why = deadLetterRecord(ctx, 'deny', [`hold.${verdict.refusal}`, verdict.rule], evidenceOf(ctx, base));
+          const why = deadLetterRecord(ctx, 'deny', finalRules(verdict), evidenceOf(ctx, base));
           const committed = await store.commit(withRecords({ put: {} }, { evidence: [why] }));
           if (!committed.ok) throw new Error('MCPack: the action could not be recorded: the state store refused it.');
           return { ok: true, status: record.status, refusal: verdict.refusal };

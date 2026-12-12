@@ -139,7 +139,7 @@ A call the rules hold gets a `held` record; a call that would be held but can't 
 | `hold.policy_changed` | `completed`, `dead_letter` (deny) | A run on approval was refused: the rulebook changed since the call was held. With `plan.policy_changed`. |
 | `hold.rate_limit` | `denied` | The call would be held, but the person's creation rate is used up. |
 | `hold.request_too_large` | `denied` | The call would be held, but its tool name and arguments are over 8 KiB in canonical form. The record's facts are `{"hold.request_too_large": true}`. |
-| `hold.request_unreadable` | `completed`, `dead_letter` (deny) | A run on approval was refused: the sealed request is gone, doesn't open, or doesn't match the hold. The ID appears twice in `rulesFired`. |
+| `hold.request_unreadable` | `completed`, `dead_letter` (deny) | A run on approval was refused: the sealed request is gone, doesn't open, or doesn't match the hold. It is its own rule, so the record names it once. |
 | `hold.rules_changed` | `completed`, `dead_letter` (deny) | A run on approval was refused: the rules no longer allow the call exactly as approved. With the rule that decided it (`rules.forbidden`, `rules.deny`, `rules.other_hold`, or a usage refusal). |
 | `hold.run` | `authorized` | A run on approval may go ahead. The record names the hold, carries the approval, and is on the disk before the tool sees the call. |
 | `hold.seal_limit` | `denied` | The call would be held, but the request key's seal budget can't supply the seals a hold needs. |
