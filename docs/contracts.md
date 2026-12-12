@@ -202,7 +202,10 @@ The limits are in `PERSISTED_LIMITS` (§2.4), so a resolver's author can read th
 
 - **The token mapping** refuses a token whose principal would be over one (401, the operator line below). It checks the scope limits right after its lone-surrogate check.
 - **The static principal's startup check** refuses one, as a startup error. That check covers `identity.static` and `config.developerApprover.principal`.
-- **What can still go over:** `quotaKey` and `userKey` are JSON, which escapes a control character to six bytes; and an issuer URL has no length limit in configuration, so an issuer URL over 2,048 bytes has every token refused.
+- **What can still go over:** the two keys, which both hold the issuer. Configuration doesn't limit an issuer URL's length.
+  - `quotaKey` is the JSON of `[issuer, tenant, subject, clientId]`: the issuer's bytes plus at most 814 (a 289-byte tenant, a 256-byte subject, a 256-byte client ID and 13 bytes of JSON). So with an issuer URL of 1,235 bytes or more, a token whose tenant, subject and client ID are long enough is refused (1,492 bytes or more for an issuer whose tenant is its namespace, at most 32 bytes). With an issuer URL over 2,048 bytes, every token is refused.
+  - `userKey` is the JSON of `[issuer, person]`, which adds at most 263 bytes, so `quotaKey` reaches the limit first.
+  - JSON escaping lowers these figures: a control character takes six bytes, and `"` or `\` takes two.
 - **The claims allowlist.** More than 64 names in `identity.issuers[].claims`, or a name over 256 bytes or with a lone surrogate, is a startup error, since every token carrying them would otherwise be refused.
 
 **Refusal.** A principal over a limit is refused, never cut down:
