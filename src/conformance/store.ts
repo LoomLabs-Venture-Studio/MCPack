@@ -165,6 +165,14 @@ class Builder {
 
 const changed = (cp: Checkpoint, over: Partial<Record<keyof Checkpoint, unknown>>): Checkpoint => Object.freeze({ ...cp, ...over }) as Checkpoint;
 
+/** `cp` with its keys, and its setting's, in reverse order: canonically (RFC 8785) the same checkpoint, not by JSON.stringify. */
+const reordered = (cp: Checkpoint): Checkpoint =>
+  Object.freeze(
+    Object.fromEntries(
+      Object.entries({ ...cp, setting: Object.freeze(Object.fromEntries(Object.entries(cp.setting).reverse())) }).reverse(),
+    ),
+  ) as unknown as Checkpoint;
+
 // ── The run ──────────────────────────────────────────────────────────────────
 
 interface Suite {
@@ -486,12 +494,14 @@ function guarded(suite: Suite, id: string, body: (run: CheckRun) => Promise<Chec
 // ── Compare-and-append (C1–C6) ───────────────────────────────────────────────
 
 /**
- * CK-4's cases (test/checkpoints.test.ts), named, with three more: a
- * successor whose `seq` is lower (not only equal); the first checkpoint sent
- * again after the second (only the latest is acknowledged again, not every
- * checkpoint the store holds); and, last, a successor of the second whose
- * `evidenceSeq` is equal to the second's (rule 2 takes it: no evidence record
- * since, only state records). `first` and `second` are a chain's first two.
+ * CK-4's cases (test/checkpoints.test.ts), named, with four more: a
+ * successor whose `seq` is lower (not only equal); the second checkpoint
+ * again with its keys in another order (equal canonically, as rule 2 judges,
+ * not by JSON.stringify); the first checkpoint sent again after the second
+ * (only the latest is acknowledged again, not every checkpoint the store
+ * holds); and, last, a successor of the second whose `evidenceSeq` is equal
+ * to the second's (rule 2 takes it: no evidence record since, only state
+ * records). `first` and `second` are a chain's first two.
  */
 function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly (readonly [string, Checkpoint])[] {
   const other = b.digest();
@@ -507,6 +517,7 @@ function caseTable(b: Builder, first: Checkpoint, second: Checkpoint): readonly 
     ['the first checkpoint with another ts', changed(first, { ts: first.ts + 4 })],
     ['the second checkpoint', second],
     ['the second checkpoint again', second],
+    ['the second checkpoint again, its keys in another order', reordered(second)],
     ['the first checkpoint again, after the second', first],
     ['a successor whose evidenceSeq is equal', changed(b.make(second), { evidenceSeq: second.evidenceSeq })],
   ];

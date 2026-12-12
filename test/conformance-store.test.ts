@@ -243,10 +243,12 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
   it('says what failed, in fixed texts', async () => {
     const run = async (h: StoreHarness, id: string) => messageOf(await checkCheckpointStore(h.open, hooks(h)), id);
     expect(await run(forkAcceptingStores(), 'C3')).toBe('a fork extending checkpoint 1 of 3 answered ok, not conflict');
-    expect(await run(historyAckingStores(), 'C1')).toBe('case 12 of 13 (the first checkpoint again, after the second) answered ok, not conflict');
-    expect(await run(seqDiffersStores(), 'C1')).toBe('case 5 of 13 (a successor whose seq is lower) answered ok, not conflict');
-    expect(await run(evidenceSeqStrictStores(), 'C1')).toBe('case 13 of 13 (a successor whose evidenceSeq is equal) answered conflict, not ok');
-    expect(await run(reviewRound2Stores(), 'C1')).toBe('case 13 of 13 (a successor whose evidenceSeq is equal) answered conflict, not ok');
+    expect(await run(historyAckingStores(), 'C1')).toBe('case 13 of 14 (the first checkpoint again, after the second) answered ok, not conflict');
+    expect(await run(seqDiffersStores(), 'C1')).toBe('case 5 of 14 (a successor whose seq is lower) answered ok, not conflict');
+    expect(await run(evidenceSeqStrictStores(), 'C1')).toBe('case 14 of 14 (a successor whose evidenceSeq is equal) answered conflict, not ok');
+    // The review's store conflicts on the reordered duplicate first: it isn't JSON-equal, and its evidenceSeq is the latest's.
+    expect(await run(reviewRound2Stores(), 'C1')).toBe('case 12 of 14 (the second checkpoint again, its keys in another order) answered conflict, not ok');
+    expect(await run(jsonEqualityStores(), 'C1')).toBe('case 12 of 14 (the second checkpoint again, its keys in another order) answered conflict, not ok');
     expect(await run(tsStrictStores(), 'C4')).toBe('a checkpoint extending the latest with a lower ts answered conflict, not ok: ts is not part of the rule');
     expect(await run(unlockedStores(), 'C5')).toBe('round 1 of 32: both appends answered ok');
     expect(await run(perInstanceLockStores(), 'C6')).toBe('round 1 of 32: both appends answered ok');
@@ -271,7 +273,7 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
     expect(await run(tsClampingStores(), 'C4')).toBe(
       'latest is the checkpoint with the lower ts, but not canonically what was appended: a store returns exactly what it acknowledged',
     );
-    expect(await run(incomingAlgStores(), 'C1')).toBe('with a switch from sha384 to sha512, case 10 of 13 (the second checkpoint) answered conflict, not ok');
+    expect(await run(incomingAlgStores(), 'C1')).toBe('with a switch from sha384 to sha512, case 10 of 14 (the second checkpoint) answered conflict, not ok');
     expect(await run(tornVisibleStores(), 'X4')).toBe("after the torn append, a fresh instance's latest returned the torn checkpoint");
     expect(await run(stringRefusalStores(), 'R4')).toBe('with wrong credentials, latest answered a rejection that is not an Error: it must reject with an Error');
     const old = chainRuleOnlyStores();
@@ -291,7 +293,7 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
     });
     const report = await checkCheckpointStore(h.open, hooks(h));
     expect(failing(report)).toContain('C1');
-    expect(messageOf(report, 'C1')).toBe('with a sha512 setting, case 10 of 13 (the second checkpoint) answered conflict, not ok');
+    expect(messageOf(report, 'C1')).toBe('with a sha512 setting, case 10 of 14 (the second checkpoint) answered conflict, not ok');
   });
 });
 
@@ -307,14 +309,14 @@ describe('checkCheckpointStore: what a store answers, beyond a check', () => {
 
   it('an answer neither ok nor conflict, a getter that throws, and a value that is no checkpoint, in fixed texts', async () => {
     const odd = await checkCheckpointStore(replaced({ append: async () => ({ ok: 'yes' }) }), { wrongCredentials: null });
-    expect(messageOf(odd, 'C1')).toBe('case 1 of 13 (a first checkpoint that names a predecessor) answered something that is neither ok nor conflict, not conflict');
+    expect(messageOf(odd, 'C1')).toBe('case 1 of 14 (a first checkpoint that names a predecessor) answered something that is neither ok nor conflict, not conflict');
     const getter = {
       get ok(): boolean {
         throw new Error(SENTINEL);
       },
     };
     const throwing = await checkCheckpointStore(replaced({ append: async () => getter }), { wrongCredentials: null });
-    expect(messageOf(throwing, 'C1')).toBe('case 1 of 13 (a first checkpoint that names a predecessor) answered something that is neither ok nor conflict, not conflict');
+    expect(messageOf(throwing, 'C1')).toBe('case 1 of 14 (a first checkpoint that names a predecessor) answered something that is neither ok nor conflict, not conflict');
     const text = await checkCheckpointStore(replaced({ latest: async () => SENTINEL }), { wrongCredentials: null });
     expect(messageOf(text, 'C1')).toBe('latest on fresh storage answered a value that is not a checkpoint, not null');
     expect(messageOf(text, 'R1')).toBe('latest fails checkpointProblem: it is not an object');
@@ -591,7 +593,7 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
       };
     });
     expect(messageOf(await run(toggling, h), 'C2')).toBe(
-      "after case 4 of 13 (a successor whose seq isn't greater) answered conflict, latest answered the first checkpoint, not null",
+      "after case 4 of 14 (a successor whose seq isn't greater) answered conflict, latest answered the first checkpoint, not null",
     );
     const busy = wrapping(h, (inner) => {
       let inFlight = 0;
