@@ -409,6 +409,28 @@ describe('fileEvidenceSink (§6.3)', () => {
     expect(readdirSync(dir)).toEqual([evidenceFileName(1)]);
   });
 
+  it('M1 (§9.4 rule 3): two instances open at once, writing in turn with overlaps, replays and a rotation, hold each record once', async () => {
+    const dir = join(await tempDir(), 'sink');
+    const line = Buffer.byteLength(`${JSON.stringify(fakeRecord(1))}\n`);
+    // Two copies of a deployment each open their own instance; the drain moves between them, with no reopen.
+    const x = fileEvidenceSink({ dir, maxFileBytes: 4 * line });
+    const y = fileEvidenceSink({ dir, maxFileBytes: 4 * line });
+    const range = (from: number, to: number): EvidenceRecord[] => Array.from({ length: to - from + 1 }, (_, i) => fakeRecord(from + i));
+    const turns: [EvidenceSink, number, number, number][] = [
+      [x, 1, 4, 4],
+      [y, 1, 6, 6], // y's first write reads 4 held; 5 and 6 start the next file
+      [x, 3, 8, 8], // x read 4 at its first write: 5 and 6 are y's, in a file x hasn't seen
+      [y, 1, 8, 8], // a replay: y last wrote 6, x appended 7 and 8 to y's file
+      [x, 9, 9, 9],
+      [y, 8, 10, 10],
+    ];
+    for (const [sink, from, to, answer] of turns) expect([from, to, await sink.write(range(from, to), signal())]).toEqual([from, to, { ackedThroughSeq: answer }]);
+    await x.close();
+    await y.close();
+    expect(sinkRecords(dir).map((r) => r.evidenceSeq)).toEqual(range(1, 10).map((r) => r.evidenceSeq));
+    expect(readdirSync(dir).filter((name) => name.startsWith('evidence-')).sort()).toEqual([evidenceFileName(1), evidenceFileName(5), evidenceFileName(9)]);
+  });
+
   it('I-5: its internal reopen reads the files again with the same options and I/O; only a reference file sink has one', async () => {
     const dir = join(await tempDir(), 'sink');
     const opened: string[] = [];
