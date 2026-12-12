@@ -36,7 +36,7 @@
 import { randomBytes } from 'node:crypto';
 import { canonicalise } from '../canonical.js';
 import { DRAIN_BATCH_BYTES } from '../evidence/drain.js';
-import { DEFAULT_BUFFER_LIMIT_BYTES, DEFAULT_SINK_TIMEOUT_MS } from '../evidence/sink.js';
+import { DEFAULT_BUFFER_LIMIT_BYTES, DEFAULT_SINK_TIMEOUT_MS, readEvidenceConfig } from '../evidence/sink.js';
 import type { EvidenceSink } from '../evidence/sink.js';
 import { verifyEvidenceChain } from '../evidence/verify.js';
 import type { EvidenceRecord } from '../state/store.js';
@@ -105,6 +105,7 @@ const OPENER_THREW = 'the opener threw or rejected';
 const NOT_A_SINK = 'the opener returned something that is not an EvidenceSink';
 const NO_FAULT = 'not run: options.fault was not given (a hook that takes the storage down and up)';
 const SLOWER = 'A slower sink never drains, and D9 would refuse gated calls';
+const NAME_REFUSED = "the sink's name isn't a string of 1 to 128 characters: core refuses such a sink as config.evidence.sink at startup";
 
 /** 5000 → "5,000", without the locale. */
 const grouped = (n: number): string => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
@@ -200,6 +201,17 @@ function nameOf(sink: EvidenceSink): string {
     // Unreadable: as not a string.
   }
   return 'a sink whose name is not a string';
+}
+
+/** Whether core's startup check (`readEvidenceConfig`) takes a sink with `sink`'s name as `config.evidence.sink`. */
+function nameTaken(sink: EvidenceSink): boolean {
+  try {
+    const name: unknown = sink.name;
+    readEvidenceConfig({ sink: { name, write: () => Promise.reject(new Error('unused')), close: () => Promise.resolve() } }, true);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function hasDownUp(value: unknown): value is SinkFault {
@@ -603,10 +615,11 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 /**
  * B1: core's drain and buffer over the stand-in, with a `backlogBytes`
- * backlog; with `fault`, the storage is down for the first two writes. The
- * buffer reaches 0 bytes, the acknowledgement the head, every batch is at
- * most 1 MiB and contiguous, and readBack is exactly 1..head. Its writes
- * (after the storage is up) are timed for B2.
+ * backlog; with `fault`, the storage is down for the first two writes. Core's
+ * startup check takes the sink (its name), the buffer reaches 0 bytes, the
+ * acknowledgement the head, every batch is at most 1 MiB and contiguous, and
+ * readBack is exactly 1..head. Its writes (after the storage is up) are timed
+ * for B2.
  */
 async function drains(run: CheckRun): Promise<CheckOutcome> {
   const { suite } = run;
@@ -620,6 +633,7 @@ async function drains(run: CheckRun): Promise<CheckOutcome> {
   const head = sample.records.length;
   const sink = await run.open();
   if (typeof sink === 'string') return failed(sink);
+  const named = nameTaken(sink) ? undefined : NAME_REFUSED;
   if (hooks !== undefined) {
     const down = await run.call("fault's down()", () => hooks.down());
     if (down.threw) return failed("fault's down() threw or rejected");
@@ -693,7 +707,7 @@ async function drains(run: CheckRun): Promise<CheckOutcome> {
   await observed.close();
   const final = drain.buffer.ackedEvidenceSeq;
   timing.drained = final >= head;
-  const problems: (string | undefined)[] = [];
+  const problems: (string | undefined)[] = [named];
   if (upState === 'threw') problems.push("fault's up() threw or rejected");
   else if (final < head) problems.push(`the acknowledgement stopped at evidenceSeq ${final} of ${head}: no progress for ${grouped(stillMs)} ms`);
   if (drain.buffer.bytes !== 0) problems.push(`the buffer still holds ${drain.buffer.bytes} bytes`);

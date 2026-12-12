@@ -1706,7 +1706,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | S1 | fail_closed | With an already-aborted signal, `write` rejects, or resolves acknowledging no new record: its raw answer is no higher than the highest record held before the call. A sink that ignores the signal and acknowledges the batch fails. Partial writes are S2's concern |
 | S2 | fail_closed | A `write` aborted partway (§14.3), then replayed, leaves each record once, with nothing torn |
 | S3 | fail_closed | After `fault.down()`, `write` rejects and never acknowledges. After `up()` and a replay, `readBack` is exactly 1..n |
-| B1 | buffer_draining | Core's real drain and buffer run over an in-memory journal stand-in with a `backlogBytes` backlog (the first two writes failing when `fault` is given). Asserts: the buffer reaches 0 bytes; the acknowledgement reaches the head; every batch is at most 1 MiB and contiguous; `readBack` is exactly 1..head |
+| B1 | buffer_draining | Core's real drain and buffer run over an in-memory journal stand-in with a `backlogBytes` backlog (the first two writes failing when `fault` is given). Asserts: core's startup check takes the sink (its `name` is 1–128 characters); the buffer reaches 0 bytes; the acknowledgement reaches the head; every batch is at most 1 MiB and contiguous; `readBack` is exactly 1..head |
 | B2 | buffer_draining | Required bound: each 1 MiB batch is acknowledged within `sinkTimeoutMs`. A slower sink never drains, and D9 would refuse gated calls. Advisory figures: records per second, and seconds to drain the 256 MiB default buffer |
 
 **Checkpoint store** (sample checkpoints are built with core's digest; V2 and R3 first append deployment A's first checkpoint, so a local store has learned A):
@@ -1757,6 +1757,7 @@ process.exitCode = report.ok ? 0 : 1;
   - No working `fault` hook can be written for the reference file sink from outside. It keeps its newest file open and creates its directory when it is missing. So neither removing, renaming nor locking the directory makes `write` fail.
   - A hook that only wraps the sink and rejects while "down" would test the wrapper, not the storage.
   - An adapter author passes a `fault` that takes their own storage down, for example by stopping its database or cutting its network.
+- **A sink that keeps checkpoints** is checked twice: `checkEvidenceSink` checks the sink, and `checkCheckpointStore` its `checkpoints`, with an opener that returns the `checkpoints` of a sink opened over the place's storage.
 - MCPack's own `test/conformance.test.ts` runs the three references with their fault hooks, through the reference file sink's internal I/O seam. It requires `ok` and an empty `notChecked` for each.
 - The same file also runs a plain `node` script like the one above, to prove the suite needs no test runner.
 
