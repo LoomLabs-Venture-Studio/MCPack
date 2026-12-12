@@ -36,6 +36,16 @@ export const historyAckingStores = (): StoreHarness =>
     verdict: (top, cp, held) => (held.some((h) => canonicalise(h, { undefinedMembers: 'omit' }) === canonicalise(cp, { undefinedMembers: 'omit' })) ? 'equal' : appendVerdict(top, cp)),
   });
 
+/** Checks only that `seq` differs from the latest's, not that it is greater: a successor with a lower `seq` is `ok`. */
+export const seqDiffersStores = (): StoreHarness =>
+  memoryCheckpointStores({
+    verdict: (top, cp) => {
+      const answer = appendVerdict(top, cp);
+      if (top === null || answer !== 'conflict') return answer;
+      return cp.prev === checkpointDigest(top) && cp.seq !== top.seq && cp.evidenceSeq >= top.evidenceSeq ? 'append' : 'conflict';
+    },
+  });
+
 /** Refuses a checkpoint whose `ts` isn't above the latest's, as though `ts` were part of the rule. */
 export const tsStrictStores = (): StoreHarness =>
   memoryCheckpointStores({ verdict: (top, cp) => (top !== null && appendVerdict(top, cp) === 'append' && cp.ts <= top.ts ? 'conflict' : appendVerdict(top, cp)) });
