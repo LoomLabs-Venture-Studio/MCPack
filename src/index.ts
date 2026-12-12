@@ -63,6 +63,9 @@ export type {
   CallerEvidenceRecord,
   GateEvidenceRecord,
   EvidencePhase,
+  // Phase 20 — the two halves of EvidencePhase, as docs/contracts.md's contract map lists them (20-RV-5)
+  CallerEvidencePhase,
+  GateEvidencePhase,
   Facts,
   TruncatedFact,
   ApprovalEvidence,
@@ -164,6 +167,8 @@ export type { RoleMappingRule } from './identity/role-mapping.js';
 
 // Phase 20 — MCPack's own rule IDs, which engines and rulebooks may not use (20-05a; contracts draft §2.1 rule 8)
 export { RESERVED_RULE_PREFIXES, RESERVED_RULE_IDS } from './contracts.js';
+// Phase 20 — whether a rule ID is one of them, as docs/evidence-rules.md promises (20-RV-5)
+export { isReservedRuleId } from './engine/risk-engine.js';
 
 // Phase 17 — ADR-004 identity contracts (D-17-12)
 export type {
