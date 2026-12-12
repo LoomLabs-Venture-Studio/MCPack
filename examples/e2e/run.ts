@@ -43,7 +43,7 @@
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -76,6 +76,8 @@ const FAULTS = {
   'view-differs': 'the approver is shown 2500 cents (the request, its display and the facts) where 25000 cents will run',
   'drop-last-checkpoint': "the last checkpoint is removed from the sink's checkpoints.jsonl before the audit, as if the shutdown had not anchored the sink's last record",
   'evidence-after-delivery': "the upstream notes the journal's size from before the run's authorized record, as if the gate had delivered the call before writing it",
+  'torn-journal-tail': "the start of a batch is appended to the journal before the audit, as if a write had been cut off after the shutdown's last batch",
+  'torn-checkpoint-line': 'an incomplete line is appended to checkpoints.jsonl before the audit, as if an append had been cut off',
 } as const;
 type Fault = keyof typeof FAULTS;
 /** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
@@ -569,6 +571,9 @@ try {
   if (fault === 'drop-first-evidence') dropEvidenceRecord(evidenceDir, 0);
   const checkpointsFile = join(evidenceDir, 'checkpoints.jsonl');
   if (fault === 'drop-last-checkpoint') dropLastCheckpoint(checkpointsFile);
+  // A batch's first 20 bytes (its magic and part of its 44-byte header): a write cut off mid-header.
+  if (fault === 'torn-journal-tail') appendFileSync(join(journalDir, 'journal'), readFileSync(join(journalDir, 'journal')).subarray(0, 20));
+  if (fault === 'torn-checkpoint-line') appendFileSync(checkpointsFile, '{"deployment":"mcpack-e2e-example","evidenceHead":"sha384:');
   const records = await readFileSinkRecords(evidenceDir);
   const setting = { alg: 'sha384', contentKeyId: keyIds.content!, principalKeyId: keyIds.principal! } as const;
   const chain = verifyEvidenceChain(records, { setting });
@@ -750,7 +755,12 @@ try {
   );
 
   const verified = await mcpack(['journal', 'verify', journalDir, '--json', '--checkpoints', checkpointsFile]);
-  let report: { damage?: unknown; evidenceSeq?: { last?: unknown }; checkpoints?: { count?: unknown; divergence?: unknown } } = {};
+  let report: {
+    damage?: unknown;
+    tail?: unknown;
+    evidenceSeq?: { last?: unknown };
+    checkpoints?: { count?: unknown; tornLine?: unknown; divergence?: unknown };
+  } = {};
   try {
     report = JSON.parse(verified.stdout) as typeof report;
   } catch {
@@ -758,10 +768,21 @@ try {
   }
   const sinkLast = chain.ok ? chain.last?.evidenceSeq : undefined;
   check(
-    verified.code === 0 && report.damage === null && report.checkpoints?.divergence === null && report.evidenceSeq?.last === sinkLast,
+    // A stopped gate leaves no write half done: an incomplete last batch (`tail`) or checkpoint line (`tornLine`),
+    // which verify reports without failing, would be a write the shutdown cut off.
+    verified.code === 0 &&
+      report.damage === null &&
+      report.tail === null &&
+      report.checkpoints?.tornLine === false &&
+      report.checkpoints.divergence === null &&
+      report.evidenceSeq?.last === sinkLast,
     'auditor',
-    `mcpack journal verify --json --checkpoints: no damage, no divergence (${String(report.checkpoints?.count)} checkpoints); the sink's last evidenceSeq ${String(sinkLast)} is the journal's`,
-    `exit ${verified.code}: ${verified.stdout.trim()} ${verified.stderr.trim()}`,
+    `mcpack journal verify --json --checkpoints: no damage, no torn batch or checkpoint line, no divergence (${String(report.checkpoints?.count)} checkpoints); the sink's last evidenceSeq ${String(sinkLast)} is the journal's`,
+    [
+      ...(report.tail === null || report.tail === undefined ? [] : [`the journal ends in an incomplete batch: ${JSON.stringify(report.tail)}`]),
+      ...(report.checkpoints?.tornLine === true ? ['checkpoints.jsonl ends in an incomplete line'] : []),
+      `exit ${verified.code}: ${verified.stdout.trim()} ${verified.stderr.trim()}`,
+    ].join('\n'),
   );
 
   // No divergence says only that each checkpoint matches the journal. The shutdown's last checkpoint must
