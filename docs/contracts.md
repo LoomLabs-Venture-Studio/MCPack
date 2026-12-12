@@ -994,6 +994,16 @@ export type GateEvidenceRecord = EvidenceBase &
 export type EvidenceRecord = CallerEvidenceRecord | GateEvidenceRecord;
 ```
 
+**What `argHash` covers.** Every `argHash` is a keyed hash under the content key, but not every one hashes the same input. Three forms are in use, and two records' `argHash` values are comparable only when they are of the same form:
+
+| Form | What it hashes | The records that carry it |
+|---|---|---|
+| A call's argument hash | The call's canonical arguments alone | A direct call's `authorized`, `completed` and `uncertain` records, and a `denied` record from the pipeline's refusals once the arguments parsed (`plan.required`, for example). The `authorized` record of a run on approval, or of a dead letter's re-dispatch, is one of these: the run is reserved as a direct call is. |
+| A call hold's content hash | The tool's name and the call's canonical arguments | The hold's `held` record; the `approval` records about it, refused decisions included; its `completed`, `uncertain`, `expired` and `dead_letter` records; and the `denied` record of a call refused at hold admission (rules `hold.…` and `record_too_large`, with no `holdId`). A record of the hold written after a switch of the content key may carry `null` in place of a hash made under the earlier key. |
+| A plan's request hash | The canonical `declare_intent` request | `declare_intent`'s `plan` records, whatever their outcome, and a plan hold's `approval` and `expired` records. |
+
+So one held call's records carry two values: its run's `authorized` record has the argument hash, and the hold's own records the content hash. Link a run to its hold by `holdId`, not by `argHash`; the run's `authorized` record also follows the `approval` that started it, in the same batch (§9.2).
+
 ### 9.2 Order and late results **[PUBLIC, STABLE]**
 
 Records are in `evidenceSeq` order, which is the order the gate decided things. `ts` can go down between records (a clock reset); readers order by `evidenceSeq`. The sequences below are relative orders: other decisions' records can come between them.
