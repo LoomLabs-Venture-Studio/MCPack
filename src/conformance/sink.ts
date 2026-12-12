@@ -67,7 +67,7 @@ export interface SinkPlace {
 export type SinkOpener = (place: SinkPlace) => EvidenceSink | Promise<EvidenceSink>;
 
 /**
- * `checkEvidenceSink`'s options (contracts draft §3.3).
+ * `checkEvidenceSink`'s options (docs/contracts.md §14.3).
  *
  * @since v2.0 (Phase 20)
  */
@@ -746,12 +746,12 @@ function timely(suite: Suite): CheckOutcome {
 const spec = (id: string, property: ConformanceProperty, run: () => CheckOutcome | Promise<CheckOutcome>): CheckSpec => ({ id, property, level: 'required', run });
 
 /**
- * Check an evidence sink against ADR-004 v1 (contracts draft §2.2, §3.4):
+ * Check an evidence sink against ADR-004 v1 (docs/contracts.md §9.4, §14.4):
  * I1–I5 (idempotent acknowledgements), O1–O3 (record ordering), S1–S3
  * (failing closed) and B1–B2 (draining core's buffer), in that order, each
  * on fresh storage. `open` makes a new instance over the storage named;
  * `options.readBack` reads what a storage holds. Without `options.fault`, S3
- * doesn't run: it is listed in `notChecked`, so `ok` is false (§3.2), and B1
+ * doesn't run: it is listed in `notChecked`, so `ok` is false (docs/contracts.md §14.2), and B1
  * runs without failing writes.
  *
  * The report's subject is the first sink's `name`, or `options.label`.
@@ -760,7 +760,7 @@ const spec = (id: string, property: ConformanceProperty, run: () => CheckOutcome
  * is a check's result, and a call that doesn't settle within three times
  * `sinkTimeoutMs` stops the run (see the module comment).
  *
- * What it can't prove (§3.6): ordering and "held once" are only as strong as
+ * What it can't prove (docs/contracts.md §14.6): ordering and "held once" are only as strong as
  * `readBack`; every instance runs in this process, so a race between
  * processes is out of its reach; and it checks read-back after a reopen, not
  * durability across a power loss.

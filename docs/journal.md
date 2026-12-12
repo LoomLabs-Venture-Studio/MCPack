@@ -251,6 +251,7 @@ process.once('SIGTERM', async () => {
 - **One option, `timeoutMs`** (D below): the bound of the whole shutdown, apart from the journal's and the backend's own close bounds and a compaction already in progress. A whole number from 0 to 600,000; **the default is 5,000 ms**. Anything else (a fraction, a negative number, other keys, options that aren't an object) uses 5,000 ms and logs `MCPack: destroy() was given an invalid timeoutMs; it used 5000 ms.`
 - **Every call returns the first call's promise**; later options are ignored. It never rejects: a step that fails is logged, and the next step runs.
 - **`metrics()` stays readable** afterwards, with the last values (`clock.recordsLost` includes the clock records the shutdown couldn't write).
+- **A step that fails** is logged as `MCPack: at shutdown, <step> failed (<message>); the shutdown went on.` **`createApproverListener()` called after `destroy()`** rejects with `MCPack: handle.destroy() was called; this copy starts no approver listener.`
 
 The deadlines run from the call, on the steady clock, so time a step doesn't use passes to the next:
 

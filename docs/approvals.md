@@ -249,7 +249,7 @@ holdEvents: {
 | `hold.created` | A hold is waiting for a decision |
 | `hold.decided` | Approved or denied, or a dead letter re-dispatched (`executing`) |
 | `hold.completed` | Completed, failed or refused, or a dead letter settled |
-| `hold.uncertain` | The run's outcome is unknown: now a dead letter |
+| `hold.uncertain` | The run's outcome is unknown: now a dead letter. At most once per execution: a tool error that arrives afterwards for the same execution adds an evidence record (`hold.after_uncertain`), not a second event |
 | `hold.expired` | Expired or closed undecided |
 
 An event carries only `v`, `eventId`, `type`, `holdId`, `kind`, `status`, `approverRole` (plus `approverRoles` for a plan hold), `seq` and `at`: no arguments, facts, identities or results. A receiver that needs more asks the approver API with its own token. **An event never authorises anything**: no MCPack endpoint accepts one, and a forged one could at most prompt a screen to refresh.
@@ -291,6 +291,7 @@ Receiver rules:
 - Verify the **raw body bytes**, never a re-serialised body, and cap the body size.
 - Answer **2xx to every accepted delivery**, duplicates included, or the sender retries it.
 - If handling an accepted delivery fails, **delete its event IDs from `seen`** before answering an error.
+- **Never delete signature entries** (keys starting `v1=`) from `seen`, for example to cap its size. The verifier remembers, for each map, the highest time of any entry it removed itself, and refuses as `stale` a delivery at or below it, so a step back of the receiver's clock can't reopen a replay; clearing the map keeps that memory. It knows nothing of entries you delete: a replay of a delivery whose signature entry you deleted would be accepted inside the tolerance window.
 - `keyRing` is the deployment's webhook ring as shared with you: the active key and any retired during a rotation.
 
 ## Approval connectors

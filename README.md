@@ -110,6 +110,7 @@ Read more:
 - [The manifest](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/manifest.md): the sealed rulebook, tool pins and the workflow for changes.
 - [The journal](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/journal.md): storage, several copies on one machine, compaction, the gate's clock, recovery and the `mcpack` command.
 - [Evidence](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/evidence.md): what a record holds, sinks, checkpoints, and what happens when evidence can't be written.
+- [Adapter contracts](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/contracts.md) (ADR-004 v1): the interfaces a risk engine, an evidence sink or a checkpoint store implements, what each must do, the stability of every public type, format and message, and the conformance suite (`@llvs/mcpack/conformance`) that checks an adapter.
 - [Proxy mode](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/docs/proxy.md): one stdio upstream, the environment it gets, and its limits.
 - The [CHANGELOG](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/CHANGELOG.md) "Upgrade notes (2.0.0 in progress)": every new config key and export, the known limits, and what changes when you upgrade from 1.x.
 

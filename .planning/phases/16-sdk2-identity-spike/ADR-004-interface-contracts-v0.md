@@ -1,5 +1,7 @@
 # ADR-004: Interface contracts, v0
 
+> **Superseded by ADR-004 v1** (Phase 20, written from the contracts draft the board signed on 2026-12-11): `docs/contracts.md` ([Adapter contracts](../../../docs/contracts.md)). This file stays as the record of v0. Its history and change-log disposition are in `.planning/phases/20-adapter-conformance-and-e2e-example/ADR-004-v1-HISTORY.md`. Since then, only the self-approval wording here changed (contracts draft §8.4).
+
 **Status:** Accepted (board, 2026-12-05). D6 required the board's explicit sign-off on this ADR: the board gave it for `Principal` and `VerifiedToken`, and then accepted the ADR as a whole, on 2026-12-05. The full decision history is in this file: the Decisions section lists every decision, all decided.
 **History:** Revised 2026-12-01 after the QA review (F-1, F-3, F-5, F-6, F-10, F-13, F-14, L-10, L-14). Revised 2026-12-04: hashes name their method (board-approved); switches made one-way and pinned to seq after QA review. Revised 2026-12-05 for the board's decisions that day: `call_tool` in the standard surface (decision 5), several server copies (decisions 8 and 9), run on approval and the agent's check-back (decision 6), and the approver API, hold events and approver attestation (decisions 10–12). The same day's CTO review and QA fix round added the caller-status hook, tenant-scoped approvers, the configuration generation and fingerprint, `CommitBatch.notAfter`, the local Unix-socket channel and the attestation format. Revised again in the red-team fix round of 2026-12-05 (A4.2; `spike/redteam/CONSOLIDATED-FINDINGS.md`): each change names its RT item. The decisions, all decided, are listed at the end.
 **Date:** 2026-12-01, revised 2026-12-05
@@ -80,7 +82,7 @@
    - `principalKey` is pseudonymous: a keyed hash, not the raw subject (QA L-14).
    - The chain links each record to the previous one (`prev` and `hash`).
    - Records distinguish `authorized` from `completed` and `uncertain`, and `gap` records carry a lower-bound count (D9). An `expired` record notes a hold that nobody decided in time.
-   - `approval` records, and the `authorized` record of a call run on approval, carry `ApprovalEvidence`: the approver's pseudonymous key, role and kind, the statement digest, whether it was a self-approval the rulebook allowed, and the opaque attestation unchanged (decisions 10 and 12). Refused approval attempts are recorded too.
+   - `approval` records, and the `authorized` record of a call run on approval, carry `ApprovalEvidence`: the approver's pseudonymous key, role and kind, the statement digest, `selfApproval` (always `false` in 2.0: self-approval is refused, ADR-003 §5.2; the field stays so a later release can record an allowed one), and the opaque attestation unchanged (decisions 10 and 12). Refused approval attempts are recorded too.
    - Sinks acknowledge by sequence number and must be idempotent, because a replay after a crash can resend acknowledged records.
    - **An evidence-only chain** (red team RT-02). Every evidence record also carries `evidenceSeq` and `evidencePrev`: a contiguous chain over evidence records alone. The sink never sees state records, so without it the sink couldn't verify what it holds, and a dropped evidence record would go unnoticed there (ADR-001 §4.4).
    - **Checkpoints are optional on the sink (`checkpoints`), and count only with read-back** (red team RT-02). A sink that keeps checkpoints offers a `CheckpointStore`: a compare-and-append that accepts a checkpoint only when it extends the store's latest for this deployment, and an authenticated read of that latest, scoped to the deployment. At startup the gate reads the latest **before** it re-sends anything and refuses a journal that is behind it or diverges from it (ADR-001 §4.5). A store that can only append blindly doesn't count as keeping checkpoints. A store whose `location` is `remote` is the optional off-machine tamper alarm of ADR-001 §4.8; it is never a basis for enforce mode, which requires a separate OS user for the gate (ADR-001 decisions 10 and 11, board decisions on red team RT-01). The docs must say that tamper evidence exists only with such a store, only if it is one the operator can't rewrite, and that records after the latest acknowledged checkpoint stay unanchored until the next one.
@@ -544,7 +546,7 @@ export interface ApprovalEvidence {
   readonly approverRole: string;
   /** 'static' only for the developer approver, where the deployment explicitly enabled it (ADR-004 decision 10). */
   readonly approverKind: 'verified' | 'static';
-  /** True only when the rulebook allowed self-approval for this approver role and approver and caller overlapped. */
+  /** `selfApproval` is always `false` in 2.0. Self-approval is refused (ADR-003 §5.2); the field stays so a later release can record an allowed one. */
   readonly selfApproval: boolean;
   /** Digest of the HoldStatement the approver reviewed and may have signed. Safe to persist: its only argument-derived input is the salted requestDigest (QA F-13). */
   readonly statementDigest: Digest;

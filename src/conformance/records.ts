@@ -96,7 +96,7 @@ const MAX_STEP_BACK_MS = 86_400_000;
 export const PROBE_FIELD = 'conformanceProbe';
 
 /**
- * `sampleEvidenceRecords`' options (contracts draft §3.3).
+ * `sampleEvidenceRecords`' options (docs/contracts.md §14.3).
  *
  * @since v2.0 (Phase 20)
  */
@@ -220,7 +220,7 @@ function settingOption(value: unknown): HashSetting {
 
 /**
  * `count` valid, chained evidence records (both chains, real hashes), seeded;
- * for a sink's own tests (contracts draft §3.2). The first is the
+ * for a sink's own tests (docs/contracts.md §14.2). The first is the
  * deployment's first checkpoint, which every evidence chain starts with; the
  * rest are caller records. Between them, state records take journal `seq`s
  * the sink never sees, so `seq` and `evidenceSeq` differ. Every record, and

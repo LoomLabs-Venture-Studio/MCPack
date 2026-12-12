@@ -127,7 +127,7 @@ export interface MCPackMetrics {
         readonly held: boolean;
         readonly epoch: number;
         readonly takeovers: number;
-        /** This copy's writes for the duty refused because the duty's record had changed since the copy read its fence: another copy's compaction restated it, or another copy took the duty. Counted when the duty's re-read confirms it (carry 27); refusals for other reasons aren't counted. Count since this copy started. */
+        /** This copy's writes for the duty refused because the duty's record had changed since the copy read its fence: another copy's compaction restated it, or another copy took the duty. Counted when the duty's re-read confirms it; refusals for other reasons aren't counted. Count since this copy started. */
         readonly fenceRefusals: number;
       }
     >

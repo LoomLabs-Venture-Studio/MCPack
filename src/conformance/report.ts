@@ -11,9 +11,9 @@
  */
 import { escapeForDisplay } from '../display.js';
 
-/** The suite's version: 1 in 2.0.0 (D-20-07). Typed `number`, so a later suite can raise it. */
+/** The suite's version: 1 in 2.0.0 (docs/contracts.md §14.1). Typed `number`, so a later suite can raise it. */
 export const SUITE_VERSION: number = 1;
-/** The contracts the suite checks: `'adr004-v1'` in 2.0.0 (D-20-07). Typed `string`, so a later suite can change it. */
+/** The contracts the suite checks: `'adr004-v1'` in 2.0.0 (docs/contracts.md §14.1). Typed `string`, so a later suite can change it. */
 export const CONTRACTS: string = 'adr004-v1';
 
 /** Later suites add properties: readers ignore values they don't know. */
@@ -30,7 +30,7 @@ export type ConformanceProperty =
   | (string & {});
 
 export interface CheckResult {
-  /** §3.4, e.g. 'D1', 'C5'. Later suites add IDs: readers ignore ones they don't know. */
+  /** docs/contracts.md §14.4, e.g. 'D1', 'C5'. Later suites add IDs: readers ignore ones they don't know. */
   readonly id: string;
   readonly property: ConformanceProperty;
   readonly level: 'required' | 'advisory';
