@@ -67,11 +67,15 @@ interface Variant {
   readonly before?: (storage: MemoryStorage, instance: Instance) => Promise<void> | void;
   /** At close. */
   readonly onClose?: (storage: MemoryStorage, instance: Instance) => void;
+  /** Reads what the storage holds once, at the instance's first write, and keeps it in memory after. */
+  readonly cachesHeld?: boolean;
 }
 
 /** Per-instance state a variant may keep (a write-behind cache, a pending record). */
 interface Instance {
   pending: EvidenceRecord[];
+  /** What a caching instance believes it holds. */
+  cached?: number;
 }
 
 // The suite's records are deep-frozen, so storage keeps them as they are (no copy: a write's time is the sink's own);
@@ -100,7 +104,7 @@ function harness(variant: Variant = {}): SinkHarness {
     const storage = storageOf(place);
     const instance: Instance = { pending: [] };
     // What the instance has taken: stored, or pending in it.
-    const top = (): number => Math.max(storage.held, ...instance.pending.map((r) => r.evidenceSeq));
+    const top = (): number => Math.max(variant.cachesHeld === true ? (instance.cached ??= storage.held) : storage.held, ...instance.pending.map((r) => r.evidenceSeq));
     const sink: EvidenceSink = {
       name: variant.name ?? 'memory',
       async write(batch, signal) {
@@ -121,6 +125,7 @@ function harness(variant: Variant = {}): SinkHarness {
         await variant.before?.(storage, instance);
         const fresh = batch.filter((r) => r.evidenceSeq > top());
         await (variant.store ?? ((s, f) => append(s, f)))(storage, fresh, signal, instance);
+        if (variant.cachesHeld === true) instance.cached = Math.max(instance.cached ?? 0, ...fresh.map((r) => r.evidenceSeq));
         storage.answered += 1;
         return { ackedThroughSeq: variant.answer?.(top(), batch) ?? top() };
       },
@@ -158,6 +163,14 @@ export function memorySinks(): SinkHarness {
 /** A correct sink that, while its storage is down, waits until the write's signal aborts, then rejects. */
 export function waitingSinks(): SinkHarness {
   return harness({ waitsWhileDown: true });
+}
+
+/**
+ * Reads what its storage holds once per instance, at its first write, and keeps that in memory: the reference file
+ * sink's design without core's reopen. One instance at a time, it is idempotent; two open at once store records twice.
+ */
+export function cachingSinks(): SinkHarness {
+  return harness({ cachesHeld: true });
 }
 
 /** Acknowledges five above what it holds: I1–I5 (draft §3.4 I3: "a sink that always answers a huge number fails here and in I5"). */

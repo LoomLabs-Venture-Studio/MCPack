@@ -31,6 +31,7 @@ import {
   asciiSinks,
   bmpOnlySinks,
   byTsSinks,
+  cachingSinks,
   cappedSinks,
   downAckingSinks,
   droppingSinks,
@@ -405,6 +406,8 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
   const cases: [string, () => SinkHarness, string[], Partial<EvidenceSinkCheckOptions>?][] = [
     ['acknowledges five above what it holds', tooHighSinks, ['I1', 'I2', 'I3', 'I4', 'I5']],
     ['acknowledges a record before holding it', ackBeforeHoldSinks, ['I5']],
+    // M1: what it holds is read once per instance, so two instances open at once (two copies) store records twice.
+    ['reads what it holds once per instance', cachingSinks, ['I4']],
     // O2 asserts "and O1 holds", so a sink that reorders fails both.
     ['reorders each batch', reorderingSinks, ['O1', 'O2']],
     ['drops a field it does not know', droppingSinks, ['O3']],
