@@ -1487,6 +1487,16 @@ describe('checkpoints: validation, the store read, the matcher and the file form
     for (const [value, text] of cases) expect(checkpointProblem(value)).toContain(text);
   });
 
+  it('20-RV-5 (#14): the field names are compared one by one, so a name holding a comma can\'t stand in for two', () => {
+    const { deployment: _d, evidenceHead: _e, ...rest } = base;
+    const merged = { ...rest, 'deployment,evidenceHead': base.deployment };
+    // Joined with commas, its sorted names read exactly as the ten fields do.
+    expect(Object.keys(merged).sort().join(',')).toBe(Object.keys(base).sort().join(','));
+    expect(checkpointProblem(merged)).toBe('its fields are not exactly the ten Checkpoint fields');
+    const { ts: _t, prev: _p, ...front } = base;
+    expect(checkpointProblem({ ...front, 'prev,ts': null })).toBe('its fields are not exactly the ten Checkpoint fields');
+  });
+
   it('B-20-7: checkpointProblem quotes nothing it was given: the three texts that did are fixed', () => {
     const S = 'SENTINEL-cp-5d2a';
     const quoting: [unknown, string][] = [
