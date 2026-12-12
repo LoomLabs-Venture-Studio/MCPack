@@ -1214,6 +1214,7 @@ Configuration is [PUBLIC, STABLE] and documented where it is used; v1 refers to 
 - **The journal** (`journal.dir`, `durableWaitTimeoutMs`) and the `mcpack` command: [docs/journal.md](journal.md).
 - **Evidence** (`config.evidence`: profile, sink, `sinkTimeoutMs`, `bufferLimitBytes`, checkpoints): [docs/evidence.md](evidence.md).
 - **Approvals, the approver listener, dead letters, hold events and webhooks:** [docs/approvals.md](approvals.md).
+- **Analytics** (`getAnalytics()` on the handle): the README and [docs/analytics.md](analytics.md).
 
 Unknown configuration keys are refused at startup.
 
