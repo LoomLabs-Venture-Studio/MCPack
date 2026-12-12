@@ -17,9 +17,9 @@
  *   after another instance over the same directory wrote: before each write
  *   it checks the newest file's name and size, and reads its tail again when
  *   either changed. After a crash, a torn last line (an unacknowledged write)
- *   is cut when the sink next reads it. A batch that doesn't continue what it holds (only after
- *   files were removed by hand) starts a new file, so the break shows in the
- *   file names and in `verifyEvidenceChain`.
+ *   is cut when the sink next reads it. A batch that doesn't continue what it
+ *   holds (only after files were removed by hand) starts a new file, so the
+ *   break shows in the file names and in `verifyEvidenceChain`.
  * - **Checkpoints** (`checkpoints`): `checkpoints.jsonl` in the same
  *   directory, `location: 'local'`, with ADR-004's compare-and-append
  *   (`appendVerdict`, 19-13). Never the off-machine tamper alarm (ADR-001
@@ -136,9 +136,10 @@ const REOPEN = new WeakMap<object, () => Promise<void>>();
  * the handle closes, and the next write reads the newest file again, with
  * the same `dir`, `maxFileBytes` and `io`. Since M1 each write also checks
  * whether the files changed (`refresh`), so the reopen is no longer what
- * keeps copies from writing a record twice; it stays as a fresh start. `src/evidence/sink.ts` calls it to recognise a
- * configured one, which it returns as it is (carry 22, 20-02), and
- * `src/serve.ts` to reopen the sink before sending.
+ * keeps copies from writing a record twice; it stays as a fresh start.
+ * `src/evidence/sink.ts` calls it to recognise a configured one, which it
+ * returns as it is (carry 22, 20-02), and `src/serve.ts` to reopen the sink
+ * before sending.
  *
  * @since v2.0 (Phase 19)
  */
