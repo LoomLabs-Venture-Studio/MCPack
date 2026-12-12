@@ -140,21 +140,22 @@ const PHASES = [
 // Text a sink must store as given (§9.4 rule 4): rule IDs are any UTF-8 (§3.3 rule 4), and so are role and tool names.
 // Each list has ASCII, non-ASCII in the BMP (2 and 3 bytes a character) and outside it (4 bytes), and one at its limit
 // in UTF-8 bytes: a role or rule ID of 64, a tool named in clear of 128.
-const BMP_RULE = 'règle.élevée';
+const BMP_RULE = 'r\u00e8gle.\u00e9lev\u00e9e';
 const ASTRAL_RULE = 'sample.\u{1F512}';
-const SAMPLE_RULES = ['sample.flagged', BMP_RULE, ASTRAL_RULE, '\u{1F512}'.repeat(16)] as const;
-const BMP_TOOL = `${'中'.repeat(42)}_x`;
+const LONG_RULE = '\u{1F512}'.repeat(16);
+const SAMPLE_RULES = [BMP_RULE, ASTRAL_RULE, LONG_RULE] as const;
+const BMP_TOOL = `${'\u4e2d'.repeat(42)}xy`;
 const ASTRAL_TOOL = '\u{1F4E8}_send';
-const SAMPLE_TOOLS = ['refund_payment', 'send_email', 'delete_rows', 'ping', 'envoyer_écrit', BMP_TOOL, ASTRAL_TOOL] as const;
-const BMP_ROLE = 'é'.repeat(32);
+const SAMPLE_TOOLS = ['refund_payment', 'send_email', 'delete_rows', 'ping', 'envoyer_\u00e9crit', BMP_TOOL, ASTRAL_TOOL] as const;
+const BMP_ROLE = '\u00e9'.repeat(32);
 const ASTRAL_ROLE = '\u{1D49C}gent';
-const SAMPLE_ROLES = ['support-agent', 'agent', 'lead', null, 'opérateur', BMP_ROLE, ASTRAL_ROLE] as const;
+const SAMPLE_ROLES = ['support-agent', 'agent', 'lead', null, 'op\u00e9rateur', BMP_ROLE, ASTRAL_ROLE] as const;
 /** How often a caller record beyond the second is near the record limit. */
 const NEAR_LIMIT_SHARE = 0.02;
 /** How far below `PERSISTED_LIMITS.recordBytes` a record near the limit is. */
 const NEAR_LIMIT_SLACK = 64;
 /** What fills a record near the limit: 1, 2, 3 and 4 bytes a character, none escaped in JSON (19 bytes). */
-const FILL = 'règle 中文 \u{1F512} ';
+const FILL = 'r\u00e8gle \u4e2d\u6587 \u{1F512} ';
 
 const randomHex = (r: Seeded, alg: HashAlg): string => Buffer.from(r.bytes(HEX_LENGTH[alg] / 2)).toString('hex');
 const randomId = (r: Seeded, prefix: string): string => `${prefix}${Buffer.from(r.bytes(16)).toString('base64url')}`;
@@ -190,7 +191,14 @@ function nearLimit(record: Record<string, unknown>): Record<string, unknown> {
 function sampleCaller(r: Seeded, setting: HashSetting, ts: number, probe: boolean, index: number): UnchainedRecord {
   const picked = r.pick(PHASES);
   const { phase, outcome } = index === 1 ? PHASES[3] : index === 2 ? PHASES[2] : picked;
-  const rulesFired = outcome === 'allow' ? [] : index === 1 ? [ASTRAL_RULE, SAMPLE_RULES[3]] : index === 2 ? [BMP_RULE] : [r.pick(SAMPLE_RULES)];
+  const rulesFired =
+    outcome === 'allow'
+      ? []
+      : index === 1
+        ? [ASTRAL_RULE, LONG_RULE]
+        : index === 2
+          ? [BMP_RULE]
+          : [r.chance(0.5) ? (outcome === 'deny' ? 'sample.deny' : 'sample.hold') : r.pick(SAMPLE_RULES)];
   const record: Record<string, unknown> = {
     ts,
     phase,
