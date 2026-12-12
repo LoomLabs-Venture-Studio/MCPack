@@ -41,7 +41,7 @@ import { CLOSE_BATCH_ITEMS, readJournalSetting, runStartupSwitch, takePresenceFo
 import type { DeploymentKeysConfig } from '../src/keys/provider.js';
 import { loadManifest, manifestToolEntry } from '../src/manifest/manifest.js';
 import type { Rulebook } from '../src/rulebook/types.js';
-import { assemble, startAssembled, unanchoredSwitchWarning } from '../src/serve.js';
+import { assemble, startAssembled, unanchoredSwitchWarning, unrecordedSwitchWarning } from '../src/serve.js';
 import type { Assembled } from '../src/serve.js';
 import { createGateClock } from '../src/state/memory-store.js';
 import { buildClockEvidence, evidenceKey } from '../src/state/records.js';
@@ -442,27 +442,8 @@ describe('a run still going at a switch (20-FIX-1)', () => {
 
   it('through serve.ts: the record passes the manifest\'s evidence profile (minimal: no facts), and the dead letter keeps the rulebook\'s retention for its tool', async () => {
     const h = await home();
-    const table = lockTable();
-    let entered = 0;
-    let release!: () => void;
-    const latch = new Promise<void>((resolve) => (release = resolve));
-    const handler = async (): Promise<string> => {
-      entered += 1;
-      await latch;
-      return 'done';
-    };
-    const first = await servedHolding(h, table, 1, 'c1', handler);
-    expect((await first.gate.callTool(first.stdioPrincipal, 'refund', { invoice: 'inv_1' }, signal())).isError).not.toBe(true);
-    const approver = first.developer!.principal;
-    const [pending] = (await first.handle.approvals.list(approver)).holds;
-    const holdId = pending!.holdId;
-    expect(await first.handle.approvals.decide(approver, holdId, { decision: 'approve', statementDigest: pending!.statementDigest })).toMatchObject({ ok: true });
-    await vi.waitFor(() => expect(entered).toBe(1), { timeout: 30_000 });
-    // The copy stops with the run still going, as after a crash; the next start switches the content key.
-    await first.handle.destroy({ timeoutMs: 0 });
-    await first.journal?.close();
-    const second = await servedHolding(h, table, 2, 'c2', handler);
-    expect(second.journal!.switched()).toMatchObject({ to: { contentKeyId: 'c2' } });
+    const { second, holdId, release } = await aRunAtSwitch(h, 'c2');
+    expect(second.journal!.switched()).toMatchObject({ to: { contentKeyId: 'c2' }, unrecorded: 0 });
     const hold = (await second.journal!.store()!.get<CallHoldRecord>(holdKeyOf(ring(C1), holdId)))!.value;
     expect(hold.status).toBe('uncertain');
     expect(hold.executions.at(-1)).toMatchObject({ outcome: 'uncertain', errorClass: 'switch' });
@@ -477,8 +458,67 @@ describe('a run still going at a switch (20-FIX-1)', () => {
     expect(record).not.toHaveProperty('upstream');
     expect(hold.deadLetterUntil).toBe((record['ts'] as number) + 2 * DAY);
     expect(eventsIn(batch)).toEqual([expect.objectContaining({ type: 'hold.uncertain', holdId })]);
+    expect(h.logs.filter((l) => l.includes('without an evidence record'))).toEqual([]);
   }, 60_000);
+
+  it('through serve.ts: a run closed without its record (the old content key not loaded) is still a dead letter, and the operator is told once on stderr', async () => {
+    const h = await home();
+    const { second, holdId, release } = await aRunAtSwitch(h, 'c2-alone');
+    const report = second.journal!.switched()!;
+    expect(report).toMatchObject({ to: { contentKeyId: 'c2' }, unrecorded: 1 });
+    const hold = (await second.journal!.store()!.get<CallHoldRecord>(holdKeyOf(ring(C1), holdId)))!.value;
+    expect(hold.status).toBe('uncertain');
+    expect(hold.executions.at(-1)).toMatchObject({ outcome: 'uncertain', errorClass: 'switch' });
+    await second.handle.destroy({ timeoutMs: 0 });
+    await second.journal?.close();
+    release();
+
+    const batch = batchWriting(await batches(h.dir), holdKeyOf(ring(C1), holdId), 'uncertain');
+    expect(evidenceIn(batch).filter((r) => r['phase'] === 'uncertain')).toEqual([]);
+    // The fallback keeps the tool's retention too (2 days), not the default 7; a day either way absorbs clock steps.
+    expect(hold.deadLetterUntil).toBeGreaterThan(Date.now() + DAY);
+    expect(hold.deadLetterUntil).toBeLessThan(Date.now() + 3 * DAY);
+    expect(h.logs.filter((l) => l.includes('without an evidence record'))).toEqual([unrecordedSwitchWarning(report)]);
+    expect(unrecordedSwitchWarning(report)).toBe(
+      'MCPack: warning: the hash or key switch closed 1 running hold without an evidence record ' +
+        '(the old content key "c1" isn\'t loaded, or the record couldn\'t be built).',
+    );
+  }, 60_000);
+
+  it('the operator line counts the holds it names', () => {
+    const report = { from: S384, to: { ...S384, contentKeyId: 'c2' }, closed: 3, closingBatches: 1, carried: 0 };
+    expect(unrecordedSwitchWarning({ ...report, unrecorded: 2 })).toBe(
+      'MCPack: warning: the hash or key switch closed 2 running holds without an evidence record ' +
+        '(the old content key "c1" isn\'t loaded, or the record couldn\'t be built).',
+    );
+  });
 });
+
+/**
+ * A run on approval still going when its copy stops, as after a crash (the first copy, content key c1), and the
+ * next start, which switches the content key: to c2 with c1 retired, or to c2 alone (c1 not loaded).
+ */
+async function aRunAtSwitch(h: JournalHome, next: 'c2' | 'c2-alone'): Promise<{ second: Assembled; holdId: string; release: () => void }> {
+  const table = lockTable();
+  let entered = 0;
+  let release!: () => void;
+  const latch = new Promise<void>((resolve) => (release = resolve));
+  const handler = async (): Promise<string> => {
+    entered += 1;
+    await latch;
+    return 'done';
+  };
+  const first = await servedHolding(h, table, 1, 'c1', handler);
+  expect((await first.gate.callTool(first.stdioPrincipal, 'refund', { invoice: 'inv_1' }, signal())).isError).not.toBe(true);
+  const approver = first.developer!.principal;
+  const [pending] = (await first.handle.approvals.list(approver)).holds;
+  const holdId = pending!.holdId;
+  expect(await first.handle.approvals.decide(approver, holdId, { decision: 'approve', statementDigest: pending!.statementDigest })).toMatchObject({ ok: true });
+  await vi.waitFor(() => expect(entered).toBe(1), { timeout: 30_000 });
+  await first.handle.destroy({ timeoutMs: 0 });
+  await first.journal?.close();
+  return { second: await servedHolding(h, table, 2, next, handler), holdId, release };
+}
 
 /** A refund held for the developer approver, whose run outlives its copy; dead letters kept 2 days; the `minimal` profile. */
 const HELD_REFUND = {
@@ -502,7 +542,7 @@ async function servedHolding(
   h: JournalHome,
   table: ReturnType<typeof lockTable>,
   generation: number,
-  content: 'c1' | 'c2',
+  content: 'c1' | 'c2' | 'c2-alone',
   handler: () => Promise<string>,
 ): Promise<Assembled> {
   const tools = [
@@ -626,12 +666,13 @@ const RULEBOOK = { version: 1, tools: { ping: { needsPlan: false } }, planApprov
 const TOOLS = (): BuildToolDefinition[] =>
   [{ name: 'ping', description: 'Ping', inputSchema: { type: 'object', properties: {} }, handler: () => 'pong' }] as BuildToolDefinition[];
 
-function keyConfig(content: 'c1' | 'c2'): DeploymentKeysConfig {
+/** The deployment keys: content key c1, c2 with c1 retired, or c2 alone (c1 not loaded). */
+function keyConfig(content: 'c1' | 'c2' | 'c2-alone'): DeploymentKeysConfig {
   const k = (id: string, bytes: Uint8Array) => ({ id, key: bytes });
   return {
     request: { active: k('r1', R1.key) },
     requestState: { active: k('s1', S1) },
-    content: content === 'c1' ? { active: k('c1', C1.key) } : { active: k('c2', C2.key), retired: [k('c1', C1.key)] },
+    content: content === 'c1' ? { active: k('c1', C1.key) } : content === 'c2' ? { active: k('c2', C2.key), retired: [k('c1', C1.key)] } : { active: k('c2', C2.key) },
     webhook: { active: k('w1', W1) },
     principal: { active: k('p1', P1.key) },
   };

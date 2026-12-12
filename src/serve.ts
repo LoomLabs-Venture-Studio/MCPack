@@ -1633,6 +1633,22 @@ export function unanchoredSwitchWarning(report: SwitchReport): string {
   );
 }
 
+/**
+ * The startup warning when a switch closed running holds without their `uncertain` record (20-FIX-1;
+ * {@link SwitchReport.unrecorded}): the old content key isn't loaded (neither active nor retired), or the record
+ * couldn't be built (a hold ID that doesn't open, an execution that isn't running, a record that wouldn't fit the
+ * old setting). The holds are dead letters all the same **[DOCUMENTED]**.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function unrecordedSwitchWarning(report: SwitchReport): string {
+  const n = report.unrecorded ?? 0;
+  return (
+    `MCPack: warning: the hash or key switch closed ${n} running ${n === 1 ? 'hold' : 'holds'} without an evidence record ` +
+    `(the old content key "${report.from.contentKeyId}" isn't loaded, or the record couldn't be built).`
+  );
+}
+
 async function takePresence(locks: LockProvider, waitMs = PRESENCE_WAIT_MS): Promise<void> {
   if (!(await waitForLock(() => locks.tryShared('presence'), { timeoutMs: waitMs, stepMs: PRESENCE_RETRY_MS }))) {
     throw new Error(PRESENCE_BUSY);
@@ -1771,7 +1787,10 @@ async function openJournal(assembled: Assembled, journal: JournalSetup, slot: Jo
       ...(io.beforeClosingBatch === undefined ? {} : { beforeClosingBatch: io.beforeClosingBatch }),
       ...(io.switchBatchItems === undefined ? {} : { batchItems: io.switchBatchItems }),
     });
-    if (anchor === undefined) (log ?? ((line: string) => console.error(line)))(unanchoredSwitchWarning(slot.switchReport));
+    const say = log ?? ((line: string) => console.error(line));
+    // 20-FIX-1: evidence that couldn't be written is visible to an operator.
+    if ((slot.switchReport.unrecorded ?? 0) > 0) say(unrecordedSwitchWarning(slot.switchReport));
+    if (anchor === undefined) say(unanchoredSwitchWarning(slot.switchReport));
   }
   const opened = store;
   const anchoring = anchor;
