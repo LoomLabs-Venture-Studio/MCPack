@@ -53,7 +53,7 @@ import { parseArgs } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { createApproverClient, readFileSinkRecords, verifyEvidenceChain } from '@llvs/mcpack';
-import type { CallerEvidenceRecord, EvidenceRecord, HoldView } from '@llvs/mcpack';
+import type { CallerEvidenceRecord, Checkpoint, EvidenceRecord, HoldView } from '@llvs/mcpack';
 import { canonicalise, checkDelivery, parseLedger } from './ledger.js';
 import type { ExpectedDelivery } from './ledger.js';
 import { STRIPE_SCENARIO_UNAVAILABLE, stripeKeyProblem } from './stripe.js';
@@ -74,6 +74,7 @@ const FAULTS = {
   'drop-evidence': "one record is removed from the middle of the sink's first file before the audit",
   'drop-first-evidence': "the sink's first record is removed before the audit, as if the drain had never sent it",
   'view-differs': 'the approver is shown 2500 cents (the request, its display and the facts) where 25000 cents will run',
+  'drop-last-checkpoint': "the last checkpoint is removed from the sink's checkpoints.jsonl before the audit, as if the shutdown had not anchored the sink's last record",
 } as const;
 type Fault = keyof typeof FAULTS;
 /** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
@@ -242,6 +243,24 @@ function dropEvidenceRecord(evidenceDir: string, index: number): void {
   const lines = readFileSync(file, 'utf8').split('\n');
   lines.splice(index, 1);
   writeFileSync(file, lines.join('\n'));
+}
+
+/**
+ * The last checkpoint in a `checkpoints.jsonl` (docs/evidence.md): one per line, in the order appended;
+ * blank lines skipped; a last line without its newline is an append that never completed, so it is ignored.
+ */
+function lastCheckpoint(file: string): Checkpoint | undefined {
+  if (!existsSync(file)) return undefined;
+  const text = readFileSync(file, 'utf8');
+  const complete = text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter((line) => line.trim() !== '');
+  const last = complete[complete.length - 1];
+  return last === undefined ? undefined : (JSON.parse(last) as Checkpoint);
+}
+
+/** Remove the last checkpoint from a `checkpoints.jsonl` (the drop-last-checkpoint self-test). */
+function dropLastCheckpoint(file: string): void {
+  const lines = readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '');
+  writeFileSync(file, lines.slice(0, -1).map((line) => `${line}\n`).join(''));
 }
 
 // ─── The run ───────────────────────────────────────────────────────────────────
@@ -537,6 +556,8 @@ try {
   // ── The auditor ───────────────────────────────────────────────────────────
   if (fault === 'drop-evidence') dropEvidenceRecord(evidenceDir, 1);
   if (fault === 'drop-first-evidence') dropEvidenceRecord(evidenceDir, 0);
+  const checkpointsFile = join(evidenceDir, 'checkpoints.jsonl');
+  if (fault === 'drop-last-checkpoint') dropLastCheckpoint(checkpointsFile);
   const records = await readFileSinkRecords(evidenceDir);
   const setting = { alg: 'sha384', contentKeyId: keyIds.content!, principalKeyId: keyIds.principal! } as const;
   const chain = verifyEvidenceChain(records, { setting });
@@ -662,7 +683,7 @@ try {
     ) + `; ${caller.length} caller records, ${expectedCallerRecords} expected`,
   );
 
-  const verified = await mcpack(['journal', 'verify', journalDir, '--json', '--checkpoints', join(evidenceDir, 'checkpoints.jsonl')]);
+  const verified = await mcpack(['journal', 'verify', journalDir, '--json', '--checkpoints', checkpointsFile]);
   let report: { damage?: unknown; evidenceSeq?: { last?: unknown }; checkpoints?: { count?: unknown; divergence?: unknown } } = {};
   try {
     report = JSON.parse(verified.stdout) as typeof report;
@@ -675,6 +696,20 @@ try {
     'auditor',
     `mcpack journal verify --json --checkpoints: no damage, no divergence (${String(report.checkpoints?.count)} checkpoints); the sink's last evidenceSeq ${String(sinkLast)} is the journal's`,
     `exit ${verified.code}: ${verified.stdout.trim()} ${verified.stderr.trim()}`,
+  );
+
+  // No divergence says only that each checkpoint matches the journal. The shutdown's last checkpoint must
+  // also anchor everything the sink holds, so a rewrite of the sink's tail can't go unnoticed.
+  const latest = lastCheckpoint(checkpointsFile);
+  const tail = chain.ok ? chain.last : null;
+  const short = (digest: string): string => `${digest.slice(0, 'sha384:'.length + 12)}…`;
+  check(
+    latest !== undefined && tail !== null && latest.evidenceSeq === tail.evidenceSeq && latest.evidenceHead === tail.hash,
+    'auditor',
+    `checkpoints.jsonl: the last checkpoint anchors the sink's last record (evidenceSeq ${String(tail?.evidenceSeq)}, evidenceHead ${tail === null ? '?' : short(tail.hash)})`,
+    latest === undefined
+      ? `${checkpointsFile} holds no checkpoint`
+      : `the last checkpoint names evidenceSeq ${latest.evidenceSeq} (${latest.evidenceHead}), but the sink's last record is evidenceSeq ${String(tail?.evidenceSeq)} (${String(tail?.hash)})`,
   );
 
   out(`PASS  all ${checks} checks in ${((performance.now() - started) / 1000).toFixed(1)} s`);
