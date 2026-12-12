@@ -23,22 +23,30 @@ import {
   abortIgnoringStores,
   cachingStores,
   chainRuleOnlyStores,
+  clampingIncomingAlgStores,
   credentialsNullStores,
   decoratingStores,
   deploymentBlindStores,
+  deploymentQuotingStores,
   downNullStores,
   fileStores,
   fiveCaseStores,
   forkAcceptingStores,
+  hangingRefusalStores,
   historyAckingStores,
+  incomingAlgStores,
   lateCommittingStores,
   leakingStores,
   malformedAcceptingStores,
   malformedConflictStores,
+  malformedFirstStores,
   perInstanceLockStores,
   quotingStores,
   seqDiffersStores,
+  stringRefusalStores,
   tornKeepingStores,
+  tornVisibleStores,
+  tsClampingStores,
   tsStrictStores,
   unlockedStores,
   variantStores,
@@ -188,6 +196,14 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
     ['acknowledges again any checkpoint it holds, not only the latest', historyAckingStores, ['C1']],
     ['takes a successor whose seq differs from the latest\'s, even a lower one', seqDiffersStores, ['C1']],
     ['refuses a lower ts', tsStrictStores, ['C4']],
+    // #6: the second review's holes.
+    ['stores a lower ts as the latest\'s (clamps it)', tsClampingStores, ['C4']],
+    ['digests the latest with the incoming checkpoint\'s method', incomingAlgStores, ['C1']],
+    ['clamps a lower ts and digests with the incoming method (the review\'s)', clampingIncomingAlgStores, ['C1', 'C4']],
+    ['returns a torn append to a fresh instance (local)', tornVisibleStores, ['X4']],
+    ['refuses another deployment\'s checkpoint naming it', deploymentQuotingStores, ['V2']],
+    ['takes a malformed first checkpoint on an empty store', malformedFirstStores, ['V1']],
+    ['rejects with a string, not an Error', stringRefusalStores, ['R4', 'X3', 'V1', 'V2']],
     ['two oks in a concurrent round on one instance (local)', unlockedStores, ['C5']],
     ['two oks in a concurrent round across instances (remote)', perInstanceLockStores, ['C6']],
     ['latest adds a field', decoratingStores, ['R1']],
@@ -672,6 +688,13 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
 });
 
 describe('checkCheckpointStore: calls that never answer (core gives up at its deadline)', () => {
+  it('a store that never answers where it must reject: X3, V1, V2, R4 (remote) and R3 (local) fail; down, it may wait (#6)', async () => {
+    const remote = hangingRefusalStores('remote');
+    expect(failing(await checkCheckpointStoreWithin(300, remote.open, hooks(remote)))).toEqual(['R4', 'X3', 'V1', 'V2']);
+    const local = hangingRefusalStores('local');
+    expect(failing(await checkCheckpointStoreWithin(300, local.open, { fault: local.fault }))).toEqual(['R3', 'X3', 'V1', 'V2']);
+  }, 60_000);
+
   it('a store that never answers: each check fails at its first call, in about one deadline', async () => {
     const h = variantStores({ before: () => new Promise<never>(() => undefined) });
     const started = performance.now();

@@ -10,12 +10,13 @@
  * the sink's internal I/O seam (`createFileEvidenceSink(options, io)`), the
  * only way to take its storage down, or tear its next append, from outside.
  */
+import { createHash } from 'node:crypto';
 import { promises as fsp } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { canonicalise } from '../../src/canonical.js';
 import type { StoreOpener, StorePlace } from '../../src/conformance/index.js';
-import { appendVerdict, checkpointDigest } from '../../src/evidence/checkpoint.js';
+import { appendVerdict, checkpointDigest, checkpointProblem } from '../../src/evidence/checkpoint.js';
 import type { Checkpoint } from '../../src/evidence/sink.js';
 import { CHECKPOINTS_FILE, createFileEvidenceSink } from '../../src/evidence/file-sink.js';
 import type { FileSinkIo } from '../../src/evidence/file-sink.js';
@@ -147,6 +148,59 @@ export const lateCommittingStores = (delayMs: number): StoreHarness => {
   };
   return { ...inner, open };
 };
+
+/** Stores a lower `ts` that extends the latest as the latest's `ts` (it clamps it): C4. */
+export const tsClampingStores = (): StoreHarness =>
+  memoryCheckpointStores({ storeAs: (top, cp) => (top !== null && cp.ts < top.ts ? { ...cp, ts: top.ts } : cp) });
+
+/** The digest of `cp` with `alg`, as `checkpointDigest` makes it with the checkpoint's own. */
+const digestWith = (cp: Checkpoint, alg: string): string => `${alg}:${createHash(alg).update(canonicalise(cp, { undefinedMembers: 'omit' }), 'utf8').digest('hex')}`;
+
+/** Judges `prev` against the latest digested with the incoming checkpoint's method, not the latest's own: C1, on a switch. */
+const incomingAlgVerdict = (top: Checkpoint | null, cp: Checkpoint): 'append' | 'equal' | 'conflict' => {
+  if (top === null) return cp.prev === null ? 'append' : 'conflict';
+  if (canonicalise(top, { undefinedMembers: 'omit' }) === canonicalise(cp, { undefinedMembers: 'omit' })) return 'equal';
+  return cp.prev === digestWith(top, cp.setting.alg) && cp.seq > top.seq && cp.evidenceSeq >= top.evidenceSeq ? 'append' : 'conflict';
+};
+export const incomingAlgStores = (): StoreHarness => memoryCheckpointStores({ verdict: incomingAlgVerdict });
+
+/** The second review's store: it clamps a lower `ts`, and digests the latest with the incoming checkpoint's method. */
+export const clampingIncomingAlgStores = (): StoreHarness =>
+  memoryCheckpointStores({ verdict: incomingAlgVerdict, storeAs: (top, cp) => (top !== null && cp.ts < top.ts ? { ...cp, ts: top.ts } : cp) });
+
+/** `inner`'s stores, each refusal (a rejection) turned into `refuse(the error, the checkpoint, the place)`; wrong credentials too. */
+function refusing(inner: StoreHarness, refuse: (error: unknown, cp: Checkpoint | undefined, place: StorePlace) => Promise<never>): StoreHarness {
+  const wrap = (open: StoreOpener): StoreOpener => async (place) => {
+    const store = await open(place);
+    return Object.freeze({
+      location: store.location,
+      latest: (signal: AbortSignal) => store.latest(signal).catch((error: unknown) => refuse(error, undefined, place)),
+      append: (cp: Checkpoint, signal: AbortSignal) => store.append(cp, signal).catch((error: unknown) => refuse(error, cp, place)),
+    });
+  };
+  return { ...inner, open: wrap(inner.open), wrongCredentials: wrap(inner.wrongCredentials) };
+}
+
+/** Never answers where it would reject: an aborted signal, a malformed or another deployment's checkpoint, wrong credentials, a down storage. */
+export const hangingRefusalStores = (location: 'local' | 'remote' = 'remote'): StoreHarness =>
+  refusing(memoryCheckpointStores({ location }), () => new Promise<never>(() => undefined));
+
+/** Rejects with a string, not an Error. */
+export const stringRefusalStores = (): StoreHarness => refusing(memoryCheckpointStores(), () => Promise.reject('MCPack test store: refused.'));
+
+/** Refuses another deployment's well-formed checkpoint with a message that names that deployment: V2. */
+export const deploymentQuotingStores = (): StoreHarness =>
+  refusing(memoryCheckpointStores(), (error, cp, place) =>
+    Promise.reject(
+      cp !== undefined && checkpointProblem(cp) === null && cp.deployment !== place.deployment ? new Error(`MCPack test store: refused a checkpoint for ${cp.deployment}.`) : error,
+    ),
+  );
+
+/** A local store that writes a torn append whole, and skips it only in the instance that tore it: a fresh instance returns it (X4). */
+export const tornVisibleStores = (): StoreHarness => memoryCheckpointStores({ location: 'local', tornVisibleToFresh: true });
+
+/** Checks a checkpoint's shape only once it holds one: on an empty store, a malformed first checkpoint is ok (V1). */
+export const malformedFirstStores = (): StoreHarness => memoryCheckpointStores({ malformed: 'acceptFirst' });
 
 /** A store changed by `variant` (for the tests' own cases). */
 export const variantStores = (variant: StoreVariant): StoreHarness => memoryCheckpointStores(variant);

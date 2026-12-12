@@ -55,8 +55,8 @@ export interface StoreVariant {
   readonly chainKey?: (place: StorePlace, location: 'local' | 'remote') => string;
   /** The compare-and-append verdict (default: core's `appendVerdict`); `held` is the chain, oldest first. */
   readonly verdict?: (top: Checkpoint | null, cp: Checkpoint, held: readonly Checkpoint[]) => 'append' | 'equal' | 'conflict';
-  /** What a malformed checkpoint gets (default: a fixed-text rejection). */
-  readonly malformed?: 'reject' | 'accept' | 'conflict' | 'quote';
+  /** What a malformed checkpoint gets (default: a fixed-text rejection); `acceptFirst` takes it, by the chain rule, on an empty chain only. */
+  readonly malformed?: 'reject' | 'accept' | 'conflict' | 'quote' | 'acceptFirst';
   /** Whether a checkpoint for another deployment than the instance's (remote) or the chain's (local) is refused (default true). */
   readonly checksDeployment?: boolean;
   /** Check the signal before acting (default true). */
@@ -74,6 +74,10 @@ export interface StoreVariant {
   readonly latestFromCache?: boolean;
   /** A torn append is kept as the latest anyway (its index written before its data). */
   readonly keepsTorn?: boolean;
+  /** A torn append is written whole, and only the instance that tore it skips it: a fresh instance returns it. */
+  readonly tornVisibleToFresh?: boolean;
+  /** What is stored for an appended checkpoint (default: it, as given). */
+  readonly storeAs?: (top: Checkpoint | null, cp: Checkpoint) => Checkpoint;
   /** Runs before every call (after the signal check). */
   readonly before?: (what: 'latest' | 'append', storage: MemoryStorage) => Promise<void> | void;
 }
@@ -102,13 +106,15 @@ export function memoryCheckpointStores(variant: StoreVariant = {}): StoreHarness
     counts.opened += 1;
     const storage = storageOf(place);
     const key = keyOf(place, location);
+    /** A line this instance tore and skips (tornVisibleToFresh). */
+    let hidden: string | undefined;
     const lines = (): string[] => {
       let chain = storage.chains.get(key);
       if (chain === undefined) {
         chain = [];
         storage.chains.set(key, chain);
       }
-      return chain;
+      return hidden === undefined ? chain : chain.filter((line) => line !== hidden);
     };
     let cache: Checkpoint | null = null;
     let own: Promise<unknown> = Promise.resolve();
@@ -165,6 +171,9 @@ export function memoryCheckpointStores(variant: StoreVariant = {}): StoreHarness
             return { ok: false, reason: 'conflict' };
           case 'accept':
             break;
+          case 'acceptFirst':
+            if (lines().length > 0) throw new Error(`MCPack test store: refused a checkpoint that isn't valid (${problem}).`);
+            break;
         }
       }
       const checksDeployment = variant.checksDeployment !== false;
@@ -193,14 +202,18 @@ export function memoryCheckpointStores(variant: StoreVariant = {}): StoreHarness
           return { ok: true };
         }
         storage.torn.delete(key);
-        const line = canonicalise(cp, { undefinedMembers: 'omit' });
+        const line = canonicalise(variant.storeAs?.(top, cp) ?? cp, { undefinedMembers: 'omit' });
+        const whole = storage.chains.get(key)!;
         if (storage.tearNext) {
           storage.tearNext = false;
-          if (variant.keepsTorn === true) chain.push(line);
-          else storage.torn.set(key, line.slice(0, line.length >> 1));
+          if (variant.keepsTorn === true) whole.push(line);
+          else if (variant.tornVisibleToFresh === true) {
+            whole.push(line);
+            hidden = line;
+          } else storage.torn.set(key, line.slice(0, line.length >> 1));
           throw Object.assign(new Error('MCPack test store: the write stopped partway.'), { code: 'EIO' });
         }
-        chain.push(line);
+        whole.push(line);
         cache = cp;
         return { ok: true };
       });
