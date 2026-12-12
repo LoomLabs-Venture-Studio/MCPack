@@ -206,6 +206,32 @@ export function droppingSinks(): SinkHarness {
   });
 }
 
+/** Stores each record through `encode`, a text encoding that loses characters, read back as JSON. */
+function lossySinks(encode: (json: string) => string): SinkHarness {
+  return harness({ store: (storage, fresh) => append(storage, fresh.map((record) => JSON.parse(encode(JSON.stringify(record))) as EvidenceRecord)) });
+}
+
+/** Stores records through an ASCII-only encoding (a column or transport that isn't UTF-8 safe): each non-ASCII UTF-16 unit becomes '?'. */
+export function asciiSinks(): SinkHarness {
+  return lossySinks((json) => json.replace(/[^\x00-\x7f]/g, '?'));
+}
+
+/** Stores text as UTF-8 of at most three bytes a character (MySQL's utf8mb3): a character outside the BMP becomes U+FFFD. */
+export function bmpOnlySinks(): SinkHarness {
+  return lossySinks((json) => json.replace(/[\u{10000}-\u{10ffff}]/gu, '�'));
+}
+
+/** Keeps at most 4,096 characters of each text field (a column's size), cutting longer ones without a word. */
+export function fieldCuttingSinks(): SinkHarness {
+  const cut = (value: unknown): unknown => {
+    if (typeof value === 'string') return value.slice(0, 4_096);
+    if (Array.isArray(value)) return value.map(cut);
+    if (typeof value === 'object' && value !== null) return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, cut(inner)]));
+    return value;
+  };
+  return harness({ store: (storage, fresh) => append(storage, fresh.map((record) => cut(record) as EvidenceRecord)) });
+}
+
 /** Keeps its records ordered by ts, not evidenceSeq: O2 (ts goes back there). */
 export function byTsSinks(): SinkHarness {
   return harness({
