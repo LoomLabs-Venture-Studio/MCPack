@@ -2964,7 +2964,8 @@ describe('served copies with duties', () => {
   }, 60_000);
   // 20-RV-10 (CTO, item 4): the same bound for a checkpoint append that never settles, on the lost path. The checkpointer's
   // own timeout is `sinkTimeoutMs`, so the wait is that plus the journal's bound.
-  it('a copy that lost the drain duty with a checkpoint append that never settles releases the duty after the bound and logs the line', async () => {
+  it.each(['lost', 'resigned'] as const)('a copy that %s the drain duty with a checkpoint append that never settles releases the duty after the bound, logs the line, and destroy() never closes the sink under the append', async (how) => {
+    let closed = 0;
     const hangs: (() => void)[] = [];
     let hangNext = false;
     let hung = 0;
@@ -2985,7 +2986,7 @@ describe('served copies with duties', () => {
     const sink: EvidenceSink = {
       name: 'plain-with-checkpoints',
       write: async (batch) => ({ ackedThroughSeq: batch.at(-1)!.evidenceSeq }),
-      close: async () => undefined,
+      close: async () => void (closed += 1),
       checkpoints,
     };
     cleanups.push(() => hangs.forEach((release) => release()));
@@ -2993,24 +2994,29 @@ describe('served copies with duties', () => {
     const logs: string[] = [];
     const quick = { duties: { timers: false, heartbeatMs: 20, livenessMs: 100 } };
     const a = await s.start(1, quick, { log: (line) => void logs.push(line), drainBackoffMs: { min: 5, max: 20 } });
-    const b = await s.start(1, quick, { drainBackoffMs: { min: 5, max: 20 } });
+    const b = how === 'lost' ? await s.start(1, quick, { drainBackoffMs: { min: 5, max: 20 } }) : a;
     const signal = new AbortController().signal;
     hangNext = true;
     expect(textOf(await a.gate.callTool(a.stdioPrincipal, 'ping', {}, signal))).toBe('pong');
     await vi.waitFor(() => expect(hung).toBe(1), { timeout: 10_000 });
-    await vi.waitFor(
-      async () => {
-        await b.journal!.duties()!.beat();
-        await b.journal!.duties()!.tick();
-        expect(b.handle.metrics().duties!.drain.held).toBe(true);
-      },
-      { timeout: 10_000, interval: 30 },
-    );
+    if (how === 'lost') {
+      await vi.waitFor(
+        async () => {
+          await b.journal!.duties()!.beat();
+          await b.journal!.duties()!.tick();
+          expect(b.handle.metrics().duties!.drain.held).toBe(true);
+        },
+        { timeout: 10_000, interval: 30 },
+      );
+    }
     const t0 = performance.now();
-    const lost = a.journal!.duties()!.tick();
+    const lost = how === 'lost' ? a.journal!.duties()!.tick() : a.journal!.duties()!.resign();
     const outcome = await Promise.race([lost.then(() => 'released'), new Promise((resolve) => setTimeout(() => resolve('still waiting'), 5_000))]);
     expect(outcome).toBe('released');
     expect(performance.now() - t0).toBeGreaterThanOrEqual(150);
     expect(logs.filter((line) => line === "MCPack: a checkpoint append didn't settle within the sink timeout and the journal's wait; this copy released the drain duty all the same.")).toHaveLength(1);
+    // Step 7 never closes the sink under the append that is still running; the bound cancels the close.
+    await a.handle.destroy({ timeoutMs: 0 });
+    expect(closed).toBe(0);
   }, 60_000);
 });
