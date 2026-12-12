@@ -69,6 +69,10 @@ interface Variant {
   readonly onClose?: (storage: MemoryStorage, instance: Instance) => void;
   /** Reads what the storage holds once, at the instance's first write, and keeps it in memory after. */
   readonly cachesHeld?: boolean;
+  /** Sees each whole batch before the new records are stored; an array it returns is stored instead of them. */
+  readonly onBatch?: (storage: MemoryStorage, batch: readonly EvidenceRecord[], fresh: EvidenceRecord[]) => EvidenceRecord[] | void;
+  /** Under an already-aborted signal, resolve with this instead of checking the signal. */
+  readonly onAborted?: () => unknown;
 }
 
 /** Per-instance state a variant may keep (a write-behind cache, a pending record). */
@@ -108,6 +112,7 @@ function harness(variant: Variant = {}): SinkHarness {
     const sink: EvidenceSink = {
       name: variant.name ?? 'memory',
       async write(batch, signal) {
+        if (signal.aborted && variant.onAborted !== undefined) return variant.onAborted() as { ackedThroughSeq: number };
         if (variant.checksSignal !== false) signal.throwIfAborted();
         if (storage.down && variant.waitsWhileDown === true) {
           await new Promise<void>((resolve) => (signal.aborted ? resolve() : signal.addEventListener('abort', () => resolve(), { once: true })));
@@ -123,7 +128,8 @@ function harness(variant: Variant = {}): SinkHarness {
           return { ackedThroughSeq: answer };
         }
         await variant.before?.(storage, instance);
-        const fresh = batch.filter((r) => r.evidenceSeq > top());
+        const filtered = batch.filter((r) => r.evidenceSeq > top());
+        const fresh = variant.onBatch?.(storage, batch, filtered) ?? filtered;
         await (variant.store ?? ((s, f) => append(s, f)))(storage, fresh, signal, instance);
         if (variant.cachesHeld === true) instance.cached = Math.max(instance.cached ?? 0, ...fresh.map((r) => r.evidenceSeq));
         storage.answered += 1;
@@ -192,6 +198,46 @@ export function ackBeforeHoldSinks(): SinkHarness {
     },
     onClose: flush,
   });
+}
+
+/** Each record of `batch` the storage holds is deleted and appended at the end. */
+function moveReplayed(storage: MemoryStorage, batch: readonly EvidenceRecord[]): void {
+  for (const record of batch) {
+    if (record.evidenceSeq > storage.held) continue;
+    const at = storage.records.findIndex((held) => (held as EvidenceRecord).evidenceSeq === record.evidenceSeq);
+    if (at >= 0) storage.records.push(...storage.records.splice(at, 1));
+  }
+}
+
+/**
+ * On a replay, deletes each record it holds again and appends it at the end (the review's case): a replay in order
+ * leaves the order as it was, a stale or overlapping one out of order moves records.
+ */
+export function replayReorderingSinks(): SinkHarness {
+  return harness({ onBatch: (storage, batch) => moveReplayed(storage, batch) });
+}
+
+/** The new records of a batch that starts at or below what it holds are stored with ts moved by 1 ms (a bug on the overlap path). */
+export function overlapChangingSinks(): SinkHarness {
+  return harness({
+    onBatch: (storage, batch, fresh) =>
+      batch[0] !== undefined && batch[0].evidenceSeq <= storage.held ? fresh.map((record) => ({ ...record, ts: record.ts + 1 }) as EvidenceRecord) : fresh,
+  });
+}
+
+/** Under an already-aborted signal, resolves `{}`, with no ackedThroughSeq. */
+export function emptyAnswerOnAbortSinks(): SinkHarness {
+  return harness({ onAborted: () => ({}) });
+}
+
+/** The review's sink: it moves a replayed record to the end, and resolves `{}` under an already-aborted signal. */
+export function reorderingEmptyAnswerSinks(): SinkHarness {
+  return harness({ onAborted: () => ({}), onBatch: (storage, batch) => moveReplayed(storage, batch) });
+}
+
+/** Holds every record of a batch but its second, and acknowledges the batch's last: what it acknowledges has a gap. */
+export function gapSinks(): SinkHarness {
+  return harness({ store: (storage, fresh) => append(storage, fresh.filter((_, i) => i !== 1)) });
 }
 
 /** Stores each batch's new records in reverse order: O1 and O2. */

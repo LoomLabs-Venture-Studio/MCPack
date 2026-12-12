@@ -35,11 +35,16 @@ import {
   cappedSinks,
   downAckingSinks,
   droppingSinks,
+  emptyAnswerOnAbortSinks,
   fieldCuttingSinks,
   fileSinks,
+  gapSinks,
   hangingSinks,
   memorySinks,
+  overlapChangingSinks,
+  reorderingEmptyAnswerSinks,
   reorderingSinks,
+  replayReorderingSinks,
   SENTINEL,
   sentinelAnswerSinks,
   slowOnceSinks,
@@ -409,14 +414,21 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     ['acknowledges a record before holding it', ackBeforeHoldSinks, ['I4', 'I5']],
     // M1: what it holds is read once per instance, so two instances open at once (two copies) store records twice.
     ['reads what it holds once per instance', cachingSinks, ['I4']],
-    // O2 asserts "and O1 holds", so a sink that reorders fails both.
-    ['reorders each batch', reorderingSinks, ['O1', 'O2']],
+    // O2 asserts "and O1 holds", so a sink that reorders fails both; so does every check that reads back what it wrote.
+    ['reorders each batch', reorderingSinks, ['I4', 'O1', 'O2', 'S2', 'S3', 'B1']],
+    // #6: replays and overlaps, read back in order, unchanged, and through verifyEvidenceChain.
+    ['moves a replayed record to the end', replayReorderingSinks, ['I4']],
+    ['changes the records of a batch that overlaps what it holds', overlapChangingSinks, ['I4', 'S3']],
+    ['answers {} under an already-aborted signal', emptyAnswerOnAbortSinks, ['S1']],
+    ['moves a replayed record to the end and answers {} under an aborted signal (the review\'s)', reorderingEmptyAnswerSinks, ['I4', 'S1']],
+    // I5: what it acknowledges must be held with every record before it.
+    ['holds all of a batch but its second record, and acknowledges the batch', gapSinks, ['I4', 'I5', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
     ['drops a field it does not know', droppingSinks, ['O3']],
     ['keeps its records in ts order', byTsSinks, ['O2']],
-    // A sink that loses text: the records it reads back are changed (O3, S2) and fail verifyEvidenceChain (O1, O2).
-    ['stores text through an ASCII-only encoding', asciiSinks, ['O1', 'O2', 'O3', 'S2']],
-    ['stores no character outside the BMP (utf8mb3)', bmpOnlySinks, ['O1', 'O2', 'O3', 'S2']],
-    ['keeps at most 4,096 characters of a text field', fieldCuttingSinks, ['O1', 'O2', 'O3', 'S2']],
+    // A sink that loses text: every check that reads back finds records changed, failing verifyEvidenceChain.
+    ['stores text through an ASCII-only encoding', asciiSinks, ['I4', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
+    ['stores no character outside the BMP (utf8mb3)', bmpOnlySinks, ['I4', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
+    ['keeps at most 4,096 characters of a text field', fieldCuttingSinks, ['I4', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
     ['ignores an already-aborted signal and acknowledges', abortIgnoringSinks, ['S1']],
     ['leaves a torn record after an abort', tearingSinks, ['S2']],
     ['acknowledges while its storage is down', downAckingSinks, ['S3']],
