@@ -221,7 +221,7 @@ The limits are in `PERSISTED_LIMITS` (§2.4), so a resolver's author can read th
 **Operator lines [DOCUMENTED]**, each at most once per process per source. The issuer comes from the configured trusted issuers, not from caller text, and it is display-escaped:
 
 ```
-MCPack: a token from issuer "<issuer>" was refused: its principal is over MCPack's identity limits (PERSISTED_LIMITS; most often more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON). Check what this issuer puts in access tokens for this server's audiences (the MCP endpoint and the approver endpoint).
+MCPack: a token from issuer "<issuer>" was refused: its principal is over MCPack's identity limits (PERSISTED_LIMITS; most often its scopes: more than 128 scopes, a scope over 256 bytes, or more than 4,096 bytes of scopes as JSON; or a long issuer URL, with which the token's tenant, subject and client ID take quotaKey over 2,048 bytes). Check what this issuer puts in access tokens for this server's audiences (the MCP endpoint and the approver endpoint).
 MCPack: <the identity resolver | a caller of handle.approvals | a caller of createGate> gave a principal over MCPack's identity limits; it was refused.
 ```
 
