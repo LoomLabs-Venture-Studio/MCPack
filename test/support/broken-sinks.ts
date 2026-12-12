@@ -179,6 +179,19 @@ export function cachingSinks(): SinkHarness {
   return harness({ cachesHeld: true });
 }
 
+/**
+ * Reads what its storage holds now (rule 3) and stores after a wait (a round trip, an fsync): correct while writes
+ * come one at a time, and two open instances whose writes overlap in time store the same records twice (20-RV-8).
+ */
+export function racingSinks(): SinkHarness {
+  return harness({
+    store: async (storage, fresh) => {
+      await sleep(5);
+      append(storage, fresh);
+    },
+  });
+}
+
 /** Acknowledges five above what it holds: I1–I5 (draft §3.4 I3: "a sink that always answers a huge number fails here and in I5"). */
 export function tooHighSinks(): SinkHarness {
   return harness({ answer: (held) => held + 5 });

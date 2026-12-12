@@ -42,6 +42,7 @@ import {
   hangingSinks,
   memorySinks,
   overlapChangingSinks,
+  racingSinks,
   reorderingEmptyAnswerSinks,
   reorderingSinks,
   replayReorderingSinks,
@@ -421,6 +422,8 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     ['acknowledges a record before holding it', ackBeforeHoldSinks, ['I4', 'I5']],
     // M1: what it holds is read once per instance, so two instances open at once (two copies) store records twice.
     ['reads what it holds once per instance', cachingSinks, ['I4']],
+    // 20-RV-8: reads what it holds now, but not atomically with its append: two instances writing at the same moment store records twice.
+    ['reads what it holds and appends in two steps (not atomic across instances)', racingSinks, ['I4']],
     // O2 asserts "and O1 holds", so a sink that reorders fails both; so does every check that reads back what it wrote.
     ['reorders each batch', reorderingSinks, ['I4', 'O1', 'O2', 'S2', 'S3', 'B1']],
     // #6: replays and overlaps, read back in order, unchanged, and through verifyEvidenceChain.
