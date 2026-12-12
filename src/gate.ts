@@ -686,10 +686,11 @@ function gateClockOf(store: StateStore): Omit<GateClock, 'reset'> {
  * returns exactly `Unknown tool: <name>`; each with a caller writes one
  * `denied` record, which analytics count as a denial (19-11).
  *
- * A usable principal is what the identity hook itself accepts
- * (`isUsablePrincipal`): `undefined`, `null` (the IdentityResolver's refusal
- * value), a non-object, an unfrozen object or one missing a required field is
- * no principal, on every method, `search_tools` included.
+ * A usable principal is what the identity hook itself accepts: a principal
+ * MCPack made, or the checked, deep-frozen copy it makes of one given here
+ * (`principalAtEntry`). `undefined`, `null` (the IdentityResolver's refusal
+ * value), a non-object, or one missing a required field or over an identity
+ * limit is no principal, on every method, `search_tools` included.
  *
  * @since v2.0 (Phase 17)
  */
