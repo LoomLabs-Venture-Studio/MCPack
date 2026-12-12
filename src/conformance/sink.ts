@@ -9,8 +9,8 @@
  * stand-in.
  *
  * - Each check opens fresh storage, named `<check>-<8 random hex digits>`,
- *   and the suite calls `close()` on every sink it opened. I4 opens two
- *   instances over one storage.
+ *   and the suite calls `close()` on every sink it opened. I4 opens four
+ *   instances over one storage, two of them open at once.
  * - Where §3.4 says "raw answer", the sink's own `ackedThroughSeq` is
  *   judged, before core would clamp it.
  * - Each write's signal aborts past `sinkTimeoutMs`, as the drain's does
@@ -472,7 +472,26 @@ async function twoWrites(run: CheckRun, records: readonly EvidenceRecord[], firs
   return verdict(answered(first, firstTo, 'the first write'), answered(next, top, what));
 }
 
-/** I4: a new instance over the same storage answers as I1–I3, and readBack holds each evidenceSeq once. */
+/**
+ * I4's writes by two instances open at once (each copy of a deployment opens
+ * its own, and the drain moves between them): which instance, the range, and
+ * the raw answer, the highest evidenceSeq the storage then holds.
+ */
+const I4_TOGETHER: readonly (readonly [0 | 1, number, number, number, string])[] = [
+  [0, 9, 14, 14, 'the first of two open instances, writing first'],
+  [1, 9, 18, 18, 'the second, overlapping it'],
+  [0, 13, 20, 20, 'the first again, overlapping what the second wrote'],
+  [1, 1, 20, 20, 'the second, replaying everything'],
+  [0, 17, 24, 24, 'the first, overlapping again'],
+  [1, 21, 24, 24, 'the second, replaying the last batch'],
+];
+
+/**
+ * I4: a new instance over the same storage answers as I1–I3; so do two
+ * instances opened before either writes, with overlapping writes and replays
+ * interleaved between them and neither closed in between. readBack holds each
+ * evidenceSeq once.
+ */
 async function newInstance(run: CheckRun, records: readonly EvidenceRecord[]): Promise<CheckOutcome> {
   const a = await run.open();
   if (typeof a === 'string') return failed(a);
@@ -484,13 +503,23 @@ async function newInstance(run: CheckRun, records: readonly EvidenceRecord[]): P
   const overlap = await run.write(b, span(records, 5, 12));
   const stale = await run.write(b, span(records, 3, 6));
   await run.close(b);
+  const together: EvidenceSink[] = [];
+  for (let i = 0; i < 2; i += 1) {
+    const sink = await run.open();
+    if (typeof sink === 'string') return failed(sink);
+    together.push(sink);
+  }
+  const answers: (string | undefined)[] = [];
+  for (const [who, from, to, expected, what] of I4_TOGETHER) answers.push(answered(await run.write(together[who]!, span(records, from, to)), expected, what));
+  for (const sink of together) await run.close(sink);
   const back = await run.readBack();
   return verdict(
     answered(first, 8, "the first instance's write"),
     answered(replay, 8, 'on a new instance, the replay'),
     answered(overlap, 12, 'the overlapping batch'),
     answered(stale, 12, 'the stale batch'),
-    typeof back === 'string' ? back : heldOnce(back, span(records, 1, 12)),
+    ...answers,
+    typeof back === 'string' ? back : heldOnce(back, span(records, 1, 24)),
   );
 }
 

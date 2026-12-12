@@ -1080,7 +1080,7 @@ export interface EvidenceSink {
 2. **Never above what it holds** (I5).
    - Core counts an answer at or below what it already holds as a failure, and sends the records again after backoff.
    - Core counts an answer above the batch's last record as that record.
-3. **Idempotent by `evidenceSeq`** (I1–I4). A record at or below what the sink holds is skipped, so a replay leaves each record once, also across a new instance over the same storage.
+3. **Idempotent by `evidenceSeq`** (I1–I4), against what the storage holds now. A record at or below the highest the storage holds when the batch is written is skipped, so a replay leaves each record once: across a new instance over the same storage, and across instances open at the same time. Each copy of a deployment opens its own instance, and the drain moves between them.
 4. **Stores records exactly as given**, in `evidenceSeq` order.
    - A sink must not reject, drop or rewrite a field it doesn't know. Phase 21 adds optional fields (§9.3) (O3).
    - `verifyEvidenceChain` must pass over what the sink returns (O1).
@@ -1711,7 +1711,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | I1 | idempotent_ack | The same batch sent twice: both raw answers are its last `evidenceSeq` |
 | I2 | idempotent_ack | A batch overlapping what is held: the raw answer is its last record |
 | I3 | idempotent_ack | A stale batch, all below what is held: the raw answer is the highest held, never lower. A sink that always answers a huge number fails here and in I5 |
-| I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3, and `readBack` holds each `evidenceSeq` once |
+| I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3. So do two instances opened before either writes, with overlapping writes and replays interleaved between them and neither closed in between. `readBack` holds each `evidenceSeq` once |
 | I5 | idempotent_ack | No raw answer is above the highest record `readBack` shows |
 | O1 | record_ordering | `readBack` is contiguous from 1, ascending, and passes `verifyEvidenceChain` |
 | O2 | record_ordering | With a clock reset in the records (`ts` going down), order still follows `evidenceSeq`, and O1 holds |
