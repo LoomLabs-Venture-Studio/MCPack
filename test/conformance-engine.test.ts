@@ -565,17 +565,22 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
       const p = ctx.principal;
       if (p.kind === 'verified') expect(p.quotaKey).toBe(JSON.stringify([p.issuer, p.tenant, p.subject, p.clientId]));
     }
-    // The review's engine, which relies on both: ok with the defaults.
+    // The review's engine, which relies on both: ok with the defaults. (Its output gains the scores §3.3 rule 4 requires,
+    // and it stops on an aborted signal, so nothing else can fail it.)
     const strict: RiskEngine = {
       name: 'strict-contract-engine',
       version: '1.0.0',
-      evaluateCall(ctx) {
+      evaluateCall(ctx, signal) {
+        signal.throwIfAborted();
         if (ctx.tool.needsPlan && ctx.plan === undefined) throw new Error('a tool that needs a plan, called without one');
         const p = ctx.principal;
         if (p.kind === 'verified' && p.quotaKey !== JSON.stringify([p.issuer, p.tenant, p.subject, p.clientId])) throw new Error('a quotaKey of other fields');
-        return { outcome: 'allow', rulesFired: [] } as unknown as Decision;
+        return { outcome: 'allow', scores: {}, rulesFired: [] } as unknown as Decision;
       },
-      evaluatePlan: () => ({ outcome: 'allow', rulesFired: [] }) as unknown as Decision,
+      evaluatePlan: (_ctx, signal) => {
+        signal.throwIfAborted();
+        return { outcome: 'allow', scores: {}, rulesFired: [] } as unknown as Decision;
+      },
     };
     const report = await checkRiskEngine(strict);
     expect(failing(report)).toEqual([]);
@@ -794,8 +799,10 @@ describe('D-20-05: the engine checks judge with core\'s code', () => {
 /**
  * The default corpus's digests (seed 1): a change to the generator changes them. 20-14a's rename of the principal's
  * `budgetKey` to `quotaKey` changed both; with the name changed back they are 20-05b's `26c767de…a01e` and `4f73ff08…3080`.
+ * 20-RV-6 (#7) changed both again: a plan whenever the tool needs one (`4c3e2f4f…7de1` before), and a quotaKey of the
+ * principal's own client ID (plans: `c3b253f3…19db` before).
  */
 const PINNED = {
-  contexts: '4c3e2f4f750b0bed9a1405708dce7d8b7e45d6cd8413d69173d731089efc7de1',
-  plans: 'c3b253f3935ad0a03c8f20b981d6a1324b81ddc5fcec8a1e2707ead3d09d19db',
+  contexts: '8c228f7f590fcc2f79727330ba0752693858dceecb27f2847dc3406c3f1c02d0',
+  plans: 'de9bd44a86c2cc532745bc71e45d6de7ce5c1c02a454b768f794ee47b6750572',
 };
