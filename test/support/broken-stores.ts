@@ -13,6 +13,7 @@
 import { promises as fsp } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { join, sep } from 'node:path';
+import { canonicalise } from '../../src/canonical.js';
 import type { StoreOpener, StorePlace } from '../../src/conformance/index.js';
 import { appendVerdict, checkpointDigest } from '../../src/evidence/checkpoint.js';
 import { CHECKPOINTS_FILE, createFileEvidenceSink } from '../../src/evidence/file-sink.js';
@@ -27,6 +28,12 @@ export const forkAcceptingStores = (): StoreHarness =>
       top !== null && cp.prev !== null && held.some((h) => checkpointDigest(h) === cp.prev) && cp.seq > top.seq && cp.evidenceSeq >= top.evidenceSeq
         ? 'append'
         : appendVerdict(top, cp),
+  });
+
+/** Acknowledges again any checkpoint it holds, not only the latest: the first checkpoint, sent after the second, is `ok`. */
+export const historyAckingStores = (): StoreHarness =>
+  memoryCheckpointStores({
+    verdict: (top, cp, held) => (held.some((h) => canonicalise(h, { undefinedMembers: 'omit' }) === canonicalise(cp, { undefinedMembers: 'omit' })) ? 'equal' : appendVerdict(top, cp)),
   });
 
 /** Refuses a checkpoint whose `ts` isn't above the latest's, as though `ts` were part of the rule. */

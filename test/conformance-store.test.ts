@@ -28,6 +28,7 @@ import {
   downNullStores,
   fileStores,
   forkAcceptingStores,
+  historyAckingStores,
   leakingStores,
   malformedAcceptingStores,
   malformedConflictStores,
@@ -180,6 +181,7 @@ describe('checkCheckpointStore: a hook not given (draft §3.2, open item 2)', ()
 describe('checkCheckpointStore: each broken store fails exactly its checks (draft §3.4)', () => {
   const table: [string, () => StoreHarness, string[]][] = [
     ['accepts a fork', forkAcceptingStores, ['C3']],
+    ['acknowledges again any checkpoint it holds, not only the latest', historyAckingStores, ['C1']],
     ['refuses a lower ts', tsStrictStores, ['C4']],
     ['two oks in a concurrent round on one instance (local)', unlockedStores, ['C5']],
     ['two oks in a concurrent round across instances (remote)', perInstanceLockStores, ['C6']],
@@ -210,6 +212,7 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
   it('says what failed, in fixed texts', async () => {
     const run = async (h: StoreHarness, id: string) => messageOf(await checkCheckpointStore(h.open, hooks(h)), id);
     expect(await run(forkAcceptingStores(), 'C3')).toBe('a fork extending checkpoint 1 of 3 answered ok, not conflict');
+    expect(await run(historyAckingStores(), 'C1')).toBe('case 11 of 11 (the first checkpoint again, after the second) answered ok, not conflict');
     expect(await run(tsStrictStores(), 'C4')).toBe('a checkpoint extending the latest with a lower ts answered conflict, not ok: ts is not part of the rule');
     expect(await run(unlockedStores(), 'C5')).toBe('round 1 of 32: both appends answered ok');
     expect(await run(perInstanceLockStores(), 'C6')).toBe('round 1 of 32: both appends answered ok');
