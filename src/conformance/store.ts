@@ -110,8 +110,8 @@ const NOT_A_STORE = "the opener returned something that is not a CheckpointStore
 const NO_FAULT = 'not run: options.fault was not given (a hook that takes the storage down and up)';
 const NO_TEAR = 'not run: options.fault with tearNextAppend was not given (a hook that makes the next append stop partway, as a crash would)';
 const NO_CREDENTIALS = 'not run: options.wrongCredentials was not given (a store opened with wrong credentials, or null when the store has none)';
-const ONE_APPENDER = "doesn't apply to a local store, which has one appender (§2.3 rule 6)";
-const ATOMIC_REMOTE = "doesn't apply to a remote store: its append is one request, which the service makes atomic or not (§3.4)";
+const ONE_APPENDER = "doesn't apply to a local store, which has one appender (docs/contracts.md §9.5 rule 6)";
+const ATOMIC_REMOTE = "doesn't apply to a remote store: its append is one request, which the service makes atomic or not (docs/contracts.md §14.4)";
 const LOCAL_NO_CREDENTIALS = "doesn't apply to a local store, which has no credentials";
 const DECLARED_NO_CREDENTIALS = "doesn't apply: options.wrongCredentials is null (the store has no credentials)";
 const MUST_REJECT_MALFORMED = 'a malformed checkpoint must be rejected with an Error, never ok or conflict';
@@ -796,7 +796,7 @@ async function tornNeverReturned(run: CheckRun): Promise<CheckOutcome | undefine
   if (typeof hooks.tearNextAppend !== 'function') return { status: 'not_checked', reason: NO_TEAR };
   await run.hook("fault's tearNextAppend()", () => hooks.tearNextAppend!());
   const { answer } = await run.append(store, torn);
-  if (answer !== 'rejected' && answer !== 'late') throw new Stop(`the torn append answered ${run.said(answer)}: an append that stopped partway must reject (§2.3 rule 4)`);
+  if (answer !== 'rejected' && answer !== 'late') throw new Stop(`the torn append answered ${run.said(answer)}: an append that stopped partway must reject (docs/contracts.md §9.5 rule 4)`);
   // The instance that tore it, and a fresh one, as after a crash (docs/contracts.md §14.3, StoreOpener).
   for (const [whose, instance] of [['', store], ["a fresh instance's ", await run.open()]] as const) {
     const latest = await run.latest(instance);

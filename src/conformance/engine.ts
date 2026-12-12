@@ -328,7 +328,7 @@ async function wellFormed(engine: RiskEngine, side: Side, roles: ReadonlySet<str
   }
   side.readAll = true;
   const n = side.items.length;
-  return verdict(bad.say(side, n, "gave output that isn't well-formed (§2.1 rule 4)"), inCore.say(side, n, 'gave well-formed output but became an engine error in runEngine'));
+  return verdict(bad.say(side, n, "gave output that isn't well-formed (docs/contracts.md §3.3 rule 4)"), inCore.say(side, n, 'gave well-formed output but became an engine error in runEngine'));
 }
 
 /** Nearest-rank percentile, in ms to three decimals. */
@@ -365,7 +365,7 @@ async function neverAllows(
   run: RunEngineOptions,
 ): Promise<CheckOutcome> {
   if (list === undefined) {
-    return { status: 'skip', message: `not run: ${option} was not given; ${id} checks the author's own policy, not the contract (§3.2)` };
+    return { status: 'skip', message: `not run: ${option} was not given; ${id} checks the author's own policy, not the contract (docs/contracts.md §14.2)` };
   }
   if (side.stalledAt !== undefined) return stalled(side);
   const allowed = new Tally();

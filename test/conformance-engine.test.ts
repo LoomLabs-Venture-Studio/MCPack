@@ -442,7 +442,7 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
       evaluateCall: (ctx) => asDecision(SAMPLE_ID, ctx, { ...sampleCall(ctx), outcome: 'allow', hold: undefined, rulesFired: [{ id: 'sample.flagged', severity: 'critical' }] }),
     }));
     expect(failing(report)).toEqual(['F1']);
-    expect(result(report, 'F1').message).toBe("200 of 200 contexts gave output that isn't well-formed (§2.1 rule 4); first: context 0: outcome is 'allow' with a critical rule");
+    expect(result(report, 'F1').message).toBe("200 of 200 contexts gave output that isn't well-formed (docs/contracts.md §3.3 rule 4); first: context 0: outcome is 'allow' with a critical rule");
   });
 
   it('CF-E-7: a reserved rule ID, a lone surrogate in detail, or a 1,025-byte detail fails F1; 1,024 bytes passes', async () => {
@@ -455,7 +455,7 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
     for (const [hit, problem] of cases) {
       const report = await checkRiskEngine(withRule(hit), { contexts: [callContext({ args: { limit: 5 } })] });
       expect([hit.id, failing(report)]).toEqual([hit.id, ['F1']]);
-      expect(result(report, 'F1').message).toBe(`1 of 1 contexts gave output that isn't well-formed (§2.1 rule 4); first: context 0: ${problem}`);
+      expect(result(report, 'F1').message).toBe(`1 of 1 contexts gave output that isn't well-formed (docs/contracts.md §3.3 rule 4); first: context 0: ${problem}`);
       expect(JSON.stringify(report)).not.toContain('secret');
     }
     const edge = await checkRiskEngine(withRule({ id: 'sample.d', detail: 'é'.repeat(512) }), { contexts: [callContext()] });
@@ -525,7 +525,7 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
   it('CF-E-14: an engine that throws fails F1 only: core fails it closed, deterministically', async () => {
     const report = await checkRiskEngine(variant({ evaluateCall: () => { throw new Error('secret'); } }));
     expect(failing(report)).toEqual(['F1']);
-    expect(result(report, 'F1').message).toBe("200 of 200 contexts gave output that isn't well-formed (§2.1 rule 4); first: context 0: the engine threw or rejected");
+    expect(result(report, 'F1').message).toBe("200 of 200 contexts gave output that isn't well-formed (docs/contracts.md §3.3 rule 4); first: context 0: the engine threw or rejected");
     expect(JSON.stringify(report)).not.toContain('secret');
   });
 

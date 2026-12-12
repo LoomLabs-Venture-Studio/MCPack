@@ -110,7 +110,7 @@ describe('checkCheckpointStore: the references pass (SC1)', () => {
     expect(report.subject).toBe('remote checkpoint store');
     expect(statusOf(report, 'X4')).toMatchObject({
       status: 'skip',
-      message: "doesn't apply to a remote store: its append is one request, which the service makes atomic or not (§3.4)",
+      message: "doesn't apply to a remote store: its append is one request, which the service makes atomic or not (docs/contracts.md §14.4)",
     });
     expect(report.results.filter((r) => r.status === 'skip').map((r) => r.id)).toEqual(['X4']);
     expect(report.results.every((r) => r.level === 'required')).toBe(true);
@@ -126,7 +126,7 @@ describe('checkCheckpointStore: the references pass (SC1)', () => {
     expect(report.notChecked).toEqual([]);
     expect(report.ok).toBe(true);
     expect(report.subject).toBe('local checkpoint store');
-    expect(statusOf(report, 'C6')).toMatchObject({ status: 'skip', message: "doesn't apply to a local store, which has one appender (§2.3 rule 6)" });
+    expect(statusOf(report, 'C6')).toMatchObject({ status: 'skip', message: "doesn't apply to a local store, which has one appender (docs/contracts.md §9.5 rule 6)" });
     expect(statusOf(report, 'R4')).toMatchObject({ status: 'skip', message: "doesn't apply to a local store, which has no credentials" });
     expect(files.refused.count).toBeGreaterThanOrEqual(2);
     expect(files.refused.torn).toBe(1);
@@ -530,7 +530,7 @@ describe("checkCheckpointStore: every check's other failures, in fixed texts", (
     const okTorn = wrapping(answersOk, (inner) => ({
       append: async (cp: Checkpoint, signal: AbortSignal) => inner.append(cp, signal).catch(() => ({ ok: true })),
     }));
-    expect(messageOf(await run(okTorn, answersOk), 'X4')).toBe('the torn append answered ok: an append that stopped partway must reject (§2.3 rule 4)');
+    expect(messageOf(await run(okTorn, answersOk), 'X4')).toBe('the torn append answered ok: an append that stopped partway must reject (docs/contracts.md §9.5 rule 4)');
     const loses = memoryCheckpointStores({ location: 'local' });
     const losing = wrapping(loses, (inner) => {
       let failed = false;
