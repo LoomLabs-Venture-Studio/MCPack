@@ -12,6 +12,7 @@ import {
   RESERVED_TOOLS,
 } from '../src/contracts.js';
 import { RESERVED_ARGUMENTS } from '../src/canonical.js';
+import { isReservedRuleId } from '../src/engine/risk-engine.js';
 import * as digest from '../src/crypto/digest.js';
 import * as root from '../src/index.js';
 import * as store from '../src/state/store.js';
@@ -221,6 +222,8 @@ describe('contract constants', () => {
     // Exported from the package root as values.
     expect(root.RESERVED_RULE_PREFIXES).toBe(RESERVED_RULE_PREFIXES);
     expect(root.RESERVED_RULE_IDS).toBe(RESERVED_RULE_IDS);
+    // docs/evidence-rules.md promises isReservedRuleId beside them (20-RV-5, #11).
+    expect((root as Record<string, unknown>).isReservedRuleId).toBe(isReservedRuleId);
     // isReservedRuleId matches a prefix by the ID's part before its first dot, so no prefix may hold a dot.
     expect(RESERVED_RULE_PREFIXES.filter((prefix) => prefix.includes('.'))).toEqual([]);
   });
@@ -624,6 +627,64 @@ describe('docs/contracts.md holds the [PUBLIC, STABLE] declarations outside src/
       ));
     }
     expect(problems).toEqual([]);
+  });
+});
+
+// ─── The contract map's exports are the package root's (20-RV-5, #11) ─────────────
+
+/** Every name `src/index.ts` exports, types included (read from the source: types are erased at run time). */
+function rootExports(): Set<string> {
+  const text = readFileSync(`${SRC}index.ts`, 'utf8');
+  const file = ts.createSourceFile('index.ts', text, ts.ScriptTarget.Latest, true);
+  const names = new Set<string>();
+  for (const statement of file.statements) {
+    if (ts.isExportDeclaration(statement) && statement.exportClause !== undefined && ts.isNamedExports(statement.exportClause)) {
+      for (const element of statement.exportClause.elements) names.add(element.name.text);
+    }
+  }
+  return names;
+}
+
+/** The rows of §1's contract map: [contract, mark, where], each cell as written. */
+function contractMapRows(): string[][] {
+  const section = DOC.slice(DOC.indexOf('## 1. Contract map'), DOC.indexOf('## 2. '));
+  return section
+    .split('\n')
+    .filter((line) => line.startsWith('| ') && !line.startsWith('| Contract |'))
+    .map((line) => line.slice(2, -2).split(' | '));
+}
+
+describe('the contract map names what the package root exports (20-RV-5, #11)', () => {
+  const exported = rootExports();
+  const rows = contractMapRows();
+  /** The declarations the map places in src/contracts.ts only: `X` in `src/contracts.ts`, or (`X`, `Y` and `Z` are in …). */
+  const notExported = new Set(
+    rows.flatMap(([, , where]) =>
+      [...where!.matchAll(/((?:`[A-Za-z_$][\w$]*`(?:, | and )?)+) (?:are )?\(?in `src\/contracts\.ts`/g)].flatMap((match) =>
+        [...match[1]!.matchAll(/`([^`]+)`/g)].map((name) => name[1]!),
+      ),
+    ),
+  );
+
+  it('reads the map: its rows, and the declarations it keeps in src/contracts.ts', () => {
+    expect(rows.length).toBeGreaterThan(10);
+    expect([...notExported].sort()).toEqual(['CALLER_PHASES', 'EvidenceBase', 'GATE_PHASES', 'HASH_ALGS', 'PERSISTED_LIMITS', 'RESERVED_TOOLS', 'ToolRef']);
+  });
+
+  it('every declaration of src/contracts.ts is exported from the package root, except those the map keeps there', () => {
+    const missing = [...sourceDeclarations.keys()].filter((name) => !notExported.has(name) && !exported.has(name));
+    expect(missing, 'declarations of src/contracts.ts the map says @llvs/mcpack exports, but src/index.ts doesn\'t').toEqual([]);
+    const leaked = [...notExported].filter((name) => exported.has(name));
+    expect(leaked, 'declarations the map keeps in src/contracts.ts, but src/index.ts exports').toEqual([]);
+  });
+
+  it('every name in a row the map places in @llvs/mcpack is exported from the package root', () => {
+    const named = rows
+      .filter(([, , where]) => where!.includes('`@llvs/mcpack`'))
+      // A name, or `Interface.member` for its interface; a call such as `handle.destroy()` names no export.
+      .flatMap(([contract]) => [...contract!.matchAll(/`([A-Za-z_$][\w$]*)(?:\.[\w$]+)?`/g)].map((match) => match[1]!));
+    expect(named).toEqual(expect.arrayContaining(['Principal', 'MCPackApproverListener', 'MCPackMetrics', 'manifestToolPins', 'RESERVED_TOOLS']));
+    expect(named.filter((name) => !notExported.has(name) && !exported.has(name))).toEqual([]);
   });
 });
 
