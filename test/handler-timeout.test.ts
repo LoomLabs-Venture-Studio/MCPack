@@ -304,8 +304,9 @@ function fixture(upstream: Upstream) {
   const f = {
     gate,
     memory,
-    call: (principal: Principal, tool: string, args: Record<string, unknown>, operationId?: string): Promise<CallToolResult> =>
-      gate.callTool(principal, tool, args, signal, operationId === undefined ? {} : { meta: { [OPERATION_META_KEY]: operationId } }),
+    /** A call; `caller` is the caller's signal (default: one never aborted). */
+    call: (principal: Principal, tool: string, args: Record<string, unknown>, operationId?: string, caller: AbortSignal = signal): Promise<CallToolResult> =>
+      gate.callTool(principal, tool, args, caller, operationId === undefined ? {} : { meta: { [OPERATION_META_KEY]: operationId } }),
     async operation(operationId: string): Promise<OperationRecord | undefined> {
       return (await memory.get<OperationRecord>(operationKeyOf(content, ALICE, operationId)))?.value;
     },
@@ -541,6 +542,71 @@ describe('20-FIX-2: a run on approval past its handler timeout', () => {
         TEST_TIMEOUT,
       );
     }
+  }
+});
+
+// ─── A caller's cancellation ──────────────────────────────────────────────────
+
+/** A direct call of `echo` under a named operation, whose caller cancels once the tool has it. */
+async function cancelledDirectCall(mode: Mode, behaviour: Behaviour) {
+  const upstream = await upstreamFor(mode, 'echo', behaviour);
+  const f = fixture(upstream);
+  const caller = new AbortController();
+  const answer = f.call(ALICE, 'echo', { text: 'hi' }, 'op-1', caller.signal);
+  await vi.waitFor(() => expect(upstream.calls('echo')).toBe(1), { timeout: 20_000, interval: 5 });
+  caller.abort(new Error('the caller went away'));
+  const text = plain(textOf(await answer));
+  await upstream.drained();
+  return { f, upstream, text };
+}
+
+describe("20-FIX-2: a direct call whose caller cancels it (the tool doesn't answer of its own)", () => {
+  it('build, the handler ignores the cancellation and never answers (reference): its handler timeout decides, uncertain (quota.uncertain_timeout)', async () => {
+    const { f, upstream, text } = await cancelledDirectCall('build', 'never');
+    expect(text).toBe(QUOTA_TEXTS.uncertain);
+    expect(upstream.cancelled()).toBe(1);
+    expect((await f.operation('op-1'))?.status).toBe('uncertain');
+    expect(phasesOf(await f.evidence('echo'))).toEqual([
+      ['authorized', ['quota.reserved']],
+      ['uncertain', ['quota.uncertain_timeout']],
+    ]);
+    expect(plain(textOf(await f.call(ALICE, 'echo', { text: 'hi' }, 'op-1')))).toBe(QUOTA_TEXTS.uncertain);
+    expect(upstream.calls('echo')).toBe(1);
+  }, TEST_TIMEOUT);
+
+  it('build, the handler answers on its own once cancelled (reference): its answer settles (quota.completed), and a retry returns it', async () => {
+    const { f, upstream, text } = await cancelledDirectCall('build', 'stop');
+    expect(text).toBe('stopped echo');
+    expect((await f.operation('op-1'))?.status).toBe('completed');
+    expect(phasesOf(await f.evidence('echo'))).toEqual([
+      ['authorized', ['quota.reserved']],
+      ['completed', ['quota.completed']],
+    ]);
+    expect(textOf(await f.call(ALICE, 'echo', { text: 'hi' }, 'op-1'))).toBe('stopped echo');
+    expect(upstream.calls('echo')).toBe(1);
+  }, TEST_TIMEOUT);
+
+  for (const [mode, behaviour] of [['build', 'rethrow'], ['wrap', 'never'], ['proxy', 'never']] as const) {
+    const what = mode === 'build' ? "the handler throws the gate's abort reason" : 'the tool never answers';
+    it(
+      `${mode}, ${what}: MCPack's own abort is no answer; uncertain (quota.uncertain_error), not completed, and a retry never returns MCPack's text`,
+      async () => {
+        const { f, upstream, text } = await cancelledDirectCall(mode, behaviour);
+        expect(text).toBe(QUOTA_TEXTS.uncertain);
+        expect(upstream.cancelled()).toBe(1);
+        expect((await f.operation('op-1'))?.status).toBe('uncertain');
+        expect(phasesOf(await f.evidence('echo'))).toEqual([
+          ['authorized', ['quota.reserved']],
+          ['uncertain', ['quota.uncertain_error']],
+        ]);
+        // The operation waits for the operator: a retry gets the uncertain answer and runs nothing (D-18-44).
+        const retry = textOf(await f.call(ALICE, 'echo', { text: 'hi' }, 'op-1'));
+        expect(plain(retry)).toBe(QUOTA_TEXTS.uncertain);
+        expect(retry).not.toContain('failed');
+        expect(upstream.calls('echo')).toBe(1);
+      },
+      TEST_TIMEOUT,
+    );
   }
 });
 
