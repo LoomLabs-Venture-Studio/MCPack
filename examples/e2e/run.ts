@@ -72,6 +72,7 @@ const FAULTS = {
   'deliver-twice': 'the upstream records the call MCPack runs on approval twice',
   'deliver-at-shutdown': 'the upstream records the call MCPack ran on approval again while the gate stops',
   'drop-evidence': "one record is removed from the middle of the sink's first file before the audit",
+  'drop-first-evidence': "the sink's first record is removed before the audit, as if the drain had never sent it",
 } as const;
 type Fault = keyof typeof FAULTS;
 /** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
@@ -198,13 +199,13 @@ function faultOf(value: string | undefined): Fault | undefined {
   process.exit(2);
 }
 
-/** Remove one record from the middle of the sink's first evidence file (the drop-evidence self-test). */
-function dropOneEvidenceRecord(evidenceDir: string): void {
+/** Remove the record at line `index` (from 0) of the sink's first evidence file (the drop-evidence self-tests). */
+function dropEvidenceRecord(evidenceDir: string, index: number): void {
   const first = readdirSync(evidenceDir).filter((name) => /^evidence-\d{16}\.jsonl$/.test(name)).sort()[0];
   if (first === undefined) return;
   const file = join(evidenceDir, first);
   const lines = readFileSync(file, 'utf8').split('\n');
-  lines.splice(1, 1);
+  lines.splice(index, 1);
   writeFileSync(file, lines.join('\n'));
 }
 
@@ -489,18 +490,29 @@ try {
   );
 
   // ── The auditor ───────────────────────────────────────────────────────────
-  if (fault === 'drop-evidence') dropOneEvidenceRecord(evidenceDir);
+  if (fault === 'drop-evidence') dropEvidenceRecord(evidenceDir, 1);
+  if (fault === 'drop-first-evidence') dropEvidenceRecord(evidenceDir, 0);
   const records = await readFileSinkRecords(evidenceDir);
   const setting = { alg: 'sha384', contentKeyId: keyIds.content!, principalKeyId: keyIds.principal! } as const;
   const chain = verifyEvidenceChain(records, { setting });
+  /** The sink's records, their shapes checked by verifyEvidenceChain (nothing below runs unless it passed). */
+  const evidence = records as readonly EvidenceRecord[];
+  // verifyEvidenceChain checks the records it is given; that they start at the deployment's
+  // first record is the auditor's to require (without `after`, any first evidenceSeq is accepted).
+  const firstSeq = evidence[0]?.evidenceSeq;
+  const lastSeq = chain.ok ? chain.last?.evidenceSeq : undefined;
   check(
-    chain.ok && chain.last !== null,
+    chain.ok && firstSeq === 1 && lastSeq === records.length,
     'auditor',
-    `readFileSinkRecords and verifyEvidenceChain (sha384, ${setting.contentKeyId}/${setting.principalKeyId}): ${records.length} records, evidenceSeq 1-${chain.ok ? chain.last?.evidenceSeq : '?'}, every hash recomputed`,
-    chain.ok ? 'no records' : `${chain.problem} at record ${chain.index}: ${chain.message}`,
+    `readFileSinkRecords and verifyEvidenceChain (sha384, ${setting.contentKeyId}/${setting.principalKeyId}): ${records.length} records, evidenceSeq ${firstSeq ?? '?'}-${lastSeq ?? '?'}, from the deployment's first record with none missing, every hash recomputed`,
+    !chain.ok
+      ? `${chain.problem} at record ${chain.index}: ${chain.message}`
+      : firstSeq === undefined
+        ? 'the sink holds no records'
+        : `the sink's first record is evidenceSeq ${firstSeq}, not 1: it is missing the deployment's first records (${records.length} records through evidenceSeq ${String(lastSeq)})`,
   );
 
-  const caller = (records as readonly EvidenceRecord[]).filter((record): record is CallerEvidenceRecord => 'principalKey' in record);
+  const caller = evidence.filter((record): record is CallerEvidenceRecord => 'principalKey' in record);
   const ofHold = (phase: string, extra: (record: CallerEvidenceRecord) => boolean = () => true): CallerEvidenceRecord[] =>
     caller.filter((record) => record.holdId === holdId && record.phase === phase && extra(record));
   const heldRecords = ofHold('held', (record) => record.rulesFired.includes('hold.threshold'));
