@@ -280,7 +280,7 @@ What is left at a deadline isn't lost:
 
 Without a compaction in progress, both fit a 10-second stop grace (Docker's default). A compaction in progress adds its checkpoint read (up to 10 s) and the compaction itself, which can take seconds on a journal of 100 MiB or more. A stop grace that runs out means `SIGKILL`, which the journal survives: compaction is crash-safe.
 
-**`destroy({ timeoutMs: 0 })`** waits for nothing: no wait for runs, no final drain, no checkpoint attempt, and the sink's close isn't waited for; only a compaction already running is. It is what a failed startup and a superseded copy (above) use.
+**`destroy({ timeoutMs: 0 })`** waits for nothing: no wait for runs, no final drain, no checkpoint attempt, and the sink's close is waited for within the journal's bound only; a compaction already running is waited for to its end. It is what a failed startup and a superseded copy (above) use.
 
 **Past a deadline, the order still holds.** A step still running is no longer waited for, but the next step doesn't run under it. The sink is closed only once no write to it is in flight, even a write that ignores its abort. The journal's close writes everything the store took, then waits, within its own bound, for the drain's last write and checkpoint append before it releases its locks. So no other copy takes the drain and writes to the same sink meanwhile. A sink write still running past the journal's bound is the one case left: the locks are released all the same.
 

@@ -1404,6 +1404,24 @@ async function closeStore(slot: JournalSlot, released?: Promise<unknown>, boundM
   slot.locks?.close();
 }
 
+/** Step 7's sink close (20-RV-10): called once nothing writes to the sink, unless `cancelled` first. */
+interface SinkClose {
+  cancelled: boolean;
+  started: boolean;
+  done: Promise<unknown>;
+}
+
+/**
+ * Step 7's close, when step 7's wait ended before it did (20-RV-10): waited for until `by`, a failure thrown for
+ * the step to log. Past `by` it is cancelled: a close not yet called is never called, and one running is reported,
+ * since `destroy()` resolves without it.
+ */
+async function finishSinkClose(closing: SinkClose, by: number): Promise<void> {
+  if (await within(by, closing.done)) return;
+  closing.cancelled = true;
+  throw new Error(closing.started ? "it didn't finish within the shutdown's bound" : 'it was not called, as a sink write was still running');
+}
+
 /**
  * `handle.destroy()` (draft §5.1): the steps in order, the deadlines measured
  * from the call on the steady clock (D = `timeoutMs`). Never rejects.
@@ -1430,6 +1448,7 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
   // append however long they take; the sink closes only after it, and the journal's locks wait for it within the
   // journal's own bound (the store's close writes every batch it took first).
   let released: Promise<unknown> | undefined;
+  let late: SinkClose | undefined;
   if (slot !== undefined) {
     // Step 6: the drain stops (at most one checkpoint attempt, by start + D), then the drain duty is released.
     await step(c, 'stopping the evidence drain', () => within(endBy, drain?.stop({ deadline: endBy })));
@@ -1437,17 +1456,26 @@ async function runShutdown(c: ShutdownContext, timeoutMs: number): Promise<void>
     await step(c, 'releasing the drain duty', () => within(endBy, releasing));
     const quiet = Promise.allSettled([releasing, drain?.quiet()]);
     released = quiet;
-    // Step 7: the sink's close, once nothing writes to it, waited for until start + D.
+    // Step 7: the sink's close, once nothing writes to it, waited for until start + D. 20-RV-10: a close not finished
+    // by then, called or waiting for a write, is waited for in step 8 within the journal's bound, its failure logged
+    // as this step's; one not called by the end of that bound never is.
     const sink = slot.sink;
-    if (sink !== undefined) await step(c, 'closing the evidence sink', () => within(endBy, quiet.then(() => sink.close())));
+    if (sink !== undefined) {
+      const closing: SinkClose = { cancelled: false, started: false, done: quiet.then(() => (closing.cancelled ? undefined : ((closing.started = true), sink.close()))) };
+      await step(c, 'closing the evidence sink', async () => {
+        if (!(await within(endBy, closing.done))) late = closing;
+      });
+    }
   }
   // Step 8: nothing is recorded from here on; step 1's duty stops until start + D, but a compaction in progress to
   // its end; then the journal and the backend close together, each within its own bound.
   c.gate.stopRecording();
   await within(endBy, Promise.all(stops));
   await step(c, 'waiting for the compaction in progress', () => slot?.compaction?.inProgress());
+  const closeBy = performance.now() + (c.journalBoundMs ?? 0);
   await Promise.all([
     slot === undefined ? undefined : step(c, 'closing the journal', () => closeStore(slot, released, c.journalBoundMs)),
+    late === undefined ? undefined : step(c, 'closing the evidence sink', () => finishSinkClose(late!, closeBy)),
     step(c, 'closing the backend', () => c.backend.close?.()),
   ]);
 }

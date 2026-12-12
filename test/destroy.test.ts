@@ -664,7 +664,7 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     expect((await evidenceOnDisk(d.journalDir!)).filter((r) => r.phase === 'completed')).toEqual([]);
   }, 60_000);
 
-  it('D = 0: no wait for calls in flight, no final drain, no checkpoint attempt; the sink\'s close is called, not waited for', async () => {
+  it('D = 0: no wait for calls in flight, no final drain, no checkpoint attempt; the sink\'s close is called, and waited for within the journal\'s bound only', async () => {
     const cps = takingCheckpoints();
     const sink = Object.assign(testSink(), { checkpoints: cps });
     const d = await deployment({ evidence: { sink, checkpointIntervalMs: 600_000 }, evidenceIo: SLOW_RETRY });
@@ -687,7 +687,9 @@ describe('§5.1 steps 2 to 8: in order, within the one bound', () => {
     await vi.waitFor(() => expect(d.tools.slowGate!.entered).toBe(1), { timeout: 30_000 });
     const t0 = performance.now();
     await d.started.handle.destroy({ timeoutMs: 0 });
-    expect(performance.now() - t0).toBeLessThan(1_500);
+    // 20-RV-10: the close that never finishes holds destroy() back for the journal's bound (2 s), not longer.
+    expect(performance.now() - t0).toBeLessThan(0 + 2_000 + 1_000);
+    expect(d.logs).toContain(shutdownStepFailedLine('closing the evidence sink', new Error("it didn't finish within the shutdown's bound")));
     expect(sink.writes).toBe(writes + 1);
     expect(cps.appends).toEqual(anchored);
     expect(sink.closeGate.entered).toBe(1);
