@@ -11,9 +11,13 @@
  * Without `--ledger` it records nothing (as when `mcpack manifest pins` starts
  * it only to list its tools).
  *
- * A self-test of the example's checks: with `MCPACK_E2E_FAULT=deliver-twice`
- * in its environment, it records a call MCPack runs on approval twice, as if
- * the gate had sent it twice. The run must then fail.
+ * Self-tests of the example's checks, chosen by `MCPACK_E2E_FAULT` in its
+ * environment. Each makes the run fail:
+ * - `deliver-twice`: it records a call MCPack runs on approval twice, as if
+ *   the gate had sent it twice;
+ * - `deliver-at-shutdown`: when its stdin ends (the gate stopping), it
+ *   records the call MCPack ran on approval again, as if something had
+ *   delivered it a second time during the shutdown.
  */
 import { appendFileSync } from 'node:fs';
 import { Server } from '@modelcontextprotocol/server';
@@ -21,7 +25,9 @@ import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 
 const ledgerArg = process.argv.slice(2).find((arg) => arg.startsWith('--ledger='));
 const ledger = ledgerArg === undefined ? undefined : ledgerArg.slice('--ledger='.length);
-const deliverTwice = process.env.MCPACK_E2E_FAULT === 'deliver-twice';
+const fault = process.env.MCPACK_E2E_FAULT;
+const deliverTwice = fault === 'deliver-twice';
+const deliverAtShutdown = fault === 'deliver-at-shutdown';
 
 const INVOICE_ID = {
   type: 'string',
@@ -63,6 +69,8 @@ const INVOICES = {
 };
 
 let deliveries = 0;
+/** The last call MCPack ran on approval (it carries MCPack's execution ID), for `deliver-at-shutdown`. */
+let lastRun;
 
 /** Append one delivery to the ledger, before the call is answered. */
 function record(params) {
@@ -84,7 +92,9 @@ server.setRequestHandler('tools/list', () => ({ tools: TOOLS }));
 server.setRequestHandler('tools/call', (request) => {
   const params = request.params;
   record(params);
-  if (deliverTwice && params._meta?.['mcpack/execution-id'] !== undefined) record(params);
+  const ranOnApproval = params._meta?.['mcpack/execution-id'] !== undefined;
+  if (ranOnApproval) lastRun = params;
+  if (deliverTwice && ranOnApproval) record(params);
   const args = params.arguments ?? {};
   const invoice = typeof args.invoice_id === 'string' && Object.hasOwn(INVOICES, args.invoice_id) ? INVOICES[args.invoice_id] : undefined;
   if (params.name === 'lookup_invoice' && invoice !== undefined) {
@@ -95,5 +105,12 @@ server.setRequestHandler('tools/call', (request) => {
   }
   return { content: [{ type: 'text', text: `No such invoice or tool.` }], isError: true };
 });
+
+// The gate ends this process's stdin when it stops (proxy mode's close: stdin, then SIGTERM, then SIGKILL).
+if (deliverAtShutdown) {
+  process.stdin.once('end', () => {
+    if (lastRun !== undefined) record(lastRun);
+  });
+}
 
 await server.connect(new StdioServerTransport());

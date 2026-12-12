@@ -37,9 +37,9 @@
  * STRIPE_SECRET_KEY and exits 2, starting nothing, as its scenario isn't in
  * this release. `--upstream counting`, the default, is the run below.
  *
- * Self-test: `MCPACK_E2E_FAULT=deliver-twice` makes the upstream record the
- * approved call twice, and `MCPACK_E2E_FAULT=drop-evidence` removes one
- * record from the sink's file before the audit. Each run must fail.
+ * Self-tests: `MCPACK_E2E_FAULT=<fault>` breaks one property the run proves,
+ * and the run must then fail (exit 1). `FAULTS` below lists them; CI runs
+ * each.
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -54,7 +54,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { createApproverClient, readFileSinkRecords, verifyEvidenceChain } from '@llvs/mcpack';
 import type { CallerEvidenceRecord, EvidenceRecord } from '@llvs/mcpack';
-import { checkDelivery, readLedger } from './ledger.js';
+import { checkDelivery, parseLedger } from './ledger.js';
 import type { ExpectedDelivery } from './ledger.js';
 import { STRIPE_SCENARIO_UNAVAILABLE, stripeKeyProblem } from './stripe.js';
 
@@ -67,8 +67,15 @@ const WAIT_MS = 60_000;
 /** How often the agent checks back while a hold runs. */
 const POLL_MS = 200;
 
-const FAULTS = ['deliver-twice', 'drop-evidence'] as const;
-type Fault = (typeof FAULTS)[number];
+/** The self-tests, each with what it breaks. Every one must make the run exit 1. */
+const FAULTS = {
+  'deliver-twice': 'the upstream records the call MCPack runs on approval twice',
+  'deliver-at-shutdown': 'the upstream records the call MCPack ran on approval again while the gate stops',
+  'drop-evidence': "one record is removed from the middle of the sink's first file before the audit",
+} as const;
+type Fault = keyof typeof FAULTS;
+/** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
+const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown']);
 
 const PLAN = {
   goal: 'Refund two invoices for one customer',
@@ -186,8 +193,8 @@ function mcpack(args: readonly string[]): Promise<{ readonly code: number | null
 /** The fault this run injects (the example's self-test), from MCPACK_E2E_FAULT. */
 function faultOf(value: string | undefined): Fault | undefined {
   if (value === undefined || value === '') return undefined;
-  if ((FAULTS as readonly string[]).includes(value)) return value as Fault;
-  out(`MCPACK_E2E_FAULT must be one of ${FAULTS.join(', ')}, or unset`);
+  if (Object.hasOwn(FAULTS, value)) return value as Fault;
+  out(`MCPACK_E2E_FAULT must be one of ${Object.keys(FAULTS).join(', ')}, or unset`);
   process.exit(2);
 }
 
@@ -236,7 +243,7 @@ const tokenFile = join(runDir, 'approver.token');
 
 out('MCPack end-to-end example: proxy mode, a plan, a held refund, an approval, one run, verified evidence');
 out(`run directory: ${runDir}`);
-if (fault !== undefined) out(`self-test: MCPACK_E2E_FAULT=${fault}; this run must fail`);
+if (fault !== undefined) out(`self-test: MCPACK_E2E_FAULT=${fault} (${FAULTS[fault]}); this run must fail`);
 
 /** The gate's stderr: MCPack's operator lines, the upstream's, and the gate's own `e2e-gate:` lines. */
 const gateLines: string[] = [];
@@ -262,7 +269,7 @@ try {
     command: process.execPath,
     // The gate runs under the same TypeScript loader as this script (tsx).
     args: [...process.execArgv, GATE, runDir],
-    env: { ...getDefaultEnvironment(), ...(fault === 'deliver-twice' ? { MCPACK_E2E_FAULT: fault } : {}) },
+    env: { ...getDefaultEnvironment(), ...(fault !== undefined && UPSTREAM_FAULTS.has(fault) ? { MCPACK_E2E_FAULT: fault } : {}) },
     stderr: 'pipe',
   });
   // With stderr: 'pipe', the transport gives the gate's stderr as a stream at once, before the gate starts.
@@ -283,7 +290,9 @@ try {
   check(true, 'agent', 'connected to the gate over stdio (MCPack started the counting upstream)');
   const call = async (name: string, args: Record<string, unknown>): Promise<ToolResult> =>
     (await agent!.callTool({ name, arguments: args }, { timeout: WAIT_MS })) as ToolResult;
-  const deliveries = (): number => readLedger(ledgerFile).length;
+  /** The ledger's text as the upstream has written it so far ('' before its first delivery). */
+  const ledgerText = (): string => (existsSync(ledgerFile) ? readFileSync(ledgerFile, 'utf8') : '');
+  const deliveries = (): number => parseLedger(ledgerText()).length;
   /** Check-backs sent (each is recorded as a `denied` record with rule hold.check_back). */
   let checkBacks = 0;
   const checkBack = (holdId: string, through: 'direct' | 'call_tool' = 'direct'): Promise<ToolResult> => {
@@ -424,22 +433,25 @@ try {
     `${direct} | ${viaCallTool}`,
   );
 
-  const ledger = readLedger(ledgerFile);
-  const expectOnce = (expected: ExpectedDelivery): string => {
-    const verdict = checkDelivery(ledger, expected);
+  const ledgerBeforeStop = ledgerText();
+  const ledger = parseLedger(ledgerBeforeStop);
+  const expectOnce = (expected: ExpectedDelivery, received = ledger): string => {
+    const verdict = checkDelivery(received, expected);
     return verdict.ok ? '' : verdict.problem;
   };
-  const heldProblem = expectOnce({ tool: 'issue_refund', arguments: LARGE_REFUND, ranOnApproval: true });
+  const EXPECTED: readonly ExpectedDelivery[] = [
+    { tool: 'issue_refund', arguments: LARGE_REFUND, ranOnApproval: true },
+    { tool: 'issue_refund', arguments: SMALL_REFUND, ranOnApproval: false },
+    { tool: 'lookup_invoice', arguments: LOOKUP, ranOnApproval: false },
+  ];
+  const heldProblem = expectOnce(EXPECTED[0]!);
   check(
     heldProblem === '',
     'ledger',
     `issue_refund ${LARGE_REFUND.invoice_id}: delivered exactly once, canonical arguments, _meta only mcpack/execution-id and mcpack/idempotency-key`,
     heldProblem,
   );
-  const directProblems = [
-    expectOnce({ tool: 'issue_refund', arguments: SMALL_REFUND, ranOnApproval: false }),
-    expectOnce({ tool: 'lookup_invoice', arguments: LOOKUP, ranOnApproval: false }),
-  ].filter((problem) => problem !== '');
+  const directProblems = EXPECTED.slice(1).map((expected) => expectOnce(expected)).filter((problem) => problem !== '');
   check(
     directProblems.length === 0 && ledger.length === 3,
     'ledger',
@@ -457,6 +469,23 @@ try {
     'gate',
     `${stopped?.slice('e2e-gate: '.length) ?? 'stopped'}: the final drain ran, then the journal and the upstream closed`,
     `the gate exited without finishing handle.destroy():\n${gateLines.join('\n')}`,
+  );
+
+  // Nothing may reach the upstream while the gate stops (a retried run, the sweep, a re-dispatch).
+  // The gate's stderr has ended, and the upstream shares it, so the upstream has exited too.
+  const ledgerAfterStop = ledgerText();
+  let afterProblems: string[];
+  try {
+    const after = parseLedger(ledgerAfterStop);
+    afterProblems = [`${after.length} deliveries after the shutdown, ${ledger.length} before it`, ...EXPECTED.map((expected) => expectOnce(expected, after))];
+  } catch (error) {
+    afterProblems = [messageOf(error)];
+  }
+  check(
+    ledgerAfterStop === ledgerBeforeStop,
+    'ledger',
+    `read again after the gate stopped: unchanged, ${ledger.length} deliveries; nothing reached the upstream during the shutdown`,
+    afterProblems.filter((problem) => problem !== '').join('\n'),
   );
 
   // ── The auditor ───────────────────────────────────────────────────────────
