@@ -12,7 +12,6 @@ import {
   RESERVED_TOOLS,
 } from '../src/contracts.js';
 import { RESERVED_ARGUMENTS } from '../src/canonical.js';
-import { isReservedRuleId } from '../src/engine/risk-engine.js';
 import * as digest from '../src/crypto/digest.js';
 import * as root from '../src/index.js';
 import * as store from '../src/state/store.js';
@@ -222,8 +221,8 @@ describe('contract constants', () => {
     // Exported from the package root as values.
     expect(root.RESERVED_RULE_PREFIXES).toBe(RESERVED_RULE_PREFIXES);
     expect(root.RESERVED_RULE_IDS).toBe(RESERVED_RULE_IDS);
-    // docs/evidence-rules.md promises isReservedRuleId beside them (20-RV-5, #11).
-    expect((root as Record<string, unknown>).isReservedRuleId).toBe(isReservedRuleId);
+    // isReservedRuleId stays internal (20-RV-5): the docs point to these two lists and to checkRiskEngine instead.
+    expect(Object.hasOwn(root, 'isReservedRuleId')).toBe(false);
     // isReservedRuleId matches a prefix by the ID's part before its first dot, so no prefix may hold a dot.
     expect(RESERVED_RULE_PREFIXES.filter((prefix) => prefix.includes('.'))).toEqual([]);
   });

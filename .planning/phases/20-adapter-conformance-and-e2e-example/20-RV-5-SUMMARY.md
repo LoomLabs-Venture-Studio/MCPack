@@ -13,7 +13,7 @@ board_checkpoint: not triggered (no rule ID, record field, limit, exit code or s
 | #3 | A result the client SDK finds invalid (a proxy upstream's) rejects with its `SdkError` `INVALID_RESULT`, which `isInvalidResultRejection` didn't match: the caller got the validator's output, which can quote the result | Matched; the fixed `the tool returned an invalid result`. Still the upstream's answer (not marked as no answer) |
 | #4 | 20-RV-2 had removed the frozen requirement. Checked again: an unfrozen principal over a limit calls `onOverLimit` (passes); a principal that can't be read threw at some entries | A revoked Proxy threw from `admitPrincipal` and `isAdmittedPrincipal` (`Array.isArray` throws on one): nothing of the input is read outside the `try` now |
 | #10 | `manifestToolPins` pinned `NaN` and the infinities as `null`, and pinned non-object schemas startup refuses | Both refused with `MCPack: …`, startup's own check and wording for the non-object case |
-| #11 | `CallerEvidencePhase`, `GateEvidencePhase` and `isReservedRuleId`, promised by the docs, weren't exported | Exported; the contracts test ties the contract map to `src/index.ts` |
+| #11 | `CallerEvidencePhase`, `GateEvidencePhase` and `isReservedRuleId`, promised by the docs, weren't exported | The two types exported; `isReservedRuleId` stays internal (CTO) and the docs no longer promise it; the contracts test ties the contract map to `src/index.ts` |
 | #12 | The stdio refusal queue could raise `unhandledRejection` | A record promise is settled into a value at once; the queue ends with a catch |
 | #14 | `checkpointProblem` compared key lists by `.join(',')`; `pins --tools` printed `JSON.parse`'s message | Name by name; a fixed text. The BOM handling is unchanged (below) |
 | RV-2 1 | A plan within every request limit could have a plan record over 16 KiB, refused by the writer (`plan.store_refused`) | Measured at admission at its largest, `record_too_large`; also its `raw`-profile evidence records (found by the sweep) |
@@ -30,7 +30,8 @@ board_checkpoint: not triggered (no rule ID, record field, limit, exit code or s
 - `7c3f138` test, `be2691a` fix: item 7;
 - `5ab849e` test, `2f7e6b5` fix: item 8;
 - `97c96e1` docs: the CHANGELOG line;
-- this summary.
+- the summary;
+- `fix(20-RV-5): isReservedRuleId stays internal; the docs point to the public reserved lists` (the CTO's decision), with this summary's update.
 
 Each `test` commit was seen to fail before its `fix`: #3 7, #4 8 (the approver endpoint's test passes before and after), #10 12, #11 2, #12 1 then 1 more, #14 1 and 4, item 7 4, item 8 5.
 
@@ -64,10 +65,10 @@ Two expectations changed: a function schema is now refused as not an object (it 
 
 ## #11: exports
 
-`src/index.ts` exports the types `CallerEvidencePhase` and `GateEvidencePhase` and the function `isReservedRuleId`. `test/contracts.test.ts` now reads §1's contract map and `src/index.ts`'s exports (from the source, so types count):
+`src/index.ts` exports the types `CallerEvidencePhase` and `GateEvidencePhase`. `isReservedRuleId` stays internal (the CTO's decision: it isn't in the signed list of additive exports, and the two reserved lists are public); `docs/evidence-rules.md` now points to `RESERVED_RULE_PREFIXES`, `RESERVED_RULE_IDS` and `checkRiskEngine` (which fails an engine using a reserved ID, check F1) instead. `test/contracts.test.ts` now reads §1's contract map and `src/index.ts`'s exports (from the source, so types count):
 - every declaration of `src/contracts.ts` is exported from the root, except those the map keeps in `src/contracts.ts` (read from the map: `CALLER_PHASES`, `EvidenceBase`, `GATE_PHASES`, `HASH_ALGS`, `PERSISTED_LIMITS`, `RESERVED_TOOLS`, `ToolRef`), and none of those is;
 - every name in a row the map places in `@llvs/mcpack` is exported;
-- the root's `isReservedRuleId` is the risk engine's.
+- the root doesn't export `isReservedRuleId`.
 
 ## #12: the stdio refusal queue
 
@@ -115,16 +116,16 @@ After the scope limits, a long issuer is the only limit the mapping's own princi
 
 ## Findings for the CTO
 
-1. **`isReservedRuleId` is now exported but not in v1's contract map** (§1, §3.4) or the draft's list of additive exports. Should §3.4 mark it [PUBLIC, STABLE]? I didn't add it.
-2. **The manifest loader has the same raw `JSON.parse` message** (`the manifest file "…" isn't valid JSON (…)`, `src/manifest/manifest.ts`, documented in `docs/manifest.md`). It can quote the file. Not changed: outside the brief.
+1. **`isReservedRuleId`** (decided): not exported; the docs point to the public lists and `checkRiskEngine`.
+2. **The manifest loader has the same raw `JSON.parse` message** (`the manifest file "…" isn't valid JSON (…)`, `src/manifest/manifest.ts`, documented in `docs/manifest.md`). It can quote the file. Left as it is (the CTO: the operator's own local file, documented text); noted for Phase 22.
 3. **BOM handling is split** (above): operator-written manifest and tools files accept a BOM; the key file and MCPack's own files refuse one.
-4. **A scratch probe** (not committed) of a wrapped server whose tools/call `result` was a string, not an object, didn't return. Not investigated; the handler timeout bounds such a call.
+4. **A scratch probe** (not committed) of a wrapped server whose tools/call `result` was a string, not an object, didn't return. Not investigated; the handler timeout bounds such a call. Noted for Phase 22.
 
 ## For the board at close-out
 
 - **v1 wording added** (`docs/contracts.md` §15.2): `manifestToolPins` refuses a schema that isn't an object and one holding `NaN` or an infinity. Both follow from the signed text ("a schema isn't JSON"; "every entry it returns is one a deployment can start with").
 - **The token operator line** (§2.3) now names a long issuer too; the signed draft's §7 keeps the old text.
-- **Three new exports**, additive.
+- **Two new exports** (`CallerEvidencePhase`, `GateEvidencePhase`), additive; `docs/evidence-rules.md` no longer promises `isReservedRuleId`.
 
 ## Gates
 
