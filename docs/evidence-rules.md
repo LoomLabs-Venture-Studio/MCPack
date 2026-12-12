@@ -301,7 +301,7 @@ Stage 9 reserves what a call uses (its plan's counts, the rolling windows and ca
 
 | Rule ID | Records | Meaning |
 |---|---|---|
-| `record_too_large` | `denied`, `plan` (deny), `approval`, `dead_letter` | A record the decision must write would be over 16 KiB: the call's `authorized` record (with its arguments under the `raw` profile, for example), or a hold's record or stored request, a plan hold's included. The call, the plan or the action is refused, and nothing changes. |
+| `record_too_large` | `denied`, `plan` (deny), `approval`, `dead_letter` | A record the decision must write would be over 16 KiB: the call's `authorized` record (with its arguments under the `raw` profile, for example), the plan's own record (at the largest its usage can make it) or its `plan` record under the `raw` profile, or a hold's record or stored request, a plan hold's included. The call, the plan or the action is refused, and nothing changes. |
 
 ## Rule IDs built from a template
 

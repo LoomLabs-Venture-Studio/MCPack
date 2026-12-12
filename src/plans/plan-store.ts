@@ -54,7 +54,7 @@ import type { CallMemo, PlanCheck, PlanLookup, PlanQuery } from '../pipeline/sta
 import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { planApproverFor, planCapFor } from '../rulebook/validate.js';
-import { buildCallerEvidence, buildHoldEvent, commitDenied, recordBytesOf, takesEvidence, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, commitDenied, evidenceKey, recordBytesOf, takesEvidence, withRecords } from '../state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
 import {
   admit,
@@ -246,6 +246,12 @@ export interface PlanMetrics {
   readonly unusedBursts: number;
   readonly plansApproved: number;
   readonly plansHeld: number;
+  /**
+   * Of `refusals.record_too_large`, the plans refused for the plan's own
+   * record (a decision-time refusal, 20-RV-5); the others were refused for
+   * their hold's records (hold time, 20-RV-2).
+   */
+  readonly recordTooLargeAtDecision: number;
 }
 
 /**
@@ -524,6 +530,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
   let unusedBursts = 0;
   let plansApproved = 0;
   let plansHeld = 0;
+  /** Plans refused `record_too_large` for the plan's own record (20-RV-5); the rest of the rule's refusals are its hold's. */
+  let planRecordTooLarge = 0;
 
   const ruleOf = (tool: string): NormalisedToolRule | undefined =>
     rulebook !== undefined && Object.hasOwn(rulebook.tools, tool) ? rulebook.tools[tool] : undefined;
@@ -699,7 +707,10 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     refusals[rule] = (refusals[rule] ?? 0) + 1;
     const limits = limitsFor(rulebook, base.role);
     const userKey = userAdmissionKeyOf(ring, base.principal.userKey);
-    const record = recording ? evidence({ ...base, outcome: 'deny', rulesFired: [rule] }) : undefined;
+    const full = recording ? evidence({ ...base, outcome: 'deny', rulesFired: [rule] }) : undefined;
+    // A record its arguments (the raw profile) would push past the record limit is written without them, so the refusal
+    // still leaves its record, as a call's does (`commitDenied`, T-S2; 20-RV-5).
+    const record = full !== undefined && !fitsRecord(full) ? withoutArgs(full) : full;
     try {
       for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
         const found = await store.get<UserAdmission>(userKey, { fresh: true });
@@ -792,6 +803,22 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       goal: request.goal,
       ...(holdKey === undefined ? {} : { holdKey }),
     };
+    // Draft §7 (20-RV-5): the plan's own records, measured as the writer measures them, with their keys, and refused
+    // here, never by the writer. A plan within every request limit can still be over `recordBytes`: its plan record (ten
+    // 128-byte tool names, each with ten 128-byte targets), at the largest it can become; and, under the raw profile,
+    // its evidence record or an unused burst's, which carry the request as sent (whitespace a target's `trim` drops
+    // included). Both are measured, as either may be written with the plan.
+    const admitted = recording
+      ? evidence({ ...base, outcome: held ? 'hold' : 'allow', rulesFired: fired, planId, ...(holdId === undefined ? {} : { holdId }) })
+      : undefined;
+    const burstRecord = (): CallerEvidenceRecord => evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' });
+    if (
+      recordBytesOf(planKey, worstPlan(plan)) > PERSISTED_LIMITS.recordBytes ||
+      (admitted !== undefined && (!fitsRecord(admitted) || !fitsRecord(burstRecord())))
+    ) {
+      planRecordTooLarge += 1;
+      return deny(ring, base, 'record_too_large');
+    }
 
     // A plan hold's statement, sealed request and record (18-11): made once, before the batch; the record takes the
     // admission's `countsUntil` in the batch.
@@ -872,11 +899,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const unusedBurst = isUnusedBurst(user, burst);
       if (unusedBurst) {
         unusedBursts += 1;
-        if (recording) {
-          extra.push(
-            evidence({ ...base, outcome: 'allow', rulesFired: ['plan.unused_burst'], phase: 'unused_burst' }),
-          );
-        }
+        if (recording) extra.push(burstRecord());
         user = { ...user, unused: [] };
       }
       const result = admit(user, pruneDeployment(deployRec?.value ?? EMPTY_DEPLOYMENT, now), limits, {
@@ -935,17 +958,8 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
           ),
         );
       }
-      const record = recording
-        ? evidence({
-            ...base,
-            outcome: held ? 'hold' : 'allow',
-            rulesFired: fired,
-            planId,
-            ...(holdId === undefined ? {} : { holdId }),
-          })
-        : undefined;
       const committed = await store
-        .commit(withRecords({ expect: batchExpect, put }, { evidence: record === undefined ? extra : [...extra, record], events }))
+        .commit(withRecords({ expect: batchExpect, put }, { evidence: admitted === undefined ? extra : [...extra, admitted], events }))
         .catch(() => ({ ok: false as const, conflict: 'error' }));
       if (!committed.ok) {
         if (unusedBurst) unusedBursts -= 1;
@@ -967,12 +981,36 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     check,
     declare,
     metrics: () =>
-      Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld }),
+      Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld, recordTooLargeAtDecision: planRecordTooLarge }),
   };
 }
 
 /** The largest keyed digest the records can hold (sha512, a 32-character key ID), as hold admission's estimates use. */
 const MAX_KEYED: KeyedDigest = `hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}`;
+
+/** Whether an evidence record is within `recordBytes`, measured as the writer measures it, its key included. */
+function fitsRecord(record: CallerEvidenceRecord): boolean {
+  return recordBytesOf(evidenceKey(record), record) <= PERSISTED_LIMITS.recordBytes;
+}
+
+/** The record without its arguments (the raw profile's `args`). */
+function withoutArgs(record: CallerEvidenceRecord): CallerEvidenceRecord {
+  const { args: _args, ...rest } = record;
+  return Object.freeze(rest) as CallerEvidenceRecord;
+}
+
+/**
+ * The largest record a plan can become (20-RV-5): `approved` (the longest
+ * status; `pending` and `closed` are shorter), and each tool's usage at its
+ * widest, calls and measure as safe integers of 16 digits. Nothing else in
+ * a plan changes after it is written: a decision on its hold, the hold's
+ * expiry and a key switch change only its status, and a call only its usage.
+ */
+function worstPlan(plan: PlanRecord): PlanRecord {
+  const used: Record<string, Required<Limits>> = {};
+  for (const tool of plan.tools) used[tool] = { calls: Number.MAX_SAFE_INTEGER, measure: Number.MAX_SAFE_INTEGER };
+  return { ...plan, status: 'approved', used };
+}
 
 /**
  * The largest record a plan hold can become (20-RV-2): final (`approved`,
