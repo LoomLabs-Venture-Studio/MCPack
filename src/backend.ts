@@ -243,18 +243,24 @@ export function toolFailure(name: string, error: unknown): CallToolResult {
   return { content: [{ type: 'text', text: `Tool "${name}" failed: ${message}` }], isError: true };
 }
 
-/** The failures a client backend made after the gate had aborted the call: no answer from the tool. */
+/** The failures a backend made from the gate's own abort: no answer from the tool. */
 const NO_ANSWER = new WeakSet<CallToolResult>();
 
 /**
- * True for a failure that wrap or proxy mode's backend made from the gate's
- * own abort (20-FIX-2): the SDK client cancelled the request
- * (`notifications/cancelled`) and rejected at once, and it ignores whatever
- * the upstream sends after that. The result is MCPack's text, never the
- * tool's answer, so after a handler timeout it settles nothing: the call
- * stays uncertain (ADR-003 §5.4; contracts draft §4.3, "a handler timeout
- * or a lost reply after `uncertain` stays dropped"). The mark is kept off
- * the result itself, so nothing of it reaches the wire.
+ * True for a failure a backend made from the gate's own abort (20-FIX-2),
+ * which is never the tool's answer:
+ * - wrap and proxy mode: the SDK client cancelled the request
+ *   (`notifications/cancelled`) and rejected at once, and it ignores
+ *   whatever the upstream sends after that;
+ * - build mode: the handler threw the gate's abort reason itself (as
+ *   `ctx.signal.throwIfAborted()` or a `fetch` given the signal does), so it
+ *   passed MCPack's abort on and gave no answer of its own. Any other error
+ *   it throws is its answer.
+ *
+ * After a handler timeout such a result settles nothing: the call stays
+ * uncertain (ADR-003 §5.4; contracts draft §4.3, "a handler timeout or a
+ * lost reply after `uncertain` stays dropped"). The mark is kept off the
+ * result itself, so nothing of it reaches the wire.
  *
  * @since v2.0 (Phase 20)
  */
@@ -317,9 +323,10 @@ function isInvalidResultRejection(error: unknown): boolean {
  * A handler is called with `this` undefined, the arguments copy and the
  * gate's frozen context. Its return value goes through `normalizeResult`,
  * and anything that is then not a valid tool result becomes the fixed
- * invalid-result failure (QA O1); a throw becomes `toolFailure`. A string,
- * `null` or `undefined` becomes a single text block, valid by construction,
- * so only other values are checked against the schema.
+ * invalid-result failure (QA O1); a throw becomes `toolFailure`, marked as
+ * no answer ({@link isNoAnswer}) when the handler threw the gate's own abort
+ * reason. A string, `null` or `undefined` becomes a single text block, valid
+ * by construction, so only other values are checked against the schema.
  *
  * @since v2.0 (Phase 17)
  */
@@ -354,7 +361,11 @@ export function createBuildBackend(tools: readonly BuildToolDefinition[]): {
         // a valid tool result by construction, so the schema check is skipped.
         return typeof value === 'string' || value === null || value === undefined ? result : checkedResult(name, result);
       } catch (error: unknown) {
-        return toolFailure(name, error);
+        const failure = toolFailure(name, error);
+        // The handler threw the gate's own abort reason, that very value: it passed MCPack's abort on and gave no
+        // answer of its own (20-FIX-2). Any other error is its answer.
+        if (ctx.signal.aborted && error === ctx.signal.reason) NO_ANSWER.add(failure);
+        return failure;
       }
     },
   };
