@@ -27,6 +27,7 @@ import {
   deploymentBlindStores,
   downNullStores,
   fileStores,
+  fiveCaseStores,
   forkAcceptingStores,
   historyAckingStores,
   leakingStores,
@@ -196,6 +197,7 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
     ['acts on an aborted signal', abortIgnoringStores, ['X3']],
     ['keeps a torn append (local)', tornKeepingStores, ['X4']],
     ['accepts a malformed checkpoint', malformedAcceptingStores, ['V1']],
+    ['refuses only the five malformations V1 used to send', fiveCaseStores, ['V1']],
     ['answers conflict for a malformed checkpoint', malformedConflictStores, ['V1']],
     ['quotes the checkpoint it refuses', quotingStores, ['V1']],
     ["accepts another deployment's checkpoint (remote)", deploymentBlindStores, ['V2']],
@@ -229,6 +231,7 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
     expect(await run(tornKeepingStores(), 'X4')).toBe('after the torn append, latest returned the torn checkpoint');
     expect(await run(malformedAcceptingStores(), 'V1')).toBe('case 1 of 5 (a missing field) answered ok: a malformed checkpoint must be rejected, never ok or conflict');
     expect(await run(malformedConflictStores(), 'V1')).toBe('case 1 of 5 (a missing field) answered conflict: a malformed checkpoint must be rejected, never ok or conflict');
+    expect(await run(fiveCaseStores(), 'V1')).toBe('case 6 of 13 (a seq that is not a whole number) answered ok: a malformed checkpoint must be rejected, never ok or conflict');
     expect(await run(quotingStores(), 'V1')).toBe('the rejection of case 1 of 5 (a missing field) quotes the checkpoint');
     expect(await run(deploymentBlindStores(), 'V2')).toBe(
       "a well-formed checkpoint for deployment B (B's first checkpoint), sent to the instance serving A, answered conflict: it must be rejected",

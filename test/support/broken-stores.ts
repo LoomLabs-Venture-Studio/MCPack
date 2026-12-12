@@ -16,6 +16,7 @@ import { join, sep } from 'node:path';
 import { canonicalise } from '../../src/canonical.js';
 import type { StoreOpener, StorePlace } from '../../src/conformance/index.js';
 import { appendVerdict, checkpointDigest } from '../../src/evidence/checkpoint.js';
+import type { Checkpoint } from '../../src/evidence/sink.js';
 import { CHECKPOINTS_FILE, createFileEvidenceSink } from '../../src/evidence/file-sink.js';
 import type { FileSinkIo } from '../../src/evidence/file-sink.js';
 import { memoryCheckpointStores } from './memory-checkpoint-store.js';
@@ -84,6 +85,35 @@ export const tornKeepingStores = (): StoreHarness => memoryCheckpointStores({ lo
 export const malformedAcceptingStores = (): StoreHarness => memoryCheckpointStores({ malformed: 'accept' });
 export const malformedConflictStores = (): StoreHarness => memoryCheckpointStores({ malformed: 'conflict' });
 export const quotingStores = (): StoreHarness => memoryCheckpointStores({ malformed: 'quote' });
+
+/**
+ * Checks only what V1's five cases broke before 20-RV-3 (exactly the ten keys, `v` 0, a `head` of the digest form,
+ * `evidenceSeq` at most `seq`) and judges the rest by the chain rule: a fractional `seq`, a sha512 `policyHash` or a
+ * negative `ts` is `ok`, and the next startup refuses its latest.
+ */
+export const fiveCaseStores = (): StoreHarness => {
+  const inner = memoryCheckpointStores({ malformed: 'accept' });
+  const KEYS = ['deployment', 'evidenceHead', 'evidenceSeq', 'head', 'policyHash', 'prev', 'seq', 'setting', 'ts', 'v'].join();
+  const refused = (cp: Checkpoint): boolean => {
+    const o = cp as unknown as Record<string, unknown>;
+    return (
+      Object.keys(o).sort().join() !== KEYS ||
+      o['v'] !== 0 ||
+      !/^sha(256|384|512):[0-9a-f]+$/.test(String(o['head'])) ||
+      (o['evidenceSeq'] as number) > (o['seq'] as number)
+    );
+  };
+  const open: StoreOpener = async (place) => {
+    const store = await inner.open(place);
+    return Object.freeze({
+      location: store.location,
+      latest: (signal: AbortSignal) => store.latest(signal),
+      append: (cp: Checkpoint, signal: AbortSignal) =>
+        refused(cp) ? Promise.reject(new Error('MCPack test store: refused a checkpoint that is not valid.')) : store.append(cp, signal),
+    });
+  };
+  return { ...inner, open };
+};
 
 /** A remote store that doesn't check a checkpoint's deployment against the one it is configured with. */
 export const deploymentBlindStores = (): StoreHarness => memoryCheckpointStores({ checksDeployment: false });
