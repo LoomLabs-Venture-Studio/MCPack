@@ -1692,7 +1692,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 
 | ID | Property | Asserts |
 |---|---|---|
-| D1 | determinism | Each context is evaluated `repeats` times, and a `structuredClone` of it (not frozen) once. All answers are deep-equal on `{ outcome, scores, rulesFired, hold }`. Afterwards the clone still deep-equals the original: nothing was changed |
+| D1 | determinism | Each context is evaluated `repeats` times, and a `structuredClone` of it (not frozen) once. All answers are deep-equal on `{ outcome, scores, rulesFired, hold }`, as the engine returns them, before core's checks and caps: every rule and score counts, and a `hold` absent differs from `{}`. Afterwards the clone still deep-equals the original: nothing was changed |
 | D2 | determinism | Changing only `decisionId` changes none of them |
 | D3 | determinism | The corpus evaluated shuffled and 8 at a time gives the same result per context as D1 (no hidden state) |
 | D4 *(advisory)* | determinism | `globalThis.Date` is replaced by a subclass shifted +1 h, then −3 s, so both `Date.now()` and `new Date()` move. The results are the same. Skipped with `stubWallClock: false` |

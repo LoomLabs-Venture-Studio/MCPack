@@ -595,7 +595,7 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
         evaluateCall: (ctx) => {
           n += 1;
           const many = Array.from({ length: 16 }, (_, i) => ({ id: `sample.r${i}`, severity: 'low' as const }));
-          return asDecision(SAMPLE_ID, ctx, { ...sampleCall(ctx), rulesFired: [...many, { id: `sample.extra${n % 2}`, severity: 'low' }] });
+          return asDecision(SAMPLE_ID, ctx, { ...sampleCall(ctx), rulesFired: [...many, { id: `sample.extra${n}`, severity: 'low' }] });
         },
       }, 'cf-e-18a');
       expect(failing(await checkRiskEngine(rules, { contexts: [callContext()] }))).toEqual(['D1', 'D2', 'D3', 'D5', 'D4', 'F5']);
@@ -760,7 +760,9 @@ describe('checkRiskEngine: a call that stalls in any check, and the harness\'s e
       { contexts: [callContext()] },
     );
     expect(unnamed.subject).toBe('an engine whose name could not be read');
-    expect(result(unnamed, 'D1')).toMatchObject({ status: 'fail', message: 'the check stopped on an error it did not expect' });
+    // The D checks call the engine itself; core, which names the engine, can't run it, so F1 stops.
+    expect(result(unnamed, 'D1').status).toBe('pass');
+    expect(result(unnamed, 'F1')).toMatchObject({ status: 'fail', message: 'the check stopped on an error it did not expect' });
     expect(JSON.stringify(unnamed)).not.toContain('secret');
   });
 

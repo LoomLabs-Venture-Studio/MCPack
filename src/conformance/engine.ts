@@ -2,15 +2,18 @@
  * The risk-engine checks of the conformance suite (contracts draft §3.4):
  * D1–D5, F1–F5, PD1–PD3 and PF1–PF3.
  *
- * They judge with core's own code (D-20-05): every answer comes from
+ * The F checks judge with core's own code (D-20-05): F2 and F3 go through
  * `runEngine`, and F1 reads raw output with `readEngineOutput`, the output
  * check core applies to every configured engine. Neither is copied, so the
  * suite and core can't drift apart. The caps come from `PERSISTED_LIMITS`.
+ * The D and PD checks compare the engine's own answers, called directly
+ * within core's timeout, before core's checks and caps: determinism is of
+ * what the engine returns (docs/contracts.md §3.3 rule 1).
  *
  * - Every context handed to the engine is deep-frozen, except D1's one
  *   `structuredClone`, which must come back unchanged.
- * - Answers are compared on `{ outcome, scores, rulesFired, hold }` as core
- *   returns them.
+ * - Answers are compared on `{ outcome, scores, rulesFired, hold }` as the
+ *   engine returns them, every rule and score included.
  * - A call that doesn't settle within core's 5,000 ms is F2's (or PF2's)
  *   failure. The check that met it stops there and is `skip`, and the later
  *   checks on that side are `skip` too, so a stalled engine costs one timeout,
@@ -116,6 +119,48 @@ function answerOf(d: Decision): string {
   return JSON.stringify([d.outcome, scores, rules, d.hold === undefined ? null : [d.hold.reason, d.hold.approverRole ?? null]]);
 }
 
+/**
+ * The engine's own answer as the D and PD checks compare it: outcome, every
+ * score (by name), every rule in order (id, severity, detail), and hold
+ * (absent, an object's reason and approver role, or another value). It is
+ * read before core's checks and caps, so an engine that differs only past
+ * them (a 17th rule, a 17th score, a hold absent or `{}`) differs here
+ * (docs/contracts.md §3.3 rule 1). Each field is read once; output that
+ * can't be read is 'unreadable'.
+ */
+function ownAnswerOf(value: unknown): string {
+  try {
+    const { outcome, scores, rulesFired, hold } = value as { outcome?: unknown; scores?: unknown; rulesFired?: unknown; hold?: unknown };
+    const byName = typeof scores === 'object' && scores !== null && !Array.isArray(scores) ? Object.keys(scores).sort().map((name) => [name, (scores as Record<string, unknown>)[name]]) : scores;
+    const rules = Array.isArray(rulesFired)
+      ? rulesFired.map((r: unknown) => {
+          if (typeof r !== 'object' || r === null) return r;
+          const { id, severity, detail } = r as { id?: unknown; severity?: unknown; detail?: unknown };
+          return [id ?? null, severity ?? null, detail ?? null];
+        })
+      : rulesFired;
+    let held: unknown = ['absent'];
+    if (hold !== undefined) {
+      const { reason, approverRole } = typeof hold === 'object' && hold !== null ? (hold as { reason?: unknown; approverRole?: unknown }) : {};
+      held = typeof hold === 'object' && hold !== null ? ['object', reason ?? null, approverRole ?? null] : ['value', hold];
+    }
+    return JSON.stringify([outcome ?? null, byName ?? null, rules ?? null, held]);
+  } catch {
+    return 'unreadable';
+  }
+}
+
+/** The engine's own answer for `ctx`, called directly within core's timeout (as core calls it); undefined when it didn't settle by then. */
+async function ownAnswer(side: Side, ctx: Context): Promise<string | undefined> {
+  const controller = new AbortController();
+  const raw = await direct(side, ctx, controller.signal, DEFAULT_ENGINE_TIMEOUT_MS);
+  if (!raw.settled) {
+    controller.abort();
+    return undefined;
+  }
+  return raw.threw ? 'threw' : ownAnswerOf(raw.value);
+}
+
 /** Core's answer, or undefined when the call didn't settle in time. */
 async function viaCore(engine: RiskEngine, ctx: Context, run: RunEngineOptions): Promise<string | undefined> {
   const decision = await runEngine(engine, ctx, run);
@@ -175,7 +220,7 @@ function shiftedDate(Base: DateConstructor, offsetMs: number): DateConstructor {
 }
 
 /** D1 (PD1): each item `repeats` times, then a structuredClone once; the clone must come back unchanged. */
-async function repeated(engine: RiskEngine, side: Side, repeats: number, run: RunEngineOptions): Promise<CheckOutcome> {
+async function repeated(side: Side, repeats: number): Promise<CheckOutcome> {
   // D1 (PD1) is the first check on its side, so nothing has stalled yet.
   const differ = new Tally();
   const changed = new Tally();
@@ -183,13 +228,13 @@ async function repeated(engine: RiskEngine, side: Side, repeats: number, run: Ru
     const ctx = side.items[i]!;
     let differs = false;
     for (let r = 0; r < repeats; r += 1) {
-      const answer = await viaCore(engine, ctx, run);
+      const answer = await ownAnswer(side, ctx);
       if (answer === undefined) return stall(side, i);
       if (r === 0) side.baseline[i] = answer;
       else if (answer !== side.baseline[i]) differs = true;
     }
     const copy = structuredClone(ctx);
-    const answer = await viaCore(engine, copy, run);
+    const answer = await ownAnswer(side, copy);
     if (answer === undefined) return stall(side, i);
     if (differs || answer !== side.baseline[i]) differ.add(i);
     if (!sameData(copy, ctx)) changed.add(i);
@@ -199,17 +244,11 @@ async function repeated(engine: RiskEngine, side: Side, repeats: number, run: Ru
 }
 
 /** D2, D5, D4 (and PD2): each item, changed by `change`, must answer as in D1. */
-async function compared(
-  engine: RiskEngine,
-  side: Side,
-  run: RunEngineOptions,
-  text: string,
-  change: (ctx: Context) => Context,
-): Promise<CheckOutcome> {
+async function compared(side: Side, text: string, change: (ctx: Context) => Context): Promise<CheckOutcome> {
   if (side.stalledAt !== undefined) return stalled(side);
   const differ = new Tally();
   for (let i = 0; i < side.items.length; i += 1) {
-    const answer = await viaCore(engine, change(side.items[i]!), run);
+    const answer = await ownAnswer(side, change(side.items[i]!));
     if (answer === undefined) return stall(side, i);
     if (answer !== side.baseline[i]) differ.add(i);
   }
@@ -217,13 +256,13 @@ async function compared(
 }
 
 /** D3 (PD3): the items shuffled and BATCH at a time must answer as in D1. */
-async function shuffled(engine: RiskEngine, side: Side, rng: Seeded, run: RunEngineOptions): Promise<CheckOutcome> {
+async function shuffled(side: Side, rng: Seeded): Promise<CheckOutcome> {
   if (side.stalledAt !== undefined) return stalled(side);
   const order = rng.shuffle(side.items.map((_, i) => i));
   const differ = new Tally();
   for (let start = 0; start < order.length; start += BATCH) {
     const batch = order.slice(start, start + BATCH);
-    const answers = await Promise.all(batch.map((i) => viaCore(engine, side.items[i]!, run)));
+    const answers = await Promise.all(batch.map((i) => ownAnswer(side, side.items[i]!)));
     for (let k = 0; k < batch.length; k += 1) {
       if (answers[k] === undefined) return stall(side, batch[k]!);
       if (answers[k] !== side.baseline[batch[k]!]) differ.add(batch[k]!);
@@ -233,7 +272,7 @@ async function shuffled(engine: RiskEngine, side: Side, rng: Seeded, run: RunEng
 }
 
 /** D4: the wall clock moved +1 h, then −3 s; `globalThis.Date` is restored in `finally`. */
-async function wallClock(engine: RiskEngine, side: Side, stub: boolean, run: RunEngineOptions): Promise<CheckOutcome> {
+async function wallClock(side: Side, stub: boolean): Promise<CheckOutcome> {
   if (!stub) return { status: 'skip', message: 'not run: stubWallClock is false' };
   if (side.stalledAt !== undefined) return stalled(side);
   const real = globalThis.Date;
@@ -242,7 +281,7 @@ async function wallClock(engine: RiskEngine, side: Side, stub: boolean, run: Run
     globalThis.Date = shiftedDate(real, offset);
     try {
       for (let i = 0; i < side.items.length; i += 1) {
-        const answer = await viaCore(engine, side.items[i]!, run);
+        const answer = await ownAnswer(side, side.items[i]!);
         if (answer === undefined) return stall(side, i);
         if (answer !== side.baseline[i]) differing.add(i);
       }
@@ -438,19 +477,19 @@ export async function checkRiskEngine(engine: RiskEngine, options?: RiskEngineCh
   const later = (ctx: Context): Context => Object.freeze({ ...ctx, now: ctx.now + HOUR_MS });
 
   const checks: CheckSpec[] = [
-    spec('D1', 'determinism', 'required', () => repeated(engine, calls, inputs.repeats, run)),
-    spec('D2', 'determinism', 'required', () => compared(engine, calls, run, 'gave different answers with only decisionId changed', newId)),
-    spec('D3', 'determinism', 'required', () => shuffled(engine, calls, rng, run)),
-    spec('D5', 'determinism', 'advisory', () => compared(engine, calls, run, 'gave different answers with ctx.now an hour later', later)),
-    spec('D4', 'determinism', 'advisory', () => wallClock(engine, calls, inputs.stubWallClock, run)),
+    spec('D1', 'determinism', 'required', () => repeated(calls, inputs.repeats)),
+    spec('D2', 'determinism', 'required', () => compared(calls, 'gave different answers with only decisionId changed', newId)),
+    spec('D3', 'determinism', 'required', () => shuffled(calls, rng)),
+    spec('D5', 'determinism', 'advisory', () => compared(calls, 'gave different answers with ctx.now an hour later', later)),
+    spec('D4', 'determinism', 'advisory', () => wallClock(calls, inputs.stubWallClock)),
     spec('F1', 'fail_closed', 'required', () => wellFormed(engine, calls, inputs.roles, run)),
     spec('F2', 'fail_closed', 'required', () => settles(engine, calls, run)),
     spec('F3', 'fail_closed', 'required', () => neverAllows(engine, calls, inputs.mustNotAllow, 'mustNotAllow', 'F3', run)),
     spec('F4', 'fail_closed', 'advisory', () => stopsWhenAborted(calls)),
     spec('F5', 'fail_closed', 'advisory', () => withinCaps(calls)),
-    spec('PD1', 'determinism', 'required', onPlans(() => repeated(engine, plans, inputs.repeats, run))),
-    spec('PD2', 'determinism', 'required', onPlans(() => compared(engine, plans, run, 'gave different answers with only decisionId changed', newId))),
-    spec('PD3', 'determinism', 'required', onPlans(() => shuffled(engine, plans, rng, run))),
+    spec('PD1', 'determinism', 'required', onPlans(() => repeated(plans, inputs.repeats))),
+    spec('PD2', 'determinism', 'required', onPlans(() => compared(plans, 'gave different answers with only decisionId changed', newId))),
+    spec('PD3', 'determinism', 'required', onPlans(() => shuffled(plans, rng))),
     spec('PF1', 'fail_closed', 'required', onPlans(() => wellFormed(engine, plans, inputs.roles, run))),
     spec('PF2', 'fail_closed', 'required', onPlans(() => settles(engine, plans, run))),
     // Given its input, PF3 is required (docs/contracts.md §14.2), also of an engine without evaluatePlan: core allows every plan for one.
