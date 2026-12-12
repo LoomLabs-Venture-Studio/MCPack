@@ -498,12 +498,29 @@ describe('checkEvidenceSink: hooks and sinks that misbehave', () => {
     expect(result(notSink, 'I1').message).toBe('the opener returned something that is not an EvidenceSink');
   }, SUITE_MS);
 
-  it('a sink whose name is not a string, and a label that overrides it', async () => {
+  it('a sink whose name is not a string: a fixed subject, and B1 fails, as core refuses it at startup', async () => {
     const h = memorySinks();
     const open: SinkOpener = async (place) => Object.assign(Object.create(null), { ...(await h.open(place)), name: 42 });
     const report = await checkEvidenceSink(open, hooks(h));
     expect(report.subject).toBe('a sink whose name is not a string');
-    expect(report.ok).toBe(true);
+    expect(failing(report)).toEqual(['B1']);
+    expect(report.ok).toBe(false);
+  }, SUITE_MS);
+
+  it('a name core refuses at startup (empty, over 128 characters) fails B1 alone; 1 and 128 characters pass (n5)', async () => {
+    const h = memorySinks();
+    const named = (name: string): SinkOpener => async (place) => ({ ...(await h.open(place)), name });
+    for (const name of ['', 'x'.repeat(129), '\u{1F512}'.repeat(65)]) {
+      const report = await checkEvidenceSink(named(name), hooks(h));
+      expect([name.length, failing(report)]).toEqual([name.length, ['B1']]);
+      expect(result(report, 'B1').message).toBe("the sink's name isn't a string of 1 to 128 characters: core refuses such a sink as config.evidence.sink at startup");
+      expect(report.ok).toBe(false);
+    }
+    // Characters as core counts them: UTF-16 code units.
+    for (const name of ['x', '\u00e9'.repeat(128), '\u{1F512}'.repeat(64)]) {
+      const report = await checkEvidenceSink(named(name), { ...hooks(h), label: 'named' });
+      expect([name.length, report.ok]).toEqual([name.length, true]);
+    }
   }, SUITE_MS);
 
   it('readBack that rejects or returns no array fails the checks that read back', async () => {
