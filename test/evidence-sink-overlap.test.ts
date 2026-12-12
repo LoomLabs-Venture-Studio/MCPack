@@ -2,7 +2,7 @@
  * The reference file sink under overlap (20-RV-8, R2-1; contracts §9.4 rule 3): two instances over one directory,
  * writing at the same moment, hold each record once.
  */
-import { mkdirSync, symlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync, symlinkSync } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -10,9 +10,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { sampleEvidenceRecords } from '../src/conformance/index.js';
-import { createFileEvidenceSink, fileEvidenceSink } from '../src/evidence/file-sink.js';
+import { CHECKPOINTS_FILE, createFileEvidenceSink, fileEvidenceSink } from '../src/evidence/file-sink.js';
 import type { FileSinkIo } from '../src/evidence/file-sink.js';
 import { readFileSinkRecords } from '../src/evidence/file-sink-reader.js';
+import { checkpointDigest } from '../src/evidence/checkpoint.js';
+import type { Checkpoint } from '../src/evidence/sink.js';
+import { POLICY_HASH, SETTING } from '../src/conformance/records.js';
 import { verifyEvidenceChain } from '../src/evidence/verify.js';
 import type { EvidenceRecord } from '../src/state/store.js';
 
@@ -169,3 +172,54 @@ function sample(count: number): readonly EvidenceRecord[] {
   return sampleEvidenceRecords(count).records;
 }
 
+
+describe('20-RV-8: checkpoint appends of instances over one directory take turns too', () => {
+  const cp = (seq: number, prev: Checkpoint | null): Checkpoint => {
+    const head = `sha384:${String(seq).padStart(2, '0').repeat(48)}` as Checkpoint['head'];
+    return { v: 0, deployment: 'overlap-test', seq, head, evidenceSeq: seq, evidenceHead: head, policyHash: POLICY_HASH, setting: SETTING, ts: 0, prev: prev === null ? null : checkpointDigest(prev) };
+  };
+
+  it('two instances appending the same checkpoint at once: one line; the other is acknowledged again, as for a duplicate', async () => {
+    const dir = join(await tempDir(), 'sink');
+    const a = fileEvidenceSink({ dir });
+    const b = fileEvidenceSink({ dir });
+    const first = cp(1, null);
+    const second = cp(2, first);
+    expect(await Promise.all([a.checkpoints!.append(first, signal()), b.checkpoints!.append(first, signal())])).toEqual([{ ok: true }, { ok: true }]);
+    expect(await Promise.all([a.checkpoints!.append(second, signal()), b.checkpoints!.append(second, signal())])).toEqual([{ ok: true }, { ok: true }]);
+    await Promise.all([a.close(), b.close()]);
+    const lines = readFileSync(join(dir, CHECKPOINTS_FILE), 'utf8').split('\n').filter((l) => l !== '');
+    expect(lines.map((l) => (JSON.parse(l) as Checkpoint).seq)).toEqual([1, 2]);
+  });
+
+  it('a checkpoint append does not wait behind an evidence write of another instance', async () => {
+    const dir = join(await tempDir(), 'sink');
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const slow: FileSinkIo = {
+      mkdir: (path, options) => fsp.mkdir(path, options),
+      readdir: (path) => fsp.readdir(path),
+      open: async (path, flags, mode) => {
+        const handle = await fsp.open(path, flags, mode);
+        if (flags !== 'a' || !path.includes('evidence-')) return handle;
+        return new Proxy(handle, {
+          get(target, prop) {
+            if (prop !== 'write') return bound(target, prop);
+            return async (...args: unknown[]) => {
+              await held;
+              return (target.write as (...a: unknown[]) => Promise<unknown>)(...args);
+            };
+          },
+        });
+      },
+    };
+    const a = createFileEvidenceSink({ dir }, slow);
+    const b = fileEvidenceSink({ dir });
+    const writing = a.write(sampleEvidenceRecords(2).records, signal());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await b.checkpoints!.append(cp(1, null), signal())).toEqual({ ok: true });
+    release();
+    await writing;
+    await Promise.all([a.close(), b.close()]);
+  });
+});
