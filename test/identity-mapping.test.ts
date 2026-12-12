@@ -23,6 +23,7 @@ import type { RoleMappingRule } from '../src/identity/role-mapping.js';
 import { createStaticPrincipal } from '../src/identity/static.js';
 import { snapshotRoleConfig } from '../src/roles.js';
 import type { RoleConfig } from '../src/types.js';
+import { PERSISTED_LIMITS } from '../src/contracts.js';
 import type { PersonResolver, Principal, RoleMapping, VerifiedToken } from '../src/contracts.js';
 import {
   AUDIENCE_APPROVER,
@@ -1661,6 +1662,33 @@ describe('IM-10: a token whose principal would be over an identity limit is refu
     const gIdentity = mappingIdentity([issuerConfig({ issuer: g })]);
     expect(await map(toVerifiedToken(new TestIssuer({ issuer: g }), { oid: controls }), 'mcp', gIdentity)).toBeNull();
     expect(warn.mock.calls.map((call) => call[0])).toEqual([lineFor(f), lineFor(g)]);
+  });
+
+  it('IM-10 (20-RV-2, n1): with the longest tenant (a 32-byte namespace and a 256-byte label), subject and client ID, none escaped, an issuer of 1,234 bytes maps and one of 1,235 has the token refused (1,491 and 1,492 with a single tenant): its quotaKey would be 2,049 bytes', async () => {
+    const warn = quietWarn();
+    const namespace = 'n'.repeat(32);
+    const prefix = 'https://issuer-n1.test.invalid/';
+    const issuerOf = (bytes: number): string => prefix + 'p'.repeat(bytes - prefix.length);
+    const longest = { tid: 't'.repeat(256), sub: 's'.repeat(256) };
+    const clientId = 'c'.repeat(256);
+    const mapWith = (issuer: string, claims: Record<string, unknown> = longest) =>
+      map(toVerifiedToken(new TestIssuer({ issuer }), claims, { clientId }), 'mcp', mappingIdentity([issuerConfig({ issuer, namespace })]));
+    // quotaKey = JSON.stringify([issuer, tenant, subject, clientId]): the issuer, 289 + 256 + 256 bytes, and 13 of JSON.
+    const at = await mapWith(issuerOf(1_234));
+    expect(Buffer.byteLength(at!.issuer, 'utf8')).toBe(1_234);
+    expect(Buffer.byteLength(at!.quotaKey, 'utf8')).toBe(1_234 + 289 + 256 + 256 + 13);
+    expect(Buffer.byteLength(at!.quotaKey, 'utf8')).toBe(PERSISTED_LIMITS.principalKeyBytes);
+    const over = issuerOf(1_235);
+    expect(await mapWith(over)).toBeNull();
+    // A subject one byte shorter leaves room for the longer issuer.
+    expect(Buffer.byteLength((await mapWith(over, { ...longest, sub: 's'.repeat(255) }))!.quotaKey, 'utf8')).toBe(2_048);
+    // An issuer whose tenant is its namespace (at most 32 bytes): 1,491 bytes map, 1,492 don't.
+    const single = (issuer: string) =>
+      map(toVerifiedToken(new TestIssuer({ issuer }), longest, { clientId }), 'mcp', mappingIdentity([issuerConfig({ issuer, namespace, tenant: 'single' })]));
+    expect(Buffer.byteLength((await single(issuerOf(1_491)))!.quotaKey, 'utf8')).toBe(2_048);
+    const overSingle = issuerOf(1_492);
+    expect(await single(overSingle)).toBeNull();
+    expect(warn.mock.calls.map((call) => call[0])).toEqual([lineFor(over), lineFor(overSingle)]);
   });
 
   it('IM-10: the mapped principal is admitted when it is made, and passes the check again as it is', async () => {

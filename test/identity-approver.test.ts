@@ -403,7 +403,7 @@ describe('authenticate and resolve with a custom IdentityResolver', () => {
     ['null', () => null],
     ['a static principal (static over HTTP is refused in enforce mode)', () =>
       Object.freeze({ kind: 'static', issuer: 's', subject: 's', delegation: Object.freeze([]), scopes: Object.freeze([]), quotaKey: 'b', userKey: 'u' })],
-    ['an object that is not frozen', () => ({ kind: 'verified', issuer: 'i', subject: 's', delegation: [], scopes: [], quotaKey: 'b', userKey: 'u' })],
+    ['an object that is not frozen, of another kind', () => ({ kind: 'admin', issuer: 'i', subject: 's', delegation: [], scopes: [], quotaKey: 'b', userKey: 'u' })],
     ['a frozen object of another kind', () =>
       Object.freeze({ kind: 'admin', issuer: 'i', subject: 's', delegation: Object.freeze([]), scopes: Object.freeze([]), quotaKey: 'b', userKey: 'u' })],
     ['a frozen principal without a subject', () =>
@@ -419,6 +419,15 @@ describe('authenticate and resolve with a custom IdentityResolver', () => {
   ])('a resolver answer that is %s is refused', async (_label, resolver) => {
     const { a, runtime } = await withResolver(resolver as unknown as IdentityResolver);
     await expectRefused(runtime.authenticate('mcp', bearer(a.mint())));
+  });
+
+  it('20-RV-2 (m8): a resolver answer that is a plain object, not frozen, within every limit is served as its checked, frozen copy', async () => {
+    const answer = { kind: 'verified', issuer: 'i', subject: 's', delegation: [], scopes: [], quotaKey: 'b', userKey: 'u' };
+    const { a, runtime } = await withResolver((() => answer) as unknown as IdentityResolver);
+    const principal = await runtime.authenticate('mcp', bearer(a.mint()));
+    expect(principal).toEqual(answer);
+    expect(principal).not.toBe(answer);
+    expect(Object.isFrozen(principal)).toBe(true);
   });
 
   it('resolve answers null, never a rejection, when a custom resolver throws', async () => {

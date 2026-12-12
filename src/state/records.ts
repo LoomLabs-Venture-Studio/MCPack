@@ -146,6 +146,19 @@ export function outboxKey(event: HoldEvent): string {
 }
 
 /**
+ * A record's size as the journal writer measures it against
+ * `PERSISTED_LIMITS.recordBytes`: the UTF-8 of `JSON.stringify([key, value])`,
+ * its key included (`recordBytes` in src/journal/file-store.ts). Hold
+ * admission measures a hold's records this way, call holds (20-07a, 20-07b)
+ * and plan holds (20-RV-2), so the writer never refuses a batch about one.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function recordBytesOf(key: string, value: unknown): number {
+  return Buffer.byteLength(JSON.stringify([key, value]), 'utf8');
+}
+
+/**
  * The batch plus its evidence records and outbox entries, each under
  * `expect: 0`. A record whose key the batch already uses is a programming
  * error and throws.

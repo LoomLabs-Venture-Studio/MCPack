@@ -566,7 +566,8 @@ describe('list and get: only holds the approver may decide (rule AR rules 1 to 3
     expect((await f.view(BOB, holdId))?.holdId).toBe(holdId);
     const elsewhere = person('person-b', { tenant: 'corp/t2' });
     const staticBob = testPrincipal({ kind: 'static', issuer: 'static', subject: 'person-b', tenant: TENANT });
-    for (const who of [CAROL, ALICE, elsewhere, staticBob, null as unknown as Principal, { ...BOB } as Principal]) {
+    // No usable principal: null, and a malformed one (an unfrozen copy of BOB is usable since 20-RV-2, m8).
+    for (const who of [CAROL, ALICE, elsewhere, staticBob, null as unknown as Principal, { ...BOB, subject: '' } as Principal]) {
       expect(await f.view(who, holdId)).toBeUndefined();
       expect((await f.gate.approvals.list(who)).holds).toEqual([]);
     }

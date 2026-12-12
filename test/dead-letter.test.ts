@@ -1780,4 +1780,18 @@ describe('dead letters: an operator from outside goes through the identity check
     expect((await f.record(holdId)).status).toBe('uncertain');
     expect(limitLines(warn)).toEqual([]);
   });
+
+  it('20-RV-2 (m8): a plain, unfrozen operator within every limit is answered as its checked copy by deadLetters, deadLetter and act; over a limit, it is still refused', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const f = fixture();
+    const { holdId } = await f.deadLetter();
+    const over = { ...OPERATOR, scopes: Array.from({ length: 129 }, (_, i) => `scope-${i}`) } as Principal;
+    expect(await f.gate.approvals.deadLetters(over)).toEqual({ items: [] });
+    expect(await f.act(over, holdId, { action: 'settle_done' })).toEqual({ ok: false, reason: 'not_found' });
+    const plain = { ...OPERATOR, scopes: [...OPERATOR.scopes] } as Principal;
+    expect(Object.isFrozen(plain)).toBe(false);
+    expect((await f.gate.approvals.deadLetters(plain)).items).toHaveLength(1);
+    expect(await f.view(plain, holdId)).toBeDefined();
+    expect(await f.act(plain, holdId, { action: 'settle_done' })).toEqual({ ok: true, status: 'completed' });
+  });
 });

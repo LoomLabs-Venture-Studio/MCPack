@@ -452,6 +452,12 @@ export interface PipelineConfig {
   clockRefuses?(): boolean;
   /** Stage 9's dispatch, with the canonical arguments only. */
   dispatch(call: StagedCall, signal: AbortSignal): Promise<CallToolResult>;
+  /**
+   * Internal (20-RV-2): handed each reserved call's answer at dispatch, as
+   * {@link dispatchReserved}'s `track`: the gate counts it as work in flight
+   * until a late result's records are committed.
+   */
+  readonly track?: ((answered: Promise<void>) => void) | undefined;
   /** Internal: the per-person turns (D-18-46). Default: a fresh queue for this pipeline; a test may pass one to watch it. */
   readonly queue?: ReservationQueue | undefined;
   /**
@@ -589,7 +595,7 @@ export function createPipeline(config: PipelineConfig): (input: PipelineInput) =
         stage: 9,
         outcome: 'allow',
         rulesFired: fired,
-        result: await dispatchReserved((call, signal) => config.dispatch(call, signal), staged, input.signal, reserved),
+        result: await dispatchReserved((call, signal) => config.dispatch(call, signal), staged, input.signal, reserved, config.track),
       };
     };
 
@@ -833,6 +839,12 @@ export const MAX_RESERVE_ATTEMPTS = 64;
  * whichever of the dispatch and the timer comes first decides. The
  * pipeline's dispatch and an approved hold's run (18-11) both use it.
  *
+ * `track`, when given, is handed a promise as the call is dispatched. It
+ * settles, and never rejects, once the tool's answer, on time or late, has
+ * been settled (its records committed) or dropped; never, when the tool
+ * never answers. Shutdown's step 2 waits on it, so a late result is written
+ * before step 4 fixes the drain's target (§15.1; 20-RV-2).
+ *
  * @since v2.0 (Phase 18)
  */
 export function dispatchReserved(
@@ -840,6 +852,7 @@ export function dispatchReserved(
   staged: StagedCall,
   signal: AbortSignal,
   reserved: Reserved,
+  track?: (answered: Promise<void>) => void,
 ): Promise<CallToolResult> {
   const controller = new AbortController();
   const onAbort = (): void => controller.abort(signal.reason);
@@ -848,8 +861,10 @@ export function dispatchReserved(
   const limit = reserved.timeoutMs;
   return new Promise<CallToolResult>((answer, fail) => {
     let decided = false;
-    const settle = (settlement: Settlement): void => {
-      void reserved.settle(settlement).then((result) => answer(result!), fail);
+    const settle = (settlement: Settlement): Promise<unknown> => {
+      const settled = reserved.settle(settlement);
+      settled.then((result) => answer(result!), fail);
+      return settled;
     };
     const timer =
       limit === undefined
@@ -858,13 +873,13 @@ export function dispatchReserved(
             decided = true;
             signal.removeEventListener('abort', onAbort);
             controller.abort();
-            settle({ kind: 'timeout' });
+            void settle({ kind: 'timeout' });
           }, limit);
-    const decide = (settlement: Settlement): void => {
+    const decide = (settlement: Settlement): Promise<unknown> => {
       decided = true;
       clearTimeout(timer);
       signal.removeEventListener('abort', onAbort);
-      settle(settlement);
+      return settle(settlement);
     };
     let running: Promise<CallToolResult>;
     try {
@@ -874,19 +889,23 @@ export function dispatchReserved(
       clearTimeout(timer);
       throw error;
     }
-    running.then(
+    const answered = running.then(
       (result) => {
-        if (!decided) decide({ kind: 'result', result });
+        if (!decided) return decide({ kind: 'result', result });
         // A result after the timeout still settles; settle never rejects. The failure the backend made from this
         // timeout's own abort is no answer from the tool: dropped, as a rejection is (20-FIX-2).
-        else if (!isNoAnswer(result)) void reserved.settle({ kind: 'late', result });
+        return isNoAnswer(result) ? undefined : reserved.settle({ kind: 'late', result });
       },
-      (error: unknown) => {
-        if (!decided) decide({ kind: 'error', error });
-      },
+      (error: unknown) => (decided ? undefined : decide({ kind: 'error', error })),
     );
+    // Handed over at dispatch, so no waiter sees the backend answer before its settlement is registered. A settle that
+    // rejects (an unreserved call's thrown error) has already rejected the call itself.
+    const handled = answered.then(noop, noop);
+    track?.(handled);
   });
 }
+
+const noop = (): void => undefined;
 
 type LooseSchema = StrictSchema & { readonly additionalProperties?: unknown };
 

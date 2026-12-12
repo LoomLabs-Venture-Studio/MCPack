@@ -258,10 +258,18 @@ describe('ID-L-10: malformed principals are refused as unusable, silently', () =
     expect(outcome(input({ delegation: huge }))).toBe('over');
   });
 
-  it('anything but a frozen object is refused, silently', () => {
+  it('anything but an object is refused, silently; a plain object within every limit, frozen or not, is admitted as a checked, deep-frozen copy (20-RV-2, m8)', () => {
     const onOverLimit = vi.fn();
-    for (const value of [undefined, null, 'principal', 7, [], Object.freeze([]), input()]) {
+    for (const value of [undefined, null, 'principal', 7, [], Object.freeze([])]) {
       expect(admitPrincipal(value, onOverLimit)).toBeUndefined();
+    }
+    expect(onOverLimit).not.toHaveBeenCalled();
+    for (const source of [input(), Object.freeze(input())]) {
+      const admitted = admitPrincipal(source, onOverLimit)!;
+      expect(admitted).toEqual(input());
+      expect(admitted).not.toBe(source);
+      expect(isAdmittedPrincipal(admitted)).toBe(true);
+      expect(Object.isFrozen(admitted)).toBe(true);
     }
     expect(onOverLimit).not.toHaveBeenCalled();
   });
@@ -437,6 +445,84 @@ describe('ID-L-13: a principal MCPack made or admitted passes again without a co
   });
 });
 
+// ─── 20-RV-2 (m8): a principal that isn't frozen ───────────────────────────────
+
+describe('20-RV-2 (m8): a principal that isn\'t frozen is copied, checked and deep-frozen like any other; nothing done to it later reaches the copy', () => {
+  it('changing every level of an unfrozen input after admission leaves the admitted copy as it was', () => {
+    const scopes = ['mcp', 'read'];
+    const hop: Record<string, unknown> = { subject: 'agent', issuer: 'https://agent.test.invalid' };
+    const claims: Record<string, unknown> = { dept: 'finance', level: 3, admin: false };
+    const source = input({ scopes, delegation: [hop], claims });
+    const admitted = admitPrincipal(source)!;
+    source.kind = 'static';
+    source.issuer = 'https://other.test.invalid';
+    source.subject = 'mallory';
+    source.quotaKey = '["other"]';
+    source.scopes = ['admin'];
+    scopes.push('write');
+    (source.delegation as unknown[]).push({ subject: 'second' });
+    hop.subject = 'someone-else';
+    claims.dept = 'payroll';
+    claims.admin = true;
+    expect(admitted).toEqual(input());
+    for (const level of [admitted, admitted.scopes, admitted.delegation, admitted.delegation[0], admitted.claims]) expect(Object.isFrozen(level)).toBe(true);
+  });
+
+  it('only the copy is cached: the input is checked again each time it enters, so a change made after admission is checked, never a stale answer', () => {
+    const onOverLimit = vi.fn();
+    const source = input();
+    const first = admitPrincipal(source, onOverLimit)!;
+    expect(isAdmittedPrincipal(source)).toBe(false);
+    expect(admitPrincipal(first)).toBe(first);
+    // Over a limit now: refused, with the over-limit callback, though the same object passed a moment ago.
+    source.scopes = Array.from({ length: 129 }, (_, i) => `s${i}`);
+    expect(admitPrincipal(source, onOverLimit)).toBeUndefined();
+    expect(onOverLimit).toHaveBeenCalledTimes(1);
+    // Malformed now: refused silently.
+    source.scopes = ['mcp'];
+    source.subject = '';
+    expect(admitPrincipal(source, onOverLimit)).toBeUndefined();
+    expect(onOverLimit).toHaveBeenCalledTimes(1);
+    // Within the limits again: a new copy of what it holds now; the first copy is unchanged.
+    source.subject = 'alice-2';
+    const second = admitPrincipal(source, onOverLimit)!;
+    expect(second).not.toBe(first);
+    expect(second).toMatchObject({ subject: 'alice-2', scopes: ['mcp'] });
+    expect(first).toEqual(input());
+  });
+
+  it('an unfrozen principal over any limit is still refused, never cut down, with the over-limit callback once', () => {
+    for (const over of [
+      { scopes: Array.from({ length: 129 }, (_, i) => `s${i}`) },
+      { issuer: bytesOf(2049) },
+      { quotaKey: bytesOf(2049) },
+      { tenant: bytesOf(290) },
+      { delegation: Array.from({ length: 9 }, (_, i) => ({ subject: `a${i}` })) },
+      { claims: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`c${i}`, i])) },
+    ]) {
+      const onOverLimit = vi.fn();
+      expect(admitPrincipal(input(over), onOverLimit)).toBeUndefined();
+      expect(onOverLimit).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('a principal whose fields can\'t be read (a getter or a Proxy trap that throws) is refused as unusable, silently, frozen or not', () => {
+    const throwing = (): Record<string, unknown> => {
+      const source = input();
+      delete source.scopes;
+      Object.defineProperty(source, 'scopes', { enumerable: true, get: () => { throw new Error('getter failed'); } });
+      return source;
+    };
+    const trap = (): object => new Proxy(input(), { get: () => { throw new Error('trap failed'); } });
+    const onOverLimit = vi.fn();
+    for (const value of [throwing(), Object.freeze(throwing()), trap(), Object.freeze(trap())]) {
+      expect(() => admitPrincipal(value, onOverLimit)).not.toThrow();
+      expect(admitPrincipal(value, onOverLimit)).toBeUndefined();
+    }
+    expect(onOverLimit).not.toHaveBeenCalled();
+  });
+});
+
 // ─── ID-L-14: the operator line for principals from outside ────────────────────
 
 describe('ID-L-14: the operator line, once per process for each source', () => {
@@ -501,10 +587,38 @@ describe('ID-L-15: a custom identity.resolver\'s principal goes through the chec
 
   it('a malformed principal is refused silently, as an unusable one is', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    for (const principal of [input(), Object.freeze(input({ kind: 'admin' })), Object.freeze(input({ scopes: ['mcp', 7] }))]) {
+    for (const principal of [input({ kind: 'admin' }), Object.freeze(input({ kind: 'admin' })), Object.freeze(input({ scopes: ['mcp', 7] }))]) {
       expect(await customRuntime(() => principal).resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toBeNull();
     }
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('20-RV-2 (m8): a plain object literal within every limit, as a resolver may return, is resolved at both endpoints and authenticated as its checked copy; changing it afterwards changes nothing', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const source = input();
+    const runtime = customRuntime(() => source);
+    const resolved = await runtime.resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE });
+    expect(resolved).toEqual(input());
+    expect(resolved).not.toBe(source);
+    expect(isAdmittedPrincipal(resolved)).toBe(true);
+    expect(await runtime.resolve({ transport: 'http', endpoint: 'approver', token: OPAQUE })).toEqual(input());
+    // (This verifier issues tokens for the MCP endpoint only.)
+    const authenticated = await runtime.authenticate('mcp', 'Bearer opaque');
+    expect(authenticated).toEqual(input());
+    (source.scopes as string[]).push('admin');
+    source.subject = 'mallory';
+    expect(resolved).toEqual(input());
+    expect(authenticated).toEqual(input());
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('20-RV-2 (m8): a plain object literal over a limit is refused at resolve and at authenticate, with the resolver\'s line', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const runtime = customRuntime(() => input({ scopes: Array.from({ length: 129 }, (_, i) => `s${i}`) }));
+    expect(await runtime.resolve({ transport: 'http', endpoint: 'mcp', token: OPAQUE })).toBeNull();
+    await refusedByAuthenticate(runtime.authenticate('approver', 'Bearer opaque'));
+    // The line is printed once per process: an earlier test may have printed it.
+    for (const call of warn.mock.calls) expect(call[0]).toBe(RESOLVER_LINE);
   });
 
   it('an extra field is dropped: the principal handed on is the checked copy', async () => {

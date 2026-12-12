@@ -37,6 +37,7 @@ import { randomBytes } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { DEFAULT_APPROVER_RESOURCE, holdStatement, jsonDigest, statementDigestOf } from '../approvals/statement.js';
 import { canonicalise } from '../canonical.js';
+import { PERSISTED_LIMITS } from '../contracts.js';
 import type { Principal } from '../contracts.js';
 import { keyedDigest, verifyKeyedDigest } from '../crypto/digest.js';
 import type { Digest, KeyedDigest } from '../crypto/digest.js';
@@ -53,7 +54,7 @@ import type { CallMemo, PlanCheck, PlanLookup, PlanQuery } from '../pipeline/sta
 import { canonicaliseTarget, targetOfCall } from '../rulebook/target.js';
 import type { NormalisedRulebook, NormalisedToolRule } from '../rulebook/types.js';
 import { planApproverFor, planCapFor } from '../rulebook/validate.js';
-import { buildCallerEvidence, buildHoldEvent, commitDenied, takesEvidence, withRecords } from '../state/records.js';
+import { buildCallerEvidence, buildHoldEvent, commitDenied, recordBytesOf, takesEvidence, withRecords } from '../state/records.js';
 import type { CallerEvidenceRecord, CommitBatch, EvidenceRecord, HoldEvent, StateStore } from '../state/store.js';
 import {
   admit,
@@ -792,11 +793,12 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       ...(holdKey === undefined ? {} : { holdKey }),
     };
 
-    // A plan hold's statement and sealed request (18-11): made once, before the batch.
+    // A plan hold's statement, sealed request and record (18-11): made once, before the batch; the record takes the
+    // admission's `countsUntil` in the batch.
     let holdParts:
-      | { readonly statementDigest: Digest; readonly sealed: SealedBlob | undefined; readonly sealedId: SealedBlob | undefined }
+      | { readonly sealed: SealedBlob | undefined; readonly record: (countsUntil: number) => PlanHoldRecord }
       | undefined;
-    if (holdId !== undefined) {
+    if (holdKey !== undefined && holdId !== undefined) {
       const requesterSalt = randomBytes(16).toString('base64url');
       const requesterDigest = jsonDigest({ salt: requesterSalt, requester: requesterOf(principal) });
       const tenant = principal.tenant;
@@ -819,11 +821,45 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       try {
         sealed = await opts.holds?.sealRequest(holdId, argHash!, Buffer.from(JSON.stringify(request), 'utf8'));
         // The hold ID too, as call holds keep it, under the associated data `id:<hold key>`.
-        sealedId = await opts.holds?.sealRequest(`id:${holdKey!}`, argHash!, Buffer.from(holdId, 'utf8'));
+        sealedId = await opts.holds?.sealRequest(`id:${holdKey}`, argHash!, Buffer.from(holdId, 'utf8'));
       } catch {
         return deny(ring, base, 'plan.seal_limit');
       }
-      holdParts = { statementDigest, sealed, sealedId };
+      const callerKeys = callerKeysOf(ring, principal);
+      const record = (countsUntil: number): PlanHoldRecord => ({
+        v: 1,
+        kind: 'plan',
+        status: 'pending',
+        planKey,
+        planId,
+        principalKey: plan.principalKey,
+        userKey: plan.userKey,
+        callerRole: role ?? null,
+        tool: 'declare_intent',
+        contentHash: argHash!,
+        policyHash: policy,
+        approverRole: planned.approvers[0]!,
+        approverRoles: [...planned.approvers],
+        ...(tenant === undefined ? {} : { tenant }),
+        callerKeys,
+        statementDigest,
+        ...(sealedId === undefined ? {} : { sealedId }),
+        decisions: [],
+        createdAt: now,
+        expiresAt: planned.expiresAt,
+        countsUntil,
+        planScope: { tools: plan.tools, limits: plan.limits, targets: plan.targets, expiresAt: plan.expiresAt },
+      });
+      // Draft §7 (20-RV-2, as 20-07b for call holds): the sealed request at its real size and the hold record at the
+      // largest it can become, each measured as the writer measures it, with its key. Over the limit, the plan is refused
+      // here, never by the writer.
+      if (
+        recordBytesOf(holdKey, worstPlanHold(record(Number.MAX_SAFE_INTEGER))) > PERSISTED_LIMITS.recordBytes ||
+        (sealed !== undefined && recordBytesOf(requestKeyOf(holdKey), sealed) > PERSISTED_LIMITS.recordBytes)
+      ) {
+        return deny(ring, base, 'record_too_large');
+      }
+      holdParts = { sealed, record };
     }
 
     const userKey = userAdmissionKeyOf(ring, principal.userKey);
@@ -878,31 +914,7 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
       const batchExpect: Record<string, number> = { ...expect, [planKey]: 0 };
       const events: HoldEvent[] = [];
       if (holdKey !== undefined && holdId !== undefined && holdParts !== undefined) {
-        const tenant = principal.tenant;
-        const hold: PlanHoldRecord = {
-          v: 1,
-          kind: 'plan',
-          status: 'pending',
-          planKey,
-          planId,
-          principalKey: plan.principalKey,
-          userKey: plan.userKey,
-          callerRole: role ?? null,
-          tool: 'declare_intent',
-          contentHash: argHash!,
-          policyHash: policy,
-          approverRole: planned.approvers[0]!,
-          approverRoles: [...planned.approvers],
-          ...(tenant === undefined ? {} : { tenant }),
-          callerKeys: callerKeysOf(ring, principal),
-          statementDigest: holdParts.statementDigest,
-          ...(holdParts.sealedId === undefined ? {} : { sealedId: holdParts.sealedId }),
-          decisions: [],
-          createdAt: now,
-          expiresAt: planned.expiresAt,
-          countsUntil: result.user.holds[result.user.holds.length - 1]!,
-          planScope: { tools: plan.tools, limits: plan.limits, targets: plan.targets, expiresAt: plan.expiresAt },
-        };
+        const hold = holdParts.record(result.user.holds[result.user.holds.length - 1]!);
         put[holdKey] = hold;
         batchExpect[holdKey] = 0;
         if (holdParts.sealed !== undefined) {
@@ -956,6 +968,25 @@ export function createPlanStore(opts: PlanStoreOptions): PlanStore {
     declare,
     metrics: () =>
       Object.freeze({ refusals: Object.freeze({ ...refusals }), unusedBursts, plansApproved, plansHeld }),
+  };
+}
+
+/** The largest keyed digest the records can hold (sha512, a 32-character key ID), as hold admission's estimates use. */
+const MAX_KEYED: KeyedDigest = `hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}`;
+
+/**
+ * The largest record a plan hold can become (20-RV-2): final (`approved`,
+ * the longest status), a decision by each required role (one each, rule
+ * AR), and its final times. Its other fields never change.
+ */
+function worstPlanHold(record: PlanHoldRecord): PlanHoldRecord {
+  return {
+    ...record,
+    status: 'approved',
+    decisions: record.approverRoles.map((approverRole) => ({ decision: 'approve' as const, approverKey: MAX_KEYED, approverRole, at: Number.MAX_SAFE_INTEGER })),
+    countsUntil: Number.MAX_SAFE_INTEGER,
+    finishedAt: Number.MAX_SAFE_INTEGER,
+    tombstoneUntil: Number.MAX_SAFE_INTEGER,
   };
 }
 

@@ -867,4 +867,178 @@ describe('the worst-case held call (draft §7, 20-07a)', () => {
     }
   }, 180_000);
 
+  // ─── Plan holds (20-RV-2, m2) ──────────────────────────────────────────────────
+  //
+  // A plan above its caps is held: its sealed request (the whole principal, the caller's role, the requester salt and
+  // digest) and its hold record are written in the declaring batch. Admission measures both as the writer does, with
+  // their keys, the hold record at the largest it can become, as for call holds: a plan hold is held or refused
+  // record_too_large at admission, and the writer refuses nothing about it (draft §7).
+
+  /** Above `issue_refund`'s plan cap of 20 calls: held for `finance`, the tool's approver role. */
+  const ABOVE_CAPS = { goal: 'refund the batch', tools: ['issue_refund'], limits: { issue_refund: { max_calls: 21 } } };
+
+  /** Declare a plan above its caps: the plan hold's ID, or the rules of the plan's denial record. */
+  async function declareAbove(g: JournalGate, who: Principal): Promise<{ held: string } | { refused: readonly string[] }> {
+    // A few seconds apart on the gate's clock, so the per-person rate never refuses one.
+    g.advance(5_000);
+    const reply = await g.call(who, 'declare_intent', ABOVE_CAPS);
+    if (reply.isError !== true) {
+      const body = json(reply);
+      expect(body.status).toBe('held');
+      return { held: body.hold_id as string };
+    }
+    const decisionId = /\(decision ([^)]+)\)$/.exec(textOf(reply))![1]!;
+    const denied = (await g.store.get<CallerEvidenceRecord>(`evidence/${decisionId}/plan`, { fresh: true }))!.value;
+    expect(denied.outcome).toBe('deny');
+    return { refused: denied.rulesFired };
+  }
+
+  /** What declaring writes, counted: plans, plan holds, sealed requests, hold.created events, held plans, record_too_large refusals. */
+  async function planWritten(g: JournalGate): Promise<Record<string, number>> {
+    const count = async (prefix: string, keep: (value: Record<string, unknown>) => boolean = () => true): Promise<number> => {
+      let n = 0;
+      for await (const [, entry] of g.store.scan(prefix)) if (keep(entry.value as Record<string, unknown>)) n += 1;
+      return n;
+    };
+    return {
+      plans: await count('plan/'),
+      holds: await count('hold/'),
+      requests: await count('hold-request/'),
+      created: await count('outbox/', (event) => event.type === 'hold.created'),
+      held: await count('evidence/', (record) => record.phase === 'plan' && record.outcome === 'hold'),
+      refused: await count('evidence/', (record) => record.phase === 'plan' && (record.rulesFired as string[]).includes('record_too_large')),
+    };
+  }
+
+  /** Every plan hold approved by `finance` (BOB; `issue_refund`'s approver) with the largest attestation an approver may give: each plan is approved. */
+  async function approvePlans(g: JournalGate, holdIds: readonly string[]): Promise<void> {
+    for (const holdId of holdIds) {
+      expect((await g.record(holdId))?.approverRole).toBe('finance');
+      expect(await g.decide(BOB, holdId, 'approve', { attestation: pad('A', PERSISTED_LIMITS.attestationBytes) })).toMatchObject({ ok: true, status: 'approved' });
+      expect((await g.record(holdId))?.status).toBe('approved');
+    }
+  }
+
+  /** The journal gate's rulebook, with room for many plan holds by one person. */
+  const roomyRulebook = (): Rulebook =>
+    ({
+      ...JOURNAL_RULEBOOK,
+      admission: { ...DEFAULT_ADMISSION, openPlans: 1_000, pendingHolds: 1_000 },
+      planCaps: { '*': { ...JOURNAL_RULEBOOK.planCaps['*']!, aboveCapPerDay: 1_000 } },
+    }) as Rulebook;
+
+  it('a plan hold whose sealed request would be over recordBytes (40 claims of 64-byte names and 256-byte values, within every identity limit) is refused record_too_large at admission: nothing of the plan or its hold is written, the writer refuses nothing, and the metrics count it', async () => {
+    const g = await startGate(await journalHome(), { keys: gateKeys() });
+    try {
+      const claims: Record<string, string> = {};
+      for (let i = 0; i < 40; i += 1) claims[`c${String(i).padStart(63, '0')}`] = pad('v', 256);
+      const who = principal({ claims });
+      const before = await planWritten(g);
+      expect(await declareAbove(g, who)).toEqual({ refused: ['record_too_large'] });
+      expect(await planWritten(g)).toEqual({ ...before, refused: before.refused + 1 });
+      writerRefusedNothing(g);
+      expect(g.gate.planMetrics().refusals).toMatchObject({ record_too_large: 1 });
+      expect(g.gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: 1, recordTooLargeAtDecision: 0 });
+      // An ordinary principal's plan above the same caps is held.
+      expect(await declareAbove(g, principal())).toEqual({ held: expect.any(String) });
+    } finally {
+      await g.close();
+    }
+  }, 60_000);
+
+  it('a principal of 11,952 bytes of JSON can declare a plan that is held, and is approved with a 4 KiB attestation; one of 11,953 is refused at admission; the writer refuses nothing', async () => {
+    const g = await startGate(await journalHome(), { keys: gateKeys(), evidenceProfile: 'raw' });
+    try {
+      const held = await declareAbove(g, largeToken(11_952));
+      expect(held).toEqual({ held: expect.any(String) });
+      expect(await declareAbove(g, largeToken(11_953))).toEqual({ refused: ['record_too_large'] });
+      writerRefusedNothing(g);
+      await approvePlans(g, [(held as { held: string }).held]);
+      writerRefusedNothing(g);
+    } finally {
+      await g.close();
+    }
+  }, 60_000);
+
+  it('with 32-character key IDs, across the plan-hold boundary byte by byte: each plan is held, or refused record_too_large at admission with nothing else written; every hold is approved with a 4 KiB attestation; the writer refuses nothing', async () => {
+    const g = await startGate(await journalHome(), { keys: longKeys(), evidenceProfile: 'raw', rulebook: roomyRulebook() });
+    try {
+      const holdIds: string[] = [];
+      let refused = 0;
+      // 11,907 bytes of principal is held and 11,908 refused (11,952 under 2-character key IDs): the longer key IDs
+      // lengthen the sealed request's key and the sealed blob's key ID.
+      for (let bytes = 11_880; bytes <= 11_935; bytes += 1) {
+        const before = await planWritten(g);
+        const outcome = await declareAbove(g, largeToken(bytes));
+        const after = await planWritten(g);
+        if ('held' in outcome) {
+          holdIds.push(outcome.held);
+          expect(after).toEqual({ ...before, plans: before.plans + 1, holds: before.holds + 1, requests: before.requests + 1, created: before.created + 1, held: before.held + 1 });
+        } else {
+          refused += 1;
+          expect(outcome.refused).toEqual(['record_too_large']);
+          expect(after).toEqual({ ...before, refused: before.refused + 1 });
+        }
+        writerRefusedNothing(g);
+      }
+      expect(holdIds).toHaveLength(11_907 - 11_880 + 1);
+      expect(refused).toBe(11_935 - 11_907);
+      expect(g.gate.recordMetrics()).toMatchObject({ recordTooLargeAtHold: refused });
+      await approvePlans(g, holdIds);
+      writerRefusedNothing(g);
+    } finally {
+      await g.close();
+    }
+  }, 180_000);
+
+});
+
+describe('a plan hold\'s record is measured at admission at its largest (20-RV-2, m2)', () => {
+  it('a plan above its caps whose hold record wouldn\'t fit recordBytes (ten tools of 128-byte names, ten 128-byte targets each) is refused record_too_large at admission, and the store refuses nothing', async () => {
+    const names = Array.from({ length: 10 }, (_, i) => `${i}${'t'.repeat(127)}`);
+    const schemas: Record<string, StrictSchema> = Object.fromEntries(
+      names.map((name) => [name, { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } as StrictSchema]),
+    );
+    const { backend, toolDefinitions } = createBuildBackend(
+      names.map((name) => ({ name, inputSchema: schemas[name] as BuildToolDefinition['inputSchema'], handler: () => 'ran' })),
+    );
+    const roles = snapshotRoleConfig({ agent: { tools: names }, lead: { tools: '*' as const } }, names, { mode: 'enforce', allowAll: false });
+    const rb = normaliseRulebook(
+      {
+        version: 1,
+        tools: Object.fromEntries(names.map((name) => [name, { needsPlan: true, target: { arg: '/id', canonicalise: [], pattern: '^[0-9x]+$' } }])),
+        planApproverRole: 'lead',
+        planCaps: { '*': { tools: Object.fromEntries(names.map((name) => [name, { calls: 5 }])), maxExpiresInSeconds: 3600 } },
+      } as unknown as Rulebook,
+      { tools: toolDefinitions, roles, mode: 'enforce', keys: true, warn: () => undefined },
+    );
+    const engine = new MCPackEngine(toolDefinitions, { roles });
+    engines.push(engine);
+    const memory = createMemoryStateStore({ clock: createGateClock({ wall: () => Date.now() }) });
+    const refusedByStore: string[] = [];
+    const store: MemoryStateStore = {
+      ...memory,
+      commit: async (batch, o) => {
+        const committed = await memory.commit(batch, o);
+        if (!committed.ok) refusedByStore.push(committed.conflict);
+        return committed;
+      },
+    };
+    const gate = createGate({
+      engine, roles, roleOf: () => 'agent', backend, toolNames: new Set(names), serverInfo: { name: 'admission-test', version: '0' },
+      schemas: new Map(Object.entries(schemas)), rulebook: rb, policyHash: policyHash(rb), store,
+    });
+    const targets = Object.fromEntries(names.map((name) => [name, Array.from({ length: PERSISTED_LIMITS.planTargets }, (_, j) => `${j}${'x'.repeat(127)}`)]));
+    const reply = await gate.callTool(
+      testPrincipal(),
+      'declare_intent',
+      { goal: 'g', tools: names, targets, limits: { [names[0]!]: { max_calls: 6 } } },
+      new AbortController().signal,
+    );
+    expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
+    expect(await evidenceRules(memory)).toEqual(['record_too_large']);
+    expect(refusedByStore).toEqual([]);
+    expect(await count(memory, 'hold/')).toBe(0);
+    expect(await count(memory, 'plan/')).toBe(0);
+  });
 });

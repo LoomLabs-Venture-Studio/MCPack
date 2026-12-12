@@ -13,8 +13,8 @@
  * (the token mapping's and the static principal) go through the same check
  * when they are made. Every principal this module returns is kept in a
  * `WeakSet`, so it passes again without a copy: that is the only cache. Any
- * other object is copied and checked each time it enters, so a shallow-frozen
- * object whose arrays change afterwards can't pass once and change later.
+ * other object, frozen or not, is copied and checked each time it enters, so
+ * one that changes afterwards can't pass once and change later.
  *
  * @since v2.0 (Phase 20)
  */
@@ -28,11 +28,16 @@ import type { DelegationHop, Principal } from '../contracts.js';
  * Admit a principal: the same object when MCPack made or already admitted it,
  * else a checked, deep-frozen copy of its own fields, or undefined to refuse.
  *
- * Refused, as an unusable principal is: anything but a frozen object, a `kind`
+ * The input need not be frozen (20-RV-2): only the copy is used, and only the
+ * copy is cached, so an input changed after it was admitted is checked again
+ * when it enters again.
+ *
+ * Refused, as an unusable principal is: anything but an object, a `kind`
  * other than `verified` or `static`, a missing or empty issuer, subject,
  * quotaKey or userKey, `scopes` or `delegation` that isn't an array of own
  * elements without holes, a malformed hop, claim or `tokenExpiresAt`, a value
- * of the wrong type, or a lone (unpaired) UTF-16 surrogate in any string.
+ * of the wrong type, a lone (unpaired) UTF-16 surrogate in any string, or a
+ * field whose read throws (a getter or a Proxy trap).
  * Refused as over a limit (and `onOverLimit` is called once): a byte or count
  * limit of §7 exceeded (`issuerBytes`, `subjectBytes`, `tenantBytes`, 256
  * bytes of client ID, `principalKeyBytes`, `principalScopes`, `scopeBytes`,
@@ -44,8 +49,13 @@ import type { DelegationHop, Principal } from '../contracts.js';
 export function admitPrincipal(value: unknown, onOverLimit?: () => void): Principal | undefined {
   if (!isObject(value)) return undefined;
   if (ADMITTED.has(value)) return value as Principal;
-  if (!Object.isFrozen(value)) return undefined;
-  const result = copyAndCheck(value);
+  let result: Principal | Refusal;
+  try {
+    result = copyAndCheck(value);
+  } catch {
+    // A getter or a Proxy trap that throws: a principal that can't be read is no principal.
+    return undefined;
+  }
   if (result === OVER_LIMIT) {
     onOverLimit?.();
     return undefined;

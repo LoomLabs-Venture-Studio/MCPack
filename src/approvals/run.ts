@@ -147,6 +147,13 @@ export interface RunnerOptions {
   readonly queue: ReservationQueue;
   /** Send the run to the tool with the run's handler context. */
   dispatch(call: StagedCall, run: RunContext, signal: AbortSignal): Promise<CallToolResult>;
+  /**
+   * Handed each run's answer at dispatch, as `dispatchReserved`'s `track`
+   * (20-RV-2): settled once a late result's records are committed. The gate
+   * counts it as work in flight for shutdown's step 2; {@link Runner.idle}
+   * doesn't wait for it.
+   */
+  readonly track?: ((answered: Promise<void>) => void) | undefined;
   /** Gate time. */
   now(): number;
 }
@@ -544,8 +551,9 @@ export function createRunner(opts: RunnerOptions): Runner {
         return done;
       },
     };
-    // The run has no caller: its own signal, aborted only by the handler timeout.
-    const started = dispatchReserved((call, signal) => opts.dispatch(call, run, signal), staged, new AbortController().signal, reserved);
+    // The run has no caller: its own signal, aborted only by the handler timeout. Its answer, a late one included, is
+    // tracked from dispatch (20-RV-2).
+    const started = dispatchReserved((call, signal) => opts.dispatch(call, run, signal), staged, new AbortController().signal, reserved, opts.track);
     const tracked = started.then(ignore, ignore);
     running.add(tracked);
     void tracked.finally(() => running.delete(tracked));
