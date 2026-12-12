@@ -31,6 +31,7 @@ import {
   fiveCaseStores,
   forkAcceptingStores,
   historyAckingStores,
+  lateCommittingStores,
   leakingStores,
   malformedAcceptingStores,
   malformedConflictStores,
@@ -681,6 +682,15 @@ describe('checkCheckpointStore: calls that never answer (core gives up at its de
     expect(messageOf(report, 'C1')).toBe('latest on fresh storage answered nothing within 50 ms, not null');
     expect(messageOf(report, 'V1')).toBe('the first checkpoint answered nothing within 50 ms, not ok');
     expect(messageOf(report, 'V2')).toBe("A's first checkpoint answered nothing within 50 ms, not ok");
+  }, 60_000);
+
+  it('a store whose refused append lands just after the deadline: the checks wait for it before they read the history (n3)', async () => {
+    // Its refusals answer 100 ms past the 300 ms deadline, having written the checkpoint first.
+    const h = lateCommittingStores(400);
+    const report = await checkCheckpointStoreWithin(300, h.open, hooks(h));
+    expect(failing(report)).toEqual(['X2', 'X3', 'V1', 'V2']);
+    expect(messageOf(report, 'X2')).toBe('after up(), latest answered the second checkpoint, not the checkpoint held before: the history changed');
+    expect(messageOf(report, 'X3')).toBe('afterwards latest answered the second checkpoint, not the checkpoint held before: the history changed');
   }, 60_000);
 
   it('an opener and hooks that never answer', async () => {

@@ -124,6 +124,30 @@ export const deploymentBlindStores = (): StoreHarness => memoryCheckpointStores(
  */
 export const chainRuleOnlyStores = (): StoreHarness => memoryCheckpointStores({ location: 'local', malformed: 'accept', checksDeployment: false });
 
+/**
+ * A remote store that, whenever it refuses an append, answers only after `delayMs` (past the suite's deadline in the
+ * test), and commits the checkpoint just before it does: an append core gave up on still lands.
+ */
+export const lateCommittingStores = (delayMs: number): StoreHarness => {
+  const inner = memoryCheckpointStores();
+  const open: StoreOpener = async (place) => {
+    const store = await inner.open(place);
+    return Object.freeze({
+      location: store.location,
+      latest: (signal: AbortSignal) => store.latest(signal),
+      append: (cp: Checkpoint, signal: AbortSignal) =>
+        store.append(cp, signal).catch(async (error: unknown) => {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          const chains = inner.storages.get(place.storage)!.chains;
+          const key = `${place.storage}\u0000${place.deployment}`;
+          chains.set(key, [...(chains.get(key) ?? []), canonicalise(cp, { undefinedMembers: 'omit' })]);
+          throw error;
+        }),
+    });
+  };
+  return { ...inner, open };
+};
+
 /** A store changed by `variant` (for the tests' own cases). */
 export const variantStores = (variant: StoreVariant): StoreHarness => memoryCheckpointStores(variant);
 
