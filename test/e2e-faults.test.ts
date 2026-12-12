@@ -8,7 +8,9 @@
  * proves nothing. These tests read the three texts and require, for every
  * fault:
  * - a step in the `e2e-example` job of `.github/workflows/ci.yml` that runs
- *   `npm run example:e2e` with it and expects exit 1;
+ *   `npm run example:e2e` with it, expects exit 1, and then finds in the
+ *   run's output the fault's own `FAIL` line and its detail (a crash or a
+ *   flake exits 1 too);
  * - a row in `docs/walkthrough.md`'s table of deliberate breaks.
  * And no step or row names a fault the driver doesn't know (it would exit 2).
  */
@@ -42,13 +44,20 @@ describe("the example's self-tests (MCPACK_E2E_FAULT)", () => {
     expect(new Set(faults).size).toBe(faults.length);
   });
 
-  it('each fault has its own CI step in e2e-example, which expects exit 1', () => {
+  it('each fault has its own CI step in e2e-example: exit 1 and the fault\'s own FAIL line (R2-8)', () => {
     const job = e2eJob();
     for (const fault of driverFaults()) {
       const step = new RegExp(
-        `\\n {6}- name: '[^'\\n]*MCPACK_E2E_FAULT=${fault} [^'\\n]*'\\n {8}run: \\|\\n {10}code=0\\n {10}MCPACK_E2E_FAULT=${fault} npm run example:e2e \\|\\| code=\\$\\?\\n(?: {10}[^\\n]*\\n)*? {10}test "\\$code" -eq 1\\n`,
+        `\\n {6}- name: '[^'\\n]*MCPACK_E2E_FAULT=${fault} [^'\\n]*'\\n {8}run: \\|\\n {10}log="\\$\\(mktemp\\)"\\n {10}code=0\\n {10}MCPACK_E2E_FAULT=${fault} npm run example:e2e > "\\$log" 2>&1 \\|\\| code=\\$\\?\\n(?: {10}[^\\n]*\\n)*? {10}test "\\$code" -eq 1\\n((?: {10}grep -qF '[^'\\n]+' "\\$log"\\n)+)`,
       );
-      expect(job, `a CI step for MCPACK_E2E_FAULT=${fault} expecting exit 1`).toMatch(step);
+      const match = step.exec(job);
+      expect(match, `a CI step for MCPACK_E2E_FAULT=${fault}: its output to a log, exit 1, then greps of the log`).not.toBeNull();
+      const greps = [...match![1]!.matchAll(/grep -qF '([^'\n]+)'/g)].map((grep) => grep[1]!);
+      expect(
+        greps.some((text) => /^FAIL {2}[a-z]+ {1,6}\S/.test(text)),
+        `${fault}: one grep must be for the check's own FAIL line ("FAIL  <role> <what failed>")`,
+      ).toBe(true);
+      expect(greps.length, `${fault}: a grep for the FAIL line and one for its detail`).toBeGreaterThanOrEqual(2);
     }
     const named = [...job.matchAll(/MCPACK_E2E_FAULT=([a-z-]+) npm run example:e2e/g)].map((match) => match[1]!);
     expect([...new Set(named)].sort()).toEqual([...driverFaults()].sort());

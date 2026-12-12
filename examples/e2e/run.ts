@@ -76,13 +76,14 @@ const FAULTS = {
   'view-differs': 'the approver is shown 2500 cents (the request, its display and the facts) where 25000 cents will run',
   'drop-last-checkpoint': "the last checkpoint is removed from the sink's checkpoints.jsonl before the audit, as if the shutdown had not anchored the sink's last record",
   'evidence-after-delivery': "the upstream notes the journal's size from before the run's authorized record, as if the gate had delivered the call before writing it",
+  'fresh-run-key': "the upstream records a fresh random idempotency key for the call MCPack runs on approval, not the hold's",
   'torn-journal-tail': "the start of a batch is appended to the journal before the audit, as if a write had been cut off after the shutdown's last batch",
   'torn-checkpoint-line': 'an incomplete line is appended to checkpoints.jsonl before the audit, as if an append had been cut off',
   'stderr-error-line': "the upstream writes an MCPack shutdown error line to the gate's stderr while the gate stops",
 } as const;
 type Fault = keyof typeof FAULTS;
 /** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
-const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown', 'evidence-after-delivery', 'stderr-error-line']);
+const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown', 'evidence-after-delivery', 'fresh-run-key', 'stderr-error-line']);
 
 const PLAN = {
   goal: 'Refund two invoices for one customer',
@@ -540,7 +541,7 @@ try {
   check(
     heldProblem === '',
     'ledger',
-    `issue_refund ${LARGE_REFUND.invoice_id}: delivered exactly once, canonical arguments, _meta only mcpack/execution-id and mcpack/idempotency-key with MCPack's values, not the agent's`,
+    `issue_refund ${LARGE_REFUND.invoice_id}: delivered exactly once, canonical arguments, _meta only mcpack/execution-id (exe_ and 22 base64url characters) and mcpack/idempotency-key (mcpack-idk2- and 22), neither the agent's`,
     heldProblem,
   );
   const directProblems = EXPECTED.slice(1).map((expected) => expectOnce(expected)).filter((problem) => problem !== '');
@@ -761,10 +762,14 @@ try {
     ) + `; ${evidence.length} records (${gateRecords.length} gate, ${caller.length} caller), ${1 + expectedCallerRecords} expected (1 gate, ${expectedCallerRecords} caller); the deployment's policyHash ${String(policy)}`,
   );
 
-  // Evidence before acting: the gate writes a call's authorized record, durably, before the call may run.
-  // The upstream noted the journal's size as each call arrived; `mcpack journal verify` on a copy of that
-  // many bytes says which evidence records they held (complete batches only: a batch still being written
-  // is reported as the tail, not read). Its seq must start at 1: a compaction would have replaced the file.
+  // Evidence before acting, as far as it can be seen from outside the gate: the call's authorized record was
+  // written to the journal file before the call reached the upstream. The upstream noted the file's size as
+  // each call arrived; `mcpack journal verify` on a copy of that many bytes says which evidence records they
+  // held (complete batches only: a batch still being written is reported as the tail, not read). This does not
+  // show the record was durable (fsynced): bytes in the operating system's page cache read the same, and a
+  // record that lands while the upstream is being called can be counted. A gate that dispatched before its
+  // fsync could therefore pass this check on some runs. Its seq must start at 1: a compaction would have
+  // replaced the file.
   const journalNow = readFileSync(join(journalDir, 'journal'));
   const authorizedRecords = caller.filter((record) => record.phase === 'authorized');
   const seenAtDelivery: string[] = [];
@@ -811,8 +816,8 @@ try {
   check(
     evidenceProblems.length === 0,
     'auditor',
-    `evidence before acting: as each of the ${ledger.length} calls reached the upstream, the journal already held its authorized record and not yet its completed one ` +
-      `(mcpack journal verify on the journal's bytes as the upstream found them; authorized <= held < completed: ${seenAtDelivery.join(', ')})`,
+    `evidence before acting: as each of the ${ledger.length} calls reached the upstream, the journal file already held its authorized record (written, not shown to be fsynced) and not yet its completed one ` +
+      `(mcpack journal verify on the file's bytes as the upstream found them; authorized <= held < completed: ${seenAtDelivery.join(', ')})`,
     evidenceProblems.join('\n'),
   );
 
