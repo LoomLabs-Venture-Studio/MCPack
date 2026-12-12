@@ -218,7 +218,7 @@ export function asciiSinks(): SinkHarness {
 
 /** Stores text as UTF-8 of at most three bytes a character (MySQL's utf8mb3): a character outside the BMP becomes U+FFFD. */
 export function bmpOnlySinks(): SinkHarness {
-  return lossySinks((json) => json.replace(/[\u{10000}-\u{10ffff}]/gu, '�'));
+  return lossySinks((json) => json.replace(/[\u{10000}-\u{10ffff}]/gu, '\ufffd'));
 }
 
 /** Keeps at most 4,096 characters of each text field (a column's size), cutting longer ones without a word. */
