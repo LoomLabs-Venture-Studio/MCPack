@@ -36,6 +36,7 @@ import {
   hangingRefusalStores,
   historyAckingStores,
   incomingAlgStores,
+  jsonEqualityStores,
   lateCommittingStores,
   leakingStores,
   malformedAcceptingStores,
@@ -204,6 +205,7 @@ describe('checkCheckpointStore: each broken store fails exactly its checks (draf
     // 20-RV-11: rule 2 takes a successor whose evidenceSeq is equal (no evidence since the latest, only state).
     ['takes a successor only when its evidenceSeq is greater', evidenceSeqStrictStores, ['C1']],
     ['acknowledges a duplicate by JSON.stringify and needs a greater evidenceSeq (the review\'s, round 2)', reviewRound2Stores, ['C1']],
+    ['acknowledges a duplicate only by JSON.stringify, its keys in the same order, not canonically', jsonEqualityStores, ['C1']],
     ['digests the latest with the incoming checkpoint\'s method', incomingAlgStores, ['C1']],
     ['clamps a lower ts and digests with the incoming method (the review\'s)', clampingIncomingAlgStores, ['C1', 'C4']],
     ['returns a torn append to a fresh instance (local)', tornVisibleStores, ['X4']],

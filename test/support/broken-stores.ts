@@ -267,6 +267,17 @@ export function objectStores(verdict: Verdict = appendVerdict): StoreHarness {
 }
 
 /**
+ * Acknowledges again a checkpoint equal to the latest only by JSON.stringify, its keys in the same order, not
+ * canonically (RFC 8785); otherwise the chain rule. The same checkpoint with its keys in another order conflicts: C1.
+ */
+export const jsonEqualityStores = (): StoreHarness =>
+  objectStores((top, cp) => {
+    if (top !== null && JSON.stringify(top) === JSON.stringify(cp)) return 'equal';
+    if (top === null) return cp.prev === null ? 'append' : 'conflict';
+    return cp.prev === checkpointDigest(top) && cp.seq > top.seq && cp.evidenceSeq >= top.evidenceSeq ? 'append' : 'conflict';
+  });
+
+/**
  * The second review's store (round 2): it acknowledges again a checkpoint equal to the latest by JSON.stringify, not
  * canonically, and takes a successor only when its `evidenceSeq` is greater.
  */
