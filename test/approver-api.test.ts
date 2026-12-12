@@ -51,6 +51,7 @@ import type { ApproverListenerOptions, MCPackApproverListener, MCPackConfig, MCP
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, startIssuerServer, TestIssuer } from './support/identity-kit.js';
 import type { IssuerServer } from './support/identity-kit.js';
 import { textOf } from './support/counting-upstream.js';
+import { unreadablePrincipals } from './support/gate-harness.js';
 
 // ─── The deployment ────────────────────────────────────────────────────────────
 
@@ -1504,6 +1505,48 @@ describe('the approver endpoint: a principal over the identity limits gets 401 i
     const listed = await api(listener.address, 'GET', '/v0/holds', { token: 'any' });
     expect(listed.status).toBe(200);
     expect((listed.body as { holds: HoldView[] }).holds.map((hold) => hold.holdId)).toEqual([holdId]);
+  });
+
+  it('20-RV-5 (#4): a custom resolver or an authenticate hook that gives a principal that can\'t be read gets 401 invalid_token, never a thrown error; a readable one is served', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const unreadable = unreadablePrincipals(resolvedBob(1));
+      let answer: () => unknown = () => resolvedBob(1);
+      const d = await deployment({
+        identity: {
+          issuers: [{ issuer: issuer.issuer, namespace: 'a', tenant: { claim: 'tid' }, person: { claim: 'oid' } }],
+          resources: { mcp: AUDIENCE_MCP, approver: AUDIENCE_APPROVER },
+          verifier,
+          resolver: (input) => (input.endpoint === 'approver' ? (answer() as Principal) : null),
+        },
+      });
+      for (const [, make] of unreadable) {
+        answer = make;
+        expectUnauthorized(await d.api('GET', '/v0/holds', { token: token(BOB) }));
+      }
+      answer = () => resolvedBob(1);
+      expect((await d.api('GET', '/v0/holds', { token: token(BOB) })).status).toBe(200);
+
+      const e = await deployment({ listener: false });
+      const bob = await e.assembled.runtime.authenticate('approver', `Bearer ${token(BOB)}`);
+      let hooked: () => unknown = () => bob;
+      const listener = await startApproverListener({
+        queue: e.surface.handle.approvals,
+        authenticate: () => Promise.resolve(hooked() as Principal),
+        options: { socketPath: join(await tempDir(), 'a.sock') },
+      });
+      cleanups.push(() => listener.close());
+      for (const [, make] of unreadablePrincipals(bob)) {
+        hooked = make;
+        expectUnauthorized(await api(listener.address, 'GET', '/v0/holds', { token: 'any' }));
+      }
+      hooked = () => bob;
+      expect((await api(listener.address, 'GET', '/v0/holds', { token: 'any' })).status).toBe(200);
+      // Refused silently: no identity-limit line (the deployment's own startup lines aside).
+      expect(warn.mock.calls.filter(([line]) => String(line).includes('identity limits'))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('20-RV-2 (m8): a custom resolver or an authenticate hook that gives a plain, unfrozen principal within every limit is served; over a limit, 401', async () => {

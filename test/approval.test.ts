@@ -55,7 +55,7 @@ import type { MemoryStateStore } from '../src/state/memory-store.js';
 import type { CommitBatch, CallerEvidenceRecord, EvidenceRecord, GateEvidenceRecord, HoldEvent, StateStore } from '../src/state/store.js';
 import type { MCPackHandlerContext } from '../src/types.js';
 import { testRing, textOf } from './support/counting-upstream.js';
-import { testPrincipal } from './support/gate-harness.js';
+import { testPrincipal, unreadablePrincipals } from './support/gate-harness.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP, TestIssuer, toVerifiedToken } from './support/identity-kit.js';
 
 const ISS = 'https://issuer.example.com';
@@ -1641,6 +1641,22 @@ describe('handle.approvals: an approver from outside goes through the identity c
     expect(f.calls).toHaveLength(1);
     expect((await f.record(holdId)).status).toBe('completed');
   });
+
+  it.each(unreadablePrincipals(BOB))(
+    '20-RV-5 (#4): %s is answered by list, get and decide as an unusable approver, never thrown; nothing is decided or recorded',
+    async (_label, make) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const f = fixture();
+      const holdId = await f.held(await f.planHandle());
+      const recorded = (await f.evidence()).length;
+      expect(await f.gate.approvals.list(make() as Principal)).toEqual({ holds: [] });
+      expect(await f.gate.approvals.get(make() as Principal, holdId)).toBeUndefined();
+      expect(await f.decide(make() as Principal, holdId, 'approve')).toEqual({ ok: false, reason: 'not_found' });
+      expect((await f.evidence()).length).toBe(recorded);
+      expect((await f.record(holdId)).status).toBe('pending');
+      expect(warn).not.toHaveBeenCalled();
+    },
+  );
 
   it('20-RV-2 (m8): a plain, unfrozen approver within every limit is answered as its checked copy by list, get and decide; changing it afterwards changes nothing; over a limit, it is still refused', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);

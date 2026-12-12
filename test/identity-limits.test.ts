@@ -20,6 +20,7 @@ import { snapshotIdentityConfig } from '../src/identity/config.js';
 import { admitPrincipal, isAdmittedPrincipal, scopesWithinLimits } from '../src/identity/limits.js';
 import { createIdentityRuntime, isUsablePrincipal } from '../src/identity/resolver.js';
 import { createStaticPrincipal } from '../src/identity/static.js';
+import { unreadablePrincipals } from './support/gate-harness.js';
 import { AUDIENCE_APPROVER, AUDIENCE_MCP } from './support/identity-kit.js';
 
 afterEach(() => {
@@ -523,6 +524,42 @@ describe('20-RV-2 (m8): a principal that isn\'t frozen is copied, checked and de
   });
 });
 
+// ─── 20-RV-5 (#4): unfrozen principals, and principals that can't be read ────
+
+describe('20-RV-5 (#4): an unfrozen principal is admitted as its copy and over a limit calls onOverLimit; one that can\'t be read is refused, never thrown', () => {
+  const UNREADABLE = unreadablePrincipals(input() as unknown as Principal);
+
+  it('the review\'s case: a plain principal within every limit is admitted as a frozen copy; one over a limit is refused with onOverLimit once', () => {
+    const plain = input();
+    const admitted = admitPrincipal(plain);
+    expect(admitted).toEqual(input());
+    expect(admitted).not.toBe(plain);
+    expect(Object.isFrozen(admitted)).toBe(true);
+    const onOverLimit = vi.fn();
+    expect(admitPrincipal(input({ scopes: Array.from({ length: PERSISTED_LIMITS.principalScopes + 1 }, (_, i) => `s${i}`) }), onOverLimit)).toBeUndefined();
+    expect(onOverLimit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(UNREADABLE)('%s: admitPrincipal refuses it silently and isAdmittedPrincipal answers false, neither throwing', (_label, make) => {
+    const onOverLimit = vi.fn();
+    // Frozen too, where it can be: freezing a revoked Proxy, or one whose ownKeys trap throws, throws itself.
+    let frozen: unknown[] = [];
+    try {
+      frozen = [Object.freeze(make())];
+    } catch {
+      // Only the unfrozen value, then.
+    }
+    for (const value of [make(), ...frozen]) {
+      expect(() => admitPrincipal(value, onOverLimit)).not.toThrow();
+      expect(admitPrincipal(value, onOverLimit)).toBeUndefined();
+      expect(() => isAdmittedPrincipal(value)).not.toThrow();
+      expect(isAdmittedPrincipal(value)).toBe(false);
+      expect(isUsablePrincipal(value)).toBe(false);
+    }
+    expect(onOverLimit).not.toHaveBeenCalled();
+  });
+});
+
 // ─── ID-L-14: the operator line for principals from outside ────────────────────
 
 describe('ID-L-14: the operator line, once per process for each source', () => {
@@ -620,6 +657,19 @@ describe('ID-L-15: a custom identity.resolver\'s principal goes through the chec
     // The line is printed once per process: an earlier test may have printed it.
     for (const call of warn.mock.calls) expect(call[0]).toBe(RESOLVER_LINE);
   });
+
+  it.each(unreadablePrincipals(input() as unknown as Principal))(
+    '20-RV-5 (#4): a resolver answer that can\'t be read (%s) is refused at resolve (null, never a rejection) and at authenticate, at both endpoints, silently',
+    async (_label, make) => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const runtime = customRuntime(make);
+      for (const endpoint of ['mcp', 'approver'] as const) {
+        expect(await runtime.resolve({ transport: 'http', endpoint, token: OPAQUE })).toBeNull();
+      }
+      await refusedByAuthenticate(runtime.authenticate('mcp', 'Bearer opaque'));
+      expect(warn).not.toHaveBeenCalled();
+    },
+  );
 
   it('an extra field is dropped: the principal handed on is the checked copy', async () => {
     const source = Object.freeze(input({ extra: 'dropped' }));
