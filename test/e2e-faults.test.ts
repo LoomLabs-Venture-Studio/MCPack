@@ -1,0 +1,53 @@
+/**
+ * Every self-test of the end-to-end example runs in CI (20-RV-1, m12).
+ *
+ * `examples/e2e/run.ts` lists its self-tests in `FAULTS`: each
+ * `MCPACK_E2E_FAULT` value breaks one property the run proves, and must make
+ * the run exit 1. They show the checks can fail, so one that drops out of CI
+ * proves nothing. These tests read both texts and require, for every fault,
+ * a step in the `e2e-example` job of `.github/workflows/ci.yml` that runs
+ * `npm run example:e2e` with it and expects exit 1; and no step names a
+ * fault the driver doesn't know (it would exit 2).
+ */
+import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const read = (path: string): string => readFileSync(fileURLToPath(new URL(`../${path}`, import.meta.url)), 'utf8');
+
+/** The keys of run.ts's `FAULTS` table, in order. */
+function driverFaults(): string[] {
+  const table = /^const FAULTS = \{\n([\s\S]*?)\n\} as const;$/m.exec(read('examples/e2e/run.ts'));
+  expect(table, 'a "const FAULTS = { … } as const;" table in examples/e2e/run.ts').not.toBeNull();
+  return [...table![1]!.matchAll(/^ {2}'([a-z-]+)': /gm)].map((match) => match[1]!);
+}
+
+/** The `e2e-example` job's text in ci.yml: from its key to the next job's, or the end. */
+function e2eJob(): string {
+  const ci = read('.github/workflows/ci.yml');
+  const start = ci.indexOf('\n  e2e-example:\n');
+  expect(start, 'an e2e-example job in .github/workflows/ci.yml').toBeGreaterThan(-1);
+  const rest = ci.slice(start + 1);
+  const next = rest.slice(1).search(/^ {2}[a-z0-9-]+:$/m);
+  return next === -1 ? rest : rest.slice(0, next + 1);
+}
+
+describe("the example's self-tests (MCPACK_E2E_FAULT)", () => {
+  it('the driver lists its faults, the two from 20-13a among them', () => {
+    const faults = driverFaults();
+    expect(faults).toEqual(expect.arrayContaining(['deliver-twice', 'drop-evidence']));
+    expect(new Set(faults).size).toBe(faults.length);
+  });
+
+  it('each fault has its own CI step in e2e-example, which expects exit 1', () => {
+    const job = e2eJob();
+    for (const fault of driverFaults()) {
+      const step = new RegExp(
+        `\\n {6}- name: '[^'\\n]*MCPACK_E2E_FAULT=${fault} [^'\\n]*'\\n {8}run: \\|\\n {10}code=0\\n {10}MCPACK_E2E_FAULT=${fault} npm run example:e2e \\|\\| code=\\$\\?\\n(?: {10}[^\\n]*\\n)*? {10}test "\\$code" -eq 1\\n`,
+      );
+      expect(job, `a CI step for MCPACK_E2E_FAULT=${fault} expecting exit 1`).toMatch(step);
+    }
+    const named = [...job.matchAll(/MCPACK_E2E_FAULT=([a-z-]+) npm run example:e2e/g)].map((match) => match[1]!);
+    expect([...new Set(named)].sort()).toEqual([...driverFaults()].sort());
+  });
+});
