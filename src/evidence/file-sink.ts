@@ -207,13 +207,22 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
       if (keep === 0) {
         held = Number(EVIDENCE_FILE.exec(newest)![1]) - 1;
       } else {
-        const start = tail.lastIndexOf(0x0a, lastNewline - 1) + 1;
+        // The last line starts after the line end before it. A tail that starts with its last line end holds none of
+        // that line (and lastIndexOf with a negative offset would wrap to the buffer's end): it starts at 0, which is
+        // the file's start, or before the tail.
+        const start = lastNewline === 0 ? 0 : tail.lastIndexOf(0x0a, lastNewline - 1) + 1;
         if (start === 0 && from > 0) throw new Error(`MCPack: the evidence file ${newest} has a line over ${TAIL_BYTES} bytes.`);
-        const last = JSON.parse(tail.subarray(start, lastNewline).toString('utf8')) as { evidenceSeq?: unknown };
-        if (typeof last.evidenceSeq !== 'number' || !Number.isSafeInteger(last.evidenceSeq)) {
+        let last: unknown;
+        try {
+          last = JSON.parse(tail.subarray(start, lastNewline).toString('utf8'));
+        } catch {
+          throw new Error(`MCPack: the last line of the evidence file ${newest} isn't JSON.`);
+        }
+        const evidenceSeq: unknown = typeof last === 'object' && last !== null ? (last as { evidenceSeq?: unknown }).evidenceSeq : undefined;
+        if (typeof evidenceSeq !== 'number' || !Number.isSafeInteger(evidenceSeq) || evidenceSeq < 1) {
           throw new Error(`MCPack: the last line of the evidence file ${newest} has no evidenceSeq.`);
         }
-        held = last.evidenceSeq;
+        held = evidenceSeq;
       }
     } finally {
       await handle.close();
