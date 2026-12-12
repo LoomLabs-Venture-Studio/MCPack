@@ -1,13 +1,16 @@
 /**
- * Every self-test of the end-to-end example runs in CI (20-RV-1, m12).
+ * Every self-test of the end-to-end example runs in CI and is documented
+ * (20-RV-1, m12).
  *
  * `examples/e2e/run.ts` lists its self-tests in `FAULTS`: each
  * `MCPACK_E2E_FAULT` value breaks one property the run proves, and must make
  * the run exit 1. They show the checks can fail, so one that drops out of CI
- * proves nothing. These tests read both texts and require, for every fault,
- * a step in the `e2e-example` job of `.github/workflows/ci.yml` that runs
- * `npm run example:e2e` with it and expects exit 1; and no step names a
- * fault the driver doesn't know (it would exit 2).
+ * proves nothing. These tests read the three texts and require, for every
+ * fault:
+ * - a step in the `e2e-example` job of `.github/workflows/ci.yml` that runs
+ *   `npm run example:e2e` with it and expects exit 1;
+ * - a row in `docs/walkthrough.md`'s table of deliberate breaks.
+ * And no step or row names a fault the driver doesn't know (it would exit 2).
  */
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -49,5 +52,11 @@ describe("the example's self-tests (MCPACK_E2E_FAULT)", () => {
     }
     const named = [...job.matchAll(/MCPACK_E2E_FAULT=([a-z-]+) npm run example:e2e/g)].map((match) => match[1]!);
     expect([...new Set(named)].sort()).toEqual([...driverFaults()].sort());
+  });
+
+  it("each fault is in the walkthrough's table of deliberate breaks, and the table names no other", () => {
+    const walkthrough = read('docs/walkthrough.md');
+    const documented = [...walkthrough.matchAll(/^\| [^|]+ \| `MCPACK_E2E_FAULT=([a-z-]+) npm run example:e2e`/gm)].map((match) => match[1]!);
+    expect([...documented].sort()).toEqual([...driverFaults()].sort());
   });
 });
