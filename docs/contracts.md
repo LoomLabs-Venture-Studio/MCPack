@@ -1490,6 +1490,9 @@ export function checkEvidenceSink(open: SinkOpener, options: EvidenceSinkCheckOp
  * Never throws for the store's faults; throws `MCPack: …` for options it
  * can't use. Every call is judged as core judges it, with core's 10 s
  * deadline, so a store that never answers takes about 2.5 minutes to report.
+ * A correct store that never answers while it is down (X1, X2) costs one
+ * more 10 s deadline in each check that gives up on an append, because the
+ * check waits for that append to settle before it reads `latest`.
  *
  * @since v2.0 (Phase 20)
  */
@@ -1746,7 +1749,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 
 **Why X4 is local only.** A local store writes files, where a crash mid-write leaves a partial line, and the store must cut it (the reference store cuts a torn last line at open). A remote store's append is one request, and the service makes it atomic or not. The suite can't make a service tear a write. X2 (a failed append leaves the history unchanged) and C6 cover how a remote append fails.
 
-**A store that never answers.** Each call to a store gets core's 10-second deadline, and every call is judged, so a store that never answers takes about 2.5 minutes to report. Where a check needs the store to refuse what it was given (X3, R3, R4, V1, V2), no answer by the deadline fails it: the store holds the signal or checkpoint it must refuse. A store that is down (X1, X2) may wait until its signal aborts. After an append it gave up on, a check waits up to one more deadline for that append to settle before it reads `latest`, so an append that lands just after its deadline shows in the history.
+**A store that never answers.** Each call to a store gets core's 10-second deadline, and every call is judged, so a store that never answers takes about 2.5 minutes to report. A store that is correct but never answers while it is down costs one more 10 s deadline in each check that gives up on an append (the check waits for that append to settle before it reads `latest`), so the figure is a floor for that store. Where a check needs the store to refuse what it was given (X3, R3, R4, V1, V2), no answer by the deadline fails it: the store holds the signal or checkpoint it must refuse. A store that is down (X1, X2) may wait until its signal aborts. After an append it gave up on, a check waits up to one more deadline for that append to settle before it reads `latest`, so an append that lands just after its deadline shows in the history.
 
 ### 14.5 Running it without Vitest
 
@@ -1778,7 +1781,7 @@ process.exitCode = report.ok ? 0 : 1;
 ### 14.6 What the suite can't prove
 
 - **Ordering and "held once"** are only as strong as the author's `readBack`.
-- **One process.** The suite opens every instance in the caller's process. It can catch a race between instances in one process, not between processes, for example in a remote store.
+- **One process.** The suite opens every instance in the caller's process. It can catch a race between instances in one process, not between processes, for example in a remote store. A sink whose idempotence rests on a cache shared within its process (a module-level map, say) can pass the suite and still duplicate records across processes: keep the check in the storage, where every process sees it.
 - **Durability.** It checks read-back after a reopen, not durability across a power loss. It can't prove an adapter syncs before acknowledging.
 - **Engine determinism** is checked on the corpus given, not proven.
 

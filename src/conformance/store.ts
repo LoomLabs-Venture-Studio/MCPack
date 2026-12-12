@@ -985,6 +985,9 @@ function spec(id: string, property: ConformanceProperty, run: () => Promise<Chec
  * Never throws for the store's faults; throws `MCPack: …` for options it
  * can't use. Every call is judged as core judges it, with core's 10 s
  * deadline, so a store that never answers takes about 2.5 minutes to report.
+ * A correct store that never answers while it is down (X1, X2) costs one
+ * more 10 s deadline in each check that gives up on an append, because the
+ * check waits for that append to settle before it reads `latest`.
  *
  * @since v2.0 (Phase 20)
  */
