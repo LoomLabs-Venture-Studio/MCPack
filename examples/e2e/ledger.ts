@@ -33,24 +33,40 @@ const DELIVERY_KEYS: ReadonlySet<string> = new Set(['n', 'tool', 'arguments', '_
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** A lone (unpaired) UTF-16 surrogate: with the `u` flag, a valid pair is one code point and doesn't match. */
+const LONE_SURROGATE = /\p{Cs}/u;
+
+/** A string's JSON text, for a value or a name; a lone surrogate is refused, never escaped (RFC 8785 §3.2.2.2). */
+function canonicalString(value: string): string {
+  if (LONE_SURROGATE.test(value)) {
+    throw new TypeError('canonicalise: a string with a lone (unpaired) UTF-16 surrogate has no canonical JSON form (RFC 8785 refuses it).');
+  }
+  return JSON.stringify(value);
+}
+
 /**
- * RFC 8785-style canonical JSON for plain data: object keys sorted by UTF-16
- * code unit at every depth, no whitespace. Enough for the example's
- * arguments (strings and safe integers); throws on anything JSON can't carry
- * exactly.
+ * The example's own JCS (RFC 8785) implementation, kept free of dependencies
+ * on purpose: an auditor can copy this file and check a ledger without
+ * MCPack. Object keys are sorted by UTF-16 code unit at every depth, with no
+ * whitespace, and numbers are written as JavaScript writes them. It covers
+ * the example's arguments (strings and safe integers), and throws on anything
+ * RFC 8785 can't carry exactly: a number that isn't finite, `undefined`, a
+ * bigint, a function, a symbol, and a string or a name with a lone UTF-16
+ * surrogate, which RFC 8785 refuses rather than escapes.
  */
-export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
+export function canonicalise(value: unknown): string {
+  if (typeof value === 'string') return canonicalString(value);
+  if (value === null || typeof value === 'boolean') return JSON.stringify(value);
   if (typeof value === 'number') {
-    if (!Number.isFinite(value)) throw new TypeError('canonicalJson: a number that is not finite has no canonical JSON form.');
+    if (!Number.isFinite(value)) throw new TypeError('canonicalise: a number that is not finite has no canonical JSON form.');
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalise(item)).join(',')}]`;
   if (isRecord(value)) {
     const keys = Object.keys(value).sort();
-    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+    return `{${keys.map((key) => `${canonicalString(key)}:${canonicalise(value[key])}`).join(',')}}`;
   }
-  throw new TypeError(`canonicalJson: a ${typeof value} has no canonical JSON form.`);
+  throw new TypeError(`canonicalise: a ${typeof value} has no canonical JSON form.`);
 }
 
 /** The deliveries in a ledger's text. A line that isn't a delivery fails the whole ledger: it is never skipped. */
@@ -115,7 +131,7 @@ export function checkDelivery(deliveries: readonly Delivery[], expected: Expecte
   if (matching.length !== 1) return { ok: false, problem: `${what} was delivered ${matching.length} times, not once` };
   const delivery = matching[0]!;
   const received = JSON.stringify(delivery.arguments);
-  const canonical = canonicalJson(expected.arguments);
+  const canonical = canonicalise(expected.arguments);
   if (received !== canonical) return { ok: false, problem: `${what} arrived with arguments ${received}, not the canonical ${canonical}` };
   const meta = delivery._meta;
   if (!expected.ranOnApproval) {

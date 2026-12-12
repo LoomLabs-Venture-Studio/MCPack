@@ -19,7 +19,7 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { canonicalJson, checkDelivery, parseLedger, readLedger, RUN_META_KEYS } from '../examples/e2e/ledger.js';
+import { canonicalise, checkDelivery, parseLedger, readLedger, RUN_META_KEYS } from '../examples/e2e/ledger.js';
 import type { Delivery } from '../examples/e2e/ledger.js';
 
 const RUN_META = { 'mcpack/execution-id': 'exe_1', 'mcpack/idempotency-key': 'idem_1' };
@@ -43,16 +43,26 @@ const LOOKUP = { tool: 'lookup_invoice', arguments: { invoice_id: 'inv_1002' }, 
 const check = (entries: readonly Record<string, unknown>[], expected: Parameters<typeof checkDelivery>[1]) =>
   checkDelivery(parseLedger(lines(entries)), expected);
 
-describe('canonicalJson', () => {
+describe('canonicalise', () => {
   it('sorts keys by UTF-16 code unit at every depth, with no whitespace', () => {
-    expect(canonicalJson({ b: 1, a: { d: [3, { y: true, x: null }], c: 'é' } })).toBe('{"a":{"c":"é","d":[3,{"x":null,"y":true}]},"b":1}');
-    expect(canonicalJson({ é: 1, z: 2, Z: 3 })).toBe('{"Z":3,"z":2,"é":1}');
+    expect(canonicalise({ b: 1, a: { d: [3, { y: true, x: null }], c: 'é' } })).toBe('{"a":{"c":"é","d":[3,{"x":null,"y":true}]},"b":1}');
+    expect(canonicalise({ é: 1, z: 2, Z: 3 })).toBe('{"Z":3,"z":2,"é":1}');
   });
 
   it('refuses values JSON cannot carry exactly', () => {
-    expect(() => canonicalJson(Number.NaN)).toThrow(/canonical/);
-    expect(() => canonicalJson({ a: undefined })).toThrow(/canonical/);
-    expect(() => canonicalJson(1n)).toThrow(/canonical/);
+    expect(() => canonicalise(Number.NaN)).toThrow(/canonical/);
+    expect(() => canonicalise({ a: undefined })).toThrow(/canonical/);
+    expect(() => canonicalise(1n)).toThrow(/canonical/);
+  });
+
+  it('refuses a lone UTF-16 surrogate in a value or a name, as RFC 8785 does, and keeps a valid pair', () => {
+    const lone = /lone \(unpaired\) UTF-16 surrogate/;
+    expect(() => canonicalise('\uD800')).toThrow(lone);
+    expect(() => canonicalise('a\uDC00b')).toThrow(lone);
+    expect(() => canonicalise('\uDE00\uD83D')).toThrow(lone);
+    expect(() => canonicalise({ a: ['ok', '\uDBFF'] })).toThrow(lone);
+    expect(() => canonicalise({ ['\uD83D']: 1 })).toThrow(lone);
+    expect(canonicalise({ s: '😀' })).toBe(`{"s":"😀"}`);
   });
 });
 
