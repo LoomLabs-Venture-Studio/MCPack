@@ -37,7 +37,7 @@ import { DEFAULT_ADMISSION } from '../src/rulebook/types.js';
 import { normaliseRulebook, policyHash } from '../src/rulebook/validate.js';
 import { createGateClock, createMemoryStateStore } from '../src/state/memory-store.js';
 import type { MemoryStateStore } from '../src/state/memory-store.js';
-import { UNCHAINED } from '../src/state/records.js';
+import { evidenceKey, recordBytesOf, UNCHAINED } from '../src/state/records.js';
 import type { CallerEvidenceRecord } from '../src/state/store.js';
 import type { CallHoldRecord } from '../src/holds/hold-store.js';
 import { testRing } from './support/counting-upstream.js';
@@ -1201,5 +1201,52 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
       expect(f.refusedByStore).toEqual([]);
     }
     expect(await count(f.memory, 'plan/')).toBe(345 - 325 + 1);
+  });
+
+  // ─── 20-RV-12 #4b: the burst record is measured only where it is written ────────
+
+  it('20-RV-12 #4b: the raw profile\'s boundary is the plan\'s own record: the largest approved plan\'s record is exactly recordBytes (no unused burst applies, so none is measured); the store refuses nothing', async () => {
+    const f = bigPlans('raw');
+    const targets = paddedTargets((i) => (i < 4 ? 10 : 9));
+    let largest = 0;
+    let firstRefused = Infinity;
+    for (let goal = 325; goal <= 400; goal += 1) {
+      const reply = await f.declare({ goal: 'g'.repeat(goal), targets });
+      if (reply.isError !== true) {
+        const approved = (await planRecords(f.memory)).filter((r) => r.outcome === 'allow' && (r.args as { goal?: string } | undefined)?.goal?.length === goal);
+        expect(approved).toHaveLength(1);
+        largest = Math.max(largest, recordBytesOf(evidenceKey(approved[0]!), approved[0]!));
+        expect(firstRefused).toBe(Infinity);
+      } else {
+        firstRefused = Math.min(firstRefused, goal);
+      }
+      expect(f.refusedByStore).toEqual([]);
+    }
+    // One more character is one more byte, so the first refused goal is the first that doesn't fit.
+    expect(largest).toBe(PERSISTED_LIMITS.recordBytes);
+    expect(firstRefused).toBe(366);
+  });
+
+  it('20-RV-12 #4b: when an unused burst does apply, its record drops the arguments rather than refusing a plan whose own record fits; the store refuses nothing', async () => {
+    const f = bigPlans('raw');
+    const targets = paddedTargets((i) => (i < 4 ? 10 : 9));
+    const person = testPrincipal({ subject: 'burster' });
+    const signal = new AbortController().signal;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const t0 = Date.now();
+    // Ten auto-approved plans of one person expire unused (the default burst is 10 in an hour).
+    for (let i = 0; i < 10; i += 1) {
+      vi.setSystemTime(t0 + i * 2_000);
+      expect(statusOf(await f.gate.callTool(person, 'declare_intent', { tools: NAMES_128, goal: 'g', expires_in_seconds: 1 }, signal))).toBe('approved');
+    }
+    vi.setSystemTime(t0 + 10 * 60_000);
+    // The largest plan whose own record fits (goal 365, as above; its burst record with the arguments would not): approved, and the burst is recorded.
+    const reply = await f.gate.callTool(person, 'declare_intent', { tools: NAMES_128, goal: 'g'.repeat(365), targets }, signal);
+    expect(statusOf(reply)).toBe('approved');
+    const burst = (await planRecords(f.memory)).filter((r) => r.rulesFired.includes('plan.unused_burst'));
+    expect(burst).toHaveLength(1);
+    expect(recordBytesOf(evidenceKey(burst[0]!), burst[0]!)).toBeLessThanOrEqual(PERSISTED_LIMITS.recordBytes);
+    expect(Object.hasOwn(burst[0]!, 'args')).toBe(false);
+    expect(f.refusedByStore).toEqual([]);
   });
 });
