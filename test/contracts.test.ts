@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import {
@@ -16,20 +16,18 @@ import * as digest from '../src/crypto/digest.js';
 import * as root from '../src/index.js';
 import * as store from '../src/state/store.js';
 
-// src/contracts.ts is the identity slice of ADR-004's accepted "Contracts (v0)"
-// block, copied word for word (D-17-12). These tests fail if a declaration in
-// it drifts from the ADR text: a renamed field, a changed optionality, an
-// edited or dropped JSDoc comment, or a declaration the slice must not hold.
-// Declarations the signed Phase 20 contracts draft adds, changes or moves here
-// (20-14b: the adapter types of draft §2 and the hash and evidence types they
-// use) are listed in PHASE_20_PENDING and tested by value instead, until
-// ADR-004 v1 exists.
+// src/contracts.ts is the source of truth for the types of ADR-004 v1, the adapter contracts published in
+// docs/contracts.md (contracts draft §1.2, signed 2026-12-11). Every ```ts block in that page marked
+// `<!-- contract -->` holds declarations of src/contracts.ts, copied word for word with their JSDoc. These tests
+// fail if the two drift: a declaration the page lacks or holds twice, one the file doesn't declare, a renamed field,
+// a changed optionality, or an edited or dropped comment. They also keep the file to exported types and `as const`
+// constants, and check the constants' values. ADR-004 v0 (`.planning/phases/16-sdk2-identity-spike/`) is superseded
+// and no longer compared.
 
 const SOURCE = readFileSync(new URL('../src/contracts.ts', import.meta.url), 'utf8');
-const ADR = readFileSync(
-  new URL('../.planning/phases/16-sdk2-identity-spike/ADR-004-interface-contracts-v0.md', import.meta.url),
-  'utf8',
-);
+const DOC_URL = new URL('../docs/contracts.md', import.meta.url);
+/** docs/contracts.md, or nothing while it doesn't exist (every declaration is then reported missing). */
+const DOC = existsSync(DOC_URL) ? readFileSync(DOC_URL, 'utf8') : '';
 
 /** The declarations src/contracts.ts moved here in 20-14b (draft §1.2, §2): declared once, here, and re-exported from their old modules. */
 const MOVED = [
@@ -88,53 +86,6 @@ const SLICE = [
   ...MOVED,
 ];
 
-/**
- * Declarations the signed Phase 20 contracts draft (`20-CONTRACTS-DRAFT.md`, signed 2026-12-11) adds, changes or
- * moves into this file, each with the section that defines it. ADR-004 v0 has no block for them, or v1's differs from
- * v0's, so each is tested below instead of word for word against v0: by its exact value, or, for a moved one, as
- * declared here and nowhere else in `src/` (20-14b). 20-15b removes this map once `docs/contracts.md` holds the v1
- * block and this test compares against it.
- */
-const PHASE_20_PENDING: Readonly<Record<string, string>> = {
-  RESERVED_RULE_PREFIXES: '§2.1 rule 8',
-  RESERVED_RULE_IDS: '§2.1 rule 8',
-  PERSISTED_LIMITS: '§7 (its comment: §2.1 rule 6)',
-  Principal: '§8.1',
-  RESERVED_TOOLS: '§1.2 (its comment names RESERVED_ARGUMENTS; 20-14b)',
-  HASH_ALGS: '§8.3',
-  HashAlg: '§8.3',
-  Digest: '§8.3',
-  KeyedDigest: '§8.3',
-  HashSetting: '§8.3',
-  Outcome: '§2.1',
-  Severity: '§2.1',
-  RuleHit: '§2.1',
-  Limits: '§2.1',
-  Decision: '§2.1',
-  PlanView: '§2.1',
-  CallContext: '§2.1',
-  PlanRequest: '§2.1',
-  PlanContext: '§2.1',
-  RiskEngine: '§2.1',
-  TruncatedFact: '§4',
-  Facts: '§4',
-  ApprovalEvidence: '§4 (its selfApproval comment: §8.4)',
-  CALLER_PHASES: '§4',
-  CallerEvidencePhase: '§4',
-  GATE_PHASES: '§4',
-  GateEvidencePhase: '§4',
-  EvidencePhase: '§4',
-  ClockEvidence: '§4',
-  EvidenceBase: '§4',
-  ToolRef: '§4',
-  CallerEvidenceRecord: '§4',
-  GateEvidenceRecord: '§4',
-  EvidenceRecord: '§4',
-  Checkpoint: '§2.4',
-  CheckpointStore: '§2.3',
-  EvidenceSink: '§2.2',
-};
-
 interface Declaration {
   readonly name: string;
   /** From the declaration's own JSDoc comment (if any) to its closing `}` or `;`. */
@@ -173,26 +124,28 @@ function declarations(source: string): Map<string, Declaration> {
   return found;
 }
 
-function adrContractsBlock(): string {
-  const match = /## Contracts \(v0\)\r?\n\r?\n```ts\r?\n([\s\S]*?)\r?\n```/.exec(ADR);
-  if (!match) throw new Error('ADR-004: the "Contracts (v0)" ts block was not found');
-  return match[1]!;
+/** The marker that makes a ```ts block of docs/contracts.md a contract block. */
+const CONTRACT_BLOCK = /<!-- contract -->\r?\n```ts\r?\n([\s\S]*?)\r?\n```/g;
+
+/** Every contract block of docs/contracts.md, in page order. */
+function docContractBlocks(): string[] {
+  return [...DOC.matchAll(CONTRACT_BLOCK)].map((match) => match[1]!);
 }
 
 const sourceDeclarations = declarations(SOURCE);
-const adrBlock = adrContractsBlock();
-const adrDeclarations = declarations(adrBlock);
-const normalisedAdrBlock = normalise(adrBlock);
+const docBlocks = docContractBlocks();
+/** Each declaration of the page's contract blocks, with every block that declares it. */
+const docDeclarations = new Map<string, Declaration[]>();
+for (const block of docBlocks) {
+  for (const declaration of declarations(block).values()) {
+    docDeclarations.set(declaration.name, [...(docDeclarations.get(declaration.name) ?? []), declaration]);
+  }
+}
 
-describe('src/contracts.ts matches ADR-004 v0 (D-17-12)', () => {
-  it('reads the ADR-004 contracts block', () => {
-    expect(adrDeclarations.has('Principal')).toBe(true);
-    expect(adrDeclarations.has('CallerStatusCheck')).toBe(true);
-  });
-
+describe('src/contracts.ts', () => {
   it('exports exactly the contract declarations', () => {
     expect([...sourceDeclarations.keys()].sort()).toEqual([...SLICE].sort());
-    // CallerStatusCheck is Phase 18's (run on approval).
+    // CallerStatusCheck is Phase 18's (run on approval), and internal.
     expect(sourceDeclarations.has('CallerStatusCheck')).toBe(false);
   });
 
@@ -219,20 +172,35 @@ describe('src/contracts.ts matches ADR-004 v0 (D-17-12)', () => {
       }
     }
   });
+});
 
-  it('every Phase 20 declaration is in the slice', () => {
-    for (const name of Object.keys(PHASE_20_PENDING)) expect(SLICE, name).toContain(name);
+describe('docs/contracts.md holds src/contracts.ts word for word (ADR-004 v1, contracts draft §1.2)', () => {
+  it('has contract blocks', () => {
+    expect(DOC, 'docs/contracts.md exists').not.toBe('');
+    expect(docBlocks.length).toBeGreaterThan(0);
   });
 
-  it.each(SLICE.filter((name) => !Object.hasOwn(PHASE_20_PENDING, name)))('%s is word for word the ADR-004 declaration, JSDoc included', (name) => {
-    const ours = sourceDeclarations.get(name);
-    const adr = adrDeclarations.get(name);
-    expect(ours, `${name} is declared in src/contracts.ts`).toBeDefined();
-    expect(adr, `${name} is declared in ADR-004`).toBeDefined();
+  it('holds every declaration of src/contracts.ts', () => {
+    const missing = [...sourceDeclarations.keys()].filter((name) => !docDeclarations.has(name));
+    expect(missing, 'declarations of src/contracts.ts that no contract block of docs/contracts.md holds').toEqual([]);
+  });
 
-    const text = normalise(ours!.text);
-    expect(normalisedAdrBlock.includes(text), `${name} appears in the ADR-004 block`).toBe(true);
-    expect(text).toBe(normalise(adr!.text));
+  it('declares nothing src/contracts.ts doesn\'t', () => {
+    const extra = [...docDeclarations.keys()].filter((name) => !sourceDeclarations.has(name));
+    expect(extra, 'declarations in docs/contracts.md that src/contracts.ts doesn\'t hold').toEqual([]);
+  });
+
+  it('declares each name once', () => {
+    const twice = [...docDeclarations].filter(([, found]) => found.length > 1).map(([name]) => name);
+    expect(twice, 'declarations held by more than one contract block, or twice in one').toEqual([]);
+  });
+
+  it.each(SLICE)('%s is word for word the declaration in src/contracts.ts, JSDoc included', (name) => {
+    const ours = sourceDeclarations.get(name);
+    const doc = docDeclarations.get(name)?.[0];
+    expect(ours, `${name} is declared in src/contracts.ts`).toBeDefined();
+    expect(doc, `${name} is in a contract block of docs/contracts.md`).toBeDefined();
+    expect(normalise(doc!.text)).toBe(normalise(ours!.text));
   });
 });
 
@@ -264,69 +232,48 @@ describe('contract constants', () => {
   });
 });
 
-// ─── Phase 20 pending declarations ─────────────────────────────────────────────
+// ─── Values signed in the contracts draft ─────────────────────────────────────
 
-/** The value of a numeric initializer in the ADR block: a literal, or a product of literals (`16 * 1024`). */
-function numberOf(node: ts.Expression): number {
-  if (ts.isNumericLiteral(node)) return Number(node.text);
-  if (ts.isParenthesizedExpression(node)) return numberOf(node.expression);
-  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.AsteriskToken) {
-    return numberOf(node.left) * numberOf(node.right);
-  }
-  throw new Error(`ADR-004: an initializer that is not a number: ${node.getText()}`);
-}
-
-/** ADR-004 v0's PERSISTED_LIMITS, parsed from its block: each key with its value, in order. */
-function v0PersistedLimits(): Record<string, number> {
-  const statement = adrDeclarations.get('PERSISTED_LIMITS')!.statement as ts.VariableStatement;
-  let init = statement.declarationList.declarations[0]!.initializer!;
-  if (ts.isAsExpression(init)) init = init.expression;
-  if (!ts.isObjectLiteralExpression(init)) throw new Error('ADR-004: PERSISTED_LIMITS is not an object literal');
-  const limits: Record<string, number> = {};
-  for (const property of init.properties) {
-    if (!ts.isPropertyAssignment(property) || !ts.isIdentifier(property.name)) {
-      throw new Error('ADR-004: PERSISTED_LIMITS holds something other than `key: number`');
-    }
-    limits[property.name.text] = numberOf(property.initializer);
-  }
-  return limits;
-}
-
-/** The eight identity limits of the signed draft, §7 (20-07a). */
-const SIGNED_IDENTITY_LIMITS = {
-  principalScopes: 128,
-  scopeBytes: 256,
-  principalScopesBytes: 4096,
-  issuerBytes: 2048,
-  tenantBytes: 289,
-  principalKeyBytes: 2048,
-  principalClaims: 64,
-  claimNameBytes: 256,
-} as const;
-
-/** ADR-004 v0's `budgetKey` member, JSDoc included, as `normalise` writes it. */
-const V0_BUDGET_KEY = '/** Stable across token refresh: issuer, tenant, subject, clientId. Plans and plan budgets key on this. */ readonly budgetKey: string;';
-
-/** The member draft §8.1 puts in its place (B-20-1). */
+/** The member draft §8.1 puts in place of v0's `budgetKey` (B-20-1), as `normalise` writes it. */
 const SIGNED_QUOTA_KEY = '/** Stable across token refresh: issuer, tenant, subject, clientId. Plans and quotas key on this. */ readonly quotaKey: string;';
 
-describe('Phase 20 pending declarations (PHASE_20_PENDING)', () => {
-  it('each names its draft section', () => {
-    for (const [name, section] of Object.entries(PHASE_20_PENDING)) expect(section, name).toMatch(/^§\d+(\.\d+)*( .+)?$/);
+describe('signed values (contracts draft §7, §8.1)', () => {
+  it('Principal carries quotaKey with §8.1\'s comment, and no budgetKey', () => {
+    const text = normalise(sourceDeclarations.get('Principal')!.text);
+    expect(text).toContain(SIGNED_QUOTA_KEY);
+    expect(text).not.toContain('budgetKey');
   });
 
-  it('Principal (§8.1): v0\'s declaration word for word, its budgetKey member replaced by the draft\'s quotaKey member', () => {
-    const v0 = normalise(adrDeclarations.get('Principal')!.text);
-    expect(v0).toContain(V0_BUDGET_KEY);
-    expect(normalise(sourceDeclarations.get('Principal')!.text)).toBe(v0.replace(V0_BUDGET_KEY, SIGNED_QUOTA_KEY));
-  });
-
-  it('PERSISTED_LIMITS (§7): every v0 key keeps its v0 value, and the only other keys are the eight signed identity limits', () => {
-    const v0 = v0PersistedLimits();
-    expect(Object.keys(v0)).toHaveLength(19);
-    expect(v0.recordBytes).toBe(16 * 1024);
-    for (const key of Object.keys(SIGNED_IDENTITY_LIMITS)) expect(Object.hasOwn(v0, key), `${key} is new in §7`).toBe(false);
-    expect({ ...PERSISTED_LIMITS }).toEqual({ ...v0, ...SIGNED_IDENTITY_LIMITS });
+  it('PERSISTED_LIMITS is v0\'s 19 limits and the eight signed identity limits (§7), exactly', () => {
+    expect({ ...PERSISTED_LIMITS }).toEqual({
+      toolNameBytes: 128,
+      goalChars: 500,
+      recordBytes: 16 * 1024,
+      batchBytes: 4 * 1024 * 1024,
+      heldRequestBytes: 8 * 1024,
+      heldResultBytes: 8 * 1024,
+      attestationBytes: 4 * 1024,
+      resultRefBytes: 256,
+      factsBytes: 1024,
+      attempts: 8,
+      planTargets: 10,
+      targetBytes: 128,
+      overrideReasonChars: 500,
+      rulesFired: 16,
+      ruleIdBytes: 64,
+      scores: 16,
+      delegationHops: 8,
+      subjectBytes: 256,
+      roleBytes: 64,
+      principalScopes: 128,
+      scopeBytes: 256,
+      principalScopesBytes: 4096,
+      issuerBytes: 2048,
+      tenantBytes: 289,
+      principalKeyBytes: 2048,
+      principalClaims: 64,
+      claimNameBytes: 256,
+    });
   });
 });
 
@@ -360,10 +307,6 @@ function srcDeclarations(): Map<string, string[]> {
 
 describe('the contract move (20-14b)', () => {
   const declared = srcDeclarations();
-
-  it('every moved declaration is in PHASE_20_PENDING', () => {
-    for (const name of MOVED) expect(Object.hasOwn(PHASE_20_PENDING, name), name).toBe(true);
-  });
 
   it.each(MOVED)('%s is exported from src/contracts.ts, a type or an `as const` constant', (name) => {
     const statement = sourceDeclarations.get(name)?.statement;
@@ -399,8 +342,7 @@ describe('the contract move (20-14b)', () => {
 
 // ─── The stale comments (20-14b Task 2; draft §2.1 rule 6, §8.3, §8.4) ──────────
 
-/** v0's sentence on reserved arguments, as `normalise` writes it; the constant is `RESERVED_ARGUMENTS` in `src/canonical.ts`. */
-const V0_RESERVED_ARGS = '`RESERVED_ARGS` are reserved on every tool';
+/** The sentence that replaced v0's on `RESERVED_ARGS`: the constant is `RESERVED_ARGUMENTS` in `src/canonical.ts`. */
 const RESERVED_ARGUMENTS_SENTENCE = 'The argument names in `RESERVED_ARGUMENTS` (`src/canonical.ts`) are reserved on every tool';
 
 /** Draft §8.4's wording, as the `selfApproval` member's comment. */
@@ -420,10 +362,10 @@ function srcTexts(): [string, string][] {
 }
 
 describe('the stale comments (20-14b)', () => {
-  it('RESERVED_TOOLS: v0\'s declaration word for word, its comment naming RESERVED_ARGUMENTS where v0 says RESERVED_ARGS', () => {
-    const v0 = normalise(adrDeclarations.get('RESERVED_TOOLS')!.text);
-    expect(v0).toContain(V0_RESERVED_ARGS);
-    expect(normalise(sourceDeclarations.get('RESERVED_TOOLS')!.text)).toBe(v0.replace(V0_RESERVED_ARGS, RESERVED_ARGUMENTS_SENTENCE));
+  it('RESERVED_TOOLS: its comment names RESERVED_ARGUMENTS, not v0\'s RESERVED_ARGS', () => {
+    const text = normalise(sourceDeclarations.get('RESERVED_TOOLS')!.text);
+    expect(text).toContain(RESERVED_ARGUMENTS_SENTENCE);
+    expect(text).not.toMatch(/\bRESERVED_ARGS\b/);
     expect(RESERVED_ARGUMENTS).toEqual(['plan_handle', 'hold_id']);
   });
 

@@ -1,15 +1,14 @@
 /**
- * MCPack v2 contracts: the types adapter authors implement and read, in one file. The signed Phase 20 contracts draft
- * (§1.2) keeps this file the source of truth for the types. It holds the identity slice of the accepted interface
- * contracts, ADR-004 v0 (`.planning/phases/16-sdk2-identity-spike/ADR-004-interface-contracts-v0.md`, section
- * "Contracts (v0)"), copied word for word from that block (D-17-12), and, since 20-14b, the adapter interfaces of the
- * draft's §2 (`RiskEngine`, `EvidenceSink`, `CheckpointStore`, `Checkpoint`) with the hash and evidence types they use,
- * moved here word for word from `src/engine/risk-engine.ts`, `src/evidence/sink.ts` and `src/state/store.ts`, which
- * re-export them. test/contracts.test.ts fails if a declaration drifts, or if one is declared anywhere else in `src/`.
+ * MCPack v2 contracts: the types adapter authors implement and read, in one file. It is the source of truth for the
+ * types of ADR-004 v1, the adapter contracts published in docs/contracts.md (signed Phase 20 contracts draft, §1.2):
+ * every declaration here appears there word for word, JSDoc included, and test/contracts.test.ts fails if the two
+ * drift, or if a declaration here is declared anywhere else in `src/`. It holds the identity slice of ADR-004 v0
+ * (D-17-12), with `Principal.quotaKey` renamed from v0's field (§8.1) and the reserved rule lists (§2.1 rule 8), and,
+ * since 20-14b, the adapter interfaces of the draft's §2 (`RiskEngine`, `EvidenceSink`, `CheckpointStore`,
+ * `Checkpoint`) with the hash and evidence types they use, moved here word for word from `src/engine/risk-engine.ts`,
+ * `src/evidence/sink.ts` and `src/state/store.ts`, which re-export them.
  * Types plus `as const` constants only; no runtime logic and no imports.
- * Any change here is an ADR-004 change. The Phase 20 additions (`RESERVED_RULE_PREFIXES`, `RESERVED_RULE_IDS`) come
- * from the signed contracts draft (§2.1 rule 8), and `Principal.quotaKey` is renamed from v0's field (§8.1); they and
- * the moved declarations join ADR-004 v1's block when it is written (20-15b).
+ * Any change here is an ADR-004 change: docs/contracts.md changes with it.
  */
 
 // ── Identity (D6: MCPack verifies callers, never issues identity) ────────────
