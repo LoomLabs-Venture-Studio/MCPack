@@ -728,7 +728,8 @@ function standInStore(count: number, pad = 0) {
 function drainOf(store: ReturnType<typeof standInStore>, sink: EvidenceSink, over: Partial<Parameters<typeof createEvidenceDrain>[0]> = {}) {
   const buffer = new EvidenceBuffer({ limitBytes: 1 << 30, log: () => undefined });
   const drain = createEvidenceDrain({ store, sink, buffer, sinkTimeoutMs: 1_000, gateNow: () => 1, delayMs: 1, pollMs: 10, sendIntervalMs: 0, backoffMs: { min: 2, max: 8 }, ...over });
-  cleanups.push(() => drain.stop());
+  // Bounded (20-RV-4: a stop without a deadline waits for a write in flight), whatever a test left writing.
+  cleanups.push(() => drain.stop({ deadline: performance.now() + 1_000 }));
   return { buffer, drain };
 }
 
@@ -1145,7 +1146,7 @@ describe('20-11a: the final drain (draft §5.1 steps 4 and 5) and the stop (step
     expect(store.state.get(SINK_POSITION_KEY)).toBeUndefined();
   });
 
-  it('a running drain\'s write still out at the deadline is aborted, and the stop never waits on a sink that ignores the abort', async () => {
+  it('a running drain\'s write still out at the deadline is aborted; a stop with a deadline stops waiting for a sink that ignores the abort then', async () => {
     const store = standInStore(2);
     const signals: AbortSignal[] = [];
     const sink = fakeSink((_batch, s) => {
@@ -1161,10 +1162,12 @@ describe('20-11a: the final drain (draft §5.1 steps 4 and 5) and the stop (step
     expect(signals[0]!.aborted).toBe(true);
     // No time was left for a write of its own.
     expect(signals).toHaveLength(1);
-    await drain.stop();
-    expect(performance.now() - t0).toBeLessThan(200 + 1_000);
+    // 20-RV-4: the stop waits for the write the sink still runs, until its deadline (shutdown's start + D).
+    await drain.stop({ deadline: t0 + 400 });
+    expect(performance.now() - t0).toBeGreaterThanOrEqual(400 - 10);
+    expect(performance.now() - t0).toBeLessThan(400 + 1_000);
 
-    // Without a final drain: the stop aborts the write and doesn't wait for the sink's 600 s timeout.
+    // Without a final drain: the stop aborts the write and waits for it until its deadline, not the sink's 600 s timeout.
     const other = standInStore(1);
     const hanging = fakeSink((_batch, s) => {
       signals.push(s);
@@ -1175,8 +1178,8 @@ describe('20-11a: the final drain (draft §5.1 steps 4 and 5) and the stop (step
     await second.drain.start();
     await vi.waitFor(() => expect(hanging.seen).toHaveLength(1), { timeout: 30_000, interval: 5 });
     const t1 = performance.now();
-    await second.drain.stop();
-    expect(performance.now() - t1).toBeLessThan(1_000);
+    await second.drain.stop({ deadline: t1 + 200 });
+    expect(performance.now() - t1).toBeLessThan(200 + 1_000);
     expect(signals.at(-1)!.aborted).toBe(true);
   });
 

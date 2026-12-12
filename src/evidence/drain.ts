@@ -242,15 +242,19 @@ export interface EvidenceDrain {
   finish(options: { readonly deadline: number; readonly flush?: () => Promise<void> }): Promise<FinalDrain>;
   /**
    * Stop: timers cleared, a write in flight aborted; resolves once nothing
-   * runs, or at `deadline` (`performance.now()`; 20-11a). Then the last
-   * record the final drain acknowledged goes to the checkpointer, and the
-   * checkpointer closes by the same deadline (at most one append). Every
-   * call returns the first call's promise.
+   * runs, a sink write that ignores its abort included (20-RV-4), or at
+   * `deadline` (`performance.now()`; 20-11a); without one, it waits for them.
+   * Then the last record the final drain acknowledged goes to the
+   * checkpointer, and the checkpointer closes by the same deadline (at most
+   * one append). Every call returns the first call's promise.
    */
   stop(options?: { readonly deadline?: number }): Promise<void>;
   /** This copy took the drain duty (plan 19-12): read the stored position again and send from there. */
   dutyStarted(): Promise<void>;
-  /** It lost or gave up the duty: a write in flight aborted, the window dropped; resolves once nothing sends. */
+  /**
+   * It lost or gave up the duty: a write in flight aborted, the window dropped; resolves once nothing sends, a sink
+   * write that ignores its abort included (20-RV-4).
+   */
   dutyStopped(): Promise<void>;
   status(): DrainStatus & { readonly position: Position };
 }
@@ -292,7 +296,8 @@ export function readPosition(entry: Versioned<unknown> | undefined): Position {
 /**
  * Resolves with the write's answer, or rejects past `ms` (the controller is
  * aborted then) or once the controller is aborted (20-11a: a sink that
- * ignores its signal holds no stop).
+ * ignores its signal holds no send; the stops still wait for the write
+ * itself, 20-RV-4).
  */
 function withTimeout<T>(run: Promise<T>, ms: number, controller: AbortController): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -309,15 +314,24 @@ function withTimeout<T>(run: Promise<T>, ms: number, controller: AbortController
   });
 }
 
-/** Whether `work` settles by `deadline` (`performance.now()`); never rejects. */
+/** The longest delay `setTimeout` keeps (2^31 − 1 ms); past it, Node fires after 1 ms (`TimeoutOverflowWarning`). */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/**
+ * Whether `work` settles by `deadline` (`performance.now()`); never rejects.
+ * An infinite deadline sets no timer and waits for `work` (20-RV-4: Node
+ * would fire a timer of `Infinity` after 1 ms), as the checkpointer does.
+ */
 function settlesBy(work: Promise<unknown>, deadline: number): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
   const settled = work.then(
     () => true,
     () => true,
   );
+  if (deadline === Number.POSITIVE_INFINITY) return settled;
+  const left = deadline - performance.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(false), Math.max(0, deadline - performance.now()));
+    timer = setTimeout(() => resolve(false), left > 0 ? Math.min(left, MAX_TIMER_MS) : 0);
     timer.unref();
   });
   return Promise.race([settled, expired]).finally(() => clearTimeout(timer));
@@ -370,7 +384,28 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
   let sentAt = Number.NEGATIVE_INFINITY;
   let wait = backoff.min;
   let inFlight: AbortController | undefined;
+  /**
+   * 20-RV-4: every sink write this drain started that hasn't settled, one that ignored its abort included (the drain
+   * stops waiting for a write once it aborts it, the sink may not). The stop and the duty's stop wait for them, so no
+   * write outlives the drain duty's lock or runs under the sink's close.
+   */
+  const writes = new Set<Promise<void>>();
   const counts = { sinkWrites: 0, sinkFailures: 0, lastAckAt: null as number | null };
+
+  /** Follow a write until it settles, whatever the drain stopped waiting for. */
+  const track = (writing: unknown): void => {
+    const settled = Promise.resolve(writing).then(
+      () => undefined,
+      () => undefined,
+    );
+    writes.add(settled);
+    void settled.then(() => writes.delete(settled));
+  };
+
+  /** Resolves once every write this drain started has settled. */
+  const writesSettled = async (): Promise<void> => {
+    while (writes.size > 0) await Promise.all(writes);
+  };
 
   /** Whether this copy sends (plan 19-12): always without a duty, else while it holds it. */
   const sending = (): boolean =>
@@ -513,7 +548,8 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       if (stopped || !sending()) return false;
     }
     const timeoutMs = deadline === undefined ? options.sinkTimeoutMs : Math.min(options.sinkTimeoutMs, deadline - performance.now());
-    if (timeoutMs <= 0) return false;
+    // Nothing is sent once the drain stopped (a refill or a reopen may have run across the stop).
+    if (timeoutMs <= 0 || stopped) return false;
     sentAt = performance.now();
     const batch = window.slice();
     const last = batch[batch.length - 1]!;
@@ -521,7 +557,9 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
     inFlight = controller;
     let acked: unknown;
     try {
-      acked = (await withTimeout(sink.write(batch, controller.signal), timeoutMs, controller))?.ackedThroughSeq;
+      const writing = sink.write(batch, controller.signal);
+      track(writing);
+      acked = (await withTimeout(writing, timeoutMs, controller))?.ackedThroughSeq;
     } catch {
       acked = undefined;
     } finally {
@@ -694,7 +732,8 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
         stopped = true;
         clearTimers();
         inFlight?.abort(new Error('MCPack: the evidence drain stopped.'));
-        if (running !== undefined) await settlesBy(running, stopOptions.deadline ?? Number.POSITIVE_INFINITY);
+        // Its work, and every sink write it started, one that ignores its abort included (20-RV-4), until the deadline.
+        await settlesBy(Promise.all([running, writesSettled()]), stopOptions.deadline ?? Number.POSITIVE_INFINITY);
         // 19-13: a clean shutdown anchors the last acknowledged evidence; 20-11a: the final drain's, at most once.
         if (pendingAnchor !== undefined) options.checkpoints?.acked(pendingAnchor);
         pendingAnchor = undefined;
@@ -726,6 +765,8 @@ export function createEvidenceDrain(options: DrainOptions): EvidenceDrain {
       paced = undefined;
       inFlight?.abort(new Error('MCPack: the evidence drain duty moved to another copy.'));
       await running;
+      // 20-RV-4: the duty's lock is released after this, so a write that ignored its abort is waited for too.
+      await writesSettled();
       window = [];
       windowSizes.length = 0;
       windowBytes = 0;
