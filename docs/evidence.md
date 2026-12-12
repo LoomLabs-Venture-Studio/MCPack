@@ -10,7 +10,7 @@ Every decision MCPack makes leaves an evidence record: each call it allows, hold
 
 Each record is one JSON object. Every record carries the common fields: `v` (0), `seq` (its place in the journal), `ts` (the gate's time, whole milliseconds), `phase`, `decisionId`, `policyHash` (the hash of the rulebook in force), the two chain links `prev` and `evidenceSeq`/`evidencePrev`, and its own `hash`. Then there are two kinds:
 
-- **Caller records**, a decision about someone's request: `authorized` (a call may run), `completed`, `denied`, `held`, `uncertain`, `expired`, `plan` (a `declare_intent`), `approval` and `dead_letter`. They add who asked, as a pseudonym (`principalKey`, keyed with the deployment's `principal` key) and the caller's `role`; the tool (its name, or a keyed hash of a name the gate doesn't serve or one over 128 bytes); the arguments as a keyed hash (`argHash`); the `outcome` (`allow`, `deny` or `hold`) and the rule IDs that fired; the plan and hold IDs; and, in wrap and proxy mode, the `upstream` (`wrap`, or the upstream's ID).
+- **Caller records**, a decision about someone's request: `authorized` (a call may run), `completed`, `denied`, `held`, `uncertain`, `expired`, `plan` (a `declare_intent`), `approval` and `dead_letter`. They add who asked, as a pseudonym (`principalKey`, keyed with the deployment's `principal` key) and the caller's `role`; the tool (its name, or a keyed hash of a name the gate doesn't serve or one over 128 bytes); the arguments as a keyed hash (`argHash`); the `outcome` (`allow`, `deny` or `hold`) and the rule IDs that fired (`rulesFired`; [the evidence vocabulary](evidence-rules.md) lists them); the plan and hold IDs; and, in wrap and proxy mode, the `upstream` (`wrap`, or the upstream's ID).
 - **Gate records**, about the gate itself, with no caller fields: `checkpoint` (the first record, and each hash or key switch or compaction snapshot), `gap` (a repaired torn tail, an accepted truncation), `alarm_gap` (history a checkpoint store can no longer verify, after compaction) and `clock` (the clock alarm raised or cleared, or an operator's clock reset).
 
 **The evidence profile** (the manifest's `evidence.profile`) decides what a caller record may show in clear. Everything else is a keyed hash, which only the deployment's keys can match against a value:
@@ -18,7 +18,7 @@ Each record is one JSON object. Every record carries the common fields: `v` (0),
 | Profile | `facts` | `args` |
 |---|---|---|
 | `minimal` | `null` | none |
-| `facts` (the default) | the facts the rulebook declares for the tool, computed by the gate: the target, the measure and its unit, the effect, the cumulative usage, and flags for mixed scripts and non-ASCII text | none |
+| `facts` (the default) | the facts the rulebook declares for the tool, computed by the gate: the target, the measure and its unit, the effect, the cumulative usage, and flags for mixed scripts and non-ASCII text ([their names](evidence-rules.md#fact-names)) | none |
 | `raw` | as `facts` | the call's arguments in canonical form, on the records that decide a call (`authorized`, `held`, `denied`) and on `plan` records |
 
 Facts are at most 1 KiB per record: a longer value is replaced by a `TruncatedFact` (`{ truncated: true, hash, bytes }`, the keyed hash of the value and its length), and a target with many elements becomes one `TruncatedFact` of their canonical JSON array, in order. A held call keeps the facts its approver saw, and is refused if they don't fit. Choose `raw` only if your sink may hold arguments.
@@ -30,6 +30,7 @@ Facts are at most 1 KiB per record: a longer value is replaced by a `TruncatedFa
 - An approval or dead-letter action against a hold the gate doesn't know has `tool: ''`.
 - A message the raw-input scan refused is a `denied` record with `tool: null`.
 - A call refused because evidence couldn't be written names its cause in `rulesFired` (below).
+- Every rule ID and fact name MCPack writes is listed in [the evidence vocabulary](evidence-rules.md). A 2.x release adds new ones, but never renames or removes one: ignore one you don't know.
 
 The record union is exported as the type `EvidenceRecord` (with `CallerEvidenceRecord` and `GateEvidenceRecord`).
 
@@ -257,7 +258,7 @@ MCPack stops writing records that **start** something: a call allowed to run (`a
 
 **In enforce mode**, while that lasts:
 
-- A call that would run or be held gets the generic refusal, `Refused. (decision dec_…)`, and doesn't run. Its own `denied` record is written, naming the cause in `rulesFired`: `evidence.buffer_full`, `journal.disk_low` or `journal.failed`. The caller sees nothing about storage.
+- A call that would run or be held gets the generic refusal, `Refused. (decision dec_…)`, and doesn't run. Its own `denied` record names the cause in `rulesFired`: `evidence.buffer_full`, `journal.disk_low` or `journal.failed` (see [the evidence vocabulary](evidence-rules.md#evidence-and-journal-when-evidence-cant-be-written)). A failed journal takes no more writes, so a `journal.failed` record is lost; the log line and `refusedD9` below still count the refusal. The caller sees nothing about storage.
 - Calls refused for other reasons are refused and recorded as before.
 - The approver API answers decisions and dead-letter actions with `503 {"error":"journal_unavailable"}`, before it reads or writes anything; the hold stays pending, and the decision can be made again later. In process, `handle.approvals` answers `{ ok: false, reason: 'journal_unavailable' }`, and so does the approver client (`createApproverClient`) for that 503. An approval connector (`runApprovalConnector`) treats it as retryable, as it does `clock_unavailable`: the webhook delivery fails, and the sender's retry presents the hold again. Reading holds still works.
 - The server logs one line per minute per cause, on stderr:
