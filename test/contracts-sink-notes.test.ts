@@ -20,7 +20,7 @@ describe('20-RV-8: what the contracts page says', () => {
     const step = section('- **The journal** flushes whatever is still queued');
     expect(step).toMatch(/safe for a sink that conforms to rule 3/);
     expect(step).toMatch(/file sink is protected across processes by the drain's lock/);
-    expect(step).toMatch(/not safe in this one case: a local write that hangs past this bound/);
+    expect(step).toMatch(/not safe in this one case: a local write, or a checkpoint append to its `checkpoints.jsonl`, that hangs past this bound/);
     expect(step).not.toMatch(/which is safe because a conforming sink is idempotent/);
   });
 
