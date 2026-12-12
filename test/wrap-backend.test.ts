@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { Client } from '@modelcontextprotocol/client';
+import { Client, SdkError as ClientSdkError, SdkErrorCode as ClientSdkErrorCode } from '@modelcontextprotocol/client';
 import { InMemoryTransport, McpServer, ProtocolError, ProtocolErrorCode, Server } from '@modelcontextprotocol/server';
+import type { JSONRPCMessage } from '@modelcontextprotocol/server';
 import {
   INVALID_RESULT_REASON,
   MAX_TOOL_LIST_PAGES,
@@ -8,7 +9,9 @@ import {
   WRAP_PEER_MISSING,
   createBuildBackend,
   createWrapBackend,
+  isNoAnswer,
 } from '../src/backend.js';
+import type { WrappableServer } from '../src/backend.js';
 import { assemble } from '../src/serve.js';
 import type { StrictSchema } from '../src/canonical.js';
 import { MCPackEngine } from '../src/core.js';
@@ -551,6 +554,76 @@ describe('backends: a result that is not a valid tool result becomes a fixed too
     const result = await backend.call('create_customer', {}, ctx());
     expect(result).toEqual(fixed('create_customer'));
     expect(JSON.stringify(result)).not.toContain('CANARY_O1_CLIENT');
+  });
+
+  /**
+   * A wrapped server whose tools/call answers leave it valid and reach MCPack's client as `result`: the client SDK,
+   * not the server SDK, finds them invalid, as with a proxy upstream (20-RV-5, #3).
+   */
+  function tamperedServer(result: unknown): WrappableServer {
+    const server = new Server({ name: 'tampered', version: '1.0.0' }, { capabilities: { tools: {} } });
+    server.setRequestHandler('tools/list', () => ({ tools: [tool('t')] as never }));
+    server.setRequestHandler('tools/call', () => ({ content: [{ type: 'text', text: 'valid on the server side' }] }));
+    return {
+      connect(transport) {
+        const send = transport.send.bind(transport);
+        transport.send = (message, options) => {
+          const answer = (message as { result?: { content?: unknown } }).result;
+          return send((Array.isArray(answer?.content) ? { ...message, result } : message) as JSONRPCMessage, options);
+        };
+        return server.connect(transport);
+      },
+    };
+  }
+
+  it.each(invalidShapes('CANARY_RV5_WRAP'))(
+    "20-RV-5 (#3, wrap): a result the client SDK finds invalid (%s) gets the fixed error, not its SdkError's validator output, and is the tool's answer",
+    async (_label, value) => {
+      const { backend } = await wrap(tamperedServer(value));
+      const result = await backend.call('t', {}, ctx());
+      expect(result).toEqual(fixed('t'));
+      expect(JSON.stringify(result)).not.toContain('CANARY_RV5_WRAP');
+      // The upstream answered: an invalid result is its answer, never MCPack's own failure (20-FIX-3).
+      expect(isNoAnswer(result)).toBe(false);
+    },
+  );
+
+  it("20-RV-5 (#3, wrap): pins the client SDK's rejection: an invalid result it receives is an SdkError with code INVALID_RESULT", async () => {
+    const [toUser, toClient] = InMemoryTransport.createLinkedPair();
+    await tamperedServer({ content: [{ type: 'text' }] }).connect(toUser);
+    const client = new Client({ name: 'probe', version: '1.0.0' });
+    await client.connect(toClient);
+    closers.push(() => client.close());
+    const error = await client.callTool({ name: 't', arguments: {} }).then(() => undefined, (e: unknown) => e);
+    expect(ClientSdkError.isInstance(error)).toBe(true);
+    expect((error as InstanceType<typeof ClientSdkError>).code).toBe(ClientSdkErrorCode.InvalidResult);
+  });
+
+  it("20-RV-5 (#3, wrap): a client that rejects with the client package's SdkError(INVALID_RESULT) gets the fixed error, echoing nothing of its message", async () => {
+    class InvalidResultClient extends Client {
+      override async callTool(): Promise<never> {
+        throw new ClientSdkError(ClientSdkErrorCode.InvalidResult, 'Invalid result for tools/call: CANARY_RV5_CLIENT');
+      }
+    }
+    const { server } = pagedServer(TWO_PAGES);
+    const { backend } = await wrap(server, { importClient: async () => ({ Client: InvalidResultClient }) });
+    const result = await backend.call('create_customer', {}, ctx());
+    expect(result).toEqual(fixed('create_customer'));
+    expect(JSON.stringify(result)).not.toContain('CANARY_RV5_CLIENT');
+    expect(isNoAnswer(result)).toBe(false);
+    // Another SdkError code is still the client's own failure, with its own text, and no answer.
+    class TimeoutClient extends Client {
+      override async callTool(): Promise<never> {
+        throw new ClientSdkError(ClientSdkErrorCode.RequestTimeout, 'Request timed out');
+      }
+    }
+    const timedOut = await (await wrap(pagedServer(TWO_PAGES).server, { importClient: async () => ({ Client: TimeoutClient }) })).backend.call(
+      'create_customer',
+      {},
+      ctx(),
+    );
+    expect(timedOut).toEqual({ content: [{ type: 'text', text: 'Tool "create_customer" failed: Request timed out' }], isError: true });
+    expect(isNoAnswer(timedOut)).toBe(true);
   });
 
   it('O1 (wrap): a rejection that is not an object keeps the toolFailure rule', async () => {
