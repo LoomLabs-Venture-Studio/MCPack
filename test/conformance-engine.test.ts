@@ -587,6 +587,40 @@ describe('checkRiskEngine: broken engines fail exactly the matching checks (CF-E
     expect(report.ok).toBe(true);
   });
 
+  it('CF-E-18: an engine that differs only past core\'s caps, or flips hold between absent and {}, fails D1-D3: they compare its own output', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      let n = 0;
+      const rules = variant({
+        evaluateCall: (ctx) => {
+          n += 1;
+          const many = Array.from({ length: 16 }, (_, i) => ({ id: `sample.r${i}`, severity: 'low' as const }));
+          return asDecision(SAMPLE_ID, ctx, { ...sampleCall(ctx), rulesFired: [...many, { id: `sample.extra${n % 2}`, severity: 'low' }] });
+        },
+      }, 'cf-e-18a');
+      expect(failing(await checkRiskEngine(rules, { contexts: [callContext()] }))).toEqual(['D1', 'D2', 'D3', 'D5', 'D4', 'F5']);
+      let m = 0;
+      const scores = variant({
+        evaluateCall: (ctx) => {
+          m += 1;
+          const many = Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`sample.a${String(i).padStart(2, '0')}`, 1]));
+          return asDecision(SAMPLE_ID, ctx, { ...sampleCall(ctx), scores: { ...many, 'sample.z': m } });
+        },
+      }, 'cf-e-18b');
+      expect(failing(await checkRiskEngine(scores, { contexts: [callContext()] }))).toEqual(['D1', 'D2', 'D3', 'D5', 'D4', 'F5']);
+      let k = 0;
+      const holds = variant({
+        evaluateCall: (ctx) => {
+          k += 1;
+          return { ...asDecision(SAMPLE_ID, ctx, { outcome: 'hold', scores: {}, rulesFired: [] }), hold: k % 2 === 0 ? {} : undefined } as unknown as Decision;
+        },
+      }, 'cf-e-18c');
+      expect(failing(await checkRiskEngine(holds, { contexts: [callContext()] }))).toContain('D1');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('invalid options and a non-engine are refused with MCPack: …, before any check runs', async () => {
     let calls = 0;
     const engine = variant({ evaluateCall: (ctx) => { calls += 1; return asDecision(SAMPLE_ID, ctx, sampleCall(ctx)); } });
