@@ -270,6 +270,7 @@ Carried forward from wave 7 QA and the 17-15 profiling (CTO, 2026-12-07):
 - Phase 21 carry (20-RV-1, CTO decision): within a hold, `held`/`approval`/`completed`/`uncertain` carry the hold's content hash (tool and arguments) as `argHash`, while the run's `authorized` carries the call's argument hash (arguments alone). Both fit the signed shape; choosing one changes stored values, so Phase 21 decides it before the 2.0.0 freeze. v1 §9.1 documents both (20-RV-7).
 - For the board at close-out (20-RV-7): v1 §0.4 says Phase 21 may change only the parts it lists. Settling `argHash`'s input (the Phase 21 carry above) needs the board to add it to that list when accepting v1 (CTO recommendation), or to accept today's two forms as final.
 - Phase 22 carry (20-RV-7): `mcpack manifest check --json` could print the normalised rulebook's `policyHash`, so an auditor can tie every record to the reviewed manifest.
+- Phase 22 carry (20-RV-5): the manifest loader's error names the raw `JSON.parse` message, which can quote the operator's own file (documented text); a wrapped server whose `tools/call` result is a string may not answer until the handler timeout (unverified).
 - 20-16 follow-up decisions (CTO, 2026-12-11; recorded in 20-PHASE-GATE.md at close):
   - run on approval's transport failure recorded as `tool_error`: fixed in Phase 20 as 20-FIX-3 (`lost_reply`, existing values only);
   - torn-tail repair allows exactly 4 MiB, not one maximum batch (44 bytes more): fails closed; Phase 22 carry (hardening), CHANGELOG known limit;
