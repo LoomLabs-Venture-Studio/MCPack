@@ -2,7 +2,7 @@
 
 This page is ADR-004 v1: the contracts between MCPack 2.0 and the code you plug into it. It is for authors of a risk engine, an evidence sink or a checkpoint store, of an identity resolver, and of tools that read MCPack's evidence, events and metrics. It says what each interface is, what MCPack does with it, what it must do, and how far each part is promised to stay as it is.
 
-- **The types** in the code blocks below are `src/contracts.ts`, word for word. That file is the source of truth, and a test (`test/contracts.test.ts`) fails when this page and the file differ.
+- **The types** in the code blocks below are `src/contracts.ts`, word for word. That file is the source of truth, and a test (`test/contracts.test.ts`) fails when this page and the file differ. A block marked as declared elsewhere in `src/` is held to its own file the same way, whole or member by member.
 - **The history** (v0 to v1, the reviews, the board's decisions) and the appendices are in the planning folder: [ADR-004 v1 history](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/.planning/phases/20-adapter-conformance-and-e2e-example/ADR-004-v1-HISTORY.md) with Appendix A (where every change-log item went) and Appendix B (breaking changes on unreleased `main`), and [Appendix C](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/.planning/phases/20-adapter-conformance-and-e2e-example/ADR-004-v1-APPENDIX-C.md) (the amendments to ADR-001, ADR-002 and ADR-003).
 - **What it replaces:** [ADR-004 v0](https://github.com/LoomLabs-Venture-Studio/MCPack/blob/main/.planning/phases/16-sdk2-identity-spike/ADR-004-interface-contracts-v0.md) (accepted 2026-12-05), which stays as the record of the first design.
 
@@ -37,7 +37,7 @@ ADR-004 v0's `Hold`, `Plan`, `PlanStatus` and `ApprovalGrant` are **[INTERNAL]**
 
 - This page holds the whole of v1. Its history and Appendices A–C stay in the planning folder (links above).
 - `src/contracts.ts` is the source of truth for the types. Each type on this page is copied from it with its doc comment, and `test/contracts.test.ts` checks every block marked as a contract block against it.
-- Types declared elsewhere (the conformance suite's options, `MCPackMetrics`, `HoldView`, the approver client's options) are named here and described, not copied: their declarations, with their doc comments, are in the package's type definitions.
+- The [PUBLIC, STABLE] declarations that live elsewhere in `src/` are copied from their own files, with their doc comments, and the test checks them too: whole (the conformance suite's API, `ApproverClientOptions`, `ManifestToolEntry` and `manifestToolPins`, `readFileSinkRecords`) or, where v1 adds members to a larger interface, by member (`MCPackHandle.destroy`, `MCPackApproverListener.whenActive`, `MCPackMetrics`' `clock.recordsLost` and `duties`). Other types (`HoldView`, the rest of `MCPackMetrics`) are named here and described, not copied: their declarations, with their doc comments, are in the package's type definitions.
 
 ### 0.4 Provisional parts
 
@@ -695,7 +695,31 @@ The approver API is served by a listener of its own (`createApproverListener`), 
 
 ### 7.1 `createApproverClient({ journal })` **[PUBLIC, STABLE]**
 
-`ApproverClientOptions` takes exactly one of `socketPath`, `url` and `journal`, a `token` (a string, or a function that returns one or a promise of one) and an optional `timeoutMs`. `journal` is the deployment's `journal.dir`, an absolute path; the client finds the approver socket as `mcpack-approve --journal` does.
+<!-- contract: elsewhere -->
+```ts
+/**
+ * Options for {@link createApproverClient}: exactly one of `socketPath`,
+ * `url` and `journal`, and the client's own token.
+ *
+ * @since v2.0 (Phase 18)
+ */
+export interface ApproverClientOptions {
+  /** The approver listener's Unix socket: an absolute path. */
+  readonly socketPath?: string;
+  /** The approver API's base URL: `https:`, or `http:` to a loopback host. */
+  readonly url?: string | URL;
+  /**
+   * The deployment's journal.dir, an absolute path; the client finds the approver socket as `mcpack-approve --journal` does.
+   *
+   * @since v2.0 (Phase 20)
+   */
+  readonly journal?: string;
+  /** A bearer token for the approver API's audience, or a function giving one before each request. */
+  readonly token: string | (() => string | Promise<string>);
+  /** Per request, in milliseconds; default 30,000. */
+  readonly timeoutMs?: number;
+}
+```
 
 - **Exactly one** of `socketPath`, `url` and `journal`. `journal` must be an absolute path; otherwise construction throws `MCPack: …`. POSIX only.
 - **Construction stays synchronous.**
@@ -712,7 +736,28 @@ The approver API is served by a listener of its own (`createApproverListener`), 
 
 ### 7.2 `listener.whenActive(signal?)` **[PUBLIC, STABLE]**
 
-`MCPackApproverListener.whenActive(signal?: AbortSignal): Promise<void>` resolves once `active` is true. It rejects when the listener closes first, or when `signal` aborts first.
+<!-- contract: MCPackApproverListener members: whenActive -->
+```ts
+interface MCPackApproverListener {
+  /**
+   * Resolves once `active` is true. Rejects when the listener closes first, or when `signal` aborts first.
+   *
+   * - With a journal, `active` means this copy holds the listener duty and its socket is bound; a standby copy may
+   *   never get there. Without a journal, the listener is active until closed.
+   * - Already active: it resolves at once. A resolved promise stays resolved; a new call after this copy lost the
+   *   duty waits again.
+   * - `close()` (including through `destroy()`) rejects pending and later calls with
+   *   `Error('MCPack: the approver listener closed before this copy listened.')`. An aborted `signal` rejects with
+   *   the signal's `reason`.
+   * - At the call, the listener's state comes first: a closed listener rejects with the close error, and an active
+   *   one resolves, before an already-aborted signal is looked at. After the call, whichever happens first decides.
+   *   The abort listener is removed when the promise settles.
+   *
+   * @since v2.0 (Phase 20)
+   */
+  whenActive(signal?: AbortSignal): Promise<void>;
+}
+```
 
 - **What it waits for:** `active === true`.
   - With a journal, that means this copy holds the listener duty and its socket is bound. A standby copy may never get there.
@@ -1224,6 +1269,29 @@ Unknown configuration keys are refused at startup.
 
 `MCPackMetrics` (`v: 1`) is one copy's counts and timings. Readers ignore fields they don't know. Two fields were added in Phase 20; `v` stays `1`:
 
+<!-- contract: MCPackMetrics members: clock.recordsLost duties -->
+```ts
+interface MCPackMetrics {
+  readonly clock: {
+    // … the other clock fields …
+    /** Clock evidence records lost: `raised` or `cleared` records the store refused twice (when written and once more with the next batch), and at a clean shutdown those not confirmed written by the close deadline or not tried because the store had failed. Count since this copy started. */
+    readonly recordsLost: number;
+  };
+  readonly duties: null | Readonly<
+    Record<
+      'listener' | 'events' | 'drain' | 'sweep' | 'compaction',
+      {
+        readonly held: boolean;
+        readonly epoch: number;
+        readonly takeovers: number;
+        /** This copy's writes for the duty refused because the duty's record had changed since the copy read its fence: another copy's compaction restated it, or another copy took the duty. Counted when the duty's re-read confirms it (carry 27); refusals for other reasons aren't counted. Count since this copy started. */
+        readonly fenceRefusals: number;
+      }
+    >
+  >;
+}
+```
+
 - **`clock.recordsLost`:** clock evidence records lost: `raised` or `cleared` records the store refused twice (when written and once more with the next batch), and at a clean shutdown those not confirmed written by the close deadline or not tried because the store had failed. Count since this copy started.
 - **`duties.<name>.fenceRefusals`** (for `listener`, `events`, `drain`, `sweep` and `compaction`, beside `held`, `epoch` and `takeovers`): this copy's writes for the duty refused because the duty's record had changed since the copy read its fence: another copy's compaction restated it, or another copy took the duty. Counted when the duty's re-read confirms it; refusals for other reasons aren't counted. Count since this copy started. All four fenced duties report; the listener duty makes no fenced commits, so its count stays 0.
 - **After `destroy()`.** `metrics()` stays readable after `destroy()` resolves, with the last values (§15.1). The shutdown part of `recordsLost` is visible only then.
@@ -1280,18 +1348,171 @@ The suite checks a risk engine, an evidence sink or a checkpoint store against t
 
 ### 14.2 Exports
 
-| Export | What it is |
-|---|---|
-| `SUITE_VERSION: number`, `CONTRACTS: string` | `1` and `'adr004-v1'` in 2.0.0 |
-| `checkRiskEngine(engine, options?)` | Runs the engine checks; resolves to a `ConformanceReport` |
-| `checkEvidenceSink(open, options)` | Runs the sink checks; `options.readBack` is required |
-| `checkCheckpointStore(open, options?)` | Runs the store checks |
-| `callContext(partial?)`, `planContext(partial?)` | A valid, deep-frozen `CallContext` or `PlanContext`, with defaults for every field not given (a static principal, role `agent`, a tool `sample_tool`) |
-| `sampleEvidenceRecords(count, options?)` | `count` valid, chained evidence records (both chains, real hashes), seeded, with their `setting`; for a sink's own tests |
-| `formatReport(report)` | Plain text, one line per check, failures first; for a CI log. `subject` and messages are display-escaped |
-| Types | `ConformanceReport`, `CheckResult`, `ConformanceProperty`, the options of each check (§14.3), `SinkOpener`, `SinkPlace`, `StoreOpener`, `StorePlace`, `SampleRecordOptions` |
+<!-- contract: elsewhere -->
+```ts
+/** The suite's version: 1 in 2.0.0 (D-20-07). Typed `number`, so a later suite can raise it. */
+export const SUITE_VERSION: number = 1;
 
-**The report.** A `ConformanceReport` has `suiteVersion`, `contracts`, `kind` (`risk_engine`, `evidence_sink`, `checkpoint_store`, or a later kind), `subject` (the engine's `name@version`, the sink's name, or `<location> checkpoint store`; `options.label` overrides), `ok`, `notChecked` (each `{ id, reason }`) and `results`. Each `CheckResult` has `id` (§14.4), `property`, `level` (`required` or `advisory`), `status` (`pass`, `fail` or `skip`), an optional `message` (fixed text plus counts and IDs, never a record's or context's contents), `ms` (three decimals) and optional advisory `measurements`. Later suites add check IDs, properties and kinds: readers ignore values they don't know.
+/** The contracts the suite checks: `'adr004-v1'` in 2.0.0 (D-20-07). Typed `string`, so a later suite can change it. */
+export const CONTRACTS: string = 'adr004-v1';
+
+/** Later suites add properties: readers ignore values they don't know. */
+export type ConformanceProperty =
+  | 'determinism'
+  | 'fail_closed'
+  | 'record_ordering'
+  | 'idempotent_ack'
+  | 'buffer_draining'
+  | 'compare_and_append'
+  | 'read_back'
+  | 'isolation'
+  | 'validation'
+  | (string & {});
+
+export interface CheckResult {
+  /** §3.4, e.g. 'D1', 'C5'. Later suites add IDs: readers ignore ones they don't know. */
+  readonly id: string;
+  readonly property: ConformanceProperty;
+  readonly level: 'required' | 'advisory';
+  readonly status: 'pass' | 'fail' | 'skip';
+  /** Why it failed or was skipped: fixed text plus counts and IDs, never a record's or context's contents. */
+  readonly message?: string;
+  readonly ms: number; // three decimals
+  /** Advisory figures, e.g. { p99Ms, recordsPerSecond, drain256MiBSeconds }. */
+  readonly measurements?: Readonly<Record<string, number>>;
+}
+
+export interface ConformanceReport {
+  readonly suiteVersion: number;
+  readonly contracts: string;
+  readonly kind: 'risk_engine' | 'evidence_sink' | 'checkpoint_store' | (string & {});
+  /** The engine's "name@version", the sink's name, or "<location> checkpoint store"; options.label overrides. */
+  readonly subject: string;
+  /** True only when every required check that applies ran and passed. */
+  readonly ok: boolean;
+  /** Required checks that apply but didn't run, each with why (a hook wasn't given). Non-empty means ok is false. */
+  readonly notChecked: readonly { readonly id: string; readonly reason: string }[];
+  readonly results: readonly CheckResult[];
+}
+
+/**
+ * Plain text for a CI log: a heading line, then one line per check, failures
+ * first, then the checks that didn't run (`notChecked`), then the rest in run
+ * order. The subject, messages and every other text are display-escaped, so
+ * each line stays one line and shows any invisible character.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function formatReport(report: ConformanceReport): string;
+```
+
+The three checks, and the inputs they and an adapter's own tests use:
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * Check a risk engine against ADR-004 v1 (contracts draft §3.4): D1–D5 and
+ * F1–F5 over `contexts`, and PD1–PD3 and PF1–PF3 over `plans` when the engine
+ * has `evaluatePlan`. Checks run one after another, in that order (D4 after
+ * D5). The report's `ok` is true only when every required check that applies
+ * ran and passed (§3.2): F3 and PF3 apply only when `mustNotAllow` and
+ * `mustNotAllowPlans` are given, the plan checks only to an engine with
+ * `evaluatePlan`, and the advisory checks (D4, D5, F4, F5) never count.
+ *
+ * Invalid options, or an `engine` that isn't an object, reject with
+ * `MCPack: …` before any check runs. The suite never rejects for the engine's
+ * fault: a throw, a hang or malformed output is a check's result.
+ *
+ * What it can't prove (§3.6): determinism is checked on the corpus given, not
+ * proven; and everything runs in the caller's process, so the engine's own
+ * state across processes is out of its reach. D4 replaces `globalThis.Date`
+ * while it runs, for the whole process; run nothing else that reads the
+ * clock meanwhile.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function checkRiskEngine(engine: RiskEngine, options?: RiskEngineCheckOptions): Promise<ConformanceReport>;
+
+/**
+ * Check an evidence sink against ADR-004 v1 (contracts draft §2.2, §3.4):
+ * I1–I5 (idempotent acknowledgements), O1–O3 (record ordering), S1–S3
+ * (failing closed) and B1–B2 (draining core's buffer), in that order, each
+ * on fresh storage. `open` makes a new instance over the storage named;
+ * `options.readBack` reads what a storage holds. Without `options.fault`, S3
+ * doesn't run: it is listed in `notChecked`, so `ok` is false (§3.2), and B1
+ * runs without failing writes.
+ *
+ * The report's subject is the first sink's `name`, or `options.label`.
+ * Invalid options reject with `MCPack: …` before anything is opened. The
+ * suite never rejects for the sink's fault: a throw, a hang or a wrong answer
+ * is a check's result, and a call that doesn't settle within three times
+ * `sinkTimeoutMs` stops the run (see the module comment).
+ *
+ * What it can't prove (§3.6): ordering and "held once" are only as strong as
+ * `readBack`; every instance runs in this process, so a race between
+ * processes is out of its reach; and it checks read-back after a reopen, not
+ * durability across a power loss.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function checkEvidenceSink(open: SinkOpener, options: EvidenceSinkCheckOptions): Promise<ConformanceReport>;
+
+/**
+ * Checks a checkpoint store against ADR-004 v1 (contracts draft §2.3, §3.4):
+ * C1–C6, R1–R4, X1–X4 and V1–V2, each on fresh storage the suite names.
+ * Never throws for the store's faults; throws `MCPack: …` for options it
+ * can't use. Every call is judged as core judges it, with core's 10 s
+ * deadline, so a store that never answers takes about 2.5 minutes to report.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function checkCheckpointStore(open: StoreOpener, options?: CheckpointStoreCheckOptions): Promise<ConformanceReport>;
+```
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * A valid, deep-frozen CallContext, with defaults for every field not given (a
+ * static principal, role 'agent', a tool 'sample_tool'). `canonicalArgs` is
+ * computed from `args` with core's canonical JSON; a given one that differs
+ * throws `MCPack: …`. The caller's objects are copied, never frozen.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function callContext(partial?: Partial<CallContext>): CallContext;
+
+/**
+ * The same for PlanContext: a valid, deep-frozen copy with defaults for every
+ * field not given (a static principal, role 'agent', a request for
+ * 'sample_tool', no caps).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function planContext(partial?: Partial<PlanContext>): PlanContext;
+
+/**
+ * `count` valid, chained evidence records (both chains, real hashes), seeded;
+ * for a sink's own tests (contracts draft §3.2). The first is the
+ * deployment's first checkpoint, which every evidence chain starts with; the
+ * rest are caller records. Between them, state records take journal `seq`s
+ * the sink never sees, so `seq` and `evidenceSeq` differ. Every record, and
+ * the result, are deep-frozen; each passes `verifyEvidenceChain` with the
+ * returned `setting`.
+ *
+ * - `seed` (default 1): the same seed gives the same records.
+ * - `setting` (default `{ alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' }`): the hash method and key IDs
+ *   of every hash and tag.
+ * - `clockStepBackMs` (default 0, at most a day): `ts` goes back by this much at the middle record, a clock
+ *   reset (O2). With a `count` of 1 there is no step; otherwise `ts` only rises.
+ * - `probeField` (default false): every caller record carries `"conformanceProbe": 1`, inside both chains (O3).
+ *
+ * `count` is a whole number from 1 to 1,000,000. Invalid input throws
+ * `MCPack: …`.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function sampleEvidenceRecords(count: number, options?: SampleRecordOptions): { readonly records: readonly EvidenceRecord[]; readonly setting: HashSetting };
+```
 
 **What `ok` means.**
 - `ok` is true only when every required check that applies to the adapter ran and passed.
@@ -1307,37 +1528,129 @@ The suite checks a risk engine, an evidence sink or a checkpoint store against t
 
 **`checkRiskEngine`:**
 
-| Option | Default | Notes |
-|---|---|---|
-| `contexts` | 200 generated (seeded) | `CallContext`s |
-| `plans` | 50 generated, when the engine has `evaluatePlan` | `PlanContext`s |
-| `mustNotAllow` | none | F3; without it F3 is skipped, not counted against `ok` |
-| `mustNotAllowPlans` | none | PF3; the same |
-| `roles` | none | The names in `config.roles`. Given: F1 checks that `hold.approverRole` is one of them. Not given: F1 checks only its shape (1–64 UTF-8 bytes, no lone surrogate, not an `Object.prototype` member name) |
-| `repeats` | 5 | D1; 2–100 |
-| `stubWallClock` | `true` | D4; `false` skips D4 (advisory) |
-| `seed` | 1 | |
-| `label` | | Overrides the report's `subject` |
+<!-- contract: elsewhere -->
+```ts
+/**
+ * `checkRiskEngine`'s options (contracts draft §3.3).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface RiskEngineCheckOptions {
+  readonly contexts?: readonly CallContext[]; // default: 200 generated (seeded)
+  readonly plans?: readonly PlanContext[]; // default: 50 generated, when the engine has evaluatePlan
+  readonly mustNotAllow?: readonly CallContext[]; // F3; without it F3 is skipped, not counted against ok
+  readonly mustNotAllowPlans?: readonly PlanContext[]; // PF3; the same
+  /**
+   * The names in config.roles. Given: F1 checks that hold.approverRole is one of them.
+   * Not given: F1 checks only its shape (1–64 UTF-8 bytes, no lone surrogate, not an Object.prototype member name).
+   */
+  readonly roles?: readonly string[];
+  readonly repeats?: number; // D1; default 5, 2–100
+  readonly stubWallClock?: boolean; // D4; default true; false skips D4 (advisory)
+  readonly seed?: number; // default 1
+  readonly label?: string;
+}
+```
 
-**`checkEvidenceSink(open, options)`:** `open` is a `SinkOpener`, `(place: SinkPlace) => EvidenceSink | Promise<EvidenceSink>`; a `SinkPlace` is `{ storage }`, a name matching `[a-z0-9-]{1,32}`. The same `storage` must reach the same data, through a new instance each call.
+**`checkEvidenceSink(open, options)`:**
 
-| Option | Default | Notes |
-|---|---|---|
-| `readBack(place)` | required | What the storage holds, in its order |
-| `fault(place)` | none | Returns `{ down(), up() }`, which make the storage fail and recover. Needed by S3 (else `ok` is false); B1 then also runs with its first two writes failing |
-| `backlogBytes` | 3 MiB (above two batches) | B1; 2 MiB–512 MiB |
-| `sinkTimeoutMs` | 10,000, as core's | B2's bound; 100–600,000 |
-| `seed`, `label` | | |
+<!-- contract: elsewhere -->
+```ts
+/**
+ * Storage the suite names (`[a-z0-9-]{1,32}`). The same `storage` must reach
+ * the same data, through a new instance each call.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface SinkPlace {
+  readonly storage: string;
+}
 
-**`checkCheckpointStore(open, options?)`:** `open` is a `StoreOpener`, `(place: StorePlace) => CheckpointStore | Promise<CheckpointStore>`; a `StorePlace` is `{ storage, deployment }`, the deployment matching `[A-Za-z0-9._-]{1,64}`.
+/**
+ * Opens a sink over the storage named. The suite calls it once for each
+ * instance it needs, sometimes twice with the same `storage` (I4).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export type SinkOpener = (place: SinkPlace) => EvidenceSink | Promise<EvidenceSink>;
 
-| Option | Default | Notes |
-|---|---|---|
-| `fault(place)` | none | Returns `{ down(), up(), tearNextAppend?() }`. Needed by X1 and X2; `tearNextAppend` by X4 (local stores). Missing, those checks don't run and `ok` is false |
-| `wrongCredentials` | none | R4 (remote stores): opens a store for `place` with wrong credentials; `null` states the store has no credentials |
-| `seed`, `label` | | |
+/**
+ * `checkEvidenceSink`'s options (contracts draft §3.3).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface EvidenceSinkCheckOptions {
+  /** Required: what the storage holds, in its order. */
+  readonly readBack: (place: SinkPlace) => Promise<readonly unknown[]>;
+  /** Make the storage fail and recover. Needed by S3 (else ok is false); B1 then also runs with its first two writes failing. */
+  readonly fault?: (place: SinkPlace) => { down(): void | Promise<void>; up(): void | Promise<void> };
+  /** B1; default 3 MiB (above two batches); 2 MiB–512 MiB. */
+  readonly backlogBytes?: number;
+  /** B2's bound; default 10,000, as core's; 100–600,000. */
+  readonly sinkTimeoutMs?: number;
+  readonly seed?: number;
+  readonly label?: string;
+}
+```
 
-**`sampleEvidenceRecords(count, options?)`:** `seed`; `setting` (default `{ alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' }`); `clockStepBackMs`, which makes `ts` go back by that many ms at the middle record (a clock reset), as O2 uses; and `probeField`, which adds `"conformanceProbe": 1` to every caller record, inside both chains, as O3 uses. No MCPack record ever uses this key.
+**`checkCheckpointStore(open, options?)`:**
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * Storage and the deployment the suite names (deployment:
+ * `[A-Za-z0-9._-]{1,64}`). The same `storage` must reach the same data,
+ * through a new instance each call. A local store may ignore `deployment`:
+ * it learns its deployment from its first append.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface StorePlace {
+  readonly storage: string;
+  readonly deployment: string;
+}
+
+/**
+ * Opens a checkpoint store for the place named. The suite calls it once for
+ * each instance it needs, sometimes twice with the same place (R2, C6, X4).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export type StoreOpener = (place: StorePlace) => CheckpointStore | Promise<CheckpointStore>;
+
+/**
+ * `checkCheckpointStore`'s options (contracts draft §3.3).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface CheckpointStoreCheckOptions {
+  /** Needed by X1 and X2; tearNextAppend by X4 (local stores). Missing, those checks don't run and ok is false. */
+  readonly fault?: (place: StorePlace) => { down(): void | Promise<void>; up(): void | Promise<void>; tearNextAppend?(): void | Promise<void> };
+  /** R4 (remote stores): a store for `place` opened with wrong credentials; null states the store has no credentials. */
+  readonly wrongCredentials?: ((place: StorePlace) => CheckpointStore | Promise<CheckpointStore>) | null;
+  readonly seed?: number;
+  readonly label?: string;
+}
+```
+
+**`sampleEvidenceRecords(count, options?)`:**
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * `sampleEvidenceRecords`' options (contracts draft §3.3).
+ *
+ * @since v2.0 (Phase 20)
+ */
+export interface SampleRecordOptions {
+  readonly seed?: number;
+  readonly setting?: HashSetting; // default { alg: 'sha384', contentKeyId: 'c1', principalKeyId: 'p1' }
+  /** Make ts go back by this many ms at the middle record (a clock reset), as O2 uses. */
+  readonly clockStepBackMs?: number;
+  /** Add `"conformanceProbe": 1` to every caller record, inside both chains, as O3 uses. No MCPack record ever uses this key. */
+  readonly probeField?: boolean;
+}
+```
 
 **Rules for openers and hooks:**
 - **The opener** is called once for each instance the suite needs. It may be called several times with the same `storage`: I4, R2, C6, R3 and V2 do. It must return a new instance over the same data each time.
@@ -1445,7 +1758,40 @@ process.exitCode = report.ok ? 0 : 1;
 
 ### 15.1 `handle.destroy()` **[PUBLIC, STABLE]**
 
-`MCPackHandle.destroy(options?: { timeoutMs?: number }): Promise<void>` stops a copy in order, within one bound. Await it before the process exits.
+<!-- contract: MCPackHandle members: destroy -->
+```ts
+interface MCPackHandle {
+  /**
+   * Stop this copy, in a fixed order within one bound (20-CONTRACTS-DRAFT
+   * §5.1; B-20-2). Await it before the process exits.
+   *
+   * - **At once:** every new tool call, `search_tools` and `declare_intent`
+   *   included, gets the generic refusal (rule `gate.closing`, recorded when
+   *   evidence is on); `approvals.decide` and `approvals.act` answer
+   *   `journal_unavailable`; the approver listener closes; hold-event
+   *   delivery and the timers stop; with a journal, the listener, events,
+   *   sweep and compaction duties start stopping.
+   * - **Then, in order:** runs on approval and dispatched calls are awaited
+   *   until ⌊D/2⌋; with a journal, queued records are flushed and the final
+   *   drain sends the evidence up to the journal's head until ⌊7D/8⌋ (when
+   *   this copy holds the drain duty and a sink is configured); at most one
+   *   checkpoint append, then the drain duty is released and the sink closed,
+   *   until D; the duty stops are awaited until D (a compaction already
+   *   running to its end); then the journal and the backend close together,
+   *   each within its own bound.
+   *
+   * D is `options.timeoutMs`: a whole number of milliseconds from 0 to
+   * 600,000, 5,000 by default; 0 means no final drain and no waiting for runs.
+   * An invalid value logs `MCPack: destroy() was given an invalid timeoutMs;
+   * it used 5000 ms.` and uses 5,000. Every call returns the first call's
+   * promise (later options are ignored). It never rejects: a step that fails
+   * is logged and the next one runs. `metrics()` stays readable afterwards.
+   *
+   * @since v1.0; returns a promise and takes `options` since v2.0 (Phase 20)
+   */
+  destroy(options?: { readonly timeoutMs?: number }): Promise<void>;
+}
+```
 
 **The call:**
 - **One bound.** `timeoutMs` bounds the whole shutdown, apart from the journal's and the backend's own close bounds and a compaction already in progress (below).
@@ -1577,7 +1923,67 @@ mcpack manifest pins --tools <file> --upstream <local|wrap|id> [--json]
   | 3 | Something can't be pinned: a schema that isn't JSON, a duplicate or invalid name, a `--tools` file that isn't JSON or isn't an array, or an upstream that answered `tools/list` with a JSON-RPC error or a malformed list |
   | 4 | The command couldn't start or didn't answer within `--timeout-ms` (default 30,000), or the `--tools` file couldn't be read |
 
-**Code helper** (main entry): `manifestToolPins(tools, upstream): readonly ManifestToolEntry[]`, sorted by name. `tools` is a list of `{ name, description?, inputSchema? }`; a `ManifestToolEntry` is `{ name, upstream, inputSchema, description }`, the last two `Digest`s (§10).
+**Code helper** (main entry):
+
+<!-- contract: elsewhere -->
+```ts
+/**
+ * One tool pin (§5.2): the tool's name, where it comes from (`'local'` in
+ * build mode, `'wrap'` in wrap mode, the upstream's ID in proxy mode), and
+ * `sha384` digests of its input schema and description.
+ *
+ * @since v2.0 (Phase 19)
+ */
+export interface ManifestToolEntry {
+  readonly name: string;
+  readonly upstream: string;
+  readonly inputSchema: Digest;
+  readonly description: Digest;
+}
+
+/**
+ * The manifest's `tools` entries for a list of tools **[PUBLIC, STABLE]**
+ * (20-CONTRACTS-DRAFT §5.2; D-20-23 (6)): the pins startup computes for them,
+ * for build mode (`'local'`: each configured tool) and wrap mode (`'wrap'`:
+ * the wrapped server's `tools/list`, gathered over every page). Proxy mode's
+ * pins come from `mcpack manifest pins`, which starts the upstream.
+ *
+ * `tools` is the `tools/list` wire form, `{ name, description?, inputSchema?
+ * }`: `(await client.listTools()).tools` as it comes (the SDK's `Tool` type
+ * fits), or build mode's definitions. Other members are ignored, and each
+ * member is read once. The schema is the JSON Schema the server declares, not
+ * a zod definition.
+ *
+ * Each entry is {@link manifestToolEntry}'s, with the schema before MCPack
+ * adds `plan_handle`; the result is sorted by name in UTF-16 code-unit order
+ * (as canonical JSON sorts keys) and frozen. Every entry is one a deployment
+ * can start with: `loadManifest` accepts it, and startup doesn't refuse its
+ * name.
+ *
+ * Refused with `MCPack: …`, naming the tool by its index (`tools[3]`) and
+ * never repeating a value:
+ * - `upstream` isn't `local`, `wrap` or a valid upstream ID;
+ * - `tools` isn't an array, or one of them isn't an object or can't be read;
+ * - a name that isn't a non-empty string of at most 128 bytes in UTF-8
+ *   (`toolNameBytes`) without a lone surrogate;
+ * - a name that is an `Object.prototype` member name (a rulebook can't name
+ *   it) or one of the standard surface's (`search_tools`, `declare_intent`,
+ *   `call_tool`);
+ * - a name listed twice;
+ * - a description that isn't a string, when given;
+ * - a schema that isn't JSON, or has a lone surrogate (canonical JSON, RFC
+ *   8785, refuses one).
+ *
+ * @param tools - The tools, as `tools/list` lists them
+ * @param upstream - `'local'` (build mode), `'wrap'` (wrap mode) or the proxy upstream's ID
+ * @returns The manifest's `tools` entries, sorted by name
+ * @since v2.0 (Phase 20)
+ */
+export function manifestToolPins(
+  tools: readonly { readonly name: string; readonly description?: string; readonly inputSchema?: unknown }[],
+  upstream: string,
+): readonly ManifestToolEntry[];
+```
 
 - **Input.** It takes `(await client.listTools()).tools` as it comes: the SDK's `Tool` type fits, and other members are ignored. The schemas are the JSON Schema the server declares on the wire, not zod definitions.
   - For wrap mode: the wrapped server's list, gathered over every page (`nextCursor`).
@@ -1618,7 +2024,17 @@ mcpack keys init <file> [--json]
 
 ### 15.4 `readFileSinkRecords` **[PUBLIC, STABLE]**
 
-`readFileSinkRecords(dir: string, options?: { afterEvidenceSeq?: number }): Promise<readonly unknown[]>`
+<!-- contract: elsewhere -->
+```ts
+/**
+ * Every record a file sink holds in `dir`, in order (module comment; §5.4).
+ * Rejects with `MCPack: …` for invalid arguments, a missing or unreadable
+ * directory or file, and a bad line.
+ *
+ * @since v2.0 (Phase 20)
+ */
+export function readFileSinkRecords(dir: string, options?: { readonly afterEvidenceSeq?: number }): Promise<readonly unknown[]>;
+```
 
 - **Reads** every `evidence-<16 digits>.jsonl` in `dir`, in name order, one parsed record per line, as written.
 - **Returns `unknown[]`.** It doesn't check record shapes; `verifyEvidenceChain` (§9.7) does.
