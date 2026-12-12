@@ -615,8 +615,9 @@ function pinRefusal(message: string): Error {
  *   `call_tool`);
  * - a name listed twice;
  * - a description that isn't a string, when given;
- * - a schema that isn't JSON, or has a lone surrogate (canonical JSON, RFC
- *   8785, refuses one).
+ * - a schema that isn't an object, when given (startup refuses one);
+ * - a schema that isn't JSON (NaN or an infinity included), or has a lone
+ *   surrogate (canonical JSON, RFC 8785, refuses one).
  *
  * @param tools - The tools, as `tools/list` lists them
  * @param upstream - `'local'` (build mode), `'wrap'` (wrap mode) or the proxy upstream's ID
@@ -669,12 +670,27 @@ export function manifestToolPins(
     if (description !== undefined && typeof description !== 'string') {
       throw pinRefusal(`${at}.description must be a string when given, but it is ${kindOf(description)}`);
     }
-    // The schema's JSON form, taken once; manifestToolEntry takes the same form of it again, unchanged.
+    // Startup's tool snapshot refuses a schema that isn't an object (`snapshotToolDefinitions`), so no pin is made for one.
+    if (schema !== undefined && (typeof schema !== 'object' || schema === null || Array.isArray(schema))) {
+      throw pinRefusal(`${at}.inputSchema must be an object when given, but it is ${kindOf(schema)}`);
+    }
+    // The schema's JSON form, taken once; manifestToolEntry takes the same form of it again, unchanged. JSON.stringify
+    // writes NaN and the infinities as null: the replacer sees each value as written (after any toJSON), so one is
+    // refused, never pinned as null.
     let wire: unknown;
+    let nonFinite = false;
     try {
-      wire = JSON.parse(JSON.stringify(schema ?? null));
+      const text = JSON.stringify(schema ?? null, (_key, value: unknown) => {
+        const number = typeof value === 'number' ? value : value instanceof Number ? value.valueOf() : undefined;
+        if (number !== undefined && !Number.isFinite(number)) nonFinite = true;
+        return value;
+      });
+      wire = JSON.parse(text);
     } catch {
       throw pinRefusal(`${at}.inputSchema isn't JSON, so the manifest can't pin it`);
+    }
+    if (nonFinite) {
+      throw pinRefusal(`${at}.inputSchema isn't JSON: it holds a number that isn't finite (NaN or an infinity), so the manifest can't pin it`);
     }
     const lone = findLoneSurrogate(wire);
     if (lone !== undefined) {

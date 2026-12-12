@@ -1998,8 +1998,9 @@ export interface ManifestToolEntry {
  *   `call_tool`);
  * - a name listed twice;
  * - a description that isn't a string, when given;
- * - a schema that isn't JSON, or has a lone surrogate (canonical JSON, RFC
- *   8785, refuses one).
+ * - a schema that isn't an object, when given (startup refuses one);
+ * - a schema that isn't JSON (NaN or an infinity included), or has a lone
+ *   surrogate (canonical JSON, RFC 8785, refuses one).
  *
  * @param tools - The tools, as `tools/list` lists them
  * @param upstream - `'local'` (build mode), `'wrap'` (wrap mode) or the proxy upstream's ID
@@ -2020,7 +2021,7 @@ export function manifestToolPins(
   - a name is an `Object.prototype` member name, or one of `RESERVED_TOOLS` (`search_tools`, `declare_intent`, `call_tool`);
   - a name appears twice;
   - a description isn't a string;
-  - a schema isn't JSON or can't be canonicalised (a lone surrogate);
+  - a schema, when given, isn't an object (startup refuses one), isn't JSON (NaN or an infinity included) or can't be canonicalised (a lone surrogate);
   - `upstream` isn't `local`, `wrap` or a valid upstream ID.
 - **Output.** It is the same computation startup uses to pin a tool, with the schema before MCPack adds `plan_handle`. Every entry it returns is one a deployment can start with: the manifest accepts it, and startup doesn't refuse its name.
 

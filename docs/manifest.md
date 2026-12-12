@@ -131,7 +131,7 @@ console.log(JSON.stringify(pins, null, 2));
 
 It is the computation startup uses, with the schema as the server declares it (JSON Schema, not a zod definition); the result is sorted by name and frozen, and other members of a tool are ignored. `mcpack manifest pins --tools <file> --upstream <local|wrap|id>` does the same for a JSON array of tools saved from `tools/list` (`{ name, description?, inputSchema? }`).
 
-Both refuse a list a deployment couldn't start with, naming the tool by its position (`tools[3]`), never by its value: a name that is empty, over 128 bytes in UTF-8, holds a lone surrogate, is an `Object.prototype` member name (such as `constructor`) or one of `search_tools`, `declare_intent` and `call_tool`, or is listed twice; a description that isn't a string; a schema that isn't JSON or holds a lone surrogate. `manifestToolPins` throws `MCPack: tools[3].name …`.
+Both refuse a list a deployment couldn't start with, naming the tool by its position (`tools[3]`), never by its value: a name that is empty, over 128 bytes in UTF-8, holds a lone surrogate, is an `Object.prototype` member name (such as `constructor`) or one of `search_tools`, `declare_intent` and `call_tool`, or is listed twice; a description that isn't a string; a schema that isn't an object, isn't JSON (NaN or an infinity included) or holds a lone surrogate. `manifestToolPins` throws `MCPack: tools[3].name …`.
 
 **Exit codes** of `manifest pins`:
 
