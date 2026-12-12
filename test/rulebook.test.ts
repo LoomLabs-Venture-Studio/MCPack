@@ -9,11 +9,12 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { ToolBackend } from '../src/backend.js';
 import { canonicalise } from '../src/canonical.js';
-import { RESERVED_RULE_PREFIXES } from '../src/contracts.js';
+import { PERSISTED_LIMITS, RESERVED_RULE_PREFIXES } from '../src/contracts.js';
 import type { KeyProvider } from '../src/keys/provider.js';
 import { canonicaliseTarget, evaluateCondition, forwardTarget, MAX_ROLLING_CAPS_PER_TOOL, MAX_TARGET_ELEMENTS, MISSING, readMeasure, resolvePointer, targetOfCall, toPointer, applySteps, groupCount } from '../src/rulebook/target.js';
 import type { NormalisedRulebook, Rulebook } from '../src/rulebook/types.js';
-import { normaliseRulebook, planApproverFor, planCapFor, policyHash } from '../src/rulebook/validate.js';
+import { MAX_ADMISSION_ENTRIES, normaliseRulebook, planApproverFor, planCapFor, policyHash } from '../src/rulebook/validate.js';
+import { recordBytesOf } from '../src/state/records.js';
 import type { RulebookContext } from '../src/rulebook/validate.js';
 import { BUILD_CONFIG_KEYS, WRAP_CONFIG_KEYS, assemble } from '../src/serve.js';
 import { createTestMemoryStateStore } from '../src/state/test-only.js';
@@ -379,6 +380,39 @@ describe('rulebook: loading and normalising', () => {
     const rb = clone();
     rb.admission = { ...admission(), perRole: { 'ops-agent': { openPlans: 64 } } };
     expect(load(rb).rb.admission).toEqual({ ...admission(), perRole: { 'ops-agent': { openPlans: 64 } } });
+  });
+
+  it('20-RV-12 #4a: openPlans and pendingHolds, rulebook-wide or per role, are at most 50 (a person\'s admission record must fit recordBytes); the others are not capped; 50 is accepted', () => {
+    const at = (n: number) => ({ ...admission(), openPlans: n, pendingHolds: n });
+    const ok = clone();
+    ok.admission = { ...at(50), perRole: { 'ops-agent': { openPlans: 50, pendingHolds: 50 } } };
+    expect(load(ok).rb.admission.openPlans).toBe(50);
+    const refuses = (admissionOf: unknown, message: string): void => {
+      const rb = clone();
+      rb.admission = admissionOf;
+      expect(() => load(rb)).toThrow(`MCPack: config.rulebook.${message}`);
+    };
+    refuses(at(51), 'admission.openPlans must be an integer from 0 to 50, but it is number 51.');
+    refuses({ ...admission(), pendingHolds: 51 }, 'admission.pendingHolds must be an integer from 0 to 50, but it is number 51.');
+    refuses({ ...admission(), perRole: { 'ops-agent': { openPlans: 51 } } }, 'admission.perRole["ops-agent"].openPlans must be an integer from 0 to 50, but it is number 51.');
+    refuses({ ...admission(), perRole: { 'ops-agent': { pendingHolds: 120 } } }, 'admission.perRole["ops-agent"].pendingHolds must be an integer from 0 to 50, but it is number 120.');
+    const rate = clone();
+    rate.admission = { ...admission(), perMinute: 100_000, burst: 100_000, deploymentWide: 1_000_000 };
+    expect(load(rate).rb.admission.deploymentWide).toBe(1_000_000);
+  });
+
+  it('20-RV-12 #4a: at the cap, a person\'s admission record at its worst (50 open plans with the longest keys, 50 holds, 60 unused instants, the default above-cap limit) is within recordBytes with room to spare', () => {
+    const key = `plan/hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}`;
+    const at = Number.MAX_SAFE_INTEGER;
+    const worst = {
+      open: Array.from({ length: MAX_ADMISSION_ENTRIES }, () => ({ key, expiresAt: at, auto: false })),
+      holds: Array.from({ length: MAX_ADMISSION_ENTRIES }, () => at),
+      rate: { tokens: 19.999999999999996, at, dry: true },
+      aboveCap: [at, at, at],
+      unused: Array.from({ length: MAX_ADMISSION_ENTRIES + 10 }, () => at),
+    };
+    const bytes = recordBytesOf(`admission/user/hmac-sha512:${'k'.repeat(32)}:${'0'.repeat(128)}`, worst);
+    expect(bytes).toBeLessThan(PERSISTED_LIMITS.recordBytes - 2_500);
   });
 });
 

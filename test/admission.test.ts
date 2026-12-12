@@ -1053,7 +1053,7 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     Object.fromEntries(NAMES_128.map((name) => [name, Array.from({ length: n }, (_, j) => `${j}${'x'.repeat(127)}`)]));
 
   /** A gate over a memory store that keeps every conflict it answers (the writer measures records the same way). */
-  function bigPlans(evidenceProfile?: 'minimal' | 'facts' | 'raw') {
+  function bigPlans(evidenceProfile?: 'minimal' | 'facts' | 'raw', writerRefuses?: (put: Record<string, unknown>) => boolean) {
     const schemas: Record<string, StrictSchema> = Object.fromEntries(
       NAMES_128.map((name) => [name, { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } as StrictSchema]),
     );
@@ -1077,6 +1077,8 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
     const store: MemoryStateStore = {
       ...memory,
       commit: async (batch, o) => {
+        // A stand-in for the writer's own refusal (the measure of the real one is the memory store's, the same).
+        if (writerRefuses?.(batch.put) === true) return { ok: false, conflict: 'record_too_large' };
         const committed = await memory.commit(batch, o);
         if (!committed.ok) refusedByStore.push(committed.conflict);
         return committed;
@@ -1201,6 +1203,42 @@ describe('a plan\'s own record is measured at admission at its largest (20-RV-5)
       expect(f.refusedByStore).toEqual([]);
     }
     expect(await count(f.memory, 'plan/')).toBe(365 - 345 + 1);
+  });
+
+  // ─── 20-RV-12 #4a: the person's admission record ───────────────────────────────
+
+  it('20-RV-12 #4a: the writer\'s record_too_large for a plan\'s batch is the refusal record_too_large, not plan.store_refused', async () => {
+    const f = bigPlans(undefined, (put) => Object.keys(put).some((k) => k.startsWith('plan/')));
+    const reply = await f.declare({ goal: 'g' });
+    expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
+    expect(await evidenceRules(f.memory)).toEqual(['record_too_large']);
+    expect(f.gate.planMetrics().refusals).toEqual({ record_too_large: 1 });
+  });
+
+  it('20-RV-12 #4a: a person\'s admission record that would pass recordBytes is measured at admission: refused record_too_large, nothing written, the store refuses nothing', async () => {
+    const f = bigPlans();
+    expect(statusOf(await f.declare({ goal: 'g' }))).toBe('approved');
+    const person = f.last();
+    let userKey = '';
+    let user: { version: number; value: Record<string, unknown> } | undefined;
+    for await (const [key, entry] of f.memory.scan('')) {
+      if (key.startsWith('admission/') && key.includes('user')) (userKey = key), (user = entry as never);
+    }
+    expect(userKey).not.toBe('');
+    // Above-cap instants up to 100 bytes under the limit: the record is taken as it is, and one more open plan (over
+    // 200 bytes) passes it. The lists the limits don't bound (above-cap, unused) are what the measure at admission is for.
+    const at = Date.now();
+    const withAboveCap = (n: number): Record<string, unknown> => ({ ...user!.value, aboveCap: Array.from({ length: n }, (_, i) => at - i) });
+    let n = 0;
+    while (recordBytesOf(userKey, withAboveCap(n + 1)) <= PERSISTED_LIMITS.recordBytes - 100) n += 1;
+    const bloated = withAboveCap(n);
+    expect(await f.memory.commit({ expect: { [userKey]: user!.version }, put: { [userKey]: bloated } })).toEqual({ ok: true });
+    const plans = await count(f.memory, 'plan/');
+    const reply = await f.gate.callTool(person, 'declare_intent', { tools: NAMES_128, goal: 'g' }, new AbortController().signal);
+    expect(textOf(reply)).toMatch(/^Plan denied\. \(decision dec_/);
+    expect(await count(f.memory, 'plan/')).toBe(plans);
+    expect(f.refusedByStore).toEqual([]);
+    expect(f.gate.planMetrics().refusals).toEqual({ record_too_large: 1 });
   });
 
   // ─── 20-RV-12 #4b: the burst record is measured only where it is written ────────
