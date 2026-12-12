@@ -496,22 +496,41 @@ async function twoWrites(run: CheckRun, records: readonly EvidenceRecord[], firs
 
 /**
  * I4's writes by two instances open at once (each copy of a deployment opens
- * its own, and the drain moves between them): which instance, the range, and
- * the raw answer, the highest evidenceSeq the storage then holds.
+ * its own, and the drain moves between them), one after the other: which
+ * instance, the range, and the raw answer, the highest evidenceSeq the storage
+ * then holds.
  */
 const I4_TOGETHER: readonly (readonly [0 | 1, number, number, number, string])[] = [
   [0, 9, 14, 14, 'the first of two open instances, writing first'],
   [1, 9, 18, 18, 'the second, overlapping it'],
   [0, 13, 20, 20, 'the first again, overlapping what the second wrote'],
   [1, 1, 20, 20, 'the second, replaying everything'],
-  [0, 17, 24, 24, 'the first, overlapping again'],
+];
+
+/**
+ * I4's writes by the same two instances started at the same moment, as a copy
+ * whose write outlives its shutdown's bound runs beside the one that took the
+ * drain over (docs/contracts.md §15.1 step 8): both ranges reach past what is
+ * held (20), so a sink that reads what it holds and then appends, in two
+ * steps, stores 21..24 twice.
+ */
+const I4_AT_ONCE: readonly (readonly [0 | 1, number, number, number, string])[] = [
+  [0, 17, 24, 24, 'the first, started at the same moment as the second'],
+  [1, 19, 24, 24, 'the second, started at the same moment as the first'],
+];
+
+/** I4's last writes, in turn again: replays of what both hold. */
+const I4_AFTER: readonly (readonly [0 | 1, number, number, number, string])[] = [
+  [0, 9, 24, 24, 'the first, replaying after the overlap'],
   [1, 21, 24, 24, 'the second, replaying the last batch'],
 ];
 
 /**
  * I4: a new instance over the same storage answers as I1–I3; so do two
  * instances opened before either writes, with overlapping writes and replays
- * interleaved between them and neither closed in between. readBack holds each
+ * interleaved between them and neither closed in between, and with writes
+ * that start at the same moment (`Promise.all`), which a sink that reads what
+ * it holds and then appends, in two steps, stores twice. readBack holds each
  * evidenceSeq once, exactly as written and in order, after the first two
  * instances and again at the end.
  */
@@ -535,7 +554,11 @@ async function newInstance(run: CheckRun, records: readonly EvidenceRecord[]): P
     together.push(sink);
   }
   const answers: (string | undefined)[] = [];
-  for (const [who, from, to, expected, what] of I4_TOGETHER) answers.push(answered(await run.write(together[who]!, span(records, from, to)), expected, what));
+  const writeBy = (who: 0 | 1, from: number, to: number): Promise<Written> => run.write(together[who]!, span(records, from, to));
+  for (const [who, from, to, expected, what] of I4_TOGETHER) answers.push(answered(await writeBy(who, from, to), expected, what));
+  const atOnce = await Promise.all(I4_AT_ONCE.map(([who, from, to]) => writeBy(who, from, to)));
+  I4_AT_ONCE.forEach(([, , , expected, what], i) => answers.push(answered(atOnce[i]!, expected, what)));
+  for (const [who, from, to, expected, what] of I4_AFTER) answers.push(answered(await writeBy(who, from, to), expected, what));
   for (const sink of together) await run.close(sink);
   const back = await run.readBack();
   return verdict(
@@ -605,12 +628,11 @@ async function ordered(run: CheckRun, records: readonly EvidenceRecord[]): Promi
   return verdict(inOrder(back, records.length) ?? chained(back));
 }
 
-/** O3: records with an unknown field come back unchanged, and pass verifyEvidenceChain. */
+/** O3: records with an unknown field come back exactly as written (unchanged, once each, in order), and pass verifyEvidenceChain. */
 async function unchanged(run: CheckRun, records: readonly EvidenceRecord[]): Promise<CheckOutcome> {
   const back = await inBatches(run, records);
   if (typeof back === 'string') return failed(back);
-  const bySeq = [...back].sort((a, b) => seqOf(a)! - seqOf(b)!);
-  return verdict(heldOnce(back, records, true) ?? chained(bySeq));
+  return verdict(exactly(back, records));
 }
 
 /** S1: under an already-aborted signal, write rejects, or answers a whole number no higher than what was held before. */
@@ -727,8 +749,10 @@ async function drains(run: CheckRun): Promise<CheckOutcome> {
       const contiguous = batch.every((r, i) => r.evidenceSeq === batch[0]!.evidenceSeq + i);
       const bytes = batch.reduce((sum, r) => sum + Buffer.byteLength(JSON.stringify(r), 'utf8'), 0);
       if (!contiguous || bytes > DRAIN_BATCH_BYTES) shape.add(n);
+      // The first two writes fail with the storage down. Until up() has finished, a write is refused at once without
+      // reaching the sink, so up() is never part of a write the drain times (the drain retries after its backoff).
+      if (hooks !== undefined && n > 2 && upState === undefined) throw new Error('MCPack: the conformance suite is bringing the storage up (B1).');
       const failing = hooks !== undefined && n <= 2;
-      if (hooks !== undefined && !failing) await bringUp();
       const timed: Timed | undefined = failing ? undefined : { started: performance.now(), ms: undefined, abortedAt: undefined, timedOut: false };
       if (timed !== undefined) {
         timing.writes.push(timed);

@@ -1081,7 +1081,7 @@ export interface EvidenceSink {
 2. **Never above what it holds** (I5).
    - Core counts an answer at or below what it already holds as a failure, and sends the records again after backoff.
    - Core counts an answer above the batch's last record as that record.
-3. **Idempotent by `evidenceSeq`** (I1–I4), against what the storage holds now. A record at or below the highest the storage holds when the batch is written is skipped, so a replay leaves each record once: across a new instance over the same storage, and across instances open at the same time. Each copy of a deployment opens its own instance, and the drain moves between them.
+3. **Idempotent by `evidenceSeq`** (I1–I4), against what the storage holds now. A record at or below the highest the storage holds when the batch is written is skipped, so a replay leaves each record once: across a new instance over the same storage, and across instances open at the same time, even when their writes start at the same moment (I4 starts two at once). Each copy of a deployment opens its own instance, and the drain moves between them. Reading what the storage holds and appending must therefore be one step, not two.
 4. **Stores records exactly as given**, in `evidenceSeq` order.
    - A sink must not reject, drop or rewrite a field it doesn't know. Phase 21 adds optional fields (§9.3) (O3).
    - `verifyEvidenceChain` must pass over what the sink returns (O1).
@@ -1490,6 +1490,9 @@ export function checkEvidenceSink(open: SinkOpener, options: EvidenceSinkCheckOp
  * Never throws for the store's faults; throws `MCPack: …` for options it
  * can't use. Every call is judged as core judges it, with core's 10 s
  * deadline, so a store that never answers takes about 2.5 minutes to report.
+ * A correct store that never answers while it is down (X1, X2) costs one
+ * more 10 s deadline in each check that gives up on an append, because the
+ * check waits for that append to settle before it reads `latest`.
  *
  * @since v2.0 (Phase 20)
  */
@@ -1712,15 +1715,15 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 | I1 | idempotent_ack | The same batch sent twice: both raw answers are its last `evidenceSeq` |
 | I2 | idempotent_ack | A batch overlapping what is held: the raw answer is its last record |
 | I3 | idempotent_ack | A stale batch, all below what is held: the raw answer is the highest held, never lower. A sink that always answers a huge number fails here and in I5 |
-| I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3. So do two instances opened before either writes, with overlapping writes and replays interleaved between them and neither closed in between. After the first two instances, and at the end, `readBack` holds each `evidenceSeq` once, unchanged, in order, and passes `verifyEvidenceChain` |
+| I4 | idempotent_ack | A new instance over the same storage, given a replay, answers as I1–I3. So do two instances opened before either writes, with overlapping writes and replays interleaved between them and neither closed in between, and with writes of both started at the same moment (`Promise.all`). After the first two instances, and at the end, `readBack` holds each `evidenceSeq` once, unchanged, in order, and passes `verifyEvidenceChain` |
 | I5 | idempotent_ack | Every raw answer is a whole number, and none is above the highest record `readBack` shows with every record before it (an answer of n says 1..n are held) |
 | O1 | record_ordering | `readBack` is contiguous from 1, ascending, and passes `verifyEvidenceChain` |
 | O2 | record_ordering | With a clock reset in the records (`ts` going down), order still follows `evidenceSeq`, and O1 holds |
-| O3 | record_ordering | Records carrying an unknown optional field (`probeField`) are stored and read back unchanged, and pass `verifyEvidenceChain` |
+| O3 | record_ordering | Records carrying an unknown optional field (`probeField`) are stored and read back unchanged, once each and in `evidenceSeq` order (`readBack` is not sorted before it is judged), and pass `verifyEvidenceChain` |
 | S1 | fail_closed | With an already-aborted signal, `write` rejects, or resolves acknowledging no new record: its raw answer is a whole number no higher than the highest record held before the call. A sink that ignores the signal and acknowledges the batch fails. Partial writes are S2's concern |
 | S2 | fail_closed | A `write` aborted partway (§14.3), then replayed, leaves each record once, with nothing torn, in order, passing `verifyEvidenceChain` |
 | S3 | fail_closed | After `fault.down()`, `write` rejects and never acknowledges. After `up()` and a replay, `readBack` is exactly 1..n: each record once, unchanged, in order, passing `verifyEvidenceChain` |
-| B1 | buffer_draining | Core's real drain and buffer run over an in-memory journal stand-in with a `backlogBytes` backlog (the first two writes failing when `fault` is given). Asserts: core's startup check takes the sink (its `name` is 1–128 characters); the buffer reaches 0 bytes; the acknowledgement reaches the head; every batch is at most 1 MiB and contiguous; `readBack` is exactly 1..head, as for S3 |
+| B1 | buffer_draining | Core's real drain and buffer run over an in-memory journal stand-in with a `backlogBytes` backlog (the first two writes failing when `fault` is given; the fault's `up()` runs between the second write and the next, and is no write's time: until it settles, the stand-in refuses the drain's retries without reaching the sink). Asserts: core's startup check takes the sink (its `name` is 1–128 characters); the buffer reaches 0 bytes; the acknowledgement reaches the head; every batch is at most 1 MiB and contiguous; `readBack` is exactly 1..head, as for S3 |
 | B2 | buffer_draining | Required bound: each 1 MiB batch is acknowledged within `sinkTimeoutMs`. A slower sink never drains, and D9 would refuse gated calls. Advisory figures: records per second, and seconds to drain the 256 MiB default buffer |
 
 **Checkpoint store** (sample checkpoints are built with core's digest; V2 and R3 first append deployment A's first checkpoint, so a local store has learned A):
@@ -1746,7 +1749,7 @@ Level "required" unless marked advisory. Each check runs on fresh storage.
 
 **Why X4 is local only.** A local store writes files, where a crash mid-write leaves a partial line, and the store must cut it (the reference store cuts a torn last line at open). A remote store's append is one request, and the service makes it atomic or not. The suite can't make a service tear a write. X2 (a failed append leaves the history unchanged) and C6 cover how a remote append fails.
 
-**A store that never answers.** Each call to a store gets core's 10-second deadline, and every call is judged, so a store that never answers takes about 2.5 minutes to report. Where a check needs the store to refuse what it was given (X3, R3, R4, V1, V2), no answer by the deadline fails it: the store holds the signal or checkpoint it must refuse. A store that is down (X1, X2) may wait until its signal aborts. After an append it gave up on, a check waits up to one more deadline for that append to settle before it reads `latest`, so an append that lands just after its deadline shows in the history.
+**A store that never answers.** Each call to a store gets core's 10-second deadline, and every call is judged, so a store that never answers takes about 2.5 minutes to report. A store that is correct but never answers while it is down costs one more 10 s deadline in each check that gives up on an append (the check waits for that append to settle before it reads `latest`), so the figure is a floor for that store. Where a check needs the store to refuse what it was given (X3, R3, R4, V1, V2), no answer by the deadline fails it: the store holds the signal or checkpoint it must refuse. A store that is down (X1, X2) may wait until its signal aborts. After an append it gave up on, a check waits up to one more deadline for that append to settle before it reads `latest`, so an append that lands just after its deadline shows in the history.
 
 ### 14.5 Running it without Vitest
 
@@ -1778,7 +1781,7 @@ process.exitCode = report.ok ? 0 : 1;
 ### 14.6 What the suite can't prove
 
 - **Ordering and "held once"** are only as strong as the author's `readBack`.
-- **One process.** The suite opens every instance in the caller's process. It can catch a race between instances in one process, not between processes, for example in a remote store.
+- **One process.** The suite opens every instance in the caller's process. It can catch a race between instances in one process, not between processes, for example in a remote store. A sink whose idempotence rests on a cache shared within its process (a module-level map, say) can pass the suite and still duplicate records across processes: keep the check in the storage, where every process sees it.
 - **Durability.** It checks read-back after a reopen, not durability across a power loss. It can't prove an adapter syncs before acknowledging.
 - **Engine determinism** is checked on the corpus given, not proven.
 
@@ -1904,7 +1907,7 @@ It differs from the running drain:
 - **Then the journal and the backend close, together.** Both run even after start + D.
 
 The two closes:
-- **The journal** first waits, within the same bound, for the drain duty's release and for step 1's duty stops (a copy that stopped sending has then zeroed its heartbeat, so another copy takes the duty at once), then flushes whatever is still queued, writes the clock records and releases its locks. Its bound is `durableWaitTimeoutMs`: default 2,000 ms, range 100–60,000. A sink write that never settles, even past its abort, holds the locks back for this bound only, and the sink's `close()` (step 7) is never called under it: another copy may then take the drain and write while it still runs, which is safe because a conforming sink is idempotent against what its storage holds now, across instances open at the same time (rule 3, §9.4).
+- **The journal** first waits, within the same bound, for the drain duty's release and for step 1's duty stops (a copy that stopped sending has then zeroed its heartbeat, so another copy takes the duty at once), then flushes whatever is still queued, writes the clock records and releases its locks. Its bound is `durableWaitTimeoutMs`: default 2,000 ms, range 100–60,000. A sink write that never settles, even past its abort, holds the locks back for this bound only, and the sink's `close()` (step 7) is never called under it: another copy may then take the drain and write while it still runs. That is safe for a sink that conforms to rule 3 (§9.4): one that is idempotent against what its storage holds now, across instances open at the same time, including writes that overlap. MCPack's file sink is protected across processes by the drain's lock, not by itself (within one process its instances take turns, for the evidence files and for the checkpoint file), so it is not safe in this one case: a local write, or a checkpoint append to its `checkpoints.jsonl`, that hangs past this bound while another copy appends to the same files. A cross-process lock for the file sink is planned.
 - **The backend:**
   - proxy mode stops the upstream: up to 2,000 ms after ending its stdin, then up to 2,000 ms after `SIGTERM`, then `SIGKILL`;
   - wrap mode closes the in-memory client;

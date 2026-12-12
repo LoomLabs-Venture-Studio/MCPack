@@ -42,6 +42,8 @@ import {
   hangingSinks,
   memorySinks,
   overlapChangingSinks,
+  probeReorderingSinks,
+  racingSinks,
   reorderingEmptyAnswerSinks,
   reorderingSinks,
   replayReorderingSinks,
@@ -421,8 +423,12 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     ['acknowledges a record before holding it', ackBeforeHoldSinks, ['I4', 'I5']],
     // M1: what it holds is read once per instance, so two instances open at once (two copies) store records twice.
     ['reads what it holds once per instance', cachingSinks, ['I4']],
+    // 20-RV-8: reads what it holds now, but not atomically with its append: two instances writing at the same moment store records twice.
+    ['reads what it holds and appends in two steps (not atomic across instances)', racingSinks, ['I4']],
+    // 20-RV-8: O3 reads back in order, unsorted.
+    ['reverses a batch whose records carry an unknown field', probeReorderingSinks, ['O3']],
     // O2 asserts "and O1 holds", so a sink that reorders fails both; so does every check that reads back what it wrote.
-    ['reorders each batch', reorderingSinks, ['I4', 'O1', 'O2', 'S2', 'S3', 'B1']],
+    ['reorders each batch', reorderingSinks, ['I4', 'O1', 'O2', 'O3', 'S2', 'S3', 'B1']],
     // #6: replays and overlaps, read back in order, unchanged, and through verifyEvidenceChain.
     ['moves a replayed record to the end', replayReorderingSinks, ['I4']],
     ['changes the records of a batch that overlaps what it holds', overlapChangingSinks, ['I4', 'S3']],
@@ -506,6 +512,44 @@ describe('checkEvidenceSink: broken sinks fail exactly their checks (draft §3.4
     }
     const opener = await checkEvidenceSink(thrower, { readBack: h.readBack, sinkTimeoutMs: 100 });
     for (const text of texts(opener)) expect(text).not.toContain(SENTINEL);
+  }, SUITE_MS);
+});
+
+describe('checkEvidenceSink: B1 does not charge the fault hook\'s up() to the drain\'s write (20-RV-8)', () => {
+  it('a slow up() (twice sinkTimeoutMs): no write reaches the sink under an aborted signal, B1 and B2 pass', async () => {
+    const h = memorySinks();
+    const aborted: number[] = [];
+    let ups = 0;
+    const open: SinkOpener = async (place) => {
+      const sink = await h.open(place);
+      return {
+        name: sink.name,
+        write: (batch, signal) => {
+          // S1 and S2 abort their writes on purpose: only B1's are the drain's.
+          if (signal.aborted && place.storage.startsWith('b1-')) aborted.push(batch[0]!.evidenceSeq);
+          return sink.write(batch, signal);
+        },
+        close: () => sink.close(),
+      };
+    };
+    const fault = (place: SinkPlace): { down(): void; up(): Promise<void> } => {
+      const hooksOf = h.fault(place);
+      return {
+        down: () => hooksOf.down(),
+        up: async () => {
+          ups += 1;
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          hooksOf.up();
+        },
+      };
+    };
+    // S3's up() is slow too; it is no write's time.
+    const report = await checkEvidenceSink(open, { readBack: h.readBack, fault, sinkTimeoutMs: 100 });
+    expect(result(report, 'B1')).toMatchObject({ status: 'pass' });
+    expect(result(report, 'B2')).toMatchObject({ status: 'pass' });
+    expect(aborted).toEqual([]);
+    // S3's, and B1's.
+    expect(ups).toBe(2);
   }, SUITE_MS);
 });
 
@@ -705,8 +749,8 @@ describe('checkEvidenceSink: a stalled sink costs one bound, not one per check',
   }, SUITE_MS);
 
   it('a stall later on: the checks before it stand', async () => {
-    // I1-I3 write six times and I4 ten: the seventeenth write is I5's first.
-    const h = hangingSinks(16);
+    // I1-I3 write six times and I4 twelve: the nineteenth write is I5's first.
+    const h = hangingSinks(18);
     const report = await checkEvidenceSink(h.open, hooks(h, { sinkTimeoutMs: 100 }));
     expect(report.results.slice(0, 4).every((r) => r.status === 'pass')).toBe(true);
     expect(result(report, 'I5').status).toBe('skip');

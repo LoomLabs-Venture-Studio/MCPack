@@ -179,6 +179,26 @@ export function cachingSinks(): SinkHarness {
   return harness({ cachesHeld: true });
 }
 
+/**
+ * Reads what its storage holds now (rule 3) and stores after a wait (a round trip, an fsync): correct while writes
+ * come one at a time, and two open instances whose writes overlap in time store the same records twice (20-RV-8).
+ */
+export function racingSinks(): SinkHarness {
+  return harness({
+    store: async (storage, fresh) => {
+      await sleep(5);
+      append(storage, fresh);
+    },
+  });
+}
+
+/** Reverses a batch's new records when they carry an unknown field (O3's probe), and keeps every other batch in order. */
+export function probeReorderingSinks(): SinkHarness {
+  return harness({
+    store: (storage, fresh) => append(storage, fresh.some((r) => 'conformanceProbe' in r) ? [...fresh].reverse() : fresh),
+  });
+}
+
 /** Acknowledges five above what it holds: I1–I5 (draft §3.4 I3: "a sink that always answers a huge number fails here and in I5"). */
 export function tooHighSinks(): SinkHarness {
   return harness({ answer: (held) => held + 5 });
@@ -314,20 +334,31 @@ export function abortIgnoringSinks(): SinkHarness {
   return harness({ checksSignal: false });
 }
 
-/** Writes record by record, a macrotask apart; on an abort mid-write it leaves half a record behind as held: S2. */
+/** Each storage's turn, for a sink that keeps its writes apart (below). */
+const turns = new WeakMap<MemoryStorage, Promise<unknown>>();
+
+/**
+ * Writes record by record, a macrotask apart; on an abort mid-write it leaves half a record behind as held: S2. Its
+ * writes take turns per storage, as a real sink's storage keeps them apart, so it is atomic across instances (I4 holds).
+ */
 export function tearingSinks(): SinkHarness {
   return harness({
-    store: async (storage, fresh, signal) => {
-      for (const record of fresh) {
-        if (signal.aborted) {
-          const half = Object.fromEntries(Object.entries(record).slice(0, 4));
-          storage.records.push(half);
-          storage.held = record.evidenceSeq;
-          throw fail('aborted mid-write');
+    store: (storage, fresh, signal) => {
+      const run = async (): Promise<void> => {
+        for (const record of fresh.filter((r) => r.evidenceSeq > storage.held)) {
+          if (signal.aborted) {
+            const half = Object.fromEntries(Object.entries(record).slice(0, 4));
+            storage.records.push(half);
+            storage.held = record.evidenceSeq;
+            throw fail('aborted mid-write');
+          }
+          append(storage, [record]);
+          await nextMacrotask();
         }
-        append(storage, [record]);
-        await nextMacrotask();
-      }
+      };
+      const next = (turns.get(storage) ?? Promise.resolve()).then(run, run);
+      turns.set(storage, next.catch(() => undefined));
+      return next;
     },
   });
 }
