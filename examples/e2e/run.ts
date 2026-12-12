@@ -43,7 +43,7 @@
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -75,10 +75,11 @@ const FAULTS = {
   'drop-first-evidence': "the sink's first record is removed before the audit, as if the drain had never sent it",
   'view-differs': 'the approver is shown 2500 cents (the request, its display and the facts) where 25000 cents will run',
   'drop-last-checkpoint': "the last checkpoint is removed from the sink's checkpoints.jsonl before the audit, as if the shutdown had not anchored the sink's last record",
+  'evidence-after-delivery': "the upstream notes the journal's size from before the run's authorized record, as if the gate had delivered the call before writing it",
 } as const;
 type Fault = keyof typeof FAULTS;
 /** The faults the upstream itself plays (counting-upstream.mjs): the gate passes MCPACK_E2E_FAULT on to it. */
-const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown']);
+const UPSTREAM_FAULTS: ReadonlySet<Fault> = new Set<Fault>(['deliver-twice', 'deliver-at-shutdown', 'evidence-after-delivery']);
 
 const PLAN = {
   goal: 'Refund two invoices for one customer',
@@ -681,6 +682,61 @@ try {
           : { evidenceSeq: record.evidenceSeq, phase: record.phase },
       ),
     ) + `; ${caller.length} caller records, ${expectedCallerRecords} expected`,
+  );
+
+  // Evidence before acting: the gate writes a call's authorized record, durably, before the call may run.
+  // The upstream noted the journal's size as each call arrived; `mcpack journal verify` on a copy of that
+  // many bytes says which evidence records they held (complete batches only: a batch still being written
+  // is reported as the tail, not read). Its seq must start at 1: a compaction would have replaced the file.
+  const journalNow = readFileSync(join(journalDir, 'journal'));
+  const authorizedRecords = caller.filter((record) => record.phase === 'authorized');
+  const seenAtDelivery: string[] = [];
+  const evidenceProblems: string[] =
+    authorizedRecords.length === ledger.length ? [] : [`${authorizedRecords.length} authorized records for ${ledger.length} deliveries`];
+  for (const [index, delivery] of ledger.entries()) {
+    const what = `delivery ${delivery.n} (${delivery.tool})`;
+    const authorized = authorizedRecords[index];
+    const completed = caller.find(
+      (record) =>
+        authorized !== undefined &&
+        record.phase === 'completed' &&
+        record.tool === authorized.tool &&
+        record.holdId === authorized.holdId &&
+        record.evidenceSeq > authorized.evidenceSeq,
+    );
+    if (authorized === undefined || completed === undefined || authorized.tool !== delivery.tool || (authorized.holdId !== null) !== (delivery._meta !== undefined)) {
+      evidenceProblems.push(`${what}: no authorized and completed record of its own, in delivery order`);
+      continue;
+    }
+    if (delivery.journalBytes === undefined || delivery.journalBytes > journalNow.length) {
+      evidenceProblems.push(`${what}: the ledger notes no journal size within the journal (${String(delivery.journalBytes)} of ${journalNow.length} bytes)`);
+      continue;
+    }
+    const copy = join(runDir, `journal-at-delivery-${delivery.n}`);
+    mkdirSync(copy, { mode: 0o700 });
+    writeFileSync(join(copy, 'journal'), journalNow.subarray(0, delivery.journalBytes), { mode: 0o600 });
+    const atDelivery = await mcpack(['journal', 'verify', copy, '--json']);
+    const prefix = parsed(atDelivery.stdout) as { seq?: { first?: unknown } | null; evidenceSeq?: { last?: unknown } | null; damage?: unknown } | undefined;
+    const heldThrough = prefix?.evidenceSeq?.last;
+    if (atDelivery.code !== 0 || prefix?.damage !== null || prefix.seq?.first !== 1 || typeof heldThrough !== 'number') {
+      evidenceProblems.push(`${what}: mcpack journal verify on the journal's first ${delivery.journalBytes} bytes: exit ${atDelivery.code}: ${atDelivery.stdout.trim()} ${atDelivery.stderr.trim()}`);
+      continue;
+    }
+    if (!(authorized.evidenceSeq <= heldThrough && heldThrough < completed.evidenceSeq)) {
+      evidenceProblems.push(
+        `${what}: when it arrived the journal held evidence through evidenceSeq ${heldThrough}, ` +
+          `but its authorized record is evidenceSeq ${authorized.evidenceSeq} and its completed record ${completed.evidenceSeq}`,
+      );
+      continue;
+    }
+    seenAtDelivery.push(`${authorized.evidenceSeq} <= ${heldThrough} < ${completed.evidenceSeq}`);
+  }
+  check(
+    evidenceProblems.length === 0,
+    'auditor',
+    `evidence before acting: as each of the ${ledger.length} calls reached the upstream, the journal already held its authorized record and not yet its completed one ` +
+      `(mcpack journal verify on the journal's bytes as the upstream found them; authorized <= held < completed: ${seenAtDelivery.join(', ')})`,
+    evidenceProblems.join('\n'),
   );
 
   const verified = await mcpack(['journal', 'verify', journalDir, '--json', '--checkpoints', checkpointsFile]);

@@ -90,6 +90,15 @@ describe('the ledger file', () => {
     expect(() => parseLedger('{"n":1,"tool":"x","arguments":{},"_meta":"k"}\n')).toThrow(/line 1/);
     expect(() => parseLedger('{"n":1,"tool":"x","arguments":{},"extra":1}\n')).toThrow(/line 1/);
   });
+
+  it("journalBytes, the journal's size when the call arrived, is kept when it is a whole number from 0, and fails the ledger otherwise", () => {
+    const read = parseLedger('{"n":1,"tool":"x","arguments":{},"journalBytes":4096}\n{"n":2,"tool":"x","arguments":{},"journalBytes":0}\n');
+    expect(read.map((delivery) => delivery.journalBytes)).toEqual([4096, 0]);
+    expect(parseLedger('{"n":1,"tool":"x","arguments":{}}\n')[0]!.journalBytes).toBeUndefined();
+    for (const bad of ['-1', '1.5', '"4096"', 'null', '1e300']) {
+      expect(() => parseLedger(`{"n":1,"tool":"x","arguments":{},"journalBytes":${bad}}\n`), bad).toThrow(/line 1/);
+    }
+  });
 });
 
 describe('checkDelivery', () => {

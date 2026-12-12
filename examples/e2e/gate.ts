@@ -94,7 +94,9 @@ try {
         id: UPSTREAM_ID,
         transport: 'stdio',
         command: process.execPath,
-        args: [here('./counting-upstream.mjs'), `--ledger=${join(dir, 'ledger.jsonl')}`],
+        // The ledger, and the journal's file, whose size the upstream notes at each delivery
+        // (the documented `journal` file in journal.dir: see docs/journal.md, "The directory").
+        args: [here('./counting-upstream.mjs'), `--ledger=${join(dir, 'ledger.jsonl')}`, `--journal=${join(dir, 'journal', 'journal')}`],
         // The upstream gets PATH plus the variables named here. This one is only
         // the example's self-test switch (see counting-upstream.mjs).
         env: ['MCPACK_E2E_FAULT'],

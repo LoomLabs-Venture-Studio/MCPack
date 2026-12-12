@@ -11,23 +11,38 @@
  * Without `--ledger` it records nothing (as when `mcpack manifest pins` starts
  * it only to list its tools).
  *
+ * With `--journal=<file>`, the gate's journal file, each line also notes the
+ * journal's size when the call arrived (`journalBytes`). The gate writes a
+ * call's `authorized` evidence record, durably, before the call may run, so
+ * the journal up to that size already holds it: the auditor checks that
+ * with `mcpack journal verify` on a copy of those bytes.
+ *
  * Self-tests of the example's checks, chosen by `MCPACK_E2E_FAULT` in its
  * environment. Each makes the run fail:
  * - `deliver-twice`: it records a call MCPack runs on approval twice, as if
  *   the gate had sent it twice;
  * - `deliver-at-shutdown`: when its stdin ends (the gate stopping), it
  *   records the call MCPack ran on approval again, as if something had
- *   delivered it a second time during the shutdown.
+ *   delivered it a second time during the shutdown;
+ * - `evidence-after-delivery`: for the call MCPack runs on approval, it
+ *   notes the journal's size from its previous delivery, as if the gate had
+ *   delivered the call before writing its `authorized` record.
  */
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, statSync } from 'node:fs';
 import { Server } from '@modelcontextprotocol/server';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 
-const ledgerArg = process.argv.slice(2).find((arg) => arg.startsWith('--ledger='));
-const ledger = ledgerArg === undefined ? undefined : ledgerArg.slice('--ledger='.length);
+/** The value of `--<name>=<value>`, or undefined. */
+const option = (name) => {
+  const arg = process.argv.slice(2).find((given) => given.startsWith(`--${name}=`));
+  return arg === undefined ? undefined : arg.slice(`--${name}=`.length);
+};
+const ledger = option('ledger');
+const journal = option('journal');
 const fault = process.env.MCPACK_E2E_FAULT;
 const deliverTwice = fault === 'deliver-twice';
 const deliverAtShutdown = fault === 'deliver-at-shutdown';
+const evidenceAfterDelivery = fault === 'evidence-after-delivery';
 
 const INVOICE_ID = {
   type: 'string',
@@ -71,9 +86,11 @@ const INVOICES = {
 let deliveries = 0;
 /** The last call MCPack ran on approval (it carries MCPack's execution ID), for `deliver-at-shutdown`. */
 let lastRun;
+/** The journal's size noted at the previous delivery, for `evidence-after-delivery`. */
+let previousJournalBytes = 0;
 
-/** Append one delivery to the ledger, before the call is answered. */
-function record(params) {
+/** Append one delivery to the ledger, before the call is answered; `journalBytes` when the journal is known. */
+function record(params, journalBytes) {
   if (ledger === undefined) return;
   deliveries += 1;
   const line = {
@@ -81,6 +98,7 @@ function record(params) {
     tool: params.name,
     arguments: params.arguments ?? null,
     ...(params._meta === undefined ? {} : { _meta: params._meta }),
+    ...(journalBytes === undefined ? {} : { journalBytes }),
   };
   appendFileSync(ledger, `${JSON.stringify(line)}\n`);
 }
@@ -91,10 +109,13 @@ server.setRequestHandler('tools/list', () => ({ tools: TOOLS }));
 
 server.setRequestHandler('tools/call', (request) => {
   const params = request.params;
-  record(params);
   const ranOnApproval = params._meta?.['mcpack/execution-id'] !== undefined;
+  // The journal's size now, as the call arrives: its authorized record must already be in these bytes.
+  const journalBytes = journal === undefined ? undefined : statSync(journal).size;
+  record(params, evidenceAfterDelivery && ranOnApproval ? previousJournalBytes : journalBytes);
+  previousJournalBytes = journalBytes ?? 0;
   if (ranOnApproval) lastRun = params;
-  if (deliverTwice && ranOnApproval) record(params);
+  if (deliverTwice && ranOnApproval) record(params, journalBytes);
   const args = params.arguments ?? {};
   const invoice = typeof args.invoice_id === 'string' && Object.hasOwn(INVOICES, args.invoice_id) ? INVOICES[args.invoice_id] : undefined;
   if (params.name === 'lookup_invoice' && invoice !== undefined) {
