@@ -941,6 +941,38 @@ describe('the evidence vocabulary (draft §8.6; plan 20-15c)', () => {
       expect([...sampleVocabulary().factNames.keys()].sort()).toEqual(['effect', 'hold.request_too_large', 'target.<i>']);
     });
 
+    /** #13's own sample: what sits inside a template's `${…}`, what `+` builds, and a list index beside a path. */
+    const SAMPLE_13 = {
+      'contracts.ts': 'export interface Rec { readonly rulesFired: readonly string[]; readonly facts: Readonly<Record<string, unknown>> | null }',
+      'core.ts': [
+        "import type { Rec } from './contracts.js';",
+        "export const record = (rulesFired: readonly string[], facts: Rec['facts'] = null): Rec => ({ rulesFired, facts });",
+        // A rule ID and a fact name inside a template's ${…}.
+        "export const nested = () => `${String(record(['plan.inner'], { 'gate.inner': 1 }).facts)}`;",
+        // A rule ID and a fact name built with +.
+        "export const plus = (reason: string) => record(['target.' + reason]);",
+        "export function plusFacts(i: number): Rec { const out: Record<string, unknown> = {}; out['slot.' + i] = 1; return record([], out); }",
+        // A list element's index and a composite target's path: two fact names, kept apart.
+        "export function both(i: number, tokens: readonly string[]): Rec { const out: Record<string, unknown> = {}; out[`target.${i}`] = 1; out[`target.${tokens.join('.')}`] = 2; return record([], out); }",
+      ].join('\n'),
+    };
+
+    it("#13: the collector visits a template's ${…}, follows +, and keeps a list index apart from a path", { timeout: SLOW }, () => {
+      const v = collectVocabulary(virtualProgram(SAMPLE_13), VIRTUAL_ROOT);
+      expect([...v.ruleIds.keys()]).toEqual(['plan.inner']);
+      expect([...v.templates.keys()]).toEqual(['target.<reason>']);
+      expect([...v.factNames.keys()].sort()).toEqual(['gate.inner', 'slot.<n>', 'target.<n>', 'target.<value>']);
+      // A page that lists the index form but not the path form misses the path form.
+      const page: Catalogue = {
+        ruleIds: new Set(['plan.inner']),
+        templates: new Map([['target.<reason>', []]]),
+        reservedPrefixes: [...RESERVED_RULE_PREFIXES],
+        reservedIds: [...RESERVED_RULE_IDS],
+        factNames: new Set(['gate.inner', 'slot.<n>', 'target.<n>']),
+      };
+      expect(catalogueProblems(v, page)).toEqual([`fact name target.<value> (src/core.ts:7) is missing from ${CATALOGUE_PATH}`]);
+    });
+
     it('a rule ID outside the reserved lists (foo.bar) fails the M4 check, named', { timeout: SLOW }, () => {
       expect(reservedProblems(sampleVocabulary())).toEqual(['rule ID foo.bar (src/core.ts:14) is outside RESERVED_RULE_PREFIXES and RESERVED_RULE_IDS']);
     });
