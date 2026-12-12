@@ -8,7 +8,8 @@
  *   `evidence-<first evidenceSeq, 16 digits>.jsonl`. A file is closed for
  *   writing when the next line would take it past `maxFileBytes` (default
  *   64 MiB); a line longer than that gets a file of its own.
- * - **Durable before acknowledged.** A batch's lines are written and the file
+ * - **Durable before acknowledged.** A batch's lines are written (in full: a write the kernel cuts short is
+ *   continued, and one that takes no bytes fails the write, so nothing short is acknowledged) and the file
  *   fsynced (and the directory, when a file was created) before `write`
  *   resolves; a file is fsynced before the next one is started.
  * - **Idempotent by `evidenceSeq`,** against what its files hold now
@@ -170,6 +171,24 @@ async function syncDir(io: FileSinkIo, dir: string): Promise<void> {
     if (errorCode(error) !== 'EINVAL') throw error;
   } finally {
     await handle.close();
+  }
+}
+
+/**
+ * Write all of `text` to `handle`. A write the kernel cuts short (the disk fills partway; a signal) resolves with the
+ * count it wrote, not an error, so the rest is written in further calls; one that takes no bytes throws, so the
+ * caller never acknowledges lines that aren't fully in the file.
+ */
+async function writeAll(handle: FileHandle, text: string): Promise<void> {
+  const total = Buffer.byteLength(text, 'utf8');
+  let written = 0;
+  let bytes: Buffer | undefined;
+  while (written < total) {
+    // The usual write is one call with the string as it is; a short one continues from the byte it stopped at.
+    const { bytesWritten } = bytes === undefined ? await handle.write(text) : await handle.write(bytes, written, total - written);
+    if (!(bytesWritten > 0)) throw new Error('MCPack: a write to an evidence file wrote no bytes (the disk may be full).');
+    written += bytesWritten;
+    if (written < total) bytes ??= Buffer.from(text, 'utf8');
   }
 }
 
@@ -349,7 +368,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         if (current === undefined || !continues || (current.bytes > 0 && current.bytes + bytes > maxFileBytes)) {
           // Finish the file (written and fsynced) before the next one starts.
           if (current !== undefined) {
-            if (text !== '') await current.handle.write(text);
+            if (text !== '') await writeAll(current.handle, text);
             await current.handle.sync();
             await current.handle.close();
             current = undefined;
@@ -363,7 +382,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
         last = seq;
       }
       if (last === held) return { ackedThroughSeq: held };
-      if (text !== '') await current!.handle.write(text);
+      if (text !== '') await writeAll(current!.handle, text);
       await current!.handle.sync();
       if (created) await syncDir(io, dir);
     } catch (error: unknown) {
@@ -461,7 +480,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     }
     const handle = await io.open(checkpointsPath, 'a', 0o600);
     try {
-      await handle.write(`${canonicalise(cp, { undefinedMembers: 'omit' })}\n`);
+      await writeAll(handle, `${canonicalise(cp, { undefinedMembers: 'omit' })}\n`);
       await handle.sync();
     } finally {
       await handle.close();
