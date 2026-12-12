@@ -1645,13 +1645,40 @@ describe('BIN-8: manifest pins --tools', () => {
       });
     };
     await refused(Uint8Array.from([0x5b, 0xff, 0x5d]), 'isn\'t valid UTF-8');
-    await refused('[{"name": "a"},', 'isn\'t valid JSON (Unexpected end of JSON input)');
+    await refused('[{"name": "a"},', 'isn\'t valid JSON');
     await refused({ tools: DEFINITIONS }, 'must hold a JSON array of tools as tools/list lists them, but it holds an object');
     await refused('"a"', 'must hold a JSON array of tools as tools/list lists them, but it holds a string');
     await refused('null', 'must hold a JSON array of tools as tools/list lists them, but it holds null');
     await refused([...DEFINITIONS, { name: 'call_tool' }], 'can\'t be pinned: tools[2].name is reserved by MCPack\'s standard tool surface (search_tools, declare_intent, call_tool); rename the tool.');
     await refused([{ name: 'a', description: 5 }], 'can\'t be pinned: tools[0].description must be a string when given, but it is a number.');
     await refused('[{"name": "a", "inputSchema": {"type": "object", "title": "\\ud800"}}]', 'can\'t be pinned: tools[0].inputSchema has a string with a lone (unpaired) UTF-16 surrogate, which canonical JSON (RFC 8785) refuses, so the manifest can\'t pin it.');
+  });
+});
+
+describe('BIN-8: manifest pins --tools, the file\'s content (20-RV-5, #14)', () => {
+  const SENTINEL = 'SENTINEL_TOOLS_FILE_7c1d';
+  const file = (content: string | Uint8Array): string => {
+    const path = join(MANIFESTS, `tools-rv5-${++manifests}.json`);
+    writeFileSync(path, content);
+    return path;
+  };
+
+  it.each([
+    ['text that isn\'t JSON', SENTINEL],
+    ['a broken member', `[{"name": "${SENTINEL}" x}]`],
+    ['a cut array', `[{"name": "${SENTINEL}"},`],
+  ])('%s: a fixed refusal naming the file, never its content or the parser\'s message (exit 3)', async (_label, content) => {
+    const path = file(content);
+    const run = await cli(['manifest', 'pins', '--tools', path, '--upstream', 'local']);
+    expect(run).toEqual({ code: MCPACK_EXIT.invalid, stdout: '', stderr: `mcpack: the tools file ${JSON.stringify(path)} isn't valid JSON\n` });
+    expect(run.stderr).not.toContain(SENTINEL);
+  });
+
+  it('a UTF-8 byte order mark is ignored, as the manifest file\'s is: the pins are those of the same file without it', async () => {
+    const tools = JSON.stringify([{ name: 'a', inputSchema: { type: 'object' } }]);
+    const withBom = await cli(['manifest', 'pins', '--tools', file(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(tools)])), '--upstream', 'local']);
+    expect(withBom).toEqual(await cli(['manifest', 'pins', '--tools', file(tools), '--upstream', 'local']));
+    expect(withBom.code).toBe(MCPACK_EXIT.ok);
   });
 });
 
