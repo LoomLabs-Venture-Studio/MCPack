@@ -1281,6 +1281,45 @@ describe('20-RV-4: the stop waits for a sink write in flight, and sets no timer 
       overflow: false,
     });
   });
+
+  it('finding 2 (b): a stop that comes while the final drain records an acknowledgement waits for it: the position is committed, then anchored at the stop', async () => {
+    const store = standInStore(3);
+    const { calls, checkpoints } = checkpointCalls();
+    let up = false;
+    const sink = fakeSink(async (batch) => {
+      if (!up) throw new Error('down');
+      return { ackedThroughSeq: batch[batch.length - 1]!.evidenceSeq };
+    });
+    let acking: (() => void) | undefined;
+    let ackReached!: () => void;
+    const reached = new Promise<void>((resolve) => (ackReached = resolve));
+    const { buffer, drain } = drainOf(store, sink, {
+      checkpoints,
+      backoffMs: { min: 60_000, max: 60_000 },
+      // The final drain's acknowledgement waits here, between the sink's answer and the position's commit.
+      beforeAck: () =>
+        up
+          ? new Promise<void>((resolve) => {
+              acking = resolve;
+              ackReached();
+            })
+          : Promise.resolve(),
+    });
+    await startBuffer(buffer, store);
+    await drain.start();
+    await vi.waitFor(() => expect(sink.seen).toHaveLength(1), { timeout: 30_000, interval: 5 });
+    up = true;
+    const finishing = drain.finish({ deadline: performance.now() + 10_000 });
+    await reached;
+    // The shutdown's step 6 comes now (its step 5 stopped waiting): the stop must not cut the commit short.
+    const stopping = drain.stop({ deadline: performance.now() + 10_000 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    acking!();
+    expect(await finishing).toEqual({ target: 3, acked: 3 });
+    await stopping;
+    expect(readPosition(store.state.get(SINK_POSITION_KEY))).toEqual({ evidenceSeq: 3, seq: 6 });
+    expect(calls).toEqual(['acked 3', 'close by deadline']);
+  });
 });
 
 // ─── Several copies: every reference file sink (19-12; I-5) ────────────────────
