@@ -685,17 +685,28 @@ export interface MCPackServer {
 
 /**
  * A single captured analytics event. Discriminated union by `type`.
- * Stored in-memory only; resets on process restart (REQ-v11-analytics-storage).
+ * Kept in memory only, never persisted; a copy's events start empty when it
+ * starts (REQ-v11-analytics-storage).
+ *
+ * Since v2.0 (Phase 19), `call` and `denial` events are read from evidence
+ * records: those this copy commits, and those other copies wrote as this copy
+ * reads them from the journal, not the journal's history
+ * (`src/evidence/analytics-view.ts`). A deployment without evidence (roles
+ * only, no journal) takes them at the decision, with the same mapping.
+ * Searches and misses are not decisions and have no record.
  *
  * - `search`: a `search_tools` invocation (carries query, role, returned tool names, ts).
- * - `call`: a successful `tools/call` for a non-search tool (carries tool, role, ts).
- * - `denial`: a `tools/call` rejected by RBAC or missing handler — opaque "Unknown tool"
- *   was returned to the caller (carries tool, role, ts).
+ * - `call`: a call that ran: a `completed` record with outcome `allow`, whatever
+ *   the tool answered (carries tool, role, ts).
+ * - `denial`: a refused call: a `denied` record, whatever refused it. A check-back
+ *   on a held call, a malformed `call_tool` and a raw-scan refusal are not denials
+ *   (carries tool, role, ts). `tool` is the name as recorded: a name outside the
+ *   gate's snapshot, or over 128 bytes, is its keyed hash.
  * - `miss`: a `search_tools` call whose ranked-and-filtered results were empty
  *   (carries query, role, ts). Coexists with a `search` event for the same call.
  *
  * `role` is always a string — empty string `''` represents "undefined role"
- * (the gate records `role ?? ''`).
+ * (the record's role, `?? ''`).
  *
  * @since v1.1 (Phase 9)
  */

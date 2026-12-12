@@ -1,15 +1,29 @@
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import { PERSISTED_LIMITS, RESERVED_RULE_IDS, RESERVED_RULE_PREFIXES, RESERVED_TOOLS } from '../src/contracts.js';
+import {
+  CALLER_PHASES,
+  GATE_PHASES,
+  HASH_ALGS,
+  PERSISTED_LIMITS,
+  RESERVED_RULE_IDS,
+  RESERVED_RULE_PREFIXES,
+  RESERVED_TOOLS,
+} from '../src/contracts.js';
+import { RESERVED_ARGUMENTS } from '../src/canonical.js';
+import * as digest from '../src/crypto/digest.js';
 import * as root from '../src/index.js';
+import * as store from '../src/state/store.js';
 
 // src/contracts.ts is the identity slice of ADR-004's accepted "Contracts (v0)"
 // block, copied word for word (D-17-12). These tests fail if a declaration in
 // it drifts from the ADR text: a renamed field, a changed optionality, an
 // edited or dropped JSDoc comment, or a declaration the slice must not hold.
-// Declarations the signed Phase 20 contracts draft adds or changes are listed
-// in PHASE_20_PENDING and tested by value instead, until ADR-004 v1 exists.
+// Declarations the signed Phase 20 contracts draft adds, changes or moves here
+// (20-14b: the adapter types of draft §2 and the hash and evidence types they
+// use) are listed in PHASE_20_PENDING and tested by value instead, until
+// ADR-004 v1 exists.
 
 const SOURCE = readFileSync(new URL('../src/contracts.ts', import.meta.url), 'utf8');
 const ADR = readFileSync(
@@ -17,7 +31,47 @@ const ADR = readFileSync(
   'utf8',
 );
 
-/** The exported declarations the Phase 17 slice holds, and nothing else. */
+/** The declarations src/contracts.ts moved here in 20-14b (draft §1.2, §2): declared once, here, and re-exported from their old modules. */
+const MOVED = [
+  // §8.3: the hash types.
+  'HASH_ALGS',
+  'HashAlg',
+  'Digest',
+  'KeyedDigest',
+  'HashSetting',
+  // §2.1: the risk engine.
+  'Outcome',
+  'Severity',
+  'RuleHit',
+  'Limits',
+  'Decision',
+  'PlanView',
+  'CallContext',
+  'PlanRequest',
+  'PlanContext',
+  'RiskEngine',
+  // §4: the evidence record union and its member types.
+  'TruncatedFact',
+  'Facts',
+  'ApprovalEvidence',
+  'CALLER_PHASES',
+  'CallerEvidencePhase',
+  'GATE_PHASES',
+  'GateEvidencePhase',
+  'EvidencePhase',
+  'ClockEvidence',
+  'EvidenceBase',
+  'ToolRef',
+  'CallerEvidenceRecord',
+  'GateEvidenceRecord',
+  'EvidenceRecord',
+  // §2.2 to §2.4: the sink, the checkpoint store and the checkpoint.
+  'Checkpoint',
+  'CheckpointStore',
+  'EvidenceSink',
+];
+
+/** The exported declarations src/contracts.ts holds, and nothing else: the Phase 17 identity slice, the Phase 20 additions and the moved types. */
 const SLICE = [
   'DelegationHop',
   'Principal',
@@ -31,19 +85,54 @@ const SLICE = [
   'PERSISTED_LIMITS',
   'RESERVED_RULE_PREFIXES',
   'RESERVED_RULE_IDS',
+  ...MOVED,
 ];
 
 /**
- * Declarations the signed Phase 20 contracts draft (`20-CONTRACTS-DRAFT.md`, signed 2026-12-11) adds or changes, each
- * with the section that defines it. ADR-004 v0 has no block for them, so each is tested by its exact value below
- * instead of word for word against v0. 20-15b removes this map once `docs/contracts.md` holds the v1 block and this
- * test compares against it.
+ * Declarations the signed Phase 20 contracts draft (`20-CONTRACTS-DRAFT.md`, signed 2026-12-11) adds, changes or
+ * moves into this file, each with the section that defines it. ADR-004 v0 has no block for them, or v1's differs from
+ * v0's, so each is tested below instead of word for word against v0: by its exact value, or, for a moved one, as
+ * declared here and nowhere else in `src/` (20-14b). 20-15b removes this map once `docs/contracts.md` holds the v1
+ * block and this test compares against it.
  */
 const PHASE_20_PENDING: Readonly<Record<string, string>> = {
   RESERVED_RULE_PREFIXES: '§2.1 rule 8',
   RESERVED_RULE_IDS: '§2.1 rule 8',
-  PERSISTED_LIMITS: '§7',
+  PERSISTED_LIMITS: '§7 (its comment: §2.1 rule 6)',
   Principal: '§8.1',
+  RESERVED_TOOLS: '§1.2 (its comment names RESERVED_ARGUMENTS; 20-14b)',
+  HASH_ALGS: '§8.3',
+  HashAlg: '§8.3',
+  Digest: '§8.3',
+  KeyedDigest: '§8.3',
+  HashSetting: '§8.3',
+  Outcome: '§2.1',
+  Severity: '§2.1',
+  RuleHit: '§2.1',
+  Limits: '§2.1',
+  Decision: '§2.1',
+  PlanView: '§2.1',
+  CallContext: '§2.1',
+  PlanRequest: '§2.1',
+  PlanContext: '§2.1',
+  RiskEngine: '§2.1',
+  TruncatedFact: '§4',
+  Facts: '§4',
+  ApprovalEvidence: '§4 (its selfApproval comment: §8.4)',
+  CALLER_PHASES: '§4',
+  CallerEvidencePhase: '§4',
+  GATE_PHASES: '§4',
+  GateEvidencePhase: '§4',
+  EvidencePhase: '§4',
+  ClockEvidence: '§4',
+  EvidenceBase: '§4',
+  ToolRef: '§4',
+  CallerEvidenceRecord: '§4',
+  GateEvidenceRecord: '§4',
+  EvidenceRecord: '§4',
+  Checkpoint: '§2.4',
+  CheckpointStore: '§2.3',
+  EvidenceSink: '§2.2',
 };
 
 interface Declaration {
@@ -101,7 +190,7 @@ describe('src/contracts.ts matches ADR-004 v0 (D-17-12)', () => {
     expect(adrDeclarations.has('CallerStatusCheck')).toBe(true);
   });
 
-  it('exports exactly the Phase 17 identity slice', () => {
+  it('exports exactly the contract declarations', () => {
     expect([...sourceDeclarations.keys()].sort()).toEqual([...SLICE].sort());
     // CallerStatusCheck is Phase 18's (run on approval).
     expect(sourceDeclarations.has('CallerStatusCheck')).toBe(false);
@@ -238,5 +327,128 @@ describe('Phase 20 pending declarations (PHASE_20_PENDING)', () => {
     expect(v0.recordBytes).toBe(16 * 1024);
     for (const key of Object.keys(SIGNED_IDENTITY_LIMITS)) expect(Object.hasOwn(v0, key), `${key} is new in §7`).toBe(false);
     expect({ ...PERSISTED_LIMITS }).toEqual({ ...v0, ...SIGNED_IDENTITY_LIMITS });
+  });
+});
+
+// ─── The contract move (20-14b; draft §1.2, §2) ────────────────────────────────
+
+const SRC = fileURLToPath(new URL('../src/', import.meta.url));
+
+/** Every name a file of `src/` declares (an interface, type alias, class, enum, function or variable, at any depth), with the files that declare it. */
+function srcDeclarations(): Map<string, string[]> {
+  const found = new Map<string, string[]>();
+  const files = readdirSync(SRC, { recursive: true, encoding: 'utf8' }).filter((path) => path.endsWith('.ts')).sort();
+  for (const path of files) {
+    const file = ts.createSourceFile(path, readFileSync(`${SRC}${path}`, 'utf8'), ts.ScriptTarget.Latest, true);
+    const visit = (node: ts.Node): void => {
+      if (
+        (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || ts.isClassDeclaration(node)
+          || ts.isEnumDeclaration(node) || ts.isFunctionDeclaration(node) || ts.isVariableDeclaration(node))
+        && node.name !== undefined && ts.isIdentifier(node.name)
+      ) {
+        const name = node.name.text;
+        const where = found.get(name) ?? [];
+        if (!where.includes(path)) where.push(path);
+        found.set(name, where);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(file);
+  }
+  return found;
+}
+
+describe('the contract move (20-14b)', () => {
+  const declared = srcDeclarations();
+
+  it('every moved declaration is in PHASE_20_PENDING', () => {
+    for (const name of MOVED) expect(Object.hasOwn(PHASE_20_PENDING, name), name).toBe(true);
+  });
+
+  it.each(MOVED)('%s is exported from src/contracts.ts, a type or an `as const` constant', (name) => {
+    const statement = sourceDeclarations.get(name)?.statement;
+    expect(statement, `${name} is declared in src/contracts.ts`).toBeDefined();
+    const exported = ts.canHaveModifiers(statement!)
+      && (ts.getModifiers(statement!) ?? []).some((modifier) => modifier.getText() === 'export');
+    expect(exported, `${name} is exported`).toBe(true);
+    if (ts.isVariableStatement(statement!)) {
+      const init = statement.declarationList.declarations[0]!.initializer;
+      expect(init !== undefined && ts.isAsExpression(init) && init.type.getText() === 'const', `${name} is \`as const\``).toBe(true);
+    } else {
+      expect(ts.isInterfaceDeclaration(statement!) || ts.isTypeAliasDeclaration(statement!), `${name} is a type`).toBe(true);
+    }
+  });
+
+  it.each(SLICE)('%s is declared in src/contracts.ts and nowhere else in src/', (name) => {
+    expect(declared.get(name)).toEqual(['contracts.ts']);
+  });
+
+  it('the stored execution no longer shares the public ExecutionRecord\'s name', () => {
+    expect(declared.get('ExecutionRecord')).toEqual(['approvals/dead-letter.ts']);
+    expect(declared.get('StoredExecution')).toEqual(['holds/hold-store.ts']);
+  });
+
+  it('the old modules re-export the moved constants: one array each', () => {
+    expect(HASH_ALGS).toEqual(['sha256', 'sha384', 'sha512']);
+    expect(digest.HASH_ALGS).toBe(HASH_ALGS);
+    expect(store.HASH_ALGS).toBe(HASH_ALGS);
+    expect(store.CALLER_PHASES).toBe(CALLER_PHASES);
+    expect(store.GATE_PHASES).toBe(GATE_PHASES);
+  });
+});
+
+// ─── The stale comments (20-14b Task 2; draft §2.1 rule 6, §8.3, §8.4) ──────────
+
+/** v0's sentence on reserved arguments, as `normalise` writes it; the constant is `RESERVED_ARGUMENTS` in `src/canonical.ts`. */
+const V0_RESERVED_ARGS = '`RESERVED_ARGS` are reserved on every tool';
+const RESERVED_ARGUMENTS_SENTENCE = 'The argument names in `RESERVED_ARGUMENTS` (`src/canonical.ts`) are reserved on every tool';
+
+/** Draft §8.4's wording, as the `selfApproval` member's comment. */
+const SIGNED_SELF_APPROVAL = '/** `selfApproval` is always `false` in 2.0. Self-approval is refused (ADR-003 §5.2); the field stays so a later release can record an allowed one. */ readonly selfApproval: boolean;';
+
+/** A declaration's text with each JSDoc line's leading ` * ` removed, then normalised: its comment as prose. */
+function prose(name: string): string {
+  return normalise(sourceDeclarations.get(name)!.text.replace(/^\s*\*(?!\/)\s?/gm, ''));
+}
+
+/** The text of every file of `src/`, by path. */
+function srcTexts(): [string, string][] {
+  return readdirSync(SRC, { recursive: true, encoding: 'utf8' })
+    .filter((path) => path.endsWith('.ts'))
+    .sort()
+    .map((path) => [path, readFileSync(`${SRC}${path}`, 'utf8')]);
+}
+
+describe('the stale comments (20-14b)', () => {
+  it('RESERVED_TOOLS: v0\'s declaration word for word, its comment naming RESERVED_ARGUMENTS where v0 says RESERVED_ARGS', () => {
+    const v0 = normalise(adrDeclarations.get('RESERVED_TOOLS')!.text);
+    expect(v0).toContain(V0_RESERVED_ARGS);
+    expect(normalise(sourceDeclarations.get('RESERVED_TOOLS')!.text)).toBe(v0.replace(V0_RESERVED_ARGS, RESERVED_ARGUMENTS_SENTENCE));
+    expect(RESERVED_ARGUMENTS).toEqual(['plan_handle', 'hold_id']);
+  });
+
+  it('ApprovalEvidence.selfApproval has draft §8.4\'s wording', () => {
+    expect(normalise(sourceDeclarations.get('ApprovalEvidence')!.text)).toContain(SIGNED_SELF_APPROVAL);
+  });
+
+  it('PERSISTED_LIMITS: engine output over the caps is cut (§2.1 rule 6), and the identity limits are named (§7)', () => {
+    const text = prose('PERSISTED_LIMITS');
+    expect(text).not.toContain('over the rule or score caps is an engine error');
+    expect(text).toContain('Engine output over the rule or score caps is cut to them, critical rules kept first');
+    expect(text).toContain('The identity limits, delegationHops, subjectBytes and the keys from principalScopes on (contracts draft §7, 20-07a)');
+    expect(text).toContain('refused, never cut down');
+  });
+
+  it('HASH_ALGS: 2.0 writes sha384 only; all three are read (§8.3)', () => {
+    const text = prose('HASH_ALGS');
+    expect(text).not.toContain('can still be chosen');
+    expect(text).toContain('2.0 writes sha384 only, and no configuration chooses another');
+  });
+
+  it('no comment in src/ says the rulebook allows self-approval, or names RESERVED_ARGS', () => {
+    for (const [path, text] of srcTexts()) {
+      expect(/rulebook (may )?allow/i.test(text), `${path} says the rulebook allows self-approval`).toBe(false);
+      expect(/\bRESERVED_ARGS\b/.test(text), `${path} names RESERVED_ARGS`).toBe(false);
+    }
   });
 });

@@ -232,15 +232,16 @@ export function fittingArgHash(ring: LoadedKeyRing, hash: KeyedDigest): KeyedDig
 export type ExecutionErrorClass = 'handler_timeout' | 'lost_reply' | 'copy_died' | 'switch' | 'tool_error';
 
 /**
- * One run of a call hold (ADR-004 `ExecutionRecord`); written by the run on
- * approval (18-11). `opKey` names the execution's own operation record, whose
+ * One run of a call hold as stored (ADR-004 `ExecutionRecord`, which is the
+ * operator's view of it, `src/approvals/dead-letter.ts`); written by the run
+ * on approval (18-11). `opKey` names the execution's own operation record, whose
  * charges a settlement releases or commits and a re-dispatch's cumulative
  * re-check leaves out (FU-11); it is kept on the hold so it outlives the
  * sealed request (the principal it is keyed with).
  *
  * @since v2.0 (Phase 18)
  */
-export interface ExecutionRecord {
+export interface StoredExecution {
   readonly id: string;
   readonly attempt: number;
   readonly startedAt: number;
@@ -309,7 +310,7 @@ export interface CallHoldRecord {
   readonly facts: Facts;
   /** The digest of the hold's statement, persisted at creation (QA LOW-7; ADR-004 `Hold.statementDigest`). */
   readonly statementDigest: Digest;
-  readonly executions: readonly ExecutionRecord[];
+  readonly executions: readonly StoredExecution[];
   /** The decision recorded on the hold, once there is one (rule AR rule 6). */
   readonly decided?: RecordedDecision;
   /** While the hold is a dead letter: when its sealed request is deleted if no operator settles it (ADR-003 §5.10). */
@@ -934,7 +935,7 @@ export function createHoldStore(opts: HoldStoreOptions): HoldStore {
       put[key] = next;
       return { expect: { [key]: version }, put, evidence: [evidence], events: [] };
     }
-    const settled: ExecutionRecord = {
+    const settled: StoredExecution = {
       ...execution,
       outcome,
       ...(input.errorClass === undefined ? {} : { errorClass: input.errorClass }),

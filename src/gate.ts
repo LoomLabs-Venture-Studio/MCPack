@@ -269,7 +269,7 @@ export interface GateOptions {
   readonly callerStatusTimeoutMs?: number | undefined;
   /** Accept a static approver principal (the developer approver, ADR-004 decision 10; 18-16). Default false. */
   readonly developerApprover?: boolean | undefined;
-  /** Internal: roles the rulebook allows to approve their own calls (ADR-003 §5.2 rule 4). Default none. */
+  /** Internal, for MCPack's own tests: roles exempt from rule AR's rule 4 (no self-approval; ADR-003 §5.2). Empty by default and not configurable, so self-approval is refused in 2.0. */
   readonly selfApprovalRoles?: ReadonlySet<string> | undefined;
   /**
    * A `ProofVerifier` per tool name (ADR-004; 18-12): confirms an operator's
