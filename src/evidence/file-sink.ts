@@ -27,9 +27,11 @@
  * - **Checkpoints** (`checkpoints`): `checkpoints.jsonl` in the same
  *   directory, `location: 'local'`, with ADR-004's compare-and-append
  *   (`appendVerdict`, 19-13). Never the off-machine tamper alarm (ADR-001
- *   §4.8): whoever can rewrite the journal can rewrite it too. One copy
- *   appends at a time within a process; the check-then-append isn't atomic
- *   across processes (the drain becomes a single duty in 19-12).
+ *   §4.8): whoever can rewrite the journal can rewrite it too. Instances
+ *   over the same directory in one process take turns for the checkpoint
+ *   file too (its own turn, apart from the evidence files'); the
+ *   check-then-append isn't atomic across processes, where only the drain
+ *   duty's holder appends (19-12).
  * - **Several copies** (plan 19-12): only the drain duty's holder sends, and
  *   to a reference file sink (the default or one configured as
  *   `config.evidence.sink`) only while it also holds the duty's lock, so the
@@ -463,6 +465,20 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     }
   };
 
+  /** One append, taking the checkpoint file's turn (its own, so it never waits behind an evidence write). */
+  const appendInTurn = async (cp: Checkpoint, signal: AbortSignal): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: 'conflict' }> => {
+    signal.throwIfAborted();
+    const key = `${await keyOfDir()}\0${CHECKPOINTS_FILE}`;
+    signal.throwIfAborted();
+    const release = await takeTurn(key, signal);
+    try {
+      signal.throwIfAborted();
+      return await append(cp, signal);
+    } finally {
+      release();
+    }
+  };
+
   const latest = async (signal: AbortSignal): Promise<Checkpoint | null> => {
     signal.throwIfAborted();
     return (await tail(true))?.latest ?? null;
@@ -512,7 +528,7 @@ export function createFileEvidenceSink(options: FileEvidenceSinkOptions, io: Fil
     append: async (cp: Checkpoint, signal: AbortSignal) => {
       const problem = checkpointProblem(cp);
       if (problem !== null) throw new Error(`MCPack: the checkpoint store refused a checkpoint that isn't valid: ${problem}.`);
-      return serial(() => append(cp, signal));
+      return serial(() => appendInTurn(cp, signal));
     },
     latest: (signal: AbortSignal) => serial(() => latest(signal)),
   });
